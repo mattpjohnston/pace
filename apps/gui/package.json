@@ -1,0 +1,35 @@
+{
+  "name": "pace-gui",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@12.28.0",
+  "scripts": {
+    "dev": "vite --port 1420 --strictPort",
+    "build": "vite build",
+    "lint": "oxlint src/components src/lib src/App.tsx src/index.tsx e2e",
+    "fmt": "oxfmt src/components src/lib src/App.tsx src/index.tsx src/index.css e2e",
+    "fmt:check": "oxfmt --check src/components src/lib src/App.tsx src/index.tsx src/index.css e2e",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "e2e": "playwright test",
+    "check": "pnpm fmt:check && pnpm lint && pnpm typecheck && pnpm test && pnpm build"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2.9.0",
+    "solid-js": "^1.9.10"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.57.0",
+    "@solidjs/testing-library": "^0.8.10",
+    "@tailwindcss/vite": "^4.1.18",
+    "jsdom": "^27.0.0",
+    "oxfmt": "^0.21.0",
+    "oxlint": "^1.35.0",
+    "tailwindcss": "^4.1.18",
+    "typescript": "^5.9.3",
+    "vite": "^7.3.0",
+    "vite-plugin-solid": "^2.11.10",
+    "vitest": "^4.0.0"
+  }
+}

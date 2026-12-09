@@ -1,0 +1,30 @@
+[package]
+name = "pace-desktop"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Cross-platform Tauri v2 tray and popover shell for pace"
+
+[lib]
+name = "pace_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[lints.rust]
+unsafe_code = "forbid"
+dead_code = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+pace-core = { path = "../../crates/core" }
+pace-providers = { path = "../../crates/providers" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-positioner = { version = "2", features = ["tray-icon"] }

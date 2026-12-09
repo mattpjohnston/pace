@@ -1,0 +1,28 @@
+---
+source: crates/tui/tests/snapshots.rs
+expression: buffer_to_string(&terminal)
+---
+ PACE   Claude 5h 72% · 3h 00m   [INSPECTOR]
+────────────────────────────────────────────────────────────────────────────────────────────
+▸ Claude Pro                                                              /home/demo/.claude
+   5h ███████████████████████│██████████████████░░░░░░░░░░░░░░░░  72%  out in ~46m !
+   7d ███████████████████████░░░░░░│░░░░░░░░░░░░░░░░░░░░░░░░░░░░  39%  on pace
+  trend       ▁▁▂▃▄▅                pace · claude-sonnet-4-6 · 89% cache
+
+  Google Ultra                                                            /home/demo/.gemini
+   5h ████████████████████░░░░░░░░░░░░░░│░░░░░░░░░░░░░░░░░░░░░░░  34%  on pace
+  trend        ▁▂▂                  pace · gemini-4-neon
+
+  OpenCode Go                                                    /home/demo/.config/opencode
+  30d ████████████████████████░░░░░│░░░░░░░░░░░░░░░░░░░░░░░░░░░░  42%  $4.20/$10
+  trend       ▁▁▂▃
+
+  Grok Ultra                                                                /home/demo/.grok
+    unconfigured — Sync via ~/.cache/pace/usage.json
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────
+  idle: Grok   ·   [Tab] Compact HUD   [r] Refresh   [q] Quit

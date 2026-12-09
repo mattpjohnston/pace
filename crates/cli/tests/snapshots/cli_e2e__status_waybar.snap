@@ -1,0 +1,5 @@
+---
+source: crates/cli/tests/cli_e2e.rs
+expression: out
+---
+{"text":"Claude 72% · 3h 00m !","tooltip":"Claude 5h: 72% (resets 3h 00m)\nGemini 5h: 34% (resets 2h 00m)\nCodex 5h: 24% (resets 3h 15m)\nOpenCode 5h: 45% (resets 2h 00m)\nGrok 7d: 18% (resets 3d 3h)","class":"burning-hot","percentage":72}

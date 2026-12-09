@@ -1,0 +1,9 @@
+{
+  "plan_label": "Google AI Ultra",
+  "five_hour_used_pct": 34.0,
+  "five_hour_elapsed_ratio": 0.60,
+  "seven_day_used_pct": 52.0,
+  "seven_day_elapsed_ratio": 0.55,
+  "top_project": "pace",
+  "top_model": "gemini-4-neon"
+}

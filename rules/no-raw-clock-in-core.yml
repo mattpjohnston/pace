@@ -1,0 +1,14 @@
+id: no-raw-clock-in-core
+language: rust
+files:
+  - crates/core/src/**/*.rs
+ignores:
+  - crates/core/src/sim.rs
+rule:
+  any:
+    - pattern: std::time::SystemTime::now()
+    - pattern: std::time::Instant::now()
+    - pattern: std::fs::$METHOD($$$)
+    - pattern: std::env::var($$$)
+message: "pace-core must remain pure and deterministic; inject Clock/FileSystem traits instead."
+severity: error

@@ -1,0 +1,9 @@
+{
+  "plan": "OpenCode Go",
+  "monthly_budget_usd": 10.0,
+  "monthly_used_usd": 4.20,
+  "five_hour_used_ratio": 0.45,
+  "five_hour_elapsed_ratio": 0.60,
+  "weekly_used_ratio": 0.42,
+  "weekly_elapsed_ratio": 0.55
+}

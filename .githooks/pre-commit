@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cargo fmt --all -- --check
+cargo xtask arch
+cargo xtask prove
+pnpm --dir apps/gui fmt:check
+pnpm --dir apps/gui lint

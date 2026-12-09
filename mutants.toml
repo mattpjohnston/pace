@@ -1,0 +1,3 @@
+examine_globs = ["crates/core/src/**/*.rs"]
+exclude_globs = ["crates/core/src/sim.rs"]
+timeout_multiplier = 2.0

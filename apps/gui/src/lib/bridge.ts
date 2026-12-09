@@ -1,0 +1,187 @@
+import { invoke } from "@tauri-apps/api/core";
+import type { DashboardSnapshot } from "../generated";
+
+/**
+ * Deterministic preview snapshot used only when running outside Tauri (e.g. Vite browser preview or Playwright).
+ * Uses identical generated Rust contracts from `src/generated/`.
+ */
+export const PREVIEW_SNAPSHOT: DashboardSnapshot = {
+  schema_version: 1,
+  captured_at_unix_secs: 1_765_000_000,
+  active_count: 4,
+  total_providers: 5,
+  bottleneck: {
+    provider_id: "claude_pro",
+    provider_short: "Claude",
+    window_kind: "rolling_5h",
+    used_percent: 72,
+    resets_in_secs: 10_800,
+    pace: {
+      kind: "burning_hot",
+      overrun_ratio: 1.8,
+      projected_exhaustion_secs: 2_800,
+    },
+  },
+  providers: [
+    {
+      id: "claude_pro",
+      display_name: "Claude Pro",
+      short_code: "Claude",
+      source_health: "live_local",
+      detected_path: "~/.claude",
+      state: {
+        status: "active",
+        plan_label: "Claude Pro",
+        windows: [
+          {
+            kind: "rolling_5h",
+            used: 0.72,
+            elapsed: 0.4,
+            window_secs: 18_000,
+            resets_in_secs: 10_800,
+            pace: {
+              kind: "burning_hot",
+              overrun_ratio: 1.8,
+              projected_exhaustion_secs: 2_800,
+            },
+            cost_usd: null,
+            budget_usd: null,
+          },
+          {
+            kind: "weekly_7d",
+            used: 0.39,
+            elapsed: 0.5,
+            window_secs: 604_800,
+            resets_in_secs: 302_400,
+            pace: {
+              kind: "on_pace",
+              headroom: 0.11,
+            },
+            cost_usd: null,
+            budget_usd: null,
+          },
+        ],
+        sparkline: [14, 22, 35, 48, 61, 72],
+        top_attribution: {
+          top_project: "pace",
+          top_model: "claude-sonnet-4-6",
+          cache_hit_ratio: 0.89,
+        },
+      },
+    },
+    {
+      id: "google_ultra",
+      display_name: "Google Ultra",
+      short_code: "Gemini",
+      source_health: "live_local",
+      detected_path: "~/.gemini",
+      state: {
+        status: "active",
+        plan_label: "Google AI Ultra",
+        windows: [
+          {
+            kind: "rolling_5h",
+            used: 0.34,
+            elapsed: 0.6,
+            window_secs: 18_000,
+            resets_in_secs: 7_200,
+            pace: {
+              kind: "on_pace",
+              headroom: 0.26,
+            },
+            cost_usd: null,
+            budget_usd: null,
+          },
+        ],
+        sparkline: [12, 18, 28, 34],
+        top_attribution: {
+          top_project: "pace",
+          top_model: "gemini-4-neon",
+          cache_hit_ratio: null,
+        },
+      },
+    },
+    {
+      id: "chat_gpt_plus",
+      display_name: "ChatGPT Plus",
+      short_code: "Codex",
+      source_health: "snapshot_cache",
+      detected_path: "~/.codex",
+      state: {
+        status: "active",
+        plan_label: "ChatGPT Plus",
+        windows: [
+          {
+            kind: "rolling_5h",
+            used: 0.24,
+            elapsed: 0.35,
+            window_secs: 18_000,
+            resets_in_secs: 11_700,
+            pace: {
+              kind: "on_pace",
+              headroom: 0.11,
+            },
+            cost_usd: null,
+            budget_usd: null,
+          },
+        ],
+        sparkline: [10, 12, 18, 22, 24],
+        top_attribution: {
+          top_project: "pace",
+          top_model: "gpt-5-codex",
+          cache_hit_ratio: null,
+        },
+      },
+    },
+    {
+      id: "open_code_go",
+      display_name: "OpenCode Go",
+      short_code: "OpenCode",
+      source_health: "live_local",
+      detected_path: "~/.config/opencode",
+      state: {
+        status: "active",
+        plan_label: "OpenCode Go",
+        windows: [
+          {
+            kind: "monthly",
+            used: 0.42,
+            elapsed: 0.5,
+            window_secs: 2_592_000,
+            resets_in_secs: 1_296_000,
+            pace: {
+              kind: "on_pace",
+              headroom: 0.08,
+            },
+            cost_usd: 4.2,
+            budget_usd: 10.0,
+          },
+        ],
+        sparkline: [15, 22, 30, 42],
+        top_attribution: null,
+      },
+    },
+    {
+      id: "grok_ultra",
+      display_name: "Grok Ultra",
+      short_code: "Grok",
+      source_health: "detected_no_api",
+      detected_path: "~/.grok",
+      state: {
+        status: "unconfigured",
+        hint: "Sync via ~/.cache/pace/usage.json",
+      },
+    },
+  ],
+};
+
+function isTauriRuntime(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+export async function fetchDashboardSnapshot(): Promise<DashboardSnapshot> {
+  if (isTauriRuntime()) {
+    return invoke<DashboardSnapshot>("get_dashboard_snapshot");
+  }
+  return PREVIEW_SNAPSHOT;
+}

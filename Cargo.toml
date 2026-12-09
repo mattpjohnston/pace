@@ -1,0 +1,54 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/core",
+  "crates/providers",
+  "crates/tui",
+  "crates/cli",
+  "crates/xtask",
+]
+exclude = ["apps/desktop"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/mattpjohnston/pace"
+rust-version = "1.100"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+dead_code = "deny"
+unused_imports = "deny"
+unused_variables = "deny"
+unreachable_pub = "deny"
+
+[workspace.lints.clippy]
+pedantic = { level = "deny", priority = -1 }
+nursery = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+float_cmp = "deny"
+module_name_repetitions = "allow"
+
+[workspace.dependencies]
+cargo_metadata = "0.23"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+clap = { version = "4.6", features = ["derive"] }
+crossterm = "0.29"
+insta = { version = "1.49", features = ["json"] }
+proptest = "1.12"
+rand = "0.10"
+rand_chacha = "0.10"
+ratatui = "0.30"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tempfile = "3.27"
+thiserror = "2.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+ts-rs = "12.0"

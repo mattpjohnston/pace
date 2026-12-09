@@ -1,0 +1,5 @@
+---
+source: crates/cli/tests/cli_e2e.rs
+expression: sim
+---
+sim ok: seed=42 ticks=120 resets=10 burning_hot=599 exhausted=0 active=5/5

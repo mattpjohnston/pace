@@ -1,0 +1,14 @@
+/target/
+/apps/desktop/target/
+/apps/desktop/gen/
+/apps/gui/node_modules/
+/apps/gui/dist/
+/apps/gui/test-results/
+/apps/gui/playwright-report/
+**/*.rs.bk
+*.local
+.env
+.env.*
+.DS_Store
+Thumbs.db
+*.snap.new

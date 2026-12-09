@@ -1,0 +1,127 @@
+@import "tailwindcss";
+
+:root {
+  --surface-light: #f8f8f7;
+  --surface-dark: #121316;
+  --surface-subtle-light: #efefe9;
+  --surface-subtle-dark: #1a1c21;
+  --rule-light: #e3e3de;
+  --rule-dark: #262930;
+  --ink-light: #151618;
+  --ink-dark: #eef0f3;
+  --muted-light: #555860;
+  --muted-dark: #979ca6;
+  --bar-track-light: #e2e3df;
+  --bar-track-dark: #252830;
+  --bar-neutral-light: #3b3f47;
+  --bar-neutral-dark: #b4b9c3;
+  --warn-light: #9a4d00;
+  --warn-dark: #f59e0b;
+  --crit-light: #b42318;
+  --crit-dark: #f87171;
+  --focus-light: #1d4ed8;
+  --focus-dark: #60a5fa;
+
+  --surface: var(--surface-light);
+  --surface-subtle: var(--surface-subtle-light);
+  --rule: var(--rule-light);
+  --ink: var(--ink-light);
+  --muted: var(--muted-light);
+  --bar-track: var(--bar-track-light);
+  --bar-neutral: var(--bar-neutral-light);
+  --warn: var(--warn-light);
+  --crit: var(--crit-light);
+  --focus: var(--focus-light);
+
+  @media (prefers-color-scheme: dark) {
+    --surface: var(--surface-dark);
+    --surface-subtle: var(--surface-subtle-dark);
+    --rule: var(--rule-dark);
+    --ink: var(--ink-dark);
+    --muted: var(--muted-dark);
+    --bar-track: var(--bar-track-dark);
+    --bar-neutral: var(--bar-neutral-dark);
+    --warn: var(--warn-dark);
+    --crit: var(--crit-dark);
+    --focus: var(--focus-dark);
+  }
+
+  @supports (color: light-dark(white, black)) {
+    --surface: light-dark(var(--surface-light), var(--surface-dark));
+    --surface-subtle: light-dark(
+      var(--surface-subtle-light),
+      var(--surface-subtle-dark)
+    );
+    --rule: light-dark(var(--rule-light), var(--rule-dark));
+    --ink: light-dark(var(--ink-light), var(--ink-dark));
+    --muted: light-dark(var(--muted-light), var(--muted-dark));
+    --bar-track: light-dark(var(--bar-track-light), var(--bar-track-dark));
+    --bar-neutral: light-dark(
+      var(--bar-neutral-light),
+      var(--bar-neutral-dark)
+    );
+    --warn: light-dark(var(--warn-light), var(--warn-dark));
+    --crit: light-dark(var(--crit-light), var(--crit-dark));
+    --focus: light-dark(var(--focus-light), var(--focus-dark));
+  }
+
+  color-scheme: light dark;
+  font-family:
+    "Inter",
+    -apple-system,
+    BlinkMacSystemFont,
+    "Segoe UI",
+    system-ui,
+    sans-serif;
+  background-color: var(--surface);
+  color: var(--ink);
+  scrollbar-color: var(--muted) var(--surface);
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  background-color: var(--surface);
+  color: var(--ink);
+  -webkit-font-smoothing: antialiased;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+button:focus-visible,
+[tabindex]:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+@media (forced-colors: active) {
+  :root {
+    --surface: Canvas;
+    --surface-subtle: Canvas;
+    --rule: CanvasText;
+    --ink: CanvasText;
+    --muted: GrayText;
+    --bar-track: Canvas;
+    --bar-neutral: Highlight;
+    --warn: Highlight;
+    --crit: Highlight;
+    --focus: Highlight;
+  }
+
+  .pace-meter-track {
+    border: 1px solid CanvasText;
+  }
+}
