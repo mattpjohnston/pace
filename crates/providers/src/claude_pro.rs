@@ -1,6 +1,6 @@
 use crate::cache::{
     CacheLoad, elapsed_from_reset, find_cached_entry, join_path, make_degraded, make_unconfigured,
-    parse_rfc3339_unix, snapshot_from_cache, static_label,
+    parse_rfc3339_unix, push_unique_path, snapshot_from_cache, static_label,
 };
 use pace_core::{
     AttributionSummary, Clock, FileSystem, FsError, NonEmptyLabel, ProviderId, ProviderSnapshot,
@@ -10,13 +10,33 @@ use pace_core::{
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 
-const MAX_RECENT_CLAUDE_FILES: usize = 25;
+const MAX_RECENT_CLAUDE_FILES: usize = 12;
+const CLAUDE_SCAN_BYTES: usize = 4 * 1024 * 1024;
+const CLAUDE_KEPT_BYTES: usize = 512 * 1024;
 const STATUSLINE_STALE_SECS: u64 = 86_400;
+const CLAUDE_MEMO_CAPACITY: usize = 64;
 
-/// Adapter for Anthropic Claude Pro / Claude Code.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct ClaudeProAdapter;
+#[derive(Debug, Clone)]
+struct MemoizedLineSample {
+    msg_id: Option<String>,
+    timestamp_secs: u64,
+    weighted_tokens: u64,
+    input: u64,
+    cache_read: u64,
+    cache_creation: u64,
+    project: String,
+    model: Option<String>,
+}
+
+type ClaudeFileMemoKey = (String, u64, u64);
+
+fn claude_file_memo() -> &'static Mutex<HashMap<ClaudeFileMemoKey, Vec<MemoizedLineSample>>> {
+    static MEMO: OnceLock<Mutex<HashMap<ClaudeFileMemoKey, Vec<MemoizedLineSample>>>> =
+        OnceLock::new();
+    MEMO.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 #[derive(Debug, Deserialize)]
 struct ClaudeStatuslineCache {
@@ -98,7 +118,7 @@ fn collect_recent_claude_jsonl(
     fs: &dyn FileSystem,
     claude_dir: &str,
     now_secs: u64,
-) -> Vec<(u64, String)> {
+) -> Vec<(u64, u64, String)> {
     let projects_dir = join_path(claude_dir, &["projects"]);
     let Ok(projects) = fs.list_dir(&projects_dir) else {
         return Vec::new();
@@ -120,7 +140,8 @@ fn collect_recent_claude_jsonl(
                 if let Ok(mtime) = fs.mtime_unix_secs(&entry_path)
                     && mtime >= cutoff
                 {
-                    found.push((mtime, entry_path));
+                    let len = fs.file_len(&entry_path).unwrap_or(0);
+                    found.push((mtime, len, entry_path));
                 }
             } else if fs.is_dir(&entry_path) {
                 let subagents_dir = join_path(&entry_path, &["subagents"]);
@@ -134,7 +155,8 @@ fn collect_recent_claude_jsonl(
                             if let Ok(mtime) = fs.mtime_unix_secs(&sub_path)
                                 && mtime >= cutoff
                             {
-                                found.push((mtime, sub_path));
+                                let len = fs.file_len(&sub_path).unwrap_or(0);
+                                found.push((mtime, len, sub_path));
                             }
                         }
                     }
@@ -150,14 +172,23 @@ fn collect_recent_claude_jsonl(
 
 fn project_label_from_record(cwd: Option<&str>, fallback_path: &str) -> String {
     if let Some(dir) = cwd
-        && let Some(base) = Path::new(dir).file_name().and_then(|s| s.to_str())
-        && !base.trim().is_empty()
+        && let Some(base) = dir.rsplit(['/', '\\']).find(|s| !s.trim().is_empty())
     {
         return base.to_owned();
     }
-    fallback_path
-        .rsplit(['-', '/', '\\'])
-        .find(|s| !s.is_empty() && *s != "projects")
+
+    // Never split the UUID .jsonl filename; locate the project directory right under `projects`.
+    let segments: Vec<&str> = fallback_path
+        .split(['/', '\\'])
+        .filter(|s| !s.is_empty())
+        .collect();
+    let project_segment = segments
+        .windows(2)
+        .find_map(|pair| (pair[0] == "projects").then_some(pair[1]))
+        .or_else(|| segments.iter().rev().nth(1).copied());
+
+    project_segment
+        .and_then(|seg| seg.rsplit('-').find(|s| !s.is_empty() && *s != "projects"))
         .unwrap_or("workspace")
         .to_owned()
 }
@@ -171,9 +202,11 @@ fn summarize_deduped_samples(
 
     for sample in deduped.into_values() {
         stats.samples_count += 1;
-        *stats.by_project.entry(sample.project).or_insert(0) += sample.weighted_tokens;
+        let proj_total = stats.by_project.entry(sample.project).or_insert(0);
+        *proj_total = proj_total.saturating_add(sample.weighted_tokens);
         if let Some(model) = sample.model {
-            *stats.by_model.entry(model).or_insert(0) += sample.weighted_tokens;
+            let model_total = stats.by_model.entry(model).or_insert(0);
+            *model_total = model_total.saturating_add(sample.weighted_tokens);
         }
         stats.input_denominator = stats
             .input_denominator
@@ -235,6 +268,67 @@ fn summarize_deduped_samples(
     (attribution, sparkline)
 }
 
+fn parse_claude_file_samples(
+    fs: &dyn FileSystem,
+    file_path: &str,
+    mtime: u64,
+    file_len: u64,
+) -> Vec<MemoizedLineSample> {
+    let key = (file_path.to_owned(), mtime, file_len);
+    if let Ok(guard) = claude_file_memo().lock()
+        && let Some(cached) = guard.get(&key)
+    {
+        return cached.clone();
+    }
+
+    let Ok(lines) =
+        fs.read_tail_filtered(file_path, CLAUDE_SCAN_BYTES, "\"usage\"", CLAUDE_KEPT_BYTES)
+    else {
+        return Vec::new();
+    };
+
+    let mut samples = Vec::new();
+    for trimmed in lines {
+        let Ok(rec) = serde_json::from_str::<ClaudeLogRecord>(&trimmed) else {
+            continue;
+        };
+        let Some(timestamp_secs) = rec.timestamp.as_deref().and_then(parse_rfc3339_unix) else {
+            continue;
+        };
+        let Some(msg) = rec.message else {
+            continue;
+        };
+        let Some(usage) = msg.usage else {
+            continue;
+        };
+
+        let weighted_tokens = usage
+            .input
+            .saturating_add(usage.output.saturating_mul(4))
+            .saturating_add(usage.cache_creation_input)
+            .saturating_add(usage.cache_read_input / 10);
+
+        samples.push(MemoizedLineSample {
+            msg_id: msg.id.filter(|id| !id.trim().is_empty()),
+            timestamp_secs,
+            weighted_tokens,
+            input: usage.input,
+            cache_read: usage.cache_read_input,
+            cache_creation: usage.cache_creation_input,
+            project: project_label_from_record(rec.cwd.as_deref(), file_path),
+            model: msg.model.filter(|m| !m.trim().is_empty()),
+        });
+    }
+
+    if let Ok(mut guard) = claude_file_memo().lock() {
+        if guard.len() >= CLAUDE_MEMO_CAPACITY {
+            guard.clear();
+        }
+        guard.insert(key, samples.clone());
+    }
+    samples
+}
+
 fn parse_claude_attribution(
     fs: &dyn FileSystem,
     claude_dir: &str,
@@ -249,57 +343,27 @@ fn parse_claude_attribution(
     let mut seq = 0_u64;
     let seven_days = WindowDuration::WEEKLY_7D.as_secs();
 
-    for (_, file_path) in files {
-        let Ok(content) = fs.read_to_string(&file_path) else {
-            continue;
-        };
-        for line in content.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
+    for (mtime, file_len, file_path) in files {
+        for raw_sample in parse_claude_file_samples(fs, &file_path, mtime, file_len) {
+            if raw_sample.timestamp_secs > now_secs.saturating_add(60) {
                 continue;
             }
-            let Ok(rec) = serde_json::from_str::<ClaudeLogRecord>(trimmed) else {
-                continue;
-            };
-            let Some(ts) = rec.timestamp.as_deref().and_then(parse_rfc3339_unix) else {
-                continue;
-            };
-            if ts > now_secs.saturating_add(60) {
-                continue;
-            }
-            let age_secs = now_secs.saturating_sub(ts);
+            let age_secs = now_secs.saturating_sub(raw_sample.timestamp_secs);
             if age_secs > seven_days {
                 continue;
             }
-            let Some(msg) = rec.message else {
-                continue;
-            };
-            let Some(usage) = msg.usage else {
-                continue;
-            };
 
-            let weighted_tokens = usage
-                .input
-                .saturating_add(usage.output.saturating_mul(4))
-                .saturating_add(usage.cache_creation_input)
-                .saturating_add(usage.cache_read_input / 10);
-
-            let key = msg
-                .id
-                .filter(|id| !id.trim().is_empty())
-                .unwrap_or_else(|| {
-                    seq += 1;
-                    format!("anon-{seq}")
-                });
-            let project = project_label_from_record(rec.cwd.as_deref(), &file_path);
-
+            let key = raw_sample.msg_id.unwrap_or_else(|| {
+                seq += 1;
+                format!("anon-{seq}")
+            });
             let sample = DedupedMessageSample {
-                weighted_tokens,
-                input: usage.input,
-                cache_read: usage.cache_read_input,
-                cache_creation: usage.cache_creation_input,
-                project,
-                model: msg.model.filter(|m| !m.trim().is_empty()),
+                weighted_tokens: raw_sample.weighted_tokens,
+                input: raw_sample.input,
+                cache_read: raw_sample.cache_read,
+                cache_creation: raw_sample.cache_creation,
+                project: raw_sample.project,
+                model: raw_sample.model,
                 age_secs,
             };
 
@@ -360,17 +424,23 @@ fn load_statusline_cache(
 ) -> Result<Option<ClaudeStatuslineCache>, String> {
     let mut paths = Vec::new();
     if let Some(cache) = fs.cache_dir() {
-        paths.push(join_path(&cache, &["pace", "claude-statusline.json"]));
-        paths.push(join_path(&cache, &["rex-quota", "claude-statusline.json"]));
+        push_unique_path(
+            &mut paths,
+            join_path(&cache, &["pace", "claude-statusline.json"]),
+        );
+        push_unique_path(
+            &mut paths,
+            join_path(&cache, &["rex-quota", "claude-statusline.json"]),
+        );
     }
-    paths.push(join_path(
-        home,
-        &[".cache", "pace", "claude-statusline.json"],
-    ));
-    paths.push(join_path(
-        home,
-        &[".cache", "rex-quota", "claude-statusline.json"],
-    ));
+    push_unique_path(
+        &mut paths,
+        join_path(home, &[".cache", "pace", "claude-statusline.json"]),
+    );
+    push_unique_path(
+        &mut paths,
+        join_path(home, &[".cache", "rex-quota", "claude-statusline.json"]),
+    );
 
     for path in paths {
         match fs.read_to_string(&path) {

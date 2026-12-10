@@ -1,12 +1,13 @@
-use crate::cache::{CacheLoad, join_path, load_usage_cache};
+use crate::cache::{CacheLoad, join_path, load_usage_cache, make_degraded};
 use crate::fs_adapter::{NullCommandRunner, RealCommandRunner, RealFileSystem, SystemClock};
 use crate::{chatgpt_plus, claude_pro, google_ultra, grok_ultra, opencode_go};
 use pace_core::{
-    Clock, CommandRunner, DashboardSnapshot, FileSystem, VirtualClock, build_dashboard,
+    Clock, CommandRunner, DashboardSnapshot, FileSystem, ProviderId, VirtualClock, build_dashboard,
 };
-use std::fs;
+use std::io::Write as _;
 use std::path::Path;
 use std::thread;
+use tempfile::NamedTempFile;
 
 /// Probes all 5 Tier-1 providers in parallel using the injected boundaries and a single cache load.
 #[must_use]
@@ -19,16 +20,34 @@ pub fn probe_all(
     let cache_ref: &CacheLoad = &cache;
 
     let snapshots = thread::scope(|s| {
-        let h_claude = s.spawn(move || claude_pro::probe_with_cache(fs, clock, cache_ref));
-        let h_google = s.spawn(move || google_ultra::probe_with_cache(fs, cmd, clock, cache_ref));
-        let h_codex = s.spawn(move || chatgpt_plus::probe_with_cache(fs, clock, cache_ref));
-        let h_opencode = s.spawn(move || opencode_go::probe_with_cache(fs, cmd, clock, cache_ref));
-        let h_grok = s.spawn(move || grok_ultra::probe_with_cache(fs, cmd, clock, cache_ref));
+        let h_claude = (
+            ProviderId::ClaudePro,
+            s.spawn(move || claude_pro::probe_with_cache(fs, clock, cache_ref)),
+        );
+        let h_google = (
+            ProviderId::GoogleUltra,
+            s.spawn(move || google_ultra::probe_with_cache(fs, cmd, clock, cache_ref)),
+        );
+        let h_codex = (
+            ProviderId::ChatGptPlus,
+            s.spawn(move || chatgpt_plus::probe_with_cache(fs, clock, cache_ref)),
+        );
+        let h_opencode = (
+            ProviderId::OpenCodeGo,
+            s.spawn(move || opencode_go::probe_with_cache(fs, cmd, clock, cache_ref)),
+        );
+        let h_grok = (
+            ProviderId::GrokUltra,
+            s.spawn(move || grok_ultra::probe_with_cache(fs, cmd, clock, cache_ref)),
+        );
 
         let mut results = Vec::with_capacity(5);
-        for handle in [h_claude, h_google, h_codex, h_opencode, h_grok] {
+        for (id, handle) in [h_claude, h_google, h_codex, h_opencode, h_grok] {
             if let Ok(snap) = handle.join() {
                 results.push(snap);
+            } else {
+                tracing::error!(provider = id.cli_slug(), "provider probe thread panicked");
+                results.push(make_degraded(id, None, "provider probe thread panicked"));
             }
         }
         results
@@ -62,21 +81,26 @@ pub fn probe_local_system_cached(ttl_secs: u64) -> DashboardSnapshot {
         && let Ok(raw) = fs.read_to_string(path)
         && let Ok(cached) = serde_json::from_str::<DashboardSnapshot>(&raw)
         && cached.schema_version == pace_core::domain::SNAPSHOT_SCHEMA_VERSION
-        && now.saturating_sub(cached.captured_at_unix_secs) <= ttl_secs
+        && cached.captured_at_unix_secs <= now
+        && (now - cached.captured_at_unix_secs) <= ttl_secs
     {
+        tracing::debug!(
+            age_secs = now - cached.captured_at_unix_secs,
+            "returning cached snapshot"
+        );
         return cached;
     }
 
+    tracing::debug!(ttl_secs, "probing live local providers");
     let snapshot = probe_local_system();
     if let Some(path) = &cache_path
         && let Some(parent) = Path::new(path).parent()
-        && fs::create_dir_all(parent).is_ok()
+        && std::fs::create_dir_all(parent).is_ok()
         && let Ok(json) = serde_json::to_string(&snapshot)
+        && let Ok(mut tmp) = NamedTempFile::new_in(parent)
+        && tmp.write_all(json.as_bytes()).is_ok()
     {
-        let tmp_path = format!("{path}.tmp");
-        if fs::write(&tmp_path, json).is_ok() {
-            let _ = fs::rename(&tmp_path, path);
-        }
+        let _ = tmp.persist(path);
     }
     snapshot
 }

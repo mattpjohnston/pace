@@ -4,9 +4,10 @@ use pace_core::Clock;
 use pace_core::{DashboardSnapshot, FileSystem, SimConfig, run_simulation};
 use pace_providers::{RealFileSystem, SystemClock, probe_fixture_dir, probe_local_system_cached};
 use std::fs;
-use std::io::{IsTerminal, Read};
+use std::io::{IsTerminal, Read, Write as _};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use tempfile::NamedTempFile;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
@@ -111,9 +112,13 @@ fn run_claude_statusline_hook() -> Result<(), String> {
     });
     let encoded = serde_json::to_string(&wrapper).map_err(|err| err.to_string())?;
     let target = out_dir.join("claude-statusline.json");
-    let tmp = out_dir.join("claude-statusline.json.tmp");
-    fs::write(&tmp, encoded).map_err(|err| err.to_string())?;
-    fs::rename(&tmp, &target).map_err(|err| err.to_string())?;
+    let mut tmp = NamedTempFile::new_in(&out_dir).map_err(|err| err.to_string())?;
+    tmp.write_all(encoded.as_bytes())
+        .map_err(|err| err.to_string())?;
+    tmp.persist(&target).map_err(|err| err.error.to_string())?;
+    // Invalidate any stale 30s status snapshot so immediate CLI reads reflect new rate_limits.
+    let _ = fs::remove_file(out_dir.join("last-snapshot.json"));
+    tracing::info!(target = %target.display(), "wrote claude-statusline rate_limits cache");
     Ok(())
 }
 
@@ -164,7 +169,14 @@ fn main() -> ExitCode {
             fixture_dir,
             now,
         } => {
+            tracing::info!(?format, fresh, "running pace status");
             let snapshot = load_snapshot(fixture_dir.as_deref(), now, fresh);
+            tracing::info!(
+                active = snapshot.active_count,
+                degraded = snapshot.degraded_count,
+                total = snapshot.total_providers,
+                "snapshot ready"
+            );
             match render_status(&snapshot, format) {
                 Ok(out) => {
                     println!("{out}");
@@ -177,6 +189,7 @@ fn main() -> ExitCode {
             }
         }
         Command::Doctor { fixture_dir, now } => {
+            tracing::info!("running pace doctor");
             let snapshot = load_snapshot(fixture_dir.as_deref(), now, true);
             println!("{}", render_doctor(&snapshot));
             ExitCode::SUCCESS

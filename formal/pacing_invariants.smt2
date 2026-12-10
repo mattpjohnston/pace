@@ -4,7 +4,7 @@
 (set-logic QF_NIA)
 
 (define-fun valid-inputs ((u Int) (e Int) (w Int)) Bool
-  (and (<= 0 u) (<= u 1000000) (<= 0 e) (<= e 1000000) (>= w 1) (<= w 2592000)))
+  (and (<= 0 u) (<= u 1000000) (<= 0 e) (<= e 1000000) (>= w 1)))
 
 ; Integer remaining seconds matching remaining_secs(): w - ((e * w) / 1000000) when e < 1000000
 (define-fun resets-secs ((e Int) (w Int)) Int

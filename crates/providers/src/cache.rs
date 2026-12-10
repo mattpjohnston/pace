@@ -104,6 +104,23 @@ pub fn parse_rfc3339_unix(iso: &str) -> Option<u64> {
     u64::try_from(ts.as_second()).ok()
 }
 
+/// Resolves effective `(used, elapsed)` pair, zeroing expired windows even when explicit elapsed is stored.
+#[must_use]
+pub fn resolve_used_and_elapsed(
+    raw_used: Ratio,
+    reset_ts: Option<u64>,
+    explicit_elapsed: Option<Ratio>,
+    duration: WindowDuration,
+    now_secs: u64,
+) -> (Ratio, Option<Ratio>) {
+    let Some(ts) = reset_ts else {
+        return (raw_used, explicit_elapsed);
+    };
+    elapsed_from_reset(ts, duration, now_secs).map_or((Ratio::ZERO, None), |computed| {
+        (raw_used, Some(explicit_elapsed.unwrap_or(computed)))
+    })
+}
+
 /// Computes elapsed fraction in `(0.0..=1.0)` from a future `resets_at_unix` timestamp, or `None` if expired.
 #[must_use]
 pub fn elapsed_from_reset(
@@ -134,16 +151,26 @@ pub const fn default_duration_for_kind(kind: WindowKind) -> WindowDuration {
     }
 }
 
+/// Appends `candidate` only if not already present in `paths`.
+pub fn push_unique_path(paths: &mut Vec<String>, candidate: String) {
+    if !paths.contains(&candidate) {
+        paths.push(candidate);
+    }
+}
+
 /// Loads `pace/usage.json` once from `<cache_dir>/pace/usage.json` or `~/.pace/usage.json`.
 #[must_use]
 pub fn load_usage_cache(fs: &dyn FileSystem) -> CacheLoad {
     let mut candidates = Vec::new();
     if let Some(cache) = fs.cache_dir() {
-        candidates.push(join_path(&cache, &["pace", "usage.json"]));
+        push_unique_path(&mut candidates, join_path(&cache, &["pace", "usage.json"]));
     }
     if let Some(home) = fs.home_dir() {
-        candidates.push(join_path(home, &[".cache", "pace", "usage.json"]));
-        candidates.push(join_path(home, &[".pace", "usage.json"]));
+        push_unique_path(
+            &mut candidates,
+            join_path(home, &[".cache", "pace", "usage.json"]),
+        );
+        push_unique_path(&mut candidates, join_path(home, &[".pace", "usage.json"]));
     }
 
     for path in candidates {
@@ -192,6 +219,15 @@ pub fn snapshot_from_cache(
 
     let now = clock.now_unix_secs();
     let observed_at = entry.observed_at_unix.unwrap_or(now);
+    if observed_at > now.saturating_add(300)
+        || now.saturating_sub(observed_at) > WindowDuration::WEEKLY_7D.as_secs()
+    {
+        return make_degraded(
+            id,
+            detected_path,
+            "Cached telemetry in usage.json is stale (>7d) or ahead of clock",
+        );
+    }
     let mut windows = Vec::with_capacity(entry.windows.len());
 
     for cw in &entry.windows {
@@ -284,23 +320,11 @@ fn resolve_window_state(
     duration: WindowDuration,
     now_secs: u64,
 ) -> (Ratio, Option<Ratio>) {
-    if let Some(e) = cw.elapsed_ratio
-        && let Ok(ratio) = Ratio::clamped(e)
-    {
-        return (used, Some(ratio));
-    }
-
     let reset_ts = cw
         .resets_at_unix
         .or_else(|| cw.resets_at_iso.as_deref().and_then(parse_rfc3339_unix));
-
-    reset_ts.map_or((used, None), |resets_at| {
-        elapsed_from_reset(resets_at, duration, now_secs).map_or(
-            // Window reset timestamp already passed: mark pace Unknown rather than keeping stale percentages active.
-            (Ratio::ZERO, None),
-            |elapsed| (used, Some(elapsed)),
-        )
-    })
+    let explicit_elapsed = cw.elapsed_ratio.and_then(|r| Ratio::clamped(r).ok());
+    resolve_used_and_elapsed(used, reset_ts, explicit_elapsed, duration, now_secs)
 }
 
 /// Builds a standardized `Unconfigured` snapshot.

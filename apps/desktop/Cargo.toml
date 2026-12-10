@@ -13,6 +13,9 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 [lints.rust]
 unsafe_code = "forbid"
 dead_code = "deny"
+unused_imports = "deny"
+unused_variables = "deny"
+unreachable_pub = "deny"
 
 [lints.clippy]
 pedantic = { level = "deny", priority = -1 }
@@ -21,6 +24,9 @@ unwrap_used = "deny"
 expect_used = "deny"
 panic = "deny"
 todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+float_cmp = "deny"
 module_name_repetitions = "allow"
 
 [build-dependencies]

@@ -161,10 +161,15 @@ fn render_waybar(snapshot: &DashboardSnapshot) -> Result<String, serde_json::Err
                 PaceStatus::OnPace { .. } => "",
                 PaceStatus::Unknown => " ?",
             };
+            let degraded = if snapshot.degraded_count > 0 {
+                format!(" +{}!", snapshot.degraded_count)
+            } else {
+                String::new()
+            };
             WaybarPayload {
                 text: format!(
-                    "{} {}% · {}{}",
-                    b.provider_short, b.used_percent, reset, marker
+                    "{} {}% · {}{}{}",
+                    b.provider_short, b.used_percent, reset, marker, degraded
                 ),
                 tooltip: build_tooltip_lines(snapshot),
                 class: pace_css_class(&b.pace, snapshot.degraded_count),
@@ -189,23 +194,42 @@ fn render_tmux(snapshot: &DashboardSnapshot) -> String {
         },
         |b| {
             let reset = format_duration_opt(b.resets_in_secs);
+            let degraded = if snapshot.degraded_count > 0 {
+                format!(" +{}!", snapshot.degraded_count)
+            } else {
+                String::new()
+            };
             match b.pace {
                 PaceStatus::BurningHot { .. } => format!(
-                    "#[fg=colour214,bold]{} {}% · {} !#[default]",
+                    "#[fg=colour214,bold]{} {}% · {} !{degraded}#[default]",
                     b.provider_short, b.used_percent, reset
                 ),
                 PaceStatus::Exhausted => format!(
-                    "#[fg=colour196,bold]{} {}% · {} x#[default]",
+                    "#[fg=colour196,bold]{} {}% · {} x{degraded}#[default]",
                     b.provider_short, b.used_percent, reset
                 ),
-                PaceStatus::OnPace { .. } => format!(
-                    "#[fg=colour249]{} {}% · {}#[default]",
-                    b.provider_short, b.used_percent, reset
-                ),
-                PaceStatus::Unknown => format!(
-                    "#[fg=colour249]{} {}% · {} ?#[default]",
-                    b.provider_short, b.used_percent, reset
-                ),
+                PaceStatus::OnPace { .. } => {
+                    let style = if snapshot.degraded_count > 0 {
+                        "#[fg=colour214,bold]"
+                    } else {
+                        "#[fg=colour249]"
+                    };
+                    format!(
+                        "{style}{} {}% · {reset}{degraded}#[default]",
+                        b.provider_short, b.used_percent
+                    )
+                }
+                PaceStatus::Unknown => {
+                    let style = if snapshot.degraded_count > 0 {
+                        "#[fg=colour214,bold]"
+                    } else {
+                        "#[fg=colour249]"
+                    };
+                    format!(
+                        "{style}{} {}% · {reset} ?{degraded}#[default]",
+                        b.provider_short, b.used_percent
+                    )
+                }
             }
         },
     )
@@ -228,9 +252,14 @@ fn render_starship(snapshot: &DashboardSnapshot) -> String {
                 PaceStatus::OnPace { .. } => "",
                 PaceStatus::Unknown => "?",
             };
+            let degraded = if snapshot.degraded_count > 0 {
+                format!("+{}!", snapshot.degraded_count)
+            } else {
+                String::new()
+            };
             format!(
-                "{} {}% {}{}",
-                b.provider_short, b.used_percent, reset, badge
+                "{} {}% {reset}{badge}{degraded}",
+                b.provider_short, b.used_percent
             )
         },
     )

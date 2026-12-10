@@ -10,12 +10,9 @@ use pace_core::{
 use serde::Deserialize;
 use std::path::Path;
 
-const ROLLOUT_TAIL_BYTES: usize = 131_072;
+const ROLLOUT_TAIL_BYTES: usize = 512 * 1024;
+const ROLLOUT_HEAD_BYTES: usize = 8 * 1024;
 const MAX_ROLLOUT_FILES: usize = 10;
-
-/// Adapter for `OpenAI` `ChatGPT` Plus / Codex CLI.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct ChatGptPlusAdapter;
 
 #[derive(Debug, Deserialize)]
 struct CodexEventLine {
@@ -64,27 +61,43 @@ struct ParsedRollout {
     top_model: Option<String>,
 }
 
+fn is_ascii_digits_len(name: &str, expected_len: usize) -> bool {
+    name.len() == expected_len && name.bytes().all(|b| b.is_ascii_digit())
+}
+
 fn collect_recent_rollouts(fs: &dyn FileSystem, codex_dir: &str) -> Vec<(u64, String)> {
     let sessions_dir = join_path(codex_dir, &["sessions"]);
-    let Ok(mut years) = fs.list_dir(&sessions_dir) else {
+    let Ok(raw_years) = fs.list_dir(&sessions_dir) else {
         return Vec::new();
     };
+    let mut years: Vec<String> = raw_years
+        .into_iter()
+        .filter(|y| is_ascii_digits_len(y, 4))
+        .collect();
     years.sort();
     years.reverse();
 
     let mut files: Vec<(u64, String)> = Vec::new();
     for year in years.into_iter().take(2) {
         let year_dir = join_path(&sessions_dir, &[&year]);
-        let Ok(mut months) = fs.list_dir(&year_dir) else {
+        let Ok(raw_months) = fs.list_dir(&year_dir) else {
             continue;
         };
+        let mut months: Vec<String> = raw_months
+            .into_iter()
+            .filter(|m| is_ascii_digits_len(m, 2))
+            .collect();
         months.sort();
         months.reverse();
         for month in months.into_iter().take(2) {
             let month_dir = join_path(&year_dir, &[&month]);
-            let Ok(mut days) = fs.list_dir(&month_dir) else {
+            let Ok(raw_days) = fs.list_dir(&month_dir) else {
                 continue;
             };
+            let mut days: Vec<String> = raw_days
+                .into_iter()
+                .filter(|d| is_ascii_digits_len(d, 2))
+                .collect();
             days.sort();
             days.reverse();
             for day in days.into_iter().take(7) {
@@ -214,18 +227,52 @@ fn build_codex_window(
     )
 }
 
+fn parse_cwd_from_head(head: &str) -> Option<String> {
+    for line in head.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(ev) = serde_json::from_str::<CodexEventLine>(trimmed)
+            && let Some(payload) = ev.payload
+            && let Some(cwd) = payload.cwd.as_deref()
+            && let Some(base) = cwd.rsplit(['/', '\\']).find(|s| !s.trim().is_empty())
+            && let Ok(lbl) = NonEmptyLabel::new(base)
+        {
+            return Some(lbl.to_string());
+        }
+    }
+    None
+}
+
 fn read_latest_rollout(
     fs: &dyn FileSystem,
     codex_dir: &str,
 ) -> Result<Option<ParsedRollout>, FsError> {
     let candidates = collect_recent_rollouts(fs, codex_dir);
+    let mut last_io_err: Option<FsError> = None;
+
     for (mtime, path) in candidates {
-        let tail = fs.read_tail(&path, ROLLOUT_TAIL_BYTES)?;
-        if let Some(parsed) = parse_rollout_tail(&tail, mtime) {
+        let tail = match fs.read_tail(&path, ROLLOUT_TAIL_BYTES) {
+            Ok(content) => content,
+            Err(FsError::NotFound(_)) => continue,
+            Err(err) => {
+                tracing::debug!(path, reason = %err, "skipping unreadable codex rollout");
+                last_io_err = Some(err);
+                continue;
+            }
+        };
+        if let Some(mut parsed) = parse_rollout_tail(&tail, mtime) {
+            if parsed.top_project.is_none()
+                && let Ok(head) = fs.read_head(&path, ROLLOUT_HEAD_BYTES)
+            {
+                parsed.top_project = parse_cwd_from_head(&head);
+            }
             return Ok(Some(parsed));
         }
     }
-    Ok(None)
+
+    last_io_err.map_or(Ok(None), Err)
 }
 
 /// Probes `ChatGPT` Plus / Codex CLI via `~/.codex/sessions/**/rollout-*.jsonl` `token_count` events.

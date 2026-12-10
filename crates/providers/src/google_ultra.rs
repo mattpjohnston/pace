@@ -1,19 +1,15 @@
 use crate::cache::{
-    CacheLoad, elapsed_from_reset, find_cached_entry, join_path, make_degraded, make_unconfigured,
-    parse_rfc3339_unix, snapshot_from_cache, static_label,
+    CacheLoad, find_cached_entry, join_path, make_degraded, make_unconfigured, parse_rfc3339_unix,
+    resolve_used_and_elapsed, snapshot_from_cache, static_label,
 };
 use pace_core::{
-    AttributionSummary, Clock, CommandRunner, FileSystem, FsError, NonEmptyLabel, ProviderId,
-    ProviderSnapshot, ProviderState, Ratio, SourceHealth, WindowDuration, WindowKind,
+    AttributionSummary, Clock, CommandError, CommandRunner, FileSystem, FsError, NonEmptyLabel,
+    ProviderId, ProviderSnapshot, ProviderState, Ratio, SourceHealth, WindowDuration, WindowKind,
     pacing::make_quota_window,
 };
 use serde::Deserialize;
 
 const AGY_TIMEOUT_MS: u64 = 3_000;
-
-/// Adapter for Google AI Ultra / Antigravity / Gemini CLI.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct GoogleUltraAdapter;
 
 #[derive(Debug, Deserialize)]
 struct AgyUsageResponse {
@@ -89,12 +85,16 @@ fn parse_agy_usage_json(
     raw: &str,
     detected_path: Option<String>,
     now_secs: u64,
-) -> Option<ProviderSnapshot> {
-    let parsed: AgyUsageResponse = serde_json::from_str(raw).ok()?;
+) -> Result<Option<ProviderSnapshot>, String> {
+    let parsed: AgyUsageResponse = serde_json::from_str(raw)
+        .map_err(|err| format!("Invalid `agy usage --json` output: {err}"))?;
     if parsed.status.as_deref() != Some("SUCCESS") {
-        return None;
+        let status = parsed.status.as_deref().unwrap_or("unknown");
+        return Err(format!("`agy usage --json` returned status `{status}`"));
     }
-    let groups = parsed.command?.data?.groups;
+    let Some(groups) = parsed.command.and_then(|c| c.data).map(|d| d.groups) else {
+        return Ok(None);
+    };
     let mut windows = Vec::new();
 
     for group in groups {
@@ -106,17 +106,15 @@ fn parse_agy_usage_json(
             let Some(remaining) = bucket.remaining_fraction else {
                 continue;
             };
-            let used = Ratio::clamped(1.0 - remaining).unwrap_or(Ratio::ZERO);
+            let raw_used = Ratio::clamped(1.0 - remaining).unwrap_or(Ratio::ZERO);
             let (kind, duration) = match bucket.window.as_str() {
                 "5h" => (WindowKind::Rolling5h, WindowDuration::ROLLING_5H),
                 "weekly" => (WindowKind::Weekly7d, WindowDuration::WEEKLY_7D),
                 _ => continue,
             };
-            let elapsed = bucket
-                .reset_time
-                .as_deref()
-                .and_then(parse_rfc3339_unix)
-                .and_then(|ts| elapsed_from_reset(ts, duration, now_secs));
+            let reset_ts = bucket.reset_time.as_deref().and_then(parse_rfc3339_unix);
+            let (used, elapsed) =
+                resolve_used_and_elapsed(raw_used, reset_ts, None, duration, now_secs);
 
             windows.push(make_quota_window(
                 kind,
@@ -132,12 +130,12 @@ fn parse_agy_usage_json(
     }
 
     if windows.is_empty() {
-        return None;
+        return Ok(None);
     }
 
     let sparkline: Vec<u8> = windows.iter().map(|w| w.used.percent_rounded()).collect();
 
-    Some(ProviderSnapshot {
+    Ok(Some(ProviderSnapshot {
         id: ProviderId::GoogleUltra,
         display_name: static_label(ProviderId::GoogleUltra.display_name()),
         short_code: static_label(ProviderId::GoogleUltra.short_code()),
@@ -149,7 +147,7 @@ fn parse_agy_usage_json(
             sparkline,
             top_attribution: None,
         },
-    })
+    }))
 }
 
 fn build_gemini_cache_snapshot(
@@ -166,53 +164,44 @@ fn build_gemini_cache_snapshot(
     }
 
     let mut windows = Vec::new();
-    if let Some(pct_5h) = parsed.five_hour_used_pct {
-        let used = Ratio::clamped(pct_5h / 100.0).unwrap_or(Ratio::ZERO);
-        let elapsed = parsed
-            .five_hour_elapsed_ratio
-            .and_then(|r| Ratio::clamped(r).ok())
-            .or_else(|| {
-                parsed
-                    .five_hour_reset_time
-                    .as_deref()
-                    .and_then(parse_rfc3339_unix)
-                    .and_then(|ts| elapsed_from_reset(ts, WindowDuration::ROLLING_5H, now_secs))
-            });
-        windows.push(make_quota_window(
-            WindowKind::Rolling5h,
-            Some(static_label("Gemini")),
-            used,
-            elapsed,
-            WindowDuration::ROLLING_5H,
-            Some(now_secs),
-            None,
-            None,
-        ));
-    }
+    let mut push_cache_win = |kind: WindowKind,
+                              dur: WindowDuration,
+                              pct_opt: Option<f64>,
+                              elapsed_opt: Option<f64>,
+                              reset_iso: Option<&str>| {
+        if let Some(pct) = pct_opt {
+            let raw_used = Ratio::clamped(pct / 100.0).unwrap_or(Ratio::ZERO);
+            let explicit_elapsed = elapsed_opt.and_then(|r| Ratio::clamped(r).ok());
+            let reset_ts = reset_iso.and_then(parse_rfc3339_unix);
+            let (used, elapsed) =
+                resolve_used_and_elapsed(raw_used, reset_ts, explicit_elapsed, dur, now_secs);
+            windows.push(make_quota_window(
+                kind,
+                Some(static_label("Gemini")),
+                used,
+                elapsed,
+                dur,
+                Some(now_secs),
+                None,
+                None,
+            ));
+        }
+    };
 
-    if let Some(pct_7d) = parsed.seven_day_used_pct {
-        let used = Ratio::clamped(pct_7d / 100.0).unwrap_or(Ratio::ZERO);
-        let elapsed = parsed
-            .seven_day_elapsed_ratio
-            .and_then(|r| Ratio::clamped(r).ok())
-            .or_else(|| {
-                parsed
-                    .seven_day_reset_time
-                    .as_deref()
-                    .and_then(parse_rfc3339_unix)
-                    .and_then(|ts| elapsed_from_reset(ts, WindowDuration::WEEKLY_7D, now_secs))
-            });
-        windows.push(make_quota_window(
-            WindowKind::Weekly7d,
-            Some(static_label("Gemini")),
-            used,
-            elapsed,
-            WindowDuration::WEEKLY_7D,
-            Some(now_secs),
-            None,
-            None,
-        ));
-    }
+    push_cache_win(
+        WindowKind::Rolling5h,
+        WindowDuration::ROLLING_5H,
+        parsed.five_hour_used_pct,
+        parsed.five_hour_elapsed_ratio,
+        parsed.five_hour_reset_time.as_deref(),
+    );
+    push_cache_win(
+        WindowKind::Weekly7d,
+        WindowDuration::WEEKLY_7D,
+        parsed.seven_day_used_pct,
+        parsed.seven_day_elapsed_ratio,
+        parsed.seven_day_reset_time.as_deref(),
+    );
 
     let top_attribution = match (
         parsed.top_project.and_then(|s| NonEmptyLabel::new(s).ok()),
@@ -269,18 +258,39 @@ pub fn probe_with_cache(
     let exists = fs.is_dir(&gemini_dir);
     let detected_path = exists.then(|| gemini_dir.clone());
     let now_secs = clock.now_unix_secs();
+    let mut cli_err: Option<String> = None;
 
-    if let Ok(out) = cmd.run("agy", &["usage", "--json"], AGY_TIMEOUT_MS)
-        && out.exit_code == 0
-        && let Some(snapshot) = parse_agy_usage_json(&out.stdout, detected_path.clone(), now_secs)
-    {
-        return snapshot;
-    }
-
-    if let CacheLoad::Loaded(file) = cache
-        && let Some(entry) = find_cached_entry(file, ProviderId::GoogleUltra)
-    {
-        return snapshot_from_cache(ProviderId::GoogleUltra, entry, detected_path, clock, None);
+    match cmd.run("agy", &["usage", "--json"], AGY_TIMEOUT_MS) {
+        Ok(out) if out.exit_code == 0 => {
+            match parse_agy_usage_json(&out.stdout, detected_path.clone(), now_secs) {
+                Ok(Some(snapshot)) => return snapshot,
+                Ok(None) => {
+                    cli_err = Some("`agy usage --json` returned zero enabled quota buckets".into());
+                }
+                Err(reason) => {
+                    tracing::warn!(provider = "google-ultra", %reason, "live agy usage failed");
+                    cli_err = Some(reason);
+                }
+            }
+        }
+        Ok(out) => {
+            let detail = out.stderr.trim();
+            let reason = if detail.is_empty() {
+                format!("`agy usage --json` exited with status {}", out.exit_code)
+            } else {
+                format!(
+                    "`agy usage --json` failed (exit {}): {detail}",
+                    out.exit_code
+                )
+            };
+            tracing::warn!(provider = "google-ultra", %reason, "live agy usage exited non-zero");
+            cli_err = Some(reason);
+        }
+        Err(CommandError::NotFound(_)) => {}
+        Err(err) => {
+            tracing::warn!(provider = "google-ultra", error = %err, "live agy invocation failed");
+            cli_err = Some(err.to_string());
+        }
     }
 
     if exists {
@@ -301,21 +311,29 @@ pub fn probe_with_cache(
                 return make_degraded(ProviderId::GoogleUltra, detected_path, &err.to_string());
             }
         }
+    }
 
-        if let CacheLoad::Corrupt(err) = cache {
-            return make_degraded(ProviderId::GoogleUltra, detected_path, err);
-        }
+    if let CacheLoad::Loaded(file) = cache
+        && let Some(entry) = find_cached_entry(file, ProviderId::GoogleUltra)
+    {
+        return snapshot_from_cache(ProviderId::GoogleUltra, entry, detected_path, clock, None);
+    }
 
+    if let CacheLoad::Corrupt(err) = cache {
+        return make_degraded(ProviderId::GoogleUltra, detected_path, err);
+    }
+
+    if let Some(reason) = cli_err {
+        return make_degraded(ProviderId::GoogleUltra, detected_path, &reason);
+    }
+
+    if exists {
         return make_unconfigured(
             ProviderId::GoogleUltra,
             SourceHealth::DetectedNoApi,
             detected_path,
             "Antigravity/Gemini detected (~/.gemini); ensure `agy usage --json` is signed in",
         );
-    }
-
-    if let CacheLoad::Corrupt(err) = cache {
-        return make_degraded(ProviderId::GoogleUltra, None, err);
     }
 
     make_unconfigured(

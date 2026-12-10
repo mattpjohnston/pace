@@ -86,15 +86,18 @@ fn cli_hook_claude_statusline_writes_cache_and_pipes_status_when_non_tty()
     use std::io::Write as _;
     use std::process::Stdio;
 
-    let tmp_home = std::env::temp_dir().join("pace_cli_hook_e2e");
-    let _ = std::fs::remove_dir_all(&tmp_home);
-    std::fs::create_dir_all(&tmp_home)?;
+    let tmp_dir = tempfile::TempDir::new()?;
+    let tmp_home = tmp_dir.path();
+    let cache_dir = tmp_home.join(".cache");
+    std::fs::create_dir_all(cache_dir.join("pace"))?;
+    // Seed a dummy last-snapshot.json to confirm hook invalidates it.
+    std::fs::write(cache_dir.join("pace/last-snapshot.json"), "{}")?;
 
     let bin = env!("CARGO_BIN_EXE_pace");
     let mut child = Command::new(bin)
         .args(["hook", "claude-statusline"])
-        .env("HOME", &tmp_home)
-        .env("XDG_CACHE_HOME", tmp_home.join(".cache"))
+        .env("HOME", tmp_home)
+        .env("XDG_CACHE_HOME", &cache_dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()?;
@@ -107,18 +110,74 @@ fn cli_hook_claude_statusline_writes_cache_and_pipes_status_when_non_tty()
     let out = child.wait_with_output()?;
     assert!(out.status.success());
 
-    let cached_path = tmp_home.join(".cache/pace/claude-statusline.json");
+    let cached_path = cache_dir.join("pace/claude-statusline.json");
     assert!(cached_path.exists());
+    assert!(!cache_dir.join("pace/last-snapshot.json").exists());
 
-    // Running `pace` with piped stdout (non-TTY) prints status instead of crashing into raw mode.
+    // Running `pace` with piped stdout (non-TTY) and `--verbose` emits diagnostics on stderr and status on stdout.
     let no_arg = Command::new(bin)
-        .env("HOME", &tmp_home)
-        .env("XDG_CACHE_HOME", tmp_home.join(".cache"))
+        .arg("--verbose")
+        .env("HOME", tmp_home)
+        .env("XDG_CACHE_HOME", &cache_dir)
         .output()?;
     assert!(no_arg.status.success());
     let text = String::from_utf8(no_arg.stdout)?;
     assert!(text.contains("Claude"));
 
-    let _ = std::fs::remove_dir_all(&tmp_home);
+    Ok(())
+}
+
+#[test]
+fn layer0_surfaces_include_degraded_count_alongside_bottleneck() -> Result<(), Box<dyn Error>> {
+    use pace_core::{
+        NonEmptyLabel, ProviderId, ProviderSnapshot, ProviderState, Ratio, SourceHealth,
+        WindowDuration, WindowKind, build_dashboard, pacing::make_quota_window,
+    };
+
+    let ok_win = make_quota_window(
+        WindowKind::Rolling5h,
+        None,
+        Ratio::new(0.20)?,
+        Some(Ratio::new(0.50)?),
+        WindowDuration::ROLLING_5H,
+        Some(1_765_000_000),
+        None,
+        None,
+    );
+    let snapshot = build_dashboard(
+        1_765_000_000,
+        vec![
+            ProviderSnapshot {
+                id: ProviderId::ClaudePro,
+                display_name: NonEmptyLabel::new("Claude Pro")?,
+                short_code: NonEmptyLabel::new("Claude")?,
+                source_health: SourceHealth::LiveLocal,
+                detected_path: None,
+                state: ProviderState::Active {
+                    plan_label: NonEmptyLabel::new("Pro")?,
+                    windows: vec![ok_win],
+                    sparkline: vec![20],
+                    top_attribution: None,
+                },
+            },
+            ProviderSnapshot {
+                id: ProviderId::GrokUltra,
+                display_name: NonEmptyLabel::new("Grok Ultra")?,
+                short_code: NonEmptyLabel::new("Grok")?,
+                source_health: SourceHealth::ParseError,
+                detected_path: None,
+                state: ProviderState::Degraded {
+                    reason: NonEmptyLabel::new("cli failed")?,
+                },
+            },
+        ],
+    );
+
+    let waybar = pace_cli::render_status(&snapshot, pace_cli::OutputFormat::Waybar)?;
+    assert!(waybar.contains("+1!"));
+    let tmux = pace_cli::render_status(&snapshot, pace_cli::OutputFormat::Tmux)?;
+    assert!(tmux.contains("+1!") && tmux.contains("colour214"));
+    let starship = pace_cli::render_status(&snapshot, pace_cli::OutputFormat::Starship)?;
+    assert!(starship.contains("+1!"));
     Ok(())
 }

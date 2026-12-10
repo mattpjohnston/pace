@@ -63,14 +63,17 @@ impl FileSystem for InMemoryFs {
         Some(format!("{}/.local/share", self.home))
     }
 
-    fn exists(&self, path: &str) -> bool {
-        let key = Self::normalize(path);
-        self.dirs.contains_key(&key) || self.files.contains_key(&key)
-    }
-
     fn is_dir(&self, path: &str) -> bool {
         let key = Self::normalize(path);
         self.dirs.contains_key(&key)
+    }
+
+    fn file_len(&self, path: &str) -> Result<u64, FsError> {
+        let key = Self::normalize(path);
+        self.files
+            .get(&key)
+            .map(|(_, s)| u64::try_from(s.len()).unwrap_or(u64::MAX))
+            .ok_or_else(|| FsError::NotFound(path.to_owned()))
     }
 
     fn mtime_unix_secs(&self, path: &str) -> Result<u64, FsError> {
@@ -89,8 +92,36 @@ impl FileSystem for InMemoryFs {
             .ok_or_else(|| FsError::NotFound(path.to_owned()))
     }
 
+    fn read_head(&self, path: &str, max_bytes: usize) -> Result<String, FsError> {
+        let content = self.read_to_string(path)?;
+        if content.len() <= max_bytes {
+            return Ok(content);
+        }
+        let end = content.floor_char_boundary(max_bytes);
+        let slice = &content[..end];
+        Ok(slice
+            .rsplit_once('\n')
+            .map_or_else(|| slice.to_owned(), |(head, _)| head.to_owned()))
+    }
+
     fn read_tail(&self, path: &str, _max_bytes: usize) -> Result<String, FsError> {
         self.read_to_string(path)
+    }
+
+    fn read_tail_filtered(
+        &self,
+        path: &str,
+        _max_scan_bytes: usize,
+        needle: &str,
+        _max_out_bytes: usize,
+    ) -> Result<Vec<String>, FsError> {
+        let content = self.read_to_string(path)?;
+        Ok(content
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && l.contains(needle))
+            .map(str::to_owned)
+            .collect())
     }
 
     fn list_dir(&self, dir_path: &str) -> Result<Vec<String>, FsError> {
@@ -430,4 +461,168 @@ fn serde_snake_case_usage_keys_and_expired_codex_resets_work_accurately() {
         assert_eq!(windows[0].pace, PaceStatus::Unknown);
         assert!(windows[0].elapsed.is_none());
     }
+}
+
+#[test]
+fn codex_ignores_non_numeric_dirs_and_claude_uses_parent_dir() -> Result<(), Box<dyn Error>> {
+    let mut dirs = BTreeMap::new();
+    dirs.insert("/h/.cache/pace".to_owned(), vec!["usage.json".to_owned()]);
+    dirs.insert("/h/.claude".to_owned(), vec!["projects".to_owned()]);
+    dirs.insert(
+        "/h/.claude/projects".to_owned(),
+        vec!["-home-matt-repos-pace".to_owned()],
+    );
+    dirs.insert(
+        "/h/.claude/projects/-home-matt-repos-pace".to_owned(),
+        vec!["a1b2c3d4-e5f6-7890-1234-ef1234567890.jsonl".to_owned()],
+    );
+    dirs.insert("/h/.codex".to_owned(), vec!["sessions".to_owned()]);
+    dirs.insert(
+        "/h/.codex/sessions".to_owned(),
+        vec!["archive".to_owned(), "notes".to_owned(), "2025".to_owned()],
+    );
+    dirs.insert("/h/.codex/sessions/2025".to_owned(), vec!["12".to_owned()]);
+    dirs.insert(
+        "/h/.codex/sessions/2025/12".to_owned(),
+        vec!["06".to_owned()],
+    );
+    dirs.insert(
+        "/h/.codex/sessions/2025/12/06".to_owned(),
+        vec!["rollout-valid.jsonl".to_owned()],
+    );
+
+    let mut files = BTreeMap::new();
+    files.insert(
+        "/h/.cache/pace/usage.json".to_owned(),
+        (
+            1_765_000_000,
+            r#"{
+              "providers": {
+                "claude-pro": {
+                  "plan_label": "Claude Pro",
+                  "observed_at_unix": 1764999900,
+                  "windows": [{"kind": "rolling_5h", "used_ratio": 0.45, "elapsed_ratio": 0.50}]
+                }
+              }
+            }"#
+            .to_owned(),
+        ),
+    );
+    files.insert(
+        "/h/.claude/projects/-home-matt-repos-pace/a1b2c3d4-e5f6-7890-1234-ef1234567890.jsonl"
+            .to_owned(),
+        (
+            1_764_999_950,
+            r#"{"timestamp":"2025-12-06T03:05:00Z","message":{"id":"m1","model":"claude-sonnet-4-6","usage":{"input_tokens":500,"output_tokens":100,"cache_read_input_tokens":1000,"cache_creation_input_tokens":0}}}"#
+                .to_owned(),
+        ),
+    );
+    files.insert(
+        "/h/.codex/sessions/2025/12/06/rollout-valid.jsonl".to_owned(),
+        (
+            1_764_999_980,
+            r#"{"timestamp":"2025-12-06T03:06:00Z","type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":33.0,"window_minutes":300,"resets_at":1765010800},"plan_type":"plus"}}}"#
+                .to_owned(),
+        ),
+    );
+
+    let fs = InMemoryFs {
+        home: "/h".to_owned(),
+        dirs,
+        files,
+    };
+    let cmd = MockCliRunner {
+        responses: BTreeMap::new(),
+    };
+    let clock = VirtualClock::new(1_765_000_000);
+    let snapshot = probe_all(&fs, &cmd, &clock);
+
+    // Non-numeric folders `archive`/`notes` must not block numeric `2025`.
+    let codex = snapshot
+        .providers
+        .iter()
+        .find(|p| p.id == ProviderId::ChatGptPlus)
+        .ok_or("missing ChatGptPlus")?;
+    assert!(matches!(codex.state, ProviderState::Active { .. }));
+
+    // Claude attribution without `cwd` must extract `pace`, not UUID chunk `ef1234567890.jsonl`.
+    let claude = snapshot
+        .providers
+        .iter()
+        .find(|p| p.id == ProviderId::ClaudePro)
+        .ok_or("missing ClaudePro")?;
+    if let ProviderState::Active {
+        top_attribution, ..
+    } = &claude.state
+    {
+        let attr = top_attribution
+            .as_ref()
+            .ok_or("expected claude attribution")?;
+        assert_eq!(attr.top_project.as_str(), "pace");
+    }
+
+    Ok(())
+}
+
+#[test]
+fn expired_usage_cache_clears_used_and_broken_cli_degrades() -> Result<(), Box<dyn Error>> {
+    let mut dirs = BTreeMap::new();
+    dirs.insert("/h/.cache/pace".to_owned(), vec!["usage.json".to_owned()]);
+
+    let mut files = BTreeMap::new();
+    files.insert(
+        "/h/.cache/pace/usage.json".to_owned(),
+        (
+            1_765_000_000,
+            r#"{
+              "providers": {
+                "grok_ultra": {
+                  "plan_label": "Grok Ultra",
+                  "observed_at_unix": 1764999900,
+                  "windows": [{"kind": "weekly_7d", "used_ratio": 1.0, "elapsed_ratio": 0.80, "resets_at_unix": 1764990000}]
+                }
+              }
+            }"#
+            .to_owned(),
+        ),
+    );
+
+    let fs = InMemoryFs {
+        home: "/h".to_owned(),
+        dirs,
+        files,
+    };
+    let mut responses = BTreeMap::new();
+    responses.insert(
+        "agy usage --json".to_owned(),
+        CommandOutput {
+            exit_code: 0,
+            stderr: String::new(),
+            stdout: "{ invalid json".to_owned(),
+        },
+    );
+    let cmd = MockCliRunner { responses };
+    let clock = VirtualClock::new(1_765_000_000);
+    let snapshot = probe_all(&fs, &cmd, &clock);
+
+    // Broken `agy usage --json` surfaces GoogleUltra as Degraded.
+    let google = snapshot
+        .providers
+        .iter()
+        .find(|p| p.id == ProviderId::GoogleUltra)
+        .ok_or("missing GoogleUltra")?;
+    assert!(matches!(google.state, ProviderState::Degraded { .. }));
+
+    // Expired Grok window clears used_ratio even when elapsed_ratio was present.
+    let grok = snapshot
+        .providers
+        .iter()
+        .find(|p| p.id == ProviderId::GrokUltra)
+        .ok_or("missing GrokUltra")?;
+    if let ProviderState::Active { windows, .. } = &grok.state {
+        assert_eq!(windows[0].used.percent_rounded(), 0);
+        assert_eq!(windows[0].pace, PaceStatus::Unknown);
+    }
+
+    Ok(())
 }

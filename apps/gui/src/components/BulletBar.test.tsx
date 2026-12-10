@@ -1,9 +1,10 @@
-import { render, screen } from "@solidjs/testing-library";
-import { describe, expect, test } from "vitest";
+import { cleanup, render, screen } from "@solidjs/testing-library";
+import { afterEach, describe, expect, test } from "vitest";
 import type { QuotaWindow } from "../generated";
 import { BulletBar } from "./BulletBar";
 
 describe("BulletBar", () => {
+  afterEach(cleanup);
   test("renders accessible meter with burning hot verdict, pool label, and reset ETA", () => {
     const win: QuotaWindow = {
       kind: "rolling_5h",
@@ -69,5 +70,47 @@ describe("BulletBar", () => {
     render(() => <BulletBar providerName="Grok Ultra" window={win} />);
     expect(screen.getByText("pace ?")).toBeTruthy();
     expect(screen.getByText("· —")).toBeTruthy();
+  });
+
+  test("renders elapsed marker at 0% and unrounded fill width near rounding boundaries", () => {
+    const winZero: QuotaWindow = {
+      kind: "rolling_5h",
+      pool_label: "Gemini",
+      used: 0.12,
+      elapsed: 0.0,
+      window_secs: 18_000,
+      resets_in_secs: 18_000,
+      pace: {
+        kind: "burning_hot",
+        overrun_ratio: 12.0,
+        projected_exhaustion_secs: 0,
+      },
+      observed_at_unix_secs: 1_765_000_000,
+      cost_usd: null,
+      budget_usd: null,
+    };
+
+    render(() => <BulletBar providerName="Google Ultra" window={winZero} />);
+    const tick = screen.getByTitle("Time elapsed: 0%");
+    expect(tick.style.left).toBe("0%");
+
+    const winEdge: QuotaWindow = {
+      kind: "weekly_7d",
+      pool_label: null,
+      used: 0.404,
+      elapsed: 0.405,
+      window_secs: 604_800,
+      resets_in_secs: 359_856,
+      pace: { kind: "on_pace", headroom: 0.001 },
+      observed_at_unix_secs: 1_765_000_000,
+      cost_usd: null,
+      budget_usd: null,
+    };
+
+    render(() => <BulletBar providerName="Claude Pro" window={winEdge} />);
+    const fills = screen.getAllByTestId("bullet-fill");
+    const edgeFill = fills[1];
+    expect(edgeFill).toBeDefined();
+    expect(parseFloat(edgeFill?.style.width ?? "0")).toBeCloseTo(40.4, 2);
   });
 });

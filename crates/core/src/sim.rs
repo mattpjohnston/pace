@@ -100,9 +100,9 @@ impl SimProviderState {
     const fn new(id: ProviderId, offset_secs: u64) -> Self {
         Self {
             id,
-            used_5h_ppm: 50_000,
+            used_5h_ppm: 150_000,
             elapsed_5h_secs: offset_secs % WindowDuration::ROLLING_5H.as_secs(),
-            used_7d_ppm: 150_000,
+            used_7d_ppm: 350_000,
             elapsed_7d_secs: offset_secs % WindowDuration::WEEKLY_7D.as_secs(),
             degraded_ticks: 0,
         }
@@ -136,17 +136,17 @@ impl SimProviderState {
             return resets;
         }
 
-        // Burst or steady consumption within realistic bounds.
-        let burst_bps: u64 = if rng.random_range(0_u8..10) == 0 {
-            u64::from(rng.random_range(120_u32..450))
+        // Burst or steady consumption so realistic runs exercise OnPace, BurningHot, and Exhausted.
+        let burst_bps: u64 = if rng.random_range(0_u8..6) == 0 {
+            u64::from(rng.random_range(1_000_u32..2_400))
         } else {
-            u64::from(rng.random_range(0_u32..95))
+            u64::from(rng.random_range(120_u32..520))
         };
         let delta_5h_ppm = burst_bps.saturating_mul(100);
         self.used_5h_ppm = self.used_5h_ppm.saturating_add(delta_5h_ppm).min(1_000_000);
         self.used_7d_ppm = self
             .used_7d_ppm
-            .saturating_add((delta_5h_ppm.saturating_mul(12)) / 100)
+            .saturating_add((delta_5h_ppm.saturating_mul(25)) / 100)
             .min(1_000_000);
 
         resets
@@ -170,13 +170,19 @@ impl SimProviderState {
         }
 
         let rolling_used = Ratio::from_parts(self.used_5h_ppm, 1_000_000)?;
-        let rolling_elapsed =
-            Ratio::from_parts(self.elapsed_5h_secs, WindowDuration::ROLLING_5H.as_secs())?;
+        let rolling_elapsed = if self.id == ProviderId::GrokUltra && tick % 10 == 5 {
+            None
+        } else {
+            Some(Ratio::from_parts(
+                self.elapsed_5h_secs,
+                WindowDuration::ROLLING_5H.as_secs(),
+            )?)
+        };
         let w5 = make_quota_window(
             WindowKind::Rolling5h,
             None,
             rolling_used,
-            Some(rolling_elapsed),
+            rolling_elapsed,
             WindowDuration::ROLLING_5H,
             Some(now_secs),
             None,
@@ -324,15 +330,21 @@ fn verify_snapshot_invariants(
                         projected_exhaustion_secs,
                     } => {
                         burning_hot += 1;
-                        if !overrun_ratio.is_finite() || overrun_ratio <= 0.0 {
+                        if !overrun_ratio.is_finite()
+                            || overrun_ratio <= 1.0
+                            || overrun_ratio > 99.99
+                        {
                             return Err(SimViolation {
                                 seed,
                                 tick,
-                                reason: "invalid overrun_ratio in BurningHot".to_owned(),
+                                reason: format!(
+                                    "invalid overrun_ratio in BurningHot: {overrun_ratio}"
+                                ),
                             });
                         }
                         if let Some(resets) = w.resets_in_secs
-                            && projected_exhaustion_secs > resets
+                            && resets > 0
+                            && projected_exhaustion_secs >= resets
                         {
                             return Err(SimViolation {
                                 seed,
@@ -398,21 +410,34 @@ pub fn run_simulation(config: SimConfig) -> Result<SimReport, SimViolation> {
         SimProviderState::new(ProviderId::GrokUltra, 21_600),
     ];
 
-    let initial_snapshots = states
-        .iter()
-        .map(|s| s.to_snapshot(0, clock.now_unix_secs()))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|err| SimViolation {
-            seed: config.seed,
-            tick: 0,
-            reason: err.to_string(),
-        })?;
-    let mut final_snapshot = build_dashboard(clock.now_unix_secs(), initial_snapshots);
-    let (mut burning_hot_events, mut exhausted_events) =
-        verify_snapshot_invariants(config.seed, 0, &final_snapshot)?;
     let mut resets_observed = 0_u64;
+    let mut burning_hot_events = 0_u64;
+    let mut exhausted_events = 0_u64;
 
-    for tick in 0..config.ticks {
+    if config.ticks == 0 {
+        let initial_snapshots = states
+            .iter()
+            .map(|s| s.to_snapshot(0, clock.now_unix_secs()))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|err| SimViolation {
+                seed: config.seed,
+                tick: 0,
+                reason: err.to_string(),
+            })?;
+        let final_snapshot = build_dashboard(clock.now_unix_secs(), initial_snapshots);
+        let (bh, ex) = verify_snapshot_invariants(config.seed, 0, &final_snapshot)?;
+        return Ok(SimReport {
+            seed: config.seed,
+            ticks: 0,
+            burning_hot_events: bh,
+            exhausted_events: ex,
+            resets_observed: 0,
+            final_snapshot,
+        });
+    }
+
+    let mut final_snapshot = build_dashboard(clock.now_unix_secs(), Vec::new());
+    for tick in 1..=config.ticks {
         clock.advance(config.step_secs);
         for state in &mut states {
             resets_observed += state.step(&mut rng, config.step_secs);

@@ -12,6 +12,7 @@ export function BulletBar(props: BulletBarProps) {
     if (props.window.used >= 1.0) return 100;
     return Math.min(99, Math.round(Math.max(props.window.used, 0) * 100));
   };
+  const usedBarPct = () => Math.min(Math.max(props.window.used, 0), 1) * 100;
   const elapsedPct = () => {
     const e = props.window.elapsed;
     if (e === null) return null;
@@ -46,50 +47,51 @@ export function BulletBar(props: BulletBarProps) {
   };
 
   return (
-    <div class="grid grid-cols-[3.5rem_1fr_5.2rem_auto] items-center gap-2 py-0.5 text-xs">
-      <span class="tabular-nums truncate" style={{ color: "var(--muted)" }}>
-        {label()}
-      </span>
+    <div class="flex flex-col gap-0.5 py-0.5 text-xs">
+      <div class="grid grid-cols-[4.75rem_minmax(5.5rem,1fr)_auto] items-center gap-2">
+        <span class="tabular-nums truncate" style={{ color: "var(--muted)" }}>
+          {label()}
+        </span>
 
-      <div
-        role="meter"
-        aria-label={`${props.providerName} ${label()} quota`}
-        aria-valuemin={0}
-        aria-valuemax={100}
-        aria-valuenow={usedPct()}
-        aria-valuetext={`${usedPct()}% used, resets ${resetText()}, ${verdictDisplay()}`}
-        class="pace-meter-track relative h-2.5 w-full rounded-xs"
-        style={{ "background-color": "var(--bar-track)" }}
-      >
         <div
-          class="h-full rounded-xs transition-[width] duration-150"
-          style={{
-            width: `${usedPct()}%`,
-            "background-color": fillColor(),
-          }}
-        />
-        <Show when={elapsedPct()}>
-          {(pct) => (
+          role="meter"
+          aria-label={`${props.providerName} ${label()} quota`}
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={usedPct()}
+          aria-valuetext={`${usedPct()}% used, resets ${resetText()}, ${verdictDisplay()}`}
+          class="pace-meter-track relative h-2.5 w-full rounded-xs"
+          style={{ "background-color": "var(--bar-track)" }}
+        >
+          <div
+            data-testid="bullet-fill"
+            class="h-full rounded-xs transition-[width] duration-150"
+            style={{
+              width: `${usedBarPct()}%`,
+              "background-color": fillColor(),
+            }}
+          />
+          <Show when={elapsedPct() !== null}>
             <div
               aria-hidden="true"
-              title={`Time elapsed: ${Math.round(pct())}%`}
+              title={`Time elapsed: ${Math.round(elapsedPct() ?? 0)}%`}
               class="absolute -top-0.5 -bottom-0.5 w-0.5 -translate-x-1/2"
               style={{
-                left: `${pct()}%`,
+                left: `${elapsedPct() ?? 0}%`,
                 "background-color": "var(--ink)",
               }}
             />
-          )}
-        </Show>
+          </Show>
+        </div>
+
+        <span class="tabular-nums whitespace-nowrap text-right" style={{ color: "var(--ink)" }}>
+          <span class="font-medium">{usedPct()}%</span>{" "}
+          <span style={{ color: "var(--muted)" }}>· {resetText()}</span>
+        </span>
       </div>
 
-      <span class="tabular-nums text-right" style={{ color: "var(--ink)" }}>
-        <span class="font-medium">{usedPct()}%</span>{" "}
-        <span style={{ color: "var(--muted)" }}>· {resetText()}</span>
-      </span>
-
       <span
-        class="tabular-nums flex items-center justify-end gap-1 whitespace-nowrap text-right font-medium"
+        class="tabular-nums flex items-center justify-end gap-1 whitespace-nowrap text-right text-[11px] font-medium"
         style={{ color: verdictColor() }}
       >
         {isHot() && (

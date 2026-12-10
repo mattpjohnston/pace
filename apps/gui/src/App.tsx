@@ -36,24 +36,32 @@ export function App() {
   onMount(() => {
     void refresh();
 
+    let disposed = false;
     let unlisten: (() => void) | undefined;
     void subscribeSnapshotUpdates((next) => {
+      if (disposed) return;
       setStore("snapshot", reconcile(next));
       setErrorMsg(null);
       setNowUnix(isTauriRuntime() ? Math.floor(Date.now() / 1000) : next.captured_at_unix_secs);
     }).then((fn) => {
-      unlisten = fn;
+      if (disposed) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
     });
 
     const onFocus = () => {
       void refresh();
     };
-    const interval = window.setInterval(() => {
-      void refresh();
-    }, 30_000);
+    const freshnessInterval = window.setInterval(() => {
+      if (isTauriRuntime()) {
+        setNowUnix(Math.floor(Date.now() / 1000));
+      }
+    }, 15_000);
 
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "i" && !event.altKey) {
+      if (event.key === "i" && !event.altKey && !event.ctrlKey && !event.metaKey) {
         event.preventDefault();
         setMode((m) => (m === "popover" ? "inspector" : "popover"));
       } else if (event.key === "Escape") {
@@ -70,7 +78,8 @@ export function App() {
     window.addEventListener("focus", onFocus);
     window.addEventListener("keydown", onKeyDown);
     onCleanup(() => {
-      window.clearInterval(interval);
+      disposed = true;
+      window.clearInterval(freshnessInterval);
       window.removeEventListener("focus", onFocus);
       window.removeEventListener("keydown", onKeyDown);
       if (unlisten) {

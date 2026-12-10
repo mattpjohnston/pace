@@ -45,10 +45,12 @@ where
 
     let mut last_refresh_req = Instant::now();
     let refresh_interval = Duration::from_secs(5);
+    let mut dirty = true;
 
     loop {
         while let Ok(updated) = snap_rx.try_recv() {
             snapshot = updated;
+            dirty = true;
         }
 
         if last_refresh_req.elapsed() >= refresh_interval {
@@ -56,27 +58,42 @@ where
             last_refresh_req = Instant::now();
         }
 
-        terminal.draw(|frame| render_dashboard(frame, &snapshot, &state))?;
+        if dirty {
+            terminal.draw(|frame| render_dashboard(frame, &snapshot, &state))?;
+            dirty = false;
+        }
 
-        if event::poll(Duration::from_millis(80))?
-            && let Event::Key(key) = event::read()?
-            && key.kind == KeyEventKind::Press
-        {
-            let is_ctrl_c =
-                key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL);
-            if is_ctrl_c {
-                break;
-            }
-            match key.code {
-                KeyCode::Char('q') | KeyCode::Esc => break,
-                KeyCode::Tab | KeyCode::Char('i') => state.toggle_mode(),
-                KeyCode::Char('r') => {
-                    let _ = req_tx.send(());
-                    last_refresh_req = Instant::now();
+        if event::poll(Duration::from_millis(80))? {
+            match event::read()? {
+                Event::Key(key) if key.kind == KeyEventKind::Press => {
+                    let is_ctrl_c = key.code == KeyCode::Char('c')
+                        && key.modifiers.contains(KeyModifiers::CONTROL);
+                    if is_ctrl_c {
+                        break;
+                    }
+                    match key.code {
+                        KeyCode::Char('q') | KeyCode::Esc => break,
+                        KeyCode::Tab | KeyCode::Char('i') => {
+                            state.toggle_mode();
+                            dirty = true;
+                        }
+                        KeyCode::Char('r') => {
+                            let _ = req_tx.send(());
+                            last_refresh_req = Instant::now();
+                        }
+                        KeyCode::Up | KeyCode::Char('k') => {
+                            state.select_prev(snapshot.providers.len());
+                            dirty = true;
+                        }
+                        KeyCode::Down | KeyCode::Char('j') => {
+                            state.select_next(snapshot.providers.len());
+                            dirty = true;
+                        }
+                        _ => {}
+                    }
                 }
-                KeyCode::Up | KeyCode::Char('k') => state.select_prev(snapshot.providers.len()),
-                KeyCode::Down | KeyCode::Char('j') => {
-                    state.select_next(snapshot.providers.len());
+                Event::Resize(_, _) => {
+                    dirty = true;
                 }
                 _ => {}
             }

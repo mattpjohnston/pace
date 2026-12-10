@@ -11,7 +11,5 @@ pub use domain::{
 pub use pacing::{
     build_dashboard, evaluate_pace, make_quota_window, remaining_secs, select_bottleneck,
 };
-pub use ports::{
-    Clock, CommandError, CommandOutput, CommandRunner, FileSystem, FsError, ProviderAdapter,
-};
+pub use ports::{Clock, CommandError, CommandOutput, CommandRunner, FileSystem, FsError};
 pub use sim::{SimConfig, SimReport, SimViolation, VirtualClock, run_simulation};

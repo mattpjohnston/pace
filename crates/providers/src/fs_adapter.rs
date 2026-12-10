@@ -1,11 +1,14 @@
 use pace_core::{Clock, CommandError, CommandOutput, CommandRunner, FileSystem, FsError};
+use std::collections::VecDeque;
 use std::env;
 use std::fs::{self, File};
-use std::io::{ErrorKind, Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const MAX_CMD_OUTPUT_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Wall-clock boundary backed by `std::time::SystemTime`.
 #[derive(Debug, Default, Clone, Copy)]
@@ -117,12 +120,14 @@ impl FileSystem for RealFileSystem {
         })
     }
 
-    fn exists(&self, path: &str) -> bool {
-        fs::metadata(path).is_ok()
-    }
-
     fn is_dir(&self, path: &str) -> bool {
         fs::metadata(path).is_ok_and(|meta| meta.is_dir())
+    }
+
+    fn file_len(&self, path: &str) -> Result<u64, FsError> {
+        fs::metadata(path)
+            .map(|meta| meta.len())
+            .map_err(|err| map_io_err(path, &err))
     }
 
     fn mtime_unix_secs(&self, path: &str) -> Result<u64, FsError> {
@@ -138,6 +143,24 @@ impl FileSystem for RealFileSystem {
         fs::read_to_string(path).map_err(|err| map_io_err(path, &err))
     }
 
+    fn read_head(&self, path: &str, max_bytes: usize) -> Result<String, FsError> {
+        let file = File::open(path).map_err(|err| map_io_err(path, &err))?;
+        let limit = u64::try_from(max_bytes.saturating_add(1)).unwrap_or(u64::MAX);
+        let mut buf = Vec::new();
+        file.take(limit)
+            .read_to_end(&mut buf)
+            .map_err(|err| map_io_err(path, &err))?;
+        let truncated = buf.len() > max_bytes;
+        if truncated {
+            buf.truncate(max_bytes);
+        }
+        let text = String::from_utf8_lossy(&buf);
+        if truncated && let Some((head, _)) = text.rsplit_once('\n') {
+            return Ok(head.to_owned());
+        }
+        Ok(text.into_owned())
+    }
+
     fn read_tail(&self, path: &str, max_bytes: usize) -> Result<String, FsError> {
         let mut file = File::open(path).map_err(|err| map_io_err(path, &err))?;
         let total_len = file.metadata().map_err(|err| map_io_err(path, &err))?.len();
@@ -148,7 +171,8 @@ impl FileSystem for RealFileSystem {
                 .map_err(|err| map_io_err(path, &err))?;
         }
         let mut buf = Vec::new();
-        file.read_to_end(&mut buf)
+        file.take(max_u64.saturating_add(1))
+            .read_to_end(&mut buf)
             .map_err(|err| map_io_err(path, &err))?;
         let text = String::from_utf8_lossy(&buf);
         if start > 0 {
@@ -158,6 +182,58 @@ impl FileSystem for RealFileSystem {
             return Ok(String::new());
         }
         Ok(text.into_owned())
+    }
+
+    fn read_tail_filtered(
+        &self,
+        path: &str,
+        max_scan_bytes: usize,
+        needle: &str,
+        max_out_bytes: usize,
+    ) -> Result<Vec<String>, FsError> {
+        let mut file = File::open(path).map_err(|err| map_io_err(path, &err))?;
+        let total_len = file.metadata().map_err(|err| map_io_err(path, &err))?.len();
+        let scan_u64 = u64::try_from(max_scan_bytes).unwrap_or(u64::MAX);
+        let start = total_len.saturating_sub(scan_u64);
+        if start > 0 {
+            file.seek(SeekFrom::Start(start))
+                .map_err(|err| map_io_err(path, &err))?;
+        }
+
+        let mut reader = BufReader::new(file);
+        let mut scratch = Vec::new();
+        if start > 0 {
+            // Skip partial leading line after seeking into the middle of the file.
+            let _ = reader.read_until(b'\n', &mut scratch);
+        }
+
+        let mut kept: VecDeque<String> = VecDeque::new();
+        let mut kept_bytes = 0_usize;
+        loop {
+            scratch.clear();
+            let n = reader
+                .read_until(b'\n', &mut scratch)
+                .map_err(|err| map_io_err(path, &err))?;
+            if n == 0 {
+                break;
+            }
+            let line = String::from_utf8_lossy(&scratch);
+            let trimmed = line.trim();
+            if trimmed.is_empty() || !trimmed.contains(needle) || trimmed.len() > max_out_bytes {
+                continue;
+            }
+            let owned = trimmed.to_owned();
+            kept_bytes = kept_bytes.saturating_add(owned.len());
+            kept.push_back(owned);
+            while kept_bytes > max_out_bytes {
+                if let Some(evicted) = kept.pop_front() {
+                    kept_bytes = kept_bytes.saturating_sub(evicted.len());
+                } else {
+                    break;
+                }
+            }
+        }
+        Ok(Vec::from(kept))
     }
 
     fn list_dir(&self, dir_path: &str) -> Result<Vec<String>, FsError> {
@@ -173,6 +249,21 @@ impl FileSystem for RealFileSystem {
     }
 }
 
+fn terminate_child(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        let pgid = format!("-{}", child.id());
+        let _ = Command::new("kill")
+            .args(["-KILL", &pgid])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 /// Real OS subprocess runner enforcing a strict wall-clock deadline per CLI call.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct RealCommandRunner;
@@ -184,37 +275,42 @@ impl CommandRunner for RealCommandRunner {
         args: &[&str],
         timeout_ms: u64,
     ) -> Result<CommandOutput, CommandError> {
-        let mut child = Command::new(program)
-            .args(args)
+        let mut cmd = Command::new(program);
+        cmd.args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|err| {
-                if err.kind() == ErrorKind::NotFound {
-                    CommandError::NotFound(program.to_owned())
-                } else {
-                    CommandError::ExecutionFailed {
-                        program: program.to_owned(),
-                        reason: err.kind().to_string(),
-                    }
+            .stderr(Stdio::piped());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt as _;
+            cmd.process_group(0);
+        }
+
+        let mut child = cmd.spawn().map_err(|err| {
+            if err.kind() == ErrorKind::NotFound {
+                CommandError::NotFound(program.to_owned())
+            } else {
+                CommandError::ExecutionFailed {
+                    program: program.to_owned(),
+                    reason: err.kind().to_string(),
                 }
-            })?;
+            }
+        })?;
 
         let mut out_pipe = child.stdout.take();
         let mut err_pipe = child.stderr.take();
 
         let out_handle = thread::spawn(move || -> Vec<u8> {
             let mut buf = Vec::new();
-            if let Some(mut pipe) = out_pipe.take() {
-                let _ = pipe.read_to_end(&mut buf);
+            if let Some(pipe) = out_pipe.take() {
+                let _ = pipe.take(MAX_CMD_OUTPUT_BYTES).read_to_end(&mut buf);
             }
             buf
         });
         let err_handle = thread::spawn(move || -> Vec<u8> {
             let mut buf = Vec::new();
-            if let Some(mut pipe) = err_pipe.take() {
-                let _ = pipe.read_to_end(&mut buf);
+            if let Some(pipe) = err_pipe.take() {
+                let _ = pipe.take(MAX_CMD_OUTPUT_BYTES).read_to_end(&mut buf);
             }
             buf
         });
@@ -225,8 +321,7 @@ impl CommandRunner for RealCommandRunner {
                 Ok(Some(status)) => break Ok(status),
                 Ok(None) => {
                     if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
+                        terminate_child(&mut child);
                         break Err(CommandError::TimedOut {
                             program: program.to_owned(),
                             timeout_ms,
@@ -235,6 +330,7 @@ impl CommandRunner for RealCommandRunner {
                     thread::sleep(Duration::from_millis(15));
                 }
                 Err(err) => {
+                    terminate_child(&mut child);
                     break Err(CommandError::ExecutionFailed {
                         program: program.to_owned(),
                         reason: err.kind().to_string(),
@@ -243,7 +339,14 @@ impl CommandRunner for RealCommandRunner {
             }
         };
 
-        let status = exit_status?;
+        let status = match exit_status {
+            Ok(status) => status,
+            Err(err) => {
+                let _ = out_handle.join();
+                let _ = err_handle.join();
+                return Err(err);
+            }
+        };
         let stdout_bytes = out_handle.join().unwrap_or_default();
         let stderr_bytes = err_handle.join().unwrap_or_default();
 

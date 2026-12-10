@@ -27,16 +27,53 @@ pub enum DomainError {
     InvalidUsdAmount(String),
 }
 
-/// Finite normalized ratio strictly constrained to `[0.0, 1.0]`.
-#[derive(Clone, Copy, PartialEq, PartialOrd, TS)]
+fn u64_to_f64_exact(value: u64) -> f64 {
+    let hi = u32::try_from(value >> 32).unwrap_or(u32::MAX);
+    let lo = u32::try_from(value & u64::from(u32::MAX)).unwrap_or(u32::MAX);
+    f64::mul_add(f64::from(hi), 4_294_967_296.0, f64::from(lo))
+}
+
+fn round_nonneg_f64_to_u64(value: f64, max_units: u64) -> u64 {
+    if !value.is_finite() || value <= 0.0 {
+        return 0;
+    }
+    if value >= u64_to_f64_exact(max_units) {
+        return max_units;
+    }
+    let mut lo = 0_u64;
+    let mut hi = max_units;
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if u64_to_f64_exact(mid) <= value {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    lo
+}
+
+fn f64_to_ppm(value: f64) -> u32 {
+    if value <= 0.0 {
+        return 0;
+    }
+    if value >= 1.0 {
+        return 1_000_000;
+    }
+    let rounded = round_nonneg_f64_to_u64(value.mul_add(1_000_000.0, 0.5), 999_999);
+    u32::try_from(rounded).unwrap_or(999_999).max(1)
+}
+
+/// Finite normalized ratio stored as exact integer parts-per-million (`0..=1_000_000`).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, TS)]
 #[ts(type = "number")]
-pub struct Ratio(f64);
+pub struct Ratio(u32);
 
 impl Ratio {
     /// Zero (`0.0`).
-    pub const ZERO: Self = Self(0.0);
+    pub const ZERO: Self = Self(0);
     /// Full (`1.0`).
-    pub const ONE: Self = Self(1.0);
+    pub const ONE: Self = Self(1_000_000);
 
     /// Constructs a [`Ratio`] after checking finiteness and bounds `[0.0, 1.0]`.
     ///
@@ -47,8 +84,7 @@ impl Ratio {
         if !value.is_finite() || !(0.0..=1.0).contains(&value) {
             return Err(DomainError::InvalidRatio(value.to_string()));
         }
-        let normalized = if value <= 0.0 { 0.0 } else { value };
-        Ok(Self(normalized))
+        Ok(Self(f64_to_ppm(value)))
     }
 
     /// Constructs a [`Ratio`] from a finite float by clamping into `[0.0, 1.0]`.
@@ -60,9 +96,7 @@ impl Ratio {
         if !value.is_finite() {
             return Err(DomainError::InvalidRatio(value.to_string()));
         }
-        let clamped = value.clamp(0.0, 1.0);
-        let normalized = if clamped <= 0.0 { 0.0 } else { clamped };
-        Ok(Self(normalized))
+        Ok(Self(f64_to_ppm(value.clamp(0.0, 1.0))))
     }
 
     /// Constructs a [`Ratio`] from integer numerator/denominator counts, clamping excess to `1.0`.
@@ -76,62 +110,51 @@ impl Ratio {
             return Err(DomainError::ZeroDenominator);
         }
         let capped = used.min(cap);
+        if capped == 0 {
+            return Ok(Self::ZERO);
+        }
+        if capped == cap {
+            return Ok(Self::ONE);
+        }
         let scaled = u128::from(capped)
             .saturating_mul(1_000_000)
             .checked_div(u128::from(cap))
-            .unwrap_or(1_000_000);
-        let mut micro = u32::try_from(scaled.min(1_000_000)).unwrap_or(1_000_000);
-        if capped > 0 && micro == 0 {
-            micro = 1;
-        }
-        Ok(Self(f64::from(micro) / 1_000_000.0))
+            .unwrap_or(999_999);
+        let micro = u32::try_from(scaled.clamp(1, 999_999)).unwrap_or(999_999);
+        Ok(Self(micro))
     }
 
     /// Returns the underlying `f64` value in `[0.0, 1.0]`.
     #[must_use]
-    pub const fn get(self) -> f64 {
+    pub fn get(self) -> f64 {
+        f64::from(self.0) / 1_000_000.0
+    }
+
+    /// Returns exact integer parts-per-million (`0..=1_000_000`).
+    #[must_use]
+    pub const fn to_ppm(self) -> u32 {
         self.0
     }
 
-    /// Returns integer parts-per-million (`0..=1_000_000`).
-    #[must_use]
-    pub fn to_ppm(self) -> u32 {
-        let target = self.0.mul_add(1_000_000.0, 0.5);
-        let clamped = target.clamp(0.0, 1_000_000.0);
-        // Binary search 0..=1_000_000 avoids lossy float casts while staying allocation-free.
-        let mut lo = 0_u32;
-        let mut hi = 1_000_000_u32;
-        while lo < hi {
-            let mid = lo + (hi - lo).div_ceil(2);
-            if f64::from(mid) <= clamped {
-                lo = mid;
-            } else {
-                hi = mid - 1;
-            }
-        }
-        lo
-    }
-
-    /// Returns the integer percentage rounded to `[0, 100]`, capping values `< 1.0` at `99`.
+    /// Returns the integer percentage rounded to `[0, 100]`, capping `< 1.0` at `99`.
     #[must_use]
     pub fn percent_rounded(self) -> u8 {
-        if self.0 >= 1.0 {
+        if self.0 >= 1_000_000 {
             return 100;
         }
-        let pct = self.0.mul_add(100.0, 0.5);
-        (0_u8..=99).rfind(|&n| pct >= f64::from(n)).unwrap_or(0)
+        u8::try_from(((self.0 + 5_000) / 10_000).min(99)).unwrap_or(99)
     }
 }
 
 impl fmt::Debug for Ratio {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Ratio({:.4})", self.0)
+        write!(f, "Ratio({:.4})", self.get())
     }
 }
 
 impl Serialize for Ratio {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_f64(self.0)
+        serializer.serialize_f64(self.get())
     }
 }
 
@@ -142,44 +165,46 @@ impl<'de> Deserialize<'de> for Ratio {
     }
 }
 
-/// Finite non-negative monetary amount in USD quantized to `$0.0001`.
-#[derive(Clone, Copy, PartialEq, PartialOrd, TS)]
+/// Finite non-negative monetary amount in USD quantized to `$0.0001` (`tenths of a cent`).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, TS)]
 #[ts(type = "number")]
-pub struct UsdAmount(f64);
+pub struct UsdAmount(u64);
 
 impl UsdAmount {
     /// Zero USD (`$0.00`).
-    pub const ZERO: Self = Self(0.0);
+    pub const ZERO: Self = Self(0);
 
-    /// Constructs a validated non-negative [`UsdAmount`].
+    /// Constructs a validated non-negative [`UsdAmount`] quantized to `$0.0001`.
     ///
     /// # Errors
     ///
-    /// Returns [`DomainError::InvalidUsdAmount`] if `value` is `NaN`, infinite, or negative.
+    /// Returns [`DomainError::InvalidUsdAmount`] if `value` is `NaN`, infinite, negative, or exceeds `$1_000_000_000`.
     pub fn new(value: f64) -> Result<Self, DomainError> {
-        if !value.is_finite() || value < 0.0 {
+        const MAX_USD: f64 = 1_000_000_000.0;
+        const MAX_UNITS: u64 = 10_000_000_000_000;
+        if !value.is_finite() || value < 0.0 || value > MAX_USD {
             return Err(DomainError::InvalidUsdAmount(value.to_string()));
         }
-        let normalized = if value <= 0.0 { 0.0 } else { value };
-        Ok(Self(normalized))
+        let units = round_nonneg_f64_to_u64(value.mul_add(10_000.0, 0.5), MAX_UNITS);
+        Ok(Self(units))
     }
 
-    /// Returns the underlying USD value.
+    /// Returns the quantized USD value.
     #[must_use]
-    pub const fn get(self) -> f64 {
-        self.0
+    pub fn get(self) -> f64 {
+        u64_to_f64_exact(self.0) / 10_000.0
     }
 }
 
 impl fmt::Debug for UsdAmount {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "UsdAmount({:.4})", self.0)
+        write!(f, "UsdAmount({:.4})", self.get())
     }
 }
 
 impl Serialize for UsdAmount {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_f64(self.0)
+        serializer.serialize_f64(self.get())
     }
 }
 
@@ -361,8 +386,22 @@ impl WindowKind {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum RawPaceStatus {
+    OnPace {
+        headroom: Ratio,
+    },
+    BurningHot {
+        overrun_ratio: f64,
+        projected_exhaustion_secs: u64,
+    },
+    Exhausted,
+    Unknown,
+}
+
 /// Actionable pacing state derived by comparing consumed quota against elapsed window time.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, TS)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PaceStatus {
     /// Consumed quota is at or below the elapsed-time pace marker.
@@ -381,6 +420,31 @@ pub enum PaceStatus {
     Exhausted,
     /// Window elapsed/reset telemetry is unavailable or expired.
     Unknown,
+}
+
+impl<'de> Deserialize<'de> for PaceStatus {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = RawPaceStatus::deserialize(deserializer)?;
+        match raw {
+            RawPaceStatus::OnPace { headroom } => Ok(Self::OnPace { headroom }),
+            RawPaceStatus::BurningHot {
+                overrun_ratio,
+                projected_exhaustion_secs,
+            } => {
+                if !overrun_ratio.is_finite() || overrun_ratio <= 1.0 || overrun_ratio > 99.99 {
+                    return Err(serde::de::Error::custom(format!(
+                        "burning_hot overrun_ratio must be in (1.0, 99.99], got {overrun_ratio}"
+                    )));
+                }
+                Ok(Self::BurningHot {
+                    overrun_ratio,
+                    projected_exhaustion_secs,
+                })
+            }
+            RawPaceStatus::Exhausted => Ok(Self::Exhausted),
+            RawPaceStatus::Unknown => Ok(Self::Unknown),
+        }
+    }
 }
 
 /// Single quota bullet-graph window inside an active provider.
@@ -409,7 +473,7 @@ pub struct QuotaWindow {
 }
 
 /// Layer 2 attribution summary pinpointing which repo and model consumed the most quota.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct AttributionSummary {
     /// Most active local repository or workspace name.
     pub top_project: NonEmptyLabel,

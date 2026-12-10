@@ -40,29 +40,37 @@ impl TuiState {
         self.scroll_offset = 0;
     }
 
-    /// Moves selection/scroll up cleanly.
+    /// Moves selection (in Inspector) or scroll offset (in Compact HUD) up cleanly.
     pub const fn select_prev(&mut self, len: usize) {
-        if len == 0 {
-            self.selected = 0;
-        } else if self.selected == 0 {
-            self.selected = len - 1;
-        } else {
-            self.selected -= 1;
+        match self.mode {
+            UiMode::CompactHud => {
+                self.scroll_offset = self.scroll_offset.saturating_sub(1);
+            }
+            UiMode::Inspector => {
+                if len == 0 {
+                    self.selected = 0;
+                } else if self.selected == 0 {
+                    self.selected = len - 1;
+                } else {
+                    self.selected -= 1;
+                }
+            }
         }
-        self.scroll_offset = self.scroll_offset.saturating_sub(2);
     }
 
-    /// Moves selection/scroll down cleanly.
+    /// Moves selection (in Inspector) or scroll offset (in Compact HUD) down cleanly.
     pub const fn select_next(&mut self, len: usize) {
-        if len == 0 {
-            self.selected = 0;
-        } else {
-            self.selected = (self.selected + 1) % len;
-        }
-        if self.selected == 0 {
-            self.scroll_offset = 0;
-        } else {
-            self.scroll_offset = self.scroll_offset.saturating_add(2);
+        match self.mode {
+            UiMode::CompactHud => {
+                self.scroll_offset = self.scroll_offset.saturating_add(1);
+            }
+            UiMode::Inspector => {
+                if len == 0 {
+                    self.selected = 0;
+                } else {
+                    self.selected = (self.selected + 1) % len;
+                }
+            }
         }
     }
 }
@@ -73,7 +81,7 @@ const fn pace_style(pace: &PaceStatus) -> Style {
             Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD)
         }
         PaceStatus::Exhausted => Style::new().fg(Color::Red).add_modifier(Modifier::BOLD),
-        PaceStatus::OnPace { .. } | PaceStatus::Unknown => Style::new().fg(Color::DarkGray),
+        PaceStatus::OnPace { .. } | PaceStatus::Unknown => Style::new().fg(Color::Gray),
     }
 }
 
@@ -116,7 +124,7 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, snapshot: &DashboardSnapshot
     };
 
     let bottleneck_span = snapshot.bottleneck.as_ref().map_or_else(
-        || Span::styled("idle", Style::default().fg(Color::DarkGray)),
+        || Span::styled("idle", Style::default().fg(Color::Gray)),
         |b| {
             let pool = b
                 .pool_label
@@ -156,7 +164,7 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, snapshot: &DashboardSnapshot
     spans.push(Span::raw("   "));
     spans.push(Span::styled(
         format!("[{mode_tag}]"),
-        Style::default().fg(Color::DarkGray),
+        Style::default().fg(Color::Gray),
     ));
 
     let sep = "─".repeat(usize::from(area.width));
@@ -187,20 +195,35 @@ enum HudRow<'a> {
     Blank,
 }
 
-fn render_rows_scrolled(frame: &mut Frame<'_>, area: Rect, rows: &[HudRow<'_>], scroll: usize) {
+fn render_rows_scrolled(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    rows: &[HudRow<'_>],
+    desired_start: usize,
+    focus_range: Option<(usize, usize)>,
+) {
     let cap = usize::from(area.height);
     if cap == 0 || rows.is_empty() {
         return;
     }
 
-    let max_start = rows.len().saturating_sub(cap);
-    let start = scroll.min(max_start);
-    let has_overflow = start > 0 || (start + cap) < rows.len();
+    let has_overflow = rows.len() > cap;
     let visible_slots = if has_overflow && cap > 1 {
         cap - 1
     } else {
         cap
     };
+    let max_start = rows.len().saturating_sub(visible_slots);
+    let mut start = desired_start.min(max_start);
+
+    if let Some((sel_start, sel_end)) = focus_range {
+        if sel_end > start + visible_slots {
+            start = sel_end.saturating_sub(visible_slots).min(max_start);
+        }
+        if sel_start < start {
+            start = sel_start.min(max_start);
+        }
+    }
 
     for (slot, row) in rows.iter().skip(start).take(visible_slots).enumerate() {
         let y = area.y + u16::try_from(slot).unwrap_or(0);
@@ -223,7 +246,7 @@ fn render_rows_scrolled(frame: &mut Frame<'_>, area: Rect, rows: &[HudRow<'_>], 
                     ])
                     .split(Rect::new(area.x + 2, y, area.width.saturating_sub(2), 1));
                 frame.render_widget(
-                    Paragraph::new(Span::styled("trend", Style::default().fg(Color::DarkGray))),
+                    Paragraph::new(Span::styled("trend", Style::default().fg(Color::Gray))),
                     cols[0],
                 );
                 frame.render_widget(
@@ -236,7 +259,7 @@ fn render_rows_scrolled(frame: &mut Frame<'_>, area: Rect, rows: &[HudRow<'_>], 
                 frame.render_widget(
                     Paragraph::new(Span::styled(
                         note.as_str(),
-                        Style::default().fg(Color::DarkGray),
+                        Style::default().fg(Color::Gray),
                     )),
                     cols[2],
                 );
@@ -245,7 +268,7 @@ fn render_rows_scrolled(frame: &mut Frame<'_>, area: Rect, rows: &[HudRow<'_>], 
                 let style = if *warn {
                     Style::default().fg(Color::Yellow)
                 } else {
-                    Style::default().fg(Color::DarkGray)
+                    Style::default().fg(Color::Gray)
                 };
                 frame.render_widget(Paragraph::new(Span::styled(text.as_str(), style)), row_rect);
             }
@@ -264,7 +287,7 @@ fn render_rows_scrolled(frame: &mut Frame<'_>, area: Rect, rows: &[HudRow<'_>], 
                     shown_end,
                     rows.len()
                 ),
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(Color::Gray),
             )),
             Rect::new(area.x, overflow_y, area.width, 1),
         );
@@ -334,7 +357,7 @@ fn render_compact_hud(
         return;
     }
 
-    render_rows_scrolled(frame, area, &rows, scroll_offset);
+    render_rows_scrolled(frame, area, &rows, scroll_offset, None);
 }
 
 fn render_inspector(
@@ -345,8 +368,10 @@ fn render_inspector(
     scroll_offset: usize,
 ) {
     let mut rows: Vec<HudRow<'_>> = Vec::new();
+    let mut focus_range: Option<(usize, usize)> = None;
 
     for (idx, provider) in snapshot.providers.iter().enumerate() {
+        let start_row = rows.len();
         let is_selected = idx == selected;
         let path_note = provider
             .detected_path
@@ -409,10 +434,14 @@ fn render_inspector(
                 });
             }
         }
+        let end_row = rows.len();
+        if is_selected {
+            focus_range = Some((start_row, end_row));
+        }
         rows.push(HudRow::Blank);
     }
 
-    render_rows_scrolled(frame, area, &rows, scroll_offset);
+    render_rows_scrolled(frame, area, &rows, scroll_offset, focus_range);
 }
 
 fn render_provider_title_row(
@@ -445,7 +474,7 @@ fn render_provider_title_row(
     frame.render_widget(
         Paragraph::new(Span::styled(
             right,
-            Style::default().fg(if warn { Color::Yellow } else { Color::DarkGray }),
+            Style::default().fg(if warn { Color::Yellow } else { Color::Gray }),
         ))
         .right_aligned(),
         cols[1],
@@ -456,20 +485,20 @@ fn render_window_row(frame: &mut Frame<'_>, area: Rect, w: &QuotaWindow) {
     let cols = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([
-            Constraint::Length(11),
-            Constraint::Min(12),
+            Constraint::Length(12),
+            Constraint::Min(10),
             Constraint::Length(6),
             Constraint::Length(8),
-            Constraint::Length(22),
+            Constraint::Length(30),
         ])
         .split(area);
 
     let axis = w.pool_label.as_ref().map_or_else(
         || format!("  {:>3}", w.kind.short_label()),
-        |pool| format!("  {:<3}·{}", w.kind.short_label(), pool),
+        |pool| format!("  {}·{}", w.kind.short_label(), pool),
     );
     frame.render_widget(
-        Paragraph::new(Span::styled(axis, Style::default().fg(Color::DarkGray))),
+        Paragraph::new(Span::styled(axis, Style::default().fg(Color::Gray))),
         cols[0],
     );
 
@@ -483,10 +512,7 @@ fn render_window_row(frame: &mut Frame<'_>, area: Rect, w: &QuotaWindow) {
 
     let reset_str = format!(" {:>6}", format_duration_opt(w.resets_in_secs));
     frame.render_widget(
-        Paragraph::new(Span::styled(
-            reset_str,
-            Style::default().fg(Color::DarkGray),
-        )),
+        Paragraph::new(Span::styled(reset_str, Style::default().fg(Color::Gray))),
         cols[3],
     );
 
@@ -539,7 +565,7 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, snapshot: &DashboardSnapshot
     };
 
     let left_color = if degraded_names.is_empty() {
-        Color::DarkGray
+        Color::Gray
     } else {
         Color::Yellow
     };

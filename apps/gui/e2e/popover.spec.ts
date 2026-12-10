@@ -1,5 +1,7 @@
 import { expect, test } from "@playwright/test";
 
+test.use({ viewport: { width: 376, height: 460 } });
+
 test("popover renders bullet meters, preserves Tab focus, and switches to inspector", async ({
   page,
 }) => {
@@ -10,7 +12,16 @@ test("popover renders bullet meters, preserves Tab focus, and switches to inspec
     "aria-valuenow",
     "72",
   );
+  await expect(page.getByText("5h·Gemini")).toBeVisible();
   await expect(page.getByText("Idle: Grok")).toBeVisible();
+
+  const meters = page.getByRole("meter");
+  const count = await meters.count();
+  for (let i = 0; i < count; i += 1) {
+    const box = await meters.nth(i).boundingBox();
+    expect(box).not.toBeNull();
+    expect(box?.width ?? 0).toBeGreaterThanOrEqual(80);
+  }
 
   // Tab moves keyboard focus natively across controls instead of toggling Inspector unexpectedly.
   await page.keyboard.press("Tab");

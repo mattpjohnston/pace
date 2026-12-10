@@ -52,6 +52,40 @@ fn ratio_and_usd_reject_illegal_states_and_edge_cases() -> Result<(), Box<dyn st
     let early_month = Ratio::from_parts(2, 2_592_000)?;
     assert!(early_month.get() > 0.0);
 
+    // Near-100% floats below 1.0 stay strictly < 1_000_000 ppm and agree across all views.
+    let almost_full = Ratio::clamped(0.999_999_6)?;
+    assert_eq!(almost_full.to_ppm(), 999_999);
+    assert_eq!(almost_full.percent_rounded(), 99);
+    let unknown_near_full = pace_core::make_quota_window(
+        WindowKind::Rolling5h,
+        None,
+        almost_full,
+        None,
+        WindowDuration::ROLLING_5H,
+        Some(1_765_000_000),
+        None,
+        None,
+    );
+    assert_eq!(unknown_near_full.pace, PaceStatus::Unknown);
+
+    // UsdAmount quantizes to $0.0001 cleanly.
+    let quantized = UsdAmount::new(12.34567)?;
+    assert_eq!(serde_json::to_string(&quantized)?, "12.3457");
+
+    // PaceStatus::BurningHot rejects illegal overrun_ratio on deserialize.
+    assert!(
+        serde_json::from_str::<PaceStatus>(
+            r#"{"kind":"burning_hot","overrun_ratio":0.5,"projected_exhaustion_secs":10}"#
+        )
+        .is_err()
+    );
+    assert!(
+        serde_json::from_str::<PaceStatus>(
+            r#"{"kind":"burning_hot","overrun_ratio":100.5,"projected_exhaustion_secs":10}"#
+        )
+        .is_err()
+    );
+
     // Sub-100% ratios never round up to 100% while not exhausted.
     let near_full = Ratio::new(0.996)?;
     assert_eq!(near_full.percent_rounded(), 99);
@@ -131,6 +165,7 @@ fn deterministic_simulation_is_reproducible_and_handles_zero_ticks()
         assert_eq!(first, second);
         let report = first?;
         assert!(report.resets_observed > 0);
+        assert!(report.exhausted_events > 0);
         assert_eq!(report.final_snapshot.total_providers, 5);
     }
     Ok(())
@@ -246,59 +281,72 @@ proptest! {
     /// Differential oracle comparing `evaluate_pace` against exact `u128` rational math.
     #[test]
     fn evaluate_pace_matches_exact_rational_oracle(
-        used_ppm in 0_u32..=1_000_000,
-        elapsed_ppm in 0_u32..=1_000_000,
-        window_secs in 1_u64..=2_592_000,
+        used_raw in 0.0_f64..=1.0,
+        elapsed_raw in 0.0_f64..=1.0,
+        window_secs in 1_u64..=5_000_000,
     ) {
-        let used = Ratio::from_parts(u64::from(used_ppm), 1_000_000).unwrap_or(Ratio::ZERO);
-        let elapsed = Ratio::from_parts(u64::from(elapsed_ppm), 1_000_000).unwrap_or(Ratio::ZERO);
+        let used = Ratio::clamped(used_raw).unwrap_or(Ratio::ZERO);
+        let elapsed = Ratio::clamped(elapsed_raw).unwrap_or(Ratio::ZERO);
+        let used_ppm = used.to_ppm();
+        let elapsed_ppm = elapsed.to_ppm();
         let window = WindowDuration::new(window_secs).unwrap_or(WindowDuration::ROLLING_5H);
 
         let actual = evaluate_pace(used, elapsed, window);
         let resets = remaining_secs(elapsed, window);
+        let expected_resets = if elapsed_ppm >= 1_000_000 {
+            0
+        } else {
+            let w = u128::from(window_secs);
+            u64::try_from(w - (u128::from(elapsed_ppm) * w) / 1_000_000).unwrap_or(u64::MAX)
+        };
+        prop_assert_eq!(resets, expected_resets);
         prop_assert!(resets <= window_secs);
 
         if used_ppm == 1_000_000 {
             prop_assert_eq!(actual, PaceStatus::Exhausted);
-        } else if elapsed_ppm == 0 {
-            if used_ppm == 0 {
+            prop_assert_eq!(used.percent_rounded(), 100);
+        } else {
+            prop_assert!(used.percent_rounded() <= 99);
+            if elapsed_ppm == 0 {
+                if used_ppm == 0 {
+                    match actual {
+                        PaceStatus::OnPace { headroom } => prop_assert_eq!(headroom.to_ppm(), 0),
+                        other => prop_assert!(false, "expected OnPace at (0,0), got {other:?}"),
+                    }
+                } else {
+                    match actual {
+                        PaceStatus::BurningHot { overrun_ratio, projected_exhaustion_secs } => {
+                            prop_assert!((1.0001..=99.99).contains(&overrun_ratio));
+                            prop_assert_eq!(projected_exhaustion_secs, 0);
+                        }
+                        other => prop_assert!(false, "expected BurningHot at (u>0, 0), got {other:?}"),
+                    }
+                }
+            } else if used_ppm <= elapsed_ppm {
                 match actual {
-                    PaceStatus::OnPace { headroom } => prop_assert_eq!(headroom.to_ppm(), 0),
-                    other => prop_assert!(false, "expected OnPace at (0,0), got {other:?}"),
+                    PaceStatus::OnPace { headroom } => {
+                        prop_assert_eq!(headroom.to_ppm(), elapsed_ppm - used_ppm);
+                    }
+                    other => prop_assert!(false, "expected OnPace, got {other:?}"),
                 }
             } else {
+                let num = u128::from(1_000_000 - used_ppm)
+                    * u128::from(elapsed_ppm)
+                    * u128::from(window_secs);
+                let den = u128::from(used_ppm) * 1_000_000_u128;
+                let exact_eta_u128 = num / den;
+                let exact_eta = u64::try_from(exact_eta_u128).unwrap_or(u64::MAX).min(resets.saturating_sub(1));
+
                 match actual {
                     PaceStatus::BurningHot { overrun_ratio, projected_exhaustion_secs } => {
-                        prop_assert!((1.0001..=99.99).contains(&overrun_ratio));
-                        prop_assert_eq!(projected_exhaustion_secs, 0);
+                        prop_assert!(overrun_ratio.is_finite() && overrun_ratio > 1.0);
+                        prop_assert_eq!(projected_exhaustion_secs, exact_eta);
+                        if resets > 0 {
+                            prop_assert!(projected_exhaustion_secs < resets);
+                        }
                     }
-                    other => prop_assert!(false, "expected BurningHot at (u>0, 0), got {other:?}"),
+                    other => prop_assert!(false, "expected BurningHot, got {other:?}"),
                 }
-            }
-        } else if used_ppm <= elapsed_ppm {
-            match actual {
-                PaceStatus::OnPace { headroom } => {
-                    prop_assert_eq!(headroom.to_ppm(), elapsed_ppm - used_ppm);
-                }
-                other => prop_assert!(false, "expected OnPace, got {other:?}"),
-            }
-        } else {
-            let num = u128::from(1_000_000 - used_ppm)
-                * u128::from(elapsed_ppm)
-                * u128::from(window_secs);
-            let den = u128::from(used_ppm) * 1_000_000_u128;
-            let exact_eta_u128 = num / den;
-            let exact_eta = u64::try_from(exact_eta_u128).unwrap_or(u64::MAX).min(resets.saturating_sub(1));
-
-            match actual {
-                PaceStatus::BurningHot { overrun_ratio, projected_exhaustion_secs } => {
-                    prop_assert!(overrun_ratio.is_finite() && overrun_ratio > 1.0);
-                    prop_assert_eq!(projected_exhaustion_secs, exact_eta);
-                    if resets > 0 {
-                        prop_assert!(projected_exhaustion_secs < resets);
-                    }
-                }
-                other => prop_assert!(false, "expected BurningHot, got {other:?}"),
             }
         }
     }

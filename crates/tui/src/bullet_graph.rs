@@ -30,10 +30,9 @@ impl BulletGraph {
 
     const fn fill_color(self) -> Color {
         match self.pace {
-            PaceStatus::OnPace { .. } => Color::Gray,
+            PaceStatus::OnPace { .. } | PaceStatus::Unknown => Color::Gray,
             PaceStatus::BurningHot { .. } => Color::Yellow,
             PaceStatus::Exhausted => Color::Red,
-            PaceStatus::Unknown => Color::DarkGray,
         }
     }
 }
@@ -59,15 +58,15 @@ impl Widget for BulletGraph {
         let active_color = self.fill_color();
         let tick_col = self.elapsed.map(|e| ratio_to_col(e, area.width));
 
-        // Unify fill and tick scales so `used <= elapsed` never draws filled blocks past `│`.
-        let fill_cols = if self.used.get() <= 0.0 {
+        // Unify fill and tick scales using exact integer ppm so `used <= elapsed` never draws past `│`.
+        let fill_cols = if self.used.to_ppm() == 0 {
             0
-        } else if self.used.get() >= 1.0 {
+        } else if self.used.to_ppm() >= 1_000_000 {
             area.width
         } else {
             let raw_col = ratio_to_col(self.used, area.width).max(1);
             match (self.elapsed, tick_col) {
-                (Some(e), Some(t)) if self.used <= e => raw_col.min(t),
+                (Some(e), Some(t)) if self.used.to_ppm() <= e.to_ppm() => raw_col.min(t),
                 (Some(_), Some(t)) => raw_col.max(t.saturating_add(1)).min(area.width),
                 _ => raw_col,
             }
@@ -87,7 +86,11 @@ impl Widget for BulletGraph {
                     cell.set_style(Style::default().fg(active_color));
                 } else {
                     cell.set_symbol("░");
-                    cell.set_style(Style::default().fg(Color::DarkGray));
+                    cell.set_style(
+                        Style::default()
+                            .fg(Color::DarkGray)
+                            .add_modifier(Modifier::DIM),
+                    );
                 }
             }
         }

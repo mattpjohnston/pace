@@ -1,4 +1,3 @@
-use crate::domain::{ProviderId, ProviderSnapshot};
 use thiserror::Error;
 
 /// Errors produced by filesystem boundary implementations.
@@ -68,10 +67,14 @@ pub trait FileSystem: Send + Sync {
     fn config_dir(&self) -> Option<String>;
     /// Returns the resolved XDG/platform data root (e.g. `~/.local/share` or `$XDG_DATA_HOME`).
     fn data_dir(&self) -> Option<String>;
-    /// Returns true when the path exists on disk (file or directory).
-    fn exists(&self, path: &str) -> bool;
     /// Returns true when `path` is an existing directory.
     fn is_dir(&self, path: &str) -> bool;
+    /// Returns file size in bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FsError`] if metadata cannot be read.
+    fn file_len(&self, path: &str) -> Result<u64, FsError>;
     /// Returns file modification time in whole UNIX seconds.
     ///
     /// # Errors
@@ -84,12 +87,30 @@ pub trait FileSystem: Send + Sync {
     ///
     /// Returns [`FsError`] if the path is missing or unreadable.
     fn read_to_string(&self, path: &str) -> Result<String, FsError>;
+    /// Reads up to `max_bytes` from the start of `path`, discarding any trailing partial line when truncated.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FsError`] if the path is missing or unreadable.
+    fn read_head(&self, path: &str, max_bytes: usize) -> Result<String, FsError>;
     /// Reads up to `max_bytes` from the end of `path`, discarding any partial leading line.
     ///
     /// # Errors
     ///
     /// Returns [`FsError`] if the path is missing or unreadable.
     fn read_tail(&self, path: &str, max_bytes: usize) -> Result<String, FsError>;
+    /// Streams up to the last `max_scan_bytes` of `path` line-by-line, keeping trimmed lines containing `needle` up to `max_out_bytes`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FsError`] if the path is missing or unreadable.
+    fn read_tail_filtered(
+        &self,
+        path: &str,
+        max_scan_bytes: usize,
+        needle: &str,
+        max_out_bytes: usize,
+    ) -> Result<Vec<String>, FsError>;
     /// Lists child entry names (filenames only) under `dir_path`.
     ///
     /// # Errors
@@ -111,17 +132,4 @@ pub trait CommandRunner: Send + Sync {
         args: &[&str],
         timeout_ms: u64,
     ) -> Result<CommandOutput, CommandError>;
-}
-
-/// Provider telemetry adapter contract implemented by each Tier-1 provider in `pace-providers`.
-pub trait ProviderAdapter: Send + Sync {
-    /// Canonical provider identifier.
-    fn id(&self) -> ProviderId;
-    /// Probes local state/CLI sources using injected ports without touching credentials.
-    fn probe(
-        &self,
-        fs: &dyn FileSystem,
-        cmd: &dyn CommandRunner,
-        clock: &dyn Clock,
-    ) -> ProviderSnapshot;
 }

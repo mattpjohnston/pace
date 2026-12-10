@@ -39,15 +39,16 @@ fn quantize_overrun(raw: f64) -> f64 {
     u64_to_f64(bps) / 10_000.0
 }
 
-/// Computes remaining seconds in the window given `elapsed` fraction and `window` duration.
+/// Computes remaining seconds in the window using exact integer-ppm math matching `formal/pacing_invariants.smt2`.
 #[must_use]
 pub fn remaining_secs(elapsed: Ratio, window: WindowDuration) -> u64 {
-    let w = window.as_secs();
-    if elapsed.get() >= 1.0 {
+    let e = elapsed.to_ppm();
+    if e >= 1_000_000 {
         return 0;
     }
-    let elapsed_secs = floor_nonneg_f64_to_u64(elapsed.get() * u64_to_f64(w), w.saturating_sub(1));
-    w.saturating_sub(elapsed_secs)
+    let w = u128::from(window.as_secs());
+    let elapsed_secs = u128::from(e).saturating_mul(w) / 1_000_000;
+    u64::try_from(w.saturating_sub(elapsed_secs)).unwrap_or(u64::MAX)
 }
 
 /// Evaluates Stephen Few bullet-graph pacing status by comparing `used` quota against `elapsed` time.
@@ -115,7 +116,7 @@ pub fn make_quota_window(
 ) -> QuotaWindow {
     let (resets_in_secs, pace) = elapsed.map_or_else(
         || {
-            let pace = if used.get() >= 1.0 {
+            let pace = if used.to_ppm() >= 1_000_000 {
                 PaceStatus::Exhausted
             } else {
                 PaceStatus::Unknown

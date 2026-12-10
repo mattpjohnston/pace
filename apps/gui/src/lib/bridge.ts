@@ -87,7 +87,7 @@ export const PREVIEW_SNAPSHOT: DashboardSnapshot = {
         windows: [
           {
             kind: "rolling_5h",
-            pool_label: "Gem",
+            pool_label: "Gemini",
             used: 0.34,
             elapsed: 0.6,
             window_secs: 18_000,

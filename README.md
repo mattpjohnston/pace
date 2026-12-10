@@ -47,4 +47,10 @@ cargo run -p pace-cli -- sim --seed 42 --ticks 240
 
 ## Verification gates
 
-Run `cargo xtask check` to verify formatting across both Rust workspaces, crate DAG allowlist and `pace-core` purity, secret-file bans, lint-suppression reasons, Rust↔TypeScript `ts-rs` binding sync, Clippy (`pedantic`, `nursery`, `unwrap_used`, `expect_used`, `panic`, `float_cmp`), workspace unit/property/differential/simulation/snapshot tests, Z3 `QF_NIA` integer-ppm proofs ([pacing_invariants.smt2](formal/pacing_invariants.smt2)), 6 negative-control guardrail probes (`cargo xtask eval`), and SolidJS GUI checks (`oxfmt`, `oxlint`, `tsc`, `vitest`, `vite build`). Run `pnpm --dir apps/gui e2e` for Playwright browser tests.
+Enable repo-enforced pre-commit and pre-push git hooks once after cloning:
+
+```bash
+git config core.hooksPath .githooks
+```
+
+Run `cargo xtask check` to verify formatting across both Rust workspaces, crate DAG allowlist and `pace-core` purity, secret-file bans, lint-suppression reasons, Rust↔TypeScript `ts-rs` binding sync, Clippy (`pedantic`, `nursery`, `unwrap_used`, `expect_used`, `panic`, `float_cmp`), workspace unit/property/differential/simulation/snapshot tests, Z3 `QF_NIA` integer-ppm proofs ([pacing_invariants.smt2](formal/pacing_invariants.smt2)), 9 negative-control guardrail probes (`cargo xtask eval`), and SolidJS GUI checks (`oxfmt`, `oxlint`, `tsc`, `vitest`, `vite build`). Run `pnpm --dir apps/gui e2e` for Playwright browser tests and `pnpm --dir apps/gui audit --audit-level=high` for frontend supply-chain checks.

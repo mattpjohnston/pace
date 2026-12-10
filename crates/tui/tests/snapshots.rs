@@ -68,7 +68,7 @@ fn sample_snapshot() -> pace_core::DashboardSnapshot {
                 plan_label: label("Google AI Ultra"),
                 windows: vec![make_quota_window(
                     WindowKind::Rolling5h,
-                    Some(label("Gem")),
+                    Some(label("Gemini")),
                     ratio(0.34),
                     Some(ratio(0.60)),
                     WindowDuration::ROLLING_5H,
@@ -164,5 +164,32 @@ fn inspector_snapshot_matches_golden_layout() -> Result<(), Box<dyn Error>> {
     let mut terminal = Terminal::new(backend)?;
     terminal.draw(|frame| render_dashboard(frame, &snapshot, &state))?;
     insta::assert_snapshot!("inspector", buffer_to_string(&terminal));
+    Ok(())
+}
+
+#[test]
+fn short_terminal_scroll_reaches_last_provider_and_final_row() -> Result<(), Box<dyn Error>> {
+    let snapshot = sample_snapshot();
+    let mut state = TuiState {
+        mode: UiMode::Inspector,
+        selected: 0,
+        scroll_offset: 0,
+    };
+    // Wrap backwards from index 0 to the final provider (`Grok Ultra`).
+    state.select_prev(snapshot.providers.len());
+    assert_eq!(state.selected, snapshot.providers.len() - 1);
+
+    let backend = TestBackend::new(98, 12);
+    let mut terminal = Terminal::new(backend)?;
+    terminal.draw(|frame| render_dashboard(frame, &snapshot, &state))?;
+    let rendered = buffer_to_string(&terminal);
+    assert!(
+        rendered.contains("Grok Ultra"),
+        "expected last provider visible:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("unconfigured"),
+        "expected last provider detail row visible:\n{rendered}"
+    );
     Ok(())
 }

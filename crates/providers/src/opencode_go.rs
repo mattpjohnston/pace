@@ -12,10 +12,6 @@ use std::collections::BTreeMap;
 
 const OPENCODE_TIMEOUT_MS: u64 = 2_500;
 
-/// Adapter for `OpenCode` Go (`opencode stats --json` + allowance / `usage.json`).
-#[derive(Debug, Default, Clone, Copy)]
-pub struct OpenCodeGoAdapter;
-
 #[derive(Debug, Deserialize)]
 struct OpenCodeAllowanceFile {
     #[serde(default)]
@@ -298,18 +294,6 @@ pub fn probe_with_cache(
 
     let attribution = stats_info.as_ref().map(|(attr, _)| attr.clone());
 
-    if let CacheLoad::Loaded(file) = cache
-        && let Some(entry) = find_cached_entry(file, ProviderId::OpenCodeGo)
-    {
-        return snapshot_from_cache(
-            ProviderId::OpenCodeGo,
-            entry,
-            detected_path,
-            clock,
-            attribution,
-        );
-    }
-
     let allowance_path = fs.cache_dir().map_or_else(
         || join_path(home, &[".cache", "opencode", "allowance.json"]),
         |c| join_path(&c, &["opencode", "allowance.json"]),
@@ -329,6 +313,18 @@ pub fn probe_with_cache(
         }
         Err(FsError::NotFound(_)) => {}
         Err(err) => return make_degraded(ProviderId::OpenCodeGo, detected_path, &err.to_string()),
+    }
+
+    if let CacheLoad::Loaded(file) = cache
+        && let Some(entry) = find_cached_entry(file, ProviderId::OpenCodeGo)
+    {
+        return snapshot_from_cache(
+            ProviderId::OpenCodeGo,
+            entry,
+            detected_path,
+            clock,
+            attribution,
+        );
     }
 
     if let CacheLoad::Corrupt(err) = cache {

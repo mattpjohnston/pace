@@ -3,5 +3,5 @@
   "identifier": "default",
   "description": "Default capability for the pace tray popover",
   "windows": ["main"],
-  "permissions": ["core:default", "positioner:default"]
+  "permissions": ["core:default"]
 }

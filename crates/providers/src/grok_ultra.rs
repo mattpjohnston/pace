@@ -1,18 +1,14 @@
 use crate::cache::{
-    CacheLoad, elapsed_from_reset, find_cached_entry, join_path, make_degraded, make_unconfigured,
-    parse_rfc3339_unix, snapshot_from_cache, static_label,
+    CacheLoad, find_cached_entry, join_path, make_degraded, make_unconfigured, parse_rfc3339_unix,
+    resolve_used_and_elapsed, snapshot_from_cache, static_label,
 };
 use pace_core::{
-    Clock, CommandRunner, FileSystem, NonEmptyLabel, ProviderId, ProviderSnapshot, ProviderState,
-    Ratio, SourceHealth, WindowDuration, WindowKind, pacing::make_quota_window,
+    Clock, CommandError, CommandRunner, FileSystem, NonEmptyLabel, ProviderId, ProviderSnapshot,
+    ProviderState, Ratio, SourceHealth, WindowDuration, WindowKind, pacing::make_quota_window,
 };
 use serde::Deserialize;
 
 const GROK_TIMEOUT_MS: u64 = 2_000;
-
-/// Adapter for xAI Grok Ultra / Grok Build (shared 7-day weekly pool).
-#[derive(Debug, Default, Clone, Copy)]
-pub struct GrokUltraAdapter;
 
 #[derive(Debug, Deserialize)]
 struct GrokUsageJson {
@@ -34,25 +30,33 @@ fn parse_grok_usage(
     raw: &str,
     detected_path: Option<String>,
     now_secs: u64,
-) -> Option<ProviderSnapshot> {
-    let parsed: GrokUsageJson = serde_json::from_str(raw).ok()?;
+) -> Result<ProviderSnapshot, String> {
+    let parsed: GrokUsageJson = serde_json::from_str(raw)
+        .map_err(|err| format!("Invalid `grok usage --json` output: {err}"))?;
     let used_ratio_val = parsed
         .used_fraction
         .or_else(|| parsed.used_percent.map(|p| p / 100.0))
-        .or_else(|| parsed.remaining_fraction.map(|r| 1.0 - r))?;
-    let used = Ratio::clamped(used_ratio_val).ok()?;
+        .or_else(|| parsed.remaining_fraction.map(|r| 1.0 - r))
+        .ok_or_else(|| "`grok usage --json` missing quota ratio field".to_owned())?;
+    let raw_used = Ratio::clamped(used_ratio_val)
+        .map_err(|err| format!("Invalid `grok usage --json` ratio: {err}"))?;
 
     let resets_ts = parsed
         .resets_at_unix
         .or_else(|| parsed.resets_at.as_deref().and_then(parse_rfc3339_unix));
-    let elapsed =
-        resets_ts.and_then(|ts| elapsed_from_reset(ts, WindowDuration::WEEKLY_7D, now_secs));
+    let (used, elapsed) = resolve_used_and_elapsed(
+        raw_used,
+        resets_ts,
+        None,
+        WindowDuration::WEEKLY_7D,
+        now_secs,
+    );
     let plan_label = parsed
         .plan
         .and_then(|s| NonEmptyLabel::new(s).ok())
         .unwrap_or_else(|| static_label("Grok Ultra"));
 
-    Some(ProviderSnapshot {
+    Ok(ProviderSnapshot {
         id: ProviderId::GrokUltra,
         display_name: static_label(ProviderId::GrokUltra.display_name()),
         short_code: static_label(ProviderId::GrokUltra.short_code()),
@@ -99,10 +103,15 @@ pub fn probe_with_cache(
     let now_secs = clock.now_unix_secs();
 
     let mut cli_hint: Option<String> = None;
+    let mut cli_err: Option<String> = None;
     match cmd.run("grok", &["usage", "--json"], GROK_TIMEOUT_MS) {
         Ok(out) if out.exit_code == 0 => {
-            if let Some(snapshot) = parse_grok_usage(&out.stdout, detected_path.clone(), now_secs) {
-                return snapshot;
+            match parse_grok_usage(&out.stdout, detected_path.clone(), now_secs) {
+                Ok(snapshot) => return snapshot,
+                Err(reason) => {
+                    tracing::warn!(provider = "grok-ultra", %reason, "live grok usage parse failed");
+                    cli_err = Some(reason);
+                }
             }
         }
         Ok(out) => {
@@ -112,9 +121,21 @@ pub fn probe_with_cache(
                     "Grok CLI detected; run `grok login` or add grok_ultra to usage.json"
                         .to_owned(),
                 );
+            } else {
+                let reason = if msg.is_empty() {
+                    format!("`grok usage --json` exited with status {}", out.exit_code)
+                } else {
+                    format!("`grok usage --json` failed: {msg}")
+                };
+                tracing::warn!(provider = "grok-ultra", %reason, "live grok usage exited non-zero");
+                cli_err = Some(reason);
             }
         }
-        Err(_) => {}
+        Err(CommandError::NotFound(_)) => {}
+        Err(err) => {
+            tracing::warn!(provider = "grok-ultra", error = %err, "live grok invocation failed");
+            cli_err = Some(err.to_string());
+        }
     }
 
     if let CacheLoad::Loaded(file) = cache
@@ -125,6 +146,10 @@ pub fn probe_with_cache(
 
     if let CacheLoad::Corrupt(err) = cache {
         return make_degraded(ProviderId::GrokUltra, detected_path, err);
+    }
+
+    if let Some(reason) = cli_err {
+        return make_degraded(ProviderId::GrokUltra, detected_path, &reason);
     }
 
     if let Some(hint) = cli_hint {

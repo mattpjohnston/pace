@@ -79,7 +79,12 @@ fn cmd_bindings(root: &Path) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), Box<dyn Error>> {
+fn collect_files_with_ext(
+    dir: &Path,
+    exts: &[&str],
+    skip_dirs: &[&str],
+    out: &mut Vec<PathBuf>,
+) -> Result<(), Box<dyn Error>> {
     if !dir.exists() {
         return Ok(());
     }
@@ -87,16 +92,71 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), Box<dyn Er
         let entry = entry?;
         let path = entry.path();
         if path.is_dir() {
-            collect_rs_files(&path, out)?;
-        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+            if let Some(name) = path.file_name().and_then(|n| n.to_str())
+                && skip_dirs.contains(&name)
+            {
+                continue;
+            }
+            collect_files_with_ext(&path, exts, skip_dirs, out)?;
+        } else if let Some(ext) = path.extension().and_then(|e| e.to_str())
+            && exts.contains(&ext)
+        {
             out.push(path);
         }
     }
     Ok(())
 }
 
+fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), Box<dyn Error>> {
+    collect_files_with_ext(dir, &["rs"], &[], out)
+}
+
+fn strip_cfg_test_modules(source: &str) -> Vec<(usize, String)> {
+    // Preserve exact 1-based line numbers while blanking out #[cfg(test)] { ... } modules.
+    let mut kept = Vec::new();
+    let mut pending_cfg_test = false;
+    let mut skipping_brace_depth: usize = 0;
+
+    for (idx, line) in source.lines().enumerate() {
+        let trimmed = line.trim();
+        let line_no = idx + 1;
+        if skipping_brace_depth > 0 {
+            for ch in line.chars() {
+                if ch == '{' {
+                    skipping_brace_depth += 1;
+                } else if ch == '}' {
+                    skipping_brace_depth = skipping_brace_depth.saturating_sub(1);
+                }
+            }
+            continue;
+        }
+        if !trimmed.starts_with("//") && trimmed.contains("#[cfg(test)]") {
+            pending_cfg_test = true;
+        }
+        if pending_cfg_test {
+            let opens = line.chars().filter(|&c| c == '{').count();
+            let closes = line.chars().filter(|&c| c == '}').count();
+            if opens > 0 {
+                skipping_brace_depth = opens.saturating_sub(closes);
+                pending_cfg_test = false;
+                continue;
+            }
+            if trimmed.ends_with(';') && !trimmed.starts_with("#[") {
+                // External test module declaration `mod tests;` covers only this item.
+                pending_cfg_test = false;
+                continue;
+            }
+            continue;
+        }
+        if !trimmed.starts_with("//") {
+            kept.push((line_no, trimmed.to_owned()));
+        }
+    }
+    kept
+}
+
 fn scan_core_nondeterminism_str(rel_path: &str, source: &str) -> Result<(), String> {
-    let forbidden = [
+    let direct_forbidden = [
         "std::time",
         "std::fs",
         "std::env",
@@ -105,23 +165,41 @@ fn scan_core_nondeterminism_str(rel_path: &str, source: &str) -> Result<(), Stri
         "SystemTime::now",
         "Instant::now",
     ];
+    let grouped_forbidden = ["fs", "time", "env", "process", "net"];
 
-    for (idx, line) in source.lines().enumerate() {
-        let trimmed = line.trim();
-        // Only treat an actual standalone attribute line as entering the unit-test module.
-        if trimmed == "#[cfg(test)]" {
-            break;
-        }
-        if trimmed.starts_with("//") {
-            continue;
-        }
-        for pat in forbidden {
+    let lines = strip_cfg_test_modules(source);
+    let mut use_stmt = String::new();
+    let mut use_start_line = 0_usize;
+
+    for (line_no, trimmed) in lines {
+        for pat in direct_forbidden {
             if trimmed.contains(pat) {
                 return Err(format!(
-                    "{rel_path}:{}: forbidden nondeterministic/IO call `{pat}` in pace-core",
-                    idx + 1
+                    "{rel_path}:{line_no}: forbidden nondeterministic/IO call `{pat}` in pace-core"
                 ));
             }
+        }
+        if use_stmt.is_empty() {
+            if trimmed.starts_with("use std::") || trimmed.starts_with("pub use std::") {
+                use_start_line = line_no;
+                use_stmt.push_str(&trimmed);
+            }
+        } else {
+            use_stmt.push(' ');
+            use_stmt.push_str(&trimmed);
+        }
+        if !use_stmt.is_empty() && use_stmt.contains(';') {
+            let compact: String = use_stmt.chars().filter(|c| !c.is_whitespace()).collect();
+            for mod_name in grouped_forbidden {
+                if compact.contains(&format!("std::{{{mod_name}"))
+                    || compact.contains(&format!(",{mod_name}"))
+                {
+                    return Err(format!(
+                        "{rel_path}:{use_start_line}: forbidden grouped `std::{mod_name}` import in pace-core"
+                    ));
+                }
+            }
+            use_stmt.clear();
         }
     }
     Ok(())
@@ -149,37 +227,59 @@ fn has_valid_reason_attr_field(block: &str) -> bool {
 
 fn scan_unjustified_allows_str(rel_path: &str, source: &str) -> Result<(), String> {
     let lines: Vec<&str> = source.lines().collect();
-    let patterns = [
-        concat!("#", "[allow("),
-        concat!("#!", "[allow("),
-        concat!("#", "[expect("),
-        concat!("#!", "[expect("),
-        concat!("#", "[cfg_attr("),
-    ];
-
-    for (idx, line) in lines.iter().enumerate() {
-        let trimmed = line.trim();
+    let mut idx = 0;
+    while idx < lines.len() {
+        let trimmed = lines[idx].trim();
         if trimmed.starts_with("//") {
+            idx += 1;
             continue;
         }
-        let is_cfg_attr_suppression = trimmed.contains(patterns[4])
-            && (trimmed.contains("allow(") || trimmed.contains("expect("));
-        let is_suppression =
-            patterns[..4].iter().any(|p| trimmed.contains(p)) || is_cfg_attr_suppression;
+        let starts_attr = trimmed.starts_with("#[") || trimmed.starts_with("#![");
+        if !starts_attr {
+            idx += 1;
+            continue;
+        }
+
+        // Collect complete attribute span `[ ... ]` across multiple lines cleanly.
+        let start_idx = idx;
+        let mut depth: i32 = 0;
+        let mut span_lines = Vec::new();
+        while idx < lines.len() {
+            let cur = lines[idx];
+            span_lines.push(cur.trim());
+            for ch in cur.chars() {
+                if ch == '[' {
+                    depth += 1;
+                } else if ch == ']' {
+                    depth -= 1;
+                }
+            }
+            idx += 1;
+            if depth <= 0 {
+                break;
+            }
+        }
+
+        let joined = span_lines.join(" ");
+        let compact: String = joined.chars().filter(|c| !c.is_whitespace()).collect();
+        let is_suppression = compact.contains("#[allow(")
+            || compact.contains("#![allow(")
+            || compact.contains("#[expect(")
+            || compact.contains("#![expect(")
+            || (compact.contains("cfg_attr(")
+                && (compact.contains("allow(") || compact.contains("expect(")));
 
         if is_suppression {
-            let block_end = (idx + 5).min(lines.len());
-            let attr_window = lines[idx..block_end].join(" ");
-            let same_line_ok = has_valid_reason_comment(trimmed);
-            let prev_line_ok = idx
+            let prev_line_ok = start_idx
                 .checked_sub(1)
                 .and_then(|prev| lines.get(prev))
                 .is_some_and(|prev| has_valid_reason_comment(prev));
-            let attr_reason_ok = has_valid_reason_attr_field(&attr_window);
-            if !same_line_ok && !prev_line_ok && !attr_reason_ok {
+            let same_line_ok = span_lines.iter().any(|l| has_valid_reason_comment(l));
+            let attr_reason_ok = has_valid_reason_attr_field(&joined);
+            if !prev_line_ok && !same_line_ok && !attr_reason_ok {
                 return Err(format!(
                     "{rel_path}:{}: lint suppression requires non-empty `reason = \"...\"` or `// REASON(...)` (>= 6 chars)",
-                    idx + 1
+                    start_idx + 1
                 ));
             }
         }
@@ -187,16 +287,54 @@ fn scan_unjustified_allows_str(rel_path: &str, source: &str) -> Result<(), Strin
     Ok(())
 }
 
-fn scan_providers_no_secret_files_str(rel_path: &str, source: &str) -> Result<(), String> {
+fn scan_gui_suppressions_str(rel_path: &str, source: &str) -> Result<(), String> {
+    let lines: Vec<&str> = source.lines().collect();
+    let forbidden = [
+        "oxlint-disable",
+        "eslint-disable",
+        "@ts-ignore",
+        "@ts-expect-error",
+        "@ts-nocheck",
+    ];
+    for (idx, line) in lines.iter().enumerate() {
+        for pat in forbidden {
+            if line.contains(pat) {
+                let prev_ok = idx
+                    .checked_sub(1)
+                    .and_then(|p| lines.get(p))
+                    .is_some_and(|p| has_valid_reason_comment(p));
+                let same_ok = has_valid_reason_comment(line);
+                if !prev_ok && !same_ok {
+                    return Err(format!(
+                        "{rel_path}:{}: frontend lint/type suppression `{pat}` requires `// REASON(...)` (>= 6 chars)",
+                        idx + 1
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn scan_no_secret_files_str(rel_path: &str, source: &str) -> Result<(), String> {
+    let forbidden = [
+        ".credentials.json",
+        "auth.json",
+        "oauth_creds.json",
+        "credentials.json",
+        "\".env\"",
+        "/.env",
+        "\\.env",
+    ];
     for (idx, line) in source.lines().enumerate() {
         let trimmed = line.trim();
         if trimmed.starts_with("//") {
             continue;
         }
-        for forbidden in [".credentials.json", "auth.json"] {
-            if trimmed.contains(forbidden) {
+        for pat in forbidden {
+            if trimmed.contains(pat) {
                 return Err(format!(
-                    "{rel_path}:{}: provider source must never reference secret file `{forbidden}`",
+                    "{rel_path}:{}: source must never reference secret file `{pat}`",
                     idx + 1
                 ));
             }
@@ -234,6 +372,33 @@ fn transitive_dep_names(
     names
 }
 
+struct DepGraph {
+    pkg_names: BTreeMap<PackageId, String>,
+    name_to_id: BTreeMap<String, PackageId>,
+    adj: BTreeMap<PackageId, Vec<PackageId>>,
+}
+
+fn build_dep_graph(meta: &cargo_metadata::Metadata) -> DepGraph {
+    let mut pkg_names = BTreeMap::new();
+    let mut name_to_id = BTreeMap::new();
+    for pkg in &meta.packages {
+        pkg_names.insert(pkg.id.clone(), pkg.name.to_string());
+        name_to_id.insert(pkg.name.to_string(), pkg.id.clone());
+    }
+    let mut adj = BTreeMap::new();
+    if let Some(resolve) = &meta.resolve {
+        for node in &resolve.nodes {
+            let deps: Vec<PackageId> = node.deps.iter().map(|d| d.pkg.clone()).collect();
+            adj.insert(node.id.clone(), deps);
+        }
+    }
+    DepGraph {
+        pkg_names,
+        name_to_id,
+        adj,
+    }
+}
+
 fn check_desktop_manifest(root: &Path) -> Result<(), Box<dyn Error>> {
     let desktop_manifest = root.join("apps/desktop/Cargo.toml");
     let desktop_lock = root.join("apps/desktop/Cargo.lock");
@@ -242,21 +407,37 @@ fn check_desktop_manifest(root: &Path) -> Result<(), Box<dyn Error>> {
     }
     let desktop_meta = MetadataCommand::new()
         .manifest_path(&desktop_manifest)
-        .no_deps()
         .exec()?;
-    if let Some(pkg) = desktop_meta.packages.first() {
-        for dep in &pkg.dependencies {
-            if matches!(dep.name.as_str(), "pace-tui" | "ratatui" | "crossterm") {
-                return Err(format!(
-                    "architecture DAG violation: apps/desktop must not depend on `{}`",
-                    dep.name
-                )
-                .into());
-            }
+    let graph = build_dep_graph(&desktop_meta);
+    let desktop_id = graph
+        .name_to_id
+        .get("pace-desktop")
+        .ok_or("missing package `pace-desktop` in apps/desktop/Cargo.toml")?;
+    let deps = transitive_dep_names(desktop_id, &graph.pkg_names, &graph.adj);
+    for forbidden in ["pace-tui", "ratatui", "crossterm"] {
+        if deps.contains(forbidden) {
+            return Err(format!(
+                "architecture DAG violation: apps/desktop must not depend transitively on `{forbidden}`"
+            )
+            .into());
         }
     }
+
     let desktop_toml_raw = fs::read_to_string(&desktop_manifest)?;
-    for required in ["unsafe_code = \"forbid\"", "unwrap_used = \"deny\""] {
+    for required in [
+        "unsafe_code = \"forbid\"",
+        "dead_code = \"deny\"",
+        "unused_imports = \"deny\"",
+        "unused_variables = \"deny\"",
+        "unreachable_pub = \"deny\"",
+        "unwrap_used = \"deny\"",
+        "expect_used = \"deny\"",
+        "panic = \"deny\"",
+        "todo = \"deny\"",
+        "unimplemented = \"deny\"",
+        "dbg_macro = \"deny\"",
+        "float_cmp = \"deny\"",
+    ] {
         if !desktop_toml_raw.contains(required) {
             return Err(format!(
                 "apps/desktop/Cargo.toml must enforce `{required}` matching root workspace"
@@ -406,22 +587,27 @@ fn cmd_arch(root: &Path) -> Result<(), Box<dyn Error>> {
             .map_err(std::convert::Into::<Box<dyn Error>>::into)?;
     }
 
-    let mut provider_files = Vec::new();
-    collect_rs_files(&root.join("crates/providers/src"), &mut provider_files)?;
-    for path in provider_files {
+    let mut secret_scan_files = Vec::new();
+    collect_rs_files(&root.join("crates/providers/src"), &mut secret_scan_files)?;
+    collect_rs_files(&root.join("crates/cli/src"), &mut secret_scan_files)?;
+    collect_rs_files(&root.join("apps/desktop/src"), &mut secret_scan_files)?;
+    for path in secret_scan_files {
         let rel = path
             .strip_prefix(root)
             .unwrap_or(&path)
             .to_string_lossy()
             .into_owned();
         let src = fs::read_to_string(&path)?;
-        scan_providers_no_secret_files_str(&rel, &src)
-            .map_err(std::convert::Into::<Box<dyn Error>>::into)?;
+        scan_no_secret_files_str(&rel, &src).map_err(std::convert::Into::<Box<dyn Error>>::into)?;
     }
 
     let mut all_rs = Vec::new();
     collect_rs_files(&root.join("crates"), &mut all_rs)?;
     collect_rs_files(&root.join("apps/desktop/src"), &mut all_rs)?;
+    let desktop_build_rs = root.join("apps/desktop/build.rs");
+    if desktop_build_rs.exists() {
+        all_rs.push(desktop_build_rs);
+    }
     for path in all_rs {
         let rel = path
             .strip_prefix(root)
@@ -430,6 +616,24 @@ fn cmd_arch(root: &Path) -> Result<(), Box<dyn Error>> {
             .into_owned();
         let src = fs::read_to_string(&path)?;
         scan_unjustified_allows_str(&rel, &src)
+            .map_err(std::convert::Into::<Box<dyn Error>>::into)?;
+    }
+
+    let mut gui_files = Vec::new();
+    collect_files_with_ext(
+        &root.join("apps/gui/src"),
+        &["ts", "tsx"],
+        &["generated"],
+        &mut gui_files,
+    )?;
+    for path in gui_files {
+        let rel = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .into_owned();
+        let src = fs::read_to_string(&path)?;
+        scan_gui_suppressions_str(&rel, &src)
             .map_err(std::convert::Into::<Box<dyn Error>>::into)?;
     }
 
@@ -481,70 +685,92 @@ fn cmd_prove(root: &Path) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn cmd_eval() -> Result<(), Box<dyn Error>> {
-    // 1. Falsified integer pacing theorem must return `sat`.
+type ProbeFn = fn() -> bool;
+
+fn eval_scanner_controls() -> Result<(), String> {
+    let cases: [(&str, ProbeFn); 8] = [
+        ("aliased std::time import", || {
+            scan_core_nondeterminism_str(
+                "crates/core/src/sim.rs",
+                "use std::time::SystemTime as S;",
+            )
+            .is_err()
+        }),
+        ("grouped std::{fs, time} import", || {
+            scan_core_nondeterminism_str(
+                "crates/core/src/pacing.rs",
+                "use std::{\n  fs,\n  time\n};",
+            )
+            .is_err()
+        }),
+        ("code after #[cfg(test)] block", || {
+            scan_core_nondeterminism_str(
+                "crates/core/src/domain.rs",
+                concat!("#", "[cfg(test)]\nmod t {}\nlet _ = std::env::var(\"X\");"),
+            )
+            .is_err()
+        }),
+        ("commented cfg(test) bypass", || {
+            scan_core_nondeterminism_str(
+                "crates/core/src/domain.rs",
+                concat!(
+                    "// #[",
+                    "cfg(test)]\nlet _ = std::fs::read_to_string(\"x\");"
+                ),
+            )
+            .is_err()
+        }),
+        ("whitespace-padded #[ allow(...) ]", || {
+            scan_unjustified_allows_str(
+                "apps/desktop/src/lib.rs",
+                concat!("#", "[ allow(dead_code) ]\nfn f() {}"),
+            )
+            .is_err()
+        }),
+        ("multiline cfg_attr allow", || {
+            scan_unjustified_allows_str(
+                "crates/cli/src/main.rs",
+                concat!("#", "[cfg_attr(\n  all(),\n  allow(unused)\n)]\nfn f() {}"),
+            )
+            .is_err()
+        }),
+        ("secret file reference in cli", || {
+            scan_no_secret_files_str("crates/cli/src/main.rs", "let p = \"oauth_creds.json\";")
+                .is_err()
+        }),
+        ("unjustified frontend @ts-ignore", || {
+            scan_gui_suppressions_str("apps/gui/src/App.tsx", "// @ts-ignore\nconst x = 1;")
+                .is_err()
+        }),
+    ];
+
+    for (label, probe) in cases {
+        if !probe() {
+            return Err(format!("eval failed: negative control missed `{label}`"));
+        }
+    }
+    Ok(())
+}
+
+fn cmd_eval(root: &Path) -> Result<(), Box<dyn Error>> {
+    // Mutate a real Theorem from formal/pacing_invariants.smt2 into a false claim (`> 0` on clamped-eta when w == 1 -> `sat`).
+    let smt_src = fs::read_to_string(root.join("formal/pacing_invariants.smt2"))?;
+    let mut mutated = smt_src;
+    mutated.push_str(
+        "\n(push)\n(declare-const u_bad Int)\n(declare-const e_bad Int)\n(declare-const w_bad Int)\n\
+         (assert (valid-inputs u_bad e_bad w_bad))\n(assert (> e_bad 0))\n(assert (< e_bad u_bad))\n\
+         (assert (< u_bad 1000000))\n(assert (not (> (clamped-eta u_bad e_bad w_bad) 0)))\n(check-sat)\n(pop)\n",
+    );
     let tmp = TempDir::new()?;
-    let bad_smt = tmp.path().join("bad_claim.smt2");
-    fs::write(
-        &bad_smt,
-        "(set-logic QF_NIA)\n(declare-const u Int)\n(declare-const e Int)\n(assert (< 0 e))\n(assert (< e u))\n(assert (< u 1000000))\n(assert (> u e))\n(check-sat)\n",
-    )?;
+    let bad_smt = tmp.path().join("mutated_claim.smt2");
+    fs::write(&bad_smt, mutated)?;
     let z3_out = run_z3_on_file(&bad_smt)?;
-    if z3_out.first().map(String::as_str) != Some("sat") {
-        return Err("eval failed: Z3 negative control did not return `sat`".into());
+    if z3_out.last().map(String::as_str) != Some("sat") {
+        return Err("eval failed: Z3 mutated theorem check did not return `sat`".into());
     }
 
-    // 2. Aliased std::time import in pace-core must be rejected.
-    if scan_core_nondeterminism_str("crates/core/src/sim.rs", "use std::time::SystemTime as S;")
-        .is_ok()
-    {
-        return Err("eval failed: arch scanner missed aliased std::time import in sim.rs".into());
-    }
-
-    // 3. Commented `// #[cfg(test)]` bypass must not skip scanning production code below.
-    if scan_core_nondeterminism_str(
-        "crates/core/src/domain.rs",
-        concat!(
-            "// #[",
-            "cfg(test)]\nlet _ = std::fs::read_to_string(\"x\");"
-        ),
-    )
-    .is_ok()
-    {
-        return Err("eval failed: arch scanner allowed commented cfg(test) bypass".into());
-    }
-
-    // 4. `#[expect(...)]` without reason must be rejected.
-    if scan_unjustified_allows_str(
-        "apps/desktop/src/lib.rs",
-        concat!("#", "[expect(dead_code)]\nfn f() {}"),
-    )
-    .is_ok()
-    {
-        return Err("eval failed: scanner missed unjustified expect attribute".into());
-    }
-
-    // 5. `#[cfg_attr(..., allow(...))]` without reason must be rejected.
-    if scan_unjustified_allows_str(
-        "crates/cli/src/main.rs",
-        concat!("#", "[cfg_attr(all(), allow(unused))]\nfn f() {}"),
-    )
-    .is_ok()
-    {
-        return Err("eval failed: scanner missed unjustified cfg_attr allow attribute".into());
-    }
-
-    // 6. Empty `// REASON()` must be rejected.
-    if scan_unjustified_allows_str(
-        "crates/cli/src/main.rs",
-        concat!("// REASON()\n#", "[allow(dead_code)]\nfn f() {}"),
-    )
-    .is_ok()
-    {
-        return Err("eval failed: scanner accepted empty REASON()".into());
-    }
-
-    println!("eval ok: 6/6 negative-control guardrail probes caught regressions as expected");
+    eval_scanner_controls().map_err(std::convert::Into::<Box<dyn Error>>::into)?;
+    println!("eval ok: 9/9 negative-control guardrail probes caught regressions as expected");
     Ok(())
 }
 
@@ -557,6 +783,16 @@ fn run_step(root: &Path, program: &str, args: &[&str]) -> Result<(), Box<dyn Err
         return Err(format!("command failed: `{program} {}` ({status})", args.join(" ")).into());
     }
     Ok(())
+}
+
+fn desktop_build_supported() -> bool {
+    if cfg!(not(target_os = "linux")) {
+        return true;
+    }
+    Command::new("pkg-config")
+        .args(["--exists", "webkit2gtk-4.1"])
+        .status()
+        .is_ok_and(|s| s.success())
 }
 
 fn cmd_check(root: &Path) -> Result<(), Box<dyn Error>> {
@@ -586,8 +822,32 @@ fn cmd_check(root: &Path) -> Result<(), Box<dyn Error>> {
         ],
     )?;
     run_step(root, "cargo", &["test", "--workspace"])?;
+    if desktop_build_supported() {
+        run_step(
+            root,
+            "cargo",
+            &[
+                "clippy",
+                "--manifest-path",
+                "apps/desktop/Cargo.toml",
+                "--all-targets",
+                "--",
+                "-D",
+                "warnings",
+            ],
+        )?;
+        run_step(
+            root,
+            "cargo",
+            &["test", "--manifest-path", "apps/desktop/Cargo.toml"],
+        )?;
+    } else {
+        println!(
+            "check note: skipping apps/desktop build/test on headless Linux without webkit2gtk-4.1"
+        );
+    }
     cmd_prove(root)?;
-    cmd_eval()?;
+    cmd_eval(root)?;
 
     let gui_pkg = root.join("apps/gui/package.json");
     if gui_pkg.exists() {
@@ -609,7 +869,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         "bindings" => cmd_bindings(&root),
         "arch" => cmd_arch(&root),
         "prove" => cmd_prove(&root),
-        "eval" => cmd_eval(),
+        "eval" => cmd_eval(&root),
         "check" => cmd_check(&root),
         other => Err(format!(
             "unknown xtask command `{other}` (expected bindings|arch|prove|eval|check)"
