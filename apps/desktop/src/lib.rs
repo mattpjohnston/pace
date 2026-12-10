@@ -179,9 +179,9 @@ fn update_tray_widgets(app: &tauri::AppHandle, snapshot: &DashboardSnapshot) {
 }
 
 fn apply_tray_snapshot(app: &tauri::AppHandle, snapshot: DashboardSnapshot) {
-    app.state::<ProbeCoordinator>().store(snapshot.clone());
     update_tray_widgets(app, &snapshot);
     let _ = app.emit("pace://snapshot", &snapshot);
+    app.state::<ProbeCoordinator>().store(snapshot);
 }
 
 #[tauri::command]
