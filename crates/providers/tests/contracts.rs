@@ -897,3 +897,53 @@ fn google_and_opencode_fallback_files_use_snapshot_cache_and_reject_stale_or_fut
 
     Ok(())
 }
+
+#[test]
+fn usage_json_inherits_file_mtime_and_degrades_when_stale_or_future() -> Result<(), Box<dyn Error>>
+{
+    let make_fs = |mtime_ts: u64| {
+        let mut dirs = BTreeMap::new();
+        dirs.insert("/h/.cache/pace".to_owned(), vec!["usage.json".to_owned()]);
+        let mut files = BTreeMap::new();
+        files.insert(
+            "/h/.cache/pace/usage.json".to_owned(),
+            (
+                mtime_ts,
+                r#"{"providers":{"grok_ultra":{"plan_label":"Grok Ultra","windows":[{"kind":"weekly_7d","used_ratio":0.25,"elapsed_ratio":0.50}]}}}"#
+                    .to_owned(),
+            ),
+        );
+        InMemoryFs {
+            home: "/h".to_owned(),
+            dirs,
+            files,
+        }
+    };
+
+    let cmd = MockCliRunner {
+        responses: BTreeMap::new(),
+    };
+    let clock = VirtualClock::new(1_765_000_000);
+
+    let fresh = probe_all(&make_fs(1_764_999_500), &cmd, &clock);
+    let grok = fresh
+        .providers
+        .iter()
+        .find(|p| p.id == ProviderId::GrokUltra)
+        .ok_or("missing GrokUltra")?;
+    if let ProviderState::Active { windows, .. } = &grok.state {
+        assert_eq!(windows[0].observed_at_unix_secs, Some(1_764_999_500));
+    }
+
+    for ts in [1_764_000_000_u64, 1_765_001_000_u64] {
+        let snap = probe_all(&make_fs(ts), &cmd, &clock);
+        let p = snap
+            .providers
+            .iter()
+            .find(|p| p.id == ProviderId::GrokUltra)
+            .ok_or("missing GrokUltra degraded")?;
+        assert!(matches!(p.state, ProviderState::Degraded { .. }));
+    }
+
+    Ok(())
+}

@@ -1,6 +1,6 @@
 use crate::cache::{
-    CacheLoad, find_cached_entry, is_telemetry_stale_or_future, join_path, make_degraded,
-    make_unconfigured, snapshot_from_cache, static_label,
+    CacheLoad, is_telemetry_stale_or_future, join_path, make_degraded, make_unconfigured,
+    resolve_cache_fallback, static_label,
 };
 use pace_core::{
     AttributionSummary, Clock, CommandRunner, FileSystem, FsError, NonEmptyLabel, ProviderId,
@@ -373,20 +373,14 @@ pub fn probe_with_cache(
         Err(err) => return make_degraded(ProviderId::OpenCodeGo, detected_path, &err.to_string()),
     }
 
-    if let CacheLoad::Loaded(file) = cache
-        && let Some(entry) = find_cached_entry(file, ProviderId::OpenCodeGo)
-    {
-        return snapshot_from_cache(
-            ProviderId::OpenCodeGo,
-            entry,
-            detected_path,
-            clock,
-            attribution,
-        );
-    }
-
-    if let CacheLoad::Corrupt(err) = cache {
-        return make_degraded(ProviderId::OpenCodeGo, detected_path, err);
+    if let Some(cached) = resolve_cache_fallback(
+        ProviderId::OpenCodeGo,
+        cache,
+        detected_path.as_deref(),
+        clock,
+        attribution,
+    ) {
+        return cached;
     }
 
     build_unconfigured_opencode(detected_path, stats_info)

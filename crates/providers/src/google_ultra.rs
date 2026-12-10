@@ -1,7 +1,6 @@
 use crate::cache::{
-    CacheLoad, find_cached_entry, is_telemetry_stale_or_future, join_path, make_degraded,
-    make_unconfigured, parse_rfc3339_unix, resolve_used_and_elapsed, snapshot_from_cache,
-    static_label,
+    CacheLoad, is_telemetry_stale_or_future, join_path, make_degraded, make_unconfigured,
+    parse_rfc3339_unix, resolve_cache_fallback, resolve_used_and_elapsed, static_label,
 };
 use pace_core::{
     AttributionSummary, Clock, CommandError, CommandRunner, FileSystem, FsError, NonEmptyLabel,
@@ -330,14 +329,14 @@ pub fn probe_with_cache(
         }
     }
 
-    if let CacheLoad::Loaded(file) = cache
-        && let Some(entry) = find_cached_entry(file, ProviderId::GoogleUltra)
-    {
-        return snapshot_from_cache(ProviderId::GoogleUltra, entry, detected_path, clock, None);
-    }
-
-    if let CacheLoad::Corrupt(err) = cache {
-        return make_degraded(ProviderId::GoogleUltra, detected_path, err);
+    if let Some(cached) = resolve_cache_fallback(
+        ProviderId::GoogleUltra,
+        cache,
+        detected_path.as_deref(),
+        clock,
+        None,
+    ) {
+        return cached;
     }
 
     if let Some(reason) = cli_err {

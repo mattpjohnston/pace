@@ -1,6 +1,6 @@
 use crate::cache::{
-    CacheLoad, find_cached_entry, join_path, make_degraded, make_unconfigured, parse_rfc3339_unix,
-    resolve_used_and_elapsed, snapshot_from_cache, static_label,
+    CacheLoad, join_path, make_degraded, make_unconfigured, parse_rfc3339_unix,
+    resolve_cache_fallback, resolve_used_and_elapsed, static_label,
 };
 use pace_core::{
     Clock, CommandError, CommandRunner, FileSystem, NonEmptyLabel, ProviderId, ProviderSnapshot,
@@ -138,14 +138,14 @@ pub fn probe_with_cache(
         }
     }
 
-    if let CacheLoad::Loaded(file) = cache
-        && let Some(entry) = find_cached_entry(file, ProviderId::GrokUltra)
-    {
-        return snapshot_from_cache(ProviderId::GrokUltra, entry, detected_path, clock, None);
-    }
-
-    if let CacheLoad::Corrupt(err) = cache {
-        return make_degraded(ProviderId::GrokUltra, detected_path, err);
+    if let Some(cached) = resolve_cache_fallback(
+        ProviderId::GrokUltra,
+        cache,
+        detected_path.as_deref(),
+        clock,
+        None,
+    ) {
+        return cached;
     }
 
     if let Some(reason) = cli_err {

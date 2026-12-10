@@ -184,18 +184,33 @@ fn skip_raw_string(bytes: &[u8], i: usize) -> Option<usize> {
     Some(bytes.len())
 }
 
-fn strip_rust_comments_preserve_lines(source: &str) -> String {
+fn blank_preserving_newlines(slice: &mut [u8]) {
+    for b in slice {
+        if *b != b'\n' {
+            *b = b' ';
+        }
+    }
+}
+
+fn strip_rust_tokens_preserve_lines(source: &str, mask_literals: bool) -> String {
     let bytes = source.as_bytes();
     let mut out = bytes.to_vec();
     let mut i = 0_usize;
 
     while i < bytes.len() {
         if let Some(end) = skip_raw_string(bytes, i).or_else(|| skip_char_literal(bytes, i)) {
+            if mask_literals {
+                blank_preserving_newlines(&mut out[i..end]);
+            }
             i = end;
             continue;
         }
         if bytes[i] == b'"' {
-            i = skip_normal_string(bytes, i);
+            let end = skip_normal_string(bytes, i);
+            if mask_literals {
+                blank_preserving_newlines(&mut out[i..end]);
+            }
+            i = end;
             continue;
         }
         if bytes.get(i..i + 2) == Some(b"//") {
@@ -236,14 +251,18 @@ fn strip_rust_comments_preserve_lines(source: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|_| source.to_owned())
 }
 
+fn strip_rust_comments_preserve_lines(source: &str) -> String {
+    strip_rust_tokens_preserve_lines(source, false)
+}
+
 fn strip_cfg_test_modules(source: &str) -> Vec<(usize, String)> {
-    // Strip comments first so trailing comments containing `#[cfg(test)]` cannot blank production code.
-    let no_comments = strip_rust_comments_preserve_lines(source);
+    // Strip comments and string/char literals first so unmatched braces or `"#[cfg(test)]"` literals cannot corrupt scope tracking.
+    let masked = strip_rust_tokens_preserve_lines(source, true);
     let mut kept = Vec::new();
     let mut pending_cfg_test = false;
     let mut skipping_brace_depth: usize = 0;
 
-    for (idx, line) in no_comments.lines().enumerate() {
+    for (idx, line) in masked.lines().enumerate() {
         let trimmed = line.trim();
         let line_no = idx + 1;
         if skipping_brace_depth > 0 {
@@ -314,8 +333,12 @@ fn scan_core_nondeterminism_str(rel_path: &str, source: &str) -> Result<(), Stri
     let lines = strip_cfg_test_modules(source);
     let mut use_stmt = String::new();
     let mut use_start_line = 0_usize;
+    let mut full_compact = String::new();
 
     for (line_no, trimmed) in lines {
+        for ch in trimmed.chars().filter(|c| !c.is_whitespace()) {
+            full_compact.push(ch);
+        }
         for pat in direct_forbidden {
             if trimmed.contains(pat) {
                 return Err(format!(
@@ -343,12 +366,18 @@ fn scan_core_nondeterminism_str(rel_path: &str, source: &str) -> Result<(), Stri
                     ));
                 }
             }
+            let tokens: Vec<&str> = use_stmt
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .filter(|t| !t.is_empty())
+                .collect();
+            if tokens.windows(3).any(|w| w == ["use", "std", "as"]) {
+                return Err(format!(
+                    "{rel_path}:{use_start_line}: forbidden `std` root alias in pace-core"
+                ));
+            }
             if compact.contains("std::") && compact.contains('{') {
                 for mod_name in grouped_forbidden {
-                    if use_stmt
-                        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-                        .any(|tok| tok == mod_name)
-                    {
+                    if tokens.contains(&mod_name) {
                         return Err(format!(
                             "{rel_path}:{use_start_line}: forbidden grouped `std::{mod_name}` import in pace-core"
                         ));
@@ -356,6 +385,13 @@ fn scan_core_nondeterminism_str(rel_path: &str, source: &str) -> Result<(), Stri
                 }
             }
             use_stmt.clear();
+        }
+    }
+    for pat in direct_forbidden {
+        if full_compact.contains(pat) {
+            return Err(format!(
+                "{rel_path}:1: forbidden spaced/multiline nondeterministic/IO path `{pat}` in pace-core"
+            ));
         }
     }
     Ok(())
@@ -968,6 +1004,36 @@ fn eval_purity_controls() -> Result<usize, String> {
                 ),
             )
             .is_err()
+        }),
+        ("unmatched brace in cfg(test) string literal", || {
+            scan_core_nondeterminism_str(
+                "crates/core/src/domain.rs",
+                concat!(
+                    "#",
+                    "[cfg(test)]\nmod t { fn p() { let _ = \"{\"; } }\nfn prod() { let _ = std::fs::read(\"x\"); }"
+                ),
+            )
+            .is_err()
+        }),
+        ("literal cfg(test) string bypass", || {
+            scan_core_nondeterminism_str(
+                "crates/core/src/domain.rs",
+                concat!(
+                    "const S: &str = \"#[",
+                    "cfg(test)]\";\nfn prod() { let _ = std::env::var(\"X\"); }"
+                ),
+            )
+            .is_err()
+        }),
+        ("spaced multiline std path", || {
+            scan_core_nondeterminism_str(
+                "crates/core/src/pacing.rs",
+                "fn f() { let _ = std ::\n    fs :: read(\"x\"); }",
+            )
+            .is_err()
+        }),
+        ("root std crate alias", || {
+            scan_core_nondeterminism_str("crates/core/src/pacing.rs", "use ::std as s;").is_err()
         }),
     ])
 }

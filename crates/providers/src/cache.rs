@@ -25,6 +25,9 @@ pub enum CacheLoad {
 pub struct UsageCacheFile {
     /// Map keyed by `ProviderId` slug (`claude-pro`), serde `snake_case` (`chat_gpt_plus`), or compact (`chatgpt_plus`).
     pub providers: BTreeMap<String, CachedProviderEntry>,
+    /// File modification time captured when `usage.json` was loaded.
+    #[serde(skip)]
+    pub file_mtime_unix: Option<u64>,
 }
 
 /// Cached non-secret usage snapshot for a single provider.
@@ -185,7 +188,10 @@ pub fn load_usage_cache(fs: &dyn FileSystem) -> CacheLoad {
         match fs.read_to_string(&path) {
             Ok(raw) => {
                 return match serde_json::from_str::<UsageCacheFile>(&raw) {
-                    Ok(parsed) => CacheLoad::Loaded(parsed),
+                    Ok(mut parsed) => {
+                        parsed.file_mtime_unix = fs.mtime_unix_secs(&path).ok();
+                        CacheLoad::Loaded(parsed)
+                    }
                     Err(err) => CacheLoad::Corrupt(format!("invalid pace usage cache JSON: {err}")),
                 };
             }
@@ -212,11 +218,37 @@ pub fn find_cached_entry(cache: &UsageCacheFile, id: ProviderId) -> Option<&Cach
         .or_else(|| cache.providers.get(&compact_snake))
 }
 
+/// Resolves a provider snapshot from loaded or corrupt `usage.json` cache state, if applicable.
+#[must_use]
+pub fn resolve_cache_fallback(
+    id: ProviderId,
+    cache: &CacheLoad,
+    detected_path: Option<&str>,
+    clock: &dyn Clock,
+    attribution_override: Option<AttributionSummary>,
+) -> Option<ProviderSnapshot> {
+    match cache {
+        CacheLoad::Loaded(file) => find_cached_entry(file, id).map(|entry| {
+            snapshot_from_cache(
+                id,
+                entry,
+                file.file_mtime_unix,
+                detected_path.map(str::to_owned),
+                clock,
+                attribution_override,
+            )
+        }),
+        CacheLoad::Corrupt(err) => Some(make_degraded(id, detected_path.map(str::to_owned), err)),
+        CacheLoad::Missing => None,
+    }
+}
+
 /// Converts a [`CachedProviderEntry`] into a validated [`ProviderSnapshot`].
 #[must_use]
 pub fn snapshot_from_cache(
     id: ProviderId,
     entry: &CachedProviderEntry,
+    file_mtime_unix: Option<u64>,
     detected_path: Option<String>,
     clock: &dyn Clock,
     attribution_override: Option<AttributionSummary>,
@@ -226,8 +258,8 @@ pub fn snapshot_from_cache(
     }
 
     let now = clock.now_unix_secs();
-    let observed_at = entry.observed_at_unix.unwrap_or(now);
-    if is_telemetry_stale_or_future(observed_at, now) {
+    let observed_at = entry.observed_at_unix.or(file_mtime_unix);
+    if observed_at.is_some_and(|ts| is_telemetry_stale_or_future(ts, now)) {
         return make_degraded(
             id,
             detected_path,
@@ -275,7 +307,7 @@ pub fn snapshot_from_cache(
             effective_used,
             elapsed,
             duration,
-            Some(observed_at),
+            observed_at,
             cost_usd,
             budget_usd,
         ));

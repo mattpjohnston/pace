@@ -21,12 +21,19 @@ export function App() {
   const [errorMsg, setErrorMsg] = createSignal<string | null>(null);
   const [nowUnix, setNowUnix] = createSignal<number>(Math.floor(Date.now() / 1000));
 
+  const applySnapshot = (next: DashboardSnapshot) => {
+    if (store.snapshot && next.captured_at_unix_secs < store.snapshot.captured_at_unix_secs) {
+      return;
+    }
+    setStore("snapshot", reconcile(next));
+    setErrorMsg(null);
+    setNowUnix(isTauriRuntime() ? Math.floor(Date.now() / 1000) : next.captured_at_unix_secs);
+  };
+
   const refresh = async (force = false) => {
     try {
       const next = await fetchDashboardSnapshot(force);
-      setStore("snapshot", reconcile(next));
-      setErrorMsg(null);
-      setNowUnix(isTauriRuntime() ? Math.floor(Date.now() / 1000) : next.captured_at_unix_secs);
+      applySnapshot(next);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       setErrorMsg(msg);
@@ -40,9 +47,7 @@ export function App() {
     let unlisten: (() => void) | undefined;
     void subscribeSnapshotUpdates((next) => {
       if (disposed) return;
-      setStore("snapshot", reconcile(next));
-      setErrorMsg(null);
-      setNowUnix(isTauriRuntime() ? Math.floor(Date.now() / 1000) : next.captured_at_unix_secs);
+      applySnapshot(next);
     })
       .then((fn) => {
         if (disposed) {

@@ -9,7 +9,8 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const MAX_CMD_OUTPUT_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_CMD_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
+const PIPE_CHUNK_BYTES: usize = 8 * 1024;
 const PIPE_DRAIN_GRACE: Duration = Duration::from_millis(250);
 
 /// Wall-clock boundary backed by `std::time::SystemTime`.
@@ -255,7 +256,7 @@ fn terminate_child(child: &mut Child) {
             "kill"
         };
         let _ = Command::new(kill_bin)
-            .args(["-KILL", &pgid])
+            .args(["-KILL", "--", &pgid])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -263,6 +264,48 @@ fn terminate_child(child: &mut Child) {
     }
     let _ = child.kill();
     let _ = child.wait();
+}
+
+fn spawn_pipe_reader<R: Read + Send + 'static>(pipe: Option<R>) -> mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = mpsc::channel();
+    let Some(mut reader) = pipe else {
+        return rx;
+    };
+    drop(thread::spawn(move || {
+        let mut buf = vec![0_u8; PIPE_CHUNK_BYTES];
+        let mut total = 0_usize;
+        while total < MAX_CMD_OUTPUT_BYTES {
+            let max_read = (MAX_CMD_OUTPUT_BYTES - total).min(buf.len());
+            match reader.read(&mut buf[..max_read]) {
+                Ok(0) => break,
+                Ok(n) => {
+                    total += n;
+                    if tx.send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+                Err(err) if err.kind() == ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+    }));
+    rx
+}
+
+fn drain_pipe_chunks(rx: &mpsc::Receiver<Vec<u8>>, deadline: Instant) -> Vec<u8> {
+    let mut out = Vec::new();
+    while out.len() < MAX_CMD_OUTPUT_BYTES {
+        let wait = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(wait) {
+            Ok(chunk) => {
+                let remaining = MAX_CMD_OUTPUT_BYTES - out.len();
+                let take_len = chunk.len().min(remaining);
+                out.extend_from_slice(&chunk[..take_len]);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout | mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    out
 }
 
 /// Real OS subprocess runner enforcing a strict wall-clock deadline per CLI call.
@@ -298,25 +341,8 @@ impl CommandRunner for RealCommandRunner {
             }
         })?;
 
-        let mut out_pipe = child.stdout.take();
-        let mut err_pipe = child.stderr.take();
-        let (out_tx, out_rx) = mpsc::channel();
-        let (err_tx, err_rx) = mpsc::channel();
-
-        drop(thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(pipe) = out_pipe.take() {
-                let _ = pipe.take(MAX_CMD_OUTPUT_BYTES).read_to_end(&mut buf);
-            }
-            let _ = out_tx.send(buf);
-        }));
-        drop(thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(pipe) = err_pipe.take() {
-                let _ = pipe.take(MAX_CMD_OUTPUT_BYTES).read_to_end(&mut buf);
-            }
-            let _ = err_tx.send(buf);
-        }));
+        let out_rx = spawn_pipe_reader(child.stdout.take());
+        let err_rx = spawn_pipe_reader(child.stderr.take());
 
         let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(50));
         let exit_status = loop {
@@ -344,12 +370,8 @@ impl CommandRunner for RealCommandRunner {
 
         let status = exit_status?;
         let drain_deadline = Instant::now() + PIPE_DRAIN_GRACE;
-        let stdout_bytes = out_rx
-            .recv_timeout(drain_deadline.saturating_duration_since(Instant::now()))
-            .unwrap_or_default();
-        let stderr_bytes = err_rx
-            .recv_timeout(drain_deadline.saturating_duration_since(Instant::now()))
-            .unwrap_or_default();
+        let stdout_bytes = drain_pipe_chunks(&out_rx, drain_deadline);
+        let stderr_bytes = drain_pipe_chunks(&err_rx, drain_deadline);
 
         Ok(CommandOutput {
             exit_code: status.code().unwrap_or(-1),
@@ -383,11 +405,12 @@ mod tests {
     #[test]
     fn command_runner_does_not_hang_when_grandchild_keeps_stdout_open() {
         let start = Instant::now();
-        let res = RealCommandRunner.run("sh", &["-c", "sleep 3 &"], 2_000);
+        let res = RealCommandRunner.run("sh", &["-c", "printf ok; sleep 3 &"], 2_000);
         let elapsed = start.elapsed();
         assert!(elapsed < Duration::from_millis(1_500), "took {elapsed:?}");
         if let Ok(out) = res {
             assert_eq!(out.exit_code, 0);
+            assert_eq!(out.stdout, "ok");
         }
     }
 }

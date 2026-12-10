@@ -1,6 +1,6 @@
 use crate::cache::{
     CacheLoad, elapsed_from_reset, find_cached_entry, join_path, make_degraded, make_unconfigured,
-    parse_rfc3339_unix, push_unique_path, snapshot_from_cache, static_label,
+    parse_rfc3339_unix, push_unique_path, resolve_cache_fallback, static_label,
 };
 use pace_core::{
     AttributionSummary, Clock, FileSystem, FsError, NonEmptyLabel, ProviderId, ProviderSnapshot,
@@ -457,10 +457,10 @@ pub fn probe_with_cache(
         Err(err) => return make_degraded(ProviderId::ClaudePro, detected_path, &err),
     };
 
-    let cache_entry = match cache {
-        CacheLoad::Loaded(file) => find_cached_entry(file, ProviderId::ClaudePro),
-        CacheLoad::Missing | CacheLoad::Corrupt(_) => None,
-    };
+    let has_cache_entry = matches!(
+        cache,
+        CacheLoad::Loaded(file) if find_cached_entry(file, ProviderId::ClaudePro).is_some()
+    );
 
     let has_statusline_limits = statusline.as_ref().is_some_and(|sl| {
         sl.rate_limits
@@ -468,12 +468,11 @@ pub fn probe_with_cache(
             .is_some_and(|l| l.five_hour.is_some() || l.seven_day.is_some())
     });
 
-    let (attribution, sparkline) =
-        if claude_exists && (has_statusline_limits || cache_entry.is_some()) {
-            parse_claude_attribution(fs, &claude_dir, now_secs)
-        } else {
-            (None, Vec::new())
-        };
+    let (attribution, sparkline) = if claude_exists && (has_statusline_limits || has_cache_entry) {
+        parse_claude_attribution(fs, &claude_dir, now_secs)
+    } else {
+        (None, Vec::new())
+    };
 
     if let Some(sl) = statusline
         && let Some(limits) = &sl.rate_limits
@@ -519,18 +518,14 @@ pub fn probe_with_cache(
         }
     }
 
-    if let Some(entry) = cache_entry {
-        return snapshot_from_cache(
-            ProviderId::ClaudePro,
-            entry,
-            detected_path,
-            clock,
-            attribution,
-        );
-    }
-
-    if let CacheLoad::Corrupt(err) = cache {
-        return make_degraded(ProviderId::ClaudePro, detected_path, err);
+    if let Some(cached) = resolve_cache_fallback(
+        ProviderId::ClaudePro,
+        cache,
+        detected_path.as_deref(),
+        clock,
+        attribution,
+    ) {
+        return cached;
     }
 
     if claude_exists {

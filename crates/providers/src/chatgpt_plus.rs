@@ -1,6 +1,6 @@
 use crate::cache::{
-    CacheLoad, elapsed_from_reset, find_cached_entry, join_path, make_degraded, make_unconfigured,
-    parse_rfc3339_unix, snapshot_from_cache, static_label,
+    CacheLoad, elapsed_from_reset, join_path, make_degraded, make_unconfigured, parse_rfc3339_unix,
+    resolve_cache_fallback, static_label,
 };
 use pace_core::{
     AttributionSummary, Clock, FileSystem, FsError, NonEmptyLabel, ProviderId, ProviderSnapshot,
@@ -368,14 +368,14 @@ pub fn probe_with_cache(
         }
     }
 
-    if let CacheLoad::Loaded(file) = cache
-        && let Some(entry) = find_cached_entry(file, ProviderId::ChatGptPlus)
-    {
-        return snapshot_from_cache(ProviderId::ChatGptPlus, entry, detected_path, clock, None);
-    }
-
-    if let CacheLoad::Corrupt(err) = cache {
-        return make_degraded(ProviderId::ChatGptPlus, detected_path, err);
+    if let Some(cached) = resolve_cache_fallback(
+        ProviderId::ChatGptPlus,
+        cache,
+        detected_path.as_deref(),
+        clock,
+        None,
+    ) {
+        return cached;
     }
 
     if detected_path.is_some() {
