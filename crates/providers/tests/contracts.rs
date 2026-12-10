@@ -40,6 +40,12 @@ struct InMemoryFs {
     files: BTreeMap<String, (u64, String)>,
 }
 
+impl InMemoryFs {
+    fn normalize(path: &str) -> String {
+        path.replace('\\', "/")
+    }
+}
+
 impl FileSystem for InMemoryFs {
     fn home_dir(&self) -> Option<&str> {
         Some(&self.home)
@@ -58,23 +64,27 @@ impl FileSystem for InMemoryFs {
     }
 
     fn exists(&self, path: &str) -> bool {
-        self.dirs.contains_key(path) || self.files.contains_key(path)
+        let key = Self::normalize(path);
+        self.dirs.contains_key(&key) || self.files.contains_key(&key)
     }
 
     fn is_dir(&self, path: &str) -> bool {
-        self.dirs.contains_key(path)
+        let key = Self::normalize(path);
+        self.dirs.contains_key(&key)
     }
 
     fn mtime_unix_secs(&self, path: &str) -> Result<u64, FsError> {
+        let key = Self::normalize(path);
         self.files
-            .get(path)
+            .get(&key)
             .map(|(m, _)| *m)
             .ok_or_else(|| FsError::NotFound(path.to_owned()))
     }
 
     fn read_to_string(&self, path: &str) -> Result<String, FsError> {
+        let key = Self::normalize(path);
         self.files
-            .get(path)
+            .get(&key)
             .map(|(_, s)| s.clone())
             .ok_or_else(|| FsError::NotFound(path.to_owned()))
     }
@@ -84,8 +94,9 @@ impl FileSystem for InMemoryFs {
     }
 
     fn list_dir(&self, dir_path: &str) -> Result<Vec<String>, FsError> {
+        let key = Self::normalize(dir_path);
         self.dirs
-            .get(dir_path)
+            .get(&key)
             .cloned()
             .ok_or_else(|| FsError::NotFound(dir_path.to_owned()))
     }

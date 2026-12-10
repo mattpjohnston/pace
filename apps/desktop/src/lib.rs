@@ -165,13 +165,13 @@ fn toggle_popover(app: &tauri::AppHandle) {
 }
 
 fn refresh_async(app: tauri::AppHandle) {
-    let _ = tauri::async_runtime::spawn(async move {
+    drop(tauri::async_runtime::spawn(async move {
         if let Ok(snapshot) =
             tauri::async_runtime::spawn_blocking(pace_providers::probe_local_system).await
         {
             apply_tray_snapshot(&app, &snapshot);
         }
-    });
+    }));
 }
 
 /// Boots the Tauri v2 system tray and popover shell.
@@ -225,7 +225,7 @@ pub fn run() {
                 let win_handle = win.clone();
                 let app_handle = app.handle().clone();
                 win.on_window_event(move |event| {
-                    if let WindowEvent::Focused(false) = event {
+                    if matches!(event, WindowEvent::Focused(false)) {
                         app_handle.state::<TrayDebounce>().mark_blurred();
                         let _ = win_handle.hide();
                     }
