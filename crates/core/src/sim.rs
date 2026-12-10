@@ -629,14 +629,17 @@ mod tests {
             Ok((1, 0))
         );
 
-        for bad_overrun in [f64::NAN, 1.0, 100.0] {
+        for bad_overrun in [f64::INFINITY, 1.0, 100.0] {
             let mut bad_win = valid_hot.clone();
             bad_win.pace = PaceStatus::BurningHot {
                 overrun_ratio: bad_overrun,
                 projected_exhaustion_secs: 0,
             };
             let bad_dash = make_dash(bad_win, None)?;
-            assert!(verify_snapshot_invariants(1, 0, &bad_dash).is_err());
+            assert!(matches!(
+                verify_snapshot_invariants(1, 0, &bad_dash),
+                Err(err) if err.reason.contains("invalid overrun_ratio")
+            ));
         }
 
         let mut bad_eta = valid_hot;
@@ -646,7 +649,10 @@ mod tests {
             projected_exhaustion_secs: 5,
         };
         let bad_eta_dash = make_dash(bad_eta, None)?;
-        assert!(verify_snapshot_invariants(1, 0, &bad_eta_dash).is_err());
+        assert!(matches!(
+            verify_snapshot_invariants(1, 0, &bad_eta_dash),
+            Err(err) if err.reason.contains("projected_exhaustion_secs")
+        ));
         Ok(())
     }
 }
