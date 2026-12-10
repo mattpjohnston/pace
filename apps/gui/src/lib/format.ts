@@ -17,17 +17,27 @@ export function formatDurationCompact(totalSecs: number): string {
   return `${mins}m`;
 }
 
-export function formatWindowLabel(kind: WindowKind): string {
-  switch (kind) {
-    case "rolling_5h":
-      return "5h";
-    case "weekly_7d":
-      return "7d";
-    case "monthly":
-      return "30d";
-    case "daily_api":
-      return "Day";
+export function formatDurationOpt(totalSecs: number | null): string {
+  if (totalSecs === null) {
+    return "—";
   }
+  return formatDurationCompact(totalSecs);
+}
+
+export function formatWindowLabel(kind: WindowKind, poolLabel: string | null): string {
+  const base = (() => {
+    switch (kind) {
+      case "rolling_5h":
+        return "5h";
+      case "weekly_7d":
+        return "7d";
+      case "monthly":
+        return "30d";
+      case "daily_api":
+        return "Day";
+    }
+  })();
+  return poolLabel ? `${base}·${poolLabel}` : base;
 }
 
 export function formatPaceVerdict(pace: PaceStatus): string {
@@ -39,6 +49,17 @@ export function formatPaceVerdict(pace: PaceStatus): string {
     case "exhausted":
       return "exhausted";
     case "unknown":
-      return "unknown";
+      return "pace ?";
   }
+}
+
+export function formatFreshness(capturedAtUnix: number, nowUnix: number): string {
+  const age = Math.max(0, nowUnix - capturedAtUnix);
+  if (age < 15) {
+    return "now";
+  }
+  if (age < 60) {
+    return `${age}s ago`;
+  }
+  return `${formatDurationCompact(age)} ago`;
 }

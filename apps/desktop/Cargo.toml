@@ -14,9 +14,13 @@ unsafe_code = "forbid"
 dead_code = "deny"
 
 [lints.clippy]
+pedantic = { level = "deny", priority = -1 }
+nursery = { level = "deny", priority = -1 }
 unwrap_used = "deny"
 expect_used = "deny"
 panic = "deny"
+todo = "deny"
+module_name_repetitions = "allow"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -25,6 +29,6 @@ tauri-build = { version = "2", features = [] }
 pace-core = { path = "../../crates/core" }
 pace-providers = { path = "../../crates/providers" }
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+serde_json = { version = "1.0" }
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-positioner = { version = "2", features = ["tray-icon"] }

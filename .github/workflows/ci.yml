@@ -53,6 +53,44 @@ jobs:
       - name: Run Playwright GUI E2E
         run: pnpm --dir apps/gui e2e
 
+  cross-os-tests:
+    name: Workspace Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust 1.100.1
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: "12.28.0"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: pnpm
+          cache-dependency-path: apps/gui/pnpm-lock.yaml
+
+      - name: Run Rust workspace tests & clippy
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+
+      - name: Check GUI build & tests
+        run: |
+          pnpm --dir apps/gui install --frozen-lockfile
+          pnpm --dir apps/gui check
+
   desktop-matrix:
     name: Tauri v2 Desktop (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -96,10 +134,10 @@ jobs:
           pnpm --dir apps/gui install --frozen-lockfile
           pnpm --dir apps/gui build
 
-      - name: Check & lint Tauri v2 desktop crate
+      - name: Check & clippy Tauri v2 desktop crate
         run: |
           cargo check --manifest-path apps/desktop/Cargo.toml
-          cargo clippy --manifest-path apps/desktop/Cargo.toml -- -D warnings
+          cargo clippy --manifest-path apps/desktop/Cargo.toml --all-targets -- -D warnings
 
   supply-chain:
     name: Supply Chain Audit
@@ -107,6 +145,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: EmbarkStudios/cargo-deny-action@v2
+      - name: Audit apps/desktop lockfile
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          manifest-path: apps/desktop/Cargo.toml
 
   mutants:
     name: Mutation Testing (pace-core)

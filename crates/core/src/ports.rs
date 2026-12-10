@@ -17,24 +17,79 @@ pub enum FsError {
     },
 }
 
+/// Captured stdout/stderr and exit code from a bounded-timeout external CLI invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandOutput {
+    /// Process exit status (`0` on success).
+    pub exit_code: i32,
+    /// Captured UTF-8 stdout.
+    pub stdout: String,
+    /// Captured UTF-8 stderr.
+    pub stderr: String,
+}
+
+/// Errors produced when executing a bounded external CLI probe.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum CommandError {
+    /// Command binary was not found on `$PATH`.
+    #[error("command not found: {0}")]
+    NotFound(String),
+    /// Command exceeded its timeout budget and was terminated.
+    #[error("command `{program}` timed out after {timeout_ms}ms")]
+    TimedOut {
+        /// Binary name.
+        program: String,
+        /// Timeout ceiling in milliseconds.
+        timeout_ms: u64,
+    },
+    /// Command failed to spawn or capture output.
+    #[error("command `{program}` failed: {reason}")]
+    ExecutionFailed {
+        /// Binary name.
+        program: String,
+        /// Sanitized reason.
+        reason: String,
+    },
+}
+
 /// Pure clock boundary allowing deterministic simulation and testing.
 pub trait Clock: Send + Sync {
     /// Current UNIX timestamp in whole seconds.
     fn now_unix_secs(&self) -> u64;
 }
 
-/// Pure filesystem boundary isolating `pace-core` and provider parsers from `std::fs`.
+/// Pure filesystem boundary isolating `pace-core` and provider parsers from OS IO.
 pub trait FileSystem: Send + Sync {
     /// Returns the user's home directory path (e.g. `/home/matt`) without reading secrets.
     fn home_dir(&self) -> Option<&str>;
+    /// Returns the resolved XDG/platform cache root (e.g. `~/.cache` or `$XDG_CACHE_HOME`).
+    fn cache_dir(&self) -> Option<String>;
+    /// Returns the resolved XDG/platform config root (e.g. `~/.config` or `$XDG_CONFIG_HOME`).
+    fn config_dir(&self) -> Option<String>;
+    /// Returns the resolved XDG/platform data root (e.g. `~/.local/share` or `$XDG_DATA_HOME`).
+    fn data_dir(&self) -> Option<String>;
     /// Returns true when the path exists on disk (file or directory).
     fn exists(&self, path: &str) -> bool;
+    /// Returns true when `path` is an existing directory.
+    fn is_dir(&self, path: &str) -> bool;
+    /// Returns file modification time in whole UNIX seconds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FsError`] if metadata cannot be read.
+    fn mtime_unix_secs(&self, path: &str) -> Result<u64, FsError>;
     /// Reads a UTF-8 file at `path`.
     ///
     /// # Errors
     ///
     /// Returns [`FsError`] if the path is missing or unreadable.
     fn read_to_string(&self, path: &str) -> Result<String, FsError>;
+    /// Reads up to `max_bytes` from the end of `path`, discarding any partial leading line.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FsError`] if the path is missing or unreadable.
+    fn read_tail(&self, path: &str, max_bytes: usize) -> Result<String, FsError>;
     /// Lists child entry names (filenames only) under `dir_path`.
     ///
     /// # Errors
@@ -43,10 +98,30 @@ pub trait FileSystem: Send + Sync {
     fn list_dir(&self, dir_path: &str) -> Result<Vec<String>, FsError>;
 }
 
+/// Pure command-execution boundary isolating CLI calls (e.g. `agy usage --json`) for tests.
+pub trait CommandRunner: Send + Sync {
+    /// Executes `program` with `args` under a strict `timeout_ms` deadline.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CommandError`] if the binary is absent, fails to spawn, or exceeds `timeout_ms`.
+    fn run(
+        &self,
+        program: &str,
+        args: &[&str],
+        timeout_ms: u64,
+    ) -> Result<CommandOutput, CommandError>;
+}
+
 /// Provider telemetry adapter contract implemented by each Tier-1 provider in `pace-providers`.
 pub trait ProviderAdapter: Send + Sync {
     /// Canonical provider identifier.
     fn id(&self) -> ProviderId;
-    /// Probes local state/snapshots using injected `fs` and `clock` without touching secrets.
-    fn probe(&self, fs: &dyn FileSystem, clock: &dyn Clock) -> ProviderSnapshot;
+    /// Probes local state/CLI sources using injected ports without touching credentials.
+    fn probe(
+        &self,
+        fs: &dyn FileSystem,
+        cmd: &dyn CommandRunner,
+        clock: &dyn Clock,
+    ) -> ProviderSnapshot;
 }

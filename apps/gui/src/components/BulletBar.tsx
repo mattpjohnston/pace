@@ -1,5 +1,6 @@
+import { Show } from "solid-js";
 import type { QuotaWindow } from "../generated";
-import { formatPaceVerdict, formatWindowLabel } from "../lib/format";
+import { formatDurationOpt, formatPaceVerdict, formatWindowLabel } from "../lib/format";
 
 export interface BulletBarProps {
   providerName: string;
@@ -7,16 +8,26 @@ export interface BulletBarProps {
 }
 
 export function BulletBar(props: BulletBarProps) {
-  const usedPct = () =>
-    Math.round(Math.min(Math.max(props.window.used, 0), 1) * 100);
-  const elapsedPct = () => Math.min(Math.max(props.window.elapsed, 0), 1) * 100;
-  const label = () => formatWindowLabel(props.window.kind);
-  const verdict = () => {
+  const usedPct = () => {
+    if (props.window.used >= 1.0) return 100;
+    return Math.min(99, Math.round(Math.max(props.window.used, 0) * 100));
+  };
+  const elapsedPct = () => {
+    const e = props.window.elapsed;
+    if (e === null) return null;
+    return Math.min(Math.max(e, 0), 1) * 100;
+  };
+  const label = () => formatWindowLabel(props.window.kind, props.window.pool_label);
+  const resetText = () => formatDurationOpt(props.window.resets_in_secs);
+  const paceVerdict = () => formatPaceVerdict(props.window.pace);
+
+  const verdictDisplay = () => {
     const w = props.window;
+    const base = paceVerdict();
     if (w.cost_usd !== null && w.budget_usd !== null) {
-      return `$${w.cost_usd.toFixed(2)}/$${w.budget_usd.toFixed(0)}`;
+      return `$${w.cost_usd.toFixed(2)}/$${w.budget_usd.toFixed(0)} · ${base}`;
     }
-    return formatPaceVerdict(w.pace);
+    return base;
   };
 
   const isHot = () => props.window.pace.kind === "burning_hot";
@@ -35,8 +46,8 @@ export function BulletBar(props: BulletBarProps) {
   };
 
   return (
-    <div class="grid grid-cols-[2.25rem_1fr_2.6rem_6.75rem] items-center gap-2 py-0.5 text-xs">
-      <span class="tabular-nums" style={{ color: "var(--muted)" }}>
+    <div class="grid grid-cols-[3.5rem_1fr_5.2rem_auto] items-center gap-2 py-0.5 text-xs">
+      <span class="tabular-nums truncate" style={{ color: "var(--muted)" }}>
         {label()}
       </span>
 
@@ -46,7 +57,7 @@ export function BulletBar(props: BulletBarProps) {
         aria-valuemin={0}
         aria-valuemax={100}
         aria-valuenow={usedPct()}
-        aria-valuetext={`${usedPct()}% used, ${verdict()}`}
+        aria-valuetext={`${usedPct()}% used, resets ${resetText()}, ${verdictDisplay()}`}
         class="pace-meter-track relative h-2.5 w-full rounded-xs"
         style={{ "background-color": "var(--bar-track)" }}
       >
@@ -57,26 +68,28 @@ export function BulletBar(props: BulletBarProps) {
             "background-color": fillColor(),
           }}
         />
-        <div
-          aria-hidden="true"
-          title={`Time elapsed: ${Math.round(elapsedPct())}%`}
-          class="absolute -top-0.5 -bottom-0.5 w-0.5 -translate-x-1/2"
-          style={{
-            left: `${elapsedPct()}%`,
-            "background-color": "var(--ink)",
-          }}
-        />
+        <Show when={elapsedPct()}>
+          {(pct) => (
+            <div
+              aria-hidden="true"
+              title={`Time elapsed: ${Math.round(pct())}%`}
+              class="absolute -top-0.5 -bottom-0.5 w-0.5 -translate-x-1/2"
+              style={{
+                left: `${pct()}%`,
+                "background-color": "var(--ink)",
+              }}
+            />
+          )}
+        </Show>
       </div>
 
-      <span
-        class="tabular-nums text-right font-medium"
-        style={{ color: "var(--ink)" }}
-      >
-        {usedPct()}%
+      <span class="tabular-nums text-right" style={{ color: "var(--ink)" }}>
+        <span class="font-medium">{usedPct()}%</span>{" "}
+        <span style={{ color: "var(--muted)" }}>· {resetText()}</span>
       </span>
 
       <span
-        class="tabular-nums flex items-center justify-end gap-1 truncate text-right font-medium"
+        class="tabular-nums flex items-center justify-end gap-1 whitespace-nowrap text-right font-medium"
         style={{ color: verdictColor() }}
       >
         {isHot() && (
@@ -89,7 +102,7 @@ export function BulletBar(props: BulletBarProps) {
             ×
           </span>
         )}
-        <span>{verdict()}</span>
+        <span>{verdictDisplay()}</span>
       </span>
     </div>
   );

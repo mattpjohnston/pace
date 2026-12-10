@@ -1,6 +1,11 @@
-use pace_core::{Clock, FileSystem, FsError};
-use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+use pace_core::{Clock, CommandError, CommandOutput, CommandRunner, FileSystem, FsError};
+use std::env;
+use std::fs::{self, File};
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Wall-clock boundary backed by `std::time::SystemTime`.
 #[derive(Debug, Default, Clone, Copy)]
@@ -14,32 +19,67 @@ impl Clock for SystemClock {
     }
 }
 
-/// Real local filesystem boundary scoped to an explicit home or fixture directory.
+/// Real local filesystem boundary scoped to an explicit home and XDG directories.
 #[derive(Debug, Clone)]
 pub struct RealFileSystem {
     home: Option<String>,
+    xdg_cache: Option<String>,
+    xdg_config: Option<String>,
+    xdg_data: Option<String>,
 }
 
 impl RealFileSystem {
-    /// Reads `HOME` (or `USERPROFILE` on Windows) once at boundary initialization.
+    /// Reads `HOME`/`USERPROFILE` and XDG environment variables once at boundary initialization.
     #[must_use]
     pub fn from_env() -> Self {
-        let home = std::env::var("HOME")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .or_else(|| {
-                std::env::var("USERPROFILE")
-                    .ok()
-                    .filter(|v| !v.trim().is_empty())
-            });
-        Self { home }
+        let non_empty_env = |key: &str| {
+            env::var(key)
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        };
+        let home = non_empty_env("HOME").or_else(|| non_empty_env("USERPROFILE"));
+        Self {
+            home,
+            xdg_cache: non_empty_env("XDG_CACHE_HOME"),
+            xdg_config: non_empty_env("XDG_CONFIG_HOME"),
+            xdg_data: non_empty_env("XDG_DATA_HOME"),
+        }
     }
 
-    /// Creates a filesystem handle rooted at a specific directory (used for `--fixture-dir` and tests).
+    /// Creates a filesystem handle rooted at a specific directory (for `--fixture-dir` and tests).
     #[must_use]
     pub fn with_home(home_dir: impl Into<String>) -> Self {
+        let home = home_dir.into();
+        let cache = PathBuf::from(&home)
+            .join(".cache")
+            .to_string_lossy()
+            .into_owned();
+        let config = PathBuf::from(&home)
+            .join(".config")
+            .to_string_lossy()
+            .into_owned();
+        let data = PathBuf::from(&home)
+            .join(".local")
+            .join("share")
+            .to_string_lossy()
+            .into_owned();
         Self {
-            home: Some(home_dir.into()),
+            home: Some(home),
+            xdg_cache: Some(cache),
+            xdg_config: Some(config),
+            xdg_data: Some(data),
+        }
+    }
+}
+
+fn map_io_err(path: &str, err: &std::io::Error) -> FsError {
+    if err.kind() == ErrorKind::NotFound {
+        FsError::NotFound(path.to_owned())
+    } else {
+        FsError::ReadFailed {
+            path: path.to_owned(),
+            reason: err.kind().to_string(),
         }
     }
 }
@@ -49,30 +89,79 @@ impl FileSystem for RealFileSystem {
         self.home.as_deref()
     }
 
-    fn exists(&self, path: &str) -> bool {
-        PathBuf::from(path).exists()
-    }
-
-    fn read_to_string(&self, path: &str) -> Result<String, FsError> {
-        let pb = PathBuf::from(path);
-        if !pb.exists() {
-            return Err(FsError::NotFound(path.to_owned()));
-        }
-        std::fs::read_to_string(&pb).map_err(|err| FsError::ReadFailed {
-            path: path.to_owned(),
-            reason: err.kind().to_string(),
+    fn cache_dir(&self) -> Option<String> {
+        self.xdg_cache.clone().or_else(|| {
+            self.home
+                .as_deref()
+                .map(|h| Path::new(h).join(".cache").to_string_lossy().into_owned())
         })
     }
 
-    fn list_dir(&self, dir_path: &str) -> Result<Vec<String>, FsError> {
-        let pb = PathBuf::from(dir_path);
-        if !pb.exists() {
-            return Err(FsError::NotFound(dir_path.to_owned()));
+    fn config_dir(&self) -> Option<String> {
+        self.xdg_config.clone().or_else(|| {
+            self.home
+                .as_deref()
+                .map(|h| Path::new(h).join(".config").to_string_lossy().into_owned())
+        })
+    }
+
+    fn data_dir(&self) -> Option<String> {
+        self.xdg_data.clone().or_else(|| {
+            self.home.as_deref().map(|h| {
+                Path::new(h)
+                    .join(".local")
+                    .join("share")
+                    .to_string_lossy()
+                    .into_owned()
+            })
+        })
+    }
+
+    fn exists(&self, path: &str) -> bool {
+        fs::metadata(path).is_ok()
+    }
+
+    fn is_dir(&self, path: &str) -> bool {
+        fs::metadata(path).is_ok_and(|meta| meta.is_dir())
+    }
+
+    fn mtime_unix_secs(&self, path: &str) -> Result<u64, FsError> {
+        let meta = fs::metadata(path).map_err(|err| map_io_err(path, &err))?;
+        let modified = meta.modified().map_err(|err| map_io_err(path, &err))?;
+        let secs = modified
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        Ok(secs)
+    }
+
+    fn read_to_string(&self, path: &str) -> Result<String, FsError> {
+        fs::read_to_string(path).map_err(|err| map_io_err(path, &err))
+    }
+
+    fn read_tail(&self, path: &str, max_bytes: usize) -> Result<String, FsError> {
+        let mut file = File::open(path).map_err(|err| map_io_err(path, &err))?;
+        let total_len = file.metadata().map_err(|err| map_io_err(path, &err))?.len();
+        let max_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+        let start = total_len.saturating_sub(max_u64);
+        if start > 0 {
+            file.seek(SeekFrom::Start(start))
+                .map_err(|err| map_io_err(path, &err))?;
         }
-        let entries = std::fs::read_dir(&pb).map_err(|err| FsError::ReadFailed {
-            path: dir_path.to_owned(),
-            reason: err.kind().to_string(),
-        })?;
+        let mut buf = Vec::new();
+        file.read_to_end(&mut buf)
+            .map_err(|err| map_io_err(path, &err))?;
+        let text = String::from_utf8_lossy(&buf);
+        if start > 0 {
+            if let Some((_, rest)) = text.split_once('\n') {
+                return Ok(rest.to_owned());
+            }
+            return Ok(String::new());
+        }
+        Ok(text.into_owned())
+    }
+
+    fn list_dir(&self, dir_path: &str) -> Result<Vec<String>, FsError> {
+        let entries = fs::read_dir(dir_path).map_err(|err| map_io_err(dir_path, &err))?;
         let mut names = Vec::new();
         for entry in entries.flatten() {
             if let Some(name) = entry.file_name().to_str() {
@@ -81,5 +170,102 @@ impl FileSystem for RealFileSystem {
         }
         names.sort();
         Ok(names)
+    }
+}
+
+/// Real OS subprocess runner enforcing a strict wall-clock deadline per CLI call.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RealCommandRunner;
+
+impl CommandRunner for RealCommandRunner {
+    fn run(
+        &self,
+        program: &str,
+        args: &[&str],
+        timeout_ms: u64,
+    ) -> Result<CommandOutput, CommandError> {
+        let mut child = Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|err| {
+                if err.kind() == ErrorKind::NotFound {
+                    CommandError::NotFound(program.to_owned())
+                } else {
+                    CommandError::ExecutionFailed {
+                        program: program.to_owned(),
+                        reason: err.kind().to_string(),
+                    }
+                }
+            })?;
+
+        let mut out_pipe = child.stdout.take();
+        let mut err_pipe = child.stderr.take();
+
+        let out_handle = thread::spawn(move || -> Vec<u8> {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = out_pipe.take() {
+                let _ = pipe.read_to_end(&mut buf);
+            }
+            buf
+        });
+        let err_handle = thread::spawn(move || -> Vec<u8> {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = err_pipe.take() {
+                let _ = pipe.read_to_end(&mut buf);
+            }
+            buf
+        });
+
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(50));
+        let exit_status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Ok(status),
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break Err(CommandError::TimedOut {
+                            program: program.to_owned(),
+                            timeout_ms,
+                        });
+                    }
+                    thread::sleep(Duration::from_millis(15));
+                }
+                Err(err) => {
+                    break Err(CommandError::ExecutionFailed {
+                        program: program.to_owned(),
+                        reason: err.kind().to_string(),
+                    });
+                }
+            }
+        };
+
+        let status = exit_status?;
+        let stdout_bytes = out_handle.join().unwrap_or_default();
+        let stderr_bytes = err_handle.join().unwrap_or_default();
+
+        Ok(CommandOutput {
+            exit_code: status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
+            stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
+        })
+    }
+}
+
+/// Deterministic no-op command runner used for offline `--fixture-dir` runs.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NullCommandRunner;
+
+impl CommandRunner for NullCommandRunner {
+    fn run(
+        &self,
+        program: &str,
+        _args: &[&str],
+        _timeout_ms: u64,
+    ) -> Result<CommandOutput, CommandError> {
+        Err(CommandError::NotFound(program.to_owned()))
     }
 }

@@ -8,19 +8,19 @@ use ratatui::{
 
 /// Stephen Few Bullet Graph rendered directly to terminal cells.
 ///
-/// Displays `used` progress overlaid with a perpendicular vertical `elapsed` pace marker (`│`).
-/// Color is reserved strictly for exceptions (`BurningHot` / `Exhausted`).
+/// Displays `used` progress overlaid with a perpendicular vertical `elapsed` pace marker (`│`)
+/// when elapsed time is known. Color is reserved strictly for exceptions (`BurningHot` / `Exhausted`).
 #[derive(Debug, Clone, Copy)]
 pub struct BulletGraph {
     used: Ratio,
-    elapsed: Ratio,
+    elapsed: Option<Ratio>,
     pace: PaceStatus,
 }
 
 impl BulletGraph {
     /// Constructs a new bullet graph widget.
     #[must_use]
-    pub const fn new(used: Ratio, elapsed: Ratio, pace: PaceStatus) -> Self {
+    pub const fn new(used: Ratio, elapsed: Option<Ratio>, pace: PaceStatus) -> Self {
         Self {
             used,
             elapsed,
@@ -49,17 +49,6 @@ fn ratio_to_col(ratio: Ratio, width: u16) -> u16 {
         .unwrap_or(0)
 }
 
-fn ratio_to_fill_cols(ratio: Ratio, width: u16) -> u16 {
-    if ratio.get() <= 0.0 || width == 0 {
-        return 0;
-    }
-    let scaled = (ratio.get() * f64::from(width)).round();
-    (0_u16..=width)
-        .rfind(|&cols| scaled >= f64::from(cols))
-        .unwrap_or(0)
-        .max(1)
-}
-
 impl Widget for BulletGraph {
     fn render(self, area: Rect, buf: &mut Buffer) {
         if area.width == 0 || area.height == 0 {
@@ -67,25 +56,31 @@ impl Widget for BulletGraph {
         }
 
         let y = area.y;
-        let fill_cols = ratio_to_fill_cols(self.used, area.width);
-        let tick_col = ratio_to_col(self.elapsed, area.width);
         let active_color = self.fill_color();
+        let tick_col = self.elapsed.map(|e| ratio_to_col(e, area.width));
+
+        // Unify fill and tick scales so `used <= elapsed` never draws filled blocks past `│`.
+        let fill_cols = if self.used.get() <= 0.0 {
+            0
+        } else if self.used.get() >= 1.0 {
+            area.width
+        } else {
+            let raw_col = ratio_to_col(self.used, area.width).max(1);
+            match (self.elapsed, tick_col) {
+                (Some(e), Some(t)) if self.used <= e => raw_col.min(t),
+                (Some(_), Some(t)) => raw_col.max(t.saturating_add(1)).min(area.width),
+                _ => raw_col,
+            }
+        };
 
         for offset in 0..area.width {
             let x = area.x + offset;
             if let Some(cell) = buf.cell_mut((x, y)) {
-                if offset == tick_col {
+                if tick_col == Some(offset) {
                     cell.set_symbol("│");
-                    let tick_style = if offset < fill_cols {
-                        Style::default()
-                            .fg(Color::White)
-                            .bg(active_color)
-                            .add_modifier(Modifier::BOLD)
-                    } else {
-                        Style::default()
-                            .fg(Color::White)
-                            .add_modifier(Modifier::BOLD)
-                    };
+                    let tick_style = Style::default()
+                        .fg(Color::Reset)
+                        .add_modifier(Modifier::BOLD);
                     cell.set_style(tick_style);
                 } else if offset < fill_cols {
                     cell.set_symbol("█");

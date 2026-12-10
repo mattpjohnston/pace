@@ -1,6 +1,6 @@
 use pace_core::{
     AttributionSummary, NonEmptyLabel, ProviderId, ProviderSnapshot, ProviderState, Ratio,
-    SourceHealth, WindowDuration, WindowKind, build_dashboard, pacing::make_quota_window,
+    SourceHealth, UsdAmount, WindowDuration, WindowKind, build_dashboard, make_quota_window,
 };
 use pace_tui::{TuiState, UiMode, render_dashboard};
 use ratatui::{Terminal, backend::TestBackend};
@@ -12,6 +12,10 @@ fn label(s: &str) -> NonEmptyLabel {
 
 fn ratio(v: f64) -> Ratio {
     Ratio::clamped(v).unwrap_or(Ratio::ZERO)
+}
+
+fn usd(v: f64) -> UsdAmount {
+    UsdAmount::new(v).unwrap_or(UsdAmount::ZERO)
 }
 
 fn sample_snapshot() -> pace_core::DashboardSnapshot {
@@ -27,17 +31,21 @@ fn sample_snapshot() -> pace_core::DashboardSnapshot {
                 windows: vec![
                     make_quota_window(
                         WindowKind::Rolling5h,
+                        None,
                         ratio(0.72),
-                        ratio(0.40),
+                        Some(ratio(0.40)),
                         WindowDuration::ROLLING_5H,
+                        Some(1_765_000_000),
                         None,
                         None,
                     ),
                     make_quota_window(
                         WindowKind::Weekly7d,
+                        None,
                         ratio(0.39),
-                        ratio(0.50),
+                        Some(ratio(0.50)),
                         WindowDuration::WEEKLY_7D,
+                        Some(1_765_000_000),
                         None,
                         None,
                     ),
@@ -54,15 +62,17 @@ fn sample_snapshot() -> pace_core::DashboardSnapshot {
             id: ProviderId::GoogleUltra,
             display_name: label("Google Ultra"),
             short_code: label("Gemini"),
-            source_health: SourceHealth::SnapshotCache,
+            source_health: SourceHealth::LiveLocal,
             detected_path: Some("/home/demo/.gemini".to_owned()),
             state: ProviderState::Active {
                 plan_label: label("Google AI Ultra"),
                 windows: vec![make_quota_window(
                     WindowKind::Rolling5h,
+                    Some(label("Gem")),
                     ratio(0.34),
-                    ratio(0.60),
+                    Some(ratio(0.60)),
                     WindowDuration::ROLLING_5H,
+                    Some(1_765_000_000),
                     None,
                     None,
                 )],
@@ -84,11 +94,13 @@ fn sample_snapshot() -> pace_core::DashboardSnapshot {
                 plan_label: label("OpenCode Go"),
                 windows: vec![make_quota_window(
                     WindowKind::Monthly,
+                    None,
                     ratio(0.42),
-                    ratio(0.50),
+                    Some(ratio(0.50)),
                     WindowDuration::MONTHLY_30D,
-                    Some(4.20),
-                    Some(10.0),
+                    Some(1_765_000_000),
+                    Some(usd(4.20)),
+                    Some(usd(10.0)),
                 )],
                 sparkline: vec![15, 22, 30, 42],
                 top_attribution: None,
@@ -101,7 +113,7 @@ fn sample_snapshot() -> pace_core::DashboardSnapshot {
             source_health: SourceHealth::DetectedNoApi,
             detected_path: Some("/home/demo/.grok".to_owned()),
             state: ProviderState::Unconfigured {
-                hint: label("Sync via ~/.cache/pace/usage.json"),
+                hint: label("Run `grok login` or add grok_ultra to usage.json"),
             },
         },
     ];
@@ -131,8 +143,9 @@ fn compact_hud_snapshot_matches_golden_layout() -> Result<(), Box<dyn Error>> {
     let state = TuiState {
         mode: UiMode::CompactHud,
         selected: 0,
+        scroll_offset: 0,
     };
-    let backend = TestBackend::new(84, 18);
+    let backend = TestBackend::new(92, 18);
     let mut terminal = Terminal::new(backend)?;
     terminal.draw(|frame| render_dashboard(frame, &snapshot, &state))?;
     insta::assert_snapshot!("compact_hud", buffer_to_string(&terminal));
@@ -145,8 +158,9 @@ fn inspector_snapshot_matches_golden_layout() -> Result<(), Box<dyn Error>> {
     let state = TuiState {
         mode: UiMode::Inspector,
         selected: 0,
+        scroll_offset: 0,
     };
-    let backend = TestBackend::new(92, 24);
+    let backend = TestBackend::new(98, 24);
     let mut terminal = Terminal::new(backend)?;
     terminal.draw(|frame| render_dashboard(frame, &snapshot, &state))?;
     insta::assert_snapshot!("inspector", buffer_to_string(&terminal));

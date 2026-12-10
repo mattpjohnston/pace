@@ -7,5 +7,8 @@ pub mod grok_ultra;
 pub mod opencode_go;
 pub mod registry;
 
-pub use fs_adapter::{RealFileSystem, SystemClock};
-pub use registry::{probe_all, probe_fixture_dir, probe_local_system};
+pub use fs_adapter::{NullCommandRunner, RealCommandRunner, RealFileSystem, SystemClock};
+pub use registry::{
+    probe_all, probe_fixture_dir, probe_fixture_with_cmd, probe_local_system,
+    probe_local_system_cached,
+};

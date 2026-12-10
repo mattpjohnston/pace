@@ -1,2 +1,3 @@
-{"timestamp":"2025-12-06T02:10:00Z","message":{"model":"claude-sonnet-4-6","usage":{"input_tokens":12000,"output_tokens":3400,"cache_read_input_tokens":98000,"cache_creation_input_tokens":4500}}}
-{"timestamp":"2025-12-06T02:45:00Z","message":{"model":"claude-sonnet-4-6","usage":{"input_tokens":8500,"output_tokens":2100,"cache_read_input_tokens":72000,"cache_creation_input_tokens":1200}}}
+{"timestamp":"2025-12-06T02:10:00Z","cwd":"/home/demo/repos/pace","message":{"id":"msg_01","model":"claude-sonnet-4-6","usage":{"input_tokens":6000,"output_tokens":1000,"cache_read_input_tokens":50000,"cache_creation_input_tokens":2000}}}
+{"timestamp":"2025-12-06T02:10:05Z","cwd":"/home/demo/repos/pace","message":{"id":"msg_01","model":"claude-sonnet-4-6","usage":{"input_tokens":12000,"output_tokens":3400,"cache_read_input_tokens":98000,"cache_creation_input_tokens":4500}}}
+{"timestamp":"2025-12-06T02:45:00Z","cwd":"/home/demo/repos/pace","message":{"id":"msg_02","model":"claude-sonnet-4-6","usage":{"input_tokens":8500,"output_tokens":2100,"cache_read_input_tokens":72000,"cache_creation_input_tokens":1200}}}

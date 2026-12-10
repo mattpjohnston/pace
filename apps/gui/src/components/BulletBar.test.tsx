@@ -4,9 +4,10 @@ import type { QuotaWindow } from "../generated";
 import { BulletBar } from "./BulletBar";
 
 describe("BulletBar", () => {
-  test("renders accessible meter with burning hot verdict", () => {
+  test("renders accessible meter with burning hot verdict, pool label, and reset ETA", () => {
     const win: QuotaWindow = {
       kind: "rolling_5h",
+      pool_label: "Gem",
       used: 0.72,
       elapsed: 0.4,
       window_secs: 18_000,
@@ -16,21 +17,24 @@ describe("BulletBar", () => {
         overrun_ratio: 1.8,
         projected_exhaustion_secs: 2_800,
       },
+      observed_at_unix_secs: 1_765_000_000,
       cost_usd: null,
       budget_usd: null,
     };
 
-    render(() => <BulletBar providerName="Claude Pro" window={win} />);
+    render(() => <BulletBar providerName="Google Ultra" window={win} />);
 
-    const meter = screen.getByRole("meter", { name: "Claude Pro 5h quota" });
+    const meter = screen.getByRole("meter", { name: "Google Ultra 5h·Gem quota" });
     expect(meter.getAttribute("aria-valuenow")).toBe("72");
     expect(screen.getByText("72%")).toBeTruthy();
+    expect(screen.getByText("· 3h 00m")).toBeTruthy();
     expect(screen.getByText("out in ~46m")).toBeTruthy();
   });
 
-  test("renders spend ratio when cost and budget are present", () => {
+  test("renders spend ratio alongside pace verdict without dropping pace", () => {
     const win: QuotaWindow = {
       kind: "monthly",
+      pool_label: null,
       used: 0.42,
       elapsed: 0.5,
       window_secs: 2_592_000,
@@ -39,11 +43,31 @@ describe("BulletBar", () => {
         kind: "on_pace",
         headroom: 0.08,
       },
+      observed_at_unix_secs: 1_765_000_000,
       cost_usd: 4.2,
       budget_usd: 10,
     };
 
     render(() => <BulletBar providerName="OpenCode Go" window={win} />);
-    expect(screen.getByText("$4.20/$10")).toBeTruthy();
+    expect(screen.getByText("$4.20/$10 · on pace")).toBeTruthy();
+  });
+
+  test("renders unknown pace cleanly when elapsed is null", () => {
+    const win: QuotaWindow = {
+      kind: "weekly_7d",
+      pool_label: null,
+      used: 0.2,
+      elapsed: null,
+      window_secs: 604_800,
+      resets_in_secs: null,
+      pace: { kind: "unknown" },
+      observed_at_unix_secs: 1_765_000_000,
+      cost_usd: null,
+      budget_usd: null,
+    };
+
+    render(() => <BulletBar providerName="Grok Ultra" window={win} />);
+    expect(screen.getByText("pace ?")).toBeTruthy();
+    expect(screen.getByText("· —")).toBeTruthy();
   });
 });

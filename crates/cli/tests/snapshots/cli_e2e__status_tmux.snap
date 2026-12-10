@@ -2,4 +2,4 @@
 source: crates/cli/tests/cli_e2e.rs
 expression: out
 ---
-#[fg=colour214,bold]Claude 72% · 3h 00m#[default]
+#[fg=colour214,bold]Claude 72% · 3h 00m !#[default]

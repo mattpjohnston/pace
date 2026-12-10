@@ -10,4 +10,6 @@ export type * from "./ProviderState";
 export type * from "./QuotaWindow";
 export type * from "./Ratio";
 export type * from "./SourceHealth";
+export type * from "./UsdAmount";
+export type * from "./WindowDuration";
 export type * from "./WindowKind";

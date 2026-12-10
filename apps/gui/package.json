@@ -3,13 +3,12 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "packageManager": "pnpm@12.28.0",
   "scripts": {
     "dev": "vite --port 1420 --strictPort",
     "build": "vite build",
-    "lint": "oxlint src/components src/lib src/App.tsx src/index.tsx e2e",
-    "fmt": "oxfmt src/components src/lib src/App.tsx src/index.tsx src/index.css e2e",
-    "fmt:check": "oxfmt --check src/components src/lib src/App.tsx src/index.tsx src/index.css e2e",
+    "lint": "oxlint .",
+    "fmt": "oxfmt .",
+    "fmt:check": "oxfmt --check .",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "e2e": "playwright test",
@@ -31,5 +30,6 @@
     "vite": "^7.3.0",
     "vite-plugin-solid": "^2.11.10",
     "vitest": "^4.0.0"
-  }
+  },
+  "packageManager": "pnpm@12.28.0"
 }

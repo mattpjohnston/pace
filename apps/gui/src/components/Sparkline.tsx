@@ -11,10 +11,7 @@ export function Sparkline(props: SparklineProps) {
     const vals = props.samples;
     if (vals.length === 0) return "";
     if (vals.length === 1) {
-      const y =
-        height -
-        (Math.min(Math.max(vals[0] ?? 0, 0), 100) / 100) * (height - 4) -
-        2;
+      const y = height - (Math.min(Math.max(vals[0] ?? 0, 0), 100) / 100) * (height - 4) - 2;
       return `0,${y.toFixed(1)} ${width},${y.toFixed(1)}`;
     }
     return vals

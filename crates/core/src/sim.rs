@@ -2,7 +2,7 @@ use crate::domain::{
     DashboardSnapshot, DomainError, NonEmptyLabel, PaceStatus, ProviderId, ProviderSnapshot,
     ProviderState, Ratio, SourceHealth, WindowDuration, WindowKind,
 };
-use crate::pacing::{build_dashboard, make_quota_window};
+use crate::pacing::{build_dashboard, evaluate_pace, make_quota_window, select_bottleneck};
 use crate::ports::Clock;
 use rand::{RngExt, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -152,7 +152,7 @@ impl SimProviderState {
         resets
     }
 
-    fn to_snapshot(&self, tick: u64) -> Result<ProviderSnapshot, DomainError> {
+    fn to_snapshot(&self, tick: u64, now_secs: u64) -> Result<ProviderSnapshot, DomainError> {
         let display_name = NonEmptyLabel::new(self.id.display_name())?;
         let short_code = NonEmptyLabel::new(self.id.short_code())?;
 
@@ -174,9 +174,11 @@ impl SimProviderState {
             Ratio::from_parts(self.elapsed_5h_secs, WindowDuration::ROLLING_5H.as_secs())?;
         let w5 = make_quota_window(
             WindowKind::Rolling5h,
+            None,
             rolling_used,
-            rolling_elapsed,
+            Some(rolling_elapsed),
             WindowDuration::ROLLING_5H,
+            Some(now_secs),
             None,
             None,
         );
@@ -186,9 +188,11 @@ impl SimProviderState {
             Ratio::from_parts(self.elapsed_7d_secs, WindowDuration::WEEKLY_7D.as_secs())?;
         let w7 = make_quota_window(
             WindowKind::Weekly7d,
+            None,
             weekly_used,
-            weekly_elapsed,
+            Some(weekly_elapsed),
             WindowDuration::WEEKLY_7D,
+            Some(now_secs),
             None,
             None,
         );
@@ -217,6 +221,10 @@ impl SimProviderState {
     }
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "2026-12-10: unified invariant verifier checks counts, bottleneck optimality, pacing agreement, and JSON round-trip in one pass"
+)]
 fn verify_snapshot_invariants(
     seed: u64,
     tick: u64,
@@ -239,6 +247,47 @@ fn verify_snapshot_invariants(
         });
     }
 
+    let actual_active = snapshot
+        .providers
+        .iter()
+        .filter(|p| matches!(p.state, ProviderState::Active { .. }))
+        .count();
+    let actual_degraded = snapshot
+        .providers
+        .iter()
+        .filter(|p| matches!(p.state, ProviderState::Degraded { .. }))
+        .count();
+
+    if usize::from(snapshot.active_count) != actual_active {
+        return Err(SimViolation {
+            seed,
+            tick,
+            reason: format!(
+                "active_count mismatch: header={} actual={actual_active}",
+                snapshot.active_count
+            ),
+        });
+    }
+
+    if usize::from(snapshot.degraded_count) != actual_degraded {
+        return Err(SimViolation {
+            seed,
+            tick,
+            reason: format!(
+                "degraded_count mismatch: header={} actual={actual_degraded}",
+                snapshot.degraded_count
+            ),
+        });
+    }
+
+    if snapshot.bottleneck != select_bottleneck(&snapshot.providers) {
+        return Err(SimViolation {
+            seed,
+            tick,
+            reason: "bottleneck disagrees with select_bottleneck optimality".to_owned(),
+        });
+    }
+
     let mut burning_hot = 0_u64;
     let mut exhausted = 0_u64;
     let mut active_windows = 0_usize;
@@ -247,20 +296,25 @@ fn verify_snapshot_invariants(
         if let ProviderState::Active { windows, .. } = &provider.state {
             for w in windows {
                 active_windows += 1;
-                if !w.used.get().is_finite() || !w.elapsed.get().is_finite() {
-                    return Err(SimViolation {
-                        seed,
-                        tick,
-                        reason: "non-finite ratio inside QuotaWindow".to_owned(),
-                    });
+                if let Some(elapsed) = w.elapsed {
+                    let expected_pace = evaluate_pace(w.used, elapsed, w.window_secs);
+                    if w.pace != expected_pace {
+                        return Err(SimViolation {
+                            seed,
+                            tick,
+                            reason: "window pace disagrees with evaluate_pace".to_owned(),
+                        });
+                    }
                 }
-                if w.resets_in_secs > w.window_secs {
+                if let Some(resets) = w.resets_in_secs
+                    && resets > w.window_secs.as_secs()
+                {
                     return Err(SimViolation {
                         seed,
                         tick,
                         reason: format!(
-                            "resets_in_secs ({}) > window_secs ({})",
-                            w.resets_in_secs, w.window_secs
+                            "resets_in_secs ({resets}) > window_secs ({})",
+                            w.window_secs.as_secs()
                         ),
                     });
                 }
@@ -277,13 +331,14 @@ fn verify_snapshot_invariants(
                                 reason: "invalid overrun_ratio in BurningHot".to_owned(),
                             });
                         }
-                        if projected_exhaustion_secs > w.resets_in_secs {
+                        if let Some(resets) = w.resets_in_secs
+                            && projected_exhaustion_secs > resets
+                        {
                             return Err(SimViolation {
                                 seed,
                                 tick,
                                 reason: format!(
-                                    "projected_exhaustion_secs ({projected_exhaustion_secs}) > resets_in_secs ({})",
-                                    w.resets_in_secs
+                                    "projected_exhaustion_secs ({projected_exhaustion_secs}) > resets_in_secs ({resets})"
                                 ),
                             });
                         }
@@ -343,26 +398,36 @@ pub fn run_simulation(config: SimConfig) -> Result<SimReport, SimViolation> {
         SimProviderState::new(ProviderId::GrokUltra, 21_600),
     ];
 
-    let mut burning_hot_events = 0_u64;
-    let mut exhausted_events = 0_u64;
+    let initial_snapshots = states
+        .iter()
+        .map(|s| s.to_snapshot(0, clock.now_unix_secs()))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| SimViolation {
+            seed: config.seed,
+            tick: 0,
+            reason: err.to_string(),
+        })?;
+    let mut final_snapshot = build_dashboard(clock.now_unix_secs(), initial_snapshots);
+    let (mut burning_hot_events, mut exhausted_events) =
+        verify_snapshot_invariants(config.seed, 0, &final_snapshot)?;
     let mut resets_observed = 0_u64;
-    let mut final_snapshot = build_dashboard(clock.now_unix_secs(), Vec::new());
 
     for tick in 0..config.ticks {
         clock.advance(config.step_secs);
         for state in &mut states {
             resets_observed += state.step(&mut rng, config.step_secs);
         }
+        let now = clock.now_unix_secs();
         let provider_snapshots = states
             .iter()
-            .map(|s| s.to_snapshot(tick))
+            .map(|s| s.to_snapshot(tick, now))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|err| SimViolation {
                 seed: config.seed,
                 tick,
                 reason: err.to_string(),
             })?;
-        let snapshot = build_dashboard(clock.now_unix_secs(), provider_snapshots);
+        let snapshot = build_dashboard(now, provider_snapshots);
         let (bh, ex) = verify_snapshot_invariants(config.seed, tick, &snapshot)?;
         burning_hot_events += bh;
         exhausted_events += ex;

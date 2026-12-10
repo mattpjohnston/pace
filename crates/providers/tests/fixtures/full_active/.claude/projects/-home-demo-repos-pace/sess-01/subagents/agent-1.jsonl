@@ -1,0 +1,1 @@
+{"timestamp":"2025-12-06T02:50:00Z","cwd":"/home/demo/repos/pace","message":{"id":"msg_sub_01","model":"claude-haiku-4-5","usage":{"input_tokens":1500,"output_tokens":400,"cache_read_input_tokens":18000,"cache_creation_input_tokens":0}}}

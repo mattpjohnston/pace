@@ -1,7 +1,11 @@
 use clap::{Parser, Subcommand};
 use pace_cli::{OutputFormat, render_doctor, render_status};
-use pace_core::{DashboardSnapshot, SimConfig, run_simulation};
-use pace_providers::{probe_fixture_dir, probe_local_system};
+use pace_core::Clock;
+use pace_core::{DashboardSnapshot, FileSystem, SimConfig, run_simulation};
+use pace_providers::{RealFileSystem, SystemClock, probe_fixture_dir, probe_local_system_cached};
+use std::fs;
+use std::io::{IsTerminal, Read};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use tracing_subscriber::EnvFilter;
 
@@ -32,6 +36,9 @@ enum Command {
         /// Output format.
         #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
         format: OutputFormat,
+        /// Force a live probe bypassing the 30s local snapshot cache.
+        #[arg(long)]
+        fresh: bool,
         /// Optional synthetic home directory for deterministic testing.
         #[arg(long)]
         fixture_dir: Option<String>,
@@ -60,10 +67,54 @@ enum Command {
         #[arg(long, default_value_t = 300)]
         step_secs: u64,
     },
+    /// Hook integrations that capture non-secret rate limits from local AI CLI tools.
+    Hook {
+        #[command(subcommand)]
+        hook: HookCommand,
+    },
 }
 
-fn load_snapshot(fixture_dir: Option<&str>, now: u64) -> DashboardSnapshot {
-    fixture_dir.map_or_else(probe_local_system, |dir| probe_fixture_dir(dir, now))
+#[derive(Debug, Subcommand)]
+enum HookCommand {
+    /// Read Claude Code `statusLine` JSON from stdin and cache its `rate_limits` locally.
+    ClaudeStatusline,
+}
+
+fn load_snapshot(fixture_dir: Option<&str>, now: u64, fresh: bool) -> DashboardSnapshot {
+    fixture_dir.map_or_else(
+        || probe_local_system_cached(if fresh { 0 } else { 30 }),
+        |dir| probe_fixture_dir(dir, now),
+    )
+}
+
+fn run_claude_statusline_hook() -> Result<(), String> {
+    let mut stdin_buf = String::new();
+    std::io::stdin()
+        .read_to_string(&mut stdin_buf)
+        .map_err(|err| err.to_string())?;
+    let payload: serde_json::Value = serde_json::from_str(&stdin_buf)
+        .map_err(|err| format!("invalid statusLine JSON on stdin: {err}"))?;
+    let Some(rate_limits) = payload.get("rate_limits").filter(|v| v.is_object()) else {
+        return Ok(());
+    };
+
+    let fs_handle = RealFileSystem::from_env();
+    let cache_root = fs_handle
+        .cache_dir()
+        .ok_or_else(|| "unable to resolve cache directory".to_owned())?;
+    let out_dir = PathBuf::from(cache_root).join("pace");
+    fs::create_dir_all(&out_dir).map_err(|err| err.to_string())?;
+
+    let wrapper = serde_json::json!({
+        "observed_at": SystemClock.now_unix_secs(),
+        "rate_limits": rate_limits,
+    });
+    let encoded = serde_json::to_string(&wrapper).map_err(|err| err.to_string())?;
+    let target = out_dir.join("claude-statusline.json");
+    let tmp = out_dir.join("claude-statusline.json.tmp");
+    fs::write(&tmp, encoded).map_err(|err| err.to_string())?;
+    fs::rename(&tmp, &target).map_err(|err| err.to_string())?;
+    Ok(())
 }
 
 fn init_tracing(verbose: bool) {
@@ -82,14 +133,25 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     init_tracing(cli.verbose);
 
-    let cmd = cli.command.unwrap_or(Command::Tui {
-        fixture_dir: None,
-        now: 1_765_000_000,
+    let cmd = cli.command.unwrap_or_else(|| {
+        if std::io::stdout().is_terminal() && std::io::stdin().is_terminal() {
+            Command::Tui {
+                fixture_dir: None,
+                now: 1_765_000_000,
+            }
+        } else {
+            Command::Status {
+                format: OutputFormat::Text,
+                fresh: false,
+                fixture_dir: None,
+                now: 1_765_000_000,
+            }
+        }
     });
 
     match cmd {
         Command::Tui { fixture_dir, now } => {
-            let res = pace_tui::run_tui(|| load_snapshot(fixture_dir.as_deref(), now));
+            let res = pace_tui::run_tui(move || load_snapshot(fixture_dir.as_deref(), now, true));
             if let Err(err) = res {
                 eprintln!("pace tui error: {err}");
                 return ExitCode::FAILURE;
@@ -98,10 +160,11 @@ fn main() -> ExitCode {
         }
         Command::Status {
             format,
+            fresh,
             fixture_dir,
             now,
         } => {
-            let snapshot = load_snapshot(fixture_dir.as_deref(), now);
+            let snapshot = load_snapshot(fixture_dir.as_deref(), now, fresh);
             match render_status(&snapshot, format) {
                 Ok(out) => {
                     println!("{out}");
@@ -114,7 +177,7 @@ fn main() -> ExitCode {
             }
         }
         Command::Doctor { fixture_dir, now } => {
-            let snapshot = load_snapshot(fixture_dir.as_deref(), now);
+            let snapshot = load_snapshot(fixture_dir.as_deref(), now, true);
             println!("{}", render_doctor(&snapshot));
             ExitCode::SUCCESS
         }
@@ -147,6 +210,15 @@ fn main() -> ExitCode {
                     ExitCode::FAILURE
                 }
             }
+        }
+        Command::Hook {
+            hook: HookCommand::ClaudeStatusline,
+        } => {
+            if let Err(err) = run_claude_statusline_hook() {
+                eprintln!("pace hook error: {err}");
+                return ExitCode::FAILURE;
+            }
+            ExitCode::SUCCESS
         }
     }
 }

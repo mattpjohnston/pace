@@ -1,17 +1,59 @@
 use crate::cache::{
-    find_cached_entry, join_path, load_usage_cache, make_degraded, make_unconfigured,
-    snapshot_from_cache, static_label,
+    CacheLoad, elapsed_from_reset, find_cached_entry, join_path, make_degraded, make_unconfigured,
+    parse_rfc3339_unix, snapshot_from_cache, static_label,
 };
 use pace_core::{
-    AttributionSummary, Clock, FileSystem, NonEmptyLabel, ProviderAdapter, ProviderId,
+    AttributionSummary, Clock, CommandRunner, FileSystem, FsError, NonEmptyLabel, ProviderId,
     ProviderSnapshot, ProviderState, Ratio, SourceHealth, WindowDuration, WindowKind,
     pacing::make_quota_window,
 };
 use serde::Deserialize;
 
+const AGY_TIMEOUT_MS: u64 = 3_000;
+
 /// Adapter for Google AI Ultra / Antigravity / Gemini CLI.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct GoogleUltraAdapter;
+
+#[derive(Debug, Deserialize)]
+struct AgyUsageResponse {
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    command: Option<AgyCommand>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AgyCommand {
+    #[serde(default)]
+    data: Option<AgyUsageData>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AgyUsageData {
+    #[serde(default)]
+    groups: Vec<AgyGroup>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AgyGroup {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    buckets: Vec<AgyBucket>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AgyBucket {
+    #[serde(default)]
+    window: String,
+    #[serde(default)]
+    disabled: bool,
+    #[serde(default)]
+    remaining_fraction: Option<f64>,
+    #[serde(default)]
+    reset_time: Option<String>,
+}
 
 #[derive(Debug, Deserialize)]
 struct GeminiUsageCache {
@@ -26,24 +68,151 @@ struct GeminiUsageCache {
     #[serde(default)]
     seven_day_elapsed_ratio: Option<f64>,
     #[serde(default)]
+    five_hour_reset_time: Option<String>,
+    #[serde(default)]
+    seven_day_reset_time: Option<String>,
+    #[serde(default)]
     top_project: Option<String>,
     #[serde(default)]
     top_model: Option<String>,
 }
 
-fn build_gemini_snapshot(
-    id: ProviderId,
+fn pool_short_name(group_name: &str) -> &'static str {
+    if group_name.to_ascii_lowercase().contains("gemini") {
+        "Gemini"
+    } else {
+        "3P"
+    }
+}
+
+fn parse_agy_usage_json(
+    raw: &str,
+    detected_path: Option<String>,
+    now_secs: u64,
+) -> Option<ProviderSnapshot> {
+    let parsed: AgyUsageResponse = serde_json::from_str(raw).ok()?;
+    if parsed.status.as_deref() != Some("SUCCESS") {
+        return None;
+    }
+    let groups = parsed.command?.data?.groups;
+    let mut windows = Vec::new();
+
+    for group in groups {
+        let pool = NonEmptyLabel::new(pool_short_name(&group.name)).ok();
+        for bucket in group.buckets {
+            if bucket.disabled {
+                continue;
+            }
+            let Some(remaining) = bucket.remaining_fraction else {
+                continue;
+            };
+            let used = Ratio::clamped(1.0 - remaining).unwrap_or(Ratio::ZERO);
+            let (kind, duration) = match bucket.window.as_str() {
+                "5h" => (WindowKind::Rolling5h, WindowDuration::ROLLING_5H),
+                "weekly" => (WindowKind::Weekly7d, WindowDuration::WEEKLY_7D),
+                _ => continue,
+            };
+            let elapsed = bucket
+                .reset_time
+                .as_deref()
+                .and_then(parse_rfc3339_unix)
+                .and_then(|ts| elapsed_from_reset(ts, duration, now_secs));
+
+            windows.push(make_quota_window(
+                kind,
+                pool.clone(),
+                used,
+                elapsed,
+                duration,
+                Some(now_secs),
+                None,
+                None,
+            ));
+        }
+    }
+
+    if windows.is_empty() {
+        return None;
+    }
+
+    let sparkline: Vec<u8> = windows.iter().map(|w| w.used.percent_rounded()).collect();
+
+    Some(ProviderSnapshot {
+        id: ProviderId::GoogleUltra,
+        display_name: static_label(ProviderId::GoogleUltra.display_name()),
+        short_code: static_label(ProviderId::GoogleUltra.short_code()),
+        source_health: SourceHealth::LiveLocal,
+        detected_path,
+        state: ProviderState::Active {
+            plan_label: static_label("Google AI Ultra"),
+            windows,
+            sparkline,
+            top_attribution: None,
+        },
+    })
+}
+
+fn build_gemini_cache_snapshot(
     detected_path: Option<String>,
     parsed: GeminiUsageCache,
+    now_secs: u64,
 ) -> ProviderSnapshot {
-    let rolling_used =
-        Ratio::clamped(parsed.five_hour_used_pct.unwrap_or(0.0) / 100.0).unwrap_or(Ratio::ZERO);
-    let rolling_elapsed =
-        Ratio::clamped(parsed.five_hour_elapsed_ratio.unwrap_or(0.5)).unwrap_or(Ratio::ZERO);
-    let weekly_used =
-        Ratio::clamped(parsed.seven_day_used_pct.unwrap_or(0.0) / 100.0).unwrap_or(Ratio::ZERO);
-    let weekly_elapsed =
-        Ratio::clamped(parsed.seven_day_elapsed_ratio.unwrap_or(0.5)).unwrap_or(Ratio::ZERO);
+    if parsed.five_hour_used_pct.is_none() && parsed.seven_day_used_pct.is_none() {
+        return make_degraded(
+            ProviderId::GoogleUltra,
+            detected_path,
+            "~/.gemini/usage_cache.json missing quota percentage fields",
+        );
+    }
+
+    let mut windows = Vec::new();
+    if let Some(pct_5h) = parsed.five_hour_used_pct {
+        let used = Ratio::clamped(pct_5h / 100.0).unwrap_or(Ratio::ZERO);
+        let elapsed = parsed
+            .five_hour_elapsed_ratio
+            .and_then(|r| Ratio::clamped(r).ok())
+            .or_else(|| {
+                parsed
+                    .five_hour_reset_time
+                    .as_deref()
+                    .and_then(parse_rfc3339_unix)
+                    .and_then(|ts| elapsed_from_reset(ts, WindowDuration::ROLLING_5H, now_secs))
+            });
+        windows.push(make_quota_window(
+            WindowKind::Rolling5h,
+            Some(static_label("Gemini")),
+            used,
+            elapsed,
+            WindowDuration::ROLLING_5H,
+            Some(now_secs),
+            None,
+            None,
+        ));
+    }
+
+    if let Some(pct_7d) = parsed.seven_day_used_pct {
+        let used = Ratio::clamped(pct_7d / 100.0).unwrap_or(Ratio::ZERO);
+        let elapsed = parsed
+            .seven_day_elapsed_ratio
+            .and_then(|r| Ratio::clamped(r).ok())
+            .or_else(|| {
+                parsed
+                    .seven_day_reset_time
+                    .as_deref()
+                    .and_then(parse_rfc3339_unix)
+                    .and_then(|ts| elapsed_from_reset(ts, WindowDuration::WEEKLY_7D, now_secs))
+            });
+        windows.push(make_quota_window(
+            WindowKind::Weekly7d,
+            Some(static_label("Gemini")),
+            used,
+            elapsed,
+            WindowDuration::WEEKLY_7D,
+            Some(now_secs),
+            None,
+            None,
+        ));
+    }
 
     let top_attribution = match (
         parsed.top_project.and_then(|s| NonEmptyLabel::new(s).ok()),
@@ -62,99 +231,97 @@ fn build_gemini_snapshot(
         .and_then(|s| NonEmptyLabel::new(s).ok())
         .unwrap_or_else(|| static_label("Google AI Ultra"));
 
+    let sparkline: Vec<u8> = windows.iter().map(|w| w.used.percent_rounded()).collect();
+
     ProviderSnapshot {
-        id,
-        display_name: static_label(id.display_name()),
-        short_code: static_label(id.short_code()),
+        id: ProviderId::GoogleUltra,
+        display_name: static_label(ProviderId::GoogleUltra.display_name()),
+        short_code: static_label(ProviderId::GoogleUltra.short_code()),
         source_health: SourceHealth::LiveLocal,
         detected_path,
         state: ProviderState::Active {
             plan_label,
-            windows: vec![
-                make_quota_window(
-                    WindowKind::Rolling5h,
-                    rolling_used,
-                    rolling_elapsed,
-                    WindowDuration::ROLLING_5H,
-                    None,
-                    None,
-                ),
-                make_quota_window(
-                    WindowKind::Weekly7d,
-                    weekly_used,
-                    weekly_elapsed,
-                    WindowDuration::WEEKLY_7D,
-                    None,
-                    None,
-                ),
-            ],
-            sparkline: vec![
-                rolling_used.percent_rounded().saturating_div(2),
-                rolling_used.percent_rounded(),
-            ],
+            windows,
+            sparkline,
             top_attribution,
         },
     }
 }
 
-impl ProviderAdapter for GoogleUltraAdapter {
-    fn id(&self) -> ProviderId {
-        ProviderId::GoogleUltra
-    }
-
-    fn probe(&self, fs: &dyn FileSystem, clock: &dyn Clock) -> ProviderSnapshot {
-        let Some(home) = fs.home_dir() else {
-            return make_unconfigured(
-                self.id(),
-                SourceHealth::Missing,
-                None,
-                "No HOME directory available",
-            );
-        };
-
-        let gemini_dir = join_path(home, &[".gemini"]);
-        let exists = fs.exists(&gemini_dir);
-        let detected_path = exists.then(|| gemini_dir.clone());
-
-        match load_usage_cache(fs) {
-            Ok(Some(cache)) => {
-                if let Some(entry) = find_cached_entry(&cache, self.id()) {
-                    return snapshot_from_cache(self.id(), entry, detected_path, clock, None);
-                }
-            }
-            Ok(None) => {}
-            Err(err) => return make_degraded(self.id(), detected_path, &err),
-        }
-
-        if exists {
-            let local_cache_path = join_path(&gemini_dir, &["usage_cache.json"]);
-            if fs.exists(&local_cache_path) {
-                return match fs.read_to_string(&local_cache_path) {
-                    Ok(raw) => match serde_json::from_str::<GeminiUsageCache>(&raw) {
-                        Ok(parsed) => build_gemini_snapshot(self.id(), detected_path, parsed),
-                        Err(err) => make_degraded(
-                            self.id(),
-                            detected_path,
-                            &format!("Invalid ~/.gemini/usage_cache.json: {err}"),
-                        ),
-                    },
-                    Err(err) => make_degraded(self.id(), detected_path, &err.to_string()),
-                };
-            }
-
-            return make_unconfigured(
-                self.id(),
-                SourceHealth::DetectedNoApi,
-                detected_path,
-                "Antigravity/Gemini detected (~/.gemini); sync via agy /usage or ~/.cache/pace/usage.json",
-            );
-        }
-
-        make_unconfigured(
-            self.id(),
+/// Probes Google AI Ultra via `agy usage --json`, falling back to usage cache.
+#[must_use]
+pub fn probe_with_cache(
+    fs: &dyn FileSystem,
+    cmd: &dyn CommandRunner,
+    clock: &dyn Clock,
+    cache: &CacheLoad,
+) -> ProviderSnapshot {
+    let Some(home) = fs.home_dir() else {
+        return make_unconfigured(
+            ProviderId::GoogleUltra,
             SourceHealth::Missing,
             None,
-            "Install Antigravity / Gemini CLI (~/.gemini) or add google-ultra to usage cache",
-        )
+            "No HOME directory available",
+        );
+    };
+
+    let gemini_dir = join_path(home, &[".gemini"]);
+    let exists = fs.is_dir(&gemini_dir);
+    let detected_path = exists.then(|| gemini_dir.clone());
+    let now_secs = clock.now_unix_secs();
+
+    if let Ok(out) = cmd.run("agy", &["usage", "--json"], AGY_TIMEOUT_MS)
+        && out.exit_code == 0
+        && let Some(snapshot) = parse_agy_usage_json(&out.stdout, detected_path.clone(), now_secs)
+    {
+        return snapshot;
     }
+
+    if let CacheLoad::Loaded(file) = cache
+        && let Some(entry) = find_cached_entry(file, ProviderId::GoogleUltra)
+    {
+        return snapshot_from_cache(ProviderId::GoogleUltra, entry, detected_path, clock, None);
+    }
+
+    if exists {
+        let local_cache_path = join_path(&gemini_dir, &["usage_cache.json"]);
+        match fs.read_to_string(&local_cache_path) {
+            Ok(raw) => {
+                return match serde_json::from_str::<GeminiUsageCache>(&raw) {
+                    Ok(parsed) => build_gemini_cache_snapshot(detected_path, parsed, now_secs),
+                    Err(err) => make_degraded(
+                        ProviderId::GoogleUltra,
+                        detected_path,
+                        &format!("Invalid ~/.gemini/usage_cache.json: {err}"),
+                    ),
+                };
+            }
+            Err(FsError::NotFound(_)) => {}
+            Err(err) => {
+                return make_degraded(ProviderId::GoogleUltra, detected_path, &err.to_string());
+            }
+        }
+
+        if let CacheLoad::Corrupt(err) = cache {
+            return make_degraded(ProviderId::GoogleUltra, detected_path, err);
+        }
+
+        return make_unconfigured(
+            ProviderId::GoogleUltra,
+            SourceHealth::DetectedNoApi,
+            detected_path,
+            "Antigravity/Gemini detected (~/.gemini); ensure `agy usage --json` is signed in",
+        );
+    }
+
+    if let CacheLoad::Corrupt(err) = cache {
+        return make_degraded(ProviderId::GoogleUltra, None, err);
+    }
+
+    make_unconfigured(
+        ProviderId::GoogleUltra,
+        SourceHealth::Missing,
+        None,
+        "Install Antigravity / Gemini CLI (`agy`) or add google_ultra to usage.json",
+    )
 }

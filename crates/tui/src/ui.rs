@@ -1,6 +1,6 @@
 use crate::bullet_graph::BulletGraph;
-use crate::format::{format_duration_compact, format_pace_verdict};
-use pace_core::{DashboardSnapshot, PaceStatus, ProviderSnapshot, ProviderState, QuotaWindow};
+use crate::format::{format_duration_opt, format_pace_verdict};
+use pace_core::{DashboardSnapshot, PaceStatus, ProviderState, QuotaWindow};
 use ratatui::{
     Frame,
     layout::{Constraint, Direction, Layout, Rect},
@@ -26,6 +26,8 @@ pub struct TuiState {
     pub mode: UiMode,
     /// Selected provider index (used in Inspector mode).
     pub selected: usize,
+    /// Vertical line scroll offset for narrow/short terminals.
+    pub scroll_offset: usize,
 }
 
 impl TuiState {
@@ -35,9 +37,10 @@ impl TuiState {
             UiMode::CompactHud => UiMode::Inspector,
             UiMode::Inspector => UiMode::CompactHud,
         };
+        self.scroll_offset = 0;
     }
 
-    /// Moves selection up cleanly.
+    /// Moves selection/scroll up cleanly.
     pub const fn select_prev(&mut self, len: usize) {
         if len == 0 {
             self.selected = 0;
@@ -46,14 +49,20 @@ impl TuiState {
         } else {
             self.selected -= 1;
         }
+        self.scroll_offset = self.scroll_offset.saturating_sub(2);
     }
 
-    /// Moves selection down cleanly.
+    /// Moves selection/scroll down cleanly.
     pub const fn select_next(&mut self, len: usize) {
         if len == 0 {
             self.selected = 0;
         } else {
             self.selected = (self.selected + 1) % len;
+        }
+        if self.selected == 0 {
+            self.scroll_offset = 0;
+        } else {
+            self.scroll_offset = self.scroll_offset.saturating_add(2);
         }
     }
 }
@@ -87,8 +96,14 @@ pub fn render_dashboard(frame: &mut Frame<'_>, snapshot: &DashboardSnapshot, sta
     render_header(frame, chunks[0], snapshot, state.mode);
 
     match state.mode {
-        UiMode::CompactHud => render_compact_hud(frame, chunks[1], snapshot),
-        UiMode::Inspector => render_inspector(frame, chunks[1], snapshot, state.selected),
+        UiMode::CompactHud => render_compact_hud(frame, chunks[1], snapshot, state.scroll_offset),
+        UiMode::Inspector => render_inspector(
+            frame,
+            chunks[1],
+            snapshot,
+            state.selected,
+            state.scroll_offset,
+        ),
     }
 
     render_footer(frame, chunks[2], snapshot, state.mode);
@@ -103,50 +118,207 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, snapshot: &DashboardSnapshot
     let bottleneck_span = snapshot.bottleneck.as_ref().map_or_else(
         || Span::styled("idle", Style::default().fg(Color::DarkGray)),
         |b| {
+            let pool = b
+                .pool_label
+                .as_ref()
+                .map_or_else(String::new, |p| format!("·{p}"));
             let txt = format!(
-                "{} {} {}% · {}",
+                "{} {}{} {}% · {}",
                 b.provider_short,
                 b.window_kind.short_label(),
+                pool,
                 b.used_percent,
-                format_duration_compact(b.resets_in_secs)
+                format_duration_opt(b.resets_in_secs)
             );
             Span::styled(txt, pace_style(&b.pace))
         },
     );
 
-    let line = Line::from(vec![
+    let mut spans = vec![
         Span::styled(
             " PACE ",
-            Style::default()
-                .fg(Color::Black)
-                .bg(Color::White)
-                .add_modifier(Modifier::BOLD),
+            Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD),
         ),
         Span::raw("  "),
         bottleneck_span,
-        Span::raw("   "),
-        Span::styled(
-            format!("[{mode_tag}]"),
-            Style::default().fg(Color::DarkGray),
-        ),
-    ]);
+    ];
+
+    if snapshot.degraded_count > 0 {
+        spans.push(Span::raw("   "));
+        spans.push(Span::styled(
+            format!("! {} degraded", snapshot.degraded_count),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+
+    spans.push(Span::raw("   "));
+    spans.push(Span::styled(
+        format!("[{mode_tag}]"),
+        Style::default().fg(Color::DarkGray),
+    ));
 
     let sep = "─".repeat(usize::from(area.width));
     let header = Paragraph::new(vec![
-        line,
+        Line::from(spans),
         Line::from(Span::styled(sep, Style::default().fg(Color::DarkGray))),
     ]);
     frame.render_widget(header, area);
 }
 
-fn render_compact_hud(frame: &mut Frame<'_>, area: Rect, snapshot: &DashboardSnapshot) {
-    let active: Vec<&ProviderSnapshot> = snapshot
-        .providers
-        .iter()
-        .filter(|p| matches!(p.state, ProviderState::Active { .. }))
-        .collect();
+#[derive(Clone)]
+enum HudRow<'a> {
+    Title {
+        left: String,
+        right: String,
+        selected: bool,
+        warn: bool,
+    },
+    Window(&'a QuotaWindow),
+    Sparkline {
+        data: Vec<u64>,
+        note: String,
+    },
+    Text {
+        text: String,
+        warn: bool,
+    },
+    Blank,
+}
 
-    if active.is_empty() {
+fn render_rows_scrolled(frame: &mut Frame<'_>, area: Rect, rows: &[HudRow<'_>], scroll: usize) {
+    let cap = usize::from(area.height);
+    if cap == 0 || rows.is_empty() {
+        return;
+    }
+
+    let max_start = rows.len().saturating_sub(cap);
+    let start = scroll.min(max_start);
+    let has_overflow = start > 0 || (start + cap) < rows.len();
+    let visible_slots = if has_overflow && cap > 1 {
+        cap - 1
+    } else {
+        cap
+    };
+
+    for (slot, row) in rows.iter().skip(start).take(visible_slots).enumerate() {
+        let y = area.y + u16::try_from(slot).unwrap_or(0);
+        let row_rect = Rect::new(area.x, y, area.width, 1);
+        match row {
+            HudRow::Title {
+                left,
+                right,
+                selected,
+                warn,
+            } => render_provider_title_row(frame, row_rect, left, right, *selected, *warn),
+            HudRow::Window(w) => render_window_row(frame, row_rect, w),
+            HudRow::Sparkline { data, note } => {
+                let cols = Layout::default()
+                    .direction(Direction::Horizontal)
+                    .constraints([
+                        Constraint::Length(10),
+                        Constraint::Length(18),
+                        Constraint::Min(10),
+                    ])
+                    .split(Rect::new(area.x + 2, y, area.width.saturating_sub(2), 1));
+                frame.render_widget(
+                    Paragraph::new(Span::styled("trend", Style::default().fg(Color::DarkGray))),
+                    cols[0],
+                );
+                frame.render_widget(
+                    Sparkline::default()
+                        .data(data)
+                        .max(100)
+                        .style(Style::default().fg(Color::Gray)),
+                    cols[1],
+                );
+                frame.render_widget(
+                    Paragraph::new(Span::styled(
+                        note.as_str(),
+                        Style::default().fg(Color::DarkGray),
+                    )),
+                    cols[2],
+                );
+            }
+            HudRow::Text { text, warn } => {
+                let style = if *warn {
+                    Style::default().fg(Color::Yellow)
+                } else {
+                    Style::default().fg(Color::DarkGray)
+                };
+                frame.render_widget(Paragraph::new(Span::styled(text.as_str(), style)), row_rect);
+            }
+            HudRow::Blank => {}
+        }
+    }
+
+    if has_overflow && cap > 1 {
+        let overflow_y = area.y + u16::try_from(cap - 1).unwrap_or(0);
+        let shown_end = (start + visible_slots).min(rows.len());
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                format!(
+                    "  ↑/↓ scroll ({}-{} of {})",
+                    start + 1,
+                    shown_end,
+                    rows.len()
+                ),
+                Style::default().fg(Color::DarkGray),
+            )),
+            Rect::new(area.x, overflow_y, area.width, 1),
+        );
+    }
+}
+
+fn render_compact_hud(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    snapshot: &DashboardSnapshot,
+    scroll_offset: usize,
+) {
+    let mut rows: Vec<HudRow<'_>> = Vec::new();
+
+    for provider in &snapshot.providers {
+        match &provider.state {
+            ProviderState::Active {
+                plan_label,
+                windows,
+                ..
+            } => {
+                let primary_reset = windows.first().map_or_else(
+                    || "—".to_owned(),
+                    |w| format!("resets {}", format_duration_opt(w.resets_in_secs)),
+                );
+                rows.push(HudRow::Title {
+                    left: plan_label.to_string(),
+                    right: primary_reset,
+                    selected: false,
+                    warn: false,
+                });
+                for w in windows {
+                    rows.push(HudRow::Window(w));
+                }
+                rows.push(HudRow::Blank);
+            }
+            ProviderState::Degraded { reason } => {
+                rows.push(HudRow::Title {
+                    left: format!("! {}", provider.display_name),
+                    right: "degraded".to_owned(),
+                    selected: false,
+                    warn: true,
+                });
+                rows.push(HudRow::Text {
+                    text: format!("    {reason}"),
+                    warn: true,
+                });
+                rows.push(HudRow::Blank);
+            }
+            ProviderState::Unconfigured { .. } => {}
+        }
+    }
+
+    if rows.is_empty() {
         let empty = Paragraph::new(vec![
             Line::raw(""),
             Line::styled(
@@ -162,45 +334,7 @@ fn render_compact_hud(frame: &mut Frame<'_>, area: Rect, snapshot: &DashboardSna
         return;
     }
 
-    let mut y = area.y;
-    let max_y = area.y + area.height;
-
-    for provider in active {
-        if let ProviderState::Active {
-            plan_label,
-            windows,
-            ..
-        } = &provider.state
-        {
-            if y >= max_y {
-                break;
-            }
-            let primary_reset = windows.first().map_or_else(
-                || "—".to_owned(),
-                |w| format!("resets {}", format_duration_compact(w.resets_in_secs)),
-            );
-
-            render_provider_title_row(
-                frame,
-                Rect::new(area.x, y, area.width, 1),
-                plan_label.as_str(),
-                &primary_reset,
-                false,
-            );
-            y += 1;
-
-            for w in windows {
-                if y >= max_y {
-                    break;
-                }
-                render_window_row(frame, Rect::new(area.x, y, area.width, 1), w);
-                y += 1;
-            }
-            if y < max_y {
-                y += 1;
-            }
-        }
-    }
+    render_rows_scrolled(frame, area, &rows, scroll_offset);
 }
 
 fn render_inspector(
@@ -208,25 +342,17 @@ fn render_inspector(
     area: Rect,
     snapshot: &DashboardSnapshot,
     selected: usize,
+    scroll_offset: usize,
 ) {
-    let mut y = area.y;
-    let max_y = area.y + area.height;
+    let mut rows: Vec<HudRow<'_>> = Vec::new();
 
     for (idx, provider) in snapshot.providers.iter().enumerate() {
-        if y >= max_y {
-            break;
-        }
         let is_selected = idx == selected;
-        let path_note = provider.detected_path.as_deref().unwrap_or("not detected");
-
-        render_provider_title_row(
-            frame,
-            Rect::new(area.x, y, area.width, 1),
-            provider.display_name.as_str(),
-            path_note,
-            is_selected,
-        );
-        y += 1;
+        let path_note = provider
+            .detected_path
+            .as_deref()
+            .unwrap_or("not detected")
+            .to_owned();
 
         match &provider.state {
             ProviderState::Active {
@@ -235,83 +361,58 @@ fn render_inspector(
                 top_attribution,
                 ..
             } => {
+                rows.push(HudRow::Title {
+                    left: provider.display_name.to_string(),
+                    right: path_note,
+                    selected: is_selected,
+                    warn: false,
+                });
                 for w in windows {
-                    if y >= max_y {
-                        break;
-                    }
-                    render_window_row(frame, Rect::new(area.x, y, area.width, 1), w);
-                    y += 1;
+                    rows.push(HudRow::Window(w));
                 }
-
-                if y < max_y && !sparkline.is_empty() {
+                if !sparkline.is_empty() {
                     let spark_data: Vec<u64> = sparkline.iter().map(|&v| u64::from(v)).collect();
-                    let row = Layout::default()
-                        .direction(Direction::Horizontal)
-                        .constraints([
-                            Constraint::Length(12),
-                            Constraint::Length(20),
-                            Constraint::Min(10),
-                        ])
-                        .split(Rect::new(area.x + 2, y, area.width.saturating_sub(2), 1));
-
-                    frame.render_widget(
-                        Paragraph::new(Span::styled("trend", Style::default().fg(Color::DarkGray))),
-                        row[0],
-                    );
-                    frame.render_widget(
-                        Sparkline::default()
-                            .data(&spark_data)
-                            .max(100)
-                            .style(Style::default().fg(Color::Gray)),
-                        row[1],
-                    );
-
                     let attr_text = top_attribution.as_ref().map_or_else(String::new, |a| {
                         let cache_note = a.cache_hit_ratio.map_or_else(String::new, |r| {
                             format!(" · {}% cache", r.percent_rounded())
                         });
                         format!("  {} · {}{}", a.top_project, a.top_model, cache_note)
                     });
-                    frame.render_widget(
-                        Paragraph::new(Span::styled(
-                            attr_text,
-                            Style::default().fg(Color::DarkGray),
-                        )),
-                        row[2],
-                    );
-                    y += 1;
+                    rows.push(HudRow::Sparkline {
+                        data: spark_data,
+                        note: attr_text,
+                    });
                 }
             }
             ProviderState::Unconfigured { hint } => {
-                if y < max_y {
-                    frame.render_widget(
-                        Paragraph::new(Span::styled(
-                            format!("    unconfigured — {hint}"),
-                            Style::default().fg(Color::DarkGray),
-                        )),
-                        Rect::new(area.x, y, area.width, 1),
-                    );
-                    y += 1;
-                }
+                rows.push(HudRow::Title {
+                    left: provider.display_name.to_string(),
+                    right: path_note,
+                    selected: is_selected,
+                    warn: false,
+                });
+                rows.push(HudRow::Text {
+                    text: format!("    unconfigured — {hint}"),
+                    warn: false,
+                });
             }
             ProviderState::Degraded { reason } => {
-                if y < max_y {
-                    frame.render_widget(
-                        Paragraph::new(Span::styled(
-                            format!("    degraded — {reason}"),
-                            Style::default().fg(Color::Yellow),
-                        )),
-                        Rect::new(area.x, y, area.width, 1),
-                    );
-                    y += 1;
-                }
+                rows.push(HudRow::Title {
+                    left: format!("! {}", provider.display_name),
+                    right: path_note,
+                    selected: is_selected,
+                    warn: true,
+                });
+                rows.push(HudRow::Text {
+                    text: format!("    degraded — {reason}"),
+                    warn: true,
+                });
             }
         }
-
-        if y < max_y {
-            y += 1;
-        }
+        rows.push(HudRow::Blank);
     }
+
+    render_rows_scrolled(frame, area, &rows, scroll_offset);
 }
 
 fn render_provider_title_row(
@@ -320,6 +421,7 @@ fn render_provider_title_row(
     left: &str,
     right: &str,
     selected: bool,
+    warn: bool,
 ) {
     let cols = Layout::default()
         .direction(Direction::Horizontal)
@@ -327,14 +429,13 @@ fn render_provider_title_row(
         .split(area);
 
     let marker = if selected { "▸ " } else { "  " };
+    let base_fg = if warn { Color::Yellow } else { Color::Reset };
     let title_style = if selected {
         Style::default()
-            .fg(Color::White)
+            .fg(base_fg)
             .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
     } else {
-        Style::default()
-            .fg(Color::White)
-            .add_modifier(Modifier::BOLD)
+        Style::default().fg(base_fg).add_modifier(Modifier::BOLD)
     };
 
     frame.render_widget(
@@ -342,7 +443,11 @@ fn render_provider_title_row(
         cols[0],
     );
     frame.render_widget(
-        Paragraph::new(Span::styled(right, Style::default().fg(Color::DarkGray))).right_aligned(),
+        Paragraph::new(Span::styled(
+            right,
+            Style::default().fg(if warn { Color::Yellow } else { Color::DarkGray }),
+        ))
+        .right_aligned(),
         cols[1],
     );
 }
@@ -351,18 +456,20 @@ fn render_window_row(frame: &mut Frame<'_>, area: Rect, w: &QuotaWindow) {
     let cols = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([
+            Constraint::Length(11),
+            Constraint::Min(12),
             Constraint::Length(6),
-            Constraint::Min(14),
-            Constraint::Length(6),
+            Constraint::Length(8),
             Constraint::Length(22),
         ])
         .split(area);
 
+    let axis = w.pool_label.as_ref().map_or_else(
+        || format!("  {:>3}", w.kind.short_label()),
+        |pool| format!("  {:<3}·{}", w.kind.short_label(), pool),
+    );
     frame.render_widget(
-        Paragraph::new(Span::styled(
-            format!("  {:>3} ", w.kind.short_label()),
-            Style::default().fg(Color::DarkGray),
-        )),
+        Paragraph::new(Span::styled(axis, Style::default().fg(Color::DarkGray))),
         cols[0],
     );
 
@@ -370,36 +477,60 @@ fn render_window_row(frame: &mut Frame<'_>, area: Rect, w: &QuotaWindow) {
 
     let pct_str = format!(" {:>3}%", w.used.percent_rounded());
     frame.render_widget(
-        Paragraph::new(Span::styled(pct_str, Style::default().fg(Color::White))),
+        Paragraph::new(Span::styled(pct_str, Style::default().fg(Color::Reset))),
         cols[2],
     );
 
+    let reset_str = format!(" {:>6}", format_duration_opt(w.resets_in_secs));
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            reset_str,
+            Style::default().fg(Color::DarkGray),
+        )),
+        cols[3],
+    );
+
     let verdict = match (w.cost_usd, w.budget_usd) {
-        (Some(spent), Some(budget)) => format!(" ${spent:.2}/${budget:.0}"),
+        (Some(spent), Some(budget)) => format!(
+            " ${:.2}/${:.0} · {}",
+            spent.get(),
+            budget.get(),
+            format_pace_verdict(&w.pace)
+        ),
         _ => format!(" {}", format_pace_verdict(&w.pace)),
     };
     frame.render_widget(
         Paragraph::new(Span::styled(verdict, pace_style(&w.pace))),
-        cols[3],
+        cols[4],
     );
 }
 
 fn render_footer(frame: &mut Frame<'_>, area: Rect, snapshot: &DashboardSnapshot, mode: UiMode) {
     let sep = "─".repeat(usize::from(area.width));
-    let mut collapsed: Vec<&str> = Vec::new();
+    let mut idle_names: Vec<&str> = Vec::new();
+    let mut degraded_names: Vec<&str> = Vec::new();
     for p in &snapshot.providers {
-        if !matches!(p.state, ProviderState::Active { .. }) {
-            collapsed.push(p.short_code.as_str());
+        match p.state {
+            ProviderState::Unconfigured { .. } => idle_names.push(p.short_code.as_str()),
+            ProviderState::Degraded { .. } => degraded_names.push(p.short_code.as_str()),
+            ProviderState::Active { .. } => {}
         }
     }
 
-    let left_note = if collapsed.is_empty() {
+    let mut status_parts = Vec::new();
+    if !degraded_names.is_empty() {
+        status_parts.push(format!("degraded: {}", degraded_names.join(", ")));
+    }
+    if !idle_names.is_empty() {
+        status_parts.push(format!("idle: {}", idle_names.join(", ")));
+    }
+    let left_note = if status_parts.is_empty() {
         format!(
             "{}/{} active",
             snapshot.active_count, snapshot.total_providers
         )
     } else {
-        format!("idle: {}", collapsed.join(", "))
+        status_parts.join(" · ")
     };
 
     let toggle_label = match mode {
@@ -407,13 +538,16 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, snapshot: &DashboardSnapshot
         UiMode::Inspector => "[Tab] Compact HUD",
     };
 
+    let left_color = if degraded_names.is_empty() {
+        Color::DarkGray
+    } else {
+        Color::Yellow
+    };
+
     let footer = Paragraph::new(vec![
         Line::from(Span::styled(sep, Style::default().fg(Color::DarkGray))),
         Line::from(vec![
-            Span::styled(
-                format!("  {left_note}"),
-                Style::default().fg(Color::DarkGray),
-            ),
+            Span::styled(format!("  {left_note}"), Style::default().fg(left_color)),
             Span::styled(
                 format!("   ·   {toggle_label}   [r] Refresh   [q] Quit"),
                 Style::default().fg(Color::Gray),

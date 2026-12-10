@@ -17,6 +17,10 @@ provider_id: ProviderId,
  */
 provider_short: NonEmptyLabel, 
 /**
+ * Optional sub-pool label (e.g. `Gemini`, `3P`).
+ */
+pool_label: NonEmptyLabel | null, 
+/**
  * Most constrained window (`5h`, `7d`, etc.).
  */
 window_kind: WindowKind, 
@@ -25,9 +29,9 @@ window_kind: WindowKind,
  */
 used_percent: number, 
 /**
- * Seconds until reset.
+ * Seconds until reset when known.
  */
-resets_in_secs: number, 
+resets_in_secs: number | null, 
 /**
  * Pacing verdict for exception-only color encoding.
  */

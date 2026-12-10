@@ -1,12 +1,13 @@
+import { createSignal, onCleanup, onMount, Show } from "solid-js";
+import { createStore, reconcile } from "solid-js/store";
+import type { DashboardSnapshot } from "./generated";
 import {
-  createEffect,
-  createResource,
-  createSignal,
-  onCleanup,
-  Show,
-} from "solid-js";
-import { fetchDashboardSnapshot } from "./lib/bridge";
-import { formatDurationCompact } from "./lib/format";
+  fetchDashboardSnapshot,
+  hidePopoverWindow,
+  isTauriRuntime,
+  subscribeSnapshotUpdates,
+} from "./lib/bridge";
+import { formatDurationOpt, formatFreshness } from "./lib/format";
 import { InspectorView } from "./components/InspectorView";
 import { PopoverView } from "./components/PopoverView";
 
@@ -14,51 +15,85 @@ type ViewMode = "popover" | "inspector";
 
 export function App() {
   const [mode, setMode] = createSignal<ViewMode>("popover");
-  const [snapshot, { refetch }] = createResource(fetchDashboardSnapshot);
+  const [store, setStore] = createStore<{ snapshot: DashboardSnapshot | null }>({
+    snapshot: null,
+  });
+  const [errorMsg, setErrorMsg] = createSignal<string | null>(null);
+  const [nowUnix, setNowUnix] = createSignal<number>(Math.floor(Date.now() / 1000));
 
-  createEffect(() => {
+  const refresh = async () => {
+    try {
+      const next = await fetchDashboardSnapshot();
+      setStore("snapshot", reconcile(next));
+      setErrorMsg(null);
+      setNowUnix(isTauriRuntime() ? Math.floor(Date.now() / 1000) : next.captured_at_unix_secs);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setErrorMsg(msg);
+    }
+  };
+
+  onMount(() => {
+    void refresh();
+
+    let unlisten: (() => void) | undefined;
+    void subscribeSnapshotUpdates((next) => {
+      setStore("snapshot", reconcile(next));
+      setErrorMsg(null);
+      setNowUnix(isTauriRuntime() ? Math.floor(Date.now() / 1000) : next.captured_at_unix_secs);
+    }).then((fn) => {
+      unlisten = fn;
+    });
+
+    const onFocus = () => {
+      void refresh();
+    };
+    const interval = window.setInterval(() => {
+      void refresh();
+    }, 30_000);
+
     const onKeyDown = (event: KeyboardEvent) => {
-      if (
-        (event.key === "i" &&
-          (event.metaKey || event.ctrlKey || !event.altKey)) ||
-        event.key === "Tab"
-      ) {
-        if (
-          event.target instanceof HTMLElement &&
-          event.target.tagName === "BUTTON" &&
-          event.key === "Tab"
-        ) {
-          return;
-        }
+      if (event.key === "i" && !event.altKey) {
         event.preventDefault();
         setMode((m) => (m === "popover" ? "inspector" : "popover"));
-      } else if (event.key === "Escape" && mode() === "inspector") {
-        setMode("popover");
+      } else if (event.key === "Escape") {
+        if (mode() === "inspector") {
+          setMode("popover");
+        } else {
+          void hidePopoverWindow();
+        }
       } else if (event.key === "r" && !event.metaKey && !event.ctrlKey) {
-        void refetch();
+        void refresh();
       }
     };
-    window.addEventListener("keydown", onKeyDown);
-    onCleanup(() => window.removeEventListener("keydown", onKeyDown));
-  });
 
-  const widthClass = () => (mode() === "popover" ? "w-[360px]" : "w-[460px]");
+    window.addEventListener("focus", onFocus);
+    window.addEventListener("keydown", onKeyDown);
+    onCleanup(() => {
+      window.clearInterval(interval);
+      window.removeEventListener("focus", onFocus);
+      window.removeEventListener("keydown", onKeyDown);
+      if (unlisten) {
+        unlisten();
+      }
+    });
+  });
 
   return (
     <div
-      class={`${widthClass()} mx-auto flex min-h-[260px] flex-col p-3.5 text-sm transition-[width] duration-150`}
+      class="mx-auto flex min-h-[260px] w-full max-w-[376px] flex-col p-3.5 text-sm"
       style={{ "background-color": "var(--surface)", color: "var(--ink)" }}
     >
       <header
-        class="flex items-center justify-between border-b pb-2.5"
+        class="flex items-center justify-between gap-2 border-b pb-2.5"
         style={{ "border-color": "var(--rule)" }}
       >
-        <div class="flex items-baseline gap-2.5">
-          <h1 class="text-sm font-semibold tracking-tight">pace</h1>
-          <Show when={snapshot()?.bottleneck}>
+        <div class="flex min-w-0 items-baseline gap-2">
+          <h1 class="shrink-0 text-sm font-semibold tracking-tight">pace</h1>
+          <Show when={store.snapshot?.bottleneck}>
             {(bottleneck) => (
               <span
-                class="tabular-nums text-[11px] font-medium"
+                class="tabular-nums truncate text-[11px] font-medium"
                 style={{
                   color:
                     bottleneck().pace.kind === "burning_hot"
@@ -69,46 +104,82 @@ export function App() {
                 }}
               >
                 {bottleneck().provider_short} {bottleneck().used_percent}% ·{" "}
-                {formatDurationCompact(bottleneck().resets_in_secs)}
+                {formatDurationOpt(bottleneck().resets_in_secs)}
               </span>
             )}
           </Show>
         </div>
 
-        <button
-          type="button"
-          onClick={() => void refetch()}
-          aria-label="Refresh quota telemetry"
-          class="min-h-6 min-w-6 cursor-pointer rounded px-1.5 text-xs transition-colors"
-          style={{ color: "var(--muted)" }}
-        >
-          ↻
-        </button>
+        <div class="flex shrink-0 items-center gap-1.5">
+          <Show when={store.snapshot}>
+            {(snap) => (
+              <span class="tabular-nums text-[10px]" style={{ color: "var(--muted)" }}>
+                {formatFreshness(snap().captured_at_unix_secs, nowUnix())}
+              </span>
+            )}
+          </Show>
+          <button
+            type="button"
+            onClick={() => void refresh()}
+            aria-label="Refresh quota telemetry"
+            class="min-h-6 min-w-6 cursor-pointer rounded px-1.5 text-xs transition-colors"
+            style={{ color: "var(--muted)" }}
+          >
+            ↻
+          </button>
+        </div>
       </header>
 
       <main class="mt-3 flex-1">
+        <Show when={errorMsg()}>
+          {(err) => (
+            <div
+              role="alert"
+              class="mb-2 flex items-center justify-between gap-2 rounded border px-2.5 py-1.5 text-xs"
+              style={{
+                "border-color": "var(--warn)",
+                color: "var(--warn)",
+                "background-color": "var(--surface-subtle)",
+              }}
+            >
+              <span class="truncate">Refresh error: {err()}</span>
+              <button
+                type="button"
+                onClick={() => void refresh()}
+                class="min-h-6 shrink-0 cursor-pointer rounded px-1.5 text-[11px] font-medium"
+                style={{ color: "var(--ink)" }}
+              >
+                Retry
+              </button>
+            </div>
+          )}
+        </Show>
+
         <Show
-          when={snapshot()}
+          when={store.snapshot}
           fallback={
-            <p class="py-4 text-xs" style={{ color: "var(--muted)" }}>
-              Loading telemetry…
-            </p>
+            <Show
+              when={!errorMsg()}
+              fallback={
+                <p class="py-4 text-xs" style={{ color: "var(--muted)" }}>
+                  Unable to load telemetry.
+                </p>
+              }
+            >
+              <p class="py-4 text-xs" style={{ color: "var(--muted)" }}>
+                Loading telemetry…
+              </p>
+            </Show>
           }
         >
           {(data) => (
             <Show
               when={mode() === "popover"}
               fallback={
-                <InspectorView
-                  snapshot={data()}
-                  onBackToPopover={() => setMode("popover")}
-                />
+                <InspectorView snapshot={data()} onBackToPopover={() => setMode("popover")} />
               }
             >
-              <PopoverView
-                snapshot={data()}
-                onOpenInspector={() => setMode("inspector")}
-              />
+              <PopoverView snapshot={data()} onOpenInspector={() => setMode("inspector")} />
             </Show>
           )}
         </Show>

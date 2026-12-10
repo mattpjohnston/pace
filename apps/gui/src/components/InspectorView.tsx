@@ -10,77 +10,71 @@ export interface InspectorViewProps {
 
 export function InspectorView(props: InspectorViewProps) {
   return (
-    <div class="flex flex-col gap-3.5">
-      <For each={props.snapshot.providers}>
-        {(provider) => (
-          <section
-            aria-label={`${provider.display_name} details`}
-            class="flex flex-col gap-1.5 border-b pb-3 last:border-b-0 last:pb-0"
-            style={{ "border-color": "var(--rule)" }}
-          >
-            <div class="flex items-baseline justify-between gap-2">
-              <h2
-                class="text-[13px] font-semibold"
-                style={{ color: "var(--ink)" }}
-              >
-                {provider.display_name}
-              </h2>
-              <span
-                class="truncate font-mono text-[11px]"
-                style={{ color: "var(--muted)" }}
-              >
-                {provider.detected_path ?? "not detected"}
-              </span>
-            </div>
+    <div class="flex flex-col gap-3">
+      <div class="flex max-h-[348px] flex-col gap-3 overflow-y-auto pr-0.5">
+        <For each={props.snapshot.providers}>
+          {(provider) => (
+            <section
+              aria-label={`${provider.display_name} details`}
+              class="flex flex-col gap-1.5 border-b pb-3 last:border-b-0 last:pb-0"
+              style={{ "border-color": "var(--rule)" }}
+            >
+              <div class="flex items-baseline justify-between gap-2">
+                <h2 class="shrink-0 text-[13px] font-semibold" style={{ color: "var(--ink)" }}>
+                  {provider.display_name}
+                </h2>
+                <span
+                  class="max-w-[165px] truncate font-mono text-[11px]"
+                  style={{ color: "var(--muted)" }}
+                >
+                  {provider.detected_path ?? "not detected"}
+                </span>
+              </div>
 
-            {provider.state.status === "active" && (
-              <>
-                <div class="flex flex-col">
-                  <For each={provider.state.windows}>
-                    {(win) => (
-                      <BulletBar
-                        providerName={provider.display_name}
-                        window={win}
-                      />
-                    )}
-                  </For>
-                </div>
-                <div class="mt-0.5 flex items-center justify-between gap-3 text-[11px]">
-                  <Sparkline
-                    samples={provider.state.sparkline}
-                    label={`${provider.display_name} burn trend`}
-                  />
-                  <Show when={provider.state.top_attribution}>
-                    {(attr) => (
-                      <span
-                        class="tabular-nums truncate text-right"
-                        style={{ color: "var(--muted)" }}
-                      >
-                        {attr().top_project} · {attr().top_model}
-                        {attr().cache_hit_ratio !== null
-                          ? ` · ${Math.round((attr().cache_hit_ratio ?? 0) * 100)}% cache`
-                          : ""}
-                      </span>
-                    )}
-                  </Show>
-                </div>
-              </>
-            )}
+              {provider.state.status === "active" && (
+                <>
+                  <div class="flex flex-col">
+                    <For each={provider.state.windows}>
+                      {(win) => <BulletBar providerName={provider.display_name} window={win} />}
+                    </For>
+                  </div>
+                  <div class="mt-0.5 flex items-center justify-between gap-2 text-[11px]">
+                    <Sparkline
+                      samples={provider.state.sparkline}
+                      label={`${provider.display_name} burn trend`}
+                    />
+                    <Show when={provider.state.top_attribution}>
+                      {(attr) => (
+                        <span
+                          class="tabular-nums truncate text-right"
+                          style={{ color: "var(--muted)" }}
+                        >
+                          {attr().top_project} · {attr().top_model}
+                          {attr().cache_hit_ratio !== null
+                            ? ` · ${Math.round((attr().cache_hit_ratio ?? 0) * 100)}% cache`
+                            : ""}
+                        </span>
+                      )}
+                    </Show>
+                  </div>
+                </>
+              )}
 
-            {provider.state.status === "unconfigured" && (
-              <p class="text-xs" style={{ color: "var(--muted)" }}>
-                {provider.state.hint}
-              </p>
-            )}
+              {provider.state.status === "unconfigured" && (
+                <p class="text-xs" style={{ color: "var(--muted)" }}>
+                  {provider.state.hint}
+                </p>
+              )}
 
-            {provider.state.status === "degraded" && (
-              <p class="text-xs" style={{ color: "var(--warn)" }}>
-                Degraded: {provider.state.reason}
-              </p>
-            )}
-          </section>
-        )}
-      </For>
+              {provider.state.status === "degraded" && (
+                <p class="text-xs" style={{ color: "var(--warn)" }}>
+                  ▲ Degraded: {provider.state.reason}
+                </p>
+              )}
+            </section>
+          )}
+        </For>
+      </div>
 
       <div
         class="flex items-center justify-between border-t pt-2.5 text-[11px]"
@@ -88,6 +82,7 @@ export function InspectorView(props: InspectorViewProps) {
       >
         <span>
           {props.snapshot.active_count}/{props.snapshot.total_providers} active
+          {props.snapshot.degraded_count > 0 ? ` · ${props.snapshot.degraded_count} degraded` : ""}
         </span>
         <button
           type="button"

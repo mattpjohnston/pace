@@ -1,16 +1,29 @@
-use chrono::DateTime;
+use jiff::Timestamp;
 use pace_core::{
-    AttributionSummary, Clock, FileSystem, NonEmptyLabel, ProviderId, ProviderSnapshot,
-    ProviderState, Ratio, SourceHealth, WindowDuration, WindowKind, pacing::make_quota_window,
+    AttributionSummary, Clock, FileSystem, FsError, NonEmptyLabel, ProviderId, ProviderSnapshot,
+    ProviderState, Ratio, SourceHealth, UsdAmount, WindowDuration, WindowKind,
+    pacing::make_quota_window,
 };
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::str::FromStr;
 
-/// Root cache file format stored at `~/.cache/pace/usage.json` or `~/.pace/usage.json`.
+/// Result of loading `~/.cache/pace/usage.json` once per dashboard probe.
+#[derive(Debug, Clone)]
+pub enum CacheLoad {
+    /// No cache file exists on disk.
+    Missing,
+    /// Valid parsed cache payload.
+    Loaded(UsageCacheFile),
+    /// Cache file exists but is unreadable or malformed JSON.
+    Corrupt(String),
+}
+
+/// Root cache file format stored at `<cache_dir>/pace/usage.json` or `~/.pace/usage.json`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct UsageCacheFile {
-    /// Map keyed by `ProviderId::cli_slug()` (e.g. `claude-pro`, `google-ultra`) or `snake_case`.
+    /// Map keyed by `ProviderId` slug (`claude-pro`), serde `snake_case` (`chat_gpt_plus`), or compact (`chatgpt_plus`).
     pub providers: BTreeMap<String, CachedProviderEntry>,
 }
 
@@ -27,6 +40,9 @@ pub struct CachedProviderEntry {
     /// Optional top repo/model attribution.
     #[serde(default)]
     pub top_attribution: Option<CachedAttribution>,
+    /// Optional UNIX observation timestamp for cache freshness.
+    #[serde(default)]
+    pub observed_at_unix: Option<u64>,
 }
 
 /// Single cached quota window.
@@ -34,6 +50,9 @@ pub struct CachedProviderEntry {
 pub struct CachedWindow {
     /// Window cadence (`rolling_5h`, `weekly_7d`, `monthly`, `daily_api`).
     pub kind: WindowKind,
+    /// Optional sub-pool label (e.g. `"Gemini"`, `"3P"`).
+    #[serde(default)]
+    pub pool_label: Option<String>,
     /// Normalized consumed ratio in `0.0..=1.0`.
     pub used_ratio: f64,
     /// Optional explicit elapsed ratio (`0.0..=1.0`). When omitted, computed from `resets_at_unix` or `resets_at_iso`.
@@ -45,7 +64,7 @@ pub struct CachedWindow {
     /// Optional ISO-8601 reset timestamp.
     #[serde(default)]
     pub resets_at_iso: Option<String>,
-    /// Optional window duration override in seconds (defaults to standard duration for `kind`).
+    /// Optional window duration override in seconds.
     #[serde(default)]
     pub window_secs: Option<u64>,
     /// Optional USD cost consumed in this window.
@@ -78,6 +97,32 @@ pub fn join_path(base: &str, segments: &[&str]) -> String {
     pb.to_string_lossy().into_owned()
 }
 
+/// Parses an RFC3339 timestamp into whole UNIX seconds using `jiff`.
+#[must_use]
+pub fn parse_rfc3339_unix(iso: &str) -> Option<u64> {
+    let ts = Timestamp::from_str(iso).ok()?;
+    u64::try_from(ts.as_second()).ok()
+}
+
+/// Computes elapsed fraction in `(0.0..=1.0)` from a future `resets_at_unix` timestamp, or `None` if expired.
+#[must_use]
+pub fn elapsed_from_reset(
+    resets_at_unix: u64,
+    duration: WindowDuration,
+    now_secs: u64,
+) -> Option<Ratio> {
+    if resets_at_unix <= now_secs {
+        return None;
+    }
+    let total = duration.as_secs();
+    let remaining = resets_at_unix - now_secs;
+    if remaining >= total {
+        return Some(Ratio::ZERO);
+    }
+    let elapsed_secs = total - remaining;
+    Ratio::from_parts(elapsed_secs, total).ok()
+}
+
 /// Returns the default [`WindowDuration`] for a [`WindowKind`].
 #[must_use]
 pub const fn default_duration_for_kind(kind: WindowKind) -> WindowDuration {
@@ -89,41 +134,47 @@ pub const fn default_duration_for_kind(kind: WindowKind) -> WindowDuration {
     }
 }
 
-/// Loads `~/.cache/pace/usage.json` or `~/.pace/usage.json` if present.
-///
-/// # Errors
-///
-/// Returns an error string if the cache file exists but cannot be read or parsed as valid JSON.
-pub fn load_usage_cache(fs: &dyn FileSystem) -> Result<Option<UsageCacheFile>, String> {
-    let Some(home) = fs.home_dir() else {
-        return Ok(None);
-    };
-
-    let candidates = [
-        join_path(home, &[".cache", "pace", "usage.json"]),
-        join_path(home, &[".pace", "usage.json"]),
-    ];
+/// Loads `pace/usage.json` once from `<cache_dir>/pace/usage.json` or `~/.pace/usage.json`.
+#[must_use]
+pub fn load_usage_cache(fs: &dyn FileSystem) -> CacheLoad {
+    let mut candidates = Vec::new();
+    if let Some(cache) = fs.cache_dir() {
+        candidates.push(join_path(&cache, &["pace", "usage.json"]));
+    }
+    if let Some(home) = fs.home_dir() {
+        candidates.push(join_path(home, &[".cache", "pace", "usage.json"]));
+        candidates.push(join_path(home, &[".pace", "usage.json"]));
+    }
 
     for path in candidates {
-        if fs.exists(&path) {
-            let raw = fs.read_to_string(&path).map_err(|err| err.to_string())?;
-            let parsed: UsageCacheFile = serde_json::from_str(&raw)
-                .map_err(|err| format!("invalid pace usage cache JSON: {err}"))?;
-            return Ok(Some(parsed));
+        match fs.read_to_string(&path) {
+            Ok(raw) => {
+                return match serde_json::from_str::<UsageCacheFile>(&raw) {
+                    Ok(parsed) => CacheLoad::Loaded(parsed),
+                    Err(err) => CacheLoad::Corrupt(format!("invalid pace usage cache JSON: {err}")),
+                };
+            }
+            Err(FsError::NotFound(_)) => {}
+            Err(err) => return CacheLoad::Corrupt(err.to_string()),
         }
     }
 
-    Ok(None)
+    CacheLoad::Missing
 }
 
-/// Looks up a cached provider entry by slug or `snake_case` ID.
+/// Looks up a cached provider entry by slug (`chatgpt-plus`), serde `snake_case` (`chat_gpt_plus`), or compact (`chatgpt_plus`).
 #[must_use]
 pub fn find_cached_entry(cache: &UsageCacheFile, id: ProviderId) -> Option<&CachedProviderEntry> {
-    let snake = id.cli_slug().replace('-', "_");
+    let serde_key = serde_json::to_value(id)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned));
+    let compact_snake = id.cli_slug().replace('-', "_");
+
     cache
         .providers
         .get(id.cli_slug())
-        .or_else(|| cache.providers.get(&snake))
+        .or_else(|| serde_key.as_deref().and_then(|k| cache.providers.get(k)))
+        .or_else(|| cache.providers.get(&compact_snake))
 }
 
 /// Converts a [`CachedProviderEntry`] into a validated [`ProviderSnapshot`].
@@ -135,8 +186,13 @@ pub fn snapshot_from_cache(
     clock: &dyn Clock,
     attribution_override: Option<AttributionSummary>,
 ) -> ProviderSnapshot {
-    let mut windows = Vec::with_capacity(entry.windows.len());
+    if entry.windows.is_empty() {
+        return make_degraded(id, detected_path, "Cached provider entry has zero windows");
+    }
+
     let now = clock.now_unix_secs();
+    let observed_at = entry.observed_at_unix.unwrap_or(now);
+    let mut windows = Vec::with_capacity(entry.windows.len());
 
     for cw in &entry.windows {
         let Ok(used) = Ratio::clamped(cw.used_ratio) else {
@@ -149,14 +205,37 @@ pub fn snapshot_from_cache(
             },
             None => default_duration_for_kind(cw.kind),
         };
-        let elapsed = resolve_elapsed(cw, duration, now);
+
+        let cost_usd = match cw.cost_usd {
+            Some(v) => match UsdAmount::new(v) {
+                Ok(amt) => Some(amt),
+                Err(_) => return make_degraded(id, detected_path, "Invalid cost_usd in cache"),
+            },
+            None => None,
+        };
+        let budget_usd = match cw.budget_usd {
+            Some(v) => match UsdAmount::new(v) {
+                Ok(amt) => Some(amt),
+                Err(_) => return make_degraded(id, detected_path, "Invalid budget_usd in cache"),
+            },
+            None => None,
+        };
+
+        let pool_label = cw
+            .pool_label
+            .as_deref()
+            .and_then(|s| NonEmptyLabel::new(s).ok());
+
+        let (effective_used, elapsed) = resolve_window_state(cw, used, duration, now);
         windows.push(make_quota_window(
             cw.kind,
-            used,
+            pool_label,
+            effective_used,
             elapsed,
             duration,
-            cw.cost_usd,
-            cw.budget_usd,
+            Some(observed_at),
+            cost_usd,
+            budget_usd,
         ));
     }
 
@@ -199,32 +278,29 @@ pub fn snapshot_from_cache(
     }
 }
 
-fn resolve_elapsed(cw: &CachedWindow, duration: WindowDuration, now_secs: u64) -> Ratio {
+fn resolve_window_state(
+    cw: &CachedWindow,
+    used: Ratio,
+    duration: WindowDuration,
+    now_secs: u64,
+) -> (Ratio, Option<Ratio>) {
     if let Some(e) = cw.elapsed_ratio
         && let Ok(ratio) = Ratio::clamped(e)
     {
-        return ratio;
+        return (used, Some(ratio));
     }
 
-    let reset_ts = cw.resets_at_unix.or_else(|| {
-        cw.resets_at_iso.as_deref().and_then(|iso| {
-            DateTime::parse_from_rfc3339(iso)
-                .ok()
-                .and_then(|dt| u64::try_from(dt.timestamp()).ok())
-        })
-    });
+    let reset_ts = cw
+        .resets_at_unix
+        .or_else(|| cw.resets_at_iso.as_deref().and_then(parse_rfc3339_unix));
 
-    if let Some(resets_at) = reset_ts {
-        let total = duration.as_secs();
-        if resets_at <= now_secs {
-            return Ratio::ONE;
-        }
-        let remaining = resets_at - now_secs;
-        let elapsed_secs = total.saturating_sub(remaining);
-        return Ratio::from_parts(elapsed_secs, total).unwrap_or(Ratio::ZERO);
-    }
-
-    Ratio::from_parts(1, 2).unwrap_or(Ratio::ZERO)
+    reset_ts.map_or((used, None), |resets_at| {
+        elapsed_from_reset(resets_at, duration, now_secs).map_or(
+            // Window reset timestamp already passed: mark pace Unknown rather than keeping stale percentages active.
+            (Ratio::ZERO, None),
+            |elapsed| (used, Some(elapsed)),
+        )
+    })
 }
 
 /// Builds a standardized `Unconfigured` snapshot.

@@ -1,43 +1,8 @@
 {
   "providers": {
-    "claude-pro": {
-      "plan_label": "Claude Pro",
-      "windows": [
-        {
-          "kind": "rolling_5h",
-          "used_ratio": 0.72,
-          "elapsed_ratio": 0.40
-        },
-        {
-          "kind": "weekly_7d",
-          "used_ratio": 0.39,
-          "elapsed_ratio": 0.50
-        }
-      ],
-      "sparkline": [14, 22, 35, 48, 61, 72]
-    },
-    "chatgpt-plus": {
-      "plan_label": "ChatGPT Plus",
-      "windows": [
-        {
-          "kind": "rolling_5h",
-          "used_ratio": 0.24,
-          "elapsed_ratio": 0.35
-        },
-        {
-          "kind": "weekly_7d",
-          "used_ratio": 0.68,
-          "elapsed_ratio": 0.70
-        }
-      ],
-      "sparkline": [10, 12, 18, 20, 22, 24],
-      "top_attribution": {
-        "top_project": "pace",
-        "top_model": "gpt-5-codex"
-      }
-    },
-    "grok-ultra": {
+    "grok_ultra": {
       "plan_label": "Grok Ultra",
+      "observed_at_unix": 1764999900,
       "windows": [
         {
           "kind": "weekly_7d",

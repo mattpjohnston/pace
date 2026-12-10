@@ -1,0 +1,2 @@
+{"timestamp":"2025-12-06T02:30:00Z","type":"session_meta","payload":{"cwd":"/home/demo/repos/pace"}}
+{"timestamp":"2025-12-06T02:59:00Z","type":"event_msg","payload":{"type":"token_count","rate_limits":{"limit_id":"codex","primary":{"used_percent":24.0,"window_minutes":300,"resets_at":1765011700},"secondary":{"used_percent":68.0,"window_minutes":10080,"resets_at":1765181440},"plan_type":"plus"}}}

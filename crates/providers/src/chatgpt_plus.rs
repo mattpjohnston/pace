@@ -1,163 +1,344 @@
 use crate::cache::{
-    find_cached_entry, join_path, load_usage_cache, make_degraded, make_unconfigured,
-    snapshot_from_cache, static_label,
+    CacheLoad, elapsed_from_reset, find_cached_entry, join_path, make_degraded, make_unconfigured,
+    parse_rfc3339_unix, snapshot_from_cache, static_label,
 };
 use pace_core::{
-    AttributionSummary, Clock, FileSystem, NonEmptyLabel, ProviderAdapter, ProviderId,
-    ProviderSnapshot, ProviderState, Ratio, SourceHealth, WindowDuration, WindowKind,
+    AttributionSummary, Clock, FileSystem, FsError, NonEmptyLabel, ProviderId, ProviderSnapshot,
+    ProviderState, QuotaWindow, Ratio, SourceHealth, WindowDuration, WindowKind,
     pacing::make_quota_window,
 };
 use serde::Deserialize;
+use std::path::Path;
 
-const CODEX_5H_PROMPT_ESTIMATE_CAP: u64 = 120;
+const ROLLOUT_TAIL_BYTES: usize = 131_072;
+const MAX_ROLLOUT_FILES: usize = 10;
 
 /// Adapter for `OpenAI` `ChatGPT` Plus / Codex CLI.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ChatGptPlusAdapter;
 
 #[derive(Debug, Deserialize)]
-struct CodexHistoryLine {
+struct CodexEventLine {
+    #[serde(default, rename = "type")]
+    kind: String,
     #[serde(default)]
-    ts: Option<u64>,
+    timestamp: Option<String>,
     #[serde(default)]
-    session_id: Option<String>,
+    payload: Option<CodexPayload>,
 }
 
-fn summarize_codex_history(
-    fs: &dyn FileSystem,
-    codex_dir: &str,
-    now_secs: u64,
-) -> Result<(usize, usize), String> {
-    let history_path = join_path(codex_dir, &["history.jsonl"]);
-    if !fs.exists(&history_path) {
-        return Ok((0, 0));
+#[derive(Debug, Deserialize)]
+struct CodexPayload {
+    #[serde(default, rename = "type")]
+    kind: String,
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    rate_limits: Option<CodexRateLimits>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CodexRateLimits {
+    #[serde(default)]
+    primary: Option<CodexRateWindow>,
+    #[serde(default)]
+    secondary: Option<CodexRateWindow>,
+    #[serde(default)]
+    plan_type: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CodexRateWindow {
+    used_percent: f64,
+    window_minutes: u64,
+    resets_at: u64,
+}
+
+#[derive(Debug)]
+struct ParsedRollout {
+    observed_at: u64,
+    rate_limits: CodexRateLimits,
+    top_project: Option<String>,
+    top_model: Option<String>,
+}
+
+fn collect_recent_rollouts(fs: &dyn FileSystem, codex_dir: &str) -> Vec<(u64, String)> {
+    let sessions_dir = join_path(codex_dir, &["sessions"]);
+    let Ok(mut years) = fs.list_dir(&sessions_dir) else {
+        return Vec::new();
+    };
+    years.sort();
+    years.reverse();
+
+    let mut files: Vec<(u64, String)> = Vec::new();
+    for year in years.into_iter().take(2) {
+        let year_dir = join_path(&sessions_dir, &[&year]);
+        let Ok(mut months) = fs.list_dir(&year_dir) else {
+            continue;
+        };
+        months.sort();
+        months.reverse();
+        for month in months.into_iter().take(2) {
+            let month_dir = join_path(&year_dir, &[&month]);
+            let Ok(mut days) = fs.list_dir(&month_dir) else {
+                continue;
+            };
+            days.sort();
+            days.reverse();
+            for day in days.into_iter().take(7) {
+                let day_dir = join_path(&month_dir, &[&day]);
+                let Ok(entries) = fs.list_dir(&day_dir) else {
+                    continue;
+                };
+                for name in entries {
+                    let is_jsonl = Path::new(&name)
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("jsonl"));
+                    if !name.starts_with("rollout-") || !is_jsonl {
+                        continue;
+                    }
+                    let path = join_path(&day_dir, &[&name]);
+                    if let Ok(mtime) = fs.mtime_unix_secs(&path) {
+                        files.push((mtime, path));
+                    }
+                }
+            }
+            if files.len() >= MAX_ROLLOUT_FILES {
+                break;
+            }
+        }
+        if files.len() >= MAX_ROLLOUT_FILES {
+            break;
+        }
     }
-    let raw = fs
-        .read_to_string(&history_path)
-        .map_err(|err| err.to_string())?;
-    let mut total_recent = 0_usize;
-    let mut bad_lines = 0_usize;
-    let five_hours = WindowDuration::ROLLING_5H.as_secs();
+
+    files.sort_by_key(|a| std::cmp::Reverse(a.0));
+    files.truncate(MAX_ROLLOUT_FILES);
+    files
+}
+
+fn parse_rollout_tail(raw: &str, fallback_ts: u64) -> Option<ParsedRollout> {
+    let mut latest_limits: Option<(u64, CodexRateLimits)> = None;
+    let mut top_project: Option<String> = None;
+    let mut top_model: Option<String> = None;
 
     for line in raw.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        match serde_json::from_str::<CodexHistoryLine>(trimmed) {
-            Ok(item) => {
-                let _ = item.session_id.as_deref();
-                let in_window = item
-                    .ts
-                    .is_none_or(|ts| now_secs.saturating_sub(ts) <= five_hours);
-                if in_window {
-                    total_recent += 1;
-                }
-            }
-            Err(_) => {
-                bad_lines += 1;
-            }
+        let Ok(ev) = serde_json::from_str::<CodexEventLine>(trimmed) else {
+            continue;
+        };
+        let Some(payload) = ev.payload else {
+            continue;
+        };
+
+        if let Some(cwd) = payload.cwd.as_deref()
+            && let Some(base) = Path::new(cwd).file_name().and_then(|s| s.to_str())
+            && let Ok(lbl) = NonEmptyLabel::new(base)
+        {
+            top_project = Some(lbl.to_string());
+        }
+        if let Some(model) = payload.model.as_deref()
+            && let Ok(lbl) = NonEmptyLabel::new(model)
+        {
+            top_model = Some(lbl.to_string());
+        }
+
+        if ev.kind == "event_msg"
+            && payload.kind == "token_count"
+            && let Some(rl) = payload.rate_limits
+            && (rl.primary.is_some() || rl.secondary.is_some())
+        {
+            let ts = ev
+                .timestamp
+                .as_deref()
+                .and_then(parse_rfc3339_unix)
+                .unwrap_or(fallback_ts);
+            latest_limits = Some((ts, rl));
         }
     }
 
-    Ok((total_recent, bad_lines))
+    latest_limits.map(|(observed_at, rate_limits)| ParsedRollout {
+        observed_at,
+        rate_limits,
+        top_project,
+        top_model,
+    })
 }
 
-impl ProviderAdapter for ChatGptPlusAdapter {
-    fn id(&self) -> ProviderId {
-        ProviderId::ChatGptPlus
+fn build_codex_window(
+    w: &CodexRateWindow,
+    default_kind: WindowKind,
+    observed_at: u64,
+    now_secs: u64,
+) -> QuotaWindow {
+    let secs = w.window_minutes.saturating_mul(60).max(60);
+    let duration = WindowDuration::new(secs).unwrap_or(WindowDuration::ROLLING_5H);
+    let kind = if secs <= 21_600 {
+        WindowKind::Rolling5h
+    } else if secs <= 604_800 {
+        default_kind
+    } else {
+        WindowKind::Monthly
+    };
+
+    if w.resets_at <= now_secs {
+        // Window has already reset since this session entry was written.
+        return make_quota_window(
+            kind,
+            None,
+            Ratio::ZERO,
+            None,
+            duration,
+            Some(observed_at),
+            None,
+            None,
+        );
     }
 
-    fn probe(&self, fs: &dyn FileSystem, clock: &dyn Clock) -> ProviderSnapshot {
-        let Some(home) = fs.home_dir() else {
-            return make_unconfigured(
-                self.id(),
-                SourceHealth::Missing,
-                None,
-                "No HOME directory available",
-            );
-        };
+    let used = Ratio::clamped(w.used_percent / 100.0).unwrap_or(Ratio::ZERO);
+    let elapsed = elapsed_from_reset(w.resets_at, duration, now_secs);
+    make_quota_window(
+        kind,
+        None,
+        used,
+        elapsed,
+        duration,
+        Some(observed_at),
+        None,
+        None,
+    )
+}
 
-        let codex_dir = join_path(home, &[".codex"]);
-        let exists = fs.exists(&codex_dir);
-        let detected_path = exists.then(|| codex_dir.clone());
+fn read_latest_rollout(
+    fs: &dyn FileSystem,
+    codex_dir: &str,
+) -> Result<Option<ParsedRollout>, FsError> {
+    let candidates = collect_recent_rollouts(fs, codex_dir);
+    for (mtime, path) in candidates {
+        let tail = fs.read_tail(&path, ROLLOUT_TAIL_BYTES)?;
+        if let Some(parsed) = parse_rollout_tail(&tail, mtime) {
+            return Ok(Some(parsed));
+        }
+    }
+    Ok(None)
+}
 
-        match load_usage_cache(fs) {
-            Ok(Some(cache)) => {
-                if let Some(entry) = find_cached_entry(&cache, self.id()) {
-                    return snapshot_from_cache(self.id(), entry, detected_path, clock, None);
+/// Probes `ChatGPT` Plus / Codex CLI via `~/.codex/sessions/**/rollout-*.jsonl` `token_count` events.
+#[must_use]
+pub fn probe_with_cache(
+    fs: &dyn FileSystem,
+    clock: &dyn Clock,
+    cache: &CacheLoad,
+) -> ProviderSnapshot {
+    let Some(home) = fs.home_dir() else {
+        return make_unconfigured(
+            ProviderId::ChatGptPlus,
+            SourceHealth::Missing,
+            None,
+            "No HOME directory available",
+        );
+    };
+
+    let codex_dir = join_path(home, &[".codex"]);
+    let exists = fs.is_dir(&codex_dir);
+    let detected_path = exists.then(|| codex_dir.clone());
+    let now_secs = clock.now_unix_secs();
+
+    if exists {
+        match read_latest_rollout(fs, &codex_dir) {
+            Ok(Some(parsed)) => {
+                let mut windows = Vec::new();
+                if let Some(primary) = &parsed.rate_limits.primary {
+                    windows.push(build_codex_window(
+                        primary,
+                        WindowKind::Rolling5h,
+                        parsed.observed_at,
+                        now_secs,
+                    ));
+                }
+                if let Some(secondary) = &parsed.rate_limits.secondary {
+                    windows.push(build_codex_window(
+                        secondary,
+                        WindowKind::Weekly7d,
+                        parsed.observed_at,
+                        now_secs,
+                    ));
+                }
+
+                if !windows.is_empty() {
+                    let plan_label = match parsed.rate_limits.plan_type.as_deref() {
+                        Some("pro") => static_label("ChatGPT Pro"),
+                        Some("team") => static_label("ChatGPT Team"),
+                        _ => static_label("ChatGPT Plus"),
+                    };
+                    let top_attribution = match (
+                        parsed.top_project.and_then(|s| NonEmptyLabel::new(s).ok()),
+                        parsed.top_model.and_then(|s| NonEmptyLabel::new(s).ok()),
+                    ) {
+                        (Some(top_project), Some(top_model)) => Some(AttributionSummary {
+                            top_project,
+                            top_model,
+                            cache_hit_ratio: None,
+                        }),
+                        (Some(top_project), None) => Some(AttributionSummary {
+                            top_project,
+                            top_model: static_label("codex"),
+                            cache_hit_ratio: None,
+                        }),
+                        _ => None,
+                    };
+
+                    let sparkline = windows.iter().map(|w| w.used.percent_rounded()).collect();
+                    return ProviderSnapshot {
+                        id: ProviderId::ChatGptPlus,
+                        display_name: static_label(ProviderId::ChatGptPlus.display_name()),
+                        short_code: static_label(ProviderId::ChatGptPlus.short_code()),
+                        source_health: SourceHealth::LiveLocal,
+                        detected_path,
+                        state: ProviderState::Active {
+                            plan_label,
+                            windows,
+                            sparkline,
+                            top_attribution,
+                        },
+                    };
                 }
             }
             Ok(None) => {}
-            Err(err) => return make_degraded(self.id(), detected_path, &err),
-        }
-
-        if exists {
-            match summarize_codex_history(fs, &codex_dir, clock.now_unix_secs()) {
-                Ok((recent_prompts, bad_lines)) => {
-                    if recent_prompts > 0 {
-                        let used = Ratio::from_parts(
-                            u64::try_from(recent_prompts).unwrap_or(u64::MAX),
-                            CODEX_5H_PROMPT_ESTIMATE_CAP,
-                        )
-                        .unwrap_or(Ratio::ZERO);
-                        let elapsed = Ratio::from_parts(1, 2).unwrap_or(Ratio::ZERO);
-
-                        return ProviderSnapshot {
-                            id: self.id(),
-                            display_name: static_label(self.id().display_name()),
-                            short_code: static_label(self.id().short_code()),
-                            source_health: SourceHealth::LiveLocal,
-                            detected_path,
-                            state: ProviderState::Active {
-                                plan_label: static_label("ChatGPT Plus (Local Est.)"),
-                                windows: vec![make_quota_window(
-                                    WindowKind::Rolling5h,
-                                    used,
-                                    elapsed,
-                                    WindowDuration::ROLLING_5H,
-                                    None,
-                                    None,
-                                )],
-                                sparkline: vec![
-                                    used.percent_rounded().saturating_div(3),
-                                    used.percent_rounded(),
-                                ],
-                                top_attribution: NonEmptyLabel::new("codex-cli").ok().map(|m| {
-                                    AttributionSummary {
-                                        top_project: static_label("local-workspace"),
-                                        top_model: m,
-                                        cache_hit_ratio: None,
-                                    }
-                                }),
-                            },
-                        };
-                    }
-
-                    if bad_lines > 0 {
-                        return make_degraded(
-                            self.id(),
-                            detected_path,
-                            "Unable to parse ~/.codex/history.jsonl",
-                        );
-                    }
-
-                    return make_unconfigured(
-                        self.id(),
-                        SourceHealth::DetectedNoApi,
-                        detected_path,
-                        "Codex CLI detected (~/.codex); awaiting session activity or pace cache",
-                    );
-                }
-                Err(err) => return make_degraded(self.id(), detected_path, &err),
+            Err(err) => {
+                return make_degraded(ProviderId::ChatGptPlus, detected_path, &err.to_string());
             }
         }
-
-        make_unconfigured(
-            self.id(),
-            SourceHealth::Missing,
-            None,
-            "Install Codex CLI (~/.codex) or add chatgpt-plus to ~/.cache/pace/usage.json",
-        )
     }
+
+    if let CacheLoad::Loaded(file) = cache
+        && let Some(entry) = find_cached_entry(file, ProviderId::ChatGptPlus)
+    {
+        return snapshot_from_cache(ProviderId::ChatGptPlus, entry, detected_path, clock, None);
+    }
+
+    if let CacheLoad::Corrupt(err) = cache {
+        return make_degraded(ProviderId::ChatGptPlus, detected_path, err);
+    }
+
+    if detected_path.is_some() {
+        return make_unconfigured(
+            ProviderId::ChatGptPlus,
+            SourceHealth::DetectedNoApi,
+            detected_path,
+            "Codex CLI detected (~/.codex); awaiting session token_count rate_limits",
+        );
+    }
+
+    make_unconfigured(
+        ProviderId::ChatGptPlus,
+        SourceHealth::Missing,
+        None,
+        "Install Codex CLI (~/.codex) or add chat_gpt_plus to usage.json",
+    )
 }

@@ -1,5 +1,11 @@
 use pace_core::PaceStatus;
 
+/// Formats optional seconds into a compact human-readable duration (`3d 4h`, `1h 42m`, `<1m`, or `—`).
+#[must_use]
+pub fn format_duration_opt(total_secs: Option<u64>) -> String {
+    total_secs.map_or_else(|| "—".to_owned(), format_duration_compact)
+}
+
 /// Formats seconds into a compact human-readable duration (`3d 4h`, `1h 42m`, `55m`, `<1m`).
 #[must_use]
 pub fn format_duration_compact(total_secs: u64) -> String {
@@ -31,7 +37,7 @@ pub fn format_pace_verdict(pace: &PaceStatus) -> String {
             let eta = format_duration_compact(*projected_exhaustion_secs);
             format!("out in ~{eta} !")
         }
-        PaceStatus::Exhausted => "exhausted".to_owned(),
-        PaceStatus::Unknown => "unknown".to_owned(),
+        PaceStatus::Exhausted => "exhausted x".to_owned(),
+        PaceStatus::Unknown => "pace ?".to_owned(),
     }
 }

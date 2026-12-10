@@ -19,6 +19,10 @@ captured_at_unix_secs: number,
  */
 active_count: number, 
 /**
+ * Count of providers currently in `ProviderState::Degraded`.
+ */
+degraded_count: number, 
+/**
  * Total Tier-1 providers evaluated (`5`).
  */
 total_providers: number, 

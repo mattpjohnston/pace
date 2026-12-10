@@ -1,6 +1,6 @@
 use clap::ValueEnum;
 use pace_core::{DashboardSnapshot, PaceStatus, ProviderState, SourceHealth};
-use pace_tui::format_duration_compact;
+use pace_tui::format_duration_opt;
 use serde::Serialize;
 
 /// Supported output formats for `pace status`.
@@ -26,29 +26,58 @@ struct WaybarPayload {
     percentage: u8,
 }
 
-const fn pace_css_class(pace: &PaceStatus) -> &'static str {
+const fn pace_css_class(pace: &PaceStatus, degraded_count: u8) -> &'static str {
     match pace {
-        PaceStatus::OnPace { .. } => "on-pace",
         PaceStatus::BurningHot { .. } => "burning-hot",
         PaceStatus::Exhausted => "exhausted",
-        PaceStatus::Unknown => "idle",
+        PaceStatus::OnPace { .. } => {
+            if degraded_count > 0 {
+                "degraded"
+            } else {
+                "on-pace"
+            }
+        }
+        PaceStatus::Unknown => {
+            if degraded_count > 0 {
+                "degraded"
+            } else {
+                "idle"
+            }
+        }
     }
 }
 
 fn build_tooltip_lines(snapshot: &DashboardSnapshot) -> String {
     let mut lines = Vec::new();
     for p in &snapshot.providers {
-        if let ProviderState::Active { windows, .. } = &p.state
-            && let Some(primary) = windows.first()
-        {
-            let reset = format_duration_compact(primary.resets_in_secs);
-            lines.push(format!(
-                "{} {}: {}% (resets {})",
-                p.short_code,
-                primary.kind.short_label(),
-                primary.used.percent_rounded(),
-                reset
-            ));
+        match &p.state {
+            ProviderState::Active { windows, .. } => {
+                for w in windows {
+                    let pool = w
+                        .pool_label
+                        .as_ref()
+                        .map_or_else(String::new, |lbl| format!("·{lbl}"));
+                    let reset = format_duration_opt(w.resets_in_secs);
+                    let marker = match w.pace {
+                        PaceStatus::BurningHot { .. } => " !",
+                        PaceStatus::Exhausted => " x",
+                        PaceStatus::OnPace { .. } | PaceStatus::Unknown => "",
+                    };
+                    lines.push(format!(
+                        "{} {}{}: {}% (resets {}){}",
+                        p.short_code,
+                        w.kind.short_label(),
+                        pool,
+                        w.used.percent_rounded(),
+                        reset,
+                        marker
+                    ));
+                }
+            }
+            ProviderState::Degraded { reason } => {
+                lines.push(format!("! {} degraded: {reason}", p.short_code));
+            }
+            ProviderState::Unconfigured { .. } => {}
         }
     }
     if lines.is_empty() {
@@ -56,6 +85,155 @@ fn build_tooltip_lines(snapshot: &DashboardSnapshot) -> String {
     } else {
         lines.join("\n")
     }
+}
+
+fn format_bottleneck_label(b: &pace_core::BottleneckSummary) -> String {
+    let pool = b
+        .pool_label
+        .as_ref()
+        .map_or_else(String::new, |lbl| format!("·{lbl}"));
+    format!(
+        "{}{} {}",
+        b.provider_short,
+        pool,
+        b.window_kind.short_label()
+    )
+}
+
+fn render_text(snapshot: &DashboardSnapshot) -> String {
+    snapshot.bottleneck.as_ref().map_or_else(
+        || {
+            if snapshot.degraded_count > 0 {
+                format!("pace: ! {} degraded", snapshot.degraded_count)
+            } else {
+                format!(
+                    "pace: idle ({}/{} active)",
+                    snapshot.active_count, snapshot.total_providers
+                )
+            }
+        },
+        |b| {
+            let reset = format_duration_opt(b.resets_in_secs);
+            let flag = match b.pace {
+                PaceStatus::BurningHot { .. } => " [HOT]",
+                PaceStatus::Exhausted => " [EXHAUSTED]",
+                PaceStatus::OnPace { .. } => "",
+                PaceStatus::Unknown => " [?]",
+            };
+            let degraded_note = if snapshot.degraded_count > 0 {
+                format!(" (+{} degraded)", snapshot.degraded_count)
+            } else {
+                String::new()
+            };
+            format!(
+                "{} {}% · resets {}{}{}",
+                format_bottleneck_label(b),
+                b.used_percent,
+                reset,
+                flag,
+                degraded_note
+            )
+        },
+    )
+}
+
+fn render_waybar(snapshot: &DashboardSnapshot) -> Result<String, serde_json::Error> {
+    let payload = snapshot.bottleneck.as_ref().map_or_else(
+        || WaybarPayload {
+            text: if snapshot.degraded_count > 0 {
+                format!("! {} degraded", snapshot.degraded_count)
+            } else {
+                "AI idle".to_owned()
+            },
+            tooltip: build_tooltip_lines(snapshot),
+            class: if snapshot.degraded_count > 0 {
+                "degraded"
+            } else {
+                "idle"
+            },
+            percentage: 0,
+        },
+        |b| {
+            let reset = format_duration_opt(b.resets_in_secs);
+            let marker = match b.pace {
+                PaceStatus::BurningHot { .. } => " !",
+                PaceStatus::Exhausted => " x",
+                PaceStatus::OnPace { .. } => "",
+                PaceStatus::Unknown => " ?",
+            };
+            WaybarPayload {
+                text: format!(
+                    "{} {}% · {}{}",
+                    b.provider_short, b.used_percent, reset, marker
+                ),
+                tooltip: build_tooltip_lines(snapshot),
+                class: pace_css_class(&b.pace, snapshot.degraded_count),
+                percentage: b.used_percent,
+            }
+        },
+    );
+    serde_json::to_string(&payload)
+}
+
+fn render_tmux(snapshot: &DashboardSnapshot) -> String {
+    snapshot.bottleneck.as_ref().map_or_else(
+        || {
+            if snapshot.degraded_count > 0 {
+                format!(
+                    "#[fg=colour214,bold]! {} degraded#[default]",
+                    snapshot.degraded_count
+                )
+            } else {
+                "#[fg=colour244]AI idle#[default]".to_owned()
+            }
+        },
+        |b| {
+            let reset = format_duration_opt(b.resets_in_secs);
+            match b.pace {
+                PaceStatus::BurningHot { .. } => format!(
+                    "#[fg=colour214,bold]{} {}% · {} !#[default]",
+                    b.provider_short, b.used_percent, reset
+                ),
+                PaceStatus::Exhausted => format!(
+                    "#[fg=colour196,bold]{} {}% · {} x#[default]",
+                    b.provider_short, b.used_percent, reset
+                ),
+                PaceStatus::OnPace { .. } => format!(
+                    "#[fg=colour249]{} {}% · {}#[default]",
+                    b.provider_short, b.used_percent, reset
+                ),
+                PaceStatus::Unknown => format!(
+                    "#[fg=colour249]{} {}% · {} ?#[default]",
+                    b.provider_short, b.used_percent, reset
+                ),
+            }
+        },
+    )
+}
+
+fn render_starship(snapshot: &DashboardSnapshot) -> String {
+    snapshot.bottleneck.as_ref().map_or_else(
+        || {
+            if snapshot.degraded_count > 0 {
+                format!("ai:!{}", snapshot.degraded_count)
+            } else {
+                "ai:idle".to_owned()
+            }
+        },
+        |b| {
+            let reset = format_duration_opt(b.resets_in_secs);
+            let badge = match b.pace {
+                PaceStatus::BurningHot { .. } => "!",
+                PaceStatus::Exhausted => "x",
+                PaceStatus::OnPace { .. } => "",
+                PaceStatus::Unknown => "?",
+            };
+            format!(
+                "{} {}% {}{}",
+                b.provider_short, b.used_percent, reset, badge
+            )
+        },
+    )
 }
 
 /// Renders a [`DashboardSnapshot`] for Layer 0 ambient surfaces (`waybar`, `tmux`, `starship`, `text`, `json`).
@@ -69,89 +247,10 @@ pub fn render_status(
 ) -> Result<String, serde_json::Error> {
     match format {
         OutputFormat::Json => serde_json::to_string_pretty(snapshot),
-        OutputFormat::Text => Ok(snapshot.bottleneck.as_ref().map_or_else(
-            || {
-                format!(
-                    "pace: idle ({}/{} active)",
-                    snapshot.active_count, snapshot.total_providers
-                )
-            },
-            |b| {
-                let reset = format_duration_compact(b.resets_in_secs);
-                let flag = match b.pace {
-                    PaceStatus::BurningHot { .. } => " [HOT]",
-                    PaceStatus::Exhausted => " [EXHAUSTED]",
-                    PaceStatus::OnPace { .. } | PaceStatus::Unknown => "",
-                };
-                format!(
-                    "{} {} {}% · resets {}{}",
-                    b.provider_short,
-                    b.window_kind.short_label(),
-                    b.used_percent,
-                    reset,
-                    flag
-                )
-            },
-        )),
-        OutputFormat::Waybar => {
-            let payload = snapshot.bottleneck.as_ref().map_or_else(
-                || WaybarPayload {
-                    text: "AI idle".to_owned(),
-                    tooltip: build_tooltip_lines(snapshot),
-                    class: "idle",
-                    percentage: 0,
-                },
-                |b| {
-                    let reset = format_duration_compact(b.resets_in_secs);
-                    let marker = match b.pace {
-                        PaceStatus::BurningHot { .. } => " !",
-                        PaceStatus::Exhausted => " x",
-                        PaceStatus::OnPace { .. } | PaceStatus::Unknown => "",
-                    };
-                    WaybarPayload {
-                        text: format!(
-                            "{} {}% · {}{}",
-                            b.provider_short, b.used_percent, reset, marker
-                        ),
-                        tooltip: build_tooltip_lines(snapshot),
-                        class: pace_css_class(&b.pace),
-                        percentage: b.used_percent,
-                    }
-                },
-            );
-            serde_json::to_string(&payload)
-        }
-        OutputFormat::Tmux => Ok(snapshot.bottleneck.as_ref().map_or_else(
-            || "#[fg=colour244]AI idle#[default]".to_owned(),
-            |b| {
-                let reset = format_duration_compact(b.resets_in_secs);
-                match b.pace {
-                    PaceStatus::BurningHot { .. } => format!(
-                        "#[fg=colour214,bold]{} {}% · {}#[default]",
-                        b.provider_short, b.used_percent, reset
-                    ),
-                    PaceStatus::Exhausted => format!(
-                        "#[fg=colour196,bold]{} 100% · {}#[default]",
-                        b.provider_short, reset
-                    ),
-                    PaceStatus::OnPace { .. } | PaceStatus::Unknown => format!(
-                        "#[fg=colour249]{} {}% · {}#[default]",
-                        b.provider_short, b.used_percent, reset
-                    ),
-                }
-            },
-        )),
-        OutputFormat::Starship => Ok(snapshot.bottleneck.as_ref().map_or_else(
-            || "ai:idle".to_owned(),
-            |b| {
-                let badge = match b.pace {
-                    PaceStatus::BurningHot { .. } => "!",
-                    PaceStatus::Exhausted => "x",
-                    PaceStatus::OnPace { .. } | PaceStatus::Unknown => "",
-                };
-                format!("{} {}%{}", b.provider_short, b.used_percent, badge)
-            },
-        )),
+        OutputFormat::Text => Ok(render_text(snapshot)),
+        OutputFormat::Waybar => render_waybar(snapshot),
+        OutputFormat::Tmux => Ok(render_tmux(snapshot)),
+        OutputFormat::Starship => Ok(render_starship(snapshot)),
     }
 }
 
@@ -159,8 +258,11 @@ pub fn render_status(
 #[must_use]
 pub fn render_doctor(snapshot: &DashboardSnapshot) -> String {
     let mut lines = vec![format!(
-        "pace doctor — schema v{} ({}/{} active)",
-        snapshot.schema_version, snapshot.active_count, snapshot.total_providers
+        "pace doctor — schema v{} ({}/{} active, {} degraded)",
+        snapshot.schema_version,
+        snapshot.active_count,
+        snapshot.total_providers,
+        snapshot.degraded_count
     )];
 
     for p in &snapshot.providers {

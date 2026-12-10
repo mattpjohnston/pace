@@ -1,6 +1,6 @@
 use pace_core::{
     DashboardSnapshot, DomainError, NonEmptyLabel, PaceStatus, ProviderId, ProviderSnapshot,
-    ProviderState, QuotaWindow, Ratio, Redacted, SimConfig, SourceHealth, WindowDuration,
+    ProviderState, QuotaWindow, Ratio, SimConfig, SourceHealth, UsdAmount, WindowDuration,
     WindowKind, build_dashboard, evaluate_pace, remaining_secs, run_simulation, select_bottleneck,
 };
 use proptest::prelude::*;
@@ -10,15 +10,7 @@ fn label(s: &str) -> NonEmptyLabel {
 }
 
 #[test]
-fn redacted_never_reveals_secret_in_debug_or_display() {
-    let secret = Redacted::new("sk-ant-oat01-super-secret-token");
-    assert_eq!(format!("{secret}"), "[REDACTED]");
-    assert_eq!(format!("{secret:?}"), "[REDACTED]");
-    assert!(secret.is_present());
-}
-
-#[test]
-fn ratio_rejects_illegal_states_and_invalid_json() {
+fn ratio_and_usd_reject_illegal_states_and_edge_cases() -> Result<(), Box<dyn std::error::Error>> {
     assert!(matches!(
         Ratio::new(-0.01),
         Err(DomainError::InvalidRatio(_))
@@ -47,16 +39,87 @@ fn ratio_rejects_illegal_states_and_invalid_json() {
         NonEmptyLabel::new("   \t\n "),
         Err(DomainError::EmptyLabel)
     ));
+    assert!(matches!(
+        UsdAmount::new(-0.01),
+        Err(DomainError::InvalidUsdAmount(_))
+    ));
 
-    let bad_json = serde_json::from_str::<Ratio>("1.5");
-    assert!(bad_json.is_err());
-    let blank_label = serde_json::from_str::<NonEmptyLabel>("\"   \"");
-    assert!(blank_label.is_err());
+    // Negative zero must normalize to +0.0 on serialization.
+    let neg_zero = Ratio::clamped(-0.0)?;
+    assert_eq!(serde_json::to_string(&neg_zero)?, "0.0");
+
+    // Early positive seconds of a 30-day window must never truncate to 0.0 (false e==0 burst).
+    let early_month = Ratio::from_parts(2, 2_592_000)?;
+    assert!(early_month.get() > 0.0);
+
+    // Sub-100% ratios never round up to 100% while not exhausted.
+    let near_full = Ratio::new(0.996)?;
+    assert_eq!(near_full.percent_rounded(), 99);
+    assert_eq!(Ratio::ONE.percent_rounded(), 100);
+
+    assert!(serde_json::from_str::<Ratio>("1.5").is_err());
+    assert!(serde_json::from_str::<UsdAmount>("-1.0").is_err());
+    assert!(serde_json::from_str::<WindowDuration>("0").is_err());
+    assert!(serde_json::from_str::<NonEmptyLabel>("\"   \"").is_err());
+    Ok(())
 }
 
 #[test]
-fn deterministic_simulation_is_reproducible_and_invariant_clean()
+fn edge_cases_for_zero_elapsed_one_sec_window_and_subsecond_eta() {
+    // e == 0, u > 0 -> BurningHot with bounded overrun_ratio and eta == 0
+    let burst = evaluate_pace(
+        Ratio::from_parts(250_000, 1_000_000).unwrap_or(Ratio::ZERO),
+        Ratio::ZERO,
+        WindowDuration::MONTHLY_30D,
+    );
+    assert!(matches!(
+        burst,
+        PaceStatus::BurningHot {
+            overrun_ratio,
+            projected_exhaustion_secs: 0,
+        } if overrun_ratio <= 99.99
+    ));
+
+    // w == 1 second -> projected_exhaustion_secs < resets_in_secs == 1 (so 0)
+    let one_sec = WindowDuration::new(1).unwrap_or(WindowDuration::ROLLING_5H);
+    let pace_1s = evaluate_pace(
+        Ratio::from_parts(800_000, 1_000_000).unwrap_or(Ratio::ZERO),
+        Ratio::from_parts(400_000, 1_000_000).unwrap_or(Ratio::ZERO),
+        one_sec,
+    );
+    assert!(matches!(
+        pace_1s,
+        PaceStatus::BurningHot {
+            projected_exhaustion_secs: 0,
+            ..
+        }
+    ));
+
+    // raw_eta < 1.0s -> floors cleanly to 0 without exceeding resets_in_secs
+    let subsec = evaluate_pace(
+        Ratio::from_parts(999_950, 1_000_000).unwrap_or(Ratio::ZERO),
+        Ratio::from_parts(500_000, 1_000_000).unwrap_or(Ratio::ZERO),
+        WindowDuration::ROLLING_5H,
+    );
+    assert!(matches!(
+        subsec,
+        PaceStatus::BurningHot {
+            projected_exhaustion_secs: 0,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn deterministic_simulation_is_reproducible_and_handles_zero_ticks()
 -> Result<(), Box<dyn std::error::Error>> {
+    let zero_tick = run_simulation(SimConfig {
+        seed: 7,
+        ticks: 0,
+        step_secs: 300,
+    })?;
+    assert_eq!(zero_tick.final_snapshot.total_providers, 5);
+
     for seed in [1_u64, 7, 42, 1337, 99_999] {
         let cfg = SimConfig {
             seed,
@@ -74,37 +137,29 @@ fn deterministic_simulation_is_reproducible_and_invariant_clean()
 }
 
 #[test]
-fn bottleneck_prefers_exhausted_then_smallest_eta_burning_hot()
+fn bottleneck_prefers_exhausted_longest_lockout_and_smallest_eta()
 -> Result<(), Box<dyn std::error::Error>> {
-    let claude_w = QuotaWindow {
-        kind: WindowKind::Rolling5h,
-        used: Ratio::new(0.70)?,
-        elapsed: Ratio::new(0.40)?,
-        window_secs: 18_000,
-        resets_in_secs: remaining_secs(Ratio::new(0.40)?, WindowDuration::ROLLING_5H),
-        pace: evaluate_pace(
-            Ratio::new(0.70)?,
-            Ratio::new(0.40)?,
-            WindowDuration::ROLLING_5H,
-        ),
-        cost_usd: None,
-        budget_usd: None,
-    };
+    let claude_w = pace_core::make_quota_window(
+        WindowKind::Rolling5h,
+        None,
+        Ratio::new(0.70)?,
+        Some(Ratio::new(0.40)?),
+        WindowDuration::ROLLING_5H,
+        Some(1_765_000_000),
+        None,
+        None,
+    );
 
-    let codex_w = QuotaWindow {
-        kind: WindowKind::Rolling5h,
-        used: Ratio::new(0.85)?,
-        elapsed: Ratio::new(0.90)?,
-        window_secs: 18_000,
-        resets_in_secs: remaining_secs(Ratio::new(0.90)?, WindowDuration::ROLLING_5H),
-        pace: evaluate_pace(
-            Ratio::new(0.85)?,
-            Ratio::new(0.90)?,
-            WindowDuration::ROLLING_5H,
-        ),
-        cost_usd: None,
-        budget_usd: None,
-    };
+    let codex_w = pace_core::make_quota_window(
+        WindowKind::Rolling5h,
+        None,
+        Ratio::new(0.85)?,
+        Some(Ratio::new(0.90)?),
+        WindowDuration::ROLLING_5H,
+        Some(1_765_000_000),
+        None,
+        None,
+    );
 
     let providers = vec![
         ProviderSnapshot {
@@ -143,16 +198,57 @@ fn bottleneck_prefers_exhausted_then_smallest_eta_burning_hot()
 
     let dash = build_dashboard(1_765_000_000, providers);
     assert_eq!(dash.active_count, 2);
+    assert_eq!(dash.degraded_count, 0);
+
+    // Two Exhausted windows: prefer the one with longer reset lockout (7d > 5h).
+    let rolling_exhausted = QuotaWindow {
+        kind: WindowKind::Rolling5h,
+        pool_label: None,
+        used: Ratio::ONE,
+        elapsed: Some(Ratio::new(0.5)?),
+        window_secs: WindowDuration::ROLLING_5H,
+        resets_in_secs: Some(9_000),
+        pace: PaceStatus::Exhausted,
+        observed_at_unix_secs: None,
+        cost_usd: None,
+        budget_usd: None,
+    };
+    let weekly_exhausted = QuotaWindow {
+        kind: WindowKind::Weekly7d,
+        pool_label: Some(label("3P")),
+        used: Ratio::ONE,
+        elapsed: Some(Ratio::new(0.5)?),
+        window_secs: WindowDuration::WEEKLY_7D,
+        resets_in_secs: Some(302_400),
+        pace: PaceStatus::Exhausted,
+        observed_at_unix_secs: None,
+        cost_usd: None,
+        budget_usd: None,
+    };
+    let ex_pick = select_bottleneck(&[ProviderSnapshot {
+        id: ProviderId::GoogleUltra,
+        display_name: label("Google Ultra"),
+        short_code: label("Gemini"),
+        source_health: SourceHealth::LiveLocal,
+        detected_path: None,
+        state: ProviderState::Active {
+            plan_label: label("Ultra"),
+            windows: vec![rolling_exhausted, weekly_exhausted],
+            sparkline: vec![100],
+            top_attribution: None,
+        },
+    }]);
+    assert_eq!(ex_pick.map(|b| b.window_kind), Some(WindowKind::Weekly7d));
     Ok(())
 }
 
 proptest! {
-    /// Differential oracle comparing floating-point `evaluate_pace` against exact `u128` rational math.
+    /// Differential oracle comparing `evaluate_pace` against exact `u128` rational math.
     #[test]
     fn evaluate_pace_matches_exact_rational_oracle(
         used_ppm in 0_u32..=1_000_000,
         elapsed_ppm in 0_u32..=1_000_000,
-        window_secs in 60_u64..=2_592_000,
+        window_secs in 1_u64..=2_592_000,
     ) {
         let used = Ratio::from_parts(u64::from(used_ppm), 1_000_000).unwrap_or(Ratio::ZERO);
         let elapsed = Ratio::from_parts(u64::from(elapsed_ppm), 1_000_000).unwrap_or(Ratio::ZERO);
@@ -167,12 +263,13 @@ proptest! {
         } else if elapsed_ppm == 0 {
             if used_ppm == 0 {
                 match actual {
-                    PaceStatus::OnPace { headroom } => prop_assert!(headroom.get() <= 0.000_001),
+                    PaceStatus::OnPace { headroom } => prop_assert_eq!(headroom.to_ppm(), 0),
                     other => prop_assert!(false, "expected OnPace at (0,0), got {other:?}"),
                 }
             } else {
                 match actual {
-                    PaceStatus::BurningHot { projected_exhaustion_secs, .. } => {
+                    PaceStatus::BurningHot { overrun_ratio, projected_exhaustion_secs } => {
+                        prop_assert!((1.0001..=99.99).contains(&overrun_ratio));
                         prop_assert_eq!(projected_exhaustion_secs, 0);
                     }
                     other => prop_assert!(false, "expected BurningHot at (u>0, 0), got {other:?}"),
@@ -181,13 +278,11 @@ proptest! {
         } else if used_ppm <= elapsed_ppm {
             match actual {
                 PaceStatus::OnPace { headroom } => {
-                    let expected_headroom = f64::from(elapsed_ppm - used_ppm) / 1_000_000.0;
-                    prop_assert!((headroom.get() - expected_headroom).abs() < 1e-5);
+                    prop_assert_eq!(headroom.to_ppm(), elapsed_ppm - used_ppm);
                 }
                 other => prop_assert!(false, "expected OnPace, got {other:?}"),
             }
         } else {
-            // Exact u128 rational ETA: floor(((1 - u) * e * W) / u)
             let num = u128::from(1_000_000 - used_ppm)
                 * u128::from(elapsed_ppm)
                 * u128::from(window_secs);
@@ -198,10 +293,10 @@ proptest! {
             match actual {
                 PaceStatus::BurningHot { overrun_ratio, projected_exhaustion_secs } => {
                     prop_assert!(overrun_ratio.is_finite() && overrun_ratio > 1.0);
-                    prop_assert!(projected_exhaustion_secs <= resets);
-                    // Allow +-1 second tolerance only from f64 rounding vs exact u128 integer division.
-                    let diff = projected_exhaustion_secs.abs_diff(exact_eta);
-                    prop_assert!(diff <= 1, "eta={projected_exhaustion_secs}, exact={exact_eta}");
+                    prop_assert_eq!(projected_exhaustion_secs, exact_eta);
+                    if resets > 0 {
+                        prop_assert!(projected_exhaustion_secs < resets);
+                    }
                 }
                 other => prop_assert!(false, "expected BurningHot, got {other:?}"),
             }
@@ -215,13 +310,15 @@ proptest! {
     ) {
         let used = Ratio::from_parts(u64::from(used_ppm), 1_000_000).unwrap_or(Ratio::ZERO);
         let elapsed = Ratio::from_parts(u64::from(elapsed_ppm), 1_000_000).unwrap_or(Ratio::ZERO);
-        let win = pace_core::pacing::make_quota_window(
+        let win = pace_core::make_quota_window(
             WindowKind::Rolling5h,
+            None,
             used,
-            elapsed,
+            Some(elapsed),
             WindowDuration::ROLLING_5H,
-            Some(1.25),
-            Some(10.0),
+            Some(1_765_000_000),
+            Some(UsdAmount::new(1.25).unwrap_or(UsdAmount::ZERO)),
+            Some(UsdAmount::new(10.0).unwrap_or(UsdAmount::ZERO)),
         );
         let snapshot = build_dashboard(
             1_765_000_000,

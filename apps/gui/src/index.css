@@ -1,26 +1,26 @@
 @import "tailwindcss";
 
 :root {
-  --surface-light: #f8f8f7;
-  --surface-dark: #121316;
-  --surface-subtle-light: #efefe9;
-  --surface-subtle-dark: #1a1c21;
-  --rule-light: #e3e3de;
-  --rule-dark: #262930;
-  --ink-light: #151618;
-  --ink-dark: #eef0f3;
-  --muted-light: #555860;
-  --muted-dark: #979ca6;
-  --bar-track-light: #e2e3df;
-  --bar-track-dark: #252830;
-  --bar-neutral-light: #3b3f47;
-  --bar-neutral-dark: #b4b9c3;
-  --warn-light: #9a4d00;
-  --warn-dark: #f59e0b;
-  --crit-light: #b42318;
-  --crit-dark: #f87171;
-  --focus-light: #1d4ed8;
-  --focus-dark: #60a5fa;
+  --surface-light: oklch(97.8% 0.002 95);
+  --surface-dark: oklch(18.5% 0.008 264);
+  --surface-subtle-light: oklch(94.2% 0.004 95);
+  --surface-subtle-dark: oklch(23% 0.01 264);
+  --rule-light: oklch(90% 0.004 95);
+  --rule-dark: oklch(28% 0.012 264);
+  --ink-light: oklch(19% 0.008 264);
+  --ink-dark: oklch(95% 0.005 264);
+  --muted-light: oklch(46% 0.01 264);
+  --muted-dark: oklch(69% 0.012 264);
+  --bar-track-light: oklch(90% 0.005 95);
+  --bar-track-dark: oklch(27% 0.012 264);
+  --bar-neutral-light: oklch(37% 0.012 264);
+  --bar-neutral-dark: oklch(78% 0.012 264);
+  --warn-light: oklch(50% 0.14 55);
+  --warn-dark: oklch(77% 0.16 70);
+  --crit-light: oklch(48% 0.19 26);
+  --crit-dark: oklch(70% 0.18 22);
+  --focus-light: oklch(50% 0.19 262);
+  --focus-dark: oklch(72% 0.15 254);
 
   --surface: var(--surface-light);
   --surface-subtle: var(--surface-subtle-light);
@@ -48,18 +48,12 @@
 
   @supports (color: light-dark(white, black)) {
     --surface: light-dark(var(--surface-light), var(--surface-dark));
-    --surface-subtle: light-dark(
-      var(--surface-subtle-light),
-      var(--surface-subtle-dark)
-    );
+    --surface-subtle: light-dark(var(--surface-subtle-light), var(--surface-subtle-dark));
     --rule: light-dark(var(--rule-light), var(--rule-dark));
     --ink: light-dark(var(--ink-light), var(--ink-dark));
     --muted: light-dark(var(--muted-light), var(--muted-dark));
     --bar-track: light-dark(var(--bar-track-light), var(--bar-track-dark));
-    --bar-neutral: light-dark(
-      var(--bar-neutral-light),
-      var(--bar-neutral-dark)
-    );
+    --bar-neutral: light-dark(var(--bar-neutral-light), var(--bar-neutral-dark));
     --warn: light-dark(var(--warn-light), var(--warn-dark));
     --crit: light-dark(var(--crit-light), var(--crit-dark));
     --focus: light-dark(var(--focus-light), var(--focus-dark));

@@ -1,18 +1,20 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type { DashboardSnapshot } from "../generated";
 
 /**
- * Deterministic preview snapshot used only when running outside Tauri (e.g. Vite browser preview or Playwright).
- * Uses identical generated Rust contracts from `src/generated/`.
+ * Deterministic preview snapshot used only outside Tauri (Vite browser preview or Playwright).
  */
 export const PREVIEW_SNAPSHOT: DashboardSnapshot = {
-  schema_version: 1,
+  schema_version: 2,
   captured_at_unix_secs: 1_765_000_000,
   active_count: 4,
+  degraded_count: 0,
   total_providers: 5,
   bottleneck: {
     provider_id: "claude_pro",
     provider_short: "Claude",
+    pool_label: null,
     window_kind: "rolling_5h",
     used_percent: 72,
     resets_in_secs: 10_800,
@@ -35,6 +37,7 @@ export const PREVIEW_SNAPSHOT: DashboardSnapshot = {
         windows: [
           {
             kind: "rolling_5h",
+            pool_label: null,
             used: 0.72,
             elapsed: 0.4,
             window_secs: 18_000,
@@ -44,11 +47,13 @@ export const PREVIEW_SNAPSHOT: DashboardSnapshot = {
               overrun_ratio: 1.8,
               projected_exhaustion_secs: 2_800,
             },
+            observed_at_unix_secs: 1_764_999_900,
             cost_usd: null,
             budget_usd: null,
           },
           {
             kind: "weekly_7d",
+            pool_label: null,
             used: 0.39,
             elapsed: 0.5,
             window_secs: 604_800,
@@ -57,6 +62,7 @@ export const PREVIEW_SNAPSHOT: DashboardSnapshot = {
               kind: "on_pace",
               headroom: 0.11,
             },
+            observed_at_unix_secs: 1_764_999_900,
             cost_usd: null,
             budget_usd: null,
           },
@@ -81,6 +87,7 @@ export const PREVIEW_SNAPSHOT: DashboardSnapshot = {
         windows: [
           {
             kind: "rolling_5h",
+            pool_label: "Gem",
             used: 0.34,
             elapsed: 0.6,
             window_secs: 18_000,
@@ -89,6 +96,7 @@ export const PREVIEW_SNAPSHOT: DashboardSnapshot = {
               kind: "on_pace",
               headroom: 0.26,
             },
+            observed_at_unix_secs: 1_765_000_000,
             cost_usd: null,
             budget_usd: null,
           },
@@ -105,7 +113,7 @@ export const PREVIEW_SNAPSHOT: DashboardSnapshot = {
       id: "chat_gpt_plus",
       display_name: "ChatGPT Plus",
       short_code: "Codex",
-      source_health: "snapshot_cache",
+      source_health: "live_local",
       detected_path: "~/.codex",
       state: {
         status: "active",
@@ -113,6 +121,7 @@ export const PREVIEW_SNAPSHOT: DashboardSnapshot = {
         windows: [
           {
             kind: "rolling_5h",
+            pool_label: null,
             used: 0.24,
             elapsed: 0.35,
             window_secs: 18_000,
@@ -121,6 +130,7 @@ export const PREVIEW_SNAPSHOT: DashboardSnapshot = {
               kind: "on_pace",
               headroom: 0.11,
             },
+            observed_at_unix_secs: 1_765_000_000,
             cost_usd: null,
             budget_usd: null,
           },
@@ -145,6 +155,7 @@ export const PREVIEW_SNAPSHOT: DashboardSnapshot = {
         windows: [
           {
             kind: "monthly",
+            pool_label: null,
             used: 0.42,
             elapsed: 0.5,
             window_secs: 2_592_000,
@@ -153,6 +164,7 @@ export const PREVIEW_SNAPSHOT: DashboardSnapshot = {
               kind: "on_pace",
               headroom: 0.08,
             },
+            observed_at_unix_secs: 1_765_000_000,
             cost_usd: 4.2,
             budget_usd: 10.0,
           },
@@ -169,13 +181,13 @@ export const PREVIEW_SNAPSHOT: DashboardSnapshot = {
       detected_path: "~/.grok",
       state: {
         status: "unconfigured",
-        hint: "Sync via ~/.cache/pace/usage.json",
+        hint: "Run `grok login` or add grok_ultra to usage.json",
       },
     },
   ],
 };
 
-function isTauriRuntime(): boolean {
+export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
@@ -184,4 +196,21 @@ export async function fetchDashboardSnapshot(): Promise<DashboardSnapshot> {
     return invoke<DashboardSnapshot>("get_dashboard_snapshot");
   }
   return PREVIEW_SNAPSHOT;
+}
+
+export async function hidePopoverWindow(): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke("hide_popover");
+  }
+}
+
+export async function subscribeSnapshotUpdates(
+  onSnapshot: (snapshot: DashboardSnapshot) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  return listen<DashboardSnapshot>("pace://snapshot", (event) => {
+    onSnapshot(event.payload);
+  });
 }

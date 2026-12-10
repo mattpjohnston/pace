@@ -8,11 +8,11 @@ import type { QuotaWindow } from "./QuotaWindow";
  */
 export type ProviderState = { "status": "active", 
 /**
- * Subscription tier or runtime label (e.g. `Claude Pro`, `Antigravity`).
+ * Subscription tier or runtime label (e.g. `Claude Pro`, `Google AI Ultra`).
  */
 plan_label: NonEmptyLabel, 
 /**
- * Ordered quota windows (typically 1–3).
+ * Ordered quota windows.
  */
 windows: Array<QuotaWindow>, 
 /**

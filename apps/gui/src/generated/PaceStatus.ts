@@ -10,7 +10,7 @@ export type PaceStatus = { "kind": "on_pace",
  */
 headroom: Ratio, } | { "kind": "burning_hot", 
 /**
- * Multiplier over neutral pace (`used / elapsed`, or burst factor at `t = 0`).
+ * Multiplier over neutral pace (`used / elapsed`, capped at `99.99`).
  */
 overrun_ratio: number, 
 /**

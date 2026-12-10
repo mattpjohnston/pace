@@ -2,6 +2,7 @@
 set -euo pipefail
 
 cargo fmt --all -- --check
+cargo fmt --manifest-path apps/desktop/Cargo.toml -- --check
 cargo xtask arch
 cargo xtask prove
 pnpm --dir apps/gui fmt:check

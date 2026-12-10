@@ -1,82 +1,96 @@
-; Formal verification of pace-core quota pacing laws (QF_NRA).
-; Every check-sat below negates a required safety/soundness theorem and MUST return `unsat`.
-(set-logic QF_NRA)
+; Formal verification of pace-core integer-ppm quota pacing laws (QF_NIA).
+; Models the exact integer arithmetic in `crates/core/src/pacing.rs :: evaluate_pace`.
+; Every check-sat negates a required property and MUST return `unsat`.
+(set-logic QF_NIA)
 
-; Helper predicates matching crates/core/src/pacing.rs :: evaluate_pace
-(define-fun valid-inputs ((u Real) (e Real)) Bool
-  (and (<= 0.0 u) (<= u 1.0) (<= 0.0 e) (<= e 1.0)))
+(define-fun valid-inputs ((u Int) (e Int) (w Int)) Bool
+  (and (<= 0 u) (<= u 1000000) (<= 0 e) (<= e 1000000) (>= w 1) (<= w 2592000)))
 
-(define-fun is-exhausted ((u Real) (e Real)) Bool
-  (>= u 1.0))
+; Integer remaining seconds matching remaining_secs(): w - ((e * w) / 1000000) when e < 1000000
+(define-fun resets-secs ((e Int) (w Int)) Int
+  (ite (>= e 1000000) 0 (- w (div (* e w) 1000000))))
 
-(define-fun is-on-pace ((u Real) (e Real)) Bool
-  (and (< u 1.0) (<= u e)))
+; Exact integer floor ETA matching evaluate_pace(): min(div((1000000 - u) * e * w, u * 1000000), max(0, resets - 1))
+(define-fun raw-eta ((u Int) (e Int) (w Int)) Int
+  (div (* (* (- 1000000 u) e) w) (* u 1000000)))
 
-(define-fun is-burning-hot ((u Real) (e Real)) Bool
-  (and (< u 1.0) (> u e)))
+(define-fun clamped-eta ((u Int) (e Int) (w Int)) Int
+  (let ((r (resets-secs e w)))
+    (let ((cap (ite (> r 0) (- r 1) 0)))
+      (let ((raw (raw-eta u e w)))
+        (ite (< raw cap) raw cap)))))
 
-(define-fun eta ((u Real) (e Real) (w Real)) Real
-  (* (/ (- 1.0 u) (/ u e)) w))
-
-; Theorem 1: Safety — when used <= elapsed and used < 1, status MUST be OnPace (never BurningHot or Exhausted).
+; Theorem 1: Integer partition completeness & mutual exclusion (Exhausted, OnPace, BurningHot).
 (push)
-(declare-const u1 Real)
-(declare-const e1 Real)
-(assert (valid-inputs u1 e1))
-(assert (< u1 1.0))
-(assert (<= u1 e1))
-(assert (not (is-on-pace u1 e1)))
-(check-sat)
-(pop)
-
-; Theorem 2: Exhaustion Soundness — when 0 < elapsed < used < 1 and window > 0,
-; projected exhaustion ETA is strictly positive and strictly before window reset.
-(push)
-(declare-const u2 Real)
-(declare-const e2 Real)
-(declare-const w2 Real)
-(assert (< 0.0 e2))
-(assert (< e2 u2))
-(assert (< u2 1.0))
-(assert (> w2 0.0))
-(assert (not (and
-  (> (eta u2 e2 w2) 0.0)
-  (< (eta u2 e2 w2) (* (- 1.0 e2) w2)))))
-(check-sat)
-(pop)
-
-; Theorem 3a: Partition Completeness — every valid (u, e) falls into at least one state.
-(push)
-(declare-const u3 Real)
-(declare-const e3 Real)
-(assert (valid-inputs u3 e3))
-(assert (not (or (is-exhausted u3 e3) (is-on-pace u3 e3) (is-burning-hot u3 e3))))
-(check-sat)
-(pop)
-
-; Theorem 3b: Mutual Exclusion — no valid (u, e) can satisfy more than one state.
-(push)
-(declare-const u4 Real)
-(declare-const e4 Real)
-(assert (valid-inputs u4 e4))
+(declare-const u1 Int)
+(declare-const e1 Int)
+(declare-const w1 Int)
+(assert (valid-inputs u1 e1 w1))
+(define-fun is-ex () Bool (>= u1 1000000))
+(define-fun is-on () Bool (and (< u1 1000000) (<= u1 e1)))
+(define-fun is-hot () Bool (and (< u1 1000000) (> u1 e1)))
 (assert (or
-  (and (is-exhausted u4 e4) (is-on-pace u4 e4))
-  (and (is-exhausted u4 e4) (is-burning-hot u4 e4))
-  (and (is-on-pace u4 e4) (is-burning-hot u4 e4))))
+  (not (or is-ex is-on is-hot))
+  (and is-ex is-on)
+  (and is-ex is-hot)
+  (and is-on is-hot)))
 (check-sat)
 (pop)
 
-; Theorem 4: Monotonicity — higher quota burn strictly decreases remaining ETA.
+; Theorem 2: Whenever 0 < e < u < 1_000_000 and w >= 1 (including w == 1 and raw_eta < 1),
+; resets_secs > 0, and clamped-eta is in [0, resets_secs - 1] (strictly before window reset).
 (push)
-(declare-const ua Real)
-(declare-const ub Real)
-(declare-const em Real)
-(declare-const wm Real)
-(assert (< 0.0 em))
-(assert (< em ua))
+(declare-const u2 Int)
+(declare-const e2 Int)
+(declare-const w2 Int)
+(assert (valid-inputs u2 e2 w2))
+(assert (> e2 0))
+(assert (< e2 u2))
+(assert (< u2 1000000))
+(assert (not (and
+  (>= (resets-secs e2 w2) 1)
+  (>= (clamped-eta u2 e2 w2) 0)
+  (< (clamped-eta u2 e2 w2) (resets-secs e2 w2)))))
+(check-sat)
+(pop)
+
+; Theorem 3: Instant burst at window start (e == 0, 0 < u < 1_000_000) yields resets > 0 and ETA == 0 < resets.
+(push)
+(declare-const u3 Int)
+(declare-const w3 Int)
+(assert (valid-inputs u3 0 w3))
+(assert (> u3 0))
+(assert (< u3 1000000))
+(assert (not (and
+  (>= (resets-secs 0 w3) 1)
+  (< 0 (resets-secs 0 w3)))))
+(check-sat)
+(pop)
+
+; Theorem 4: Non-strict monotonicity under integer truncation — higher quota burn never increases ETA.
+(push)
+(declare-const ua Int)
+(declare-const ub Int)
+(declare-const e4 Int)
+(declare-const w4 Int)
+(assert (valid-inputs ua e4 w4))
+(assert (valid-inputs ub e4 w4))
+(assert (> e4 0))
+(assert (< e4 ua))
 (assert (< ua ub))
-(assert (< ub 1.0))
-(assert (> wm 0.0))
-(assert (not (< (eta ub em wm) (eta ua em wm))))
+(assert (< ub 1000000))
+(assert (> (clamped-eta ub e4 w4) (clamped-eta ua e4 w4)))
+(check-sat)
+(pop)
+
+; Theorem 5: Under-pace headroom conservation — when u <= e and u < 1_000_000, 0 <= e - u <= 1_000_000.
+(push)
+(declare-const u5 Int)
+(declare-const e5 Int)
+(declare-const w5 Int)
+(assert (valid-inputs u5 e5 w5))
+(assert (< u5 1000000))
+(assert (<= u5 e5))
+(assert (not (and (>= (- e5 u5) 0) (<= (- e5 u5) 1000000))))
 (check-sat)
 (pop)

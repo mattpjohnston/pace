@@ -4,8 +4,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 use ts_rs::TS;
 
-/// Schema version for `DashboardSnapshot` payloads shared across CLI, TUI, and GUI.
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 1;
+/// Schema version for `DashboardSnapshot` payloads shared across CLI, TUI, and GUI IPC.
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 2;
 
 /// Errors produced when constructing validated domain refinement types.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -22,6 +22,9 @@ pub enum DomainError {
     /// Label was blank after trimming whitespace.
     #[error("label must not be empty")]
     EmptyLabel,
+    /// Monetary USD amount was negative or non-finite.
+    #[error("USD amount must be finite and >= 0.0, got {0}")]
+    InvalidUsdAmount(String),
 }
 
 /// Finite normalized ratio strictly constrained to `[0.0, 1.0]`.
@@ -57,10 +60,13 @@ impl Ratio {
         if !value.is_finite() {
             return Err(DomainError::InvalidRatio(value.to_string()));
         }
-        Ok(Self(value.clamp(0.0, 1.0)))
+        let clamped = value.clamp(0.0, 1.0);
+        let normalized = if clamped <= 0.0 { 0.0 } else { clamped };
+        Ok(Self(normalized))
     }
 
     /// Constructs a [`Ratio`] from integer numerator/denominator counts, clamping excess to `1.0`.
+    /// Preserves non-zero positivity (`>= 1 ppm`) when `used > 0` so early seconds never become `0.0`.
     ///
     /// # Errors
     ///
@@ -74,7 +80,10 @@ impl Ratio {
             .saturating_mul(1_000_000)
             .checked_div(u128::from(cap))
             .unwrap_or(1_000_000);
-        let micro = u32::try_from(scaled.min(1_000_000)).unwrap_or(1_000_000);
+        let mut micro = u32::try_from(scaled.min(1_000_000)).unwrap_or(1_000_000);
+        if capped > 0 && micro == 0 {
+            micro = 1;
+        }
         Ok(Self(f64::from(micro) / 1_000_000.0))
     }
 
@@ -84,11 +93,33 @@ impl Ratio {
         self.0
     }
 
-    /// Returns the integer percentage rounded to `[0, 100]`.
+    /// Returns integer parts-per-million (`0..=1_000_000`).
+    #[must_use]
+    pub fn to_ppm(self) -> u32 {
+        let target = self.0.mul_add(1_000_000.0, 0.5);
+        let clamped = target.clamp(0.0, 1_000_000.0);
+        // Binary search 0..=1_000_000 avoids lossy float casts while staying allocation-free.
+        let mut lo = 0_u32;
+        let mut hi = 1_000_000_u32;
+        while lo < hi {
+            let mid = lo + (hi - lo).div_ceil(2);
+            if f64::from(mid) <= clamped {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        lo
+    }
+
+    /// Returns the integer percentage rounded to `[0, 100]`, capping values `< 1.0` at `99`.
     #[must_use]
     pub fn percent_rounded(self) -> u8 {
+        if self.0 >= 1.0 {
+            return 100;
+        }
         let pct = self.0.mul_add(100.0, 0.5);
-        (0_u8..=100).rfind(|&n| pct >= f64::from(n)).unwrap_or(0)
+        (0_u8..=99).rfind(|&n| pct >= f64::from(n)).unwrap_or(0)
     }
 }
 
@@ -105,6 +136,54 @@ impl Serialize for Ratio {
 }
 
 impl<'de> Deserialize<'de> for Ratio {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = f64::deserialize(deserializer)?;
+        Self::new(value).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Finite non-negative monetary amount in USD quantized to `$0.0001`.
+#[derive(Clone, Copy, PartialEq, PartialOrd, TS)]
+#[ts(type = "number")]
+pub struct UsdAmount(f64);
+
+impl UsdAmount {
+    /// Zero USD (`$0.00`).
+    pub const ZERO: Self = Self(0.0);
+
+    /// Constructs a validated non-negative [`UsdAmount`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError::InvalidUsdAmount`] if `value` is `NaN`, infinite, or negative.
+    pub fn new(value: f64) -> Result<Self, DomainError> {
+        if !value.is_finite() || value < 0.0 {
+            return Err(DomainError::InvalidUsdAmount(value.to_string()));
+        }
+        let normalized = if value <= 0.0 { 0.0 } else { value };
+        Ok(Self(normalized))
+    }
+
+    /// Returns the underlying USD value.
+    #[must_use]
+    pub const fn get(self) -> f64 {
+        self.0
+    }
+}
+
+impl fmt::Debug for UsdAmount {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "UsdAmount({:.4})", self.0)
+    }
+}
+
+impl Serialize for UsdAmount {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_f64(self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for UsdAmount {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let value = f64::deserialize(deserializer)?;
         Self::new(value).map_err(serde::de::Error::custom)
@@ -190,39 +269,6 @@ impl fmt::Display for NonEmptyLabel {
     }
 }
 
-/// Secret-holding wrapper that masks `Debug`/`Display` and omits `Serialize` by design.
-#[derive(Clone, PartialEq, Eq)]
-pub struct Redacted<T>(T);
-
-impl<T> Redacted<T> {
-    /// Wraps a sensitive value so it can never be accidentally logged or serialized.
-    #[must_use]
-    pub const fn new(inner: T) -> Self {
-        Self(inner)
-    }
-
-    /// Returns whether the wrapped string has non-zero length without exposing its contents.
-    #[must_use]
-    pub fn is_present(&self) -> bool
-    where
-        T: AsRef<str>,
-    {
-        !self.0.as_ref().trim().is_empty()
-    }
-}
-
-impl<T> fmt::Debug for Redacted<T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("[REDACTED]")
-    }
-}
-
-impl<T> fmt::Display for Redacted<T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("[REDACTED]")
-    }
-}
-
 /// Closed set of Tier-1 AI providers tracked by `pace`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -273,7 +319,7 @@ impl ProviderId {
         }
     }
 
-    /// Kebab-case slug for CLI flags and snapshot matching.
+    /// Kebab-case slug for CLI flags and cache keys.
     #[must_use]
     pub const fn cli_slug(self) -> &'static str {
         match self {
@@ -326,14 +372,14 @@ pub enum PaceStatus {
     },
     /// Consumed quota exceeds the elapsed-time pace marker and risks early exhaustion.
     BurningHot {
-        /// Multiplier over neutral pace (`used / elapsed`, or burst factor at `t = 0`).
+        /// Multiplier over neutral pace (`used / elapsed`, capped at `99.99`).
         overrun_ratio: f64,
         /// Projected seconds until 100% exhaustion at the current burn rate.
         projected_exhaustion_secs: u64,
     },
     /// Quota has reached 100% consumption.
     Exhausted,
-    /// Window telemetry is unavailable or incomplete.
+    /// Window elapsed/reset telemetry is unavailable or expired.
     Unknown,
 }
 
@@ -342,20 +388,24 @@ pub enum PaceStatus {
 pub struct QuotaWindow {
     /// Window cadence (`5h`, `7d`, `30d`, `Day`).
     pub kind: WindowKind,
+    /// Optional sub-pool label (e.g. `Gemini`, `3P`).
+    pub pool_label: Option<NonEmptyLabel>,
     /// Fraction of quota consumed (`0.0..=1.0`).
     pub used: Ratio,
-    /// Fraction of window time elapsed (`0.0..=1.0`) — renders the vertical bullet pace tick.
-    pub elapsed: Ratio,
-    /// Total duration of this window in seconds.
-    pub window_secs: u64,
-    /// Remaining seconds until window reset.
-    pub resets_in_secs: u64,
+    /// Fraction of window time elapsed (`0.0..=1.0`) when known, omitted when unknown.
+    pub elapsed: Option<Ratio>,
+    /// Non-zero duration of this window in seconds.
+    pub window_secs: WindowDuration,
+    /// Remaining seconds until window reset when known.
+    pub resets_in_secs: Option<u64>,
     /// Actionable pacing status derived from `(used, elapsed, window_secs)`.
     pub pace: PaceStatus,
+    /// UNIX timestamp when this window sample was observed.
+    pub observed_at_unix_secs: Option<u64>,
     /// Optional estimated spend in USD for this window.
-    pub cost_usd: Option<f64>,
+    pub cost_usd: Option<UsdAmount>,
     /// Optional dollar cap in USD for pool-based plans (such as `OpenCode` Go).
-    pub budget_usd: Option<f64>,
+    pub budget_usd: Option<UsdAmount>,
 }
 
 /// Layer 2 attribution summary pinpointing which repo and model consumed the most quota.
@@ -373,11 +423,11 @@ pub struct AttributionSummary {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum SourceHealth {
-    /// Parsed directly from local provider session or JSONL logs.
+    /// Parsed directly from live provider CLI or session rate-limit telemetry.
     LiveLocal,
     /// Loaded from pace's non-secret local telemetry snapshot file.
     SnapshotCache,
-    /// Local install/config detected, but provider exposes no local quota endpoint.
+    /// Local install/config detected, but provider exposes no live quota snapshot yet.
     DetectedNoApi,
     /// Provider directory or CLI was not detected locally.
     Missing,
@@ -391,9 +441,9 @@ pub enum SourceHealth {
 pub enum ProviderState {
     /// Provider is active and reporting one or more quota windows.
     Active {
-        /// Subscription tier or runtime label (e.g. `Claude Pro`, `Antigravity`).
+        /// Subscription tier or runtime label (e.g. `Claude Pro`, `Google AI Ultra`).
         plan_label: NonEmptyLabel,
-        /// Ordered quota windows (typically 1–3).
+        /// Ordered quota windows.
         windows: Vec<QuotaWindow>,
         /// Normalized recent burn samples (`0..=100`) for Layer 2 sparklines.
         sparkline: Vec<u8>,
@@ -436,12 +486,14 @@ pub struct BottleneckSummary {
     pub provider_id: ProviderId,
     /// Short label (e.g. `Claude`).
     pub provider_short: NonEmptyLabel,
+    /// Optional sub-pool label (e.g. `Gemini`, `3P`).
+    pub pool_label: Option<NonEmptyLabel>,
     /// Most constrained window (`5h`, `7d`, etc.).
     pub window_kind: WindowKind,
     /// Rounded used percentage (`0..=100`).
     pub used_percent: u8,
-    /// Seconds until reset.
-    pub resets_in_secs: u64,
+    /// Seconds until reset when known.
+    pub resets_in_secs: Option<u64>,
     /// Pacing verdict for exception-only color encoding.
     pub pace: PaceStatus,
 }
@@ -455,6 +507,8 @@ pub struct DashboardSnapshot {
     pub captured_at_unix_secs: u64,
     /// Count of providers currently in `ProviderState::Active`.
     pub active_count: u8,
+    /// Count of providers currently in `ProviderState::Degraded`.
+    pub degraded_count: u8,
     /// Total Tier-1 providers evaluated (`5`).
     pub total_providers: u8,
     /// Single highest-pressure window for Layer 0 ambient glanceability.

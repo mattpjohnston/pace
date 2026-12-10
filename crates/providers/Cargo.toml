@@ -10,7 +10,7 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
-chrono = { workspace = true }
+jiff = { workspace = true }
 pace-core = { path = "../core" }
 serde = { workspace = true }
 serde_json = { workspace = true }
