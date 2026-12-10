@@ -2156,7 +2156,7 @@ checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 
 [[package]]
 name = "pace-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "rand",
  "rand_chacha",
@@ -2168,7 +2168,7 @@ dependencies = [
 
 [[package]]
 name = "pace-desktop"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "pace-core",
  "pace-providers",
@@ -2181,7 +2181,7 @@ dependencies = [
 
 [[package]]
 name = "pace-providers"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "jiff 1.1.1",
  "pace-core",

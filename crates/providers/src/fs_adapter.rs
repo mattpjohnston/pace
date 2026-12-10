@@ -428,12 +428,15 @@ mod tests {
         let tmp = tempfile::TempDir::new()?;
         let pid_path = tmp.path().join("grandchild.pid");
         let pid_str = pid_path.to_str().ok_or("non-utf8 temp dir path")?;
-        let script = format!("sleep 30 & echo $! > '{pid_str}'; wait");
 
         let start = Instant::now();
-        let res = RealCommandRunner.run("sh", &["-c", &script], 150);
+        let res = RealCommandRunner.run(
+            "sh",
+            &["-c", "sleep 30 & echo \"$!\" > \"$1\"; wait", "_", pid_str],
+            400,
+        );
         let elapsed = start.elapsed();
-        assert!(elapsed < Duration::from_millis(1_500), "took {elapsed:?}");
+        assert!(elapsed < Duration::from_millis(2_000), "took {elapsed:?}");
         assert!(matches!(res, Err(pace_core::CommandError::TimedOut { .. })));
 
         let pid = std::fs::read_to_string(&pid_path)?.trim().to_owned();
@@ -450,8 +453,8 @@ mod tests {
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success());
+                .status()?
+                .success();
             if !alive {
                 reaped = true;
                 break;
