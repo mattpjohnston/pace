@@ -139,10 +139,15 @@ jobs:
           cache: pnpm
           cache-dependency-path: apps/gui/pnpm-lock.yaml
 
-      - name: Install Tauri CLI
-        uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d4af4b0 # v2
+      - name: Install cargo-binstall
+        uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2
         with:
-          tool: tauri-cli
+          tool: cargo-binstall
+
+      - name: Install Tauri CLI
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: cargo binstall -y tauri-cli@2.13.0 --locked
 
       - name: Install GUI dependencies
         run: pnpm --dir apps/gui install --frozen-lockfile
