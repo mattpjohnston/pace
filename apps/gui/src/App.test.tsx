@@ -36,7 +36,7 @@ describe("App progressive disclosure", () => {
     });
   });
 
-  test("ignores older out-of-order snapshots instead of regressing UI state", async () => {
+  test("ignores older background snapshots while allowing explicit forced refresh past clock jump", async () => {
     const newerSnapshot = {
       ...bridge.PREVIEW_SNAPSHOT,
       captured_at_unix_secs: 1_765_000_500,
@@ -51,22 +51,42 @@ describe("App progressive disclosure", () => {
         ? { ...bridge.PREVIEW_SNAPSHOT.bottleneck, used_percent: 12 }
         : null,
     };
+    const forcedSnapshot = {
+      ...bridge.PREVIEW_SNAPSHOT,
+      captured_at_unix_secs: 1_765_000_200,
+      bottleneck: bridge.PREVIEW_SNAPSHOT.bottleneck
+        ? { ...bridge.PREVIEW_SNAPSHOT.bottleneck, used_percent: 55 }
+        : null,
+    };
+
+    let resolveSlow!: (snap: typeof bridge.PREVIEW_SNAPSHOT) => void;
+    const slowFocusPromise = new Promise<typeof bridge.PREVIEW_SNAPSHOT>((resolve) => {
+      resolveSlow = resolve;
+    });
+
     const fetchSpy = vi
       .spyOn(bridge, "fetchDashboardSnapshot")
       .mockResolvedValueOnce(newerSnapshot)
-      .mockResolvedValueOnce(staleSnapshot);
+      .mockReturnValueOnce(slowFocusPromise)
+      .mockResolvedValueOnce(forcedSnapshot);
 
     render(() => <App />);
     await waitFor(() => {
       expect(screen.getByText(/Claude 88%/)).toBeTruthy();
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "Refresh quota telemetry" }));
-    await waitFor(() => {
-      expect(fetchSpy).toHaveBeenCalledTimes(2);
-    });
+    fireEvent.focus(window);
+    resolveSlow(staleSnapshot);
+    await Promise.resolve();
+    await Promise.resolve();
     expect(screen.getByText(/Claude 88%/)).toBeTruthy();
     expect(screen.queryByText(/Claude 12%/)).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Refresh quota telemetry" }));
+    await waitFor(() => {
+      expect(screen.getByText(/Claude 55%/)).toBeTruthy();
+    });
+    expect(fetchSpy).toHaveBeenLastCalledWith(true);
   });
 
   test("shows compact popover first, collapses idle Grok, and switches to Inspector", async () => {

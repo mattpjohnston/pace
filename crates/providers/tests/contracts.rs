@@ -149,18 +149,19 @@ fn full_active_fixture_loads_live_claude_codex_gemini_opencode_and_grok()
         .find(|p| p.id == ProviderId::ClaudePro)
         .ok_or("missing ClaudePro")?;
     assert_eq!(claude.source_health, SourceHealth::LiveLocal);
-    if let ProviderState::Active {
+    let ProviderState::Active {
         top_attribution, ..
     } = &claude.state
-    {
-        let attr = top_attribution
-            .as_ref()
-            .ok_or("expected Claude attribution from deduped JSONL")?;
-        assert_eq!(attr.top_project.as_str(), "pace");
-        assert_eq!(attr.top_model.as_str(), "claude-sonnet-4-6");
-        // Verify dedupe: msg_01 is counted once (12000 + 8500 + 1500 = 22000 input), not 6000+12000.
-        assert!(attr.cache_hit_ratio.is_some());
-    }
+    else {
+        return Err("expected Active ClaudePro".into());
+    };
+    let attr = top_attribution
+        .as_ref()
+        .ok_or("expected Claude attribution from deduped JSONL")?;
+    assert_eq!(attr.top_project.as_str(), "pace");
+    assert_eq!(attr.top_model.as_str(), "claude-sonnet-4-6");
+    // Verify dedupe: msg_01 is counted once (12000 + 8500 + 1500 = 22000 input), not 6000+12000.
+    assert!(attr.cache_hit_ratio.is_some());
 
     let codex = snapshot
         .providers
@@ -168,11 +169,12 @@ fn full_active_fixture_loads_live_claude_codex_gemini_opencode_and_grok()
         .find(|p| p.id == ProviderId::ChatGptPlus)
         .ok_or("missing ChatGptPlus")?;
     assert_eq!(codex.source_health, SourceHealth::LiveLocal);
-    if let ProviderState::Active { windows, .. } = &codex.state {
-        assert_eq!(windows.len(), 2);
-        assert_eq!(windows[0].used.percent_rounded(), 24);
-        assert_eq!(windows[1].used.percent_rounded(), 68);
-    }
+    let ProviderState::Active { windows, .. } = &codex.state else {
+        return Err("expected Active ChatGptPlus".into());
+    };
+    assert_eq!(windows.len(), 2);
+    assert_eq!(windows[0].used.percent_rounded(), 24);
+    assert_eq!(windows[1].used.percent_rounded(), 68);
 
     let json = serde_json::to_string(&snapshot)?;
     for forbidden in ["sk-ant-", "Bearer ", "AIza", "xai-", "gho_"] {
@@ -252,44 +254,46 @@ fn live_cli_adapters_parse_agy_opencode_stats_and_grok_json() -> Result<(), Box<
         .iter()
         .find(|p| p.id == ProviderId::GoogleUltra)
         .ok_or("missing GoogleUltra")?;
-    if let ProviderState::Active { windows, .. } = &google.state {
-        // 3 active buckets (disabled 3p-5h skipped!), with pool labels Gemini & 3P.
-        assert_eq!(windows.len(), 3);
-        assert_eq!(
-            windows[0]
-                .pool_label
-                .as_ref()
-                .map(pace_core::NonEmptyLabel::as_str),
-            Some("Gemini")
-        );
-        assert_eq!(
-            windows[2]
-                .pool_label
-                .as_ref()
-                .map(pace_core::NonEmptyLabel::as_str),
-            Some("3P")
-        );
-        assert_eq!(windows[2].pace, PaceStatus::Exhausted);
-    }
+    let ProviderState::Active { windows, .. } = &google.state else {
+        return Err("expected Active GoogleUltra".into());
+    };
+    // 3 active buckets (disabled 3p-5h skipped!), with pool labels Gemini & 3P.
+    assert_eq!(windows.len(), 3);
+    assert_eq!(
+        windows[0]
+            .pool_label
+            .as_ref()
+            .map(pace_core::NonEmptyLabel::as_str),
+        Some("Gemini")
+    );
+    assert_eq!(
+        windows[2]
+            .pool_label
+            .as_ref()
+            .map(pace_core::NonEmptyLabel::as_str),
+        Some("3P")
+    );
+    assert_eq!(windows[2].pace, PaceStatus::Exhausted);
 
     let opencode = snapshot
         .providers
         .iter()
         .find(|p| p.id == ProviderId::OpenCodeGo)
         .ok_or("missing OpenCodeGo")?;
-    if let ProviderState::Active {
+    let ProviderState::Active {
         top_attribution, ..
     } = &opencode.state
-    {
-        let attr = top_attribution
-            .as_ref()
-            .ok_or("expected opencode stats attribution")?;
-        assert_eq!(attr.top_model.as_str(), "deepseek-v4.1-flash");
-        assert_eq!(
-            attr.cache_hit_ratio.map(pace_core::Ratio::percent_rounded),
-            Some(90)
-        );
-    }
+    else {
+        return Err("expected Active OpenCodeGo".into());
+    };
+    let attr = top_attribution
+        .as_ref()
+        .ok_or("expected opencode stats attribution")?;
+    assert_eq!(attr.top_model.as_str(), "deepseek-v4.1-flash");
+    assert_eq!(
+        attr.cache_hit_ratio.map(pace_core::Ratio::percent_rounded),
+        Some(90)
+    );
 
     let grok = snapshot
         .providers
@@ -297,9 +301,10 @@ fn live_cli_adapters_parse_agy_opencode_stats_and_grok_json() -> Result<(), Box<
         .find(|p| p.id == ProviderId::GrokUltra)
         .ok_or("missing GrokUltra")?;
     assert_eq!(grok.source_health, SourceHealth::LiveLocal);
-    if let ProviderState::Active { windows, .. } = &grok.state {
-        assert_eq!(windows[0].used.percent_rounded(), 35);
-    }
+    let ProviderState::Active { windows, .. } = &grok.state else {
+        return Err("expected Active GrokUltra".into());
+    };
+    assert_eq!(windows[0].used.percent_rounded(), 35);
 
     Ok(())
 }
@@ -382,7 +387,8 @@ fn empty_home_and_corrupt_home_behave_safely() {
 }
 
 #[test]
-fn serde_snake_case_usage_keys_and_expired_codex_resets_work_accurately() {
+fn serde_snake_case_usage_keys_and_expired_codex_resets_work_accurately()
+-> Result<(), Box<dyn Error>> {
     let mut dirs = BTreeMap::new();
     dirs.insert("/h/.cache/pace".to_owned(), vec!["usage.json".to_owned()]);
     dirs.insert("/h/.codex".to_owned(), vec!["sessions".to_owned()]);
@@ -447,12 +453,15 @@ fn serde_snake_case_usage_keys_and_expired_codex_resets_work_accurately() {
     let codex = snapshot
         .providers
         .iter()
-        .find(|p| p.id == ProviderId::ChatGptPlus);
-    if let Some(ProviderState::Active { windows, .. }) = codex.map(|p| &p.state) {
-        assert_eq!(windows[0].used.percent_rounded(), 0);
-        assert_eq!(windows[0].pace, PaceStatus::Unknown);
-        assert!(windows[0].elapsed.is_none());
-    }
+        .find(|p| p.id == ProviderId::ChatGptPlus)
+        .ok_or("missing ChatGptPlus")?;
+    let ProviderState::Active { windows, .. } = &codex.state else {
+        return Err("expected Active ChatGptPlus".into());
+    };
+    assert_eq!(windows[0].used.percent_rounded(), 0);
+    assert_eq!(windows[0].pace, PaceStatus::Unknown);
+    assert!(windows[0].elapsed.is_none());
+    Ok(())
 }
 
 #[test]
@@ -543,15 +552,16 @@ fn codex_ignores_non_numeric_dirs_and_claude_uses_parent_dir() -> Result<(), Box
         .iter()
         .find(|p| p.id == ProviderId::ClaudePro)
         .ok_or("missing ClaudePro")?;
-    if let ProviderState::Active {
+    let ProviderState::Active {
         top_attribution, ..
     } = &claude.state
-    {
-        let attr = top_attribution
-            .as_ref()
-            .ok_or("expected claude attribution")?;
-        assert_eq!(attr.top_project.as_str(), "pace");
-    }
+    else {
+        return Err("expected Active ClaudePro".into());
+    };
+    let attr = top_attribution
+        .as_ref()
+        .ok_or("expected claude attribution")?;
+    assert_eq!(attr.top_project.as_str(), "pace");
 
     Ok(())
 }
@@ -611,10 +621,11 @@ fn expired_usage_cache_clears_used_and_broken_cli_degrades() -> Result<(), Box<d
         .iter()
         .find(|p| p.id == ProviderId::GrokUltra)
         .ok_or("missing GrokUltra")?;
-    if let ProviderState::Active { windows, .. } = &grok.state {
-        assert_eq!(windows[0].used.percent_rounded(), 0);
-        assert_eq!(windows[0].pace, PaceStatus::Unknown);
-    }
+    let ProviderState::Active { windows, .. } = &grok.state else {
+        return Err("expected Active GrokUltra".into());
+    };
+    assert_eq!(windows[0].used.percent_rounded(), 0);
+    assert_eq!(windows[0].pace, PaceStatus::Unknown);
 
     Ok(())
 }
@@ -672,20 +683,21 @@ fn reset_skew_returns_unknown_and_active_reset_overrides_static_elapsed()
         .iter()
         .find(|p| p.id == ProviderId::GrokUltra)
         .ok_or("missing GrokUltra")?;
-    if let ProviderState::Active { windows, .. } = &grok.state {
-        // Skewed/far-future reset preserves `used` while reporting Unknown instead of BurningHot ETA <1m.
-        assert_eq!(windows[0].used.percent_rounded(), 15);
-        assert!(windows[0].elapsed.is_none());
-        assert_eq!(windows[0].pace, PaceStatus::Unknown);
+    let ProviderState::Active { windows, .. } = &grok.state else {
+        return Err("expected Active GrokUltra".into());
+    };
+    // Skewed/far-future reset preserves `used` while reporting Unknown instead of BurningHot ETA <1m.
+    assert_eq!(windows[0].used.percent_rounded(), 15);
+    assert!(windows[0].elapsed.is_none());
+    assert_eq!(windows[0].pace, PaceStatus::Unknown);
 
-        // Active `resets_at_unix` (now + 302_400 => 50% elapsed) overrides stale explicit elapsed_ratio (0.01).
-        assert_eq!(windows[1].used.percent_rounded(), 60);
-        assert_eq!(
-            windows[1].elapsed.map(pace_core::Ratio::percent_rounded),
-            Some(50)
-        );
-        assert!(matches!(windows[1].pace, PaceStatus::BurningHot { .. }));
-    }
+    // Active `resets_at_unix` (now + 302_400 => 50% elapsed) overrides stale explicit elapsed_ratio (0.01).
+    assert_eq!(windows[1].used.percent_rounded(), 60);
+    assert_eq!(
+        windows[1].elapsed.map(pace_core::Ratio::percent_rounded),
+        Some(50)
+    );
+    assert!(matches!(windows[1].pace, PaceStatus::BurningHot { .. }));
 
     Ok(())
 }
@@ -752,18 +764,19 @@ fn claude_in_memory_instances_do_not_leak_memo_and_reject_future_statusline()
         .ok_or("missing ClaudePro A")?;
     // Future-dated statusline (now + 600 > 300) is rejected, falling back to usage.json (25%, SnapshotCache).
     assert_eq!(claude_a.source_health, SourceHealth::SnapshotCache);
-    if let ProviderState::Active {
-        windows,
-        top_attribution,
+    let ProviderState::Active {
+        windows: windows_a,
+        top_attribution: attr_a,
         ..
     } = &claude_a.state
-    {
-        assert_eq!(windows[0].used.percent_rounded(), 25);
-        assert_eq!(
-            top_attribution.as_ref().map(|a| a.top_model.as_str()),
-            Some("claude-alpha-1")
-        );
-    }
+    else {
+        return Err("expected Active ClaudePro A".into());
+    };
+    assert_eq!(windows_a[0].used.percent_rounded(), 25);
+    assert_eq!(
+        attr_a.as_ref().map(|a| a.top_model.as_str()),
+        Some("claude-alpha-1")
+    );
 
     let fs_b = make_fs("claude-bravo-2", 1_765_000_000);
     let snap_b = probe_all(&fs_b, &cmd, &clock);
@@ -773,18 +786,19 @@ fn claude_in_memory_instances_do_not_leak_memo_and_reject_future_statusline()
         .find(|p| p.id == ProviderId::ClaudePro)
         .ok_or("missing ClaudePro B")?;
     assert_eq!(claude_b.source_health, SourceHealth::LiveLocal);
-    if let ProviderState::Active {
-        windows,
-        top_attribution,
+    let ProviderState::Active {
+        windows: windows_b,
+        top_attribution: attr_b,
         ..
     } = &claude_b.state
-    {
-        assert_eq!(windows[0].used.percent_rounded(), 88);
-        assert_eq!(
-            top_attribution.as_ref().map(|a| a.top_model.as_str()),
-            Some("claude-bravo-2")
-        );
-    }
+    else {
+        return Err("expected Active ClaudePro B".into());
+    };
+    assert_eq!(windows_b[0].used.percent_rounded(), 88);
+    assert_eq!(
+        attr_b.as_ref().map(|a| a.top_model.as_str()),
+        Some("claude-bravo-2")
+    );
 
     Ok(())
 }
@@ -862,24 +876,26 @@ fn google_and_opencode_fallback_files_use_snapshot_cache_and_reject_stale_or_fut
             .find(|p| p.id == id)
             .ok_or("missing provider")?;
         assert_eq!(p.source_health, SourceHealth::SnapshotCache);
-        if let ProviderState::Active { windows, .. } = &p.state {
-            assert_eq!(windows[0].observed_at_unix_secs, Some(1_764_999_500));
-        }
+        let ProviderState::Active { windows, .. } = &p.state else {
+            return Err(format!("expected Active state for {id:?}").into());
+        };
+        assert_eq!(windows[0].observed_at_unix_secs, Some(1_764_999_500));
     }
     let codex = fresh_snap
         .providers
         .iter()
         .find(|p| p.id == ProviderId::ChatGptPlus)
         .ok_or("missing codex")?;
-    if let ProviderState::Active {
+    let ProviderState::Active {
         top_attribution, ..
     } = &codex.state
-    {
-        assert_eq!(
-            top_attribution.as_ref().map(|a| a.top_project.as_str()),
-            Some("win-pace")
-        );
-    }
+    else {
+        return Err("expected Active ChatGptPlus".into());
+    };
+    assert_eq!(
+        top_attribution.as_ref().map(|a| a.top_project.as_str()),
+        Some("win-pace")
+    );
 
     // Stale (>7d) and future (> now + 300) fallback files degrade rather than reporting fresh LiveLocal.
     let stale_snap = probe_all(&make_fallback_fs(1_764_000_000, "/h/pace"), &cmd, &clock);
@@ -931,9 +947,11 @@ fn usage_json_inherits_file_mtime_and_degrades_when_stale_or_future() -> Result<
         .iter()
         .find(|p| p.id == ProviderId::GrokUltra)
         .ok_or("missing GrokUltra")?;
-    if let ProviderState::Active { windows, .. } = &grok.state {
-        assert_eq!(windows[0].observed_at_unix_secs, Some(1_764_999_500));
-    }
+    assert_eq!(grok.source_health, SourceHealth::SnapshotCache);
+    let ProviderState::Active { windows, .. } = &grok.state else {
+        return Err("expected Active GrokUltra".into());
+    };
+    assert_eq!(windows[0].observed_at_unix_secs, Some(1_764_999_500));
 
     for ts in [1_764_000_000_u64, 1_765_001_000_u64] {
         let snap = probe_all(&make_fs(ts), &cmd, &clock);

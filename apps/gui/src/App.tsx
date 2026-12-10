@@ -21,8 +21,12 @@ export function App() {
   const [errorMsg, setErrorMsg] = createSignal<string | null>(null);
   const [nowUnix, setNowUnix] = createSignal<number>(Math.floor(Date.now() / 1000));
 
-  const applySnapshot = (next: DashboardSnapshot) => {
-    if (store.snapshot && next.captured_at_unix_secs < store.snapshot.captured_at_unix_secs) {
+  const applySnapshot = (next: DashboardSnapshot, force = false) => {
+    if (
+      !force &&
+      store.snapshot &&
+      next.captured_at_unix_secs < store.snapshot.captured_at_unix_secs
+    ) {
       return;
     }
     setStore("snapshot", reconcile(next));
@@ -33,7 +37,7 @@ export function App() {
   const refresh = async (force = false) => {
     try {
       const next = await fetchDashboardSnapshot(force);
-      applySnapshot(next);
+      applySnapshot(next, force);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       setErrorMsg(msg);
@@ -47,7 +51,7 @@ export function App() {
     let unlisten: (() => void) | undefined;
     void subscribeSnapshotUpdates((next) => {
       if (disposed) return;
-      applySnapshot(next);
+      applySnapshot(next, false);
     })
       .then((fn) => {
         if (disposed) {

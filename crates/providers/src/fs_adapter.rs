@@ -256,7 +256,7 @@ fn terminate_child(child: &mut Child) {
             "kill"
         };
         let _ = Command::new(kill_bin)
-            .args(["-KILL", "--", &pgid])
+            .args(["-s", "KILL", "--", &pgid])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -403,14 +403,62 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
-    fn command_runner_does_not_hang_when_grandchild_keeps_stdout_open() {
+    fn command_runner_does_not_hang_when_grandchild_keeps_stdout_open()
+    -> Result<(), Box<dyn std::error::Error>> {
         let start = Instant::now();
         let res = RealCommandRunner.run("sh", &["-c", "printf ok; sleep 3 &"], 2_000);
         let elapsed = start.elapsed();
         assert!(elapsed < Duration::from_millis(1_500), "took {elapsed:?}");
-        if let Ok(out) = res {
-            assert_eq!(out.exit_code, 0);
-            assert_eq!(out.stdout, "ok");
+        let Ok(out) = res else {
+            return Err(format!("expected Ok command output, got {res:?}").into());
+        };
+        assert_eq!(out.exit_code, 0);
+        assert_eq!(out.stdout, "ok");
+        Ok(())
+    }
+
+    #[test]
+    fn command_runner_times_out_and_terminates_process_group()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::path::Path;
+        use std::process::{Command, Stdio};
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        let tmp = tempfile::TempDir::new()?;
+        let pid_path = tmp.path().join("grandchild.pid");
+        let pid_str = pid_path.to_str().ok_or("non-utf8 temp dir path")?;
+        let script = format!("sleep 30 & echo $! > '{pid_str}'; wait");
+
+        let start = Instant::now();
+        let res = RealCommandRunner.run("sh", &["-c", &script], 150);
+        let elapsed = start.elapsed();
+        assert!(elapsed < Duration::from_millis(1_500), "took {elapsed:?}");
+        assert!(matches!(res, Err(pace_core::CommandError::TimedOut { .. })));
+
+        let pid = std::fs::read_to_string(&pid_path)?.trim().to_owned();
+        assert_ne!(pid, "");
+        let kill_bin = if Path::new("/bin/kill").exists() {
+            "/bin/kill"
+        } else {
+            "kill"
+        };
+        let mut reaped = false;
+        for _ in 0..15 {
+            let alive = Command::new(kill_bin)
+                .args(["-s", "0", "--", &pid])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if !alive {
+                reaped = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
         }
+        assert!(reaped, "grandchild pid {pid} survived process-group kill");
+        Ok(())
     }
 }
