@@ -192,3 +192,101 @@ fn layer0_surfaces_include_degraded_count_alongside_bottleneck() -> Result<(), B
     assert!(starship.contains("+1!"));
     Ok(())
 }
+
+#[test]
+fn cli_setup_claude_creates_preserves_idempotent_and_guards_conflicts() -> Result<(), Box<dyn Error>>
+{
+    let tmp_dir = tempfile::TempDir::new()?;
+    let tmp_home = tmp_dir.path();
+    let bin = env!("CARGO_BIN_EXE_pace");
+
+    let first = Command::new(bin)
+        .args(["setup", "--claude"])
+        .env("HOME", tmp_home)
+        .output()?;
+    assert!(
+        first.status.success(),
+        "initial setup failed: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+
+    let settings_path = tmp_home.join(".claude/settings.json");
+    let raw = std::fs::read_to_string(&settings_path)?;
+    let parsed: serde_json::Value = serde_json::from_str(&raw)?;
+    assert_eq!(
+        parsed["statusLine"]["command"],
+        "pace hook claude-statusline"
+    );
+
+    // Re-running is idempotent.
+    let second = Command::new(bin)
+        .args(["setup", "--claude"])
+        .env("HOME", tmp_home)
+        .output()?;
+    assert!(second.status.success());
+
+    // Custom existing statusLine must not be overwritten without --force.
+    let custom = serde_json::json!({
+        "theme": "dark",
+        "statusLine": {
+            "type": "command",
+            "command": "other-tool"
+        }
+    });
+    std::fs::write(&settings_path, serde_json::to_string_pretty(&custom)?)?;
+
+    let conflict = Command::new(bin)
+        .args(["setup", "--claude"])
+        .env("HOME", tmp_home)
+        .output()?;
+    assert!(!conflict.status.success());
+    let conflict_stderr = String::from_utf8(conflict.stderr)?;
+    assert!(conflict_stderr.contains("--force"));
+    let still_custom: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&settings_path)?)?;
+    assert_eq!(still_custom["statusLine"]["command"], "other-tool");
+
+    // `--force` replaces statusLine while preserving unrelated keys.
+    let forced = Command::new(bin)
+        .args(["setup", "--claude", "--force"])
+        .env("HOME", tmp_home)
+        .output()?;
+    assert!(forced.status.success());
+    let updated: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&settings_path)?)?;
+    assert_eq!(updated["theme"], "dark");
+    assert_eq!(
+        updated["statusLine"]["command"],
+        "pace hook claude-statusline"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn cli_setup_prints_integration_snippets() -> Result<(), Box<dyn Error>> {
+    let out = run_pace(&["setup", "--waybar", "--tmux", "--starship", "--systemd"])?;
+    assert!(out.contains("pace status --format waybar"));
+    assert!(out.contains("pace status --format tmux"));
+    assert!(out.contains("pace status --format starship"));
+    assert!(out.contains("ExecStart=/usr/bin/pace-desktop"));
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cli_gui_reports_headless_error_without_display() -> Result<(), Box<dyn Error>> {
+    let bin = env!("CARGO_BIN_EXE_pace");
+    let out = Command::new(bin)
+        .arg("gui")
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .output()?;
+    assert!(!out.status.success());
+    let stderr = String::from_utf8(out.stderr)?;
+    assert!(
+        stderr.contains("pace tui"),
+        "expected headless hint to mention `pace tui`, got: {stderr}"
+    );
+    Ok(())
+}

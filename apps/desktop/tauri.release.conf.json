@@ -1,0 +1,22 @@
+{
+  "bundle": {
+    "externalBin": ["binaries/pace"],
+    "linux": {
+      "deb": {
+        "files": {
+          "/usr/lib/systemd/user/pace.service": "../../packaging/systemd/pace.service"
+        }
+      },
+      "rpm": {
+        "files": {
+          "/usr/lib/systemd/user/pace.service": "../../packaging/systemd/pace.service"
+        }
+      }
+    },
+    "windows": {
+      "nsis": {
+        "installerHooks": "packaging/windows/installer-hooks.nsh"
+      }
+    }
+  }
+}

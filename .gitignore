@@ -1,6 +1,7 @@
 /target/
 /apps/desktop/target/
 /apps/desktop/gen/
+/apps/desktop/binaries/
 /apps/gui/node_modules/
 /apps/gui/dist/
 /apps/gui/test-results/

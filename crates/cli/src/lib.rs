@@ -1,3 +1,5 @@
+pub mod setup;
+
 use clap::ValueEnum;
 use pace_core::{DashboardSnapshot, PaceStatus, ProviderState, SourceHealth};
 use pace_tui::format_duration_opt;

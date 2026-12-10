@@ -1,0 +1,214 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish (e.g. v1.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  cli-release:
+    name: CLI Archive (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            ext: ""
+            archive: tar.gz
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            ext: ""
+            archive: tar.gz
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            ext: ""
+            archive: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            ext: .exe
+            archive: zip
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Resolve release tag
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "RELEASE_TAG=${TAG}" >> "$GITHUB_ENV"
+
+      - name: Setup Rust 1.100.1
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.100.1"
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: cli-${{ matrix.target }}
+
+      - name: Build pace-cli
+        run: cargo build --release --locked -p pace-cli --target ${{ matrix.target }}
+
+      - name: Package CLI archive
+        shell: bash
+        run: |
+          mkdir -p stage dist-assets
+          cp "target/${{ matrix.target }}/release/pace${{ matrix.ext }}" stage/
+          cp README.md LICENSE stage/
+          if [ "${{ matrix.archive }}" = "tar.gz" ]; then
+            tar -czf "dist-assets/pace-${RELEASE_TAG}-${{ matrix.target }}.tar.gz" -C stage .
+          else
+            (cd stage && 7z a "../dist-assets/pace-${RELEASE_TAG}-${{ matrix.target }}.zip" .)
+          fi
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: cli-${{ matrix.target }}
+          path: dist-assets/*
+
+  desktop-release:
+    name: Desktop Bundle (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            bundles: deb,rpm,appimage
+            ext: ""
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            bundles: dmg
+            ext: ""
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            bundles: dmg
+            ext: ""
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bundles: nsis,msi
+            ext: .exe
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Linux Tauri & Packaging dependencies
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf rpm
+
+      - name: Setup Rust 1.100.1
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.100.1"
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: desktop-${{ matrix.target }}
+          workspaces: |
+            .
+            apps/desktop
+
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: "12.28.0"
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+          cache: pnpm
+          cache-dependency-path: apps/gui/pnpm-lock.yaml
+
+      - name: Install Tauri CLI
+        uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d4af4b0 # v2
+        with:
+          tool: tauri-cli
+
+      - name: Install GUI dependencies
+        run: pnpm --dir apps/gui install --frozen-lockfile
+
+      - name: Build and stage pace CLI sidecar
+        shell: bash
+        run: |
+          cargo build --release --locked -p pace-cli --target ${{ matrix.target }}
+          mkdir -p apps/desktop/binaries
+          cp "target/${{ matrix.target }}/release/pace${{ matrix.ext }}" "apps/desktop/binaries/pace-${{ matrix.target }}${{ matrix.ext }}"
+          if [ -z "${{ matrix.ext }}" ]; then
+            chmod +x "apps/desktop/binaries/pace-${{ matrix.target }}"
+          fi
+
+      - name: Build Tauri unified desktop bundles
+        working-directory: apps/desktop
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+          NO_STRIP: "true"
+        run: cargo tauri build --target ${{ matrix.target }} --config tauri.release.conf.json --bundles ${{ matrix.bundles }}
+
+      - name: Collect release installers
+        shell: bash
+        run: |
+          mkdir -p dist-assets
+          find "apps/desktop/target/${{ matrix.target }}/release/bundle" -maxdepth 2 -type f \
+            \( -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' -o -name '*.dmg' -o -name '*.exe' -o -name '*.msi' \) \
+            -exec cp {} dist-assets/ \;
+          test -n "$(ls -A dist-assets)"
+          ls -lh dist-assets/
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: desktop-${{ matrix.target }}
+          path: dist-assets/*
+
+  publish:
+    name: Publish GitHub Release
+    needs: [cli-release, desktop-release]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS and publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          cd release-assets
+          LC_ALL=C sha256sum * > SHA256SUMS.txt.tmp
+          mv SHA256SUMS.txt.tmp SHA256SUMS.txt
+          ls -la
+          cat SHA256SUMS.txt
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" --clobber *
+          else
+            gh release create "$TAG" --generate-notes --title "$TAG" *
+          fi

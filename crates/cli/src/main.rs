@@ -1,4 +1,9 @@
 use clap::{Parser, Subcommand};
+use pace_cli::setup::{
+    CLAUDE_STATUSLINE_COMMAND, ClaudeSetupOutcome, DesktopLaunchTarget,
+    has_linux_graphical_session, merge_claude_statusline_settings, resolve_desktop_launcher,
+    starship_snippet, systemd_service_unit, tmux_snippet, waybar_snippet,
+};
 use pace_cli::{OutputFormat, render_doctor, render_status};
 use pace_core::Clock;
 use pace_core::{DashboardSnapshot, FileSystem, SimConfig, run_simulation};
@@ -6,7 +11,7 @@ use pace_providers::{RealFileSystem, SystemClock, probe_fixture_dir, probe_local
 use std::fs;
 use std::io::{IsTerminal, Read, Write as _};
 use std::path::PathBuf;
-use std::process::ExitCode;
+use std::process::{Command as ProcessCommand, ExitCode, Stdio};
 use tempfile::NamedTempFile;
 use tracing_subscriber::EnvFilter;
 
@@ -73,6 +78,29 @@ enum Command {
         #[command(subcommand)]
         hook: HookCommand,
     },
+    /// Launch the desktop tray & popover GUI (`pace-desktop`).
+    Gui,
+    /// Detect local AI tools and configure optional shell/bar/Claude Code integrations.
+    Setup {
+        /// Wire `pace hook claude-statusline` into `~/.claude/settings.json`.
+        #[arg(long)]
+        claude: bool,
+        /// Print a copy-paste Waybar `custom/pace` module snippet.
+        #[arg(long)]
+        waybar: bool,
+        /// Print a copy-paste tmux status-right configuration snippet.
+        #[arg(long)]
+        tmux: bool,
+        /// Print a copy-paste Starship custom prompt module snippet.
+        #[arg(long)]
+        starship: bool,
+        /// Print a systemd user service unit for `pace-desktop`.
+        #[arg(long)]
+        systemd: bool,
+        /// Overwrite an existing non-`pace` `statusLine` entry in `~/.claude/settings.json`.
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -122,6 +150,166 @@ fn run_claude_statusline_hook() -> Result<(), String> {
     Ok(())
 }
 
+fn run_gui() -> Result<(), String> {
+    if cfg!(target_os = "linux") {
+        let display = std::env::var("DISPLAY").ok();
+        let wayland = std::env::var("WAYLAND_DISPLAY").ok();
+        if !has_linux_graphical_session(display.as_deref(), wayland.as_deref()) {
+            return Err(
+                "no graphical session detected (DISPLAY and WAYLAND_DISPLAY are unset); run `pace` or `pace tui` in this terminal instead"
+                    .to_owned(),
+            );
+        }
+    }
+
+    let env_override = std::env::var("PACE_DESKTOP_BIN").ok();
+    let current_exe = std::env::current_exe().ok();
+    let path_var = std::env::var_os("PATH");
+    let home_dir = RealFileSystem::from_env().home_dir().map(PathBuf::from);
+    let target = resolve_desktop_launcher(
+        env_override.as_deref(),
+        current_exe.as_deref(),
+        path_var.as_deref(),
+        home_dir.as_deref(),
+        std::env::consts::OS,
+    )
+    .ok_or_else(|| {
+        "could not locate `pace-desktop`; install the desktop package from GitHub Releases or run `pace tui`"
+            .to_owned()
+    })?;
+
+    match target {
+        DesktopLaunchTarget::Executable(bin) => {
+            ProcessCommand::new(&bin)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|err| format!("failed to launch `{}`: {err}", bin.display()))?;
+        }
+        DesktopLaunchTarget::MacOsOpenApp { app_name } => {
+            ProcessCommand::new("open")
+                .args(["-a", &app_name])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|err| format!("failed to launch `{app_name}.app`: {err}"))?;
+        }
+    }
+    Ok(())
+}
+
+fn configure_claude_statusline(force: bool) -> Result<(), String> {
+    let fs_handle = RealFileSystem::from_env();
+    let home = fs_handle
+        .home_dir()
+        .ok_or_else(|| "unable to resolve home directory".to_owned())?;
+    let claude_dir = PathBuf::from(home).join(".claude");
+    let target = claude_dir.join("settings.json");
+
+    let existing = match fs::read_to_string(&target) {
+        Ok(contents) => Some(contents),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(format!("failed to read `{}`: {err}", target.display())),
+    };
+
+    match merge_claude_statusline_settings(existing.as_deref(), CLAUDE_STATUSLINE_COMMAND, force)? {
+        ClaudeSetupOutcome::AlreadyConfigured => {
+            println!(
+                "Claude Code statusLine hook already configured in {}",
+                target.display()
+            );
+            Ok(())
+        }
+        ClaudeSetupOutcome::Conflict { existing_command } => Err(format!(
+            "{} already defines statusLine ({existing_command}); re-run with `pace setup --claude --force` to overwrite",
+            target.display()
+        )),
+        ClaudeSetupOutcome::Updated { settings_json } => {
+            fs::create_dir_all(&claude_dir)
+                .map_err(|err| format!("failed to create `{}`: {err}", claude_dir.display()))?;
+            let mut tmp = NamedTempFile::new_in(&claude_dir).map_err(|err| err.to_string())?;
+            tmp.write_all(settings_json.as_bytes())
+                .map_err(|err| err.to_string())?;
+            tmp.persist(&target).map_err(|err| err.error.to_string())?;
+            println!(
+                "Configured Claude Code statusLine hook in {}",
+                target.display()
+            );
+            Ok(())
+        }
+    }
+}
+
+fn print_setup_overview() {
+    let snapshot = probe_local_system_cached(0);
+    println!("{}", render_doctor(&snapshot));
+    println!(
+        "\nNext steps:\n  \
+         pace setup --claude     Wire Claude Code's statusLine hook (~/.claude/settings.json)\n  \
+         pace setup --waybar     Print Waybar custom module snippet\n  \
+         pace setup --tmux       Print tmux status-right snippet\n  \
+         pace setup --starship   Print Starship custom prompt snippet\n  \
+         pace setup --systemd    Print systemd user unit for the tray app\n  \
+         pace tui                Open the interactive terminal dashboard\n  \
+         pace gui                Launch the desktop tray app"
+    );
+}
+
+fn run_status_command(
+    format: OutputFormat,
+    fresh: bool,
+    fixture_dir: Option<&str>,
+    now: u64,
+) -> ExitCode {
+    tracing::info!(?format, fresh, "running pace status");
+    let snapshot = load_snapshot(fixture_dir, now, fresh);
+    tracing::info!(
+        active = snapshot.active_count,
+        degraded = snapshot.degraded_count,
+        total = snapshot.total_providers,
+        "snapshot ready"
+    );
+    match render_status(&snapshot, format) {
+        Ok(out) => {
+            println!("{out}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("pace status error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_sim_command(seed: u64, ticks: u64, step_secs: u64) -> ExitCode {
+    let cfg = SimConfig {
+        seed,
+        ticks,
+        step_secs,
+    };
+    match run_simulation(cfg) {
+        Ok(report) => {
+            println!(
+                "sim ok: seed={} ticks={} resets={} burning_hot={} exhausted={} active={}/{}",
+                report.seed,
+                report.ticks,
+                report.resets_observed,
+                report.burning_hot_events,
+                report.exhausted_events,
+                report.final_snapshot.active_count,
+                report.final_snapshot.total_providers
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn init_tracing(verbose: bool) {
     let filter = if verbose {
         EnvFilter::new("info")
@@ -168,26 +356,7 @@ fn main() -> ExitCode {
             fresh,
             fixture_dir,
             now,
-        } => {
-            tracing::info!(?format, fresh, "running pace status");
-            let snapshot = load_snapshot(fixture_dir.as_deref(), now, fresh);
-            tracing::info!(
-                active = snapshot.active_count,
-                degraded = snapshot.degraded_count,
-                total = snapshot.total_providers,
-                "snapshot ready"
-            );
-            match render_status(&snapshot, format) {
-                Ok(out) => {
-                    println!("{out}");
-                    ExitCode::SUCCESS
-                }
-                Err(err) => {
-                    eprintln!("pace status error: {err}");
-                    ExitCode::FAILURE
-                }
-            }
-        }
+        } => run_status_command(format, fresh, fixture_dir.as_deref(), now),
         Command::Doctor { fixture_dir, now } => {
             tracing::info!("running pace doctor");
             let snapshot = load_snapshot(fixture_dir.as_deref(), now, true);
@@ -198,38 +367,57 @@ fn main() -> ExitCode {
             seed,
             ticks,
             step_secs,
-        } => {
-            let cfg = SimConfig {
-                seed,
-                ticks,
-                step_secs,
-            };
-            match run_simulation(cfg) {
-                Ok(report) => {
-                    println!(
-                        "sim ok: seed={} ticks={} resets={} burning_hot={} exhausted={} active={}/{}",
-                        report.seed,
-                        report.ticks,
-                        report.resets_observed,
-                        report.burning_hot_events,
-                        report.exhausted_events,
-                        report.final_snapshot.active_count,
-                        report.final_snapshot.total_providers
-                    );
-                    ExitCode::SUCCESS
-                }
-                Err(err) => {
-                    eprintln!("{err}");
-                    ExitCode::FAILURE
-                }
-            }
-        }
+        } => run_sim_command(seed, ticks, step_secs),
         Command::Hook {
             hook: HookCommand::ClaudeStatusline,
-        } => {
-            if let Err(err) = run_claude_statusline_hook() {
+        } => match run_claude_statusline_hook() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
                 eprintln!("pace hook error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Command::Gui => match run_gui() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("pace gui error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Command::Setup {
+            claude,
+            waybar,
+            tmux,
+            starship,
+            systemd,
+            force,
+        } => {
+            if !(claude || waybar || tmux || starship || systemd) {
+                print_setup_overview();
+                return ExitCode::SUCCESS;
+            }
+            if claude && let Err(err) = configure_claude_statusline(force) {
+                eprintln!("pace setup error: {err}");
                 return ExitCode::FAILURE;
+            }
+            if waybar {
+                println!(
+                    "# Waybar (~/.config/waybar/config.jsonc)\n{}",
+                    waybar_snippet()
+                );
+            }
+            if tmux {
+                println!("# tmux (~/.tmux.conf)\n{}", tmux_snippet());
+            }
+            if starship {
+                println!(
+                    "# Starship (~/.config/starship.toml)\n{}",
+                    starship_snippet()
+                );
+            }
+            if systemd {
+                let unit = systemd_service_unit("/usr/bin/pace-desktop");
+                println!("# systemd user unit (~/.config/systemd/user/pace.service)\n{unit}");
             }
             ExitCode::SUCCESS
         }
