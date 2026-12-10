@@ -1,5 +1,6 @@
 {
   "plan": "OpenCode Go",
+  "observed_at_unix": 1764999900,
   "monthly_budget_usd": 10.0,
   "monthly_used_usd": 4.20,
   "five_hour_used_ratio": 0.45,

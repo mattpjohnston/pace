@@ -1,6 +1,7 @@
 use crate::cache::{
-    CacheLoad, find_cached_entry, join_path, make_degraded, make_unconfigured, parse_rfc3339_unix,
-    resolve_used_and_elapsed, snapshot_from_cache, static_label,
+    CacheLoad, find_cached_entry, is_telemetry_stale_or_future, join_path, make_degraded,
+    make_unconfigured, parse_rfc3339_unix, resolve_used_and_elapsed, snapshot_from_cache,
+    static_label,
 };
 use pace_core::{
     AttributionSummary, Clock, CommandError, CommandRunner, FileSystem, FsError, NonEmptyLabel,
@@ -71,6 +72,8 @@ struct GeminiUsageCache {
     top_project: Option<String>,
     #[serde(default)]
     top_model: Option<String>,
+    #[serde(default)]
+    observed_at_unix: Option<u64>,
 }
 
 fn pool_short_name(group_name: &str) -> &'static str {
@@ -153,8 +156,17 @@ fn parse_agy_usage_json(
 fn build_gemini_cache_snapshot(
     detected_path: Option<String>,
     parsed: GeminiUsageCache,
+    observed_at: Option<u64>,
     now_secs: u64,
 ) -> ProviderSnapshot {
+    if observed_at.is_some_and(|ts| is_telemetry_stale_or_future(ts, now_secs)) {
+        return make_degraded(
+            ProviderId::GoogleUltra,
+            detected_path,
+            "Cached telemetry in ~/.gemini/usage_cache.json is stale (>7d) or ahead of clock",
+        );
+    }
+
     if parsed.five_hour_used_pct.is_none() && parsed.seven_day_used_pct.is_none() {
         return make_degraded(
             ProviderId::GoogleUltra,
@@ -181,7 +193,7 @@ fn build_gemini_cache_snapshot(
                 used,
                 elapsed,
                 dur,
-                Some(now_secs),
+                observed_at,
                 None,
                 None,
             ));
@@ -226,7 +238,7 @@ fn build_gemini_cache_snapshot(
         id: ProviderId::GoogleUltra,
         display_name: static_label(ProviderId::GoogleUltra.display_name()),
         short_code: static_label(ProviderId::GoogleUltra.short_code()),
-        source_health: SourceHealth::LiveLocal,
+        source_health: SourceHealth::SnapshotCache,
         detected_path,
         state: ProviderState::Active {
             plan_label,
@@ -298,7 +310,12 @@ pub fn probe_with_cache(
         match fs.read_to_string(&local_cache_path) {
             Ok(raw) => {
                 return match serde_json::from_str::<GeminiUsageCache>(&raw) {
-                    Ok(parsed) => build_gemini_cache_snapshot(detected_path, parsed, now_secs),
+                    Ok(parsed) => {
+                        let observed_at = parsed
+                            .observed_at_unix
+                            .or_else(|| fs.mtime_unix_secs(&local_cache_path).ok());
+                        build_gemini_cache_snapshot(detected_path, parsed, observed_at, now_secs)
+                    }
                     Err(err) => make_degraded(
                         ProviderId::GoogleUltra,
                         detected_path,

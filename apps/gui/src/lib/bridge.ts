@@ -191,9 +191,9 @@ export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
-export async function fetchDashboardSnapshot(): Promise<DashboardSnapshot> {
+export async function fetchDashboardSnapshot(force = false): Promise<DashboardSnapshot> {
   if (isTauriRuntime()) {
-    return invoke<DashboardSnapshot>("get_dashboard_snapshot");
+    return invoke<DashboardSnapshot>("get_dashboard_snapshot", { force });
   }
   return PREVIEW_SNAPSHOT;
 }

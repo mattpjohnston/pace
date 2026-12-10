@@ -10,16 +10,14 @@ use pace_core::{
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
-use std::sync::{Mutex, OnceLock};
 
 const MAX_RECENT_CLAUDE_FILES: usize = 12;
 const CLAUDE_SCAN_BYTES: usize = 4 * 1024 * 1024;
 const CLAUDE_KEPT_BYTES: usize = 512 * 1024;
 const STATUSLINE_STALE_SECS: u64 = 86_400;
-const CLAUDE_MEMO_CAPACITY: usize = 64;
 
 #[derive(Debug, Clone)]
-struct MemoizedLineSample {
+struct ParsedLineSample {
     msg_id: Option<String>,
     timestamp_secs: u64,
     weighted_tokens: u64,
@@ -28,14 +26,6 @@ struct MemoizedLineSample {
     cache_creation: u64,
     project: String,
     model: Option<String>,
-}
-
-type ClaudeFileMemoKey = (String, u64, u64);
-
-fn claude_file_memo() -> &'static Mutex<HashMap<ClaudeFileMemoKey, Vec<MemoizedLineSample>>> {
-    static MEMO: OnceLock<Mutex<HashMap<ClaudeFileMemoKey, Vec<MemoizedLineSample>>>> =
-        OnceLock::new();
-    MEMO.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 #[derive(Debug, Deserialize)]
@@ -118,7 +108,7 @@ fn collect_recent_claude_jsonl(
     fs: &dyn FileSystem,
     claude_dir: &str,
     now_secs: u64,
-) -> Vec<(u64, u64, String)> {
+) -> Vec<(u64, String)> {
     let projects_dir = join_path(claude_dir, &["projects"]);
     let Ok(projects) = fs.list_dir(&projects_dir) else {
         return Vec::new();
@@ -140,8 +130,7 @@ fn collect_recent_claude_jsonl(
                 if let Ok(mtime) = fs.mtime_unix_secs(&entry_path)
                     && mtime >= cutoff
                 {
-                    let len = fs.file_len(&entry_path).unwrap_or(0);
-                    found.push((mtime, len, entry_path));
+                    found.push((mtime, entry_path));
                 }
             } else if fs.is_dir(&entry_path) {
                 let subagents_dir = join_path(&entry_path, &["subagents"]);
@@ -155,8 +144,7 @@ fn collect_recent_claude_jsonl(
                             if let Ok(mtime) = fs.mtime_unix_secs(&sub_path)
                                 && mtime >= cutoff
                             {
-                                let len = fs.file_len(&sub_path).unwrap_or(0);
-                                found.push((mtime, len, sub_path));
+                                found.push((mtime, sub_path));
                             }
                         }
                     }
@@ -268,19 +256,7 @@ fn summarize_deduped_samples(
     (attribution, sparkline)
 }
 
-fn parse_claude_file_samples(
-    fs: &dyn FileSystem,
-    file_path: &str,
-    mtime: u64,
-    file_len: u64,
-) -> Vec<MemoizedLineSample> {
-    let key = (file_path.to_owned(), mtime, file_len);
-    if let Ok(guard) = claude_file_memo().lock()
-        && let Some(cached) = guard.get(&key)
-    {
-        return cached.clone();
-    }
-
+fn parse_claude_file_samples(fs: &dyn FileSystem, file_path: &str) -> Vec<ParsedLineSample> {
     let Ok(lines) =
         fs.read_tail_filtered(file_path, CLAUDE_SCAN_BYTES, "\"usage\"", CLAUDE_KEPT_BYTES)
     else {
@@ -308,7 +284,7 @@ fn parse_claude_file_samples(
             .saturating_add(usage.cache_creation_input)
             .saturating_add(usage.cache_read_input / 10);
 
-        samples.push(MemoizedLineSample {
+        samples.push(ParsedLineSample {
             msg_id: msg.id.filter(|id| !id.trim().is_empty()),
             timestamp_secs,
             weighted_tokens,
@@ -320,12 +296,6 @@ fn parse_claude_file_samples(
         });
     }
 
-    if let Ok(mut guard) = claude_file_memo().lock() {
-        if guard.len() >= CLAUDE_MEMO_CAPACITY {
-            guard.clear();
-        }
-        guard.insert(key, samples.clone());
-    }
     samples
 }
 
@@ -343,8 +313,8 @@ fn parse_claude_attribution(
     let mut seq = 0_u64;
     let seven_days = WindowDuration::WEEKLY_7D.as_secs();
 
-    for (mtime, file_len, file_path) in files {
-        for raw_sample in parse_claude_file_samples(fs, &file_path, mtime, file_len) {
+    for (_, file_path) in files {
+        for raw_sample in parse_claude_file_samples(fs, &file_path) {
             if raw_sample.timestamp_secs > now_secs.saturating_add(60) {
                 continue;
             }
@@ -448,6 +418,7 @@ fn load_statusline_cache(
                 let parsed: ClaudeStatuslineCache = serde_json::from_str(&raw)
                     .map_err(|err| format!("Invalid claude-statusline.json: {err}"))?;
                 if parsed.observed_at > 0
+                    && parsed.observed_at <= now_secs.saturating_add(300)
                     && now_secs.saturating_sub(parsed.observed_at) <= STATUSLINE_STALE_SECS
                 {
                     return Ok(Some(parsed));
@@ -491,8 +462,14 @@ pub fn probe_with_cache(
         CacheLoad::Missing | CacheLoad::Corrupt(_) => None,
     };
 
+    let has_statusline_limits = statusline.as_ref().is_some_and(|sl| {
+        sl.rate_limits
+            .as_ref()
+            .is_some_and(|l| l.five_hour.is_some() || l.seven_day.is_some())
+    });
+
     let (attribution, sparkline) =
-        if claude_exists && (statusline.is_some() || cache_entry.is_some()) {
+        if claude_exists && (has_statusline_limits || cache_entry.is_some()) {
             parse_claude_attribution(fs, &claude_dir, now_secs)
         } else {
             (None, Vec::new())

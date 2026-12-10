@@ -1,5 +1,6 @@
 {
   "plan_label": "Google AI Ultra",
+  "observed_at_unix": 1764999900,
   "five_hour_used_pct": 34.0,
   "five_hour_elapsed_ratio": 0.60,
   "seven_day_used_pct": 52.0,

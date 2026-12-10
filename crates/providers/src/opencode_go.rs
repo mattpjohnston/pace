@@ -1,11 +1,11 @@
 use crate::cache::{
-    CacheLoad, find_cached_entry, join_path, make_degraded, make_unconfigured, snapshot_from_cache,
-    static_label,
+    CacheLoad, find_cached_entry, is_telemetry_stale_or_future, join_path, make_degraded,
+    make_unconfigured, snapshot_from_cache, static_label,
 };
 use pace_core::{
     AttributionSummary, Clock, CommandRunner, FileSystem, FsError, NonEmptyLabel, ProviderId,
-    ProviderSnapshot, ProviderState, Ratio, SourceHealth, UsdAmount, WindowDuration, WindowKind,
-    pacing::make_quota_window,
+    ProviderSnapshot, ProviderState, QuotaWindow, Ratio, SourceHealth, UsdAmount, WindowDuration,
+    WindowKind, pacing::make_quota_window,
 };
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -30,6 +30,8 @@ struct OpenCodeAllowanceFile {
     weekly_elapsed_ratio: Option<f64>,
     #[serde(default)]
     monthly_elapsed_ratio: Option<f64>,
+    #[serde(default)]
+    observed_at_unix: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -139,23 +141,10 @@ fn parse_stats_attribution(raw: &str) -> Option<(AttributionSummary, u64)> {
     ))
 }
 
-fn build_allowance_snapshot(
-    detected_path: Option<String>,
-    parsed: OpenCodeAllowanceFile,
-    attribution: Option<AttributionSummary>,
-    now_secs: u64,
-) -> ProviderSnapshot {
-    if parsed.five_hour_used_ratio.is_none()
-        && parsed.weekly_used_ratio.is_none()
-        && parsed.monthly_used_usd.is_none()
-    {
-        return make_degraded(
-            ProviderId::OpenCodeGo,
-            detected_path,
-            "allowance.json has no usage fields",
-        );
-    }
-
+fn collect_allowance_windows(
+    parsed: &OpenCodeAllowanceFile,
+    observed_at: Option<u64>,
+) -> Result<Vec<QuotaWindow>, &'static str> {
     let mut windows = Vec::new();
 
     if let Some(u5) = parsed.five_hour_used_ratio {
@@ -169,7 +158,7 @@ fn build_allowance_snapshot(
             used,
             elapsed,
             WindowDuration::ROLLING_5H,
-            Some(now_secs),
+            observed_at,
             None,
             None,
         ));
@@ -186,28 +175,18 @@ fn build_allowance_snapshot(
             used,
             elapsed,
             WindowDuration::WEEKLY_7D,
-            Some(now_secs),
+            observed_at,
             None,
             None,
         ));
     }
 
     if let Some(spent_raw) = parsed.monthly_used_usd {
-        let Ok(spent) = UsdAmount::new(spent_raw) else {
-            return make_degraded(
-                ProviderId::OpenCodeGo,
-                detected_path,
-                "Invalid monthly_used_usd in allowance.json",
-            );
-        };
+        let spent =
+            UsdAmount::new(spent_raw).map_err(|_| "Invalid monthly_used_usd in allowance.json")?;
         let budget_raw = parsed.monthly_budget_usd.unwrap_or(10.0);
-        let Ok(budget) = UsdAmount::new(budget_raw) else {
-            return make_degraded(
-                ProviderId::OpenCodeGo,
-                detected_path,
-                "Invalid monthly_budget_usd in allowance.json",
-            );
-        };
+        let budget = UsdAmount::new(budget_raw)
+            .map_err(|_| "Invalid monthly_budget_usd in allowance.json")?;
         let denom = budget.get().max(0.01);
         let used = Ratio::clamped(spent.get() / denom).unwrap_or(Ratio::ZERO);
         let elapsed = parsed
@@ -219,11 +198,45 @@ fn build_allowance_snapshot(
             used,
             elapsed,
             WindowDuration::MONTHLY_30D,
-            Some(now_secs),
+            observed_at,
             Some(spent),
             Some(budget),
         ));
     }
+
+    Ok(windows)
+}
+
+fn build_allowance_snapshot(
+    detected_path: Option<String>,
+    parsed: OpenCodeAllowanceFile,
+    attribution: Option<AttributionSummary>,
+    observed_at: Option<u64>,
+    now_secs: u64,
+) -> ProviderSnapshot {
+    if observed_at.is_some_and(|ts| is_telemetry_stale_or_future(ts, now_secs)) {
+        return make_degraded(
+            ProviderId::OpenCodeGo,
+            detected_path,
+            "Cached telemetry in opencode/allowance.json is stale (>7d) or ahead of clock",
+        );
+    }
+
+    if parsed.five_hour_used_ratio.is_none()
+        && parsed.weekly_used_ratio.is_none()
+        && parsed.monthly_used_usd.is_none()
+    {
+        return make_degraded(
+            ProviderId::OpenCodeGo,
+            detected_path,
+            "allowance.json has no usage fields",
+        );
+    }
+
+    let windows = match collect_allowance_windows(&parsed, observed_at) {
+        Ok(w) => w,
+        Err(reason) => return make_degraded(ProviderId::OpenCodeGo, detected_path, reason),
+    };
 
     let plan_label = parsed
         .plan
@@ -236,7 +249,7 @@ fn build_allowance_snapshot(
         id: ProviderId::OpenCodeGo,
         display_name: static_label(ProviderId::OpenCodeGo.display_name()),
         short_code: static_label(ProviderId::OpenCodeGo.short_code()),
-        source_health: SourceHealth::LiveLocal,
+        source_health: SourceHealth::SnapshotCache,
         detected_path,
         state: ProviderState::Active {
             plan_label,
@@ -245,6 +258,42 @@ fn build_allowance_snapshot(
             top_attribution: attribution,
         },
     }
+}
+
+fn build_unconfigured_opencode(
+    detected_path: Option<String>,
+    stats_info: Option<(AttributionSummary, u64)>,
+) -> ProviderSnapshot {
+    if detected_path.is_some() {
+        let hint = stats_info.map_or_else(
+            || {
+                "OpenCode detected; OpenCode Go exposes no public /usage route yet — add allowance.json or usage.json"
+                    .to_owned()
+            },
+            |(attr, sessions)| {
+                let cache_note = attr
+                    .cache_hit_ratio
+                    .map_or_else(String::new, |r| format!(" ({}% cache)", r.percent_rounded()));
+                format!(
+                    "OpenCode stats active ({sessions} sessions/7d, top {}{cache_note}); Go exposes no /usage API yet — add open_code_go to usage.json",
+                    attr.top_model
+                )
+            },
+        );
+        return make_unconfigured(
+            ProviderId::OpenCodeGo,
+            SourceHealth::DetectedNoApi,
+            detected_path,
+            &hint,
+        );
+    }
+
+    make_unconfigured(
+        ProviderId::OpenCodeGo,
+        SourceHealth::Missing,
+        None,
+        "Install OpenCode (`opencode`) or add open_code_go to usage.json",
+    )
 }
 
 /// Probes `OpenCode` Go via `opencode stats` + allowance/cache files.
@@ -302,7 +351,16 @@ pub fn probe_with_cache(
         Ok(raw) => {
             return match serde_json::from_str::<OpenCodeAllowanceFile>(&raw) {
                 Ok(parsed) => {
-                    build_allowance_snapshot(detected_path, parsed, attribution, now_secs)
+                    let observed_at = parsed
+                        .observed_at_unix
+                        .or_else(|| fs.mtime_unix_secs(&allowance_path).ok());
+                    build_allowance_snapshot(
+                        detected_path,
+                        parsed,
+                        attribution,
+                        observed_at,
+                        now_secs,
+                    )
                 }
                 Err(err) => make_degraded(
                     ProviderId::OpenCodeGo,
@@ -331,34 +389,5 @@ pub fn probe_with_cache(
         return make_degraded(ProviderId::OpenCodeGo, detected_path, err);
     }
 
-    if detected_path.is_some() {
-        let hint = stats_info.map_or_else(
-            || {
-                "OpenCode detected; OpenCode Go exposes no public /usage route yet — add allowance.json or usage.json"
-                    .to_owned()
-            },
-            |(attr, sessions)| {
-                let cache_note = attr
-                    .cache_hit_ratio
-                    .map_or_else(String::new, |r| format!(" ({}% cache)", r.percent_rounded()));
-                format!(
-                    "OpenCode stats active ({sessions} sessions/7d, top {}{cache_note}); Go exposes no /usage API yet — add open_code_go to usage.json",
-                    attr.top_model
-                )
-            },
-        );
-        return make_unconfigured(
-            ProviderId::OpenCodeGo,
-            SourceHealth::DetectedNoApi,
-            detected_path,
-            &hint,
-        );
-    }
-
-    make_unconfigured(
-        ProviderId::OpenCodeGo,
-        SourceHealth::Missing,
-        None,
-        "Install OpenCode (`opencode`) or add open_code_go to usage.json",
-    )
+    build_unconfigured_opencode(detected_path, stats_info)
 }

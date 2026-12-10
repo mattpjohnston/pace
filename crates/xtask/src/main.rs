@@ -1,4 +1,4 @@
-use cargo_metadata::{MetadataCommand, PackageId};
+use cargo_metadata::MetadataCommand;
 use pace_core::DashboardSnapshot;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::env;
@@ -111,13 +111,139 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), Box<dyn Er
     collect_files_with_ext(dir, &["rs"], &[], out)
 }
 
+fn skip_char_literal(bytes: &[u8], i: usize) -> Option<usize> {
+    if bytes.get(i) != Some(&b'\'') {
+        return None;
+    }
+    if bytes.get(i + 1) == Some(&b'\\') {
+        let mut j = i + 2;
+        if j < bytes.len() {
+            j += 1;
+        }
+        while j < bytes.len() && j <= i + 12 && bytes[j] != b'\n' {
+            if bytes[j] == b'\'' {
+                return Some(j + 1);
+            }
+            j += 1;
+        }
+        return None;
+    }
+    if bytes.get(i + 1).is_some_and(|&c| c != b'\'' && c != b'\\')
+        && bytes.get(i + 2) == Some(&b'\'')
+    {
+        return Some(i + 3);
+    }
+    None
+}
+
+const fn skip_normal_string(bytes: &[u8], i: usize) -> usize {
+    let mut k = i + 1;
+    while k < bytes.len() {
+        if bytes[k] == b'\\' {
+            k += 2;
+        } else if bytes[k] == b'"' {
+            return k + 1;
+        } else {
+            k += 1;
+        }
+    }
+    bytes.len()
+}
+
+fn skip_raw_string(bytes: &[u8], i: usize) -> Option<usize> {
+    if bytes.get(i) != Some(&b'r') {
+        return None;
+    }
+    if let Some(&prev) = i.checked_sub(1).and_then(|p| bytes.get(p))
+        && (prev.is_ascii_alphanumeric() || prev == b'_')
+        && prev != b'b'
+        && prev != b'c'
+    {
+        return None;
+    }
+    let mut j = i + 1;
+    let mut hashes = 0_usize;
+    while bytes.get(j) == Some(&b'#') {
+        hashes += 1;
+        j += 1;
+    }
+    if bytes.get(j) != Some(&b'"') {
+        return None;
+    }
+    let mut k = j + 1;
+    while k < bytes.len() {
+        if bytes[k] == b'"'
+            && bytes
+                .get(k + 1..k + 1 + hashes)
+                .is_some_and(|s| s.iter().all(|&b| b == b'#'))
+        {
+            return Some(k + 1 + hashes);
+        }
+        k += 1;
+    }
+    Some(bytes.len())
+}
+
+fn strip_rust_comments_preserve_lines(source: &str) -> String {
+    let bytes = source.as_bytes();
+    let mut out = bytes.to_vec();
+    let mut i = 0_usize;
+
+    while i < bytes.len() {
+        if let Some(end) = skip_raw_string(bytes, i).or_else(|| skip_char_literal(bytes, i)) {
+            i = end;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            i = skip_normal_string(bytes, i);
+            continue;
+        }
+        if bytes.get(i..i + 2) == Some(b"//") {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                out[i] = b' ';
+                i += 1;
+            }
+            continue;
+        }
+        if bytes.get(i..i + 2) == Some(b"/*") {
+            let mut depth = 1_usize;
+            out[i] = b' ';
+            out[i + 1] = b' ';
+            i += 2;
+            while i < bytes.len() && depth > 0 {
+                if bytes.get(i..i + 2) == Some(b"/*") {
+                    depth += 1;
+                    out[i] = b' ';
+                    out[i + 1] = b' ';
+                    i += 2;
+                } else if bytes.get(i..i + 2) == Some(b"*/") {
+                    depth -= 1;
+                    out[i] = b' ';
+                    out[i + 1] = b' ';
+                    i += 2;
+                } else {
+                    if out[i] != b'\n' {
+                        out[i] = b' ';
+                    }
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+
+    String::from_utf8(out).unwrap_or_else(|_| source.to_owned())
+}
+
 fn strip_cfg_test_modules(source: &str) -> Vec<(usize, String)> {
-    // Preserve exact 1-based line numbers while blanking out #[cfg(test)] { ... } modules.
+    // Strip comments first so trailing comments containing `#[cfg(test)]` cannot blank production code.
+    let no_comments = strip_rust_comments_preserve_lines(source);
     let mut kept = Vec::new();
     let mut pending_cfg_test = false;
     let mut skipping_brace_depth: usize = 0;
 
-    for (idx, line) in source.lines().enumerate() {
+    for (idx, line) in no_comments.lines().enumerate() {
         let trimmed = line.trim();
         let line_no = idx + 1;
         if skipping_brace_depth > 0 {
@@ -130,7 +256,7 @@ fn strip_cfg_test_modules(source: &str) -> Vec<(usize, String)> {
             }
             continue;
         }
-        if !trimmed.starts_with("//") && trimmed.contains("#[cfg(test)]") {
+        if trimmed.contains("#[cfg(test)]") {
             pending_cfg_test = true;
         }
         if pending_cfg_test {
@@ -142,17 +268,35 @@ fn strip_cfg_test_modules(source: &str) -> Vec<(usize, String)> {
                 continue;
             }
             if trimmed.ends_with(';') && !trimmed.starts_with("#[") {
-                // External test module declaration `mod tests;` covers only this item.
                 pending_cfg_test = false;
                 continue;
             }
             continue;
         }
-        if !trimmed.starts_with("//") {
+        if !trimmed.is_empty() {
             kept.push((line_no, trimmed.to_owned()));
         }
     }
     kept
+}
+
+fn is_use_statement_start(trimmed: &str) -> bool {
+    let after_vis = if let Some(rest) = trimmed.strip_prefix("pub") {
+        let rest = rest.trim_start();
+        if let Some(after_paren) = rest.strip_prefix('(') {
+            let Some((_, tail)) = after_paren.split_once(')') else {
+                return false;
+            };
+            tail.trim_start()
+        } else if trimmed == "pub" || trimmed.starts_with("pub ") || trimmed.starts_with("pub\t") {
+            rest
+        } else {
+            return false;
+        }
+    } else {
+        trimmed
+    };
+    after_vis.starts_with("use ") || after_vis.starts_with("use\t")
 }
 
 fn scan_core_nondeterminism_str(rel_path: &str, source: &str) -> Result<(), String> {
@@ -180,7 +324,9 @@ fn scan_core_nondeterminism_str(rel_path: &str, source: &str) -> Result<(), Stri
             }
         }
         if use_stmt.is_empty() {
-            if trimmed.starts_with("use std::") || trimmed.starts_with("pub use std::") {
+            if is_use_statement_start(&trimmed)
+                || (trimmed.contains("std::") && trimmed.contains("use"))
+            {
                 use_start_line = line_no;
                 use_stmt.push_str(&trimmed);
             }
@@ -190,13 +336,23 @@ fn scan_core_nondeterminism_str(rel_path: &str, source: &str) -> Result<(), Stri
         }
         if !use_stmt.is_empty() && use_stmt.contains(';') {
             let compact: String = use_stmt.chars().filter(|c| !c.is_whitespace()).collect();
-            for mod_name in grouped_forbidden {
-                if compact.contains(&format!("std::{{{mod_name}"))
-                    || compact.contains(&format!(",{mod_name}"))
-                {
+            for pat in direct_forbidden {
+                if compact.contains(pat) {
                     return Err(format!(
-                        "{rel_path}:{use_start_line}: forbidden grouped `std::{mod_name}` import in pace-core"
+                        "{rel_path}:{use_start_line}: forbidden nondeterministic/IO import `{pat}` in pace-core"
                     ));
+                }
+            }
+            if compact.contains("std::") && compact.contains('{') {
+                for mod_name in grouped_forbidden {
+                    if use_stmt
+                        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                        .any(|tok| tok == mod_name)
+                    {
+                        return Err(format!(
+                            "{rel_path}:{use_start_line}: forbidden grouped `std::{mod_name}` import in pace-core"
+                        ));
+                    }
                 }
             }
             use_stmt.clear();
@@ -216,74 +372,134 @@ fn has_valid_reason_comment(line: &str) -> bool {
 }
 
 fn has_valid_reason_attr_field(block: &str) -> bool {
-    if let Some(pos) = block.find("reason = \"") {
-        let after = &block[pos + "reason = \"".len()..];
-        if let Some(end) = after.find('"') {
-            return after[..end].trim().len() >= 6;
+    let mut rest = block;
+    while let Some(pos) = rest.find("reason") {
+        let after = rest[pos + "reason".len()..].trim_start();
+        if let Some(after_eq) = after.strip_prefix('=') {
+            let after_eq = after_eq.trim_start();
+            if let Some(quoted) = after_eq.strip_prefix('"')
+                && let Some(end) = quoted.find('"')
+            {
+                return quoted[..end].trim().len() >= 6;
+            }
         }
+        rest = &rest[pos + "reason".len()..];
     }
     false
 }
 
-fn scan_unjustified_allows_str(rel_path: &str, source: &str) -> Result<(), String> {
-    let lines: Vec<&str> = source.lines().collect();
-    let mut idx = 0;
-    while idx < lines.len() {
-        let trimmed = lines[idx].trim();
-        if trimmed.starts_with("//") {
-            idx += 1;
-            continue;
+const fn count_newlines(bytes: &[u8]) -> usize {
+    let mut count = 0_usize;
+    let mut idx = 0_usize;
+    while idx < bytes.len() {
+        if bytes[idx] == b'\n' {
+            count += 1;
         }
-        let starts_attr = trimmed.starts_with("#[") || trimmed.starts_with("#![");
-        if !starts_attr {
-            idx += 1;
-            continue;
-        }
+        idx += 1;
+    }
+    count
+}
 
-        // Collect complete attribute span `[ ... ]` across multiple lines cleanly.
-        let start_idx = idx;
-        let mut depth: i32 = 0;
-        let mut span_lines = Vec::new();
-        while idx < lines.len() {
-            let cur = lines[idx];
-            span_lines.push(cur.trim());
-            for ch in cur.chars() {
-                if ch == '[' {
-                    depth += 1;
-                } else if ch == ']' {
-                    depth -= 1;
-                }
-            }
-            idx += 1;
-            if depth <= 0 {
-                break;
-            }
-        }
-
-        let joined = span_lines.join(" ");
-        let compact: String = joined.chars().filter(|c| !c.is_whitespace()).collect();
-        let is_suppression = compact.contains("#[allow(")
-            || compact.contains("#![allow(")
-            || compact.contains("#[expect(")
-            || compact.contains("#![expect(")
-            || (compact.contains("cfg_attr(")
-                && (compact.contains("allow(") || compact.contains("expect(")));
-
-        if is_suppression {
-            let prev_line_ok = start_idx
-                .checked_sub(1)
-                .and_then(|prev| lines.get(prev))
-                .is_some_and(|prev| has_valid_reason_comment(prev));
-            let same_line_ok = span_lines.iter().any(|l| has_valid_reason_comment(l));
-            let attr_reason_ok = has_valid_reason_attr_field(&joined);
-            if !prev_line_ok && !same_line_ok && !attr_reason_ok {
-                return Err(format!(
-                    "{rel_path}:{}: lint suppression requires non-empty `reason = \"...\"` or `// REASON(...)` (>= 6 chars)",
-                    start_idx + 1
-                ));
-            }
+fn attr_bracket_start(bytes: &[u8], hash_idx: usize) -> Option<usize> {
+    let mut k = hash_idx + 1;
+    while matches!(bytes.get(k), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+        k += 1;
+    }
+    if bytes.get(k) == Some(&b'!') {
+        k += 1;
+        while matches!(bytes.get(k), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+            k += 1;
         }
     }
+    (bytes.get(k) == Some(&b'[')).then_some(k)
+}
+
+fn find_balanced_attr_end(bytes: &[u8], open_bracket: usize) -> usize {
+    let mut depth = 0_usize;
+    let mut j = open_bracket;
+    while j < bytes.len() {
+        if let Some(end) = skip_raw_string(bytes, j).or_else(|| skip_char_literal(bytes, j)) {
+            j = end;
+            continue;
+        }
+        if bytes[j] == b'"' {
+            j = skip_normal_string(bytes, j);
+            continue;
+        }
+        if bytes[j] == b'[' {
+            depth += 1;
+        } else if bytes[j] == b']' {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return j + 1;
+            }
+        }
+        j += 1;
+    }
+    bytes.len()
+}
+
+fn scan_unjustified_allows_str(rel_path: &str, source: &str) -> Result<(), String> {
+    let orig_lines: Vec<&str> = source.lines().collect();
+    let stripped = strip_rust_comments_preserve_lines(source);
+    let bytes = stripped.as_bytes();
+    let mut line_no = 1_usize;
+    let mut i = 0_usize;
+
+    while i < bytes.len() {
+        if let Some(end) = skip_raw_string(bytes, i).or_else(|| skip_char_literal(bytes, i)) {
+            line_no += count_newlines(&bytes[i..end]);
+            i = end;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            let end = skip_normal_string(bytes, i);
+            line_no += count_newlines(&bytes[i..end]);
+            i = end;
+            continue;
+        }
+        if bytes[i] == b'#'
+            && let Some(open_bracket) = attr_bracket_start(bytes, i)
+        {
+            let start_line = line_no;
+            let end = find_balanced_attr_end(bytes, open_bracket);
+            let end_line = start_line + count_newlines(&bytes[i..end]);
+            let span_text = String::from_utf8_lossy(&bytes[i..end]);
+            let compact: String = span_text.chars().filter(|c| !c.is_whitespace()).collect();
+            let is_suppression = compact.contains("#[allow(")
+                || compact.contains("#![allow(")
+                || compact.contains("#[expect(")
+                || compact.contains("#![expect(")
+                || (compact.contains("cfg_attr(")
+                    && (compact.contains("allow(") || compact.contains("expect(")));
+
+            if is_suppression {
+                let prev_line_ok = start_line >= 2
+                    && orig_lines
+                        .get(start_line - 2)
+                        .is_some_and(|prev| has_valid_reason_comment(prev));
+                let span_lines_ok = (start_line..=end_line)
+                    .filter_map(|ln| ln.checked_sub(1).and_then(|idx| orig_lines.get(idx)))
+                    .any(|line| has_valid_reason_comment(line));
+                let attr_reason_ok = has_valid_reason_attr_field(&span_text);
+                if !prev_line_ok && !span_lines_ok && !attr_reason_ok {
+                    return Err(format!(
+                        "{rel_path}:{start_line}: lint suppression requires non-empty `reason = \"...\"` or `// REASON(...)` (>= 6 chars)"
+                    ));
+                }
+            }
+
+            line_no = end_line;
+            i = end;
+            continue;
+        }
+
+        if bytes[i] == b'\n' {
+            line_no += 1;
+        }
+        i += 1;
+    }
+
     Ok(())
 }
 
@@ -344,9 +560,9 @@ fn scan_no_secret_files_str(rel_path: &str, source: &str) -> Result<(), String> 
 }
 
 fn transitive_dep_names(
-    root_id: &PackageId,
-    pkg_names: &BTreeMap<PackageId, String>,
-    adj: &BTreeMap<PackageId, Vec<PackageId>>,
+    root_id: &str,
+    pkg_names: &BTreeMap<String, String>,
+    adj: &BTreeMap<String, Vec<String>>,
 ) -> BTreeSet<String> {
     let mut visited = BTreeSet::new();
     let mut queue = VecDeque::new();
@@ -373,23 +589,24 @@ fn transitive_dep_names(
 }
 
 struct DepGraph {
-    pkg_names: BTreeMap<PackageId, String>,
-    name_to_id: BTreeMap<String, PackageId>,
-    adj: BTreeMap<PackageId, Vec<PackageId>>,
+    pkg_names: BTreeMap<String, String>,
+    name_to_id: BTreeMap<String, String>,
+    adj: BTreeMap<String, Vec<String>>,
 }
 
 fn build_dep_graph(meta: &cargo_metadata::Metadata) -> DepGraph {
     let mut pkg_names = BTreeMap::new();
     let mut name_to_id = BTreeMap::new();
     for pkg in &meta.packages {
-        pkg_names.insert(pkg.id.clone(), pkg.name.to_string());
-        name_to_id.insert(pkg.name.to_string(), pkg.id.clone());
+        let id = pkg.id.to_string();
+        pkg_names.insert(id.clone(), pkg.name.to_string());
+        name_to_id.insert(pkg.name.to_string(), id);
     }
     let mut adj = BTreeMap::new();
     if let Some(resolve) = &meta.resolve {
         for node in &resolve.nodes {
-            let deps: Vec<PackageId> = node.deps.iter().map(|d| d.pkg.clone()).collect();
-            adj.insert(node.id.clone(), deps);
+            let deps: Vec<String> = node.deps.iter().map(|d| d.pkg.to_string()).collect();
+            adj.insert(node.id.to_string(), deps);
         }
     }
     DepGraph {
@@ -448,30 +665,11 @@ fn check_desktop_manifest(root: &Path) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn check_crate_dag(root: &Path) -> Result<(), Box<dyn Error>> {
-    let meta = MetadataCommand::new()
-        .manifest_path(root.join("Cargo.toml"))
-        .exec()?;
-
-    let mut pkg_names = BTreeMap::new();
-    let mut name_to_id = BTreeMap::new();
-    for pkg in &meta.packages {
-        pkg_names.insert(pkg.id.clone(), pkg.name.to_string());
-        name_to_id.insert(pkg.name.to_string(), pkg.id.clone());
-    }
-
-    let mut adj = BTreeMap::new();
-    if let Some(resolve) = &meta.resolve {
-        for node in &resolve.nodes {
-            let deps: Vec<PackageId> = node.deps.iter().map(|d| d.pkg.clone()).collect();
-            adj.insert(node.id.clone(), deps);
-        }
-    }
-
-    // Strict allowlist for direct dependencies of pace-core.
-    let core_id = name_to_id
+fn validate_crate_dag(graph: &DepGraph) -> Result<(), String> {
+    let core_id = graph
+        .name_to_id
         .get("pace-core")
-        .ok_or("missing workspace crate `pace-core`")?;
+        .ok_or_else(|| "missing workspace crate `pace-core`".to_owned())?;
     let allowed_core_direct: BTreeSet<&str> = [
         "serde",
         "serde_json",
@@ -483,15 +681,14 @@ fn check_crate_dag(root: &Path) -> Result<(), Box<dyn Error>> {
     ]
     .into_iter()
     .collect();
-    if let Some(direct_ids) = adj.get(core_id) {
+    if let Some(direct_ids) = graph.adj.get(core_id) {
         for dep_id in direct_ids {
-            if let Some(dep_name) = pkg_names.get(dep_id)
+            if let Some(dep_name) = graph.pkg_names.get(dep_id)
                 && !allowed_core_direct.contains(dep_name.as_str())
             {
                 return Err(format!(
                     "architecture DAG violation: `pace-core` direct dependency `{dep_name}` is not in strict allowlist"
-                )
-                .into());
+                ));
             }
         }
     }
@@ -524,21 +721,43 @@ fn check_crate_dag(root: &Path) -> Result<(), Box<dyn Error>> {
     ];
 
     for (crate_name, forbidden) in rules {
-        let Some(id) = name_to_id.get(crate_name) else {
-            return Err(format!("missing workspace crate `{crate_name}`").into());
-        };
-        let deps = transitive_dep_names(id, &pkg_names, &adj);
+        let id = graph
+            .name_to_id
+            .get(crate_name)
+            .ok_or_else(|| format!("missing workspace crate `{crate_name}`"))?;
+        let deps = transitive_dep_names(id, &graph.pkg_names, &graph.adj);
         for bad in forbidden {
             if deps.contains(*bad) {
                 return Err(format!(
                     "architecture DAG violation: `{crate_name}` must not depend on `{bad}`"
-                )
-                .into());
+                ));
             }
         }
     }
 
+    Ok(())
+}
+
+fn check_crate_dag(root: &Path) -> Result<(), Box<dyn Error>> {
+    let meta = MetadataCommand::new()
+        .manifest_path(root.join("Cargo.toml"))
+        .exec()?;
+    let graph = build_dep_graph(&meta);
+    validate_crate_dag(&graph).map_err(std::convert::Into::<Box<dyn Error>>::into)?;
     check_desktop_manifest(root)
+}
+
+fn compare_bindings_maps(
+    expected: &BTreeMap<String, String>,
+    actual: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    if actual != expected {
+        return Err(
+            "TypeScript bindings in apps/gui/src/generated are out of sync with pace-core; run `cargo xtask bindings`"
+                .to_owned(),
+        );
+    }
+    Ok(())
 }
 
 fn check_bindings_sync(root: &Path) -> Result<(), Box<dyn Error>> {
@@ -561,14 +780,7 @@ fn check_bindings_sync(root: &Path) -> Result<(), Box<dyn Error>> {
         }
     }
 
-    if actual != expected {
-        return Err(
-            "TypeScript bindings in apps/gui/src/generated are out of sync with pace-core; run `cargo xtask bindings`"
-                .into(),
-        );
-    }
-
-    Ok(())
+    compare_bindings_maps(&expected, &actual).map_err(std::convert::Into::<Box<dyn Error>>::into)
 }
 
 fn cmd_arch(root: &Path) -> Result<(), Box<dyn Error>> {
@@ -687,8 +899,17 @@ fn cmd_prove(root: &Path) -> Result<(), Box<dyn Error>> {
 
 type ProbeFn = fn() -> bool;
 
-fn eval_scanner_controls() -> Result<(), String> {
-    let cases: [(&str, ProbeFn); 8] = [
+fn run_probe_cases(cases: &[(&str, ProbeFn)]) -> Result<usize, String> {
+    for &(label, probe) in cases {
+        if !probe() {
+            return Err(format!("eval failed: negative control missed `{label}`"));
+        }
+    }
+    Ok(cases.len())
+}
+
+fn eval_purity_controls() -> Result<usize, String> {
+    run_probe_cases(&[
         ("aliased std::time import", || {
             scan_core_nondeterminism_str(
                 "crates/core/src/sim.rs",
@@ -700,6 +921,24 @@ fn eval_scanner_controls() -> Result<(), String> {
             scan_core_nondeterminism_str(
                 "crates/core/src/pacing.rs",
                 "use std::{\n  fs,\n  time\n};",
+            )
+            .is_err()
+        }),
+        ("leading ::std::{fs, time} import", || {
+            scan_core_nondeterminism_str("crates/core/src/pacing.rs", "use ::std::{fs, time};")
+                .is_err()
+        }),
+        ("pub(crate) use std::{fs, time}", || {
+            scan_core_nondeterminism_str(
+                "crates/core/src/pacing.rs",
+                "pub(crate) use std::{fs, time};",
+            )
+            .is_err()
+        }),
+        ("multiline use std::time import", || {
+            scan_core_nondeterminism_str(
+                "crates/core/src/pacing.rs",
+                "use std::\n    time::SystemTime;",
             )
             .is_err()
         }),
@@ -720,10 +959,46 @@ fn eval_scanner_controls() -> Result<(), String> {
             )
             .is_err()
         }),
+        ("trailing comment cfg(test) bypass", || {
+            scan_core_nondeterminism_str(
+                "crates/core/src/domain.rs",
+                concat!(
+                    "let _ = 1; // #[",
+                    "cfg(test)]\nfn f() { let _ = std::fs::read(\"x\"); }"
+                ),
+            )
+            .is_err()
+        }),
+    ])
+}
+
+fn eval_arch_and_allow_controls() -> Result<usize, String> {
+    run_probe_cases(&[
         ("whitespace-padded #[ allow(...) ]", || {
             scan_unjustified_allows_str(
                 "apps/desktop/src/lib.rs",
                 concat!("#", "[ allow(dead_code) ]\nfn f() {}"),
+            )
+            .is_err()
+        }),
+        ("inline block #[allow(unused)]", || {
+            scan_unjustified_allows_str(
+                "crates/cli/src/main.rs",
+                concat!("pub fn f() { #[", "allow(unused)] let x = 1; }"),
+            )
+            .is_err()
+        }),
+        ("spaced # [allow(dead_code)]", || {
+            scan_unjustified_allows_str(
+                "apps/desktop/src/lib.rs",
+                concat!("# ", "[allow(dead_code)]\nfn f() {}"),
+            )
+            .is_err()
+        }),
+        ("block-comment prefixed allow", || {
+            scan_unjustified_allows_str(
+                "apps/desktop/src/lib.rs",
+                concat!("/* */ #[", "allow(dead_code)]\nfn f() {}"),
             )
             .is_err()
         }),
@@ -742,14 +1017,36 @@ fn eval_scanner_controls() -> Result<(), String> {
             scan_gui_suppressions_str("apps/gui/src/App.tsx", "// @ts-ignore\nconst x = 1;")
                 .is_err()
         }),
-    ];
+        ("crate DAG violation (pace-core -> tokio)", || {
+            let pkg_names = BTreeMap::from([
+                ("core-id".to_owned(), "pace-core".to_owned()),
+                ("tui-id".to_owned(), "pace-tui".to_owned()),
+                ("prov-id".to_owned(), "pace-providers".to_owned()),
+                ("tokio-id".to_owned(), "tokio".to_owned()),
+            ]);
+            let name_to_id = BTreeMap::from([
+                ("pace-core".to_owned(), "core-id".to_owned()),
+                ("pace-tui".to_owned(), "tui-id".to_owned()),
+                ("pace-providers".to_owned(), "prov-id".to_owned()),
+            ]);
+            let adj = BTreeMap::from([("core-id".to_owned(), vec!["tokio-id".to_owned()])]);
+            validate_crate_dag(&DepGraph {
+                pkg_names,
+                name_to_id,
+                adj,
+            })
+            .is_err()
+        }),
+        ("ts-rs bindings drift", || {
+            let expected = BTreeMap::from([("Index.ts".to_owned(), "export {};".to_owned())]);
+            let actual = BTreeMap::new();
+            compare_bindings_maps(&expected, &actual).is_err()
+        }),
+    ])
+}
 
-    for (label, probe) in cases {
-        if !probe() {
-            return Err(format!("eval failed: negative control missed `{label}`"));
-        }
-    }
-    Ok(())
+fn eval_scanner_controls() -> Result<usize, String> {
+    Ok(eval_purity_controls()? + eval_arch_and_allow_controls()?)
 }
 
 fn cmd_eval(root: &Path) -> Result<(), Box<dyn Error>> {
@@ -769,8 +1066,12 @@ fn cmd_eval(root: &Path) -> Result<(), Box<dyn Error>> {
         return Err("eval failed: Z3 mutated theorem check did not return `sat`".into());
     }
 
-    eval_scanner_controls().map_err(std::convert::Into::<Box<dyn Error>>::into)?;
-    println!("eval ok: 9/9 negative-control guardrail probes caught regressions as expected");
+    let control_count =
+        eval_scanner_controls().map_err(std::convert::Into::<Box<dyn Error>>::into)?;
+    let total = control_count + 1;
+    println!(
+        "eval ok: {total}/{total} negative-control guardrail probes caught regressions as expected"
+    );
     Ok(())
 }
 

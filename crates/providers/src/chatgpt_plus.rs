@@ -150,10 +150,9 @@ fn parse_rollout_tail(raw: &str, fallback_ts: u64) -> Option<ParsedRollout> {
         };
 
         if let Some(cwd) = payload.cwd.as_deref()
-            && let Some(base) = Path::new(cwd).file_name().and_then(|s| s.to_str())
-            && let Ok(lbl) = NonEmptyLabel::new(base)
+            && let Some(lbl) = cwd_basename(cwd)
         {
-            top_project = Some(lbl.to_string());
+            top_project = Some(lbl);
         }
         if let Some(model) = payload.model.as_deref()
             && let Ok(lbl) = NonEmptyLabel::new(model)
@@ -227,6 +226,13 @@ fn build_codex_window(
     )
 }
 
+fn cwd_basename(cwd: &str) -> Option<String> {
+    cwd.rsplit(['/', '\\'])
+        .find(|s| !s.trim().is_empty())
+        .and_then(|base| NonEmptyLabel::new(base).ok())
+        .map(|lbl| lbl.to_string())
+}
+
 fn parse_cwd_from_head(head: &str) -> Option<String> {
     for line in head.lines() {
         let trimmed = line.trim();
@@ -236,10 +242,9 @@ fn parse_cwd_from_head(head: &str) -> Option<String> {
         if let Ok(ev) = serde_json::from_str::<CodexEventLine>(trimmed)
             && let Some(payload) = ev.payload
             && let Some(cwd) = payload.cwd.as_deref()
-            && let Some(base) = cwd.rsplit(['/', '\\']).find(|s| !s.trim().is_empty())
-            && let Ok(lbl) = NonEmptyLabel::new(base)
+            && let Some(lbl) = cwd_basename(cwd)
         {
-            return Some(lbl.to_string());
+            return Some(lbl);
         }
     }
     None

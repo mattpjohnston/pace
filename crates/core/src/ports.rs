@@ -69,12 +69,6 @@ pub trait FileSystem: Send + Sync {
     fn data_dir(&self) -> Option<String>;
     /// Returns true when `path` is an existing directory.
     fn is_dir(&self, path: &str) -> bool;
-    /// Returns file size in bytes.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`FsError`] if metadata cannot be read.
-    fn file_len(&self, path: &str) -> Result<u64, FsError>;
     /// Returns file modification time in whole UNIX seconds.
     ///
     /// # Errors

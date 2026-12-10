@@ -21,9 +21,9 @@ export function App() {
   const [errorMsg, setErrorMsg] = createSignal<string | null>(null);
   const [nowUnix, setNowUnix] = createSignal<number>(Math.floor(Date.now() / 1000));
 
-  const refresh = async () => {
+  const refresh = async (force = false) => {
     try {
-      const next = await fetchDashboardSnapshot();
+      const next = await fetchDashboardSnapshot(force);
       setStore("snapshot", reconcile(next));
       setErrorMsg(null);
       setNowUnix(isTauriRuntime() ? Math.floor(Date.now() / 1000) : next.captured_at_unix_secs);
@@ -34,7 +34,7 @@ export function App() {
   };
 
   onMount(() => {
-    void refresh();
+    void refresh(false);
 
     let disposed = false;
     let unlisten: (() => void) | undefined;
@@ -43,16 +43,22 @@ export function App() {
       setStore("snapshot", reconcile(next));
       setErrorMsg(null);
       setNowUnix(isTauriRuntime() ? Math.floor(Date.now() / 1000) : next.captured_at_unix_secs);
-    }).then((fn) => {
-      if (disposed) {
-        fn();
-      } else {
-        unlisten = fn;
-      }
-    });
+    })
+      .then((fn) => {
+        if (disposed) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      })
+      .catch((err) => {
+        if (!disposed) {
+          setErrorMsg(err instanceof Error ? err.message : String(err));
+        }
+      });
 
     const onFocus = () => {
-      void refresh();
+      void refresh(false);
     };
     const freshnessInterval = window.setInterval(() => {
       if (isTauriRuntime()) {
@@ -70,8 +76,8 @@ export function App() {
         } else {
           void hidePopoverWindow();
         }
-      } else if (event.key === "r" && !event.metaKey && !event.ctrlKey) {
-        void refresh();
+      } else if (event.key === "r" && !event.altKey && !event.metaKey && !event.ctrlKey) {
+        void refresh(true);
       }
     };
 
@@ -129,7 +135,7 @@ export function App() {
           </Show>
           <button
             type="button"
-            onClick={() => void refresh()}
+            onClick={() => void refresh(true)}
             aria-label="Refresh quota telemetry"
             class="min-h-6 min-w-6 cursor-pointer rounded px-1.5 text-xs transition-colors"
             style={{ color: "var(--muted)" }}
@@ -154,7 +160,7 @@ export function App() {
               <span class="truncate">Refresh error: {err()}</span>
               <button
                 type="button"
-                onClick={() => void refresh()}
+                onClick={() => void refresh(true)}
                 class="min-h-6 shrink-0 cursor-pointer rounded px-1.5 text-[11px] font-medium"
                 style={{ color: "var(--ink)" }}
               >

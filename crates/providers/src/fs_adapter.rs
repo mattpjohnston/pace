@@ -5,10 +5,12 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_CMD_OUTPUT_BYTES: u64 = 2 * 1024 * 1024;
+const PIPE_DRAIN_GRACE: Duration = Duration::from_millis(250);
 
 /// Wall-clock boundary backed by `std::time::SystemTime`.
 #[derive(Debug, Default, Clone, Copy)]
@@ -122,12 +124,6 @@ impl FileSystem for RealFileSystem {
 
     fn is_dir(&self, path: &str) -> bool {
         fs::metadata(path).is_ok_and(|meta| meta.is_dir())
-    }
-
-    fn file_len(&self, path: &str) -> Result<u64, FsError> {
-        fs::metadata(path)
-            .map(|meta| meta.len())
-            .map_err(|err| map_io_err(path, &err))
     }
 
     fn mtime_unix_secs(&self, path: &str) -> Result<u64, FsError> {
@@ -253,7 +249,12 @@ fn terminate_child(child: &mut Child) {
     #[cfg(unix)]
     {
         let pgid = format!("-{}", child.id());
-        let _ = Command::new("kill")
+        let kill_bin = if Path::new("/bin/kill").exists() {
+            "/bin/kill"
+        } else {
+            "kill"
+        };
+        let _ = Command::new(kill_bin)
             .args(["-KILL", &pgid])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -299,21 +300,23 @@ impl CommandRunner for RealCommandRunner {
 
         let mut out_pipe = child.stdout.take();
         let mut err_pipe = child.stderr.take();
+        let (out_tx, out_rx) = mpsc::channel();
+        let (err_tx, err_rx) = mpsc::channel();
 
-        let out_handle = thread::spawn(move || -> Vec<u8> {
+        drop(thread::spawn(move || {
             let mut buf = Vec::new();
             if let Some(pipe) = out_pipe.take() {
                 let _ = pipe.take(MAX_CMD_OUTPUT_BYTES).read_to_end(&mut buf);
             }
-            buf
-        });
-        let err_handle = thread::spawn(move || -> Vec<u8> {
+            let _ = out_tx.send(buf);
+        }));
+        drop(thread::spawn(move || {
             let mut buf = Vec::new();
             if let Some(pipe) = err_pipe.take() {
                 let _ = pipe.take(MAX_CMD_OUTPUT_BYTES).read_to_end(&mut buf);
             }
-            buf
-        });
+            let _ = err_tx.send(buf);
+        }));
 
         let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(50));
         let exit_status = loop {
@@ -339,16 +342,14 @@ impl CommandRunner for RealCommandRunner {
             }
         };
 
-        let status = match exit_status {
-            Ok(status) => status,
-            Err(err) => {
-                let _ = out_handle.join();
-                let _ = err_handle.join();
-                return Err(err);
-            }
-        };
-        let stdout_bytes = out_handle.join().unwrap_or_default();
-        let stderr_bytes = err_handle.join().unwrap_or_default();
+        let status = exit_status?;
+        let drain_deadline = Instant::now() + PIPE_DRAIN_GRACE;
+        let stdout_bytes = out_rx
+            .recv_timeout(drain_deadline.saturating_duration_since(Instant::now()))
+            .unwrap_or_default();
+        let stderr_bytes = err_rx
+            .recv_timeout(drain_deadline.saturating_duration_since(Instant::now()))
+            .unwrap_or_default();
 
         Ok(CommandOutput {
             exit_code: status.code().unwrap_or(-1),
@@ -370,5 +371,23 @@ impl CommandRunner for NullCommandRunner {
         _timeout_ms: u64,
     ) -> Result<CommandOutput, CommandError> {
         Err(CommandError::NotFound(program.to_owned()))
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::RealCommandRunner;
+    use pace_core::CommandRunner;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn command_runner_does_not_hang_when_grandchild_keeps_stdout_open() {
+        let start = Instant::now();
+        let res = RealCommandRunner.run("sh", &["-c", "sleep 3 &"], 2_000);
+        let elapsed = start.elapsed();
+        assert!(elapsed < Duration::from_millis(1_500), "took {elapsed:?}");
+        if let Ok(out) = res {
+            assert_eq!(out.exit_code, 0);
+        }
     }
 }

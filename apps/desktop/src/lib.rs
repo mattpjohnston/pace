@@ -1,6 +1,6 @@
 use pace_core::{DashboardSnapshot, PaceStatus, ProviderState};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use tauri::{
@@ -13,6 +13,7 @@ use tauri_plugin_positioner::{Position, WindowExt};
 const BLUR_DEBOUNCE: Duration = Duration::from_millis(250);
 const POLL_INTERVAL: Duration = Duration::from_secs(30);
 const SNAPSHOT_FRESH_COALESCE: Duration = Duration::from_secs(5);
+const COLD_START_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
 
 struct TrayDebounce {
     last_blur: Mutex<Option<Instant>>,
@@ -50,38 +51,101 @@ impl TrayDebounce {
     }
 }
 
+struct ProbeState {
+    last_snapshot: Option<(Instant, DashboardSnapshot)>,
+    in_flight: bool,
+}
+
 struct ProbeCoordinator {
-    last_snapshot: Mutex<Option<(Instant, DashboardSnapshot)>>,
-    in_flight: AtomicBool,
+    state: Mutex<ProbeState>,
+    done_cv: Condvar,
+}
+
+struct InFlightGuard<'a> {
+    coordinator: &'a ProbeCoordinator,
+    completed: bool,
+}
+
+impl InFlightGuard<'_> {
+    fn finish(mut self, snapshot: DashboardSnapshot) {
+        let mut state = self.coordinator.lock_state();
+        state.last_snapshot = Some((Instant::now(), snapshot));
+        state.in_flight = false;
+        drop(state);
+        self.completed = true;
+        self.coordinator.done_cv.notify_all();
+    }
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            let mut state = self.coordinator.lock_state();
+            state.in_flight = false;
+            drop(state);
+            self.coordinator.done_cv.notify_all();
+        }
+    }
 }
 
 impl ProbeCoordinator {
     const fn new() -> Self {
         Self {
-            last_snapshot: Mutex::new(None),
-            in_flight: AtomicBool::new(false),
+            state: Mutex::new(ProbeState {
+                last_snapshot: None,
+                in_flight: false,
+            }),
+            done_cv: Condvar::new(),
         }
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, ProbeState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn cached_if_fresh(&self) -> Option<DashboardSnapshot> {
-        self.last_snapshot
-            .lock()
-            .ok()
-            .and_then(|guard| guard.clone())
-            .and_then(|(ts, snap)| (ts.elapsed() < SNAPSHOT_FRESH_COALESCE).then_some(snap))
+        self.lock_state()
+            .last_snapshot
+            .as_ref()
+            .and_then(|(ts, snap)| (ts.elapsed() < SNAPSHOT_FRESH_COALESCE).then(|| snap.clone()))
     }
 
     fn latest(&self) -> Option<DashboardSnapshot> {
-        self.last_snapshot
-            .lock()
-            .ok()
-            .and_then(|guard| guard.as_ref().map(|(_, snap)| snap.clone()))
+        self.lock_state()
+            .last_snapshot
+            .as_ref()
+            .map(|(_, snap)| snap.clone())
     }
 
-    fn store(&self, snapshot: DashboardSnapshot) {
-        if let Ok(mut guard) = self.last_snapshot.lock() {
-            *guard = Some((Instant::now(), snapshot));
+    fn try_begin_probe(&self) -> Option<InFlightGuard<'_>> {
+        let mut state = self.lock_state();
+        if state.in_flight {
+            return None;
         }
+        state.in_flight = true;
+        drop(state);
+        Some(InFlightGuard {
+            coordinator: self,
+            completed: false,
+        })
+    }
+
+    fn wait_for_in_flight(&self, timeout: Duration) -> Option<DashboardSnapshot> {
+        let state = self.lock_state();
+        let finished_state = if state.in_flight {
+            self.done_cv
+                .wait_timeout_while(state, timeout, |s| s.in_flight)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0
+        } else {
+            state
+        };
+        finished_state
+            .last_snapshot
+            .as_ref()
+            .map(|(_, snap)| snap.clone())
     }
 }
 
@@ -178,39 +242,57 @@ fn update_tray_widgets(app: &tauri::AppHandle, snapshot: &DashboardSnapshot) {
     }
 }
 
-fn apply_tray_snapshot(app: &tauri::AppHandle, snapshot: DashboardSnapshot) {
+fn finish_tray_probe(
+    app: &tauri::AppHandle,
+    guard: InFlightGuard<'_>,
+    snapshot: DashboardSnapshot,
+) {
     update_tray_widgets(app, &snapshot);
     let _ = app.emit("pace://snapshot", &snapshot);
-    app.state::<ProbeCoordinator>().store(snapshot);
+    guard.finish(snapshot);
+}
+
+fn run_guarded_probe(app: &tauri::AppHandle, guard: InFlightGuard<'_>) -> DashboardSnapshot {
+    let snapshot = pace_providers::probe_local_system();
+    update_tray_widgets(app, &snapshot);
+    guard.finish(snapshot.clone());
+    snapshot
 }
 
 #[tauri::command]
-async fn get_dashboard_snapshot(app: tauri::AppHandle) -> Result<DashboardSnapshot, String> {
-    if let Some(fresh) = app.state::<ProbeCoordinator>().cached_if_fresh() {
+async fn get_dashboard_snapshot(
+    app: tauri::AppHandle,
+    force: Option<bool>,
+) -> Result<DashboardSnapshot, String> {
+    let force = force.unwrap_or(false);
+    if !force && let Some(fresh) = app.state::<ProbeCoordinator>().cached_if_fresh() {
         return Ok(fresh);
     }
 
-    let claimed = app
-        .state::<ProbeCoordinator>()
-        .in_flight
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_ok();
+    tauri::async_runtime::spawn_blocking(move || {
+        let coordinator = app.state::<ProbeCoordinator>();
+        if let Some(guard) = coordinator.try_begin_probe() {
+            return run_guarded_probe(&app, guard);
+        }
 
-    if !claimed && let Some(existing) = app.state::<ProbeCoordinator>().latest() {
-        return Ok(existing);
-    }
+        if !force && let Some(existing) = coordinator.latest() {
+            return existing;
+        }
 
-    let res = tauri::async_runtime::spawn_blocking(pace_providers::probe_local_system).await;
-    if claimed {
-        app.state::<ProbeCoordinator>()
-            .in_flight
-            .store(false, Ordering::Release);
-    }
+        if let Some(waited) = coordinator.wait_for_in_flight(COLD_START_WAIT_TIMEOUT) {
+            return waited;
+        }
 
-    let snapshot = res.map_err(|err| err.to_string())?;
-    app.state::<ProbeCoordinator>().store(snapshot.clone());
-    update_tray_widgets(&app, &snapshot);
-    Ok(snapshot)
+        if let Some(guard) = coordinator.try_begin_probe() {
+            return run_guarded_probe(&app, guard);
+        }
+
+        coordinator
+            .latest()
+            .unwrap_or_else(pace_providers::probe_local_system)
+    })
+    .await
+    .map_err(|err| err.to_string())
 }
 
 #[allow(
@@ -247,23 +329,11 @@ fn toggle_popover(app: &tauri::AppHandle) {
 }
 
 fn refresh_async(app: &tauri::AppHandle) {
-    if app
-        .state::<ProbeCoordinator>()
-        .in_flight
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        return;
-    }
     let app_handle = app.clone();
-    drop(tauri::async_runtime::spawn(async move {
-        let res = tauri::async_runtime::spawn_blocking(pace_providers::probe_local_system).await;
-        app_handle
-            .state::<ProbeCoordinator>()
-            .in_flight
-            .store(false, Ordering::Release);
-        if let Ok(snapshot) = res {
-            apply_tray_snapshot(&app_handle, snapshot);
+    drop(tauri::async_runtime::spawn_blocking(move || {
+        if let Some(guard) = app_handle.state::<ProbeCoordinator>().try_begin_probe() {
+            let snapshot = pace_providers::probe_local_system();
+            finish_tray_probe(&app_handle, guard, snapshot);
         }
     }));
 }
@@ -332,15 +402,9 @@ pub fn run() {
             let poll_app = app.handle().clone();
             thread::spawn(move || {
                 loop {
-                    let coordinator = poll_app.state::<ProbeCoordinator>();
-                    if coordinator
-                        .in_flight
-                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                        .is_ok()
-                    {
+                    if let Some(guard) = poll_app.state::<ProbeCoordinator>().try_begin_probe() {
                         let snapshot = pace_providers::probe_local_system();
-                        coordinator.in_flight.store(false, Ordering::Release);
-                        apply_tray_snapshot(&poll_app, snapshot);
+                        finish_tray_probe(&poll_app, guard, snapshot);
                     }
                     thread::sleep(POLL_INTERVAL);
                 }
@@ -356,7 +420,7 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{TrayDebounce, format_tray_text};
+    use super::{ProbeCoordinator, TrayDebounce, format_tray_text};
     use pace_core::{
         NonEmptyLabel, ProviderId, ProviderSnapshot, ProviderState, Ratio, SourceHealth,
         WindowDuration, WindowKind, build_dashboard, make_quota_window,
@@ -421,5 +485,61 @@ mod tests {
         assert!(debounce.has_tray_anchor());
         debounce.mark_blurred();
         assert!(debounce.blurred_recently());
+    }
+
+    #[test]
+    fn probe_coordinator_drop_guard_resets_in_flight_on_early_drop_and_unwind() {
+        let coordinator = ProbeCoordinator::new();
+        {
+            let guard = coordinator.try_begin_probe();
+            assert!(guard.is_some());
+            assert!(coordinator.try_begin_probe().is_none());
+        }
+        assert!(coordinator.try_begin_probe().is_some());
+
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let guard = coordinator.try_begin_probe();
+            assert!(guard.is_some());
+            std::panic::resume_unwind(Box::new(()));
+        }));
+        assert!(unwound.is_err());
+        assert!(coordinator.try_begin_probe().is_some());
+    }
+
+    #[test]
+    fn probe_coordinator_coalesces_cold_start_waiter_and_caches_fresh_snapshot() {
+        let coordinator = ProbeCoordinator::new();
+        assert!(coordinator.cached_if_fresh().is_none());
+        assert!(coordinator.latest().is_none());
+
+        let guard = coordinator.try_begin_probe();
+        assert!(guard.is_some());
+        let Some(active_guard) = guard else {
+            return;
+        };
+
+        std::thread::scope(|s| {
+            let waiter =
+                s.spawn(|| coordinator.wait_for_in_flight(std::time::Duration::from_secs(2)));
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            let snap = build_dashboard(1_765_000_000, Vec::new());
+            active_guard.finish(snap);
+            let awaited = waiter.join().ok().flatten();
+            assert_eq!(
+                awaited.map(|d| d.captured_at_unix_secs),
+                Some(1_765_000_000)
+            );
+        });
+
+        assert_eq!(
+            coordinator
+                .cached_if_fresh()
+                .map(|d| d.captured_at_unix_secs),
+            Some(1_765_000_000)
+        );
+        assert_eq!(
+            coordinator.latest().map(|d| d.captured_at_unix_secs),
+            Some(1_765_000_000)
+        );
     }
 }

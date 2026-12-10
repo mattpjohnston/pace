@@ -104,7 +104,7 @@ pub fn parse_rfc3339_unix(iso: &str) -> Option<u64> {
     u64::try_from(ts.as_second()).ok()
 }
 
-/// Resolves effective `(used, elapsed)` pair, zeroing expired windows even when explicit elapsed is stored.
+/// Resolves effective `(used, elapsed)` pair, zeroing expired windows and letting active reset timestamps override stale explicit elapsed ratios.
 #[must_use]
 pub fn resolve_used_and_elapsed(
     raw_used: Ratio,
@@ -116,12 +116,13 @@ pub fn resolve_used_and_elapsed(
     let Some(ts) = reset_ts else {
         return (raw_used, explicit_elapsed);
     };
-    elapsed_from_reset(ts, duration, now_secs).map_or((Ratio::ZERO, None), |computed| {
-        (raw_used, Some(explicit_elapsed.unwrap_or(computed)))
-    })
+    if ts <= now_secs {
+        return (Ratio::ZERO, None);
+    }
+    (raw_used, elapsed_from_reset(ts, duration, now_secs))
 }
 
-/// Computes elapsed fraction in `(0.0..=1.0)` from a future `resets_at_unix` timestamp, or `None` if expired.
+/// Computes elapsed fraction in `(0.0..=1.0)` from a future `resets_at_unix` timestamp, or `None` if expired or skewed beyond `duration`.
 #[must_use]
 pub fn elapsed_from_reset(
     resets_at_unix: u64,
@@ -134,10 +135,17 @@ pub fn elapsed_from_reset(
     let total = duration.as_secs();
     let remaining = resets_at_unix - now_secs;
     if remaining >= total {
-        return Some(Ratio::ZERO);
+        return None;
     }
     let elapsed_secs = total - remaining;
     Ratio::from_parts(elapsed_secs, total).ok()
+}
+
+/// Returns true when cached telemetry is older than 7 days or more than 5 minutes ahead of `now_secs`.
+#[must_use]
+pub(crate) const fn is_telemetry_stale_or_future(observed_at: u64, now_secs: u64) -> bool {
+    observed_at > now_secs.saturating_add(300)
+        || now_secs.saturating_sub(observed_at) > WindowDuration::WEEKLY_7D.as_secs()
 }
 
 /// Returns the default [`WindowDuration`] for a [`WindowKind`].
@@ -219,9 +227,7 @@ pub fn snapshot_from_cache(
 
     let now = clock.now_unix_secs();
     let observed_at = entry.observed_at_unix.unwrap_or(now);
-    if observed_at > now.saturating_add(300)
-        || now.saturating_sub(observed_at) > WindowDuration::WEEKLY_7D.as_secs()
-    {
+    if is_telemetry_stale_or_future(observed_at, now) {
         return make_degraded(
             id,
             detected_path,

@@ -59,7 +59,7 @@ where
         }
 
         if dirty {
-            terminal.draw(|frame| render_dashboard(frame, &snapshot, &state))?;
+            terminal.draw(|frame| render_dashboard(frame, &snapshot, &mut state))?;
             dirty = false;
         }
 

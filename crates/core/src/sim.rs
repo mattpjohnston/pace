@@ -350,7 +350,7 @@ fn verify_snapshot_invariants(
                                 seed,
                                 tick,
                                 reason: format!(
-                                    "projected_exhaustion_secs ({projected_exhaustion_secs}) > resets_in_secs ({resets})"
+                                    "projected_exhaustion_secs ({projected_exhaustion_secs}) >= resets_in_secs ({resets})"
                                 ),
                             });
                         }

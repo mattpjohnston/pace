@@ -85,8 +85,8 @@ const fn pace_style(pace: &PaceStatus) -> Style {
     }
 }
 
-/// Renders the entire `pace` terminal dashboard into `frame`.
-pub fn render_dashboard(frame: &mut Frame<'_>, snapshot: &DashboardSnapshot, state: &TuiState) {
+/// Renders the entire `pace` terminal dashboard into `frame`, clamping scroll state to valid bounds.
+pub fn render_dashboard(frame: &mut Frame<'_>, snapshot: &DashboardSnapshot, state: &mut TuiState) {
     let area = frame.area();
     if area.width < 20 || area.height < 6 {
         return;
@@ -103,7 +103,7 @@ pub fn render_dashboard(frame: &mut Frame<'_>, snapshot: &DashboardSnapshot, sta
 
     render_header(frame, chunks[0], snapshot, state.mode);
 
-    match state.mode {
+    state.scroll_offset = match state.mode {
         UiMode::CompactHud => render_compact_hud(frame, chunks[1], snapshot, state.scroll_offset),
         UiMode::Inspector => render_inspector(
             frame,
@@ -112,7 +112,7 @@ pub fn render_dashboard(frame: &mut Frame<'_>, snapshot: &DashboardSnapshot, sta
             state.selected,
             state.scroll_offset,
         ),
-    }
+    };
 
     render_footer(frame, chunks[2], snapshot, state.mode);
 }
@@ -201,10 +201,10 @@ fn render_rows_scrolled(
     rows: &[HudRow<'_>],
     desired_start: usize,
     focus_range: Option<(usize, usize)>,
-) {
+) -> usize {
     let cap = usize::from(area.height);
     if cap == 0 || rows.is_empty() {
-        return;
+        return 0;
     }
 
     let has_overflow = rows.len() > cap;
@@ -292,6 +292,8 @@ fn render_rows_scrolled(
             Rect::new(area.x, overflow_y, area.width, 1),
         );
     }
+
+    start
 }
 
 fn render_compact_hud(
@@ -299,7 +301,7 @@ fn render_compact_hud(
     area: Rect,
     snapshot: &DashboardSnapshot,
     scroll_offset: usize,
-) {
+) -> usize {
     let mut rows: Vec<HudRow<'_>> = Vec::new();
 
     for provider in &snapshot.providers {
@@ -354,10 +356,10 @@ fn render_compact_hud(
             ),
         ]);
         frame.render_widget(empty, area);
-        return;
+        return 0;
     }
 
-    render_rows_scrolled(frame, area, &rows, scroll_offset, None);
+    render_rows_scrolled(frame, area, &rows, scroll_offset, None)
 }
 
 fn render_inspector(
@@ -366,7 +368,7 @@ fn render_inspector(
     snapshot: &DashboardSnapshot,
     selected: usize,
     scroll_offset: usize,
-) {
+) -> usize {
     let mut rows: Vec<HudRow<'_>> = Vec::new();
     let mut focus_range: Option<(usize, usize)> = None;
 
@@ -441,7 +443,7 @@ fn render_inspector(
         rows.push(HudRow::Blank);
     }
 
-    render_rows_scrolled(frame, area, &rows, scroll_offset, focus_range);
+    render_rows_scrolled(frame, area, &rows, scroll_offset, focus_range)
 }
 
 fn render_provider_title_row(

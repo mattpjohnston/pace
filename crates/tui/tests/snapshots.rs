@@ -140,14 +140,14 @@ fn buffer_to_string(terminal: &Terminal<TestBackend>) -> String {
 #[test]
 fn compact_hud_snapshot_matches_golden_layout() -> Result<(), Box<dyn Error>> {
     let snapshot = sample_snapshot();
-    let state = TuiState {
+    let mut state = TuiState {
         mode: UiMode::CompactHud,
         selected: 0,
         scroll_offset: 0,
     };
     let backend = TestBackend::new(92, 18);
     let mut terminal = Terminal::new(backend)?;
-    terminal.draw(|frame| render_dashboard(frame, &snapshot, &state))?;
+    terminal.draw(|frame| render_dashboard(frame, &snapshot, &mut state))?;
     insta::assert_snapshot!("compact_hud", buffer_to_string(&terminal));
     Ok(())
 }
@@ -155,14 +155,14 @@ fn compact_hud_snapshot_matches_golden_layout() -> Result<(), Box<dyn Error>> {
 #[test]
 fn inspector_snapshot_matches_golden_layout() -> Result<(), Box<dyn Error>> {
     let snapshot = sample_snapshot();
-    let state = TuiState {
+    let mut state = TuiState {
         mode: UiMode::Inspector,
         selected: 0,
         scroll_offset: 0,
     };
     let backend = TestBackend::new(98, 24);
     let mut terminal = Terminal::new(backend)?;
-    terminal.draw(|frame| render_dashboard(frame, &snapshot, &state))?;
+    terminal.draw(|frame| render_dashboard(frame, &snapshot, &mut state))?;
     insta::assert_snapshot!("inspector", buffer_to_string(&terminal));
     Ok(())
 }
@@ -181,7 +181,7 @@ fn short_terminal_scroll_reaches_last_provider_and_final_row() -> Result<(), Box
 
     let backend = TestBackend::new(98, 12);
     let mut terminal = Terminal::new(backend)?;
-    terminal.draw(|frame| render_dashboard(frame, &snapshot, &state))?;
+    terminal.draw(|frame| render_dashboard(frame, &snapshot, &mut state))?;
     let rendered = buffer_to_string(&terminal);
     assert!(
         rendered.contains("Grok Ultra"),
@@ -191,5 +191,29 @@ fn short_terminal_scroll_reaches_last_provider_and_final_row() -> Result<(), Box
         rendered.contains("unconfigured"),
         "expected last provider detail row visible:\n{rendered}"
     );
+    Ok(())
+}
+
+#[test]
+fn compact_hud_scroll_clamps_without_accumulating_offset_debt() -> Result<(), Box<dyn Error>> {
+    let snapshot = sample_snapshot();
+    let mut state = TuiState {
+        mode: UiMode::CompactHud,
+        selected: 0,
+        scroll_offset: 0,
+    };
+    let backend = TestBackend::new(92, 12);
+    let mut terminal = Terminal::new(backend)?;
+
+    for _ in 0..10 {
+        state.select_next(snapshot.providers.len());
+        terminal.draw(|frame| render_dashboard(frame, &snapshot, &mut state))?;
+    }
+    let clamped_bottom = state.scroll_offset;
+    assert!(clamped_bottom > 0 && clamped_bottom < 10);
+
+    state.select_prev(snapshot.providers.len());
+    terminal.draw(|frame| render_dashboard(frame, &snapshot, &mut state))?;
+    assert_eq!(state.scroll_offset, clamped_bottom - 1);
     Ok(())
 }

@@ -1,12 +1,41 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@solidjs/testing-library";
-import { afterEach, describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import App from "./App";
 import { PopoverView } from "./components/PopoverView";
-import { PREVIEW_SNAPSHOT } from "./lib/bridge";
+import * as bridge from "./lib/bridge";
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+});
 
 describe("App progressive disclosure", () => {
+  test("passes force flag cleanly between focus refresh and explicit refresh triggers", async () => {
+    const fetchSpy = vi
+      .spyOn(bridge, "fetchDashboardSnapshot")
+      .mockResolvedValue(bridge.PREVIEW_SNAPSHOT);
+
+    render(() => <App />);
+    await waitFor(() => {
+      expect(fetchSpy).toHaveBeenCalledWith(false);
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Refresh quota telemetry" }));
+    await waitFor(() => {
+      expect(fetchSpy).toHaveBeenCalledWith(true);
+    });
+
+    const callsBeforeAltR = fetchSpy.mock.calls.length;
+    fireEvent.keyDown(window, { key: "r", altKey: true });
+    expect(fetchSpy.mock.calls.length).toBe(callsBeforeAltR);
+
+    fireEvent.keyDown(window, { key: "r" });
+    await waitFor(() => {
+      expect(fetchSpy.mock.calls.length).toBe(callsBeforeAltR + 1);
+      expect(fetchSpy).toHaveBeenLastCalledWith(true);
+    });
+  });
+
   test("shows compact popover first, collapses idle Grok, and switches to Inspector", async () => {
     render(() => <App />);
 
@@ -33,9 +62,9 @@ describe("App progressive disclosure", () => {
 
   test("surfaces degraded providers with amber warning instead of hiding them in Idle", () => {
     const withDegraded = {
-      ...PREVIEW_SNAPSHOT,
+      ...bridge.PREVIEW_SNAPSHOT,
       degraded_count: 1,
-      providers: PREVIEW_SNAPSHOT.providers.map((p) =>
+      providers: bridge.PREVIEW_SNAPSHOT.providers.map((p) =>
         p.id === "grok_ultra"
           ? {
               ...p,

@@ -68,14 +68,6 @@ impl FileSystem for InMemoryFs {
         self.dirs.contains_key(&key)
     }
 
-    fn file_len(&self, path: &str) -> Result<u64, FsError> {
-        let key = Self::normalize(path);
-        self.files
-            .get(&key)
-            .map(|(_, s)| u64::try_from(s.len()).unwrap_or(u64::MAX))
-            .ok_or_else(|| FsError::NotFound(path.to_owned()))
-    }
-
     fn mtime_unix_secs(&self, path: &str) -> Result<u64, FsError> {
         let key = Self::normalize(path);
         self.files
@@ -622,6 +614,285 @@ fn expired_usage_cache_clears_used_and_broken_cli_degrades() -> Result<(), Box<d
     if let ProviderState::Active { windows, .. } = &grok.state {
         assert_eq!(windows[0].used.percent_rounded(), 0);
         assert_eq!(windows[0].pace, PaceStatus::Unknown);
+    }
+
+    Ok(())
+}
+
+#[test]
+fn reset_skew_returns_unknown_and_active_reset_overrides_static_elapsed()
+-> Result<(), Box<dyn Error>> {
+    let mut dirs = BTreeMap::new();
+    dirs.insert("/h/.cache/pace".to_owned(), vec!["usage.json".to_owned()]);
+
+    let mut files = BTreeMap::new();
+    files.insert(
+        "/h/.cache/pace/usage.json".to_owned(),
+        (
+            1_765_000_000,
+            r#"{
+              "providers": {
+                "grok_ultra": {
+                  "plan_label": "Grok Ultra",
+                  "observed_at_unix": 1765000000,
+                  "windows": [
+                    {
+                      "kind": "rolling_5h",
+                      "used_ratio": 0.15,
+                      "elapsed_ratio": 0.05,
+                      "resets_at_unix": 1765025000
+                    },
+                    {
+                      "kind": "weekly_7d",
+                      "used_ratio": 0.60,
+                      "elapsed_ratio": 0.01,
+                      "resets_at_unix": 1765302400
+                    }
+                  ]
+                }
+              }
+            }"#
+            .to_owned(),
+        ),
+    );
+
+    let fs = InMemoryFs {
+        home: "/h".to_owned(),
+        dirs,
+        files,
+    };
+    let cmd = MockCliRunner {
+        responses: BTreeMap::new(),
+    };
+    let clock = VirtualClock::new(1_765_000_000);
+    let snapshot = probe_all(&fs, &cmd, &clock);
+
+    let grok = snapshot
+        .providers
+        .iter()
+        .find(|p| p.id == ProviderId::GrokUltra)
+        .ok_or("missing GrokUltra")?;
+    if let ProviderState::Active { windows, .. } = &grok.state {
+        // Skewed/far-future reset preserves `used` while reporting Unknown instead of BurningHot ETA <1m.
+        assert_eq!(windows[0].used.percent_rounded(), 15);
+        assert!(windows[0].elapsed.is_none());
+        assert_eq!(windows[0].pace, PaceStatus::Unknown);
+
+        // Active `resets_at_unix` (now + 302_400 => 50% elapsed) overrides stale explicit elapsed_ratio (0.01).
+        assert_eq!(windows[1].used.percent_rounded(), 60);
+        assert_eq!(
+            windows[1].elapsed.map(pace_core::Ratio::percent_rounded),
+            Some(50)
+        );
+        assert!(matches!(windows[1].pace, PaceStatus::BurningHot { .. }));
+    }
+
+    Ok(())
+}
+
+#[test]
+fn claude_in_memory_instances_do_not_leak_memo_and_reject_future_statusline()
+-> Result<(), Box<dyn Error>> {
+    let make_fs = |model: &str, statusline_ts: u64| {
+        let mut dirs = BTreeMap::new();
+        dirs.insert("/h/.claude".to_owned(), vec!["projects".to_owned()]);
+        dirs.insert("/h/.claude/projects".to_owned(), vec!["-h-pace".to_owned()]);
+        dirs.insert(
+            "/h/.claude/projects/-h-pace".to_owned(),
+            vec!["sess.jsonl".to_owned()],
+        );
+        dirs.insert(
+            "/h/.cache/pace".to_owned(),
+            vec!["usage.json".to_owned(), "claude-statusline.json".to_owned()],
+        );
+
+        let mut files = BTreeMap::new();
+        files.insert(
+            "/h/.cache/pace/usage.json".to_owned(),
+            (
+                1_765_000_000,
+                r#"{"providers":{"claude-pro":{"plan_label":"Claude Pro","observed_at_unix":1765000000,"windows":[{"kind":"rolling_5h","used_ratio":0.25,"elapsed_ratio":0.50}]}}}"#.to_owned(),
+            ),
+        );
+        files.insert(
+            "/h/.cache/pace/claude-statusline.json".to_owned(),
+            (
+                1_765_000_000,
+                format!(
+                    r#"{{"observed_at":{statusline_ts},"rate_limits":{{"five_hour":{{"used_percentage":88.0,"resets_at":1765009000}}}}}}"#
+                ),
+            ),
+        );
+        let jsonl = format!(
+            r#"{{"timestamp":"2025-12-06T03:05:00Z","message":{{"id":"m1","model":"{model}","usage":{{"input_tokens":500,"output_tokens":100}}}}}}"#
+        );
+        files.insert(
+            "/h/.claude/projects/-h-pace/sess.jsonl".to_owned(),
+            (1_764_999_950, jsonl),
+        );
+        InMemoryFs {
+            home: "/h".to_owned(),
+            dirs,
+            files,
+        }
+    };
+
+    let cmd = MockCliRunner {
+        responses: BTreeMap::new(),
+    };
+    let clock = VirtualClock::new(1_765_000_000);
+
+    // Identical path, mtime, and byte length across two InMemoryFs instances must stay isolated.
+    let fs_a = make_fs("claude-alpha-1", 1_765_000_600);
+    let snap_a = probe_all(&fs_a, &cmd, &clock);
+    let claude_a = snap_a
+        .providers
+        .iter()
+        .find(|p| p.id == ProviderId::ClaudePro)
+        .ok_or("missing ClaudePro A")?;
+    // Future-dated statusline (now + 600 > 300) is rejected, falling back to usage.json (25%, SnapshotCache).
+    assert_eq!(claude_a.source_health, SourceHealth::SnapshotCache);
+    if let ProviderState::Active {
+        windows,
+        top_attribution,
+        ..
+    } = &claude_a.state
+    {
+        assert_eq!(windows[0].used.percent_rounded(), 25);
+        assert_eq!(
+            top_attribution.as_ref().map(|a| a.top_model.as_str()),
+            Some("claude-alpha-1")
+        );
+    }
+
+    let fs_b = make_fs("claude-bravo-2", 1_765_000_000);
+    let snap_b = probe_all(&fs_b, &cmd, &clock);
+    let claude_b = snap_b
+        .providers
+        .iter()
+        .find(|p| p.id == ProviderId::ClaudePro)
+        .ok_or("missing ClaudePro B")?;
+    assert_eq!(claude_b.source_health, SourceHealth::LiveLocal);
+    if let ProviderState::Active {
+        windows,
+        top_attribution,
+        ..
+    } = &claude_b.state
+    {
+        assert_eq!(windows[0].used.percent_rounded(), 88);
+        assert_eq!(
+            top_attribution.as_ref().map(|a| a.top_model.as_str()),
+            Some("claude-bravo-2")
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn google_and_opencode_fallback_files_use_snapshot_cache_and_reject_stale_or_future()
+-> Result<(), Box<dyn Error>> {
+    let make_fallback_fs = |mtime_ts: u64, cwd: &str| {
+        let mut dirs = BTreeMap::new();
+        dirs.insert("/h/.gemini".to_owned(), vec!["usage_cache.json".to_owned()]);
+        dirs.insert(
+            "/h/.cache/opencode".to_owned(),
+            vec!["allowance.json".to_owned()],
+        );
+        dirs.insert("/h/.config/opencode".to_owned(), vec![]);
+        dirs.insert("/h/.codex".to_owned(), vec!["sessions".to_owned()]);
+        dirs.insert("/h/.codex/sessions".to_owned(), vec!["2025".to_owned()]);
+        dirs.insert("/h/.codex/sessions/2025".to_owned(), vec!["12".to_owned()]);
+        dirs.insert(
+            "/h/.codex/sessions/2025/12".to_owned(),
+            vec!["06".to_owned()],
+        );
+        dirs.insert(
+            "/h/.codex/sessions/2025/12/06".to_owned(),
+            vec!["rollout-win.jsonl".to_owned()],
+        );
+
+        let mut files = BTreeMap::new();
+        files.insert(
+            "/h/.gemini/usage_cache.json".to_owned(),
+            (
+                mtime_ts,
+                r#"{"plan_label":"Google AI Ultra","five_hour_used_pct":40.0,"five_hour_elapsed_ratio":0.5}"#
+                    .to_owned(),
+            ),
+        );
+        files.insert(
+            "/h/.cache/opencode/allowance.json".to_owned(),
+            (
+                mtime_ts,
+                r#"{"monthly_used_usd":2.0,"monthly_budget_usd":10.0}"#.to_owned(),
+            ),
+        );
+        files.insert(
+            "/h/.codex/sessions/2025/12/06/rollout-win.jsonl".to_owned(),
+            (
+                1_764_999_900,
+                format!(
+                    r#"{{"timestamp":"2025-12-06T03:06:00Z","type":"session_meta","payload":{{"cwd":"{cwd}"}}}}
+{{"timestamp":"2025-12-06T03:06:01Z","type":"event_msg","payload":{{"type":"token_count","rate_limits":{{"primary":{{"used_percent":30.0,"window_minutes":300,"resets_at":1765010800}}}}}}}}"#
+                ),
+            ),
+        );
+        InMemoryFs {
+            home: "/h".to_owned(),
+            dirs,
+            files,
+        }
+    };
+
+    let cmd = MockCliRunner {
+        responses: BTreeMap::new(),
+    };
+    let clock = VirtualClock::new(1_765_000_000);
+
+    let fresh_snap = probe_all(
+        &make_fallback_fs(1_764_999_500, r"C:\\Users\\matt\\repos\\win-pace"),
+        &cmd,
+        &clock,
+    );
+    for id in [ProviderId::GoogleUltra, ProviderId::OpenCodeGo] {
+        let p = fresh_snap
+            .providers
+            .iter()
+            .find(|p| p.id == id)
+            .ok_or("missing provider")?;
+        assert_eq!(p.source_health, SourceHealth::SnapshotCache);
+        if let ProviderState::Active { windows, .. } = &p.state {
+            assert_eq!(windows[0].observed_at_unix_secs, Some(1_764_999_500));
+        }
+    }
+    let codex = fresh_snap
+        .providers
+        .iter()
+        .find(|p| p.id == ProviderId::ChatGptPlus)
+        .ok_or("missing codex")?;
+    if let ProviderState::Active {
+        top_attribution, ..
+    } = &codex.state
+    {
+        assert_eq!(
+            top_attribution.as_ref().map(|a| a.top_project.as_str()),
+            Some("win-pace")
+        );
+    }
+
+    // Stale (>7d) and future (> now + 300) fallback files degrade rather than reporting fresh LiveLocal.
+    let stale_snap = probe_all(&make_fallback_fs(1_764_000_000, "/h/pace"), &cmd, &clock);
+    let future_snap = probe_all(&make_fallback_fs(1_765_001_000, "/h/pace"), &cmd, &clock);
+    for snap in [&stale_snap, &future_snap] {
+        for id in [ProviderId::GoogleUltra, ProviderId::OpenCodeGo] {
+            let p = snap
+                .providers
+                .iter()
+                .find(|p| p.id == id)
+                .ok_or("missing degraded provider")?;
+            assert!(matches!(p.state, ProviderState::Degraded { .. }));
+        }
     }
 
     Ok(())

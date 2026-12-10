@@ -102,10 +102,15 @@ fn cli_hook_claude_statusline_writes_cache_and_pipes_status_when_non_tty()
         .stdout(Stdio::piped())
         .spawn()?;
 
+    let future_reset = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs()
+        .saturating_add(10_000);
+    let payload = format!(
+        r#"{{"rate_limits":{{"five_hour":{{"used_percentage":41.5,"resets_at":{future_reset}}}}}}}"#
+    );
     if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(
-            br#"{"rate_limits":{"five_hour":{"used_percentage":41.5,"resets_at":1799999999}}}"#,
-        )?;
+        stdin.write_all(payload.as_bytes())?;
     }
     let out = child.wait_with_output()?;
     assert!(out.status.success());
@@ -119,10 +124,16 @@ fn cli_hook_claude_statusline_writes_cache_and_pipes_status_when_non_tty()
         .arg("--verbose")
         .env("HOME", tmp_home)
         .env("XDG_CACHE_HOME", &cache_dir)
+        .env("PATH", "")
         .output()?;
     assert!(no_arg.status.success());
     let text = String::from_utf8(no_arg.stdout)?;
     assert!(text.contains("Claude"));
+    let stderr = String::from_utf8(no_arg.stderr)?;
+    assert!(
+        stderr.contains("running pace status") || stderr.contains("snapshot ready"),
+        "expected verbose diagnostics on stderr, got: {stderr}"
+    );
 
     Ok(())
 }
