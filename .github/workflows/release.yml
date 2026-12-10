@@ -139,18 +139,54 @@ jobs:
           cache: pnpm
           cache-dependency-path: apps/gui/pnpm-lock.yaml
 
-      - name: Install cargo-binstall
-        uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2
-        with:
-          tool: cargo-binstall
+      - name: Install Tauri CLI (v2.13.0)
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAURI_CLI_TAG="tauri-cli-v2.13.0"
+          CARGO_BIN="${CARGO_HOME:-$HOME/.cargo}/bin"
+          mkdir -p "$CARGO_BIN"
+          TMPDIR_CLI="$(mktemp -d)"
+          trap 'rm -rf "$TMPDIR_CLI"' EXIT
+          case "${RUNNER_OS}/${RUNNER_ARCH}" in
+            Linux/X64)
+              ASSET="cargo-tauri-x86_64-unknown-linux-gnu.tgz"
+              curl -fsSL "https://github.com/tauri-apps/tauri/releases/download/${TAURI_CLI_TAG}/${ASSET}" -o "${TMPDIR_CLI}/${ASSET}"
+              tar -xzf "${TMPDIR_CLI}/${ASSET}" -C "$TMPDIR_CLI"
+              cp "${TMPDIR_CLI}/cargo-tauri" "${CARGO_BIN}/cargo-tauri"
+              chmod +x "${CARGO_BIN}/cargo-tauri"
+              ;;
+            macOS/ARM64)
+              ASSET="cargo-tauri-aarch64-apple-darwin.zip"
+              curl -fsSL "https://github.com/tauri-apps/tauri/releases/download/${TAURI_CLI_TAG}/${ASSET}" -o "${TMPDIR_CLI}/${ASSET}"
+              unzip -qo "${TMPDIR_CLI}/${ASSET}" -d "$TMPDIR_CLI"
+              cp "${TMPDIR_CLI}/cargo-tauri" "${CARGO_BIN}/cargo-tauri"
+              chmod +x "${CARGO_BIN}/cargo-tauri"
+              ;;
+            macOS/X64)
+              ASSET="cargo-tauri-x86_64-apple-darwin.zip"
+              curl -fsSL "https://github.com/tauri-apps/tauri/releases/download/${TAURI_CLI_TAG}/${ASSET}" -o "${TMPDIR_CLI}/${ASSET}"
+              unzip -qo "${TMPDIR_CLI}/${ASSET}" -d "$TMPDIR_CLI"
+              cp "${TMPDIR_CLI}/cargo-tauri" "${CARGO_BIN}/cargo-tauri"
+              chmod +x "${CARGO_BIN}/cargo-tauri"
+              ;;
+            Windows/X64)
+              ASSET="cargo-tauri-x86_64-pc-windows-msvc.zip"
+              curl -fsSL "https://github.com/tauri-apps/tauri/releases/download/${TAURI_CLI_TAG}/${ASSET}" -o "${TMPDIR_CLI}/${ASSET}"
+              7z x -y "${TMPDIR_CLI}/${ASSET}" -o"${TMPDIR_CLI}" >/dev/null
+              cp "${TMPDIR_CLI}/cargo-tauri.exe" "${CARGO_BIN}/cargo-tauri.exe"
+              ;;
+            *)
+              echo "Unsupported runner ${RUNNER_OS}/${RUNNER_ARCH}" >&2
+              exit 1
+              ;;
+          esac
+          cargo tauri --version
 
-      - name: Install Tauri CLI
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: cargo binstall -y tauri-cli@2.13.0 --locked
-
-      - name: Install GUI dependencies
-        run: pnpm --dir apps/gui install --frozen-lockfile
+      - name: Install and build GUI bundle
+        run: |
+          pnpm --dir apps/gui install --frozen-lockfile
+          pnpm --dir apps/gui build
 
       - name: Build and stage pace CLI sidecar
         shell: bash

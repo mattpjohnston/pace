@@ -4,9 +4,9 @@
   "version": "1.1.0",
   "identifier": "dev.mattpjohnston.pace",
   "build": {
-    "beforeDevCommand": "pnpm --dir ../gui dev",
+    "beforeDevCommand": "pnpm --dir gui dev",
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "pnpm --dir ../gui build",
+    "beforeBuildCommand": "pnpm --dir gui build",
     "frontendDist": "../gui/dist"
   },
   "app": {
