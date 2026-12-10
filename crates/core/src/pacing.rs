@@ -5,38 +5,10 @@ use crate::domain::{
 };
 
 #[must_use]
-fn u64_to_f64(value: u64) -> f64 {
-    let hi = u32::try_from(value >> 32).unwrap_or(u32::MAX);
-    let lo = u32::try_from(value & u64::from(u32::MAX)).unwrap_or(u32::MAX);
-    f64::mul_add(f64::from(hi), 4_294_967_296.0, f64::from(lo))
-}
-
-#[must_use]
-fn floor_nonneg_f64_to_u64(value: f64, upper_bound: u64) -> u64 {
-    if !value.is_finite() || value <= 0.0 {
-        return 0;
-    }
-    if value >= u64_to_f64(upper_bound) {
-        return upper_bound;
-    }
-    let mut lo = 0_u64;
-    let mut hi = upper_bound;
-    while lo < hi {
-        let mid = lo + (hi - lo).div_ceil(2);
-        if u64_to_f64(mid) <= value {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    lo
-}
-
-#[must_use]
-fn quantize_overrun(raw: f64) -> f64 {
-    // Cap displayed burn multiplier at 99.99x so burst conditions stay human-readable.
-    let bps = floor_nonneg_f64_to_u64((raw * 10_000.0).round(), 999_900).max(10_001);
-    u64_to_f64(bps) / 10_000.0
+fn overrun_from_bps(bps: u128) -> f64 {
+    // Cap displayed burn multiplier to [1.0001x, 99.99x] so burst conditions stay human-readable.
+    let clamped = u32::try_from(bps.clamp(10_001, 999_900)).unwrap_or(999_900);
+    f64::from(clamped) / 10_000.0
 }
 
 /// Computes remaining seconds in the window using exact integer-ppm math matching `formal/pacing_invariants.smt2`.
@@ -70,9 +42,9 @@ pub fn evaluate_pace(used: Ratio, elapsed: Ratio, window: WindowDuration) -> Pac
             };
         }
         // Immediate burst at window start (`elapsed == 0`, `0 < used < 1`).
-        let burst = (u64_to_f64(u) / 1_000_000.0) * 100.0;
+        // (u / 1_000_000) * 100 * 10_000 bps == u identically.
         return PaceStatus::BurningHot {
-            overrun_ratio: quantize_overrun(burst),
+            overrun_ratio: overrun_from_bps(u128::from(u)),
             projected_exhaustion_secs: 0,
         };
     }
@@ -90,10 +62,10 @@ pub fn evaluate_pace(used: Ratio, elapsed: Ratio, window: WindowDuration) -> Pac
     let exact_eta = u64::try_from(num / den).unwrap_or(u64::MAX);
     let max_eta = resets.saturating_sub(1);
     let projected_exhaustion_secs = exact_eta.min(max_eta);
-    let burn_rate = u64_to_f64(u) / u64_to_f64(e);
+    let bps = (u128::from(u).saturating_mul(10_000) + u128::from(e) / 2) / u128::from(e);
 
     PaceStatus::BurningHot {
-        overrun_ratio: quantize_overrun(burn_rate),
+        overrun_ratio: overrun_from_bps(bps),
         projected_exhaustion_secs,
     }
 }

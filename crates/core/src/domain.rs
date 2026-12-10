@@ -33,24 +33,13 @@ fn u64_to_f64_exact(value: u64) -> f64 {
     f64::mul_add(f64::from(hi), 4_294_967_296.0, f64::from(lo))
 }
 
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "2026-12-10: callers pass finite non-negative values clamped to <= 1e13 (< 2^53)"
+)]
 fn round_nonneg_f64_to_u64(value: f64, max_units: u64) -> u64 {
-    if !value.is_finite() || value <= 0.0 {
-        return 0;
-    }
-    if value >= u64_to_f64_exact(max_units) {
-        return max_units;
-    }
-    let mut lo = 0_u64;
-    let mut hi = max_units;
-    while lo < hi {
-        let mid = lo + (hi - lo).div_ceil(2);
-        if u64_to_f64_exact(mid) <= value {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    lo
+    value.clamp(0.0, u64_to_f64_exact(max_units)) as u64
 }
 
 fn f64_to_ppm(value: f64) -> u32 {

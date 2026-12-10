@@ -1,7 +1,8 @@
 use pace_core::{
-    DashboardSnapshot, DomainError, NonEmptyLabel, PaceStatus, ProviderId, ProviderSnapshot,
-    ProviderState, QuotaWindow, Ratio, SimConfig, SourceHealth, UsdAmount, WindowDuration,
-    WindowKind, build_dashboard, evaluate_pace, remaining_secs, run_simulation, select_bottleneck,
+    Clock, DashboardSnapshot, DomainError, NonEmptyLabel, PaceStatus, ProviderId, ProviderSnapshot,
+    ProviderState, QuotaWindow, Ratio, SimConfig, SourceHealth, UsdAmount, VirtualClock,
+    WindowDuration, WindowKind, build_dashboard, evaluate_pace, remaining_secs, run_simulation,
+    select_bottleneck,
 };
 use proptest::prelude::*;
 
@@ -90,6 +91,11 @@ fn ratio_and_usd_reject_illegal_states_and_edge_cases() -> Result<(), Box<dyn st
     let near_full = Ratio::new(0.996)?;
     assert_eq!(near_full.percent_rounded(), 99);
     assert_eq!(Ratio::ONE.percent_rounded(), 100);
+    assert_eq!(Ratio::ZERO.percent_rounded(), 0);
+    assert_eq!(Ratio::new(0.0049)?.percent_rounded(), 0);
+    assert_eq!(Ratio::new(0.005)?.percent_rounded(), 1);
+    assert_eq!(Ratio::new(0.25)?.percent_rounded(), 25);
+    assert_eq!(Ratio::new(0.50)?.percent_rounded(), 50);
 
     assert!(serde_json::from_str::<Ratio>("1.5").is_err());
     assert!(serde_json::from_str::<UsdAmount>("-1.0").is_err());
@@ -99,8 +105,44 @@ fn ratio_and_usd_reject_illegal_states_and_edge_cases() -> Result<(), Box<dyn st
 }
 
 #[test]
+fn domain_accessors_and_virtual_clock_match_canonical_names()
+-> Result<(), Box<dyn std::error::Error>> {
+    let lbl = NonEmptyLabel::new("  Claude Pro  ")?;
+    assert_eq!(lbl.as_str(), "Claude Pro");
+
+    assert_eq!(ProviderId::GoogleUltra.display_name(), "Google Ultra");
+    assert_eq!(ProviderId::ChatGptPlus.display_name(), "ChatGPT Plus");
+    assert_eq!(ProviderId::ClaudePro.display_name(), "Claude Pro");
+    assert_eq!(ProviderId::OpenCodeGo.display_name(), "OpenCode Go");
+    assert_eq!(ProviderId::GrokUltra.display_name(), "Grok Ultra");
+
+    assert_eq!(ProviderId::GoogleUltra.short_code(), "Gemini");
+    assert_eq!(ProviderId::ChatGptPlus.short_code(), "Codex");
+    assert_eq!(ProviderId::ClaudePro.short_code(), "Claude");
+    assert_eq!(ProviderId::OpenCodeGo.short_code(), "OpenCode");
+    assert_eq!(ProviderId::GrokUltra.short_code(), "Grok");
+
+    assert_eq!(ProviderId::GoogleUltra.cli_slug(), "google-ultra");
+    assert_eq!(ProviderId::ChatGptPlus.cli_slug(), "chatgpt-plus");
+    assert_eq!(ProviderId::ClaudePro.cli_slug(), "claude-pro");
+    assert_eq!(ProviderId::OpenCodeGo.cli_slug(), "opencode-go");
+    assert_eq!(ProviderId::GrokUltra.cli_slug(), "grok-ultra");
+
+    assert_eq!(WindowKind::Rolling5h.short_label(), "5h");
+    assert_eq!(WindowKind::Weekly7d.short_label(), "7d");
+    assert_eq!(WindowKind::Monthly.short_label(), "30d");
+    assert_eq!(WindowKind::DailyApi.short_label(), "Day");
+
+    let mut clock = VirtualClock::new(1_765_000_000);
+    assert_eq!(clock.now_unix_secs(), 1_765_000_000);
+    clock.advance(60);
+    assert_eq!(clock.now_unix_secs(), 1_765_000_060);
+    Ok(())
+}
+
+#[test]
 fn edge_cases_for_zero_elapsed_one_sec_window_and_subsecond_eta() {
-    // e == 0, u > 0 -> BurningHot with bounded overrun_ratio and eta == 0
+    // e == 0, u > 0 -> BurningHot with exact overrun_ratio and eta == 0
     let burst = evaluate_pace(
         Ratio::from_parts(250_000, 1_000_000).unwrap_or(Ratio::ZERO),
         Ratio::ZERO,
@@ -111,7 +153,20 @@ fn edge_cases_for_zero_elapsed_one_sec_window_and_subsecond_eta() {
         PaceStatus::BurningHot {
             overrun_ratio,
             projected_exhaustion_secs: 0,
-        } if overrun_ratio <= 99.99
+        } if (overrun_ratio - 25.0).abs() < 1e-9
+    ));
+
+    let tiny_burst = evaluate_pace(
+        Ratio::from_parts(1, 1_000_000).unwrap_or(Ratio::ZERO),
+        Ratio::ZERO,
+        WindowDuration::MONTHLY_30D,
+    );
+    assert!(matches!(
+        tiny_burst,
+        PaceStatus::BurningHot {
+            overrun_ratio,
+            projected_exhaustion_secs: 0,
+        } if (overrun_ratio - 1.0001).abs() < 1e-9
     ));
 
     // w == 1 second -> projected_exhaustion_secs < resets_in_secs == 1 (so 0)
@@ -124,9 +179,30 @@ fn edge_cases_for_zero_elapsed_one_sec_window_and_subsecond_eta() {
     assert!(matches!(
         pace_1s,
         PaceStatus::BurningHot {
+            overrun_ratio,
             projected_exhaustion_secs: 0,
-            ..
-        }
+        } if (overrun_ratio - 2.0).abs() < 1e-9
+    ));
+
+    // Half-up rounding tie check: 30_001 / 20_000 = 1.50005 -> rounds half-up to 1.5001x.
+    let half_up = evaluate_pace(
+        Ratio::from_parts(30_001, 1_000_000).unwrap_or(Ratio::ZERO),
+        Ratio::from_parts(20_000, 1_000_000).unwrap_or(Ratio::ZERO),
+        WindowDuration::ROLLING_5H,
+    );
+    assert!(matches!(
+        half_up,
+        PaceStatus::BurningHot { overrun_ratio, .. } if (overrun_ratio - 1.5001).abs() < 1e-9
+    ));
+
+    let max_overrun = evaluate_pace(
+        Ratio::from_parts(999_999, 1_000_000).unwrap_or(Ratio::ZERO),
+        Ratio::from_parts(1, 1_000_000).unwrap_or(Ratio::ZERO),
+        WindowDuration::ROLLING_5H,
+    );
+    assert!(matches!(
+        max_overrun,
+        PaceStatus::BurningHot { overrun_ratio, .. } if (overrun_ratio - 99.99).abs() < 1e-9
     ));
 
     // raw_eta < 1.0s -> floors cleanly to 0 without exceeding resets_in_secs
@@ -154,6 +230,15 @@ fn deterministic_simulation_is_reproducible_and_handles_zero_ticks()
     })?;
     assert_eq!(zero_tick.final_snapshot.total_providers, 5);
 
+    let golden = run_simulation(SimConfig {
+        seed: 42,
+        ticks: 120,
+        step_secs: 300,
+    })?;
+    assert_eq!(golden.resets_observed, 10);
+    assert_eq!(golden.burning_hot_events, 502);
+    assert_eq!(golden.exhausted_events, 628);
+
     for seed in [1_u64, 7, 42, 1337, 99_999] {
         let cfg = SimConfig {
             seed,
@@ -165,6 +250,7 @@ fn deterministic_simulation_is_reproducible_and_handles_zero_ticks()
         assert_eq!(first, second);
         let report = first?;
         assert!(report.resets_observed > 0);
+        assert!(report.burning_hot_events > 0);
         assert!(report.exhausted_events > 0);
         assert_eq!(report.final_snapshot.total_providers, 5);
     }
@@ -277,6 +363,57 @@ fn bottleneck_prefers_exhausted_longest_lockout_and_smallest_eta()
     Ok(())
 }
 
+#[test]
+fn bottleneck_tie_break_preserves_first_provider() -> Result<(), Box<dyn std::error::Error>> {
+    let rolling_exhausted = QuotaWindow {
+        kind: WindowKind::Rolling5h,
+        pool_label: None,
+        used: Ratio::ONE,
+        elapsed: Some(Ratio::new(0.5)?),
+        window_secs: WindowDuration::ROLLING_5H,
+        resets_in_secs: Some(9_000),
+        pace: PaceStatus::Exhausted,
+        observed_at_unix_secs: None,
+        cost_usd: None,
+        budget_usd: None,
+    };
+
+    // Stable tie-break: equal sort keys preserve the earlier provider (`>` rather than `>=`).
+    let tied = vec![
+        ProviderSnapshot {
+            id: ProviderId::ClaudePro,
+            display_name: label("Claude Pro"),
+            short_code: label("Claude"),
+            source_health: SourceHealth::LiveLocal,
+            detected_path: None,
+            state: ProviderState::Active {
+                plan_label: label("Pro"),
+                windows: vec![rolling_exhausted.clone()],
+                sparkline: vec![100],
+                top_attribution: None,
+            },
+        },
+        ProviderSnapshot {
+            id: ProviderId::ChatGptPlus,
+            display_name: label("ChatGPT Plus"),
+            short_code: label("Codex"),
+            source_health: SourceHealth::LiveLocal,
+            detected_path: None,
+            state: ProviderState::Active {
+                plan_label: label("Plus"),
+                windows: vec![rolling_exhausted],
+                sparkline: vec![100],
+                top_attribution: None,
+            },
+        },
+    ];
+    assert_eq!(
+        select_bottleneck(&tied).map(|b| b.provider_id),
+        Some(ProviderId::ClaudePro)
+    );
+    Ok(())
+}
+
 proptest! {
     /// Differential oracle comparing `evaluate_pace` against exact `u128` rational math.
     #[test]
@@ -314,9 +451,12 @@ proptest! {
                         other => prop_assert!(false, "expected OnPace at (0,0), got {other:?}"),
                     }
                 } else {
+                    let expected_bps = u128::from(used_ppm).clamp(10_001, 999_900);
+                    let expected_overrun =
+                        f64::from(u32::try_from(expected_bps).unwrap_or(999_900)) / 10_000.0;
                     match actual {
                         PaceStatus::BurningHot { overrun_ratio, projected_exhaustion_secs } => {
-                            prop_assert!((1.0001..=99.99).contains(&overrun_ratio));
+                            prop_assert!((overrun_ratio - expected_overrun).abs() < 1e-12);
                             prop_assert_eq!(projected_exhaustion_secs, 0);
                         }
                         other => prop_assert!(false, "expected BurningHot at (u>0, 0), got {other:?}"),
@@ -336,10 +476,14 @@ proptest! {
                 let den = u128::from(used_ppm) * 1_000_000_u128;
                 let exact_eta_u128 = num / den;
                 let exact_eta = u64::try_from(exact_eta_u128).unwrap_or(u64::MAX).min(resets.saturating_sub(1));
+                let raw_bps = (u128::from(used_ppm) * 10_000 + u128::from(elapsed_ppm) / 2)
+                    / u128::from(elapsed_ppm);
+                let expected_bps = u32::try_from(raw_bps.clamp(10_001, 999_900)).unwrap_or(999_900);
+                let expected_overrun = f64::from(expected_bps) / 10_000.0;
 
                 match actual {
                     PaceStatus::BurningHot { overrun_ratio, projected_exhaustion_secs } => {
-                        prop_assert!(overrun_ratio.is_finite() && overrun_ratio > 1.0);
+                        prop_assert!((overrun_ratio - expected_overrun).abs() < 1e-12);
                         prop_assert_eq!(projected_exhaustion_secs, exact_eta);
                         if resets > 0 {
                             prop_assert!(projected_exhaustion_secs < resets);

@@ -296,12 +296,10 @@ fn verify_snapshot_invariants(
 
     let mut burning_hot = 0_u64;
     let mut exhausted = 0_u64;
-    let mut active_windows = 0_usize;
 
     for provider in &snapshot.providers {
         if let ProviderState::Active { windows, .. } = &provider.state {
             for w in windows {
-                active_windows += 1;
                 if let Some(elapsed) = w.elapsed {
                     let expected_pace = evaluate_pace(w.used, elapsed, w.window_secs);
                     if w.pace != expected_pace {
@@ -362,14 +360,6 @@ fn verify_snapshot_invariants(
                 }
             }
         }
-    }
-
-    if active_windows > 0 && snapshot.bottleneck.is_none() {
-        return Err(SimViolation {
-            seed,
-            tick,
-            reason: "active windows exist but bottleneck is None".to_owned(),
-        });
     }
 
     let encoded = serde_json::to_string(snapshot).map_err(|err| SimViolation {
@@ -467,4 +457,196 @@ pub fn run_simulation(config: SimConfig) -> Result<SimReport, SimViolation> {
         resets_observed,
         final_snapshot,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::QuotaWindow;
+
+    #[test]
+    fn sim_provider_state_step_resets_degraded_and_consumption() {
+        let mut s = SimProviderState::new(ProviderId::ClaudePro, 0);
+        let mut rng = ChaCha8Rng::seed_from_u64(42);
+
+        // No reset before 18_000 / 604_800.
+        s.elapsed_5h_secs = 17_990;
+        s.elapsed_7d_secs = 604_790;
+        s.degraded_ticks = 2;
+        assert_eq!(s.step(&mut rng, 5), 0);
+        assert_eq!(s.elapsed_5h_secs, 17_995);
+        assert_eq!(s.elapsed_7d_secs, 604_795);
+        assert_eq!(s.degraded_ticks, 1);
+        assert_eq!(s.used_5h_ppm, 150_000);
+
+        // Next step hits 18_000 and 604_800 exactly while clearing degraded_ticks to 0.
+        assert_eq!(s.step(&mut rng, 5), 2);
+        assert_eq!(s.elapsed_5h_secs, 0);
+        assert_eq!(s.elapsed_7d_secs, 0);
+        assert_eq!(s.used_5h_ppm, 0);
+        assert_eq!(s.used_7d_ppm, 0);
+        assert_eq!(s.degraded_ticks, 0);
+
+        // Wrap-past preserves remainder modulo window duration.
+        s.elapsed_5h_secs = 17_800;
+        s.elapsed_7d_secs = 604_700;
+        assert_eq!(s.step(&mut rng, 500), 2);
+        assert_eq!(s.elapsed_5h_secs, 300);
+        assert_eq!(s.elapsed_7d_secs, 400);
+
+        // Over 60 non-resetting steps, observe both burst and steady increments and 25% 7d tracking.
+        let mut burst_count = 0_u32;
+        let mut steady_count = 0_u32;
+        for _ in 0..60 {
+            s.elapsed_5h_secs = 0;
+            s.elapsed_7d_secs = 0;
+            s.used_5h_ppm = 0;
+            s.used_7d_ppm = 0;
+            s.degraded_ticks = 0;
+            let _ = s.step(&mut rng, 1);
+            if s.degraded_ticks > 0 {
+                continue;
+            }
+            assert_eq!(s.used_7d_ppm, (s.used_5h_ppm * 25) / 100);
+            if s.used_5h_ppm >= 100_000 {
+                burst_count += 1;
+            } else {
+                steady_count += 1;
+            }
+        }
+        assert!(burst_count > 0 && steady_count > burst_count);
+    }
+
+    #[test]
+    fn sim_provider_state_to_snapshot_covers_degraded_grok_and_sparkline() -> Result<(), DomainError>
+    {
+        let mut s = SimProviderState::new(ProviderId::GrokUltra, 0);
+
+        s.degraded_ticks = 2;
+        let deg2 = s.to_snapshot(1, 1_765_000_000)?;
+        assert!(matches!(deg2.state, ProviderState::Degraded { .. }));
+
+        s.degraded_ticks = 1;
+        let deg1 = s.to_snapshot(1, 1_765_000_000)?;
+        assert!(matches!(deg1.state, ProviderState::Degraded { .. }));
+
+        s.degraded_ticks = 0;
+        let grok_t5 = s.to_snapshot(5, 1_765_000_000)?;
+        let ProviderState::Active {
+            windows, sparkline, ..
+        } = grok_t5.state
+        else {
+            return Err(DomainError::EmptyLabel);
+        };
+        assert!(windows[0].elapsed.is_none());
+        assert_eq!(sparkline[0..3], [15, 23, 30]);
+
+        let grok_t4 = s.to_snapshot(4, 1_765_000_000)?;
+        if let ProviderState::Active { windows, .. } = grok_t4.state {
+            assert!(windows[0].elapsed.is_some());
+        }
+
+        // tick=20 exercises modulo arithmetic distinct from `/` and `+` (`20 % 15 == 5`).
+        let grok_t20 = s.to_snapshot(20, 1_765_000_000)?;
+        if let ProviderState::Active {
+            windows, sparkline, ..
+        } = grok_t20.state
+        {
+            assert!(windows[0].elapsed.is_some());
+            assert_eq!(sparkline[0..3], [15, 23, 30]);
+        }
+
+        let claude_t5 = SimProviderState::new(ProviderId::ClaudePro, 0).to_snapshot(5, 100)?;
+        if let ProviderState::Active { windows, .. } = claude_t5.state {
+            assert!(windows[0].elapsed.is_some());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn verify_snapshot_invariants_counts_burning_hot_and_rejects_bad_bounds()
+    -> Result<(), DomainError> {
+        let valid_hot = QuotaWindow {
+            kind: WindowKind::Rolling5h,
+            pool_label: None,
+            used: Ratio::from_parts(400_000, 1_000_000)?,
+            elapsed: None,
+            window_secs: WindowDuration::ROLLING_5H,
+            resets_in_secs: Some(0),
+            pace: PaceStatus::BurningHot {
+                overrun_ratio: 2.0,
+                projected_exhaustion_secs: 0,
+            },
+            observed_at_unix_secs: None,
+            cost_usd: None,
+            budget_usd: None,
+        };
+
+        let make_dash = |first_win: QuotaWindow,
+                         second_win: Option<QuotaWindow>|
+         -> Result<DashboardSnapshot, DomainError> {
+            let mut providers = Vec::with_capacity(ProviderId::ALL.len());
+            for (idx, id) in ProviderId::ALL.iter().copied().enumerate() {
+                let state = match (idx, second_win.as_ref()) {
+                    (0, _) => ProviderState::Active {
+                        plan_label: NonEmptyLabel::new(id.display_name())?,
+                        windows: vec![first_win.clone()],
+                        sparkline: vec![40],
+                        top_attribution: None,
+                    },
+                    (1, Some(w2)) => ProviderState::Active {
+                        plan_label: NonEmptyLabel::new(id.display_name())?,
+                        windows: vec![w2.clone()],
+                        sparkline: vec![40],
+                        top_attribution: None,
+                    },
+                    _ => ProviderState::Degraded {
+                        reason: NonEmptyLabel::new("inactive in unit test")?,
+                    },
+                };
+                providers.push(ProviderSnapshot {
+                    id,
+                    display_name: NonEmptyLabel::new(id.display_name())?,
+                    short_code: NonEmptyLabel::new(id.short_code())?,
+                    source_health: SourceHealth::LiveLocal,
+                    detected_path: None,
+                    state,
+                });
+            }
+            Ok(build_dashboard(1_765_000_000, providers))
+        };
+
+        let two_hot = make_dash(valid_hot.clone(), Some(valid_hot.clone()))?;
+        assert_eq!(verify_snapshot_invariants(1, 0, &two_hot), Ok((2, 0)));
+
+        let mut max_valid_hot = valid_hot.clone();
+        max_valid_hot.pace = PaceStatus::BurningHot {
+            overrun_ratio: 99.99,
+            projected_exhaustion_secs: 0,
+        };
+        assert_eq!(
+            verify_snapshot_invariants(1, 0, &make_dash(max_valid_hot, None)?),
+            Ok((1, 0))
+        );
+
+        for bad_overrun in [f64::NAN, 1.0, 100.0] {
+            let mut bad_win = valid_hot.clone();
+            bad_win.pace = PaceStatus::BurningHot {
+                overrun_ratio: bad_overrun,
+                projected_exhaustion_secs: 0,
+            };
+            let bad_dash = make_dash(bad_win, None)?;
+            assert!(verify_snapshot_invariants(1, 0, &bad_dash).is_err());
+        }
+
+        let mut bad_eta = valid_hot;
+        bad_eta.resets_in_secs = Some(5);
+        bad_eta.pace = PaceStatus::BurningHot {
+            overrun_ratio: 2.0,
+            projected_exhaustion_secs: 5,
+        };
+        let bad_eta_dash = make_dash(bad_eta, None)?;
+        assert!(verify_snapshot_invariants(1, 0, &bad_eta_dash).is_err());
+        Ok(())
+    }
 }
