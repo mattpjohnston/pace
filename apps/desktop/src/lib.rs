@@ -133,19 +133,14 @@ impl ProbeCoordinator {
     }
 
     fn wait_for_in_flight(&self, timeout: Duration) -> Option<DashboardSnapshot> {
-        let state = self.lock_state();
-        let finished_state = if state.in_flight {
-            self.done_cv
-                .wait_timeout_while(state, timeout, |s| s.in_flight)
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .0
-        } else {
-            state
-        };
-        finished_state
-            .last_snapshot
-            .as_ref()
-            .map(|(_, snap)| snap.clone())
+        let state = self
+            .done_cv
+            .wait_timeout_while(self.lock_state(), timeout, |s| s.in_flight)
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .0;
+        let result = state.last_snapshot.as_ref().map(|(_, snap)| snap.clone());
+        drop(state);
+        result
     }
 }
 
