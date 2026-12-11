@@ -20,24 +20,31 @@ export function InspectorView(props: InspectorViewProps) {
     if (props.updateNotice?.restart_required) {
       return null;
     }
-    if (localInstalling() && !props.updateInstallState?.message) {
+    if (
+      localInstalling() &&
+      !(props.updateInstallState?.installing && props.updateInstallState?.message)
+    ) {
       return null;
     }
     return localStatus() ?? props.updateInstallState?.message ?? null;
   };
 
   createEffect(() => {
-    const backend = props.updateInstallState;
-    if (backend && (backend.installing || backend.message !== null)) {
+    if (props.updateInstallState) {
       setLocalStatus(null);
     }
   });
 
-  createEffect(() => {
+  const noticeStatusResetKey = () => {
     const notice = props.updateNotice;
-    if (!notice || notice.restart_required || !notice.in_app_update_ready) {
-      setLocalStatus(null);
-    }
+    return notice
+      ? `${notice.latest_version}|${String(notice.restart_required)}|${String(notice.in_app_update_ready)}`
+      : "";
+  };
+
+  createEffect(() => {
+    noticeStatusResetKey();
+    setLocalStatus(null);
   });
 
   const handleInstallUpdate = async (): Promise<void> => {

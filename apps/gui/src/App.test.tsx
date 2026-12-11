@@ -357,4 +357,92 @@ describe("App progressive disclosure", () => {
       expect(screen.queryByText("stale backend message")).toBeNull();
     });
   });
+
+  test("hides prior error during pending retry and clears local status on backend reset or newer release", async () => {
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(bridge.PREVIEW_SNAPSHOT);
+    vi.spyOn(bridge, "fetchUpdateNotice").mockResolvedValue({
+      current_version: "1.1.0",
+      latest_version: "1.2.0",
+      release_url: "https://github.com/mattpjohnston/pace/releases/tag/v1.2.0",
+      channel_hint: "Signed update ready",
+      restart_required: false,
+      in_app_update_ready: true,
+    });
+    vi.spyOn(bridge, "fetchUpdateInstallState").mockResolvedValue({
+      installing: false,
+      message: null,
+    });
+    let pushNotice: ((notice: bridge.UpdateNotice | null) => void) | undefined;
+    vi.spyOn(bridge, "subscribeUpdateNotice").mockImplementation(async (handler) => {
+      pushNotice = handler;
+      return () => {};
+    });
+    let pushInstallState: ((state: bridge.UpdateInstallState) => void) | undefined;
+    vi.spyOn(bridge, "subscribeUpdateInstallState").mockImplementation(async (handler) => {
+      pushInstallState = handler;
+      return () => {};
+    });
+    let resolveRetry: ((value: string) => void) | undefined;
+    vi.spyOn(bridge, "installInAppUpdate")
+      .mockImplementationOnce(
+        () =>
+          new Promise<string>((resolve) => {
+            resolveRetry = resolve;
+          }),
+      )
+      .mockRejectedValueOnce(new Error("v1.2.0 install error"));
+
+    render(() => <App />);
+    await waitFor(() => {
+      expect(pushNotice).toBeDefined();
+      expect(pushInstallState).toBeDefined();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Inspector" }));
+    await screen.findByRole("button", { name: "Install & Restart" });
+
+    // Stale backend error hides immediately when retry click enters pending state.
+    pushInstallState?.({ installing: false, message: "network timeout" });
+    await waitFor(() => {
+      expect(screen.getByText("network timeout")).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Install & Restart" }));
+    await waitFor(() => {
+      expect(
+        (screen.getByRole("button", { name: "Installing…" }) as HTMLButtonElement).disabled,
+      ).toBe(true);
+      expect(screen.queryByText("network timeout")).toBeNull();
+    });
+
+    // Backend emitting `{ installing: false, message: null }` clears localStatus cleanly.
+    resolveRetry?.("Already up to date");
+    await waitFor(() => {
+      expect(screen.getByText("Already up to date")).toBeTruthy();
+    });
+
+    pushInstallState?.({ installing: false, message: null });
+    await waitFor(() => {
+      expect(screen.queryByText("Already up to date")).toBeNull();
+    });
+
+    // Transitioning to a newer eligible release version also clears localStatus without unmount.
+    fireEvent.click(screen.getByRole("button", { name: "Install & Restart" }));
+    await waitFor(() => {
+      expect(screen.getByText("v1.2.0 install error")).toBeTruthy();
+    });
+
+    pushNotice?.({
+      current_version: "1.1.0",
+      latest_version: "1.3.0",
+      release_url: "https://github.com/mattpjohnston/pace/releases/tag/v1.3.0",
+      channel_hint: "Signed update ready",
+      restart_required: false,
+      in_app_update_ready: true,
+    });
+    await waitFor(() => {
+      expect(screen.getByText("v1.1.0 → v1.3.0 · Signed update ready")).toBeTruthy();
+      expect(screen.queryByText("v1.2.0 install error")).toBeNull();
+    });
+  });
 });
