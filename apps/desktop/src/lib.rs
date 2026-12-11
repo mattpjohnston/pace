@@ -457,7 +457,7 @@ fn publish_update_install_state(app: &tauri::AppHandle) {
 
 const fn matches_updater_bundle_type(
     channel: &InstallChannel,
-    bundle_type: Option<tauri::utils::config::BundleType>,
+    bundle_type: Option<&tauri::utils::config::BundleType>,
 ) -> bool {
     match channel {
         InstallChannel::WindowsDesktopBundle { msi: false } => {
@@ -505,7 +505,7 @@ fn runtime_updater_pubkey(app: &tauri::AppHandle) -> Option<String> {
 
 fn in_app_update_eligible(app: &tauri::AppHandle) -> bool {
     let channel = detect_current_install_channel();
-    if !matches_updater_bundle_type(&channel, tauri::utils::platform::bundle_type()) {
+    if !matches_updater_bundle_type(&channel, tauri::utils::platform::bundle_type().as_ref()) {
         return false;
     }
     let exe_path = std::env::current_exe().unwrap_or_default();
@@ -1360,25 +1360,25 @@ mod tests {
         let win_nsis = InstallChannel::WindowsDesktopBundle { msi: false };
         assert!(matches_updater_bundle_type(
             &win_nsis,
-            Some(BundleType::Nsis)
+            Some(&BundleType::Nsis)
         ));
         assert!(!matches_updater_bundle_type(
             &win_nsis,
-            Some(BundleType::Msi)
+            Some(&BundleType::Msi)
         ));
         assert!(!matches_updater_bundle_type(&win_nsis, None));
 
         assert!(matches_updater_bundle_type(
             &InstallChannel::LinuxAppImage,
-            Some(BundleType::AppImage)
+            Some(&BundleType::AppImage)
         ));
         assert!(!matches_updater_bundle_type(
             &InstallChannel::LinuxAppImage,
-            Some(BundleType::Deb)
+            Some(&BundleType::Deb)
         ));
         assert!(!matches_updater_bundle_type(
             &InstallChannel::LinuxAppImage,
-            Some(BundleType::Rpm)
+            Some(&BundleType::Rpm)
         ));
         assert!(!matches_updater_bundle_type(
             &InstallChannel::LinuxAppImage,
@@ -1387,19 +1387,19 @@ mod tests {
 
         assert!(!matches_updater_bundle_type(
             &InstallChannel::WindowsDesktopBundle { msi: true },
-            Some(BundleType::Msi)
+            Some(&BundleType::Msi)
         ));
         assert!(matches_updater_bundle_type(
             &InstallChannel::MacOsAppBundle {
                 homebrew_cask: false
             },
-            Some(BundleType::App)
+            Some(&BundleType::App)
         ));
         assert!(!matches_updater_bundle_type(
             &InstallChannel::MacOsAppBundle {
                 homebrew_cask: true
             },
-            Some(BundleType::App)
+            Some(&BundleType::App)
         ));
     }
 
