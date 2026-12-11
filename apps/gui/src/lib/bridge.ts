@@ -199,11 +199,28 @@ export async function fetchDashboardSnapshot(force = false): Promise<DashboardSn
   return PREVIEW_SNAPSHOT;
 }
 
+export interface UpdateInstallState {
+  installing: boolean;
+  message: string | null;
+}
+
+const DEFAULT_UPDATE_INSTALL_STATE: UpdateInstallState = {
+  installing: false,
+  message: null,
+};
+
 export async function fetchUpdateNotice(): Promise<UpdateNotice | null> {
   if (isTauriRuntime()) {
     return invoke<UpdateNotice | null>("get_update_notice");
   }
   return null;
+}
+
+export async function fetchUpdateInstallState(): Promise<UpdateInstallState> {
+  if (isTauriRuntime()) {
+    return invoke<UpdateInstallState>("get_update_install_state");
+  }
+  return DEFAULT_UPDATE_INSTALL_STATE;
 }
 
 export async function installInAppUpdate(): Promise<string> {
@@ -238,5 +255,16 @@ export async function subscribeUpdateNotice(
   }
   return listen<UpdateNotice | null>("pace://update", (event) => {
     onUpdate(event.payload);
+  });
+}
+
+export async function subscribeUpdateInstallState(
+  onState: (state: UpdateInstallState) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  return listen<UpdateInstallState>("pace://update-install", (event) => {
+    onState(event.payload);
   });
 }

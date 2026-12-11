@@ -138,7 +138,32 @@ jobs:
           pnpm --dir apps/gui build
 
       - name: Check, clippy, and test Tauri v2 desktop crate
+        shell: bash
         run: |
+          set -euo pipefail
+          if command -v python3 >/dev/null 2>&1 && python3 -c 'import sys' >/dev/null 2>&1; then
+            PYTHON_BIN="python3"
+          elif command -v python >/dev/null 2>&1 && python -c 'import sys' >/dev/null 2>&1; then
+            PYTHON_BIN="python"
+          else
+            echo "Python interpreter not found" >&2
+            exit 1
+          fi
+          TEST_PUBKEY="dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDAxMjM0NTY3ODlBQkNERUYKUldRZjZMUkNHQTlpNTNtbFllY080SXpUNTFUR1Bwdld1Y05TQ2gxQ0JNMFFUYUxuNzNZN0dGTzMK"
+          UPDATER_CONF="apps/desktop/ci-updater-overlay-$$.json"
+          trap 'rm -f "$UPDATER_CONF"' EXIT
+          PACE_UPDATER_PUBKEY="$TEST_PUBKEY" "$PYTHON_BIN" -B packaging/homebrew/render-tap.py \
+            --emit-updater-config-out "$UPDATER_CONF"
+          "$PYTHON_BIN" -B -c '
+          import json, sys
+          base = json.load(open("apps/desktop/tauri.conf.json"))
+          over = json.load(open(sys.argv[1]))
+          assert over["bundle"]["createUpdaterArtifacts"] is True
+          assert over["plugins"]["updater"]["pubkey"] == sys.argv[2]
+          assert base["plugins"]["updater"]["requireSignedVersion"] is True
+          ' "$UPDATER_CONF" "$TEST_PUBKEY"
+
+          PACE_UPDATER_PUBKEY="$TEST_PUBKEY" cargo check --manifest-path apps/desktop/Cargo.toml
           cargo check --manifest-path apps/desktop/Cargo.toml
           cargo clippy --manifest-path apps/desktop/Cargo.toml --all-targets -- -D warnings
           cargo test --manifest-path apps/desktop/Cargo.toml

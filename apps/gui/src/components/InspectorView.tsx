@@ -1,40 +1,49 @@
 import { createEffect, createSignal, For, Show } from "solid-js";
 import type { DashboardSnapshot, UpdateNotice } from "../generated";
-import { installInAppUpdate } from "../lib/bridge";
+import { installInAppUpdate, type UpdateInstallState } from "../lib/bridge";
 import { BulletBar } from "./BulletBar";
 import { Sparkline } from "./Sparkline";
 
 export interface InspectorViewProps {
   snapshot: DashboardSnapshot;
   updateNotice?: UpdateNotice | null;
+  updateInstallState?: UpdateInstallState;
   onBackToPopover: () => void;
 }
 
 export function InspectorView(props: InspectorViewProps) {
-  const [installingUpdate, setInstallingUpdate] = createSignal(false);
-  const [updateInstallError, setUpdateInstallError] = createSignal<string | null>(null);
+  const [localInstalling, setLocalInstalling] = createSignal(false);
+  const [localStatus, setLocalStatus] = createSignal<string | null>(null);
+
+  const isInstalling = () => localInstalling() || (props.updateInstallState?.installing ?? false);
+  const installStatusMessage = () =>
+    isInstalling() ? null : (localStatus() ?? props.updateInstallState?.message ?? null);
 
   createEffect(() => {
     const notice = props.updateNotice;
     if (!notice || notice.restart_required || !notice.in_app_update_ready) {
-      setUpdateInstallError(null);
+      setLocalStatus(null);
     }
   });
 
   const handleInstallUpdate = async (): Promise<void> => {
-    if (installingUpdate()) {
+    if (isInstalling()) {
       return;
     }
-    setInstallingUpdate(true);
-    setUpdateInstallError(null);
+    setLocalInstalling(true);
+    setLocalStatus(null);
     try {
-      await installInAppUpdate();
+      const outcome = await installInAppUpdate();
+      const trimmed = outcome.trim();
+      if (trimmed) {
+        setLocalStatus(trimmed);
+      }
     } catch (error) {
       const raw = error instanceof Error ? error.message : String(error);
       const trimmed = raw.trim();
-      setUpdateInstallError(trimmed || "Failed to install update");
+      setLocalStatus(trimmed || "Failed to install update");
     } finally {
-      setInstallingUpdate(false);
+      setLocalInstalling(false);
     }
   };
 
@@ -105,45 +114,52 @@ export function InspectorView(props: InspectorViewProps) {
         </For>
       </div>
 
-      <Show when={props.updateNotice}>
-        {(notice) => (
-          <div
-            class="border-t pt-2 text-[11px] break-words [overflow-wrap:anywhere]"
-            style={{ "border-color": "var(--rule)", color: "var(--muted)" }}
-          >
-            <div class="flex items-center justify-between gap-2">
-              <span>
-                {notice().restart_required
-                  ? "Updated on disk · Restart pace from tray"
-                  : `v${notice().current_version} → v${notice().latest_version} · ${notice().channel_hint}`}
-              </span>
-              <Show when={!notice().restart_required && notice().in_app_update_ready}>
-                <button
-                  type="button"
-                  disabled={installingUpdate()}
-                  onClick={() => {
-                    void handleInstallUpdate();
-                  }}
-                  class="shrink-0 cursor-pointer border px-2 py-0.5 text-[10px] font-medium tracking-wider uppercase transition-opacity disabled:cursor-default disabled:opacity-60"
-                  style={{
-                    "border-color": "var(--rule)",
-                    color: "var(--ink)",
-                    "background-color": "var(--surface-subtle)",
-                  }}
-                >
-                  {installingUpdate() ? "Installing…" : "Install & Restart"}
-                </button>
-              </Show>
-            </div>
-            <Show when={updateInstallError()}>
-              {(error) => (
-                <div class="mt-1 text-[10px]" style={{ color: "var(--muted)" }}>
-                  {error()}
-                </div>
-              )}
-            </Show>
-          </div>
-        )}
+      <Show when={Boolean(props.updateNotice) || Boolean(installStatusMessage())}>
+        <div
+          class="border-t pt-2 text-[11px] break-words [overflow-wrap:anywhere]"
+          style={{ "border-color": "var(--rule)", color: "var(--muted)" }}
+        >
+          <Show when={props.updateNotice}>
+            {(notice) => (
+              <div class="flex items-center justify-between gap-2">
+                <span>
+                  {notice().restart_required
+                    ? "Updated on disk · Restart pace from tray"
+                    : notice().in_app_update_ready
+                      ? `v${notice().current_version} → v${notice().latest_version} · Signed update ready`
+                      : `v${notice().current_version} → v${notice().latest_version} · ${notice().channel_hint}`}
+                </span>
+                <Show when={!notice().restart_required && notice().in_app_update_ready}>
+                  <button
+                    type="button"
+                    disabled={isInstalling()}
+                    onClick={() => {
+                      void handleInstallUpdate();
+                    }}
+                    class="shrink-0 cursor-pointer border px-2 py-0.5 text-[10px] font-medium tracking-wider uppercase transition-opacity disabled:cursor-default disabled:opacity-60"
+                    style={{
+                      "border-color": "var(--rule)",
+                      color: "var(--ink)",
+                      "background-color": "var(--surface-subtle)",
+                    }}
+                  >
+                    {isInstalling() ? "Installing…" : "Install & Restart"}
+                  </button>
+                </Show>
+              </div>
+            )}
+          </Show>
+          <Show when={installStatusMessage()}>
+            {(msg) => (
+              <div
+                class={props.updateNotice ? "mt-1 text-[10px]" : "text-[10px]"}
+                style={{ color: "var(--muted)" }}
+              >
+                {msg()}
+              </div>
+            )}
+          </Show>
+        </div>
       </Show>
 
       <div

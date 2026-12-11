@@ -250,11 +250,26 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           set -euo pipefail
+          if command -v python3 >/dev/null 2>&1 && python3 -c 'import sys' >/dev/null 2>&1; then
+            PYTHON_BIN="python3"
+          elif command -v python >/dev/null 2>&1 && python -c 'import sys' >/dev/null 2>&1; then
+            PYTHON_BIN="python"
+          else
+            echo "Python interpreter not found" >&2
+            exit 1
+          fi
+          PACE_UPDATER_PUBKEY="$("$PYTHON_BIN" -B -c 'import os, sys; sys.stdout.write(os.environ.get("PACE_UPDATER_PUBKEY", "").strip())')"
+          TAURI_SIGNING_PRIVATE_KEY="$("$PYTHON_BIN" -B -c 'import os, sys; sys.stdout.write(os.environ.get("TAURI_SIGNING_PRIVATE_KEY", "").strip())')"
+          export PACE_UPDATER_PUBKEY TAURI_SIGNING_PRIVATE_KEY
+
           if [ "${{ matrix.os }}" = "ubuntu-latest" ] || [ "${{ matrix.os }}" = "windows-latest" ]; then
-            if [ -n "${PACE_UPDATER_PUBKEY:-}" ] && [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
-              cargo tauri build --target "${{ matrix.target }}" --config tauri.release.conf.json --config tauri.updater.conf.json --bundles "${{ matrix.bundles }}"
+            if [ -n "$PACE_UPDATER_PUBKEY" ] && [ -n "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+              UPDATER_CONF="pace-updater-overlay-$$.json"
+              trap 'rm -f "$UPDATER_CONF"' EXIT
+              "$PYTHON_BIN" -B ../../packaging/homebrew/render-tap.py --emit-updater-config-out "$UPDATER_CONF"
+              cargo tauri build --target "${{ matrix.target }}" --config tauri.release.conf.json --config "$UPDATER_CONF" --bundles "${{ matrix.bundles }}"
               exit 0
-            elif [ -n "${PACE_UPDATER_PUBKEY:-}" ] || [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
+            elif [ -n "$PACE_UPDATER_PUBKEY" ] || [ -n "$TAURI_SIGNING_PRIVATE_KEY" ]; then
               echo "PACE_UPDATER_PUBKEY and TAURI_SIGNING_PRIVATE_KEY must either both be set or both be empty" >&2
               exit 1
             fi
@@ -263,12 +278,23 @@ jobs:
 
       - name: Collect release installers
         shell: bash
+        env:
+          PACE_UPDATER_PUBKEY: ${{ vars.PACE_UPDATER_PUBKEY }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
         run: |
+          set -euo pipefail
           mkdir -p dist-assets
           find "apps/desktop/target/${{ matrix.target }}/release/bundle" -maxdepth 2 -type f \
             \( -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' -o -name '*.AppImage.sig' -o -name '*.dmg' -o -name '*.exe' -o -name '*-setup.exe.sig' -o -name '*.msi' \) \
             -exec cp {} dist-assets/ \;
           test -n "$(ls -A dist-assets)"
+          if [ -n "$(printf '%s' "${PACE_UPDATER_PUBKEY:-}" | tr -d '[:space:]')" ] && [ -n "$(printf '%s' "${TAURI_SIGNING_PRIVATE_KEY:-}" | tr -d '[:space:]')" ]; then
+            if [ "${{ matrix.os }}" = "ubuntu-latest" ]; then
+              find dist-assets -maxdepth 1 -name '*.AppImage.sig' -size +0c | grep -q .
+            elif [ "${{ matrix.os }}" = "windows-latest" ]; then
+              find dist-assets -maxdepth 1 -name '*-setup.exe.sig' -size +0c | grep -q .
+            fi
+          fi
           ls -lh dist-assets/
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -295,6 +321,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           EVENT_NAME: ${{ github.event_name }}
           INPUT_TAG: ${{ inputs.tag }}
+          PACE_UPDATER_PUBKEY: ${{ vars.PACE_UPDATER_PUBKEY }}
         run: |
           set -euo pipefail
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
@@ -317,13 +344,26 @@ jobs:
           cd release-assets
           LC_ALL=C sha256sum * > SHA256SUMS.txt.tmp
           mv SHA256SUMS.txt.tmp SHA256SUMS.txt
-          python3 ../packaging/homebrew/render-tap.py \
-            --version "${TAG#v}" \
-            --tag "$TAG" \
-            --checksums SHA256SUMS.txt \
-            --manifest-out release-manifest.json \
-            --assets-dir . \
-            --updater-manifest-out latest.json
+          TRIMMED_PUBKEY="$(printf '%s' "${PACE_UPDATER_PUBKEY:-}" | tr -d '[:space:]')"
+          if [ -n "$TRIMMED_PUBKEY" ]; then
+            python3 ../packaging/homebrew/render-tap.py \
+              --version "${TAG#v}" \
+              --tag "$TAG" \
+              --checksums SHA256SUMS.txt \
+              --manifest-out release-manifest.json \
+              --assets-dir . \
+              --updater-manifest-out latest.json \
+              --require-updater-platforms linux-x86_64-appimage,windows-x86_64-nsis
+            test -s latest.json
+          else
+            python3 ../packaging/homebrew/render-tap.py \
+              --version "${TAG#v}" \
+              --tag "$TAG" \
+              --checksums SHA256SUMS.txt \
+              --manifest-out release-manifest.json \
+              --assets-dir . \
+              --updater-manifest-out latest.json
+          fi
           ls -la
           cat SHA256SUMS.txt
           if gh release view "$TAG" >/dev/null 2>&1; then

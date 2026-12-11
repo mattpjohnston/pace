@@ -212,7 +212,8 @@ describe("App progressive disclosure", () => {
       current_version: "1.1.0",
       latest_version: "1.2.0",
       release_url: "https://github.com/mattpjohnston/pace/releases/tag/v1.2.0",
-      channel_hint: "Signed update v1.2.0 ready to install",
+      channel_hint:
+        "Download the latest NSIS installer from https://github.com/mattpjohnston/pace/releases/tag/v1.2.0",
       restart_required: false,
       in_app_update_ready: true,
     });
@@ -233,6 +234,8 @@ describe("App progressive disclosure", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Inspector" }));
     const installButton = await screen.findByRole("button", { name: "Install & Restart" });
+    expect(screen.getByText("v1.1.0 → v1.2.0 · Signed update ready")).toBeTruthy();
+    expect(screen.queryByText(/Download the latest NSIS installer/)).toBeNull();
     fireEvent.click(installButton);
 
     await waitFor(() => {
@@ -246,6 +249,92 @@ describe("App progressive disclosure", () => {
     await waitFor(() => {
       expect(screen.getByText("signature mismatch")).toBeTruthy();
       expect(screen.getByRole("button", { name: "Install & Restart" })).toBeTruthy();
+    });
+  });
+
+  test("surfaces non-restarting outcomes, tray install state across mode switches, and clears stale errors", async () => {
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(bridge.PREVIEW_SNAPSHOT);
+    vi.spyOn(bridge, "fetchUpdateNotice").mockResolvedValue({
+      current_version: "1.1.0",
+      latest_version: "1.2.0",
+      release_url: "https://github.com/mattpjohnston/pace/releases/tag/v1.2.0",
+      channel_hint: "Download the latest .AppImage",
+      restart_required: false,
+      in_app_update_ready: true,
+    });
+    vi.spyOn(bridge, "fetchUpdateInstallState").mockResolvedValue({
+      installing: false,
+      message: null,
+    });
+    let pushNotice: ((notice: bridge.UpdateNotice | null) => void) | undefined;
+    vi.spyOn(bridge, "subscribeUpdateNotice").mockImplementation(async (handler) => {
+      pushNotice = handler;
+      return () => {};
+    });
+    let pushInstallState: ((state: bridge.UpdateInstallState) => void) | undefined;
+    vi.spyOn(bridge, "subscribeUpdateInstallState").mockImplementation(async (handler) => {
+      pushInstallState = handler;
+      return () => {};
+    });
+    const installSpy = vi
+      .spyOn(bridge, "installInAppUpdate")
+      .mockResolvedValueOnce("Already up to date")
+      .mockRejectedValueOnce(new Error("stale local error"));
+
+    render(() => <App />);
+    await waitFor(() => {
+      expect(pushNotice).toBeDefined();
+      expect(pushInstallState).toBeDefined();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Inspector" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Install & Restart" }));
+
+    await waitFor(() => {
+      expect(screen.getByText("Already up to date")).toBeTruthy();
+    });
+
+    // Tray starts install, user switches back to Compact HUD and returns to Inspector.
+    pushInstallState?.({ installing: true, message: null });
+    await waitFor(() => {
+      const pendingButton = screen.getByRole("button", { name: "Installing…" });
+      expect((pendingButton as HTMLButtonElement).disabled).toBe(true);
+    });
+    expect(screen.queryByText("Already up to date")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Compact HUD" }));
+    fireEvent.click(screen.getByRole("button", { name: "Inspector" }));
+    await waitFor(() => {
+      const pendingButton = screen.getByRole("button", { name: "Installing…" });
+      expect((pendingButton as HTMLButtonElement).disabled).toBe(true);
+    });
+
+    // Tray finishes with error -> surfaced neutrally in Inspector.
+    pushInstallState?.({ installing: false, message: "network timeout" });
+    await waitFor(() => {
+      expect(screen.getByText("network timeout")).toBeTruthy();
+      expect(screen.getByRole("button", { name: "Install & Restart" })).toBeTruthy();
+    });
+
+    // Clear backend message, trigger local error, then transition update notice -> error clears.
+    pushInstallState?.({ installing: false, message: null });
+    fireEvent.click(screen.getByRole("button", { name: "Install & Restart" }));
+    await waitFor(() => {
+      expect(installSpy).toHaveBeenCalledTimes(2);
+      expect(screen.getByText("stale local error")).toBeTruthy();
+    });
+
+    pushNotice?.({
+      current_version: "1.1.0",
+      latest_version: "1.2.0",
+      release_url: "https://github.com/mattpjohnston/pace/releases/tag/v1.2.0",
+      channel_hint: "Download the latest .AppImage",
+      restart_required: true,
+      in_app_update_ready: false,
+    });
+    await waitFor(() => {
+      expect(screen.getByText("Updated on disk · Restart pace from tray")).toBeTruthy();
+      expect(screen.queryByText("stale local error")).toBeNull();
     });
   });
 });

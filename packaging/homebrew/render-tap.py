@@ -4,8 +4,11 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import re
 from urllib.parse import quote
@@ -19,6 +22,7 @@ CLI_TRIPLES = (
 )
 SHA256_RE = re.compile(r"\A[0-9a-fA-F]{64}\Z")
 TAG_RE = re.compile(r"\Av(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\Z")
+DEFAULT_UPDATER_PLATFORMS = ("linux-x86_64-appimage", "windows-x86_64-nsis")
 
 
 def validate_version_tag(version: str, tag: str) -> str:
@@ -177,6 +181,38 @@ end
 '''
 
 
+def validate_updater_pubkey(pubkey: str) -> str:
+    clean = pubkey.strip()
+    if not clean or any(ch.isspace() for ch in clean) or clean.startswith("REPLACE_"):
+        raise ValueError("PACE_UPDATER_PUBKEY is empty or a placeholder")
+    try:
+        outer = base64.b64decode(clean.encode("ascii"), validate=True).decode("utf-8")
+    except (UnicodeEncodeError, UnicodeDecodeError, binascii.Error) as exc:
+        raise ValueError("PACE_UPDATER_PUBKEY is not valid base64 UTF-8") from exc
+
+    lines = outer.splitlines()
+    if len(lines) < 2 or not lines[0].startswith("untrusted comment: "):
+        raise ValueError("PACE_UPDATER_PUBKEY must decode to a Minisign comment + key block")
+    if any(extra.strip() for extra in lines[2:]):
+        raise ValueError("PACE_UPDATER_PUBKEY contains unexpected trailing lines")
+
+    try:
+        raw_key = base64.b64decode(lines[1].strip().encode("ascii"), validate=True)
+    except (UnicodeEncodeError, binascii.Error) as exc:
+        raise ValueError("PACE_UPDATER_PUBKEY inner key line is not valid base64") from exc
+    if len(raw_key) != 42 or not raw_key.startswith(b"Ed"):
+        raise ValueError("PACE_UPDATER_PUBKEY inner key is not a valid Ed25519 Minisign public key")
+    return clean
+
+
+def build_tauri_updater_config_overlay(pubkey: str) -> dict[str, object]:
+    clean = validate_updater_pubkey(pubkey)
+    return {
+        "bundle": {"createUpdaterArtifacts": True},
+        "plugins": {"updater": {"pubkey": clean}},
+    }
+
+
 def infer_updater_platform(sig_name: str, *, include_macos: bool = False) -> str | None:
     lower = sig_name.lower()
     if lower.endswith(".appimage.sig"):
@@ -203,6 +239,7 @@ def build_tauri_updater_manifest(
     *,
     pub_date: str | None = None,
     include_macos: bool = False,
+    required_platforms: tuple[str, ...] = (),
 ) -> dict[str, object] | None:
     clean_version = validate_version_tag(version, tag)
     if not assets_dir.is_dir():
@@ -229,6 +266,18 @@ def build_tauri_updater_manifest(
             "url": f"{REPO_URL}/releases/download/{tag}/{quote(asset_name, safe='-._~')}",
         }
 
+    expected_platforms = (
+        required_platforms
+        if required_platforms
+        else (DEFAULT_UPDATER_PLATFORMS if platforms and not include_macos else ())
+    )
+    missing_platforms = [p for p in expected_platforms if p not in platforms]
+    if missing_platforms:
+        raise ValueError(
+            "missing signed updater artifacts for required platforms: "
+            + ", ".join(missing_platforms)
+        )
+
     if not platforms:
         return None
 
@@ -243,15 +292,45 @@ def build_tauri_updater_manifest(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--version", required=True, help="Release version (e.g. 1.1.0)")
-    parser.add_argument("--tag", required=True, help="Release git tag (e.g. v1.1.0)")
-    parser.add_argument("--checksums", required=True, type=Path, help="Path to SHA256SUMS.txt")
+    parser.add_argument("--version", help="Release version (e.g. 1.1.0)")
+    parser.add_argument("--tag", help="Release git tag (e.g. v1.1.0)")
+    parser.add_argument("--checksums", type=Path, help="Path to SHA256SUMS.txt")
     parser.add_argument("--manifest-out", type=Path, help="Output path for release-manifest.json")
     parser.add_argument("--assets-dir", type=Path, help="Directory holding downloaded release assets and .sig files")
     parser.add_argument("--updater-manifest-out", type=Path, help="Output path for Tauri updater latest.json")
     parser.add_argument("--pub-date", help="Optional RFC 3339 pub_date override for latest.json")
+    parser.add_argument(
+        "--require-updater-platforms",
+        help="Comma-separated required updater platforms for latest.json (e.g. linux-x86_64-appimage,windows-x86_64-nsis)",
+    )
+    parser.add_argument(
+        "--emit-updater-config-out",
+        type=Path,
+        help="Output path for generated Tauri JSON overlay enabling createUpdaterArtifacts + pubkey",
+    )
+    parser.add_argument(
+        "--updater-pubkey-env",
+        default="PACE_UPDATER_PUBKEY",
+        help="Environment variable containing the base64 Tauri updater public key",
+    )
     parser.add_argument("--tap-out-dir", type=Path, help="Directory for Formula/pace.rb and Casks/pace.rb")
     args = parser.parse_args()
+
+    if args.emit_updater_config_out is not None:
+        raw_pubkey = os.environ.get(args.updater_pubkey_env, "")
+        overlay = build_tauri_updater_config_overlay(raw_pubkey)
+        args.emit_updater_config_out.parent.mkdir(parents=True, exist_ok=True)
+        args.emit_updater_config_out.write_text(json.dumps(overlay, indent=2) + "\n", encoding="utf-8")
+
+    needs_release_inputs = any(
+        out is not None
+        for out in (args.manifest_out, args.updater_manifest_out, args.tap_out_dir)
+    )
+    if not needs_release_inputs:
+        return
+
+    if not args.version or not args.tag or args.checksums is None:
+        parser.error("--version, --tag, and --checksums are required when rendering manifests or taps")
 
     if args.updater_manifest_out is not None and args.assets_dir is None:
         parser.error("--updater-manifest-out requires --assets-dir")
@@ -264,11 +343,17 @@ def main() -> None:
         args.manifest_out.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
     if args.updater_manifest_out is not None:
+        required_platforms = tuple(
+            p.strip()
+            for p in (args.require_updater_platforms or "").split(",")
+            if p.strip()
+        )
         updater_manifest = build_tauri_updater_manifest(
             args.version,
             args.tag,
             args.assets_dir,
             pub_date=args.pub_date,
+            required_platforms=required_platforms,
         )
         if updater_manifest is not None:
             args.updater_manifest_out.parent.mkdir(parents=True, exist_ok=True)

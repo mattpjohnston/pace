@@ -321,13 +321,83 @@ pub fn is_macos_app_translocated(path: &Path) -> bool {
     normalized_lower(path).contains("/apptranslocation/")
 }
 
-/// Returns `true` when a non-placeholder Minisign public key string is configured for updates.
+const fn base64_sextet(byte: u8) -> Option<u8> {
+    match byte {
+        b'A'..=b'Z' => Some(byte - b'A'),
+        b'a'..=b'z' => Some(byte - b'a' + 26),
+        b'0'..=b'9' => Some(byte - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+fn decode_standard_base64(input: &str) -> Option<Vec<u8>> {
+    let bytes = input.as_bytes();
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    let total_chunks = bytes.len() / 4;
+    let mut out = Vec::with_capacity(total_chunks * 3);
+    for (idx, &[c0, c1, c2, c3]) in bytes.as_chunks::<4>().0.iter().enumerate() {
+        let is_last = idx + 1 == total_chunks;
+        let v0 = base64_sextet(c0)?;
+        let v1 = base64_sextet(c1)?;
+        match (c2, c3) {
+            (b'=', b'=') if is_last && v1.trailing_zeros() >= 4 => {
+                out.push((v0 << 2) | (v1 >> 4));
+            }
+            (c2_byte, b'=') if is_last => {
+                let v2 = base64_sextet(c2_byte)?;
+                if v2.trailing_zeros() < 2 {
+                    return None;
+                }
+                out.push((v0 << 2) | (v1 >> 4));
+                out.push((v1 << 4) | (v2 >> 2));
+            }
+            (c2_byte, c3_byte) => {
+                let v2 = base64_sextet(c2_byte)?;
+                let v3 = base64_sextet(c3_byte)?;
+                out.push((v0 << 2) | (v1 >> 4));
+                out.push((v1 << 4) | (v2 >> 2));
+                out.push((v2 << 6) | v3);
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Returns `true` when a valid Tauri base64-encoded Minisign public key box is configured.
 #[must_use]
 pub fn has_configured_updater_pubkey(pubkey: &str) -> bool {
     let trimmed = pubkey.trim();
-    trimmed.len() >= 32
-        && !trimmed.chars().any(char::is_whitespace)
-        && !trimmed.starts_with("REPLACE_")
+    if trimmed.is_empty()
+        || trimmed.chars().any(char::is_whitespace)
+        || trimmed.starts_with("REPLACE_")
+    {
+        return false;
+    }
+    let Some(decoded_bytes) = decode_standard_base64(trimmed) else {
+        return false;
+    };
+    let Ok(decoded) = std::str::from_utf8(&decoded_bytes) else {
+        return false;
+    };
+    let mut lines = decoded.lines();
+    let Some(comment) = lines.next() else {
+        return false;
+    };
+    let Some(key_line) = lines.next() else {
+        return false;
+    };
+    if !comment.starts_with("untrusted comment: ") {
+        return false;
+    }
+    if lines.any(|extra| !extra.trim().is_empty()) {
+        return false;
+    }
+    decode_standard_base64(key_line.trim())
+        .is_some_and(|raw| raw.len() == 42 && raw.starts_with(b"Ed"))
 }
 
 /// Returns `true` strictly when the active install owns itself in-app and has valid signing config.
@@ -352,24 +422,25 @@ pub fn can_self_update_in_app(input: &InAppUpdaterPolicyInput<'_>) -> bool {
     }
 }
 
-/// Probes whether the current channel's target binary location is user-writable for in-app updates.
+/// Probes whether explicit channel target paths are user-writable for in-app updates.
 #[must_use]
-pub fn is_current_in_app_target_writable(channel: &InstallChannel) -> bool {
+pub fn is_path_in_app_target_writable(
+    channel: &InstallChannel,
+    exe_path: Option<&Path>,
+    appimage_path: Option<&Path>,
+) -> bool {
     match channel {
-        InstallChannel::LinuxAppImage => {
-            let Some(appimage_path) = std::env::var_os("APPIMAGE").map(PathBuf::from) else {
-                return false;
-            };
-            appimage_path.is_file()
-                && appimage_path
+        InstallChannel::LinuxAppImage => appimage_path.is_some_and(|path| {
+            path.is_file()
+                && path
                     .parent()
                     .is_some_and(|dir| NamedTempFile::new_in(dir).is_ok())
-        }
+        }),
         InstallChannel::WindowsDesktopBundle { msi: false }
         | InstallChannel::MacOsAppBundle {
             homebrew_cask: false,
-        } => std::env::current_exe().is_ok_and(|exe| {
-            exe.parent()
+        } => exe_path.is_some_and(|path| {
+            path.parent()
                 .is_some_and(|dir| NamedTempFile::new_in(dir).is_ok())
         }),
         InstallChannel::StandaloneCli
@@ -381,6 +452,14 @@ pub fn is_current_in_app_target_writable(channel: &InstallChannel) -> bool {
         | InstallChannel::LinuxSystemPackage { .. }
         | InstallChannel::WindowsDesktopBundle { msi: true } => false,
     }
+}
+
+/// Probes whether the current channel's target binary location is user-writable for in-app updates.
+#[must_use]
+pub fn is_current_in_app_target_writable(channel: &InstallChannel) -> bool {
+    let exe_path = std::env::current_exe().ok();
+    let appimage_path = std::env::var_os("APPIMAGE").map(PathBuf::from);
+    is_path_in_app_target_writable(channel, exe_path.as_deref(), appimage_path.as_deref())
 }
 
 /// Returns human-readable upgrade instructions for the detected [`InstallChannel`].
@@ -1769,8 +1848,9 @@ mod tests {
 
     #[test]
     fn in_app_updater_policy_gates_channels_keys_writability_and_translocation() {
-        let valid_key = "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3";
+        let valid_key = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDAxMjM0NTY3ODlBQkNERUYKUldRZjZMUkNHQTlpNTNtbFllY080SXpUNTFUR1Bwdld1Y05TQ2gxQ0JNMFFUYUxuNzNZN0dGTzMK";
         assert!(has_configured_updater_pubkey(valid_key));
+        assert!(has_configured_updater_pubkey(&format!("  {valid_key}\n")));
         assert!(!has_configured_updater_pubkey(""));
         assert!(!has_configured_updater_pubkey("   "));
         assert!(!has_configured_updater_pubkey("short"));
@@ -1778,7 +1858,24 @@ mod tests {
             "REPLACE_WITH_PUBKEY_STRING_123456"
         ));
         assert!(!has_configured_updater_pubkey(
-            "RWQf6LRCGA9i53ml YecO4IzT51TGPpvWuc"
+            "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3"
+        ));
+        assert!(!has_configured_updater_pubkey(&format!(
+            "{} {}",
+            &valid_key[..40],
+            &valid_key[40..]
+        )));
+        assert!(!has_configured_updater_pubkey(
+            // Bad header (not starting with "untrusted comment: ")
+            "d3JvbmcgaGVhZGVyOiAxMjMKUldRZjZMUkNHQTlpNTNtbFllY080SXpUNTFUR1Bwdld1Y05TQ2gxQ0JNMFFUYUxuNzNZN0dGTzMK"
+        ));
+        assert!(!has_configured_updater_pubkey(
+            // Truncated base64 box
+            "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDAxCg=="
+        ));
+        assert!(!has_configured_updater_pubkey(
+            // Valid comment line, wrong inner prefix ("XX" instead of "Ed")
+            "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDAxMjM0NTY3ODlBQkNERUYKWFhRZjZMUkNHQTlpNTNtbFllY080SXpUNTFUR1Bwdld1Y05TQ2gxQ0JNMFFUYUxuNzNZN0dGTzMK"
         ));
 
         assert!(is_macos_app_translocated(Path::new(
@@ -1887,5 +1984,94 @@ mod tests {
             pubkey_configured: true,
             macos_signed_updater_enabled: true,
         }));
+    }
+
+    #[test]
+    fn in_app_target_writability_checks_real_directories_and_appimage_files()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let appimage_file = tmp.path().join("pace.AppImage");
+        std::fs::write(&appimage_file, b"appimage")?;
+        let exe_file = tmp.path().join("pace-desktop.exe");
+        std::fs::write(&exe_file, b"exe")?;
+        let missing_file = tmp.path().join("missing.AppImage");
+        let subdir = tmp.path().join("subdir");
+        std::fs::create_dir_all(&subdir)?;
+
+        assert!(is_path_in_app_target_writable(
+            &InstallChannel::LinuxAppImage,
+            None,
+            Some(&appimage_file),
+        ));
+        assert!(!is_path_in_app_target_writable(
+            &InstallChannel::LinuxAppImage,
+            None,
+            None,
+        ));
+        assert!(!is_path_in_app_target_writable(
+            &InstallChannel::LinuxAppImage,
+            None,
+            Some(&missing_file),
+        ));
+        assert!(!is_path_in_app_target_writable(
+            &InstallChannel::LinuxAppImage,
+            None,
+            Some(&subdir),
+        ));
+
+        assert!(is_path_in_app_target_writable(
+            &InstallChannel::WindowsDesktopBundle { msi: false },
+            Some(&exe_file),
+            None,
+        ));
+        assert!(is_path_in_app_target_writable(
+            &InstallChannel::MacOsAppBundle {
+                homebrew_cask: false,
+            },
+            Some(&exe_file),
+            None,
+        ));
+
+        for blocked in [
+            InstallChannel::WindowsDesktopBundle { msi: true },
+            InstallChannel::MacOsAppBundle {
+                homebrew_cask: true,
+            },
+            InstallChannel::LinuxSystemPackage {
+                manager: LinuxPkgManager::Deb,
+            },
+            InstallChannel::HomebrewFormula,
+            InstallChannel::StandaloneCli,
+            InstallChannel::CargoInstall,
+        ] {
+            assert!(!is_path_in_app_target_writable(
+                &blocked,
+                Some(&exe_file),
+                Some(&appimage_file),
+            ));
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            if std::env::var_os("USER").is_none_or(|user| user != "root") {
+                std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o555))?;
+                let appimage_ro = !is_path_in_app_target_writable(
+                    &InstallChannel::LinuxAppImage,
+                    None,
+                    Some(&appimage_file),
+                );
+                let win_ro = !is_path_in_app_target_writable(
+                    &InstallChannel::WindowsDesktopBundle { msi: false },
+                    Some(&exe_file),
+                    None,
+                );
+                std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o755))?;
+                assert!(appimage_ro);
+                assert!(win_ro);
+            }
+        }
+
+        Ok(())
     }
 }

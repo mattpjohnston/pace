@@ -25,19 +25,37 @@ const UPDATE_INITIAL_DELAY: Duration = Duration::from_secs(60);
 const UPDATE_POLL_INTERVAL: Duration = Duration::from_secs(300);
 const SNAPSHOT_FRESH_COALESCE: Duration = Duration::from_secs(5);
 const COLD_START_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
+const UPDATER_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
+const UPDATER_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 const MACOS_SIGNED_UPDATER_ENABLED: bool = false;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+struct UpdateInstallState {
+    installing: bool,
+    message: Option<String>,
+}
 
 struct UpdateInstallCoordinator {
     in_flight: Arc<AtomicBool>,
+    last_message: Mutex<Option<String>>,
 }
 
 struct UpdateInstallGuard {
     in_flight: Arc<AtomicBool>,
+    disarmed: bool,
+}
+
+impl UpdateInstallGuard {
+    fn disarm(mut self) {
+        self.disarmed = true;
+    }
 }
 
 impl Drop for UpdateInstallGuard {
     fn drop(&mut self) {
-        self.in_flight.store(false, Ordering::Release);
+        if !self.disarmed {
+            self.in_flight.store(false, Ordering::Release);
+        }
     }
 }
 
@@ -45,6 +63,7 @@ impl UpdateInstallCoordinator {
     fn new() -> Self {
         Self {
             in_flight: Arc::new(AtomicBool::new(false)),
+            last_message: Mutex::new(None),
         }
     }
 
@@ -54,11 +73,39 @@ impl UpdateInstallCoordinator {
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
         {
+            self.set_message(None);
             Some(UpdateInstallGuard {
                 in_flight: Arc::clone(&self.in_flight),
+                disarmed: false,
             })
         } else {
             None
+        }
+    }
+
+    fn is_in_flight(&self) -> bool {
+        self.in_flight.load(Ordering::Acquire)
+    }
+
+    fn set_message(&self, message: Option<String>) {
+        let mut guard = self
+            .last_message
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = message;
+    }
+
+    fn snapshot(&self) -> UpdateInstallState {
+        let message = {
+            let guard = self
+                .last_message
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.clone()
+        };
+        UpdateInstallState {
+            installing: self.is_in_flight(),
+            message,
         }
     }
 }
@@ -393,6 +440,49 @@ fn get_update_notice(app: tauri::AppHandle) -> Option<UpdateNotice> {
     app.state::<UpdateState>().current()
 }
 
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "2026-12-11: Tauri command extractor requires owned AppHandle"
+)]
+#[tauri::command]
+fn get_update_install_state(app: tauri::AppHandle) -> UpdateInstallState {
+    app.state::<UpdateInstallCoordinator>().snapshot()
+}
+
+fn publish_update_install_state(app: &tauri::AppHandle) {
+    let state = app.state::<UpdateInstallCoordinator>().snapshot();
+    rebuild_tray_menu(app, app.state::<UpdateState>().current().as_ref());
+    let _ = app.emit("pace://update-install", &state);
+}
+
+const fn matches_updater_bundle_type(
+    channel: &InstallChannel,
+    bundle_type: Option<tauri::utils::config::BundleType>,
+) -> bool {
+    match channel {
+        InstallChannel::WindowsDesktopBundle { msi: false } => {
+            matches!(bundle_type, Some(tauri::utils::config::BundleType::Nsis))
+        }
+        InstallChannel::LinuxAppImage => {
+            matches!(
+                bundle_type,
+                Some(tauri::utils::config::BundleType::AppImage)
+            )
+        }
+        InstallChannel::MacOsAppBundle {
+            homebrew_cask: false,
+        } => matches!(bundle_type, Some(tauri::utils::config::BundleType::App)),
+        InstallChannel::StandaloneCli
+        | InstallChannel::CargoInstall
+        | InstallChannel::HomebrewFormula
+        | InstallChannel::MacOsAppBundle {
+            homebrew_cask: true,
+        }
+        | InstallChannel::LinuxSystemPackage { .. }
+        | InstallChannel::WindowsDesktopBundle { msi: true } => false,
+    }
+}
+
 fn resolve_updater_pubkey(build_env: Option<&str>, config_pubkey: Option<&str>) -> Option<String> {
     build_env
         .into_iter()
@@ -415,6 +505,9 @@ fn runtime_updater_pubkey(app: &tauri::AppHandle) -> Option<String> {
 
 fn in_app_update_eligible(app: &tauri::AppHandle) -> bool {
     let channel = detect_current_install_channel();
+    if !matches_updater_bundle_type(&channel, tauri::utils::platform::bundle_type()) {
+        return false;
+    }
     let exe_path = std::env::current_exe().unwrap_or_default();
     let pubkey_configured = runtime_updater_pubkey(app).is_some();
     let writable_target = is_current_in_app_target_writable(&channel);
@@ -427,10 +520,12 @@ fn in_app_update_eligible(app: &tauri::AppHandle) -> bool {
     })
 }
 
-async fn run_in_app_update(app: &tauri::AppHandle) -> Result<String, String> {
-    let Some(install_guard) = app.state::<UpdateInstallCoordinator>().try_begin() else {
-        return Ok("Update already in progress".to_owned());
-    };
+enum InAppUpdateOutcome {
+    Installed(String),
+    AlreadyUpToDate,
+}
+
+async fn execute_in_app_update(app: &tauri::AppHandle) -> Result<InAppUpdateOutcome, String> {
     let channel = detect_current_install_channel();
     if !in_app_update_eligible(app) {
         let guidance = upgrade_guidance(&channel, REPO_RELEASES_URL);
@@ -441,27 +536,59 @@ async fn run_in_app_update(app: &tauri::AppHandle) -> Result<String, String> {
     }
 
     let updater = app
-        .updater()
+        .updater_builder()
+        .timeout(UPDATER_CHECK_TIMEOUT)
+        .build()
         .map_err(|err| format!("failed to initialize updater: {err}"))?;
-    let Some(update) = updater
+    let Some(mut update) = updater
         .check()
         .await
         .map_err(|err| format!("failed to check signed update manifest: {err}"))?
     else {
-        return Ok("Already up to date".to_owned());
+        return Ok(InAppUpdateOutcome::AlreadyUpToDate);
     };
 
+    update.timeout = Some(UPDATER_DOWNLOAD_TIMEOUT);
     let target_version = update.version.clone();
     update
         .download_and_install(|_, _| {}, || {})
         .await
         .map_err(|err| format!("failed to install signed update: {err}"))?;
-    drop(install_guard);
+    Ok(InAppUpdateOutcome::Installed(target_version))
+}
 
-    #[cfg(not(windows))]
-    app.request_restart();
+async fn run_in_app_update(app: &tauri::AppHandle) -> Result<String, String> {
+    let coordinator = app.state::<UpdateInstallCoordinator>();
+    let Some(install_guard) = coordinator.try_begin() else {
+        return Err("Update already in progress".to_owned());
+    };
+    publish_update_install_state(app);
 
-    Ok(format!("Installed v{target_version}"))
+    match execute_in_app_update(app).await {
+        Ok(InAppUpdateOutcome::Installed(target_version)) => {
+            install_guard.disarm();
+            coordinator.set_message(Some(format!("Installed v{target_version}; restarting…")));
+            publish_update_install_state(app);
+            #[cfg(not(windows))]
+            app.request_restart();
+            Ok(format!("Installed v{target_version}"))
+        }
+        Ok(InAppUpdateOutcome::AlreadyUpToDate) => {
+            drop(install_guard);
+            if app.state::<UpdateState>().set_if_changed(None) {
+                let _ = app.emit("pace://update", &Option::<UpdateNotice>::None);
+            }
+            coordinator.set_message(Some("Already up to date".to_owned()));
+            publish_update_install_state(app);
+            Ok("Already up to date".to_owned())
+        }
+        Err(err) => {
+            drop(install_guard);
+            coordinator.set_message(Some(err.clone()));
+            publish_update_install_state(app);
+            Err(err)
+        }
+    }
 }
 
 #[allow(
@@ -535,44 +662,56 @@ fn restart_for_update(app: &tauri::AppHandle) {
     app.request_restart();
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TrayUpdateEntry {
+    id: &'static str,
+    label: String,
+    enabled: bool,
+}
+
+fn tray_update_entry(notice: Option<&UpdateNotice>, installing: bool) -> Option<TrayUpdateEntry> {
+    let n = notice?;
+    if n.restart_required {
+        return Some(TrayUpdateEntry {
+            id: "restart-update",
+            label: "Restart pace to finish update".to_owned(),
+            enabled: true,
+        });
+    }
+    if n.in_app_update_ready {
+        if installing {
+            return Some(TrayUpdateEntry {
+                id: "install-update",
+                label: format!("Installing v{}…", n.latest_version),
+                enabled: false,
+            });
+        }
+        return Some(TrayUpdateEntry {
+            id: "install-update",
+            label: format!("Install v{} & Restart", n.latest_version),
+            enabled: true,
+        });
+    }
+    Some(TrayUpdateEntry {
+        id: "update-info",
+        label: format!("Update available: v{}", n.latest_version),
+        enabled: true,
+    })
+}
+
 fn build_tray_menu(
     app: &tauri::AppHandle,
     notice: Option<&UpdateNotice>,
+    installing: bool,
 ) -> tauri::Result<Menu<tauri::Wry>> {
     let toggle_item = MenuItem::with_id(app, "toggle", "Toggle pace", true, None::<&str>)?;
     let refresh_item = MenuItem::with_id(app, "refresh", "Refresh now", true, None::<&str>)?;
     let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&toggle_item, &refresh_item])?;
 
-    if let Some(n) = notice {
-        if n.restart_required {
-            let restart_item = MenuItem::with_id(
-                app,
-                "restart-update",
-                "Restart pace to finish update",
-                true,
-                None::<&str>,
-            )?;
-            menu.append(&restart_item)?;
-        } else if n.in_app_update_ready {
-            let install_item = MenuItem::with_id(
-                app,
-                "install-update",
-                format!("Install v{} & Restart", n.latest_version),
-                true,
-                None::<&str>,
-            )?;
-            menu.append(&install_item)?;
-        } else {
-            let update_item = MenuItem::with_id(
-                app,
-                "update-info",
-                format!("Update available: v{}", n.latest_version),
-                true,
-                None::<&str>,
-            )?;
-            menu.append(&update_item)?;
-        }
+    if let Some(entry) = tray_update_entry(notice, installing) {
+        let item = MenuItem::with_id(app, entry.id, entry.label, entry.enabled, None::<&str>)?;
+        menu.append(&item)?;
     }
 
     menu.append(&quit_item)?;
@@ -580,8 +719,9 @@ fn build_tray_menu(
 }
 
 fn rebuild_tray_menu(app: &tauri::AppHandle, notice: Option<&UpdateNotice>) {
+    let installing = app.state::<UpdateInstallCoordinator>().is_in_flight();
     if let Some(tray) = app.tray_by_id("pace-tray")
-        && let Ok(menu) = build_tray_menu(app, notice)
+        && let Ok(menu) = build_tray_menu(app, notice, installing)
     {
         let _ = tray.set_menu(Some(menu));
     }
@@ -750,13 +890,14 @@ pub fn run() {
             get_dashboard_snapshot,
             hide_popover,
             get_update_notice,
+            get_update_install_state,
             install_in_app_update
         ])
         .setup(|app| {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
 
-            let menu = build_tray_menu(app.handle(), None)?;
+            let menu = build_tray_menu(app.handle(), None, false)?;
 
             let mut tray_builder = TrayIconBuilder::with_id("pace-tray")
                 .menu(&menu)
@@ -818,10 +959,11 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::{
-        InstallChannel, ProbeCoordinator, TrayDebounce, UpdateCheckOutcome,
-        UpdateInstallCoordinator, UpdateNotice, UpdateState, cgroup_is_pace_service,
-        compute_update_notice_with, format_tray_text, open_url_command, resolve_updater_pubkey,
-        should_check_remote,
+        InstallChannel, ProbeCoordinator, TrayDebounce, TrayUpdateEntry, UpdateCheckOutcome,
+        UpdateInstallCoordinator, UpdateInstallState, UpdateNotice, UpdateState,
+        cgroup_is_pace_service, compute_update_notice_with, format_tray_text,
+        matches_updater_bundle_type, open_url_command, resolve_updater_pubkey, should_check_remote,
+        tray_update_entry,
     };
     use pace_core::{
         NonEmptyLabel, ProviderId, ProviderSnapshot, ProviderState, Ratio, SourceHealth,
@@ -1156,23 +1298,38 @@ mod tests {
     #[test]
     fn update_install_coordinator_and_pubkey_resolution_work() {
         let coordinator = UpdateInstallCoordinator::new();
+        assert_eq!(coordinator.snapshot(), UpdateInstallState::default());
         {
             let guard = coordinator.try_begin();
             assert!(guard.is_some());
+            assert!(coordinator.is_in_flight());
             assert!(coordinator.try_begin().is_none());
         }
+        assert!(!coordinator.is_in_flight());
         assert!(coordinator.try_begin().is_some());
 
+        coordinator.set_message(Some("previous error".to_owned()));
+        assert_eq!(
+            coordinator.snapshot().message.as_deref(),
+            Some("previous error")
+        );
+        if let Some(guard) = coordinator.try_begin() {
+            assert!(coordinator.snapshot().message.is_none());
+            guard.disarm();
+        }
+        assert!(coordinator.is_in_flight());
+
+        let fresh = UpdateInstallCoordinator::new();
         let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let guard = coordinator.try_begin();
+            let guard = fresh.try_begin();
             assert!(guard.is_some());
             std::panic::resume_unwind(Box::new(()));
         }));
         assert!(unwound.is_err());
-        assert!(coordinator.try_begin().is_some());
+        assert!(fresh.try_begin().is_some());
 
-        let env_key = "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3";
-        let cfg_key = "RWT25c5d8d0L9fK3h2nQpRsTuVwXyZ1234567890abcdefghijklmnop";
+        let env_key = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDAxMjM0NTY3ODlBQkNERUYKUldRZjZMUkNHQTlpNTNtbFllY080SXpUNTFUR1Bwdld1Y05TQ2gxQ0JNMFFUYUxuNzNZN0dGTzMK";
+        let cfg_key = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEZFREMwOTg3NjU0MzIxMApSV1FmNkxSQ0dBOWk1M21sWWVjTzRJelQ1MVRHUHB2V3VjTlNDaDFDQk0wUVRhTG43M1k3R0ZPMwo=";
         assert_eq!(
             resolve_updater_pubkey(Some(env_key), Some(cfg_key)).as_deref(),
             Some(env_key)
@@ -1186,6 +1343,239 @@ mod tests {
             Some(cfg_key)
         );
         assert!(resolve_updater_pubkey(Some(""), Some("")).is_none());
+        assert!(
+            resolve_updater_pubkey(
+                None,
+                Some("RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3")
+            )
+            .is_none()
+        );
         assert!(resolve_updater_pubkey(None, Some("REPLACE_WITH_KEY_1234567890")).is_none());
+    }
+
+    #[test]
+    fn matches_updater_bundle_type_gates_nsis_and_appimage_strictly() {
+        use tauri::utils::config::BundleType;
+
+        let win_nsis = InstallChannel::WindowsDesktopBundle { msi: false };
+        assert!(matches_updater_bundle_type(
+            &win_nsis,
+            Some(BundleType::Nsis)
+        ));
+        assert!(!matches_updater_bundle_type(
+            &win_nsis,
+            Some(BundleType::Msi)
+        ));
+        assert!(!matches_updater_bundle_type(&win_nsis, None));
+
+        assert!(matches_updater_bundle_type(
+            &InstallChannel::LinuxAppImage,
+            Some(BundleType::AppImage)
+        ));
+        assert!(!matches_updater_bundle_type(
+            &InstallChannel::LinuxAppImage,
+            Some(BundleType::Deb)
+        ));
+        assert!(!matches_updater_bundle_type(
+            &InstallChannel::LinuxAppImage,
+            Some(BundleType::Rpm)
+        ));
+        assert!(!matches_updater_bundle_type(
+            &InstallChannel::LinuxAppImage,
+            None
+        ));
+
+        assert!(!matches_updater_bundle_type(
+            &InstallChannel::WindowsDesktopBundle { msi: true },
+            Some(BundleType::Msi)
+        ));
+        assert!(matches_updater_bundle_type(
+            &InstallChannel::MacOsAppBundle {
+                homebrew_cask: false
+            },
+            Some(BundleType::App)
+        ));
+        assert!(!matches_updater_bundle_type(
+            &InstallChannel::MacOsAppBundle {
+                homebrew_cask: true
+            },
+            Some(BundleType::App)
+        ));
+    }
+
+    #[test]
+    fn tray_update_entry_prioritizes_restart_installing_install_and_info() {
+        assert!(tray_update_entry(None, false).is_none());
+        assert!(tray_update_entry(None, true).is_none());
+
+        let base = UpdateNotice {
+            current_version: "1.1.0".to_owned(),
+            latest_version: "1.2.0".to_owned(),
+            release_url: "https://github.com/mattpjohnston/pace/releases/tag/v1.2.0".to_owned(),
+            channel_hint: "Download installer".to_owned(),
+            restart_required: false,
+            in_app_update_ready: false,
+        };
+
+        assert_eq!(
+            tray_update_entry(Some(&base), false),
+            Some(TrayUpdateEntry {
+                id: "update-info",
+                label: "Update available: v1.2.0".to_owned(),
+                enabled: true,
+            })
+        );
+
+        let in_app = UpdateNotice {
+            in_app_update_ready: true,
+            ..base.clone()
+        };
+        assert_eq!(
+            tray_update_entry(Some(&in_app), false),
+            Some(TrayUpdateEntry {
+                id: "install-update",
+                label: "Install v1.2.0 & Restart".to_owned(),
+                enabled: true,
+            })
+        );
+        assert_eq!(
+            tray_update_entry(Some(&in_app), true),
+            Some(TrayUpdateEntry {
+                id: "install-update",
+                label: "Installing v1.2.0…".to_owned(),
+                enabled: false,
+            })
+        );
+
+        let restart = UpdateNotice {
+            restart_required: true,
+            in_app_update_ready: true,
+            ..base
+        };
+        assert_eq!(
+            tray_update_entry(Some(&restart), true),
+            Some(TrayUpdateEntry {
+                id: "restart-update",
+                label: "Restart pace to finish update".to_owned(),
+                enabled: true,
+            })
+        );
+    }
+
+    struct TempDirGuard(std::path::PathBuf);
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn find_working_python() -> Option<&'static str> {
+        ["python3", "python"].into_iter().find(|bin| {
+            std::process::Command::new(bin)
+                .args(["-B", "-c", "import sys"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success())
+        })
+    }
+
+    #[test]
+    fn render_tap_latest_json_roundtrips_into_tauri_remote_release()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let Some(python) = find_working_python() else {
+            return Err("expected working python interpreter in PATH".into());
+        };
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let script = manifest_dir.join("../../packaging/homebrew/render-tap.py");
+
+        let tauri_conf_raw = std::fs::read_to_string(manifest_dir.join("tauri.conf.json"))?;
+        let tauri_conf: serde_json::Value = serde_json::from_str(&tauri_conf_raw)?;
+        assert_eq!(
+            tauri_conf
+                .pointer("/plugins/updater/requireSignedVersion")
+                .and_then(serde_json::Value::as_bool),
+            Some(true)
+        );
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let scratch = std::env::temp_dir().join(format!(
+            "pace-desktop-render-tap-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&scratch)?;
+        let _cleanup = TempDirGuard(scratch.clone());
+
+        let checksums = scratch.join("SHA256SUMS.txt");
+        std::fs::write(
+            &checksums,
+            format!("{}  pace_1.2.0_amd64.AppImage\n", "a".repeat(64)),
+        )?;
+        let assets = scratch.join("assets");
+        std::fs::create_dir_all(&assets)?;
+        std::fs::write(assets.join("pace_1.2.0_amd64.AppImage"), b"appimage")?;
+        std::fs::write(
+            assets.join("pace_1.2.0_amd64.AppImage.sig"),
+            "appimage-sig\n",
+        )?;
+        std::fs::write(assets.join("pace_1.2.0_x64-setup.exe"), b"nsis")?;
+        std::fs::write(assets.join("pace_1.2.0_x64-setup.exe.sig"), "nsis-sig\n")?;
+
+        let latest_json_path = scratch.join("latest.json");
+        let overlay_path = scratch.join("updater.overlay.json");
+        let pubkey = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDAxMjM0NTY3ODlBQkNERUYKUldRZjZMUkNHQTlpNTNtbFllY080SXpUNTFUR1Bwdld1Y05TQ2gxQ0JNMFFUYUxuNzNZN0dGTzMK";
+
+        let status = std::process::Command::new(python)
+            .arg("-B")
+            .arg(&script)
+            .args(["--version", "1.2.0", "--tag", "v1.2.0"])
+            .arg("--checksums")
+            .arg(&checksums)
+            .arg("--assets-dir")
+            .arg(&assets)
+            .arg("--updater-manifest-out")
+            .arg(&latest_json_path)
+            .args(["--pub-date", "2026-12-11T00:00:00Z"])
+            .arg("--emit-updater-config-out")
+            .arg(&overlay_path)
+            .env("PACE_UPDATER_PUBKEY", format!("  {pubkey}\n"))
+            .status()?;
+        assert!(status.success());
+
+        let overlay_raw = std::fs::read_to_string(&overlay_path)?;
+        let overlay: serde_json::Value = serde_json::from_str(&overlay_raw)?;
+        assert_eq!(
+            overlay
+                .pointer("/bundle/createUpdaterArtifacts")
+                .and_then(serde_json::Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            overlay
+                .pointer("/plugins/updater/pubkey")
+                .and_then(serde_json::Value::as_str),
+            Some(pubkey)
+        );
+
+        let latest_raw = std::fs::read_to_string(&latest_json_path)?;
+        let release: tauri_plugin_updater::RemoteRelease = serde_json::from_str(&latest_raw)?;
+        assert_eq!(release.version.to_string(), "1.2.0");
+        assert!(release.download_url("linux-x86_64-appimage").is_ok());
+        assert_eq!(
+            release.signature("linux-x86_64-appimage").ok(),
+            Some(&"appimage-sig".to_owned())
+        );
+        assert!(release.download_url("windows-x86_64-nsis").is_ok());
+        assert_eq!(
+            release.signature("windows-x86_64-nsis").ok(),
+            Some(&"nsis-sig".to_owned())
+        );
+        assert!(release.download_url("windows-x86_64-msi").is_err());
+        assert!(release.download_url("windows-x86_64").is_err());
+
+        Ok(())
     }
 }

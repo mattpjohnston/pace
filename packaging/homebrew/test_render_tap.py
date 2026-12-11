@@ -4,6 +4,10 @@
 from __future__ import annotations
 
 import importlib.util
+import json
+import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -210,6 +214,74 @@ class RenderTapTests(unittest.TestCase):
             (assets / "pace_1.2.0_amd64.AppImage.sig").write_text("   \n", encoding="utf-8")
             with self.assertRaises(ValueError):
                 render_tap.build_tauri_updater_manifest("1.2.0", "v1.2.0", assets)
+
+    def test_build_tauri_updater_manifest_enforces_required_platforms(self) -> None:
+        required = ("linux-x86_64-appimage", "windows-x86_64-nsis")
+        with tempfile.TemporaryDirectory() as tmp:
+            assets = Path(tmp)
+            with self.assertRaises(ValueError):
+                render_tap.build_tauri_updater_manifest(
+                    "1.2.0",
+                    "v1.2.0",
+                    assets,
+                    required_platforms=required,
+                )
+
+            (assets / "pace_1.2.0_amd64.AppImage").write_bytes(b"payload")
+            (assets / "pace_1.2.0_amd64.AppImage.sig").write_text("appimage-sig", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                render_tap.build_tauri_updater_manifest("1.2.0", "v1.2.0", assets)
+            with self.assertRaises(ValueError):
+                render_tap.build_tauri_updater_manifest(
+                    "1.2.0",
+                    "v1.2.0",
+                    assets,
+                    required_platforms=required,
+                )
+
+    def test_updater_pubkey_validation_and_cli_config_overlay(self) -> None:
+        valid_key = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDAxMjM0NTY3ODlBQkNERUYKUldRZjZMUkNHQTlpNTNtbFllY080SXpUNTFUR1Bwdld1Y05TQ2gxQ0JNMFFUYUxuNzNZN0dGTzMK"
+        overlay = render_tap.build_tauri_updater_config_overlay(f"  {valid_key}\n")
+        self.assertEqual(
+            overlay,
+            {
+                "bundle": {"createUpdaterArtifacts": True},
+                "plugins": {"updater": {"pubkey": valid_key}},
+            },
+        )
+
+        for bad in (
+            "",
+            "   ",
+            "REPLACE_WITH_KEY_1234567890",
+            "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3",
+            "d3JvbmcgaGVhZGVyOiAxMjMKUldRZjZMUkNHQTlpNTNtbFllY080SXpUNTFUR1Bwdld1Y05TQ2gxQ0JNMFFUYUxuNzNZN0dGTzMK",
+            "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDAxCg==",
+        ):
+            with self.assertRaises(ValueError):
+                render_tap.validate_updater_pubkey(bad)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            overlay_out = Path(tmp) / "updater.overlay.json"
+            env = dict(os.environ)
+            env["PACE_UPDATER_PUBKEY"] = f" {valid_key}\n"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(Path(__file__).resolve().with_name("render-tap.py")),
+                    "--emit-updater-config-out",
+                    str(overlay_out),
+                ],
+                env=env,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 0)
+            written = json.loads(overlay_out.read_text(encoding="utf-8"))
+            self.assertEqual(written["plugins"]["updater"]["pubkey"], valid_key)
+            self.assertTrue(written["bundle"]["createUpdaterArtifacts"])
 
 
 if __name__ == "__main__":

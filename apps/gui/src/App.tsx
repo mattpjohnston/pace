@@ -2,12 +2,15 @@ import { createSignal, onCleanup, onMount, Show } from "solid-js";
 import { createStore, reconcile } from "solid-js/store";
 import type { DashboardSnapshot } from "./generated";
 import {
+  type UpdateInstallState,
   type UpdateNotice,
   fetchDashboardSnapshot,
+  fetchUpdateInstallState,
   fetchUpdateNotice,
   hidePopoverWindow,
   isTauriRuntime,
   subscribeSnapshotUpdates,
+  subscribeUpdateInstallState,
   subscribeUpdateNotice,
 } from "./lib/bridge";
 import { formatDurationOpt, formatFreshness } from "./lib/format";
@@ -23,6 +26,10 @@ export function App() {
   });
   const [errorMsg, setErrorMsg] = createSignal<string | null>(null);
   const [updateNotice, setUpdateNotice] = createSignal<UpdateNotice | null>(null);
+  const [updateInstallState, setUpdateInstallState] = createSignal<UpdateInstallState>({
+    installing: false,
+    message: null,
+  });
   const [nowUnix, setNowUnix] = createSignal<number>(Math.floor(Date.now() / 1000));
 
   const applySnapshot = (next: DashboardSnapshot, force = false) => {
@@ -58,8 +65,16 @@ export function App() {
         }
       })
       .catch(() => {});
+    void fetchUpdateInstallState()
+      .then((state) => {
+        if (!disposed) {
+          setUpdateInstallState(state);
+        }
+      })
+      .catch(() => {});
     let unlisten: (() => void) | undefined;
     let unlistenUpdate: (() => void) | undefined;
+    let unlistenInstallState: (() => void) | undefined;
     void subscribeSnapshotUpdates((next) => {
       if (disposed) return;
       applySnapshot(next, false);
@@ -87,6 +102,20 @@ export function App() {
           fn();
         } else {
           unlistenUpdate = fn;
+        }
+      })
+      .catch(() => {});
+
+    void subscribeUpdateInstallState((state) => {
+      if (!disposed) {
+        setUpdateInstallState(state);
+      }
+    })
+      .then((fn) => {
+        if (disposed) {
+          fn();
+        } else {
+          unlistenInstallState = fn;
         }
       })
       .catch(() => {});
@@ -127,6 +156,9 @@ export function App() {
       }
       if (unlistenUpdate) {
         unlistenUpdate();
+      }
+      if (unlistenInstallState) {
+        unlistenInstallState();
       }
     });
   });
@@ -231,6 +263,7 @@ export function App() {
                 <InspectorView
                   snapshot={data()}
                   updateNotice={updateNotice()}
+                  updateInstallState={updateInstallState()}
                   onBackToPopover={() => setMode("popover")}
                 />
               }
