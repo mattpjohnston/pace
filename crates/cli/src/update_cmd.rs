@@ -261,9 +261,14 @@ fn run_update_with(
     }
 
     let manifest = ops.fetch_manifest(normalized_override, 15)?;
-    let needs_update =
-        normalized_override.is_some() || is_newer_version(current_version, &manifest.version);
-    if !needs_update {
+    let target_is_newer = is_newer_version(current_version, &manifest.version);
+    if !target_is_newer && (check_only || normalized_override.is_none()) {
+        if check_only && normalized_override.is_some() {
+            return Ok(format!(
+                "pace v{current_version} is already at or ahead of v{} (run `pace update --version {}` to switch).",
+                manifest.version, manifest.version
+            ));
+        }
         return Ok(format!(
             "pace v{current_version} is already up to date (latest: v{}).",
             manifest.version
@@ -579,6 +584,18 @@ mod tests {
         )?;
         assert!(up_to_date.contains("already up to date"));
         assert_eq!(ops.byte_calls, 0);
+
+        // --check --version for the same/older version reports current status cleanly.
+        let check_pinned_same = run_update_with(
+            true,
+            Some("1.2.0"),
+            &InstallChannel::StandaloneCli,
+            "1.2.0",
+            Some("x86_64-unknown-linux-gnu"),
+            &mut ops,
+        )?;
+        assert!(check_pinned_same.contains("already at or ahead of v1.2.0"));
+        assert!(!check_pinned_same.contains("Update available"));
 
         Ok(())
     }

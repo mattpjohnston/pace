@@ -15,8 +15,8 @@ CLI_TRIPLES = (
     "x86_64-apple-darwin",
     "x86_64-pc-windows-msvc",
 )
-SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
-TAG_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+$")
+SHA256_RE = re.compile(r"\A[0-9a-fA-F]{64}\Z")
+TAG_RE = re.compile(r"\Av(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\Z")
 
 
 def validate_version_tag(version: str, tag: str) -> str:

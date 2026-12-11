@@ -316,12 +316,15 @@ const fn install_sh_mock_curl_script() -> &'static str {
     r#"#!/bin/sh
 set -eu
 out=""
+write_url=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --) shift; break ;;
-    --proto|-w) shift 2 ;;
+    --proto) shift 2 ;;
+    -w) write_url=1; shift 2 ;;
     -o) out="$2"; shift 2 ;;
     --tlsv1.2|--globoff|-fsSL|-fsSLI) shift ;;
+    https://*) break ;;
     *) printf 'unexpected curl option: %s\n' "$1" >&2; exit 3 ;;
   esac
 done
@@ -333,7 +336,11 @@ case "$1" in
   -*) printf 'positional url looks like option: %s\n' "$1" >&2; exit 3 ;;
 esac
 printf '%s\n' "$1" >> "${MOCK_CURL_LOG}"
-cp "${MOCK_ASSETS_DIR}/${1##*/}" "$out"
+if [ "$write_url" -eq 1 ]; then
+  printf '%s' "$MOCK_LATEST_URL"
+else
+  cp "${MOCK_ASSETS_DIR}/${1##*/}" "$out"
+fi
 "#
 }
 
@@ -485,6 +492,53 @@ fn install_sh_downloads_verifies_and_rejects_bad_inputs() -> Result<(), Box<dyn 
     )?;
     assert!(!run_mock_install(&env_cfg, "1.2.0")?.status.success());
     assert!(std::fs::read_to_string(env_cfg.install_dir.join("pace"))?.contains("pace 1.2.0"));
+
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn install_sh_resolves_latest_redirect_and_rejects_bad_redirects() -> Result<(), Box<dyn Error>> {
+    let Some(target) = pace_providers::update::current_cli_target_triple(
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    ) else {
+        return Ok(());
+    };
+    let env_cfg = setup_mock_install_env(target)?;
+
+    let ok_out = Command::new("sh")
+        .arg(&env_cfg.script_path)
+        .env("PATH", &env_cfg.path_env)
+        .env("PACE_INSTALL_DIR", &env_cfg.install_dir)
+        .env_remove("PACE_VERSION")
+        .env("MOCK_ASSETS_DIR", &env_cfg.assets_dir)
+        .env("MOCK_CURL_LOG", &env_cfg.curl_log)
+        .env(
+            "MOCK_LATEST_URL",
+            "https://github.com/mattpjohnston/pace/releases/tag/v1.2.0/",
+        )
+        .output()?;
+    assert!(
+        ok_out.status.success(),
+        "unset PACE_VERSION failed: {}",
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&ok_out.stdout).contains("Installed pace 1.2.0"));
+
+    let bad_redirect = Command::new("sh")
+        .arg(&env_cfg.script_path)
+        .env("PATH", &env_cfg.path_env)
+        .env("PACE_INSTALL_DIR", &env_cfg.install_dir)
+        .env_remove("PACE_VERSION")
+        .env("MOCK_ASSETS_DIR", &env_cfg.assets_dir)
+        .env("MOCK_CURL_LOG", &env_cfg.curl_log)
+        .env(
+            "MOCK_LATEST_URL",
+            "https://github.com/mattpjohnston/pace/releases/latest",
+        )
+        .output()?;
+    assert!(!bad_redirect.status.success());
 
     Ok(())
 }

@@ -43,7 +43,7 @@ if [ -n "${PACE_VERSION:-}" ]; then
     *) tag="v${tag}" ;;
   esac
 else
-  effective_url="$(curl --proto '=https' --tlsv1.2 --globoff -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest")"
+  effective_url="$(curl --proto '=https' --tlsv1.2 --globoff -fsSLI -o /dev/null -w '%{url_effective}' -- "https://github.com/${REPO}/releases/latest")"
   effective_url="${effective_url%/}"
   tag="${effective_url##*/}"
   if [ -z "$tag" ] || [ "$tag" = "latest" ]; then
