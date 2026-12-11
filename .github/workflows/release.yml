@@ -241,17 +241,32 @@ jobs:
 
       - name: Build Tauri unified desktop bundles
         working-directory: apps/desktop
+        shell: bash
         env:
           APPIMAGE_EXTRACT_AND_RUN: "1"
           NO_STRIP: "true"
-        run: cargo tauri build --target ${{ matrix.target }} --config tauri.release.conf.json --bundles ${{ matrix.bundles }}
+          PACE_UPDATER_PUBKEY: ${{ vars.PACE_UPDATER_PUBKEY }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ "${{ matrix.os }}" = "ubuntu-latest" ] || [ "${{ matrix.os }}" = "windows-latest" ]; then
+            if [ -n "${PACE_UPDATER_PUBKEY:-}" ] && [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
+              cargo tauri build --target "${{ matrix.target }}" --config tauri.release.conf.json --config tauri.updater.conf.json --bundles "${{ matrix.bundles }}"
+              exit 0
+            elif [ -n "${PACE_UPDATER_PUBKEY:-}" ] || [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
+              echo "PACE_UPDATER_PUBKEY and TAURI_SIGNING_PRIVATE_KEY must either both be set or both be empty" >&2
+              exit 1
+            fi
+          fi
+          cargo tauri build --target "${{ matrix.target }}" --config tauri.release.conf.json --bundles "${{ matrix.bundles }}"
 
       - name: Collect release installers
         shell: bash
         run: |
           mkdir -p dist-assets
           find "apps/desktop/target/${{ matrix.target }}/release/bundle" -maxdepth 2 -type f \
-            \( -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' -o -name '*.dmg' -o -name '*.exe' -o -name '*.msi' \) \
+            \( -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' -o -name '*.AppImage.sig' -o -name '*.dmg' -o -name '*.exe' -o -name '*-setup.exe.sig' -o -name '*.msi' \) \
             -exec cp {} dist-assets/ \;
           test -n "$(ls -A dist-assets)"
           ls -lh dist-assets/
@@ -306,7 +321,9 @@ jobs:
             --version "${TAG#v}" \
             --tag "$TAG" \
             --checksums SHA256SUMS.txt \
-            --manifest-out release-manifest.json
+            --manifest-out release-manifest.json \
+            --assets-dir . \
+            --updater-manifest-out latest.json
           ls -la
           cat SHA256SUMS.txt
           if gh release view "$TAG" >/dev/null 2>&1; then

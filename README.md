@@ -87,6 +87,17 @@ pace update
 
 When `pace` is owned by Cargo, Homebrew, `.rpm`, `.deb`, `.dmg`, or Windows installers, `pace update` leaves the files untouched and prints the matching upgrade command or release link. `pace doctor`, the tray menu, and the desktop Inspector surface neutral update notices on a 24-hour cache (`pace status` stays offline). Set `PACE_NO_UPDATE_CHECK=1` to disable update checks.
 
+On **Windows NSIS** and **Linux AppImage** desktop installs, releases signed with Tauri's updater key enable an explicit **"Install vX.Y.Z & Restart"** tray item and **"Install & Restart"** Inspector action that verify `latest.json` signatures inside the Rust backend before applying the update (macOS `.dmg`, `.deb`, `.rpm`, Windows `.msi`, and Homebrew Cask remain owned by their installer/package manager). Releases built without `PACE_UPDATER_PUBKEY` / `TAURI_SIGNING_PRIVATE_KEY` default cleanly to neutral update links.
+
+To enable signed in-app desktop updates on future GitHub releases:
+
+```sh
+cargo tauri signer generate -w ~/.tauri/pace-updater.key
+# Store ~/.tauri/pace-updater.key as GitHub Actions secret TAURI_SIGNING_PRIVATE_KEY
+# (and TAURI_SIGNING_PRIVATE_KEY_PASSWORD if passphrase-protected), and store the
+# printed public key string as GitHub Actions repository variable PACE_UPDATER_PUBKEY.
+```
+
 ## Why `pace`
 
 - **At-a-glance pacing:** Uses Stephen Few bullet graphs to mark elapsed window time with a vertical pace tick (`│`), showing immediately whether current burn stays on pace or will exhaust before reset (`out in ~46m`). Missing reset timestamps report `PaceStatus::Unknown` rather than guessing.

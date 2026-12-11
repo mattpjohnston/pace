@@ -142,6 +142,7 @@ describe("App progressive disclosure", () => {
       release_url: "https://github.com/mattpjohnston/pace/releases/tag/v1.2.0",
       channel_hint: "Run `pace update`",
       restart_required: false,
+      in_app_update_ready: false,
     });
 
     render(() => <App />);
@@ -178,6 +179,7 @@ describe("App progressive disclosure", () => {
       channel_hint:
         "Download the latest .rpm from https://github.com/mattpjohnston/pace/releases/tag/v1.2.0",
       restart_required: true,
+      in_app_update_ready: false,
     });
     expect(screen.queryByText(/Updated on disk/)).toBeNull();
 
@@ -192,6 +194,7 @@ describe("App progressive disclosure", () => {
       release_url: "https://github.com/mattpjohnston/pace/releases/tag/v1.2.0",
       channel_hint: "Run `pace update`",
       restart_required: false,
+      in_app_update_ready: false,
     });
     await waitFor(() => {
       expect(screen.getByText("v1.1.0 → v1.2.0 · Run `pace update`")).toBeTruthy();
@@ -200,6 +203,49 @@ describe("App progressive disclosure", () => {
     pushUpdate?.(null);
     await waitFor(() => {
       expect(screen.queryByText(/v1\.1\.0 → v1\.2\.0/)).toBeNull();
+    });
+  });
+
+  test("renders Install & Restart button only in Inspector when in-app updater is ready", async () => {
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(bridge.PREVIEW_SNAPSHOT);
+    vi.spyOn(bridge, "fetchUpdateNotice").mockResolvedValue({
+      current_version: "1.1.0",
+      latest_version: "1.2.0",
+      release_url: "https://github.com/mattpjohnston/pace/releases/tag/v1.2.0",
+      channel_hint: "Signed update v1.2.0 ready to install",
+      restart_required: false,
+      in_app_update_ready: true,
+    });
+    let rejectInstall: ((reason?: unknown) => void) | undefined;
+    const installSpy = vi.spyOn(bridge, "installInAppUpdate").mockImplementation(
+      () =>
+        new Promise<string>((_resolve, reject) => {
+          rejectInstall = reject;
+        }),
+    );
+
+    render(() => <App />);
+    await waitFor(() => {
+      expect(screen.getByText("Claude Pro")).toBeTruthy();
+    });
+
+    expect(screen.queryByRole("button", { name: "Install & Restart" })).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Inspector" }));
+    const installButton = await screen.findByRole("button", { name: "Install & Restart" });
+    fireEvent.click(installButton);
+
+    await waitFor(() => {
+      const pendingButton = screen.getByRole("button", { name: "Installing…" });
+      expect((pendingButton as HTMLButtonElement).disabled).toBe(true);
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Installing…" }));
+    expect(installSpy).toHaveBeenCalledTimes(1);
+
+    rejectInstall?.(new Error("signature mismatch"));
+    await waitFor(() => {
+      expect(screen.getByText("signature mismatch")).toBeTruthy();
+      expect(screen.getByRole("button", { name: "Install & Restart" })).toBeTruthy();
     });
   });
 });

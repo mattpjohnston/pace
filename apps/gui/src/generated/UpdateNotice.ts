@@ -3,4 +3,4 @@
 /**
  * Non-intrusive update availability status surfaced in Layer 2 UI, tray menu, and `pace doctor`.
  */
-export type UpdateNotice = { current_version: string, latest_version: string, release_url: string, channel_hint: string, restart_required: boolean, };
+export type UpdateNotice = { current_version: string, latest_version: string, release_url: string, channel_hint: string, restart_required: boolean, in_app_update_ready: boolean, };

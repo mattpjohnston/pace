@@ -137,6 +137,18 @@ pub struct UpdateNotice {
     pub release_url: String,
     pub channel_hint: String,
     pub restart_required: bool,
+    #[serde(default)]
+    pub in_app_update_ready: bool,
+}
+
+/// Pure input snapshot governing whether desktop in-app updates may run.
+#[derive(Debug, Clone)]
+pub struct InAppUpdaterPolicyInput<'a> {
+    pub channel: &'a InstallChannel,
+    pub exe_path: &'a Path,
+    pub writable_target: bool,
+    pub pubkey_configured: bool,
+    pub macos_signed_updater_enabled: bool,
 }
 
 /// Result of a cached update check including whether a remote check succeeded or hit valid cache.
@@ -301,6 +313,74 @@ pub fn classify_install_channel(input: &InstallProbeInput<'_>) -> InstallChannel
     }
 
     InstallChannel::StandaloneCli
+}
+
+/// Returns `true` when `path` appears to run under macOS Gatekeeper App Translocation.
+#[must_use]
+pub fn is_macos_app_translocated(path: &Path) -> bool {
+    normalized_lower(path).contains("/apptranslocation/")
+}
+
+/// Returns `true` when a non-placeholder Minisign public key string is configured for updates.
+#[must_use]
+pub fn has_configured_updater_pubkey(pubkey: &str) -> bool {
+    let trimmed = pubkey.trim();
+    trimmed.len() >= 32
+        && !trimmed.chars().any(char::is_whitespace)
+        && !trimmed.starts_with("REPLACE_")
+}
+
+/// Returns `true` strictly when the active install owns itself in-app and has valid signing config.
+#[must_use]
+pub fn can_self_update_in_app(input: &InAppUpdaterPolicyInput<'_>) -> bool {
+    if !input.pubkey_configured || !input.writable_target {
+        return false;
+    }
+    match input.channel {
+        InstallChannel::WindowsDesktopBundle { msi: false } | InstallChannel::LinuxAppImage => true,
+        InstallChannel::MacOsAppBundle {
+            homebrew_cask: false,
+        } => input.macos_signed_updater_enabled && !is_macos_app_translocated(input.exe_path),
+        InstallChannel::StandaloneCli
+        | InstallChannel::CargoInstall
+        | InstallChannel::HomebrewFormula
+        | InstallChannel::MacOsAppBundle {
+            homebrew_cask: true,
+        }
+        | InstallChannel::LinuxSystemPackage { .. }
+        | InstallChannel::WindowsDesktopBundle { msi: true } => false,
+    }
+}
+
+/// Probes whether the current channel's target binary location is user-writable for in-app updates.
+#[must_use]
+pub fn is_current_in_app_target_writable(channel: &InstallChannel) -> bool {
+    match channel {
+        InstallChannel::LinuxAppImage => {
+            let Some(appimage_path) = std::env::var_os("APPIMAGE").map(PathBuf::from) else {
+                return false;
+            };
+            appimage_path.is_file()
+                && appimage_path
+                    .parent()
+                    .is_some_and(|dir| NamedTempFile::new_in(dir).is_ok())
+        }
+        InstallChannel::WindowsDesktopBundle { msi: false }
+        | InstallChannel::MacOsAppBundle {
+            homebrew_cask: false,
+        } => std::env::current_exe().is_ok_and(|exe| {
+            exe.parent()
+                .is_some_and(|dir| NamedTempFile::new_in(dir).is_ok())
+        }),
+        InstallChannel::StandaloneCli
+        | InstallChannel::CargoInstall
+        | InstallChannel::HomebrewFormula
+        | InstallChannel::MacOsAppBundle {
+            homebrew_cask: true,
+        }
+        | InstallChannel::LinuxSystemPackage { .. }
+        | InstallChannel::WindowsDesktopBundle { msi: true } => false,
+    }
 }
 
 /// Returns human-readable upgrade instructions for the detected [`InstallChannel`].
@@ -754,6 +834,7 @@ fn make_update_notice(
         release_url: release_url.to_owned(),
         channel_hint: upgrade_guidance(channel, release_url),
         restart_required: false,
+        in_app_update_ready: false,
     })
 }
 
@@ -1684,5 +1765,127 @@ mod tests {
             Some("1.2.0")
         );
         Ok(())
+    }
+
+    #[test]
+    fn in_app_updater_policy_gates_channels_keys_writability_and_translocation() {
+        let valid_key = "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3";
+        assert!(has_configured_updater_pubkey(valid_key));
+        assert!(!has_configured_updater_pubkey(""));
+        assert!(!has_configured_updater_pubkey("   "));
+        assert!(!has_configured_updater_pubkey("short"));
+        assert!(!has_configured_updater_pubkey(
+            "REPLACE_WITH_PUBKEY_STRING_123456"
+        ));
+        assert!(!has_configured_updater_pubkey(
+            "RWQf6LRCGA9i53ml YecO4IzT51TGPpvWuc"
+        ));
+
+        assert!(is_macos_app_translocated(Path::new(
+            "/private/var/folders/xx/yy/T/AppTranslocation/UUID/d/pace.app/Contents/MacOS/pace-desktop"
+        )));
+        assert!(!is_macos_app_translocated(Path::new(
+            "/Applications/pace.app/Contents/MacOS/pace-desktop"
+        )));
+
+        let normal_exe = Path::new("/Users/u/AppData/Local/pace/pace-desktop.exe");
+        assert!(can_self_update_in_app(&InAppUpdaterPolicyInput {
+            channel: &InstallChannel::WindowsDesktopBundle { msi: false },
+            exe_path: normal_exe,
+            writable_target: true,
+            pubkey_configured: true,
+            macos_signed_updater_enabled: false,
+        }));
+        assert!(!can_self_update_in_app(&InAppUpdaterPolicyInput {
+            channel: &InstallChannel::WindowsDesktopBundle { msi: false },
+            exe_path: normal_exe,
+            writable_target: true,
+            pubkey_configured: false,
+            macos_signed_updater_enabled: false,
+        }));
+        assert!(!can_self_update_in_app(&InAppUpdaterPolicyInput {
+            channel: &InstallChannel::WindowsDesktopBundle { msi: false },
+            exe_path: normal_exe,
+            writable_target: false,
+            pubkey_configured: true,
+            macos_signed_updater_enabled: false,
+        }));
+
+        assert!(can_self_update_in_app(&InAppUpdaterPolicyInput {
+            channel: &InstallChannel::LinuxAppImage,
+            exe_path: Path::new("/tmp/.mount_pace/usr/bin/pace-desktop"),
+            writable_target: true,
+            pubkey_configured: true,
+            macos_signed_updater_enabled: false,
+        }));
+        assert!(!can_self_update_in_app(&InAppUpdaterPolicyInput {
+            channel: &InstallChannel::LinuxAppImage,
+            exe_path: Path::new("/tmp/.mount_pace/usr/bin/pace-desktop"),
+            writable_target: false,
+            pubkey_configured: true,
+            macos_signed_updater_enabled: false,
+        }));
+    }
+
+    #[test]
+    fn in_app_updater_policy_blocks_managed_and_translocated_channels() {
+        let normal_exe = Path::new("/Users/u/AppData/Local/pace/pace-desktop.exe");
+        for blocked in [
+            InstallChannel::WindowsDesktopBundle { msi: true },
+            InstallChannel::LinuxSystemPackage {
+                manager: LinuxPkgManager::Rpm,
+            },
+            InstallChannel::LinuxSystemPackage {
+                manager: LinuxPkgManager::Deb,
+            },
+            InstallChannel::MacOsAppBundle {
+                homebrew_cask: true,
+            },
+            InstallChannel::StandaloneCli,
+            InstallChannel::CargoInstall,
+            InstallChannel::HomebrewFormula,
+        ] {
+            assert!(
+                !can_self_update_in_app(&InAppUpdaterPolicyInput {
+                    channel: &blocked,
+                    exe_path: normal_exe,
+                    writable_target: true,
+                    pubkey_configured: true,
+                    macos_signed_updater_enabled: true,
+                }),
+                "expected channel {blocked:?} to never self-update in-app"
+            );
+        }
+
+        // Direct macOS bundle stays off until Issue #1 signing is enabled, and rejects translocation.
+        assert!(!can_self_update_in_app(&InAppUpdaterPolicyInput {
+            channel: &InstallChannel::MacOsAppBundle {
+                homebrew_cask: false,
+            },
+            exe_path: Path::new("/Applications/pace.app/Contents/MacOS/pace-desktop"),
+            writable_target: true,
+            pubkey_configured: true,
+            macos_signed_updater_enabled: false,
+        }));
+        assert!(can_self_update_in_app(&InAppUpdaterPolicyInput {
+            channel: &InstallChannel::MacOsAppBundle {
+                homebrew_cask: false,
+            },
+            exe_path: Path::new("/Applications/pace.app/Contents/MacOS/pace-desktop"),
+            writable_target: true,
+            pubkey_configured: true,
+            macos_signed_updater_enabled: true,
+        }));
+        assert!(!can_self_update_in_app(&InAppUpdaterPolicyInput {
+            channel: &InstallChannel::MacOsAppBundle {
+                homebrew_cask: false,
+            },
+            exe_path: Path::new(
+                "/private/var/folders/x/T/AppTranslocation/ABC/d/pace.app/Contents/MacOS/pace-desktop"
+            ),
+            writable_target: true,
+            pubkey_configured: true,
+            macos_signed_updater_enabled: true,
+        }));
     }
 }

@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import json
-import re
 from pathlib import Path
+import re
+from urllib.parse import quote
 
 REPO_URL = "https://github.com/mattpjohnston/pace"
 CLI_TRIPLES = (
@@ -40,7 +42,7 @@ def parse_checksums(path: Path) -> dict[str, str]:
         digest, name = parts[0].lower(), parts[1].lstrip("*")
         if not SHA256_RE.match(digest):
             raise ValueError(f"{path}:{line_no}: invalid SHA-256 hex digest {digest!r}")
-        if name in {"SHA256SUMS.txt", "release-manifest.json"}:
+        if name in {"SHA256SUMS.txt", "release-manifest.json", "latest.json"}:
             continue
         if name in entries:
             raise ValueError(f"{path}:{line_no}: duplicate checksum entry for {name!r}")
@@ -175,14 +177,84 @@ end
 '''
 
 
+def infer_updater_platform(sig_name: str, *, include_macos: bool = False) -> str | None:
+    lower = sig_name.lower()
+    if lower.endswith(".appimage.sig"):
+        if "aarch64" in lower or "arm64" in lower:
+            return None
+        return "linux-x86_64-appimage"
+    if lower.endswith("-setup.exe.sig"):
+        if "aarch64" in lower or "arm64" in lower:
+            return None
+        return "windows-x86_64-nsis"
+    if include_macos and lower.endswith(".app.tar.gz.sig"):
+        if "aarch64" in lower or "arm64" in lower:
+            return "darwin-aarch64-app"
+        if "x86_64" in lower or "x64" in lower:
+            return "darwin-x86_64-app"
+        raise ValueError(f"cannot determine macOS arch for updater artifact {sig_name!r}")
+    return None
+
+
+def build_tauri_updater_manifest(
+    version: str,
+    tag: str,
+    assets_dir: Path,
+    *,
+    pub_date: str | None = None,
+    include_macos: bool = False,
+) -> dict[str, object] | None:
+    clean_version = validate_version_tag(version, tag)
+    if not assets_dir.is_dir():
+        raise ValueError(f"updater assets directory does not exist: {assets_dir}")
+
+    platforms: dict[str, dict[str, str]] = {}
+    for sig_path in sorted(assets_dir.iterdir()):
+        if not sig_path.is_file() or not sig_path.name.endswith(".sig"):
+            continue
+        platform = infer_updater_platform(sig_path.name, include_macos=include_macos)
+        if platform is None:
+            continue
+        asset_name = sig_path.name[:-4]
+        asset_path = assets_dir / asset_name
+        if not asset_path.is_file():
+            raise ValueError(f"missing updater asset {asset_name!r} for signature {sig_path.name!r}")
+        signature = sig_path.read_text(encoding="utf-8").strip()
+        if not signature:
+            raise ValueError(f"empty updater signature file {sig_path.name!r}")
+        if platform in platforms:
+            raise ValueError(f"duplicate updater artifact for platform {platform!r}")
+        platforms[platform] = {
+            "signature": signature,
+            "url": f"{REPO_URL}/releases/download/{tag}/{quote(asset_name, safe='-._~')}",
+        }
+
+    if not platforms:
+        return None
+
+    resolved_pub_date = pub_date or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return {
+        "version": clean_version,
+        "notes": f"See GitHub Release notes for {tag}",
+        "pub_date": resolved_pub_date,
+        "platforms": platforms,
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", required=True, help="Release version (e.g. 1.1.0)")
     parser.add_argument("--tag", required=True, help="Release git tag (e.g. v1.1.0)")
     parser.add_argument("--checksums", required=True, type=Path, help="Path to SHA256SUMS.txt")
     parser.add_argument("--manifest-out", type=Path, help="Output path for release-manifest.json")
+    parser.add_argument("--assets-dir", type=Path, help="Directory holding downloaded release assets and .sig files")
+    parser.add_argument("--updater-manifest-out", type=Path, help="Output path for Tauri updater latest.json")
+    parser.add_argument("--pub-date", help="Optional RFC 3339 pub_date override for latest.json")
     parser.add_argument("--tap-out-dir", type=Path, help="Directory for Formula/pace.rb and Casks/pace.rb")
     args = parser.parse_args()
+
+    if args.updater_manifest_out is not None and args.assets_dir is None:
+        parser.error("--updater-manifest-out requires --assets-dir")
 
     checksums = parse_checksums(args.checksums)
 
@@ -190,6 +262,17 @@ def main() -> None:
         manifest = build_release_manifest(args.version, args.tag, checksums)
         args.manifest_out.parent.mkdir(parents=True, exist_ok=True)
         args.manifest_out.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+    if args.updater_manifest_out is not None:
+        updater_manifest = build_tauri_updater_manifest(
+            args.version,
+            args.tag,
+            args.assets_dir,
+            pub_date=args.pub_date,
+        )
+        if updater_manifest is not None:
+            args.updater_manifest_out.parent.mkdir(parents=True, exist_ok=True)
+            args.updater_manifest_out.write_text(json.dumps(updater_manifest, indent=2) + "\n", encoding="utf-8")
 
     if args.tap_out_dir is not None:
         formula_path = args.tap_out_dir / "Formula" / "pace.rb"

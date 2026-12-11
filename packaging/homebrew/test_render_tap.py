@@ -128,6 +128,89 @@ class RenderTapTests(unittest.TestCase):
         with self.assertRaises(KeyError):
             render_tap.render_cask_ruby("1.2.0", "v1.2.0", missing)
 
+    def test_build_tauri_updater_manifest_scopes_to_signed_nsis_and_appimage(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            assets = Path(tmp)
+            for name in (
+                "pace_1.2.0_amd64.AppImage",
+                "pace_1.2.0_x64-setup.exe",
+                "pace_1.2.0_x64_en-US.msi",
+                "pace_1.2.0_amd64.deb",
+                "pace-1.2.0-1.x86_64.rpm",
+                "pace_1.2.0_aarch64.dmg",
+                "pace_1.2.0_aarch64.app.tar.gz",
+            ):
+                (assets / name).write_bytes(b"payload")
+
+            (assets / "pace_1.2.0_amd64.AppImage.sig").write_text("appimage-sig\n", encoding="utf-8")
+            (assets / "pace_1.2.0_x64-setup.exe.sig").write_text("nsis-sig\n", encoding="utf-8")
+            (assets / "pace_1.2.0_x64_en-US.msi.sig").write_text("msi-sig\n", encoding="utf-8")
+            (assets / "pace_1.2.0_amd64.deb.sig").write_text("deb-sig\n", encoding="utf-8")
+            (assets / "pace-1.2.0-1.x86_64.rpm.sig").write_text("rpm-sig\n", encoding="utf-8")
+            (assets / "pace_1.2.0_aarch64.dmg.sig").write_text("dmg-sig\n", encoding="utf-8")
+            (assets / "pace_1.2.0_aarch64.app.tar.gz.sig").write_text("macos-sig\n", encoding="utf-8")
+
+            manifest = render_tap.build_tauri_updater_manifest(
+                "1.2.0",
+                "v1.2.0",
+                assets,
+                pub_date="2026-12-11T00:00:00Z",
+            )
+            self.assertIsNotNone(manifest)
+            assert manifest is not None
+            self.assertEqual(manifest["version"], "1.2.0")
+            self.assertEqual(manifest["pub_date"], "2026-12-11T00:00:00Z")
+            self.assertEqual(
+                set(manifest["platforms"]),  # type: ignore[arg-type]
+                {"linux-x86_64-appimage", "windows-x86_64-nsis"},
+            )
+            self.assertEqual(
+                manifest["platforms"]["linux-x86_64-appimage"],  # type: ignore[index]
+                {
+                    "signature": "appimage-sig",
+                    "url": "https://github.com/mattpjohnston/pace/releases/download/v1.2.0/pace_1.2.0_amd64.AppImage",
+                },
+            )
+            self.assertEqual(
+                manifest["platforms"]["windows-x86_64-nsis"],  # type: ignore[index]
+                {
+                    "signature": "nsis-sig",
+                    "url": "https://github.com/mattpjohnston/pace/releases/download/v1.2.0/pace_1.2.0_x64-setup.exe",
+                },
+            )
+
+            macos_manifest = render_tap.build_tauri_updater_manifest(
+                "1.2.0",
+                "v1.2.0",
+                assets,
+                pub_date="2026-12-11T00:00:00Z",
+                include_macos=True,
+            )
+            assert macos_manifest is not None
+            self.assertIn("darwin-aarch64-app", macos_manifest["platforms"])  # type: ignore[operator]
+
+    def test_build_tauri_updater_manifest_rejects_empty_or_missing_and_skips_latest_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            assets = Path(tmp)
+            checksums_file = assets / "SHA256SUMS.txt"
+            checksums_file.write_text(
+                f"{SAMPLE_CHECKSUMS}\n{'9' * 64}  latest.json\n",
+                encoding="utf-8",
+            )
+            checksums = render_tap.parse_checksums(checksums_file)
+            self.assertNotIn("latest.json", checksums)
+
+            self.assertIsNone(render_tap.build_tauri_updater_manifest("1.2.0", "v1.2.0", assets))
+
+            (assets / "pace_1.2.0_amd64.AppImage.sig").write_text("sig", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                render_tap.build_tauri_updater_manifest("1.2.0", "v1.2.0", assets)
+
+            (assets / "pace_1.2.0_amd64.AppImage").write_bytes(b"payload")
+            (assets / "pace_1.2.0_amd64.AppImage.sig").write_text("   \n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                render_tap.build_tauri_updater_manifest("1.2.0", "v1.2.0", assets)
+
 
 if __name__ == "__main__":
     unittest.main()

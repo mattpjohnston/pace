@@ -206,6 +206,13 @@ export async function fetchUpdateNotice(): Promise<UpdateNotice | null> {
   return null;
 }
 
+export async function installInAppUpdate(): Promise<string> {
+  if (isTauriRuntime()) {
+    return invoke<string>("install_in_app_update");
+  }
+  throw new Error("In-app updates require the pace desktop runtime");
+}
+
 export async function hidePopoverWindow(): Promise<void> {
   if (isTauriRuntime()) {
     await invoke("hide_popover");

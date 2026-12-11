@@ -1,5 +1,6 @@
-import { For, Show } from "solid-js";
+import { createEffect, createSignal, For, Show } from "solid-js";
 import type { DashboardSnapshot, UpdateNotice } from "../generated";
+import { installInAppUpdate } from "../lib/bridge";
 import { BulletBar } from "./BulletBar";
 import { Sparkline } from "./Sparkline";
 
@@ -10,6 +11,33 @@ export interface InspectorViewProps {
 }
 
 export function InspectorView(props: InspectorViewProps) {
+  const [installingUpdate, setInstallingUpdate] = createSignal(false);
+  const [updateInstallError, setUpdateInstallError] = createSignal<string | null>(null);
+
+  createEffect(() => {
+    const notice = props.updateNotice;
+    if (!notice || notice.restart_required || !notice.in_app_update_ready) {
+      setUpdateInstallError(null);
+    }
+  });
+
+  const handleInstallUpdate = async (): Promise<void> => {
+    if (installingUpdate()) {
+      return;
+    }
+    setInstallingUpdate(true);
+    setUpdateInstallError(null);
+    try {
+      await installInAppUpdate();
+    } catch (error) {
+      const raw = error instanceof Error ? error.message : String(error);
+      const trimmed = raw.trim();
+      setUpdateInstallError(trimmed || "Failed to install update");
+    } finally {
+      setInstallingUpdate(false);
+    }
+  };
+
   return (
     <div class="flex flex-col gap-3">
       <div class="flex max-h-[348px] flex-col gap-3 overflow-y-auto pr-0.5">
@@ -83,9 +111,37 @@ export function InspectorView(props: InspectorViewProps) {
             class="border-t pt-2 text-[11px] break-words [overflow-wrap:anywhere]"
             style={{ "border-color": "var(--rule)", color: "var(--muted)" }}
           >
-            {notice().restart_required
-              ? "Updated on disk · Restart pace from tray"
-              : `v${notice().current_version} → v${notice().latest_version} · ${notice().channel_hint}`}
+            <div class="flex items-center justify-between gap-2">
+              <span>
+                {notice().restart_required
+                  ? "Updated on disk · Restart pace from tray"
+                  : `v${notice().current_version} → v${notice().latest_version} · ${notice().channel_hint}`}
+              </span>
+              <Show when={!notice().restart_required && notice().in_app_update_ready}>
+                <button
+                  type="button"
+                  disabled={installingUpdate()}
+                  onClick={() => {
+                    void handleInstallUpdate();
+                  }}
+                  class="shrink-0 cursor-pointer border px-2 py-0.5 text-[10px] font-medium tracking-wider uppercase transition-opacity disabled:cursor-default disabled:opacity-60"
+                  style={{
+                    "border-color": "var(--rule)",
+                    color: "var(--ink)",
+                    "background-color": "var(--surface-subtle)",
+                  }}
+                >
+                  {installingUpdate() ? "Installing…" : "Install & Restart"}
+                </button>
+              </Show>
+            </div>
+            <Show when={updateInstallError()}>
+              {(error) => (
+                <div class="mt-1 text-[10px]" style={{ color: "var(--muted)" }}>
+                  {error()}
+                </div>
+              )}
+            </Show>
           </div>
         )}
       </Show>
