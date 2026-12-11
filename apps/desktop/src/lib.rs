@@ -1024,6 +1024,7 @@ mod tests {
         WindowDuration, WindowKind, build_dashboard, make_quota_window,
     };
     use std::time::{Duration, Instant};
+    use tauri_plugin_updater::UpdaterExt as _;
 
     #[test]
     fn tray_text_surfaces_degraded_count_alongside_bottleneck() {
