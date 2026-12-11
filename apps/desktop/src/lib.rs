@@ -796,16 +796,17 @@ fn should_check_remote(last_attempt: Option<Instant>, now: Instant, cooldown: Du
     last_attempt.is_none_or(|t| now.saturating_duration_since(t) >= cooldown)
 }
 
-fn compute_update_notice_with<F>(
+fn compute_update_notice_with<F, E>(
     last_remote: &mut Option<UpdateNotice>,
     check_remote: bool,
     linux_exe_deleted: bool,
     channel: &InstallChannel,
-    in_app_eligible: bool,
+    in_app_eligible: E,
     remote_checker: F,
 ) -> (Option<UpdateNotice>, Option<bool>)
 where
     F: FnOnce() -> UpdateCheckOutcome,
+    E: FnOnce() -> bool,
 {
     if linux_exe_deleted {
         let current = env!("CARGO_PKG_VERSION").to_owned();
@@ -829,7 +830,7 @@ where
         let outcome = remote_checker();
         if outcome.checked_ok || outcome.notice.is_some() {
             *last_remote = outcome.notice.map(|mut n| {
-                n.in_app_update_ready = in_app_eligible;
+                n.in_app_update_ready = in_app_eligible();
                 n
             });
         }
@@ -838,11 +839,14 @@ where
     (last_remote.clone(), None)
 }
 
-fn compute_update_notice(
+fn compute_update_notice<E>(
     last_remote: &mut Option<UpdateNotice>,
     check_remote: bool,
-    in_app_eligible: bool,
-) -> (Option<UpdateNotice>, Option<bool>) {
+    in_app_eligible: E,
+) -> (Option<UpdateNotice>, Option<bool>)
+where
+    E: FnOnce() -> bool,
+{
     compute_update_notice_with(
         last_remote,
         check_remote,
@@ -864,7 +868,9 @@ fn spawn_update_poller(app: tauri::AppHandle) {
                 should_check_remote(last_remote_check, Instant::now(), remote_cooldown);
             let (poll_gen, mut last_remote) = app.state::<UpdateState>().snapshot_for_poll();
             let (notice, checked_ok) =
-                compute_update_notice(&mut last_remote, check_remote, in_app_update_eligible(&app));
+                compute_update_notice(&mut last_remote, check_remote, || {
+                    in_app_update_eligible(&app)
+                });
             if let Some(ok) = checked_ok {
                 last_remote_check = Some(Instant::now());
                 remote_cooldown = Duration::from_secs(if ok {
@@ -1213,7 +1219,7 @@ mod tests {
             true,
             false,
             &InstallChannel::StandaloneCli,
-            false,
+            || false,
             || UpdateCheckOutcome {
                 notice: None,
                 checked_ok: false,
@@ -1233,13 +1239,17 @@ mod tests {
         let channel = InstallChannel::LinuxSystemPackage {
             manager: pace_providers::update::LinuxPkgManager::Rpm,
         };
-        let succeeded =
-            compute_update_notice_with(&mut last_remote, true, false, &channel, false, || {
-                UpdateCheckOutcome {
-                    notice: Some(remote_notice),
-                    checked_ok: true,
-                }
-            });
+        let succeeded = compute_update_notice_with(
+            &mut last_remote,
+            true,
+            false,
+            &channel,
+            || false,
+            || UpdateCheckOutcome {
+                notice: Some(remote_notice),
+                checked_ok: true,
+            },
+        );
         assert_eq!(succeeded.1, Some(true));
         assert_eq!(
             succeeded.0.as_ref().map(|n| n.latest_version.as_str()),
@@ -1250,13 +1260,17 @@ mod tests {
             Some(false)
         );
 
-        let deleted_notice =
-            compute_update_notice_with(&mut last_remote, false, true, &channel, true, || {
-                UpdateCheckOutcome {
-                    notice: None,
-                    checked_ok: true,
-                }
-            });
+        let deleted_notice = compute_update_notice_with(
+            &mut last_remote,
+            false,
+            true,
+            &channel,
+            || true,
+            || UpdateCheckOutcome {
+                notice: None,
+                checked_ok: true,
+            },
+        );
         assert_eq!(deleted_notice.1, None);
         assert_eq!(
             deleted_notice.0.as_ref().map(|n| n.restart_required),
@@ -1292,19 +1306,53 @@ mod tests {
             restart_required: false,
             in_app_update_ready: false,
         });
+        let eligibility_probes = std::cell::Cell::new(0_u32);
+        let bump_probe = || {
+            eligibility_probes.set(eligibility_probes.get() + 1);
+            true
+        };
+
+        let cached_tick = compute_update_notice_with(
+            &mut last_remote,
+            false,
+            false,
+            &InstallChannel::WindowsDesktopBundle { msi: false },
+            bump_probe,
+            || UpdateCheckOutcome {
+                notice: None,
+                checked_ok: false,
+            },
+        );
+        assert_eq!(cached_tick.1, None);
+        assert_eq!(eligibility_probes.get(), 0);
+
+        let deleted_tick = compute_update_notice_with(
+            &mut last_remote,
+            true,
+            true,
+            &InstallChannel::WindowsDesktopBundle { msi: false },
+            bump_probe,
+            || UpdateCheckOutcome {
+                notice: None,
+                checked_ok: false,
+            },
+        );
+        assert_eq!(deleted_tick.1, None);
+        assert_eq!(eligibility_probes.get(), 0);
 
         let transient_fail = compute_update_notice_with(
             &mut last_remote,
             true,
             false,
             &InstallChannel::WindowsDesktopBundle { msi: false },
-            true,
+            bump_probe,
             || UpdateCheckOutcome {
                 notice: None,
                 checked_ok: false,
             },
         );
         assert_eq!(transient_fail.1, Some(false));
+        assert_eq!(eligibility_probes.get(), 0);
         assert_eq!(
             transient_fail.0.as_ref().map(|n| n.latest_version.as_str()),
             Some("1.2.0")
@@ -1315,7 +1363,7 @@ mod tests {
             true,
             false,
             &InstallChannel::WindowsDesktopBundle { msi: false },
-            true,
+            bump_probe,
             || UpdateCheckOutcome {
                 notice: Some(UpdateNotice {
                     current_version: "1.1.0".to_owned(),
@@ -1329,6 +1377,7 @@ mod tests {
                 checked_ok: true,
             },
         );
+        assert_eq!(eligibility_probes.get(), 1);
         assert_eq!(
             eligible_update.0.as_ref().map(|n| n.in_app_update_ready),
             Some(true)
@@ -1339,12 +1388,13 @@ mod tests {
             true,
             false,
             &InstallChannel::WindowsDesktopBundle { msi: false },
-            true,
+            bump_probe,
             || UpdateCheckOutcome {
                 notice: None,
                 checked_ok: true,
             },
         );
+        assert_eq!(eligibility_probes.get(), 1);
         assert_eq!(now_current.1, Some(true));
         assert!(now_current.0.is_none());
         assert!(last_remote.is_none());
@@ -1653,7 +1703,7 @@ mod tests {
             true,
             false,
             &InstallChannel::LinuxAppImage,
-            true,
+            || true,
             || UpdateCheckOutcome {
                 notice: Some(notice.clone()),
                 checked_ok: true,
@@ -1673,7 +1723,7 @@ mod tests {
             false,
             false,
             &InstallChannel::LinuxAppImage,
-            true,
+            || true,
             || UpdateCheckOutcome {
                 notice: Some(notice.clone()),
                 checked_ok: true,
@@ -1694,7 +1744,7 @@ mod tests {
             false,
             false,
             &InstallChannel::LinuxAppImage,
-            true,
+            || true,
             || UpdateCheckOutcome {
                 notice: None,
                 checked_ok: false,
