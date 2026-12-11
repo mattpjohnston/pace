@@ -16,8 +16,22 @@ export function InspectorView(props: InspectorViewProps) {
   const [localStatus, setLocalStatus] = createSignal<string | null>(null);
 
   const isInstalling = () => localInstalling() || (props.updateInstallState?.installing ?? false);
-  const installStatusMessage = () =>
-    isInstalling() ? null : (localStatus() ?? props.updateInstallState?.message ?? null);
+  const installStatusMessage = () => {
+    if (props.updateNotice?.restart_required) {
+      return null;
+    }
+    if (localInstalling() && !props.updateInstallState?.message) {
+      return null;
+    }
+    return localStatus() ?? props.updateInstallState?.message ?? null;
+  };
+
+  createEffect(() => {
+    const backend = props.updateInstallState;
+    if (backend && (backend.installing || backend.message !== null)) {
+      setLocalStatus(null);
+    }
+  });
 
   createEffect(() => {
     const notice = props.updateNotice;

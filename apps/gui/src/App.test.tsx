@@ -316,7 +316,7 @@ describe("App progressive disclosure", () => {
       expect(screen.getByRole("button", { name: "Install & Restart" })).toBeTruthy();
     });
 
-    // Clear backend message, trigger local error, then transition update notice -> error clears.
+    // Clear backend message, trigger local error, then have tray overwrite it while STILL mounted.
     pushInstallState?.({ installing: false, message: null });
     fireEvent.click(screen.getByRole("button", { name: "Install & Restart" }));
     await waitFor(() => {
@@ -324,6 +324,26 @@ describe("App progressive disclosure", () => {
       expect(screen.getByText("stale local error")).toBeTruthy();
     });
 
+    pushInstallState?.({ installing: true, message: null });
+    await waitFor(() => {
+      expect(screen.queryByText("stale local error")).toBeNull();
+    });
+    pushInstallState?.({ installing: false, message: "tray error B" });
+    await waitFor(() => {
+      expect(screen.getByText("tray error B")).toBeTruthy();
+      expect(screen.queryByText("stale local error")).toBeNull();
+    });
+
+    // Restarting state renders status message even while `installing: true`.
+    pushInstallState?.({ installing: true, message: "Installed v1.2.0; restarting…" });
+    await waitFor(() => {
+      const pendingButton = screen.getByRole("button", { name: "Installing…" });
+      expect((pendingButton as HTMLButtonElement).disabled).toBe(true);
+      expect(screen.getByText("Installed v1.2.0; restarting…")).toBeTruthy();
+    });
+
+    // `restart_required: true` hides stale backend `updateInstallState.message`.
+    pushInstallState?.({ installing: false, message: "stale backend message" });
     pushNotice?.({
       current_version: "1.1.0",
       latest_version: "1.2.0",
@@ -334,7 +354,7 @@ describe("App progressive disclosure", () => {
     });
     await waitFor(() => {
       expect(screen.getByText("Updated on disk · Restart pace from tray")).toBeTruthy();
-      expect(screen.queryByText("stale local error")).toBeNull();
+      expect(screen.queryByText("stale backend message")).toBeNull();
     });
   });
 });

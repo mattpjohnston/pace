@@ -110,35 +110,77 @@ impl UpdateInstallCoordinator {
     }
 }
 
+struct UpdateStateInner {
+    current: Option<UpdateNotice>,
+    last_remote: Option<UpdateNotice>,
+    generation: u64,
+}
+
 struct UpdateState {
-    notice: Mutex<Option<UpdateNotice>>,
+    inner: Mutex<UpdateStateInner>,
 }
 
 impl UpdateState {
     const fn new() -> Self {
         Self {
-            notice: Mutex::new(None),
+            inner: Mutex::new(UpdateStateInner {
+                current: None,
+                last_remote: None,
+                generation: 0,
+            }),
         }
     }
 
     fn current(&self) -> Option<UpdateNotice> {
         let guard = self
-            .notice
+            .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let cloned = guard.clone();
+        let cloned = guard.current.clone();
         drop(guard);
         cloned
     }
 
-    fn set_if_changed(&self, next: Option<UpdateNotice>) -> bool {
-        let mut guard = self
-            .notice
+    fn snapshot_for_poll(&self) -> (u64, Option<UpdateNotice>) {
+        let guard = self
+            .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let changed = *guard != next;
+        let snap = (guard.generation, guard.last_remote.clone());
+        drop(guard);
+        snap
+    }
+
+    fn clear_all(&self) -> bool {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.generation = guard.generation.wrapping_add(1);
+        guard.last_remote = None;
+        guard.current.take().is_some()
+    }
+
+    fn commit_poll_result(
+        &self,
+        expected_gen: u64,
+        next_current: Option<UpdateNotice>,
+        next_remote: Option<UpdateNotice>,
+        update_remote: bool,
+    ) -> bool {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.generation != expected_gen {
+            return false;
+        }
+        if update_remote {
+            guard.last_remote = next_remote;
+        }
+        let changed = guard.current != next_current;
         if changed {
-            *guard = next;
+            guard.current = next_current;
         }
         drop(guard);
         changed
@@ -570,21 +612,21 @@ async fn run_in_app_update(app: &tauri::AppHandle) -> Result<String, String> {
             coordinator.set_message(Some(format!("Installed v{target_version}; restarting…")));
             publish_update_install_state(app);
             #[cfg(not(windows))]
-            app.request_restart();
+            restart_for_update(app);
             Ok(format!("Installed v{target_version}"))
         }
         Ok(InAppUpdateOutcome::AlreadyUpToDate) => {
-            drop(install_guard);
-            if app.state::<UpdateState>().set_if_changed(None) {
+            if app.state::<UpdateState>().clear_all() {
                 let _ = app.emit("pace://update", &Option::<UpdateNotice>::None);
             }
             coordinator.set_message(Some("Already up to date".to_owned()));
+            drop(install_guard);
             publish_update_install_state(app);
             Ok("Already up to date".to_owned())
         }
         Err(err) => {
-            drop(install_guard);
             coordinator.set_message(Some(err.clone()));
+            drop(install_guard);
             publish_update_install_state(app);
             Err(err)
         }
@@ -814,13 +856,13 @@ fn compute_update_notice(
 fn spawn_update_poller(app: tauri::AppHandle) {
     thread::spawn(move || {
         thread::sleep(UPDATE_INITIAL_DELAY);
-        let mut last_remote: Option<UpdateNotice> = None;
         let mut last_remote_check: Option<Instant> = None;
         let mut remote_cooldown = Duration::from_secs(UPDATE_CHECK_TTL_SECS);
 
         loop {
             let check_remote =
                 should_check_remote(last_remote_check, Instant::now(), remote_cooldown);
+            let (poll_gen, mut last_remote) = app.state::<UpdateState>().snapshot_for_poll();
             let (notice, checked_ok) =
                 compute_update_notice(&mut last_remote, check_remote, in_app_update_eligible(&app));
             if let Some(ok) = checked_ok {
@@ -831,7 +873,19 @@ fn spawn_update_poller(app: tauri::AppHandle) {
                     UPDATE_ERROR_BACKOFF_SECS
                 });
             }
-            if app.state::<UpdateState>().set_if_changed(notice.clone()) {
+            let update_remote = checked_ok.is_some();
+            if app.state::<UpdateState>().commit_poll_result(
+                poll_gen,
+                notice.clone(),
+                last_remote,
+                update_remote,
+            ) {
+                let coordinator = app.state::<UpdateInstallCoordinator>();
+                if !coordinator.is_in_flight() {
+                    coordinator.set_message(None);
+                    let state = coordinator.snapshot();
+                    let _ = app.emit("pace://update-install", &state);
+                }
                 rebuild_tray_menu(&app, notice.as_ref());
                 let _ = app.emit("pace://update", &notice);
             }
@@ -1133,10 +1187,10 @@ mod tests {
             restart_required: false,
             in_app_update_ready: false,
         };
-        assert!(state.set_if_changed(Some(notice.clone())));
-        assert!(!state.set_if_changed(Some(notice.clone())));
+        assert!(state.commit_poll_result(0, Some(notice.clone()), Some(notice.clone()), true));
+        assert!(!state.commit_poll_result(0, Some(notice.clone()), Some(notice.clone()), true));
         assert_eq!(state.current(), Some(notice));
-        assert!(state.set_if_changed(None));
+        assert!(state.clear_all());
         assert!(state.current().is_none());
     }
 
@@ -1575,6 +1629,192 @@ mod tests {
         );
         assert!(release.download_url("windows-x86_64-msi").is_err());
         assert!(release.download_url("windows-x86_64").is_err());
+
+        Ok(())
+    }
+
+    #[test]
+    fn update_state_clear_all_prevents_poller_resurrection() {
+        let state = UpdateState::new();
+        let notice = UpdateNotice {
+            current_version: "1.1.0".to_owned(),
+            latest_version: "1.2.0".to_owned(),
+            release_url: "https://github.com/mattpjohnston/pace/releases/tag/v1.2.0".to_owned(),
+            channel_hint: "Signed update ready".to_owned(),
+            restart_required: false,
+            in_app_update_ready: true,
+        };
+
+        let (gen0, mut remote0) = state.snapshot_for_poll();
+        assert!(remote0.is_none());
+        let (first_notice, checked_ok) = compute_update_notice_with(
+            &mut remote0,
+            true,
+            false,
+            &InstallChannel::LinuxAppImage,
+            true,
+            || UpdateCheckOutcome {
+                notice: Some(notice.clone()),
+                checked_ok: true,
+            },
+        );
+        assert_eq!(checked_ok, Some(true));
+        assert!(state.commit_poll_result(gen0, first_notice, remote0, true));
+        assert_eq!(state.current(), Some(notice.clone()));
+
+        let (stale_gen, mut racing_remote) = state.snapshot_for_poll();
+        assert!(state.clear_all());
+        assert!(state.current().is_none());
+
+        // A stale poll taken before `clear_all()` must never resurrect the notice.
+        let (stale_notice, _) = compute_update_notice_with(
+            &mut racing_remote,
+            false,
+            false,
+            &InstallChannel::LinuxAppImage,
+            true,
+            || UpdateCheckOutcome {
+                notice: Some(notice.clone()),
+                checked_ok: true,
+            },
+        );
+        assert!(!state.commit_poll_result(stale_gen, stale_notice, racing_remote, false));
+        assert!(state.current().is_none());
+
+        // Even a stale remote check finished after `clear_all()` must not resurrect it.
+        assert!(!state.commit_poll_result(stale_gen, Some(notice.clone()), Some(notice), true));
+        assert!(state.current().is_none());
+
+        // Subsequent cached ticks read `last_remote == None` and keep state cleared.
+        let (gen_after, mut remote_after) = state.snapshot_for_poll();
+        assert!(remote_after.is_none());
+        let (next_notice, next_checked) = compute_update_notice_with(
+            &mut remote_after,
+            false,
+            false,
+            &InstallChannel::LinuxAppImage,
+            true,
+            || UpdateCheckOutcome {
+                notice: None,
+                checked_ok: false,
+            },
+        );
+        assert_eq!(next_checked, None);
+        assert!(next_notice.is_none());
+        assert!(!state.commit_poll_result(gen_after, next_notice, remote_after, false));
+        assert!(state.current().is_none());
+    }
+
+    fn build_mock_updater_for_test(
+        pubkey: &str,
+        target: &str,
+    ) -> Result<tauri_plugin_updater::Updater, Box<dyn std::error::Error>> {
+        let mut ctx = tauri::test::mock_context(tauri::test::noop_assets());
+        ctx.config_mut().plugins.0.insert(
+            "updater".to_owned(),
+            serde_json::json!({
+                "pubkey": pubkey,
+                "requireSignedVersion": true,
+                "endpoints": ["https://example.invalid/latest.json"]
+            }),
+        );
+        let app = tauri::test::mock_builder()
+            .plugin(tauri_plugin_updater::Builder::new().build())
+            .build(ctx)?;
+        Ok(app.updater_builder().target(target).build()?)
+    }
+
+    #[test]
+    fn render_tap_latest_json_verifies_minisign_and_signed_version_offline()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const PUB: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEE0OUVGNDc0NkZBNkU2RDcKUldUWDVxWnZkUFNlcERHV2cyYno4bjZBclFuQk13Z1FLMWdlVm9zb3JjYkx6Y3VuRCtLSitjWWU=";
+        const SIG: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUWDVxWnZkUFNlcFBGMnpzanZQL0wvVFF0QkxSbldSdmFxKzRvbUsxVUV1Z3RRcC9VU3JHaUkxdjc2MnNEeTNpZDNhb3I3YlJDOUVUeWVvdDZsTUhIcldvWjVoalVNMVFjPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzkxNjQ5MDUxCWZpbGU6cGF5bG9hZAl2ZXJzaW9uOjIuMC4wCkREcTJDTE9FbDVjUW1DMmVKUkhsblpQVlZpT1pzdTFDanBQS1FvZWk0QS9YQmZrRHFHTzBCK1FNcmNySGdFUTVxVjNtbmU3NXRkRldoSnBxVVhoOUFBPT0=";
+        const UPUB: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXkgRTc2MjBGMTg0MkI0RTgxRgpSV1FmNkxSQ0dBOWk1M21sWWVjTzRJelQ1MVRHUHB2V3VjTlNDaDFDQk0wUVRhTG43M1k3R0ZPMw==";
+        const USIG: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIG1pbmlzaWduIHNlY3JldCBrZXkKUlVRZjZMUkNHQTlpNTU5cjNnN1YxcU55SkRBcEdpcDhNZnFjYWRJZ1Q5Q3VoVjNFTWhIb04xbUdUa1VpZEYvejdTcmxRZ1hkeThvZmpiN2JOSkp5bERPb2NyQ284S0x6WndvPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNjMzNzAwODM1CWZpbGU6dGVzdAlwcmVoYXNoZWQKd0xNRGp5OUZMQXV4WjNxNE5sRXZrZ3R5aHJyMGd0VHU2S0M0S0JKZElUYmJPZUFpMXpCSVlvMHY0aVRndDhqSnBJaWRSSm5wOTRBQlFrSkFnQW9vQlE9PQ==";
+
+        let Some(python) = find_working_python() else {
+            return Err("expected working python interpreter in PATH".into());
+        };
+        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../packaging/homebrew/render-tap.py");
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let scratch = std::env::temp_dir().join(format!(
+            "pace-desktop-verify-latest-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&scratch)?;
+        let _cleanup = TempDirGuard(scratch.clone());
+
+        let checksums = scratch.join("SHA256SUMS.txt");
+        std::fs::write(
+            &checksums,
+            format!("{}  pace_2.0.0_amd64.AppImage\n", "a".repeat(64)),
+        )?;
+        let assets = scratch.join("assets");
+        std::fs::create_dir_all(&assets)?;
+        std::fs::write(assets.join("pace_2.0.0_amd64.AppImage"), b"test")?;
+        std::fs::write(
+            assets.join("pace_2.0.0_amd64.AppImage.sig"),
+            format!("{SIG}\n"),
+        )?;
+        std::fs::write(assets.join("pace_2.0.0_x64-setup.exe"), b"test")?;
+        std::fs::write(
+            assets.join("pace_2.0.0_x64-setup.exe.sig"),
+            format!("{SIG}\n"),
+        )?;
+
+        let latest_json_path = scratch.join("latest.json");
+        let overlay_path = scratch.join("updater.overlay.json");
+        let status = std::process::Command::new(python)
+            .arg("-B")
+            .arg(&script)
+            .args(["--version", "2.0.0", "--tag", "v2.0.0"])
+            .arg("--checksums")
+            .arg(&checksums)
+            .arg("--assets-dir")
+            .arg(&assets)
+            .arg("--updater-manifest-out")
+            .arg(&latest_json_path)
+            .args(["--pub-date", "2026-12-11T00:00:00Z"])
+            .arg("--emit-updater-config-out")
+            .arg(&overlay_path)
+            .env("PACE_UPDATER_PUBKEY", PUB)
+            .status()?;
+        assert!(status.success());
+
+        let mut latest_json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&latest_json_path)?)?;
+        let updater = build_mock_updater_for_test(PUB, "linux-x86_64-appimage")?;
+        let Some(update) = updater.restore_update(latest_json.clone())? else {
+            return Err("expected update for v2.0.0".into());
+        };
+        assert!(update.verify(b"test").is_ok());
+        assert!(update.verify(b"tampered").is_err());
+
+        latest_json["version"] = serde_json::json!("2.1.0");
+        let Some(mismatched_update) = updater.restore_update(latest_json)? else {
+            return Err("expected update object for v2.1.0 mismatch check".into());
+        };
+        assert!(mismatched_update.verify(b"test").is_err());
+
+        let unversioned_updater = build_mock_updater_for_test(UPUB, "linux-x86_64-appimage")?;
+        let unversioned_manifest = serde_json::json!({
+            "version": "2.0.0",
+            "platforms": {
+                "linux-x86_64-appimage": {
+                    "url": "https://example.invalid/pace_2.0.0_amd64.AppImage",
+                    "signature": USIG
+                }
+            }
+        });
+        let Some(unversioned_update) = unversioned_updater.restore_update(unversioned_manifest)?
+        else {
+            return Err("expected update object for unversioned rejection check".into());
+        };
+        assert!(unversioned_update.verify(b"test").is_err());
 
         Ok(())
     }

@@ -283,6 +283,54 @@ class RenderTapTests(unittest.TestCase):
             self.assertEqual(written["plugins"]["updater"]["pubkey"], valid_key)
             self.assertTrue(written["bundle"]["createUpdaterArtifacts"])
 
+    def test_cli_require_updater_platforms_rejects_partial_and_succeeds_complete(self) -> None:
+        script = Path(__file__).resolve().with_name("render-tap.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            assets = Path(tmp) / "assets"
+            assets.mkdir()
+            checksums_file = Path(tmp) / "SHA256SUMS.txt"
+            checksums_file.write_text(SAMPLE_CHECKSUMS + "\n", encoding="utf-8")
+            latest_out = Path(tmp) / "latest.json"
+            base_cmd = [
+                sys.executable,
+                "-B",
+                str(script),
+                "--version",
+                "1.2.0",
+                "--tag",
+                "v1.2.0",
+                "--checksums",
+                str(checksums_file),
+                "--assets-dir",
+                str(assets),
+                "--updater-manifest-out",
+                str(latest_out),
+                "--pub-date",
+                "2026-12-11T00:00:00Z",
+                "--require-updater-platforms",
+                "linux-x86_64-appimage,windows-x86_64-nsis",
+            ]
+
+            missing_both = subprocess.run(base_cmd, capture_output=True, text=True)
+            self.assertNotEqual(missing_both.returncode, 0)
+            self.assertFalse(latest_out.exists())
+
+            (assets / "pace_1.2.0_amd64.AppImage").write_bytes(b"appimage")
+            (assets / "pace_1.2.0_amd64.AppImage.sig").write_text("appimage-sig\n", encoding="utf-8")
+            missing_windows = subprocess.run(base_cmd, capture_output=True, text=True)
+            self.assertNotEqual(missing_windows.returncode, 0)
+            self.assertFalse(latest_out.exists())
+
+            (assets / "pace_1.2.0_x64-setup.exe").write_bytes(b"nsis")
+            (assets / "pace_1.2.0_x64-setup.exe.sig").write_text("nsis-sig\n", encoding="utf-8")
+            complete = subprocess.run(base_cmd, check=True, capture_output=True, text=True)
+            self.assertEqual(complete.returncode, 0)
+            manifest = json.loads(latest_out.read_text(encoding="utf-8"))
+            self.assertEqual(
+                set(manifest["platforms"]),
+                {"linux-x86_64-appimage", "windows-x86_64-nsis"},
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
