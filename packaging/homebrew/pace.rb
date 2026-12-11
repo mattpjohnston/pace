@@ -2,8 +2,7 @@ cask "pace" do
   arch arm: "aarch64", intel: "x64"
 
   version "1.1.0"
-  # Populate per-arch checksums from SHA256SUMS.txt when publishing to a Homebrew tap:
-  # sha256 arm: "...", intel: "..."
+  # Populated with per-arch hashes from SHA256SUMS.txt by packaging/homebrew/render-tap.py.
   sha256 :no_check
 
   url "https://github.com/mattpjohnston/pace/releases/download/v#{version}/pace_#{version}_#{arch}.dmg"
@@ -18,6 +17,11 @@ cask "pace" do
 
   app "pace.app"
   binary "#{appdir}/pace.app/Contents/MacOS/pace"
+
+  caveats <<~EOS
+    macOS builds are currently unsigned. Before the first launch, clear Gatekeeper quarantine:
+      xattr -cr #{appdir}/pace.app
+  EOS
 
   zap trash: [
     "~/Library/Caches/pace",

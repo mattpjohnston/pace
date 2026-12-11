@@ -246,10 +246,58 @@ jobs:
           cd release-assets
           LC_ALL=C sha256sum * > SHA256SUMS.txt.tmp
           mv SHA256SUMS.txt.tmp SHA256SUMS.txt
+          python3 ../packaging/homebrew/render-tap.py \
+            --version "${TAG#v}" \
+            --tag "$TAG" \
+            --checksums SHA256SUMS.txt \
+            --manifest-out release-manifest.json
           ls -la
           cat SHA256SUMS.txt
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" --clobber *
           else
             gh release create "$TAG" --generate-notes --title "$TAG" *
+          fi
+
+  homebrew-tap:
+    name: Update Homebrew Tap
+    needs: [publish]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Render and push Formula & Cask to homebrew-tap
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [ -z "${HOMEBREW_TAP_TOKEN:-}" ]; then
+            echo "Skipping homebrew-tap update (HOMEBREW_TAP_TOKEN not set)"
+            exit 0
+          fi
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          mkdir -p tap-stage/out
+          gh release download "$TAG" --repo "${{ github.repository }}" --pattern SHA256SUMS.txt --dir tap-stage
+          python3 packaging/homebrew/render-tap.py \
+            --version "${TAG#v}" \
+            --tag "$TAG" \
+            --checksums tap-stage/SHA256SUMS.txt \
+            --tap-out-dir tap-stage/out
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/mattpjohnston/homebrew-tap.git" tap-stage/repo
+          mkdir -p tap-stage/repo/Formula tap-stage/repo/Casks
+          cp tap-stage/out/Formula/pace.rb tap-stage/repo/Formula/pace.rb
+          cp tap-stage/out/Casks/pace.rb tap-stage/repo/Casks/pace.rb
+          cd tap-stage/repo
+          if git status --porcelain | grep -q .; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add Formula/pace.rb Casks/pace.rb
+            git commit -m "Update pace to ${TAG}"
+            git push
+          else
+            echo "homebrew-tap already up to date for ${TAG}"
           fi

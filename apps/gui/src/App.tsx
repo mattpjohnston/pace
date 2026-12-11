@@ -2,10 +2,13 @@ import { createSignal, onCleanup, onMount, Show } from "solid-js";
 import { createStore, reconcile } from "solid-js/store";
 import type { DashboardSnapshot } from "./generated";
 import {
+  type UpdateNotice,
   fetchDashboardSnapshot,
+  fetchUpdateNotice,
   hidePopoverWindow,
   isTauriRuntime,
   subscribeSnapshotUpdates,
+  subscribeUpdateNotice,
 } from "./lib/bridge";
 import { formatDurationOpt, formatFreshness } from "./lib/format";
 import { InspectorView } from "./components/InspectorView";
@@ -19,6 +22,7 @@ export function App() {
     snapshot: null,
   });
   const [errorMsg, setErrorMsg] = createSignal<string | null>(null);
+  const [updateNotice, setUpdateNotice] = createSignal<UpdateNotice | null>(null);
   const [nowUnix, setNowUnix] = createSignal<number>(Math.floor(Date.now() / 1000));
 
   const applySnapshot = (next: DashboardSnapshot, force = false) => {
@@ -45,10 +49,17 @@ export function App() {
   };
 
   onMount(() => {
-    void refresh(false);
-
     let disposed = false;
+    void refresh(false);
+    void fetchUpdateNotice()
+      .then((notice) => {
+        if (!disposed) {
+          setUpdateNotice(notice);
+        }
+      })
+      .catch(() => {});
     let unlisten: (() => void) | undefined;
+    let unlistenUpdate: (() => void) | undefined;
     void subscribeSnapshotUpdates((next) => {
       if (disposed) return;
       applySnapshot(next, false);
@@ -65,6 +76,20 @@ export function App() {
           setErrorMsg(err instanceof Error ? err.message : String(err));
         }
       });
+
+    void subscribeUpdateNotice((notice) => {
+      if (!disposed) {
+        setUpdateNotice(notice);
+      }
+    })
+      .then((fn) => {
+        if (disposed) {
+          fn();
+        } else {
+          unlistenUpdate = fn;
+        }
+      })
+      .catch(() => {});
 
     const onFocus = () => {
       void refresh(false);
@@ -99,6 +124,9 @@ export function App() {
       window.removeEventListener("keydown", onKeyDown);
       if (unlisten) {
         unlisten();
+      }
+      if (unlistenUpdate) {
+        unlistenUpdate();
       }
     });
   });
@@ -200,7 +228,11 @@ export function App() {
             <Show
               when={mode() === "popover"}
               fallback={
-                <InspectorView snapshot={data()} onBackToPopover={() => setMode("popover")} />
+                <InspectorView
+                  snapshot={data()}
+                  updateNotice={updateNotice()}
+                  onBackToPopover={() => setMode("popover")}
+                />
               }
             >
               <PopoverView snapshot={data()} onOpenInspector={() => setMode("inspector")} />

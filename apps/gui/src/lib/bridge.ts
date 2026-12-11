@@ -187,6 +187,14 @@ export const PREVIEW_SNAPSHOT: DashboardSnapshot = {
   ],
 };
 
+export interface UpdateNotice {
+  current_version: string;
+  latest_version: string;
+  release_url: string;
+  channel_hint: string;
+  restart_required: boolean;
+}
+
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
@@ -196,6 +204,13 @@ export async function fetchDashboardSnapshot(force = false): Promise<DashboardSn
     return invoke<DashboardSnapshot>("get_dashboard_snapshot", { force });
   }
   return PREVIEW_SNAPSHOT;
+}
+
+export async function fetchUpdateNotice(): Promise<UpdateNotice | null> {
+  if (isTauriRuntime()) {
+    return invoke<UpdateNotice | null>("get_update_notice");
+  }
+  return null;
 }
 
 export async function hidePopoverWindow(): Promise<void> {
@@ -212,5 +227,16 @@ export async function subscribeSnapshotUpdates(
   }
   return listen<DashboardSnapshot>("pace://snapshot", (event) => {
     onSnapshot(event.payload);
+  });
+}
+
+export async function subscribeUpdateNotice(
+  onUpdate: (notice: UpdateNotice | null) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  return listen<UpdateNotice | null>("pace://update", (event) => {
+    onUpdate(event.payload);
   });
 }

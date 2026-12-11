@@ -66,6 +66,11 @@ fn cli_doctor_and_sim_succeed_deterministically() -> Result<(), Box<dyn Error>> 
     assert!(doctor.contains("chatgpt-plus"));
     assert!(doctor.contains("opencode-go"));
     assert!(doctor.contains("grok-ultra"));
+    assert!(!doctor.contains("Update available:"));
+
+    let update_help = run_pace(&["update", "--help"])?;
+    assert!(update_help.contains("--check"));
+    assert!(update_help.contains("--version"));
 
     let sim = run_pace(&[
         "sim",

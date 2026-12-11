@@ -73,6 +73,20 @@ pace setup --systemd    # ~/.config/systemd/user/pace.service
 
 Supported `pace status --format <FMT>` outputs: `text`, `waybar`, `tmux`, `starship`, `json`.
 
+## Updating
+
+`pace` uses a single update owner per install method so CLI and desktop binaries stay in sync.
+
+```sh
+# Check whether a newer GitHub Release exists
+pace update --check
+
+# Update a standalone CLI binary installed with install.sh (verifies SHA-256)
+pace update
+```
+
+When `pace` is owned by Cargo, Homebrew, `.rpm`, `.deb`, `.dmg`, or Windows installers, `pace update` leaves the files untouched and prints the matching upgrade command or release link. `pace doctor`, the tray menu, and the desktop Inspector surface neutral update notices on a 24-hour cache (`pace status` stays offline). Set `PACE_NO_UPDATE_CHECK=1` to disable update checks.
+
 ## Why `pace`
 
 - **At-a-glance pacing:** Uses Stephen Few bullet graphs to mark elapsed window time with a vertical pace tick (`│`), showing immediately whether current burn stays on pace or will exhaust before reset (`out in ~46m`). Missing reset timestamps report `PaceStatus::Unknown` rather than guessing.

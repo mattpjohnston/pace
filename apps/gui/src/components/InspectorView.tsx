@@ -1,10 +1,12 @@
 import { For, Show } from "solid-js";
 import type { DashboardSnapshot } from "../generated";
+import type { UpdateNotice } from "../lib/bridge";
 import { BulletBar } from "./BulletBar";
 import { Sparkline } from "./Sparkline";
 
 export interface InspectorViewProps {
   snapshot: DashboardSnapshot;
+  updateNotice?: UpdateNotice | null;
   onBackToPopover: () => void;
 }
 
@@ -75,6 +77,19 @@ export function InspectorView(props: InspectorViewProps) {
           )}
         </For>
       </div>
+
+      <Show when={props.updateNotice}>
+        {(notice) => (
+          <div
+            class="border-t pt-2 text-[11px]"
+            style={{ "border-color": "var(--rule)", color: "var(--muted)" }}
+          >
+            {notice().restart_required
+              ? "Updated on disk · Restart pace from tray"
+              : `v${notice().current_version} → v${notice().latest_version} · ${notice().channel_hint}`}
+          </div>
+        )}
+      </Show>
 
       <div
         class="flex items-center justify-between border-t pt-2.5 text-[11px]"

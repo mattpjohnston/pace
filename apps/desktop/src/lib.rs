@@ -1,4 +1,9 @@
 use pace_core::{DashboardSnapshot, PaceStatus, ProviderState};
+use pace_providers::update::{
+    UPDATE_CHECK_TTL_SECS, UpdateNotice, check_latest_release_cached, current_linux_exe_deleted,
+    detect_current_install_channel, upgrade_guidance,
+};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::thread;
@@ -12,8 +17,46 @@ use tauri_plugin_positioner::{Position, WindowExt};
 
 const BLUR_DEBOUNCE: Duration = Duration::from_millis(250);
 const POLL_INTERVAL: Duration = Duration::from_secs(30);
+const UPDATE_INITIAL_DELAY: Duration = Duration::from_secs(60);
+const UPDATE_POLL_INTERVAL: Duration = Duration::from_secs(300);
 const SNAPSHOT_FRESH_COALESCE: Duration = Duration::from_secs(5);
 const COLD_START_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
+const ALLOWED_RELEASE_URL_PREFIX: &str = "https://github.com/mattpjohnston/pace/";
+
+struct UpdateState {
+    notice: Mutex<Option<UpdateNotice>>,
+}
+
+impl UpdateState {
+    const fn new() -> Self {
+        Self {
+            notice: Mutex::new(None),
+        }
+    }
+
+    fn current(&self) -> Option<UpdateNotice> {
+        let guard = self
+            .notice
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cloned = guard.clone();
+        drop(guard);
+        cloned
+    }
+
+    fn set_if_changed(&self, next: Option<UpdateNotice>) -> bool {
+        let mut guard = self
+            .notice
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let changed = *guard != next;
+        if changed {
+            *guard = next;
+        }
+        drop(guard);
+        changed
+    }
+}
 
 struct TrayDebounce {
     last_blur: Mutex<Option<Instant>>,
@@ -301,6 +344,168 @@ fn hide_popover(app: tauri::AppHandle) {
     }
 }
 
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "2026-12-11: Tauri command extractor requires owned AppHandle"
+)]
+#[tauri::command]
+fn get_update_notice(app: tauri::AppHandle) -> Option<UpdateNotice> {
+    app.state::<UpdateState>().current()
+}
+
+fn open_url_command(url: &str, target_os: &str) -> Option<(&'static str, Vec<String>)> {
+    if !url.starts_with(ALLOWED_RELEASE_URL_PREFIX) || url.chars().any(char::is_whitespace) {
+        return None;
+    }
+    match target_os {
+        "macos" => Some(("open", vec![url.to_owned()])),
+        "windows" => Some((
+            "cmd",
+            vec![
+                "/C".to_owned(),
+                "start".to_owned(),
+                String::new(),
+                url.to_owned(),
+            ],
+        )),
+        _ => Some(("xdg-open", vec![url.to_owned()])),
+    }
+}
+
+fn open_release_url(url: &str) {
+    if let Some((program, args)) = open_url_command(url, std::env::consts::OS) {
+        let _ = Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+}
+
+fn restart_for_update(app: &tauri::AppHandle) {
+    if cfg!(target_os = "linux") && std::env::var_os("INVOCATION_ID").is_some() {
+        let spawned = Command::new("systemctl")
+            .args(["--user", "restart", "pace"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok();
+        if spawned {
+            return;
+        }
+    }
+    app.request_restart();
+}
+
+fn build_tray_menu(
+    app: &tauri::AppHandle,
+    notice: Option<&UpdateNotice>,
+) -> tauri::Result<Menu<tauri::Wry>> {
+    let toggle_item = MenuItem::with_id(app, "toggle", "Toggle pace", true, None::<&str>)?;
+    let refresh_item = MenuItem::with_id(app, "refresh", "Refresh now", true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&toggle_item, &refresh_item])?;
+
+    if let Some(n) = notice {
+        if n.restart_required {
+            let restart_item = MenuItem::with_id(
+                app,
+                "restart-update",
+                "Restart pace to finish update",
+                true,
+                None::<&str>,
+            )?;
+            menu.append(&restart_item)?;
+        } else {
+            let update_item = MenuItem::with_id(
+                app,
+                "update-info",
+                format!("Update available: v{}", n.latest_version),
+                true,
+                None::<&str>,
+            )?;
+            menu.append(&update_item)?;
+        }
+    }
+
+    menu.append(&quit_item)?;
+    Ok(menu)
+}
+
+fn rebuild_tray_menu(app: &tauri::AppHandle, notice: Option<&UpdateNotice>) {
+    if let Some(tray) = app.tray_by_id("pace-tray")
+        && let Ok(menu) = build_tray_menu(app, notice)
+    {
+        let _ = tray.set_menu(Some(menu));
+    }
+}
+
+fn handle_menu_event(app: &tauri::AppHandle, menu_id: &str) {
+    match menu_id {
+        "toggle" => toggle_popover(app),
+        "refresh" => refresh_async(app),
+        "update-info" => {
+            if let Some(notice) = app.state::<UpdateState>().current() {
+                open_release_url(&notice.release_url);
+            }
+        }
+        "restart-update" => restart_for_update(app),
+        "quit" => app.exit(0),
+        _ => {}
+    }
+}
+
+fn compute_update_notice(
+    last_remote: &mut Option<UpdateNotice>,
+    check_remote: bool,
+) -> Option<UpdateNotice> {
+    if current_linux_exe_deleted() {
+        let current = env!("CARGO_PKG_VERSION").to_owned();
+        let release_url = format!("{ALLOWED_RELEASE_URL_PREFIX}releases");
+        let channel_hint = upgrade_guidance(&detect_current_install_channel(), &release_url);
+        return Some(UpdateNotice {
+            current_version: current.clone(),
+            latest_version: last_remote
+                .as_ref()
+                .map_or(current, |n| n.latest_version.clone()),
+            release_url,
+            channel_hint,
+            restart_required: true,
+        });
+    }
+    if check_remote {
+        *last_remote =
+            check_latest_release_cached(env!("CARGO_PKG_VERSION"), UPDATE_CHECK_TTL_SECS, 5);
+    }
+    last_remote.clone()
+}
+
+fn spawn_update_poller(app: tauri::AppHandle) {
+    thread::spawn(move || {
+        thread::sleep(UPDATE_INITIAL_DELAY);
+        let mut last_remote: Option<UpdateNotice> = None;
+        let mut last_remote_check = Instant::now()
+            .checked_sub(Duration::from_secs(UPDATE_CHECK_TTL_SECS))
+            .unwrap_or_else(Instant::now);
+
+        loop {
+            let check_remote =
+                last_remote_check.elapsed() >= Duration::from_secs(UPDATE_CHECK_TTL_SECS);
+            let notice = compute_update_notice(&mut last_remote, check_remote);
+            if check_remote {
+                last_remote_check = Instant::now();
+            }
+            if app.state::<UpdateState>().set_if_changed(notice.clone()) {
+                rebuild_tray_menu(&app, notice.as_ref());
+                let _ = app.emit("pace://update", &notice);
+            }
+            thread::sleep(UPDATE_POLL_INTERVAL);
+        }
+    });
+}
+
 fn toggle_popover(app: &tauri::AppHandle) {
     let debounce = app.state::<TrayDebounce>();
     if debounce.blurred_recently() {
@@ -338,31 +543,24 @@ pub fn run() {
     let builder = tauri::Builder::default()
         .manage(TrayDebounce::new())
         .manage(ProbeCoordinator::new())
+        .manage(UpdateState::new())
         .plugin(tauri_plugin_positioner::init())
         .invoke_handler(tauri::generate_handler![
             get_dashboard_snapshot,
-            hide_popover
+            hide_popover,
+            get_update_notice
         ])
         .setup(|app| {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
 
-            let toggle_item = MenuItem::with_id(app, "toggle", "Toggle pace", true, None::<&str>)?;
-            let refresh_item =
-                MenuItem::with_id(app, "refresh", "Refresh now", true, None::<&str>)?;
-            let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&toggle_item, &refresh_item, &quit_item])?;
+            let menu = build_tray_menu(app.handle(), None)?;
 
             let mut tray_builder = TrayIconBuilder::with_id("pace-tray")
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .tooltip("pace — probing local AI quotas")
-                .on_menu_event(|app, event| match event.id.as_ref() {
-                    "toggle" => toggle_popover(app),
-                    "refresh" => refresh_async(app),
-                    "quit" => app.exit(0),
-                    _ => {}
-                })
+                .on_menu_event(|app, event| handle_menu_event(app, event.id.as_ref()))
                 .on_tray_icon_event(|tray, event| {
                     let app_handle = tray.app_handle();
                     app_handle.state::<TrayDebounce>().mark_tray_anchor();
@@ -405,6 +603,8 @@ pub fn run() {
                 }
             });
 
+            spawn_update_poller(app.handle().clone());
+
             Ok(())
         });
 
@@ -415,7 +615,10 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{ProbeCoordinator, TrayDebounce, format_tray_text};
+    use super::{
+        ProbeCoordinator, TrayDebounce, UpdateNotice, UpdateState, format_tray_text,
+        open_url_command,
+    };
     use pace_core::{
         NonEmptyLabel, ProviderId, ProviderSnapshot, ProviderState, Ratio, SourceHealth,
         WindowDuration, WindowKind, build_dashboard, make_quota_window,
@@ -536,5 +739,50 @@ mod tests {
             coordinator.latest().map(|d| d.captured_at_unix_secs),
             Some(1_765_000_000)
         );
+    }
+
+    #[test]
+    fn open_url_command_validates_repo_prefix_and_update_state_tracks_changes() {
+        let valid = "https://github.com/mattpjohnston/pace/releases/tag/v1.2.0";
+        assert_eq!(
+            open_url_command(valid, "macos"),
+            Some(("open", vec![valid.to_owned()]))
+        );
+        assert_eq!(
+            open_url_command(valid, "linux"),
+            Some(("xdg-open", vec![valid.to_owned()]))
+        );
+        assert_eq!(
+            open_url_command(valid, "windows"),
+            Some((
+                "cmd",
+                vec![
+                    "/C".to_owned(),
+                    "start".to_owned(),
+                    String::new(),
+                    valid.to_owned()
+                ]
+            ))
+        );
+        assert!(
+            open_url_command("http://github.com/mattpjohnston/pace/releases", "linux").is_none()
+        );
+        assert!(open_url_command("https://evil.example.com/pace", "linux").is_none());
+        assert!(open_url_command("https://github.com/mattpjohnston/pace/a b", "linux").is_none());
+
+        let state = UpdateState::new();
+        assert!(state.current().is_none());
+        let notice = UpdateNotice {
+            current_version: "1.1.0".to_owned(),
+            latest_version: "1.2.0".to_owned(),
+            release_url: valid.to_owned(),
+            channel_hint: "Run `pace update`".to_owned(),
+            restart_required: false,
+        };
+        assert!(state.set_if_changed(Some(notice.clone())));
+        assert!(!state.set_if_changed(Some(notice.clone())));
+        assert_eq!(state.current(), Some(notice));
+        assert!(state.set_if_changed(None));
+        assert!(state.current().is_none());
     }
 }

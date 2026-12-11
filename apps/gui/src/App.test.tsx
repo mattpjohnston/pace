@@ -133,4 +133,26 @@ describe("App progressive disclosure", () => {
     expect(screen.getByText("Degraded: Grok")).toBeTruthy();
     expect(screen.queryByText(/Idle:.*Grok/)).toBeNull();
   });
+
+  test("renders neutral update notice in Inspector only and not Popover", async () => {
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(bridge.PREVIEW_SNAPSHOT);
+    vi.spyOn(bridge, "fetchUpdateNotice").mockResolvedValue({
+      current_version: "1.1.0",
+      latest_version: "1.2.0",
+      release_url: "https://github.com/mattpjohnston/pace/releases/tag/v1.2.0",
+      channel_hint: "Run `pace update`",
+      restart_required: false,
+    });
+
+    render(() => <App />);
+    await waitFor(() => {
+      expect(screen.getByText("Claude Pro")).toBeTruthy();
+    });
+    expect(screen.queryByText(/v1\.1\.0 → v1\.2\.0/)).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Inspector" }));
+    await waitFor(() => {
+      expect(screen.getByText("v1.1.0 → v1.2.0 · Run `pace update`")).toBeTruthy();
+    });
+  });
 });

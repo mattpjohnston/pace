@@ -1,4 +1,5 @@
 pub mod setup;
+pub mod update_cmd;
 
 use clap::ValueEnum;
 use pace_core::{DashboardSnapshot, PaceStatus, ProviderState, SourceHealth};

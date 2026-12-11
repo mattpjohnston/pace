@@ -1,0 +1,186 @@
+#!/usr/bin/env python3
+"""Render GitHub Release `release-manifest.json` and Homebrew Formula/Cask files from SHA256SUMS.txt."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+from pathlib import Path
+
+REPO_URL = "https://github.com/mattpjohnston/pace"
+CLI_TRIPLES = (
+    "x86_64-unknown-linux-gnu",
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+)
+SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+def parse_checksums(path: Path) -> dict[str, str]:
+    entries: dict[str, str] = {}
+    for line_no, raw_line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split(None, 1)
+        if len(parts) != 2:
+            raise ValueError(f"{path}:{line_no}: expected '<sha256> <filename>', got {raw_line!r}")
+        digest, name = parts[0].lower(), parts[1].lstrip("*")
+        if not SHA256_RE.match(digest):
+            raise ValueError(f"{path}:{line_no}: invalid SHA-256 hex digest {digest!r}")
+        if name in {"SHA256SUMS.txt", "release-manifest.json"}:
+            continue
+        entries[name] = digest
+    if not entries:
+        raise ValueError(f"{path}: no checksum entries found")
+    return entries
+
+
+def infer_cli_target(filename: str) -> str | None:
+    if not (filename.endswith(".tar.gz") or filename.lower().endswith(".zip")):
+        return None
+    for triple in CLI_TRIPLES:
+        if triple in filename:
+            return triple
+    return None
+
+
+def build_release_manifest(version: str, tag: str, checksums: dict[str, str]) -> dict[str, object]:
+    clean_version = version.lstrip("vV")
+    assets = []
+    for name in sorted(checksums):
+        assets.append(
+            {
+                "name": name,
+                "sha256": checksums[name],
+                "target": infer_cli_target(name),
+            }
+        )
+    return {
+        "schema_version": 1,
+        "version": clean_version,
+        "tag": tag,
+        "release_url": f"{REPO_URL}/releases/tag/{tag}",
+        "assets": assets,
+    }
+
+
+def require_asset_sha(checksums: dict[str, str], name: str) -> str:
+    if name not in checksums:
+        available = ", ".join(sorted(checksums))
+        raise KeyError(f"missing expected asset {name!r} in checksums (found: {available})")
+    return checksums[name]
+
+
+def render_formula_ruby(version: str, tag: str, checksums: dict[str, str]) -> str:
+    clean = version.lstrip("vV")
+    mac_arm = f"pace-{tag}-aarch64-apple-darwin.tar.gz"
+    mac_intel = f"pace-{tag}-x86_64-apple-darwin.tar.gz"
+    linux_x64 = f"pace-{tag}-x86_64-unknown-linux-gnu.tar.gz"
+
+    sha_mac_arm = require_asset_sha(checksums, mac_arm)
+    sha_mac_intel = require_asset_sha(checksums, mac_intel)
+    sha_linux_x64 = require_asset_sha(checksums, linux_x64)
+
+    return f'''class Pace < Formula
+  desc "Lightweight AI quota pacing monitor CLI and TUI"
+  homepage "{REPO_URL}"
+  version "{clean}"
+  license "MIT"
+
+  on_macos do
+    if Hardware::CPU.arm?
+      url "{REPO_URL}/releases/download/{tag}/{mac_arm}"
+      sha256 "{sha_mac_arm}"
+    else
+      url "{REPO_URL}/releases/download/{tag}/{mac_intel}"
+      sha256 "{sha_mac_intel}"
+    end
+  end
+
+  on_linux do
+    if Hardware::CPU.intel?
+      url "{REPO_URL}/releases/download/{tag}/{linux_x64}"
+      sha256 "{sha_linux_x64}"
+    end
+  end
+
+  def install
+    bin.install "pace"
+  end
+
+  test do
+    assert_match version.to_s, shell_output("#{{bin}}/pace --version")
+  end
+end
+'''
+
+
+def render_cask_ruby(version: str, tag: str, checksums: dict[str, str]) -> str:
+    clean = version.lstrip("vV")
+    arm_dmg = f"pace_{clean}_aarch64.dmg"
+    x64_dmg = f"pace_{clean}_x64.dmg"
+    sha_arm = require_asset_sha(checksums, arm_dmg)
+    sha_x64 = require_asset_sha(checksums, x64_dmg)
+
+    return f'''cask "pace" do
+  arch arm: "aarch64", intel: "x64"
+
+  version "{clean}"
+  sha256 arm: "{sha_arm}",
+         intel: "{sha_x64}"
+
+  url "{REPO_URL}/releases/download/{tag}/pace_#{{version}}_#{{arch}}.dmg"
+  name "pace"
+  desc "Modern AI quota pacing monitor (tray app + CLI/TUI)"
+  homepage "{REPO_URL}"
+
+  livecheck do
+    url :url
+    strategy :github_latest
+  end
+
+  app "pace.app"
+  binary "#{{appdir}}/pace.app/Contents/MacOS/pace"
+
+  caveats <<~EOS
+    macOS builds are currently unsigned. Before the first launch, clear Gatekeeper quarantine:
+      xattr -cr #{{appdir}}/pace.app
+  EOS
+
+  zap trash: [
+    "~/Library/Caches/pace",
+  ]
+end
+'''
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--version", required=True, help="Release version (e.g. 1.1.0)")
+    parser.add_argument("--tag", required=True, help="Release git tag (e.g. v1.1.0)")
+    parser.add_argument("--checksums", required=True, type=Path, help="Path to SHA256SUMS.txt")
+    parser.add_argument("--manifest-out", type=Path, help="Output path for release-manifest.json")
+    parser.add_argument("--tap-out-dir", type=Path, help="Directory for Formula/pace.rb and Casks/pace.rb")
+    args = parser.parse_args()
+
+    checksums = parse_checksums(args.checksums)
+
+    if args.manifest_out is not None:
+        manifest = build_release_manifest(args.version, args.tag, checksums)
+        args.manifest_out.parent.mkdir(parents=True, exist_ok=True)
+        args.manifest_out.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+    if args.tap_out_dir is not None:
+        formula_path = args.tap_out_dir / "Formula" / "pace.rb"
+        cask_path = args.tap_out_dir / "Casks" / "pace.rb"
+        formula_path.parent.mkdir(parents=True, exist_ok=True)
+        cask_path.parent.mkdir(parents=True, exist_ok=True)
+        formula_path.write_text(render_formula_ruby(args.version, args.tag, checksums), encoding="utf-8")
+        cask_path.write_text(render_cask_ruby(args.version, args.tag, checksums), encoding="utf-8")
+
+
+if __name__ == "__main__":
+    main()

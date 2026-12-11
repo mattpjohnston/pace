@@ -54,7 +54,8 @@ archive="pace-${tag}-${target}.tar.gz"
 base_url="https://github.com/${REPO}/releases/download/${tag}"
 
 tmpdir="$(mktemp -d)"
-trap 'rm -rf "$tmpdir"' EXIT INT TERM
+staged=""
+trap 'rm -rf "$tmpdir"; [ -n "${staged:-}" ] && rm -f "$staged"' EXIT INT TERM
 
 printf 'Downloading %s (%s)...\n' "$archive" "$tag"
 curl -fsSL "${base_url}/${archive}" -o "${tmpdir}/${archive}"
@@ -87,8 +88,11 @@ if [ ! -f "${tmpdir}/pace" ]; then
 fi
 
 mkdir -p "$INSTALL_DIR"
-cp "${tmpdir}/pace" "${INSTALL_DIR}/pace"
-chmod 755 "${INSTALL_DIR}/pace"
+staged="${INSTALL_DIR}/.pace.tmp.$$"
+cp "${tmpdir}/pace" "$staged"
+chmod 755 "$staged"
+mv -f "$staged" "${INSTALL_DIR}/pace"
+staged=""
 
 installed_ver="$("${INSTALL_DIR}/pace" --version)"
 printf 'Installed %s to %s/pace\n' "$installed_ver" "$INSTALL_DIR"

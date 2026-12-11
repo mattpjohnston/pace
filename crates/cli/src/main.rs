@@ -4,9 +4,11 @@ use pace_cli::setup::{
     has_linux_graphical_session, merge_claude_statusline_settings, resolve_desktop_launcher,
     starship_snippet, systemd_service_unit, tmux_snippet, waybar_snippet,
 };
+use pace_cli::update_cmd::run_update;
 use pace_cli::{OutputFormat, render_doctor, render_status};
 use pace_core::Clock;
 use pace_core::{DashboardSnapshot, FileSystem, SimConfig, run_simulation};
+use pace_providers::update::{UPDATE_CHECK_TTL_SECS, check_latest_release_cached};
 use pace_providers::{RealFileSystem, SystemClock, probe_fixture_dir, probe_local_system_cached};
 use std::fs;
 use std::io::{IsTerminal, Read, Write as _};
@@ -100,6 +102,15 @@ enum Command {
         /// Overwrite an existing non-`pace` `statusLine` entry in `~/.claude/settings.json`.
         #[arg(long)]
         force: bool,
+    },
+    /// Check for or apply updates for standalone CLI installs.
+    Update {
+        /// Check whether a newer release is available without modifying binaries.
+        #[arg(long)]
+        check: bool,
+        /// Target a specific release tag or version (e.g. v1.2.0) for standalone installs.
+        #[arg(long)]
+        version: Option<String>,
     },
 }
 
@@ -310,6 +321,64 @@ fn run_sim_command(seed: u64, ticks: u64, step_secs: u64) -> ExitCode {
     }
 }
 
+fn run_doctor_command(fixture_dir: Option<&str>, now: u64) -> ExitCode {
+    tracing::info!("running pace doctor");
+    let snapshot = load_snapshot(fixture_dir, now, true);
+    println!("{}", render_doctor(&snapshot));
+    if fixture_dir.is_none()
+        && let Some(notice) =
+            check_latest_release_cached(env!("CARGO_PKG_VERSION"), UPDATE_CHECK_TTL_SECS, 3)
+    {
+        println!(
+            "\nUpdate available: v{} -> v{} ({})",
+            notice.current_version, notice.latest_version, notice.channel_hint
+        );
+    }
+    ExitCode::SUCCESS
+}
+
+enum SetupSnippetKind {
+    Waybar,
+    Tmux,
+    Starship,
+    Systemd,
+}
+
+fn run_setup_command(claude: bool, force: bool, snippets: &[SetupSnippetKind]) -> ExitCode {
+    if !claude && snippets.is_empty() {
+        print_setup_overview();
+        return ExitCode::SUCCESS;
+    }
+    if claude && let Err(err) = configure_claude_statusline(force) {
+        eprintln!("pace setup error: {err}");
+        return ExitCode::FAILURE;
+    }
+    for kind in snippets {
+        match kind {
+            SetupSnippetKind::Waybar => {
+                println!(
+                    "# Waybar (~/.config/waybar/config.jsonc)\n{}",
+                    waybar_snippet()
+                );
+            }
+            SetupSnippetKind::Tmux => {
+                println!("# tmux (~/.tmux.conf)\n{}", tmux_snippet());
+            }
+            SetupSnippetKind::Starship => {
+                println!(
+                    "# Starship (~/.config/starship.toml)\n{}",
+                    starship_snippet()
+                );
+            }
+            SetupSnippetKind::Systemd => {
+                let unit = systemd_service_unit("/usr/bin/pace-desktop");
+                println!("# systemd user unit (~/.config/systemd/user/pace.service)\n{unit}");
+            }
+        }
+    }
+    ExitCode::SUCCESS
+}
+
 fn init_tracing(verbose: bool) {
     let filter = if verbose {
         EnvFilter::new("info")
@@ -357,12 +426,7 @@ fn main() -> ExitCode {
             fixture_dir,
             now,
         } => run_status_command(format, fresh, fixture_dir.as_deref(), now),
-        Command::Doctor { fixture_dir, now } => {
-            tracing::info!("running pace doctor");
-            let snapshot = load_snapshot(fixture_dir.as_deref(), now, true);
-            println!("{}", render_doctor(&snapshot));
-            ExitCode::SUCCESS
-        }
+        Command::Doctor { fixture_dir, now } => run_doctor_command(fixture_dir.as_deref(), now),
         Command::Sim {
             seed,
             ticks,
@@ -392,34 +456,30 @@ fn main() -> ExitCode {
             systemd,
             force,
         } => {
-            if !(claude || waybar || tmux || starship || systemd) {
-                print_setup_overview();
-                return ExitCode::SUCCESS;
-            }
-            if claude && let Err(err) = configure_claude_statusline(force) {
-                eprintln!("pace setup error: {err}");
-                return ExitCode::FAILURE;
-            }
+            let mut snippets = Vec::new();
             if waybar {
-                println!(
-                    "# Waybar (~/.config/waybar/config.jsonc)\n{}",
-                    waybar_snippet()
-                );
+                snippets.push(SetupSnippetKind::Waybar);
             }
             if tmux {
-                println!("# tmux (~/.tmux.conf)\n{}", tmux_snippet());
+                snippets.push(SetupSnippetKind::Tmux);
             }
             if starship {
-                println!(
-                    "# Starship (~/.config/starship.toml)\n{}",
-                    starship_snippet()
-                );
+                snippets.push(SetupSnippetKind::Starship);
             }
             if systemd {
-                let unit = systemd_service_unit("/usr/bin/pace-desktop");
-                println!("# systemd user unit (~/.config/systemd/user/pace.service)\n{unit}");
+                snippets.push(SetupSnippetKind::Systemd);
             }
-            ExitCode::SUCCESS
+            run_setup_command(claude, force, &snippets)
         }
+        Command::Update { check, version } => match run_update(check, version.as_deref()) {
+            Ok(msg) => {
+                println!("{msg}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("pace update error: {err}");
+                ExitCode::FAILURE
+            }
+        },
     }
 }

@@ -6,6 +6,7 @@ pub mod google_ultra;
 pub mod grok_ultra;
 pub mod opencode_go;
 pub mod registry;
+pub mod update;
 
 pub use fs_adapter::{NullCommandRunner, RealCommandRunner, RealFileSystem, SystemClock};
 pub use registry::{
