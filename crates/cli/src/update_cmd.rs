@@ -7,7 +7,7 @@ use std::fs;
 use std::io::Write as _;
 use std::path::Path;
 use std::process::Command;
-use tempfile::{NamedTempFile, TempDir};
+use tempfile::TempDir;
 
 /// Atomically swaps `exe_path` with `new_binary_bytes` preserving executable permissions.
 ///
@@ -31,6 +31,7 @@ pub fn replace_executable_atomically(
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
+        use tempfile::NamedTempFile;
 
         let mut tmp = NamedTempFile::new_in(parent).map_err(|err| err.to_string())?;
         tmp.write_all(new_binary_bytes)
@@ -44,7 +45,6 @@ pub fn replace_executable_atomically(
 
     #[cfg(windows)]
     {
-        let _ = NamedTempFile::new_in;
         let new_path = parent.join(".pace.exe.new");
         let old_path = parent.join(".pace.exe.old");
         let _ = fs::remove_file(&old_path);
@@ -118,6 +118,17 @@ fn extract_pace_binary(archive_name: &str, archive_bytes: &[u8]) -> Result<Vec<u
 /// archive extraction fails, or the current install channel forbids self-update.
 pub fn run_update(check_only: bool, version_override: Option<&str>) -> Result<String, String> {
     let channel = detect_current_install_channel();
+    if !check_only && channel != InstallChannel::StandaloneCli {
+        let release_url = fetch_release_manifest(version_override, 5).map_or_else(
+            |_| "https://github.com/mattpjohnston/pace/releases".to_owned(),
+            |m| m.release_url,
+        );
+        let guidance = upgrade_guidance(&channel, &release_url);
+        return Err(format!(
+            "cannot self-update this install ({channel:?}); {guidance}"
+        ));
+    }
+
     let current = env!("CARGO_PKG_VERSION");
     let manifest = fetch_release_manifest(version_override, 15)?;
 
@@ -134,12 +145,6 @@ pub fn run_update(check_only: bool, version_override: Option<&str>) -> Result<St
         return Ok(format!(
             "Update available: v{current} -> v{} ({})\n  channel: {:?}\n  next: {guidance}",
             manifest.version, manifest.release_url, channel
-        ));
-    }
-
-    if channel != InstallChannel::StandaloneCli {
-        return Err(format!(
-            "cannot self-update this install ({channel:?}); {guidance}"
         ));
     }
 
