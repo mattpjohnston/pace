@@ -92,6 +92,8 @@ class RenderTapTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             render_tap.build_release_manifest("1.2.1", "v1.2.0", checksums)
         with self.assertRaises(ValueError):
+            render_tap.build_release_manifest("vv1.2.0", "v1.2.0", checksums)
+        with self.assertRaises(ValueError):
             render_tap.build_release_manifest("1.2.0", "1.2.0", checksums)
 
     def test_render_formula_and_cask_emit_strict_homebrew_dsl(self) -> None:

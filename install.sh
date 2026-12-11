@@ -14,7 +14,6 @@ require_cmd() {
 require_cmd curl
 require_cmd tar
 require_cmd awk
-require_cmd grep
 require_cmd mktemp
 
 os="$(uname -s)"
@@ -53,7 +52,7 @@ else
   fi
 fi
 
-if ! printf '%s\n' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+if ! TAG_CHECK="$tag" awk 'BEGIN { exit !(ENVIRON["TAG_CHECK"] ~ /^v[0-9]+\.[0-9]+\.[0-9]+$/) }'; then
   printf 'error: invalid release tag `%s` (expected vX.Y.Z)\n' "$tag" >&2
   exit 1
 fi
@@ -66,8 +65,8 @@ staged=""
 trap 'rm -rf "$tmpdir"; [ -n "${staged:-}" ] && rm -f "$staged"' EXIT INT TERM
 
 printf 'Downloading %s (%s)...\n' "$archive" "$tag"
-curl --proto '=https' --tlsv1.2 --globoff -fsSL -- "${base_url}/${archive}" -o "${tmpdir}/${archive}"
-curl --proto '=https' --tlsv1.2 --globoff -fsSL -- "${base_url}/SHA256SUMS.txt" -o "${tmpdir}/SHA256SUMS.txt"
+curl --proto '=https' --tlsv1.2 --globoff -fsSL -o "${tmpdir}/${archive}" -- "${base_url}/${archive}"
+curl --proto '=https' --tlsv1.2 --globoff -fsSL -o "${tmpdir}/SHA256SUMS.txt" -- "${base_url}/SHA256SUMS.txt"
 
 expected="$(awk -v file="$archive" '{ gsub(/\r$/, ""); sub(/^\*/, "", $2); if ($2 == file) { print tolower($1); exit } }' "${tmpdir}/SHA256SUMS.txt")"
 if [ -z "$expected" ]; then

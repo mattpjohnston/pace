@@ -381,7 +381,11 @@ fn open_release_url(url: &str) {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
-        let _ = cmd.spawn();
+        if let Ok(mut child) = cmd.spawn() {
+            thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
     }
 }
 
@@ -914,5 +918,46 @@ mod tests {
         assert!(!cgroup_is_pace_service(
             "0::/user.slice/my-pace.service\n0::/user.slice/pace.service.bak\n"
         ));
+    }
+
+    #[test]
+    fn compute_update_notice_preserves_on_failure_and_clears_when_current() {
+        let mut last_remote = Some(UpdateNotice {
+            current_version: "1.1.0".to_owned(),
+            latest_version: "1.2.0".to_owned(),
+            release_url: "https://github.com/mattpjohnston/pace/releases/tag/v1.2.0".to_owned(),
+            channel_hint: "Run `pace update`".to_owned(),
+            restart_required: false,
+        });
+
+        let transient_fail = compute_update_notice_with(
+            &mut last_remote,
+            true,
+            false,
+            &InstallChannel::StandaloneCli,
+            || UpdateCheckOutcome {
+                notice: None,
+                checked_ok: false,
+            },
+        );
+        assert_eq!(transient_fail.1, Some(false));
+        assert_eq!(
+            transient_fail.0.as_ref().map(|n| n.latest_version.as_str()),
+            Some("1.2.0")
+        );
+
+        let now_current = compute_update_notice_with(
+            &mut last_remote,
+            true,
+            false,
+            &InstallChannel::StandaloneCli,
+            || UpdateCheckOutcome {
+                notice: None,
+                checked_ok: true,
+            },
+        );
+        assert_eq!(now_current.1, Some(true));
+        assert!(now_current.0.is_none());
+        assert!(last_remote.is_none());
     }
 }

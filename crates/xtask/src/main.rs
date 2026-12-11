@@ -791,7 +791,7 @@ fn compare_bindings_maps(
 ) -> Result<(), String> {
     if actual != expected {
         return Err(
-            "TypeScript bindings in apps/gui/src/generated are out of sync with pace-core; run `cargo xtask bindings`"
+            "TypeScript bindings in apps/gui/src/generated are out of sync with Rust bindings; run `cargo xtask bindings`"
                 .to_owned(),
         );
     }

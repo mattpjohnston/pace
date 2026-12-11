@@ -160,15 +160,29 @@ pub struct InstallProbeInput<'a> {
     pub linux_pkg_manager: LinuxPkgManager,
 }
 
+fn parse_canonical_u64(part: &str) -> Option<u64> {
+    if part.is_empty()
+        || !part.bytes().all(|b| b.is_ascii_digit())
+        || (part.len() > 1 && part.starts_with('0'))
+    {
+        return None;
+    }
+    part.parse::<u64>().ok()
+}
+
+fn is_canonical_semver(raw: &str) -> bool {
+    parse_semver(raw).is_some_and(|sv| raw == format!("{}.{}.{}", sv.major, sv.minor, sv.patch))
+}
+
 /// Parses a `MAJOR.MINOR.PATCH` version string with an optional leading `v`.
 #[must_use]
 pub fn parse_semver(raw: &str) -> Option<SemVer> {
     let trimmed = raw.trim();
     let stripped = trimmed.strip_prefix(['v', 'V']).unwrap_or(trimmed);
     let mut parts = stripped.split('.');
-    let major = parts.next()?.parse::<u64>().ok()?;
-    let minor = parts.next()?.parse::<u64>().ok()?;
-    let patch = parts.next()?.parse::<u64>().ok()?;
+    let major = parse_canonical_u64(parts.next()?)?;
+    let minor = parse_canonical_u64(parts.next()?)?;
+    let patch = parse_canonical_u64(parts.next()?)?;
     if parts.next().is_some() {
         return None;
     }
@@ -189,9 +203,17 @@ pub fn is_newer_version(current: &str, latest: &str) -> bool {
 }
 
 fn normalized_lower(path: &Path) -> String {
-    path.to_string_lossy()
+    let raw = path
+        .to_string_lossy()
         .replace('\\', "/")
-        .to_ascii_lowercase()
+        .to_ascii_lowercase();
+    if let Some(unc) = raw.strip_prefix("//?/unc/") {
+        return format!("//{unc}");
+    }
+    if let Some(stripped) = raw.strip_prefix("//?/") {
+        return stripped.to_owned();
+    }
+    raw
 }
 
 fn normalized_dir_prefix(dir: &Path) -> Option<String> {
@@ -652,6 +674,28 @@ pub fn fetch_https_bytes(url: &str, timeout_secs: u64) -> Result<Vec<u8>, String
     fetch_https_bytes_capped(url, timeout_secs, MAX_ARCHIVE_BYTES)
 }
 
+/// Verifies that a fetched manifest matches any requested `version_override` tag.
+///
+/// # Errors
+///
+/// Returns an error if `version_override` is invalid or `manifest.tag` differs from the requested tag.
+pub fn validate_pinned_manifest_tag(
+    manifest: &ReleaseManifest,
+    version_override: Option<&str>,
+) -> Result<(), String> {
+    let Some(raw) = version_override.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    let expected = normalize_release_tag(raw)?;
+    if manifest.tag != expected {
+        return Err(format!(
+            "requested tag `{expected}` does not match manifest tag `{}`",
+            manifest.tag
+        ));
+    }
+    Ok(())
+}
+
 /// Fetches, parses, and validates `release-manifest.json` for latest or a pinned version tag.
 ///
 /// # Errors
@@ -667,6 +711,7 @@ pub fn fetch_release_manifest(
     let manifest: ReleaseManifest = serde_json::from_slice(&bytes)
         .map_err(|err| format!("invalid release-manifest.json payload: {err}"))?;
     validate_release_manifest(&manifest)?;
+    validate_pinned_manifest_tag(&manifest, version_override)?;
     Ok(manifest)
 }
 
@@ -740,9 +785,9 @@ where
         let age = now_unix_secs - entry.checked_at_unix_secs;
         match (&entry.latest_version, &entry.release_url) {
             (Some(ver), Some(url))
-                if parse_semver(ver).is_some()
-                    && is_allowed_release_url(url)
-                    && age < max_age_secs =>
+                if age < max_age_secs
+                    && is_canonical_semver(ver)
+                    && is_allowed_release_url(url) =>
             {
                 return UpdateCheckOutcome {
                     notice: make_update_notice(current_version, ver, url, channel),
@@ -1562,6 +1607,82 @@ mod tests {
                 "missing manifest asset for {triple}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn semver_and_cache_reject_non_canonical_formats_and_tag_mismatch()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for bad in [
+            "+1.2.3", "v+1.2.3", "1.+2.3", "1.2.+3", "01.2.3", "1.02.3", "1.2.03", "v01.2.3",
+            "vv1.2.3",
+        ] {
+            assert!(
+                parse_semver(bad).is_none(),
+                "expected rejection for `{bad}`"
+            );
+        }
+        assert_eq!(
+            parse_semver("0.0.0"),
+            Some(SemVer {
+                major: 0,
+                minor: 0,
+                patch: 0
+            })
+        );
+
+        let manifest = sample_manifest("1.2.0");
+        assert!(validate_pinned_manifest_tag(&manifest, None).is_ok());
+        assert!(validate_pinned_manifest_tag(&manifest, Some("1.2.0")).is_ok());
+        assert!(validate_pinned_manifest_tag(&manifest, Some("V1.2.0")).is_ok());
+        assert!(validate_pinned_manifest_tag(&manifest, Some("v1.3.0")).is_err());
+
+        // Symlinked Windows canonical_exe with \\?\ prefix still resolves custom CARGO_HOME.
+        let win_symlink_cargo = classify_install_channel(&InstallProbeInput {
+            exe_path: Path::new(r"C:\bin\pace.exe"),
+            canonical_exe: Path::new(r"\\?\D:\rust\cargo\bin\pace.exe"),
+            target_os: "windows",
+            appimage_env: false,
+            appdir_env: None,
+            cargo_home: Some(Path::new(r"D:\rust\cargo")),
+            sibling_desktop_exists: false,
+            caskroom_exists: false,
+            linux_pkg_manager: LinuxPkgManager::Unknown,
+        });
+        assert_eq!(win_symlink_cargo, InstallChannel::CargoInstall);
+
+        // Cached non-canonical version `"v1.2.0"` is ignored and refetched cleanly.
+        let tmp = TempDir::new()?;
+        let cache_file = tmp.path().join("pace/update-check.json");
+        write_update_cache(
+            &cache_file,
+            &UpdateCheckCache {
+                checked_at_unix_secs: 1_765_000_000,
+                latest_version: Some("v1.2.0".to_owned()),
+                release_url: Some(
+                    "https://github.com/mattpjohnston/pace/releases/tag/v1.2.0".to_owned(),
+                ),
+            },
+        );
+        let calls = Cell::new(0_u32);
+        let refreshed = check_latest_release_cached_with(
+            "1.1.0",
+            UPDATE_CHECK_TTL_SECS,
+            1_765_000_050,
+            false,
+            Some(&cache_file),
+            &InstallChannel::StandaloneCli,
+            || {
+                calls.set(calls.get() + 1);
+                Ok(sample_manifest("1.2.0"))
+            },
+        );
+        assert_eq!(calls.get(), 1);
+        assert!(refreshed.checked_ok);
+        assert_eq!(
+            refreshed.notice.as_ref().map(|n| n.latest_version.as_str()),
+            Some("1.2.0")
+        );
         Ok(())
     }
 }

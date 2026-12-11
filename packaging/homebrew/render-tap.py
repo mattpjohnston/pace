@@ -22,7 +22,7 @@ TAG_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+$")
 def validate_version_tag(version: str, tag: str) -> str:
     if not TAG_RE.match(tag):
         raise ValueError(f"invalid release tag {tag!r} (expected vX.Y.Z)")
-    clean = version.lstrip("vV")
+    clean = version[1:] if version[:1] in ("v", "V") else version
     if clean != tag[1:]:
         raise ValueError(f"version {version!r} does not match tag {tag!r}")
     return clean

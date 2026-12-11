@@ -42,6 +42,17 @@ fn cleanup_stale_windows_backups(parent: &Path) {
     }
 }
 
+#[cfg(windows)]
+fn write_staged_binary(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let mut file = fs::File::create(path).map_err(|err| err.to_string())?;
+    if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(err.to_string());
+    }
+    Ok(())
+}
+
 /// Atomically swaps `exe_path` with `new_binary_bytes` preserving executable permissions.
 ///
 /// # Errors
@@ -84,12 +95,7 @@ pub fn replace_executable_atomically(
         let old_path = parent.join(format!(".pace.exe.old.{pid}"));
         cleanup_stale_windows_backups(parent);
         let _ = fs::remove_file(&old_path);
-        {
-            let mut file = fs::File::create(&new_path).map_err(|err| err.to_string())?;
-            file.write_all(new_binary_bytes)
-                .map_err(|err| err.to_string())?;
-            file.sync_all().map_err(|err| err.to_string())?;
-        }
+        write_staged_binary(&new_path, new_binary_bytes)?;
         if exe_path.exists() {
             fs::rename(exe_path, &old_path).map_err(|err| {
                 let _ = fs::remove_file(&new_path);
@@ -118,40 +124,42 @@ fn run_extract_command(
         use std::os::windows::process::CommandExt as _;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+        let sys_tar = std::env::var_os("SystemRoot")
+            .map(|root| Path::new(&root).join("System32").join("tar.exe"))
+            .filter(|path| path.is_file());
+
         if is_tar_gz {
-            let mut cmd = Command::new("tar");
-            cmd.arg("-xzf").arg(archive_path).arg("-C").arg(dest);
-            cmd.creation_flags(CREATE_NO_WINDOW);
-            return cmd
-                .output()
-                .map_err(|err| format!("failed to extract archive: {err}"));
+            let mut cmd = sys_tar.map_or_else(|| Command::new("tar"), Command::new);
+            cmd.arg("-xzf")
+                .arg(archive_path)
+                .arg("-C")
+                .arg(dest)
+                .creation_flags(CREATE_NO_WINDOW);
+            cmd.output()
+                .map_err(|err| format!("failed to extract archive: {err}"))
+        } else if let Some(tar_bin) = sys_tar {
+            let mut cmd = Command::new(tar_bin);
+            cmd.arg("-xf")
+                .arg(archive_path)
+                .arg("-C")
+                .arg(dest)
+                .creation_flags(CREATE_NO_WINDOW);
+            cmd.output()
+                .map_err(|err| format!("failed to extract archive: {err}"))
+        } else {
+            let mut ps = Command::new("powershell.exe");
+            ps.args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Expand-Archive -LiteralPath $env:PACE_ARCHIVE -DestinationPath $env:PACE_DEST -Force",
+            ])
+            .env("PACE_ARCHIVE", archive_path)
+            .env("PACE_DEST", dest)
+            .creation_flags(CREATE_NO_WINDOW);
+            ps.output()
+                .map_err(|err| format!("failed to extract archive: {err}"))
         }
-
-        if let Some(sys_root) = std::env::var_os("SystemRoot") {
-            let sys_tar = Path::new(&sys_root).join("System32").join("tar.exe");
-            if sys_tar.is_file() {
-                let mut cmd = Command::new(sys_tar);
-                cmd.arg("-xf").arg(archive_path).arg("-C").arg(dest);
-                cmd.creation_flags(CREATE_NO_WINDOW);
-                return cmd
-                    .output()
-                    .map_err(|err| format!("failed to extract archive: {err}"));
-            }
-        }
-
-        let mut ps = Command::new("powershell.exe");
-        ps.args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "Expand-Archive -LiteralPath $env:PACE_ARCHIVE -DestinationPath $env:PACE_DEST -Force",
-        ])
-        .env("PACE_ARCHIVE", archive_path)
-        .env("PACE_DEST", dest)
-        .creation_flags(CREATE_NO_WINDOW);
-        return ps
-            .output()
-            .map_err(|err| format!("failed to extract archive: {err}"));
     }
 
     #[cfg(not(windows))]
@@ -372,13 +380,31 @@ mod tests {
         }
         let archive_dir = TempDir::new()?;
         let archive_path = archive_dir.path().join("test.tar.gz");
-        let output = Command::new("tar")
-            .arg("-czf")
-            .arg(&archive_path)
-            .arg("-C")
-            .arg(src.path())
-            .args(&names)
-            .output()?;
+        let output = {
+            #[cfg(windows)]
+            {
+                let sys_tar = std::env::var_os("SystemRoot")
+                    .map(|root| Path::new(&root).join("System32").join("tar.exe"))
+                    .filter(|path| path.is_file());
+                let mut cmd = sys_tar.map_or_else(|| Command::new("tar"), Command::new);
+                cmd.arg("-czf")
+                    .arg(&archive_path)
+                    .arg("-C")
+                    .arg(src.path())
+                    .args(&names);
+                cmd.output()?
+            }
+            #[cfg(not(windows))]
+            {
+                Command::new("tar")
+                    .arg("-czf")
+                    .arg(&archive_path)
+                    .arg("-C")
+                    .arg(src.path())
+                    .args(&names)
+                    .output()?
+            }
+        };
         if !output.status.success() {
             return Err(format!(
                 "tar -czf failed: {}",
@@ -604,6 +630,83 @@ mod tests {
                 "https://github.com/mattpjohnston/pace/releases/download/v1.2.0/pace-v1.2.0-x86_64-unknown-linux-gnu.tar.gz"
             )
         );
+        Ok(())
+    }
+
+    #[test]
+    fn run_update_sha256_mismatch_preserves_existing_binary()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let target_path = dir.path().join("pace");
+        fs::write(&target_path, b"original-pace-binary")?;
+
+        let archive_name = "pace-v1.2.0-x86_64-unknown-linux-gnu.tar.gz";
+        let archive_bytes = make_tar_gz(&[("pace", b"tampered-payload")])?;
+
+        let mut ops = MockUpdateOps {
+            manifest: Ok(ReleaseManifest {
+                schema_version: 1,
+                version: "1.2.0".to_owned(),
+                tag: "v1.2.0".to_owned(),
+                release_url: "https://github.com/mattpjohnston/pace/releases/tag/v1.2.0".to_owned(),
+                assets: vec![ReleaseAsset {
+                    name: archive_name.to_owned(),
+                    sha256: "f".repeat(64),
+                    target: Some("x86_64-unknown-linux-gnu".to_owned()),
+                }],
+            }),
+            archive_bytes: Ok(archive_bytes),
+            target_path: target_path.clone(),
+            manifest_calls: 0,
+            byte_calls: 0,
+            last_byte_url: None,
+        };
+
+        let err = run_update_with(
+            false,
+            None,
+            &InstallChannel::StandaloneCli,
+            "1.1.0",
+            Some("x86_64-unknown-linux-gnu"),
+            &mut ops,
+        )
+        .err()
+        .unwrap_or_default();
+        assert!(err.contains("SHA-256 mismatch"), "unexpected err: {err}");
+        assert_eq!(fs::read(&target_path)?, b"original-pace-binary");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn extract_pace_binary_supports_windows_zip_archive() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let src = TempDir::new()?;
+        fs::write(src.path().join("pace.exe"), b"win-exe-payload-v2")?;
+        let out_dir = TempDir::new()?;
+        let zip_path = out_dir
+            .path()
+            .join("pace-v1.2.0-x86_64-pc-windows-msvc.zip");
+
+        let mut ps = Command::new("powershell.exe");
+        ps.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Compress-Archive -LiteralPath $env:PACE_SRC -DestinationPath $env:PACE_ZIP -Force",
+        ])
+        .env("PACE_SRC", src.path().join("pace.exe"))
+        .env("PACE_ZIP", &zip_path)
+        .creation_flags(CREATE_NO_WINDOW);
+        let status = ps.status()?;
+        assert!(status.success());
+
+        let zip_bytes = fs::read(&zip_path)?;
+        let extracted = extract_pace_binary("pace-v1.2.0-x86_64-pc-windows-msvc.zip", &zip_bytes)?;
+        assert_eq!(extracted, b"win-exe-payload-v2");
         Ok(())
     }
 }

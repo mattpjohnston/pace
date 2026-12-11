@@ -295,3 +295,196 @@ fn cli_gui_reports_headless_error_without_display() -> Result<(), Box<dyn Error>
     );
     Ok(())
 }
+
+#[test]
+fn cli_update_rejects_invalid_version_tag_offline() -> Result<(), Box<dyn Error>> {
+    let bin = env!("CARGO_BIN_EXE_pace");
+    let out = Command::new(bin)
+        .args(["update", "--check", "--version", "bad/tag"])
+        .output()?;
+    assert!(!out.status.success());
+    let stderr = String::from_utf8(out.stderr)?;
+    assert!(
+        stderr.contains("invalid release version"),
+        "expected invalid version message, got: {stderr}"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+const fn install_sh_mock_curl_script() -> &'static str {
+    r#"#!/bin/sh
+set -eu
+out=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --) shift; break ;;
+    --proto|-w) shift 2 ;;
+    -o) out="$2"; shift 2 ;;
+    --tlsv1.2|--globoff|-fsSL|-fsSLI) shift ;;
+    *) printf 'unexpected curl option: %s\n' "$1" >&2; exit 3 ;;
+  esac
+done
+if [ $# -ne 1 ] || [ -z "$out" ]; then
+  printf 'invalid positional args or missing -o before --\n' >&2
+  exit 3
+fi
+case "$1" in
+  -*) printf 'positional url looks like option: %s\n' "$1" >&2; exit 3 ;;
+esac
+printf '%s\n' "$1" >> "${MOCK_CURL_LOG}"
+cp "${MOCK_ASSETS_DIR}/${1##*/}" "$out"
+"#
+}
+
+#[cfg(unix)]
+struct MockInstallEnv {
+    _tmp: tempfile::TempDir,
+    path_env: String,
+    assets_dir: PathBuf,
+    install_dir: PathBuf,
+    curl_log: PathBuf,
+    script_path: PathBuf,
+    archive_name: String,
+}
+
+#[cfg(unix)]
+fn write_mock_tar_gz(
+    dest_archive: &std::path::Path,
+    bin_content: Option<&str>,
+    symlink_target: Option<&str>,
+) -> Result<(), Box<dyn Error>> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let stage = tempfile::TempDir::new()?;
+    let mut entries = Vec::new();
+    if let Some(target) = symlink_target {
+        std::fs::write(stage.path().join("decoy.txt"), "decoy")?;
+        std::os::unix::fs::symlink(target, stage.path().join("pace"))?;
+        entries.extend(["decoy.txt", "pace"]);
+    } else if let Some(body) = bin_content {
+        let bin = stage.path().join("pace");
+        std::fs::write(&bin, body)?;
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))?;
+        entries.push("pace");
+    }
+    let status = Command::new("tar")
+        .arg("-czf")
+        .arg(dest_archive)
+        .arg("-C")
+        .arg(stage.path())
+        .args(&entries)
+        .status()?;
+    assert!(status.success());
+    Ok(())
+}
+
+#[cfg(unix)]
+fn setup_mock_install_env(target: &str) -> Result<MockInstallEnv, Box<dyn Error>> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp = tempfile::TempDir::new()?;
+    let mock_bin = tmp.path().join("mock-bin");
+    let assets_dir = tmp.path().join("assets");
+    let install_dir = tmp.path().join("install-bin");
+    let curl_log = tmp.path().join("curl.log");
+    std::fs::create_dir_all(&mock_bin)?;
+    std::fs::create_dir_all(&assets_dir)?;
+
+    let mock_curl = mock_bin.join("curl");
+    std::fs::write(&mock_curl, install_sh_mock_curl_script())?;
+    std::fs::set_permissions(&mock_curl, std::fs::Permissions::from_mode(0o755))?;
+
+    let archive_name = format!("pace-v1.2.0-{target}.tar.gz");
+    let archive_path = assets_dir.join(&archive_name);
+    write_mock_tar_gz(
+        &archive_path,
+        Some("#!/bin/sh\necho \"pace 1.2.0\"\n"),
+        None,
+    )?;
+    let archive_sha = pace_providers::update::sha256_hex(&std::fs::read(&archive_path)?);
+    std::fs::write(
+        assets_dir.join("SHA256SUMS.txt"),
+        format!("{archive_sha}  {archive_name}\n"),
+    )?;
+
+    Ok(MockInstallEnv {
+        _tmp: tmp,
+        path_env: format!(
+            "{}:{}",
+            mock_bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        ),
+        assets_dir,
+        install_dir,
+        curl_log,
+        script_path: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../install.sh"),
+        archive_name,
+    })
+}
+
+#[cfg(unix)]
+fn run_mock_install(
+    env_cfg: &MockInstallEnv,
+    version: &str,
+) -> Result<std::process::Output, Box<dyn Error>> {
+    Ok(Command::new("sh")
+        .arg(&env_cfg.script_path)
+        .env("PATH", &env_cfg.path_env)
+        .env("PACE_INSTALL_DIR", &env_cfg.install_dir)
+        .env("PACE_VERSION", version)
+        .env("MOCK_ASSETS_DIR", &env_cfg.assets_dir)
+        .env("MOCK_CURL_LOG", &env_cfg.curl_log)
+        .output()?)
+}
+
+#[cfg(unix)]
+#[test]
+fn install_sh_downloads_verifies_and_rejects_bad_inputs() -> Result<(), Box<dyn Error>> {
+    let Some(target) = pace_providers::update::current_cli_target_triple(
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    ) else {
+        return Ok(());
+    };
+    let env_cfg = setup_mock_install_env(target)?;
+
+    let ok_out = run_mock_install(&env_cfg, "1.2.0")?;
+    assert!(
+        ok_out.status.success(),
+        "install.sh failed: {}",
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&ok_out.stdout).contains("Installed pace 1.2.0"));
+    assert!(std::fs::read_to_string(env_cfg.install_dir.join("pace"))?.contains("pace 1.2.0"));
+
+    // Multi-line PACE_VERSION must be rejected before invoking curl.
+    std::fs::write(&env_cfg.curl_log, "")?;
+    assert!(
+        !run_mock_install(&env_cfg, "1.2.0\n/../../evil")?
+            .status
+            .success()
+    );
+    assert_eq!(std::fs::read_to_string(&env_cfg.curl_log)?, "");
+
+    // Corrupted checksum must fail without clobbering existing pace binary.
+    std::fs::write(
+        env_cfg.assets_dir.join("SHA256SUMS.txt"),
+        format!("{}  {}\n", "0".repeat(64), env_cfg.archive_name),
+    )?;
+    assert!(!run_mock_install(&env_cfg, "v1.2.0")?.status.success());
+    assert!(std::fs::read_to_string(env_cfg.install_dir.join("pace"))?.contains("pace 1.2.0"));
+
+    // Symlinked pace binary inside archive must be rejected cleanly.
+    let archive_path = env_cfg.assets_dir.join(&env_cfg.archive_name);
+    write_mock_tar_gz(&archive_path, None, Some("decoy.txt"))?;
+    let sym_sha = pace_providers::update::sha256_hex(&std::fs::read(&archive_path)?);
+    std::fs::write(
+        env_cfg.assets_dir.join("SHA256SUMS.txt"),
+        format!("{sym_sha}  {}\n", env_cfg.archive_name),
+    )?;
+    assert!(!run_mock_install(&env_cfg, "1.2.0")?.status.success());
+    assert!(std::fs::read_to_string(env_cfg.install_dir.join("pace"))?.contains("pace 1.2.0"));
+
+    Ok(())
+}
