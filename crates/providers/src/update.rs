@@ -8,6 +8,10 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use tempfile::NamedTempFile;
+use ts_rs::TS;
+
+/// Canonical GitHub Releases landing page URL for `pace`.
+pub const REPO_RELEASES_URL: &str = "https://github.com/mattpjohnston/pace/releases";
 
 /// Static GitHub Releases manifest URL carrying zero GitHub REST API rate limits.
 pub const RELEASE_MANIFEST_LATEST_URL: &str =
@@ -15,6 +19,12 @@ pub const RELEASE_MANIFEST_LATEST_URL: &str =
 
 /// Default 24-hour TTL between passive background update checks.
 pub const UPDATE_CHECK_TTL_SECS: u64 = 86_400;
+
+/// Retry backoff TTL (30 minutes) cached after transient network or 404 errors.
+pub const UPDATE_ERROR_BACKOFF_SECS: u64 = 1_800;
+
+const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
+const MAX_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Detected Linux system package manager owning `/usr/bin/pace*`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,6 +46,50 @@ pub enum InstallChannel {
     LinuxSystemPackage { manager: LinuxPkgManager },
     LinuxAppImage,
     WindowsDesktopBundle { msi: bool },
+}
+
+impl InstallChannel {
+    /// Human-readable install source label for CLI messages.
+    #[must_use]
+    pub const fn display_name(&self) -> &'static str {
+        match self {
+            Self::StandaloneCli => "standalone CLI",
+            Self::CargoInstall => "Cargo install",
+            Self::HomebrewFormula => "Homebrew formula",
+            Self::MacOsAppBundle {
+                homebrew_cask: true,
+            } => "Homebrew Cask",
+            Self::MacOsAppBundle {
+                homebrew_cask: false,
+            } => "macOS app bundle",
+            Self::LinuxSystemPackage {
+                manager: LinuxPkgManager::Rpm,
+            } => "RPM package",
+            Self::LinuxSystemPackage {
+                manager: LinuxPkgManager::Deb,
+            } => "Debian package",
+            Self::LinuxSystemPackage {
+                manager: LinuxPkgManager::Unknown,
+            } => "Linux package",
+            Self::LinuxAppImage => "Linux AppImage",
+            Self::WindowsDesktopBundle { msi: true } => "Windows MSI bundle",
+            Self::WindowsDesktopBundle { msi: false } => "Windows NSIS bundle",
+        }
+    }
+
+    /// Returns `true` when [`upgrade_guidance`] embeds the release URL for this channel.
+    #[must_use]
+    pub const fn guidance_uses_release_url(&self) -> bool {
+        !matches!(
+            self,
+            Self::StandaloneCli
+                | Self::CargoInstall
+                | Self::HomebrewFormula
+                | Self::MacOsAppBundle {
+                    homebrew_cask: true
+                }
+        )
+    }
 }
 
 /// Strict `MAJOR.MINOR.PATCH` semantic version used for release comparisons.
@@ -69,18 +123,27 @@ pub struct ReleaseManifest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateCheckCache {
     pub checked_at_unix_secs: u64,
-    pub latest_version: String,
-    pub release_url: String,
+    #[serde(default)]
+    pub latest_version: Option<String>,
+    #[serde(default)]
+    pub release_url: Option<String>,
 }
 
 /// Non-intrusive update availability status surfaced in Layer 2 UI, tray menu, and `pace doctor`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct UpdateNotice {
     pub current_version: String,
     pub latest_version: String,
     pub release_url: String,
     pub channel_hint: String,
     pub restart_required: bool,
+}
+
+/// Result of a cached update check including whether a remote check succeeded or hit valid cache.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateCheckOutcome {
+    pub notice: Option<UpdateNotice>,
+    pub checked_ok: bool,
 }
 
 /// Pure input snapshot passed to [`classify_install_channel`].
@@ -90,6 +153,8 @@ pub struct InstallProbeInput<'a> {
     pub canonical_exe: &'a Path,
     pub target_os: &'a str,
     pub appimage_env: bool,
+    pub appdir_env: Option<&'a Path>,
+    pub cargo_home: Option<&'a Path>,
     pub sibling_desktop_exists: bool,
     pub caskroom_exists: bool,
     pub linux_pkg_manager: LinuxPkgManager,
@@ -129,24 +194,58 @@ fn normalized_lower(path: &Path) -> String {
         .to_ascii_lowercase()
 }
 
+fn normalized_dir_prefix(dir: &Path) -> Option<String> {
+    let mut norm = normalized_lower(dir);
+    if norm.trim_matches('/').is_empty() {
+        return None;
+    }
+    if !norm.ends_with('/') {
+        norm.push('/');
+    }
+    Some(norm)
+}
+
+fn path_in_prefix(exe_norm: &str, canon_norm: &str, prefix: &str) -> bool {
+    let dir_exact = prefix.trim_end_matches('/');
+    exe_norm == dir_exact
+        || canon_norm == dir_exact
+        || exe_norm.starts_with(prefix)
+        || canon_norm.starts_with(prefix)
+}
+
 /// Classifies the authoritative update owner for the current binary from boundary inputs.
 #[must_use]
 pub fn classify_install_channel(input: &InstallProbeInput<'_>) -> InstallChannel {
-    if input.target_os == "linux" && input.appimage_env {
-        return InstallChannel::LinuxAppImage;
-    }
-
     let exe_norm = normalized_lower(input.exe_path);
     let canon_norm = normalized_lower(input.canonical_exe);
 
-    if exe_norm.contains("/.cargo/bin/") || canon_norm.contains("/.cargo/bin/") {
+    if input.target_os == "linux" && input.appimage_env {
+        let in_appdir = input
+            .appdir_env
+            .and_then(normalized_dir_prefix)
+            .is_some_and(|prefix| path_in_prefix(&exe_norm, &canon_norm, &prefix));
+        let in_mount =
+            exe_norm.starts_with("/tmp/.mount_") || canon_norm.starts_with("/tmp/.mount_");
+        if in_appdir || in_mount {
+            return InstallChannel::LinuxAppImage;
+        }
+    }
+
+    let in_custom_cargo_bin = input
+        .cargo_home
+        .and_then(|home| normalized_dir_prefix(&home.join("bin")))
+        .is_some_and(|prefix| path_in_prefix(&exe_norm, &canon_norm, &prefix));
+    if exe_norm.contains("/.cargo/bin/")
+        || canon_norm.contains("/.cargo/bin/")
+        || in_custom_cargo_bin
+    {
         return InstallChannel::CargoInstall;
     }
 
     if exe_norm.contains("/cellar/pace/")
         || canon_norm.contains("/cellar/pace/")
-        || exe_norm.contains("/linuxbrew/")
-        || canon_norm.contains("/linuxbrew/")
+        || exe_norm.contains("/.linuxbrew/")
+        || canon_norm.contains("/.linuxbrew/")
     {
         return InstallChannel::HomebrewFormula;
     }
@@ -159,19 +258,20 @@ pub fn classify_install_channel(input: &InstallProbeInput<'_>) -> InstallChannel
         };
     }
 
-    if input.target_os == "windows" {
-        if canon_norm.contains("program files") || exe_norm.contains("program files") {
-            return InstallChannel::WindowsDesktopBundle { msi: true };
-        }
-        if input.sibling_desktop_exists {
-            return InstallChannel::WindowsDesktopBundle { msi: false };
-        }
+    if input.target_os == "windows" && input.sibling_desktop_exists {
+        let in_program_files = canon_norm.contains("/program files/")
+            || canon_norm.contains("/program files (x86)/")
+            || exe_norm.contains("/program files/")
+            || exe_norm.contains("/program files (x86)/");
+        return InstallChannel::WindowsDesktopBundle {
+            msi: in_program_files,
+        };
     }
 
     if input.target_os == "linux"
         && (canon_norm.starts_with("/usr/bin/")
             || canon_norm.starts_with("/usr/lib/")
-            || input.sibling_desktop_exists)
+            || canon_norm.starts_with("/opt/"))
     {
         return InstallChannel::LinuxSystemPackage {
             manager: input.linux_pkg_manager,
@@ -218,6 +318,17 @@ pub fn upgrade_guidance(channel: &InstallChannel, release_url: &str) -> String {
     }
 }
 
+/// Computes the lowercase 64-character hex SHA-256 digest of `bytes`.
+#[must_use]
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
 /// Verifies `bytes` against an expected lowercase/uppercase 64-char SHA-256 hex digest.
 ///
 /// # Errors
@@ -228,11 +339,7 @@ pub fn verify_sha256_hex(bytes: &[u8], expected_hex: &str) -> Result<(), String>
     if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(format!("invalid expected SHA-256 digest: `{trimmed}`"));
     }
-    let digest = Sha256::digest(bytes);
-    let mut actual = String::with_capacity(64);
-    for byte in digest {
-        let _ = write!(actual, "{byte:02x}");
-    }
+    let actual = sha256_hex(bytes);
     if !actual.eq_ignore_ascii_case(trimmed) {
         return Err(format!(
             "SHA-256 mismatch (expected {trimmed}, got {actual})"
@@ -287,25 +394,121 @@ pub fn current_cli_target_triple(os: &str, arch: &str) -> Option<&'static str> {
     }
 }
 
-/// Resolves the `release-manifest.json` URL for latest or a pinned version/tag.
+/// Normalizes a release tag or version string (`1.2.0` / `v1.2.0` / `V1.2.0`) to `vX.Y.Z`.
+///
+/// # Errors
+///
+/// Returns an error if the input is not a strict three-part numeric version.
+pub fn normalize_release_tag(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let Some(sv) = parse_semver(trimmed) else {
+        return Err(format!(
+            "invalid release version `{trimmed}` (expected X.Y.Z or vX.Y.Z)"
+        ));
+    };
+    Ok(format!("v{}.{}.{}", sv.major, sv.minor, sv.patch))
+}
+
+/// Validates that a URL points strictly to this repository's GitHub Releases page or a canonical `vX.Y.Z` tag.
 #[must_use]
-pub fn manifest_url_for_version(version_override: Option<&str>) -> String {
-    version_override
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map_or_else(
-            || RELEASE_MANIFEST_LATEST_URL.to_owned(),
-            |raw| {
-                let tag = if raw.starts_with(['v', 'V']) {
-                    raw.to_owned()
-                } else {
-                    format!("v{raw}")
-                };
-                format!(
-                    "https://github.com/mattpjohnston/pace/releases/download/{tag}/release-manifest.json"
-                )
-            },
-        )
+pub fn is_allowed_release_url(url: &str) -> bool {
+    if url == REPO_RELEASES_URL {
+        return true;
+    }
+    let Some(tag) = url.strip_prefix("https://github.com/mattpjohnston/pace/releases/tag/") else {
+        return false;
+    };
+    if !tag.starts_with('v') {
+        return false;
+    }
+    parse_semver(tag).is_some_and(|sv| tag == format!("v{}.{}.{}", sv.major, sv.minor, sv.patch))
+}
+
+/// Rejects empty, traversal, path-separator, or shell-unsafe filenames in release manifests.
+///
+/// # Errors
+///
+/// Returns an error if `name` contains disallowed characters or path segments.
+pub fn validate_safe_asset_name(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name == "."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains("..")
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(format!(
+            "unsafe archive filename in release manifest: `{name}`"
+        ));
+    }
+    Ok(())
+}
+
+/// Validates untrusted `release-manifest.json` fields before use or caching.
+///
+/// # Errors
+///
+/// Returns an error if the schema version, semver/tag pair, release URL, or any asset entry is invalid.
+pub fn validate_release_manifest(manifest: &ReleaseManifest) -> Result<(), String> {
+    if manifest.schema_version != 1 {
+        return Err(format!(
+            "unsupported release-manifest schema_version: {}",
+            manifest.schema_version
+        ));
+    }
+    let Some(sv) = parse_semver(&manifest.version) else {
+        return Err(format!(
+            "invalid version `{}` in release-manifest.json",
+            manifest.version
+        ));
+    };
+    let canonical_version = format!("{}.{}.{}", sv.major, sv.minor, sv.patch);
+    if manifest.version != canonical_version {
+        return Err(format!(
+            "non-canonical version `{}` in release-manifest.json (expected `{canonical_version}`)",
+            manifest.version
+        ));
+    }
+    let expected_tag = format!("v{canonical_version}");
+    if manifest.tag != expected_tag {
+        return Err(format!(
+            "release-manifest tag `{}` does not match version `{}`",
+            manifest.tag, manifest.version
+        ));
+    }
+    if !is_allowed_release_url(&manifest.release_url) {
+        return Err(format!(
+            "disallowed release_url `{}` in release-manifest.json",
+            manifest.release_url
+        ));
+    }
+    for asset in &manifest.assets {
+        validate_safe_asset_name(&asset.name)?;
+        if asset.sha256.len() != 64 || !asset.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!(
+                "invalid asset SHA-256 digest for `{}` in release-manifest.json",
+                asset.name
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Resolves the `release-manifest.json` URL for latest or a validated pinned version/tag.
+///
+/// # Errors
+///
+/// Returns an error if `version_override` is non-empty and not a valid `X.Y.Z` / `vX.Y.Z` version.
+pub fn manifest_url_for_version(version_override: Option<&str>) -> Result<String, String> {
+    let Some(raw) = version_override.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(RELEASE_MANIFEST_LATEST_URL.to_owned());
+    };
+    let tag = normalize_release_tag(raw)?;
+    Ok(format!(
+        "https://github.com/mattpjohnston/pace/releases/download/{tag}/release-manifest.json"
+    ))
 }
 
 /// Returns `true` when `PACE_NO_UPDATE_CHECK` disables update checks.
@@ -352,6 +555,12 @@ pub fn detect_current_install_channel() -> InstallChannel {
             .parent()
             .is_some_and(|dir| dir.join(sibling_name).is_file());
     let appimage_env = std::env::var_os("APPIMAGE").is_some_and(|v| !v.is_empty());
+    let appdir_env = std::env::var_os("APPDIR")
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty());
+    let cargo_home = std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty());
     let caskroom_exists = std::env::consts::OS == "macos"
         && (Path::new("/opt/homebrew/Caskroom/pace").exists()
             || Path::new("/usr/local/Caskroom/pace").exists());
@@ -361,6 +570,8 @@ pub fn detect_current_install_channel() -> InstallChannel {
         canonical_exe: &canonical,
         target_os: std::env::consts::OS,
         appimage_env,
+        appdir_env: appdir_env.as_deref(),
+        cargo_home: cargo_home.as_deref(),
         sibling_desktop_exists,
         caskroom_exists,
         linux_pkg_manager: detect_linux_pkg_manager(),
@@ -377,27 +588,42 @@ pub fn current_linux_exe_deleted() -> bool {
     false
 }
 
-/// Downloads bytes from an `https://` URL using the OS `curl` binary.
-///
-/// # Errors
-///
-/// Returns an error for non-HTTPS URLs or failed `curl` invocations.
-pub fn fetch_https_bytes(url: &str, timeout_secs: u64) -> Result<Vec<u8>, String> {
+fn fetch_https_bytes_capped(
+    url: &str,
+    timeout_secs: u64,
+    max_bytes: u64,
+) -> Result<Vec<u8>, String> {
     if !url.starts_with("https://") {
         return Err(format!("refusing non-HTTPS update URL: {url}"));
     }
-    let output = Command::new("curl")
-        .args([
-            "--proto",
-            "=https",
-            "--tlsv1.2",
-            "-fsSL",
-            "--connect-timeout",
-            "5",
-            "--max-time",
-            &timeout_secs.max(1).to_string(),
-            url,
-        ])
+    let connect_timeout = timeout_secs.clamp(1, 5).to_string();
+    let max_time = timeout_secs.max(1).to_string();
+    let max_filesize = max_bytes.to_string();
+
+    let mut cmd = Command::new("curl");
+    cmd.args([
+        "--proto",
+        "=https",
+        "--tlsv1.2",
+        "--globoff",
+        "-fsSL",
+        "--connect-timeout",
+        &connect_timeout,
+        "--max-time",
+        &max_time,
+        "--max-filesize",
+        &max_filesize,
+        "--",
+        url,
+    ]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let output = cmd
         .output()
         .map_err(|err| format!("failed to run curl: {err}"))?;
     if !output.status.success() {
@@ -409,22 +635,39 @@ pub fn fetch_https_bytes(url: &str, timeout_secs: u64) -> Result<Vec<u8>, String
             detail.to_owned()
         });
     }
+    if u64::try_from(output.stdout.len()).unwrap_or(u64::MAX) > max_bytes {
+        return Err(format!(
+            "remote payload exceeded {max_bytes}-byte size cap for {url}"
+        ));
+    }
     Ok(output.stdout)
 }
 
-/// Fetches and parses `release-manifest.json` for latest or a pinned version tag.
+/// Downloads bytes from an `https://` URL using the OS `curl` binary with size caps.
 ///
 /// # Errors
 ///
-/// Returns an error if the HTTP request fails or the JSON payload is invalid.
+/// Returns an error for non-HTTPS URLs, oversized payloads, or failed `curl` invocations.
+pub fn fetch_https_bytes(url: &str, timeout_secs: u64) -> Result<Vec<u8>, String> {
+    fetch_https_bytes_capped(url, timeout_secs, MAX_ARCHIVE_BYTES)
+}
+
+/// Fetches, parses, and validates `release-manifest.json` for latest or a pinned version tag.
+///
+/// # Errors
+///
+/// Returns an error if the version override is invalid, HTTP fails, JSON is malformed,
+/// or manifest fields fail validation.
 pub fn fetch_release_manifest(
     version_override: Option<&str>,
     timeout_secs: u64,
 ) -> Result<ReleaseManifest, String> {
-    let url = manifest_url_for_version(version_override);
-    let bytes = fetch_https_bytes(&url, timeout_secs)?;
-    serde_json::from_slice(&bytes)
-        .map_err(|err| format!("invalid release-manifest.json payload: {err}"))
+    let url = manifest_url_for_version(version_override)?;
+    let bytes = fetch_https_bytes_capped(&url, timeout_secs, MAX_MANIFEST_BYTES)?;
+    let manifest: ReleaseManifest = serde_json::from_slice(&bytes)
+        .map_err(|err| format!("invalid release-manifest.json payload: {err}"))?;
+    validate_release_manifest(&manifest)?;
+    Ok(manifest)
 }
 
 fn update_cache_path() -> Option<PathBuf> {
@@ -451,6 +694,142 @@ fn write_update_cache(path: &Path, entry: &UpdateCheckCache) {
     }
 }
 
+fn make_update_notice(
+    current_version: &str,
+    latest_version: &str,
+    release_url: &str,
+    channel: &InstallChannel,
+) -> Option<UpdateNotice> {
+    if !is_newer_version(current_version, latest_version) {
+        return None;
+    }
+    Some(UpdateNotice {
+        current_version: current_version.to_owned(),
+        latest_version: latest_version.to_owned(),
+        release_url: release_url.to_owned(),
+        channel_hint: upgrade_guidance(channel, release_url),
+        restart_required: false,
+    })
+}
+
+fn check_latest_release_cached_with<F>(
+    current_version: &str,
+    max_age_secs: u64,
+    now_unix_secs: u64,
+    disabled: bool,
+    cache_path: Option<&Path>,
+    channel: &InstallChannel,
+    fetcher: F,
+) -> UpdateCheckOutcome
+where
+    F: FnOnce() -> Result<ReleaseManifest, String>,
+{
+    if disabled {
+        return UpdateCheckOutcome {
+            notice: None,
+            checked_ok: true,
+        };
+    }
+
+    let valid_cached = cache_path
+        .and_then(|p| fs::read_to_string(p).ok())
+        .and_then(|raw| serde_json::from_str::<UpdateCheckCache>(&raw).ok())
+        .filter(|entry| entry.checked_at_unix_secs <= now_unix_secs);
+
+    if let Some(entry) = valid_cached {
+        let age = now_unix_secs - entry.checked_at_unix_secs;
+        match (&entry.latest_version, &entry.release_url) {
+            (Some(ver), Some(url))
+                if parse_semver(ver).is_some()
+                    && is_allowed_release_url(url)
+                    && age < max_age_secs =>
+            {
+                return UpdateCheckOutcome {
+                    notice: make_update_notice(current_version, ver, url, channel),
+                    checked_ok: true,
+                };
+            }
+            (None, None) if age < max_age_secs.min(UPDATE_ERROR_BACKOFF_SECS) => {
+                return UpdateCheckOutcome {
+                    notice: None,
+                    checked_ok: false,
+                };
+            }
+            _ => {}
+        }
+    }
+
+    let manifest = match fetcher() {
+        Ok(manifest) if validate_release_manifest(&manifest).is_ok() => manifest,
+        _ => {
+            if let Some(path) = cache_path {
+                write_update_cache(
+                    path,
+                    &UpdateCheckCache {
+                        checked_at_unix_secs: now_unix_secs,
+                        latest_version: None,
+                        release_url: None,
+                    },
+                );
+            }
+            return UpdateCheckOutcome {
+                notice: None,
+                checked_ok: false,
+            };
+        }
+    };
+
+    if let Some(path) = cache_path {
+        write_update_cache(
+            path,
+            &UpdateCheckCache {
+                checked_at_unix_secs: now_unix_secs,
+                latest_version: Some(manifest.version.clone()),
+                release_url: Some(manifest.release_url.clone()),
+            },
+        );
+    }
+
+    UpdateCheckOutcome {
+        notice: make_update_notice(
+            current_version,
+            &manifest.version,
+            &manifest.release_url,
+            channel,
+        ),
+        checked_ok: true,
+    }
+}
+
+/// Checks for a newer `pace` release using `<cache_dir>/pace/update-check.json` and reports
+/// both any available notice and whether a remote lookup/valid cache succeeded.
+#[must_use]
+pub fn check_latest_release_cached_status(
+    current_version: &str,
+    max_age_secs: u64,
+    timeout_secs: u64,
+) -> UpdateCheckOutcome {
+    if is_update_check_disabled() {
+        return UpdateCheckOutcome {
+            notice: None,
+            checked_ok: true,
+        };
+    }
+
+    let now = SystemClock.now_unix_secs();
+    let cache_path = update_cache_path();
+    let channel = detect_current_install_channel();
+    check_latest_release_cached_with(
+        current_version,
+        max_age_secs,
+        now,
+        false,
+        cache_path.as_deref(),
+        &channel,
+        || fetch_release_manifest(None, timeout_secs),
+    )
+}
+
 /// Checks for a newer `pace` release using `<cache_dir>/pace/update-check.json` with a TTL.
 ///
 /// Silently returns `None` when disabled (`PACE_NO_UPDATE_CHECK`), offline, or already current.
@@ -460,50 +839,35 @@ pub fn check_latest_release_cached(
     max_age_secs: u64,
     timeout_secs: u64,
 ) -> Option<UpdateNotice> {
-    if is_update_check_disabled() {
-        return None;
-    }
-
-    let now = SystemClock.now_unix_secs();
-    let cache_path = update_cache_path();
-
-    let (latest_version, release_url) = if let Some(cached) = cache_path
-        .as_ref()
-        .and_then(|p| fs::read_to_string(p).ok())
-        .and_then(|raw| serde_json::from_str::<UpdateCheckCache>(&raw).ok())
-        .filter(|entry| now.saturating_sub(entry.checked_at_unix_secs) < max_age_secs)
-    {
-        (cached.latest_version, cached.release_url)
-    } else {
-        let manifest = fetch_release_manifest(None, timeout_secs).ok()?;
-        let entry = UpdateCheckCache {
-            checked_at_unix_secs: now,
-            latest_version: manifest.version.clone(),
-            release_url: manifest.release_url.clone(),
-        };
-        if let Some(ref path) = cache_path {
-            write_update_cache(path, &entry);
-        }
-        (manifest.version, manifest.release_url)
-    };
-
-    if !is_newer_version(current_version, &latest_version) {
-        return None;
-    }
-
-    let channel = detect_current_install_channel();
-    Some(UpdateNotice {
-        current_version: current_version.to_owned(),
-        latest_version,
-        release_url: release_url.clone(),
-        channel_hint: upgrade_guidance(&channel, &release_url),
-        restart_required: false,
-    })
+    check_latest_release_cached_status(current_version, max_age_secs, timeout_secs).notice
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+    use tempfile::TempDir;
+
+    fn sample_manifest(version: &str) -> ReleaseManifest {
+        ReleaseManifest {
+            schema_version: 1,
+            version: version.to_owned(),
+            tag: format!("v{version}"),
+            release_url: format!("https://github.com/mattpjohnston/pace/releases/tag/v{version}"),
+            assets: vec![
+                ReleaseAsset {
+                    name: format!("pace-v{version}-x86_64-unknown-linux-gnu.tar.gz"),
+                    sha256: "a".repeat(64),
+                    target: Some("x86_64-unknown-linux-gnu".to_owned()),
+                },
+                ReleaseAsset {
+                    name: format!("pace_{version}_amd64.rpm"),
+                    sha256: "b".repeat(64),
+                    target: None,
+                },
+            ],
+        }
+    }
 
     #[test]
     fn semver_parsing_and_comparison_work() {
@@ -539,6 +903,8 @@ mod tests {
             canonical_exe: Path::new("/home/u/.local/bin/pace"),
             target_os: "linux",
             appimage_env: false,
+            appdir_env: None,
+            cargo_home: None,
             sibling_desktop_exists: false,
             caskroom_exists: false,
             linux_pkg_manager: LinuxPkgManager::Rpm,
@@ -550,6 +916,8 @@ mod tests {
             canonical_exe: Path::new("/home/u/.cargo/bin/pace"),
             target_os: "linux",
             appimage_env: false,
+            appdir_env: None,
+            cargo_home: None,
             sibling_desktop_exists: false,
             caskroom_exists: false,
             linux_pkg_manager: LinuxPkgManager::Rpm,
@@ -561,6 +929,8 @@ mod tests {
             canonical_exe: Path::new("/opt/homebrew/Cellar/pace/1.1.0/bin/pace"),
             target_os: "macos",
             appimage_env: false,
+            appdir_env: None,
+            cargo_home: None,
             sibling_desktop_exists: false,
             caskroom_exists: false,
             linux_pkg_manager: LinuxPkgManager::Unknown,
@@ -572,6 +942,8 @@ mod tests {
             canonical_exe: Path::new("/Applications/pace.app/Contents/MacOS/pace"),
             target_os: "macos",
             appimage_env: false,
+            appdir_env: None,
+            cargo_home: None,
             sibling_desktop_exists: true,
             caskroom_exists: false,
             linux_pkg_manager: LinuxPkgManager::Unknown,
@@ -588,6 +960,8 @@ mod tests {
             canonical_exe: Path::new("/Applications/pace.app/Contents/MacOS/pace"),
             target_os: "macos",
             appimage_env: false,
+            appdir_env: None,
+            cargo_home: None,
             sibling_desktop_exists: true,
             caskroom_exists: true,
             linux_pkg_manager: LinuxPkgManager::Unknown,
@@ -607,6 +981,8 @@ mod tests {
             canonical_exe: Path::new("/usr/bin/pace"),
             target_os: "linux",
             appimage_env: false,
+            appdir_env: None,
+            cargo_home: None,
             sibling_desktop_exists: true,
             caskroom_exists: false,
             linux_pkg_manager: LinuxPkgManager::Rpm,
@@ -623,6 +999,8 @@ mod tests {
             canonical_exe: Path::new("/usr/bin/pace"),
             target_os: "linux",
             appimage_env: false,
+            appdir_env: None,
+            cargo_home: None,
             sibling_desktop_exists: true,
             caskroom_exists: false,
             linux_pkg_manager: LinuxPkgManager::Deb,
@@ -639,6 +1017,8 @@ mod tests {
             canonical_exe: Path::new("/tmp/.mount_pace/usr/bin/pace-desktop"),
             target_os: "linux",
             appimage_env: true,
+            appdir_env: Some(Path::new("/tmp/.mount_pace")),
+            cargo_home: None,
             sibling_desktop_exists: true,
             caskroom_exists: false,
             linux_pkg_manager: LinuxPkgManager::Deb,
@@ -650,6 +1030,8 @@ mod tests {
             canonical_exe: Path::new(r"C:\Users\u\AppData\Local\pace\pace.exe"),
             target_os: "windows",
             appimage_env: false,
+            appdir_env: None,
+            cargo_home: None,
             sibling_desktop_exists: true,
             caskroom_exists: false,
             linux_pkg_manager: LinuxPkgManager::Unknown,
@@ -664,11 +1046,157 @@ mod tests {
             canonical_exe: Path::new(r"C:\Program Files\pace\pace.exe"),
             target_os: "windows",
             appimage_env: false,
+            appdir_env: None,
+            cargo_home: None,
             sibling_desktop_exists: true,
             caskroom_exists: false,
             linux_pkg_manager: LinuxPkgManager::Unknown,
         });
         assert_eq!(win_msi, InstallChannel::WindowsDesktopBundle { msi: true });
+    }
+
+    #[test]
+    fn classify_install_channel_rejects_linux_false_positives() {
+        let local_in_appimage_terminal = classify_install_channel(&InstallProbeInput {
+            exe_path: Path::new("/home/u/.local/bin/pace"),
+            canonical_exe: Path::new("/home/u/.local/bin/pace"),
+            target_os: "linux",
+            appimage_env: true,
+            appdir_env: Some(Path::new("/tmp/.mount_Cursor123")),
+            cargo_home: None,
+            sibling_desktop_exists: true,
+            caskroom_exists: false,
+            linux_pkg_manager: LinuxPkgManager::Rpm,
+        });
+        assert_eq!(local_in_appimage_terminal, InstallChannel::StandaloneCli);
+
+        let custom_appdir_match = classify_install_channel(&InstallProbeInput {
+            exe_path: Path::new("/run/user/1000/appimage/usr/bin/pace"),
+            canonical_exe: Path::new("/run/user/1000/appimage/usr/bin/pace"),
+            target_os: "linux",
+            appimage_env: true,
+            appdir_env: Some(Path::new("/run/user/1000/appimage")),
+            cargo_home: None,
+            sibling_desktop_exists: true,
+            caskroom_exists: false,
+            linux_pkg_manager: LinuxPkgManager::Deb,
+        });
+        assert_eq!(custom_appdir_match, InstallChannel::LinuxAppImage);
+
+        let local_dev_sibling = classify_install_channel(&InstallProbeInput {
+            exe_path: Path::new("/home/u/repos/pace/target/release/pace"),
+            canonical_exe: Path::new("/home/u/repos/pace/target/release/pace"),
+            target_os: "linux",
+            appimage_env: false,
+            appdir_env: None,
+            cargo_home: None,
+            sibling_desktop_exists: true,
+            caskroom_exists: false,
+            linux_pkg_manager: LinuxPkgManager::Rpm,
+        });
+        assert_eq!(local_dev_sibling, InstallChannel::StandaloneCli);
+
+        let linux_opt = classify_install_channel(&InstallProbeInput {
+            exe_path: Path::new("/opt/pace/pace"),
+            canonical_exe: Path::new("/opt/pace/pace"),
+            target_os: "linux",
+            appimage_env: false,
+            appdir_env: None,
+            cargo_home: None,
+            sibling_desktop_exists: true,
+            caskroom_exists: false,
+            linux_pkg_manager: LinuxPkgManager::Rpm,
+        });
+        assert_eq!(
+            linux_opt,
+            InstallChannel::LinuxSystemPackage {
+                manager: LinuxPkgManager::Rpm
+            }
+        );
+
+        let linuxbrew_username_cli = classify_install_channel(&InstallProbeInput {
+            exe_path: Path::new("/home/linuxbrew/.local/bin/pace"),
+            canonical_exe: Path::new("/home/linuxbrew/.local/bin/pace"),
+            target_os: "linux",
+            appimage_env: false,
+            appdir_env: None,
+            cargo_home: None,
+            sibling_desktop_exists: false,
+            caskroom_exists: false,
+            linux_pkg_manager: LinuxPkgManager::Deb,
+        });
+        assert_eq!(linuxbrew_username_cli, InstallChannel::StandaloneCli);
+
+        let real_linuxbrew = classify_install_channel(&InstallProbeInput {
+            exe_path: Path::new("/home/linuxbrew/.linuxbrew/bin/pace"),
+            canonical_exe: Path::new("/home/linuxbrew/.linuxbrew/bin/pace"),
+            target_os: "linux",
+            appimage_env: false,
+            appdir_env: None,
+            cargo_home: None,
+            sibling_desktop_exists: false,
+            caskroom_exists: false,
+            linux_pkg_manager: LinuxPkgManager::Deb,
+        });
+        assert_eq!(real_linuxbrew, InstallChannel::HomebrewFormula);
+    }
+
+    #[test]
+    fn classify_install_channel_handles_cargo_home_and_windows_paths() {
+        let win_cargo_backslash = classify_install_channel(&InstallProbeInput {
+            exe_path: Path::new(r"C:\Users\u\.cargo\bin\pace.exe"),
+            canonical_exe: Path::new(r"C:\Users\u\.cargo\bin\pace.exe"),
+            target_os: "windows",
+            appimage_env: false,
+            appdir_env: None,
+            cargo_home: None,
+            sibling_desktop_exists: false,
+            caskroom_exists: false,
+            linux_pkg_manager: LinuxPkgManager::Unknown,
+        });
+        assert_eq!(win_cargo_backslash, InstallChannel::CargoInstall);
+
+        let custom_cargo_home = classify_install_channel(&InstallProbeInput {
+            exe_path: Path::new(r"D:\rust\cargo\bin\pace.exe"),
+            canonical_exe: Path::new(r"D:\rust\cargo\bin\pace.exe"),
+            target_os: "windows",
+            appimage_env: false,
+            appdir_env: None,
+            cargo_home: Some(Path::new(r"D:\rust\cargo")),
+            sibling_desktop_exists: false,
+            caskroom_exists: false,
+            linux_pkg_manager: LinuxPkgManager::Unknown,
+        });
+        assert_eq!(custom_cargo_home, InstallChannel::CargoInstall);
+
+        let win_program_files_standalone = classify_install_channel(&InstallProbeInput {
+            exe_path: Path::new(r"C:\Program Files\pace-cli\pace.exe"),
+            canonical_exe: Path::new(r"C:\Program Files\pace-cli\pace.exe"),
+            target_os: "windows",
+            appimage_env: false,
+            appdir_env: None,
+            cargo_home: None,
+            sibling_desktop_exists: false,
+            caskroom_exists: false,
+            linux_pkg_manager: LinuxPkgManager::Unknown,
+        });
+        assert_eq!(win_program_files_standalone, InstallChannel::StandaloneCli);
+
+        let win_program_files_x86 = classify_install_channel(&InstallProbeInput {
+            exe_path: Path::new(r"C:\Program Files (x86)\pace\pace.exe"),
+            canonical_exe: Path::new(r"C:\Program Files (x86)\pace\pace.exe"),
+            target_os: "windows",
+            appimage_env: false,
+            appdir_env: None,
+            cargo_home: None,
+            sibling_desktop_exists: true,
+            caskroom_exists: false,
+            linux_pkg_manager: LinuxPkgManager::Unknown,
+        });
+        assert_eq!(
+            win_program_files_x86,
+            InstallChannel::WindowsDesktopBundle { msi: true }
+        );
     }
 
     #[test]
@@ -695,33 +1223,95 @@ mod tests {
         assert!(fetch_https_bytes("http://example.com/a", 1).is_err());
         assert!(fetch_https_bytes("file:///etc/passwd", 1).is_err());
 
-        assert_eq!(manifest_url_for_version(None), RELEASE_MANIFEST_LATEST_URL);
+        assert_eq!(
+            manifest_url_for_version(None),
+            Ok(RELEASE_MANIFEST_LATEST_URL.to_owned())
+        );
+        assert_eq!(
+            manifest_url_for_version(Some("   ")),
+            Ok(RELEASE_MANIFEST_LATEST_URL.to_owned())
+        );
         assert_eq!(
             manifest_url_for_version(Some("1.2.0")),
-            "https://github.com/mattpjohnston/pace/releases/download/v1.2.0/release-manifest.json"
+            Ok(
+                "https://github.com/mattpjohnston/pace/releases/download/v1.2.0/release-manifest.json"
+                    .to_owned()
+            )
         );
+        assert_eq!(
+            manifest_url_for_version(Some("V1.2.0")),
+            Ok(
+                "https://github.com/mattpjohnston/pace/releases/download/v1.2.0/release-manifest.json"
+                    .to_owned()
+            )
+        );
+        assert!(manifest_url_for_version(Some("v1/../../../../../attacker/repo")).is_err());
+        assert!(manifest_url_for_version(Some("not-a-version")).is_err());
+    }
+
+    #[test]
+    fn release_url_and_manifest_validation_enforce_allowlist() {
+        assert!(is_allowed_release_url(
+            "https://github.com/mattpjohnston/pace/releases"
+        ));
+        assert!(is_allowed_release_url(
+            "https://github.com/mattpjohnston/pace/releases/tag/v1.2.0"
+        ));
+        for bad in [
+            "https://github.com/mattpjohnston/pace/releases&calc.exe",
+            "https://github.com/mattpjohnston/pace/releases/tag/v1.2.0&calc.exe",
+            "https://github.com/mattpjohnston/pace/releases/tag/v1.2.0|id",
+            "https://github.com/mattpjohnston/pace/releases/tag/v1.2.0^",
+            "https://github.com/mattpjohnston/pace/releases/tag/v1.2.0%PATH%",
+            "https://github.com/mattpjohnston/pace/releases/tag/v1.2.0\"",
+            "https://github.com/mattpjohnston/pace/releases/tag/v1.2.0/../v1.0.0",
+            "https://github.com/mattpjohnston/pace/releases/tag/v1.2.0?x=1",
+            "https://github.com/mattpjohnston/pace/releases/tag/v1.2.0#frag",
+            "https://github.com/mattpjohnston/pace/releases/tag/V1.2.0",
+            "http://github.com/mattpjohnston/pace/releases/tag/v1.2.0",
+            "https://evil.example/mattpjohnston/pace/releases/tag/v1.2.0",
+        ] {
+            assert!(!is_allowed_release_url(bad), "expected rejection for {bad}");
+        }
+
+        assert!(validate_safe_asset_name("pace-v1.2.0-x86_64-unknown-linux-gnu.tar.gz").is_ok());
+        for bad_asset in [
+            "",
+            ".",
+            "../evil.tar.gz",
+            "a/b.tar.gz",
+            "a\\b.zip",
+            "a{1}.tar.gz",
+        ] {
+            assert!(
+                validate_safe_asset_name(bad_asset).is_err(),
+                "expected rejection for `{bad_asset}`"
+            );
+        }
+
+        let valid = sample_manifest("1.2.0");
+        assert!(validate_release_manifest(&valid).is_ok());
+
+        let mut bad_schema = valid.clone();
+        bad_schema.schema_version = 2;
+        assert!(validate_release_manifest(&bad_schema).is_err());
+
+        let mut mismatched_tag = valid.clone();
+        mismatched_tag.tag = "v1.2.1".to_owned();
+        assert!(validate_release_manifest(&mismatched_tag).is_err());
+
+        let mut bad_url = valid.clone();
+        bad_url.release_url = "https://github.com/mattpjohnston/pace/releases&calc.exe".to_owned();
+        assert!(validate_release_manifest(&bad_url).is_err());
+
+        let mut bad_sha = valid;
+        bad_sha.assets[0].sha256 = "short".to_owned();
+        assert!(validate_release_manifest(&bad_sha).is_err());
     }
 
     #[test]
     fn manifest_target_selection_and_guidance_match_channels() {
-        let manifest = ReleaseManifest {
-            schema_version: 1,
-            version: "1.2.0".to_owned(),
-            tag: "v1.2.0".to_owned(),
-            release_url: "https://github.com/mattpjohnston/pace/releases/tag/v1.2.0".to_owned(),
-            assets: vec![
-                ReleaseAsset {
-                    name: "pace-v1.2.0-x86_64-unknown-linux-gnu.tar.gz".to_owned(),
-                    sha256: "a".repeat(64),
-                    target: Some("x86_64-unknown-linux-gnu".to_owned()),
-                },
-                ReleaseAsset {
-                    name: "pace_1.2.0_amd64.rpm".to_owned(),
-                    sha256: "b".repeat(64),
-                    target: None,
-                },
-            ],
-        };
+        let manifest = sample_manifest("1.2.0");
         assert_eq!(
             target_cli_asset(&manifest, "x86_64-unknown-linux-gnu").map(|a| a.name.as_str()),
             Some("pace-v1.2.0-x86_64-unknown-linux-gnu.tar.gz")
@@ -735,5 +1325,243 @@ mod tests {
             &manifest.release_url,
         );
         assert!(hint.contains("brew upgrade --cask pace"));
+        assert!(!InstallChannel::CargoInstall.guidance_uses_release_url());
+        assert!(
+            InstallChannel::MacOsAppBundle {
+                homebrew_cask: false
+            }
+            .guidance_uses_release_url()
+        );
+        assert_eq!(InstallChannel::CargoInstall.display_name(), "Cargo install");
+    }
+
+    #[test]
+    fn cached_release_check_handles_ttl_and_disabled() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let cache_file = tmp.path().join("pace/update-check.json");
+        let channel = InstallChannel::StandaloneCli;
+
+        let calls = Cell::new(0_u32);
+        let first = check_latest_release_cached_with(
+            "1.1.0",
+            UPDATE_CHECK_TTL_SECS,
+            1_765_000_000,
+            false,
+            Some(&cache_file),
+            &channel,
+            || {
+                calls.set(calls.get() + 1);
+                Ok(sample_manifest("1.2.0"))
+            },
+        );
+        assert!(first.checked_ok);
+        assert_eq!(calls.get(), 1);
+        assert_eq!(
+            first.notice.as_ref().map(|n| n.latest_version.as_str()),
+            Some("1.2.0")
+        );
+
+        let hit = check_latest_release_cached_with(
+            "1.1.0",
+            UPDATE_CHECK_TTL_SECS,
+            1_765_000_100,
+            false,
+            Some(&cache_file),
+            &channel,
+            || {
+                calls.set(calls.get() + 1);
+                Err("should not fetch on fresh hit".to_owned())
+            },
+        );
+        assert!(hit.checked_ok);
+        assert_eq!(calls.get(), 1);
+        assert!(hit.notice.is_some());
+
+        let disabled = check_latest_release_cached_with(
+            "1.1.0",
+            UPDATE_CHECK_TTL_SECS,
+            1_765_500_000,
+            true,
+            Some(&cache_file),
+            &channel,
+            || {
+                calls.set(calls.get() + 1);
+                Ok(sample_manifest("1.3.0"))
+            },
+        );
+        assert!(disabled.checked_ok);
+        assert!(disabled.notice.is_none());
+        assert_eq!(calls.get(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn cached_release_check_handles_backoff_corrupt_future_and_tampered_cache()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let cache_file = tmp.path().join("pace/update-check.json");
+        fs::create_dir_all(tmp.path().join("pace"))?;
+        let channel = InstallChannel::StandaloneCli;
+        let calls = Cell::new(0_u32);
+
+        fs::write(&cache_file, "{not valid json")?;
+        let offline = check_latest_release_cached_with(
+            "1.1.0",
+            UPDATE_CHECK_TTL_SECS,
+            1_765_001_000,
+            false,
+            Some(&cache_file),
+            &channel,
+            || {
+                calls.set(calls.get() + 1);
+                Err("404 Not Found".to_owned())
+            },
+        );
+        assert!(!offline.checked_ok);
+        assert!(offline.notice.is_none());
+        assert_eq!(calls.get(), 1);
+
+        let backoff_hit = check_latest_release_cached_with(
+            "1.1.0",
+            UPDATE_CHECK_TTL_SECS,
+            1_765_001_500,
+            false,
+            Some(&cache_file),
+            &channel,
+            || {
+                calls.set(calls.get() + 1);
+                Ok(sample_manifest("1.3.0"))
+            },
+        );
+        assert!(!backoff_hit.checked_ok);
+        assert_eq!(calls.get(), 1);
+
+        let after_backoff = check_latest_release_cached_with(
+            "1.1.0",
+            UPDATE_CHECK_TTL_SECS,
+            1_765_001_000 + UPDATE_ERROR_BACKOFF_SECS,
+            false,
+            Some(&cache_file),
+            &channel,
+            || {
+                calls.set(calls.get() + 1);
+                Ok(sample_manifest("1.3.0"))
+            },
+        );
+        assert!(after_backoff.checked_ok);
+        assert_eq!(calls.get(), 2);
+
+        write_update_cache(
+            &cache_file,
+            &UpdateCheckCache {
+                checked_at_unix_secs: 9_999_999_999,
+                latest_version: Some("1.1.0".to_owned()),
+                release_url: Some(REPO_RELEASES_URL.to_owned()),
+            },
+        );
+        let future_busted = check_latest_release_cached_with(
+            "1.1.0",
+            UPDATE_CHECK_TTL_SECS,
+            1_765_010_000,
+            false,
+            Some(&cache_file),
+            &channel,
+            || {
+                calls.set(calls.get() + 1);
+                Ok(sample_manifest("1.4.0"))
+            },
+        );
+        assert!(future_busted.checked_ok);
+        assert_eq!(calls.get(), 3);
+
+        write_update_cache(
+            &cache_file,
+            &UpdateCheckCache {
+                checked_at_unix_secs: 1_765_010_050,
+                latest_version: Some("1.4.0".to_owned()),
+                release_url: Some(
+                    "https://github.com/mattpjohnston/pace/releases&calc.exe".to_owned(),
+                ),
+            },
+        );
+        let recovered = check_latest_release_cached_with(
+            "1.1.0",
+            UPDATE_CHECK_TTL_SECS,
+            1_765_010_100,
+            false,
+            Some(&cache_file),
+            &channel,
+            || {
+                calls.set(calls.get() + 1);
+                Ok(sample_manifest("1.4.0"))
+            },
+        );
+        assert!(recovered.checked_ok);
+        assert_eq!(calls.get(), 4);
+        assert_eq!(
+            recovered.notice.as_ref().map(|n| n.release_url.as_str()),
+            Some("https://github.com/mattpjohnston/pace/releases/tag/v1.4.0")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn render_tap_manifest_output_round_trips_into_validated_rust_manifest()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let script =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/homebrew/render-tap.py");
+        let python_bin = ["python3", "python"].into_iter().find(|bin| {
+            Command::new(bin)
+                .arg("--version")
+                .output()
+                .is_ok_and(|out| out.status.success())
+        });
+        let Some(python) = python_bin else {
+            return Ok(());
+        };
+
+        let tmp = TempDir::new()?;
+        let sums = tmp.path().join("SHA256SUMS.txt");
+        let out_manifest = tmp.path().join("release-manifest.json");
+        let sha_lines = [
+            format!(
+                "{}  pace-v1.2.0-x86_64-unknown-linux-gnu.tar.gz",
+                "1".repeat(64)
+            ),
+            format!(
+                "{}  pace-v1.2.0-aarch64-apple-darwin.tar.gz",
+                "2".repeat(64)
+            ),
+            format!("{}  pace-v1.2.0-x86_64-apple-darwin.tar.gz", "3".repeat(64)),
+            format!("{}  pace-v1.2.0-x86_64-pc-windows-msvc.zip", "4".repeat(64)),
+            format!("{}  pace_1.2.0_amd64.rpm", "5".repeat(64)),
+        ]
+        .join("\n");
+        fs::write(&sums, format!("{sha_lines}\n"))?;
+
+        let status = Command::new(python)
+            .arg(&script)
+            .args(["--version", "1.2.0", "--tag", "v1.2.0", "--checksums"])
+            .arg(&sums)
+            .arg("--manifest-out")
+            .arg(&out_manifest)
+            .status()?;
+        assert!(status.success(), "render-tap.py exited with {status}");
+
+        let raw = fs::read_to_string(&out_manifest)?;
+        let manifest: ReleaseManifest = serde_json::from_str(&raw)?;
+        validate_release_manifest(&manifest)?;
+        for triple in [
+            "x86_64-unknown-linux-gnu",
+            "aarch64-apple-darwin",
+            "x86_64-apple-darwin",
+            "x86_64-pc-windows-msvc",
+        ] {
+            assert!(
+                target_cli_asset(&manifest, triple).is_some(),
+                "missing manifest asset for {triple}"
+            );
+        }
+        Ok(())
     }
 }

@@ -1,6 +1,5 @@
 import { For, Show } from "solid-js";
-import type { DashboardSnapshot } from "../generated";
-import type { UpdateNotice } from "../lib/bridge";
+import type { DashboardSnapshot, UpdateNotice } from "../generated";
 import { BulletBar } from "./BulletBar";
 import { Sparkline } from "./Sparkline";
 
@@ -81,7 +80,7 @@ export function InspectorView(props: InspectorViewProps) {
       <Show when={props.updateNotice}>
         {(notice) => (
           <div
-            class="border-t pt-2 text-[11px]"
+            class="border-t pt-2 text-[11px] break-words [overflow-wrap:anywhere]"
             style={{ "border-color": "var(--rule)", color: "var(--muted)" }}
           >
             {notice().restart_required

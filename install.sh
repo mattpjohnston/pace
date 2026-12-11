@@ -14,6 +14,8 @@ require_cmd() {
 require_cmd curl
 require_cmd tar
 require_cmd awk
+require_cmd grep
+require_cmd mktemp
 
 os="$(uname -s)"
 arch="$(uname -m)"
@@ -38,16 +40,22 @@ if [ -n "${PACE_VERSION:-}" ]; then
   tag="$PACE_VERSION"
   case "$tag" in
     v*) ;;
+    V*) tag="v${tag#V}" ;;
     *) tag="v${tag}" ;;
   esac
 else
-  effective_url="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest")"
+  effective_url="$(curl --proto '=https' --tlsv1.2 --globoff -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest")"
   effective_url="${effective_url%/}"
   tag="${effective_url##*/}"
   if [ -z "$tag" ] || [ "$tag" = "latest" ]; then
     printf 'error: failed to resolve latest release tag from GitHub\n' >&2
     exit 1
   fi
+fi
+
+if ! printf '%s\n' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+  printf 'error: invalid release tag `%s` (expected vX.Y.Z)\n' "$tag" >&2
+  exit 1
 fi
 
 archive="pace-${tag}-${target}.tar.gz"
@@ -58,19 +66,19 @@ staged=""
 trap 'rm -rf "$tmpdir"; [ -n "${staged:-}" ] && rm -f "$staged"' EXIT INT TERM
 
 printf 'Downloading %s (%s)...\n' "$archive" "$tag"
-curl -fsSL "${base_url}/${archive}" -o "${tmpdir}/${archive}"
-curl -fsSL "${base_url}/SHA256SUMS.txt" -o "${tmpdir}/SHA256SUMS.txt"
+curl --proto '=https' --tlsv1.2 --globoff -fsSL -- "${base_url}/${archive}" -o "${tmpdir}/${archive}"
+curl --proto '=https' --tlsv1.2 --globoff -fsSL -- "${base_url}/SHA256SUMS.txt" -o "${tmpdir}/SHA256SUMS.txt"
 
-expected="$(awk -v file="$archive" '$2 == file || $2 == ("*" file) { print $1; exit }' "${tmpdir}/SHA256SUMS.txt")"
+expected="$(awk -v file="$archive" '{ gsub(/\r$/, ""); sub(/^\*/, "", $2); if ($2 == file) { print tolower($1); exit } }' "${tmpdir}/SHA256SUMS.txt")"
 if [ -z "$expected" ]; then
   printf 'error: %s missing from SHA256SUMS.txt\n' "$archive" >&2
   exit 1
 fi
 
 if command -v sha256sum >/dev/null 2>&1; then
-  actual="$(sha256sum "${tmpdir}/${archive}" | awk '{print $1}')"
+  actual="$(sha256sum "${tmpdir}/${archive}" | awk '{print tolower($1)}')"
 elif command -v shasum >/dev/null 2>&1; then
-  actual="$(shasum -a 256 "${tmpdir}/${archive}" | awk '{print $1}')"
+  actual="$(shasum -a 256 "${tmpdir}/${archive}" | awk '{print tolower($1)}')"
 else
   printf 'error: neither sha256sum nor shasum found to verify download checksum\n' >&2
   exit 1
@@ -82,13 +90,13 @@ if [ "$actual" != "$expected" ]; then
 fi
 
 tar -xzf "${tmpdir}/${archive}" -C "$tmpdir"
-if [ ! -f "${tmpdir}/pace" ]; then
-  printf 'error: extracted archive did not contain `pace` binary\n' >&2
+if [ -L "${tmpdir}/pace" ] || [ ! -f "${tmpdir}/pace" ]; then
+  printf 'error: extracted archive did not contain regular `pace` binary\n' >&2
   exit 1
 fi
 
 mkdir -p "$INSTALL_DIR"
-staged="${INSTALL_DIR}/.pace.tmp.$$"
+staged="$(mktemp "${INSTALL_DIR}/.pace.tmp.XXXXXX")"
 cp "${tmpdir}/pace" "$staged"
 chmod 755 "$staged"
 mv -f "$staged" "${INSTALL_DIR}/pace"

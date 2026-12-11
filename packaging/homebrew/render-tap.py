@@ -16,6 +16,16 @@ CLI_TRIPLES = (
     "x86_64-pc-windows-msvc",
 )
 SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+TAG_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+$")
+
+
+def validate_version_tag(version: str, tag: str) -> str:
+    if not TAG_RE.match(tag):
+        raise ValueError(f"invalid release tag {tag!r} (expected vX.Y.Z)")
+    clean = version.lstrip("vV")
+    if clean != tag[1:]:
+        raise ValueError(f"version {version!r} does not match tag {tag!r}")
+    return clean
 
 
 def parse_checksums(path: Path) -> dict[str, str]:
@@ -32,6 +42,8 @@ def parse_checksums(path: Path) -> dict[str, str]:
             raise ValueError(f"{path}:{line_no}: invalid SHA-256 hex digest {digest!r}")
         if name in {"SHA256SUMS.txt", "release-manifest.json"}:
             continue
+        if name in entries:
+            raise ValueError(f"{path}:{line_no}: duplicate checksum entry for {name!r}")
         entries[name] = digest
     if not entries:
         raise ValueError(f"{path}: no checksum entries found")
@@ -48,7 +60,7 @@ def infer_cli_target(filename: str) -> str | None:
 
 
 def build_release_manifest(version: str, tag: str, checksums: dict[str, str]) -> dict[str, object]:
-    clean_version = version.lstrip("vV")
+    clean_version = validate_version_tag(version, tag)
     assets = []
     for name in sorted(checksums):
         assets.append(
@@ -75,7 +87,7 @@ def require_asset_sha(checksums: dict[str, str], name: str) -> str:
 
 
 def render_formula_ruby(version: str, tag: str, checksums: dict[str, str]) -> str:
-    clean = version.lstrip("vV")
+    clean = validate_version_tag(version, tag)
     mac_arm = f"pace-{tag}-aarch64-apple-darwin.tar.gz"
     mac_intel = f"pace-{tag}-x86_64-apple-darwin.tar.gz"
     linux_x64 = f"pace-{tag}-x86_64-unknown-linux-gnu.tar.gz"
@@ -91,17 +103,21 @@ def render_formula_ruby(version: str, tag: str, checksums: dict[str, str]) -> st
   license "MIT"
 
   on_macos do
-    if Hardware::CPU.arm?
+    on_arm do
       url "{REPO_URL}/releases/download/{tag}/{mac_arm}"
       sha256 "{sha_mac_arm}"
-    else
+    end
+
+    on_intel do
       url "{REPO_URL}/releases/download/{tag}/{mac_intel}"
       sha256 "{sha_mac_intel}"
     end
   end
 
   on_linux do
-    if Hardware::CPU.intel?
+    depends_on arch: :x86_64
+
+    on_intel do
       url "{REPO_URL}/releases/download/{tag}/{linux_x64}"
       sha256 "{sha_linux_x64}"
     end
@@ -119,7 +135,7 @@ end
 
 
 def render_cask_ruby(version: str, tag: str, checksums: dict[str, str]) -> str:
-    clean = version.lstrip("vV")
+    clean = validate_version_tag(version, tag)
     arm_dmg = f"pace_{clean}_aarch64.dmg"
     x64_dmg = f"pace_{clean}_x64.dmg"
     sha_arm = require_asset_sha(checksums, arm_dmg)
@@ -132,7 +148,7 @@ def render_cask_ruby(version: str, tag: str, checksums: dict[str, str]) -> str:
   sha256 arm: "{sha_arm}",
          intel: "{sha_x64}"
 
-  url "{REPO_URL}/releases/download/{tag}/pace_#{{version}}_#{{arch}}.dmg"
+  url "{REPO_URL}/releases/download/v#{{version}}/pace_#{{version}}_#{{arch}}.dmg"
   name "pace"
   desc "Modern AI quota pacing monitor (tray app + CLI/TUI)"
   homepage "{REPO_URL}"
@@ -141,6 +157,8 @@ def render_cask_ruby(version: str, tag: str, checksums: dict[str, str]) -> str:
     url :url
     strategy :github_latest
   end
+
+  conflicts_with formula: "pace"
 
   app "pace.app"
   binary "#{{appdir}}/pace.app/Contents/MacOS/pace"
@@ -151,7 +169,7 @@ def render_cask_ruby(version: str, tag: str, checksums: dict[str, str]) -> str:
   EOS
 
   zap trash: [
-    "~/Library/Caches/pace",
+    "~/.cache/pace",
   ]
 end
 '''

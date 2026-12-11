@@ -1,7 +1,9 @@
 use pace_core::{DashboardSnapshot, PaceStatus, ProviderState};
 use pace_providers::update::{
-    UPDATE_CHECK_TTL_SECS, UpdateNotice, check_latest_release_cached, current_linux_exe_deleted,
-    detect_current_install_channel, upgrade_guidance,
+    InstallChannel, REPO_RELEASES_URL, UPDATE_CHECK_TTL_SECS, UPDATE_ERROR_BACKOFF_SECS,
+    UpdateCheckOutcome, UpdateNotice, check_latest_release_cached_status,
+    current_linux_exe_deleted, detect_current_install_channel, is_allowed_release_url,
+    upgrade_guidance,
 };
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,7 +23,6 @@ const UPDATE_INITIAL_DELAY: Duration = Duration::from_secs(60);
 const UPDATE_POLL_INTERVAL: Duration = Duration::from_secs(300);
 const SNAPSHOT_FRESH_COALESCE: Duration = Duration::from_secs(5);
 const COLD_START_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
-const ALLOWED_RELEASE_URL_PREFIX: &str = "https://github.com/mattpjohnston/pace/";
 
 struct UpdateState {
     notice: Mutex<Option<UpdateNotice>>,
@@ -354,19 +355,14 @@ fn get_update_notice(app: tauri::AppHandle) -> Option<UpdateNotice> {
 }
 
 fn open_url_command(url: &str, target_os: &str) -> Option<(&'static str, Vec<String>)> {
-    if !url.starts_with(ALLOWED_RELEASE_URL_PREFIX) || url.chars().any(char::is_whitespace) {
+    if !is_allowed_release_url(url) {
         return None;
     }
     match target_os {
         "macos" => Some(("open", vec![url.to_owned()])),
         "windows" => Some((
-            "cmd",
-            vec![
-                "/C".to_owned(),
-                "start".to_owned(),
-                String::new(),
-                url.to_owned(),
-            ],
+            "rundll32.exe",
+            vec!["url.dll,FileProtocolHandler".to_owned(), url.to_owned()],
         )),
         _ => Some(("xdg-open", vec![url.to_owned()])),
     }
@@ -374,25 +370,42 @@ fn open_url_command(url: &str, target_os: &str) -> Option<(&'static str, Vec<Str
 
 fn open_release_url(url: &str) {
     if let Some((program, args)) = open_url_command(url, std::env::consts::OS) {
-        let _ = Command::new(program)
-            .args(args)
+        let mut cmd = Command::new(program);
+        cmd.args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let _ = cmd.spawn();
     }
 }
 
+fn cgroup_is_pace_service(cgroup_contents: &str) -> bool {
+    cgroup_contents.lines().any(|line| {
+        line.split_once(':')
+            .and_then(|(_, rest)| rest.split_once(':'))
+            .is_some_and(|(_, path)| path.split('/').any(|seg| seg == "pace.service"))
+    })
+}
+
 fn restart_for_update(app: &tauri::AppHandle) {
-    if cfg!(target_os = "linux") && std::env::var_os("INVOCATION_ID").is_some() {
-        let spawned = Command::new("systemctl")
-            .args(["--user", "restart", "pace"])
+    if cfg!(target_os = "linux")
+        && std::fs::read_to_string("/proc/self/cgroup")
+            .is_ok_and(|contents| cgroup_is_pace_service(&contents))
+    {
+        let restarted = Command::new("systemctl")
+            .args(["--user", "restart", "--no-block", "pace"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn()
-            .is_ok();
-        if spawned {
+            .status()
+            .is_ok_and(|status| status.success());
+        if restarted {
             return;
         }
     }
@@ -457,45 +470,78 @@ fn handle_menu_event(app: &tauri::AppHandle, menu_id: &str) {
     }
 }
 
+fn should_check_remote(last_attempt: Option<Instant>, now: Instant, cooldown: Duration) -> bool {
+    last_attempt.is_none_or(|t| now.saturating_duration_since(t) >= cooldown)
+}
+
+fn compute_update_notice_with<F>(
+    last_remote: &mut Option<UpdateNotice>,
+    check_remote: bool,
+    linux_exe_deleted: bool,
+    channel: &InstallChannel,
+    remote_checker: F,
+) -> (Option<UpdateNotice>, Option<bool>)
+where
+    F: FnOnce() -> UpdateCheckOutcome,
+{
+    if linux_exe_deleted {
+        let current = env!("CARGO_PKG_VERSION").to_owned();
+        let release_url = REPO_RELEASES_URL.to_owned();
+        let channel_hint = upgrade_guidance(channel, &release_url);
+        return (
+            Some(UpdateNotice {
+                current_version: current.clone(),
+                latest_version: last_remote
+                    .as_ref()
+                    .map_or(current, |n| n.latest_version.clone()),
+                release_url,
+                channel_hint,
+                restart_required: true,
+            }),
+            None,
+        );
+    }
+    if check_remote {
+        let outcome = remote_checker();
+        if outcome.checked_ok || outcome.notice.is_some() {
+            *last_remote = outcome.notice;
+        }
+        return (last_remote.clone(), Some(outcome.checked_ok));
+    }
+    (last_remote.clone(), None)
+}
+
 fn compute_update_notice(
     last_remote: &mut Option<UpdateNotice>,
     check_remote: bool,
-) -> Option<UpdateNotice> {
-    if current_linux_exe_deleted() {
-        let current = env!("CARGO_PKG_VERSION").to_owned();
-        let release_url = format!("{ALLOWED_RELEASE_URL_PREFIX}releases");
-        let channel_hint = upgrade_guidance(&detect_current_install_channel(), &release_url);
-        return Some(UpdateNotice {
-            current_version: current.clone(),
-            latest_version: last_remote
-                .as_ref()
-                .map_or(current, |n| n.latest_version.clone()),
-            release_url,
-            channel_hint,
-            restart_required: true,
-        });
-    }
-    if check_remote {
-        *last_remote =
-            check_latest_release_cached(env!("CARGO_PKG_VERSION"), UPDATE_CHECK_TTL_SECS, 5);
-    }
-    last_remote.clone()
+) -> (Option<UpdateNotice>, Option<bool>) {
+    compute_update_notice_with(
+        last_remote,
+        check_remote,
+        current_linux_exe_deleted(),
+        &detect_current_install_channel(),
+        || check_latest_release_cached_status(env!("CARGO_PKG_VERSION"), UPDATE_CHECK_TTL_SECS, 5),
+    )
 }
 
 fn spawn_update_poller(app: tauri::AppHandle) {
     thread::spawn(move || {
         thread::sleep(UPDATE_INITIAL_DELAY);
         let mut last_remote: Option<UpdateNotice> = None;
-        let mut last_remote_check = Instant::now()
-            .checked_sub(Duration::from_secs(UPDATE_CHECK_TTL_SECS))
-            .unwrap_or_else(Instant::now);
+        let mut last_remote_check: Option<Instant> = None;
+        let mut remote_cooldown = Duration::from_secs(UPDATE_CHECK_TTL_SECS);
 
         loop {
             let check_remote =
-                last_remote_check.elapsed() >= Duration::from_secs(UPDATE_CHECK_TTL_SECS);
-            let notice = compute_update_notice(&mut last_remote, check_remote);
-            if check_remote {
-                last_remote_check = Instant::now();
+                should_check_remote(last_remote_check, Instant::now(), remote_cooldown);
+            let (notice, checked_ok) = compute_update_notice(&mut last_remote, check_remote);
+            if let Some(ok) = checked_ok {
+                last_remote_check = Some(Instant::now());
+                remote_cooldown = Duration::from_secs(if ok {
+                    UPDATE_CHECK_TTL_SECS
+                } else {
+                    UPDATE_ERROR_BACKOFF_SECS
+                });
             }
             if app.state::<UpdateState>().set_if_changed(notice.clone()) {
                 rebuild_tray_menu(&app, notice.as_ref());
@@ -742,7 +788,7 @@ mod tests {
     }
 
     #[test]
-    fn open_url_command_validates_repo_prefix_and_update_state_tracks_changes() {
+    fn open_url_command_validates_strict_allowlist_and_windows_launcher() {
         let valid = "https://github.com/mattpjohnston/pace/releases/tag/v1.2.0";
         assert_eq!(
             open_url_command(valid, "macos"),
@@ -755,20 +801,26 @@ mod tests {
         assert_eq!(
             open_url_command(valid, "windows"),
             Some((
-                "cmd",
-                vec![
-                    "/C".to_owned(),
-                    "start".to_owned(),
-                    String::new(),
-                    valid.to_owned()
-                ]
+                "rundll32.exe",
+                vec!["url.dll,FileProtocolHandler".to_owned(), valid.to_owned()]
             ))
         );
-        assert!(
-            open_url_command("http://github.com/mattpjohnston/pace/releases", "linux").is_none()
-        );
-        assert!(open_url_command("https://evil.example.com/pace", "linux").is_none());
-        assert!(open_url_command("https://github.com/mattpjohnston/pace/a b", "linux").is_none());
+        for bad in [
+            "http://github.com/mattpjohnston/pace/releases",
+            "https://evil.example.com/pace",
+            "https://github.com/mattpjohnston/pace/a b",
+            "https://github.com/mattpjohnston/pace/releases&calc.exe",
+            "https://github.com/mattpjohnston/pace/releases/tag/v1.2.0|calc.exe",
+            "https://github.com/mattpjohnston/pace/releases/tag/v1.2.0^foo",
+            "https://github.com/mattpjohnston/pace/releases/tag/v1.2.0%PATH%",
+            "https://github.com/mattpjohnston/pace/releases/tag/v1.2.0\"",
+            "https://github.com/mattpjohnston/pace/releases/tag/v1.2.0/../v1.0.0",
+        ] {
+            assert!(
+                open_url_command(bad, "windows").is_none(),
+                "expected Windows opener to reject `{bad}`"
+            );
+        }
 
         let state = UpdateState::new();
         assert!(state.current().is_none());
@@ -784,5 +836,81 @@ mod tests {
         assert_eq!(state.current(), Some(notice));
         assert!(state.set_if_changed(None));
         assert!(state.current().is_none());
+    }
+
+    #[test]
+    fn poller_schedule_notice_priority_and_cgroup_detection_work() {
+        let now = Instant::now();
+        let cooldown = Duration::from_secs(60);
+        assert!(should_check_remote(None, now, cooldown));
+        assert!(!should_check_remote(Some(now), now, cooldown));
+        assert!(should_check_remote(
+            Some(now),
+            now + Duration::from_secs(60),
+            cooldown
+        ));
+
+        let mut last_remote: Option<UpdateNotice> = None;
+        let failed = compute_update_notice_with(
+            &mut last_remote,
+            true,
+            false,
+            &InstallChannel::StandaloneCli,
+            || UpdateCheckOutcome {
+                notice: None,
+                checked_ok: false,
+            },
+        );
+        assert_eq!(failed.1, Some(false));
+        assert!(failed.0.is_none());
+
+        let remote_notice = UpdateNotice {
+            current_version: "1.1.0".to_owned(),
+            latest_version: "1.2.0".to_owned(),
+            release_url: "https://github.com/mattpjohnston/pace/releases/tag/v1.2.0".to_owned(),
+            channel_hint: "Download the latest .rpm from https://github.com/mattpjohnston/pace/releases/tag/v1.2.0 and run `sudo dnf install`".to_owned(),
+            restart_required: false,
+        };
+        let channel = InstallChannel::LinuxSystemPackage {
+            manager: pace_providers::update::LinuxPkgManager::Rpm,
+        };
+        let succeeded = compute_update_notice_with(&mut last_remote, true, false, &channel, || {
+            UpdateCheckOutcome {
+                notice: Some(remote_notice),
+                checked_ok: true,
+            }
+        });
+        assert_eq!(succeeded.1, Some(true));
+        assert_eq!(
+            succeeded.0.as_ref().map(|n| n.latest_version.as_str()),
+            Some("1.2.0")
+        );
+
+        let deleted_notice =
+            compute_update_notice_with(&mut last_remote, false, true, &channel, || {
+                UpdateCheckOutcome {
+                    notice: None,
+                    checked_ok: true,
+                }
+            });
+        assert_eq!(deleted_notice.1, None);
+        assert_eq!(
+            deleted_notice.0.as_ref().map(|n| n.restart_required),
+            Some(true)
+        );
+        assert_eq!(
+            deleted_notice.0.as_ref().map(|n| n.latest_version.as_str()),
+            Some("1.2.0")
+        );
+
+        assert!(cgroup_is_pace_service(
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/pace.service\n"
+        ));
+        assert!(!cgroup_is_pace_service(
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-org.gnome.Terminal.scope\n"
+        ));
+        assert!(!cgroup_is_pace_service(
+            "0::/user.slice/my-pace.service\n0::/user.slice/pace.service.bak\n"
+        ));
     }
 }

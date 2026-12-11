@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type { DashboardSnapshot } from "../generated";
+import type { DashboardSnapshot, UpdateNotice } from "../generated";
+export type { UpdateNotice };
 
 /**
  * Deterministic preview snapshot used only outside Tauri (Vite browser preview or Playwright).
@@ -186,14 +187,6 @@ export const PREVIEW_SNAPSHOT: DashboardSnapshot = {
     },
   ],
 };
-
-export interface UpdateNotice {
-  current_version: string;
-  latest_version: string;
-  release_url: string;
-  channel_hint: string;
-  restart_required: boolean;
-}
 
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;

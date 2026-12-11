@@ -13,3 +13,5 @@
 .DS_Store
 Thumbs.db
 *.snap.new
+__pycache__/
+*.py[cod]

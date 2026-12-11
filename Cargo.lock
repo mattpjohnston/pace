@@ -1100,6 +1100,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tracing",
+ "ts-rs",
 ]
 
 [[package]]
@@ -2426,6 +2427,7 @@ version = "1.1.0"
 dependencies = [
  "cargo_metadata",
  "pace-core",
+ "pace-providers",
  "serde_json",
  "tempfile",
  "ts-rs",

@@ -6,15 +6,19 @@ class Pace < Formula
 
   # Populated with release archive SHA-256 hashes by packaging/homebrew/render-tap.py.
   on_macos do
-    if Hardware::CPU.arm?
+    on_arm do
       url "https://github.com/mattpjohnston/pace/releases/download/v#{version}/pace-v#{version}-aarch64-apple-darwin.tar.gz"
-    else
+    end
+
+    on_intel do
       url "https://github.com/mattpjohnston/pace/releases/download/v#{version}/pace-v#{version}-x86_64-apple-darwin.tar.gz"
     end
   end
 
   on_linux do
-    if Hardware::CPU.intel?
+    depends_on arch: :x86_64
+
+    on_intel do
       url "https://github.com/mattpjohnston/pace/releases/download/v#{version}/pace-v#{version}-x86_64-unknown-linux-gnu.tar.gz"
     end
   end

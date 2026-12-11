@@ -1,5 +1,6 @@
 use cargo_metadata::MetadataCommand;
 use pace_core::DashboardSnapshot;
+use pace_providers::update::UpdateNotice;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::env;
 use std::error::Error;
@@ -26,6 +27,7 @@ fn export_bindings_to(dir: &Path) -> Result<BTreeMap<String, String>, Box<dyn Er
 
     let cfg = Config::new().with_out_dir(dir).with_large_int("number");
     DashboardSnapshot::export_all(&cfg)?;
+    UpdateNotice::export_all(&cfg)?;
 
     let mut files = BTreeMap::new();
     let mut module_stems = Vec::new();
@@ -1162,6 +1164,15 @@ fn desktop_build_supported() -> bool {
         .is_ok_and(|s| s.success())
 }
 
+fn find_python_binary() -> Option<&'static str> {
+    ["python3", "python"].into_iter().find(|bin| {
+        Command::new(bin)
+            .arg("--version")
+            .output()
+            .is_ok_and(|out| out.status.success())
+    })
+}
+
 fn cmd_check(root: &Path) -> Result<(), Box<dyn Error>> {
     run_step(root, "cargo", &["fmt", "--all", "--", "--check"])?;
     run_step(
@@ -1215,6 +1226,26 @@ fn cmd_check(root: &Path) -> Result<(), Box<dyn Error>> {
     }
     cmd_prove(root)?;
     cmd_eval(root)?;
+
+    if let Some(python) = find_python_binary() {
+        run_step(
+            root,
+            python,
+            &[
+                "-B",
+                "-m",
+                "unittest",
+                "discover",
+                "-s",
+                "packaging/homebrew",
+                "-p",
+                "test_*.py",
+                "-v",
+            ],
+        )?;
+    } else {
+        println!("check note: skipping packaging/homebrew Python tests (python3 not found)");
+    }
 
     let gui_pkg = root.join("apps/gui/package.json");
     if gui_pkg.exists() {

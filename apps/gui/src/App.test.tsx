@@ -155,4 +155,51 @@ describe("App progressive disclosure", () => {
       expect(screen.getByText("v1.1.0 → v1.2.0 · Run `pace update`")).toBeTruthy();
     });
   });
+
+  test("renders restart notice in Inspector and applies live pace://update events", async () => {
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(bridge.PREVIEW_SNAPSHOT);
+    vi.spyOn(bridge, "fetchUpdateNotice").mockResolvedValue(null);
+    let pushUpdate: ((notice: bridge.UpdateNotice | null) => void) | undefined;
+    vi.spyOn(bridge, "subscribeUpdateNotice").mockImplementation(async (handler) => {
+      pushUpdate = handler;
+      return () => {};
+    });
+
+    render(() => <App />);
+    await waitFor(() => {
+      expect(screen.getByText("Claude Pro")).toBeTruthy();
+      expect(pushUpdate).toBeDefined();
+    });
+
+    pushUpdate?.({
+      current_version: "1.1.0",
+      latest_version: "1.2.0",
+      release_url: "https://github.com/mattpjohnston/pace/releases/tag/v1.2.0",
+      channel_hint:
+        "Download the latest .rpm from https://github.com/mattpjohnston/pace/releases/tag/v1.2.0",
+      restart_required: true,
+    });
+    expect(screen.queryByText(/Updated on disk/)).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Inspector" }));
+    await waitFor(() => {
+      expect(screen.getByText("Updated on disk · Restart pace from tray")).toBeTruthy();
+    });
+
+    pushUpdate?.({
+      current_version: "1.1.0",
+      latest_version: "1.2.0",
+      release_url: "https://github.com/mattpjohnston/pace/releases/tag/v1.2.0",
+      channel_hint: "Run `pace update`",
+      restart_required: false,
+    });
+    await waitFor(() => {
+      expect(screen.getByText("v1.1.0 → v1.2.0 · Run `pace update`")).toBeTruthy();
+    });
+
+    pushUpdate?.(null);
+    await waitFor(() => {
+      expect(screen.queryByText(/v1\.1\.0 → v1\.2\.0/)).toBeNull();
+    });
+  });
 });
