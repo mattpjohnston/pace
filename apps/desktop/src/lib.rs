@@ -662,13 +662,15 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::{
-        ProbeCoordinator, TrayDebounce, UpdateNotice, UpdateState, format_tray_text,
-        open_url_command,
+        InstallChannel, ProbeCoordinator, TrayDebounce, UpdateCheckOutcome, UpdateNotice,
+        UpdateState, cgroup_is_pace_service, compute_update_notice_with, format_tray_text,
+        open_url_command, should_check_remote,
     };
     use pace_core::{
         NonEmptyLabel, ProviderId, ProviderSnapshot, ProviderState, Ratio, SourceHealth,
         WindowDuration, WindowKind, build_dashboard, make_quota_window,
     };
+    use std::time::{Duration, Instant};
 
     #[test]
     fn tray_text_surfaces_degraded_count_alongside_bottleneck() {
