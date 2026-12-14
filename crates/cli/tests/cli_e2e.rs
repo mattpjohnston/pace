@@ -356,13 +356,32 @@ struct MockInstallEnv {
 }
 
 #[cfg(unix)]
+fn write_executable_file(path: &std::path::Path, contents: &str) -> Result<(), Box<dyn Error>> {
+    use std::io::Write as _;
+
+    // Write via an ephemeral child process so no other thread's concurrent fork() in this test
+    // binary can inherit a writable FD to the script inode and trigger Linux ETXTBSY on exec.
+    let mut child = Command::new("sh")
+        .arg("-c")
+        .arg("cat > \"$1\" && chmod 0755 \"$1\"")
+        .arg("pace-write-exec")
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(contents.as_bytes())?;
+    }
+    let status = child.wait()?;
+    assert!(status.success());
+    Ok(())
+}
+
+#[cfg(unix)]
 fn write_mock_tar_gz(
     dest_archive: &std::path::Path,
     bin_content: Option<&str>,
     symlink_target: Option<&str>,
 ) -> Result<(), Box<dyn Error>> {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let stage = tempfile::TempDir::new()?;
     let mut entries = Vec::new();
     if let Some(target) = symlink_target {
@@ -371,8 +390,7 @@ fn write_mock_tar_gz(
         entries.extend(["decoy.txt", "pace"]);
     } else if let Some(body) = bin_content {
         let bin = stage.path().join("pace");
-        std::fs::write(&bin, body)?;
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))?;
+        write_executable_file(&bin, body)?;
         entries.push("pace");
     }
     let status = Command::new("tar")
@@ -388,8 +406,6 @@ fn write_mock_tar_gz(
 
 #[cfg(unix)]
 fn setup_mock_install_env(target: &str) -> Result<MockInstallEnv, Box<dyn Error>> {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let tmp = tempfile::TempDir::new()?;
     let mock_bin = tmp.path().join("mock-bin");
     let assets_dir = tmp.path().join("assets");
@@ -399,8 +415,7 @@ fn setup_mock_install_env(target: &str) -> Result<MockInstallEnv, Box<dyn Error>
     std::fs::create_dir_all(&assets_dir)?;
 
     let mock_curl = mock_bin.join("curl");
-    std::fs::write(&mock_curl, install_sh_mock_curl_script())?;
-    std::fs::set_permissions(&mock_curl, std::fs::Permissions::from_mode(0o755))?;
+    write_executable_file(&mock_curl, install_sh_mock_curl_script())?;
 
     let archive_name = format!("pace-v1.2.0-{target}.tar.gz");
     let archive_path = assets_dir.join(&archive_name);
