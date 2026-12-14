@@ -1,4 +1,11 @@
-use pace_core::{DashboardSnapshot, PaceStatus, ProviderState};
+use pace_core::{DashboardSnapshot, FileSystem as _, PaceStatus, ProviderState};
+use pace_providers::RealFileSystem;
+use pace_providers::setup::{
+    ClaudeHookInstallResult, ClaudeHookStatus, SetupActionResult, SetupStatus, bundled_cli_sibling,
+    configure_claude_statusline_at, detect_claude_installed, find_pace_in_path,
+    inspect_bundled_cli_status, inspect_claude_statusline_at, install_bundled_cli_symlink_in_dirs,
+    is_standard_shell_bin_dir, macos_cli_candidate_dirs, resolve_claude_statusline_command,
+};
 use pace_providers::update::{
     InAppUpdaterPolicyInput, InstallChannel, REPO_RELEASES_URL, UPDATE_CHECK_TTL_SECS,
     UPDATE_ERROR_BACKOFF_SECS, UpdateCheckOutcome, UpdateNotice, can_self_update_in_app,
@@ -6,6 +13,7 @@ use pace_providers::update::{
     has_configured_updater_pubkey, is_allowed_release_url, is_current_in_app_target_writable,
     upgrade_guidance,
 };
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -16,6 +24,7 @@ use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 };
+use tauri_plugin_autostart::{MacosLauncher, ManagerExt as _};
 use tauri_plugin_positioner::{Position, WindowExt};
 use tauri_plugin_updater::UpdaterExt;
 
@@ -416,13 +425,16 @@ fn finish_tray_probe(
 ) {
     update_tray_widgets(app, &snapshot);
     let _ = app.emit("pace://snapshot", &snapshot);
+    let for_auto_open = snapshot.clone();
     guard.finish(snapshot);
+    maybe_auto_open_after_probe(app, &for_auto_open);
 }
 
 fn run_guarded_probe(app: &tauri::AppHandle, guard: InFlightGuard<'_>) -> DashboardSnapshot {
     let snapshot = pace_providers::probe_local_system();
     update_tray_widgets(app, &snapshot);
     guard.finish(snapshot.clone());
+    maybe_auto_open_after_probe(app, &snapshot);
     snapshot
 }
 
@@ -642,6 +654,338 @@ async fn install_in_app_update(app: tauri::AppHandle) -> Result<String, String> 
     run_in_app_update(&app).await
 }
 
+struct StartupOnboardingState {
+    pending_auto_open: AtomicBool,
+    pending_open_setup: AtomicBool,
+}
+
+impl StartupOnboardingState {
+    const fn new(launched_from_autostart: bool) -> Self {
+        Self {
+            pending_auto_open: AtomicBool::new(!launched_from_autostart),
+            pending_open_setup: AtomicBool::new(false),
+        }
+    }
+
+    fn cancel_auto_open(&self) {
+        self.pending_auto_open.store(false, Ordering::Release);
+    }
+
+    fn consume_auto_open(&self, active_count: u8, degraded_count: u8) -> bool {
+        let should_consider = self.pending_auto_open.swap(false, Ordering::AcqRel);
+        should_consider && active_count == 0 && degraded_count == 0
+    }
+
+    fn mark_open_setup(&self) {
+        self.pending_open_setup.store(true, Ordering::Release);
+    }
+
+    fn take_open_setup(&self) -> bool {
+        self.pending_open_setup.swap(false, Ordering::AcqRel)
+    }
+}
+
+fn maybe_auto_open_after_probe(app: &tauri::AppHandle, snapshot: &DashboardSnapshot) {
+    if app
+        .state::<StartupOnboardingState>()
+        .consume_auto_open(snapshot.active_count, snapshot.degraded_count)
+    {
+        show_popover(app);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LinuxAutostartBackend {
+    SystemdUser,
+    XdgAutostart,
+}
+
+const fn select_linux_autostart_backend(
+    running_in_systemd_service: bool,
+    systemd_unit_installed: bool,
+) -> LinuxAutostartBackend {
+    if running_in_systemd_service || systemd_unit_installed {
+        LinuxAutostartBackend::SystemdUser
+    } else {
+        LinuxAutostartBackend::XdgAutostart
+    }
+}
+
+fn running_in_pace_systemd_service() -> bool {
+    cfg!(target_os = "linux")
+        && std::fs::read_to_string("/proc/self/cgroup")
+            .is_ok_and(|contents| cgroup_is_pace_service(&contents))
+}
+
+fn linux_systemd_unit_installed(home: Option<&Path>) -> bool {
+    Path::new("/usr/lib/systemd/user/pace.service").is_file()
+        || Path::new("/usr/local/lib/systemd/user/pace.service").is_file()
+        || home.is_some_and(|h| h.join(".config/systemd/user/pace.service").is_file())
+}
+
+fn parse_systemctl_is_enabled_output(stdout: &str) -> Option<bool> {
+    let trimmed = stdout.trim();
+    match trimmed {
+        "enabled" | "enabled-runtime" => Some(true),
+        "disabled" | "static" | "indirect" | "linked" | "linked-runtime" | "masked" => Some(false),
+        _ => None,
+    }
+}
+
+fn query_systemd_autostart_enabled() -> Option<bool> {
+    let output = Command::new("systemctl")
+        .args(["--user", "is-enabled", "pace.service"])
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_systemctl_is_enabled_output(&stdout)
+}
+
+fn set_systemd_autostart(enabled: bool) -> Result<(), String> {
+    let action = if enabled { "enable" } else { "disable" };
+    let output = Command::new("systemctl")
+        .args(["--user", action, "pace.service"])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|err| format!("failed to invoke systemctl: {err}"))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        if stderr.is_empty() {
+            Err(format!("systemctl exited with {}", output.status))
+        } else {
+            Err(stderr)
+        }
+    }
+}
+
+fn linux_uses_systemd_autostart(home: Option<&Path>) -> Option<bool> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let backend = select_linux_autostart_backend(
+        running_in_pace_systemd_service(),
+        linux_systemd_unit_installed(home),
+    );
+    if backend == LinuxAutostartBackend::SystemdUser {
+        query_systemd_autostart_enabled()
+    } else {
+        None
+    }
+}
+
+fn collect_setup_status(app: &tauri::AppHandle) -> SetupStatus {
+    let fs_handle = RealFileSystem::from_env();
+    let home = fs_handle.home_dir().map(PathBuf::from);
+    let path_var = std::env::var_os("PATH");
+    let current_exe = std::env::current_exe().ok();
+    let (launch_at_login, launch_at_login_supported) =
+        linux_uses_systemd_autostart(home.as_deref()).map_or_else(
+            || {
+                app.autolaunch()
+                    .is_enabled()
+                    .map_or((false, false), |enabled| (enabled, true))
+            },
+            |enabled| (enabled, true),
+        );
+    let claude_detected = detect_claude_installed(home.as_deref(), path_var.as_deref());
+    let claude_hook = home.as_deref().map_or(
+        ClaudeHookStatus::NotConfigured,
+        inspect_claude_statusline_at,
+    );
+    let cli_link = inspect_bundled_cli_status(
+        current_exe.as_deref(),
+        path_var.as_deref(),
+        home.as_deref(),
+        std::env::consts::OS,
+    );
+    SetupStatus {
+        launch_at_login,
+        launch_at_login_supported,
+        claude_detected,
+        claude_hook,
+        cli_link,
+    }
+}
+
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "2026-12-13: Tauri command extractor requires owned AppHandle"
+)]
+#[tauri::command]
+fn take_pending_open_setup(app: tauri::AppHandle) -> bool {
+    app.state::<StartupOnboardingState>().take_open_setup()
+}
+
+#[tauri::command]
+async fn get_setup_status(app: tauri::AppHandle) -> Result<SetupStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || collect_setup_status(&app))
+        .await
+        .map_err(|err| format!("setup inspection task failed: {err}"))
+}
+
+#[tauri::command]
+async fn set_launch_at_login(
+    app: tauri::AppHandle,
+    enabled: bool,
+) -> Result<SetupActionResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let fs_handle = RealFileSystem::from_env();
+        let home = fs_handle.home_dir().map(PathBuf::from);
+        let outcome = if linux_uses_systemd_autostart(home.as_deref()).is_some() {
+            let res = set_systemd_autostart(enabled);
+            if res.is_ok() {
+                // Prevent duplicate tray instances from any pre-existing XDG autostart file.
+                let _ = app.autolaunch().disable();
+            }
+            res
+        } else if enabled {
+            app.autolaunch().enable().map_err(|err| err.to_string())
+        } else {
+            app.autolaunch().disable().map_err(|err| err.to_string())
+        };
+        let status = collect_setup_status(&app);
+        match outcome {
+            Ok(()) => {
+                let message = if enabled {
+                    "Launch at login enabled".to_owned()
+                } else {
+                    "Launch at login disabled".to_owned()
+                };
+                SetupActionResult {
+                    ok: true,
+                    message,
+                    status,
+                }
+            }
+            Err(err) => SetupActionResult {
+                ok: false,
+                message: format!("Unable to update Launch at login: {err}"),
+                status,
+            },
+        }
+    })
+    .await
+    .map_err(|err| format!("autostart update task failed: {err}"))
+}
+
+#[tauri::command]
+async fn connect_claude_code(
+    app: tauri::AppHandle,
+    force: bool,
+) -> Result<SetupActionResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let fs_handle = RealFileSystem::from_env();
+        let Some(home) = fs_handle.home_dir().map(PathBuf::from) else {
+            return SetupActionResult {
+                ok: false,
+                message: "Unable to resolve home directory".to_owned(),
+                status: collect_setup_status(&app),
+            };
+        };
+        let path_var = std::env::var_os("PATH");
+        let current_exe = std::env::current_exe().ok();
+        let cmd = resolve_claude_statusline_command(
+            current_exe.as_deref(),
+            path_var.as_deref(),
+            std::env::consts::OS,
+        );
+        match configure_claude_statusline_at(&home, &cmd, force) {
+            Ok(ClaudeHookInstallResult::Updated { path }) => {
+                refresh_async(&app);
+                SetupActionResult {
+                    ok: true,
+                    message: format!("Connected Claude Code hook in {}", path.display()),
+                    status: collect_setup_status(&app),
+                }
+            }
+            Ok(ClaudeHookInstallResult::AlreadyConfigured { path }) => {
+                refresh_async(&app);
+                SetupActionResult {
+                    ok: true,
+                    message: format!("Claude Code hook already configured in {}", path.display()),
+                    status: collect_setup_status(&app),
+                }
+            }
+            Ok(ClaudeHookInstallResult::Conflict {
+                existing_command, ..
+            }) => SetupActionResult {
+                ok: false,
+                message: format!(
+                    "Existing statusLine hook found ({existing_command}). Click Replace hook to overwrite."
+                ),
+                status: collect_setup_status(&app),
+            },
+            Err(err) => SetupActionResult {
+                ok: false,
+                message: err,
+                status: collect_setup_status(&app),
+            },
+        }
+    })
+    .await
+    .map_err(|err| format!("Claude Code setup task failed: {err}"))
+}
+
+#[tauri::command]
+async fn install_macos_cli(app: tauri::AppHandle) -> Result<SetupActionResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let fs_handle = RealFileSystem::from_env();
+        let home = fs_handle.home_dir().map(PathBuf::from);
+        let path_var = std::env::var_os("PATH");
+        let current_exe = std::env::current_exe().ok();
+        let Some(sibling) = bundled_cli_sibling(current_exe.as_deref(), std::env::consts::OS)
+        else {
+            let status = collect_setup_status(&app);
+            if let Some(existing) = find_pace_in_path(path_var.as_deref(), std::env::consts::OS) {
+                return SetupActionResult {
+                    ok: true,
+                    message: format!("pace CLI is already on PATH at {}", existing.display()),
+                    status,
+                };
+            }
+            return SetupActionResult {
+                ok: false,
+                message:
+                    "Bundled pace CLI symlink is only available inside the macOS pace.app bundle."
+                        .to_owned(),
+                status,
+            };
+        };
+
+        let candidates = macos_cli_candidate_dirs(home.as_deref());
+        match install_bundled_cli_symlink_in_dirs(&sibling, &candidates) {
+            Ok(target) => {
+                let path_note = target.parent().map_or_else(String::new, |parent| {
+                    if is_standard_shell_bin_dir(parent, path_var.as_deref(), std::env::consts::OS)
+                    {
+                        String::new()
+                    } else {
+                        format!(
+                            " (add {} to PATH if `pace` is not found in new shells)",
+                            parent.display()
+                        )
+                    }
+                });
+                SetupActionResult {
+                    ok: true,
+                    message: format!("Installed pace CLI at {}{path_note}", target.display()),
+                    status: collect_setup_status(&app),
+                }
+            }
+            Err(err) => SetupActionResult {
+                ok: false,
+                message: err,
+                status: collect_setup_status(&app),
+            },
+        }
+    })
+    .await
+    .map_err(|err| format!("CLI installation task failed: {err}"))
+}
+
 fn open_url_command(url: &str, target_os: &str) -> Option<(&'static str, Vec<String>)> {
     if !is_allowed_release_url(url) {
         return None;
@@ -748,8 +1092,9 @@ fn build_tray_menu(
 ) -> tauri::Result<Menu<tauri::Wry>> {
     let toggle_item = MenuItem::with_id(app, "toggle", "Toggle pace", true, None::<&str>)?;
     let refresh_item = MenuItem::with_id(app, "refresh", "Refresh now", true, None::<&str>)?;
+    let setup_item = MenuItem::with_id(app, "setup", "Setup & Preferences", true, None::<&str>)?;
     let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&toggle_item, &refresh_item])?;
+    let menu = Menu::with_items(app, &[&toggle_item, &refresh_item, &setup_item])?;
 
     if let Some(entry) = tray_update_entry(notice, installing) {
         let item = MenuItem::with_id(app, entry.id, entry.label, entry.enabled, None::<&str>)?;
@@ -773,6 +1118,11 @@ fn handle_menu_event(app: &tauri::AppHandle, menu_id: &str) {
     match menu_id {
         "toggle" => toggle_popover(app),
         "refresh" => refresh_async(app),
+        "setup" => {
+            app.state::<StartupOnboardingState>().mark_open_setup();
+            show_popover(app);
+            let _ = app.emit("pace://open-setup", ());
+        }
         "update-info" => {
             if let Some(notice) = app.state::<UpdateState>().current() {
                 open_release_url(&notice.release_url);
@@ -900,7 +1250,22 @@ fn spawn_update_poller(app: tauri::AppHandle) {
     });
 }
 
+fn show_popover(app: &tauri::AppHandle) {
+    app.state::<StartupOnboardingState>().cancel_auto_open();
+    if let Some(win) = app.get_webview_window("main") {
+        let debounce = app.state::<TrayDebounce>();
+        if debounce.has_tray_anchor() {
+            let _ = win.move_window_constrained(Position::TrayCenter);
+        } else {
+            let _ = win.center();
+        }
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
 fn toggle_popover(app: &tauri::AppHandle) {
+    app.state::<StartupOnboardingState>().cancel_auto_open();
     let debounce = app.state::<TrayDebounce>();
     if debounce.blurred_recently() {
         return;
@@ -911,13 +1276,7 @@ fn toggle_popover(app: &tauri::AppHandle) {
         if visible {
             let _ = win.hide();
         } else {
-            if debounce.has_tray_anchor() {
-                let _ = win.move_window_constrained(Position::TrayCenter);
-            } else {
-                let _ = win.center();
-            }
-            let _ = win.show();
-            let _ = win.set_focus();
+            show_popover(app);
         }
     }
 }
@@ -934,6 +1293,7 @@ fn refresh_async(app: &tauri::AppHandle) {
 
 /// Boots the Tauri v2 system tray and popover shell.
 pub fn run() {
+    let launched_from_autostart = std::env::args().any(|arg| arg == "--autostart");
     let mut updater_builder = tauri_plugin_updater::Builder::new();
     if let Some(pubkey) = resolve_updater_pubkey(option_env!("PACE_UPDATER_PUBKEY"), None) {
         updater_builder = updater_builder.pubkey(pubkey);
@@ -942,8 +1302,13 @@ pub fn run() {
     let builder = tauri::Builder::default()
         .manage(TrayDebounce::new())
         .manage(ProbeCoordinator::new())
+        .manage(StartupOnboardingState::new(launched_from_autostart))
         .manage(UpdateState::new())
         .manage(UpdateInstallCoordinator::new())
+        .plugin(tauri_plugin_autostart::init(
+            MacosLauncher::LaunchAgent,
+            Some(vec!["--autostart"]),
+        ))
         .plugin(tauri_plugin_positioner::init())
         .plugin(updater_builder.build())
         .invoke_handler(tauri::generate_handler![
@@ -951,9 +1316,14 @@ pub fn run() {
             hide_popover,
             get_update_notice,
             get_update_install_state,
-            install_in_app_update
+            install_in_app_update,
+            get_setup_status,
+            take_pending_open_setup,
+            set_launch_at_login,
+            connect_claude_code,
+            install_macos_cli
         ])
-        .setup(|app| {
+        .setup(move |app| {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
 
@@ -1019,11 +1389,12 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::{
-        InstallChannel, ProbeCoordinator, TrayDebounce, TrayUpdateEntry, UpdateCheckOutcome,
-        UpdateInstallCoordinator, UpdateInstallState, UpdateNotice, UpdateState,
-        cgroup_is_pace_service, compute_update_notice_with, format_tray_text,
-        matches_updater_bundle_type, open_url_command, resolve_updater_pubkey, should_check_remote,
-        tray_update_entry,
+        InstallChannel, LinuxAutostartBackend, ProbeCoordinator, StartupOnboardingState,
+        TrayDebounce, TrayUpdateEntry, UpdateCheckOutcome, UpdateInstallCoordinator,
+        UpdateInstallState, UpdateNotice, UpdateState, cgroup_is_pace_service,
+        compute_update_notice_with, format_tray_text, matches_updater_bundle_type,
+        open_url_command, parse_systemctl_is_enabled_output, resolve_updater_pubkey,
+        select_linux_autostart_backend, should_check_remote, tray_update_entry,
     };
     use pace_core::{
         NonEmptyLabel, ProviderId, ProviderSnapshot, ProviderState, Ratio, SourceHealth,
@@ -1031,6 +1402,56 @@ mod tests {
     };
     use std::time::{Duration, Instant};
     use tauri_plugin_updater::UpdaterExt as _;
+
+    #[test]
+    fn startup_onboarding_state_consumes_auto_open_once_and_queues_open_setup() {
+        let manual_idle = StartupOnboardingState::new(false);
+        assert!(manual_idle.consume_auto_open(0, 0));
+        assert!(!manual_idle.consume_auto_open(0, 0));
+
+        let autostart_idle = StartupOnboardingState::new(true);
+        assert!(!autostart_idle.consume_auto_open(0, 0));
+
+        let manual_active = StartupOnboardingState::new(false);
+        assert!(!manual_active.consume_auto_open(1, 0));
+        assert!(!manual_active.consume_auto_open(0, 0));
+
+        let manual_degraded = StartupOnboardingState::new(false);
+        assert!(!manual_degraded.consume_auto_open(0, 1));
+
+        let cancelled_before_probe = StartupOnboardingState::new(false);
+        cancelled_before_probe.cancel_auto_open();
+        assert!(!cancelled_before_probe.consume_auto_open(0, 0));
+
+        assert!(!manual_idle.take_open_setup());
+        manual_idle.mark_open_setup();
+        assert!(manual_idle.take_open_setup());
+        assert!(!manual_idle.take_open_setup());
+    }
+
+    #[test]
+    fn linux_autostart_backend_prefers_systemd_when_unit_present_or_active() {
+        assert_eq!(
+            select_linux_autostart_backend(false, false),
+            LinuxAutostartBackend::XdgAutostart
+        );
+        assert_eq!(
+            select_linux_autostart_backend(true, false),
+            LinuxAutostartBackend::SystemdUser
+        );
+        assert_eq!(
+            select_linux_autostart_backend(false, true),
+            LinuxAutostartBackend::SystemdUser
+        );
+        assert_eq!(parse_systemctl_is_enabled_output("enabled\n"), Some(true));
+        assert_eq!(
+            parse_systemctl_is_enabled_output("enabled-runtime\n"),
+            Some(true)
+        );
+        assert_eq!(parse_systemctl_is_enabled_output("disabled\n"), Some(false));
+        assert_eq!(parse_systemctl_is_enabled_output("static\n"), Some(false));
+        assert_eq!(parse_systemctl_is_enabled_output(""), None);
+    }
 
     #[test]
     fn tray_text_surfaces_degraded_count_alongside_bottleneck() {

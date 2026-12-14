@@ -8,10 +8,13 @@
 
 Every native installer bundles both `pace-desktop` (system tray & popover) and `pace` (CLI, TUI, and status-bar helpers):
 
-- **macOS (Apple Silicon & Intel):** Download `pace_<version>_aarch64.dmg` (or `x64.dmg`) from [Releases](https://github.com/mattpjohnston/pace/releases), drag `pace.app` into **Applications**, and symlink the bundled CLI once if you want `pace` in your terminal:
+- **macOS (Apple Silicon & Intel):**
   ```sh
-  ln -sf /Applications/pace.app/Contents/MacOS/pace /usr/local/bin/pace
+  brew install --cask mattpjohnston/tap/pace
+  xattr -cr /Applications/pace.app
+  open -a pace
   ```
+  *(Or download `pace_<version>_aarch64.dmg` / `x64.dmg` from [Releases](https://github.com/mattpjohnston/pace/releases), drag `pace.app` into **Applications**, run `xattr -cr /Applications/pace.app`, and open `pace`.)*
 - **Fedora / RHEL (`.rpm`):**
   ```sh
   sudo dnf install ./pace-<version>-1.x86_64.rpm
@@ -40,6 +43,16 @@ cargo install --git https://github.com/mattpjohnston/pace pace-cli --locked
 ```
 
 ## Quickstart
+
+Launch `pace` from your Applications menu / tray — when no providers have telemetry yet, the popover opens automatically with **1-click setup** for:
+
+- **Connect Claude Code** (wires `~/.claude/settings.json`'s `statusLine` hook directly from the GUI)
+- **Install `pace` CLI** (adds a `pace` symlink to `/opt/homebrew/bin`, `/usr/local/bin`, or `~/.local/bin` on macOS `.dmg` installs)
+- **Launch at login** (also configurable anytime from **Setup & Preferences** in the tray menu or Inspector)
+
+Codex, Gemini (`agy`), OpenCode, and Grok auto-detect automatically once used locally.
+
+Prefer the terminal or headless setup? Use the CLI directly:
 
 ```sh
 # 1. Inspect detected local AI tools and recommended integrations

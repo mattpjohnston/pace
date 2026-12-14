@@ -31,7 +31,15 @@ test("popover renders bullet meters, preserves Tab focus, and switches to inspec
   await page.getByRole("button", { name: "Inspector" }).click();
   await expect(page.getByText("Run `grok login` or add grok_ultra to usage.json")).toBeVisible();
   await expect(page.getByRole("img", { name: "Claude Pro burn trend" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Setup & Preferences", level: 2 })).toBeVisible();
+  await expect(page.getByRole("switch", { name: "Launch at login" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Connect Claude Code" })).toBeVisible();
 
-  await page.getByRole("button", { name: "Compact HUD" }).click();
+  const compactBtn = page.getByRole("button", { name: "Compact HUD" });
+  const footerBox = await compactBtn.boundingBox();
+  expect(footerBox).not.toBeNull();
+  expect((footerBox?.y ?? 0) + (footerBox?.height ?? 0)).toBeLessThanOrEqual(460);
+
+  await compactBtn.click();
   await expect(page.getByText("Idle: Grok")).toBeVisible();
 });

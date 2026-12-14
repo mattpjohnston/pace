@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type { DashboardSnapshot, UpdateNotice } from "../generated";
-export type { UpdateNotice };
+import type { DashboardSnapshot, SetupActionResult, SetupStatus, UpdateNotice } from "../generated";
+export type { SetupActionResult, SetupStatus, UpdateNotice };
 
 /**
  * Deterministic preview snapshot used only outside Tauri (Vite browser preview or Playwright).
@@ -188,6 +188,14 @@ export const PREVIEW_SNAPSHOT: DashboardSnapshot = {
   ],
 };
 
+export const PREVIEW_SETUP_STATUS: SetupStatus = {
+  launch_at_login: false,
+  launch_at_login_supported: true,
+  claude_detected: true,
+  claude_hook: { kind: "not_configured" },
+  cli_link: { kind: "not_applicable" },
+};
+
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
@@ -230,6 +238,41 @@ export async function installInAppUpdate(): Promise<string> {
   throw new Error("In-app updates require the pace desktop runtime");
 }
 
+export async function fetchSetupStatus(): Promise<SetupStatus> {
+  if (isTauriRuntime()) {
+    return invoke<SetupStatus>("get_setup_status");
+  }
+  return PREVIEW_SETUP_STATUS;
+}
+
+export async function setLaunchAtLogin(enabled: boolean): Promise<SetupActionResult> {
+  if (isTauriRuntime()) {
+    return invoke<SetupActionResult>("set_launch_at_login", { enabled });
+  }
+  throw new Error("Launch at login requires the pace desktop runtime");
+}
+
+export async function connectClaudeCode(force = false): Promise<SetupActionResult> {
+  if (isTauriRuntime()) {
+    return invoke<SetupActionResult>("connect_claude_code", { force });
+  }
+  throw new Error("Claude Code setup requires the pace desktop runtime");
+}
+
+export async function installMacosCli(): Promise<SetupActionResult> {
+  if (isTauriRuntime()) {
+    return invoke<SetupActionResult>("install_macos_cli");
+  }
+  throw new Error("CLI installation requires the pace desktop runtime");
+}
+
+export async function consumePendingOpenSetup(): Promise<boolean> {
+  if (isTauriRuntime()) {
+    return invoke<boolean>("take_pending_open_setup");
+  }
+  return false;
+}
+
 export async function hidePopoverWindow(): Promise<void> {
   if (isTauriRuntime()) {
     await invoke("hide_popover");
@@ -266,5 +309,14 @@ export async function subscribeUpdateInstallState(
   }
   return listen<UpdateInstallState>("pace://update-install", (event) => {
     onState(event.payload);
+  });
+}
+
+export async function subscribeOpenSetup(onOpenSetup: () => void): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  return listen("pace://open-setup", () => {
+    onOpenSetup();
   });
 }

@@ -1,14 +1,20 @@
 import { createSignal, onCleanup, onMount, Show } from "solid-js";
 import { createStore, reconcile } from "solid-js/store";
-import type { DashboardSnapshot } from "./generated";
+import type { DashboardSnapshot, SetupActionResult, SetupStatus } from "./generated";
 import {
   type UpdateInstallState,
   type UpdateNotice,
+  connectClaudeCode,
+  consumePendingOpenSetup,
   fetchDashboardSnapshot,
+  fetchSetupStatus,
   fetchUpdateInstallState,
   fetchUpdateNotice,
   hidePopoverWindow,
+  installMacosCli,
   isTauriRuntime,
+  setLaunchAtLogin,
+  subscribeOpenSetup,
   subscribeSnapshotUpdates,
   subscribeUpdateInstallState,
   subscribeUpdateNotice,
@@ -30,7 +36,13 @@ export function App() {
     installing: false,
     message: null,
   });
+  const [setupStatus, setSetupStatus] = createSignal<SetupStatus | null>(null);
+  const [setupBusy, setSetupBusy] = createSignal(false);
+  const [setupMessage, setSetupMessage] = createSignal<string | null>(null);
+  const [focusSetupNonce, setFocusSetupNonce] = createSignal(0);
   const [nowUnix, setNowUnix] = createSignal<number>(Math.floor(Date.now() / 1000));
+
+  let setupRequestSeq = 0;
 
   const applySnapshot = (next: DashboardSnapshot, force = false) => {
     if (
@@ -45,7 +57,30 @@ export function App() {
     setNowUnix(isTauriRuntime() ? Math.floor(Date.now() / 1000) : next.captured_at_unix_secs);
   };
 
-  const refresh = async (force = false) => {
+  const refreshSetup = async (clearMessage = false) => {
+    if (setupBusy()) {
+      return;
+    }
+    const seq = ++setupRequestSeq;
+    try {
+      const prev = setupStatus();
+      const next = await fetchSetupStatus();
+      if (seq !== setupRequestSeq || setupBusy()) {
+        return;
+      }
+      setSetupStatus(next);
+      if (
+        clearMessage ||
+        (next.claude_hook.kind === "configured" && prev?.claude_hook.kind !== "configured")
+      ) {
+        setSetupMessage(null);
+      }
+    } catch {
+      // Non-fatal: Inspector and Popover hide unavailable controls cleanly when null.
+    }
+  };
+
+  const refreshSnapshotOnly = async (force = false) => {
     try {
       const next = await fetchDashboardSnapshot(force);
       applySnapshot(next, force);
@@ -55,9 +90,58 @@ export function App() {
     }
   };
 
+  const refresh = async (force = false, clearSetupMessage = false) => {
+    const setupPromise = refreshSetup(clearSetupMessage);
+    const snapPromise = refreshSnapshotOnly(force);
+    await Promise.all([snapPromise, setupPromise]);
+  };
+
+  const runSetupAction = async (action: () => Promise<SetupActionResult>) => {
+    if (setupBusy()) {
+      return;
+    }
+    const seq = ++setupRequestSeq;
+    setSetupBusy(true);
+    setSetupMessage(null);
+    try {
+      const outcome = await action();
+      if (seq !== setupRequestSeq) {
+        return;
+      }
+      setSetupStatus(outcome.status);
+      setSetupMessage(outcome.message);
+      if (outcome.ok) {
+        void refreshSnapshotOnly(true);
+      }
+    } catch (err) {
+      if (seq === setupRequestSeq) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setSetupMessage(msg);
+      }
+    } finally {
+      setSetupBusy(false);
+    }
+  };
+
+  const handleToggleLaunchAtLogin = () => {
+    const current = setupStatus();
+    if (!current || !current.launch_at_login_supported) {
+      return;
+    }
+    void runSetupAction(() => setLaunchAtLogin(!current.launch_at_login));
+  };
+
+  const handleConnectClaude = (force: boolean) => {
+    void runSetupAction(() => connectClaudeCode(force));
+  };
+
+  const handleInstallCli = () => {
+    void runSetupAction(() => installMacosCli());
+  };
+
   onMount(() => {
     let disposed = false;
-    void refresh(false);
+    void refresh(false, false);
     void fetchUpdateNotice()
       .then((notice) => {
         if (!disposed) {
@@ -75,6 +159,7 @@ export function App() {
     let unlisten: (() => void) | undefined;
     let unlistenUpdate: (() => void) | undefined;
     let unlistenInstallState: (() => void) | undefined;
+    let unlistenOpenSetup: (() => void) | undefined;
     void subscribeSnapshotUpdates((next) => {
       if (disposed) return;
       applySnapshot(next, false);
@@ -120,8 +205,30 @@ export function App() {
       })
       .catch(() => {});
 
+    void subscribeOpenSetup(() => {
+      if (disposed) return;
+      void consumePendingOpenSetup();
+      setMode("inspector");
+      setFocusSetupNonce((n) => n + 1);
+      void refreshSetup(true);
+    })
+      .then((fn) => {
+        if (disposed) {
+          fn();
+        } else {
+          unlistenOpenSetup = fn;
+          void consumePendingOpenSetup().then((pending) => {
+            if (!disposed && pending) {
+              setMode("inspector");
+              setFocusSetupNonce((n) => n + 1);
+            }
+          });
+        }
+      })
+      .catch(() => {});
+
     const onFocus = () => {
-      void refresh(false);
+      void refresh(false, true);
     };
     const freshnessInterval = window.setInterval(() => {
       if (isTauriRuntime()) {
@@ -132,15 +239,22 @@ export function App() {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "i" && !event.altKey && !event.ctrlKey && !event.metaKey) {
         event.preventDefault();
-        setMode((m) => (m === "popover" ? "inspector" : "popover"));
+        setMode((m) => {
+          if (m === "inspector") {
+            setFocusSetupNonce(0);
+            return "popover";
+          }
+          return "inspector";
+        });
       } else if (event.key === "Escape") {
         if (mode() === "inspector") {
+          setFocusSetupNonce(0);
           setMode("popover");
         } else {
           void hidePopoverWindow();
         }
       } else if (event.key === "r" && !event.altKey && !event.metaKey && !event.ctrlKey) {
-        void refresh(true);
+        void refresh(true, false);
       }
     };
 
@@ -160,16 +274,19 @@ export function App() {
       if (unlistenInstallState) {
         unlistenInstallState();
       }
+      if (unlistenOpenSetup) {
+        unlistenOpenSetup();
+      }
     });
   });
 
   return (
     <div
-      class="mx-auto flex min-h-[260px] w-full max-w-[376px] flex-col p-3.5 text-sm"
+      class="mx-auto flex h-screen max-h-[460px] min-h-[260px] w-full max-w-[376px] flex-col overflow-hidden p-3.5 text-sm"
       style={{ "background-color": "var(--surface)", color: "var(--ink)" }}
     >
       <header
-        class="flex items-center justify-between gap-2 border-b pb-2.5"
+        class="flex shrink-0 items-center justify-between gap-2 border-b pb-2.5"
         style={{ "border-color": "var(--rule)" }}
       >
         <div class="flex min-w-0 items-baseline gap-2">
@@ -204,7 +321,7 @@ export function App() {
           </Show>
           <button
             type="button"
-            onClick={() => void refresh(true)}
+            onClick={() => void refresh(true, false)}
             aria-label="Refresh quota telemetry"
             class="min-h-6 min-w-6 cursor-pointer rounded px-1.5 text-xs transition-colors"
             style={{ color: "var(--muted)" }}
@@ -214,12 +331,12 @@ export function App() {
         </div>
       </header>
 
-      <main class="mt-3 flex-1">
+      <main class="mt-3 flex min-h-0 flex-1 flex-col">
         <Show when={errorMsg()}>
           {(err) => (
             <div
               role="alert"
-              class="mb-2 flex items-center justify-between gap-2 rounded border px-2.5 py-1.5 text-xs"
+              class="mb-2 flex shrink-0 items-center justify-between gap-2 rounded border px-2.5 py-1.5 text-xs"
               style={{
                 "border-color": "var(--warn)",
                 color: "var(--warn)",
@@ -229,7 +346,7 @@ export function App() {
               <span class="truncate">Refresh error: {err()}</span>
               <button
                 type="button"
-                onClick={() => void refresh(true)}
+                onClick={() => void refresh(true, false)}
                 class="min-h-6 shrink-0 cursor-pointer rounded px-1.5 text-[11px] font-medium"
                 style={{ color: "var(--ink)" }}
               >
@@ -264,11 +381,31 @@ export function App() {
                   snapshot={data()}
                   updateNotice={updateNotice()}
                   updateInstallState={updateInstallState()}
-                  onBackToPopover={() => setMode("popover")}
+                  setupStatus={setupStatus()}
+                  setupBusy={setupBusy()}
+                  setupMessage={setupMessage()}
+                  focusSetupNonce={focusSetupNonce()}
+                  onSetupFocused={() => setFocusSetupNonce(0)}
+                  onToggleLaunchAtLogin={handleToggleLaunchAtLogin}
+                  onConnectClaude={handleConnectClaude}
+                  onInstallCli={handleInstallCli}
+                  onBackToPopover={() => {
+                    setFocusSetupNonce(0);
+                    setMode("popover");
+                  }}
                 />
               }
             >
-              <PopoverView snapshot={data()} onOpenInspector={() => setMode("inspector")} />
+              <PopoverView
+                snapshot={data()}
+                setupStatus={setupStatus()}
+                setupBusy={setupBusy()}
+                setupMessage={setupMessage()}
+                onToggleLaunchAtLogin={handleToggleLaunchAtLogin}
+                onConnectClaude={handleConnectClaude}
+                onInstallCli={handleInstallCli}
+                onOpenInspector={() => setMode("inspector")}
+              />
             </Show>
           )}
         </Show>

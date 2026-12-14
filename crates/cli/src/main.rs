@@ -1,18 +1,20 @@
 use clap::{Parser, Subcommand};
 use pace_cli::setup::{
-    CLAUDE_STATUSLINE_COMMAND, ClaudeSetupOutcome, DesktopLaunchTarget,
-    has_linux_graphical_session, merge_claude_statusline_settings, resolve_desktop_launcher,
-    starship_snippet, systemd_service_unit, tmux_snippet, waybar_snippet,
+    DesktopLaunchTarget, has_linux_graphical_session, resolve_desktop_launcher, starship_snippet,
+    systemd_service_unit, tmux_snippet, waybar_snippet,
 };
 use pace_cli::update_cmd::run_update;
 use pace_cli::{OutputFormat, render_doctor, render_status};
 use pace_core::Clock;
 use pace_core::{DashboardSnapshot, FileSystem, SimConfig, run_simulation};
+use pace_providers::setup::{
+    CLAUDE_STATUSLINE_COMMAND, ClaudeHookInstallResult, configure_claude_statusline_at,
+};
 use pace_providers::update::{UPDATE_CHECK_TTL_SECS, check_latest_release_cached};
 use pace_providers::{RealFileSystem, SystemClock, probe_fixture_dir, probe_local_system_cached};
 use std::fs;
 use std::io::{IsTerminal, Read, Write as _};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, ExitCode, Stdio};
 use tempfile::NamedTempFile;
 use tracing_subscriber::EnvFilter;
@@ -216,37 +218,25 @@ fn configure_claude_statusline(force: bool) -> Result<(), String> {
     let home = fs_handle
         .home_dir()
         .ok_or_else(|| "unable to resolve home directory".to_owned())?;
-    let claude_dir = PathBuf::from(home).join(".claude");
-    let target = claude_dir.join("settings.json");
-
-    let existing = match fs::read_to_string(&target) {
-        Ok(contents) => Some(contents),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-        Err(err) => return Err(format!("failed to read `{}`: {err}", target.display())),
-    };
-
-    match merge_claude_statusline_settings(existing.as_deref(), CLAUDE_STATUSLINE_COMMAND, force)? {
-        ClaudeSetupOutcome::AlreadyConfigured => {
+    match configure_claude_statusline_at(Path::new(home), CLAUDE_STATUSLINE_COMMAND, force)? {
+        ClaudeHookInstallResult::AlreadyConfigured { path } => {
             println!(
                 "Claude Code statusLine hook already configured in {}",
-                target.display()
+                path.display()
             );
             Ok(())
         }
-        ClaudeSetupOutcome::Conflict { existing_command } => Err(format!(
+        ClaudeHookInstallResult::Conflict {
+            path,
+            existing_command,
+        } => Err(format!(
             "{} already defines statusLine ({existing_command}); re-run with `pace setup --claude --force` to overwrite",
-            target.display()
+            path.display()
         )),
-        ClaudeSetupOutcome::Updated { settings_json } => {
-            fs::create_dir_all(&claude_dir)
-                .map_err(|err| format!("failed to create `{}`: {err}", claude_dir.display()))?;
-            let mut tmp = NamedTempFile::new_in(&claude_dir).map_err(|err| err.to_string())?;
-            tmp.write_all(settings_json.as_bytes())
-                .map_err(|err| err.to_string())?;
-            tmp.persist(&target).map_err(|err| err.error.to_string())?;
+        ClaudeHookInstallResult::Updated { path } => {
             println!(
                 "Configured Claude Code statusLine hook in {}",
-                target.display()
+                path.display()
             );
             Ok(())
         }

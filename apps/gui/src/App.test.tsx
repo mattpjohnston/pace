@@ -445,4 +445,280 @@ describe("App progressive disclosure", () => {
       expect(screen.queryByText("v1.2.0 install error")).toBeNull();
     });
   });
+
+  test("renders actionable Get started onboarding when no providers have data yet", async () => {
+    const emptySnapshot = {
+      ...bridge.PREVIEW_SNAPSHOT,
+      active_count: 0,
+      degraded_count: 0,
+      bottleneck: null,
+      providers: bridge.PREVIEW_SNAPSHOT.providers.map((p) => ({
+        ...p,
+        source_health: "missing" as const,
+        detected_path: null,
+        state: {
+          status: "unconfigured" as const,
+          hint: "Not configured yet",
+        },
+      })),
+    };
+    const installableSetup: bridge.SetupStatus = {
+      launch_at_login: false,
+      launch_at_login_supported: true,
+      claude_detected: true,
+      claude_hook: { kind: "not_configured" },
+      cli_link: { kind: "installable", target_path: "/opt/homebrew/bin/pace" },
+    };
+
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(emptySnapshot);
+    vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue(installableSetup);
+
+    const connectSpy = vi
+      .spyOn(bridge, "connectClaudeCode")
+      .mockResolvedValueOnce({
+        ok: false,
+        message: "Existing statusLine hook found (custom-bar). Click Replace hook to overwrite.",
+        status: {
+          ...installableSetup,
+          claude_hook: { kind: "conflict", existing_command: "custom-bar" },
+        },
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        message: "Connected Claude Code hook in ~/.claude/settings.json",
+        status: {
+          ...installableSetup,
+          claude_hook: { kind: "configured" },
+        },
+      });
+    const cliSpy = vi.spyOn(bridge, "installMacosCli").mockResolvedValue({
+      ok: true,
+      message: "Installed pace CLI at /opt/homebrew/bin/pace",
+      status: {
+        ...installableSetup,
+        cli_link: { kind: "installed", path: "/opt/homebrew/bin/pace" },
+      },
+    });
+    const autostartSpy = vi.spyOn(bridge, "setLaunchAtLogin").mockResolvedValue({
+      ok: true,
+      message: "Launch at login enabled",
+      status: {
+        ...installableSetup,
+        launch_at_login: true,
+      },
+    });
+
+    render(() => <App />);
+    await waitFor(() => {
+      expect(screen.getByText("Get started")).toBeTruthy();
+      expect(screen.getByRole("button", { name: "Connect Claude Code" })).toBeTruthy();
+      expect(screen.getByRole("button", { name: "Install pace CLI" })).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Connect Claude Code" }));
+    await waitFor(() => {
+      expect(connectSpy).toHaveBeenCalledWith(false);
+      expect(screen.getByRole("button", { name: "Replace hook" })).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Replace hook" }));
+    await waitFor(() => {
+      expect(connectSpy).toHaveBeenCalledWith(true);
+      expect(
+        screen.getByText("Connected Claude Code hook in ~/.claude/settings.json"),
+      ).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Install pace CLI" }));
+    await waitFor(() => {
+      expect(cliSpy).toHaveBeenCalledTimes(1);
+      expect(screen.getByText("Installed pace CLI at /opt/homebrew/bin/pace")).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole("switch", { name: "Launch at login" }));
+    await waitFor(() => {
+      expect(autostartSpy).toHaveBeenCalledWith(true);
+    });
+  });
+
+  test("opens Inspector Setup & Preferences on pace://open-setup and keeps active Popover uncluttered", async () => {
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(bridge.PREVIEW_SNAPSHOT);
+    vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue({
+      launch_at_login: true,
+      launch_at_login_supported: true,
+      claude_detected: true,
+      claude_hook: { kind: "not_configured" },
+      cli_link: { kind: "installed", path: "/opt/homebrew/bin/pace" },
+    });
+    let pushOpenSetup: (() => void) | undefined;
+    vi.spyOn(bridge, "subscribeOpenSetup").mockImplementation(async (handler) => {
+      pushOpenSetup = handler;
+      return () => {};
+    });
+
+    render(() => <App />);
+    await waitFor(() => {
+      expect(screen.getByText("Claude Pro")).toBeTruthy();
+      expect(pushOpenSetup).toBeDefined();
+    });
+
+    // Active Popover keeps setup controls hidden so Layer 1 stays uncluttered.
+    expect(screen.queryByText("Setup & Preferences")).toBeNull();
+    expect(screen.queryByRole("switch", { name: "Launch at login" })).toBeNull();
+
+    pushOpenSetup?.();
+    await waitFor(() => {
+      expect(screen.getByText("Setup & Preferences")).toBeTruthy();
+      expect(
+        screen.getByRole("switch", { name: "Launch at login" }).getAttribute("aria-checked"),
+      ).toBe("true");
+      expect(screen.getByRole("button", { name: "Connect Claude Code" })).toBeTruthy();
+      expect(screen.getByText("/opt/homebrew/bin/pace")).toBeTruthy();
+    });
+  });
+
+  test("prevents onboarding flash, ignores stale refreshSetup, scrolls on pending open-setup, and clears stale setupMessage on focus", async () => {
+    const emptySnapshot = {
+      ...bridge.PREVIEW_SNAPSHOT,
+      active_count: 0,
+      degraded_count: 0,
+      bottleneck: null,
+      providers: bridge.PREVIEW_SNAPSHOT.providers.map((p) => ({
+        ...p,
+        source_health: "missing" as const,
+        detected_path: null,
+        state: { status: "unconfigured" as const, hint: "Not configured yet" },
+      })),
+    };
+    const baseSetup: bridge.SetupStatus = {
+      launch_at_login: false,
+      launch_at_login_supported: true,
+      claude_detected: true,
+      claude_hook: { kind: "not_configured" },
+      cli_link: { kind: "not_applicable" },
+    };
+
+    let resolveInitialSetup!: (s: bridge.SetupStatus) => void;
+    let resolveStaleFocusSetup!: (s: bridge.SetupStatus) => void;
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(emptySnapshot);
+    let pushOpenSetup: (() => void) | undefined;
+    vi.spyOn(bridge, "subscribeOpenSetup").mockImplementation(async (handler) => {
+      pushOpenSetup = handler;
+      return () => {};
+    });
+    vi.spyOn(bridge, "consumePendingOpenSetup").mockResolvedValue(true);
+    const fetchSetupSpy = vi
+      .spyOn(bridge, "fetchSetupStatus")
+      .mockImplementationOnce(
+        () =>
+          new Promise<bridge.SetupStatus>((resolve) => {
+            resolveInitialSetup = resolve;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<bridge.SetupStatus>((resolve) => {
+            resolveStaleFocusSetup = resolve;
+          }),
+      )
+      .mockResolvedValue({
+        ...baseSetup,
+        launch_at_login: true,
+        claude_hook: { kind: "configured" },
+      });
+
+    const scrollSpy = vi.fn();
+    Object.defineProperty(HTMLElement.prototype, "scrollIntoView", {
+      configurable: true,
+      value: scrollSpy,
+    });
+
+    vi.spyOn(bridge, "setLaunchAtLogin")
+      .mockResolvedValueOnce({
+        ok: true,
+        message: "Launch at login enabled",
+        status: { ...baseSetup, launch_at_login: true },
+      })
+      .mockResolvedValueOnce({
+        ok: false,
+        message: "Temporary launchd failure",
+        status: { ...baseSetup, launch_at_login: true, claude_hook: { kind: "configured" } },
+      });
+    vi.spyOn(bridge, "connectClaudeCode").mockResolvedValueOnce({
+      ok: false,
+      message: "Existing hook found (other). Click Replace hook to overwrite.",
+      status: {
+        ...baseSetup,
+        launch_at_login: true,
+        claude_hook: { kind: "conflict", existing_command: "other" },
+      },
+    });
+
+    render(() => <App />);
+
+    // While setupStatus is pending, Connect Claude Code button must not flash.
+    await waitFor(() => {
+      expect(fetchSetupSpy).toHaveBeenCalledTimes(1);
+    });
+    expect(screen.queryByRole("button", { name: "Connect Claude Code" })).toBeNull();
+
+    // Resolving setupStatus triggers scrollIntoView for queued cold-start open-setup!
+    resolveInitialSetup(baseSetup);
+    await waitFor(() => {
+      expect(screen.getByText("Setup & Preferences")).toBeTruthy();
+      expect(scrollSpy).toHaveBeenCalledTimes(1);
+    });
+
+    // Focus triggers stale fetchSetupStatus (#2), then user enables Launch at login before it finishes.
+    fireEvent.focus(window);
+    await waitFor(() => {
+      expect(fetchSetupSpy).toHaveBeenCalledTimes(2);
+    });
+    fireEvent.click(screen.getByRole("switch", { name: "Launch at login" }));
+    await waitFor(() => {
+      expect(
+        screen.getByRole("switch", { name: "Launch at login" }).getAttribute("aria-checked"),
+      ).toBe("true");
+    });
+
+    // Resolving the out-of-order fetchSetupStatus MUST NOT revert Launch at login back to false!
+    resolveStaleFocusSetup({ ...baseSetup, launch_at_login: false });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(
+      screen.getByRole("switch", { name: "Launch at login" }).getAttribute("aria-checked"),
+    ).toBe("true");
+
+    // Conflict message is shown with live region semantics, then cleared on external fix + focus refresh.
+    fireEvent.click(screen.getByRole("button", { name: "Connect Claude Code" }));
+    const statusMsg = await screen.findByRole("status");
+    expect(statusMsg.textContent).toContain("Existing hook found (other)");
+
+    fireEvent.focus(window);
+    await waitFor(() => {
+      expect(screen.queryByRole("status")).toBeNull();
+      expect(screen.getByText("Connected")).toBeTruthy();
+    });
+
+    // Returning to Compact HUD and reopening Inspector normally must NOT replay scrollIntoView.
+    fireEvent.click(screen.getByRole("button", { name: "Compact HUD" }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Inspector" })).toBeTruthy();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Inspector" }));
+    await waitFor(() => {
+      expect(screen.getByText("Setup & Preferences")).toBeTruthy();
+    });
+    expect(scrollSpy).toHaveBeenCalledTimes(1);
+
+    // Tray Setup & Preferences (pace://open-setup) clears stale non-Claude setupMessage via refreshSetup(true).
+    fireEvent.click(screen.getByRole("switch", { name: "Launch at login" }));
+    expect((await screen.findByRole("status")).textContent).toContain("Temporary launchd failure");
+
+    pushOpenSetup?.();
+    await waitFor(() => {
+      expect(screen.queryByRole("status")).toBeNull();
+      expect(scrollSpy).toHaveBeenCalledTimes(2);
+    });
+  });
 });

@@ -1,5 +1,5 @@
 import { createEffect, createSignal, For, Show } from "solid-js";
-import type { DashboardSnapshot, UpdateNotice } from "../generated";
+import type { DashboardSnapshot, SetupStatus, UpdateNotice } from "../generated";
 import { installInAppUpdate, type UpdateInstallState } from "../lib/bridge";
 import { BulletBar } from "./BulletBar";
 import { Sparkline } from "./Sparkline";
@@ -8,12 +8,21 @@ export interface InspectorViewProps {
   snapshot: DashboardSnapshot;
   updateNotice?: UpdateNotice | null;
   updateInstallState?: UpdateInstallState;
+  setupStatus?: SetupStatus | null;
+  setupBusy?: boolean;
+  setupMessage?: string | null;
+  focusSetupNonce?: number;
+  onSetupFocused?: () => void;
+  onToggleLaunchAtLogin?: () => void;
+  onConnectClaude?: (force: boolean) => void;
+  onInstallCli?: () => void;
   onBackToPopover: () => void;
 }
 
 export function InspectorView(props: InspectorViewProps) {
   const [localInstalling, setLocalInstalling] = createSignal(false);
   const [localStatus, setLocalStatus] = createSignal<string | null>(null);
+  let setupSectionRef: HTMLElement | undefined;
 
   const isInstalling = () => localInstalling() || (props.updateInstallState?.installing ?? false);
   const installStatusMessage = () => {
@@ -47,6 +56,17 @@ export function InspectorView(props: InspectorViewProps) {
     setLocalStatus(null);
   });
 
+  createEffect(() => {
+    if ((props.focusSetupNonce ?? 0) > 0 && showSetupSection() && setupSectionRef) {
+      setupSectionRef.scrollIntoView?.({ block: "nearest" });
+      props.onSetupFocused?.();
+    }
+  });
+
+  const claudeHook = () => props.setupStatus?.claude_hook;
+  const cliLink = () => props.setupStatus?.cli_link;
+  const showSetupSection = () => Boolean(props.setupStatus);
+
   const handleInstallUpdate = async (): Promise<void> => {
     if (isInstalling()) {
       return;
@@ -69,8 +89,8 @@ export function InspectorView(props: InspectorViewProps) {
   };
 
   return (
-    <div class="flex flex-col gap-3">
-      <div class="flex max-h-[348px] flex-col gap-3 overflow-y-auto pr-0.5">
+    <div class="flex min-h-0 flex-1 flex-col gap-3">
+      <div class="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto pr-0.5">
         <For each={props.snapshot.providers}>
           {(provider) => (
             <section
@@ -79,9 +99,16 @@ export function InspectorView(props: InspectorViewProps) {
               style={{ "border-color": "var(--rule)" }}
             >
               <div class="flex items-baseline justify-between gap-2">
-                <h2 class="shrink-0 text-[13px] font-semibold" style={{ color: "var(--ink)" }}>
-                  {provider.display_name}
-                </h2>
+                <div class="flex min-w-0 items-baseline gap-1.5">
+                  <h2 class="shrink-0 text-[13px] font-semibold" style={{ color: "var(--ink)" }}>
+                    {provider.display_name}
+                  </h2>
+                  <Show when={provider.id === "claude_pro" && claudeHook()?.kind === "configured"}>
+                    <span class="text-[10px]" style={{ color: "var(--muted)" }}>
+                      · Hook connected
+                    </span>
+                  </Show>
+                </div>
                 <span
                   class="max-w-[165px] truncate font-mono text-[11px]"
                   style={{ color: "var(--muted)" }}
@@ -133,6 +160,161 @@ export function InspectorView(props: InspectorViewProps) {
             </section>
           )}
         </For>
+
+        <Show when={showSetupSection()}>
+          <section
+            ref={(el) => {
+              setupSectionRef = el;
+            }}
+            aria-label="Setup & Preferences"
+            class="flex flex-col gap-2 border-t pt-3"
+            style={{ "border-color": "var(--rule)" }}
+          >
+            <h2 class="text-[12px] font-semibold tracking-tight" style={{ color: "var(--ink)" }}>
+              Setup & Preferences
+            </h2>
+
+            <Show when={props.setupStatus?.launch_at_login_supported}>
+              <div class="flex items-center justify-between gap-2 text-xs">
+                <span style={{ color: "var(--muted)" }}>Launch at login</span>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-label="Launch at login"
+                  aria-checked={props.setupStatus?.launch_at_login ?? false}
+                  disabled={props.setupBusy || !props.onToggleLaunchAtLogin}
+                  onClick={() => props.onToggleLaunchAtLogin?.()}
+                  class="min-h-6 shrink-0 cursor-pointer rounded border px-2 py-0.5 text-[11px] font-medium disabled:cursor-default disabled:opacity-60"
+                  style={{
+                    "border-color": "var(--rule)",
+                    color: "var(--ink)",
+                    "background-color": "var(--surface-subtle)",
+                  }}
+                >
+                  {props.setupStatus?.launch_at_login ? "On" : "Off"}
+                </button>
+              </div>
+            </Show>
+
+            <div class="flex items-center justify-between gap-2 text-xs">
+              <div class="min-w-0">
+                <span style={{ color: "var(--muted)" }}>Claude Code hook</span>
+                <Show when={claudeHook()?.kind === "conflict"}>
+                  <p class="truncate text-[10px]" style={{ color: "var(--warn)" }}>
+                    {(() => {
+                      const hook = claudeHook();
+                      return hook?.kind === "conflict" ? `Existing: ${hook.existing_command}` : "";
+                    })()}
+                  </p>
+                </Show>
+                <Show when={claudeHook()?.kind === "error"}>
+                  <p class="truncate text-[10px]" style={{ color: "var(--warn)" }}>
+                    {(() => {
+                      const hook = claudeHook();
+                      return hook?.kind === "error" ? hook.reason : "";
+                    })()}
+                  </p>
+                </Show>
+              </div>
+              <Show
+                when={claudeHook()?.kind !== "configured"}
+                fallback={
+                  <span class="shrink-0 text-[11px]" style={{ color: "var(--muted)" }}>
+                    Connected
+                  </span>
+                }
+              >
+                <Show
+                  when={claudeHook()?.kind === "conflict"}
+                  fallback={
+                    <button
+                      type="button"
+                      disabled={props.setupBusy || !props.onConnectClaude}
+                      onClick={() => props.onConnectClaude?.(false)}
+                      class="min-h-6 shrink-0 cursor-pointer rounded border px-2 py-0.5 text-[11px] font-medium disabled:cursor-default disabled:opacity-60"
+                      style={{
+                        "border-color": "var(--rule)",
+                        color: "var(--ink)",
+                        "background-color": "var(--surface-subtle)",
+                      }}
+                    >
+                      {props.setupBusy ? "Working…" : "Connect Claude Code"}
+                    </button>
+                  }
+                >
+                  <button
+                    type="button"
+                    disabled={props.setupBusy || !props.onConnectClaude}
+                    onClick={() => props.onConnectClaude?.(true)}
+                    class="min-h-6 shrink-0 cursor-pointer rounded border px-2 py-0.5 text-[11px] font-medium disabled:cursor-default disabled:opacity-60"
+                    style={{
+                      "border-color": "var(--warn)",
+                      color: "var(--warn)",
+                      "background-color": "var(--surface-subtle)",
+                    }}
+                  >
+                    {props.setupBusy ? "Working…" : "Replace hook"}
+                  </button>
+                </Show>
+              </Show>
+            </div>
+
+            <Show when={cliLink()?.kind !== undefined && cliLink()?.kind !== "not_applicable"}>
+              <div class="flex items-center justify-between gap-2 text-xs">
+                <div class="min-w-0">
+                  <span style={{ color: "var(--muted)" }}>pace CLI</span>
+                  <p class="truncate font-mono text-[10px]" style={{ color: "var(--muted)" }}>
+                    {(() => {
+                      const link = cliLink();
+                      if (link?.kind === "installed") {
+                        return link.path;
+                      }
+                      if (link?.kind === "installable") {
+                        return link.target_path;
+                      }
+                      return "";
+                    })()}
+                  </p>
+                </div>
+                <Show
+                  when={cliLink()?.kind === "installable"}
+                  fallback={
+                    <span class="shrink-0 text-[11px]" style={{ color: "var(--muted)" }}>
+                      Installed
+                    </span>
+                  }
+                >
+                  <button
+                    type="button"
+                    disabled={props.setupBusy || !props.onInstallCli}
+                    onClick={() => props.onInstallCli?.()}
+                    class="min-h-6 shrink-0 cursor-pointer rounded border px-2 py-0.5 text-[11px] font-medium disabled:cursor-default disabled:opacity-60"
+                    style={{
+                      "border-color": "var(--rule)",
+                      color: "var(--ink)",
+                      "background-color": "var(--surface-subtle)",
+                    }}
+                  >
+                    {props.setupBusy ? "Working…" : "Install pace CLI"}
+                  </button>
+                </Show>
+              </div>
+            </Show>
+
+            <Show when={props.setupMessage}>
+              {(msg) => (
+                <p
+                  role="status"
+                  aria-live="polite"
+                  class="text-[11px] break-words [overflow-wrap:anywhere]"
+                  style={{ color: "var(--ink)" }}
+                >
+                  {msg()}
+                </p>
+              )}
+            </Show>
+          </section>
+        </Show>
       </div>
 
       <Show when={Boolean(props.updateNotice) || Boolean(installStatusMessage())}>

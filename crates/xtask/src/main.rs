@@ -1,5 +1,6 @@
 use cargo_metadata::MetadataCommand;
 use pace_core::DashboardSnapshot;
+use pace_providers::setup::{SetupActionResult, SetupStatus};
 use pace_providers::update::UpdateNotice;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::env;
@@ -28,6 +29,8 @@ fn export_bindings_to(dir: &Path) -> Result<BTreeMap<String, String>, Box<dyn Er
     let cfg = Config::new().with_out_dir(dir).with_large_int("number");
     DashboardSnapshot::export_all(&cfg)?;
     UpdateNotice::export_all(&cfg)?;
+    SetupStatus::export_all(&cfg)?;
+    SetupActionResult::export_all(&cfg)?;
 
     let mut files = BTreeMap::new();
     let mut module_stems = Vec::new();

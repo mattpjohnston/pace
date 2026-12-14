@@ -1,20 +1,8 @@
-use serde_json::Value;
+pub use pace_providers::setup::{
+    CLAUDE_STATUSLINE_COMMAND, ClaudeSetupOutcome, merge_claude_statusline_settings,
+};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-
-/// Command installed into Claude Code's `statusLine` hook by `pace setup --claude`.
-pub const CLAUDE_STATUSLINE_COMMAND: &str = "pace hook claude-statusline";
-
-/// Outcome of merging `pace` into Claude Code's `~/.claude/settings.json`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ClaudeSetupOutcome {
-    /// Settings file was created or updated with the `statusLine` hook.
-    Updated { settings_json: String },
-    /// Settings file already contains the `pace hook claude-statusline` hook.
-    AlreadyConfigured,
-    /// Settings file already configures a different `statusLine` command and `--force` was not passed.
-    Conflict { existing_command: String },
-}
 
 /// Resolved target for `pace gui`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,78 +11,6 @@ pub enum DesktopLaunchTarget {
     Executable(PathBuf),
     /// macOS app bundle launch via `open -a <app_name>`.
     MacOsOpenApp { app_name: String },
-}
-
-fn extract_existing_statusline_command(val: &Value) -> String {
-    if let Some(cmd) = val.get("command").and_then(Value::as_str) {
-        return cmd.to_owned();
-    }
-    if let Some(cmd) = val.as_str() {
-        return cmd.to_owned();
-    }
-    val.to_string()
-}
-
-fn is_pace_statusline(val: &Value, pace_cmd: &str) -> bool {
-    let kind_ok = val.get("type").and_then(Value::as_str) == Some("command");
-    let cmd_ok = val
-        .get("command")
-        .and_then(Value::as_str)
-        .is_some_and(|cmd| cmd.trim() == pace_cmd);
-    kind_ok && cmd_ok
-}
-
-/// Safely merges `pace hook claude-statusline` into Claude Code's `settings.json` content.
-///
-/// Preserves all existing keys. Returns [`ClaudeSetupOutcome::Conflict`] if an existing
-/// non-`pace` `statusLine` is configured and `force` is `false`.
-///
-/// # Errors
-///
-/// Returns an error string if `existing_json` is invalid JSON, not a JSON object,
-/// or serialization fails.
-pub fn merge_claude_statusline_settings(
-    existing_json: Option<&str>,
-    pace_cmd: &str,
-    force: bool,
-) -> Result<ClaudeSetupOutcome, String> {
-    let mut root = match existing_json.map(str::trim).filter(|s| !s.is_empty()) {
-        None => serde_json::Map::new(),
-        Some(raw) => {
-            let parsed: Value = serde_json::from_str(raw)
-                .map_err(|err| format!("invalid Claude settings JSON: {err}"))?;
-            match parsed {
-                Value::Object(map) => map,
-                _ => return Err("Claude settings JSON root must be a JSON object".to_owned()),
-            }
-        }
-    };
-
-    if let Some(existing_sl) = root.get("statusLine") {
-        if is_pace_statusline(existing_sl, pace_cmd) {
-            return Ok(ClaudeSetupOutcome::AlreadyConfigured);
-        }
-        if !force {
-            return Ok(ClaudeSetupOutcome::Conflict {
-                existing_command: extract_existing_statusline_command(existing_sl),
-            });
-        }
-    }
-
-    root.insert(
-        "statusLine".to_owned(),
-        serde_json::json!({
-            "type": "command",
-            "command": pace_cmd,
-        }),
-    );
-
-    let mut encoded = serde_json::to_string_pretty(&Value::Object(root))
-        .map_err(|err| format!("failed to serialize settings JSON: {err}"))?;
-    encoded.push('\n');
-    Ok(ClaudeSetupOutcome::Updated {
-        settings_json: encoded,
-    })
 }
 
 /// Copy-paste Waybar `custom/pace` module JSONC snippet.
@@ -136,7 +52,7 @@ pub fn systemd_service_unit(desktop_bin: &str) -> String {
          \n\
          [Service]\n\
          Type=simple\n\
-         ExecStart={desktop_bin}\n\
+         ExecStart={desktop_bin} --autostart\n\
          Restart=on-failure\n\
          RestartSec=5\n\
          \n\
@@ -203,6 +119,7 @@ pub fn resolve_desktop_launcher(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
     use std::fs;
     use tempfile::TempDir;
 
@@ -346,6 +263,9 @@ mod tests {
         assert!(waybar_snippet().contains("pace status --format waybar"));
         assert!(tmux_snippet().contains("pace status --format tmux"));
         assert!(starship_snippet().contains("pace status --format starship"));
-        assert!(systemd_service_unit("/usr/bin/pace-desktop").contains("/usr/bin/pace-desktop"));
+        assert!(
+            systemd_service_unit("/usr/bin/pace-desktop")
+                .contains("/usr/bin/pace-desktop --autostart")
+        );
     }
 }
