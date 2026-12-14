@@ -47,6 +47,7 @@ cargo install --git https://github.com/mattpjohnston/pace pace-cli --locked
 Launch `pace` from your Applications menu / tray — when no providers have telemetry yet, the popover opens automatically with **1-click setup** for:
 
 - **Connect Claude Code** (wires `~/.claude/settings.json`'s `statusLine` hook directly from the GUI)
+- **Connect web account** (for Claude, ChatGPT, Grok, and Gemini desktop/web users without CLI installs — opens an isolated in-app sign-in window that stores only non-secret quota telemetry in `~/.cache/pace/web-telemetry/` with 1-click **Disconnect** to clear its isolated browsing session)
 - **Install `pace` CLI** (adds a `pace` symlink to `/opt/homebrew/bin`, `/usr/local/bin`, or `~/.local/bin` on macOS `.dmg` installs)
 - **Launch at login** (also configurable anytime from **Setup & Preferences** in the tray menu or Inspector)
 

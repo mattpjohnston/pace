@@ -478,6 +478,10 @@ pub struct AttributionSummary {
 pub enum SourceHealth {
     /// Parsed directly from live provider CLI or session rate-limit telemetry.
     LiveLocal,
+    /// Captured from `pace`'s isolated in-app `WebView` session telemetry sink.
+    WebSession,
+    /// Captured from the optional companion browser extension telemetry sink.
+    BrowserExtension,
     /// Loaded from pace's non-secret local telemetry snapshot file.
     SnapshotCache,
     /// Local install/config detected, but provider exposes no live quota snapshot yet.

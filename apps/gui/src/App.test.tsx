@@ -468,6 +468,7 @@ describe("App progressive disclosure", () => {
       claude_detected: true,
       claude_hook: { kind: "not_configured" },
       cli_link: { kind: "installable", target_path: "/opt/homebrew/bin/pace" },
+      web_connectors: bridge.PREVIEW_SETUP_STATUS.web_connectors,
     };
 
     vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(emptySnapshot);
@@ -549,6 +550,7 @@ describe("App progressive disclosure", () => {
       claude_detected: true,
       claude_hook: { kind: "not_configured" },
       cli_link: { kind: "installed", path: "/opt/homebrew/bin/pace" },
+      web_connectors: bridge.PREVIEW_SETUP_STATUS.web_connectors,
     });
     let pushOpenSetup: (() => void) | undefined;
     vi.spyOn(bridge, "subscribeOpenSetup").mockImplementation(async (handler) => {
@@ -596,6 +598,7 @@ describe("App progressive disclosure", () => {
       claude_detected: true,
       claude_hook: { kind: "not_configured" },
       cli_link: { kind: "not_applicable" },
+      web_connectors: bridge.PREVIEW_SETUP_STATUS.web_connectors,
     };
 
     let resolveInitialSetup!: (s: bridge.SetupStatus) => void;
@@ -720,5 +723,364 @@ describe("App progressive disclosure", () => {
       expect(screen.queryByRole("status")).toBeNull();
       expect(scrollSpy).toHaveBeenCalledTimes(2);
     });
+  });
+
+  test("connects, syncs, reconnects, and disconnects isolated web accounts and shows provenance badges", async () => {
+    const emptySnapshot = {
+      ...bridge.PREVIEW_SNAPSHOT,
+      active_count: 0,
+      degraded_count: 0,
+      bottleneck: null,
+      providers: bridge.PREVIEW_SNAPSHOT.providers.map((p) => ({
+        ...p,
+        source_health: "missing" as const,
+        detected_path: null,
+        state: { status: "unconfigured" as const, hint: "Not configured" },
+      })),
+    };
+    const webSnapshot = {
+      ...bridge.PREVIEW_SNAPSHOT,
+      active_count: 2,
+      degraded_count: 0,
+      providers: bridge.PREVIEW_SNAPSHOT.providers.map((p) => {
+        if (p.id === "claude_pro") {
+          return {
+            ...p,
+            source_health: "web_session" as const,
+            detected_path: null,
+          };
+        }
+        if (p.id === "chat_gpt_plus") {
+          return {
+            ...p,
+            source_health: "browser_extension" as const,
+            detected_path: null,
+          };
+        }
+        return p;
+      }),
+    };
+
+    const initialSetup: bridge.SetupStatus = {
+      ...bridge.PREVIEW_SETUP_STATUS,
+      web_connectors: [
+        {
+          provider: "claude_pro",
+          display_name: "Claude Pro",
+          site_label: "claude.ai",
+          syncing: false,
+          state: { kind: "disconnected" },
+        },
+        {
+          provider: "chat_gpt_plus",
+          display_name: "ChatGPT Plus",
+          site_label: "chatgpt.com",
+          syncing: false,
+          state: { kind: "connected", last_sync_unix: 1_765_000_000, note: null },
+        },
+        {
+          provider: "grok_ultra",
+          display_name: "Grok Ultra",
+          site_label: "grok.com",
+          syncing: false,
+          state: { kind: "needs_attention", reason: "Session expired" },
+        },
+        {
+          provider: "google_ultra",
+          display_name: "Google Ultra",
+          site_label: "gemini.google.com",
+          syncing: false,
+          state: { kind: "disconnected" },
+        },
+      ],
+    };
+
+    const fetchSnapshotSpy = vi
+      .spyOn(bridge, "fetchDashboardSnapshot")
+      .mockResolvedValueOnce(emptySnapshot)
+      .mockResolvedValue(webSnapshot);
+    vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue(initialSetup);
+
+    let pushSnapshot: ((next: typeof bridge.PREVIEW_SNAPSHOT) => void) | undefined;
+    vi.spyOn(bridge, "subscribeSnapshotUpdates").mockImplementation(async (handler) => {
+      pushSnapshot = handler;
+      return () => {};
+    });
+
+    let pushSetupUpdated: (() => void) | undefined;
+    vi.spyOn(bridge, "subscribeSetupUpdated").mockImplementation(async (handler) => {
+      pushSetupUpdated = handler;
+      return () => {};
+    });
+
+    const connectWebSpy = vi.spyOn(bridge, "connectWebProvider").mockResolvedValue({
+      ok: true,
+      message: "Sign in to Claude Pro in the opened window",
+      status: {
+        ...initialSetup,
+        web_connectors: initialSetup.web_connectors.map((c) =>
+          c.provider === "claude_pro" ? { ...c, state: { kind: "signing_in" as const } } : c,
+        ),
+      },
+    });
+    const refreshWebSpy = vi.spyOn(bridge, "refreshWebProvider").mockResolvedValue({
+      ok: true,
+      message: "Syncing ChatGPT Plus web usage…",
+      status: initialSetup,
+    });
+    const disconnectWebSpy = vi.spyOn(bridge, "disconnectWebProvider").mockResolvedValue({
+      ok: true,
+      message: "Disconnected Grok Ultra and cleared its isolated session",
+      status: {
+        ...initialSetup,
+        web_connectors: initialSetup.web_connectors.map((c) =>
+          c.provider === "grok_ultra" ? { ...c, state: { kind: "disconnected" as const } } : c,
+        ),
+      },
+    });
+
+    render(() => <App />);
+    await waitFor(() => {
+      expect(screen.getByText("Connect web account")).toBeTruthy();
+    });
+
+    // Empty-state Get started uses WCAG label-in-name labels aligned with visible button text.
+    const geminiBtn = screen.getByRole("button", { name: "Sign in to Gemini" });
+    expect(geminiBtn.textContent).toBe("Gemini");
+    fireEvent.click(screen.getByRole("button", { name: "Sign in to Claude" }));
+    await waitFor(() => {
+      expect(connectWebSpy).toHaveBeenCalledWith("claude_pro");
+      expect(screen.getByText("Sign in to Claude Pro in the opened window")).toBeTruthy();
+    });
+
+    // Backend drives snapshot refreshes via pace://snapshot alongside pace://setup-updated.
+    pushSetupUpdated?.();
+    await waitFor(() => {
+      expect(fetchSnapshotSpy).toHaveBeenCalledTimes(2);
+    });
+    pushSnapshot?.(webSnapshot);
+    await waitFor(() => {
+      expect(screen.queryByText("Connect web account")).toBeNull();
+    });
+
+    // Open Inspector and verify source provenance badges and web account actions.
+    fireEvent.click(screen.getByRole("button", { name: "Inspector" }));
+    await waitFor(() => {
+      expect(screen.getByText("Web")).toBeTruthy();
+      expect(screen.getByText("Ext")).toBeTruthy();
+      expect(screen.getAllByText("CLI").length).toBeGreaterThan(0);
+      expect(screen.getByText("web session")).toBeTruthy();
+      expect(screen.getByText("extension")).toBeTruthy();
+      expect(screen.getByText("Web accounts (isolated sign-in)")).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Sync ChatGPT Plus" }));
+    await waitFor(() => {
+      expect(refreshWebSpy).toHaveBeenCalledWith("chat_gpt_plus");
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Reconnect Grok Ultra" }));
+    await waitFor(() => {
+      expect(connectWebSpy).toHaveBeenCalledWith("grok_ultra");
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Disconnect Grok Ultra" }));
+    await waitFor(() => {
+      expect(disconnectWebSpy).toHaveBeenCalledWith("grok_ultra");
+    });
+  });
+
+  test("queues setup-updated while setupBusy, clears Syncing message on state change, and renders markers & errors", async () => {
+    const emptySnapshot = {
+      ...bridge.PREVIEW_SNAPSHOT,
+      active_count: 0,
+      degraded_count: 0,
+      bottleneck: null,
+      providers: bridge.PREVIEW_SNAPSHOT.providers.map((p) => ({
+        ...p,
+        source_health: "missing" as const,
+        detected_path: null,
+        state: { status: "unconfigured" as const, hint: "Not configured" },
+      })),
+    };
+    const initialSetup: bridge.SetupStatus = {
+      ...bridge.PREVIEW_SETUP_STATUS,
+      web_connectors: [
+        {
+          provider: "claude_pro",
+          display_name: "Claude Pro",
+          site_label: "claude.ai",
+          syncing: false,
+          state: { kind: "signing_in" },
+        },
+        {
+          provider: "chat_gpt_plus",
+          display_name: "ChatGPT Plus",
+          site_label: "chatgpt.com",
+          syncing: false,
+          state: { kind: "connected", last_sync_unix: 1_765_000_000, note: "Plan synced" },
+        },
+        {
+          provider: "grok_ultra",
+          display_name: "Grok Ultra",
+          site_label: "grok.com",
+          syncing: false,
+          state: { kind: "needs_attention", reason: "Session expired" },
+        },
+        {
+          provider: "google_ultra",
+          display_name: "Google Ultra",
+          site_label: "gemini.google.com",
+          syncing: false,
+          state: { kind: "disconnected" },
+        },
+      ],
+    };
+    const syncedSetup: bridge.SetupStatus = {
+      ...initialSetup,
+      web_connectors: initialSetup.web_connectors.map((c) => {
+        if (c.provider === "claude_pro") {
+          return {
+            ...c,
+            state: { kind: "connected" as const, last_sync_unix: 1_765_000_100, note: "max" },
+          };
+        }
+        if (c.provider === "chat_gpt_plus") {
+          return {
+            ...c,
+            state: { kind: "connected" as const, last_sync_unix: 1_765_000_200, note: "plus" },
+          };
+        }
+        return c;
+      }),
+    };
+    const syncingSetup: bridge.SetupStatus = {
+      ...syncedSetup,
+      web_connectors: syncedSetup.web_connectors.map((c) =>
+        c.provider === "chat_gpt_plus" ? { ...c, syncing: true } : c,
+      ),
+    };
+    const updatedReasonSetup: bridge.SetupStatus = {
+      ...syncedSetup,
+      web_connectors: syncedSetup.web_connectors.map((c) =>
+        c.provider === "grok_ultra"
+          ? { ...c, state: { kind: "needs_attention" as const, reason: "Challenge required" } }
+          : c,
+      ),
+    };
+
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(emptySnapshot);
+    const fetchSetupSpy = vi
+      .spyOn(bridge, "fetchSetupStatus")
+      .mockResolvedValueOnce(initialSetup)
+      .mockResolvedValueOnce(syncedSetup)
+      .mockResolvedValueOnce(syncedSetup)
+      .mockResolvedValue(updatedReasonSetup);
+
+    let pushSetupUpdated: (() => void) | undefined;
+    vi.spyOn(bridge, "subscribeSetupUpdated").mockImplementation(async (handler) => {
+      pushSetupUpdated = handler;
+      return () => {};
+    });
+
+    let resolveConnect!: (res: bridge.SetupActionResult) => void;
+    const deferredConnect = new Promise<bridge.SetupActionResult>((resolve) => {
+      resolveConnect = resolve;
+    });
+    vi.spyOn(bridge, "connectWebProvider")
+      .mockReturnValueOnce(deferredConnect)
+      .mockResolvedValueOnce({
+        ok: false,
+        message: "Sign-in already in progress",
+        status: syncedSetup,
+      })
+      .mockRejectedValueOnce(new Error("WebView backend offline"));
+    vi.spyOn(bridge, "refreshWebProvider").mockResolvedValue({
+      ok: true,
+      message: "Syncing ChatGPT Plus web usage…",
+      status: syncingSetup,
+    });
+
+    render(() => <App />);
+    await waitFor(() => {
+      expect(screen.getByText("Connect web account")).toBeTruthy();
+    });
+
+    // Popover shows explicit visual markers, connected tooltip note, and WCAG label-in-name labels.
+    expect(screen.getByRole("button", { name: "Focus Claude sign-in" }).textContent).toBe(
+      "Claude…",
+    );
+    const connectedChatGptBtn = screen.getByRole("button", { name: "ChatGPT connected" });
+    expect(connectedChatGptBtn.textContent).toBe("✓ ChatGPT");
+    expect(connectedChatGptBtn.getAttribute("title")).toBe("Plan synced");
+    const reconnectGrokBtn = screen.getByRole("button", { name: "Reconnect Grok" });
+    expect(reconnectGrokBtn.textContent).toBe("▲ Grok");
+    expect(reconnectGrokBtn.getAttribute("title")).toBe("Session expired");
+    expect(screen.getByRole("button", { name: "Sign in to Gemini" }).textContent).toBe("Gemini");
+
+    // Inspector shows Focus + Disconnect for signing_in and ▲ prefix for needs_attention.
+    fireEvent.click(screen.getByRole("button", { name: "Inspector" }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Focus Claude Pro sign-in" })).toBeTruthy();
+      expect(screen.getByRole("button", { name: "Disconnect Claude Pro" })).toBeTruthy();
+      const grokSub = screen.getByText("▲ grok.com · Session expired");
+      expect(grokSub.getAttribute("title")).toBe("▲ grok.com · Session expired");
+    });
+
+    // Start an in-flight setup action (setupBusy becomes true); queue pace://setup-updated mid-flight.
+    fireEvent.click(screen.getByRole("button", { name: "Sign in to Google Ultra" }));
+    expect(fetchSetupSpy).toHaveBeenCalledTimes(1);
+    pushSetupUpdated?.();
+    expect(fetchSetupSpy).toHaveBeenCalledTimes(1);
+
+    // Resolving the action flushes pendingSetupRefresh in finally and clears the stale Syncing message.
+    resolveConnect({
+      ok: true,
+      message: "Syncing Google Ultra web usage…",
+      status: initialSetup,
+    });
+    await waitFor(() => {
+      expect(fetchSetupSpy).toHaveBeenCalledTimes(2);
+      expect(screen.queryByText("Syncing Google Ultra web usage…")).toBeNull();
+    });
+
+    // Trigger background Sync while keeping last_sync_unix unchanged on watchdog/429 completion:
+    // syncing true -> false disables Sync during flight, then clears Syncing… & re-enables Sync.
+    fireEvent.click(screen.getByRole("button", { name: "Sync ChatGPT Plus" }));
+    await waitFor(() => {
+      expect(screen.getByText("Syncing ChatGPT Plus web usage…")).toBeTruthy();
+      expect(
+        (screen.getByRole("button", { name: "Sync ChatGPT Plus" }) as HTMLButtonElement).disabled,
+      ).toBe(true);
+    });
+    pushSetupUpdated?.();
+    await waitFor(() => {
+      expect(fetchSetupSpy).toHaveBeenCalledTimes(3);
+      expect(screen.queryByText("Syncing ChatGPT Plus web usage…")).toBeNull();
+      expect(
+        (screen.getByRole("button", { name: "Sync ChatGPT Plus" }) as HTMLButtonElement).disabled,
+      ).toBe(false);
+    });
+
+    // Verify { ok: false }, needs_attention reason changes clearing messages, and rejected errors.
+    fireEvent.click(screen.getByRole("button", { name: "Sign in to Google Ultra" }));
+    await waitFor(() => {
+      expect(screen.getByText("Sign-in already in progress")).toBeTruthy();
+    });
+    pushSetupUpdated?.();
+    await waitFor(() => {
+      expect(fetchSetupSpy).toHaveBeenCalledTimes(4);
+      expect(screen.queryByText("Sign-in already in progress")).toBeNull();
+    });
+    const signInBtn = screen.getByRole("button", {
+      name: "Sign in to Google Ultra",
+    }) as HTMLButtonElement;
+    expect(signInBtn.disabled).toBe(false);
+
+    fireEvent.click(signInBtn);
+    await waitFor(() => {
+      expect(screen.getByText("WebView backend offline")).toBeTruthy();
+    });
+    expect(signInBtn.disabled).toBe(false);
   });
 });

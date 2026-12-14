@@ -1,0 +1,1004 @@
+use crate::cache::{
+    default_duration_for_kind, is_telemetry_stale_or_future, join_path, make_degraded,
+    make_unconfigured, parse_rfc3339_unix, push_unique_path, resolve_used_and_elapsed,
+    static_label,
+};
+use pace_core::{
+    Clock, FileSystem, FsError, NonEmptyLabel, ProviderId, ProviderSnapshot, ProviderState,
+    QuotaWindow, Ratio, SourceHealth, UsdAmount, WindowDuration, WindowKind,
+    pacing::make_quota_window,
+};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use tempfile::NamedTempFile;
+use ts_rs::TS;
+
+/// Schema version for normalized web-session and browser-extension telemetry files.
+pub const WEB_TELEMETRY_SCHEMA_VERSION: u32 = 1;
+
+/// Tier-1 providers that support non-CLI web-session / extension telemetry connectors.
+pub const WEB_CONNECTOR_PROVIDERS: [ProviderId; 4] = [
+    ProviderId::ClaudePro,
+    ProviderId::ChatGptPlus,
+    ProviderId::GrokUltra,
+    ProviderId::GoogleUltra,
+];
+
+/// Maximum number of quota windows accepted per provider web-telemetry file.
+pub const MAX_WEB_TELEMETRY_WINDOWS: usize = 16;
+/// Maximum byte length read from `<cache_dir>/pace/web-telemetry/<provider>.json`.
+pub const MAX_WEB_TELEMETRY_FILE_BYTES: usize = 32_768;
+
+const MAX_PLAN_LABEL_CHARS: usize = 64;
+const MAX_POOL_LABEL_CHARS: usize = 32;
+const MAX_ISO_CHARS: usize = 64;
+const MAX_ERROR_NOTE_CHARS: usize = 180;
+
+/// Returns `true` when `id` has a web-session connector and telemetry sink.
+#[must_use]
+pub const fn supports_web_connector(id: ProviderId) -> bool {
+    matches!(
+        id,
+        ProviderId::ClaudePro
+            | ProviderId::ChatGptPlus
+            | ProviderId::GrokUltra
+            | ProviderId::GoogleUltra
+    )
+}
+
+/// Origin that produced a normalized `web-telemetry/<provider>.json` record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum WebTelemetrySource {
+    /// Captured from `pace`'s isolated in-app `WebView` session.
+    Webview,
+    /// Captured from the optional companion browser extension.
+    Extension,
+}
+
+/// Single normalized quota window stored inside `web-telemetry/<provider>.json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebTelemetryWindow {
+    /// Window cadence (`rolling_5h`, `weekly_7d`, `monthly`, `daily_api`).
+    pub kind: WindowKind,
+    /// Optional sub-pool label (e.g. `"Sonnet"`, `"Gemini"`).
+    #[serde(default)]
+    pub pool_label: Option<String>,
+    /// Normalized consumed fraction (`0.0..=1.0`).
+    pub used_ratio: f64,
+    /// Optional explicit elapsed fraction (`0.0..=1.0`).
+    #[serde(default)]
+    pub elapsed_ratio: Option<f64>,
+    /// Optional window duration override in seconds.
+    #[serde(default)]
+    pub window_secs: Option<u64>,
+    /// Optional reset timestamp in UNIX seconds.
+    #[serde(default)]
+    pub resets_at_unix: Option<u64>,
+    /// Optional RFC3339 reset timestamp.
+    #[serde(default)]
+    pub resets_at_iso: Option<String>,
+    /// Optional USD cost consumed in this window.
+    #[serde(default)]
+    pub cost_usd: Option<f64>,
+    /// Optional USD budget cap.
+    #[serde(default)]
+    pub budget_usd: Option<f64>,
+}
+
+/// Shared non-secret telemetry record written at `<cache_dir>/pace/web-telemetry/<provider>.json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebTelemetryFile {
+    /// Contract version (`WEB_TELEMETRY_SCHEMA_VERSION`).
+    pub schema_version: u32,
+    /// Closed Tier-1 provider identifier.
+    pub provider: ProviderId,
+    /// Telemetry producer (`webview` or `extension`).
+    pub source: WebTelemetrySource,
+    /// Display tier/plan label (e.g. `"Claude Pro"`, `"ChatGPT Plus"`).
+    pub plan_label: String,
+    /// Capture timestamp in UNIX seconds.
+    pub captured_at_unix_secs: u64,
+    /// Ordered list of normalized quota windows.
+    #[serde(default)]
+    pub windows: Vec<WebTelemetryWindow>,
+    /// Optional sanitized status note when windows are degraded/unavailable due to format errors.
+    #[serde(default)]
+    pub error_note: Option<String>,
+    /// Optional sanitized informational note when a signed-in web app exposes no numeric quota meters.
+    #[serde(default)]
+    pub unsupported_note: Option<String>,
+}
+
+/// Result of reading `<cache_dir>/pace/web-telemetry/<provider>.json`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum WebTelemetryLoad {
+    /// No telemetry file exists for this provider.
+    Missing,
+    /// Validated schema JSON was loaded cleanly.
+    Loaded(WebTelemetryFile),
+    /// File existed on disk but could not be read or violated schema rules.
+    Corrupt(String),
+}
+
+/// Strips control characters, collapses whitespace, and bounds text length.
+#[must_use]
+pub fn sanitize_telemetry_text(raw: &str, max_chars: usize) -> Option<String> {
+    if max_chars == 0 {
+        return None;
+    }
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let bounded: String = collapsed.chars().take(max_chars).collect();
+    let trimmed = bounded.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+/// Returns the canonical path `<cache_root>/pace/web-telemetry/<provider>.json`.
+#[must_use]
+pub fn web_telemetry_path(cache_root: &Path, id: ProviderId) -> PathBuf {
+    cache_root
+        .join("pace")
+        .join("web-telemetry")
+        .join(format!("{}.json", id.cli_slug()))
+}
+
+fn web_telemetry_candidates(fs: &dyn FileSystem, id: ProviderId) -> Vec<String> {
+    let filename = format!("{}.json", id.cli_slug());
+    let mut candidates = Vec::new();
+    if let Some(cache) = fs.cache_dir() {
+        push_unique_path(
+            &mut candidates,
+            join_path(&cache, &["pace", "web-telemetry", &filename]),
+        );
+    }
+    if let Some(home) = fs.home_dir() {
+        push_unique_path(
+            &mut candidates,
+            join_path(home, &[".cache", "pace", "web-telemetry", &filename]),
+        );
+    }
+    candidates
+}
+
+/// Loads `web-telemetry/<provider>.json` for `id` if web connectors support that provider.
+#[must_use]
+pub fn load_web_telemetry(fs: &dyn FileSystem, id: ProviderId) -> WebTelemetryLoad {
+    if !supports_web_connector(id) {
+        return WebTelemetryLoad::Missing;
+    }
+
+    for path in web_telemetry_candidates(fs, id) {
+        match fs.read_bytes_bounded(&path, MAX_WEB_TELEMETRY_FILE_BYTES) {
+            Ok((bytes, truncated)) => {
+                if truncated || bytes.len() > MAX_WEB_TELEMETRY_FILE_BYTES {
+                    return WebTelemetryLoad::Corrupt(format!(
+                        "web telemetry file exceeds {MAX_WEB_TELEMETRY_FILE_BYTES} byte limit"
+                    ));
+                }
+                let Ok(raw) = std::str::from_utf8(&bytes) else {
+                    return WebTelemetryLoad::Corrupt(
+                        "web telemetry file is not valid UTF-8".to_owned(),
+                    );
+                };
+                return match serde_json::from_str::<WebTelemetryFile>(raw) {
+                    Ok(parsed) => WebTelemetryLoad::Loaded(parsed),
+                    Err(err) => {
+                        WebTelemetryLoad::Corrupt(format!("invalid web telemetry JSON: {err}"))
+                    }
+                };
+            }
+            Err(FsError::NotFound(_)) => {}
+            Err(err) => return WebTelemetryLoad::Corrupt(err.to_string()),
+        }
+    }
+
+    WebTelemetryLoad::Missing
+}
+
+fn validate_and_normalize_file(file: &WebTelemetryFile) -> Result<WebTelemetryFile, String> {
+    if file.schema_version != WEB_TELEMETRY_SCHEMA_VERSION {
+        return Err(format!(
+            "unsupported web telemetry schema_version {}",
+            file.schema_version
+        ));
+    }
+    if !supports_web_connector(file.provider) {
+        return Err(format!(
+            "provider `{}` does not support web telemetry",
+            file.provider.cli_slug()
+        ));
+    }
+    if file.captured_at_unix_secs == 0 {
+        return Err("web telemetry captured_at_unix_secs must be non-zero".to_owned());
+    }
+
+    let plan_label = sanitize_telemetry_text(&file.plan_label, MAX_PLAN_LABEL_CHARS)
+        .unwrap_or_else(|| file.provider.display_name().to_owned());
+    let error_note = file
+        .error_note
+        .as_deref()
+        .and_then(|note| sanitize_telemetry_text(note, MAX_ERROR_NOTE_CHARS));
+    let unsupported_note = file
+        .unsupported_note
+        .as_deref()
+        .and_then(|note| sanitize_telemetry_text(note, MAX_ERROR_NOTE_CHARS));
+
+    if file.windows.len() > MAX_WEB_TELEMETRY_WINDOWS {
+        return Err(format!(
+            "web telemetry exceeds max window count ({MAX_WEB_TELEMETRY_WINDOWS})"
+        ));
+    }
+
+    if file.windows.is_empty() && error_note.is_none() && unsupported_note.is_none() {
+        return Err(
+            "web telemetry must contain at least one window or an error_note/unsupported_note"
+                .to_owned(),
+        );
+    }
+
+    let mut normalized_windows = Vec::with_capacity(file.windows.len());
+    for w in &file.windows {
+        let used = Ratio::clamped(w.used_ratio)
+            .map_err(|err| format!("invalid web telemetry used_ratio: {err}"))?;
+        let elapsed = match w.elapsed_ratio {
+            Some(r) => Some(
+                Ratio::clamped(r)
+                    .map_err(|err| format!("invalid web telemetry elapsed_ratio: {err}"))?,
+            ),
+            None => None,
+        };
+        if let Some(secs) = w.window_secs {
+            WindowDuration::new(secs)
+                .map_err(|err| format!("invalid web telemetry window_secs: {err}"))?;
+        }
+        if let Some(cost) = w.cost_usd {
+            UsdAmount::new(cost).map_err(|err| format!("invalid web telemetry cost_usd: {err}"))?;
+        }
+        if let Some(budget) = w.budget_usd {
+            UsdAmount::new(budget)
+                .map_err(|err| format!("invalid web telemetry budget_usd: {err}"))?;
+        }
+        let pool_label = w
+            .pool_label
+            .as_deref()
+            .and_then(|s| sanitize_telemetry_text(s, MAX_POOL_LABEL_CHARS));
+        let resets_at_iso = w
+            .resets_at_iso
+            .as_deref()
+            .and_then(|s| sanitize_telemetry_text(s, MAX_ISO_CHARS));
+
+        normalized_windows.push(WebTelemetryWindow {
+            kind: w.kind,
+            pool_label,
+            used_ratio: used.get(),
+            elapsed_ratio: elapsed.map(Ratio::get),
+            window_secs: w.window_secs,
+            resets_at_unix: w.resets_at_unix,
+            resets_at_iso,
+            cost_usd: w.cost_usd,
+            budget_usd: w.budget_usd,
+        });
+    }
+
+    Ok(WebTelemetryFile {
+        schema_version: WEB_TELEMETRY_SCHEMA_VERSION,
+        provider: file.provider,
+        source: file.source,
+        plan_label,
+        captured_at_unix_secs: file.captured_at_unix_secs,
+        windows: normalized_windows,
+        error_note,
+        unsupported_note,
+    })
+}
+
+#[cfg(unix)]
+fn set_unix_dir_owner_only(dir: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+        .map_err(|err| format!("failed to set permissions on {}: {err}", dir.display()))
+}
+
+#[cfg(not(unix))]
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "2026-12-14: signature matches Unix helper without conditional callsites"
+)]
+fn set_unix_dir_owner_only(_dir: &Path) -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn set_unix_file_owner_only(file: &fs::File) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    file.set_permissions(fs::Permissions::from_mode(0o600))
+        .map_err(|err| format!("failed to set file permissions: {err}"))
+}
+
+#[cfg(not(unix))]
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "2026-12-14: signature matches Unix helper without conditional callsites"
+)]
+fn set_unix_file_owner_only(_file: &fs::File) -> Result<(), String> {
+    Ok(())
+}
+
+/// Validates, sanitizes, and atomically writes `<cache_root>/pace/web-telemetry/<provider>.json`,
+/// invalidating any cached `last-snapshot.json`.
+///
+/// # Errors
+///
+/// Returns an error if validation fails or writing/persisting the file fails.
+pub fn write_web_telemetry_atomic(
+    cache_root: &Path,
+    file: &WebTelemetryFile,
+) -> Result<PathBuf, String> {
+    let normalized = validate_and_normalize_file(file)?;
+    let target = web_telemetry_path(cache_root, normalized.provider);
+    let Some(parent) = target.parent() else {
+        return Err("unable to resolve parent directory for web telemetry".to_owned());
+    };
+    fs::create_dir_all(parent)
+        .map_err(|err| format!("failed to create {}: {err}", parent.display()))?;
+    set_unix_dir_owner_only(parent)?;
+
+    let encoded = serde_json::to_string_pretty(&normalized)
+        .map_err(|err| format!("failed to serialize web telemetry: {err}"))?;
+    let mut tmp = NamedTempFile::new_in(parent)
+        .map_err(|err| format!("failed to create temp file in {}: {err}", parent.display()))?;
+    set_unix_file_owner_only(tmp.as_file())?;
+    tmp.write_all(encoded.as_bytes())
+        .map_err(|err| format!("failed to write web telemetry: {err}"))?;
+    tmp.flush()
+        .map_err(|err| format!("failed to flush web telemetry: {err}"))?;
+    tmp.as_file()
+        .sync_all()
+        .map_err(|err| format!("failed to sync web telemetry: {err}"))?;
+    tmp.persist(&target)
+        .map_err(|err| format!("failed to persist {}: {}", target.display(), err.error))?;
+
+    let _ = fs::remove_file(cache_root.join("pace").join("last-snapshot.json"));
+    Ok(target)
+}
+
+/// Removes `<cache_root>/pace/web-telemetry/<provider>.json` if present and invalidates `last-snapshot.json`.
+///
+/// # Errors
+///
+/// Returns an error if deleting the existing telemetry file fails (other than `NotFound`).
+pub fn remove_web_telemetry(cache_root: &Path, id: ProviderId) -> Result<bool, String> {
+    let target = web_telemetry_path(cache_root, id);
+    let removed = match fs::remove_file(&target) {
+        Ok(()) => true,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => return Err(format!("failed to remove {}: {err}", target.display())),
+    };
+    let _ = fs::remove_file(cache_root.join("pace").join("last-snapshot.json"));
+    Ok(removed)
+}
+
+fn build_web_quota_window(
+    w: &WebTelemetryWindow,
+    captured_at: u64,
+    now: u64,
+) -> Result<QuotaWindow, &'static str> {
+    let used = Ratio::clamped(w.used_ratio).map_err(|_| "Invalid used_ratio in web telemetry")?;
+    let duration = match w.window_secs {
+        Some(secs) => WindowDuration::new(secs).map_err(|_| "Zero window_secs in web telemetry")?,
+        None => default_duration_for_kind(w.kind),
+    };
+    let cost_usd = match w.cost_usd {
+        Some(v) => Some(UsdAmount::new(v).map_err(|_| "Invalid cost_usd in web telemetry")?),
+        None => None,
+    };
+    let budget_usd = match w.budget_usd {
+        Some(v) => Some(UsdAmount::new(v).map_err(|_| "Invalid budget_usd in web telemetry")?),
+        None => None,
+    };
+    let pool_label = w
+        .pool_label
+        .as_deref()
+        .and_then(|s| sanitize_telemetry_text(s, MAX_POOL_LABEL_CHARS))
+        .and_then(|s| NonEmptyLabel::new(s).ok());
+    let reset_ts = w.resets_at_unix.or_else(|| {
+        w.resets_at_iso
+            .as_deref()
+            .and_then(|iso| sanitize_telemetry_text(iso, MAX_ISO_CHARS))
+            .and_then(|iso| parse_rfc3339_unix(&iso))
+    });
+    let explicit_elapsed = match w.elapsed_ratio {
+        Some(r) => Some(Ratio::clamped(r).map_err(|_| "Invalid elapsed_ratio in web telemetry")?),
+        None => None,
+    };
+    let (effective_used, elapsed) =
+        resolve_used_and_elapsed(used, reset_ts, explicit_elapsed, duration, now);
+
+    Ok(make_quota_window(
+        w.kind,
+        pool_label,
+        effective_used,
+        elapsed,
+        duration,
+        Some(captured_at),
+        cost_usd,
+        budget_usd,
+    ))
+}
+
+/// Converts a [`WebTelemetryFile`] into a validated [`ProviderSnapshot`].
+#[must_use]
+pub fn snapshot_from_web_telemetry(
+    expected_id: ProviderId,
+    file: &WebTelemetryFile,
+    detected_path: Option<String>,
+    clock: &dyn Clock,
+) -> ProviderSnapshot {
+    if file.schema_version != WEB_TELEMETRY_SCHEMA_VERSION {
+        return make_degraded(
+            expected_id,
+            detected_path,
+            "Unsupported web telemetry schema_version",
+        );
+    }
+    if file.provider != expected_id {
+        return make_degraded(
+            expected_id,
+            detected_path,
+            "Mismatched provider identifier in web telemetry file",
+        );
+    }
+
+    let now = clock.now_unix_secs();
+    if file.captured_at_unix_secs == 0
+        || is_telemetry_stale_or_future(file.captured_at_unix_secs, now)
+    {
+        return make_degraded(
+            expected_id,
+            detected_path,
+            "Web telemetry is stale (>7d) or ahead of clock — sync or sign in again",
+        );
+    }
+
+    if file.windows.len() > MAX_WEB_TELEMETRY_WINDOWS {
+        return make_degraded(
+            expected_id,
+            detected_path,
+            "Web telemetry exceeds max window count",
+        );
+    }
+
+    if file.windows.is_empty() {
+        if let Some(unsupported_note) = file
+            .unsupported_note
+            .as_deref()
+            .and_then(|s| sanitize_telemetry_text(s, MAX_ERROR_NOTE_CHARS))
+        {
+            return make_unconfigured(
+                expected_id,
+                SourceHealth::DetectedNoApi,
+                detected_path,
+                &unsupported_note,
+            );
+        }
+        let note = file
+            .error_note
+            .as_deref()
+            .and_then(|s| sanitize_telemetry_text(s, MAX_ERROR_NOTE_CHARS))
+            .unwrap_or_else(|| "Web telemetry contains zero quota windows".to_owned());
+        return make_degraded(expected_id, detected_path, &note);
+    }
+
+    let mut windows = Vec::with_capacity(file.windows.len());
+    for w in &file.windows {
+        match build_web_quota_window(w, file.captured_at_unix_secs, now) {
+            Ok(win) => windows.push(win),
+            Err(reason) => return make_degraded(expected_id, detected_path, reason),
+        }
+    }
+
+    let plan_label = sanitize_telemetry_text(&file.plan_label, MAX_PLAN_LABEL_CHARS)
+        .and_then(|s| NonEmptyLabel::new(s).ok())
+        .unwrap_or_else(|| static_label(expected_id.display_name()));
+
+    let sparkline: Vec<u8> = windows.iter().map(|w| w.used.percent_rounded()).collect();
+    let source_health = match file.source {
+        WebTelemetrySource::Webview => SourceHealth::WebSession,
+        WebTelemetrySource::Extension => SourceHealth::BrowserExtension,
+    };
+
+    ProviderSnapshot {
+        id: expected_id,
+        display_name: static_label(expected_id.display_name()),
+        short_code: static_label(expected_id.short_code()),
+        source_health,
+        detected_path,
+        state: ProviderState::Active {
+            plan_label,
+            windows,
+            sparkline,
+            top_attribution: None,
+        },
+    }
+}
+
+fn max_observed_secs(windows: &[QuotaWindow]) -> u64 {
+    windows
+        .iter()
+        .filter_map(|w| w.observed_at_unix_secs)
+        .max()
+        .unwrap_or(0)
+}
+
+fn enrich_web_snapshot_with_local(
+    web: &mut ProviderSnapshot,
+    local_sparkline: Vec<u8>,
+    local_attribution: Option<pace_core::AttributionSummary>,
+) {
+    if let ProviderState::Active {
+        sparkline,
+        top_attribution,
+        ..
+    } = &mut web.state
+    {
+        if local_sparkline.len() > 1 {
+            *sparkline = local_sparkline;
+        }
+        *top_attribution = local_attribution;
+    }
+}
+
+/// Merges a probed `local` snapshot with `<cache_dir>/pace/web-telemetry/<provider>.json`.
+///
+/// The fresher non-stale source wins while preserving local `detected_path`, attribution, and
+/// multi-point sparkline history when web telemetry replaces an older local sample.
+#[must_use]
+pub fn merge_with_web_telemetry(
+    fs: &dyn FileSystem,
+    clock: &dyn Clock,
+    local: ProviderSnapshot,
+) -> ProviderSnapshot {
+    if !supports_web_connector(local.id) {
+        return local;
+    }
+
+    match load_web_telemetry(fs, local.id) {
+        WebTelemetryLoad::Missing => local,
+        WebTelemetryLoad::Corrupt(err) => {
+            if matches!(local.state, ProviderState::Unconfigured { .. }) {
+                make_degraded(local.id, local.detected_path, &err)
+            } else {
+                local
+            }
+        }
+        WebTelemetryLoad::Loaded(file) => {
+            let mut web =
+                snapshot_from_web_telemetry(local.id, &file, local.detected_path.clone(), clock);
+            match (&local.state, &web.state) {
+                (
+                    ProviderState::Active {
+                        windows: local_windows,
+                        sparkline: local_sparkline,
+                        top_attribution: local_attr,
+                        ..
+                    },
+                    ProviderState::Active {
+                        windows: web_windows,
+                        ..
+                    },
+                ) => {
+                    if max_observed_secs(web_windows) > max_observed_secs(local_windows) {
+                        enrich_web_snapshot_with_local(
+                            &mut web,
+                            local_sparkline.clone(),
+                            local_attr.clone(),
+                        );
+                        web
+                    } else {
+                        local
+                    }
+                }
+                (
+                    ProviderState::Unconfigured { .. } | ProviderState::Degraded { .. },
+                    ProviderState::Active { .. },
+                )
+                | (ProviderState::Unconfigured { .. }, ProviderState::Degraded { .. }) => web,
+                (ProviderState::Unconfigured { .. }, ProviderState::Unconfigured { .. })
+                    if web.source_health == SourceHealth::DetectedNoApi =>
+                {
+                    web
+                }
+                _ => local,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        MAX_WEB_TELEMETRY_FILE_BYTES, MAX_WEB_TELEMETRY_WINDOWS, WEB_TELEMETRY_SCHEMA_VERSION,
+        WebTelemetryFile, WebTelemetryLoad, WebTelemetrySource, WebTelemetryWindow,
+        load_web_telemetry, merge_with_web_telemetry, remove_web_telemetry,
+        snapshot_from_web_telemetry, web_telemetry_path, write_web_telemetry_atomic,
+    };
+    use crate::RealFileSystem;
+    use pace_core::{
+        AttributionSummary, NonEmptyLabel, ProviderId, ProviderSnapshot, ProviderState, Ratio,
+        SourceHealth, VirtualClock, WindowDuration, WindowKind, pacing::make_quota_window,
+    };
+    use std::fs;
+    use tempfile::TempDir;
+
+    fn sample_web_file(now: u64, source: WebTelemetrySource) -> WebTelemetryFile {
+        WebTelemetryFile {
+            schema_version: WEB_TELEMETRY_SCHEMA_VERSION,
+            provider: ProviderId::ClaudePro,
+            source,
+            plan_label: "Claude Max\n\t".to_owned(),
+            captured_at_unix_secs: now,
+            windows: vec![WebTelemetryWindow {
+                kind: WindowKind::Rolling5h,
+                pool_label: None,
+                used_ratio: 0.44,
+                elapsed_ratio: None,
+                window_secs: None,
+                resets_at_unix: Some(now + 9_000),
+                resets_at_iso: None,
+                cost_usd: None,
+                budget_usd: None,
+            }],
+            error_note: None,
+            unsupported_note: None,
+        }
+    }
+
+    #[test]
+    fn write_load_and_remove_web_telemetry_atomically_and_rejects_unknown_fields()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let cache_root = tmp.path().join(".cache");
+        let last_snapshot = cache_root.join("pace").join("last-snapshot.json");
+        fs::create_dir_all(last_snapshot.parent().ok_or("parent")?)?;
+        fs::write(&last_snapshot, b"{}")?;
+
+        let now = 1_765_000_000;
+        let file = sample_web_file(now, WebTelemetrySource::Webview);
+        let written = write_web_telemetry_atomic(&cache_root, &file)?;
+        assert_eq!(
+            written,
+            web_telemetry_path(&cache_root, ProviderId::ClaudePro)
+        );
+        assert!(!last_snapshot.exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let dir_mode = fs::metadata(written.parent().ok_or("parent")?)?
+                .permissions()
+                .mode()
+                & 0o777;
+            let file_mode = fs::metadata(&written)?.permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700);
+            assert_eq!(file_mode, 0o600);
+        }
+
+        let rfs = RealFileSystem::with_home(tmp.path().to_string_lossy().as_ref());
+        let WebTelemetryLoad::Loaded(loaded) = load_web_telemetry(&rfs, ProviderId::ClaudePro)
+        else {
+            return Err("expected Loaded web telemetry".into());
+        };
+        assert_eq!(loaded.plan_label, "Claude Max");
+
+        // Unknown / secret-like keys are strictly rejected on deserialize.
+        fs::write(
+            &written,
+            r#"{"schema_version":1,"provider":"claude_pro","source":"webview","plan_label":"Claude","captured_at_unix_secs":1765000000,"windows":[],"error_note":"ok","session_cookie":"secret"}"#,
+        )?;
+        assert!(matches!(
+            load_web_telemetry(&rfs, ProviderId::ClaudePro),
+            WebTelemetryLoad::Corrupt(_)
+        ));
+
+        fs::write(&last_snapshot, b"{}")?;
+        assert!(remove_web_telemetry(&cache_root, ProviderId::ClaudePro)?);
+        assert!(!written.exists());
+        assert!(!last_snapshot.exists());
+        assert!(!remove_web_telemetry(&cache_root, ProviderId::ClaudePro)?);
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_resets_expired_windows_and_rejects_stale_or_future()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_765_000_000;
+        let clock = VirtualClock::new(now);
+        let mut expired = sample_web_file(now - 60, WebTelemetrySource::Extension);
+        expired.windows[0].resets_at_unix = Some(now - 10);
+
+        let snap = snapshot_from_web_telemetry(ProviderId::ClaudePro, &expired, None, &clock);
+        assert_eq!(snap.source_health, SourceHealth::BrowserExtension);
+        let ProviderState::Active { windows, .. } = &snap.state else {
+            return Err("expected Active state".into());
+        };
+        assert_eq!(windows[0].used, Ratio::ZERO);
+        assert_eq!(windows[0].elapsed, None);
+
+        let mut stale = expired.clone();
+        stale.captured_at_unix_secs = now - WindowDuration::WEEKLY_7D.as_secs() - 10;
+        assert!(matches!(
+            snapshot_from_web_telemetry(ProviderId::ClaudePro, &stale, None, &clock).state,
+            ProviderState::Degraded { .. }
+        ));
+
+        let mut future = expired;
+        future.captured_at_unix_secs = now + 600;
+        assert!(matches!(
+            snapshot_from_web_telemetry(ProviderId::ClaudePro, &future, None, &clock).state,
+            ProviderState::Degraded { .. }
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn merge_prefers_fresher_source_and_preserves_local_attribution_and_sparkline()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let cache_root = tmp.path().join(".cache");
+        let now = 1_765_000_000;
+        let clock = VirtualClock::new(now);
+        let rfs = RealFileSystem::with_home(tmp.path().to_string_lossy().as_ref());
+
+        // Web capture is fresher than local sample (now - 100 > now - 300).
+        write_web_telemetry_atomic(
+            &cache_root,
+            &sample_web_file(now - 100, WebTelemetrySource::Webview),
+        )?;
+
+        let older_win = make_quota_window(
+            WindowKind::Rolling5h,
+            None,
+            Ratio::new(0.25)?,
+            Some(Ratio::new(0.40)?),
+            WindowDuration::ROLLING_5H,
+            Some(now - 300),
+            None,
+            None,
+        );
+        let local_older = ProviderSnapshot {
+            id: ProviderId::ClaudePro,
+            display_name: NonEmptyLabel::new("Claude Pro")?,
+            short_code: NonEmptyLabel::new("Claude")?,
+            source_health: SourceHealth::LiveLocal,
+            detected_path: Some("~/.claude".to_owned()),
+            state: ProviderState::Active {
+                plan_label: NonEmptyLabel::new("Claude Pro")?,
+                windows: vec![older_win],
+                sparkline: vec![10, 15, 20, 25],
+                top_attribution: Some(AttributionSummary {
+                    top_project: NonEmptyLabel::new("pace")?,
+                    top_model: NonEmptyLabel::new("claude-sonnet-4-6")?,
+                    cache_hit_ratio: Some(Ratio::new(0.8)?),
+                }),
+            },
+        };
+
+        let merged = merge_with_web_telemetry(&rfs, &clock, local_older);
+        assert_eq!(merged.source_health, SourceHealth::WebSession);
+        assert_eq!(merged.detected_path.as_deref(), Some("~/.claude"));
+        let ProviderState::Active {
+            sparkline,
+            top_attribution,
+            windows,
+            ..
+        } = &merged.state
+        else {
+            return Err("expected Active merged snapshot".into());
+        };
+        assert_eq!(windows[0].used.percent_rounded(), 44);
+        assert_eq!(sparkline, &vec![10, 15, 20, 25]);
+        assert!(top_attribution.is_some());
+
+        // When local is even fresher (now - 10 > now - 100), local wins.
+        let newer_win = make_quota_window(
+            WindowKind::Rolling5h,
+            None,
+            Ratio::new(0.55)?,
+            Some(Ratio::new(0.50)?),
+            WindowDuration::ROLLING_5H,
+            Some(now - 10),
+            None,
+            None,
+        );
+        let local_newer = ProviderSnapshot {
+            id: ProviderId::ClaudePro,
+            display_name: NonEmptyLabel::new("Claude Pro")?,
+            short_code: NonEmptyLabel::new("Claude")?,
+            source_health: SourceHealth::LiveLocal,
+            detected_path: Some("~/.claude".to_owned()),
+            state: ProviderState::Active {
+                plan_label: NonEmptyLabel::new("Claude Pro")?,
+                windows: vec![newer_win],
+                sparkline: vec![55],
+                top_attribution: None,
+            },
+        };
+        let kept_local = merge_with_web_telemetry(&rfs, &clock, local_newer);
+        assert_eq!(kept_local.source_health, SourceHealth::LiveLocal);
+        Ok(())
+    }
+
+    #[test]
+    fn enforces_window_and_file_size_caps_and_keeps_unsupported_non_degraded()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let cache_root = tmp.path().join(".cache");
+        let now = 1_765_000_000;
+        let clock = VirtualClock::new(now);
+        let rfs = RealFileSystem::with_home(tmp.path().to_string_lossy().as_ref());
+
+        let mut too_many = sample_web_file(now, WebTelemetrySource::Webview);
+        too_many.windows = vec![too_many.windows[0].clone(); MAX_WEB_TELEMETRY_WINDOWS + 1];
+        assert!(write_web_telemetry_atomic(&cache_root, &too_many).is_err());
+        assert!(matches!(
+            snapshot_from_web_telemetry(ProviderId::ClaudePro, &too_many, None, &clock).state,
+            ProviderState::Degraded { .. }
+        ));
+
+        let mut bad_elapsed = sample_web_file(now, WebTelemetrySource::Webview);
+        bad_elapsed.windows[0].elapsed_ratio = Some(f64::NAN);
+        assert!(matches!(
+            snapshot_from_web_telemetry(ProviderId::ClaudePro, &bad_elapsed, None, &clock).state,
+            ProviderState::Degraded { .. }
+        ));
+
+        // Oversized file is reported Corrupt instead of read unboundedly.
+        let gemini_path = web_telemetry_path(&cache_root, ProviderId::GoogleUltra);
+        fs::create_dir_all(gemini_path.parent().ok_or("parent")?)?;
+        let padded = format!(
+            "{{\"schema_version\":1,\"provider\":\"google_ultra\",\"source\":\"webview\",\"plan_label\":\"{}\",\"captured_at_unix_secs\":{now},\"windows\":[]}}",
+            "x".repeat(MAX_WEB_TELEMETRY_FILE_BYTES + 64)
+        );
+        fs::write(&gemini_path, padded)?;
+        assert!(matches!(
+            load_web_telemetry(&rfs, ProviderId::GoogleUltra),
+            WebTelemetryLoad::Corrupt(_)
+        ));
+
+        // Signed-in unsupported provider maps to Unconfigured(DetectedNoApi) rather than Degraded.
+        let unsupported_file = WebTelemetryFile {
+            schema_version: WEB_TELEMETRY_SCHEMA_VERSION,
+            provider: ProviderId::GoogleUltra,
+            source: WebTelemetrySource::Webview,
+            plan_label: "Google AI Ultra".to_owned(),
+            captured_at_unix_secs: now,
+            windows: Vec::new(),
+            error_note: None,
+            unsupported_note: Some("Gemini web lacks numeric quota meters".to_owned()),
+        };
+        write_web_telemetry_atomic(&cache_root, &unsupported_file)?;
+        let local_missing = ProviderSnapshot {
+            id: ProviderId::GoogleUltra,
+            display_name: NonEmptyLabel::new("Google Ultra")?,
+            short_code: NonEmptyLabel::new("Gemini")?,
+            source_health: SourceHealth::Missing,
+            detected_path: None,
+            state: ProviderState::Unconfigured {
+                hint: NonEmptyLabel::new("missing")?,
+            },
+        };
+        let merged = merge_with_web_telemetry(&rfs, &clock, local_missing);
+        assert_eq!(merged.source_health, SourceHealth::DetectedNoApi);
+        assert!(matches!(merged.state, ProviderState::Unconfigured { .. }));
+        Ok(())
+    }
+
+    #[test]
+    fn enforces_multiline_and_trailing_byte_size_caps() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let cache_root = tmp.path().join(".cache");
+        let now = 1_765_000_000;
+        let rfs = RealFileSystem::with_home(tmp.path().to_string_lossy().as_ref());
+
+        // 1. Pretty-printed multi-line JSON exceeding 32 KiB must be rejected as Corrupt.
+        let gemini_path = web_telemetry_path(&cache_root, ProviderId::GoogleUltra);
+        fs::create_dir_all(gemini_path.parent().ok_or("parent")?)?;
+        let multiline_oversized = format!(
+            "{{\n  \"schema_version\": 1,\n  \"provider\": \"google_ultra\",\n  \"source\": \"webview\",\n  \"plan_label\": \"{}\",\n  \"captured_at_unix_secs\": {now},\n  \"windows\": []\n}}\n",
+            "x".repeat(MAX_WEB_TELEMETRY_FILE_BYTES + 64)
+        );
+        fs::write(&gemini_path, multiline_oversized)?;
+        assert!(matches!(
+            load_web_telemetry(&rfs, ProviderId::GoogleUltra),
+            WebTelemetryLoad::Corrupt(_)
+        ));
+
+        // 2. Valid JSON followed by `\n` and huge trailing bytes must also be rejected as Corrupt.
+        let valid_prefix =
+            serde_json::to_string(&sample_web_file(now, WebTelemetrySource::Webview))?;
+        let claude_path = web_telemetry_path(&cache_root, ProviderId::ClaudePro);
+        let trailing_junk = format!(
+            "{valid_prefix}\n{}\n",
+            "z".repeat(MAX_WEB_TELEMETRY_FILE_BYTES + 256)
+        );
+        fs::write(&claude_path, trailing_junk)?;
+        assert!(matches!(
+            load_web_telemetry(&rfs, ProviderId::ClaudePro),
+            WebTelemetryLoad::Corrupt(_)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn merge_rescues_degraded_local_and_ignores_corrupt_web_over_active_local()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let cache_root = tmp.path().join(".cache");
+        let now = 1_765_000_000;
+        let clock = VirtualClock::new(now);
+        let rfs = RealFileSystem::with_home(tmp.path().to_string_lossy().as_ref());
+
+        // (Degraded local, Active web) rescues the provider using fresh web telemetry.
+        let web_file = sample_web_file(now, WebTelemetrySource::Webview);
+        write_web_telemetry_atomic(&cache_root, &web_file)?;
+        let degraded_local = ProviderSnapshot {
+            id: ProviderId::ClaudePro,
+            display_name: NonEmptyLabel::new("Claude Pro")?,
+            short_code: NonEmptyLabel::new("Claude")?,
+            source_health: SourceHealth::ParseError,
+            detected_path: Some("~/.claude".to_owned()),
+            state: ProviderState::Degraded {
+                reason: NonEmptyLabel::new("local CLI timeout")?,
+            },
+        };
+        let rescued = merge_with_web_telemetry(&rfs, &clock, degraded_local);
+        assert_eq!(rescued.source_health, SourceHealth::WebSession);
+        assert!(matches!(rescued.state, ProviderState::Active { .. }));
+
+        // (Active local, Corrupt web) must preserve active local state without downgrading.
+        let chatgpt_path = web_telemetry_path(&cache_root, ProviderId::ChatGptPlus);
+        fs::create_dir_all(chatgpt_path.parent().ok_or("parent")?)?;
+        fs::write(&chatgpt_path, "{corrupt json")?;
+        let local_win = make_quota_window(
+            WindowKind::Rolling5h,
+            None,
+            Ratio::new(0.25)?,
+            Some(Ratio::new(0.50)?),
+            WindowDuration::ROLLING_5H,
+            Some(now + 3_600),
+            None,
+            None,
+        );
+        let active_local = ProviderSnapshot {
+            id: ProviderId::ChatGptPlus,
+            display_name: NonEmptyLabel::new("ChatGPT Plus")?,
+            short_code: NonEmptyLabel::new("ChatGPT")?,
+            source_health: SourceHealth::LiveLocal,
+            detected_path: Some("~/.codex".to_owned()),
+            state: ProviderState::Active {
+                plan_label: NonEmptyLabel::new("ChatGPT Plus")?,
+                windows: vec![local_win],
+                sparkline: vec![25],
+                top_attribution: None,
+            },
+        };
+        let preserved = merge_with_web_telemetry(&rfs, &clock, active_local);
+        assert_eq!(preserved.source_health, SourceHealth::LiveLocal);
+        assert!(matches!(preserved.state, ProviderState::Active { .. }));
+        Ok(())
+    }
+}

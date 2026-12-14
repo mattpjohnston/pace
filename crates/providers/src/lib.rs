@@ -8,6 +8,8 @@ pub mod opencode_go;
 pub mod registry;
 pub mod setup;
 pub mod update;
+pub mod web_parsers;
+pub mod web_telemetry;
 
 pub use fs_adapter::{NullCommandRunner, RealCommandRunner, RealFileSystem, SystemClock};
 pub use registry::{

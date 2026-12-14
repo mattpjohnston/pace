@@ -16,5 +16,7 @@ export type * from "./SetupStatus";
 export type * from "./SourceHealth";
 export type * from "./UpdateNotice";
 export type * from "./UsdAmount";
+export type * from "./WebConnectorState";
+export type * from "./WebConnectorStatus";
 export type * from "./WindowDuration";
 export type * from "./WindowKind";

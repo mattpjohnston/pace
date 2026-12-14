@@ -1,7 +1,22 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type { DashboardSnapshot, SetupActionResult, SetupStatus, UpdateNotice } from "../generated";
-export type { SetupActionResult, SetupStatus, UpdateNotice };
+import type {
+  DashboardSnapshot,
+  ProviderId,
+  SetupActionResult,
+  SetupStatus,
+  UpdateNotice,
+  WebConnectorState,
+  WebConnectorStatus,
+} from "../generated";
+export type {
+  ProviderId,
+  SetupActionResult,
+  SetupStatus,
+  UpdateNotice,
+  WebConnectorState,
+  WebConnectorStatus,
+};
 
 /**
  * Deterministic preview snapshot used only outside Tauri (Vite browser preview or Playwright).
@@ -194,6 +209,36 @@ export const PREVIEW_SETUP_STATUS: SetupStatus = {
   claude_detected: true,
   claude_hook: { kind: "not_configured" },
   cli_link: { kind: "not_applicable" },
+  web_connectors: [
+    {
+      provider: "claude_pro",
+      display_name: "Claude Pro",
+      site_label: "claude.ai",
+      syncing: false,
+      state: { kind: "disconnected" },
+    },
+    {
+      provider: "chat_gpt_plus",
+      display_name: "ChatGPT Plus",
+      site_label: "chatgpt.com",
+      syncing: false,
+      state: { kind: "disconnected" },
+    },
+    {
+      provider: "grok_ultra",
+      display_name: "Grok Ultra",
+      site_label: "grok.com",
+      syncing: false,
+      state: { kind: "disconnected" },
+    },
+    {
+      provider: "google_ultra",
+      display_name: "Google Ultra",
+      site_label: "gemini.google.com",
+      syncing: false,
+      state: { kind: "disconnected" },
+    },
+  ],
 };
 
 export function isTauriRuntime(): boolean {
@@ -266,6 +311,27 @@ export async function installMacosCli(): Promise<SetupActionResult> {
   throw new Error("CLI installation requires the pace desktop runtime");
 }
 
+export async function connectWebProvider(provider: ProviderId): Promise<SetupActionResult> {
+  if (isTauriRuntime()) {
+    return invoke<SetupActionResult>("connect_web_provider", { provider });
+  }
+  throw new Error("Web account sign-in requires the pace desktop runtime");
+}
+
+export async function refreshWebProvider(provider: ProviderId): Promise<SetupActionResult> {
+  if (isTauriRuntime()) {
+    return invoke<SetupActionResult>("refresh_web_provider", { provider });
+  }
+  throw new Error("Web account sync requires the pace desktop runtime");
+}
+
+export async function disconnectWebProvider(provider: ProviderId): Promise<SetupActionResult> {
+  if (isTauriRuntime()) {
+    return invoke<SetupActionResult>("disconnect_web_provider", { provider });
+  }
+  throw new Error("Web account disconnect requires the pace desktop runtime");
+}
+
 export async function consumePendingOpenSetup(): Promise<boolean> {
   if (isTauriRuntime()) {
     return invoke<boolean>("take_pending_open_setup");
@@ -318,5 +384,14 @@ export async function subscribeOpenSetup(onOpenSetup: () => void): Promise<Unlis
   }
   return listen("pace://open-setup", () => {
     onOpenSetup();
+  });
+}
+
+export async function subscribeSetupUpdated(onSetupUpdated: () => void): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  return listen("pace://setup-updated", () => {
+    onSetupUpdated();
   });
 }

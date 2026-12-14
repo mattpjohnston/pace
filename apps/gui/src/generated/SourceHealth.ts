@@ -3,4 +3,4 @@
 /**
  * Underlying data source reliability for a probed provider.
  */
-export type SourceHealth = "live_local" | "snapshot_cache" | "detected_no_api" | "missing" | "parse_error";
+export type SourceHealth = "live_local" | "web_session" | "browser_extension" | "snapshot_cache" | "detected_no_api" | "missing" | "parse_error";

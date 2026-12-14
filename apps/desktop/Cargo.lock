@@ -2427,6 +2427,7 @@ dependencies = [
 name = "pace-desktop"
 version = "1.2.0"
 dependencies = [
+ "getrandom 0.2.17",
  "pace-core",
  "pace-providers",
  "serde",
@@ -2436,6 +2437,7 @@ dependencies = [
  "tauri-plugin-autostart",
  "tauri-plugin-positioner",
  "tauri-plugin-updater",
+ "tempfile",
 ]
 
 [[package]]

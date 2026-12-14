@@ -1,3 +1,4 @@
+use pace_core::ProviderId;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::ffi::OsStr;
@@ -50,6 +51,44 @@ pub enum CliLinkStatus {
     NotApplicable,
 }
 
+/// Connection state for an isolated in-app `WebView` provider connector.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WebConnectorState {
+    /// No isolated web session is connected.
+    Disconnected,
+    /// Interactive login `WebView` is open waiting for sign-in completion.
+    SigningIn,
+    /// Isolated web session is connected and capturing non-secret usage telemetry.
+    Connected {
+        /// UNIX timestamp of the most recent captured telemetry, if available.
+        last_sync_unix: Option<u64>,
+        /// Optional sanitized status note (for example when a web UI lacks numeric meters).
+        note: Option<String>,
+    },
+    /// Session requires user sign-in or challenge completion.
+    NeedsAttention {
+        /// Sanitized diagnostic message shown to the user.
+        reason: String,
+    },
+}
+
+/// Status summary for one web-session provider connector surfaced in setup & onboarding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct WebConnectorStatus {
+    /// Target Tier-1 provider identifier.
+    pub provider: ProviderId,
+    /// Human-readable provider label (e.g. `"Claude Pro"`).
+    pub display_name: String,
+    /// Target site origin shown in settings (e.g. `"claude.ai"`).
+    pub site_label: String,
+    /// Whether a hidden background sync is currently in flight.
+    #[serde(default)]
+    pub syncing: bool,
+    /// Current connector state.
+    pub state: WebConnectorState,
+}
+
 /// Aggregated desktop onboarding and local setup status returned to the GUI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct SetupStatus {
@@ -63,6 +102,8 @@ pub struct SetupStatus {
     pub claude_hook: ClaudeHookStatus,
     /// Whether the bundled `pace` CLI is already on `PATH` or installable as a symlink.
     pub cli_link: CliLinkStatus,
+    /// Isolated in-app `WebView` connector states for supported non-CLI web accounts.
+    pub web_connectors: Vec<WebConnectorStatus>,
 }
 
 /// Result returned by desktop setup actions (`set_launch_at_login`, `connect_claude_code`, `install_macos_cli`).

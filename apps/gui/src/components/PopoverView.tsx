@@ -1,5 +1,11 @@
 import { For, Show } from "solid-js";
-import type { DashboardSnapshot, ProviderSnapshot, SetupStatus } from "../generated";
+import type {
+  DashboardSnapshot,
+  ProviderId,
+  ProviderSnapshot,
+  SetupStatus,
+  WebConnectorState,
+} from "../generated";
 import { BulletBar } from "./BulletBar";
 
 export interface PopoverViewProps {
@@ -10,7 +16,51 @@ export interface PopoverViewProps {
   onToggleLaunchAtLogin?: () => void;
   onConnectClaude?: (force: boolean) => void;
   onInstallCli?: () => void;
+  onConnectWebProvider?: (provider: ProviderId) => void;
   onOpenInspector: () => void;
+}
+
+function shortConnectorButtonLabel(provider: ProviderId): string {
+  switch (provider) {
+    case "claude_pro":
+      return "Claude";
+    case "chat_gpt_plus":
+      return "ChatGPT";
+    case "grok_ultra":
+      return "Grok";
+    case "google_ultra":
+      return "Gemini";
+    case "open_code_go":
+      return "OpenCode";
+  }
+}
+
+function connectorButtonText(provider: ProviderId, state: WebConnectorState): string {
+  const short = shortConnectorButtonLabel(provider);
+  switch (state.kind) {
+    case "disconnected":
+      return short;
+    case "signing_in":
+      return `${short}…`;
+    case "connected":
+      return `✓ ${short}`;
+    case "needs_attention":
+      return `▲ ${short}`;
+  }
+}
+
+function connectorButtonAriaLabel(provider: ProviderId, state: WebConnectorState): string {
+  const short = shortConnectorButtonLabel(provider);
+  switch (state.kind) {
+    case "disconnected":
+      return `Sign in to ${short}`;
+    case "signing_in":
+      return `Focus ${short} sign-in`;
+    case "connected":
+      return `${short} connected`;
+    case "needs_attention":
+      return `Reconnect ${short}`;
+  }
 }
 
 function isActiveProvider(
@@ -65,7 +115,7 @@ export function PopoverView(props: PopoverViewProps) {
                 <p class="font-semibold" style={{ color: "var(--ink)" }}>
                   Get started
                 </p>
-                <p class="mt-0.5">Connect a local tool or enable Launch at login.</p>
+                <p class="mt-0.5">Connect a web account, local CLI tool, or Launch at login.</p>
               </div>
 
               <Show
@@ -174,6 +224,59 @@ export function PopoverView(props: PopoverViewProps) {
                     </div>
                   </Show>
 
+                  <Show when={(props.setupStatus?.web_connectors.length ?? 0) > 0}>
+                    <div
+                      class="flex flex-col gap-1.5 rounded border px-2.5 py-2"
+                      style={{
+                        "border-color": "var(--rule)",
+                        "background-color": "var(--surface-subtle)",
+                      }}
+                    >
+                      <div class="flex items-baseline justify-between gap-2">
+                        <p class="font-medium" style={{ color: "var(--ink)" }}>
+                          Connect web account
+                        </p>
+                        <span class="text-[10px]">No CLI required</span>
+                      </div>
+                      <div class="grid grid-cols-2 gap-1.5">
+                        <For each={props.setupStatus?.web_connectors ?? []}>
+                          {(connector) => (
+                            <button
+                              type="button"
+                              aria-label={connectorButtonAriaLabel(
+                                connector.provider,
+                                connector.state,
+                              )}
+                              title={
+                                connector.state.kind === "needs_attention"
+                                  ? connector.state.reason
+                                  : connector.state.kind === "connected"
+                                    ? (connector.state.note ?? undefined)
+                                    : undefined
+                              }
+                              disabled={props.setupBusy || !props.onConnectWebProvider}
+                              onClick={() => props.onConnectWebProvider?.(connector.provider)}
+                              class="min-h-6 cursor-pointer rounded border px-2 py-1 text-[11px] font-medium disabled:cursor-default disabled:opacity-60"
+                              style={{
+                                "border-color":
+                                  connector.state.kind === "needs_attention"
+                                    ? "var(--warn)"
+                                    : "var(--rule)",
+                                color:
+                                  connector.state.kind === "needs_attention"
+                                    ? "var(--warn)"
+                                    : "var(--ink)",
+                                "background-color": "var(--surface)",
+                              }}
+                            >
+                              {connectorButtonText(connector.provider, connector.state)}
+                            </button>
+                          )}
+                        </For>
+                      </div>
+                    </div>
+                  </Show>
+
                   <Show when={props.setupStatus?.launch_at_login_supported}>
                     <div
                       class="flex items-center justify-between gap-2 rounded border px-2.5 py-1.5"
@@ -217,7 +320,7 @@ export function PopoverView(props: PopoverViewProps) {
               </Show>
 
               <p class="text-[11px]">
-                Codex, Gemini, OpenCode, and Grok auto-detect automatically once used locally.
+                Or use Codex, Gemini, OpenCode, or Grok CLI locally for automatic detection.
               </p>
             </div>
           }

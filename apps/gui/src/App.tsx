@@ -1,11 +1,19 @@
 import { createSignal, onCleanup, onMount, Show } from "solid-js";
 import { createStore, reconcile } from "solid-js/store";
-import type { DashboardSnapshot, SetupActionResult, SetupStatus } from "./generated";
+import type {
+  DashboardSnapshot,
+  ProviderId,
+  SetupActionResult,
+  SetupStatus,
+  WebConnectorStatus,
+} from "./generated";
 import {
   type UpdateInstallState,
   type UpdateNotice,
   connectClaudeCode,
+  connectWebProvider,
   consumePendingOpenSetup,
+  disconnectWebProvider,
   fetchDashboardSnapshot,
   fetchSetupStatus,
   fetchUpdateInstallState,
@@ -13,8 +21,10 @@ import {
   hidePopoverWindow,
   installMacosCli,
   isTauriRuntime,
+  refreshWebProvider,
   setLaunchAtLogin,
   subscribeOpenSetup,
+  subscribeSetupUpdated,
   subscribeSnapshotUpdates,
   subscribeUpdateInstallState,
   subscribeUpdateNotice,
@@ -24,6 +34,35 @@ import { InspectorView } from "./components/InspectorView";
 import { PopoverView } from "./components/PopoverView";
 
 type ViewMode = "popover" | "inspector";
+
+function webConnectorStateChanged(
+  prev: readonly WebConnectorStatus[] | undefined,
+  next: readonly WebConnectorStatus[],
+): boolean {
+  if (!prev) {
+    return false;
+  }
+  const prevByProvider = new Map(prev.map((item) => [item.provider, item]));
+  if (prevByProvider.size !== next.length) {
+    return true;
+  }
+  return next.some((item) => {
+    const before = prevByProvider.get(item.provider);
+    if (!before || before.syncing !== item.syncing || before.state.kind !== item.state.kind) {
+      return true;
+    }
+    if (before.state.kind === "connected" && item.state.kind === "connected") {
+      return (
+        before.state.last_sync_unix !== item.state.last_sync_unix ||
+        before.state.note !== item.state.note
+      );
+    }
+    if (before.state.kind === "needs_attention" && item.state.kind === "needs_attention") {
+      return before.state.reason !== item.state.reason;
+    }
+    return false;
+  });
+}
 
 export function App() {
   const [mode, setMode] = createSignal<ViewMode>("popover");
@@ -43,6 +82,7 @@ export function App() {
   const [nowUnix, setNowUnix] = createSignal<number>(Math.floor(Date.now() / 1000));
 
   let setupRequestSeq = 0;
+  let pendingSetupRefresh = false;
 
   const applySnapshot = (next: DashboardSnapshot, force = false) => {
     if (
@@ -71,7 +111,8 @@ export function App() {
       setSetupStatus(next);
       if (
         clearMessage ||
-        (next.claude_hook.kind === "configured" && prev?.claude_hook.kind !== "configured")
+        (next.claude_hook.kind === "configured" && prev?.claude_hook.kind !== "configured") ||
+        webConnectorStateChanged(prev?.web_connectors, next.web_connectors)
       ) {
         setSetupMessage(null);
       }
@@ -120,6 +161,10 @@ export function App() {
       }
     } finally {
       setSetupBusy(false);
+      if (pendingSetupRefresh) {
+        pendingSetupRefresh = false;
+        void refreshSetup(false);
+      }
     }
   };
 
@@ -137,6 +182,18 @@ export function App() {
 
   const handleInstallCli = () => {
     void runSetupAction(() => installMacosCli());
+  };
+
+  const handleConnectWebProvider = (provider: ProviderId) => {
+    void runSetupAction(() => connectWebProvider(provider));
+  };
+
+  const handleRefreshWebProvider = (provider: ProviderId) => {
+    void runSetupAction(() => refreshWebProvider(provider));
+  };
+
+  const handleDisconnectWebProvider = (provider: ProviderId) => {
+    void runSetupAction(() => disconnectWebProvider(provider));
   };
 
   onMount(() => {
@@ -160,6 +217,7 @@ export function App() {
     let unlistenUpdate: (() => void) | undefined;
     let unlistenInstallState: (() => void) | undefined;
     let unlistenOpenSetup: (() => void) | undefined;
+    let unlistenSetupUpdated: (() => void) | undefined;
     void subscribeSnapshotUpdates((next) => {
       if (disposed) return;
       applySnapshot(next, false);
@@ -227,6 +285,23 @@ export function App() {
       })
       .catch(() => {});
 
+    void subscribeSetupUpdated(() => {
+      if (disposed) return;
+      if (setupBusy()) {
+        pendingSetupRefresh = true;
+        return;
+      }
+      void refreshSetup(false);
+    })
+      .then((fn) => {
+        if (disposed) {
+          fn();
+        } else {
+          unlistenSetupUpdated = fn;
+        }
+      })
+      .catch(() => {});
+
     const onFocus = () => {
       void refresh(false, true);
     };
@@ -276,6 +351,9 @@ export function App() {
       }
       if (unlistenOpenSetup) {
         unlistenOpenSetup();
+      }
+      if (unlistenSetupUpdated) {
+        unlistenSetupUpdated();
       }
     });
   });
@@ -389,6 +467,9 @@ export function App() {
                   onToggleLaunchAtLogin={handleToggleLaunchAtLogin}
                   onConnectClaude={handleConnectClaude}
                   onInstallCli={handleInstallCli}
+                  onConnectWebProvider={handleConnectWebProvider}
+                  onRefreshWebProvider={handleRefreshWebProvider}
+                  onDisconnectWebProvider={handleDisconnectWebProvider}
                   onBackToPopover={() => {
                     setFocusSetupNonce(0);
                     setMode("popover");
@@ -404,6 +485,7 @@ export function App() {
                 onToggleLaunchAtLogin={handleToggleLaunchAtLogin}
                 onConnectClaude={handleConnectClaude}
                 onInstallCli={handleInstallCli}
+                onConnectWebProvider={handleConnectWebProvider}
                 onOpenInspector={() => setMode("inspector")}
               />
             </Show>

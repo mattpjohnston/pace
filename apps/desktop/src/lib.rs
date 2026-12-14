@@ -1,4 +1,10 @@
-use pace_core::{DashboardSnapshot, FileSystem as _, PaceStatus, ProviderState};
+#[allow(
+    clippy::redundant_pub_crate,
+    reason = "2026-12-14: crate enforces unreachable_pub so internal module items use pub(super)"
+)]
+mod web_connectors;
+
+use pace_core::{DashboardSnapshot, FileSystem as _, PaceStatus, ProviderId, ProviderState};
 use pace_providers::RealFileSystem;
 use pace_providers::setup::{
     ClaudeHookInstallResult, ClaudeHookStatus, SetupActionResult, SetupStatus, bundled_cli_sibling,
@@ -235,6 +241,8 @@ impl TrayDebounce {
 struct ProbeState {
     last_snapshot: Option<(Instant, DashboardSnapshot)>,
     in_flight: bool,
+    pending_refresh: bool,
+    generation: u64,
 }
 
 struct ProbeCoordinator {
@@ -252,6 +260,7 @@ impl InFlightGuard<'_> {
         let mut state = self.coordinator.lock_state();
         state.last_snapshot = Some((Instant::now(), snapshot));
         state.in_flight = false;
+        state.generation = state.generation.saturating_add(1);
         drop(state);
         self.completed = true;
         self.coordinator.done_cv.notify_all();
@@ -275,6 +284,8 @@ impl ProbeCoordinator {
             state: Mutex::new(ProbeState {
                 last_snapshot: None,
                 in_flight: false,
+                pending_refresh: false,
+                generation: 0,
             }),
             done_cv: Condvar::new(),
         }
@@ -300,17 +311,55 @@ impl ProbeCoordinator {
             .map(|(_, snap)| snap.clone())
     }
 
+    fn generation(&self) -> u64 {
+        self.lock_state().generation
+    }
+
+    fn has_pending_refresh(&self) -> bool {
+        self.lock_state().pending_refresh
+    }
+
     fn try_begin_probe(&self) -> Option<InFlightGuard<'_>> {
         let mut state = self.lock_state();
         if state.in_flight {
             return None;
         }
         state.in_flight = true;
+        state.pending_refresh = false;
         drop(state);
         Some(InFlightGuard {
             coordinator: self,
             completed: false,
         })
+    }
+
+    fn request_or_begin_probe(&self) -> Option<InFlightGuard<'_>> {
+        let mut state = self.lock_state();
+        if state.in_flight {
+            state.pending_refresh = true;
+            return None;
+        }
+        state.in_flight = true;
+        state.pending_refresh = false;
+        drop(state);
+        Some(InFlightGuard {
+            coordinator: self,
+            completed: false,
+        })
+    }
+
+    fn take_pending_probe(&self) -> Option<InFlightGuard<'_>> {
+        let mut state = self.lock_state();
+        if !state.in_flight && state.pending_refresh {
+            state.in_flight = true;
+            state.pending_refresh = false;
+            drop(state);
+            return Some(InFlightGuard {
+                coordinator: self,
+                completed: false,
+            });
+        }
+        None
     }
 
     fn wait_for_in_flight(&self, timeout: Duration) -> Option<DashboardSnapshot> {
@@ -320,6 +369,25 @@ impl ProbeCoordinator {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .0;
         let result = state.last_snapshot.as_ref().map(|(_, snap)| snap.clone());
+        drop(state);
+        result
+    }
+
+    fn wait_for_fresh_snapshot(
+        &self,
+        prior_generation: u64,
+        timeout: Duration,
+    ) -> Option<DashboardSnapshot> {
+        let state = self
+            .done_cv
+            .wait_timeout_while(self.lock_state(), timeout, |s| {
+                s.in_flight && s.generation <= prior_generation
+            })
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .0;
+        let result = (state.generation > prior_generation)
+            .then(|| state.last_snapshot.as_ref().map(|(_, snap)| snap.clone()))
+            .flatten();
         drop(state);
         result
     }
@@ -430,11 +498,33 @@ fn finish_tray_probe(
     maybe_auto_open_after_probe(app, &for_auto_open);
 }
 
+fn run_refresh_loop(app: &tauri::AppHandle, initial_guard: InFlightGuard<'_>) {
+    let snapshot = pace_providers::probe_local_system();
+    finish_tray_probe(app, initial_guard, snapshot);
+    loop {
+        let coordinator = app.state::<ProbeCoordinator>();
+        let Some(next_guard) = coordinator.take_pending_probe() else {
+            break;
+        };
+        let next_snapshot = pace_providers::probe_local_system();
+        finish_tray_probe(app, next_guard, next_snapshot);
+    }
+}
+
 fn run_guarded_probe(app: &tauri::AppHandle, guard: InFlightGuard<'_>) -> DashboardSnapshot {
     let snapshot = pace_providers::probe_local_system();
     update_tray_widgets(app, &snapshot);
     guard.finish(snapshot.clone());
     maybe_auto_open_after_probe(app, &snapshot);
+    if app.state::<ProbeCoordinator>().has_pending_refresh() {
+        let app_handle = app.clone();
+        drop(tauri::async_runtime::spawn_blocking(move || {
+            if let Some(pending_guard) = app_handle.state::<ProbeCoordinator>().take_pending_probe()
+            {
+                run_refresh_loop(&app_handle, pending_guard);
+            }
+        }));
+    }
     snapshot
 }
 
@@ -444,9 +534,13 @@ async fn get_dashboard_snapshot(
     force: Option<bool>,
 ) -> Result<DashboardSnapshot, String> {
     let force = force.unwrap_or(false);
-    if !force && let Some(fresh) = app.state::<ProbeCoordinator>().cached_if_fresh() {
-        return Ok(fresh);
-    }
+    let prior_generation = {
+        let coordinator = app.state::<ProbeCoordinator>();
+        if !force && let Some(fresh) = coordinator.cached_if_fresh() {
+            return Ok(fresh);
+        }
+        coordinator.generation()
+    };
 
     tauri::async_runtime::spawn_blocking(move || {
         let coordinator = app.state::<ProbeCoordinator>();
@@ -454,7 +548,19 @@ async fn get_dashboard_snapshot(
             return run_guarded_probe(&app, guard);
         }
 
-        if !force && let Some(existing) = coordinator.latest() {
+        if force {
+            if let Some(waited) =
+                coordinator.wait_for_fresh_snapshot(prior_generation, COLD_START_WAIT_TIMEOUT)
+            {
+                return waited;
+            }
+            if let Some(guard) = coordinator.try_begin_probe() {
+                return run_guarded_probe(&app, guard);
+            }
+            return pace_providers::probe_local_system();
+        }
+
+        if let Some(existing) = coordinator.latest() {
             return existing;
         }
 
@@ -801,12 +907,16 @@ fn collect_setup_status(app: &tauri::AppHandle) -> SetupStatus {
         home.as_deref(),
         std::env::consts::OS,
     );
+    let web_connectors = app
+        .state::<web_connectors::WebConnectorManager>()
+        .status_list();
     SetupStatus {
         launch_at_login,
         launch_at_login_supported,
         claude_detected,
         claude_hook,
         cli_link,
+        web_connectors,
     }
 }
 
@@ -984,6 +1094,100 @@ async fn install_macos_cli(app: tauri::AppHandle) -> Result<SetupActionResult, S
     })
     .await
     .map_err(|err| format!("CLI installation task failed: {err}"))
+}
+
+async fn collect_setup_status_blocking(app: tauri::AppHandle) -> Result<SetupStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || collect_setup_status(&app))
+        .await
+        .map_err(|err| format!("setup inspection task failed: {err}"))
+}
+
+#[tauri::command]
+async fn connect_web_provider(
+    app: tauri::AppHandle,
+    provider: ProviderId,
+) -> Result<SetupActionResult, String> {
+    let label = provider.display_name();
+    let open_app = app.clone();
+    let outcome = tauri::async_runtime::spawn_blocking(move || {
+        web_connectors::open_connector_window(&open_app, provider, true, false)
+    })
+    .await
+    .map_err(|err| format!("web sign-in task failed: {err}"))?;
+    let status = collect_setup_status_blocking(app).await?;
+    Ok(match outcome {
+        Ok(()) => SetupActionResult {
+            ok: true,
+            message: format!("Sign in to {label} in the opened window"),
+            status,
+        },
+        Err(err) => SetupActionResult {
+            ok: false,
+            message: err,
+            status,
+        },
+    })
+}
+
+#[tauri::command]
+async fn refresh_web_provider(
+    app: tauri::AppHandle,
+    provider: ProviderId,
+) -> Result<SetupActionResult, String> {
+    let label = provider.display_name();
+    let open_app = app.clone();
+    let outcome = tauri::async_runtime::spawn_blocking(move || {
+        web_connectors::open_connector_window(&open_app, provider, false, true)
+    })
+    .await
+    .map_err(|err| format!("web refresh task failed: {err}"))?;
+    let status = collect_setup_status_blocking(app).await?;
+    Ok(match outcome {
+        Ok(()) => {
+            let still_syncing = status
+                .web_connectors
+                .iter()
+                .find(|entry| entry.provider == provider)
+                .is_some_and(|entry| entry.syncing);
+            let message = if still_syncing {
+                format!("Syncing {label} web usage…")
+            } else {
+                format!("Refreshed {label} web usage")
+            };
+            SetupActionResult {
+                ok: true,
+                message,
+                status,
+            }
+        }
+        Err(err) => SetupActionResult {
+            ok: false,
+            message: err,
+            status,
+        },
+    })
+}
+
+#[tauri::command]
+async fn disconnect_web_provider(
+    app: tauri::AppHandle,
+    provider: ProviderId,
+) -> Result<SetupActionResult, String> {
+    let label = provider.display_name();
+    let outcome = web_connectors::disconnect_provider(&app, provider).await;
+    let status = collect_setup_status_blocking(app).await?;
+    Ok(match outcome {
+        Ok(()) => SetupActionResult {
+            ok: true,
+            message: format!("Disconnected {label} and cleared its isolated session"),
+            status,
+        },
+        Err(err) => SetupActionResult {
+            ok: false,
+            message: err,
+            status,
+        },
+    })
 }
 
 fn open_url_command(url: &str, target_os: &str) -> Option<(&'static str, Vec<String>)> {
@@ -1281,12 +1485,104 @@ fn toggle_popover(app: &tauri::AppHandle) {
     }
 }
 
+fn sanitize_temp_user_label(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '-' || *ch == '_')
+        .take(32)
+        .collect();
+    if cleaned.is_empty() {
+        "local".to_owned()
+    } else {
+        cleaned
+    }
+}
+
+fn ensure_restricted_temp_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+
+        match std::fs::symlink_metadata(dir) {
+            Ok(meta) => {
+                if !meta.file_type().is_dir() || meta.file_type().is_symlink() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        "temp fallback path is not a plain directory",
+                    ));
+                }
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+                let refreshed = std::fs::symlink_metadata(dir)?;
+                if (refreshed.permissions().mode() & 0o077) != 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "temp fallback directory permissions remain overly permissive",
+                    ));
+                }
+                Ok(())
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(dir)?;
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)
+    }
+}
+
+fn fallback_app_data_dir_with(
+    data_dir: Option<&str>,
+    cache_dir: Option<&str>,
+    temp_root: &Path,
+    user: Option<&str>,
+    pid: u32,
+) -> PathBuf {
+    if let Some(data) = data_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(data).join("pace");
+    }
+    if let Some(cache) = cache_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(cache).join("pace");
+    }
+    let user_slug = user.map_or_else(|| "local".to_owned(), sanitize_temp_user_label);
+    let primary = temp_root.join(format!("pace-{user_slug}"));
+    if ensure_restricted_temp_dir(&primary).is_ok() {
+        return primary;
+    }
+    let pid_fallback = temp_root.join(format!("pace-{user_slug}-{pid}"));
+    let _ = ensure_restricted_temp_dir(&pid_fallback);
+    pid_fallback
+}
+
+fn fallback_app_data_dir() -> PathBuf {
+    let fs = RealFileSystem::from_env();
+    let user = std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .ok();
+    fallback_app_data_dir_with(
+        fs.data_dir().as_deref(),
+        fs.cache_dir().as_deref(),
+        &std::env::temp_dir(),
+        user.as_deref(),
+        std::process::id(),
+    )
+}
+
 fn refresh_async(app: &tauri::AppHandle) {
     let app_handle = app.clone();
     drop(tauri::async_runtime::spawn_blocking(move || {
-        if let Some(guard) = app_handle.state::<ProbeCoordinator>().try_begin_probe() {
-            let snapshot = pace_providers::probe_local_system();
-            finish_tray_probe(&app_handle, guard, snapshot);
+        if let Some(guard) = app_handle
+            .state::<ProbeCoordinator>()
+            .request_or_begin_probe()
+        {
+            run_refresh_loop(&app_handle, guard);
         }
     }));
 }
@@ -1321,9 +1617,20 @@ pub fn run() {
             take_pending_open_setup,
             set_launch_at_login,
             connect_claude_code,
-            install_macos_cli
+            install_macos_cli,
+            connect_web_provider,
+            refresh_web_provider,
+            disconnect_web_provider
         ])
         .setup(move |app| {
+            let app_data_dir = app
+                .path()
+                .app_data_dir()
+                .unwrap_or_else(|_| fallback_app_data_dir());
+            app.manage(web_connectors::WebConnectorManager::load_or_default(
+                &app_data_dir,
+            ));
+
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
 
@@ -1369,14 +1676,14 @@ pub fn run() {
             thread::spawn(move || {
                 loop {
                     if let Some(guard) = poll_app.state::<ProbeCoordinator>().try_begin_probe() {
-                        let snapshot = pace_providers::probe_local_system();
-                        finish_tray_probe(&poll_app, guard, snapshot);
+                        run_refresh_loop(&poll_app, guard);
                     }
                     thread::sleep(POLL_INTERVAL);
                 }
             });
 
             spawn_update_poller(app.handle().clone());
+            web_connectors::spawn_web_connector_poller(app.handle().clone());
 
             Ok(())
         });
@@ -1392,9 +1699,10 @@ mod tests {
         InstallChannel, LinuxAutostartBackend, ProbeCoordinator, StartupOnboardingState,
         TrayDebounce, TrayUpdateEntry, UpdateCheckOutcome, UpdateInstallCoordinator,
         UpdateInstallState, UpdateNotice, UpdateState, cgroup_is_pace_service,
-        compute_update_notice_with, format_tray_text, matches_updater_bundle_type,
-        open_url_command, parse_systemctl_is_enabled_output, resolve_updater_pubkey,
-        select_linux_autostart_backend, should_check_remote, tray_update_entry,
+        compute_update_notice_with, fallback_app_data_dir_with, format_tray_text,
+        matches_updater_bundle_type, open_url_command, parse_systemctl_is_enabled_output,
+        resolve_updater_pubkey, select_linux_autostart_backend, should_check_remote,
+        tray_update_entry,
     };
     use pace_core::{
         NonEmptyLabel, ProviderId, ProviderSnapshot, ProviderState, Ratio, SourceHealth,
@@ -2288,6 +2596,127 @@ mod tests {
         };
         assert!(unversioned_update.verify(b"test").is_err());
 
+        Ok(())
+    }
+
+    #[test]
+    fn probe_coordinator_queues_pending_refresh_and_skips_pre_force_snapshot() {
+        let coordinator = ProbeCoordinator::new();
+        assert_eq!(coordinator.generation(), 0);
+
+        let Some(guard) = coordinator.try_begin_probe() else {
+            return;
+        };
+        assert!(coordinator.request_or_begin_probe().is_none());
+        guard.finish(build_dashboard(1_765_000_001, Vec::new()));
+        assert_eq!(coordinator.generation(), 1);
+
+        let Some(pending) = coordinator.take_pending_probe() else {
+            return;
+        };
+        assert!(coordinator.take_pending_probe().is_none());
+        pending.finish(build_dashboard(1_765_000_002, Vec::new()));
+        assert_eq!(coordinator.generation(), 2);
+
+        let Some(active) = coordinator.try_begin_probe() else {
+            return;
+        };
+        std::thread::scope(|s| {
+            let waiter = s.spawn(|| {
+                coordinator.wait_for_fresh_snapshot(2, std::time::Duration::from_secs(2))
+            });
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            active.finish(build_dashboard(1_765_000_003, Vec::new()));
+            let fresh_snap = waiter.join().ok().flatten();
+            assert_eq!(
+                fresh_snap.map(|d| d.captured_at_unix_secs),
+                Some(1_765_000_003)
+            );
+        });
+        assert_eq!(coordinator.generation(), 3);
+
+        // Dropped (aborted) probe does not increment generation or satisfy force waiter.
+        let Some(aborted) = coordinator.try_begin_probe() else {
+            return;
+        };
+        drop(aborted);
+        assert_eq!(coordinator.generation(), 3);
+        assert!(
+            coordinator
+                .wait_for_fresh_snapshot(3, std::time::Duration::from_millis(20))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn fallback_app_data_dir_prefers_data_then_cache_then_restricted_temp()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(
+            fallback_app_data_dir_with(
+                Some("/home/alice/.local/share"),
+                Some("/home/alice/.cache"),
+                std::path::Path::new("/tmp"),
+                Some("alice"),
+                42,
+            ),
+            std::path::PathBuf::from("/home/alice/.local/share/pace")
+        );
+        assert_eq!(
+            fallback_app_data_dir_with(
+                None,
+                Some("/home/alice/.cache"),
+                std::path::Path::new("/tmp"),
+                Some("alice"),
+                42,
+            ),
+            std::path::PathBuf::from("/home/alice/.cache/pace")
+        );
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let scratch = std::env::temp_dir().join(format!(
+            "pace-desktop-fallback-data-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&scratch)?;
+        let _cleanup = TempDirGuard(scratch.clone());
+
+        let resolved = fallback_app_data_dir_with(None, None, &scratch, Some("../alice"), 99);
+        assert_eq!(resolved, scratch.join("pace-alice"));
+        assert!(resolved.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::symlink_metadata(&resolved)?.permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700);
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fallback_app_data_dir_rejects_symlink_and_falls_back_to_pid_dir()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let scratch = std::env::temp_dir().join(format!(
+            "pace-desktop-symlink-fallback-{}-{nanos}",
+            std::process::id()
+        ));
+        let decoy = scratch.join("decoy-target");
+        std::fs::create_dir_all(&decoy)?;
+        let _cleanup = TempDirGuard(scratch.clone());
+
+        std::os::unix::fs::symlink(&decoy, scratch.join("pace-alice"))?;
+        let resolved = fallback_app_data_dir_with(None, None, &scratch, Some("alice"), 99);
+        assert_eq!(resolved, scratch.join("pace-alice-99"));
+        assert!(resolved.is_dir());
+        let mode = std::fs::symlink_metadata(&resolved)?.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
         Ok(())
     }
 }

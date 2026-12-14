@@ -1,5 +1,13 @@
 import { createEffect, createSignal, For, Show } from "solid-js";
-import type { DashboardSnapshot, SetupStatus, UpdateNotice } from "../generated";
+import type {
+  DashboardSnapshot,
+  ProviderId,
+  ProviderSnapshot,
+  SetupStatus,
+  SourceHealth,
+  UpdateNotice,
+  WebConnectorState,
+} from "../generated";
 import { installInAppUpdate, type UpdateInstallState } from "../lib/bridge";
 import { BulletBar } from "./BulletBar";
 import { Sparkline } from "./Sparkline";
@@ -16,7 +24,53 @@ export interface InspectorViewProps {
   onToggleLaunchAtLogin?: () => void;
   onConnectClaude?: (force: boolean) => void;
   onInstallCli?: () => void;
+  onConnectWebProvider?: (provider: ProviderId) => void;
+  onRefreshWebProvider?: (provider: ProviderId) => void;
+  onDisconnectWebProvider?: (provider: ProviderId) => void;
   onBackToPopover: () => void;
+}
+
+function sourceBadgeLabel(health: SourceHealth): string | null {
+  switch (health) {
+    case "live_local":
+      return "CLI";
+    case "web_session":
+      return "Web";
+    case "browser_extension":
+      return "Ext";
+    case "snapshot_cache":
+      return "Cache";
+    case "detected_no_api":
+    case "missing":
+    case "parse_error":
+      return null;
+  }
+}
+
+function pathOrOriginLabel(provider: ProviderSnapshot): string {
+  if (provider.detected_path) {
+    return provider.detected_path;
+  }
+  if (provider.source_health === "web_session") {
+    return "web session";
+  }
+  if (provider.source_health === "browser_extension") {
+    return "extension";
+  }
+  return "not detected";
+}
+
+function webConnectorSubtitle(siteLabel: string, state: WebConnectorState): string {
+  switch (state.kind) {
+    case "disconnected":
+      return siteLabel;
+    case "signing_in":
+      return `${siteLabel} · signing in…`;
+    case "connected":
+      return state.note ? `${siteLabel} · ${state.note}` : `${siteLabel} · connected`;
+    case "needs_attention":
+      return `▲ ${siteLabel} · ${state.reason}`;
+  }
 }
 
 export function InspectorView(props: InspectorViewProps) {
@@ -103,6 +157,22 @@ export function InspectorView(props: InspectorViewProps) {
                   <h2 class="shrink-0 text-[13px] font-semibold" style={{ color: "var(--ink)" }}>
                     {provider.display_name}
                   </h2>
+                  <Show
+                    when={
+                      provider.state.status === "active"
+                        ? sourceBadgeLabel(provider.source_health)
+                        : null
+                    }
+                  >
+                    {(badge) => (
+                      <span
+                        class="rounded border px-1 py-0 text-[9px] font-medium uppercase"
+                        style={{ "border-color": "var(--rule)", color: "var(--muted)" }}
+                      >
+                        {badge()}
+                      </span>
+                    )}
+                  </Show>
                   <Show when={provider.id === "claude_pro" && claudeHook()?.kind === "configured"}>
                     <span class="text-[10px]" style={{ color: "var(--muted)" }}>
                       · Hook connected
@@ -113,7 +183,7 @@ export function InspectorView(props: InspectorViewProps) {
                   class="max-w-[165px] truncate font-mono text-[11px]"
                   style={{ color: "var(--muted)" }}
                 >
-                  {provider.detected_path ?? "not detected"}
+                  {pathOrOriginLabel(provider)}
                 </span>
               </div>
 
@@ -298,6 +368,154 @@ export function InspectorView(props: InspectorViewProps) {
                     {props.setupBusy ? "Working…" : "Install pace CLI"}
                   </button>
                 </Show>
+              </div>
+            </Show>
+
+            <Show when={(props.setupStatus?.web_connectors.length ?? 0) > 0}>
+              <div
+                class="flex flex-col gap-1.5 border-t pt-2"
+                style={{ "border-color": "var(--rule)" }}
+              >
+                <p class="text-[11px] font-medium" style={{ color: "var(--ink)" }}>
+                  Web accounts (isolated sign-in)
+                </p>
+                <For each={props.setupStatus?.web_connectors ?? []}>
+                  {(connector) => (
+                    <div class="flex items-center justify-between gap-2 text-xs">
+                      <div class="min-w-0">
+                        <span style={{ color: "var(--ink)" }}>{connector.display_name}</span>
+                        <p
+                          title={webConnectorSubtitle(connector.site_label, connector.state)}
+                          class="text-[10px] break-words [overflow-wrap:anywhere]"
+                          style={{
+                            color:
+                              connector.state.kind === "needs_attention"
+                                ? "var(--warn)"
+                                : "var(--muted)",
+                          }}
+                        >
+                          {webConnectorSubtitle(connector.site_label, connector.state)}
+                        </p>
+                      </div>
+                      <div class="flex shrink-0 items-center gap-1">
+                        {connector.state.kind === "disconnected" && (
+                          <button
+                            type="button"
+                            aria-label={`Sign in to ${connector.display_name}`}
+                            disabled={props.setupBusy || !props.onConnectWebProvider}
+                            onClick={() => props.onConnectWebProvider?.(connector.provider)}
+                            class="min-h-6 cursor-pointer rounded border px-2 py-0.5 text-[11px] font-medium disabled:cursor-default disabled:opacity-60"
+                            style={{
+                              "border-color": "var(--rule)",
+                              color: "var(--ink)",
+                              "background-color": "var(--surface-subtle)",
+                            }}
+                          >
+                            Sign in
+                          </button>
+                        )}
+                        {connector.state.kind === "signing_in" && (
+                          <>
+                            <button
+                              type="button"
+                              aria-label={`Focus ${connector.display_name} sign-in`}
+                              disabled={props.setupBusy || !props.onConnectWebProvider}
+                              onClick={() => props.onConnectWebProvider?.(connector.provider)}
+                              class="min-h-6 cursor-pointer rounded border px-2 py-0.5 text-[11px] font-medium disabled:cursor-default disabled:opacity-60"
+                              style={{
+                                "border-color": "var(--rule)",
+                                color: "var(--ink)",
+                                "background-color": "var(--surface-subtle)",
+                              }}
+                            >
+                              Focus
+                            </button>
+                            <button
+                              type="button"
+                              aria-label={`Disconnect ${connector.display_name}`}
+                              disabled={props.setupBusy || !props.onDisconnectWebProvider}
+                              onClick={() => props.onDisconnectWebProvider?.(connector.provider)}
+                              class="min-h-6 cursor-pointer rounded border px-2 py-0.5 text-[11px] font-medium disabled:cursor-default disabled:opacity-60"
+                              style={{
+                                "border-color": "var(--rule)",
+                                color: "var(--muted)",
+                                "background-color": "var(--surface)",
+                              }}
+                            >
+                              Disconnect
+                            </button>
+                          </>
+                        )}
+                        {connector.state.kind === "connected" && (
+                          <>
+                            <button
+                              type="button"
+                              aria-label={`Sync ${connector.display_name}`}
+                              disabled={
+                                props.setupBusy || connector.syncing || !props.onRefreshWebProvider
+                              }
+                              onClick={() => props.onRefreshWebProvider?.(connector.provider)}
+                              class="min-h-6 cursor-pointer rounded border px-2 py-0.5 text-[11px] font-medium disabled:cursor-default disabled:opacity-60"
+                              style={{
+                                "border-color": "var(--rule)",
+                                color: "var(--ink)",
+                                "background-color": "var(--surface-subtle)",
+                              }}
+                            >
+                              Sync
+                            </button>
+                            <button
+                              type="button"
+                              aria-label={`Disconnect ${connector.display_name}`}
+                              disabled={props.setupBusy || !props.onDisconnectWebProvider}
+                              onClick={() => props.onDisconnectWebProvider?.(connector.provider)}
+                              class="min-h-6 cursor-pointer rounded border px-2 py-0.5 text-[11px] font-medium disabled:cursor-default disabled:opacity-60"
+                              style={{
+                                "border-color": "var(--rule)",
+                                color: "var(--muted)",
+                                "background-color": "var(--surface)",
+                              }}
+                            >
+                              Disconnect
+                            </button>
+                          </>
+                        )}
+                        {connector.state.kind === "needs_attention" && (
+                          <>
+                            <button
+                              type="button"
+                              aria-label={`Reconnect ${connector.display_name}`}
+                              disabled={props.setupBusy || !props.onConnectWebProvider}
+                              onClick={() => props.onConnectWebProvider?.(connector.provider)}
+                              class="min-h-6 cursor-pointer rounded border px-2 py-0.5 text-[11px] font-medium disabled:cursor-default disabled:opacity-60"
+                              style={{
+                                "border-color": "var(--warn)",
+                                color: "var(--warn)",
+                                "background-color": "var(--surface-subtle)",
+                              }}
+                            >
+                              Reconnect
+                            </button>
+                            <button
+                              type="button"
+                              aria-label={`Disconnect ${connector.display_name}`}
+                              disabled={props.setupBusy || !props.onDisconnectWebProvider}
+                              onClick={() => props.onDisconnectWebProvider?.(connector.provider)}
+                              class="min-h-6 cursor-pointer rounded border px-2 py-0.5 text-[11px] font-medium disabled:cursor-default disabled:opacity-60"
+                              style={{
+                                "border-color": "var(--rule)",
+                                color: "var(--muted)",
+                                "background-color": "var(--surface)",
+                              }}
+                            >
+                              Disconnect
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </For>
               </div>
             </Show>
 

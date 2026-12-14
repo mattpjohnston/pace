@@ -33,6 +33,7 @@ module_name_repetitions = "allow"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+getrandom = "0.2"
 pace-core = { path = "../../crates/core" }
 pace-providers = { path = "../../crates/providers" }
 serde = { version = "1.0", features = ["derive"] }
@@ -41,6 +42,7 @@ tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-autostart = "2"
 tauri-plugin-positioner = { version = "2", features = ["tray-icon"] }
 tauri-plugin-updater = "2"
+tempfile = "3"
 
 [dev-dependencies]
 tauri = { version = "2", features = ["test"] }

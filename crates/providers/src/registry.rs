@@ -44,10 +44,16 @@ pub fn probe_all(
         let mut results = Vec::with_capacity(5);
         for (id, handle) in [h_claude, h_google, h_codex, h_opencode, h_grok] {
             if let Ok(snap) = handle.join() {
-                results.push(snap);
+                results.push(crate::web_telemetry::merge_with_web_telemetry(
+                    fs, clock, snap,
+                ));
             } else {
                 tracing::error!(provider = id.cli_slug(), "provider probe thread panicked");
-                results.push(make_degraded(id, None, "provider probe thread panicked"));
+                results.push(crate::web_telemetry::merge_with_web_telemetry(
+                    fs,
+                    clock,
+                    make_degraded(id, None, "provider probe thread panicked"),
+                ));
             }
         }
         results

@@ -34,6 +34,8 @@ test("popover renders bullet meters, preserves Tab focus, and switches to inspec
   await expect(page.getByRole("heading", { name: "Setup & Preferences", level: 2 })).toBeVisible();
   await expect(page.getByRole("switch", { name: "Launch at login" })).toBeVisible();
   await expect(page.getByRole("button", { name: "Connect Claude Code" })).toBeVisible();
+  await expect(page.getByText("Web accounts (isolated sign-in)")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Sign in to Claude Pro" })).toBeVisible();
 
   const compactBtn = page.getByRole("button", { name: "Compact HUD" });
   const footerBox = await compactBtn.boundingBox();

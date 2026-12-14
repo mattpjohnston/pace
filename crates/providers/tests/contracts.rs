@@ -96,6 +96,15 @@ impl FileSystem for InMemoryFs {
             .map_or_else(|| slice.to_owned(), |(head, _)| head.to_owned()))
     }
 
+    fn read_bytes_bounded(&self, path: &str, max_bytes: usize) -> Result<(Vec<u8>, bool), FsError> {
+        let content = self.read_to_string(path)?;
+        let bytes = content.as_bytes();
+        if bytes.len() <= max_bytes {
+            return Ok((bytes.to_vec(), false));
+        }
+        Ok((bytes[..max_bytes].to_vec(), true))
+    }
+
     fn read_tail(&self, path: &str, _max_bytes: usize) -> Result<String, FsError> {
         self.read_to_string(path)
     }

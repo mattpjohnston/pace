@@ -87,6 +87,12 @@ pub trait FileSystem: Send + Sync {
     ///
     /// Returns [`FsError`] if the path is missing or unreadable.
     fn read_head(&self, path: &str, max_bytes: usize) -> Result<String, FsError>;
+    /// Reads at most `max_bytes` raw bytes from the start of `path`, returning `(bytes, truncated)` where `truncated` is `true` iff the file exceeds `max_bytes`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FsError`] if the path is missing or unreadable.
+    fn read_bytes_bounded(&self, path: &str, max_bytes: usize) -> Result<(Vec<u8>, bool), FsError>;
     /// Reads up to `max_bytes` from the end of `path`, discarding any partial leading line.
     ///
     /// # Errors

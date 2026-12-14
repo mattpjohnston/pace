@@ -141,6 +141,15 @@ impl FileSystem for RealFileSystem {
     }
 
     fn read_head(&self, path: &str, max_bytes: usize) -> Result<String, FsError> {
+        let (buf, truncated) = self.read_bytes_bounded(path, max_bytes)?;
+        let text = String::from_utf8_lossy(&buf);
+        if truncated && let Some((head, _)) = text.rsplit_once('\n') {
+            return Ok(head.to_owned());
+        }
+        Ok(text.into_owned())
+    }
+
+    fn read_bytes_bounded(&self, path: &str, max_bytes: usize) -> Result<(Vec<u8>, bool), FsError> {
         let file = File::open(path).map_err(|err| map_io_err(path, &err))?;
         let limit = u64::try_from(max_bytes.saturating_add(1)).unwrap_or(u64::MAX);
         let mut buf = Vec::new();
@@ -151,11 +160,7 @@ impl FileSystem for RealFileSystem {
         if truncated {
             buf.truncate(max_bytes);
         }
-        let text = String::from_utf8_lossy(&buf);
-        if truncated && let Some((head, _)) = text.rsplit_once('\n') {
-            return Ok(head.to_owned());
-        }
-        Ok(text.into_owned())
+        Ok((buf, truncated))
     }
 
     fn read_tail(&self, path: &str, max_bytes: usize) -> Result<String, FsError> {

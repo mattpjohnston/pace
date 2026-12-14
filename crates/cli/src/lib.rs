@@ -300,6 +300,8 @@ pub fn render_doctor(snapshot: &DashboardSnapshot) -> String {
     for p in &snapshot.providers {
         let health = match p.source_health {
             SourceHealth::LiveLocal => "live-local",
+            SourceHealth::WebSession => "web-session",
+            SourceHealth::BrowserExtension => "browser-extension",
             SourceHealth::SnapshotCache => "snapshot-cache",
             SourceHealth::DetectedNoApi => "detected-no-api",
             SourceHealth::Missing => "missing",
@@ -316,7 +318,7 @@ pub fn render_doctor(snapshot: &DashboardSnapshot) -> String {
             ProviderState::Degraded { reason } => reason.to_string(),
         };
         lines.push(format!(
-            "  {:<12} [{:<15}] path={} — {}",
+            "  {:<12} [{:<17}] path={} — {}",
             p.id.cli_slug(),
             health,
             path,
