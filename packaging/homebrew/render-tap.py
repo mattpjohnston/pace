@@ -164,8 +164,6 @@ def render_cask_ruby(version: str, tag: str, checksums: dict[str, str]) -> str:
     strategy :github_latest
   end
 
-  conflicts_with formula: "pace"
-
   app "pace.app"
   binary "#{{appdir}}/pace.app/Contents/MacOS/pace"
 

@@ -123,7 +123,7 @@ class RenderTapTests(unittest.TestCase):
             cask,
         )
         self.assertNotIn("releases/download/v1.2.0/pace_#{version}", cask)
-        self.assertIn('conflicts_with formula: "pace"', cask)
+        self.assertNotIn("conflicts_with formula:", cask)
         self.assertIn('"~/.cache/pace"', cask)
         self.assertNotIn("~/Library/Caches/pace", cask)
 
