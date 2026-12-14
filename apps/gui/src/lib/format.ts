@@ -40,7 +40,7 @@ export function formatWindowLabel(kind: WindowKind, poolLabel: string | null): s
   return poolLabel ? `${base}·${poolLabel}` : base;
 }
 
-export function formatPaceVerdict(pace: PaceStatus): string {
+export function formatPaceVerdict(pace: PaceStatus, usedRatio?: number): string {
   switch (pace.kind) {
     case "on_pace":
       return "on pace";
@@ -49,7 +49,7 @@ export function formatPaceVerdict(pace: PaceStatus): string {
     case "exhausted":
       return "exhausted";
     case "unknown":
-      return "pace ?";
+      return usedRatio !== undefined && usedRatio <= 0 ? "idle" : "reset unknown";
   }
 }
 

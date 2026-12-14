@@ -97,19 +97,23 @@ describe("App progressive disclosure", () => {
     });
 
     expect(screen.getByText("Idle: Grok")).toBeTruthy();
-    expect(screen.queryByText("Run `grok login` or add grok_ultra to usage.json")).toBeNull();
+    expect(screen.queryByText(/grok login/)).toBeNull();
 
     const inspectorBtn = screen.getByRole("button", { name: "Inspector" });
     fireEvent.click(inspectorBtn);
 
     await waitFor(() => {
-      expect(screen.getByText("Run `grok login` or add grok_ultra to usage.json")).toBeTruthy();
+      const diagnostics = screen.getByText("CLI paths & diagnostics").closest("details");
+      expect(diagnostics).toBeTruthy();
+      expect(diagnostics?.open).toBe(false);
+      expect(screen.getByText("grok login").tagName).toBe("CODE");
+      expect(screen.queryByText(/`grok login`/)).toBeNull();
       expect(screen.getByRole("img", { name: "Claude Pro burn trend" })).toBeTruthy();
     });
 
     fireEvent.click(screen.getByRole("button", { name: "Compact HUD" }));
     await waitFor(() => {
-      expect(screen.queryByText("Run `grok login` or add grok_ultra to usage.json")).toBeNull();
+      expect(screen.queryByText("CLI paths & diagnostics")).toBeNull();
     });
   });
 
@@ -1082,5 +1086,152 @@ describe("App progressive disclosure", () => {
       expect(screen.getByText("WebView backend offline")).toBeTruthy();
     });
     expect(signInBtn.disabled).toBe(false);
+  });
+
+  test("omits null resets, suppresses flat sparklines, prioritizes web setup, and surfaces Connect shortcut", async () => {
+    const partialIdleSnapshot = {
+      ...bridge.PREVIEW_SNAPSHOT,
+      active_count: 1,
+      degraded_count: 0,
+      bottleneck: {
+        provider_id: "chat_gpt_plus" as const,
+        provider_short: "Codex",
+        pool_label: null,
+        window_kind: "rolling_5h" as const,
+        used_percent: 0,
+        resets_in_secs: null,
+        pace: { kind: "unknown" as const },
+      },
+      providers: bridge.PREVIEW_SNAPSHOT.providers.map((p) => {
+        if (p.id === "chat_gpt_plus") {
+          return {
+            ...p,
+            detected_path: "/Users/matt/.codex",
+            state: {
+              status: "active" as const,
+              plan_label: "CLI",
+              windows: [
+                {
+                  kind: "rolling_5h" as const,
+                  pool_label: null,
+                  used: 0,
+                  elapsed: null,
+                  window_secs: 18_000,
+                  resets_in_secs: null,
+                  pace: { kind: "unknown" as const },
+                  observed_at_unix_secs: 1_765_000_000,
+                  cost_usd: null,
+                  budget_usd: null,
+                },
+              ],
+              sparkline: [0, 0, 0],
+              top_attribution: {
+                top_project: "matt",
+                top_model: "gpt-6.2-sol",
+                cache_hit_ratio: null,
+              },
+            },
+          };
+        }
+        return {
+          ...p,
+          state: {
+            status: "unconfigured" as const,
+            hint:
+              p.id === "claude_pro"
+                ? "Claude Code detected; wire `pace hook claude-statusline`"
+                : "Not configured",
+          },
+        };
+      }),
+    };
+
+    const setupWithDisconnected = {
+      ...bridge.PREVIEW_SETUP_STATUS,
+      launch_at_login_supported: true,
+    };
+    const scrollSpy = vi.fn();
+    Object.defineProperty(HTMLElement.prototype, "scrollIntoView", {
+      configurable: true,
+      value: scrollSpy,
+    });
+
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(partialIdleSnapshot);
+    vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue(setupWithDisconnected);
+
+    render(() => <App />);
+    await waitFor(() => {
+      expect(screen.getByText("Codex 0%")).toBeTruthy();
+    });
+
+    expect(screen.queryByText(/Codex 0% ·/)).toBeNull();
+    expect(screen.getByText("idle")).toBeTruthy();
+    expect(screen.queryByText("pace ?")).toBeNull();
+
+    const connectBtn = screen.getByRole("button", { name: "Connect" });
+    fireEvent.click(connectBtn);
+
+    await waitFor(() => {
+      expect(screen.getByText("Web accounts (isolated sign-in)")).toBeTruthy();
+      expect(scrollSpy).toHaveBeenCalledTimes(1);
+    });
+
+    expect(screen.queryByRole("img", { name: "ChatGPT Plus burn trend" })).toBeNull();
+    const attrEl = screen.getByText("matt · gpt-6.2-sol");
+    expect(attrEl.getAttribute("title")).toBe("matt · gpt-6.2-sol");
+    expect(attrEl.className).toContain("text-left");
+
+    expect(screen.getByText("chatgpt.com · CLI active")).toBeTruthy();
+
+    const webHeading = screen.getByText("Web accounts (isolated sign-in)");
+    const hookLabel = screen.getByText("Claude Code hook");
+    expect(
+      Boolean(webHeading.compareDocumentPosition(hookLabel) & Node.DOCUMENT_POSITION_FOLLOWING),
+    ).toBe(true);
+
+    const diagnostics = screen.getByText("CLI paths & diagnostics").closest("details");
+    expect(diagnostics).toBeTruthy();
+    expect(diagnostics?.open).toBe(false);
+    expect(diagnostics?.textContent).toContain("/Users/matt/.codex");
+    const codexDiagPath = screen.getByText("/Users/matt/.codex");
+    expect(codexDiagPath.getAttribute("title")).toBe("/Users/matt/.codex");
+    expect(screen.queryByText("/Users/matt/.codex", { selector: "section span" })).toBeNull();
+  });
+
+  test("keeps Connect shortcut visible when only degraded providers exist", () => {
+    const degradedOnlySnapshot = {
+      ...bridge.PREVIEW_SNAPSHOT,
+      active_count: 0,
+      degraded_count: 1,
+      bottleneck: null,
+      providers: bridge.PREVIEW_SNAPSHOT.providers.map((p) =>
+        p.id === "grok_ultra"
+          ? {
+              ...p,
+              source_health: "parse_error" as const,
+              state: { status: "degraded" as const, reason: "Session expired" },
+            }
+          : {
+              ...p,
+              source_health: "missing" as const,
+              detected_path: null,
+              state: { status: "unconfigured" as const, hint: "Not configured" },
+            },
+      ),
+    };
+    const onOpenSetup = vi.fn();
+
+    render(() => (
+      <PopoverView
+        snapshot={degradedOnlySnapshot}
+        setupStatus={bridge.PREVIEW_SETUP_STATUS}
+        onOpenInspector={() => {}}
+        onOpenSetup={onOpenSetup}
+      />
+    ));
+
+    const connectBtn = screen.getByRole("button", { name: "Connect" });
+    fireEvent.click(connectBtn);
+    expect(onOpenSetup).toHaveBeenCalledTimes(1);
   });
 });

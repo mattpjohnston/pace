@@ -18,6 +18,7 @@ export interface PopoverViewProps {
   onInstallCli?: () => void;
   onConnectWebProvider?: (provider: ProviderId) => void;
   onOpenInspector: () => void;
+  onOpenSetup?: () => void;
 }
 
 function shortConnectorButtonLabel(provider: ProviderId): string {
@@ -373,17 +374,42 @@ export function PopoverView(props: PopoverViewProps) {
         >
           {footerNote()}
         </span>
-        <button
-          type="button"
-          onClick={() => props.onOpenInspector()}
-          class="min-h-6 shrink-0 cursor-pointer rounded px-2 py-0.5 text-[11px] font-medium transition-colors"
-          style={{
-            color: "var(--ink)",
-            "background-color": "var(--surface-subtle)",
-          }}
-        >
-          Inspector
-        </button>
+        <div class="flex shrink-0 items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => props.onOpenInspector()}
+            class="min-h-6 shrink-0 cursor-pointer rounded px-2 py-0.5 text-[11px] font-medium transition-colors"
+            style={{
+              color: "var(--ink)",
+              "background-color": "var(--surface-subtle)",
+            }}
+          >
+            Inspector
+          </button>
+          <Show
+            when={
+              props.onOpenSetup &&
+              (props.snapshot.active_count > 0 || props.snapshot.degraded_count > 0) &&
+              props.snapshot.active_count < props.snapshot.total_providers &&
+              (props.setupStatus?.web_connectors ?? []).some(
+                (c) => c.state.kind === "disconnected" || c.state.kind === "needs_attention",
+              )
+            }
+          >
+            <button
+              type="button"
+              onClick={() => props.onOpenSetup?.()}
+              class="min-h-6 shrink-0 cursor-pointer rounded border px-2 py-0.5 text-[11px] font-medium transition-colors"
+              style={{
+                "border-color": "var(--rule)",
+                color: "var(--muted)",
+                "background-color": "var(--surface)",
+              }}
+            >
+              Connect
+            </button>
+          </Show>
+        </div>
       </div>
     </div>
   );

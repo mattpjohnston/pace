@@ -27,6 +27,7 @@ describe("BulletBar", () => {
 
     const meter = screen.getByRole("meter", { name: "Google Ultra 5h·Gem quota" });
     expect(meter.getAttribute("aria-valuenow")).toBe("72");
+    expect(meter.getAttribute("aria-valuetext")).toBe("72% used, resets 3h 00m, out in ~46m");
     expect(screen.getByText("72%")).toBeTruthy();
     expect(screen.getByText("· 3h 00m")).toBeTruthy();
     expect(screen.getByText("out in ~46m")).toBeTruthy();
@@ -68,8 +69,18 @@ describe("BulletBar", () => {
     };
 
     render(() => <BulletBar providerName="Grok Ultra" window={win} />);
-    expect(screen.getByText("pace ?")).toBeTruthy();
-    expect(screen.getByText("· —")).toBeTruthy();
+    expect(
+      screen.getByRole("meter", { name: "Grok Ultra 7d quota" }).getAttribute("aria-valuetext"),
+    ).toBe("20% used, reset unknown");
+    expect(screen.getByText("reset unknown")).toBeTruthy();
+    expect(screen.queryByText(/· —/)).toBeNull();
+
+    const idleWin: QuotaWindow = { ...win, used: 0 };
+    render(() => <BulletBar providerName="Codex" window={idleWin} />);
+    expect(
+      screen.getByRole("meter", { name: "Codex 7d quota" }).getAttribute("aria-valuetext"),
+    ).toBe("0% used, idle");
+    expect(screen.getByText("idle")).toBeTruthy();
   });
 
   test("renders elapsed marker at 0% and unrounded fill width near rounding boundaries", () => {

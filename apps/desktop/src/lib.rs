@@ -393,10 +393,7 @@ impl ProbeCoordinator {
     }
 }
 
-fn format_compact_secs(secs: Option<u64>) -> String {
-    let Some(total) = secs else {
-        return "—".to_owned();
-    };
+fn format_compact_secs(total: u64) -> String {
     if total < 60 {
         return "<1m".to_owned();
     }
@@ -425,21 +422,19 @@ fn format_tray_text(snapshot: &DashboardSnapshot) -> (String, String) {
             let marker = match b.pace {
                 PaceStatus::BurningHot { .. } => " !",
                 PaceStatus::Exhausted => " x",
-                PaceStatus::OnPace { .. } => "",
-                PaceStatus::Unknown => " ?",
+                PaceStatus::OnPace { .. } | PaceStatus::Unknown => "",
             };
             let degraded = if snapshot.degraded_count > 0 {
                 format!(" !{}", snapshot.degraded_count)
             } else {
                 String::new()
             };
+            let reset_suffix = b.resets_in_secs.map_or_else(String::new, |secs| {
+                format!(" · {}", format_compact_secs(secs))
+            });
             format!(
-                "{} {}% · {}{}{}",
-                b.provider_short,
-                b.used_percent,
-                format_compact_secs(b.resets_in_secs),
-                marker,
-                degraded
+                "{} {}%{reset_suffix}{marker}{degraded}",
+                b.provider_short, b.used_percent,
             )
         },
     );
@@ -453,13 +448,15 @@ fn format_tray_text(snapshot: &DashboardSnapshot) -> (String, String) {
                         .pool_label
                         .as_ref()
                         .map_or_else(String::new, |lbl| format!("·{lbl}"));
+                    let reset_part = w.resets_in_secs.map_or_else(String::new, |secs| {
+                        format!(" ({})", format_compact_secs(secs))
+                    });
                     lines.push(format!(
-                        "{} {}{}: {}% ({})",
+                        "{} {}{}: {}%{reset_part}",
                         p.short_code,
                         w.kind.short_label(),
                         pool,
                         w.used.percent_rounded(),
-                        format_compact_secs(w.resets_in_secs)
                     ));
                 }
             }
@@ -1809,6 +1806,104 @@ mod tests {
         assert!(title.contains("Claude 20%"));
         assert!(title.contains("!1"));
         assert!(tooltip.contains("! Grok degraded: timeout"));
+    }
+
+    #[test]
+    fn tray_text_omits_unknown_reset_and_question_mark_when_idle() {
+        let win = make_quota_window(
+            WindowKind::Rolling5h,
+            None,
+            Ratio::ZERO,
+            None,
+            WindowDuration::ROLLING_5H,
+            None,
+            None,
+            None,
+        );
+        let codex = ProviderSnapshot {
+            id: ProviderId::ChatGptPlus,
+            display_name: NonEmptyLabel::new("ChatGPT Plus").unwrap_or_else(|_| unreachable!()),
+            short_code: NonEmptyLabel::new("Codex").unwrap_or_else(|_| unreachable!()),
+            source_health: SourceHealth::LiveLocal,
+            detected_path: Some("/Users/matt/.codex".to_owned()),
+            state: ProviderState::Active {
+                plan_label: NonEmptyLabel::new("CLI").unwrap_or_else(|_| unreachable!()),
+                windows: vec![win],
+                sparkline: vec![0, 0, 0],
+                top_attribution: None,
+            },
+        };
+        let snapshot = build_dashboard(1_765_000_000, vec![codex]);
+        let (title, tooltip) = format_tray_text(&snapshot);
+        assert_eq!(title, "Codex 0%");
+        assert!(!title.contains('?'));
+        assert!(!title.contains('—'));
+        assert_eq!(tooltip, "Codex 5h: 0%");
+    }
+
+    #[test]
+    fn tray_text_handles_exhausted_and_degraded_without_reset() {
+        let exhausted_win = make_quota_window(
+            WindowKind::Rolling5h,
+            None,
+            Ratio::ONE,
+            None,
+            WindowDuration::ROLLING_5H,
+            None,
+            None,
+            None,
+        );
+        let codex_exhausted = ProviderSnapshot {
+            id: ProviderId::ChatGptPlus,
+            display_name: NonEmptyLabel::new("ChatGPT Plus").unwrap_or_else(|_| unreachable!()),
+            short_code: NonEmptyLabel::new("Codex").unwrap_or_else(|_| unreachable!()),
+            source_health: SourceHealth::LiveLocal,
+            detected_path: None,
+            state: ProviderState::Active {
+                plan_label: NonEmptyLabel::new("CLI").unwrap_or_else(|_| unreachable!()),
+                windows: vec![exhausted_win],
+                sparkline: vec![100],
+                top_attribution: None,
+            },
+        };
+        let exhausted_snap = build_dashboard(1_765_000_000, vec![codex_exhausted]);
+        assert_eq!(format_tray_text(&exhausted_snap).0, "Codex 100% x");
+
+        let idle_win = make_quota_window(
+            WindowKind::Rolling5h,
+            None,
+            Ratio::ZERO,
+            None,
+            WindowDuration::ROLLING_5H,
+            None,
+            None,
+            None,
+        );
+        let codex_idle = ProviderSnapshot {
+            id: ProviderId::ChatGptPlus,
+            display_name: NonEmptyLabel::new("ChatGPT Plus").unwrap_or_else(|_| unreachable!()),
+            short_code: NonEmptyLabel::new("Codex").unwrap_or_else(|_| unreachable!()),
+            source_health: SourceHealth::LiveLocal,
+            detected_path: None,
+            state: ProviderState::Active {
+                plan_label: NonEmptyLabel::new("CLI").unwrap_or_else(|_| unreachable!()),
+                windows: vec![idle_win],
+                sparkline: vec![0],
+                top_attribution: None,
+            },
+        };
+        let grok_degraded = ProviderSnapshot {
+            id: ProviderId::GrokUltra,
+            display_name: NonEmptyLabel::new("Grok Ultra").unwrap_or_else(|_| unreachable!()),
+            short_code: NonEmptyLabel::new("Grok").unwrap_or_else(|_| unreachable!()),
+            source_health: SourceHealth::ParseError,
+            detected_path: None,
+            state: ProviderState::Degraded {
+                reason: NonEmptyLabel::new("expired").unwrap_or_else(|_| unreachable!()),
+            },
+        };
+        let degraded_snap = build_dashboard(1_765_000_000, vec![codex_idle, grok_degraded]);
+        assert_eq!(format_tray_text(&degraded_snap).0, "Codex 0% !1");
     }
 
     #[test]

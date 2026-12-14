@@ -20,7 +20,7 @@ export function BulletBar(props: BulletBarProps) {
   };
   const label = () => formatWindowLabel(props.window.kind, props.window.pool_label);
   const resetText = () => formatDurationOpt(props.window.resets_in_secs);
-  const paceVerdict = () => formatPaceVerdict(props.window.pace);
+  const paceVerdict = () => formatPaceVerdict(props.window.pace, props.window.used);
 
   const verdictDisplay = () => {
     const w = props.window;
@@ -59,7 +59,11 @@ export function BulletBar(props: BulletBarProps) {
           aria-valuemin={0}
           aria-valuemax={100}
           aria-valuenow={usedPct()}
-          aria-valuetext={`${usedPct()}% used, resets ${resetText()}, ${verdictDisplay()}`}
+          aria-valuetext={
+            props.window.resets_in_secs === null
+              ? `${usedPct()}% used, ${verdictDisplay()}`
+              : `${usedPct()}% used, resets ${resetText()}, ${verdictDisplay()}`
+          }
           class="pace-meter-track relative h-2.5 w-full rounded-xs"
           style={{ "background-color": "var(--bar-track)" }}
         >
@@ -85,8 +89,10 @@ export function BulletBar(props: BulletBarProps) {
         </div>
 
         <span class="tabular-nums whitespace-nowrap text-right" style={{ color: "var(--ink)" }}>
-          <span class="font-medium">{usedPct()}%</span>{" "}
-          <span style={{ color: "var(--muted)" }}>· {resetText()}</span>
+          <span class="font-medium">{usedPct()}%</span>
+          {props.window.resets_in_secs !== null && (
+            <span style={{ color: "var(--muted)" }}> · {resetText()}</span>
+          )}
         </span>
       </div>
 

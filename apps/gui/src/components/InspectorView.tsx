@@ -1,4 +1,4 @@
-import { createEffect, createSignal, For, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
 import type {
   DashboardSnapshot,
   ProviderId,
@@ -60,10 +60,14 @@ function pathOrOriginLabel(provider: ProviderSnapshot): string {
   return "not detected";
 }
 
-function webConnectorSubtitle(siteLabel: string, state: WebConnectorState): string {
+function webConnectorSubtitle(
+  siteLabel: string,
+  state: WebConnectorState,
+  cliActive = false,
+): string {
   switch (state.kind) {
     case "disconnected":
-      return siteLabel;
+      return cliActive ? `${siteLabel} · CLI active` : siteLabel;
     case "signing_in":
       return `${siteLabel} · signing in…`;
     case "connected":
@@ -112,7 +116,7 @@ export function InspectorView(props: InspectorViewProps) {
 
   createEffect(() => {
     if ((props.focusSetupNonce ?? 0) > 0 && showSetupSection() && setupSectionRef) {
-      setupSectionRef.scrollIntoView?.({ block: "nearest" });
+      setupSectionRef.scrollIntoView?.({ block: "start" });
       props.onSetupFocused?.();
     }
   });
@@ -120,6 +124,26 @@ export function InspectorView(props: InspectorViewProps) {
   const claudeHook = () => props.setupStatus?.claude_hook;
   const cliLink = () => props.setupStatus?.cli_link;
   const showSetupSection = () => Boolean(props.setupStatus);
+  const visibleProviders = createMemo(() =>
+    props.snapshot.providers.filter((p) => p.state.status !== "unconfigured"),
+  );
+  const diagnosticProviders = createMemo(() =>
+    props.snapshot.providers.filter(
+      (p) => p.detected_path !== null || p.state.status === "unconfigured",
+    ),
+  );
+  const activeLocalProviders = createMemo(
+    () =>
+      new Set(
+        props.snapshot.providers
+          .filter(
+            (p) =>
+              p.state.status === "active" &&
+              (p.source_health === "live_local" || p.source_health === "snapshot_cache"),
+          )
+          .map((p) => p.id),
+      ),
+  );
 
   const handleInstallUpdate = async (): Promise<void> => {
     if (isInstalling()) {
@@ -145,7 +169,7 @@ export function InspectorView(props: InspectorViewProps) {
   return (
     <div class="flex min-h-0 flex-1 flex-col gap-3">
       <div class="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto pr-0.5">
-        <For each={props.snapshot.providers}>
+        <For each={visibleProviders()}>
           {(provider) => (
             <section
               aria-label={`${provider.display_name} details`}
@@ -179,48 +203,71 @@ export function InspectorView(props: InspectorViewProps) {
                     </span>
                   </Show>
                 </div>
-                <span
-                  class="max-w-[165px] truncate font-mono text-[11px]"
-                  style={{ color: "var(--muted)" }}
+                <Show
+                  when={
+                    provider.source_health === "web_session"
+                      ? "web session"
+                      : provider.source_health === "browser_extension"
+                        ? "extension"
+                        : null
+                  }
                 >
-                  {pathOrOriginLabel(provider)}
-                </span>
+                  {(origin) => (
+                    <span
+                      class="max-w-[165px] truncate font-mono text-[11px]"
+                      style={{ color: "var(--muted)" }}
+                    >
+                      {origin()}
+                    </span>
+                  )}
+                </Show>
               </div>
 
-              {provider.state.status === "active" && (
-                <>
-                  <div class="flex flex-col">
-                    <For each={provider.state.windows}>
-                      {(win) => <BulletBar providerName={provider.display_name} window={win} />}
-                    </For>
-                  </div>
-                  <div class="mt-0.5 flex items-center justify-between gap-2 text-[11px]">
-                    <Sparkline
-                      samples={provider.state.sparkline}
-                      label={`${provider.display_name} burn trend`}
-                    />
-                    <Show when={provider.state.top_attribution}>
-                      {(attr) => (
-                        <span
-                          class="tabular-nums truncate text-right"
-                          style={{ color: "var(--muted)" }}
-                        >
-                          {attr().top_project} · {attr().top_model}
-                          {attr().cache_hit_ratio !== null
-                            ? ` · ${Math.round((attr().cache_hit_ratio ?? 0) * 100)}% cache`
-                            : ""}
-                        </span>
-                      )}
-                    </Show>
-                  </div>
-                </>
-              )}
-
-              {provider.state.status === "unconfigured" && (
-                <p class="text-xs" style={{ color: "var(--muted)" }}>
-                  {provider.state.hint}
-                </p>
-              )}
+              <Show when={provider.state.status === "active" ? provider.state : null}>
+                {(active) => {
+                  const hasTrend = createMemo(() => active().sparkline.some((v) => v > 0));
+                  return (
+                    <>
+                      <div class="flex flex-col">
+                        <For each={active().windows}>
+                          {(win) => <BulletBar providerName={provider.display_name} window={win} />}
+                        </For>
+                      </div>
+                      <Show when={hasTrend() || active().top_attribution !== null}>
+                        <div class="mt-0.5 flex items-center justify-between gap-2 text-[11px]">
+                          <Show when={hasTrend()}>
+                            <Sparkline
+                              samples={active().sparkline}
+                              label={`${provider.display_name} burn trend`}
+                            />
+                          </Show>
+                          <Show when={active().top_attribution}>
+                            {(attr) => {
+                              const summary = () =>
+                                `${attr().top_project} · ${attr().top_model}${
+                                  attr().cache_hit_ratio !== null
+                                    ? ` · ${Math.round((attr().cache_hit_ratio ?? 0) * 100)}% cache`
+                                    : ""
+                                }`;
+                              return (
+                                <span
+                                  title={summary()}
+                                  class={`tabular-nums min-w-0 flex-1 truncate ${
+                                    hasTrend() ? "text-right" : "text-left"
+                                  }`}
+                                  style={{ color: "var(--muted)" }}
+                                >
+                                  {summary()}
+                                </span>
+                              );
+                            }}
+                          </Show>
+                        </div>
+                      </Show>
+                    </>
+                  );
+                }}
+              </Show>
 
               {provider.state.status === "degraded" && (
                 <p class="text-xs" style={{ color: "var(--warn)" }}>
@@ -237,127 +284,249 @@ export function InspectorView(props: InspectorViewProps) {
               setupSectionRef = el;
             }}
             aria-label="Setup & Preferences"
-            class="flex flex-col gap-2 border-t pt-3"
+            class={`flex flex-col gap-2 ${visibleProviders().length > 0 ? "border-t pt-3" : ""}`}
             style={{ "border-color": "var(--rule)" }}
           >
             <h2 class="text-[12px] font-semibold tracking-tight" style={{ color: "var(--ink)" }}>
               Setup & Preferences
             </h2>
 
-            <Show when={props.setupStatus?.launch_at_login_supported}>
-              <div class="flex items-center justify-between gap-2 text-xs">
-                <span style={{ color: "var(--muted)" }}>Launch at login</span>
-                <button
-                  type="button"
-                  role="switch"
-                  aria-label="Launch at login"
-                  aria-checked={props.setupStatus?.launch_at_login ?? false}
-                  disabled={props.setupBusy || !props.onToggleLaunchAtLogin}
-                  onClick={() => props.onToggleLaunchAtLogin?.()}
-                  class="min-h-6 shrink-0 cursor-pointer rounded border px-2 py-0.5 text-[11px] font-medium disabled:cursor-default disabled:opacity-60"
-                  style={{
-                    "border-color": "var(--rule)",
-                    color: "var(--ink)",
-                    "background-color": "var(--surface-subtle)",
+            <Show when={(props.setupStatus?.web_connectors.length ?? 0) > 0}>
+              <div class="flex flex-col gap-1.5">
+                <p class="text-[11px] font-medium" style={{ color: "var(--ink)" }}>
+                  Web accounts (isolated sign-in)
+                </p>
+                <For each={props.setupStatus?.web_connectors ?? []}>
+                  {(connector) => {
+                    const subtitle = () =>
+                      webConnectorSubtitle(
+                        connector.site_label,
+                        connector.state,
+                        activeLocalProviders().has(connector.provider),
+                      );
+                    return (
+                      <div class="flex items-center justify-between gap-2 text-xs">
+                        <div class="min-w-0">
+                          <span style={{ color: "var(--ink)" }}>{connector.display_name}</span>
+                          <p
+                            title={subtitle()}
+                            class="text-[10px] break-words [overflow-wrap:anywhere]"
+                            style={{
+                              color:
+                                connector.state.kind === "needs_attention"
+                                  ? "var(--warn)"
+                                  : "var(--muted)",
+                            }}
+                          >
+                            {subtitle()}
+                          </p>
+                        </div>
+                        <div class="flex shrink-0 items-center gap-1">
+                          {connector.state.kind === "disconnected" && (
+                            <button
+                              type="button"
+                              aria-label={`Sign in to ${connector.display_name}`}
+                              disabled={props.setupBusy || !props.onConnectWebProvider}
+                              onClick={() => props.onConnectWebProvider?.(connector.provider)}
+                              class="min-h-6 cursor-pointer rounded border px-2 py-0.5 text-[11px] font-medium disabled:cursor-default disabled:opacity-60"
+                              style={{
+                                "border-color": "var(--rule)",
+                                color: "var(--ink)",
+                                "background-color": "var(--surface-subtle)",
+                              }}
+                            >
+                              Sign in
+                            </button>
+                          )}
+                          {connector.state.kind === "signing_in" && (
+                            <>
+                              <button
+                                type="button"
+                                aria-label={`Focus ${connector.display_name} sign-in`}
+                                disabled={props.setupBusy || !props.onConnectWebProvider}
+                                onClick={() => props.onConnectWebProvider?.(connector.provider)}
+                                class="min-h-6 cursor-pointer rounded border px-2 py-0.5 text-[11px] font-medium disabled:cursor-default disabled:opacity-60"
+                                style={{
+                                  "border-color": "var(--rule)",
+                                  color: "var(--ink)",
+                                  "background-color": "var(--surface-subtle)",
+                                }}
+                              >
+                                Focus
+                              </button>
+                              <button
+                                type="button"
+                                aria-label={`Disconnect ${connector.display_name}`}
+                                disabled={props.setupBusy || !props.onDisconnectWebProvider}
+                                onClick={() => props.onDisconnectWebProvider?.(connector.provider)}
+                                class="min-h-6 cursor-pointer rounded border px-2 py-0.5 text-[11px] font-medium disabled:cursor-default disabled:opacity-60"
+                                style={{
+                                  "border-color": "var(--rule)",
+                                  color: "var(--muted)",
+                                  "background-color": "var(--surface)",
+                                }}
+                              >
+                                Disconnect
+                              </button>
+                            </>
+                          )}
+                          {connector.state.kind === "connected" && (
+                            <>
+                              <button
+                                type="button"
+                                aria-label={`Sync ${connector.display_name}`}
+                                disabled={
+                                  props.setupBusy ||
+                                  connector.syncing ||
+                                  !props.onRefreshWebProvider
+                                }
+                                onClick={() => props.onRefreshWebProvider?.(connector.provider)}
+                                class="min-h-6 cursor-pointer rounded border px-2 py-0.5 text-[11px] font-medium disabled:cursor-default disabled:opacity-60"
+                                style={{
+                                  "border-color": "var(--rule)",
+                                  color: "var(--ink)",
+                                  "background-color": "var(--surface-subtle)",
+                                }}
+                              >
+                                Sync
+                              </button>
+                              <button
+                                type="button"
+                                aria-label={`Disconnect ${connector.display_name}`}
+                                disabled={props.setupBusy || !props.onDisconnectWebProvider}
+                                onClick={() => props.onDisconnectWebProvider?.(connector.provider)}
+                                class="min-h-6 cursor-pointer rounded border px-2 py-0.5 text-[11px] font-medium disabled:cursor-default disabled:opacity-60"
+                                style={{
+                                  "border-color": "var(--rule)",
+                                  color: "var(--muted)",
+                                  "background-color": "var(--surface)",
+                                }}
+                              >
+                                Disconnect
+                              </button>
+                            </>
+                          )}
+                          {connector.state.kind === "needs_attention" && (
+                            <>
+                              <button
+                                type="button"
+                                aria-label={`Reconnect ${connector.display_name}`}
+                                disabled={props.setupBusy || !props.onConnectWebProvider}
+                                onClick={() => props.onConnectWebProvider?.(connector.provider)}
+                                class="min-h-6 cursor-pointer rounded border px-2 py-0.5 text-[11px] font-medium disabled:cursor-default disabled:opacity-60"
+                                style={{
+                                  "border-color": "var(--warn)",
+                                  color: "var(--warn)",
+                                  "background-color": "var(--surface-subtle)",
+                                }}
+                              >
+                                Reconnect
+                              </button>
+                              <button
+                                type="button"
+                                aria-label={`Disconnect ${connector.display_name}`}
+                                disabled={props.setupBusy || !props.onDisconnectWebProvider}
+                                onClick={() => props.onDisconnectWebProvider?.(connector.provider)}
+                                class="min-h-6 cursor-pointer rounded border px-2 py-0.5 text-[11px] font-medium disabled:cursor-default disabled:opacity-60"
+                                style={{
+                                  "border-color": "var(--rule)",
+                                  color: "var(--muted)",
+                                  "background-color": "var(--surface)",
+                                }}
+                              >
+                                Disconnect
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    );
                   }}
-                >
-                  {props.setupStatus?.launch_at_login ? "On" : "Off"}
-                </button>
+                </For>
               </div>
             </Show>
 
-            <div class="flex items-center justify-between gap-2 text-xs">
-              <div class="min-w-0">
-                <span style={{ color: "var(--muted)" }}>Claude Code hook</span>
-                <Show when={claudeHook()?.kind === "conflict"}>
-                  <p class="truncate text-[10px]" style={{ color: "var(--warn)" }}>
-                    {(() => {
-                      const hook = claudeHook();
-                      return hook?.kind === "conflict" ? `Existing: ${hook.existing_command}` : "";
-                    })()}
-                  </p>
-                </Show>
-                <Show when={claudeHook()?.kind === "error"}>
-                  <p class="truncate text-[10px]" style={{ color: "var(--warn)" }}>
-                    {(() => {
-                      const hook = claudeHook();
-                      return hook?.kind === "error" ? hook.reason : "";
-                    })()}
-                  </p>
-                </Show>
-              </div>
-              <Show
-                when={claudeHook()?.kind !== "configured"}
-                fallback={
-                  <span class="shrink-0 text-[11px]" style={{ color: "var(--muted)" }}>
-                    Connected
-                  </span>
-                }
-              >
-                <Show
-                  when={claudeHook()?.kind === "conflict"}
-                  fallback={
-                    <button
-                      type="button"
-                      disabled={props.setupBusy || !props.onConnectClaude}
-                      onClick={() => props.onConnectClaude?.(false)}
-                      class="min-h-6 shrink-0 cursor-pointer rounded border px-2 py-0.5 text-[11px] font-medium disabled:cursor-default disabled:opacity-60"
-                      style={{
-                        "border-color": "var(--rule)",
-                        color: "var(--ink)",
-                        "background-color": "var(--surface-subtle)",
-                      }}
-                    >
-                      {props.setupBusy ? "Working…" : "Connect Claude Code"}
-                    </button>
-                  }
-                >
-                  <button
-                    type="button"
-                    disabled={props.setupBusy || !props.onConnectClaude}
-                    onClick={() => props.onConnectClaude?.(true)}
-                    class="min-h-6 shrink-0 cursor-pointer rounded border px-2 py-0.5 text-[11px] font-medium disabled:cursor-default disabled:opacity-60"
-                    style={{
-                      "border-color": "var(--warn)",
-                      color: "var(--warn)",
-                      "background-color": "var(--surface-subtle)",
-                    }}
-                  >
-                    {props.setupBusy ? "Working…" : "Replace hook"}
-                  </button>
-                </Show>
-              </Show>
-            </div>
-
-            <Show when={cliLink()?.kind !== undefined && cliLink()?.kind !== "not_applicable"}>
+            <div
+              class={`flex flex-col gap-2 ${
+                (props.setupStatus?.web_connectors.length ?? 0) > 0 ? "border-t pt-2" : ""
+              }`}
+              style={{ "border-color": "var(--rule)" }}
+            >
               <div class="flex items-center justify-between gap-2 text-xs">
                 <div class="min-w-0">
-                  <span style={{ color: "var(--muted)" }}>pace CLI</span>
-                  <p class="truncate font-mono text-[10px]" style={{ color: "var(--muted)" }}>
-                    {(() => {
-                      const link = cliLink();
-                      if (link?.kind === "installed") {
-                        return link.path;
-                      }
-                      if (link?.kind === "installable") {
-                        return link.target_path;
-                      }
-                      return "";
-                    })()}
-                  </p>
+                  <span style={{ color: "var(--muted)" }}>Claude Code hook</span>
+                  <Show when={claudeHook()?.kind === "conflict"}>
+                    <p class="truncate text-[10px]" style={{ color: "var(--warn)" }}>
+                      {(() => {
+                        const hook = claudeHook();
+                        return hook?.kind === "conflict"
+                          ? `Existing: ${hook.existing_command}`
+                          : "";
+                      })()}
+                    </p>
+                  </Show>
+                  <Show when={claudeHook()?.kind === "error"}>
+                    <p class="truncate text-[10px]" style={{ color: "var(--warn)" }}>
+                      {(() => {
+                        const hook = claudeHook();
+                        return hook?.kind === "error" ? hook.reason : "";
+                      })()}
+                    </p>
+                  </Show>
                 </div>
                 <Show
-                  when={cliLink()?.kind === "installable"}
+                  when={claudeHook()?.kind !== "configured"}
                   fallback={
                     <span class="shrink-0 text-[11px]" style={{ color: "var(--muted)" }}>
-                      Installed
+                      Connected
                     </span>
                   }
                 >
+                  <Show
+                    when={claudeHook()?.kind === "conflict"}
+                    fallback={
+                      <button
+                        type="button"
+                        disabled={props.setupBusy || !props.onConnectClaude}
+                        onClick={() => props.onConnectClaude?.(false)}
+                        class="min-h-6 shrink-0 cursor-pointer rounded border px-2 py-0.5 text-[11px] font-medium disabled:cursor-default disabled:opacity-60"
+                        style={{
+                          "border-color": "var(--rule)",
+                          color: "var(--ink)",
+                          "background-color": "var(--surface-subtle)",
+                        }}
+                      >
+                        {props.setupBusy ? "Working…" : "Connect Claude Code"}
+                      </button>
+                    }
+                  >
+                    <button
+                      type="button"
+                      disabled={props.setupBusy || !props.onConnectClaude}
+                      onClick={() => props.onConnectClaude?.(true)}
+                      class="min-h-6 shrink-0 cursor-pointer rounded border px-2 py-0.5 text-[11px] font-medium disabled:cursor-default disabled:opacity-60"
+                      style={{
+                        "border-color": "var(--warn)",
+                        color: "var(--warn)",
+                        "background-color": "var(--surface-subtle)",
+                      }}
+                    >
+                      {props.setupBusy ? "Working…" : "Replace hook"}
+                    </button>
+                  </Show>
+                </Show>
+              </div>
+
+              <Show when={props.setupStatus?.launch_at_login_supported}>
+                <div class="flex items-center justify-between gap-2 text-xs">
+                  <span style={{ color: "var(--muted)" }}>Launch at login</span>
                   <button
                     type="button"
-                    disabled={props.setupBusy || !props.onInstallCli}
-                    onClick={() => props.onInstallCli?.()}
+                    role="switch"
+                    aria-label="Launch at login"
+                    aria-checked={props.setupStatus?.launch_at_login ?? false}
+                    disabled={props.setupBusy || !props.onToggleLaunchAtLogin}
+                    onClick={() => props.onToggleLaunchAtLogin?.()}
                     class="min-h-6 shrink-0 cursor-pointer rounded border px-2 py-0.5 text-[11px] font-medium disabled:cursor-default disabled:opacity-60"
                     style={{
                       "border-color": "var(--rule)",
@@ -365,159 +534,53 @@ export function InspectorView(props: InspectorViewProps) {
                       "background-color": "var(--surface-subtle)",
                     }}
                   >
-                    {props.setupBusy ? "Working…" : "Install pace CLI"}
+                    {props.setupStatus?.launch_at_login ? "On" : "Off"}
                   </button>
-                </Show>
-              </div>
-            </Show>
+                </div>
+              </Show>
 
-            <Show when={(props.setupStatus?.web_connectors.length ?? 0) > 0}>
-              <div
-                class="flex flex-col gap-1.5 border-t pt-2"
-                style={{ "border-color": "var(--rule)" }}
-              >
-                <p class="text-[11px] font-medium" style={{ color: "var(--ink)" }}>
-                  Web accounts (isolated sign-in)
-                </p>
-                <For each={props.setupStatus?.web_connectors ?? []}>
-                  {(connector) => (
-                    <div class="flex items-center justify-between gap-2 text-xs">
-                      <div class="min-w-0">
-                        <span style={{ color: "var(--ink)" }}>{connector.display_name}</span>
-                        <p
-                          title={webConnectorSubtitle(connector.site_label, connector.state)}
-                          class="text-[10px] break-words [overflow-wrap:anywhere]"
-                          style={{
-                            color:
-                              connector.state.kind === "needs_attention"
-                                ? "var(--warn)"
-                                : "var(--muted)",
-                          }}
-                        >
-                          {webConnectorSubtitle(connector.site_label, connector.state)}
-                        </p>
-                      </div>
-                      <div class="flex shrink-0 items-center gap-1">
-                        {connector.state.kind === "disconnected" && (
-                          <button
-                            type="button"
-                            aria-label={`Sign in to ${connector.display_name}`}
-                            disabled={props.setupBusy || !props.onConnectWebProvider}
-                            onClick={() => props.onConnectWebProvider?.(connector.provider)}
-                            class="min-h-6 cursor-pointer rounded border px-2 py-0.5 text-[11px] font-medium disabled:cursor-default disabled:opacity-60"
-                            style={{
-                              "border-color": "var(--rule)",
-                              color: "var(--ink)",
-                              "background-color": "var(--surface-subtle)",
-                            }}
-                          >
-                            Sign in
-                          </button>
-                        )}
-                        {connector.state.kind === "signing_in" && (
-                          <>
-                            <button
-                              type="button"
-                              aria-label={`Focus ${connector.display_name} sign-in`}
-                              disabled={props.setupBusy || !props.onConnectWebProvider}
-                              onClick={() => props.onConnectWebProvider?.(connector.provider)}
-                              class="min-h-6 cursor-pointer rounded border px-2 py-0.5 text-[11px] font-medium disabled:cursor-default disabled:opacity-60"
-                              style={{
-                                "border-color": "var(--rule)",
-                                color: "var(--ink)",
-                                "background-color": "var(--surface-subtle)",
-                              }}
-                            >
-                              Focus
-                            </button>
-                            <button
-                              type="button"
-                              aria-label={`Disconnect ${connector.display_name}`}
-                              disabled={props.setupBusy || !props.onDisconnectWebProvider}
-                              onClick={() => props.onDisconnectWebProvider?.(connector.provider)}
-                              class="min-h-6 cursor-pointer rounded border px-2 py-0.5 text-[11px] font-medium disabled:cursor-default disabled:opacity-60"
-                              style={{
-                                "border-color": "var(--rule)",
-                                color: "var(--muted)",
-                                "background-color": "var(--surface)",
-                              }}
-                            >
-                              Disconnect
-                            </button>
-                          </>
-                        )}
-                        {connector.state.kind === "connected" && (
-                          <>
-                            <button
-                              type="button"
-                              aria-label={`Sync ${connector.display_name}`}
-                              disabled={
-                                props.setupBusy || connector.syncing || !props.onRefreshWebProvider
-                              }
-                              onClick={() => props.onRefreshWebProvider?.(connector.provider)}
-                              class="min-h-6 cursor-pointer rounded border px-2 py-0.5 text-[11px] font-medium disabled:cursor-default disabled:opacity-60"
-                              style={{
-                                "border-color": "var(--rule)",
-                                color: "var(--ink)",
-                                "background-color": "var(--surface-subtle)",
-                              }}
-                            >
-                              Sync
-                            </button>
-                            <button
-                              type="button"
-                              aria-label={`Disconnect ${connector.display_name}`}
-                              disabled={props.setupBusy || !props.onDisconnectWebProvider}
-                              onClick={() => props.onDisconnectWebProvider?.(connector.provider)}
-                              class="min-h-6 cursor-pointer rounded border px-2 py-0.5 text-[11px] font-medium disabled:cursor-default disabled:opacity-60"
-                              style={{
-                                "border-color": "var(--rule)",
-                                color: "var(--muted)",
-                                "background-color": "var(--surface)",
-                              }}
-                            >
-                              Disconnect
-                            </button>
-                          </>
-                        )}
-                        {connector.state.kind === "needs_attention" && (
-                          <>
-                            <button
-                              type="button"
-                              aria-label={`Reconnect ${connector.display_name}`}
-                              disabled={props.setupBusy || !props.onConnectWebProvider}
-                              onClick={() => props.onConnectWebProvider?.(connector.provider)}
-                              class="min-h-6 cursor-pointer rounded border px-2 py-0.5 text-[11px] font-medium disabled:cursor-default disabled:opacity-60"
-                              style={{
-                                "border-color": "var(--warn)",
-                                color: "var(--warn)",
-                                "background-color": "var(--surface-subtle)",
-                              }}
-                            >
-                              Reconnect
-                            </button>
-                            <button
-                              type="button"
-                              aria-label={`Disconnect ${connector.display_name}`}
-                              disabled={props.setupBusy || !props.onDisconnectWebProvider}
-                              onClick={() => props.onDisconnectWebProvider?.(connector.provider)}
-                              class="min-h-6 cursor-pointer rounded border px-2 py-0.5 text-[11px] font-medium disabled:cursor-default disabled:opacity-60"
-                              style={{
-                                "border-color": "var(--rule)",
-                                color: "var(--muted)",
-                                "background-color": "var(--surface)",
-                              }}
-                            >
-                              Disconnect
-                            </button>
-                          </>
-                        )}
-                      </div>
-                    </div>
-                  )}
-                </For>
-              </div>
-            </Show>
+              <Show when={cliLink()?.kind !== undefined && cliLink()?.kind !== "not_applicable"}>
+                <div class="flex items-center justify-between gap-2 text-xs">
+                  <div class="min-w-0">
+                    <span style={{ color: "var(--muted)" }}>pace CLI</span>
+                    <p class="truncate font-mono text-[10px]" style={{ color: "var(--muted)" }}>
+                      {(() => {
+                        const link = cliLink();
+                        if (link?.kind === "installed") {
+                          return link.path;
+                        }
+                        if (link?.kind === "installable") {
+                          return link.target_path;
+                        }
+                        return "";
+                      })()}
+                    </p>
+                  </div>
+                  <Show
+                    when={cliLink()?.kind === "installable"}
+                    fallback={
+                      <span class="shrink-0 text-[11px]" style={{ color: "var(--muted)" }}>
+                        Installed
+                      </span>
+                    }
+                  >
+                    <button
+                      type="button"
+                      disabled={props.setupBusy || !props.onInstallCli}
+                      onClick={() => props.onInstallCli?.()}
+                      class="min-h-6 shrink-0 cursor-pointer rounded border px-2 py-0.5 text-[11px] font-medium disabled:cursor-default disabled:opacity-60"
+                      style={{
+                        "border-color": "var(--rule)",
+                        color: "var(--ink)",
+                        "background-color": "var(--surface-subtle)",
+                      }}
+                    >
+                      {props.setupBusy ? "Working…" : "Install pace CLI"}
+                    </button>
+                  </Show>
+                </div>
+              </Show>
+            </div>
 
             <Show when={props.setupMessage}>
               {(msg) => (
@@ -532,6 +595,63 @@ export function InspectorView(props: InspectorViewProps) {
               )}
             </Show>
           </section>
+        </Show>
+
+        <Show when={diagnosticProviders().length > 0}>
+          <details
+            class={`text-[11px] ${
+              visibleProviders().length > 0 || showSetupSection() ? "border-t pt-2.5" : ""
+            }`}
+            style={{ "border-color": "var(--rule)", color: "var(--muted)" }}
+          >
+            <summary class="cursor-pointer font-medium select-none" style={{ color: "var(--ink)" }}>
+              CLI paths &amp; diagnostics
+            </summary>
+            <div class="mt-2 flex flex-col gap-2">
+              <For each={diagnosticProviders()}>
+                {(provider) => (
+                  <div class="flex flex-col gap-0.5">
+                    <div class="flex items-baseline justify-between gap-2">
+                      <span class="font-medium" style={{ color: "var(--ink)" }}>
+                        {provider.display_name}
+                      </span>
+                      <Show when={pathOrOriginLabel(provider)}>
+                        {(origin) => (
+                          <span
+                            title={origin()}
+                            class="max-w-[180px] truncate font-mono text-[10px]"
+                          >
+                            {origin()}
+                          </span>
+                        )}
+                      </Show>
+                    </div>
+                    {provider.state.status === "unconfigured" && (
+                      <p class="text-[11px] leading-snug break-words [overflow-wrap:anywhere]">
+                        <For each={provider.state.hint.split(/(`[^`]+`)/g)}>
+                          {(part) =>
+                            part.startsWith("`") && part.endsWith("`") && part.length > 2 ? (
+                              <code
+                                class="rounded px-1 py-0.5 font-mono text-[10px]"
+                                style={{
+                                  "background-color": "var(--surface-subtle)",
+                                  color: "var(--ink)",
+                                }}
+                              >
+                                {part.slice(1, -1)}
+                              </code>
+                            ) : (
+                              part
+                            )
+                          }
+                        </For>
+                      </p>
+                    )}
+                  </div>
+                )}
+              </For>
+            </div>
+          </details>
         </Show>
       </div>
 

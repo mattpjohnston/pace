@@ -382,8 +382,10 @@ export function App() {
                         : "var(--muted)",
                 }}
               >
-                {bottleneck().provider_short} {bottleneck().used_percent}% ·{" "}
-                {formatDurationOpt(bottleneck().resets_in_secs)}
+                {bottleneck().provider_short} {bottleneck().used_percent}%
+                {bottleneck().resets_in_secs !== null
+                  ? ` · ${formatDurationOpt(bottleneck().resets_in_secs)}`
+                  : ""}
               </span>
             )}
           </Show>
@@ -487,6 +489,10 @@ export function App() {
                 onInstallCli={handleInstallCli}
                 onConnectWebProvider={handleConnectWebProvider}
                 onOpenInspector={() => setMode("inspector")}
+                onOpenSetup={() => {
+                  setMode("inspector");
+                  setFocusSetupNonce((n) => n + 1);
+                }}
               />
             </Show>
           )}
