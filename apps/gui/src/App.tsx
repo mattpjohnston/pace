@@ -1,4 +1,4 @@
-import { createSignal, onCleanup, onMount, Show } from "solid-js";
+import { createEffect, createSignal, onCleanup, onMount, Show } from "solid-js";
 import { createStore, reconcile } from "solid-js/store";
 import type {
   DashboardSnapshot,
@@ -8,6 +8,7 @@ import type {
   WebConnectorStatus,
 } from "./generated";
 import {
+  type ProbeStateSnapshot,
   type UpdateInstallState,
   type UpdateNotice,
   connectClaudeCode,
@@ -15,6 +16,7 @@ import {
   consumePendingOpenSetup,
   disconnectWebProvider,
   fetchDashboardSnapshot,
+  fetchProbeInFlight,
   fetchSetupStatus,
   fetchUpdateInstallState,
   fetchUpdateNotice,
@@ -22,8 +24,10 @@ import {
   installMacosCli,
   isTauriRuntime,
   refreshWebProvider,
+  resizePopoverWindow,
   setLaunchAtLogin,
   subscribeOpenSetup,
+  subscribeProbeState,
   subscribeSetupUpdated,
   subscribeSnapshotUpdates,
   subscribeUpdateInstallState,
@@ -34,6 +38,8 @@ import { InspectorView } from "./components/InspectorView";
 import { PopoverView } from "./components/PopoverView";
 
 type ViewMode = "popover" | "inspector";
+
+const POPOVER_MAX_HEIGHT = 520;
 
 function webConnectorStateChanged(
   prev: readonly WebConnectorStatus[] | undefined,
@@ -79,10 +85,60 @@ export function App() {
   const [setupBusy, setSetupBusy] = createSignal(false);
   const [setupMessage, setSetupMessage] = createSignal<string | null>(null);
   const [focusSetupNonce, setFocusSetupNonce] = createSignal(0);
+  const [activeRequests, setActiveRequests] = createSignal(0);
+  const [backendProbing, setBackendProbing] = createSignal(false);
   const [nowUnix, setNowUnix] = createSignal<number>(Math.floor(Date.now() / 1000));
+  const refreshing = () => activeRequests() > 0 || backendProbing();
 
   let setupRequestSeq = 0;
   let pendingSetupRefresh = false;
+  let livePushGeneration = 0;
+  let shellRef: HTMLDivElement | undefined;
+  let resizeRaf: number | undefined;
+  let lastRequestedHeight = 0;
+  let disposed = false;
+
+  const measureDesiredHeight = (shell: HTMLElement): number => {
+    const shellRect = shell.getBoundingClientRect();
+    let extraOverflow = Math.max(0, shell.scrollHeight - shell.clientHeight);
+    for (const scroller of shell.querySelectorAll<HTMLElement>(".overflow-y-auto")) {
+      extraOverflow += Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+    }
+    return Math.min(POPOVER_MAX_HEIGHT, Math.ceil(shellRect.height + extraOverflow));
+  };
+
+  const scheduleResize = () => {
+    if (disposed || !isTauriRuntime() || !shellRef) {
+      return;
+    }
+    if (resizeRaf !== undefined) {
+      window.cancelAnimationFrame(resizeRaf);
+    }
+    resizeRaf = window.requestAnimationFrame(() => {
+      resizeRaf = undefined;
+      if (disposed || !shellRef) {
+        return;
+      }
+      const nextHeight = measureDesiredHeight(shellRef);
+      if (nextHeight <= 0 || Math.abs(nextHeight - lastRequestedHeight) < 2) {
+        return;
+      }
+      lastRequestedHeight = nextHeight;
+      void resizePopoverWindow(nextHeight);
+    });
+  };
+
+  createEffect(() => {
+    void store.snapshot;
+    void mode();
+    void setupStatus();
+    void setupMessage();
+    void errorMsg();
+    void updateNotice();
+    void updateInstallState();
+    void refreshing();
+    scheduleResize();
+  });
 
   const applySnapshot = (next: DashboardSnapshot, force = false) => {
     if (
@@ -122,12 +178,22 @@ export function App() {
   };
 
   const refreshSnapshotOnly = async (force = false) => {
+    const seenPushGen = livePushGeneration;
+    setActiveRequests((n) => n + 1);
     try {
       const next = await fetchDashboardSnapshot(force);
+      if (!force && livePushGeneration > seenPushGen) {
+        return;
+      }
       applySnapshot(next, force);
     } catch (err) {
+      if (!force && livePushGeneration > seenPushGen) {
+        return;
+      }
       const msg = err instanceof Error ? err.message : String(err);
       setErrorMsg(msg);
+    } finally {
+      setActiveRequests((n) => Math.max(0, n - 1));
     }
   };
 
@@ -197,8 +263,7 @@ export function App() {
   };
 
   onMount(() => {
-    let disposed = false;
-    void refresh(false, false);
+    disposed = false;
     void fetchUpdateNotice()
       .then((notice) => {
         if (!disposed) {
@@ -218,20 +283,33 @@ export function App() {
     let unlistenInstallState: (() => void) | undefined;
     let unlistenOpenSetup: (() => void) | undefined;
     let unlistenSetupUpdated: (() => void) | undefined;
+    let unlistenProbeState: (() => void) | undefined;
+    let maxProbeSeq = -1;
+    const applyProbeState = (state: ProbeStateSnapshot) => {
+      if (disposed || state.seq <= maxProbeSeq) {
+        return;
+      }
+      maxProbeSeq = state.seq;
+      setBackendProbing(state.probing);
+    };
+    // Subscribe to live snapshot pushes before running the initial fetch so fast updates aren't missed.
     void subscribeSnapshotUpdates((next) => {
       if (disposed) return;
+      livePushGeneration += 1;
       applySnapshot(next, false);
     })
       .then((fn) => {
         if (disposed) {
           fn();
-        } else {
-          unlisten = fn;
+          return;
         }
+        unlisten = fn;
+        void refresh(false, false);
       })
       .catch((err) => {
         if (!disposed) {
           setErrorMsg(err instanceof Error ? err.message : String(err));
+          void refresh(false, false);
         }
       });
 
@@ -302,7 +380,25 @@ export function App() {
       })
       .catch(() => {});
 
+    // Register event listener before querying current state and ignore stale sequence numbers.
+    void subscribeProbeState(applyProbeState)
+      .then((fn) => {
+        if (disposed) {
+          fn();
+          return;
+        }
+        unlistenProbeState = fn;
+        return fetchProbeInFlight().then(applyProbeState);
+      })
+      .catch(() => {
+        void fetchProbeInFlight()
+          .then(applyProbeState)
+          .catch(() => {});
+      });
+
     const onFocus = () => {
+      lastRequestedHeight = 0;
+      scheduleResize();
       void refresh(false, true);
     };
     const freshnessInterval = window.setInterval(() => {
@@ -333,10 +429,38 @@ export function App() {
       }
     };
 
+    let resizeObserver: ResizeObserver | undefined;
+    let mutationObserver: MutationObserver | undefined;
+    if (isTauriRuntime() && shellRef) {
+      if (typeof ResizeObserver !== "undefined") {
+        resizeObserver = new ResizeObserver(() => {
+          scheduleResize();
+        });
+        resizeObserver.observe(shellRef);
+      }
+      if (typeof MutationObserver !== "undefined") {
+        mutationObserver = new MutationObserver(() => {
+          scheduleResize();
+        });
+        mutationObserver.observe(shellRef, {
+          childList: true,
+          subtree: true,
+          attributes: true,
+          attributeFilter: ["open", "class"],
+        });
+      }
+      scheduleResize();
+    }
+
     window.addEventListener("focus", onFocus);
     window.addEventListener("keydown", onKeyDown);
     onCleanup(() => {
       disposed = true;
+      resizeObserver?.disconnect();
+      mutationObserver?.disconnect();
+      if (resizeRaf !== undefined) {
+        window.cancelAnimationFrame(resizeRaf);
+      }
       window.clearInterval(freshnessInterval);
       window.removeEventListener("focus", onFocus);
       window.removeEventListener("keydown", onKeyDown);
@@ -355,16 +479,26 @@ export function App() {
       if (unlistenSetupUpdated) {
         unlistenSetupUpdated();
       }
+      if (unlistenProbeState) {
+        unlistenProbeState();
+      }
     });
   });
 
   return (
     <div
-      class="mx-auto flex h-screen max-h-[460px] min-h-[260px] w-full max-w-[376px] flex-col overflow-hidden p-3.5 text-sm"
+      ref={(el) => {
+        shellRef = el;
+      }}
+      class={`mx-auto flex w-full max-w-[376px] flex-col overflow-hidden p-3 text-sm ${
+        isTauriRuntime()
+          ? "h-auto max-h-[min(100vh,520px)]"
+          : "h-screen max-h-[460px] min-h-[260px]"
+      }`}
       style={{ "background-color": "var(--surface)", color: "var(--ink)" }}
     >
       <header
-        class="flex shrink-0 items-center justify-between gap-2 border-b pb-2.5"
+        class="flex shrink-0 items-center justify-between gap-2 border-b pb-2"
         style={{ "border-color": "var(--rule)" }}
       >
         <div class="flex min-w-0 items-baseline gap-2">
@@ -404,14 +538,14 @@ export function App() {
             onClick={() => void refresh(true, false)}
             aria-label="Refresh quota telemetry"
             class="min-h-6 min-w-6 cursor-pointer rounded px-1.5 text-xs transition-colors"
-            style={{ color: "var(--muted)" }}
+            style={{ color: refreshing() ? "var(--ink)" : "var(--muted)" }}
           >
-            ↻
+            <span class={refreshing() ? "inline-block animate-spin" : "inline-block"}>↻</span>
           </button>
         </div>
       </header>
 
-      <main class="mt-3 flex min-h-0 flex-1 flex-col">
+      <main class="mt-2 flex min-h-0 flex-1 flex-col">
         <Show when={errorMsg()}>
           {(err) => (
             <div
@@ -481,6 +615,7 @@ export function App() {
             >
               <PopoverView
                 snapshot={data()}
+                refreshing={refreshing()}
                 setupStatus={setupStatus()}
                 setupBusy={setupBusy()}
                 setupMessage={setupMessage()}

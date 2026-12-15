@@ -1,6 +1,8 @@
 use pace_core::{Clock, CommandError, CommandOutput, CommandRunner, FileSystem, FsError};
+use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::env;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -12,6 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const MAX_CMD_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
 const PIPE_CHUNK_BYTES: usize = 8 * 1024;
 const PIPE_DRAIN_GRACE: Duration = Duration::from_millis(250);
+const CLEANUP_HELPER_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Wall-clock boundary backed by `std::time::SystemTime`.
 #[derive(Debug, Default, Clone, Copy)]
@@ -251,7 +254,32 @@ impl FileSystem for RealFileSystem {
     }
 }
 
-fn terminate_child(child: &mut Child) {
+fn wait_for_cleanup_helper(mut child: Child, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    if matches!(child.try_wait(), Ok(None)) {
+                        // Never block the probe thread waiting on a stalled process; reap off-thread.
+                        let _ =
+                            thread::Builder::new()
+                                .name("pace-reap".to_owned())
+                                .spawn(move || {
+                                    let _ = child.wait();
+                                });
+                    }
+                    return;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+}
+
+fn terminate_child(mut child: Child) {
     #[cfg(unix)]
     {
         let pgid = format!("-{}", child.id());
@@ -260,15 +288,31 @@ fn terminate_child(child: &mut Child) {
         } else {
             "kill"
         };
-        let _ = Command::new(kill_bin)
+        if let Ok(helper) = Command::new(kill_bin)
             .args(["-s", "KILL", "--", &pgid])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status();
+            .spawn()
+        {
+            wait_for_cleanup_helper(helper, CLEANUP_HELPER_TIMEOUT);
+        }
+    }
+    #[cfg(windows)]
+    {
+        let pid = child.id().to_string();
+        if let Ok(helper) = Command::new("taskkill")
+            .args(["/PID", &pid, "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            wait_for_cleanup_helper(helper, CLEANUP_HELPER_TIMEOUT);
+        }
     }
     let _ = child.kill();
-    let _ = child.wait();
+    wait_for_cleanup_helper(child, Duration::from_millis(250));
 }
 
 fn spawn_pipe_reader<R: Read + Send + 'static>(pipe: Option<R>) -> mpsc::Receiver<Vec<u8>> {
@@ -313,19 +357,148 @@ fn drain_pipe_chunks(rx: &mpsc::Receiver<Vec<u8>>, deadline: Instant) -> Vec<u8>
     out
 }
 
-/// Real OS subprocess runner enforcing a strict wall-clock deadline per CLI call.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct RealCommandRunner;
+#[cfg(unix)]
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
 
-impl CommandRunner for RealCommandRunner {
-    fn run(
-        &self,
-        program: &str,
-        args: &[&str],
-        timeout_ms: u64,
-    ) -> Result<CommandOutput, CommandError> {
-        let mut cmd = Command::new(program);
+    fs::metadata(path).is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111) != 0)
+}
+
+#[cfg(not(unix))]
+fn is_executable_file(path: &Path) -> bool {
+    path.is_file()
+}
+
+fn push_unique_dir(dirs: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>, candidate: PathBuf) {
+    if !candidate.as_os_str().is_empty() && seen.insert(candidate.clone()) {
+        dirs.push(candidate);
+    }
+}
+
+/// Builds a `PATH` value appending common user and package-manager bin directories.
+#[must_use]
+pub fn augmented_search_path(
+    existing_path: Option<&OsStr>,
+    home: Option<&str>,
+    os: &str,
+) -> OsString {
+    let mut dirs = Vec::new();
+    let mut seen = HashSet::new();
+
+    if let Some(raw) = existing_path {
+        for dir in env::split_paths(raw) {
+            push_unique_dir(&mut dirs, &mut seen, dir);
+        }
+    }
+
+    if os != "windows" {
+        for fixed in [
+            "/opt/homebrew/bin",
+            "/opt/homebrew/sbin",
+            "/usr/local/bin",
+            "/home/linuxbrew/.linuxbrew/bin",
+        ] {
+            push_unique_dir(&mut dirs, &mut seen, PathBuf::from(fixed));
+        }
+    }
+
+    if let Some(home_dir) = home.map(str::trim).filter(|s| !s.is_empty()) {
+        let home_path = Path::new(home_dir);
+        let rels: &[&str] = if os == "windows" {
+            &[".local/bin", ".cargo/bin", ".bun/bin"]
+        } else {
+            &[
+                ".local/bin",
+                ".cargo/bin",
+                ".bun/bin",
+                ".antigravity/bin",
+                ".grok/bin",
+                ".opencode/bin",
+            ]
+        };
+        for rel in rels {
+            push_unique_dir(&mut dirs, &mut seen, home_path.join(rel));
+        }
+    }
+
+    env::join_paths(&dirs)
+        .unwrap_or_else(|_| existing_path.map_or_else(OsString::new, OsStr::to_os_string))
+}
+
+fn push_unique_candidate(
+    candidates: &mut Vec<OsString>,
+    seen: &mut HashSet<OsString>,
+    path: PathBuf,
+) {
+    let os = path.into_os_string();
+    if seen.insert(os.clone()) {
+        candidates.push(os);
+    }
+}
+
+/// Resolves all deduplicated executable candidates across `PATH` and common bin directories.
+#[must_use]
+pub fn resolve_program_candidates(
+    program: &str,
+    existing_path: Option<&OsStr>,
+    home: Option<&str>,
+    os: &str,
+) -> Vec<OsString> {
+    if program.contains('/') || program.contains('\\') {
+        return vec![OsString::from(program)];
+    }
+
+    let search = augmented_search_path(existing_path, home, os);
+    let has_ext = Path::new(program).extension().is_some();
+    let mut candidates = Vec::new();
+    let mut seen = HashSet::new();
+    for dir in env::split_paths(&search) {
+        let direct = dir.join(program);
+        if is_executable_file(&direct) {
+            push_unique_candidate(&mut candidates, &mut seen, direct);
+        }
+        if os == "windows" && !has_ext {
+            for ext in ["exe", "cmd", "bat"] {
+                let candidate = dir.join(format!("{program}.{ext}"));
+                if is_executable_file(&candidate) {
+                    push_unique_candidate(&mut candidates, &mut seen, candidate);
+                }
+            }
+        }
+    }
+
+    if candidates.is_empty() {
+        candidates.push(OsString::from(program));
+    }
+    candidates
+}
+
+/// Resolves a CLI program name across `PATH` and standard user/Homebrew bin directories.
+#[must_use]
+pub fn resolve_program_path(
+    program: &str,
+    path_var: Option<&OsStr>,
+    home: Option<&str>,
+    os: &str,
+) -> PathBuf {
+    resolve_program_candidates(program, path_var, home, os)
+        .into_iter()
+        .next()
+        .map_or_else(|| PathBuf::from(program), PathBuf::from)
+}
+
+fn spawn_first_working_candidate(
+    program: &str,
+    args: &[&str],
+    candidates: &[OsString],
+    search_path: &OsStr,
+) -> Result<Child, CommandError> {
+    let mut permission_err: Option<std::io::Error> = None;
+
+    for executable in candidates {
+        let mut cmd = Command::new(executable);
         cmd.args(args)
+            .env("PATH", search_path)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -335,16 +508,51 @@ impl CommandRunner for RealCommandRunner {
             cmd.process_group(0);
         }
 
-        let mut child = cmd.spawn().map_err(|err| {
-            if err.kind() == ErrorKind::NotFound {
-                CommandError::NotFound(program.to_owned())
-            } else {
-                CommandError::ExecutionFailed {
-                    program: program.to_owned(),
-                    reason: err.kind().to_string(),
+        match cmd.spawn() {
+            Ok(child) => return Ok(child),
+            Err(err) => match err.kind() {
+                ErrorKind::NotFound => {}
+                ErrorKind::PermissionDenied => {
+                    if permission_err.is_none() {
+                        permission_err = Some(err);
+                    }
                 }
-            }
-        })?;
+                _ => {
+                    return Err(CommandError::ExecutionFailed {
+                        program: program.to_owned(),
+                        reason: err.kind().to_string(),
+                    });
+                }
+            },
+        }
+    }
+
+    permission_err.map_or_else(
+        || Err(CommandError::NotFound(program.to_owned())),
+        |err| {
+            Err(CommandError::ExecutionFailed {
+                program: program.to_owned(),
+                reason: err.kind().to_string(),
+            })
+        },
+    )
+}
+
+/// Real OS subprocess runner enforcing a strict wall-clock deadline per CLI call.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RealCommandRunner;
+
+impl RealCommandRunner {
+    fn run_with_env(
+        program: &str,
+        args: &[&str],
+        timeout_ms: u64,
+        path_var: Option<&OsStr>,
+        home: Option<&str>,
+    ) -> Result<CommandOutput, CommandError> {
+        let search_path = augmented_search_path(path_var, home, env::consts::OS);
+        let candidates = resolve_program_candidates(program, path_var, home, env::consts::OS);
+        let mut child = spawn_first_working_candidate(program, args, &candidates, &search_path)?;
 
         let out_rx = spawn_pipe_reader(child.stdout.take());
         let err_rx = spawn_pipe_reader(child.stderr.take());
@@ -355,7 +563,7 @@ impl CommandRunner for RealCommandRunner {
                 Ok(Some(status)) => break Ok(status),
                 Ok(None) => {
                     if Instant::now() >= deadline {
-                        terminate_child(&mut child);
+                        terminate_child(child);
                         break Err(CommandError::TimedOut {
                             program: program.to_owned(),
                             timeout_ms,
@@ -364,7 +572,7 @@ impl CommandRunner for RealCommandRunner {
                     thread::sleep(Duration::from_millis(15));
                 }
                 Err(err) => {
-                    terminate_child(&mut child);
+                    terminate_child(child);
                     break Err(CommandError::ExecutionFailed {
                         program: program.to_owned(),
                         reason: err.kind().to_string(),
@@ -383,6 +591,27 @@ impl CommandRunner for RealCommandRunner {
             stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
             stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
         })
+    }
+}
+
+impl CommandRunner for RealCommandRunner {
+    fn run(
+        &self,
+        program: &str,
+        args: &[&str],
+        timeout_ms: u64,
+    ) -> Result<CommandOutput, CommandError> {
+        let path_var = env::var_os("PATH");
+        let home = env::var("HOME")
+            .ok()
+            .or_else(|| env::var("USERPROFILE").ok());
+        Self::run_with_env(
+            program,
+            args,
+            timeout_ms,
+            path_var.as_deref(),
+            home.as_deref(),
+        )
     }
 }
 
@@ -467,6 +696,92 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
         }
         assert!(reaped, "grandchild pid {pid} survived process-group kill");
+        Ok(())
+    }
+
+    #[test]
+    fn augmented_path_and_resolve_program_find_user_bin_outside_minimal_path()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::{augmented_search_path, resolve_program_path};
+        use std::ffi::OsStr;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::TempDir::new()?;
+        let home_str = tmp.path().to_str().ok_or("non-utf8 temp home")?;
+        let local_bin = tmp.path().join(".local").join("bin");
+        std::fs::create_dir_all(&local_bin)?;
+        let exe_path = local_bin.join("agy-test-cli");
+        std::fs::write(&exe_path, b"#!/bin/sh\necho ok\n")?;
+        std::fs::set_permissions(&exe_path, std::fs::Permissions::from_mode(0o755))?;
+
+        let augmented =
+            augmented_search_path(Some(OsStr::new("/usr/bin:/bin")), Some(home_str), "macos");
+        let dirs: Vec<std::path::PathBuf> = std::env::split_paths(&augmented).collect();
+        assert!(dirs.contains(&std::path::PathBuf::from("/opt/homebrew/bin")));
+        assert!(dirs.contains(&local_bin));
+
+        let resolved = resolve_program_path(
+            "agy-test-cli",
+            Some(OsStr::new("/usr/bin:/bin")),
+            Some(home_str),
+            "macos",
+        );
+        assert_eq!(resolved, exe_path);
+        Ok(())
+    }
+
+    #[test]
+    fn wait_for_cleanup_helper_bounds_stalled_process() -> Result<(), Box<dyn std::error::Error>> {
+        use super::wait_for_cleanup_helper;
+        use std::process::{Command, Stdio};
+
+        let helper = Command::new("sh")
+            .args(["-c", "sleep 30"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+
+        let start = Instant::now();
+        wait_for_cleanup_helper(helper, Duration::from_millis(100));
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "stalled helper waited {elapsed:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn real_command_runner_falls_through_permission_denied_candidate()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::TempDir::new()?;
+        let bad_dir = tmp.path().join("bad-bin");
+        let good_dir = tmp.path().join("good-bin");
+        std::fs::create_dir_all(&bad_dir)?;
+        std::fs::create_dir_all(&good_dir)?;
+
+        let denied_exe = bad_dir.join("pace-fallback-test");
+        std::fs::write(&denied_exe, b"#!/bin/sh\necho bad\n")?;
+        // Sets other-execute only so is_executable_file passes while owner execve gets EACCES.
+        std::fs::set_permissions(&denied_exe, std::fs::Permissions::from_mode(0o001))?;
+
+        let good_exe = good_dir.join("pace-fallback-test");
+        std::fs::write(&good_exe, b"#!/bin/sh\nprintf ok\n")?;
+        std::fs::set_permissions(&good_exe, std::fs::Permissions::from_mode(0o755))?;
+
+        let joined_path = std::env::join_paths([&bad_dir, &good_dir])?;
+        let out = RealCommandRunner::run_with_env(
+            "pace-fallback-test",
+            &[],
+            2_000,
+            Some(joined_path.as_os_str()),
+            None,
+        )?;
+        assert_eq!(out.exit_code, 0);
+        assert_eq!(out.stdout, "ok");
         Ok(())
     }
 }

@@ -11,7 +11,9 @@ use pace_providers::setup::{
     CLAUDE_STATUSLINE_COMMAND, ClaudeHookInstallResult, configure_claude_statusline_at,
 };
 use pace_providers::update::{UPDATE_CHECK_TTL_SECS, check_latest_release_cached};
-use pace_providers::{RealFileSystem, SystemClock, probe_fixture_dir, probe_local_system_cached};
+use pace_providers::{
+    RealFileSystem, SystemClock, probe_fixture_dir, probe_local_instant, probe_local_system_cached,
+};
 use std::fs;
 use std::io::{IsTerminal, Read, Write as _};
 use std::path::{Path, PathBuf};
@@ -383,7 +385,6 @@ fn init_tracing(verbose: bool) {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    init_tracing(cli.verbose);
 
     let cmd = cli.command.unwrap_or_else(|| {
         if std::io::stdout().is_terminal() && std::io::stdin().is_terminal() {
@@ -401,9 +402,20 @@ fn main() -> ExitCode {
         }
     });
 
+    // Never emit tracing logs to stderr while the alternate-screen TUI owns the terminal.
+    if !matches!(cmd, Command::Tui { .. }) {
+        init_tracing(cli.verbose);
+    }
+
     match cmd {
         Command::Tui { fixture_dir, now } => {
-            let res = pace_tui::run_tui(move || load_snapshot(fixture_dir.as_deref(), now, true));
+            let initial = fixture_dir
+                .as_deref()
+                .map_or_else(probe_local_instant, |dir| probe_fixture_dir(dir, now));
+            let auto_refresh = fixture_dir.is_none();
+            let res = pace_tui::run_tui_with_initial(initial, auto_refresh, move || {
+                load_snapshot(fixture_dir.as_deref(), now, true)
+            });
             if let Err(err) = res {
                 eprintln!("pace tui error: {err}");
                 return ExitCode::FAILURE;

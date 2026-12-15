@@ -10,7 +10,7 @@ use pace_core::{
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
-const OPENCODE_TIMEOUT_MS: u64 = 2_500;
+const OPENCODE_TIMEOUT_MS: u64 = 10_000;
 
 #[derive(Debug, Deserialize)]
 struct OpenCodeAllowanceFile {
@@ -330,7 +330,6 @@ pub fn probe_with_cache(
         None
     };
 
-    let now_secs = clock.now_unix_secs();
     let stats_info = cmd
         .run(
             "opencode",
@@ -340,6 +339,7 @@ pub fn probe_with_cache(
         .ok()
         .filter(|out| out.exit_code == 0)
         .and_then(|out| parse_stats_attribution(&out.stdout));
+    let now_secs = clock.now_unix_secs();
 
     let attribution = stats_info.as_ref().map(|(attr, _)| attr.clone());
 

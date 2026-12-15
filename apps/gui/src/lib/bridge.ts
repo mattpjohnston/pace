@@ -345,6 +345,35 @@ export async function hidePopoverWindow(): Promise<void> {
   }
 }
 
+export async function resizePopoverWindow(height: number): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke("resize_popover", { height });
+  }
+}
+
+export interface ProbeStateSnapshot {
+  probing: boolean;
+  seq: number;
+}
+
+export async function fetchProbeInFlight(): Promise<ProbeStateSnapshot> {
+  if (isTauriRuntime()) {
+    return invoke<ProbeStateSnapshot>("is_probe_in_flight");
+  }
+  return { probing: false, seq: 0 };
+}
+
+export async function subscribeProbeState(
+  onProbing: (state: ProbeStateSnapshot) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  return listen<ProbeStateSnapshot>("pace://probe-state", (event) => {
+    onProbing(event.payload);
+  });
+}
+
 export async function subscribeSnapshotUpdates(
   onSnapshot: (snapshot: DashboardSnapshot) => void,
 ): Promise<UnlistenFn> {

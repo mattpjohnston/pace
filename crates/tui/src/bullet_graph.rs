@@ -77,9 +77,16 @@ impl Widget for BulletGraph {
             if let Some(cell) = buf.cell_mut((x, y)) {
                 if tick_col == Some(offset) {
                     cell.set_symbol("│");
-                    let tick_style = Style::default()
-                        .fg(Color::Reset)
-                        .add_modifier(Modifier::BOLD);
+                    let tick_style = if offset < fill_cols {
+                        Style::default()
+                            .fg(Color::Black)
+                            .bg(active_color)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default()
+                            .fg(Color::Reset)
+                            .add_modifier(Modifier::BOLD)
+                    };
                     cell.set_style(tick_style);
                 } else if offset < fill_cols {
                     cell.set_symbol("█");

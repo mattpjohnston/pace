@@ -291,7 +291,7 @@ describe("App progressive disclosure", () => {
       expect(pushInstallState).toBeDefined();
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "Inspector" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Inspector" }));
     fireEvent.click(await screen.findByRole("button", { name: "Install & Restart" }));
 
     await waitFor(() => {
@@ -402,7 +402,7 @@ describe("App progressive disclosure", () => {
       expect(pushInstallState).toBeDefined();
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "Inspector" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Inspector" }));
     await screen.findByRole("button", { name: "Install & Restart" });
 
     // Stale backend error hides immediately when retry click enters pending state.
@@ -1270,5 +1270,134 @@ describe("App progressive disclosure", () => {
     const connectBtn = screen.getByRole("button", { name: "Connect" });
     fireEvent.click(connectBtn);
     expect(onOpenSetup).toHaveBeenCalledTimes(1);
+  });
+
+  test("keeps refresh spinner active across overlapping requests and backend probing", async () => {
+    let resolveManual!: (snap: typeof bridge.PREVIEW_SNAPSHOT) => void;
+    const manualPromise = new Promise<typeof bridge.PREVIEW_SNAPSHOT>((resolve) => {
+      resolveManual = resolve;
+    });
+
+    vi.spyOn(bridge, "fetchDashboardSnapshot")
+      .mockResolvedValueOnce(bridge.PREVIEW_SNAPSHOT)
+      .mockReturnValueOnce(manualPromise)
+      .mockResolvedValueOnce(bridge.PREVIEW_SNAPSHOT);
+    vi.spyOn(bridge, "fetchProbeInFlight").mockResolvedValue({ probing: false, seq: 0 });
+
+    let pushProbing: ((state: bridge.ProbeStateSnapshot) => void) | undefined;
+    vi.spyOn(bridge, "subscribeProbeState").mockImplementation(async (handler) => {
+      pushProbing = handler;
+      return () => {};
+    });
+
+    render(() => <App />);
+    await screen.findByRole("button", { name: "Inspector" });
+    const refreshBtn = await screen.findByRole("button", { name: "Refresh quota telemetry" });
+    const spinner = () => refreshBtn.querySelector("span");
+    await waitFor(() => {
+      expect(spinner()?.className).not.toContain("animate-spin");
+    });
+
+    // Start slow forced refresh, then trigger fast focus refresh that settles early.
+    fireEvent.click(refreshBtn);
+    expect(spinner()?.className).toContain("animate-spin");
+    fireEvent.focus(window);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(spinner()?.className).toContain("animate-spin");
+
+    // Spinner stops only after the slow forced refresh completes.
+    resolveManual(bridge.PREVIEW_SNAPSHOT);
+    await waitFor(() => {
+      expect(spinner()?.className).not.toContain("animate-spin");
+    });
+
+    // Backend live probe event keeps spinner synced independently of active IPC calls.
+    pushProbing?.({ probing: true, seq: 1 });
+    expect(spinner()?.className).toContain("animate-spin");
+    pushProbing?.({ probing: false, seq: 2 });
+    expect(spinner()?.className).not.toContain("animate-spin");
+  });
+
+  test("ignores stale is_probe_in_flight responses after a newer probe-state event", async () => {
+    let resolveInitialProbe!: (state: bridge.ProbeStateSnapshot) => void;
+    const initialProbePromise = new Promise<bridge.ProbeStateSnapshot>((resolve) => {
+      resolveInitialProbe = resolve;
+    });
+
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(bridge.PREVIEW_SNAPSHOT);
+    vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue(bridge.PREVIEW_SETUP_STATUS);
+    vi.spyOn(bridge, "fetchProbeInFlight").mockReturnValueOnce(initialProbePromise);
+
+    let pushProbing: ((state: bridge.ProbeStateSnapshot) => void) | undefined;
+    vi.spyOn(bridge, "subscribeProbeState").mockImplementation(async (handler) => {
+      pushProbing = handler;
+      return () => {};
+    });
+
+    render(() => <App />);
+    const refreshBtn = await screen.findByRole("button", { name: "Refresh quota telemetry" });
+    const spinner = () => refreshBtn.querySelector("span");
+
+    await waitFor(() => {
+      expect(pushProbing).toBeDefined();
+    });
+
+    // Finish event (seq=2) lands before the in-flight query resolves with stale seq=1.
+    pushProbing?.({ probing: false, seq: 2 });
+    expect(spinner()?.className).not.toContain("animate-spin");
+
+    resolveInitialProbe({ probing: true, seq: 1 });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(spinner()?.className).not.toContain("animate-spin");
+  });
+
+  test("registers snapshot listener before initial fetch and keeps same-second live push over seed reply", async () => {
+    const eventsOrder: string[] = [];
+    let resolveInitialFetch!: (snap: typeof bridge.PREVIEW_SNAPSHOT) => void;
+    const initialFetchPromise = new Promise<typeof bridge.PREVIEW_SNAPSHOT>((resolve) => {
+      resolveInitialFetch = resolve;
+    });
+
+    const seedSnapshot = {
+      ...bridge.PREVIEW_SNAPSHOT,
+      active_count: 0,
+      degraded_count: 0,
+      bottleneck: null,
+      providers: bridge.PREVIEW_SNAPSHOT.providers.map((p) => ({
+        ...p,
+        source_health: "detected_no_api" as const,
+        state: { status: "unconfigured" as const, hint: "Checking local telemetry…" },
+      })),
+    };
+
+    let pushSnapshot: ((next: typeof bridge.PREVIEW_SNAPSHOT) => void) | undefined;
+    vi.spyOn(bridge, "subscribeSnapshotUpdates").mockImplementation(async (handler) => {
+      eventsOrder.push("subscribe");
+      pushSnapshot = handler;
+      return () => {};
+    });
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockImplementation(() => {
+      eventsOrder.push("fetch");
+      return initialFetchPromise;
+    });
+    vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue(bridge.PREVIEW_SETUP_STATUS);
+
+    render(() => <App />);
+    await waitFor(() => {
+      expect(eventsOrder).toEqual(["subscribe", "fetch"]);
+    });
+
+    // Live probe finishes and emits in the same second before initial fetch resolves.
+    pushSnapshot?.(bridge.PREVIEW_SNAPSHOT);
+    expect(await screen.findByText("Claude Pro")).toBeTruthy();
+
+    resolveInitialFetch(seedSnapshot);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(screen.getByText("Claude Pro")).toBeTruthy();
+    expect(screen.queryByText("Get started")).toBeNull();
   });
 });

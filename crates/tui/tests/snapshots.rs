@@ -144,6 +144,7 @@ fn compact_hud_snapshot_matches_golden_layout() -> Result<(), Box<dyn Error>> {
         mode: UiMode::CompactHud,
         selected: 0,
         scroll_offset: 0,
+        refreshing: false,
     };
     let backend = TestBackend::new(92, 18);
     let mut terminal = Terminal::new(backend)?;
@@ -159,6 +160,7 @@ fn inspector_snapshot_matches_golden_layout() -> Result<(), Box<dyn Error>> {
         mode: UiMode::Inspector,
         selected: 0,
         scroll_offset: 0,
+        refreshing: false,
     };
     let backend = TestBackend::new(98, 24);
     let mut terminal = Terminal::new(backend)?;
@@ -174,6 +176,7 @@ fn short_terminal_scroll_reaches_last_provider_and_final_row() -> Result<(), Box
         mode: UiMode::Inspector,
         selected: 0,
         scroll_offset: 0,
+        refreshing: false,
     };
     // Wrap backwards from index 0 to the final provider (`Grok Ultra`).
     state.select_prev(snapshot.providers.len());
@@ -201,6 +204,7 @@ fn compact_hud_scroll_clamps_without_accumulating_offset_debt() -> Result<(), Bo
         mode: UiMode::CompactHud,
         selected: 0,
         scroll_offset: 0,
+        refreshing: false,
     };
     let backend = TestBackend::new(92, 12);
     let mut terminal = Terminal::new(backend)?;
@@ -215,5 +219,107 @@ fn compact_hud_scroll_clamps_without_accumulating_offset_debt() -> Result<(), Bo
     state.select_prev(snapshot.providers.len());
     terminal.draw(|frame| render_dashboard(frame, &snapshot, &mut state))?;
     assert_eq!(state.scroll_offset, clamped_bottom - 1);
+    Ok(())
+}
+
+#[test]
+fn idle_windows_and_refreshing_header_omit_placeholder_noise() -> Result<(), Box<dyn Error>> {
+    let idle_win = make_quota_window(
+        WindowKind::Rolling5h,
+        None,
+        ratio(0.0),
+        None,
+        WindowDuration::ROLLING_5H,
+        None,
+        None,
+        None,
+    );
+    let codex = ProviderSnapshot {
+        id: ProviderId::ChatGptPlus,
+        display_name: label("ChatGPT Plus"),
+        short_code: label("Codex"),
+        source_health: SourceHealth::LiveLocal,
+        detected_path: Some("/home/demo/.codex".to_owned()),
+        state: ProviderState::Active {
+            plan_label: label("ChatGPT Plus"),
+            windows: vec![idle_win],
+            sparkline: vec![0, 0, 0],
+            top_attribution: Some(AttributionSummary {
+                top_project: label("pace"),
+                top_model: label("gpt-5"),
+                cache_hit_ratio: None,
+            }),
+        },
+    };
+    let snap = build_dashboard(1_765_000_000, vec![codex]);
+
+    let mut state = TuiState {
+        mode: UiMode::CompactHud,
+        selected: 0,
+        scroll_offset: 0,
+        refreshing: true,
+    };
+    let mut hud_term = Terminal::new(TestBackend::new(92, 12))?;
+    hud_term.draw(|frame| render_dashboard(frame, &snap, &mut state))?;
+    let hud_text = buffer_to_string(&hud_term);
+    assert!(
+        hud_text.contains("syncing…"),
+        "missing syncing indicator:\n{hud_text}"
+    );
+    assert!(
+        hud_text.contains("idle"),
+        "missing idle verdict:\n{hud_text}"
+    );
+    assert!(
+        !hud_text.contains("pace ?"),
+        "unexpected `pace ?`:\n{hud_text}"
+    );
+    assert!(
+        !hud_text.contains("resets —"),
+        "unexpected `resets —`:\n{hud_text}"
+    );
+    assert!(!hud_text.contains("· —"), "unexpected `· —`:\n{hud_text}");
+
+    state.mode = UiMode::Inspector;
+    let mut insp_term = Terminal::new(TestBackend::new(92, 12))?;
+    insp_term.draw(|frame| render_dashboard(frame, &snap, &mut state))?;
+    let insp_text = buffer_to_string(&insp_term);
+    assert!(
+        insp_text.contains("pace · gpt-5"),
+        "expected attribution:\n{insp_text}"
+    );
+    assert!(
+        !insp_text.contains("trend"),
+        "flat sparkline should be hidden:\n{insp_text}"
+    );
+
+    for flat_series in [vec![27, 27, 27], vec![27]] {
+        let mut flat_snap = snap.clone();
+        if let ProviderState::Active { sparkline, .. } = &mut flat_snap.providers[0].state {
+            *sparkline = flat_series;
+        }
+        let mut flat_term = Terminal::new(TestBackend::new(92, 12))?;
+        flat_term.draw(|frame| render_dashboard(frame, &flat_snap, &mut state))?;
+        let flat_text = buffer_to_string(&flat_term);
+        assert!(
+            flat_text.contains("pace · gpt-5"),
+            "expected attribution on flat/single positive sparkline:\n{flat_text}"
+        );
+        assert!(
+            !flat_text.contains("trend"),
+            "positive flat/single sparkline should be hidden:\n{flat_text}"
+        );
+    }
+
+    let probing_snap = build_dashboard(1_765_000_000, Vec::new());
+    state.mode = UiMode::CompactHud;
+    state.refreshing = true;
+    let mut probe_term = Terminal::new(TestBackend::new(92, 12))?;
+    probe_term.draw(|frame| render_dashboard(frame, &probing_snap, &mut state))?;
+    let probe_text = buffer_to_string(&probe_term);
+    assert!(
+        probe_text.contains("Probing local AI providers…"),
+        "expected probing state while refreshing:\n{probe_text}"
+    );
     Ok(())
 }

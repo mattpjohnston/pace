@@ -9,7 +9,7 @@ use pace_core::{
 };
 use serde::Deserialize;
 
-const AGY_TIMEOUT_MS: u64 = 3_000;
+const AGY_TIMEOUT_MS: u64 = 10_000;
 
 #[derive(Debug, Deserialize)]
 struct AgyUsageResponse {
@@ -268,11 +268,11 @@ pub fn probe_with_cache(
     let gemini_dir = join_path(home, &[".gemini"]);
     let exists = fs.is_dir(&gemini_dir);
     let detected_path = exists.then(|| gemini_dir.clone());
-    let now_secs = clock.now_unix_secs();
     let mut cli_err: Option<String> = None;
 
     match cmd.run("agy", &["usage", "--json"], AGY_TIMEOUT_MS) {
         Ok(out) if out.exit_code == 0 => {
+            let now_secs = clock.now_unix_secs();
             match parse_agy_usage_json(&out.stdout, detected_path.clone(), now_secs) {
                 Ok(Some(snapshot)) => return snapshot,
                 Ok(None) => {
@@ -313,7 +313,12 @@ pub fn probe_with_cache(
                         let observed_at = parsed
                             .observed_at_unix
                             .or_else(|| fs.mtime_unix_secs(&local_cache_path).ok());
-                        build_gemini_cache_snapshot(detected_path, parsed, observed_at, now_secs)
+                        build_gemini_cache_snapshot(
+                            detected_path,
+                            parsed,
+                            observed_at,
+                            clock.now_unix_secs(),
+                        )
                     }
                     Err(err) => make_degraded(
                         ProviderId::GoogleUltra,

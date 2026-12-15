@@ -170,12 +170,25 @@ test("long plan labels and unbreakable degraded reasons stay within 376px", asyn
         ],
       };
 
+      const resizeHeights: number[] = [];
+      Object.defineProperty(window, "__PACE_RESIZES__", {
+        value: resizeHeights,
+        configurable: true,
+      });
+
       const tauriInternals = {
         transformCallback: () => 0,
-        invoke: async (cmd: string) => {
+        invoke: async (cmd: string, args?: { height?: number }) => {
           switch (cmd) {
             case "get_dashboard_snapshot":
               return snapshot;
+            case "is_probe_in_flight":
+              return { probing: false, seq: 0 };
+            case "resize_popover":
+              if (typeof args?.height === "number") {
+                resizeHeights.push(args.height);
+              }
+              return null;
             case "get_setup_status":
               return setupStatus;
             case "get_update_notice":
@@ -216,8 +229,18 @@ test("long plan labels and unbreakable degraded reasons stay within 376px", asyn
   expect(popoverOverflow.doc).toBeLessThanOrEqual(376);
   expect(popoverOverflow.overflows).toBe(false);
 
-  await page.getByRole("button", { name: "Inspector" }).click();
+  const popoverInspectorBtn = page.getByRole("button", { name: "Inspector" });
+  const popoverFooterBox = await popoverInspectorBtn.boundingBox();
+  expect(popoverFooterBox).not.toBeNull();
+  expect((popoverFooterBox?.y ?? 0) + (popoverFooterBox?.height ?? 0)).toBeLessThanOrEqual(460);
+
+  await popoverInspectorBtn.click();
   await expect(page.getByText(`▲ Degraded: ${longDegradedUrl}`)).toBeVisible();
+
+  const compactBtn = page.getByRole("button", { name: "Compact HUD" });
+  const inspectorFooterBox = await compactBtn.boundingBox();
+  expect(inspectorFooterBox).not.toBeNull();
+  expect((inspectorFooterBox?.y ?? 0) + (inspectorFooterBox?.height ?? 0)).toBeLessThanOrEqual(460);
 
   const inspectorOverflow = await page.evaluate(() => {
     const els = Array.from(
@@ -226,8 +249,268 @@ test("long plan labels and unbreakable degraded reasons stay within 376px", asyn
     return {
       doc: document.documentElement.scrollWidth,
       overflows: els.some((el) => el.scrollWidth > el.clientWidth),
+      resizes: (window as unknown as { __PACE_RESIZES__?: number[] }).__PACE_RESIZES__ ?? [],
     };
   });
   expect(inspectorOverflow.doc).toBeLessThanOrEqual(376);
   expect(inspectorOverflow.overflows).toBe(false);
+  expect(inspectorOverflow.resizes.length).toBeGreaterThan(0);
+  for (const h of inspectorOverflow.resizes) {
+    expect(h).toBeGreaterThan(0);
+    expect(h).toBeLessThanOrEqual(520);
+  }
+});
+
+test("shrunken loading popover grows back to fit populated cards and inspector", async ({
+  page,
+}) => {
+  const resizeLog: number[] = [];
+  await page.exposeFunction("__paceTestResize", async (height: number) => {
+    const clamped = Math.max(220, Math.min(520, Math.round(height)));
+    resizeLog.push(clamped);
+    await page.setViewportSize({ width: 376, height: clamped });
+  });
+
+  await page.addInitScript(() => {
+    const callbacks = new Map<number, (event: unknown) => void>();
+    const listeners = new Map<string, number[]>();
+    let nextCbId = 0;
+    let resolveInitialSnapshot: ((snap: unknown) => void) | undefined;
+
+    const setupStatus = {
+      launch_at_login: false,
+      launch_at_login_supported: true,
+      claude_hook: { kind: "missing" },
+      cli_link: { kind: "not_applicable" },
+      web_connectors: [],
+    };
+
+    Object.defineProperty(window, "__PACE_EMIT__", {
+      value: (eventName: string, payload: unknown) => {
+        for (const id of listeners.get(eventName) ?? []) {
+          callbacks.get(id)?.({ event: eventName, id, payload });
+        }
+      },
+      configurable: true,
+    });
+
+    Object.defineProperty(window, "__PACE_RESOLVE_INITIAL__", {
+      value: (snapshot: unknown) => {
+        resolveInitialSnapshot?.(snapshot);
+      },
+      configurable: true,
+    });
+
+    Object.defineProperty(window, "__TAURI_INTERNALS__", {
+      value: {
+        transformCallback: (fn: (event: unknown) => void) => {
+          const id = ++nextCbId;
+          callbacks.set(id, fn);
+          return id;
+        },
+        invoke: async (
+          cmd: string,
+          args?: { height?: number; event?: string; handler?: number },
+        ) => {
+          switch (cmd) {
+            case "get_dashboard_snapshot":
+              return new Promise((resolve) => {
+                resolveInitialSnapshot = resolve;
+              });
+            case "is_probe_in_flight":
+              return { probing: true, seq: 1 };
+            case "resize_popover":
+              if (typeof args?.height === "number") {
+                await (
+                  window as unknown as {
+                    __paceTestResize?: (h: number) => Promise<void>;
+                  }
+                ).__paceTestResize?.(args.height);
+              }
+              return null;
+            case "get_setup_status":
+              return setupStatus;
+            case "get_update_notice":
+              return null;
+            case "get_update_install_state":
+              return { installing: false, message: null };
+            case "take_pending_open_setup":
+              return false;
+            case "plugin:event|listen":
+              if (typeof args?.event === "string" && typeof args?.handler === "number") {
+                const list = listeners.get(args.event) ?? [];
+                list.push(args.handler);
+                listeners.set(args.event, list);
+                return args.handler;
+              }
+              return 0;
+            default:
+              return null;
+          }
+        },
+      },
+      configurable: true,
+    });
+  });
+
+  await page.goto("/");
+  await expect(page.getByText("Loading telemetry…")).toBeVisible();
+  await expect.poll(() => page.viewportSize()?.height ?? 999).toBe(220);
+
+  await page.evaluate(() => {
+    const emit = (window as unknown as { __PACE_EMIT__?: (e: string, p: unknown) => void })
+      .__PACE_EMIT__;
+    const resolveInitial = (
+      window as unknown as { __PACE_RESOLVE_INITIAL__?: (snap: unknown) => void }
+    ).__PACE_RESOLVE_INITIAL__;
+    const populated = {
+      schema_version: 1,
+      captured_at_unix_secs: 1_765_000_005,
+      total_providers: 5,
+      active_count: 3,
+      degraded_count: 1,
+      bottleneck: {
+        provider_id: "claude_pro",
+        provider_short: "3P",
+        pool_label: null,
+        window_kind: "rolling_5h",
+        used_percent: 42,
+        resets_in_secs: 7_200,
+        pace: { kind: "on_pace", headroom: 0.12 },
+      },
+      providers: [
+        {
+          id: "claude_pro",
+          display_name: "Claude Pro",
+          short_code: "3P",
+          source_health: "live_local",
+          detected_path: "/Users/matt/.claude",
+          state: {
+            status: "active",
+            plan_label: "Claude Pro",
+            sparkline: [30, 36, 42],
+            top_attribution: {
+              top_project: "pace",
+              top_model: "claude-sonnet-4-6",
+              cache_hit_ratio: null,
+            },
+            windows: [
+              {
+                kind: "rolling_5h",
+                pool_label: null,
+                used: 0.42,
+                elapsed: 0.54,
+                window_secs: 18_000,
+                resets_in_secs: 7_200,
+                pace: { kind: "on_pace", headroom: 0.12 },
+                observed_at_unix_secs: 1_765_000_005,
+                cost_usd: null,
+                budget_usd: null,
+              },
+            ],
+          },
+        },
+        {
+          id: "google_ultra",
+          display_name: "Google Ultra",
+          short_code: "Gemini",
+          source_health: "live_local",
+          detected_path: "/Users/matt/.gemini",
+          state: {
+            status: "active",
+            plan_label: "Google AI Ultra",
+            sparkline: [12, 16, 18],
+            top_attribution: null,
+            windows: [
+              {
+                kind: "weekly_7d",
+                pool_label: null,
+                used: 0.18,
+                elapsed: 0.3,
+                window_secs: 604_800,
+                resets_in_secs: 423_360,
+                pace: { kind: "on_pace", headroom: 0.12 },
+                observed_at_unix_secs: 1_765_000_005,
+                cost_usd: null,
+                budget_usd: null,
+              },
+            ],
+          },
+        },
+        {
+          id: "chatgpt_plus",
+          display_name: "ChatGPT Plus",
+          short_code: "Codex",
+          source_health: "live_local",
+          detected_path: "/Users/matt/.codex",
+          state: {
+            status: "active",
+            plan_label: "ChatGPT Plus",
+            sparkline: [20, 24, 29],
+            top_attribution: null,
+            windows: [
+              {
+                kind: "weekly_7d",
+                pool_label: null,
+                used: 0.29,
+                elapsed: 0.35,
+                window_secs: 604_800,
+                resets_in_secs: 393_120,
+                pace: { kind: "on_pace", headroom: 0.06 },
+                observed_at_unix_secs: 1_765_000_005,
+                cost_usd: null,
+                budget_usd: null,
+              },
+            ],
+          },
+        },
+        {
+          id: "grok_ultra",
+          display_name: "Grok Ultra",
+          short_code: "Grok",
+          source_health: "parse_error",
+          detected_path: "/Users/matt/.grok",
+          state: { status: "degraded", reason: "Run `grok login`" },
+        },
+        {
+          id: "opencode_go",
+          display_name: "OpenCode Go",
+          short_code: "OpenCode",
+          source_health: "missing",
+          detected_path: null,
+          state: { status: "unconfigured", hint: "Not detected" },
+        },
+      ],
+    };
+    resolveInitial?.(populated);
+    emit?.("pace://probe-state", { probing: false, seq: 2 });
+  });
+
+  await expect(page.getByText("Google AI Ultra")).toBeVisible();
+  await expect(page.getByText("ChatGPT Plus")).toBeVisible();
+  await expect.poll(() => page.viewportSize()?.height ?? 0).toBeGreaterThanOrEqual(340);
+  await expect.poll(() => page.viewportSize()?.height ?? 999).toBeLessThanOrEqual(520);
+  await expect
+    .poll(() =>
+      page.evaluate(() => {
+        const scroller = document.querySelector<HTMLElement>(".overflow-y-auto");
+        return scroller ? scroller.scrollHeight - scroller.clientHeight : -1;
+      }),
+    )
+    .toBeLessThanOrEqual(0);
+
+  const inspectorBtn = page.getByRole("button", { name: "Inspector" });
+  const inspectorBox = await inspectorBtn.boundingBox();
+  expect(inspectorBox).not.toBeNull();
+  expect((inspectorBox?.y ?? 0) + (inspectorBox?.height ?? 0)).toBeLessThanOrEqual(
+    page.viewportSize()?.height ?? 0,
+  );
+
+  await inspectorBtn.click();
+  await expect(page.getByRole("heading", { name: "Setup & Preferences", level: 2 })).toBeVisible();
+  await expect(page.getByText("pace · claude-sonnet-4-6")).toBeVisible();
+  await expect(page.getByText(/undefined/)).toHaveCount(0);
+  await expect.poll(() => page.viewportSize()?.height ?? 999).toBeLessThanOrEqual(520);
+  expect(resizeLog.some((h) => h === 220)).toBe(true);
+  expect(resizeLog.some((h) => h >= 340)).toBe(true);
 });

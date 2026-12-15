@@ -170,14 +170,14 @@ export function InspectorView(props: InspectorViewProps) {
   };
 
   return (
-    <div class="flex min-h-0 flex-1 flex-col gap-3">
-      <div class="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto pr-0.5">
+    <div class="flex min-h-0 flex-1 flex-col gap-2.5">
+      <div class="flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto py-1 pr-0.5">
         <For each={visibleProviders()}>
           {(provider) => (
             <section
               aria-label={`${provider.display_name} details`}
-              class="flex flex-col gap-1.5 border-b pb-3 last:border-b-0 last:pb-0"
-              style={{ "border-color": "var(--rule)" }}
+              class="flex flex-col gap-1.5 rounded-lg border px-2.5 py-2"
+              style={{ "border-color": "var(--rule)", "background-color": "var(--card)" }}
             >
               <div class="flex items-baseline justify-between gap-2">
                 <div class="flex min-w-0 items-baseline gap-1.5">
@@ -291,8 +291,8 @@ export function InspectorView(props: InspectorViewProps) {
             }}
             tabIndex={-1}
             aria-label="Setup & Preferences"
-            class={`flex flex-col gap-2 ${visibleProviders().length > 0 ? "border-t pt-3" : ""}`}
-            style={{ "border-color": "var(--rule)" }}
+            class="flex flex-col gap-2 rounded-lg border px-2.5 py-2.5"
+            style={{ "border-color": "var(--rule)", "background-color": "var(--card)" }}
           >
             <h2 class="text-[12px] font-semibold tracking-tight" style={{ color: "var(--ink)" }}>
               Setup & Preferences
@@ -606,10 +606,12 @@ export function InspectorView(props: InspectorViewProps) {
 
         <Show when={diagnosticProviders().length > 0}>
           <details
-            class={`text-[11px] ${
-              visibleProviders().length > 0 || showSetupSection() ? "border-t pt-2.5" : ""
-            }`}
-            style={{ "border-color": "var(--rule)", color: "var(--muted)" }}
+            class="rounded-lg border px-2.5 py-2 text-[11px]"
+            style={{
+              "border-color": "var(--rule)",
+              "background-color": "var(--surface-subtle)",
+              color: "var(--muted)",
+            }}
           >
             <summary class="cursor-pointer font-medium select-none" style={{ color: "var(--ink)" }}>
               CLI paths &amp; diagnostics

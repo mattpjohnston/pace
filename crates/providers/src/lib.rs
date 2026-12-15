@@ -11,8 +11,12 @@ pub mod update;
 pub mod web_parsers;
 pub mod web_telemetry;
 
-pub use fs_adapter::{NullCommandRunner, RealCommandRunner, RealFileSystem, SystemClock};
+pub use fs_adapter::{
+    NullCommandRunner, RealCommandRunner, RealFileSystem, SystemClock, augmented_search_path,
+    resolve_program_path,
+};
 pub use registry::{
-    probe_all, probe_fixture_dir, probe_fixture_with_cmd, probe_local_system,
+    load_cached_snapshot, preserve_recent_live_on_timeout, probe_all, probe_fixture_dir,
+    probe_fixture_with_cmd, probe_local_instant, probe_local_presence, probe_local_system,
     probe_local_system_cached,
 };

@@ -1,5 +1,5 @@
 use crate::bullet_graph::BulletGraph;
-use crate::format::{format_duration_opt, format_pace_verdict};
+use crate::format::{format_duration_compact, format_pace_verdict};
 use pace_core::{DashboardSnapshot, PaceStatus, ProviderState, QuotaWindow};
 use ratatui::{
     Frame,
@@ -28,6 +28,8 @@ pub struct TuiState {
     pub selected: usize,
     /// Vertical line scroll offset for narrow/short terminals.
     pub scroll_offset: usize,
+    /// Whether a background telemetry refresh is currently in flight.
+    pub refreshing: bool,
 }
 
 impl TuiState {
@@ -92,6 +94,14 @@ pub fn render_dashboard(frame: &mut Frame<'_>, snapshot: &DashboardSnapshot, sta
         return;
     }
 
+    let layout_area = if area.width > 112 {
+        let width = 108;
+        let x = area.x + (area.width - width) / 2;
+        Rect::new(x, area.y, width, area.height)
+    } else {
+        area
+    };
+
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -99,12 +109,18 @@ pub fn render_dashboard(frame: &mut Frame<'_>, snapshot: &DashboardSnapshot, sta
             Constraint::Min(3),
             Constraint::Length(2),
         ])
-        .split(area);
+        .split(layout_area);
 
-    render_header(frame, chunks[0], snapshot, state.mode);
+    render_header(frame, chunks[0], snapshot, state.mode, state.refreshing);
 
     state.scroll_offset = match state.mode {
-        UiMode::CompactHud => render_compact_hud(frame, chunks[1], snapshot, state.scroll_offset),
+        UiMode::CompactHud => render_compact_hud(
+            frame,
+            chunks[1],
+            snapshot,
+            state.scroll_offset,
+            state.refreshing,
+        ),
         UiMode::Inspector => render_inspector(
             frame,
             chunks[1],
@@ -117,7 +133,13 @@ pub fn render_dashboard(frame: &mut Frame<'_>, snapshot: &DashboardSnapshot, sta
     render_footer(frame, chunks[2], snapshot, state.mode);
 }
 
-fn render_header(frame: &mut Frame<'_>, area: Rect, snapshot: &DashboardSnapshot, mode: UiMode) {
+fn render_header(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    snapshot: &DashboardSnapshot,
+    mode: UiMode,
+    refreshing: bool,
+) {
     let mode_tag = match mode {
         UiMode::CompactHud => "HUD",
         UiMode::Inspector => "INSPECTOR",
@@ -130,13 +152,15 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, snapshot: &DashboardSnapshot
                 .pool_label
                 .as_ref()
                 .map_or_else(String::new, |p| format!("·{p}"));
+            let reset_part = b.resets_in_secs.map_or_else(String::new, |secs| {
+                format!(" · {}", format_duration_compact(secs))
+            });
             let txt = format!(
-                "{} {}{} {}% · {}",
+                "{} {}{} {}%{reset_part}",
                 b.provider_short,
                 b.window_kind.short_label(),
                 pool,
                 b.used_percent,
-                format_duration_opt(b.resets_in_secs)
             );
             Span::styled(txt, pace_style(&b.pace))
         },
@@ -166,6 +190,14 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, snapshot: &DashboardSnapshot
         format!("[{mode_tag}]"),
         Style::default().fg(Color::Gray),
     ));
+
+    if refreshing {
+        spans.push(Span::raw("  "));
+        spans.push(Span::styled(
+            "syncing…",
+            Style::default().fg(Color::DarkGray),
+        ));
+    }
 
     let sep = "─".repeat(usize::from(area.width));
     let header = Paragraph::new(vec![
@@ -301,6 +333,7 @@ fn render_compact_hud(
     area: Rect,
     snapshot: &DashboardSnapshot,
     scroll_offset: usize,
+    refreshing: bool,
 ) -> usize {
     let mut rows: Vec<HudRow<'_>> = Vec::new();
 
@@ -311,10 +344,12 @@ fn render_compact_hud(
                 windows,
                 ..
             } => {
-                let primary_reset = windows.first().map_or_else(
-                    || "—".to_owned(),
-                    |w| format!("resets {}", format_duration_opt(w.resets_in_secs)),
-                );
+                let primary_reset = windows
+                    .first()
+                    .and_then(|w| w.resets_in_secs)
+                    .map_or_else(String::new, |secs| {
+                        format!("resets {}", format_duration_compact(secs))
+                    });
                 rows.push(HudRow::Title {
                     left: plan_label.to_string(),
                     right: primary_reset,
@@ -344,17 +379,32 @@ fn render_compact_hud(
     }
 
     if rows.is_empty() {
-        let empty = Paragraph::new(vec![
-            Line::raw(""),
-            Line::styled(
-                "  No active provider telemetry found yet.",
-                Style::default().fg(Color::Gray),
-            ),
-            Line::styled(
-                "  Press [Tab] for Inspector setup paths or run `pace doctor`.",
-                Style::default().fg(Color::DarkGray),
-            ),
-        ]);
+        let lines = if refreshing {
+            vec![
+                Line::raw(""),
+                Line::styled(
+                    "  Probing local AI providers…",
+                    Style::default().fg(Color::Gray),
+                ),
+                Line::styled(
+                    "  Live CLI quotas appear automatically as each tool responds.",
+                    Style::default().fg(Color::DarkGray),
+                ),
+            ]
+        } else {
+            vec![
+                Line::raw(""),
+                Line::styled(
+                    "  No active provider telemetry found yet.",
+                    Style::default().fg(Color::Gray),
+                ),
+                Line::styled(
+                    "  Press [Tab] for Inspector setup paths or run `pace doctor`.",
+                    Style::default().fg(Color::DarkGray),
+                ),
+            ]
+        };
+        let empty = Paragraph::new(lines);
         frame.render_widget(empty, area);
         return 0;
     }
@@ -397,18 +447,21 @@ fn render_inspector(
                 for w in windows {
                     rows.push(HudRow::Window(w));
                 }
-                if !sparkline.is_empty() {
-                    let spark_data: Vec<u64> = sparkline.iter().map(|&v| u64::from(v)).collect();
-                    let attr_text = top_attribution.as_ref().map_or_else(String::new, |a| {
-                        let cache_note = a.cache_hit_ratio.map_or_else(String::new, |r| {
-                            format!(" · {}% cache", r.percent_rounded())
-                        });
-                        format!("  {} · {}{}", a.top_project, a.top_model, cache_note)
+                let has_trend = sparkline.windows(2).any(|pair| pair[0] != pair[1]);
+                let attr_text = top_attribution.as_ref().map(|a| {
+                    let cache_note = a.cache_hit_ratio.map_or_else(String::new, |r| {
+                        format!(" · {}% cache", r.percent_rounded())
                     });
+                    format!("  {} · {}{}", a.top_project, a.top_model, cache_note)
+                });
+                if has_trend {
+                    let spark_data: Vec<u64> = sparkline.iter().map(|&v| u64::from(v)).collect();
                     rows.push(HudRow::Sparkline {
                         data: spark_data,
-                        note: attr_text,
+                        note: attr_text.unwrap_or_default(),
                     });
+                } else if let Some(text) = attr_text {
+                    rows.push(HudRow::Text { text, warn: false });
                 }
             }
             ProviderState::Unconfigured { hint } => {
@@ -512,7 +565,10 @@ fn render_window_row(frame: &mut Frame<'_>, area: Rect, w: &QuotaWindow) {
         cols[2],
     );
 
-    let reset_str = format!(" {:>6}", format_duration_opt(w.resets_in_secs));
+    let reset_str = w.resets_in_secs.map_or_else(
+        || " ".to_owned(),
+        |secs| format!(" {:>6}", format_duration_compact(secs)),
+    );
     frame.render_widget(
         Paragraph::new(Span::styled(reset_str, Style::default().fg(Color::Gray))),
         cols[3],
@@ -523,9 +579,9 @@ fn render_window_row(frame: &mut Frame<'_>, area: Rect, w: &QuotaWindow) {
             " ${:.2}/${:.0} · {}",
             spent.get(),
             budget.get(),
-            format_pace_verdict(&w.pace)
+            format_pace_verdict(&w.pace, w.used)
         ),
-        _ => format!(" {}", format_pace_verdict(&w.pace)),
+        _ => format!(" {}", format_pace_verdict(&w.pace, w.used)),
     };
     frame.render_widget(
         Paragraph::new(Span::styled(verdict, pace_style(&w.pace))),

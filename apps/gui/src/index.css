@@ -2,11 +2,13 @@
 
 :root {
   --surface-light: oklch(97.8% 0.002 95);
-  --surface-dark: oklch(18.5% 0.008 264);
+  --surface-dark: oklch(16.5% 0.008 264);
+  --card-light: oklch(100% 0 0);
+  --card-dark: oklch(21.5% 0.009 264);
   --surface-subtle-light: oklch(94.2% 0.004 95);
-  --surface-subtle-dark: oklch(23% 0.01 264);
+  --surface-subtle-dark: oklch(24.5% 0.01 264);
   --rule-light: oklch(90% 0.004 95);
-  --rule-dark: oklch(28% 0.012 264);
+  --rule-dark: oklch(29% 0.012 264);
   --ink-light: oklch(19% 0.008 264);
   --ink-dark: oklch(95% 0.005 264);
   --muted-light: oklch(46% 0.01 264);
@@ -23,6 +25,7 @@
   --focus-dark: oklch(72% 0.15 254);
 
   --surface: var(--surface-light);
+  --card: var(--card-light);
   --surface-subtle: var(--surface-subtle-light);
   --rule: var(--rule-light);
   --ink: var(--ink-light);
@@ -35,6 +38,7 @@
 
   @media (prefers-color-scheme: dark) {
     --surface: var(--surface-dark);
+    --card: var(--card-dark);
     --surface-subtle: var(--surface-subtle-dark);
     --rule: var(--rule-dark);
     --ink: var(--ink-dark);
@@ -48,6 +52,7 @@
 
   @supports (color: light-dark(white, black)) {
     --surface: light-dark(var(--surface-light), var(--surface-dark));
+    --card: light-dark(var(--card-light), var(--card-dark));
     --surface-subtle: light-dark(var(--surface-subtle-light), var(--surface-subtle-dark));
     --rule: light-dark(var(--rule-light), var(--rule-dark));
     --ink: light-dark(var(--ink-light), var(--ink-dark));
@@ -105,6 +110,7 @@ summary:focus-visible,
 @media (forced-colors: active) {
   :root {
     --surface: Canvas;
+    --card: Canvas;
     --surface-subtle: Canvas;
     --rule: CanvasText;
     --ink: CanvasText;

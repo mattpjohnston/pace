@@ -39,7 +39,7 @@ const POLL_INTERVAL: Duration = Duration::from_secs(30);
 const UPDATE_INITIAL_DELAY: Duration = Duration::from_secs(60);
 const UPDATE_POLL_INTERVAL: Duration = Duration::from_secs(300);
 const SNAPSHOT_FRESH_COALESCE: Duration = Duration::from_secs(5);
-const COLD_START_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
+const COLD_START_WAIT_TIMEOUT: Duration = Duration::from_secs(20);
 const UPDATER_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 const UPDATER_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 const MACOS_SIGNED_UPDATER_ENABLED: bool = false;
@@ -205,6 +205,7 @@ impl UpdateState {
 struct TrayDebounce {
     last_blur: Mutex<Option<Instant>>,
     tray_anchor_seen: AtomicBool,
+    last_requested_height: Mutex<f64>,
 }
 
 impl TrayDebounce {
@@ -212,7 +213,23 @@ impl TrayDebounce {
         Self {
             last_blur: Mutex::new(None),
             tray_anchor_seen: AtomicBool::new(false),
+            last_requested_height: Mutex::new(460.0),
         }
+    }
+
+    fn set_requested_height(&self, height: f64) {
+        if height.is_finite()
+            && height > 0.0
+            && let Ok(mut guard) = self.last_requested_height.lock()
+        {
+            *guard = height;
+        }
+    }
+
+    fn last_requested_height(&self) -> f64 {
+        self.last_requested_height
+            .lock()
+            .map_or(460.0, |guard| *guard)
     }
 
     fn mark_blurred(&self) {
@@ -238,11 +255,18 @@ impl TrayDebounce {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+struct ProbeStateSnapshot {
+    probing: bool,
+    seq: u64,
+}
+
 struct ProbeState {
-    last_snapshot: Option<(Instant, DashboardSnapshot)>,
+    last_snapshot: Option<(Instant, DashboardSnapshot, bool)>,
     in_flight: bool,
     pending_refresh: bool,
     generation: u64,
+    state_seq: u64,
 }
 
 struct ProbeCoordinator {
@@ -256,14 +280,24 @@ struct InFlightGuard<'a> {
 }
 
 impl InFlightGuard<'_> {
-    fn finish(mut self, snapshot: DashboardSnapshot) {
+    fn publish_snapshot(&self, snapshot: DashboardSnapshot) {
         let mut state = self.coordinator.lock_state();
-        state.last_snapshot = Some((Instant::now(), snapshot));
+        state.last_snapshot = Some((Instant::now(), snapshot, true));
+    }
+
+    fn finish_published(mut self) {
+        let mut state = self.coordinator.lock_state();
         state.in_flight = false;
         state.generation = state.generation.saturating_add(1);
+        state.state_seq = state.state_seq.wrapping_add(1);
         drop(state);
         self.completed = true;
         self.coordinator.done_cv.notify_all();
+    }
+
+    fn finish(self, snapshot: DashboardSnapshot) {
+        self.publish_snapshot(snapshot);
+        self.finish_published();
     }
 }
 
@@ -272,6 +306,9 @@ impl Drop for InFlightGuard<'_> {
         if !self.completed {
             let mut state = self.coordinator.lock_state();
             state.in_flight = false;
+            // Abandon any queued follow-up on unwind so probings never stay stuck active.
+            state.pending_refresh = false;
+            state.state_seq = state.state_seq.wrapping_add(1);
             drop(state);
             self.coordinator.done_cv.notify_all();
         }
@@ -286,6 +323,7 @@ impl ProbeCoordinator {
                 in_flight: false,
                 pending_refresh: false,
                 generation: 0,
+                state_seq: 0,
             }),
             done_cv: Condvar::new(),
         }
@@ -297,18 +335,27 @@ impl ProbeCoordinator {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    fn seed(&self, snapshot: DashboardSnapshot) {
+        let mut state = self.lock_state();
+        if state.last_snapshot.is_none() {
+            state.last_snapshot = Some((Instant::now(), snapshot, false));
+        }
+    }
+
     fn cached_if_fresh(&self) -> Option<DashboardSnapshot> {
         self.lock_state()
             .last_snapshot
             .as_ref()
-            .and_then(|(ts, snap)| (ts.elapsed() < SNAPSHOT_FRESH_COALESCE).then(|| snap.clone()))
+            .and_then(|(ts, snap, is_live)| {
+                (*is_live && ts.elapsed() < SNAPSHOT_FRESH_COALESCE).then(|| snap.clone())
+            })
     }
 
     fn latest(&self) -> Option<DashboardSnapshot> {
         self.lock_state()
             .last_snapshot
             .as_ref()
-            .map(|(_, snap)| snap.clone())
+            .map(|(_, snap, _)| snap.clone())
     }
 
     fn generation(&self) -> u64 {
@@ -319,6 +366,19 @@ impl ProbeCoordinator {
         self.lock_state().pending_refresh
     }
 
+    fn probe_state(&self) -> ProbeStateSnapshot {
+        let state = self.lock_state();
+        ProbeStateSnapshot {
+            probing: state.in_flight || state.pending_refresh,
+            seq: state.state_seq,
+        }
+    }
+
+    #[cfg(test)]
+    fn is_probing(&self) -> bool {
+        self.probe_state().probing
+    }
+
     fn try_begin_probe(&self) -> Option<InFlightGuard<'_>> {
         let mut state = self.lock_state();
         if state.in_flight {
@@ -326,6 +386,7 @@ impl ProbeCoordinator {
         }
         state.in_flight = true;
         state.pending_refresh = false;
+        state.state_seq = state.state_seq.wrapping_add(1);
         drop(state);
         Some(InFlightGuard {
             coordinator: self,
@@ -336,11 +397,15 @@ impl ProbeCoordinator {
     fn request_or_begin_probe(&self) -> Option<InFlightGuard<'_>> {
         let mut state = self.lock_state();
         if state.in_flight {
-            state.pending_refresh = true;
+            if !state.pending_refresh {
+                state.pending_refresh = true;
+                state.state_seq = state.state_seq.wrapping_add(1);
+            }
             return None;
         }
         state.in_flight = true;
         state.pending_refresh = false;
+        state.state_seq = state.state_seq.wrapping_add(1);
         drop(state);
         Some(InFlightGuard {
             coordinator: self,
@@ -353,6 +418,7 @@ impl ProbeCoordinator {
         if !state.in_flight && state.pending_refresh {
             state.in_flight = true;
             state.pending_refresh = false;
+            state.state_seq = state.state_seq.wrapping_add(1);
             drop(state);
             return Some(InFlightGuard {
                 coordinator: self,
@@ -368,7 +434,10 @@ impl ProbeCoordinator {
             .wait_timeout_while(self.lock_state(), timeout, |s| s.in_flight)
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .0;
-        let result = state.last_snapshot.as_ref().map(|(_, snap)| snap.clone());
+        let result = state
+            .last_snapshot
+            .as_ref()
+            .map(|(_, snap, _)| snap.clone());
         drop(state);
         result
     }
@@ -386,7 +455,12 @@ impl ProbeCoordinator {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .0;
         let result = (state.generation > prior_generation)
-            .then(|| state.last_snapshot.as_ref().map(|(_, snap)| snap.clone()))
+            .then(|| {
+                state
+                    .last_snapshot
+                    .as_ref()
+                    .map(|(_, snap, _)| snap.clone())
+            })
             .flatten();
         drop(state);
         result
@@ -483,33 +557,56 @@ fn update_tray_widgets(app: &tauri::AppHandle, snapshot: &DashboardSnapshot) {
     }
 }
 
+struct ProbeStateNotifier<'a>(&'a tauri::AppHandle);
+
+impl<'a> ProbeStateNotifier<'a> {
+    fn start(app: &'a tauri::AppHandle) -> Self {
+        let state = app.state::<ProbeCoordinator>().probe_state();
+        let _ = app.emit("pace://probe-state", state);
+        Self(app)
+    }
+}
+
+impl Drop for ProbeStateNotifier<'_> {
+    fn drop(&mut self) {
+        let state = self.0.state::<ProbeCoordinator>().probe_state();
+        let _ = self.0.emit("pace://probe-state", state);
+    }
+}
+
 fn finish_tray_probe(
     app: &tauri::AppHandle,
     guard: InFlightGuard<'_>,
-    snapshot: DashboardSnapshot,
+    snapshot: &DashboardSnapshot,
 ) {
-    update_tray_widgets(app, &snapshot);
-    let _ = app.emit("pace://snapshot", &snapshot);
-    let for_auto_open = snapshot.clone();
-    guard.finish(snapshot);
-    maybe_auto_open_after_probe(app, &for_auto_open);
+    // Commit the live snapshot before emitting pace://snapshot so concurrent reads never see a stale seed.
+    guard.publish_snapshot(snapshot.clone());
+    update_tray_widgets(app, snapshot);
+    let _ = app.emit("pace://snapshot", snapshot);
+    guard.finish_published();
+    maybe_auto_open_after_probe(app, snapshot);
 }
 
 fn run_refresh_loop(app: &tauri::AppHandle, initial_guard: InFlightGuard<'_>) {
-    let snapshot = pace_providers::probe_local_system();
-    finish_tray_probe(app, initial_guard, snapshot);
+    let _notifier = ProbeStateNotifier::start(app);
+    let coordinator = app.state::<ProbeCoordinator>();
+    // Keep guard declared after _notifier so panic unwinding drops the guard first and notifier emits probing=false.
+    let mut current_guard = initial_guard;
     loop {
-        let coordinator = app.state::<ProbeCoordinator>();
+        let snapshot = pace_providers::probe_local_system_cached(0);
+        finish_tray_probe(app, current_guard, &snapshot);
         let Some(next_guard) = coordinator.take_pending_probe() else {
             break;
         };
-        let next_snapshot = pace_providers::probe_local_system();
-        finish_tray_probe(app, next_guard, next_snapshot);
+        current_guard = next_guard;
     }
 }
 
 fn run_guarded_probe(app: &tauri::AppHandle, guard: InFlightGuard<'_>) -> DashboardSnapshot {
-    let snapshot = pace_providers::probe_local_system();
+    let _notifier = ProbeStateNotifier::start(app);
+    // Move guard below _notifier so panic unwinding releases in_flight before emitting final probe state.
+    let guard = guard;
+    let snapshot = pace_providers::probe_local_system_cached(0);
     update_tray_widgets(app, &snapshot);
     guard.finish(snapshot.clone());
     maybe_auto_open_after_probe(app, &snapshot);
@@ -533,8 +630,14 @@ async fn get_dashboard_snapshot(
     let force = force.unwrap_or(false);
     let prior_generation = {
         let coordinator = app.state::<ProbeCoordinator>();
-        if !force && let Some(fresh) = coordinator.cached_if_fresh() {
-            return Ok(fresh);
+        if !force {
+            if let Some(fresh) = coordinator.cached_if_fresh() {
+                return Ok(fresh);
+            }
+            if let Some(existing) = coordinator.latest() {
+                refresh_if_idle_async(&app);
+                return Ok(existing);
+            }
         }
         coordinator.generation()
     };
@@ -542,39 +645,142 @@ async fn get_dashboard_snapshot(
     tauri::async_runtime::spawn_blocking(move || {
         let coordinator = app.state::<ProbeCoordinator>();
         if let Some(guard) = coordinator.try_begin_probe() {
-            return run_guarded_probe(&app, guard);
+            return Ok(run_guarded_probe(&app, guard));
         }
 
         if force {
             if let Some(waited) =
                 coordinator.wait_for_fresh_snapshot(prior_generation, COLD_START_WAIT_TIMEOUT)
             {
-                return waited;
+                return Ok(waited);
             }
             if let Some(guard) = coordinator.try_begin_probe() {
-                return run_guarded_probe(&app, guard);
+                return Ok(run_guarded_probe(&app, guard));
             }
-            return pace_providers::probe_local_system();
+            return Err("Refresh timed out while provider probe is still running".to_owned());
         }
 
         if let Some(existing) = coordinator.latest() {
-            return existing;
+            refresh_if_idle_async(&app);
+            return Ok(existing);
         }
 
         if let Some(waited) = coordinator.wait_for_in_flight(COLD_START_WAIT_TIMEOUT) {
-            return waited;
+            return Ok(waited);
         }
 
         if let Some(guard) = coordinator.try_begin_probe() {
-            return run_guarded_probe(&app, guard);
+            return Ok(run_guarded_probe(&app, guard));
         }
 
         coordinator
             .latest()
-            .unwrap_or_else(pace_providers::probe_local_system)
+            .ok_or_else(|| "Telemetry probe is still initializing".to_owned())
     })
     .await
-    .map_err(|err| err.to_string())
+    .map_err(|err| err.to_string())?
+}
+
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "2026-12-15: Tauri command extractor requires owned AppHandle"
+)]
+#[tauri::command]
+fn is_probe_in_flight(app: tauri::AppHandle) -> ProbeStateSnapshot {
+    app.state::<ProbeCoordinator>().probe_state()
+}
+
+const fn clamp_popover_height_for_work_area(
+    height: f64,
+    work_area_logical_height: Option<f64>,
+) -> f64 {
+    let max_height = match work_area_logical_height {
+        Some(avail) if avail.is_finite() => (avail - 32.0).clamp(120.0, 520.0),
+        _ => 520.0,
+    };
+    let min_height = 220.0_f64.min(max_height);
+    if height.is_finite() {
+        height.clamp(min_height, max_height)
+    } else {
+        460.0_f64.min(max_height)
+    }
+}
+
+fn clamp_rect_to_work_area(
+    pos: (i32, i32),
+    size: (u32, u32),
+    work_pos: (i32, i32),
+    work_size: (u32, u32),
+) -> (i32, i32) {
+    let min_x = i64::from(work_pos.0);
+    let min_y = i64::from(work_pos.1);
+    let max_x = min_x + i64::from(work_size.0).saturating_sub(i64::from(size.0));
+    let max_y = min_y + i64::from(work_size.1).saturating_sub(i64::from(size.1));
+    let clamped_x = i64::from(pos.0).clamp(min_x, max_x.max(min_x));
+    let clamped_y = i64::from(pos.1).clamp(min_y, max_y.max(min_y));
+    (
+        i32::try_from(clamped_x).unwrap_or(work_pos.0),
+        i32::try_from(clamped_y).unwrap_or(work_pos.1),
+    )
+}
+
+fn apply_popover_size_and_position(
+    app: &tauri::AppHandle,
+    win: &tauri::WebviewWindow,
+    requested_height: f64,
+) {
+    let has_tray = app.state::<TrayDebounce>().has_tray_anchor();
+    if has_tray {
+        // Resolve the destination monitor anchored to the tray before sizing.
+        let _ = win.move_window_constrained(Position::TrayCenter);
+    }
+    let monitor = win
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| win.primary_monitor().ok().flatten());
+    let scale = monitor
+        .as_ref()
+        .map(tauri::Monitor::scale_factor)
+        .filter(|s| *s > 0.0)
+        .or_else(|| win.scale_factor().ok().filter(|s| *s > 0.0))
+        .unwrap_or(1.0);
+    let work_area = monitor.as_ref().map(|m| *m.work_area());
+    let avail_logical = work_area.map(|wa| f64::from(wa.size.height) / scale);
+    let clamped = clamp_popover_height_for_work_area(requested_height, avail_logical);
+    let _ = win.set_size(tauri::Size::Logical(tauri::LogicalSize::new(
+        376.0, clamped,
+    )));
+    if has_tray {
+        let _ = win.move_window_constrained(Position::TrayCenter);
+    } else {
+        let _ = win.center();
+    }
+    if let (Some(wa), Ok(pos), Ok(size)) = (work_area, win.outer_position(), win.outer_size()) {
+        let (cx, cy) = clamp_rect_to_work_area(
+            (pos.x, pos.y),
+            (size.width, size.height),
+            (wa.position.x, wa.position.y),
+            (wa.size.width, wa.size.height),
+        );
+        if (cx, cy) != (pos.x, pos.y) {
+            let _ = win.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(
+                cx, cy,
+            )));
+        }
+    }
+}
+
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "2026-12-15: Tauri command extractor requires owned AppHandle"
+)]
+#[tauri::command]
+fn resize_popover(app: tauri::AppHandle, height: f64) {
+    app.state::<TrayDebounce>().set_requested_height(height);
+    if let Some(win) = app.get_webview_window("main") {
+        apply_popover_size_and_position(&app, &win, height);
+    }
 }
 
 #[allow(
@@ -1454,12 +1660,8 @@ fn spawn_update_poller(app: tauri::AppHandle) {
 fn show_popover(app: &tauri::AppHandle) {
     app.state::<StartupOnboardingState>().cancel_auto_open();
     if let Some(win) = app.get_webview_window("main") {
-        let debounce = app.state::<TrayDebounce>();
-        if debounce.has_tray_anchor() {
-            let _ = win.move_window_constrained(Position::TrayCenter);
-        } else {
-            let _ = win.center();
-        }
+        let height = app.state::<TrayDebounce>().last_requested_height();
+        apply_popover_size_and_position(app, &win, height);
         let _ = win.show();
         let _ = win.set_focus();
     }
@@ -1584,6 +1786,36 @@ fn refresh_async(app: &tauri::AppHandle) {
     }));
 }
 
+fn refresh_if_idle_async(app: &tauri::AppHandle) {
+    let app_handle = app.clone();
+    drop(tauri::async_runtime::spawn_blocking(move || {
+        let coordinator = app_handle.state::<ProbeCoordinator>();
+        if coordinator.cached_if_fresh().is_none()
+            && let Some(guard) = coordinator.try_begin_probe()
+        {
+            run_refresh_loop(&app_handle, guard);
+        }
+    }));
+}
+
+fn attach_main_window_events(app: &tauri::App) {
+    if let Some(win) = app.get_webview_window("main") {
+        let win_handle = win.clone();
+        let app_handle = app.handle().clone();
+        win.on_window_event(move |event| match event {
+            WindowEvent::Focused(false) => {
+                app_handle.state::<TrayDebounce>().mark_blurred();
+                let _ = win_handle.hide();
+            }
+            WindowEvent::ScaleFactorChanged { .. } => {
+                let height = app_handle.state::<TrayDebounce>().last_requested_height();
+                apply_popover_size_and_position(&app_handle, &win_handle, height);
+            }
+            _ => {}
+        });
+    }
+}
+
 /// Boots the Tauri v2 system tray and popover shell.
 pub fn run() {
     let launched_from_autostart = std::env::args().any(|arg| arg == "--autostart");
@@ -1606,7 +1838,9 @@ pub fn run() {
         .plugin(updater_builder.build())
         .invoke_handler(tauri::generate_handler![
             get_dashboard_snapshot,
+            is_probe_in_flight,
             hide_popover,
+            resize_popover,
             get_update_notice,
             get_update_install_state,
             install_in_app_update,
@@ -1658,16 +1892,11 @@ pub fn run() {
 
             let _tray = tray_builder.build(app)?;
 
-            if let Some(win) = app.get_webview_window("main") {
-                let win_handle = win.clone();
-                let app_handle = app.handle().clone();
-                win.on_window_event(move |event| {
-                    if matches!(event, WindowEvent::Focused(false)) {
-                        app_handle.state::<TrayDebounce>().mark_blurred();
-                        let _ = win_handle.hide();
-                    }
-                });
-            }
+            let seed = pace_providers::probe_local_instant();
+            app.state::<ProbeCoordinator>().seed(seed.clone());
+            update_tray_widgets(app.handle(), &seed);
+
+            attach_main_window_events(app);
 
             let poll_app = app.handle().clone();
             thread::spawn(move || {
@@ -1693,9 +1922,10 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::{
-        InstallChannel, LinuxAutostartBackend, ProbeCoordinator, StartupOnboardingState,
-        TrayDebounce, TrayUpdateEntry, UpdateCheckOutcome, UpdateInstallCoordinator,
-        UpdateInstallState, UpdateNotice, UpdateState, cgroup_is_pace_service,
+        InstallChannel, LinuxAutostartBackend, ProbeCoordinator, ProbeStateSnapshot,
+        StartupOnboardingState, TrayDebounce, TrayUpdateEntry, UpdateCheckOutcome,
+        UpdateInstallCoordinator, UpdateInstallState, UpdateNotice, UpdateState,
+        cgroup_is_pace_service, clamp_popover_height_for_work_area, clamp_rect_to_work_area,
         compute_update_notice_with, fallback_app_data_dir_with, format_tray_text,
         matches_updater_bundle_type, open_url_command, parse_systemctl_is_enabled_output,
         resolve_updater_pubkey, select_linux_autostart_backend, should_check_remote,
@@ -1942,6 +2172,18 @@ mod tests {
         let debounce = TrayDebounce::new();
         assert!(!debounce.has_tray_anchor());
         assert!(!debounce.blurred_recently());
+        assert!((debounce.last_requested_height() - 460.0).abs() < f64::EPSILON);
+        debounce.set_requested_height(520.0);
+        assert!((debounce.last_requested_height() - 520.0).abs() < f64::EPSILON);
+        debounce.set_requested_height(f64::NAN);
+        debounce.set_requested_height(0.0);
+        assert!((debounce.last_requested_height() - 520.0).abs() < f64::EPSILON);
+        assert!(
+            (clamp_popover_height_for_work_area(debounce.last_requested_height(), Some(360.0))
+                - 328.0)
+                .abs()
+                < f64::EPSILON
+        );
         debounce.mark_tray_anchor();
         assert!(debounce.has_tray_anchor());
         debounce.mark_blurred();
@@ -1964,6 +2206,28 @@ mod tests {
             std::panic::resume_unwind(Box::new(()));
         }));
         assert!(unwound.is_err());
+        assert!(coordinator.try_begin_probe().is_some());
+    }
+
+    #[test]
+    fn probe_coordinator_unwind_clears_pending_refresh_and_stops_probing() {
+        let coordinator = ProbeCoordinator::new();
+        let initial = coordinator.probe_state();
+        assert!(!initial.probing);
+
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let guard = coordinator.try_begin_probe();
+            assert!(guard.is_some());
+            // Queue a follow-up refresh while the active probe is running.
+            assert!(coordinator.request_or_begin_probe().is_none());
+            assert!(coordinator.has_pending_refresh());
+            std::panic::resume_unwind(Box::new(()));
+        }));
+        assert!(unwound.is_err());
+        let after = coordinator.probe_state();
+        assert!(!after.probing);
+        assert!(!coordinator.has_pending_refresh());
+        assert!(after.seq > initial.seq);
         assert!(coordinator.try_begin_probe().is_some());
     }
 
@@ -2772,6 +3036,146 @@ mod tests {
                 .wait_for_fresh_snapshot(3, std::time::Duration::from_millis(20))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn probe_coordinator_seed_and_clamp_popover_height_work() {
+        assert!((clamp_popover_height_for_work_area(100.0, None) - 220.0).abs() < f64::EPSILON);
+        assert!((clamp_popover_height_for_work_area(380.0, None) - 380.0).abs() < f64::EPSILON);
+        assert!((clamp_popover_height_for_work_area(900.0, None) - 520.0).abs() < f64::EPSILON);
+        assert!((clamp_popover_height_for_work_area(f64::NAN, None) - 460.0).abs() < f64::EPSILON);
+        // Short 360px display leaves a 32px safety margin -> max height 328px.
+        assert!(
+            (clamp_popover_height_for_work_area(460.0, Some(360.0)) - 328.0).abs() < f64::EPSILON
+        );
+        assert!(
+            (clamp_popover_height_for_work_area(f64::NAN, Some(360.0)) - 328.0).abs()
+                < f64::EPSILON
+        );
+
+        // Ultra-short displays must override the 220px floor so height fits within work area.
+        assert!(
+            (clamp_popover_height_for_work_area(300.0, Some(220.0)) - 188.0).abs() < f64::EPSILON
+        );
+        assert!(
+            (clamp_popover_height_for_work_area(100.0, Some(220.0)) - 188.0).abs() < f64::EPSILON
+        );
+        assert_eq!(
+            clamp_rect_to_work_area((1200, 10), (376, 460), (0, 25), (1440, 875)),
+            (1064, 25)
+        );
+        assert_eq!(
+            clamp_rect_to_work_area((500, 600), (376, 460), (0, 25), (1440, 875)),
+            (500, 440)
+        );
+        assert_eq!(
+            clamp_rect_to_work_area((-2000, -10), (376, 460), (-1920, 0), (1920, 1040)),
+            (-1920, 0)
+        );
+        assert_eq!(
+            clamp_rect_to_work_area((50, 50), (376, 260), (10, 20), (300, 200)),
+            (10, 20)
+        );
+
+        let coordinator = ProbeCoordinator::new();
+        assert_eq!(
+            coordinator.probe_state(),
+            ProbeStateSnapshot {
+                probing: false,
+                seq: 0
+            }
+        );
+        coordinator.seed(build_dashboard(1_765_000_000, Vec::new()));
+        assert_eq!(coordinator.generation(), 0);
+        assert!(!coordinator.is_probing());
+        assert!(coordinator.cached_if_fresh().is_none());
+        assert_eq!(
+            coordinator.latest().map(|d| d.captured_at_unix_secs),
+            Some(1_765_000_000)
+        );
+        // Seeding is a no-op once any live probe completes.
+        if let Some(guard) = coordinator.try_begin_probe() {
+            let started = coordinator.probe_state();
+            assert!(started.probing);
+            assert!(started.seq > 0);
+            guard.finish(build_dashboard(1_765_000_050, Vec::new()));
+        }
+        assert!(!coordinator.is_probing());
+        coordinator.seed(build_dashboard(1_765_000_001, Vec::new()));
+        assert_eq!(
+            coordinator.latest().map(|d| d.captured_at_unix_secs),
+            Some(1_765_000_050)
+        );
+    }
+
+    #[test]
+    fn probe_coordinator_state_seq_is_monotonic_across_transitions() {
+        let coordinator = ProbeCoordinator::new();
+        let s0 = coordinator.probe_state();
+        assert_eq!(
+            s0,
+            ProbeStateSnapshot {
+                probing: false,
+                seq: 0
+            }
+        );
+
+        let Some(guard) = coordinator.try_begin_probe() else {
+            return;
+        };
+        let s1 = coordinator.probe_state();
+        assert!(s1.probing);
+        assert!(s1.seq > s0.seq);
+
+        assert!(coordinator.request_or_begin_probe().is_none());
+        let s2 = coordinator.probe_state();
+        assert!(s2.probing);
+        assert!(s2.seq > s1.seq);
+
+        guard.finish(build_dashboard(1_765_000_010, Vec::new()));
+        let s3 = coordinator.probe_state();
+        assert!(s3.probing);
+        assert!(s3.seq > s2.seq);
+
+        let Some(pending) = coordinator.take_pending_probe() else {
+            return;
+        };
+        let s4 = coordinator.probe_state();
+        assert!(s4.probing);
+        assert!(s4.seq > s3.seq);
+
+        drop(pending);
+        let s5 = coordinator.probe_state();
+        assert!(!s5.probing);
+        assert!(s5.seq > s4.seq);
+    }
+
+    #[test]
+    fn probe_coordinator_publish_snapshot_commits_live_before_finish() {
+        let coordinator = ProbeCoordinator::new();
+        coordinator.seed(build_dashboard(1_765_000_000, Vec::new()));
+
+        let Some(guard) = coordinator.try_begin_probe() else {
+            return;
+        };
+        assert!(coordinator.cached_if_fresh().is_none());
+
+        guard.publish_snapshot(build_dashboard(1_765_000_042, Vec::new()));
+        assert!(coordinator.is_probing());
+        assert_eq!(
+            coordinator
+                .cached_if_fresh()
+                .map(|d| d.captured_at_unix_secs),
+            Some(1_765_000_042)
+        );
+        assert_eq!(
+            coordinator.latest().map(|d| d.captured_at_unix_secs),
+            Some(1_765_000_042)
+        );
+
+        guard.finish_published();
+        assert!(!coordinator.is_probing());
+        assert_eq!(coordinator.generation(), 1);
     }
 
     #[test]

@@ -8,21 +8,25 @@ use pace_core::{
 };
 use serde::Deserialize;
 
-const GROK_TIMEOUT_MS: u64 = 2_000;
+const GROK_TIMEOUT_MS: u64 = 15_000;
 
 #[derive(Debug, Deserialize)]
 struct GrokUsageJson {
     #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
     plan: Option<String>,
     #[serde(default)]
+    period: Option<String>,
+    #[serde(default, alias = "usedPercent")]
     used_percent: Option<f64>,
-    #[serde(default)]
+    #[serde(default, alias = "usedFraction")]
     used_fraction: Option<f64>,
-    #[serde(default)]
+    #[serde(default, alias = "remainingFraction")]
     remaining_fraction: Option<f64>,
-    #[serde(default)]
+    #[serde(default, alias = "resetsAt")]
     resets_at: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "resetsAtUnix")]
     resets_at_unix: Option<u64>,
 }
 
@@ -33,6 +37,12 @@ fn parse_grok_usage(
 ) -> Result<ProviderSnapshot, String> {
     let parsed: GrokUsageJson = serde_json::from_str(raw)
         .map_err(|err| format!("Invalid `grok usage --json` output: {err}"))?;
+    if let Some(status) = parsed.status.as_deref()
+        && !status.eq_ignore_ascii_case("ok")
+        && !status.eq_ignore_ascii_case("success")
+    {
+        return Err(format!("`grok usage --json` returned status `{status}`"));
+    }
     let used_ratio_val = parsed
         .used_fraction
         .or_else(|| parsed.used_percent.map(|p| p / 100.0))
@@ -41,19 +51,35 @@ fn parse_grok_usage(
     let raw_used = Ratio::clamped(used_ratio_val)
         .map_err(|err| format!("Invalid `grok usage --json` ratio: {err}"))?;
 
+    let (kind, duration) = match parsed
+        .period
+        .as_deref()
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("5h" | "five_hour" | "rolling_5h") => {
+            (WindowKind::Rolling5h, WindowDuration::ROLLING_5H)
+        }
+        _ => (WindowKind::Weekly7d, WindowDuration::WEEKLY_7D),
+    };
+
     let resets_ts = parsed
         .resets_at_unix
         .or_else(|| parsed.resets_at.as_deref().and_then(parse_rfc3339_unix));
-    let (used, elapsed) = resolve_used_and_elapsed(
-        raw_used,
-        resets_ts,
-        None,
-        WindowDuration::WEEKLY_7D,
-        now_secs,
-    );
+    let (used, elapsed) = resolve_used_and_elapsed(raw_used, resets_ts, None, duration, now_secs);
     let plan_label = parsed
         .plan
-        .and_then(|s| NonEmptyLabel::new(s).ok())
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| {
+            let normalized = if s.to_ascii_lowercase().contains("grok") {
+                s.to_owned()
+            } else {
+                format!("Grok {s}")
+            };
+            NonEmptyLabel::new(normalized).ok()
+        })
         .unwrap_or_else(|| static_label("Grok Ultra"));
 
     Ok(ProviderSnapshot {
@@ -65,11 +91,11 @@ fn parse_grok_usage(
         state: ProviderState::Active {
             plan_label,
             windows: vec![make_quota_window(
-                WindowKind::Weekly7d,
+                kind,
                 None,
                 used,
                 elapsed,
-                WindowDuration::WEEKLY_7D,
+                duration,
                 Some(now_secs),
                 None,
                 None,
@@ -100,12 +126,12 @@ pub fn probe_with_cache(
     let grok_dir = join_path(home, &[".grok"]);
     let exists = fs.is_dir(&grok_dir);
     let detected_path = exists.then_some(grok_dir);
-    let now_secs = clock.now_unix_secs();
 
     let mut cli_hint: Option<String> = None;
     let mut cli_err: Option<String> = None;
     match cmd.run("grok", &["usage", "--json"], GROK_TIMEOUT_MS) {
         Ok(out) if out.exit_code == 0 => {
+            let now_secs = clock.now_unix_secs();
             match parse_grok_usage(&out.stdout, detected_path.clone(), now_secs) {
                 Ok(snapshot) => return snapshot,
                 Err(reason) => {
@@ -176,4 +202,58 @@ pub fn probe_with_cache(
         None,
         "Install Grok CLI (~/.grok) or add grok_ultra to usage.json",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_grok_usage;
+    use pace_core::{ProviderState, WindowKind};
+
+    #[test]
+    fn parses_real_camel_case_grok_usage_payload() -> Result<(), String> {
+        let raw = r#"{"status":"ok","plan":"Ultra","period":"weekly","usedPercent":26.96272226735265,"resetsAt":"2026-12-20T03:03:56Z","payAsYouGo":{"mode":"limited","usedCents":0,"limitCents":2000},"partialFailure":null}"#;
+        let now = 1_797_298_537;
+        let snap = parse_grok_usage(raw, Some("/Users/matt/.grok".to_owned()), now)?;
+        match snap.state {
+            ProviderState::Active {
+                plan_label,
+                windows,
+                ..
+            } => {
+                assert_eq!(plan_label.as_str(), "Grok Ultra");
+                assert_eq!(windows.len(), 1);
+                assert_eq!(windows[0].kind, WindowKind::Weekly7d);
+                assert_eq!(windows[0].used.percent_rounded(), 27);
+                assert!(windows[0].elapsed.is_some());
+                assert!(windows[0].resets_in_secs.is_some());
+            }
+            other => return Err(format!("expected Active state, got {other:?}")),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn parses_snake_case_5h_and_rejects_error_status() -> Result<(), String> {
+        let five_h = r#"{"status":"SUCCESS","plan":"Grok Pro","period":"5h","used_percent":12.5,"resets_at_unix":1797305737}"#;
+        let snap = parse_grok_usage(five_h, None, 1_797_298_537)?;
+        match snap.state {
+            ProviderState::Active {
+                plan_label,
+                windows,
+                ..
+            } => {
+                assert_eq!(plan_label.as_str(), "Grok Pro");
+                assert_eq!(windows[0].kind, WindowKind::Rolling5h);
+            }
+            other => return Err(format!("expected Active state, got {other:?}")),
+        }
+
+        let err = parse_grok_usage(
+            r#"{"status":"error","usedPercent":10}"#,
+            None,
+            1_797_298_537,
+        );
+        assert!(err.is_err());
+        Ok(())
+    }
 }

@@ -10,6 +10,7 @@ import { BulletBar } from "./BulletBar";
 
 export interface PopoverViewProps {
   snapshot: DashboardSnapshot;
+  refreshing?: boolean;
   setupStatus?: SetupStatus | null;
   setupBusy?: boolean;
   setupMessage?: string | null;
@@ -106,17 +107,21 @@ export function PopoverView(props: PopoverViewProps) {
   };
 
   return (
-    <div class="flex min-h-0 flex-1 flex-col gap-3">
-      <div class="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto pr-0.5">
+    <div class="flex min-h-0 flex-1 flex-col gap-2">
+      <div class="flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto pr-0.5">
         <Show
           when={activeProviders().length > 0 || degradedProviders().length > 0}
           fallback={
             <div class="flex flex-col gap-2.5 py-2 text-xs" style={{ color: "var(--muted)" }}>
               <div>
                 <p class="font-semibold" style={{ color: "var(--ink)" }}>
-                  Get started
+                  {props.refreshing ? "Checking local AI tools…" : "Get started"}
                 </p>
-                <p class="mt-0.5">Connect a web account, local CLI tool, or Launch at login.</p>
+                <p class="mt-0.5">
+                  {props.refreshing
+                    ? "Live quotas appear automatically as each CLI responds."
+                    : "Connect a web account, local CLI tool, or Launch at login."}
+                </p>
               </div>
 
               <Show
@@ -328,7 +333,11 @@ export function PopoverView(props: PopoverViewProps) {
         >
           <For each={activeProviders()}>
             {(provider) => (
-              <section aria-label={provider.display_name} class="flex min-w-0 flex-col gap-1">
+              <section
+                aria-label={provider.display_name}
+                class="flex min-w-0 flex-col gap-1 rounded-lg border px-2.5 py-1.5"
+                style={{ "border-color": "var(--rule)", "background-color": "var(--card)" }}
+              >
                 <h2
                   title={
                     provider.state.status === "active"
@@ -355,7 +364,8 @@ export function PopoverView(props: PopoverViewProps) {
             {(provider) => (
               <section
                 aria-label={`${provider.display_name} degraded`}
-                class="flex min-w-0 items-baseline justify-between gap-2 text-xs"
+                class="flex min-w-0 items-baseline justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-xs"
+                style={{ "border-color": "var(--rule)", "background-color": "var(--card)" }}
               >
                 <span class="shrink-0 font-medium" style={{ color: "var(--warn)" }}>
                   ▲ {provider.display_name}
@@ -374,7 +384,7 @@ export function PopoverView(props: PopoverViewProps) {
       </div>
 
       <div
-        class="flex items-center justify-between gap-2 border-t pt-2.5 text-[11px]"
+        class="flex items-center justify-between gap-2 border-t pt-2 text-[11px]"
         style={{ "border-color": "var(--rule)", color: "var(--muted)" }}
       >
         <span

@@ -64,12 +64,12 @@ export function BulletBar(props: BulletBarProps) {
               ? `${usedPct()}% used, ${verdictDisplay()}`
               : `${usedPct()}% used, resets ${resetText()}, ${verdictDisplay()}`
           }
-          class="pace-meter-track relative h-2.5 w-full rounded-xs"
+          class="pace-meter-track relative h-2 w-full rounded-full"
           style={{ "background-color": "var(--bar-track)" }}
         >
           <div
             data-testid="bullet-fill"
-            class="h-full rounded-xs transition-[width] duration-150"
+            class="h-full rounded-full transition-[width] duration-150"
             style={{
               width: `${usedBarPct()}%`,
               "background-color": fillColor(),
@@ -79,7 +79,7 @@ export function BulletBar(props: BulletBarProps) {
             <div
               aria-hidden="true"
               title={`Time elapsed: ${Math.round(elapsedPct() ?? 0)}%`}
-              class="absolute -top-0.5 -bottom-0.5 w-0.5 -translate-x-1/2"
+              class="absolute -top-0.5 -bottom-0.5 w-0.5 -translate-x-1/2 rounded-full"
               style={{
                 left: `${elapsedPct() ?? 0}%`,
                 "background-color": "var(--ink)",

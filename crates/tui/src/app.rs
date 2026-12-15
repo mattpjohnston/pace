@@ -12,50 +12,109 @@ use std::time::{Duration, Instant};
 /// # Errors
 ///
 /// Returns any terminal I/O error encountered while reading events or drawing frames.
-pub fn run_tui<F>(load_snapshot: F) -> io::Result<()>
+pub fn run_tui<F>(mut load_snapshot: F) -> io::Result<()>
+where
+    F: FnMut() -> DashboardSnapshot + Send + 'static,
+{
+    let initial = load_snapshot();
+    run_tui_with_initial(initial, true, load_snapshot)
+}
+
+/// Launches the interactive TUI immediately with `initial` and refreshes live telemetry asynchronously.
+///
+/// # Errors
+///
+/// Returns any terminal I/O error encountered while reading events or drawing frames.
+pub fn run_tui_with_initial<F>(
+    initial: DashboardSnapshot,
+    auto_refresh: bool,
+    load_snapshot: F,
+) -> io::Result<()>
 where
     F: FnMut() -> DashboardSnapshot + Send + 'static,
 {
     let mut terminal = ratatui::init();
-    let result = run_loop(&mut terminal, load_snapshot);
+    let _ = terminal.clear();
+    let result = run_loop(&mut terminal, initial, auto_refresh, load_snapshot);
     ratatui::restore();
     result
 }
 
-fn run_loop<F>(terminal: &mut DefaultTerminal, mut load_snapshot: F) -> io::Result<()>
+#[derive(Debug, Default)]
+struct RefreshTracker {
+    latest_sent: u64,
+    in_flight: bool,
+}
+
+impl RefreshTracker {
+    const fn begin_request(&mut self) -> u64 {
+        self.latest_sent = self.latest_sent.saturating_add(1);
+        self.in_flight = true;
+        self.latest_sent
+    }
+
+    const fn complete_request(&mut self, completed_id: u64) -> bool {
+        if completed_id >= self.latest_sent {
+            self.in_flight = false;
+        }
+        self.in_flight
+    }
+}
+
+fn run_loop<F>(
+    terminal: &mut DefaultTerminal,
+    initial: DashboardSnapshot,
+    auto_refresh: bool,
+    mut load_snapshot: F,
+) -> io::Result<()>
 where
     F: FnMut() -> DashboardSnapshot + Send + 'static,
 {
-    let mut snapshot = load_snapshot();
-    let mut state = TuiState::default();
-
-    let (req_tx, req_rx) = mpsc::channel::<()>();
-    let (snap_tx, snap_rx) = mpsc::channel::<DashboardSnapshot>();
+    let mut snapshot = initial;
+    let mut tracker = RefreshTracker::default();
+    let (req_tx, req_rx) = mpsc::channel::<u64>();
+    let (snap_tx, snap_rx) = mpsc::channel::<(u64, DashboardSnapshot)>();
 
     thread::spawn(move || {
-        while req_rx.recv().is_ok() {
-            // Drain coalesced refresh requests before probing.
-            while req_rx.try_recv().is_ok() {}
+        while let Ok(mut latest_id) = req_rx.recv() {
+            // Drain coalesced refresh requests before probing, advancing to the newest request ID.
+            while let Ok(newer_id) = req_rx.try_recv() {
+                latest_id = newer_id;
+            }
             let next = load_snapshot();
-            if snap_tx.send(next).is_err() {
+            if snap_tx.send((latest_id, next)).is_err() {
                 break;
             }
         }
     });
 
+    if auto_refresh {
+        let req_id = tracker.begin_request();
+        let _ = req_tx.send(req_id);
+    }
+
+    let mut state = TuiState {
+        refreshing: tracker.in_flight,
+        ..TuiState::default()
+    };
+
     let mut last_refresh_req = Instant::now();
-    let refresh_interval = Duration::from_secs(5);
+    let refresh_interval = Duration::from_secs(30);
     let mut dirty = true;
 
     loop {
-        while let Ok(updated) = snap_rx.try_recv() {
+        while let Ok((completed_id, updated)) = snap_rx.try_recv() {
             snapshot = updated;
+            state.refreshing = tracker.complete_request(completed_id);
             dirty = true;
         }
 
-        if last_refresh_req.elapsed() >= refresh_interval {
-            let _ = req_tx.send(());
+        if auto_refresh && last_refresh_req.elapsed() >= refresh_interval {
+            let req_id = tracker.begin_request();
+            state.refreshing = true;
+            let _ = req_tx.send(req_id);
             last_refresh_req = Instant::now();
+            dirty = true;
         }
 
         if dirty {
@@ -78,8 +137,11 @@ where
                             dirty = true;
                         }
                         KeyCode::Char('r') => {
-                            let _ = req_tx.send(());
+                            let req_id = tracker.begin_request();
+                            state.refreshing = true;
+                            let _ = req_tx.send(req_id);
                             last_refresh_req = Instant::now();
+                            dirty = true;
                         }
                         KeyCode::Up | KeyCode::Char('k') => {
                             state.select_prev(snapshot.providers.len());
@@ -101,4 +163,25 @@ where
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RefreshTracker;
+
+    #[test]
+    fn refresh_tracker_keeps_syncing_until_queued_request_completes() {
+        let mut tracker = RefreshTracker::default();
+        let startup = tracker.begin_request();
+        let manual = tracker.begin_request();
+        assert!(tracker.in_flight);
+
+        // First probe result arrives while manual `[r]` request is still queued/running.
+        assert!(tracker.complete_request(startup));
+        assert!(tracker.in_flight);
+
+        // Queued request completes.
+        assert!(!tracker.complete_request(manual));
+        assert!(!tracker.in_flight);
+    }
 }

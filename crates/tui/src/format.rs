@@ -1,4 +1,4 @@
-use pace_core::PaceStatus;
+use pace_core::{PaceStatus, Ratio};
 
 /// Formats optional seconds into a compact human-readable duration (`3d 4h`, `1h 42m`, `<1m`, or `—`).
 #[must_use]
@@ -27,7 +27,7 @@ pub fn format_duration_compact(total_secs: u64) -> String {
 
 /// Formats a [`PaceStatus`] into a concise single-chunk verdict string.
 #[must_use]
-pub fn format_pace_verdict(pace: &PaceStatus) -> String {
+pub fn format_pace_verdict(pace: &PaceStatus, used: Ratio) -> String {
     match pace {
         PaceStatus::OnPace { .. } => "on pace".to_owned(),
         PaceStatus::BurningHot {
@@ -38,6 +38,12 @@ pub fn format_pace_verdict(pace: &PaceStatus) -> String {
             format!("out in ~{eta} !")
         }
         PaceStatus::Exhausted => "exhausted x".to_owned(),
-        PaceStatus::Unknown => "pace ?".to_owned(),
+        PaceStatus::Unknown => {
+            if used.to_ppm() == 0 {
+                "idle".to_owned()
+            } else {
+                "reset unknown".to_owned()
+            }
+        }
     }
 }
