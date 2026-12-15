@@ -205,10 +205,12 @@ test("long plan labels and unbreakable degraded reasons stay within 376px", asyn
                 tray_title_supported: true,
                 menu_bar_display: "icon_only",
                 theme_override: "auto",
+                tray_focus: "auto",
                 revision: 0,
               };
             case "set_menu_bar_display":
             case "set_platform_theme":
+            case "set_tray_focus":
               return {
                 host_platform: "macos",
                 effective_theme: "macos",
@@ -216,6 +218,7 @@ test("long plan labels and unbreakable degraded reasons stay within 376px", asyn
                 tray_title_supported: true,
                 menu_bar_display: "icon_only",
                 theme_override: "auto",
+                tray_focus: "auto",
                 revision: 1,
               };
             case "plugin:event|listen":
@@ -305,6 +308,7 @@ test("shrunken loading popover grows back to fit populated cards and inspector",
       tray_title_supported: true,
       menu_bar_display: "icon_only",
       theme_override: "auto",
+      tray_focus: "auto",
       revision: 0,
     };
 
@@ -347,6 +351,7 @@ test("shrunken loading popover grows back to fit populated cards and inspector",
             handler?: number;
             display?: string;
             theme?: string;
+            focus?: string;
           },
         ) => {
           switch (cmd) {
@@ -392,6 +397,15 @@ test("shrunken loading popover grows back to fit populated cards and inspector",
                   theme_override: args.theme,
                   effective_theme: effective,
                   vibrancy: effective === uiAppearance.host_platform,
+                  revision: uiAppearance.revision + 1,
+                };
+              }
+              return { ...uiAppearance };
+            case "set_tray_focus":
+              if (typeof args?.focus === "string") {
+                uiAppearance = {
+                  ...uiAppearance,
+                  tray_focus: args.focus,
                   revision: uiAppearance.revision + 1,
                 };
               }
@@ -579,11 +593,34 @@ test("shrunken loading popover grows back to fit populated cards and inspector",
     )
     .toEqual({ theme: "macos", vibrancy: "true" });
 
-  await page.getByRole("radio", { name: "Icon" }).focus();
+  const menuGroup = page.getByRole("radiogroup", { name: "Menu bar display" });
+  const themeGroup = page.getByRole("radiogroup", { name: "OS appearance theme" });
+  const focusGroup = page.getByRole("radiogroup", { name: "Tray icon focus" });
+
+  await menuGroup.getByRole("radio", { name: "Icon" }).focus();
   await page.keyboard.press("ArrowRight");
-  await expect(page.getByRole("radio", { name: "%" })).toHaveAttribute("aria-checked", "true");
+  await expect(menuGroup.getByRole("radio", { name: "%" })).toHaveAttribute("aria-checked", "true");
   await page.keyboard.press("ArrowRight");
-  await expect(page.getByRole("radio", { name: "Full" })).toHaveAttribute("aria-checked", "true");
+  await expect(menuGroup.getByRole("radio", { name: "Full" })).toHaveAttribute(
+    "aria-checked",
+    "true",
+  );
+
+  await focusGroup.getByRole("radio", { name: "All" }).click();
+  await expect(focusGroup.getByRole("radio", { name: "All" })).toHaveAttribute(
+    "aria-checked",
+    "true",
+  );
+  await focusGroup.getByRole("radio", { name: "Codex" }).click();
+  await expect(focusGroup.getByRole("radio", { name: "Codex" })).toHaveAttribute(
+    "aria-checked",
+    "true",
+  );
+  await page.keyboard.press("Home");
+  await expect(focusGroup.getByRole("radio", { name: "Auto" })).toHaveAttribute(
+    "aria-checked",
+    "true",
+  );
 
   for (const [label, expectedTheme, expectedVibrancy] of [
     ["Win", "windows", "false"],
@@ -591,7 +628,7 @@ test("shrunken loading popover grows back to fit populated cards and inspector",
     ["macOS", "macos", "true"],
   ] as const) {
     const resizesBefore = resizeLog.length;
-    await page.getByRole("radio", { name: label }).click();
+    await themeGroup.getByRole("radio", { name: label }).click();
     await expect
       .poll(() =>
         page.evaluate(() => ({
@@ -630,11 +667,17 @@ test("shrunken loading popover grows back to fit populated cards and inspector",
     expect((switchBox?.x ?? 0) + (switchBox?.width ?? 0)).toBeLessThanOrEqual(376);
   }
 
-  await page.getByRole("radio", { name: "macOS" }).focus();
+  await themeGroup.getByRole("radio", { name: "macOS" }).focus();
   await page.keyboard.press("ArrowRight");
-  await expect(page.getByRole("radio", { name: "Win" })).toHaveAttribute("aria-checked", "true");
+  await expect(themeGroup.getByRole("radio", { name: "Win" })).toHaveAttribute(
+    "aria-checked",
+    "true",
+  );
   await page.keyboard.press("ArrowLeft");
-  await expect(page.getByRole("radio", { name: "macOS" })).toHaveAttribute("aria-checked", "true");
+  await expect(themeGroup.getByRole("radio", { name: "macOS" })).toHaveAttribute(
+    "aria-checked",
+    "true",
+  );
 
   await expect.poll(() => page.viewportSize()?.height ?? 999).toBeLessThanOrEqual(520);
   expect(resizeLog.some((h) => h === 220)).toBe(true);

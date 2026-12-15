@@ -428,6 +428,14 @@ export async function subscribeSetupUpdated(onSetupUpdated: () => void): Promise
 export type MenuBarDisplay = "icon_only" | "icon_percent" | "icon_full";
 export type PlatformTheme = "auto" | "macos" | "windows" | "linux";
 export type EffectivePlatformTheme = "macos" | "windows" | "linux";
+export type TrayFocus =
+  | "auto"
+  | "overall"
+  | "claude_pro"
+  | "google_ultra"
+  | "chat_gpt_plus"
+  | "open_code_go"
+  | "grok_ultra";
 
 export interface UiAppearance {
   host_platform: EffectivePlatformTheme;
@@ -436,6 +444,7 @@ export interface UiAppearance {
   tray_title_supported: boolean;
   menu_bar_display: MenuBarDisplay;
   theme_override: PlatformTheme;
+  tray_focus: TrayFocus;
   revision: number;
 }
 
@@ -461,6 +470,7 @@ export function defaultPreviewUiAppearance(): UiAppearance {
     tray_title_supported: host !== "windows",
     menu_bar_display: "icon_only",
     theme_override: "auto",
+    tray_focus: "auto",
     revision: 0,
   };
 }
@@ -503,6 +513,19 @@ export async function setPlatformTheme(theme: PlatformTheme): Promise<UiAppearan
     ...current,
     theme_override: theme,
     effective_theme: theme === "auto" ? current.host_platform : theme,
+    revision: current.revision + 1,
+  };
+  return { ...previewAppearanceState };
+}
+
+export async function setTrayFocus(focus: TrayFocus): Promise<UiAppearance> {
+  if (isTauriRuntime()) {
+    return invoke<UiAppearance>("set_tray_focus", { focus });
+  }
+  const current = getPreviewAppearanceState();
+  previewAppearanceState = {
+    ...current,
+    tray_focus: focus,
     revision: current.revision + 1,
   };
   return { ...previewAppearanceState };

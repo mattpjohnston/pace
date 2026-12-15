@@ -56,7 +56,7 @@ pub fn probe_all(
             ProviderId::ChatGptPlus,
             s.spawn(move || {
                 run_provider_probe(fs, clock, || {
-                    chatgpt_plus::probe_with_cache(fs, clock, cache_ref)
+                    chatgpt_plus::probe_with_cache(fs, cmd, clock, cache_ref)
                 })
             }),
         );

@@ -493,6 +493,58 @@ fn format_compact_secs(total: u64) -> String {
     }
 }
 
+const fn pace_marker(pace: &PaceStatus) -> &'static str {
+    match pace {
+        PaceStatus::BurningHot { .. } => " !",
+        PaceStatus::Exhausted => " x",
+        PaceStatus::OnPace { .. } | PaceStatus::Unknown => "",
+    }
+}
+
+fn format_provider_tooltip_lines(p: &pace_core::ProviderSnapshot) -> Vec<String> {
+    match &p.state {
+        ProviderState::Active { windows, .. } => windows
+            .iter()
+            .map(|w| {
+                let pool = w
+                    .pool_label
+                    .as_ref()
+                    .map_or_else(String::new, |lbl| format!("·{lbl}"));
+                let reset_part = w.resets_in_secs.map_or_else(String::new, |secs| {
+                    format!(" ({})", format_compact_secs(secs))
+                });
+                format!(
+                    "{} {}{}: {}%{reset_part}",
+                    p.short_code,
+                    w.kind.short_label(),
+                    pool,
+                    w.used.percent_rounded(),
+                )
+            })
+            .collect(),
+        ProviderState::Degraded { reason } => {
+            vec![format!("! {} degraded: {reason}", p.short_code)]
+        }
+        ProviderState::Unconfigured { .. } => Vec::new(),
+    }
+}
+
+fn format_bottleneck_title(b: &pace_core::BottleneckSummary, degraded_count: u8) -> String {
+    let marker = pace_marker(&b.pace);
+    let degraded = if degraded_count > 0 {
+        format!(" !{degraded_count}")
+    } else {
+        String::new()
+    };
+    let reset_suffix = b.resets_in_secs.map_or_else(String::new, |secs| {
+        format!(" · {}", format_compact_secs(secs))
+    });
+    format!(
+        "{} {}%{reset_suffix}{marker}{degraded}",
+        b.provider_short, b.used_percent,
+    )
+}
+
 fn format_tray_text(snapshot: &DashboardSnapshot) -> (String, String) {
     let title = snapshot.bottleneck.as_ref().map_or_else(
         || {
@@ -502,54 +554,14 @@ fn format_tray_text(snapshot: &DashboardSnapshot) -> (String, String) {
                 "pace".to_owned()
             }
         },
-        |b| {
-            let marker = match b.pace {
-                PaceStatus::BurningHot { .. } => " !",
-                PaceStatus::Exhausted => " x",
-                PaceStatus::OnPace { .. } | PaceStatus::Unknown => "",
-            };
-            let degraded = if snapshot.degraded_count > 0 {
-                format!(" !{}", snapshot.degraded_count)
-            } else {
-                String::new()
-            };
-            let reset_suffix = b.resets_in_secs.map_or_else(String::new, |secs| {
-                format!(" · {}", format_compact_secs(secs))
-            });
-            format!(
-                "{} {}%{reset_suffix}{marker}{degraded}",
-                b.provider_short, b.used_percent,
-            )
-        },
+        |b| format_bottleneck_title(b, snapshot.degraded_count),
     );
 
-    let mut lines = Vec::new();
-    for p in &snapshot.providers {
-        match &p.state {
-            ProviderState::Active { windows, .. } => {
-                for w in windows {
-                    let pool = w
-                        .pool_label
-                        .as_ref()
-                        .map_or_else(String::new, |lbl| format!("·{lbl}"));
-                    let reset_part = w.resets_in_secs.map_or_else(String::new, |secs| {
-                        format!(" ({})", format_compact_secs(secs))
-                    });
-                    lines.push(format!(
-                        "{} {}{}: {}%{reset_part}",
-                        p.short_code,
-                        w.kind.short_label(),
-                        pool,
-                        w.used.percent_rounded(),
-                    ));
-                }
-            }
-            ProviderState::Degraded { reason } => {
-                lines.push(format!("! {} degraded: {reason}", p.short_code));
-            }
-            ProviderState::Unconfigured { .. } => {}
-        }
-    }
+    let lines: Vec<String> = snapshot
+        .providers
+        .iter()
+        .flat_map(format_provider_tooltip_lines)
+        .collect();
     let tooltip = if lines.is_empty() {
         "pace — no active AI providers configured".to_owned()
     } else {
@@ -559,10 +571,66 @@ fn format_tray_text(snapshot: &DashboardSnapshot) -> (String, String) {
     (title, tooltip)
 }
 
-fn format_tray_title(snapshot: &DashboardSnapshot, display: ui_prefs::MenuBarDisplay) -> String {
+fn format_tray_text_for_focus(
+    snapshot: &DashboardSnapshot,
+    focus: ui_prefs::TrayFocus,
+) -> (String, String) {
+    let Some(pinned_id) = focus.pinned_provider() else {
+        return format_tray_text(snapshot);
+    };
+    let Some(provider) = snapshot.providers.iter().find(|p| p.id == pinned_id) else {
+        return (
+            pinned_id.short_code().to_owned(),
+            format!("{} — unconfigured", pinned_id.display_name()),
+        );
+    };
+    match &provider.state {
+        ProviderState::Active { .. } => {
+            let title = pace_core::select_bottleneck(std::slice::from_ref(provider)).map_or_else(
+                || provider.short_code.to_string(),
+                |b| format_bottleneck_title(&b, 0),
+            );
+            let lines = format_provider_tooltip_lines(provider);
+            let tooltip = if lines.is_empty() {
+                format!("{} — idle", provider.display_name)
+            } else {
+                lines.join("\n")
+            };
+            (title, tooltip)
+        }
+        ProviderState::Degraded { reason } => (
+            format!("{} !", provider.short_code),
+            format!("! {} degraded: {reason}", provider.short_code),
+        ),
+        ProviderState::Unconfigured { hint } => (
+            provider.short_code.to_string(),
+            format!("{} — {hint}", provider.display_name),
+        ),
+    }
+}
+
+fn format_tray_title(
+    snapshot: &DashboardSnapshot,
+    display: ui_prefs::MenuBarDisplay,
+    focus: ui_prefs::TrayFocus,
+) -> String {
     match display {
         ui_prefs::MenuBarDisplay::IconOnly => String::new(),
         ui_prefs::MenuBarDisplay::Percent => {
+            if let Some(pinned_id) = focus.pinned_provider() {
+                return snapshot
+                    .providers
+                    .iter()
+                    .find(|p| p.id == pinned_id)
+                    .map_or_else(String::new, |p| match &p.state {
+                        ProviderState::Active { .. } => {
+                            pace_core::select_bottleneck(std::slice::from_ref(p))
+                                .map_or_else(String::new, |b| format!("{}%", b.used_percent))
+                        }
+                        ProviderState::Degraded { .. } => "!1".to_owned(),
+                        ProviderState::Unconfigured { .. } => String::new(),
+                    });
+            }
             match (snapshot.bottleneck.as_ref(), snapshot.degraded_count) {
                 (Some(b), 0) => format!("{}%", b.used_percent),
                 (Some(b), count) => format!("{}% !{count}", b.used_percent),
@@ -570,7 +638,7 @@ fn format_tray_title(snapshot: &DashboardSnapshot, display: ui_prefs::MenuBarDis
                 (None, count) => format!("!{count}"),
             }
         }
-        ui_prefs::MenuBarDisplay::Full => format_tray_text(snapshot).0,
+        ui_prefs::MenuBarDisplay::Full => format_tray_text_for_focus(snapshot, focus).0,
     }
 }
 
@@ -592,7 +660,9 @@ fn apply_tray_widgets_on_main_thread(app: &tauri::AppHandle) {
         return;
     };
     let latest = app.state::<ProbeCoordinator>().latest();
-    let display = app.state::<ui_prefs::UiPrefsManager>().menu_bar_display();
+    let prefs_mgr = app.state::<ui_prefs::UiPrefsManager>();
+    let display = prefs_mgr.menu_bar_display();
+    let focus = prefs_mgr.tray_focus();
     let color_mode = tray_color_mode(app);
     let (meter, tooltip, title) = latest.as_ref().map_or_else(
         || {
@@ -603,13 +673,17 @@ fn apply_tray_widgets_on_main_thread(app: &tauri::AppHandle) {
             )
         },
         |snapshot| {
-            let (_, tip) = format_tray_text(snapshot);
+            let (_, tip) = format_tray_text_for_focus(snapshot, focus);
             let title = if ui_prefs::tray_title_supported() {
-                format_tray_title(snapshot, display)
+                format_tray_title(snapshot, display, focus)
             } else {
                 String::new()
             };
-            (tray_icon::extract_tray_meter_state(snapshot), tip, title)
+            (
+                tray_icon::extract_tray_meter_state(snapshot, focus),
+                tip,
+                title,
+            )
         },
     );
     let image = tray_icon::build_tray_image(meter, color_mode);
@@ -942,6 +1016,24 @@ async fn set_platform_theme(
     .await
     .map_err(|err| format!("failed to join ui-prefs save task: {err}"))??;
     Ok(sync_window_material_on_main_thread(&app, persisted).await)
+}
+
+#[tauri::command]
+async fn set_tray_focus(
+    app: tauri::AppHandle,
+    focus: ui_prefs::TrayFocus,
+) -> Result<ui_prefs::UiAppearance, String> {
+    let persist_app = app.clone();
+    let appearance = tauri::async_runtime::spawn_blocking(move || {
+        persist_app
+            .state::<ui_prefs::UiPrefsManager>()
+            .set_tray_focus(focus)
+    })
+    .await
+    .map_err(|err| format!("failed to join ui-prefs save task: {err}"))??;
+    sync_tray_widgets(&app);
+    let _ = app.emit("pace://ui-appearance", appearance);
+    Ok(appearance)
 }
 
 #[allow(
@@ -2053,6 +2145,7 @@ pub fn run() {
             get_ui_appearance,
             set_menu_bar_display,
             set_platform_theme,
+            set_tray_focus,
             get_update_notice,
             get_update_install_state,
             install_in_app_update,
@@ -2142,7 +2235,8 @@ mod tests {
         compute_update_notice_with, fallback_app_data_dir_with, format_tray_text,
         format_tray_title, matches_updater_bundle_type, open_url_command,
         parse_systemctl_is_enabled_output, resolve_updater_pubkey, select_linux_autostart_backend,
-        should_check_remote, tray_update_entry, ui_prefs::MenuBarDisplay,
+        should_check_remote, tray_update_entry,
+        ui_prefs::{MenuBarDisplay, TrayFocus},
     };
     use pace_core::{
         NonEmptyLabel, ProviderId, ProviderSnapshot, ProviderState, Ratio, SourceHealth,
@@ -2280,23 +2374,96 @@ mod tests {
         let (title, tooltip) = format_tray_text(&snapshot);
         assert_eq!(title, "Claude 72% · 3h00m !");
         assert_eq!(tooltip, "Claude 5h: 72% (3h00m)");
-        assert_eq!(format_tray_title(&snapshot, MenuBarDisplay::IconOnly), "");
-        assert_eq!(format_tray_title(&snapshot, MenuBarDisplay::Percent), "72%");
         assert_eq!(
-            format_tray_title(&snapshot, MenuBarDisplay::Full),
+            format_tray_title(&snapshot, MenuBarDisplay::IconOnly, TrayFocus::Auto),
+            ""
+        );
+        assert_eq!(
+            format_tray_title(&snapshot, MenuBarDisplay::Percent, TrayFocus::Auto),
+            "72%"
+        );
+        assert_eq!(
+            format_tray_title(&snapshot, MenuBarDisplay::Full, TrayFocus::Auto),
             "Claude 72% · 3h00m !"
+        );
+        assert_eq!(
+            format_tray_title(&snapshot, MenuBarDisplay::Percent, TrayFocus::ClaudePro),
+            "72%"
+        );
+        assert_eq!(
+            format_tray_title(&snapshot, MenuBarDisplay::Full, TrayFocus::ChatGptPlus),
+            "Codex"
+        );
+        assert_eq!(
+            format_tray_title(&snapshot, MenuBarDisplay::Percent, TrayFocus::ChatGptPlus),
+            ""
         );
 
         let mut with_degraded = snapshot;
         with_degraded.degraded_count = 2;
         assert_eq!(
-            format_tray_title(&with_degraded, MenuBarDisplay::Percent),
+            format_tray_title(&with_degraded, MenuBarDisplay::Percent, TrayFocus::Auto),
+            "72% !2"
+        );
+        assert_eq!(
+            format_tray_title(&with_degraded, MenuBarDisplay::Percent, TrayFocus::Overall),
             "72% !2"
         );
         with_degraded.bottleneck = None;
         assert_eq!(
-            format_tray_title(&with_degraded, MenuBarDisplay::Percent),
+            format_tray_title(&with_degraded, MenuBarDisplay::Percent, TrayFocus::Auto),
             "!2"
+        );
+    }
+
+    #[test]
+    fn pinned_focus_ranks_windows_identically_to_select_bottleneck() {
+        let now = 1_765_000_000;
+        let weekly = make_quota_window(
+            WindowKind::Weekly7d,
+            None,
+            Ratio::new(0.80).unwrap_or(Ratio::ZERO),
+            Some(Ratio::new(0.50).unwrap_or(Ratio::ZERO)),
+            WindowDuration::WEEKLY_7D,
+            None,
+            None,
+            None,
+        );
+        let rolling = make_quota_window(
+            WindowKind::Rolling5h,
+            None,
+            Ratio::new(0.60).unwrap_or(Ratio::ZERO),
+            Some(Ratio::new(0.20).unwrap_or(Ratio::ZERO)),
+            WindowDuration::ROLLING_5H,
+            None,
+            None,
+            None,
+        );
+        let claude = ProviderSnapshot {
+            id: ProviderId::ClaudePro,
+            display_name: NonEmptyLabel::fallback(),
+            short_code: NonEmptyLabel::new("Claude").unwrap_or_else(|_| NonEmptyLabel::fallback()),
+            source_health: SourceHealth::LiveLocal,
+            detected_path: None,
+            state: ProviderState::Active {
+                plan_label: NonEmptyLabel::fallback(),
+                windows: vec![weekly, rolling],
+                sparkline: vec![80, 60],
+                top_attribution: None,
+            },
+        };
+        let snapshot = build_dashboard(now, vec![claude]);
+        assert_eq!(
+            format_tray_title(&snapshot, MenuBarDisplay::Percent, TrayFocus::ClaudePro),
+            format_tray_title(&snapshot, MenuBarDisplay::Percent, TrayFocus::Auto),
+        );
+        assert_eq!(
+            format_tray_title(&snapshot, MenuBarDisplay::Full, TrayFocus::ClaudePro),
+            format_tray_title(&snapshot, MenuBarDisplay::Full, TrayFocus::Auto),
+        );
+        assert_eq!(
+            format_tray_title(&snapshot, MenuBarDisplay::Percent, TrayFocus::ClaudePro),
+            "60%"
         );
     }
 

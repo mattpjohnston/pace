@@ -12,6 +12,7 @@ import {
   installInAppUpdate,
   type MenuBarDisplay,
   type PlatformTheme,
+  type TrayFocus,
   type UiAppearance,
   type UpdateInstallState,
 } from "../lib/bridge";
@@ -36,6 +37,7 @@ export interface InspectorViewProps {
   onDisconnectWebProvider?: (provider: ProviderId) => void;
   onSetMenuBarDisplay?: (display: MenuBarDisplay) => void;
   onSetPlatformTheme?: (theme: PlatformTheme) => void;
+  onSetTrayFocus?: (focus: TrayFocus) => void;
   onBackToPopover: () => void;
 }
 
@@ -50,6 +52,16 @@ const THEME_OPTIONS: ReadonlyArray<{ value: PlatformTheme; label: string }> = [
   { value: "macos", label: "macOS" },
   { value: "windows", label: "Win" },
   { value: "linux", label: "Linux" },
+];
+
+const TRAY_FOCUS_OPTIONS: ReadonlyArray<{ value: TrayFocus; label: string }> = [
+  { value: "auto", label: "Auto" },
+  { value: "overall", label: "All" },
+  { value: "claude_pro", label: "Claude" },
+  { value: "google_ultra", label: "Gemini" },
+  { value: "chat_gpt_plus", label: "Codex" },
+  { value: "open_code_go", label: "OpenCode" },
+  { value: "grok_ultra", label: "Grok" },
 ];
 
 function handleRadioGroupKeyDown<T>(
@@ -665,6 +677,52 @@ export function InspectorView(props: InspectorViewProps) {
                               onKeyDown={(event) => {
                                 handleRadioGroupKeyDown(event, THEME_OPTIONS, index(), (next) =>
                                   props.onSetPlatformTheme?.(next),
+                                );
+                              }}
+                              class="pace-seg-btn min-h-5 cursor-pointer"
+                            >
+                              {option.label}
+                            </button>
+                          );
+                        }}
+                      </For>
+                    </div>
+                  </div>
+                )}
+              </Show>
+
+              <Show when={props.onSetTrayFocus ? props.uiAppearance : null}>
+                {(appearance) => (
+                  <div class="flex flex-col gap-1 text-xs">
+                    <span style={{ color: "var(--muted)" }}>Tray focus</span>
+                    <div
+                      role="radiogroup"
+                      aria-label="Tray icon focus"
+                      class="pace-segmented w-full flex-wrap"
+                    >
+                      <For each={TRAY_FOCUS_OPTIONS}>
+                        {(option, index) => {
+                          const checked = () => appearance().tray_focus === option.value;
+                          const rovingTabIndex = () => {
+                            const selectedIdx = TRAY_FOCUS_OPTIONS.findIndex(
+                              (o) => o.value === appearance().tray_focus,
+                            );
+                            const activeIdx = selectedIdx >= 0 ? selectedIdx : 0;
+                            return index() === activeIdx ? 0 : -1;
+                          };
+                          return (
+                            <button
+                              type="button"
+                              role="radio"
+                              aria-checked={checked()}
+                              tabIndex={rovingTabIndex()}
+                              onClick={() => props.onSetTrayFocus?.(option.value)}
+                              onKeyDown={(event) => {
+                                handleRadioGroupKeyDown(
+                                  event,
+                                  TRAY_FOCUS_OPTIONS,
+                                  index(),
+                                  (next) => props.onSetTrayFocus?.(next),
                                 );
                               }}
                               class="pace-seg-btn min-h-5 cursor-pointer"

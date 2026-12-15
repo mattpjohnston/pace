@@ -1,4 +1,5 @@
-use pace_core::{DashboardSnapshot, PaceStatus, ProviderState, Ratio, WindowKind};
+use crate::ui_prefs::TrayFocus;
+use pace_core::{DashboardSnapshot, PaceStatus, ProviderState, QuotaWindow, Ratio, WindowKind};
 use tauri::image::Image;
 
 pub(super) const TRAY_ICON_SIZE: u32 = 44;
@@ -77,9 +78,94 @@ fn tighter_meter(current: Option<PillMeter>, candidate: PillMeter) -> PillMeter 
     }
 }
 
+fn window_meter(win: &QuotaWindow) -> PillMeter {
+    PillMeter {
+        remaining: Some(ratio_remaining_f32(win.used)),
+        severity: window_severity(&win.pace),
+    }
+}
+
+fn bucket_windows(windows: &[QuotaWindow]) -> (Option<PillMeter>, Option<PillMeter>) {
+    let mut short: Option<PillMeter> = None;
+    let mut long: Option<PillMeter> = None;
+    for win in windows {
+        let candidate = window_meter(win);
+        match win.kind {
+            WindowKind::Rolling5h | WindowKind::DailyApi => {
+                short = Some(tighter_meter(short, candidate));
+            }
+            WindowKind::Weekly7d | WindowKind::Monthly => {
+                long = Some(tighter_meter(long, candidate));
+            }
+        }
+    }
+    (short, long)
+}
+
+fn extract_overall_meter_state(
+    snapshot: &DashboardSnapshot,
+    degraded_count: u16,
+) -> TrayMeterState {
+    let mut short: Option<PillMeter> = None;
+    let mut long: Option<PillMeter> = None;
+
+    for provider in &snapshot.providers {
+        let ProviderState::Active { windows, .. } = &provider.state else {
+            continue;
+        };
+        let (p_short, p_long) = bucket_windows(windows);
+        if let Some(s) = p_short {
+            short = Some(tighter_meter(short, s));
+        }
+        if let Some(l) = p_long {
+            long = Some(tighter_meter(long, l));
+        }
+    }
+
+    TrayMeterState {
+        top: short.unwrap_or(PillMeter::EMPTY),
+        bottom: long.unwrap_or(PillMeter::EMPTY),
+        degraded_count,
+    }
+}
+
 #[must_use]
-pub(super) fn extract_tray_meter_state(snapshot: &DashboardSnapshot) -> TrayMeterState {
+pub(super) fn extract_tray_meter_state(
+    snapshot: &DashboardSnapshot,
+    focus: TrayFocus,
+) -> TrayMeterState {
     let degraded_count = u16::from(snapshot.degraded_count);
+
+    if let Some(pinned_id) = focus.pinned_provider() {
+        let Some(provider) = snapshot.providers.iter().find(|p| p.id == pinned_id) else {
+            return TrayMeterState::IDLE;
+        };
+        return match &provider.state {
+            ProviderState::Active { windows, .. } => {
+                let (short, long) = bucket_windows(windows);
+                let (top, bottom) = match (short, long) {
+                    (Some(s), Some(l)) => (s, l),
+                    (Some(only), None) | (None, Some(only)) => (only, PillMeter::EMPTY),
+                    (None, None) => (PillMeter::EMPTY, PillMeter::EMPTY),
+                };
+                TrayMeterState {
+                    top,
+                    bottom,
+                    degraded_count: 0,
+                }
+            }
+            ProviderState::Degraded { .. } => TrayMeterState {
+                top: PillMeter::EMPTY,
+                bottom: PillMeter::EMPTY,
+                degraded_count: 1,
+            },
+            ProviderState::Unconfigured { .. } => TrayMeterState::IDLE,
+        };
+    }
+
+    if focus == TrayFocus::Overall {
+        return extract_overall_meter_state(snapshot, degraded_count);
+    }
 
     let Some(bottleneck) = snapshot.bottleneck.as_ref() else {
         return TrayMeterState {
@@ -98,27 +184,12 @@ pub(super) fn extract_tray_meter_state(snapshot: &DashboardSnapshot) -> TrayMete
             continue;
         };
         if provider.id == bottleneck.provider_id {
-            for win in windows {
-                let candidate = PillMeter {
-                    remaining: Some(ratio_remaining_f32(win.used)),
-                    severity: window_severity(&win.pace),
-                };
-                match win.kind {
-                    WindowKind::Rolling5h | WindowKind::DailyApi => {
-                        short = Some(tighter_meter(short, candidate));
-                    }
-                    WindowKind::Weekly7d | WindowKind::Monthly => {
-                        long = Some(tighter_meter(long, candidate));
-                    }
-                }
-            }
+            let (b_short, b_long) = bucket_windows(windows);
+            short = b_short;
+            long = b_long;
         } else {
             for win in windows {
-                let candidate = PillMeter {
-                    remaining: Some(ratio_remaining_f32(win.used)),
-                    severity: window_severity(&win.pace),
-                };
-                other = Some(tighter_meter(other, candidate));
+                other = Some(tighter_meter(other, window_meter(win)));
             }
         }
     }
@@ -460,6 +531,7 @@ mod tests {
         PillMeter, PillSeverity, TRAY_ICON_SIZE, TrayIconColorMode, TrayMeterState,
         extract_tray_meter_state, render_dual_pill_rgba,
     };
+    use crate::ui_prefs::TrayFocus;
     use pace_core::{
         NonEmptyLabel, ProviderId, ProviderSnapshot, ProviderState, Ratio, SourceHealth,
         WindowDuration, WindowKind, build_dashboard, make_quota_window,
@@ -490,7 +562,10 @@ mod tests {
     #[test]
     fn extract_tray_meter_state_maps_bottleneck_short_and_long_windows() {
         let idle = build_dashboard(1_765_000_000, Vec::new());
-        assert_eq!(extract_tray_meter_state(&idle), TrayMeterState::IDLE);
+        assert_eq!(
+            extract_tray_meter_state(&idle, TrayFocus::Auto),
+            TrayMeterState::IDLE
+        );
 
         let claude = ProviderSnapshot {
             id: ProviderId::ClaudePro,
@@ -527,7 +602,7 @@ mod tests {
             },
         };
         let dual = build_dashboard(1_765_000_000, vec![claude]);
-        let dual_state = extract_tray_meter_state(&dual);
+        let dual_state = extract_tray_meter_state(&dual, TrayFocus::Auto);
         assert!(dual_state.top.remaining.is_some_and(|v| v > 0.99));
         assert_eq!(dual_state.top.severity, PillSeverity::Normal);
         assert!(
@@ -587,7 +662,7 @@ mod tests {
             },
         };
         let cross_provider = build_dashboard(1_765_000_000, vec![grok_exhausted, codex_healthy]);
-        let state = extract_tray_meter_state(&cross_provider);
+        let state = extract_tray_meter_state(&cross_provider, TrayFocus::Auto);
         assert!(state.top.remaining.is_some_and(|v| v <= 0.01));
         assert_eq!(state.top.severity, PillSeverity::Exhausted);
         assert!(
@@ -597,6 +672,42 @@ mod tests {
                 .is_some_and(|v| (v - 0.75).abs() < 0.02)
         );
         assert_eq!(state.bottom.severity, PillSeverity::Normal);
+
+        // Pinned single-window provider stays isolated without borrowing unrelated providers' pills.
+        let pinned_grok = extract_tray_meter_state(&cross_provider, TrayFocus::GrokUltra);
+        assert!(pinned_grok.top.remaining.is_some_and(|v| v <= 0.01));
+        assert_eq!(pinned_grok.top.severity, PillSeverity::Exhausted);
+        assert_eq!(pinned_grok.bottom, PillMeter::EMPTY);
+        assert_eq!(pinned_grok.degraded_count, 0);
+
+        // Overall aggregates tightest short and tightest long window across all active providers.
+        let overall = extract_tray_meter_state(&cross_provider, TrayFocus::Overall);
+        assert!(
+            overall
+                .top
+                .remaining
+                .is_some_and(|v| (v - 0.75).abs() < 0.02)
+        );
+        assert_eq!(overall.top.severity, PillSeverity::Normal);
+        assert!(overall.bottom.remaining.is_some_and(|v| v <= 0.01));
+        assert_eq!(overall.bottom.severity, PillSeverity::Exhausted);
+
+        // Pinned degraded provider lights the alert badge directly.
+        let degraded_codex = ProviderSnapshot {
+            id: ProviderId::ChatGptPlus,
+            display_name: label("ChatGPT Plus"),
+            short_code: label("Codex"),
+            source_health: SourceHealth::ParseError,
+            detected_path: None,
+            state: ProviderState::Degraded {
+                reason: label("timeout"),
+            },
+        };
+        let deg_dash = build_dashboard(1_765_000_000, vec![degraded_codex]);
+        let pinned_deg = extract_tray_meter_state(&deg_dash, TrayFocus::ChatGptPlus);
+        assert_eq!(pinned_deg.top, PillMeter::EMPTY);
+        assert_eq!(pinned_deg.bottom, PillMeter::EMPTY);
+        assert_eq!(pinned_deg.degraded_count, 1);
 
         // Healthy fallback bottom pill must stay monochrome ink, never red from the exhausted top pill.
         let (mono, _, _) =

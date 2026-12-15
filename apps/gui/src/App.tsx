@@ -11,6 +11,7 @@ import {
   type MenuBarDisplay,
   type PlatformTheme,
   type ProbeStateSnapshot,
+  type TrayFocus,
   type UiAppearance,
   type UpdateInstallState,
   type UpdateNotice,
@@ -33,6 +34,7 @@ import {
   setLaunchAtLogin,
   setMenuBarDisplay,
   setPlatformTheme,
+  setTrayFocus,
   subscribeOpenSetup,
   subscribeProbeState,
   subscribeSetupUpdated,
@@ -299,6 +301,18 @@ export function App() {
 
   const handleSetPlatformTheme = (theme: PlatformTheme) => {
     void setPlatformTheme(theme)
+      .then((next) => {
+        applyAppearance(next);
+      })
+      .catch((err) => {
+        if (!disposed) {
+          setSetupMessage(err instanceof Error ? err.message : String(err));
+        }
+      });
+  };
+
+  const handleSetTrayFocus = (focus: TrayFocus) => {
+    void setTrayFocus(focus)
       .then((next) => {
         applyAppearance(next);
       })
@@ -676,6 +690,7 @@ export function App() {
                   onDisconnectWebProvider={handleDisconnectWebProvider}
                   onSetMenuBarDisplay={handleSetMenuBarDisplay}
                   onSetPlatformTheme={handleSetPlatformTheme}
+                  onSetTrayFocus={handleSetTrayFocus}
                   onBackToPopover={() => {
                     setFocusSetupNonce(0);
                     setMode("popover");

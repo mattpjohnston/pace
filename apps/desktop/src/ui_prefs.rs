@@ -1,3 +1,4 @@
+use pace_core::ProviderId;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
@@ -27,10 +28,38 @@ pub(super) enum PlatformTheme {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum TrayFocus {
+    #[default]
+    Auto,
+    Overall,
+    ClaudePro,
+    GoogleUltra,
+    ChatGptPlus,
+    OpenCodeGo,
+    GrokUltra,
+}
+
+impl TrayFocus {
+    #[must_use]
+    pub(super) const fn pinned_provider(self) -> Option<ProviderId> {
+        match self {
+            Self::Auto | Self::Overall => None,
+            Self::ClaudePro => Some(ProviderId::ClaudePro),
+            Self::GoogleUltra => Some(ProviderId::GoogleUltra),
+            Self::ChatGptPlus => Some(ProviderId::ChatGptPlus),
+            Self::OpenCodeGo => Some(ProviderId::OpenCodeGo),
+            Self::GrokUltra => Some(ProviderId::GrokUltra),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct UiPreferences {
     pub(super) menu_bar_display: MenuBarDisplay,
     pub(super) theme_override: PlatformTheme,
+    pub(super) tray_focus: TrayFocus,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -41,6 +70,7 @@ pub(super) struct UiAppearance {
     pub(super) tray_title_supported: bool,
     pub(super) menu_bar_display: MenuBarDisplay,
     pub(super) theme_override: PlatformTheme,
+    pub(super) tray_focus: TrayFocus,
     pub(super) revision: u64,
 }
 
@@ -95,6 +125,7 @@ fn build_appearance(state: UiPrefsState) -> UiAppearance {
         tray_title_supported: tray_title_supported(),
         menu_bar_display: state.prefs.menu_bar_display,
         theme_override: state.prefs.theme_override,
+        tray_focus: state.prefs.tray_focus,
         revision: state.revision,
     }
 }
@@ -147,6 +178,14 @@ impl UiPrefsManager {
             .menu_bar_display
     }
 
+    pub(super) fn tray_focus(&self) -> TrayFocus {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .prefs
+            .tray_focus
+    }
+
     pub(super) fn appearance(&self) -> UiAppearance {
         let guard = self
             .state
@@ -164,6 +203,10 @@ impl UiPrefsManager {
 
     pub(super) fn set_platform_theme(&self, theme: PlatformTheme) -> Result<UiAppearance, String> {
         self.update_and_persist(|prefs| prefs.theme_override = theme)
+    }
+
+    pub(super) fn set_tray_focus(&self, focus: TrayFocus) -> Result<UiAppearance, String> {
+        self.update_and_persist(|prefs| prefs.tray_focus = focus)
     }
 
     fn update_and_persist(
@@ -229,12 +272,12 @@ fn persist_atomic(path: &Path, parent: &Path, prefs: UiPreferences) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::{
-        MenuBarDisplay, PlatformTheme, UiPrefsManager, host_platform, resolve_effective_theme,
-        tray_title_supported,
+        MenuBarDisplay, PlatformTheme, TrayFocus, UiPrefsManager, host_platform,
+        resolve_effective_theme, tray_title_supported,
     };
 
     #[test]
-    fn ui_prefs_roundtrip_persists_atomically_and_handles_corrupt_json()
+    fn ui_prefs_roundtrip_persists_atomically_and_handles_corrupt_and_legacy_json()
     -> Result<(), Box<dyn std::error::Error>> {
         let tmp = tempfile::TempDir::new()?;
         let mgr = UiPrefsManager::load_or_default(tmp.path());
@@ -243,6 +286,7 @@ mod tests {
         assert_eq!(initial.effective_theme, host_platform());
         assert_eq!(initial.menu_bar_display, MenuBarDisplay::IconOnly);
         assert_eq!(initial.theme_override, PlatformTheme::Auto);
+        assert_eq!(initial.tray_focus, TrayFocus::Auto);
         assert_eq!(initial.tray_title_supported, tray_title_supported());
         assert_eq!(initial.revision, 0);
         assert!(!initial.vibrancy);
@@ -253,6 +297,10 @@ mod tests {
         assert_eq!(updated.menu_bar_display, MenuBarDisplay::Percent);
         assert!(updated.vibrancy);
         assert!(updated.revision > after_vib.revision);
+
+        let focused = mgr.set_tray_focus(TrayFocus::ChatGptPlus)?;
+        assert_eq!(focused.tray_focus, TrayFocus::ChatGptPlus);
+        assert!(focused.revision > updated.revision);
 
         // Cross-OS preview disables translucent vibrancy while preserving hardware vibrancy on Auto.
         let cross_os = if host_platform() == "windows" {
@@ -278,20 +326,34 @@ mod tests {
         let snap = reloaded.appearance();
         assert_eq!(snap.menu_bar_display, MenuBarDisplay::Percent);
         assert_eq!(snap.theme_override, PlatformTheme::Auto);
+        assert_eq!(snap.tray_focus, TrayFocus::ChatGptPlus);
         assert_eq!(snap.effective_theme, host_platform());
 
         // Two managers in the same directory merge orthogonal field writes instead of clobbering.
         let second = UiPrefsManager::load_or_default(tmp.path());
         let _ = reloaded.set_menu_bar_display(MenuBarDisplay::Full)?;
-        let merged = second.set_platform_theme(cross_os)?;
+        let _ = second.set_platform_theme(cross_os)?;
+        let merged = reloaded.set_tray_focus(TrayFocus::Overall)?;
         assert_eq!(merged.menu_bar_display, MenuBarDisplay::Full);
         assert_eq!(merged.theme_override, cross_os);
+        assert_eq!(merged.tray_focus, TrayFocus::Overall);
+
+        // Legacy ui-prefs.json without `tray_focus` loads existing fields and defaults `tray_focus` to Auto.
+        std::fs::write(
+            tmp.path().join("ui-prefs.json"),
+            r#"{"menu_bar_display":"icon_percent","theme_override":"linux"}"#,
+        )?;
+        let legacy = UiPrefsManager::load_or_default(tmp.path()).appearance();
+        assert_eq!(legacy.menu_bar_display, MenuBarDisplay::Percent);
+        assert_eq!(legacy.theme_override, PlatformTheme::Linux);
+        assert_eq!(legacy.tray_focus, TrayFocus::Auto);
 
         // Corrupt JSON recovers safely to clean defaults without panicking or erroring.
         std::fs::write(tmp.path().join("ui-prefs.json"), "{not-valid-json")?;
         let recovered = UiPrefsManager::load_or_default(tmp.path()).appearance();
         assert_eq!(recovered.menu_bar_display, MenuBarDisplay::IconOnly);
         assert_eq!(recovered.theme_override, PlatformTheme::Auto);
+        assert_eq!(recovered.tray_focus, TrayFocus::Auto);
 
         assert_eq!(
             resolve_effective_theme("linux", PlatformTheme::Auto),

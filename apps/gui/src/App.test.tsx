@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@solidjs/testing-library";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@solidjs/testing-library";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import App from "./App";
 import { PopoverView } from "./components/PopoverView";
@@ -1437,6 +1437,7 @@ describe("App progressive disclosure", () => {
       tray_title_supported: true,
       menu_bar_display: "icon_only",
       theme_override: "auto",
+      tray_focus: "auto",
       revision: 2,
     });
     await waitFor(() => {
@@ -1451,6 +1452,7 @@ describe("App progressive disclosure", () => {
       tray_title_supported: true,
       menu_bar_display: "icon_full",
       theme_override: "linux",
+      tray_focus: "auto",
       revision: 1,
     });
     await Promise.resolve();
@@ -1465,6 +1467,7 @@ describe("App progressive disclosure", () => {
       tray_title_supported: false,
       menu_bar_display: "icon_percent",
       theme_override: "windows",
+      tray_focus: "overall",
       revision: 3,
     });
     await waitFor(() => {
@@ -1479,6 +1482,7 @@ describe("App progressive disclosure", () => {
       tray_title_supported: true,
       menu_bar_display: "icon_full",
       theme_override: "linux",
+      tray_focus: "chat_gpt_plus",
       revision: 4,
     });
     await waitFor(() => {
@@ -1497,6 +1501,7 @@ describe("App progressive disclosure", () => {
       tray_title_supported: false,
       menu_bar_display: "icon_only",
       theme_override: "auto",
+      tray_focus: "auto",
       revision: 1,
     });
     vi.spyOn(bridge, "subscribeUiAppearance").mockResolvedValue(() => {});
@@ -1522,6 +1527,7 @@ describe("App progressive disclosure", () => {
       tray_title_supported: true,
       menu_bar_display: "icon_only",
       theme_override: "auto",
+      tray_focus: "auto",
       revision: 1,
     };
 
@@ -1546,6 +1552,14 @@ describe("App progressive disclosure", () => {
         theme_override: theme,
         effective_theme: effective,
         vibrancy: effective === currentAppearance.host_platform,
+        revision: currentAppearance.revision + 1,
+      };
+      return { ...currentAppearance };
+    });
+    const focusSpy = vi.spyOn(bridge, "setTrayFocus").mockImplementation(async (focus) => {
+      currentAppearance = {
+        ...currentAppearance,
+        tray_focus: focus,
         revision: currentAppearance.revision + 1,
       };
       return { ...currentAppearance };
@@ -1611,12 +1625,42 @@ describe("App progressive disclosure", () => {
       expect(fullRadio.getAttribute("aria-checked")).toBe("true");
     });
 
-    const autoRadio = screen.getByRole("radio", { name: "Auto" });
-    const linuxRadio = screen.getByRole("radio", { name: "Linux" });
-    const macRadio = screen.getByRole("radio", { name: "macOS" });
-    const winRadio = screen.getByRole("radio", { name: "Win" });
+    const themeGroup = screen.getByRole("radiogroup", { name: "OS appearance theme" });
+    const focusGroup = screen.getByRole("radiogroup", { name: "Tray icon focus" });
+    const autoRadio = within(themeGroup).getByRole("radio", { name: "Auto" });
+    const linuxRadio = within(themeGroup).getByRole("radio", { name: "Linux" });
+    const macRadio = within(themeGroup).getByRole("radio", { name: "macOS" });
+    const winRadio = within(themeGroup).getByRole("radio", { name: "Win" });
     expect(autoRadio.getAttribute("aria-checked")).toBe("true");
     expect(autoRadio.getAttribute("tabindex")).toBe("0");
+
+    const focusAuto = within(focusGroup).getByRole("radio", { name: "Auto" });
+    const focusAll = within(focusGroup).getByRole("radio", { name: "All" });
+    const focusCodex = within(focusGroup).getByRole("radio", { name: "Codex" });
+    const focusGrok = within(focusGroup).getByRole("radio", { name: "Grok" });
+    expect(focusAuto.getAttribute("aria-checked")).toBe("true");
+    expect(focusAuto.getAttribute("tabindex")).toBe("0");
+
+    fireEvent.click(focusCodex);
+    await waitFor(() => {
+      expect(focusSpy).toHaveBeenCalledWith("chat_gpt_plus");
+      expect(focusCodex.getAttribute("aria-checked")).toBe("true");
+      expect(focusCodex.getAttribute("tabindex")).toBe("0");
+    });
+
+    focusAuto.focus();
+    fireEvent.keyDown(focusAuto, { key: "ArrowRight" });
+    expect(document.activeElement).toBe(focusAll);
+    fireEvent.keyDown(focusAll, { key: "End" });
+    expect(document.activeElement).toBe(focusGrok);
+    fireEvent.keyDown(focusGrok, { key: "Home" });
+    expect(document.activeElement).toBe(focusAuto);
+    await waitFor(() => {
+      expect(focusSpy).toHaveBeenCalledWith("overall");
+      expect(focusSpy).toHaveBeenCalledWith("grok_ultra");
+      expect(focusSpy).toHaveBeenLastCalledWith("auto");
+      expect(focusAuto.getAttribute("aria-checked")).toBe("true");
+    });
 
     fireEvent.click(winRadio);
     await waitFor(() => {

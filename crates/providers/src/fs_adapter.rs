@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
@@ -357,6 +357,75 @@ fn drain_pipe_chunks(rx: &mpsc::Receiver<Vec<u8>>, deadline: Instant) -> Vec<u8>
     out
 }
 
+fn spawn_line_reader<R: Read + Send + 'static>(pipe: Option<R>) -> mpsc::Receiver<String> {
+    let (tx, rx) = mpsc::channel();
+    let Some(reader) = pipe else {
+        return rx;
+    };
+    drop(thread::spawn(move || {
+        // Allow enough headroom past MAX_CMD_OUTPUT_BYTES so a final matched line arriving
+        // right near the cap still reaches `push_line_with_match`, which enforces the stdout cap.
+        let cap = u64::try_from(MAX_CMD_OUTPUT_BYTES.saturating_mul(2)).unwrap_or(u64::MAX);
+        let mut limited = BufReader::new(reader.take(cap));
+        let mut buf = Vec::with_capacity(1024);
+        loop {
+            buf.clear();
+            match limited.read_until(b'\n', &mut buf) {
+                Ok(0) => break,
+                Ok(_) => {
+                    let line = String::from_utf8_lossy(&buf).into_owned();
+                    if tx.send(line).is_err() {
+                        break;
+                    }
+                }
+                Err(err) if err.kind() == ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+    }));
+    rx
+}
+
+fn push_line_with_match(
+    line: &str,
+    stdout: &mut String,
+    stop_predicate: &dyn Fn(&str) -> bool,
+) -> bool {
+    let trimmed = line.trim_end_matches(['\r', '\n']);
+    let matched = stop_predicate(trimmed);
+    if matched {
+        if line.len() >= MAX_CMD_OUTPUT_BYTES {
+            stdout.clear();
+            let mut end = MAX_CMD_OUTPUT_BYTES.min(line.len());
+            while end > 0 && !line.is_char_boundary(end) {
+                end -= 1;
+            }
+            if let Some(slice) = line.get(..end) {
+                stdout.push_str(slice);
+            }
+            return true;
+        }
+        let max_prefix = MAX_CMD_OUTPUT_BYTES - line.len();
+        if stdout.len() > max_prefix {
+            let mut drop_len = stdout.len() - max_prefix;
+            while drop_len < stdout.len() && !stdout.is_char_boundary(drop_len) {
+                drop_len += 1;
+            }
+            stdout.drain(..drop_len);
+        }
+        stdout.push_str(line);
+        return true;
+    }
+
+    if stdout.len() < MAX_CMD_OUTPUT_BYTES {
+        let remaining = MAX_CMD_OUTPUT_BYTES - stdout.len();
+        if line.len() <= remaining {
+            stdout.push_str(line);
+        }
+    }
+    false
+}
+
 #[cfg(unix)]
 fn is_executable_file(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt as _;
@@ -492,6 +561,7 @@ fn spawn_first_working_candidate(
     args: &[&str],
     candidates: &[OsString],
     search_path: &OsStr,
+    piped_stdin: bool,
 ) -> Result<Child, CommandError> {
     let mut permission_err: Option<std::io::Error> = None;
 
@@ -499,7 +569,11 @@ fn spawn_first_working_candidate(
         let mut cmd = Command::new(executable);
         cmd.args(args)
             .env("PATH", search_path)
-            .stdin(Stdio::null())
+            .stdin(if piped_stdin {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         #[cfg(unix)]
@@ -552,7 +626,8 @@ impl RealCommandRunner {
     ) -> Result<CommandOutput, CommandError> {
         let search_path = augmented_search_path(path_var, home, env::consts::OS);
         let candidates = resolve_program_candidates(program, path_var, home, env::consts::OS);
-        let mut child = spawn_first_working_candidate(program, args, &candidates, &search_path)?;
+        let mut child =
+            spawn_first_working_candidate(program, args, &candidates, &search_path, false)?;
 
         let out_rx = spawn_pipe_reader(child.stdout.take());
         let err_rx = spawn_pipe_reader(child.stderr.take());
@@ -592,6 +667,176 @@ impl RealCommandRunner {
             stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
         })
     }
+
+    fn run_stdin_until_with_env(
+        program: &str,
+        args: &[&str],
+        stdin_payload: &str,
+        stop_predicate: &dyn Fn(&str) -> bool,
+        timeout_ms: u64,
+        path_var: Option<&OsStr>,
+        home: Option<&str>,
+    ) -> Result<CommandOutput, CommandError> {
+        let search_path = augmented_search_path(path_var, home, env::consts::OS);
+        let candidates = resolve_program_candidates(program, path_var, home, env::consts::OS);
+        let mut child =
+            spawn_first_working_candidate(program, args, &candidates, &search_path, true)?;
+
+        let out_rx = spawn_line_reader(child.stdout.take());
+        let err_rx = spawn_pipe_reader(child.stderr.take());
+        let mut stdin_writer = spawn_stdin_writer(child.stdin.take(), stdin_payload);
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(50));
+        let (exit_status, mut matched, mut stdout, stdout_eof) = wait_for_matching_line(
+            program,
+            child,
+            &mut stdin_writer,
+            &out_rx,
+            stop_predicate,
+            timeout_ms,
+            deadline,
+        )?;
+        stdin_writer.close();
+
+        if !matched && !stdout_eof {
+            let flush_deadline = Instant::now() + Duration::from_millis(50);
+            while !matched {
+                let wait = flush_deadline.saturating_duration_since(Instant::now());
+                match out_rx.recv_timeout(wait) {
+                    Ok(line) => matched = push_line_with_match(&line, &mut stdout, stop_predicate),
+                    Err(mpsc::RecvTimeoutError::Disconnected | mpsc::RecvTimeoutError::Timeout) => {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let err_grace = if matched {
+            Duration::from_millis(50)
+        } else {
+            PIPE_DRAIN_GRACE
+        };
+        let stderr_bytes = drain_pipe_chunks(&err_rx, Instant::now() + err_grace);
+        let exit_code = if matched {
+            0
+        } else {
+            exit_status.and_then(|s| s.code()).unwrap_or(-1)
+        };
+        Ok(CommandOutput {
+            exit_code,
+            stdout,
+            stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
+        })
+    }
+}
+
+struct StdinWriter {
+    close_tx: Option<mpsc::SyncSender<()>>,
+    err_rx: mpsc::Receiver<ErrorKind>,
+}
+
+impl StdinWriter {
+    fn close(&mut self) {
+        drop(self.close_tx.take());
+    }
+
+    fn take_error(&self) -> Option<ErrorKind> {
+        self.err_rx.try_recv().ok()
+    }
+}
+
+fn spawn_stdin_writer(stdin: Option<std::process::ChildStdin>, payload: &str) -> StdinWriter {
+    let (close_tx, close_rx) = mpsc::sync_channel(1);
+    let (err_tx, err_rx) = mpsc::channel();
+    let Some(mut stdin) = stdin else {
+        return StdinWriter {
+            close_tx: None,
+            err_rx,
+        };
+    };
+    let bytes = payload.as_bytes().to_vec();
+    drop(thread::spawn(move || {
+        if let Err(err) = stdin.write_all(&bytes).and_then(|()| stdin.flush())
+            && err.kind() != ErrorKind::BrokenPipe
+        {
+            let _ = err_tx.send(err.kind());
+        }
+        // Hold stdin open until caller signals EOF/match/timeout by dropping `close_tx`.
+        let _ = close_rx.recv();
+        drop(stdin);
+    }));
+    StdinWriter {
+        close_tx: Some(close_tx),
+        err_rx,
+    }
+}
+
+fn wait_for_matching_line(
+    program: &str,
+    mut child: Child,
+    stdin_writer: &mut StdinWriter,
+    out_rx: &mpsc::Receiver<String>,
+    stop_predicate: &dyn Fn(&str) -> bool,
+    timeout_ms: u64,
+    deadline: Instant,
+) -> Result<(Option<std::process::ExitStatus>, bool, String, bool), CommandError> {
+    let mut stdout = String::new();
+    let mut stdout_eof = false;
+
+    loop {
+        if let Some(kind) = stdin_writer.take_error() {
+            stdin_writer.close();
+            terminate_child(child);
+            return Err(CommandError::ExecutionFailed {
+                program: program.to_owned(),
+                reason: kind.to_string(),
+            });
+        }
+
+        let now = Instant::now();
+        if now >= deadline {
+            stdin_writer.close();
+            terminate_child(child);
+            return Err(CommandError::TimedOut {
+                program: program.to_owned(),
+                timeout_ms,
+            });
+        }
+
+        if !stdout_eof {
+            let step = deadline
+                .saturating_duration_since(now)
+                .min(Duration::from_millis(50));
+            match out_rx.recv_timeout(step) {
+                Ok(line) => {
+                    if push_line_with_match(&line, &mut stdout, stop_predicate) {
+                        stdin_writer.close();
+                        terminate_child(child);
+                        return Ok((None, true, stdout, stdout_eof));
+                    }
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    stdout_eof = true;
+                    stdin_writer.close();
+                }
+            }
+        }
+
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok((Some(status), false, stdout, stdout_eof)),
+            Ok(None) if stdout_eof => thread::sleep(Duration::from_millis(15)),
+            Ok(None) => {}
+            Err(err) => {
+                stdin_writer.close();
+                terminate_child(child);
+                return Err(CommandError::ExecutionFailed {
+                    program: program.to_owned(),
+                    reason: err.kind().to_string(),
+                });
+            }
+        }
+    }
 }
 
 impl CommandRunner for RealCommandRunner {
@@ -608,6 +853,29 @@ impl CommandRunner for RealCommandRunner {
         Self::run_with_env(
             program,
             args,
+            timeout_ms,
+            path_var.as_deref(),
+            home.as_deref(),
+        )
+    }
+
+    fn run_stdin_until(
+        &self,
+        program: &str,
+        args: &[&str],
+        stdin_payload: &str,
+        stop_predicate: &dyn Fn(&str) -> bool,
+        timeout_ms: u64,
+    ) -> Result<CommandOutput, CommandError> {
+        let path_var = env::var_os("PATH");
+        let home = env::var("HOME")
+            .ok()
+            .or_else(|| env::var("USERPROFILE").ok());
+        Self::run_stdin_until_with_env(
+            program,
+            args,
+            stdin_payload,
+            stop_predicate,
             timeout_ms,
             path_var.as_deref(),
             home.as_deref(),
@@ -782,6 +1050,90 @@ mod tests {
         )?;
         assert_eq!(out.exit_code, 0);
         assert_eq!(out.stdout, "ok");
+        Ok(())
+    }
+
+    #[test]
+    fn run_stdin_until_stops_promptly_on_matching_line_and_times_out_when_unmatched()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let start = Instant::now();
+        let out = RealCommandRunner.run_stdin_until(
+            "sh",
+            &[
+                "-c",
+                "read -r l1; read -r l2; printf '%s\\n{\"id\":2,\"ok\":true}\\n' \"$l1\"; cat >/dev/null",
+            ],
+            "{\"id\":1}\n{\"id\":2}\n",
+            &|line| line.contains("\"id\":2"),
+            3_000,
+        )?;
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_eq!(out.exit_code, 0);
+        assert!(out.stdout.contains("\"id\":2"));
+
+        let Err(err) = RealCommandRunner.run_stdin_until(
+            "sh",
+            &["-c", "echo '{\"id\":1}'; cat >/dev/null"],
+            "{\"id\":1}\n",
+            &|line| line.contains("\"id\":2"),
+            180,
+        ) else {
+            return Err("expected timeout when stop predicate never matches".into());
+        };
+        assert!(matches!(err, pace_core::CommandError::TimedOut { .. }));
+        Ok(())
+    }
+
+    #[test]
+    fn run_stdin_until_closes_stdin_on_stdout_eof_so_child_exits_promptly()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let start = Instant::now();
+        let out = RealCommandRunner.run_stdin_until(
+            "sh",
+            &["-c", "printf 'ignored\\n'; exec 1>&-; cat >/dev/null"],
+            "{\"id\":1}\n",
+            &|line| line.contains("\"id\":2"),
+            3_000,
+        )?;
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "child waited for stdin EOF too long: {:?}",
+            start.elapsed()
+        );
+        assert_eq!(out.exit_code, 0);
+        assert_eq!(out.stdout, "ignored\n");
+        Ok(())
+    }
+
+    #[test]
+    fn run_stdin_until_retains_matched_line_near_output_cap()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::{MAX_CMD_OUTPUT_BYTES, push_line_with_match};
+
+        // 1. Direct UTF-8 cap boundary: prior lines consume almost the entire 2 MiB budget.
+        let mut stdout = "x".repeat(MAX_CMD_OUTPUT_BYTES - 12);
+        let matched_line = "{\"id\":2,\"rateLimits\":{\"primary\":{\"usedPercent\":42}}}\n";
+        assert!(push_line_with_match(matched_line, &mut stdout, &|l| {
+            l.contains("\"id\":2")
+        }));
+        assert!(stdout.len() <= MAX_CMD_OUTPUT_BYTES);
+        assert!(stdout.ends_with(matched_line));
+
+        // 2. End-to-end piped stream with invalid UTF-8 expansion filling near the cap first.
+        let out = RealCommandRunner.run_stdin_until(
+            "sh",
+            &[
+                "-c",
+                "LC_ALL=C awk 'BEGIN { for (i = 0; i < 698368; i++) printf \"%c\", 255; printf \"\\n{\\\"id\\\":2,\\\"pad\\\":\\\"\"; for (i = 0; i < 2100; i++) printf \"a\"; print \"\\\"}\" }'; cat >/dev/null",
+            ],
+            "{\"id\":1}\n",
+            &|line| line.contains("\"id\":2"),
+            5_000,
+        )?;
+        assert_eq!(out.exit_code, 0);
+        assert!(out.stdout.len() <= MAX_CMD_OUTPUT_BYTES);
+        assert!(out.stdout.contains("\"id\":2"));
+        assert!(out.stdout.contains("\"pad\":\""));
         Ok(())
     }
 }
