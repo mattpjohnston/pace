@@ -1175,6 +1175,9 @@ describe("App progressive disclosure", () => {
       expect(screen.getByText("Web accounts (isolated sign-in)")).toBeTruthy();
       expect(scrollSpy).toHaveBeenCalledTimes(1);
     });
+    expect(document.activeElement).toBe(
+      screen.getByRole("region", { name: "Setup & Preferences" }),
+    );
 
     expect(screen.queryByRole("img", { name: "ChatGPT Plus burn trend" })).toBeNull();
     const attrEl = screen.getByText("matt · gpt-6.2-sol");
@@ -1196,6 +1199,40 @@ describe("App progressive disclosure", () => {
     const codexDiagPath = screen.getByText("/Users/matt/.codex");
     expect(codexDiagPath.getAttribute("title")).toBe("/Users/matt/.codex");
     expect(screen.queryByText("/Users/matt/.codex", { selector: "section span" })).toBeNull();
+  });
+
+  test("distinguishes cached telemetry from active CLI in disconnected web accounts", async () => {
+    const cacheOnlySnapshot = {
+      ...bridge.PREVIEW_SNAPSHOT,
+      active_count: 1,
+      degraded_count: 0,
+      providers: bridge.PREVIEW_SNAPSHOT.providers.map((p) =>
+        p.id === "google_ultra"
+          ? {
+              ...p,
+              source_health: "snapshot_cache" as const,
+              detected_path: "/Users/matt/.config/pace/usage.json",
+            }
+          : {
+              ...p,
+              source_health: "missing" as const,
+              detected_path: null,
+              state: { status: "unconfigured" as const, hint: "Not configured" },
+            },
+      ),
+    };
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(cacheOnlySnapshot);
+    vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue(bridge.PREVIEW_SETUP_STATUS);
+
+    render(() => <App />);
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Inspector" })).toBeTruthy();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Inspector" }));
+    await waitFor(() => {
+      expect(screen.getByText("gemini.google.com · cached telemetry")).toBeTruthy();
+    });
+    expect(screen.queryByText("gemini.google.com · CLI active")).toBeNull();
   });
 
   test("keeps Connect shortcut visible when only degraded providers exist", () => {

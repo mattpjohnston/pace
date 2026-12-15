@@ -1803,9 +1803,40 @@ mod tests {
         );
 
         let (title, tooltip) = format_tray_text(&snapshot);
-        assert!(title.contains("Claude 20%"));
-        assert!(title.contains("!1"));
-        assert!(tooltip.contains("! Grok degraded: timeout"));
+        assert_eq!(title, "Claude 20% · 2h30m !1");
+        assert_eq!(tooltip, "Claude 5h: 20% (2h30m)\n! Grok degraded: timeout");
+    }
+
+    #[test]
+    fn tray_text_formats_known_resets_and_burning_hot_marker() {
+        let now = 1_765_000_000;
+        let win = make_quota_window(
+            WindowKind::Rolling5h,
+            None,
+            Ratio::new(0.72).unwrap_or(Ratio::ZERO),
+            Some(Ratio::new(0.40).unwrap_or(Ratio::ZERO)),
+            WindowDuration::ROLLING_5H,
+            Some(now + 10_800),
+            None,
+            None,
+        );
+        let claude = ProviderSnapshot {
+            id: ProviderId::ClaudePro,
+            display_name: NonEmptyLabel::fallback(),
+            short_code: NonEmptyLabel::new("Claude").unwrap_or_else(|_| NonEmptyLabel::fallback()),
+            source_health: SourceHealth::LiveLocal,
+            detected_path: None,
+            state: ProviderState::Active {
+                plan_label: NonEmptyLabel::fallback(),
+                windows: vec![win],
+                sparkline: vec![72],
+                top_attribution: None,
+            },
+        };
+        let snapshot = build_dashboard(now, vec![claude]);
+        let (title, tooltip) = format_tray_text(&snapshot);
+        assert_eq!(title, "Claude 72% · 3h00m !");
+        assert_eq!(tooltip, "Claude 5h: 72% (3h00m)");
     }
 
     #[test]

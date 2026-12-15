@@ -328,9 +328,14 @@ export function PopoverView(props: PopoverViewProps) {
         >
           <For each={activeProviders()}>
             {(provider) => (
-              <section aria-label={provider.display_name} class="flex flex-col gap-1">
+              <section aria-label={provider.display_name} class="flex min-w-0 flex-col gap-1">
                 <h2
-                  class="text-[13px] font-semibold tracking-tight"
+                  title={
+                    provider.state.status === "active"
+                      ? provider.state.plan_label
+                      : provider.display_name
+                  }
+                  class="min-w-0 truncate text-[13px] font-semibold tracking-tight"
                   style={{ color: "var(--ink)" }}
                 >
                   {provider.state.status === "active"
@@ -350,12 +355,16 @@ export function PopoverView(props: PopoverViewProps) {
             {(provider) => (
               <section
                 aria-label={`${provider.display_name} degraded`}
-                class="flex items-baseline justify-between gap-2 text-xs"
+                class="flex min-w-0 items-baseline justify-between gap-2 text-xs"
               >
-                <span class="font-medium" style={{ color: "var(--warn)" }}>
+                <span class="shrink-0 font-medium" style={{ color: "var(--warn)" }}>
                   ▲ {provider.display_name}
                 </span>
-                <span class="truncate" style={{ color: "var(--muted)" }}>
+                <span
+                  title={provider.state.status === "degraded" ? provider.state.reason : ""}
+                  class="min-w-0 truncate"
+                  style={{ color: "var(--muted)" }}
+                >
                   {provider.state.status === "degraded" ? provider.state.reason : ""}
                 </span>
               </section>
@@ -369,7 +378,7 @@ export function PopoverView(props: PopoverViewProps) {
         style={{ "border-color": "var(--rule)", color: "var(--muted)" }}
       >
         <span
-          class="truncate"
+          class="min-w-0 truncate"
           style={{ color: degradedProviders().length > 0 ? "var(--warn)" : "var(--muted)" }}
         >
           {footerNote()}

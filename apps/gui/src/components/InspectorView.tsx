@@ -60,14 +60,16 @@ function pathOrOriginLabel(provider: ProviderSnapshot): string {
   return "not detected";
 }
 
+type LocalOriginHint = "CLI active" | "cached telemetry";
+
 function webConnectorSubtitle(
   siteLabel: string,
   state: WebConnectorState,
-  cliActive = false,
+  localHint?: LocalOriginHint,
 ): string {
   switch (state.kind) {
     case "disconnected":
-      return cliActive ? `${siteLabel} · CLI active` : siteLabel;
+      return localHint ? `${siteLabel} · ${localHint}` : siteLabel;
     case "signing_in":
       return `${siteLabel} · signing in…`;
     case "connected":
@@ -117,6 +119,7 @@ export function InspectorView(props: InspectorViewProps) {
   createEffect(() => {
     if ((props.focusSetupNonce ?? 0) > 0 && showSetupSection() && setupSectionRef) {
       setupSectionRef.scrollIntoView?.({ block: "start" });
+      setupSectionRef.focus?.({ preventScroll: true });
       props.onSetupFocused?.();
     }
   });
@@ -132,18 +135,18 @@ export function InspectorView(props: InspectorViewProps) {
       (p) => p.detected_path !== null || p.state.status === "unconfigured",
     ),
   );
-  const activeLocalProviders = createMemo(
-    () =>
-      new Set(
-        props.snapshot.providers
-          .filter(
-            (p) =>
-              p.state.status === "active" &&
-              (p.source_health === "live_local" || p.source_health === "snapshot_cache"),
-          )
-          .map((p) => p.id),
-      ),
-  );
+  const localOriginByProvider = createMemo(() => {
+    const map = new Map<ProviderId, LocalOriginHint>();
+    for (const p of props.snapshot.providers) {
+      if (p.state.status !== "active") continue;
+      if (p.source_health === "live_local") {
+        map.set(p.id, "CLI active");
+      } else if (p.source_health === "snapshot_cache") {
+        map.set(p.id, "cached telemetry");
+      }
+    }
+    return map;
+  });
 
   const handleInstallUpdate = async (): Promise<void> => {
     if (isInstalling()) {
@@ -270,7 +273,10 @@ export function InspectorView(props: InspectorViewProps) {
               </Show>
 
               {provider.state.status === "degraded" && (
-                <p class="text-xs" style={{ color: "var(--warn)" }}>
+                <p
+                  class="text-xs break-words [overflow-wrap:anywhere]"
+                  style={{ color: "var(--warn)" }}
+                >
                   ▲ Degraded: {provider.state.reason}
                 </p>
               )}
@@ -283,6 +289,7 @@ export function InspectorView(props: InspectorViewProps) {
             ref={(el) => {
               setupSectionRef = el;
             }}
+            tabIndex={-1}
             aria-label="Setup & Preferences"
             class={`flex flex-col gap-2 ${visibleProviders().length > 0 ? "border-t pt-3" : ""}`}
             style={{ "border-color": "var(--rule)" }}
@@ -302,7 +309,7 @@ export function InspectorView(props: InspectorViewProps) {
                       webConnectorSubtitle(
                         connector.site_label,
                         connector.state,
-                        activeLocalProviders().has(connector.provider),
+                        localOriginByProvider().get(connector.provider),
                       );
                     return (
                       <div class="flex items-center justify-between gap-2 text-xs">
