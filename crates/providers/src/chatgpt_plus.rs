@@ -1016,6 +1016,12 @@ mod tests {
         files: BTreeMap<String, (u64, String)>,
     }
 
+    impl StubFs {
+        fn normalize(path: &str) -> String {
+            path.replace('\\', "/")
+        }
+    }
+
     impl FileSystem for StubFs {
         fn home_dir(&self) -> Option<&str> {
             Some(&self.home)
@@ -1030,17 +1036,17 @@ mod tests {
             Some(format!("{}/.local/share", self.home))
         }
         fn is_dir(&self, path: &str) -> bool {
-            self.dirs.contains_key(path)
+            self.dirs.contains_key(&Self::normalize(path))
         }
         fn mtime_unix_secs(&self, path: &str) -> Result<u64, FsError> {
             self.files
-                .get(path)
+                .get(&Self::normalize(path))
                 .map(|(m, _)| *m)
                 .ok_or_else(|| FsError::NotFound(path.to_owned()))
         }
         fn read_to_string(&self, path: &str) -> Result<String, FsError> {
             self.files
-                .get(path)
+                .get(&Self::normalize(path))
                 .map(|(_, s)| s.clone())
                 .ok_or_else(|| FsError::NotFound(path.to_owned()))
         }
@@ -1074,7 +1080,7 @@ mod tests {
         }
         fn list_dir(&self, dir_path: &str) -> Result<Vec<String>, FsError> {
             self.dirs
-                .get(dir_path)
+                .get(&Self::normalize(dir_path))
                 .cloned()
                 .ok_or_else(|| FsError::NotFound(dir_path.to_owned()))
         }
@@ -1190,6 +1196,16 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let now = 1_797_369_500;
         let fs = base_fs_with_rollouts(now + 3_600, now + 400_000, 42.0);
+        assert!(fs.is_dir(r"/h\.codex\sessions"));
+        assert!(fs.list_dir(r"/h\.codex\sessions\2026\12\15").is_ok());
+        assert!(
+            fs.mtime_unix_secs(r"/h\.codex\sessions\2026\12\15\rollout-1.jsonl")
+                .is_ok()
+        );
+        assert!(
+            fs.read_to_string(r"/h\.codex\sessions\2026\12\15\rollout-1.jsonl")
+                .is_ok()
+        );
         let not_found = StubCmd {
             res: Err(CommandError::NotFound("codex".to_owned())),
         };
