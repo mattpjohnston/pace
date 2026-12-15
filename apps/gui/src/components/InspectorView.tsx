@@ -8,7 +8,13 @@ import type {
   UpdateNotice,
   WebConnectorState,
 } from "../generated";
-import { installInAppUpdate, type UpdateInstallState } from "../lib/bridge";
+import {
+  installInAppUpdate,
+  type MenuBarDisplay,
+  type PlatformTheme,
+  type UiAppearance,
+  type UpdateInstallState,
+} from "../lib/bridge";
 import { BulletBar } from "./BulletBar";
 import { Sparkline } from "./Sparkline";
 
@@ -19,6 +25,7 @@ export interface InspectorViewProps {
   setupStatus?: SetupStatus | null;
   setupBusy?: boolean;
   setupMessage?: string | null;
+  uiAppearance?: UiAppearance | null;
   focusSetupNonce?: number;
   onSetupFocused?: () => void;
   onToggleLaunchAtLogin?: () => void;
@@ -27,7 +34,56 @@ export interface InspectorViewProps {
   onConnectWebProvider?: (provider: ProviderId) => void;
   onRefreshWebProvider?: (provider: ProviderId) => void;
   onDisconnectWebProvider?: (provider: ProviderId) => void;
+  onSetMenuBarDisplay?: (display: MenuBarDisplay) => void;
+  onSetPlatformTheme?: (theme: PlatformTheme) => void;
   onBackToPopover: () => void;
+}
+
+const MENU_BAR_OPTIONS: ReadonlyArray<{ value: MenuBarDisplay; label: string }> = [
+  { value: "icon_only", label: "Icon" },
+  { value: "icon_percent", label: "%" },
+  { value: "icon_full", label: "Full" },
+];
+
+const THEME_OPTIONS: ReadonlyArray<{ value: PlatformTheme; label: string }> = [
+  { value: "auto", label: "Auto" },
+  { value: "macos", label: "macOS" },
+  { value: "windows", label: "Win" },
+  { value: "linux", label: "Linux" },
+];
+
+function handleRadioGroupKeyDown<T>(
+  event: KeyboardEvent,
+  options: ReadonlyArray<{ value: T; label: string }>,
+  activeIndex: number,
+  onSelect: (value: T) => void,
+) {
+  const { key } = event;
+  const boundedIndex = activeIndex >= 0 && activeIndex < options.length ? activeIndex : 0;
+  let nextIndex = -1;
+  if (key === "ArrowRight" || key === "ArrowDown") {
+    nextIndex = (boundedIndex + 1) % options.length;
+  } else if (key === "ArrowLeft" || key === "ArrowUp") {
+    nextIndex = (boundedIndex - 1 + options.length) % options.length;
+  } else if (key === "Home") {
+    nextIndex = 0;
+  } else if (key === "End") {
+    nextIndex = options.length - 1;
+  } else {
+    return;
+  }
+  event.preventDefault();
+  const targetOption = options[nextIndex];
+  if (!targetOption) {
+    return;
+  }
+  onSelect(targetOption.value);
+  const currentTarget = event.currentTarget;
+  if (currentTarget instanceof HTMLElement) {
+    const group = currentTarget.closest('[role="radiogroup"]');
+    const radios = group?.querySelectorAll<HTMLElement>('[role="radio"]');
+    radios?.item(nextIndex)?.focus();
+  }
 }
 
 function sourceBadgeLabel(health: SourceHealth): string | null {
@@ -176,8 +232,7 @@ export function InspectorView(props: InspectorViewProps) {
           {(provider) => (
             <section
               aria-label={`${provider.display_name} details`}
-              class="flex flex-col gap-1.5 rounded-lg border px-2.5 py-2"
-              style={{ "border-color": "var(--rule)", "background-color": "var(--card)" }}
+              class="pace-card flex flex-col gap-1.5 px-2.5 py-2"
             >
               <div class="flex items-baseline justify-between gap-2">
                 <div class="flex min-w-0 items-baseline gap-1.5">
@@ -291,8 +346,7 @@ export function InspectorView(props: InspectorViewProps) {
             }}
             tabIndex={-1}
             aria-label="Setup & Preferences"
-            class="flex flex-col gap-2 rounded-lg border px-2.5 py-2.5"
-            style={{ "border-color": "var(--rule)", "background-color": "var(--card)" }}
+            class="pace-card flex flex-col gap-2 px-2.5 py-2.5"
           >
             <h2 class="text-[12px] font-semibold tracking-tight" style={{ color: "var(--ink)" }}>
               Setup & Preferences
@@ -534,16 +588,95 @@ export function InspectorView(props: InspectorViewProps) {
                     aria-checked={props.setupStatus?.launch_at_login ?? false}
                     disabled={props.setupBusy || !props.onToggleLaunchAtLogin}
                     onClick={() => props.onToggleLaunchAtLogin?.()}
-                    class="min-h-6 shrink-0 cursor-pointer rounded border px-2 py-0.5 text-[11px] font-medium disabled:cursor-default disabled:opacity-60"
-                    style={{
-                      "border-color": "var(--rule)",
-                      color: "var(--ink)",
-                      "background-color": "var(--surface-subtle)",
-                    }}
+                    class="pace-switch shrink-0 cursor-pointer disabled:cursor-default disabled:opacity-60"
                   >
-                    {props.setupStatus?.launch_at_login ? "On" : "Off"}
+                    <span class="pace-switch-thumb" aria-hidden="true" />
                   </button>
                 </div>
+              </Show>
+
+              <Show
+                when={
+                  props.onSetMenuBarDisplay && props.uiAppearance?.tray_title_supported
+                    ? props.uiAppearance
+                    : null
+                }
+              >
+                {(appearance) => (
+                  <div class="flex items-center justify-between gap-2 text-xs">
+                    <span style={{ color: "var(--muted)" }}>Menu bar</span>
+                    <div role="radiogroup" aria-label="Menu bar display" class="pace-segmented">
+                      <For each={MENU_BAR_OPTIONS}>
+                        {(option, index) => {
+                          const checked = () => appearance().menu_bar_display === option.value;
+                          const rovingTabIndex = () => {
+                            const selectedIdx = MENU_BAR_OPTIONS.findIndex(
+                              (o) => o.value === appearance().menu_bar_display,
+                            );
+                            const activeIdx = selectedIdx >= 0 ? selectedIdx : 0;
+                            return index() === activeIdx ? 0 : -1;
+                          };
+                          return (
+                            <button
+                              type="button"
+                              role="radio"
+                              aria-checked={checked()}
+                              tabIndex={rovingTabIndex()}
+                              onClick={() => props.onSetMenuBarDisplay?.(option.value)}
+                              onKeyDown={(event) => {
+                                handleRadioGroupKeyDown(event, MENU_BAR_OPTIONS, index(), (next) =>
+                                  props.onSetMenuBarDisplay?.(next),
+                                );
+                              }}
+                              class="pace-seg-btn min-h-5 cursor-pointer"
+                            >
+                              {option.label}
+                            </button>
+                          );
+                        }}
+                      </For>
+                    </div>
+                  </div>
+                )}
+              </Show>
+
+              <Show when={props.onSetPlatformTheme ? props.uiAppearance : null}>
+                {(appearance) => (
+                  <div class="flex items-center justify-between gap-2 text-xs">
+                    <span style={{ color: "var(--muted)" }}>Appearance</span>
+                    <div role="radiogroup" aria-label="OS appearance theme" class="pace-segmented">
+                      <For each={THEME_OPTIONS}>
+                        {(option, index) => {
+                          const checked = () => appearance().theme_override === option.value;
+                          const rovingTabIndex = () => {
+                            const selectedIdx = THEME_OPTIONS.findIndex(
+                              (o) => o.value === appearance().theme_override,
+                            );
+                            const activeIdx = selectedIdx >= 0 ? selectedIdx : 0;
+                            return index() === activeIdx ? 0 : -1;
+                          };
+                          return (
+                            <button
+                              type="button"
+                              role="radio"
+                              aria-checked={checked()}
+                              tabIndex={rovingTabIndex()}
+                              onClick={() => props.onSetPlatformTheme?.(option.value)}
+                              onKeyDown={(event) => {
+                                handleRadioGroupKeyDown(event, THEME_OPTIONS, index(), (next) =>
+                                  props.onSetPlatformTheme?.(next),
+                                );
+                              }}
+                              class="pace-seg-btn min-h-5 cursor-pointer"
+                            >
+                              {option.label}
+                            </button>
+                          );
+                        }}
+                      </For>
+                    </div>
+                  </div>
+                )}
               </Show>
 
               <Show when={cliLink()?.kind !== undefined && cliLink()?.kind !== "not_applicable"}>
@@ -723,11 +856,7 @@ export function InspectorView(props: InspectorViewProps) {
         <button
           type="button"
           onClick={() => props.onBackToPopover()}
-          class="min-h-6 cursor-pointer rounded px-2 py-0.5 text-[11px] font-medium"
-          style={{
-            color: "var(--ink)",
-            "background-color": "var(--surface-subtle)",
-          }}
+          class="pace-btn-subtle min-h-6 cursor-pointer px-2 py-0.5 text-[11px] font-medium"
         >
           Compact HUD
         </button>

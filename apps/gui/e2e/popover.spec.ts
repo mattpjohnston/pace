@@ -197,6 +197,27 @@ test("long plan labels and unbreakable degraded reasons stay within 376px", asyn
               return { installing: false, message: null };
             case "take_pending_open_setup":
               return false;
+            case "get_ui_appearance":
+              return {
+                host_platform: "macos",
+                effective_theme: "macos",
+                vibrancy: true,
+                tray_title_supported: true,
+                menu_bar_display: "icon_only",
+                theme_override: "auto",
+                revision: 0,
+              };
+            case "set_menu_bar_display":
+            case "set_platform_theme":
+              return {
+                host_platform: "macos",
+                effective_theme: "macos",
+                vibrancy: true,
+                tray_title_supported: true,
+                menu_bar_display: "icon_only",
+                theme_override: "auto",
+                revision: 1,
+              };
             case "plugin:event|listen":
               return 0;
             default:
@@ -277,6 +298,16 @@ test("shrunken loading popover grows back to fit populated cards and inspector",
     let nextCbId = 0;
     let resolveInitialSnapshot: ((snap: unknown) => void) | undefined;
 
+    let uiAppearance = {
+      host_platform: "macos",
+      effective_theme: "macos",
+      vibrancy: true,
+      tray_title_supported: true,
+      menu_bar_display: "icon_only",
+      theme_override: "auto",
+      revision: 0,
+    };
+
     const setupStatus = {
       launch_at_login: false,
       launch_at_login_supported: true,
@@ -310,7 +341,13 @@ test("shrunken loading popover grows back to fit populated cards and inspector",
         },
         invoke: async (
           cmd: string,
-          args?: { height?: number; event?: string; handler?: number },
+          args?: {
+            height?: number;
+            event?: string;
+            handler?: number;
+            display?: string;
+            theme?: string;
+          },
         ) => {
           switch (cmd) {
             case "get_dashboard_snapshot":
@@ -336,6 +373,29 @@ test("shrunken loading popover grows back to fit populated cards and inspector",
               return { installing: false, message: null };
             case "take_pending_open_setup":
               return false;
+            case "get_ui_appearance":
+              return { ...uiAppearance };
+            case "set_menu_bar_display":
+              if (typeof args?.display === "string") {
+                uiAppearance = {
+                  ...uiAppearance,
+                  menu_bar_display: args.display,
+                  revision: uiAppearance.revision + 1,
+                };
+              }
+              return { ...uiAppearance };
+            case "set_platform_theme":
+              if (typeof args?.theme === "string") {
+                const effective = args.theme === "auto" ? uiAppearance.host_platform : args.theme;
+                uiAppearance = {
+                  ...uiAppearance,
+                  theme_override: args.theme,
+                  effective_theme: effective,
+                  vibrancy: effective === uiAppearance.host_platform,
+                  revision: uiAppearance.revision + 1,
+                };
+              }
+              return { ...uiAppearance };
             case "plugin:event|listen":
               if (typeof args?.event === "string" && typeof args?.handler === "number") {
                 const list = listeners.get(args.event) ?? [];
@@ -510,6 +570,72 @@ test("shrunken loading popover grows back to fit populated cards and inspector",
   await expect(page.getByRole("heading", { name: "Setup & Preferences", level: 2 })).toBeVisible();
   await expect(page.getByText("pace · claude-sonnet-4-6")).toBeVisible();
   await expect(page.getByText(/undefined/)).toHaveCount(0);
+  await expect
+    .poll(() =>
+      page.evaluate(() => ({
+        theme: document.documentElement.dataset.theme,
+        vibrancy: document.documentElement.dataset.vibrancy,
+      })),
+    )
+    .toEqual({ theme: "macos", vibrancy: "true" });
+
+  await page.getByRole("radio", { name: "Icon" }).focus();
+  await page.keyboard.press("ArrowRight");
+  await expect(page.getByRole("radio", { name: "%" })).toHaveAttribute("aria-checked", "true");
+  await page.keyboard.press("ArrowRight");
+  await expect(page.getByRole("radio", { name: "Full" })).toHaveAttribute("aria-checked", "true");
+
+  for (const [label, expectedTheme, expectedVibrancy] of [
+    ["Win", "windows", "false"],
+    ["Linux", "linux", "false"],
+    ["macOS", "macos", "true"],
+  ] as const) {
+    const resizesBefore = resizeLog.length;
+    await page.getByRole("radio", { name: label }).click();
+    await expect
+      .poll(() =>
+        page.evaluate(() => ({
+          theme: document.documentElement.dataset.theme,
+          vibrancy: document.documentElement.dataset.vibrancy,
+        })),
+      )
+      .toEqual({ theme: expectedTheme, vibrancy: expectedVibrancy });
+    await expect
+      .poll(() =>
+        page.evaluate(() => {
+          const doc = document.documentElement;
+          const shell = document.querySelector<HTMLElement>(".pace-shell");
+          const scroller = document.querySelector<HTMLElement>(".overflow-y-auto");
+          return {
+            docOverflow: doc.scrollWidth - doc.clientWidth,
+            shellOverflow: shell ? shell.scrollWidth - shell.clientWidth : 999,
+            scrollerHOverflow: scroller ? scroller.scrollWidth - scroller.clientWidth : 999,
+          };
+        }),
+      )
+      .toEqual({ docOverflow: 0, shellOverflow: 0, scrollerHOverflow: 0 });
+    await page.evaluate(
+      () => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r()))),
+    );
+    if (resizeLog.length > resizesBefore) {
+      expect(resizeLog[resizeLog.length - 1] ?? 999).toBeLessThanOrEqual(520);
+    }
+    await expect.poll(() => page.viewportSize()?.height ?? 999).toBeLessThanOrEqual(520);
+
+    const switchControl = page.getByRole("switch", { name: "Launch at login" });
+    await expect(switchControl).toBeVisible();
+    const switchBox = await switchControl.boundingBox();
+    expect(switchBox).not.toBeNull();
+    expect(switchBox?.width ?? 0).toBeGreaterThanOrEqual(30);
+    expect((switchBox?.x ?? 0) + (switchBox?.width ?? 0)).toBeLessThanOrEqual(376);
+  }
+
+  await page.getByRole("radio", { name: "macOS" }).focus();
+  await page.keyboard.press("ArrowRight");
+  await expect(page.getByRole("radio", { name: "Win" })).toHaveAttribute("aria-checked", "true");
+  await page.keyboard.press("ArrowLeft");
+  await expect(page.getByRole("radio", { name: "macOS" })).toHaveAttribute("aria-checked", "true");
+
   await expect.poll(() => page.viewportSize()?.height ?? 999).toBeLessThanOrEqual(520);
   expect(resizeLog.some((h) => h === 220)).toBe(true);
   expect(resizeLog.some((h) => h >= 340)).toBe(true);

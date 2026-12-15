@@ -284,10 +284,7 @@ export function PopoverView(props: PopoverViewProps) {
                   </Show>
 
                   <Show when={props.setupStatus?.launch_at_login_supported}>
-                    <div
-                      class="flex items-center justify-between gap-2 rounded border px-2.5 py-1.5"
-                      style={{ "border-color": "var(--rule)" }}
-                    >
+                    <div class="pace-card flex items-center justify-between gap-2 px-2.5 py-1.5">
                       <span class="font-medium" style={{ color: "var(--ink)" }}>
                         Launch at login
                       </span>
@@ -298,14 +295,9 @@ export function PopoverView(props: PopoverViewProps) {
                         aria-checked={props.setupStatus?.launch_at_login ?? false}
                         disabled={props.setupBusy || !props.onToggleLaunchAtLogin}
                         onClick={() => props.onToggleLaunchAtLogin?.()}
-                        class="min-h-6 cursor-pointer rounded border px-2 py-0.5 text-[11px] font-medium disabled:cursor-default disabled:opacity-60"
-                        style={{
-                          "border-color": "var(--rule)",
-                          color: "var(--ink)",
-                          "background-color": "var(--surface-subtle)",
-                        }}
+                        class="pace-switch shrink-0 cursor-pointer disabled:cursor-default disabled:opacity-60"
                       >
-                        {props.setupStatus?.launch_at_login ? "On" : "Off"}
+                        <span class="pace-switch-thumb" aria-hidden="true" />
                       </button>
                     </div>
                   </Show>
@@ -335,8 +327,7 @@ export function PopoverView(props: PopoverViewProps) {
             {(provider) => (
               <section
                 aria-label={provider.display_name}
-                class="flex min-w-0 flex-col gap-1 rounded-lg border px-2.5 py-1.5"
-                style={{ "border-color": "var(--rule)", "background-color": "var(--card)" }}
+                class="pace-card flex min-w-0 flex-col gap-1 px-2.5 py-1.5"
               >
                 <h2
                   title={
@@ -364,8 +355,7 @@ export function PopoverView(props: PopoverViewProps) {
             {(provider) => (
               <section
                 aria-label={`${provider.display_name} degraded`}
-                class="flex min-w-0 items-baseline justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-xs"
-                style={{ "border-color": "var(--rule)", "background-color": "var(--card)" }}
+                class="pace-card flex min-w-0 items-baseline justify-between gap-2 px-2.5 py-1.5 text-xs"
               >
                 <span class="shrink-0 font-medium" style={{ color: "var(--warn)" }}>
                   ▲ {provider.display_name}
@@ -397,11 +387,7 @@ export function PopoverView(props: PopoverViewProps) {
           <button
             type="button"
             onClick={() => props.onOpenInspector()}
-            class="min-h-6 shrink-0 cursor-pointer rounded px-2 py-0.5 text-[11px] font-medium transition-colors"
-            style={{
-              color: "var(--ink)",
-              "background-color": "var(--surface-subtle)",
-            }}
+            class="pace-btn-subtle min-h-6 shrink-0 cursor-pointer px-2 py-0.5 text-[11px] font-medium transition-colors"
           >
             Inspector
           </button>
@@ -418,12 +404,8 @@ export function PopoverView(props: PopoverViewProps) {
             <button
               type="button"
               onClick={() => props.onOpenSetup?.()}
-              class="min-h-6 shrink-0 cursor-pointer rounded border px-2 py-0.5 text-[11px] font-medium transition-colors"
-              style={{
-                "border-color": "var(--rule)",
-                color: "var(--muted)",
-                "background-color": "var(--surface)",
-              }}
+              class="pace-btn min-h-6 shrink-0 cursor-pointer px-2 py-0.5 text-[11px] font-medium transition-colors"
+              style={{ color: "var(--muted)" }}
             >
               Connect
             </button>

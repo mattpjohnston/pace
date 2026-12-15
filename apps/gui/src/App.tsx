@@ -8,16 +8,21 @@ import type {
   WebConnectorStatus,
 } from "./generated";
 import {
+  type MenuBarDisplay,
+  type PlatformTheme,
   type ProbeStateSnapshot,
+  type UiAppearance,
   type UpdateInstallState,
   type UpdateNotice,
   connectClaudeCode,
   connectWebProvider,
   consumePendingOpenSetup,
+  defaultPreviewUiAppearance,
   disconnectWebProvider,
   fetchDashboardSnapshot,
   fetchProbeInFlight,
   fetchSetupStatus,
+  fetchUiAppearance,
   fetchUpdateInstallState,
   fetchUpdateNotice,
   hidePopoverWindow,
@@ -26,10 +31,13 @@ import {
   refreshWebProvider,
   resizePopoverWindow,
   setLaunchAtLogin,
+  setMenuBarDisplay,
+  setPlatformTheme,
   subscribeOpenSetup,
   subscribeProbeState,
   subscribeSetupUpdated,
   subscribeSnapshotUpdates,
+  subscribeUiAppearance,
   subscribeUpdateInstallState,
   subscribeUpdateNotice,
 } from "./lib/bridge";
@@ -87,12 +95,14 @@ export function App() {
   const [focusSetupNonce, setFocusSetupNonce] = createSignal(0);
   const [activeRequests, setActiveRequests] = createSignal(0);
   const [backendProbing, setBackendProbing] = createSignal(false);
+  const [uiAppearance, setUiAppearance] = createSignal<UiAppearance>(defaultPreviewUiAppearance());
   const [nowUnix, setNowUnix] = createSignal<number>(Math.floor(Date.now() / 1000));
   const refreshing = () => activeRequests() > 0 || backendProbing();
 
   let setupRequestSeq = 0;
   let pendingSetupRefresh = false;
   let livePushGeneration = 0;
+  let maxAppearanceRevision = -1;
   let shellRef: HTMLDivElement | undefined;
   let resizeRaf: number | undefined;
   let lastRequestedHeight = 0;
@@ -129,6 +139,11 @@ export function App() {
   };
 
   createEffect(() => {
+    const appearance = uiAppearance();
+    if (typeof document !== "undefined") {
+      document.documentElement.dataset.theme = appearance.effective_theme;
+      document.documentElement.dataset.vibrancy = appearance.vibrancy ? "true" : "false";
+    }
     void store.snapshot;
     void mode();
     void setupStatus();
@@ -262,8 +277,41 @@ export function App() {
     void runSetupAction(() => disconnectWebProvider(provider));
   };
 
+  const applyAppearance = (next: UiAppearance) => {
+    if (disposed || next.revision <= maxAppearanceRevision) {
+      return;
+    }
+    maxAppearanceRevision = next.revision;
+    setUiAppearance(next);
+  };
+
+  const handleSetMenuBarDisplay = (display: MenuBarDisplay) => {
+    void setMenuBarDisplay(display)
+      .then((next) => {
+        applyAppearance(next);
+      })
+      .catch((err) => {
+        if (!disposed) {
+          setSetupMessage(err instanceof Error ? err.message : String(err));
+        }
+      });
+  };
+
+  const handleSetPlatformTheme = (theme: PlatformTheme) => {
+    void setPlatformTheme(theme)
+      .then((next) => {
+        applyAppearance(next);
+      })
+      .catch((err) => {
+        if (!disposed) {
+          setSetupMessage(err instanceof Error ? err.message : String(err));
+        }
+      });
+  };
+
   onMount(() => {
     disposed = false;
+    maxAppearanceRevision = -1;
     void fetchUpdateNotice()
       .then((notice) => {
         if (!disposed) {
@@ -284,6 +332,7 @@ export function App() {
     let unlistenOpenSetup: (() => void) | undefined;
     let unlistenSetupUpdated: (() => void) | undefined;
     let unlistenProbeState: (() => void) | undefined;
+    let unlistenUiAppearance: (() => void) | undefined;
     let maxProbeSeq = -1;
     const applyProbeState = (state: ProbeStateSnapshot) => {
       if (disposed || state.seq <= maxProbeSeq) {
@@ -379,6 +428,22 @@ export function App() {
         }
       })
       .catch(() => {});
+
+    // Register appearance listener before querying initial state so live pushes win monotonically.
+    void subscribeUiAppearance(applyAppearance)
+      .then((fn) => {
+        if (disposed) {
+          fn();
+          return;
+        }
+        unlistenUiAppearance = fn;
+        return fetchUiAppearance().then(applyAppearance);
+      })
+      .catch(() => {
+        void fetchUiAppearance()
+          .then(applyAppearance)
+          .catch(() => {});
+      });
 
     // Register event listener before querying current state and ignore stale sequence numbers.
     void subscribeProbeState(applyProbeState)
@@ -482,6 +547,9 @@ export function App() {
       if (unlistenProbeState) {
         unlistenProbeState();
       }
+      if (unlistenUiAppearance) {
+        unlistenUiAppearance();
+      }
     });
   });
 
@@ -490,12 +558,11 @@ export function App() {
       ref={(el) => {
         shellRef = el;
       }}
-      class={`mx-auto flex w-full max-w-[376px] flex-col overflow-hidden p-3 text-sm ${
+      class={`pace-shell mx-auto flex w-full max-w-[376px] flex-col overflow-hidden p-3 text-sm ${
         isTauriRuntime()
           ? "h-auto max-h-[min(100vh,520px)]"
           : "h-screen max-h-[460px] min-h-[260px]"
       }`}
-      style={{ "background-color": "var(--surface)", color: "var(--ink)" }}
     >
       <header
         class="flex shrink-0 items-center justify-between gap-2 border-b pb-2"
@@ -598,6 +665,7 @@ export function App() {
                   setupStatus={setupStatus()}
                   setupBusy={setupBusy()}
                   setupMessage={setupMessage()}
+                  uiAppearance={uiAppearance()}
                   focusSetupNonce={focusSetupNonce()}
                   onSetupFocused={() => setFocusSetupNonce(0)}
                   onToggleLaunchAtLogin={handleToggleLaunchAtLogin}
@@ -606,6 +674,8 @@ export function App() {
                   onConnectWebProvider={handleConnectWebProvider}
                   onRefreshWebProvider={handleRefreshWebProvider}
                   onDisconnectWebProvider={handleDisconnectWebProvider}
+                  onSetMenuBarDisplay={handleSetMenuBarDisplay}
+                  onSetPlatformTheme={handleSetPlatformTheme}
                   onBackToPopover={() => {
                     setFocusSetupNonce(0);
                     setMode("popover");

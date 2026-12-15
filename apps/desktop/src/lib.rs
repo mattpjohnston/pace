@@ -1,5 +1,15 @@
 #[allow(
     clippy::redundant_pub_crate,
+    reason = "2026-12-15: crate enforces unreachable_pub so internal module items use pub(super)"
+)]
+mod tray_icon;
+#[allow(
+    clippy::redundant_pub_crate,
+    reason = "2026-12-15: crate enforces unreachable_pub so internal module items use pub(super)"
+)]
+mod ui_prefs;
+#[allow(
+    clippy::redundant_pub_crate,
     reason = "2026-12-14: crate enforces unreachable_pub so internal module items use pub(super)"
 )]
 mod web_connectors;
@@ -549,12 +559,70 @@ fn format_tray_text(snapshot: &DashboardSnapshot) -> (String, String) {
     (title, tooltip)
 }
 
-fn update_tray_widgets(app: &tauri::AppHandle, snapshot: &DashboardSnapshot) {
-    let (title, tooltip) = format_tray_text(snapshot);
-    if let Some(tray) = app.tray_by_id("pace-tray") {
-        let _ = tray.set_tooltip(Some(&tooltip));
+fn format_tray_title(snapshot: &DashboardSnapshot, display: ui_prefs::MenuBarDisplay) -> String {
+    match display {
+        ui_prefs::MenuBarDisplay::IconOnly => String::new(),
+        ui_prefs::MenuBarDisplay::Percent => {
+            match (snapshot.bottleneck.as_ref(), snapshot.degraded_count) {
+                (Some(b), 0) => format!("{}%", b.used_percent),
+                (Some(b), count) => format!("{}% !{count}", b.used_percent),
+                (None, 0) => String::new(),
+                (None, count) => format!("!{count}"),
+            }
+        }
+        ui_prefs::MenuBarDisplay::Full => format_tray_text(snapshot).0,
+    }
+}
+
+fn tray_color_mode(app: &tauri::AppHandle) -> tray_icon::TrayIconColorMode {
+    if cfg!(target_os = "macos") {
+        return tray_icon::TrayIconColorMode::Template;
+    }
+    let is_light_system = app
+        .get_webview_window("main")
+        .and_then(|win| win.theme().ok())
+        .is_some_and(|theme| theme == tauri::Theme::Light);
+    tray_icon::TrayIconColorMode::Monochrome {
+        dark_bar: is_light_system,
+    }
+}
+
+fn apply_tray_widgets_on_main_thread(app: &tauri::AppHandle) {
+    let Some(tray) = app.tray_by_id("pace-tray") else {
+        return;
+    };
+    let latest = app.state::<ProbeCoordinator>().latest();
+    let display = app.state::<ui_prefs::UiPrefsManager>().menu_bar_display();
+    let color_mode = tray_color_mode(app);
+    let (meter, tooltip, title) = latest.as_ref().map_or_else(
+        || {
+            (
+                tray_icon::TrayMeterState::IDLE,
+                "pace — probing local AI quotas".to_owned(),
+                String::new(),
+            )
+        },
+        |snapshot| {
+            let (_, tip) = format_tray_text(snapshot);
+            let title = if ui_prefs::tray_title_supported() {
+                format_tray_title(snapshot, display)
+            } else {
+                String::new()
+            };
+            (tray_icon::extract_tray_meter_state(snapshot), tip, title)
+        },
+    );
+    let image = tray_icon::build_tray_image(meter, color_mode);
+    let _ = tray.set_icon_templated(Some(image));
+    let _ = tray.set_tooltip(Some(&tooltip));
+    if ui_prefs::tray_title_supported() {
         let _ = tray.set_title(Some(&title));
     }
+}
+
+fn sync_tray_widgets(app: &tauri::AppHandle) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || apply_tray_widgets_on_main_thread(&handle));
 }
 
 struct ProbeStateNotifier<'a>(&'a tauri::AppHandle);
@@ -581,7 +649,7 @@ fn finish_tray_probe(
 ) {
     // Commit the live snapshot before emitting pace://snapshot so concurrent reads never see a stale seed.
     guard.publish_snapshot(snapshot.clone());
-    update_tray_widgets(app, snapshot);
+    sync_tray_widgets(app);
     let _ = app.emit("pace://snapshot", snapshot);
     guard.finish_published();
     maybe_auto_open_after_probe(app, snapshot);
@@ -607,8 +675,8 @@ fn run_guarded_probe(app: &tauri::AppHandle, guard: InFlightGuard<'_>) -> Dashbo
     // Move guard below _notifier so panic unwinding releases in_flight before emitting final probe state.
     let guard = guard;
     let snapshot = pace_providers::probe_local_system_cached(0);
-    update_tray_widgets(app, &snapshot);
     guard.finish(snapshot.clone());
+    sync_tray_widgets(app);
     maybe_auto_open_after_probe(app, &snapshot);
     if app.state::<ProbeCoordinator>().has_pending_refresh() {
         let app_handle = app.clone();
@@ -792,6 +860,88 @@ fn hide_popover(app: tauri::AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.hide();
     }
+}
+
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "2026-12-15: Tauri command extractor requires owned AppHandle"
+)]
+#[tauri::command]
+fn get_ui_appearance(app: tauri::AppHandle) -> ui_prefs::UiAppearance {
+    app.state::<ui_prefs::UiPrefsManager>().appearance()
+}
+
+#[tauri::command]
+async fn set_menu_bar_display(
+    app: tauri::AppHandle,
+    display: ui_prefs::MenuBarDisplay,
+) -> Result<ui_prefs::UiAppearance, String> {
+    let persist_app = app.clone();
+    let appearance = tauri::async_runtime::spawn_blocking(move || {
+        persist_app
+            .state::<ui_prefs::UiPrefsManager>()
+            .set_menu_bar_display(display)
+    })
+    .await
+    .map_err(|err| format!("failed to join ui-prefs save task: {err}"))??;
+    sync_tray_widgets(&app);
+    let _ = app.emit("pace://ui-appearance", appearance);
+    Ok(appearance)
+}
+
+async fn sync_window_material_on_main_thread(
+    app: &tauri::AppHandle,
+    fallback: ui_prefs::UiAppearance,
+) -> ui_prefs::UiAppearance {
+    let handle = app.clone();
+    let latest = tauri::async_runtime::spawn_blocking(move || {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let main_handle = handle.clone();
+        if handle
+            .run_on_main_thread(move || {
+                let prefs_mgr = main_handle.state::<ui_prefs::UiPrefsManager>();
+                let appearance = main_handle.get_webview_window("main").map_or_else(
+                    || prefs_mgr.appearance(),
+                    |win| {
+                        let wants_vibrancy =
+                            prefs_mgr.effective_theme() == ui_prefs::host_platform();
+                        let applied = if wants_vibrancy {
+                            apply_native_window_material(&win)
+                        } else {
+                            clear_native_window_material(&win);
+                            false
+                        };
+                        prefs_mgr.set_vibrancy(applied)
+                    },
+                );
+                let _ = tx.send(appearance);
+            })
+            .is_err()
+        {
+            return fallback;
+        }
+        rx.recv().unwrap_or(fallback)
+    })
+    .await
+    .unwrap_or(fallback);
+    let _ = app.emit("pace://ui-appearance", latest);
+    latest
+}
+
+#[tauri::command]
+async fn set_platform_theme(
+    app: tauri::AppHandle,
+    theme: ui_prefs::PlatformTheme,
+) -> Result<ui_prefs::UiAppearance, String> {
+    let persist_app = app.clone();
+    let persisted = tauri::async_runtime::spawn_blocking(move || {
+        persist_app
+            .state::<ui_prefs::UiPrefsManager>()
+            .set_platform_theme(theme)
+    })
+    .await
+    .map_err(|err| format!("failed to join ui-prefs save task: {err}"))??;
+    Ok(sync_window_material_on_main_thread(&app, persisted).await)
 }
 
 #[allow(
@@ -1798,8 +1948,64 @@ fn refresh_if_idle_async(app: &tauri::AppHandle) {
     }));
 }
 
+#[cfg(target_os = "macos")]
+fn apply_native_window_material(win: &tauri::WebviewWindow) -> bool {
+    let _ = window_vibrancy::clear_liquid_glass(win);
+    let _ = window_vibrancy::clear_vibrancy(win);
+    let glass =
+        window_vibrancy::LiquidGlassOptions::new(window_vibrancy::NSGlassEffectViewStyle::Regular)
+            .radius(14.0);
+    match window_vibrancy::apply_liquid_glass(win, glass) {
+        Ok(()) => true,
+        Err(window_vibrancy::Error::UnsupportedPlatformVersion(_)) => {
+            window_vibrancy::apply_vibrancy(
+                win,
+                window_vibrancy::NSVisualEffectMaterial::Popover,
+                Some(window_vibrancy::NSVisualEffectState::Active),
+                Some(14.0),
+            )
+            .is_ok()
+        }
+        Err(_) => false,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn clear_native_window_material(win: &tauri::WebviewWindow) {
+    let _ = window_vibrancy::clear_liquid_glass(win);
+    let _ = window_vibrancy::clear_vibrancy(win);
+}
+
+#[cfg(target_os = "windows")]
+fn apply_native_window_material(win: &tauri::WebviewWindow) -> bool {
+    let _ = window_vibrancy::clear_mica(win);
+    window_vibrancy::apply_mica(win, None).is_ok()
+}
+
+#[cfg(target_os = "windows")]
+fn clear_native_window_material(win: &tauri::WebviewWindow) {
+    let _ = window_vibrancy::clear_mica(win);
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+const fn apply_native_window_material(_win: &tauri::WebviewWindow) -> bool {
+    false
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+const fn clear_native_window_material(_win: &tauri::WebviewWindow) {}
+
 fn attach_main_window_events(app: &tauri::App) {
     if let Some(win) = app.get_webview_window("main") {
+        let prefs_mgr = app.state::<ui_prefs::UiPrefsManager>();
+        let vibrancy = if prefs_mgr.effective_theme() == ui_prefs::host_platform() {
+            apply_native_window_material(&win)
+        } else {
+            clear_native_window_material(&win);
+            false
+        };
+        let initial_appearance = prefs_mgr.set_vibrancy(vibrancy);
+        let _ = app.emit("pace://ui-appearance", initial_appearance);
         let win_handle = win.clone();
         let app_handle = app.handle().clone();
         win.on_window_event(move |event| match event {
@@ -1810,6 +2016,9 @@ fn attach_main_window_events(app: &tauri::App) {
             WindowEvent::ScaleFactorChanged { .. } => {
                 let height = app_handle.state::<TrayDebounce>().last_requested_height();
                 apply_popover_size_and_position(&app_handle, &win_handle, height);
+            }
+            WindowEvent::ThemeChanged(_) => {
+                sync_tray_widgets(&app_handle);
             }
             _ => {}
         });
@@ -1841,6 +2050,9 @@ pub fn run() {
             is_probe_in_flight,
             hide_popover,
             resize_popover,
+            get_ui_appearance,
+            set_menu_bar_display,
+            set_platform_theme,
             get_update_notice,
             get_update_install_state,
             install_in_app_update,
@@ -1858,19 +2070,26 @@ pub fn run() {
                 .path()
                 .app_data_dir()
                 .unwrap_or_else(|_| fallback_app_data_dir());
+            app.manage(ui_prefs::UiPrefsManager::load_or_default(&app_data_dir));
             app.manage(web_connectors::WebConnectorManager::load_or_default(
                 &app_data_dir,
             ));
+            attach_main_window_events(app);
 
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
 
             let menu = build_tray_menu(app.handle(), None, false)?;
 
-            let mut tray_builder = TrayIconBuilder::with_id("pace-tray")
+            let tray_icon = tray_icon::build_tray_image(
+                tray_icon::TrayMeterState::IDLE,
+                tray_color_mode(app.handle()),
+            );
+            let tray_builder = TrayIconBuilder::with_id("pace-tray")
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .tooltip("pace — probing local AI quotas")
+                .icon_templated(tray_icon)
                 .on_menu_event(|app, event| handle_menu_event(app, event.id.as_ref()))
                 .on_tray_icon_event(|tray, event| {
                     let app_handle = tray.app_handle();
@@ -1886,17 +2105,11 @@ pub fn run() {
                     }
                 });
 
-            if let Some(icon) = app.default_window_icon() {
-                tray_builder = tray_builder.icon(icon.clone());
-            }
-
             let _tray = tray_builder.build(app)?;
 
             let seed = pace_providers::probe_local_instant();
-            app.state::<ProbeCoordinator>().seed(seed.clone());
-            update_tray_widgets(app.handle(), &seed);
-
-            attach_main_window_events(app);
+            app.state::<ProbeCoordinator>().seed(seed);
+            apply_tray_widgets_on_main_thread(app.handle());
 
             let poll_app = app.handle().clone();
             thread::spawn(move || {
@@ -1927,9 +2140,9 @@ mod tests {
         UpdateInstallCoordinator, UpdateInstallState, UpdateNotice, UpdateState,
         cgroup_is_pace_service, clamp_popover_height_for_work_area, clamp_rect_to_work_area,
         compute_update_notice_with, fallback_app_data_dir_with, format_tray_text,
-        matches_updater_bundle_type, open_url_command, parse_systemctl_is_enabled_output,
-        resolve_updater_pubkey, select_linux_autostart_backend, should_check_remote,
-        tray_update_entry,
+        format_tray_title, matches_updater_bundle_type, open_url_command,
+        parse_systemctl_is_enabled_output, resolve_updater_pubkey, select_linux_autostart_backend,
+        should_check_remote, tray_update_entry, ui_prefs::MenuBarDisplay,
     };
     use pace_core::{
         NonEmptyLabel, ProviderId, ProviderSnapshot, ProviderState, Ratio, SourceHealth,
@@ -2067,6 +2280,24 @@ mod tests {
         let (title, tooltip) = format_tray_text(&snapshot);
         assert_eq!(title, "Claude 72% · 3h00m !");
         assert_eq!(tooltip, "Claude 5h: 72% (3h00m)");
+        assert_eq!(format_tray_title(&snapshot, MenuBarDisplay::IconOnly), "");
+        assert_eq!(format_tray_title(&snapshot, MenuBarDisplay::Percent), "72%");
+        assert_eq!(
+            format_tray_title(&snapshot, MenuBarDisplay::Full),
+            "Claude 72% · 3h00m !"
+        );
+
+        let mut with_degraded = snapshot;
+        with_degraded.degraded_count = 2;
+        assert_eq!(
+            format_tray_title(&with_degraded, MenuBarDisplay::Percent),
+            "72% !2"
+        );
+        with_degraded.bottleneck = None;
+        assert_eq!(
+            format_tray_title(&with_degraded, MenuBarDisplay::Percent),
+            "!2"
+        );
     }
 
     #[test]

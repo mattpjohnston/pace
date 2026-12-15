@@ -424,3 +424,97 @@ export async function subscribeSetupUpdated(onSetupUpdated: () => void): Promise
     onSetupUpdated();
   });
 }
+
+export type MenuBarDisplay = "icon_only" | "icon_percent" | "icon_full";
+export type PlatformTheme = "auto" | "macos" | "windows" | "linux";
+export type EffectivePlatformTheme = "macos" | "windows" | "linux";
+
+export interface UiAppearance {
+  host_platform: EffectivePlatformTheme;
+  effective_theme: EffectivePlatformTheme;
+  vibrancy: boolean;
+  tray_title_supported: boolean;
+  menu_bar_display: MenuBarDisplay;
+  theme_override: PlatformTheme;
+  revision: number;
+}
+
+export function detectBrowserPlatform(): EffectivePlatformTheme {
+  if (typeof navigator !== "undefined") {
+    const ua = navigator.userAgent.toLowerCase();
+    if (ua.includes("win")) {
+      return "windows";
+    }
+    if (ua.includes("mac")) {
+      return "macos";
+    }
+  }
+  return "linux";
+}
+
+export function defaultPreviewUiAppearance(): UiAppearance {
+  const host = detectBrowserPlatform();
+  return {
+    host_platform: host,
+    effective_theme: host,
+    vibrancy: false,
+    tray_title_supported: host !== "windows",
+    menu_bar_display: "icon_only",
+    theme_override: "auto",
+    revision: 0,
+  };
+}
+
+let previewAppearanceState: UiAppearance | null = null;
+
+function getPreviewAppearanceState(): UiAppearance {
+  if (!previewAppearanceState) {
+    previewAppearanceState = defaultPreviewUiAppearance();
+  }
+  return previewAppearanceState;
+}
+
+export async function fetchUiAppearance(): Promise<UiAppearance> {
+  if (isTauriRuntime()) {
+    return invoke<UiAppearance>("get_ui_appearance");
+  }
+  return { ...getPreviewAppearanceState() };
+}
+
+export async function setMenuBarDisplay(display: MenuBarDisplay): Promise<UiAppearance> {
+  if (isTauriRuntime()) {
+    return invoke<UiAppearance>("set_menu_bar_display", { display });
+  }
+  const current = getPreviewAppearanceState();
+  previewAppearanceState = {
+    ...current,
+    menu_bar_display: display,
+    revision: current.revision + 1,
+  };
+  return { ...previewAppearanceState };
+}
+
+export async function setPlatformTheme(theme: PlatformTheme): Promise<UiAppearance> {
+  if (isTauriRuntime()) {
+    return invoke<UiAppearance>("set_platform_theme", { theme });
+  }
+  const current = getPreviewAppearanceState();
+  previewAppearanceState = {
+    ...current,
+    theme_override: theme,
+    effective_theme: theme === "auto" ? current.host_platform : theme,
+    revision: current.revision + 1,
+  };
+  return { ...previewAppearanceState };
+}
+
+export async function subscribeUiAppearance(
+  onAppearance: (appearance: UiAppearance) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  return listen<UiAppearance>("pace://ui-appearance", (event) => {
+    onAppearance(event.payload);
+  });
+}

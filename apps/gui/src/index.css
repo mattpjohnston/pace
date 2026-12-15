@@ -35,6 +35,12 @@
   --warn: var(--warn-light);
   --crit: var(--crit-light);
   --focus: var(--focus-light);
+  --accent: #007aff;
+  --accent-ink: #ffffff;
+  --radius-shell: 12px;
+  --radius-card: 10px;
+  --radius-control: 6px;
+  --shell-highlight: inset 0 0 0 0.5px transparent;
 
   @media (prefers-color-scheme: dark) {
     --surface: var(--surface-dark);
@@ -66,15 +72,208 @@
 
   color-scheme: light dark;
   font-family:
-    "Inter",
-    -apple-system,
-    BlinkMacSystemFont,
-    "Segoe UI",
-    system-ui,
-    sans-serif;
+    -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", system-ui, sans-serif;
   background-color: var(--surface);
   color: var(--ink);
-  scrollbar-color: var(--muted) var(--surface);
+  scrollbar-color: var(--muted) transparent;
+}
+
+/* macOS: Control Center / Liquid Glass & Popover vibrancy with SF Pro typography */
+html[data-theme="macos"] {
+  --surface: #ececef;
+  --card: #ffffff;
+  --surface-subtle: #e2e2e7;
+  --rule: rgba(0, 0, 0, 0.09);
+  --muted: #555860;
+  --bar-track: rgba(0, 0, 0, 0.08);
+  --bar-neutral: #3a3a40;
+  --warn: #9a4500;
+  --crit: #d70015;
+  --accent: #007aff;
+  --accent-ink: #ffffff;
+  --focus: #007aff;
+  --radius-shell: 14px;
+  --radius-card: 10px;
+  --radius-control: 7px;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", sans-serif;
+
+  @media (prefers-color-scheme: dark) {
+    --surface: #1c1c1e;
+    --card: #2c2c2e;
+    --surface-subtle: #3a3a3c;
+    --rule: rgba(255, 255, 255, 0.11);
+    --muted: #aeaeb2;
+    --bar-track: rgba(255, 255, 255, 0.14);
+    --bar-neutral: #d1d1d6;
+    --warn: #ff9f0a;
+    --crit: #ff7f78;
+    --accent: #0a84ff;
+    --focus: #0a84ff;
+  }
+
+  @supports (color: light-dark(white, black)) {
+    --surface: light-dark(#ececef, #1c1c1e);
+    --card: light-dark(#ffffff, #2c2c2e);
+    --surface-subtle: light-dark(#e2e2e7, #3a3a3c);
+    --rule: light-dark(rgba(0, 0, 0, 0.09), rgba(255, 255, 255, 0.11));
+    --muted: light-dark(#555860, #aeaeb2);
+    --bar-track: light-dark(rgba(0, 0, 0, 0.08), rgba(255, 255, 255, 0.14));
+    --bar-neutral: light-dark(#3a3a40, #d1d1d6);
+    --warn: light-dark(#9a4500, #ff9f0a);
+    --crit: light-dark(#d70015, #ff7f78);
+    --accent: light-dark(#007aff, #0a84ff);
+    --focus: light-dark(#007aff, #0a84ff);
+  }
+}
+
+html[data-theme="macos"][data-vibrancy="true"] {
+  --surface: rgba(246, 246, 248, 0.34);
+  --card: rgba(255, 255, 255, 0.62);
+  --surface-subtle: rgba(0, 0, 0, 0.055);
+  --rule: rgba(0, 0, 0, 0.09);
+  --shell-highlight: inset 0 0 0 0.5px rgba(255, 255, 255, 0.65);
+
+  @media (prefers-color-scheme: dark) {
+    --surface: rgba(28, 28, 32, 0.42);
+    --card: rgba(255, 255, 255, 0.09);
+    --surface-subtle: rgba(255, 255, 255, 0.12);
+    --rule: rgba(255, 255, 255, 0.14);
+    --shell-highlight: inset 0 0 0 0.5px rgba(255, 255, 255, 0.16);
+  }
+
+  @supports (color: light-dark(white, black)) {
+    --surface: light-dark(rgba(246, 246, 248, 0.34), rgba(28, 28, 32, 0.42));
+    --card: light-dark(rgba(255, 255, 255, 0.62), rgba(255, 255, 255, 0.09));
+    --surface-subtle: light-dark(rgba(0, 0, 0, 0.055), rgba(255, 255, 255, 0.12));
+    --rule: light-dark(rgba(0, 0, 0, 0.09), rgba(255, 255, 255, 0.14));
+    --shell-highlight: inset 0 0 0 0.5px
+      light-dark(rgba(255, 255, 255, 0.65), rgba(255, 255, 255, 0.16));
+  }
+}
+
+/* Windows 11: Quick Settings Fluent / Mica with Segoe UI Variable */
+html[data-theme="windows"] {
+  --surface: #f3f3f3;
+  --card: #fbfbfb;
+  --surface-subtle: #eaeaea;
+  --rule: rgba(0, 0, 0, 0.08);
+  --muted: #52555d;
+  --bar-track: rgba(0, 0, 0, 0.09);
+  --bar-neutral: #3b3f47;
+  --warn: #925600;
+  --crit: #c42b1c;
+  --accent: #0067c0;
+  --accent-ink: #ffffff;
+  --focus: #0067c0;
+  --radius-shell: 8px;
+  --radius-card: 6px;
+  --radius-control: 4px;
+  font-family: "Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+
+  @media (prefers-color-scheme: dark) {
+    --surface: #202020;
+    --card: #2b2b2b;
+    --surface-subtle: #373737;
+    --rule: rgba(255, 255, 255, 0.085);
+    --muted: #a6aab2;
+    --bar-track: rgba(255, 255, 255, 0.14);
+    --bar-neutral: #cfd4dc;
+    --warn: #fce100;
+    --crit: #ff99a4;
+    --accent: #60cdff;
+    --accent-ink: #001b36;
+    --focus: #60cdff;
+  }
+
+  @supports (color: light-dark(white, black)) {
+    --surface: light-dark(#f3f3f3, #202020);
+    --card: light-dark(#fbfbfb, #2b2b2b);
+    --surface-subtle: light-dark(#eaeaea, #373737);
+    --rule: light-dark(rgba(0, 0, 0, 0.08), rgba(255, 255, 255, 0.085));
+    --muted: light-dark(#52555d, #a6aab2);
+    --bar-track: light-dark(rgba(0, 0, 0, 0.09), rgba(255, 255, 255, 0.14));
+    --bar-neutral: light-dark(#3b3f47, #cfd4dc);
+    --warn: light-dark(#925600, #fce100);
+    --crit: light-dark(#c42b1c, #ff99a4);
+    --accent: light-dark(#0067c0, #60cdff);
+    --accent-ink: light-dark(#ffffff, #001b36);
+    --focus: light-dark(#0067c0, #60cdff);
+  }
+}
+
+html[data-theme="windows"][data-vibrancy="true"] {
+  --surface: rgba(243, 243, 243, 0.84);
+  --card: rgba(255, 255, 255, 0.72);
+  --surface-subtle: rgba(0, 0, 0, 0.045);
+  --rule: rgba(0, 0, 0, 0.08);
+  --shell-highlight: inset 0 1px 0 0 rgba(255, 255, 255, 0.75);
+
+  @media (prefers-color-scheme: dark) {
+    --surface: rgba(32, 32, 32, 0.86);
+    --card: rgba(255, 255, 255, 0.065);
+    --surface-subtle: rgba(255, 255, 255, 0.085);
+    --rule: rgba(255, 255, 255, 0.095);
+    --shell-highlight: inset 0 1px 0 0 rgba(255, 255, 255, 0.08);
+  }
+
+  @supports (color: light-dark(white, black)) {
+    --surface: light-dark(rgba(243, 243, 243, 0.84), rgba(32, 32, 32, 0.86));
+    --card: light-dark(rgba(255, 255, 255, 0.72), rgba(255, 255, 255, 0.065));
+    --surface-subtle: light-dark(rgba(0, 0, 0, 0.045), rgba(255, 255, 255, 0.085));
+    --rule: light-dark(rgba(0, 0, 0, 0.08), rgba(255, 255, 255, 0.095));
+    --shell-highlight: inset 0 1px 0 0
+      light-dark(rgba(255, 255, 255, 0.75), rgba(255, 255, 255, 0.08));
+  }
+}
+
+/* Linux: GNOME Libadwaita opaque surfaces with Adwaita Sans / Cantarell */
+html[data-theme="linux"] {
+  --surface: #fafafa;
+  --card: #ffffff;
+  --surface-subtle: #ebebeb;
+  --rule: rgba(0, 0, 0, 0.1);
+  --muted: #52555d;
+  --bar-track: rgba(0, 0, 0, 0.1);
+  --bar-neutral: #3d3846;
+  --warn: #8f5b00;
+  --crit: #c01c28;
+  --accent: #3584e4;
+  --accent-ink: #ffffff;
+  --focus: #3584e4;
+  --radius-shell: 12px;
+  --radius-card: 10px;
+  --radius-control: 6px;
+  font-family: "Adwaita Sans", "Cantarell", "Inter", system-ui, sans-serif;
+
+  @media (prefers-color-scheme: dark) {
+    --surface: #242424;
+    --card: #303030;
+    --surface-subtle: #3b3b3b;
+    --rule: rgba(255, 255, 255, 0.12);
+    --muted: #b0b4bc;
+    --bar-track: rgba(255, 255, 255, 0.14);
+    --bar-neutral: #deddda;
+    --warn: #f8e45c;
+    --crit: #ff8872;
+    --accent: #78aeed;
+    --accent-ink: #09203d;
+    --focus: #78aeed;
+  }
+
+  @supports (color: light-dark(white, black)) {
+    --surface: light-dark(#fafafa, #242424);
+    --card: light-dark(#ffffff, #303030);
+    --surface-subtle: light-dark(#ebebeb, #3b3b3b);
+    --rule: light-dark(rgba(0, 0, 0, 0.1), rgba(255, 255, 255, 0.12));
+    --muted: light-dark(#52555d, #b0b4bc);
+    --bar-track: light-dark(rgba(0, 0, 0, 0.1), rgba(255, 255, 255, 0.14));
+    --bar-neutral: light-dark(#3d3846, #deddda);
+    --warn: light-dark(#8f5b00, #f8e45c);
+    --crit: light-dark(#c01c28, #ff8872);
+    --accent: light-dark(#3584e4, #78aeed);
+    --accent-ink: light-dark(#ffffff, #09203d);
+    --focus: light-dark(#3584e4, #78aeed);
+  }
 }
 
 html,
@@ -84,6 +283,138 @@ body {
   background-color: var(--surface);
   color: var(--ink);
   -webkit-font-smoothing: antialiased;
+}
+
+html[data-vibrancy="true"]:not([data-theme="linux"]),
+html[data-vibrancy="true"]:not([data-theme="linux"]) body {
+  background-color: transparent;
+}
+
+.pace-shell {
+  border-radius: var(--radius-shell);
+  background-color: var(--surface);
+  color: var(--ink);
+  box-shadow: var(--shell-highlight);
+}
+
+.pace-card {
+  border-radius: var(--radius-card);
+  border: 1px solid var(--rule);
+  background-color: var(--card);
+}
+
+.pace-btn {
+  border-radius: var(--radius-control);
+  border: 1px solid var(--rule);
+  background-color: var(--surface);
+  color: var(--ink);
+}
+
+.pace-btn-subtle {
+  border-radius: var(--radius-control);
+  background-color: var(--surface-subtle);
+  color: var(--ink);
+}
+
+.pace-switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 32px;
+  height: 18px;
+  padding: 2px;
+  border-radius: 9999px;
+  border: 1px solid var(--rule);
+  background-color: var(--surface-subtle);
+  transition:
+    background-color 150ms ease,
+    border-color 150ms ease;
+}
+
+.pace-switch[aria-checked="true"] {
+  background-color: var(--accent);
+  border-color: var(--accent);
+}
+
+html[data-theme="windows"] .pace-switch {
+  width: 36px;
+  height: 18px;
+  border-color: var(--muted);
+  background-color: transparent;
+}
+
+html[data-theme="windows"] .pace-switch[aria-checked="true"] {
+  border-color: var(--accent);
+  background-color: var(--accent);
+}
+
+.pace-switch-thumb {
+  display: block;
+  width: 12px;
+  height: 12px;
+  border-radius: 9999px;
+  background-color: var(--ink);
+  transform: translateX(0);
+  transition:
+    transform 150ms ease,
+    background-color 150ms ease;
+}
+
+.pace-switch[aria-checked="true"] .pace-switch-thumb {
+  background-color: var(--accent-ink);
+  transform: translateX(14px);
+}
+
+html[data-theme="windows"] .pace-switch[aria-checked="true"] .pace-switch-thumb {
+  transform: translateX(18px);
+}
+
+html[data-theme="linux"] .pace-switch {
+  width: 36px;
+  height: 20px;
+}
+
+html[data-theme="linux"] .pace-switch-thumb {
+  width: 14px;
+  height: 14px;
+}
+
+html[data-theme="linux"] .pace-switch[aria-checked="true"] .pace-switch-thumb {
+  transform: translateX(16px);
+}
+
+.pace-segmented {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--rule);
+  background-color: var(--surface-subtle);
+}
+
+.pace-seg-btn {
+  border-radius: calc(var(--radius-control) - 2px);
+  border: 1px solid transparent;
+  padding: 1px 6px;
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--muted);
+  transition:
+    background-color 120ms ease,
+    color 120ms ease;
+}
+
+.pace-seg-btn[aria-checked="true"] {
+  background-color: var(--card);
+  color: var(--ink);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+
+html[data-theme="windows"] .pace-seg-btn[aria-checked="true"] {
+  background-color: var(--accent);
+  color: var(--accent-ink);
+  box-shadow: none;
 }
 
 .tabular-nums {
@@ -108,7 +439,10 @@ summary:focus-visible,
 }
 
 @media (forced-colors: active) {
-  :root {
+  :root,
+  html[data-theme],
+  html[data-vibrancy="true"],
+  html[data-theme][data-vibrancy="true"] {
     --surface: Canvas;
     --card: Canvas;
     --surface-subtle: Canvas;
@@ -119,10 +453,43 @@ summary:focus-visible,
     --bar-neutral: Highlight;
     --warn: Highlight;
     --crit: Highlight;
+    --accent: Highlight;
+    --accent-ink: HighlightText;
     --focus: Highlight;
+    --shell-highlight: none;
+    background-color: Canvas;
+  }
+
+  html[data-vibrancy="true"]:not([data-theme="linux"]),
+  html[data-vibrancy="true"]:not([data-theme="linux"]) body {
+    background-color: Canvas;
   }
 
   .pace-meter-track {
     border: 1px solid CanvasText;
+  }
+
+  html[data-theme="windows"] .pace-switch {
+    border-color: CanvasText;
+  }
+
+  .pace-switch-thumb {
+    border: 1px solid CanvasText;
+    background-color: CanvasText;
+  }
+
+  .pace-switch[aria-checked="true"] .pace-switch-thumb {
+    border-color: HighlightText;
+    background-color: HighlightText;
+  }
+
+  .pace-seg-btn {
+    color: ButtonText;
+  }
+
+  .pace-seg-btn[aria-checked="true"] {
+    border-color: Highlight;
+    background-color: Highlight;
+    color: HighlightText;
   }
 }

@@ -2438,6 +2438,7 @@ dependencies = [
  "tauri-plugin-positioner",
  "tauri-plugin-updater",
  "tempfile",
+ "window-vibrancy",
 ]
 
 [[package]]

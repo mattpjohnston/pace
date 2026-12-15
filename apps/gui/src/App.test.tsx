@@ -7,6 +7,8 @@ import * as bridge from "./lib/bridge";
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+  delete document.documentElement.dataset.theme;
+  delete document.documentElement.dataset.vibrancy;
 });
 
 describe("App progressive disclosure", () => {
@@ -1399,5 +1401,265 @@ describe("App progressive disclosure", () => {
 
     expect(screen.getByText("Claude Pro")).toBeTruthy();
     expect(screen.queryByText("Get started")).toBeNull();
+  });
+
+  test("syncs data-theme and data-vibrancy from fetchUiAppearance and live pace://ui-appearance events", async () => {
+    const eventsOrder: string[] = [];
+    let pushAppearance: ((appearance: bridge.UiAppearance) => void) | undefined;
+    let resolveInitial!: (appearance: bridge.UiAppearance) => void;
+    const initialPromise = new Promise<bridge.UiAppearance>((resolve) => {
+      resolveInitial = resolve;
+    });
+
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(bridge.PREVIEW_SNAPSHOT);
+    vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue(bridge.PREVIEW_SETUP_STATUS);
+    vi.spyOn(bridge, "fetchUiAppearance").mockImplementation(() => {
+      eventsOrder.push("fetch");
+      return initialPromise;
+    });
+    vi.spyOn(bridge, "subscribeUiAppearance").mockImplementation(async (handler) => {
+      eventsOrder.push("subscribe");
+      pushAppearance = handler;
+      return () => {};
+    });
+
+    render(() => <App />);
+    await waitFor(() => {
+      expect(eventsOrder).toEqual(["subscribe", "fetch"]);
+      expect(pushAppearance).toBeDefined();
+    });
+
+    // Live revision 2 arrives before delayed initial fetch (revision 1) resolves -> revision 2 wins.
+    pushAppearance?.({
+      host_platform: "macos",
+      effective_theme: "macos",
+      vibrancy: true,
+      tray_title_supported: true,
+      menu_bar_display: "icon_only",
+      theme_override: "auto",
+      revision: 2,
+    });
+    await waitFor(() => {
+      expect(document.documentElement.dataset.theme).toBe("macos");
+      expect(document.documentElement.dataset.vibrancy).toBe("true");
+    });
+
+    resolveInitial({
+      host_platform: "linux",
+      effective_theme: "linux",
+      vibrancy: false,
+      tray_title_supported: true,
+      menu_bar_display: "icon_full",
+      theme_override: "linux",
+      revision: 1,
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(document.documentElement.dataset.theme).toBe("macos");
+    expect(document.documentElement.dataset.vibrancy).toBe("true");
+
+    pushAppearance?.({
+      host_platform: "windows",
+      effective_theme: "windows",
+      vibrancy: false,
+      tray_title_supported: false,
+      menu_bar_display: "icon_percent",
+      theme_override: "windows",
+      revision: 3,
+    });
+    await waitFor(() => {
+      expect(document.documentElement.dataset.theme).toBe("windows");
+      expect(document.documentElement.dataset.vibrancy).toBe("false");
+    });
+
+    pushAppearance?.({
+      host_platform: "linux",
+      effective_theme: "linux",
+      vibrancy: false,
+      tray_title_supported: true,
+      menu_bar_display: "icon_full",
+      theme_override: "linux",
+      revision: 4,
+    });
+    await waitFor(() => {
+      expect(document.documentElement.dataset.theme).toBe("linux");
+      expect(document.documentElement.dataset.vibrancy).toBe("false");
+    });
+  });
+
+  test("hides Menu bar display when tray_title_supported is false on Windows hosts", async () => {
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(bridge.PREVIEW_SNAPSHOT);
+    vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue(bridge.PREVIEW_SETUP_STATUS);
+    vi.spyOn(bridge, "fetchUiAppearance").mockResolvedValue({
+      host_platform: "windows",
+      effective_theme: "windows",
+      vibrancy: false,
+      tray_title_supported: false,
+      menu_bar_display: "icon_only",
+      theme_override: "auto",
+      revision: 1,
+    });
+    vi.spyOn(bridge, "subscribeUiAppearance").mockResolvedValue(() => {});
+
+    render(() => <App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Inspector" }));
+    await waitFor(() => {
+      expect(screen.getByRole("radiogroup", { name: "OS appearance theme" })).toBeTruthy();
+    });
+    expect(screen.queryByRole("radiogroup", { name: "Menu bar display" })).toBeNull();
+  });
+
+  test("updates Menu bar display, Appearance theme, keyboard radiogroups, and Launch at login switch from Inspector", async () => {
+    const setupBase = {
+      ...bridge.PREVIEW_SETUP_STATUS,
+      launch_at_login_supported: true,
+      launch_at_login: false,
+    };
+    let currentAppearance: bridge.UiAppearance = {
+      host_platform: "macos",
+      effective_theme: "macos",
+      vibrancy: true,
+      tray_title_supported: true,
+      menu_bar_display: "icon_only",
+      theme_override: "auto",
+      revision: 1,
+    };
+
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(bridge.PREVIEW_SNAPSHOT);
+    vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue(setupBase);
+    vi.spyOn(bridge, "fetchUiAppearance").mockImplementation(async () => ({
+      ...currentAppearance,
+    }));
+    vi.spyOn(bridge, "subscribeUiAppearance").mockResolvedValue(() => {});
+    const menuSpy = vi.spyOn(bridge, "setMenuBarDisplay").mockImplementation(async (display) => {
+      currentAppearance = {
+        ...currentAppearance,
+        menu_bar_display: display,
+        revision: currentAppearance.revision + 1,
+      };
+      return { ...currentAppearance };
+    });
+    const themeSpy = vi.spyOn(bridge, "setPlatformTheme").mockImplementation(async (theme) => {
+      const effective = theme === "auto" ? currentAppearance.host_platform : theme;
+      currentAppearance = {
+        ...currentAppearance,
+        theme_override: theme,
+        effective_theme: effective,
+        vibrancy: effective === currentAppearance.host_platform,
+        revision: currentAppearance.revision + 1,
+      };
+      return { ...currentAppearance };
+    });
+    const autostartSpy = vi.spyOn(bridge, "setLaunchAtLogin").mockResolvedValue({
+      ok: true,
+      message: "Launch at login enabled",
+      status: {
+        ...setupBase,
+        launch_at_login: true,
+      },
+    });
+
+    render(() => <App />);
+    await waitFor(() => {
+      expect(document.documentElement.dataset.theme).toBe("macos");
+      expect(document.documentElement.dataset.vibrancy).toBe("true");
+    });
+
+    fireEvent.click(await screen.findByRole("button", { name: "Inspector" }));
+    expect(screen.getByRole("radiogroup", { name: "Menu bar display" })).toBeTruthy();
+    expect(screen.getByRole("radiogroup", { name: "OS appearance theme" })).toBeTruthy();
+
+    const iconRadio = screen.getByRole("radio", { name: "Icon" });
+    const pctRadio = screen.getByRole("radio", { name: "%" });
+    const fullRadio = screen.getByRole("radio", { name: "Full" });
+    expect(iconRadio.getAttribute("aria-checked")).toBe("true");
+    expect(iconRadio.getAttribute("tabindex")).toBe("0");
+    expect(pctRadio.getAttribute("tabindex")).toBe("-1");
+
+    // Rapid consecutive ArrowRight presses advance deterministically from DOM focus before async IPC resolves.
+    iconRadio.focus();
+    fireEvent.keyDown(iconRadio, { key: "ArrowRight" });
+    expect(document.activeElement).toBe(pctRadio);
+    fireEvent.keyDown(pctRadio, { key: "ArrowRight" });
+    expect(document.activeElement).toBe(fullRadio);
+    await waitFor(() => {
+      expect(menuSpy).toHaveBeenNthCalledWith(1, "icon_percent");
+      expect(menuSpy).toHaveBeenNthCalledWith(2, "icon_full");
+      expect(fullRadio.getAttribute("aria-checked")).toBe("true");
+      expect(fullRadio.getAttribute("tabindex")).toBe("0");
+      expect(iconRadio.getAttribute("tabindex")).toBe("-1");
+    });
+
+    fireEvent.keyDown(fullRadio, { key: "ArrowLeft" });
+    expect(document.activeElement).toBe(pctRadio);
+    await waitFor(() => {
+      expect(menuSpy).toHaveBeenLastCalledWith("icon_percent");
+      expect(pctRadio.getAttribute("aria-checked")).toBe("true");
+    });
+
+    fireEvent.keyDown(pctRadio, { key: "Home" });
+    expect(document.activeElement).toBe(iconRadio);
+    await waitFor(() => {
+      expect(menuSpy).toHaveBeenLastCalledWith("icon_only");
+      expect(iconRadio.getAttribute("aria-checked")).toBe("true");
+    });
+
+    fireEvent.keyDown(iconRadio, { key: "End" });
+    expect(document.activeElement).toBe(fullRadio);
+    await waitFor(() => {
+      expect(menuSpy).toHaveBeenLastCalledWith("icon_full");
+      expect(fullRadio.getAttribute("aria-checked")).toBe("true");
+    });
+
+    const autoRadio = screen.getByRole("radio", { name: "Auto" });
+    const linuxRadio = screen.getByRole("radio", { name: "Linux" });
+    const macRadio = screen.getByRole("radio", { name: "macOS" });
+    const winRadio = screen.getByRole("radio", { name: "Win" });
+    expect(autoRadio.getAttribute("aria-checked")).toBe("true");
+    expect(autoRadio.getAttribute("tabindex")).toBe("0");
+
+    fireEvent.click(winRadio);
+    await waitFor(() => {
+      expect(themeSpy).toHaveBeenCalledWith("windows");
+      expect(winRadio.getAttribute("aria-checked")).toBe("true");
+      expect(document.documentElement.dataset.theme).toBe("windows");
+      expect(document.documentElement.dataset.vibrancy).toBe("false");
+    });
+
+    winRadio.focus();
+    fireEvent.keyDown(winRadio, { key: "ArrowRight" });
+    expect(document.activeElement).toBe(linuxRadio);
+    await waitFor(() => {
+      expect(themeSpy).toHaveBeenCalledWith("linux");
+      expect(linuxRadio.getAttribute("aria-checked")).toBe("true");
+      expect(document.documentElement.dataset.theme).toBe("linux");
+    });
+
+    fireEvent.keyDown(linuxRadio, { key: "Home" });
+    expect(document.activeElement).toBe(autoRadio);
+    await waitFor(() => {
+      expect(themeSpy).toHaveBeenCalledWith("auto");
+      expect(autoRadio.getAttribute("aria-checked")).toBe("true");
+      expect(document.documentElement.dataset.theme).toBe("macos");
+      expect(document.documentElement.dataset.vibrancy).toBe("true");
+    });
+
+    fireEvent.click(macRadio);
+    await waitFor(() => {
+      expect(themeSpy).toHaveBeenCalledWith("macos");
+      expect(macRadio.getAttribute("aria-checked")).toBe("true");
+      expect(document.documentElement.dataset.theme).toBe("macos");
+      expect(document.documentElement.dataset.vibrancy).toBe("true");
+    });
+
+    const autostartSwitch = screen.getByRole("switch", { name: "Launch at login" });
+    expect(autostartSwitch.getAttribute("aria-checked")).toBe("false");
+    fireEvent.click(autostartSwitch);
+    await waitFor(() => {
+      expect(autostartSpy).toHaveBeenCalledWith(true);
+      expect(
+        screen.getByRole("switch", { name: "Launch at login" }).getAttribute("aria-checked"),
+      ).toBe("true");
+    });
   });
 });
