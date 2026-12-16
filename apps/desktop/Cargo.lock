@@ -2413,7 +2413,7 @@ dependencies = [
 
 [[package]]
 name = "pace-core"
-version = "1.3.4"
+version = "1.3.5"
 dependencies = [
  "rand",
  "rand_chacha",
@@ -2425,7 +2425,7 @@ dependencies = [
 
 [[package]]
 name = "pace-desktop"
-version = "1.3.4"
+version = "1.3.5"
 dependencies = [
  "getrandom 0.2.17",
  "pace-core",
@@ -2443,7 +2443,7 @@ dependencies = [
 
 [[package]]
 name = "pace-providers"
-version = "1.3.4"
+version = "1.3.5"
 dependencies = [
  "jiff 1.1.1",
  "pace-core",
