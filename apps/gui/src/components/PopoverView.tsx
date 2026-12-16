@@ -15,7 +15,7 @@ export interface PopoverViewProps {
   setupBusy?: boolean;
   setupMessage?: string | null;
   onToggleLaunchAtLogin?: () => void;
-  onConnectClaude?: (force: boolean) => void;
+  onConnectClaude?: (force: boolean, chain?: boolean) => void;
   onInstallCli?: () => void;
   onConnectWebProvider?: (provider: ProviderId) => void;
   onOpenInspector: () => void;
@@ -80,13 +80,21 @@ function isDegradedProvider(
 export function PopoverView(props: PopoverViewProps) {
   const activeProviders = () => props.snapshot.providers.filter(isActiveProvider);
   const degradedProviders = () => props.snapshot.providers.filter(isDegradedProvider);
-  const idleNames = () =>
+  const unconfiguredNames = () =>
     props.snapshot.providers
       .filter((p) => p.state.status === "unconfigured")
       .map((p) => p.short_code);
 
   const claudeHook = () => props.setupStatus?.claude_hook;
   const cliLink = () => props.setupStatus?.cli_link;
+  const hasConnectableProviders = () =>
+    (props.snapshot.active_count > 0 || props.snapshot.degraded_count > 0) &&
+    props.snapshot.active_count < props.snapshot.total_providers &&
+    ((props.setupStatus?.web_connectors ?? []).some(
+      (c) => c.state.kind === "disconnected" || c.state.kind === "needs_attention",
+    ) ||
+      claudeHook()?.kind === "conflict" ||
+      claudeHook()?.kind === "not_configured");
 
   const footerNote = () => {
     const parts: string[] = [];
@@ -97,8 +105,8 @@ export function PopoverView(props: PopoverViewProps) {
           .join(", ")}`,
       );
     }
-    if (idleNames().length > 0) {
-      parts.push(`Idle: ${idleNames().join(", ")}`);
+    if (unconfiguredNames().length > 0) {
+      parts.push(`Not connected: ${unconfiguredNames().join(", ")}`);
     }
     if (parts.length === 0) {
       return `${props.snapshot.active_count}/${props.snapshot.total_providers} active`;
@@ -178,19 +186,34 @@ export function PopoverView(props: PopoverViewProps) {
                           </button>
                         }
                       >
-                        <button
-                          type="button"
-                          disabled={props.setupBusy || !props.onConnectClaude}
-                          onClick={() => props.onConnectClaude?.(true)}
-                          class="min-h-6 shrink-0 cursor-pointer rounded border px-2 py-1 text-[11px] font-medium disabled:cursor-default disabled:opacity-60"
-                          style={{
-                            "border-color": "var(--warn)",
-                            color: "var(--warn)",
-                            "background-color": "var(--surface)",
-                          }}
-                        >
-                          {props.setupBusy ? "Working…" : "Replace hook"}
-                        </button>
+                        <div class="flex shrink-0 items-center gap-1">
+                          <button
+                            type="button"
+                            disabled={props.setupBusy || !props.onConnectClaude}
+                            onClick={() => props.onConnectClaude?.(false, true)}
+                            class="min-h-6 shrink-0 cursor-pointer rounded border px-2 py-1 text-[11px] font-medium disabled:cursor-default disabled:opacity-60"
+                            style={{
+                              "border-color": "var(--rule)",
+                              color: "var(--ink)",
+                              "background-color": "var(--surface)",
+                            }}
+                          >
+                            {props.setupBusy ? "Working…" : "Keep & connect"}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={props.setupBusy || !props.onConnectClaude}
+                            onClick={() => props.onConnectClaude?.(true, false)}
+                            class="min-h-6 shrink-0 cursor-pointer rounded border px-1.5 py-1 text-[11px] font-medium disabled:cursor-default disabled:opacity-60"
+                            style={{
+                              "border-color": "var(--warn)",
+                              color: "var(--warn)",
+                              "background-color": "var(--surface)",
+                            }}
+                          >
+                            Replace
+                          </button>
+                        </div>
                       </Show>
                     </div>
                   </Show>
@@ -391,23 +414,14 @@ export function PopoverView(props: PopoverViewProps) {
           >
             Inspector
           </button>
-          <Show
-            when={
-              props.onOpenSetup &&
-              (props.snapshot.active_count > 0 || props.snapshot.degraded_count > 0) &&
-              props.snapshot.active_count < props.snapshot.total_providers &&
-              (props.setupStatus?.web_connectors ?? []).some(
-                (c) => c.state.kind === "disconnected" || c.state.kind === "needs_attention",
-              )
-            }
-          >
+          <Show when={props.onOpenSetup}>
             <button
               type="button"
               onClick={() => props.onOpenSetup?.()}
               class="pace-btn min-h-6 shrink-0 cursor-pointer px-2 py-0.5 text-[11px] font-medium transition-colors"
               style={{ color: "var(--muted)" }}
             >
-              Connect
+              {hasConnectableProviders() ? "Connect" : "Settings"}
             </button>
           </Show>
         </div>

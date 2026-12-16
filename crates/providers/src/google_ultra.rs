@@ -101,6 +101,7 @@ fn parse_agy_usage_json(
 
     for group in groups {
         let pool = NonEmptyLabel::new(pool_short_name(&group.name)).ok();
+        let mut group_windows = Vec::new();
         for bucket in group.buckets {
             if bucket.disabled {
                 continue;
@@ -118,7 +119,7 @@ fn parse_agy_usage_json(
             let (used, elapsed) =
                 resolve_used_and_elapsed(raw_used, reset_ts, None, duration, now_secs);
 
-            windows.push(make_quota_window(
+            group_windows.push(make_quota_window(
                 kind,
                 pool.clone(),
                 used,
@@ -129,13 +130,13 @@ fn parse_agy_usage_json(
                 None,
             ));
         }
+        group_windows.sort_by_key(|w| w.window_secs.as_secs());
+        windows.extend(group_windows);
     }
 
     if windows.is_empty() {
         return Ok(None);
     }
-
-    let sparkline: Vec<u8> = windows.iter().map(|w| w.used.percent_rounded()).collect();
 
     Ok(Some(ProviderSnapshot {
         id: ProviderId::GoogleUltra,
@@ -146,7 +147,7 @@ fn parse_agy_usage_json(
         state: ProviderState::Active {
             plan_label: static_label("Google AI Ultra"),
             windows,
-            sparkline,
+            sparkline: Vec::new(),
             top_attribution: None,
         },
     }))
@@ -231,8 +232,6 @@ fn build_gemini_cache_snapshot(
         .and_then(|s| NonEmptyLabel::new(s).ok())
         .unwrap_or_else(|| static_label("Google AI Ultra"));
 
-    let sparkline: Vec<u8> = windows.iter().map(|w| w.used.percent_rounded()).collect();
-
     ProviderSnapshot {
         id: ProviderId::GoogleUltra,
         display_name: static_label(ProviderId::GoogleUltra.display_name()),
@@ -242,7 +241,7 @@ fn build_gemini_cache_snapshot(
         state: ProviderState::Active {
             plan_label,
             windows,
-            sparkline,
+            sparkline: Vec::new(),
             top_attribution,
         },
     }
@@ -363,4 +362,75 @@ pub fn probe_with_cache(
         None,
         "Install Antigravity / Gemini CLI (`agy`) or add google_ultra to usage.json",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_agy_usage_json;
+    use pace_core::{ProviderState, WindowKind};
+
+    #[test]
+    fn agy_usage_sorts_short_window_before_weekly_per_pool_and_omits_fake_sparkline()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_797_381_600;
+        let raw = r#"{
+          "status": "SUCCESS",
+          "command": {
+            "data": {
+              "groups": [
+                {
+                  "name": "Gemini Models",
+                  "buckets": [
+                    {"window": "weekly", "remaining_fraction": 0.46, "reset_time": "2026-12-21T02:45:26Z"},
+                    {"window": "5h", "remaining_fraction": 0.59, "reset_time": "2026-12-16T02:11:50Z"}
+                  ]
+                },
+                {
+                  "name": "Claude and GPT models",
+                  "buckets": [
+                    {"window": "weekly", "remaining_fraction": 0.0, "reset_time": "2026-12-20T08:13:39Z"},
+                    {"window": "5h", "disabled": true, "remaining_fraction": 1.0}
+                  ]
+                }
+              ]
+            }
+          }
+        }"#;
+        let Some(snap) = parse_agy_usage_json(raw, None, now)? else {
+            return Err("expected active agy snapshot".into());
+        };
+        let ProviderState::Active {
+            windows, sparkline, ..
+        } = snap.state
+        else {
+            return Err("expected Active state".into());
+        };
+        assert_eq!(sparkline, Vec::<u8>::new());
+        assert_eq!(windows.len(), 3);
+        assert_eq!(windows[0].kind, WindowKind::Rolling5h);
+        assert_eq!(
+            windows[0]
+                .pool_label
+                .as_ref()
+                .map(pace_core::NonEmptyLabel::as_str),
+            Some("Gemini")
+        );
+        assert_eq!(windows[1].kind, WindowKind::Weekly7d);
+        assert_eq!(
+            windows[1]
+                .pool_label
+                .as_ref()
+                .map(pace_core::NonEmptyLabel::as_str),
+            Some("Gemini")
+        );
+        assert_eq!(windows[2].kind, WindowKind::Weekly7d);
+        assert_eq!(
+            windows[2]
+                .pool_label
+                .as_ref()
+                .map(pace_core::NonEmptyLabel::as_str),
+            Some("3P")
+        );
+        Ok(())
+    }
 }

@@ -497,11 +497,6 @@ pub fn probe_with_cache(
             ));
         }
         if !windows.is_empty() {
-            let final_spark = if sparkline.is_empty() {
-                windows.iter().map(|w| w.used.percent_rounded()).collect()
-            } else {
-                sparkline
-            };
             return ProviderSnapshot {
                 id: ProviderId::ClaudePro,
                 display_name: static_label(ProviderId::ClaudePro.display_name()),
@@ -511,7 +506,7 @@ pub fn probe_with_cache(
                 state: ProviderState::Active {
                     plan_label: static_label("Claude Pro"),
                     windows,
-                    sparkline: final_spark,
+                    sparkline,
                     top_attribution: attribution,
                 },
             };

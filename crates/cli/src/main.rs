@@ -8,7 +8,8 @@ use pace_cli::{OutputFormat, render_doctor, render_status};
 use pace_core::Clock;
 use pace_core::{DashboardSnapshot, FileSystem, SimConfig, run_simulation};
 use pace_providers::setup::{
-    CLAUDE_STATUSLINE_COMMAND, ClaudeHookInstallResult, configure_claude_statusline_at,
+    CLAUDE_STATUSLINE_COMMAND, ClaudeHookInstallMode, ClaudeHookInstallResult,
+    configure_claude_statusline_with_mode, decode_chain_hex,
 };
 use pace_providers::update::{UPDATE_CHECK_TTL_SECS, check_latest_release_cached};
 use pace_providers::{
@@ -17,7 +18,11 @@ use pace_providers::{
 use std::fs;
 use std::io::{IsTerminal, Read, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::{Command as ProcessCommand, ExitCode, Stdio};
+#[cfg(unix)]
+use std::process::Child;
+use std::process::{Command as ProcessCommand, ExitCode, ExitStatus, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 use tempfile::NamedTempFile;
 use tracing_subscriber::EnvFilter;
 
@@ -103,6 +108,9 @@ enum Command {
         /// Print a systemd user service unit for `pace-desktop`.
         #[arg(long)]
         systemd: bool,
+        /// Preserve an existing Claude `statusLine` command by wrapping it with `pace hook claude-statusline --chain`.
+        #[arg(long, conflicts_with = "force")]
+        chain: bool,
         /// Overwrite an existing non-`pace` `statusLine` entry in `~/.claude/settings.json`.
         #[arg(long)]
         force: bool,
@@ -121,7 +129,14 @@ enum Command {
 #[derive(Debug, Subcommand)]
 enum HookCommand {
     /// Read Claude Code `statusLine` JSON from stdin and cache its `rate_limits` locally.
-    ClaudeStatusline,
+    ClaudeStatusline {
+        /// Optional existing `statusLine` shell command to invoke with the same stdin JSON and forward stdout.
+        #[arg(long, conflicts_with = "chain_hex")]
+        chain: Option<String>,
+        /// Hex-encoded `statusLine` shell command (used on Windows for shell-agnostic transport).
+        #[arg(long, conflicts_with = "chain")]
+        chain_hex: Option<String>,
+    },
 }
 
 fn load_snapshot(fixture_dir: Option<&str>, now: u64, fresh: bool) -> DashboardSnapshot {
@@ -131,12 +146,15 @@ fn load_snapshot(fixture_dir: Option<&str>, now: u64, fresh: bool) -> DashboardS
     )
 }
 
-fn run_claude_statusline_hook() -> Result<(), String> {
-    let mut stdin_buf = String::new();
-    std::io::stdin()
-        .read_to_string(&mut stdin_buf)
-        .map_err(|err| err.to_string())?;
-    let payload: serde_json::Value = serde_json::from_str(&stdin_buf)
+const MAX_HOOK_STDIN_BYTES: usize = 1_048_576;
+const MAX_CHAIN_STDOUT_BYTES: usize = 64 * 1024;
+const MAX_CHAIN_STDERR_BYTES: usize = 16 * 1024;
+const CHAIN_TIMEOUT_MS: u64 = 5_000;
+const CHAIN_PIPE_CHUNK_BYTES: usize = 8 * 1024;
+const CHAIN_CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn cache_claude_statusline_rate_limits(stdin_buf: &str) -> Result<(), String> {
+    let payload: serde_json::Value = serde_json::from_str(stdin_buf)
         .map_err(|err| format!("invalid statusLine JSON on stdin: {err}"))?;
     let Some(rate_limits) = payload.get("rate_limits").filter(|v| v.is_object()) else {
         return Ok(());
@@ -163,6 +181,628 @@ fn run_claude_statusline_hook() -> Result<(), String> {
     let _ = fs::remove_file(out_dir.join("last-snapshot.json"));
     tracing::info!(target = %target.display(), "wrote claude-statusline rate_limits cache");
     Ok(())
+}
+
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ChainShell {
+    PosixSh(PathBuf),
+    PowerShell(PathBuf),
+    Cmd,
+}
+
+#[cfg(any(windows, test))]
+fn is_truthy_env(val: Option<&str>) -> bool {
+    val.map(str::trim).is_some_and(|v| {
+        v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
+    })
+}
+
+#[cfg(any(windows, test))]
+fn token_file_name_lower(token: &str) -> String {
+    let normalized = token.replace('\\', "/");
+    normalized
+        .rsplit('/')
+        .next()
+        .unwrap_or(&normalized)
+        .to_ascii_lowercase()
+}
+
+#[cfg(any(windows, test))]
+fn is_wsl_launcher(path: &Path) -> bool {
+    let normalized = path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    let name = token_file_name_lower(&normalized);
+    matches!(name.as_str(), "wsl" | "wsl.exe")
+        || normalized.ends_with("/system32/bash.exe")
+        || normalized.ends_with("/sysnative/bash.exe")
+        || normalized.ends_with("/syswow64/bash.exe")
+        || normalized.contains("/windowsapps/")
+}
+
+#[cfg(any(windows, test))]
+fn is_valid_bash_executable(path: &Path) -> bool {
+    let name = token_file_name_lower(&path.to_string_lossy());
+    matches!(name.as_str(), "bash" | "bash.exe" | "sh" | "sh.exe") && !is_wsl_launcher(path)
+}
+
+#[cfg(any(windows, test))]
+fn is_git_for_windows_bash(path: &Path) -> bool {
+    if !is_valid_bash_executable(path) {
+        return false;
+    }
+    let normalized = path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    normalized.ends_with("/git/bin/bash.exe") || normalized.ends_with("/git/usr/bin/bash.exe")
+}
+
+#[cfg(any(windows, test))]
+#[derive(Clone)]
+struct WindowsShellEnv<'a> {
+    use_powershell_tool: Option<&'a str>,
+    git_bash_path: Option<&'a str>,
+    local_app_data: Option<&'a str>,
+    msystem: Option<&'a str>,
+    shlvl: Option<&'a str>,
+    bash_env: Option<&'a str>,
+    shell_env: Option<&'a str>,
+    path_bashes: Vec<PathBuf>,
+    path_pwsh: Option<PathBuf>,
+    path_powershell: Option<PathBuf>,
+}
+
+#[cfg(any(windows, test))]
+fn non_empty_str(v: Option<&str>) -> Option<&str> {
+    v.map(str::trim).filter(|s| !s.is_empty())
+}
+
+#[cfg(any(windows, test))]
+fn find_git_bash<F>(env: &WindowsShellEnv<'_>, resolve_file: &F) -> Option<PathBuf>
+where
+    F: Fn(&Path) -> Option<PathBuf>,
+{
+    if let Some(raw) = non_empty_str(env.git_bash_path) {
+        let path = PathBuf::from(raw);
+        if is_valid_bash_executable(&path)
+            && let Some(resolved) = resolve_file(&path)
+            && is_valid_bash_executable(&resolved)
+        {
+            return Some(resolved);
+        }
+    }
+    for standard in [
+        r"C:\Program Files\Git\bin\bash.exe",
+        r"C:\Program Files\Git\usr\bin\bash.exe",
+        r"C:\Program Files (x86)\Git\bin\bash.exe",
+        r"C:\Program Files (x86)\Git\usr\bin\bash.exe",
+    ] {
+        let path = PathBuf::from(standard);
+        if let Some(resolved) = resolve_file(&path)
+            && is_git_for_windows_bash(&resolved)
+        {
+            return Some(resolved);
+        }
+    }
+    if let Some(local_app) = non_empty_str(env.local_app_data) {
+        for rel in [
+            r"Programs\Git\bin\bash.exe",
+            r"Programs\Git\usr\bin\bash.exe",
+        ] {
+            let path = PathBuf::from(format!(r"{local_app}\{rel}"));
+            if let Some(resolved) = resolve_file(&path)
+                && is_git_for_windows_bash(&resolved)
+            {
+                return Some(resolved);
+            }
+        }
+    }
+    for cand in [env.bash_env, env.shell_env] {
+        if let Some(raw) = non_empty_str(cand) {
+            let path = PathBuf::from(raw);
+            if is_git_for_windows_bash(&path)
+                && let Some(resolved) = resolve_file(&path)
+                && is_git_for_windows_bash(&resolved)
+            {
+                return Some(resolved);
+            }
+        }
+    }
+    env.path_bashes.iter().find_map(|p| {
+        if !is_git_for_windows_bash(p) {
+            return None;
+        }
+        let resolved = resolve_file(p)?;
+        is_git_for_windows_bash(&resolved).then_some(resolved)
+    })
+}
+
+#[cfg(any(windows, test))]
+fn resolve_windows_chain_shell_with<F>(env: &WindowsShellEnv<'_>, resolve_file: F) -> ChainShell
+where
+    F: Fn(&Path) -> Option<PathBuf>,
+{
+    let find_bash = || find_git_bash(env, &resolve_file);
+    let find_ps = || {
+        if let Some(ref p) = env.path_pwsh {
+            return Some(p.clone());
+        }
+        if let Some(ref p) = env.path_powershell {
+            return Some(p.clone());
+        }
+        let sys_ps = PathBuf::from(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe");
+        resolve_file(&sys_ps)
+    };
+
+    if is_truthy_env(env.use_powershell_tool)
+        && let Some(ps) = find_ps()
+    {
+        return ChainShell::PowerShell(ps);
+    }
+    if (non_empty_str(env.msystem).is_some()
+        || non_empty_str(env.shlvl).is_some()
+        || non_empty_str(env.git_bash_path).is_some())
+        && let Some(bash) = find_bash()
+    {
+        return ChainShell::PosixSh(bash);
+    }
+    if let Some(bash) = find_bash() {
+        return ChainShell::PosixSh(bash);
+    }
+    if let Some(ps) = find_ps() {
+        return ChainShell::PowerShell(ps);
+    }
+    ChainShell::Cmd
+}
+
+#[cfg(any(windows, test))]
+fn format_cmd_c_raw_arg(chain_cmd: &str) -> String {
+    format!("\"{chain_cmd}\"")
+}
+
+#[cfg(windows)]
+fn find_exes_on_path(name: &str) -> Vec<PathBuf> {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            found.push(candidate);
+        }
+    }
+    found
+}
+
+fn build_chained_shell_command(chain_cmd: &str) -> ProcessCommand {
+    #[cfg(windows)]
+    {
+        let use_ps = std::env::var("CLAUDE_CODE_USE_POWERSHELL_TOOL").ok();
+        let git_bash = std::env::var("CLAUDE_CODE_GIT_BASH_PATH").ok();
+        let local_app = std::env::var("LOCALAPPDATA").ok();
+        let msystem = std::env::var("MSYSTEM").ok();
+        let shlvl = std::env::var("SHLVL").ok();
+        let bash_env = std::env::var("BASH").ok();
+        let shell_env = std::env::var("SHELL").ok();
+        let env = WindowsShellEnv {
+            use_powershell_tool: use_ps.as_deref(),
+            git_bash_path: git_bash.as_deref(),
+            local_app_data: local_app.as_deref(),
+            msystem: msystem.as_deref(),
+            shlvl: shlvl.as_deref(),
+            bash_env: bash_env.as_deref(),
+            shell_env: shell_env.as_deref(),
+            path_bashes: find_exes_on_path("bash.exe"),
+            path_pwsh: find_exes_on_path("pwsh.exe").into_iter().next(),
+            path_powershell: find_exes_on_path("powershell.exe").into_iter().next(),
+        };
+        let resolve_real = |p: &Path| {
+            let canonical = fs::canonicalize(p).ok()?;
+            canonical.is_file().then_some(canonical)
+        };
+        match resolve_windows_chain_shell_with(&env, resolve_real) {
+            ChainShell::PosixSh(bash) => {
+                let mut cmd = ProcessCommand::new(bash);
+                cmd.args(["-c", chain_cmd]);
+                cmd
+            }
+            ChainShell::PowerShell(ps) => {
+                let mut cmd = ProcessCommand::new(ps);
+                cmd.args(["-NoProfile", "-Command", chain_cmd]);
+                cmd
+            }
+            ChainShell::Cmd => {
+                use std::os::windows::process::CommandExt as _;
+                let mut cmd = ProcessCommand::new("cmd");
+                cmd.args(["/S", "/C"])
+                    .raw_arg(format_cmd_c_raw_arg(chain_cmd));
+                cmd
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let mut cmd = ProcessCommand::new("sh");
+        cmd.args(["-c", chain_cmd]);
+        cmd
+    }
+}
+
+#[cfg(unix)]
+fn wait_for_cleanup_child(mut child: Child, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                if matches!(child.try_wait(), Ok(None)) {
+                    drop(std::thread::spawn(move || {
+                        let _ = child.wait();
+                    }));
+                }
+                return;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
+}
+
+#[cfg(unix)]
+struct ChainedChild {
+    child: Child,
+    pid: u32,
+}
+
+#[cfg(unix)]
+impl ChainedChild {
+    fn spawn(mut cmd: ProcessCommand) -> Result<Self, String> {
+        use std::os::unix::process::CommandExt as _;
+        cmd.process_group(0);
+        let child = cmd
+            .spawn()
+            .map_err(|err| format!("failed to spawn chained statusLine command: {err}"))?;
+        let pid = child.id();
+        Ok(Self { child, pid })
+    }
+
+    const fn take_stdin(&mut self) -> Option<std::process::ChildStdin> {
+        self.child.stdin.take()
+    }
+
+    const fn take_stdout(&mut self) -> Option<std::process::ChildStdout> {
+        self.child.stdout.take()
+    }
+
+    const fn take_stderr(&mut self) -> Option<std::process::ChildStderr> {
+        self.child.stderr.take()
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+        self.child.try_wait()
+    }
+
+    fn kill_tree(&mut self) {
+        let group_target = format!("-{}", self.pid);
+        let kill_bin = if Path::new("/bin/kill").exists() {
+            "/bin/kill"
+        } else {
+            "kill"
+        };
+        if let Ok(helper) = ProcessCommand::new(kill_bin)
+            .args(["-s", "KILL", "--", &group_target])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            wait_for_cleanup_child(helper, CHAIN_CLEANUP_TIMEOUT);
+        }
+        let _ = self.child.kill();
+        let wait_deadline = Instant::now() + Duration::from_millis(250);
+        while Instant::now() < wait_deadline {
+            if !matches!(self.child.try_wait(), Ok(None)) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+#[cfg(windows)]
+struct ChainedChild {
+    child: Box<dyn process_wrap::std::ChildWrapper>,
+}
+
+#[cfg(windows)]
+impl ChainedChild {
+    fn spawn(cmd: ProcessCommand) -> Result<Self, String> {
+        use process_wrap::std::{CommandWrap, JobObject, KillOnDrop};
+        let mut wrap = CommandWrap::from(cmd);
+        wrap.wrap(JobObject);
+        wrap.wrap(KillOnDrop);
+        let child = wrap
+            .spawn()
+            .map_err(|err| format!("failed to spawn chained statusLine command: {err}"))?;
+        Ok(Self { child })
+    }
+
+    fn take_stdin(&mut self) -> Option<std::process::ChildStdin> {
+        self.child.stdin().take()
+    }
+
+    fn take_stdout(&mut self) -> Option<std::process::ChildStdout> {
+        self.child.stdout().take()
+    }
+
+    fn take_stderr(&mut self) -> Option<std::process::ChildStderr> {
+        self.child.stderr().take()
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+        self.child.try_wait()
+    }
+
+    fn kill_tree(&mut self) {
+        let _ = self.child.start_kill();
+        let wait_deadline = Instant::now() + CHAIN_CLEANUP_TIMEOUT;
+        while Instant::now() < wait_deadline {
+            if !matches!(self.child.try_wait(), Ok(None)) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+enum PipeEvent {
+    Chunk(Vec<u8>),
+    Overflow,
+}
+
+fn spawn_bounded_pipe_reader<R: Read + Send + 'static>(
+    pipe: Option<R>,
+    max_bytes: usize,
+) -> mpsc::Receiver<PipeEvent> {
+    let (tx, rx) = mpsc::channel();
+    let Some(mut reader) = pipe else {
+        return rx;
+    };
+    drop(std::thread::spawn(move || {
+        let mut scratch = vec![0_u8; CHAIN_PIPE_CHUNK_BYTES];
+        let mut total = 0_usize;
+        let mut overflowed = false;
+        loop {
+            match reader.read(&mut scratch) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if !overflowed {
+                        if total.saturating_add(n) > max_bytes {
+                            overflowed = true;
+                            if tx.send(PipeEvent::Overflow).is_err() {
+                                break;
+                            }
+                        } else {
+                            total += n;
+                            if tx.send(PipeEvent::Chunk(scratch[..n].to_vec())).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+    }));
+    rx
+}
+
+struct CapturedPipe {
+    bytes: Vec<u8>,
+    overflowed: bool,
+    timed_out: bool,
+}
+
+fn drain_pipe_until(rx: &mpsc::Receiver<PipeEvent>, deadline: Instant) -> CapturedPipe {
+    let mut bytes = Vec::new();
+    let mut overflowed = false;
+    loop {
+        let wait = deadline.saturating_duration_since(Instant::now());
+        let recv = if wait.is_zero() {
+            match rx.try_recv() {
+                Ok(ev) => Ok(ev),
+                Err(mpsc::TryRecvError::Disconnected) => Err(mpsc::RecvTimeoutError::Disconnected),
+                Err(mpsc::TryRecvError::Empty) => Err(mpsc::RecvTimeoutError::Timeout),
+            }
+        } else {
+            rx.recv_timeout(wait)
+        };
+        match recv {
+            Ok(PipeEvent::Chunk(chunk)) => bytes.extend_from_slice(&chunk),
+            Ok(PipeEvent::Overflow) => overflowed = true,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return CapturedPipe {
+                    bytes,
+                    overflowed,
+                    timed_out: false,
+                };
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                return CapturedPipe {
+                    bytes,
+                    overflowed,
+                    timed_out: true,
+                };
+            }
+        }
+    }
+}
+
+struct ChainedRunResult {
+    status: ExitStatus,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    stdout_overflowed: bool,
+}
+
+fn run_chained_statusline_with_timeout(
+    chain_cmd: &str,
+    stdin_bytes: &[u8],
+    timeout: Duration,
+) -> Result<ChainedRunResult, String> {
+    let mut cmd = build_chained_shell_command(chain_cmd);
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = ChainedChild::spawn(cmd)?;
+
+    let payload = stdin_bytes.to_vec();
+    if let Some(mut stdin) = child.take_stdin() {
+        drop(std::thread::spawn(move || {
+            let _ = stdin.write_all(&payload);
+            let _ = stdin.flush();
+        }));
+    }
+
+    let stdout_rx = spawn_bounded_pipe_reader(child.take_stdout(), MAX_CHAIN_STDOUT_BYTES);
+    let stderr_rx = spawn_bounded_pipe_reader(child.take_stderr(), MAX_CHAIN_STDERR_BYTES);
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() >= deadline => {
+                child.kill_tree();
+                return Err(format!(
+                    "chained statusLine command timed out after {}ms",
+                    timeout.as_millis()
+                ));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(err) => {
+                child.kill_tree();
+                return Err(format!("failed waiting on chained statusLine: {err}"));
+            }
+        }
+    };
+
+    let stdout_cap = drain_pipe_until(&stdout_rx, deadline);
+    if stdout_cap.timed_out {
+        child.kill_tree();
+        return Err(format!(
+            "chained statusLine command timed out after {}ms",
+            timeout.as_millis()
+        ));
+    }
+    let stderr_cap = drain_pipe_until(&stderr_rx, deadline);
+    if stderr_cap.timed_out {
+        child.kill_tree();
+        return Err(format!(
+            "chained statusLine command timed out after {}ms",
+            timeout.as_millis()
+        ));
+    }
+
+    Ok(ChainedRunResult {
+        status,
+        stdout: stdout_cap.bytes,
+        stderr: stderr_cap.bytes,
+        stdout_overflowed: stdout_cap.overflowed,
+    })
+}
+
+fn exit_code_from_status(status: ExitStatus) -> ExitCode {
+    let raw = status.code().unwrap_or(1);
+    let clamped = u8::try_from(raw.clamp(1, 255)).unwrap_or(1);
+    ExitCode::from(clamped)
+}
+
+fn forward_chained_statusline_command(
+    chain_cmd: &str,
+    stdin_bytes: &[u8],
+) -> Result<ExitCode, String> {
+    let run = run_chained_statusline_with_timeout(
+        chain_cmd,
+        stdin_bytes,
+        Duration::from_millis(CHAIN_TIMEOUT_MS),
+    )?;
+    if !run.stderr.is_empty() {
+        let mut err_out = std::io::stderr().lock();
+        let _ = err_out.write_all(&run.stderr);
+        let _ = err_out.flush();
+    }
+    if !run.status.success() {
+        return Ok(exit_code_from_status(run.status));
+    }
+    if run.stdout_overflowed {
+        return Err(format!(
+            "chained statusLine output exceeded {MAX_CHAIN_STDOUT_BYTES} byte limit"
+        ));
+    }
+    if !run.stdout.is_empty() {
+        let mut out = std::io::stdout().lock();
+        out.write_all(&run.stdout).map_err(|err| err.to_string())?;
+        out.flush().map_err(|err| err.to_string())?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn resolve_hook_chain_command(
+    chain: Option<&str>,
+    chain_hex: Option<&str>,
+) -> Result<Option<String>, String> {
+    if let Some(raw_hex) = chain_hex {
+        return decode_chain_hex(raw_hex.trim()).map(Some);
+    }
+    if let Some(raw_chain) = chain {
+        let trimmed = raw_chain.trim();
+        if trimmed.is_empty() {
+            return Err("`--chain` command must not be empty".to_owned());
+        }
+        return Ok(Some(trimmed.to_owned()));
+    }
+    Ok(None)
+}
+
+fn run_claude_statusline_hook(
+    chain: Option<&str>,
+    chain_hex: Option<&str>,
+) -> Result<ExitCode, String> {
+    let chain_cmd = resolve_hook_chain_command(chain, chain_hex)?;
+
+    let mut stdin_bytes = Vec::new();
+    let limit = u64::try_from(MAX_HOOK_STDIN_BYTES.saturating_add(1)).unwrap_or(u64::MAX);
+    std::io::stdin()
+        .take(limit)
+        .read_to_end(&mut stdin_bytes)
+        .map_err(|err| err.to_string())?;
+    if stdin_bytes.len() > MAX_HOOK_STDIN_BYTES {
+        return Err(format!(
+            "statusLine stdin payload exceeded {MAX_HOOK_STDIN_BYTES} byte limit"
+        ));
+    }
+
+    match std::str::from_utf8(&stdin_bytes)
+        .map_err(|err| format!("statusLine stdin is not valid UTF-8: {err}"))
+        .and_then(cache_claude_statusline_rate_limits)
+    {
+        Ok(()) => {}
+        Err(err) if chain_cmd.is_some() => {
+            tracing::warn!(reason = %err, "skipping claude-statusline cache write before chained command");
+        }
+        Err(err) => return Err(err),
+    }
+
+    if let Some(cmd) = chain_cmd.as_deref() {
+        return forward_chained_statusline_command(cmd, &stdin_bytes);
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn run_gui() -> Result<(), String> {
@@ -215,12 +855,12 @@ fn run_gui() -> Result<(), String> {
     Ok(())
 }
 
-fn configure_claude_statusline(force: bool) -> Result<(), String> {
+fn configure_claude_statusline(mode: ClaudeHookInstallMode) -> Result<(), String> {
     let fs_handle = RealFileSystem::from_env();
     let home = fs_handle
         .home_dir()
         .ok_or_else(|| "unable to resolve home directory".to_owned())?;
-    match configure_claude_statusline_at(Path::new(home), CLAUDE_STATUSLINE_COMMAND, force)? {
+    match configure_claude_statusline_with_mode(Path::new(home), CLAUDE_STATUSLINE_COMMAND, mode)? {
         ClaudeHookInstallResult::AlreadyConfigured { path } => {
             println!(
                 "Claude Code statusLine hook already configured in {}",
@@ -232,14 +872,16 @@ fn configure_claude_statusline(force: bool) -> Result<(), String> {
             path,
             existing_command,
         } => Err(format!(
-            "{} already defines statusLine ({existing_command}); re-run with `pace setup --claude --force` to overwrite",
+            "{} already defines statusLine ({existing_command}); re-run with `pace setup --claude --chain` to keep it alongside pace, or `--force` to overwrite",
             path.display()
         )),
         ClaudeHookInstallResult::Updated { path } => {
-            println!(
-                "Configured Claude Code statusLine hook in {}",
-                path.display()
-            );
+            let verb = if mode == ClaudeHookInstallMode::Chain {
+                "Chained"
+            } else {
+                "Configured"
+            };
+            println!("{verb} Claude Code statusLine hook in {}", path.display());
             Ok(())
         }
     }
@@ -336,12 +978,16 @@ enum SetupSnippetKind {
     Systemd,
 }
 
-fn run_setup_command(claude: bool, force: bool, snippets: &[SetupSnippetKind]) -> ExitCode {
+fn run_setup_command(
+    claude: bool,
+    mode: ClaudeHookInstallMode,
+    snippets: &[SetupSnippetKind],
+) -> ExitCode {
     if !claude && snippets.is_empty() {
         print_setup_overview();
         return ExitCode::SUCCESS;
     }
-    if claude && let Err(err) = configure_claude_statusline(force) {
+    if claude && let Err(err) = configure_claude_statusline(mode) {
         eprintln!("pace setup error: {err}");
         return ExitCode::FAILURE;
     }
@@ -383,6 +1029,24 @@ fn init_tracing(verbose: bool) {
         .try_init();
 }
 
+fn run_tui_command(fixture_dir: Option<&str>, now: u64) -> ExitCode {
+    let initial = fixture_dir.map_or_else(probe_local_instant, |dir| probe_fixture_dir(dir, now));
+    let auto_refresh = fixture_dir.is_none();
+    let fixture_owned = fixture_dir.map(str::to_owned);
+    let res = pace_tui::run_tui_with_initial(initial, auto_refresh, move || {
+        load_snapshot(fixture_owned.as_deref(), now, true)
+    });
+    if let Err(err) = res {
+        eprintln!("pace tui error: {err}");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
+fn collect_setup_snippets(flags: [Option<SetupSnippetKind>; 4]) -> Vec<SetupSnippetKind> {
+    flags.into_iter().flatten().collect()
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
 
@@ -408,20 +1072,7 @@ fn main() -> ExitCode {
     }
 
     match cmd {
-        Command::Tui { fixture_dir, now } => {
-            let initial = fixture_dir
-                .as_deref()
-                .map_or_else(probe_local_instant, |dir| probe_fixture_dir(dir, now));
-            let auto_refresh = fixture_dir.is_none();
-            let res = pace_tui::run_tui_with_initial(initial, auto_refresh, move || {
-                load_snapshot(fixture_dir.as_deref(), now, true)
-            });
-            if let Err(err) = res {
-                eprintln!("pace tui error: {err}");
-                return ExitCode::FAILURE;
-            }
-            ExitCode::SUCCESS
-        }
+        Command::Tui { fixture_dir, now } => run_tui_command(fixture_dir.as_deref(), now),
         Command::Status {
             format,
             fresh,
@@ -435,9 +1086,9 @@ fn main() -> ExitCode {
             step_secs,
         } => run_sim_command(seed, ticks, step_secs),
         Command::Hook {
-            hook: HookCommand::ClaudeStatusline,
-        } => match run_claude_statusline_hook() {
-            Ok(()) => ExitCode::SUCCESS,
+            hook: HookCommand::ClaudeStatusline { chain, chain_hex },
+        } => match run_claude_statusline_hook(chain.as_deref(), chain_hex.as_deref()) {
+            Ok(code) => code,
             Err(err) => {
                 eprintln!("pace hook error: {err}");
                 ExitCode::FAILURE
@@ -456,22 +1107,23 @@ fn main() -> ExitCode {
             tmux,
             starship,
             systemd,
+            chain,
             force,
         } => {
-            let mut snippets = Vec::new();
-            if waybar {
-                snippets.push(SetupSnippetKind::Waybar);
-            }
-            if tmux {
-                snippets.push(SetupSnippetKind::Tmux);
-            }
-            if starship {
-                snippets.push(SetupSnippetKind::Starship);
-            }
-            if systemd {
-                snippets.push(SetupSnippetKind::Systemd);
-            }
-            run_setup_command(claude, force, &snippets)
+            let snippets = collect_setup_snippets([
+                waybar.then_some(SetupSnippetKind::Waybar),
+                tmux.then_some(SetupSnippetKind::Tmux),
+                starship.then_some(SetupSnippetKind::Starship),
+                systemd.then_some(SetupSnippetKind::Systemd),
+            ]);
+            let mode = if chain {
+                ClaudeHookInstallMode::Chain
+            } else if force {
+                ClaudeHookInstallMode::Replace
+            } else {
+                ClaudeHookInstallMode::Safe
+            };
+            run_setup_command(claude, mode, &snippets)
         }
         Command::Update { check, version } => match run_update(check, version.as_deref()) {
             Ok(msg) => {
@@ -483,5 +1135,165 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_chain_shell_selection_matches_claude_bash_and_powershell_rules() {
+        let wsl_bash = PathBuf::from(r"C:\Windows\System32\bash.exe");
+        let git_bash = PathBuf::from(r"C:\Program Files\Git\bin\bash.exe");
+        let pwsh = PathBuf::from(r"C:\Program Files\PowerShell\7\pwsh.exe");
+        let base_env = WindowsShellEnv {
+            use_powershell_tool: None,
+            git_bash_path: None,
+            local_app_data: None,
+            msystem: None,
+            shlvl: None,
+            bash_env: None,
+            shell_env: None,
+            path_bashes: vec![wsl_bash.clone()],
+            path_pwsh: Some(pwsh.clone()),
+            path_powershell: None,
+        };
+        let git_installed = |p: &Path| (p == git_bash.as_path()).then(|| p.to_path_buf());
+
+        // With BOTH WSL launcher on PATH and Git for Windows installed, Git Bash wins by default
+        // (even for commands starting with `$` like `$HOME/.local/bin/statusline`).
+        assert_eq!(
+            resolve_windows_chain_shell_with(&base_env, git_installed),
+            ChainShell::PosixSh(git_bash.clone())
+        );
+        // If ONLY WSL, Cygwin, or standalone MSYS2 are present (no Git for Windows), never select
+        // them — and reject a standard Git path symlinked to Cygwin or a bash.exe symlinked to WSL.
+        let non_git_env = WindowsShellEnv {
+            git_bash_path: Some(r"C:\Tools\bash.exe"),
+            bash_env: Some(r"C:\msys64\usr\bin\bash.exe"),
+            path_bashes: vec![
+                wsl_bash.clone(),
+                PathBuf::from(r"C:\cygwin64\bin\bash.exe"),
+                PathBuf::from(r"C:\msys64\usr\bin\bash.exe"),
+            ],
+            ..base_env.clone()
+        };
+        let resolve_symlinks = |p: &Path| {
+            if p == Path::new(r"C:\Tools\bash.exe") {
+                Some(PathBuf::from(r"C:\Windows\System32\wsl.exe"))
+            } else {
+                Some(p.to_path_buf())
+            }
+        };
+        assert_eq!(
+            resolve_windows_chain_shell_with(&non_git_env, resolve_symlinks),
+            ChainShell::PosixSh(git_bash.clone())
+        );
+        assert_eq!(
+            resolve_windows_chain_shell_with(&non_git_env, |p| {
+                if p == Path::new(r"C:\Tools\bash.exe") {
+                    Some(PathBuf::from(r"C:\Windows\System32\wsl.exe"))
+                } else if p == git_bash.as_path() {
+                    Some(PathBuf::from(r"C:\cygwin64\bin\bash.exe"))
+                } else if !p.to_string_lossy().contains(r"\Git\") {
+                    Some(p.to_path_buf())
+                } else {
+                    None
+                }
+            }),
+            ChainShell::PowerShell(pwsh.clone())
+        );
+        // When Claude's PowerShell mode is enabled, PowerShell wins consistently.
+        let ps_env = WindowsShellEnv {
+            use_powershell_tool: Some("1"),
+            ..base_env
+        };
+        assert_eq!(
+            resolve_windows_chain_shell_with(&ps_env, git_installed),
+            ChainShell::PowerShell(pwsh)
+        );
+        let empty_env = WindowsShellEnv {
+            use_powershell_tool: None,
+            git_bash_path: None,
+            local_app_data: None,
+            msystem: None,
+            shlvl: None,
+            bash_env: None,
+            shell_env: None,
+            path_bashes: vec![wsl_bash],
+            path_pwsh: None,
+            path_powershell: None,
+        };
+        assert_eq!(
+            resolve_windows_chain_shell_with(&empty_env, |_| None),
+            ChainShell::Cmd
+        );
+        assert_eq!(
+            format_cmd_c_raw_arg(r#""C:\Program Files\Tool\bar.exe" --flag"#),
+            r#"""C:\Program Files\Tool\bar.exe" --flag""#
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn chained_hook_enforces_shared_deadline_across_stdout_and_stderr_and_captures_delayed_stderr()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // 1. Background descendant holding stdout open times out promptly.
+        let started = Instant::now();
+        let outcome =
+            run_chained_statusline_with_timeout("sleep 3 &", b"{}", Duration::from_millis(250));
+        assert!(outcome.is_err(), "expected stdout timeout error");
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        // 2. Background descendant holding stderr open times out promptly too.
+        let started_err = Instant::now();
+        let err_outcome = run_chained_statusline_with_timeout(
+            "sleep 3 >/dev/null &",
+            b"{}",
+            Duration::from_millis(250),
+        );
+        assert!(err_outcome.is_err(), "expected stderr timeout error");
+        assert!(started_err.elapsed() < Duration::from_secs(2));
+
+        // 3. Delayed stderr emitted after root shell exits (within deadline) is preserved.
+        let delayed = run_chained_statusline_with_timeout(
+            "(sleep 0.15; printf 'delayed-err\\n' >&2) >/dev/null & exit 7",
+            b"{}",
+            Duration::from_secs(2),
+        )?;
+        assert_eq!(delayed.status.code(), Some(7));
+        assert!(String::from_utf8_lossy(&delayed.stderr).contains("delayed-err"));
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_job_object_and_cmd_quoted_path_work() -> Result<(), Box<dyn std::error::Error>> {
+        // 1. JobObject terminates a surviving descendant after the shell root exits.
+        let started = Instant::now();
+        let outcome = run_chained_statusline_with_timeout(
+            r#"powershell -NoProfile -Command "$null = Start-Process -NoNewWindow powershell -ArgumentList '-NoProfile','-Command','Start-Sleep -Seconds 10'""#,
+            b"{}",
+            Duration::from_millis(600),
+        );
+        assert!(outcome.is_err(), "expected Windows JobObject timeout error");
+        assert!(started.elapsed() < Duration::from_secs(5));
+
+        // 2. `cmd /S /C` with `raw_arg` preserves quoted executable paths containing spaces.
+        use std::os::windows::process::CommandExt as _;
+        let tmp = tempfile::tempdir()?;
+        let spaced = tmp.path().join("dir with spaces");
+        std::fs::create_dir_all(&spaced)?;
+        let script = spaced.join("hook.cmd");
+        std::fs::write(&script, "@echo off\r\necho quoted-cmd-ok\r\n")?;
+        let chain_cmd = format!("\"{}\"", script.display());
+        let mut cmd = ProcessCommand::new("cmd");
+        cmd.args(["/S", "/C"])
+            .raw_arg(format_cmd_c_raw_arg(&chain_cmd));
+        let out = cmd.output()?;
+        assert!(out.status.success());
+        assert!(String::from_utf8_lossy(&out.stdout).contains("quoted-cmd-ok"));
+        Ok(())
     }
 }

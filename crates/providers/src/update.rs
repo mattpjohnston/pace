@@ -7,6 +7,7 @@ use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
 use tempfile::NamedTempFile;
 use ts_rs::TS;
 
@@ -129,6 +130,13 @@ pub struct UpdateCheckCache {
     pub release_url: Option<String>,
 }
 
+/// Separate failure backoff timestamp stored alongside `update-check.json` so failed checks
+/// never read-modify-write or overwrite a valid release cache written by another process.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct UpdateBackoffCache {
+    failed_at_unix_secs: u64,
+}
+
 /// Non-intrusive update availability status surfaced in Layer 2 UI, tray menu, and `pace doctor`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct UpdateNotice {
@@ -151,11 +159,33 @@ pub struct InAppUpdaterPolicyInput<'a> {
     pub macos_signed_updater_enabled: bool,
 }
 
-/// Result of a cached update check including whether a remote check succeeded or hit valid cache.
+/// Outcome classification for a cached/remote release check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateCheckStatus {
+    /// A live lookup or valid cache hit completed.
+    Checked,
+    /// Update checks are disabled via `PACE_NO_UPDATE_CHECK`.
+    Disabled,
+    /// Lookup failed (offline, HTTP/timeout error, or invalid manifest).
+    Failed,
+}
+
+/// Result of a cached update check including its lookup outcome status.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateCheckOutcome {
     pub notice: Option<UpdateNotice>,
-    pub checked_ok: bool,
+    pub status: UpdateCheckStatus,
+}
+
+impl UpdateCheckOutcome {
+    /// Returns `true` when the check completed or was intentionally disabled (no error backoff).
+    #[must_use]
+    pub const fn checked_ok(&self) -> bool {
+        matches!(
+            self.status,
+            UpdateCheckStatus::Checked | UpdateCheckStatus::Disabled
+        )
+    }
 }
 
 /// Pure input snapshot passed to [`classify_install_channel`].
@@ -917,6 +947,58 @@ fn make_update_notice(
     })
 }
 
+static UPDATE_CACHE_LOCK: Mutex<()> = Mutex::new(());
+
+fn read_update_cache(path: &Path) -> Option<UpdateCheckCache> {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<UpdateCheckCache>(&raw).ok())
+}
+
+fn cache_has_valid_release(entry: &UpdateCheckCache, now_unix_secs: u64) -> Option<(&str, &str)> {
+    if entry.checked_at_unix_secs > now_unix_secs {
+        return None;
+    }
+    match (&entry.latest_version, &entry.release_url) {
+        (Some(ver), Some(url)) if is_canonical_semver(ver) && is_allowed_release_url(url) => {
+            Some((ver.as_str(), url.as_str()))
+        }
+        _ => None,
+    }
+}
+
+fn backoff_cache_path(cache_path: &Path) -> PathBuf {
+    cache_path.with_file_name("update-check-backoff.json")
+}
+
+fn read_backoff_ts(cache_path: &Path) -> Option<u64> {
+    fs::read_to_string(backoff_cache_path(cache_path))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<UpdateBackoffCache>(&raw).ok())
+        .map(|entry| entry.failed_at_unix_secs)
+}
+
+fn write_backoff_ts(cache_path: &Path, failed_at_unix_secs: u64) {
+    let path = backoff_cache_path(cache_path);
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let Ok(encoded) = serde_json::to_string(&UpdateBackoffCache {
+        failed_at_unix_secs,
+    }) else {
+        return;
+    };
+    let Ok(mut tmp) = NamedTempFile::new_in(parent) else {
+        return;
+    };
+    if tmp.write_all(encoded.as_bytes()).is_ok() {
+        let _ = tmp.persist(&path);
+    }
+}
+
 fn check_latest_release_cached_with<F>(
     current_version: &str,
     max_age_secs: u64,
@@ -932,54 +1014,50 @@ where
     if disabled {
         return UpdateCheckOutcome {
             notice: None,
-            checked_ok: true,
+            status: UpdateCheckStatus::Disabled,
         };
     }
 
-    let valid_cached = cache_path
-        .and_then(|p| fs::read_to_string(p).ok())
-        .and_then(|raw| serde_json::from_str::<UpdateCheckCache>(&raw).ok())
-        .filter(|entry| entry.checked_at_unix_secs <= now_unix_secs);
-
-    if let Some(entry) = valid_cached {
+    let cached = cache_path.and_then(read_update_cache);
+    if let Some(entry) = cached.as_ref()
+        && let Some((ver, url)) = cache_has_valid_release(entry, now_unix_secs)
+    {
         let age = now_unix_secs - entry.checked_at_unix_secs;
-        match (&entry.latest_version, &entry.release_url) {
-            (Some(ver), Some(url))
-                if age < max_age_secs
-                    && is_canonical_semver(ver)
-                    && is_allowed_release_url(url) =>
-            {
-                return UpdateCheckOutcome {
-                    notice: make_update_notice(current_version, ver, url, channel),
-                    checked_ok: true,
-                };
-            }
-            (None, None) if age < max_age_secs.min(UPDATE_ERROR_BACKOFF_SECS) => {
-                return UpdateCheckOutcome {
-                    notice: None,
-                    checked_ok: false,
-                };
-            }
-            _ => {}
+        if age < max_age_secs {
+            return UpdateCheckOutcome {
+                notice: make_update_notice(current_version, ver, url, channel),
+                status: UpdateCheckStatus::Checked,
+            };
         }
+    }
+
+    let backoff_window = max_age_secs.min(UPDATE_ERROR_BACKOFF_SECS);
+    let legacy_failed_at = cached.as_ref().and_then(|entry| {
+        (entry.latest_version.is_none() && entry.release_url.is_none())
+            .then_some(entry.checked_at_unix_secs)
+    });
+    let failed_at = cache_path.and_then(read_backoff_ts).or(legacy_failed_at);
+    if let Some(ts) = failed_at
+        && ts <= now_unix_secs
+        && now_unix_secs - ts < backoff_window
+    {
+        return UpdateCheckOutcome {
+            notice: None,
+            status: UpdateCheckStatus::Failed,
+        };
     }
 
     let manifest = match fetcher() {
         Ok(manifest) if validate_release_manifest(&manifest).is_ok() => manifest,
         _ => {
             if let Some(path) = cache_path {
-                write_update_cache(
-                    path,
-                    &UpdateCheckCache {
-                        checked_at_unix_secs: now_unix_secs,
-                        latest_version: None,
-                        release_url: None,
-                    },
-                );
+                // Record failure backoff in a sibling file so a failed check can never
+                // overwrite `update-check.json` written by another process.
+                write_backoff_ts(path, now_unix_secs);
             }
             return UpdateCheckOutcome {
                 notice: None,
-                checked_ok: false,
+                status: UpdateCheckStatus::Failed,
             };
         }
     };
@@ -993,6 +1071,7 @@ where
                 release_url: Some(manifest.release_url.clone()),
             },
         );
+        let _ = fs::remove_file(backoff_cache_path(path));
     }
 
     UpdateCheckOutcome {
@@ -1002,7 +1081,7 @@ where
             &manifest.release_url,
             channel,
         ),
-        checked_ok: true,
+        status: UpdateCheckStatus::Checked,
     }
 }
 
@@ -1017,10 +1096,13 @@ pub fn check_latest_release_cached_status(
     if is_update_check_disabled() {
         return UpdateCheckOutcome {
             notice: None,
-            checked_ok: true,
+            status: UpdateCheckStatus::Disabled,
         };
     }
 
+    let _cache_guard = UPDATE_CACHE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let now = SystemClock.now_unix_secs();
     let cache_path = update_cache_path();
     let channel = detect_current_install_channel();
@@ -1559,7 +1641,8 @@ mod tests {
                 Ok(sample_manifest("1.2.0"))
             },
         );
-        assert!(first.checked_ok);
+        assert_eq!(first.status, UpdateCheckStatus::Checked);
+        assert!(first.checked_ok());
         assert_eq!(calls.get(), 1);
         assert_eq!(
             first.notice.as_ref().map(|n| n.latest_version.as_str()),
@@ -1578,7 +1661,8 @@ mod tests {
                 Err("should not fetch on fresh hit".to_owned())
             },
         );
-        assert!(hit.checked_ok);
+        assert_eq!(hit.status, UpdateCheckStatus::Checked);
+        assert!(hit.checked_ok());
         assert_eq!(calls.get(), 1);
         assert!(hit.notice.is_some());
 
@@ -1594,9 +1678,85 @@ mod tests {
                 Ok(sample_manifest("1.3.0"))
             },
         );
-        assert!(disabled.checked_ok);
+        assert_eq!(disabled.status, UpdateCheckStatus::Disabled);
+        assert!(disabled.checked_ok());
         assert!(disabled.notice.is_none());
         assert_eq!(calls.get(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_manual_check_writes_separate_backoff_and_never_clobbers_release_cache()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let cache_file = tmp.path().join("pace/update-check.json");
+        let channel = InstallChannel::StandaloneCli;
+        let calls = Cell::new(0_u32);
+
+        let initial = check_latest_release_cached_with(
+            "1.1.0",
+            UPDATE_CHECK_TTL_SECS,
+            1_765_000_000,
+            false,
+            Some(&cache_file),
+            &channel,
+            || {
+                calls.set(calls.get() + 1);
+                Ok(sample_manifest("1.2.0"))
+            },
+        );
+        assert_eq!(initial.status, UpdateCheckStatus::Checked);
+
+        // Failed forced manual check (`max_age_secs = 0`) writes only the sibling backoff file
+        // and never touches `update-check.json`, even if another process concurrently updated it.
+        let failed_manual = check_latest_release_cached_with(
+            "1.1.0",
+            0,
+            1_765_000_200,
+            false,
+            Some(&cache_file),
+            &channel,
+            || {
+                calls.set(calls.get() + 1);
+                write_update_cache(
+                    &cache_file,
+                    &UpdateCheckCache {
+                        checked_at_unix_secs: 1_765_000_205,
+                        latest_version: Some("1.3.0".to_owned()),
+                        release_url: Some(
+                            "https://github.com/mattpjohnston/pace/releases/tag/v1.3.0".to_owned(),
+                        ),
+                    },
+                );
+                Err("offline".to_owned())
+            },
+        );
+        assert_eq!(failed_manual.status, UpdateCheckStatus::Failed);
+        assert!(failed_manual.notice.is_none());
+        assert_eq!(calls.get(), 2);
+
+        // Subsequent cached read sees the concurrent process's v1.3.0 completely intact!
+        let still_cached = check_latest_release_cached_with(
+            "1.1.0",
+            UPDATE_CHECK_TTL_SECS,
+            1_765_000_250,
+            false,
+            Some(&cache_file),
+            &channel,
+            || {
+                calls.set(calls.get() + 1);
+                Err("should not refetch while preserved cache is fresh".to_owned())
+            },
+        );
+        assert_eq!(still_cached.status, UpdateCheckStatus::Checked);
+        assert_eq!(
+            still_cached
+                .notice
+                .as_ref()
+                .map(|n| n.latest_version.as_str()),
+            Some("1.3.0")
+        );
+        assert_eq!(calls.get(), 2);
         Ok(())
     }
 
@@ -1622,7 +1782,7 @@ mod tests {
                 Err("404 Not Found".to_owned())
             },
         );
-        assert!(!offline.checked_ok);
+        assert_eq!(offline.status, UpdateCheckStatus::Failed);
         assert!(offline.notice.is_none());
         assert_eq!(calls.get(), 1);
 
@@ -1638,7 +1798,7 @@ mod tests {
                 Ok(sample_manifest("1.3.0"))
             },
         );
-        assert!(!backoff_hit.checked_ok);
+        assert_eq!(backoff_hit.status, UpdateCheckStatus::Failed);
         assert_eq!(calls.get(), 1);
 
         let after_backoff = check_latest_release_cached_with(
@@ -1653,16 +1813,17 @@ mod tests {
                 Ok(sample_manifest("1.3.0"))
             },
         );
-        assert!(after_backoff.checked_ok);
+        assert_eq!(after_backoff.status, UpdateCheckStatus::Checked);
         assert_eq!(calls.get(), 2);
 
+        let make_entry = |ts, ver: &str, url: &str| UpdateCheckCache {
+            checked_at_unix_secs: ts,
+            latest_version: Some(ver.to_owned()),
+            release_url: Some(url.to_owned()),
+        };
         write_update_cache(
             &cache_file,
-            &UpdateCheckCache {
-                checked_at_unix_secs: 9_999_999_999,
-                latest_version: Some("1.1.0".to_owned()),
-                release_url: Some(REPO_RELEASES_URL.to_owned()),
-            },
+            &make_entry(9_999_999_999, "1.1.0", REPO_RELEASES_URL),
         );
         let future_busted = check_latest_release_cached_with(
             "1.1.0",
@@ -1676,18 +1837,16 @@ mod tests {
                 Ok(sample_manifest("1.4.0"))
             },
         );
-        assert!(future_busted.checked_ok);
+        assert_eq!(future_busted.status, UpdateCheckStatus::Checked);
         assert_eq!(calls.get(), 3);
 
         write_update_cache(
             &cache_file,
-            &UpdateCheckCache {
-                checked_at_unix_secs: 1_765_010_050,
-                latest_version: Some("1.4.0".to_owned()),
-                release_url: Some(
-                    "https://github.com/mattpjohnston/pace/releases&calc.exe".to_owned(),
-                ),
-            },
+            &make_entry(
+                1_765_010_050,
+                "1.4.0",
+                "https://github.com/mattpjohnston/pace/releases&calc.exe",
+            ),
         );
         let recovered = check_latest_release_cached_with(
             "1.1.0",
@@ -1701,7 +1860,7 @@ mod tests {
                 Ok(sample_manifest("1.4.0"))
             },
         );
-        assert!(recovered.checked_ok);
+        assert_eq!(recovered.status, UpdateCheckStatus::Checked);
         assert_eq!(calls.get(), 4);
         assert_eq!(
             recovered.notice.as_ref().map(|n| n.release_url.as_str()),
@@ -1838,7 +1997,8 @@ mod tests {
             },
         );
         assert_eq!(calls.get(), 1);
-        assert!(refreshed.checked_ok);
+        assert_eq!(refreshed.status, UpdateCheckStatus::Checked);
+        assert!(refreshed.checked_ok());
         assert_eq!(
             refreshed.notice.as_ref().map(|n| n.latest_version.as_str()),
             Some("1.2.0")

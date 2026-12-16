@@ -243,8 +243,6 @@ fn build_allowance_snapshot(
         .and_then(|s| NonEmptyLabel::new(s).ok())
         .unwrap_or_else(|| static_label("OpenCode Go"));
 
-    let sparkline = windows.iter().map(|w| w.used.percent_rounded()).collect();
-
     ProviderSnapshot {
         id: ProviderId::OpenCodeGo,
         display_name: static_label(ProviderId::OpenCodeGo.display_name()),
@@ -254,7 +252,7 @@ fn build_allowance_snapshot(
         state: ProviderState::Active {
             plan_label,
             windows,
-            sparkline,
+            sparkline: Vec::new(),
             top_attribution: attribution,
         },
     }
@@ -267,7 +265,7 @@ fn build_unconfigured_opencode(
     if detected_path.is_some() {
         let hint = stats_info.map_or_else(
             || {
-                "OpenCode detected; OpenCode Go exposes no public /usage route yet — add allowance.json or usage.json"
+                "OpenCode detected; sign in via Settings → OpenCode web account, or add allowance.json / usage.json"
                     .to_owned()
             },
             |(attr, sessions)| {
@@ -275,7 +273,7 @@ fn build_unconfigured_opencode(
                     .cache_hit_ratio
                     .map_or_else(String::new, |r| format!(" ({}% cache)", r.percent_rounded()));
                 format!(
-                    "OpenCode stats active ({sessions} sessions/7d, top {}{cache_note}); Go exposes no /usage API yet — add open_code_go to usage.json",
+                    "OpenCode stats active ({sessions} sessions/7d, top {}{cache_note}); sign in via Settings → OpenCode web account for live Go limits",
                     attr.top_model
                 )
             },

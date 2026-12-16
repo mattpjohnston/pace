@@ -56,6 +56,7 @@ const CLAUDE_SPEC: WebConnectorSpec = WebConnectorSpec {
     target_hosts: &["claude.ai"],
     allowed_auth_hosts: &[
         "claude.ai",
+        "claude.com",
         "anthropic.com",
         "www.google.com",
         "accounts.google.com",
@@ -63,6 +64,7 @@ const CLAUDE_SPEC: WebConnectorSpec = WebConnectorSpec {
         "consent.google.com",
         "gds.google.com",
         "ogs.google.com",
+        "gstatic.com",
         "login.microsoftonline.com",
         "login.live.com",
         "msftauth.net",
@@ -71,6 +73,7 @@ const CLAUDE_SPEC: WebConnectorSpec = WebConnectorSpec {
         "idmsa.apple.com",
         "cdn-apple.com",
         "challenges.cloudflare.com",
+        "cloudflare.com",
         "arkoselabs.com",
         "funcaptcha.com",
     ],
@@ -97,6 +100,7 @@ const CHATGPT_SPEC: WebConnectorSpec = WebConnectorSpec {
         "consent.google.com",
         "gds.google.com",
         "ogs.google.com",
+        "gstatic.com",
         "login.microsoftonline.com",
         "login.live.com",
         "msftauth.net",
@@ -105,6 +109,7 @@ const CHATGPT_SPEC: WebConnectorSpec = WebConnectorSpec {
         "idmsa.apple.com",
         "cdn-apple.com",
         "challenges.cloudflare.com",
+        "cloudflare.com",
         "arkoselabs.com",
         "funcaptcha.com",
     ],
@@ -132,10 +137,12 @@ const GROK_SPEC: WebConnectorSpec = WebConnectorSpec {
         "consent.google.com",
         "gds.google.com",
         "ogs.google.com",
+        "gstatic.com",
         "appleid.apple.com",
         "idmsa.apple.com",
         "cdn-apple.com",
         "challenges.cloudflare.com",
+        "cloudflare.com",
         "arkoselabs.com",
         "funcaptcha.com",
     ],
@@ -159,20 +166,54 @@ const GEMINI_SPEC: WebConnectorSpec = WebConnectorSpec {
         "consent.google.com",
         "gds.google.com",
         "ogs.google.com",
+        "gstatic.com",
         "myaccount.google.com",
         "challenges.cloudflare.com",
+        "cloudflare.com",
     ],
 };
 
-/// Returns the static connector specification for `provider`, if supported.
+const OPENCODE_SPEC: WebConnectorSpec = WebConnectorSpec {
+    site_label: "opencode.ai",
+    window_label: "web-connect-opencode-go",
+    window_title: "Sign in to OpenCode — pace",
+    profile_id: [
+        0x70, 0x61, 0x63, 0x65, 0x2d, 0x77, 0x65, 0x62, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x05,
+    ],
+    start_url: "https://opencode.ai/console",
+    target_hosts: &["opencode.ai"],
+    allowed_auth_hosts: &[
+        "opencode.ai",
+        "github.com",
+        "www.google.com",
+        "accounts.google.com",
+        "accounts.youtube.com",
+        "consent.google.com",
+        "gds.google.com",
+        "ogs.google.com",
+        "gstatic.com",
+        "login.microsoftonline.com",
+        "login.live.com",
+        "msftauth.net",
+        "msauth.net",
+        "appleid.apple.com",
+        "idmsa.apple.com",
+        "cdn-apple.com",
+        "challenges.cloudflare.com",
+        "cloudflare.com",
+    ],
+};
+
+/// Returns the static connector specification for `provider`.
 #[must_use]
-const fn spec_for_provider(provider: ProviderId) -> Option<&'static WebConnectorSpec> {
+const fn spec_for_provider(provider: ProviderId) -> &'static WebConnectorSpec {
     match provider {
-        ProviderId::ClaudePro => Some(&CLAUDE_SPEC),
-        ProviderId::ChatGptPlus => Some(&CHATGPT_SPEC),
-        ProviderId::GrokUltra => Some(&GROK_SPEC),
-        ProviderId::GoogleUltra => Some(&GEMINI_SPEC),
-        ProviderId::OpenCodeGo => None,
+        ProviderId::ClaudePro => &CLAUDE_SPEC,
+        ProviderId::ChatGptPlus => &CHATGPT_SPEC,
+        ProviderId::GrokUltra => &GROK_SPEC,
+        ProviderId::GoogleUltra => &GEMINI_SPEC,
+        ProviderId::OpenCodeGo => &OPENCODE_SPEC,
     }
 }
 
@@ -194,7 +235,7 @@ fn is_navigation_allowed(url: &Url, spec: &WebConnectorSpec) -> bool {
             .and_then(|inner| Url::parse(inner).ok())
             .is_some_and(|inner| inner.scheme() == "https" && is_navigation_allowed(&inner, spec));
     }
-    if url.scheme() != "https" {
+    if url.scheme() != "https" || url.port().is_some() {
         return false;
     }
     let Some(host) = url.host_str() else {
@@ -206,10 +247,10 @@ fn is_navigation_allowed(url: &Url, spec: &WebConnectorSpec) -> bool {
         .any(|allowed| host_matches(&lower, allowed))
 }
 
-/// Returns `true` when `url` matches one of `spec.target_hosts` over HTTPS.
+/// Returns `true` when `url` matches one of `spec.target_hosts` over default-port HTTPS.
 #[must_use]
 fn is_target_origin(url: &Url, spec: &WebConnectorSpec) -> bool {
-    if url.scheme() != "https" {
+    if url.scheme() != "https" || url.port().is_some() {
         return false;
     }
     let Some(host) = url.host_str() else {
@@ -470,7 +511,7 @@ impl WebConnectorManager {
         let statuses = WEB_CONNECTOR_PROVIDERS
             .iter()
             .filter_map(|&provider| {
-                let spec = spec_for_provider(provider)?;
+                let spec = spec_for_provider(provider);
                 let rt = guard.get(&provider)?;
                 let state = if rt.window_mode == ActiveWindowMode::SigningIn {
                     WebConnectorState::SigningIn
@@ -813,9 +854,7 @@ impl WebConnectorManager {
         title: &str,
         now_secs: u64,
     ) -> TitleMessageEffect {
-        let Some(spec) = spec_for_provider(provider) else {
-            return TitleMessageEffect::Ignored;
-        };
+        let spec = spec_for_provider(provider);
         let Some((nonce, raw_json)) = parse_title_envelope(title) else {
             return TitleMessageEffect::Ignored;
         };
@@ -1223,7 +1262,7 @@ fn build_extractor_script(provider: ProviderId, nonce: &str) -> String {
         ProviderId::ChatGptPlus => chatgpt_extractor_body(),
         ProviderId::GrokUltra => grok_extractor_body(),
         ProviderId::GoogleUltra => gemini_extractor_body(),
-        ProviderId::OpenCodeGo => "return;",
+        ProviderId::OpenCodeGo => opencode_extractor_body(),
     };
     format!(
         r#"(function(){{
@@ -1419,6 +1458,91 @@ const fn gemini_extractor_body() -> &'static str {
     "#
 }
 
+const fn opencode_extractor_body() -> &'static str {
+    r"
+    if(location.origin!=='https://opencode.ai')return;
+    function sameOcApi(u,ep){if(!u)return false;try{var p=new URL(u,location.origin);return p.origin==='https://opencode.ai'&&p.pathname===ep;}catch(_){return false;}}
+    function isJsonCt(ct){var m=(ct||'').split(';')[0].trim().toLowerCase();return m==='application/json'||m.endsWith('+json');}
+    var r=await fetch('https://opencode.ai/console/api/orgs',{credentials:'include',headers:{Accept:'application/json'}});
+    if(!sameOcApi(r.url,'/console/api/orgs'))return;
+    if(r.status===401){emit({status:'auth_required',note:'Sign in to OpenCode'});return;}
+    if(r.status===403||(r.headers.get('cf-mitigated')||'')==='challenge'){
+      var ct403=(r.headers.get('content-type')||'').toLowerCase();
+      if(ct403.indexOf('html')!==-1||(r.headers.get('cf-mitigated')||'')==='challenge'){
+        emit({status:'challenge_required',note:'Browser verification required — click Reconnect'});
+      }else{
+        emit({status:'auth_required',note:'Sign in to OpenCode'});
+      }
+      return;
+    }
+    if(!r.ok||!isJsonCt(r.headers.get('content-type')))return;
+    var rawOrgs=await r.json();
+    var list=Array.isArray(rawOrgs)?rawOrgs:(rawOrgs&&(Array.isArray(rawOrgs.orgs)?rawOrgs.orgs:(Array.isArray(rawOrgs.workspaces)?rawOrgs.workspaces:(Array.isArray(rawOrgs.data)?rawOrgs.data:[]))));
+    var ids=[];
+    var reserved={api:1,auth:1,login:1,logout:1,go:1,zen:1,settings:1,billing:1,new:1,invite:1,callback:1,workspace:1};
+    var pm=location.pathname.match(/\/workspace\/([^\/?#]+)/)||location.pathname.match(/^\/console\/([^\/?#]+)/);
+    if(pm&&pm[1]){
+      var cand=pm[1];
+      try{cand=decodeURIComponent(cand);}catch(_){}
+      if(cand&&!reserved[cand.toLowerCase()])ids.push(cand);
+    }
+    for(var i=0;i<list.length;i++){
+      var item=list[i];
+      var oid=item&&(item.id||item.orgId||item.workspaceId);
+      if(typeof oid==='string'&&oid&&ids.indexOf(oid)===-1)ids.push(oid);
+    }
+    if(ids.length===0){emit({status:'auth_required',note:'Sign in to OpenCode'});return;}
+    function pickOc(m){
+      if(!m||typeof m!=='object')return null;
+      return {
+        percent:typeof m.percent==='number'?m.percent:null,
+        used_percent:typeof m.usedPercent==='number'?m.usedPercent:(typeof m.used_percent==='number'?m.used_percent:null),
+        used_micro_cents:m.usedMicroCents??m.used_micro_cents??null,
+        limit_micro_cents:m.limitMicroCents??m.limit_micro_cents??null,
+        resets_at:m.resetsAt??m.resets_at??null
+      };
+    }
+    var sawOk=false;
+    var sawInconclusive=false;
+    for(var j=0;j<ids.length;j++){
+      var sr=await fetch('https://opencode.ai/console/api/go/status',{credentials:'include',headers:{Accept:'application/json','x-org-id':ids[j]}});
+      if(!sameOcApi(sr.url,'/console/api/go/status')){sawInconclusive=true;continue;}
+      if(sr.status===401){emit({status:'auth_required',note:'Sign in to OpenCode'});return;}
+      if(sr.status===403||(sr.headers.get('cf-mitigated')||'')==='challenge'){
+        var sct=(sr.headers.get('content-type')||'').toLowerCase();
+        if(sct.indexOf('html')!==-1||(sr.headers.get('cf-mitigated')||'')==='challenge'){
+          emit({status:'challenge_required',note:'Browser verification required — click Reconnect'});
+          return;
+        }
+        sawInconclusive=true;
+        continue;
+      }
+      var jsonCt=isJsonCt(sr.headers.get('content-type'));
+      if(sr.status===404){if(!jsonCt){sawInconclusive=true;}continue;}
+      if(sr.status===429)return;
+      if(sr.status>=500){sawInconclusive=true;continue;}
+      if(!sr.ok||!jsonCt){sawInconclusive=true;continue;}
+      sawOk=true;
+      var st=await sr.json();
+      var acc=(st&&st.access)||null;
+      var meters=(acc&&acc.meters)||(st&&st.meters)||(st&&st.usage)||null;
+      if(meters&&(meters.fiveHour||meters.rolling||meters.week||meters.weekly||meters.month||meters.monthly)){
+        emit({
+          status:'ok',
+          plan_label:'OpenCode Go',
+          ends_at:(acc&&acc.endsAt)||null,
+          five_hour:pickOc(meters.fiveHour||meters.rolling),
+          weekly:pickOc(meters.week||meters.weekly),
+          monthly:pickOc(meters.month||meters.monthly)
+        });
+        return;
+      }
+    }
+    if(sawInconclusive)return;
+    emit({status:'unsupported',plan_label:'OpenCode',note:sawOk?'No active OpenCode Go quota meters found for this workspace':'No active OpenCode Go subscription found on this account'});
+    "
+}
+
 fn build_oauth_popup(
     app: &tauri::AppHandle,
     parent_label: &str,
@@ -1551,7 +1675,17 @@ fn build_connector_webview(
         .skip_taskbar(!visible)
         .data_directory(session_dir)
         .profile_identifier(spec.profile_id)
-        .on_navigation(move |url| is_navigation_allowed(url, spec))
+        .on_navigation(move |url| {
+            let allowed = is_navigation_allowed(url, spec);
+            if !allowed {
+                let host = url.host_str().unwrap_or("<unknown>");
+                eprintln!(
+                    "pace-desktop: blocked {} sign-in navigation to host `{host}`",
+                    spec.site_label
+                );
+            }
+            allowed
+        })
         .on_new_window(move |url, features| {
             if !visible {
                 return NewWindowResponse::Deny;
@@ -1649,8 +1783,7 @@ pub(super) fn open_connector_window(
     visible: bool,
     require_connected: bool,
 ) -> Result<(), String> {
-    let spec = spec_for_provider(provider)
-        .ok_or_else(|| format!("provider `{}` has no web connector", provider.cli_slug()))?;
+    let spec = spec_for_provider(provider);
     #[cfg(target_os = "macos")]
     ensure_platform_profile_isolation_supported()?;
     let manager = app.state::<WebConnectorManager>();
@@ -1806,9 +1939,7 @@ fn spawn_interactive_poll_loop(
     nonce: String,
     extractor: Arc<String>,
 ) {
-    let Some(spec) = spec_for_provider(provider) else {
-        return;
-    };
+    let spec = spec_for_provider(provider);
     thread::spawn(move || {
         let mut last_url: Option<String> = None;
         let mut unchanged_ticks = 0_u32;
@@ -1970,12 +2101,7 @@ pub(super) async fn disconnect_provider(
     app: &tauri::AppHandle,
     provider: ProviderId,
 ) -> Result<(), String> {
-    let Some(spec) = spec_for_provider(provider) else {
-        return Err(format!(
-            "provider `{}` has no web connector",
-            provider.cli_slug()
-        ));
-    };
+    let spec = spec_for_provider(provider);
 
     let manager = app.state::<WebConnectorManager>();
     let plan = manager.begin_disconnect(provider)?;
@@ -2083,6 +2209,7 @@ mod tests {
             super::chatgpt_extractor_body(),
             super::grok_extractor_body(),
             super::gemini_extractor_body(),
+            super::opencode_extractor_body(),
         ] {
             assert!(!body.contains("{{"));
             assert_eq!(body.matches('{').count(), body.matches('}').count());
@@ -2103,7 +2230,7 @@ mod tests {
     #[test]
     fn navigation_and_target_origin_enforce_https_subframes_and_host_allowlists()
     -> Result<(), Box<dyn std::error::Error>> {
-        let spec = spec_for_provider(ProviderId::ClaudePro).ok_or("claude spec")?;
+        let spec = spec_for_provider(ProviderId::ClaudePro);
 
         let target: Url = "https://claude.ai/settings/usage".parse()?;
         assert!(is_target_origin(&target, spec));
@@ -2130,6 +2257,7 @@ mod tests {
 
         for rejected in [
             "http://claude.ai/settings/usage",
+            "https://claude.ai:8443/settings/usage",
             "https://evilclaude.ai/settings/usage",
             "https://evil.example.com/oauth",
             "blob:http://claude.ai/123",
@@ -2143,6 +2271,21 @@ mod tests {
             );
             assert!(!is_target_origin(&url, spec));
         }
+
+        let oc_spec = spec_for_provider(ProviderId::OpenCodeGo);
+        let oc_ok: Url = "https://opencode.ai/console/wrk_123/go".parse()?;
+        let oc_443: Url = "https://opencode.ai:443/console/wrk_123/go".parse()?;
+        let oc_alt_port: Url = "https://opencode.ai:8443/console/wrk_123/go".parse()?;
+        assert!(is_target_origin(&oc_ok, oc_spec));
+        assert!(is_target_origin(&oc_443, oc_spec));
+        assert!(!is_target_origin(&oc_alt_port, oc_spec));
+        assert!(!is_navigation_allowed(&oc_alt_port, oc_spec));
+        let oc_script = build_extractor_script(ProviderId::OpenCodeGo, "nonce-oc");
+        assert!(oc_script.contains("location.origin!=='https://opencode.ai'"));
+        assert!(oc_script.contains("match(/^\\/console\\/([^\\/?#]+)/)"));
+        assert!(oc_script.contains("sameOcApi(sr.url,'/console/api/go/status')"));
+        assert!(oc_script.contains("sawInconclusive=true;continue;"));
+        assert!(oc_script.contains("if(sawInconclusive)return;"));
 
         assert_eq!(parse_macos_product_version_major("14.6.1\n"), Some(14));
         assert_eq!(parse_macos_product_version_major("13.7"), Some(13));

@@ -98,7 +98,7 @@ describe("App progressive disclosure", () => {
       expect(screen.getByText("Claude Pro")).toBeTruthy();
     });
 
-    expect(screen.getByText("Idle: Grok")).toBeTruthy();
+    expect(screen.getByText("Not connected: Grok")).toBeTruthy();
     expect(screen.queryByText(/grok login/)).toBeNull();
 
     const inspectorBtn = screen.getByRole("button", { name: "Inspector" });
@@ -137,7 +137,7 @@ describe("App progressive disclosure", () => {
     render(() => <PopoverView snapshot={withDegraded} onOpenInspector={() => {}} />);
     expect(screen.getByText("▲ Grok Ultra")).toBeTruthy();
     expect(screen.getByText("Degraded: Grok")).toBeTruthy();
-    expect(screen.queryByText(/Idle:.*Grok/)).toBeNull();
+    expect(screen.queryByText(/Not connected:.*Grok/)).toBeNull();
   });
 
   test("renders neutral update notice in Inspector only and not Popover", async () => {
@@ -524,13 +524,14 @@ describe("App progressive disclosure", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Connect Claude Code" }));
     await waitFor(() => {
-      expect(connectSpy).toHaveBeenCalledWith(false);
-      expect(screen.getByRole("button", { name: "Replace hook" })).toBeTruthy();
+      expect(connectSpy).toHaveBeenCalledWith(false, false);
+      expect(screen.getByRole("button", { name: "Keep & connect" })).toBeTruthy();
+      expect(screen.getByRole("button", { name: "Replace" })).toBeTruthy();
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "Replace hook" }));
+    fireEvent.click(screen.getByRole("button", { name: "Replace" }));
     await waitFor(() => {
-      expect(connectSpy).toHaveBeenCalledWith(true);
+      expect(connectSpy).toHaveBeenCalledWith(true, false);
       expect(
         screen.getByText("Connected Claude Code hook in ~/.claude/settings.json"),
       ).toBeTruthy();
@@ -700,12 +701,12 @@ describe("App progressive disclosure", () => {
 
     // Conflict message is shown with live region semantics, then cleared on external fix + focus refresh.
     fireEvent.click(screen.getByRole("button", { name: "Connect Claude Code" }));
-    const statusMsg = await screen.findByRole("status");
+    const statusMsg = await screen.findByRole("status", { name: "Setup status" });
     expect(statusMsg.textContent).toContain("Existing hook found (other)");
 
     fireEvent.focus(window);
     await waitFor(() => {
-      expect(screen.queryByRole("status")).toBeNull();
+      expect(screen.queryByRole("status", { name: "Setup status" })).toBeNull();
       expect(screen.getByText("Connected")).toBeTruthy();
     });
 
@@ -716,17 +717,25 @@ describe("App progressive disclosure", () => {
     });
     fireEvent.click(screen.getByRole("button", { name: "Inspector" }));
     await waitFor(() => {
+      expect(screen.getByRole("tab", { name: "Details" }).getAttribute("aria-selected")).toBe(
+        "true",
+      );
+    });
+    fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
+    await waitFor(() => {
       expect(screen.getByText("Setup & Preferences")).toBeTruthy();
     });
     expect(scrollSpy).toHaveBeenCalledTimes(1);
 
     // Tray Setup & Preferences (pace://open-setup) clears stale non-Claude setupMessage via refreshSetup(true).
     fireEvent.click(screen.getByRole("switch", { name: "Launch at login" }));
-    expect((await screen.findByRole("status")).textContent).toContain("Temporary launchd failure");
+    expect((await screen.findByRole("status", { name: "Setup status" })).textContent).toContain(
+      "Temporary launchd failure",
+    );
 
     pushOpenSetup?.();
     await waitFor(() => {
-      expect(screen.queryByRole("status")).toBeNull();
+      expect(screen.queryByRole("status", { name: "Setup status" })).toBeNull();
       expect(scrollSpy).toHaveBeenCalledTimes(2);
     });
   });
@@ -869,7 +878,7 @@ describe("App progressive disclosure", () => {
       expect(screen.queryByText("Connect web account")).toBeNull();
     });
 
-    // Open Inspector and verify source provenance badges and web account actions.
+    // Open Inspector Details for provenance badges, then Settings tab for web account actions.
     fireEvent.click(screen.getByRole("button", { name: "Inspector" }));
     await waitFor(() => {
       expect(screen.getByText("Web")).toBeTruthy();
@@ -877,6 +886,10 @@ describe("App progressive disclosure", () => {
       expect(screen.getAllByText("CLI").length).toBeGreaterThan(0);
       expect(screen.getByText("web session")).toBeTruthy();
       expect(screen.getByText("extension")).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
+    await waitFor(() => {
       expect(screen.getByText("Web accounts (isolated sign-in)")).toBeTruthy();
     });
 
@@ -1024,8 +1037,9 @@ describe("App progressive disclosure", () => {
     expect(reconnectGrokBtn.getAttribute("title")).toBe("Session expired");
     expect(screen.getByRole("button", { name: "Sign in to Gemini" }).textContent).toBe("Gemini");
 
-    // Inspector shows Focus + Disconnect for signing_in and ▲ prefix for needs_attention.
+    // Inspector Settings shows Focus + Disconnect for signing_in and ▲ prefix for needs_attention.
     fireEvent.click(screen.getByRole("button", { name: "Inspector" }));
+    fireEvent.click(await screen.findByRole("tab", { name: "Settings" }));
     await waitFor(() => {
       expect(screen.getByRole("button", { name: "Focus Claude Pro sign-in" })).toBeTruthy();
       expect(screen.getByRole("button", { name: "Disconnect Claude Pro" })).toBeTruthy();
@@ -1181,11 +1195,6 @@ describe("App progressive disclosure", () => {
       screen.getByRole("region", { name: "Setup & Preferences" }),
     );
 
-    expect(screen.queryByRole("img", { name: "ChatGPT Plus burn trend" })).toBeNull();
-    const attrEl = screen.getByText("matt · gpt-6.2-sol");
-    expect(attrEl.getAttribute("title")).toBe("matt · gpt-6.2-sol");
-    expect(attrEl.className).toContain("text-left");
-
     expect(screen.getByText("chatgpt.com · CLI active")).toBeTruthy();
 
     const webHeading = screen.getByText("Web accounts (isolated sign-in)");
@@ -1193,6 +1202,16 @@ describe("App progressive disclosure", () => {
     expect(
       Boolean(webHeading.compareDocumentPosition(hookLabel) & Node.DOCUMENT_POSITION_FOLLOWING),
     ).toBe(true);
+
+    fireEvent.click(screen.getByRole("tab", { name: "Details" }));
+    await waitFor(() => {
+      expect(screen.getByText("CLI paths & diagnostics")).toBeTruthy();
+    });
+
+    expect(screen.queryByRole("img", { name: "ChatGPT Plus burn trend" })).toBeNull();
+    const attrEl = screen.getByText("matt · gpt-6.2-sol");
+    expect(attrEl.getAttribute("title")).toBe("matt · gpt-6.2-sol");
+    expect(attrEl.className).toContain("text-left");
 
     const diagnostics = screen.getByText("CLI paths & diagnostics").closest("details");
     expect(diagnostics).toBeTruthy();
@@ -1231,6 +1250,7 @@ describe("App progressive disclosure", () => {
       expect(screen.getByRole("button", { name: "Inspector" })).toBeTruthy();
     });
     fireEvent.click(screen.getByRole("button", { name: "Inspector" }));
+    fireEvent.click(await screen.findByRole("tab", { name: "Settings" }));
     await waitFor(() => {
       expect(screen.getByText("gemini.google.com · cached telemetry")).toBeTruthy();
     });
@@ -1508,6 +1528,7 @@ describe("App progressive disclosure", () => {
 
     render(() => <App />);
     fireEvent.click(await screen.findByRole("button", { name: "Inspector" }));
+    fireEvent.click(await screen.findByRole("tab", { name: "Settings" }));
     await waitFor(() => {
       expect(screen.getByRole("radiogroup", { name: "OS appearance theme" })).toBeTruthy();
     });
@@ -1580,6 +1601,7 @@ describe("App progressive disclosure", () => {
     });
 
     fireEvent.click(await screen.findByRole("button", { name: "Inspector" }));
+    fireEvent.click(await screen.findByRole("tab", { name: "Settings" }));
     expect(screen.getByRole("radiogroup", { name: "Menu bar display" })).toBeTruthy();
     expect(screen.getByRole("radiogroup", { name: "OS appearance theme" })).toBeTruthy();
 
@@ -1704,6 +1726,110 @@ describe("App progressive disclosure", () => {
       expect(
         screen.getByRole("switch", { name: "Launch at login" }).getAttribute("aria-checked"),
       ).toBe("true");
+    });
+  });
+
+  test("supports Details/Settings tabs, Cmd+, shortcut, Keep & connect hook chaining, OpenCode web sign-in, and Check now updates", async () => {
+    const proliteSnapshot = {
+      ...bridge.PREVIEW_SNAPSHOT,
+      providers: bridge.PREVIEW_SNAPSHOT.providers.map((p) =>
+        p.id === "chat_gpt_plus" && p.state.status === "active"
+          ? {
+              ...p,
+              state: {
+                ...p.state,
+                plan_label: "ChatGPT Pro Lite",
+              },
+            }
+          : p,
+      ),
+    };
+    const conflictSetup: bridge.SetupStatus = {
+      ...bridge.PREVIEW_SETUP_STATUS,
+      claude_hook: { kind: "conflict", existing_command: "~/.claude/statusline.py" },
+    };
+
+    const fetchSpy = vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(proliteSnapshot);
+    vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue(conflictSetup);
+    const connectClaudeSpy = vi.spyOn(bridge, "connectClaudeCode").mockResolvedValue({
+      ok: true,
+      message: "Chained pace with existing Claude Code statusLine hook in ~/.claude/settings.json",
+      status: {
+        ...conflictSetup,
+        claude_hook: { kind: "configured" },
+      },
+    });
+    const connectWebSpy = vi.spyOn(bridge, "connectWebProvider").mockResolvedValue({
+      ok: true,
+      message: "Sign in to OpenCode Go in the opened window",
+      status: conflictSetup,
+    });
+    let resolveUpdateCheck!: (msg: string) => void;
+    const checkUpdatesSpy = vi.spyOn(bridge, "checkForUpdatesNow").mockImplementation(
+      () =>
+        new Promise<string>((resolve) => {
+          resolveUpdateCheck = resolve;
+        }),
+    );
+
+    render(() => <App />);
+    await waitFor(() => {
+      expect(screen.getByText("ChatGPT Pro Lite")).toBeTruthy();
+    });
+
+    // Cmd+R triggers forced refresh cleanly.
+    const callsBeforeMetaR = fetchSpy.mock.calls.length;
+    fireEvent.keyDown(window, { key: "r", metaKey: true });
+    await waitFor(() => {
+      expect(fetchSpy.mock.calls.length).toBe(callsBeforeMetaR + 1);
+      expect(fetchSpy).toHaveBeenLastCalledWith(true);
+    });
+
+    // Cmd+, jumps directly to Inspector Settings tab.
+    fireEvent.keyDown(window, { key: ",", metaKey: true });
+    await waitFor(() => {
+      expect(screen.getByRole("tab", { name: "Settings" }).getAttribute("aria-selected")).toBe(
+        "true",
+      );
+      expect(screen.getByText("Existing: ~/.claude/statusline.py")).toBeTruthy();
+      expect(screen.getByRole("button", { name: "Sign in to OpenCode Go" })).toBeTruthy();
+    });
+
+    // Keep & connect chains existing Claude statusLine without replacing it.
+    fireEvent.click(screen.getByRole("button", { name: "Keep & connect" }));
+    await waitFor(() => {
+      expect(connectClaudeSpy).toHaveBeenCalledWith(false, true);
+      expect(screen.getByText("Connected")).toBeTruthy();
+    });
+
+    // OpenCode Go isolated web sign-in works from Settings.
+    fireEvent.click(screen.getByRole("button", { name: "Sign in to OpenCode Go" }));
+    await waitFor(() => {
+      expect(connectWebSpy).toHaveBeenCalledWith("open_code_go");
+    });
+
+    // Manual update check keeps a persistent ARIA live region mounted even across tab switches.
+    const updateLiveRegion = screen.getByRole("status", { name: "Update check status" });
+    expect(updateLiveRegion.textContent).toBe("");
+    fireEvent.click(screen.getByRole("button", { name: "Check now" }));
+    expect(checkUpdatesSpy).toHaveBeenCalledTimes(1);
+
+    // ArrowLeft switches tablist from Settings back to Details while check is still pending.
+    const settingsTab = screen.getByRole("tab", { name: "Settings" });
+    settingsTab.focus();
+    fireEvent.keyDown(settingsTab, { key: "ArrowLeft" });
+    await waitFor(() => {
+      expect(screen.getByRole("tab", { name: "Details" }).getAttribute("aria-selected")).toBe(
+        "true",
+      );
+      expect(screen.getByRole("heading", { name: "ChatGPT Pro Lite", level: 2 })).toBeTruthy();
+    });
+
+    // Resolving the check while on Details updates the same persistent mounted live region!
+    resolveUpdateCheck("Up to date (v1.3.4)");
+    await waitFor(() => {
+      expect(updateLiveRegion.isConnected).toBe(true);
+      expect(updateLiveRegion.textContent).toBe("Up to date (v1.3.4)");
     });
   });
 });

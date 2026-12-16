@@ -19,11 +19,12 @@ use ts_rs::TS;
 pub const WEB_TELEMETRY_SCHEMA_VERSION: u32 = 1;
 
 /// Tier-1 providers that support non-CLI web-session / extension telemetry connectors.
-pub const WEB_CONNECTOR_PROVIDERS: [ProviderId; 4] = [
+pub const WEB_CONNECTOR_PROVIDERS: [ProviderId; 5] = [
     ProviderId::ClaudePro,
     ProviderId::ChatGptPlus,
     ProviderId::GrokUltra,
     ProviderId::GoogleUltra,
+    ProviderId::OpenCodeGo,
 ];
 
 /// Maximum number of quota windows accepted per provider web-telemetry file.
@@ -45,6 +46,7 @@ pub const fn supports_web_connector(id: ProviderId) -> bool {
             | ProviderId::ChatGptPlus
             | ProviderId::GrokUltra
             | ProviderId::GoogleUltra
+            | ProviderId::OpenCodeGo
     )
 }
 
@@ -515,7 +517,6 @@ pub fn snapshot_from_web_telemetry(
         .and_then(|s| NonEmptyLabel::new(s).ok())
         .unwrap_or_else(|| static_label(expected_id.display_name()));
 
-    let sparkline: Vec<u8> = windows.iter().map(|w| w.used.percent_rounded()).collect();
     let source_health = match file.source {
         WebTelemetrySource::Webview => SourceHealth::WebSession,
         WebTelemetrySource::Extension => SourceHealth::BrowserExtension,
@@ -530,7 +531,7 @@ pub fn snapshot_from_web_telemetry(
         state: ProviderState::Active {
             plan_label,
             windows,
-            sparkline,
+            sparkline: Vec::new(),
             top_attribution: None,
         },
     }

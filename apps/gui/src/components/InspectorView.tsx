@@ -19,10 +19,17 @@ import {
 import { BulletBar } from "./BulletBar";
 import { Sparkline } from "./Sparkline";
 
+export type InspectorTab = "details" | "settings";
+
 export interface InspectorViewProps {
   snapshot: DashboardSnapshot;
+  activeTab?: InspectorTab;
+  onChangeTab?: (tab: InspectorTab) => void;
   updateNotice?: UpdateNotice | null;
   updateInstallState?: UpdateInstallState;
+  checkingUpdates?: boolean;
+  updateCheckMessage?: string | null;
+  onCheckUpdates?: () => void;
   setupStatus?: SetupStatus | null;
   setupBusy?: boolean;
   setupMessage?: string | null;
@@ -30,7 +37,7 @@ export interface InspectorViewProps {
   focusSetupNonce?: number;
   onSetupFocused?: () => void;
   onToggleLaunchAtLogin?: () => void;
-  onConnectClaude?: (force: boolean) => void;
+  onConnectClaude?: (force: boolean, chain?: boolean) => void;
   onInstallCli?: () => void;
   onConnectWebProvider?: (provider: ProviderId) => void;
   onRefreshWebProvider?: (provider: ProviderId) => void;
@@ -148,9 +155,16 @@ function webConnectorSubtitle(
 }
 
 export function InspectorView(props: InspectorViewProps) {
+  const [localTab, setLocalTab] = createSignal<InspectorTab>(props.activeTab ?? "details");
   const [localInstalling, setLocalInstalling] = createSignal(false);
   const [localStatus, setLocalStatus] = createSignal<string | null>(null);
   let setupSectionRef: HTMLElement | undefined;
+
+  const currentTab = (): InspectorTab => props.activeTab ?? localTab();
+  const selectTab = (next: InspectorTab) => {
+    setLocalTab(next);
+    props.onChangeTab?.(next);
+  };
 
   const isInstalling = () => localInstalling() || (props.updateInstallState?.installing ?? false);
   const installStatusMessage = () => {
@@ -185,10 +199,16 @@ export function InspectorView(props: InspectorViewProps) {
   });
 
   createEffect(() => {
-    if ((props.focusSetupNonce ?? 0) > 0 && showSetupSection() && setupSectionRef) {
-      setupSectionRef.scrollIntoView?.({ block: "start" });
-      setupSectionRef.focus?.({ preventScroll: true });
-      props.onSetupFocused?.();
+    if ((props.focusSetupNonce ?? 0) > 0 && showSetupSection()) {
+      if (currentTab() !== "settings") {
+        selectTab("settings");
+        return;
+      }
+      if (setupSectionRef?.isConnected) {
+        setupSectionRef.scrollIntoView?.({ block: "start" });
+        setupSectionRef.focus?.({ preventScroll: true });
+        props.onSetupFocused?.();
+      }
     }
   });
 
@@ -237,185 +257,323 @@ export function InspectorView(props: InspectorViewProps) {
     }
   };
 
+  const handleTabKeyDown = (event: KeyboardEvent) => {
+    let next: InspectorTab | null = null;
+    if (event.key === "ArrowRight" || event.key === "ArrowLeft") {
+      next = currentTab() === "details" ? "settings" : "details";
+    } else if (event.key === "Home") {
+      next = "details";
+    } else if (event.key === "End") {
+      next = "settings";
+    }
+    if (!next) {
+      return;
+    }
+    event.preventDefault();
+    selectTab(next);
+    const currentTarget = event.currentTarget;
+    if (currentTarget instanceof HTMLElement) {
+      const list = currentTarget.closest('[role="tablist"]');
+      const targetTab = list?.querySelector<HTMLElement>(`#inspector-tab-${next}`);
+      targetTab?.focus();
+    }
+  };
+
   return (
-    <div class="flex min-h-0 flex-1 flex-col gap-2.5">
-      <div class="flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto py-1 pr-0.5">
-        <For each={visibleProviders()}>
-          {(provider) => (
-            <section
-              aria-label={`${provider.display_name} details`}
-              class="pace-card flex flex-col gap-1.5 px-2.5 py-2"
-            >
-              <div class="flex items-baseline justify-between gap-2">
-                <div class="flex min-w-0 items-baseline gap-1.5">
-                  <h2 class="shrink-0 text-[13px] font-semibold" style={{ color: "var(--ink)" }}>
-                    {provider.display_name}
-                  </h2>
-                  <Show
-                    when={
-                      provider.state.status === "active"
-                        ? sourceBadgeLabel(provider.source_health)
-                        : null
-                    }
-                  >
-                    {(badge) => (
-                      <span
-                        class="rounded border px-1 py-0 text-[9px] font-medium uppercase"
-                        style={{ "border-color": "var(--rule)", color: "var(--muted)" }}
-                      >
-                        {badge()}
-                      </span>
-                    )}
-                  </Show>
-                  <Show when={provider.id === "claude_pro" && claudeHook()?.kind === "configured"}>
-                    <span class="text-[10px]" style={{ color: "var(--muted)" }}>
-                      · Hook connected
-                    </span>
-                  </Show>
-                </div>
-                <Show
-                  when={
-                    provider.source_health === "web_session"
-                      ? "web session"
-                      : provider.source_health === "browser_extension"
-                        ? "extension"
-                        : null
-                  }
-                >
-                  {(origin) => (
-                    <span
-                      class="max-w-[165px] truncate font-mono text-[11px]"
-                      style={{ color: "var(--muted)" }}
-                    >
-                      {origin()}
-                    </span>
-                  )}
-                </Show>
-              </div>
-
-              <Show when={provider.state.status === "active" ? provider.state : null}>
-                {(active) => {
-                  const hasTrend = createMemo(() => active().sparkline.some((v) => v > 0));
-                  return (
-                    <>
-                      <div class="flex flex-col">
-                        <For each={active().windows}>
-                          {(win) => <BulletBar providerName={provider.display_name} window={win} />}
-                        </For>
-                      </div>
-                      <Show when={hasTrend() || active().top_attribution !== null}>
-                        <div class="mt-0.5 flex items-center justify-between gap-2 text-[11px]">
-                          <Show when={hasTrend()}>
-                            <Sparkline
-                              samples={active().sparkline}
-                              label={`${provider.display_name} burn trend`}
-                            />
-                          </Show>
-                          <Show when={active().top_attribution}>
-                            {(attr) => {
-                              const summary = () =>
-                                `${attr().top_project} · ${attr().top_model}${
-                                  attr().cache_hit_ratio !== null
-                                    ? ` · ${Math.round((attr().cache_hit_ratio ?? 0) * 100)}% cache`
-                                    : ""
-                                }`;
-                              return (
-                                <span
-                                  title={summary()}
-                                  class={`tabular-nums min-w-0 flex-1 truncate ${
-                                    hasTrend() ? "text-right" : "text-left"
-                                  }`}
-                                  style={{ color: "var(--muted)" }}
-                                >
-                                  {summary()}
-                                </span>
-                              );
-                            }}
-                          </Show>
-                        </div>
-                      </Show>
-                    </>
-                  );
-                }}
-              </Show>
-
-              {provider.state.status === "degraded" && (
-                <p
-                  class="text-xs break-words [overflow-wrap:anywhere]"
-                  style={{ color: "var(--warn)" }}
-                >
-                  ▲ Degraded: {provider.state.reason}
-                </p>
-              )}
-            </section>
-          )}
-        </For>
-
-        <Show when={showSetupSection()}>
-          <section
-            ref={(el) => {
-              setupSectionRef = el;
-            }}
-            tabIndex={-1}
-            aria-label="Setup & Preferences"
-            class="pace-card flex flex-col gap-2 px-2.5 py-2.5"
+    <div class="flex min-h-0 flex-1 flex-col gap-2">
+      <Show when={showSetupSection()}>
+        <div
+          role="tablist"
+          aria-label="Inspector sections"
+          class="pace-segmented grid w-full shrink-0 grid-cols-2"
+        >
+          <button
+            id="inspector-tab-details"
+            type="button"
+            role="tab"
+            aria-selected={currentTab() === "details"}
+            aria-controls="inspector-panel-details"
+            tabIndex={currentTab() === "details" ? 0 : -1}
+            onClick={() => selectTab("details")}
+            onKeyDown={handleTabKeyDown}
+            class="pace-seg-btn min-h-6 cursor-pointer"
           >
-            <h2 class="text-[12px] font-semibold tracking-tight" style={{ color: "var(--ink)" }}>
-              Setup & Preferences
-            </h2>
+            Details
+          </button>
+          <button
+            id="inspector-tab-settings"
+            type="button"
+            role="tab"
+            aria-selected={currentTab() === "settings"}
+            aria-controls="inspector-panel-settings"
+            tabIndex={currentTab() === "settings" ? 0 : -1}
+            onClick={() => selectTab("settings")}
+            onKeyDown={handleTabKeyDown}
+            class="pace-seg-btn min-h-6 cursor-pointer"
+          >
+            Settings
+          </button>
+        </div>
+      </Show>
 
-            <Show when={(props.setupStatus?.web_connectors.length ?? 0) > 0}>
-              <div class="flex flex-col gap-1.5">
-                <p class="text-[11px] font-medium" style={{ color: "var(--ink)" }}>
-                  Web accounts (isolated sign-in)
-                </p>
-                <For each={props.setupStatus?.web_connectors ?? []}>
-                  {(connector) => {
-                    const subtitle = () =>
-                      webConnectorSubtitle(
-                        connector.site_label,
-                        connector.state,
-                        localOriginByProvider().get(connector.provider),
-                      );
-                    return (
-                      <div class="flex items-center justify-between gap-2 text-xs">
-                        <div class="min-w-0">
-                          <span style={{ color: "var(--ink)" }}>{connector.display_name}</span>
-                          <p
-                            title={subtitle()}
-                            class="text-[10px] break-words [overflow-wrap:anywhere]"
-                            style={{
-                              color:
-                                connector.state.kind === "needs_attention"
-                                  ? "var(--warn)"
-                                  : "var(--muted)",
-                            }}
+      <div class="flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto py-0.5 pr-0.5">
+        <Show when={currentTab() === "details" || !showSetupSection()}>
+          <div
+            id="inspector-panel-details"
+            role={showSetupSection() ? "tabpanel" : undefined}
+            aria-labelledby={showSetupSection() ? "inspector-tab-details" : undefined}
+            class="flex flex-col gap-2.5"
+          >
+            <For each={visibleProviders()}>
+              {(provider) => (
+                <section
+                  aria-label={`${provider.display_name} details`}
+                  class="pace-card flex flex-col gap-1.5 px-2.5 py-2"
+                >
+                  <div class="flex items-baseline justify-between gap-2">
+                    <div class="flex min-w-0 items-baseline gap-1.5">
+                      <h2
+                        title={
+                          provider.state.status === "active"
+                            ? provider.state.plan_label
+                            : provider.display_name
+                        }
+                        class="min-w-0 truncate text-[13px] font-semibold"
+                        style={{ color: "var(--ink)" }}
+                      >
+                        {provider.state.status === "active"
+                          ? provider.state.plan_label
+                          : provider.display_name}
+                      </h2>
+                      <Show
+                        when={
+                          provider.state.status === "active"
+                            ? sourceBadgeLabel(provider.source_health)
+                            : null
+                        }
+                      >
+                        {(badge) => (
+                          <span
+                            class="rounded border px-1 py-0 text-[9px] font-medium uppercase"
+                            style={{ "border-color": "var(--rule)", color: "var(--muted)" }}
                           >
-                            {subtitle()}
-                          </p>
+                            {badge()}
+                          </span>
+                        )}
+                      </Show>
+                      <Show
+                        when={provider.id === "claude_pro" && claudeHook()?.kind === "configured"}
+                      >
+                        <span class="text-[10px]" style={{ color: "var(--muted)" }}>
+                          · Hook connected
+                        </span>
+                      </Show>
+                    </div>
+                    <Show
+                      when={
+                        provider.source_health === "web_session"
+                          ? "web session"
+                          : provider.source_health === "browser_extension"
+                            ? "extension"
+                            : null
+                      }
+                    >
+                      {(origin) => (
+                        <span
+                          class="max-w-[165px] truncate font-mono text-[11px]"
+                          style={{ color: "var(--muted)" }}
+                        >
+                          {origin()}
+                        </span>
+                      )}
+                    </Show>
+                  </div>
+
+                  <Show when={provider.state.status === "active" ? provider.state : null}>
+                    {(active) => {
+                      const hasTrend = createMemo(() => {
+                        const samples = active().sparkline;
+                        return (
+                          samples.length >= 2 &&
+                          samples.some((v, idx) => idx > 0 && v !== samples[idx - 1])
+                        );
+                      });
+                      return (
+                        <>
+                          <div class="flex flex-col">
+                            <For each={active().windows}>
+                              {(win) => (
+                                <BulletBar providerName={provider.display_name} window={win} />
+                              )}
+                            </For>
+                          </div>
+                          <Show when={hasTrend() || active().top_attribution !== null}>
+                            <div class="mt-0.5 flex items-center justify-between gap-2 text-[11px]">
+                              <Show when={hasTrend()}>
+                                <Sparkline
+                                  samples={active().sparkline}
+                                  label={`${provider.display_name} burn trend`}
+                                />
+                              </Show>
+                              <Show when={active().top_attribution}>
+                                {(attr) => {
+                                  const summary = () =>
+                                    `${attr().top_project} · ${attr().top_model}${
+                                      attr().cache_hit_ratio !== null
+                                        ? ` · ${Math.round((attr().cache_hit_ratio ?? 0) * 100)}% cache`
+                                        : ""
+                                    }`;
+                                  return (
+                                    <span
+                                      title={summary()}
+                                      class={`tabular-nums min-w-0 flex-1 truncate ${
+                                        hasTrend() ? "text-right" : "text-left"
+                                      }`}
+                                      style={{ color: "var(--muted)" }}
+                                    >
+                                      {summary()}
+                                    </span>
+                                  );
+                                }}
+                              </Show>
+                            </div>
+                          </Show>
+                        </>
+                      );
+                    }}
+                  </Show>
+
+                  {provider.state.status === "degraded" && (
+                    <p
+                      class="text-xs break-words [overflow-wrap:anywhere]"
+                      style={{ color: "var(--warn)" }}
+                    >
+                      ▲ Degraded: {provider.state.reason}
+                    </p>
+                  )}
+                </section>
+              )}
+            </For>
+
+            <Show when={diagnosticProviders().length > 0}>
+              <details
+                open={visibleProviders().length === 0}
+                class="rounded-lg border px-2.5 py-2 text-[11px]"
+                style={{
+                  "border-color": "var(--rule)",
+                  "background-color": "var(--surface-subtle)",
+                  color: "var(--muted)",
+                }}
+              >
+                <summary
+                  class="cursor-pointer font-medium select-none"
+                  style={{ color: "var(--ink)" }}
+                >
+                  CLI paths &amp; diagnostics
+                </summary>
+                <div class="mt-2 flex flex-col gap-2">
+                  <For each={diagnosticProviders()}>
+                    {(provider) => (
+                      <div class="flex flex-col gap-0.5">
+                        <div class="flex items-baseline justify-between gap-2">
+                          <span class="font-medium" style={{ color: "var(--ink)" }}>
+                            {provider.display_name}
+                          </span>
+                          <Show when={pathOrOriginLabel(provider)}>
+                            {(origin) => (
+                              <span
+                                title={origin()}
+                                class="max-w-[180px] truncate font-mono text-[10px]"
+                              >
+                                {origin()}
+                              </span>
+                            )}
+                          </Show>
                         </div>
-                        <div class="flex shrink-0 items-center gap-1">
-                          {connector.state.kind === "disconnected" && (
-                            <button
-                              type="button"
-                              aria-label={`Sign in to ${connector.display_name}`}
-                              disabled={props.setupBusy || !props.onConnectWebProvider}
-                              onClick={() => props.onConnectWebProvider?.(connector.provider)}
-                              class="min-h-6 cursor-pointer rounded border px-2 py-0.5 text-[11px] font-medium disabled:cursor-default disabled:opacity-60"
+                        {provider.state.status === "unconfigured" && (
+                          <p class="text-[11px] leading-snug break-words [overflow-wrap:anywhere]">
+                            <For each={provider.state.hint.split(/(`[^`]+`)/g)}>
+                              {(part) =>
+                                part.startsWith("`") && part.endsWith("`") && part.length > 2 ? (
+                                  <code
+                                    class="rounded px-1 py-0.5 font-mono text-[10px]"
+                                    style={{
+                                      "background-color": "var(--surface-subtle)",
+                                      color: "var(--ink)",
+                                    }}
+                                  >
+                                    {part.slice(1, -1)}
+                                  </code>
+                                ) : (
+                                  part
+                                )
+                              }
+                            </For>
+                          </p>
+                        )}
+                      </div>
+                    )}
+                  </For>
+                </div>
+              </details>
+            </Show>
+          </div>
+        </Show>
+
+        <Show when={showSetupSection() && currentTab() === "settings"}>
+          <div
+            id="inspector-panel-settings"
+            role="tabpanel"
+            aria-labelledby="inspector-tab-settings"
+            class="flex flex-col gap-2.5"
+          >
+            <section
+              ref={(el) => {
+                setupSectionRef = el;
+              }}
+              tabIndex={-1}
+              aria-label="Setup & Preferences"
+              class="pace-card flex flex-col gap-2 px-2.5 py-2.5"
+            >
+              <h2 class="text-[12px] font-semibold tracking-tight" style={{ color: "var(--ink)" }}>
+                Setup & Preferences
+              </h2>
+
+              <Show when={(props.setupStatus?.web_connectors.length ?? 0) > 0}>
+                <div class="flex flex-col gap-1.5">
+                  <p class="text-[11px] font-medium" style={{ color: "var(--ink)" }}>
+                    Web accounts (isolated sign-in)
+                  </p>
+                  <For each={props.setupStatus?.web_connectors ?? []}>
+                    {(connector) => {
+                      const subtitle = () =>
+                        webConnectorSubtitle(
+                          connector.site_label,
+                          connector.state,
+                          localOriginByProvider().get(connector.provider),
+                        );
+                      return (
+                        <div class="flex items-center justify-between gap-2 text-xs">
+                          <div class="min-w-0">
+                            <span style={{ color: "var(--ink)" }}>{connector.display_name}</span>
+                            <p
+                              title={subtitle()}
+                              class="text-[10px] break-words [overflow-wrap:anywhere]"
                               style={{
-                                "border-color": "var(--rule)",
-                                color: "var(--ink)",
-                                "background-color": "var(--surface-subtle)",
+                                color:
+                                  connector.state.kind === "needs_attention"
+                                    ? "var(--warn)"
+                                    : "var(--muted)",
                               }}
                             >
-                              Sign in
-                            </button>
-                          )}
-                          {connector.state.kind === "signing_in" && (
-                            <>
+                              {subtitle()}
+                            </p>
+                          </div>
+                          <div class="flex shrink-0 items-center gap-1">
+                            {connector.state.kind === "disconnected" && (
                               <button
                                 type="button"
-                                aria-label={`Focus ${connector.display_name} sign-in`}
+                                aria-label={`Sign in to ${connector.display_name}`}
                                 disabled={props.setupBusy || !props.onConnectWebProvider}
                                 onClick={() => props.onConnectWebProvider?.(connector.provider)}
                                 class="min-h-6 cursor-pointer rounded border px-2 py-0.5 text-[11px] font-medium disabled:cursor-default disabled:opacity-60"
@@ -425,143 +583,392 @@ export function InspectorView(props: InspectorViewProps) {
                                   "background-color": "var(--surface-subtle)",
                                 }}
                               >
-                                Focus
+                                Sign in
                               </button>
-                              <button
-                                type="button"
-                                aria-label={`Disconnect ${connector.display_name}`}
-                                disabled={props.setupBusy || !props.onDisconnectWebProvider}
-                                onClick={() => props.onDisconnectWebProvider?.(connector.provider)}
-                                class="min-h-6 cursor-pointer rounded border px-2 py-0.5 text-[11px] font-medium disabled:cursor-default disabled:opacity-60"
-                                style={{
-                                  "border-color": "var(--rule)",
-                                  color: "var(--muted)",
-                                  "background-color": "var(--surface)",
-                                }}
-                              >
-                                Disconnect
-                              </button>
-                            </>
-                          )}
-                          {connector.state.kind === "connected" && (
-                            <>
-                              <button
-                                type="button"
-                                aria-label={`Sync ${connector.display_name}`}
-                                disabled={
-                                  props.setupBusy ||
-                                  connector.syncing ||
-                                  !props.onRefreshWebProvider
-                                }
-                                onClick={() => props.onRefreshWebProvider?.(connector.provider)}
-                                class="min-h-6 cursor-pointer rounded border px-2 py-0.5 text-[11px] font-medium disabled:cursor-default disabled:opacity-60"
-                                style={{
-                                  "border-color": "var(--rule)",
-                                  color: "var(--ink)",
-                                  "background-color": "var(--surface-subtle)",
-                                }}
-                              >
-                                Sync
-                              </button>
-                              <button
-                                type="button"
-                                aria-label={`Disconnect ${connector.display_name}`}
-                                disabled={props.setupBusy || !props.onDisconnectWebProvider}
-                                onClick={() => props.onDisconnectWebProvider?.(connector.provider)}
-                                class="min-h-6 cursor-pointer rounded border px-2 py-0.5 text-[11px] font-medium disabled:cursor-default disabled:opacity-60"
-                                style={{
-                                  "border-color": "var(--rule)",
-                                  color: "var(--muted)",
-                                  "background-color": "var(--surface)",
-                                }}
-                              >
-                                Disconnect
-                              </button>
-                            </>
-                          )}
-                          {connector.state.kind === "needs_attention" && (
-                            <>
-                              <button
-                                type="button"
-                                aria-label={`Reconnect ${connector.display_name}`}
-                                disabled={props.setupBusy || !props.onConnectWebProvider}
-                                onClick={() => props.onConnectWebProvider?.(connector.provider)}
-                                class="min-h-6 cursor-pointer rounded border px-2 py-0.5 text-[11px] font-medium disabled:cursor-default disabled:opacity-60"
-                                style={{
-                                  "border-color": "var(--warn)",
-                                  color: "var(--warn)",
-                                  "background-color": "var(--surface-subtle)",
-                                }}
-                              >
-                                Reconnect
-                              </button>
-                              <button
-                                type="button"
-                                aria-label={`Disconnect ${connector.display_name}`}
-                                disabled={props.setupBusy || !props.onDisconnectWebProvider}
-                                onClick={() => props.onDisconnectWebProvider?.(connector.provider)}
-                                class="min-h-6 cursor-pointer rounded border px-2 py-0.5 text-[11px] font-medium disabled:cursor-default disabled:opacity-60"
-                                style={{
-                                  "border-color": "var(--rule)",
-                                  color: "var(--muted)",
-                                  "background-color": "var(--surface)",
-                                }}
-                              >
-                                Disconnect
-                              </button>
-                            </>
-                          )}
+                            )}
+                            {connector.state.kind === "signing_in" && (
+                              <>
+                                <button
+                                  type="button"
+                                  aria-label={`Focus ${connector.display_name} sign-in`}
+                                  disabled={props.setupBusy || !props.onConnectWebProvider}
+                                  onClick={() => props.onConnectWebProvider?.(connector.provider)}
+                                  class="min-h-6 cursor-pointer rounded border px-2 py-0.5 text-[11px] font-medium disabled:cursor-default disabled:opacity-60"
+                                  style={{
+                                    "border-color": "var(--rule)",
+                                    color: "var(--ink)",
+                                    "background-color": "var(--surface-subtle)",
+                                  }}
+                                >
+                                  Focus
+                                </button>
+                                <button
+                                  type="button"
+                                  aria-label={`Disconnect ${connector.display_name}`}
+                                  disabled={props.setupBusy || !props.onDisconnectWebProvider}
+                                  onClick={() =>
+                                    props.onDisconnectWebProvider?.(connector.provider)
+                                  }
+                                  class="min-h-6 cursor-pointer rounded border px-2 py-0.5 text-[11px] font-medium disabled:cursor-default disabled:opacity-60"
+                                  style={{
+                                    "border-color": "var(--rule)",
+                                    color: "var(--muted)",
+                                    "background-color": "var(--surface)",
+                                  }}
+                                >
+                                  Disconnect
+                                </button>
+                              </>
+                            )}
+                            {connector.state.kind === "connected" && (
+                              <>
+                                <button
+                                  type="button"
+                                  aria-label={`Sync ${connector.display_name}`}
+                                  disabled={
+                                    props.setupBusy ||
+                                    connector.syncing ||
+                                    !props.onRefreshWebProvider
+                                  }
+                                  onClick={() => props.onRefreshWebProvider?.(connector.provider)}
+                                  class="min-h-6 cursor-pointer rounded border px-2 py-0.5 text-[11px] font-medium disabled:cursor-default disabled:opacity-60"
+                                  style={{
+                                    "border-color": "var(--rule)",
+                                    color: "var(--ink)",
+                                    "background-color": "var(--surface-subtle)",
+                                  }}
+                                >
+                                  Sync
+                                </button>
+                                <button
+                                  type="button"
+                                  aria-label={`Disconnect ${connector.display_name}`}
+                                  disabled={props.setupBusy || !props.onDisconnectWebProvider}
+                                  onClick={() =>
+                                    props.onDisconnectWebProvider?.(connector.provider)
+                                  }
+                                  class="min-h-6 cursor-pointer rounded border px-2 py-0.5 text-[11px] font-medium disabled:cursor-default disabled:opacity-60"
+                                  style={{
+                                    "border-color": "var(--rule)",
+                                    color: "var(--muted)",
+                                    "background-color": "var(--surface)",
+                                  }}
+                                >
+                                  Disconnect
+                                </button>
+                              </>
+                            )}
+                            {connector.state.kind === "needs_attention" && (
+                              <>
+                                <button
+                                  type="button"
+                                  aria-label={`Reconnect ${connector.display_name}`}
+                                  disabled={props.setupBusy || !props.onConnectWebProvider}
+                                  onClick={() => props.onConnectWebProvider?.(connector.provider)}
+                                  class="min-h-6 cursor-pointer rounded border px-2 py-0.5 text-[11px] font-medium disabled:cursor-default disabled:opacity-60"
+                                  style={{
+                                    "border-color": "var(--warn)",
+                                    color: "var(--warn)",
+                                    "background-color": "var(--surface-subtle)",
+                                  }}
+                                >
+                                  Reconnect
+                                </button>
+                                <button
+                                  type="button"
+                                  aria-label={`Disconnect ${connector.display_name}`}
+                                  disabled={props.setupBusy || !props.onDisconnectWebProvider}
+                                  onClick={() =>
+                                    props.onDisconnectWebProvider?.(connector.provider)
+                                  }
+                                  class="min-h-6 cursor-pointer rounded border px-2 py-0.5 text-[11px] font-medium disabled:cursor-default disabled:opacity-60"
+                                  style={{
+                                    "border-color": "var(--rule)",
+                                    color: "var(--muted)",
+                                    "background-color": "var(--surface)",
+                                  }}
+                                >
+                                  Disconnect
+                                </button>
+                              </>
+                            )}
+                          </div>
                         </div>
-                      </div>
-                    );
-                  }}
-                </For>
-              </div>
-            </Show>
+                      );
+                    }}
+                  </For>
+                </div>
+              </Show>
 
-            <div
-              class={`flex flex-col gap-2 ${
-                (props.setupStatus?.web_connectors.length ?? 0) > 0 ? "border-t pt-2" : ""
-              }`}
-              style={{ "border-color": "var(--rule)" }}
-            >
-              <div class="flex items-center justify-between gap-2 text-xs">
-                <div class="min-w-0">
-                  <span style={{ color: "var(--muted)" }}>Claude Code hook</span>
-                  <Show when={claudeHook()?.kind === "conflict"}>
-                    <p class="truncate text-[10px]" style={{ color: "var(--warn)" }}>
-                      {(() => {
-                        const hook = claudeHook();
-                        return hook?.kind === "conflict"
-                          ? `Existing: ${hook.existing_command}`
-                          : "";
-                      })()}
-                    </p>
-                  </Show>
-                  <Show when={claudeHook()?.kind === "error"}>
-                    <p class="truncate text-[10px]" style={{ color: "var(--warn)" }}>
-                      {(() => {
-                        const hook = claudeHook();
-                        return hook?.kind === "error" ? hook.reason : "";
-                      })()}
-                    </p>
+              <div
+                class={`flex flex-col gap-2 ${
+                  (props.setupStatus?.web_connectors.length ?? 0) > 0 ? "border-t pt-2" : ""
+                }`}
+                style={{ "border-color": "var(--rule)" }}
+              >
+                <div class="flex items-center justify-between gap-2 text-xs">
+                  <div class="min-w-0">
+                    <span style={{ color: "var(--muted)" }}>Claude Code hook</span>
+                    <Show when={claudeHook()?.kind === "conflict"}>
+                      <p class="truncate text-[10px]" style={{ color: "var(--warn)" }}>
+                        {(() => {
+                          const hook = claudeHook();
+                          return hook?.kind === "conflict"
+                            ? `Existing: ${hook.existing_command}`
+                            : "";
+                        })()}
+                      </p>
+                    </Show>
+                    <Show when={claudeHook()?.kind === "error"}>
+                      <p class="truncate text-[10px]" style={{ color: "var(--warn)" }}>
+                        {(() => {
+                          const hook = claudeHook();
+                          return hook?.kind === "error" ? hook.reason : "";
+                        })()}
+                      </p>
+                    </Show>
+                  </div>
+                  <Show
+                    when={claudeHook()?.kind !== "configured"}
+                    fallback={
+                      <span class="shrink-0 text-[11px]" style={{ color: "var(--muted)" }}>
+                        Connected
+                      </span>
+                    }
+                  >
+                    <Show
+                      when={claudeHook()?.kind === "conflict"}
+                      fallback={
+                        <button
+                          type="button"
+                          disabled={props.setupBusy || !props.onConnectClaude}
+                          onClick={() => props.onConnectClaude?.(false)}
+                          class="min-h-6 shrink-0 cursor-pointer rounded border px-2 py-0.5 text-[11px] font-medium disabled:cursor-default disabled:opacity-60"
+                          style={{
+                            "border-color": "var(--rule)",
+                            color: "var(--ink)",
+                            "background-color": "var(--surface-subtle)",
+                          }}
+                        >
+                          {props.setupBusy ? "Working…" : "Connect Claude Code"}
+                        </button>
+                      }
+                    >
+                      <div class="flex shrink-0 items-center gap-1">
+                        <button
+                          type="button"
+                          disabled={props.setupBusy || !props.onConnectClaude}
+                          onClick={() => props.onConnectClaude?.(false, true)}
+                          class="min-h-6 shrink-0 cursor-pointer rounded border px-2 py-0.5 text-[11px] font-medium disabled:cursor-default disabled:opacity-60"
+                          style={{
+                            "border-color": "var(--rule)",
+                            color: "var(--ink)",
+                            "background-color": "var(--surface-subtle)",
+                          }}
+                        >
+                          {props.setupBusy ? "Working…" : "Keep & connect"}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={props.setupBusy || !props.onConnectClaude}
+                          onClick={() => props.onConnectClaude?.(true, false)}
+                          class="min-h-6 shrink-0 cursor-pointer rounded border px-1.5 py-0.5 text-[11px] font-medium disabled:cursor-default disabled:opacity-60"
+                          style={{
+                            "border-color": "var(--warn)",
+                            color: "var(--warn)",
+                            "background-color": "var(--surface-subtle)",
+                          }}
+                        >
+                          Replace
+                        </button>
+                      </div>
+                    </Show>
                   </Show>
                 </div>
+
+                <Show when={props.setupStatus?.launch_at_login_supported}>
+                  <div class="flex items-center justify-between gap-2 text-xs">
+                    <span style={{ color: "var(--muted)" }}>Launch at login</span>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-label="Launch at login"
+                      aria-checked={props.setupStatus?.launch_at_login ?? false}
+                      disabled={props.setupBusy || !props.onToggleLaunchAtLogin}
+                      onClick={() => props.onToggleLaunchAtLogin?.()}
+                      class="pace-switch shrink-0 cursor-pointer disabled:cursor-default disabled:opacity-60"
+                    >
+                      <span class="pace-switch-thumb" aria-hidden="true" />
+                    </button>
+                  </div>
+                </Show>
+
                 <Show
-                  when={claudeHook()?.kind !== "configured"}
-                  fallback={
-                    <span class="shrink-0 text-[11px]" style={{ color: "var(--muted)" }}>
-                      Connected
-                    </span>
+                  when={
+                    props.onSetMenuBarDisplay && props.uiAppearance?.tray_title_supported
+                      ? props.uiAppearance
+                      : null
                   }
                 >
-                  <Show
-                    when={claudeHook()?.kind === "conflict"}
-                    fallback={
+                  {(appearance) => (
+                    <div class="flex items-center justify-between gap-2 text-xs">
+                      <span style={{ color: "var(--muted)" }}>Menu bar</span>
+                      <div role="radiogroup" aria-label="Menu bar display" class="pace-segmented">
+                        <For each={MENU_BAR_OPTIONS}>
+                          {(option, index) => {
+                            const checked = () => appearance().menu_bar_display === option.value;
+                            const rovingTabIndex = () => {
+                              const selectedIdx = MENU_BAR_OPTIONS.findIndex(
+                                (o) => o.value === appearance().menu_bar_display,
+                              );
+                              const activeIdx = selectedIdx >= 0 ? selectedIdx : 0;
+                              return index() === activeIdx ? 0 : -1;
+                            };
+                            return (
+                              <button
+                                type="button"
+                                role="radio"
+                                aria-checked={checked()}
+                                tabIndex={rovingTabIndex()}
+                                onClick={() => props.onSetMenuBarDisplay?.(option.value)}
+                                onKeyDown={(event) => {
+                                  handleRadioGroupKeyDown(
+                                    event,
+                                    MENU_BAR_OPTIONS,
+                                    index(),
+                                    (next) => props.onSetMenuBarDisplay?.(next),
+                                  );
+                                }}
+                                class="pace-seg-btn min-h-5 cursor-pointer"
+                              >
+                                {option.label}
+                              </button>
+                            );
+                          }}
+                        </For>
+                      </div>
+                    </div>
+                  )}
+                </Show>
+
+                <Show when={props.onSetPlatformTheme ? props.uiAppearance : null}>
+                  {(appearance) => (
+                    <div class="flex items-center justify-between gap-2 text-xs">
+                      <span style={{ color: "var(--muted)" }}>Appearance</span>
+                      <div
+                        role="radiogroup"
+                        aria-label="OS appearance theme"
+                        class="pace-segmented"
+                      >
+                        <For each={THEME_OPTIONS}>
+                          {(option, index) => {
+                            const checked = () => appearance().theme_override === option.value;
+                            const rovingTabIndex = () => {
+                              const selectedIdx = THEME_OPTIONS.findIndex(
+                                (o) => o.value === appearance().theme_override,
+                              );
+                              const activeIdx = selectedIdx >= 0 ? selectedIdx : 0;
+                              return index() === activeIdx ? 0 : -1;
+                            };
+                            return (
+                              <button
+                                type="button"
+                                role="radio"
+                                aria-checked={checked()}
+                                tabIndex={rovingTabIndex()}
+                                onClick={() => props.onSetPlatformTheme?.(option.value)}
+                                onKeyDown={(event) => {
+                                  handleRadioGroupKeyDown(event, THEME_OPTIONS, index(), (next) =>
+                                    props.onSetPlatformTheme?.(next),
+                                  );
+                                }}
+                                class="pace-seg-btn min-h-5 cursor-pointer"
+                              >
+                                {option.label}
+                              </button>
+                            );
+                          }}
+                        </For>
+                      </div>
+                    </div>
+                  )}
+                </Show>
+
+                <Show when={props.onSetTrayFocus ? props.uiAppearance : null}>
+                  {(appearance) => (
+                    <div class="flex flex-col gap-1 text-xs">
+                      <span style={{ color: "var(--muted)" }}>Tray focus</span>
+                      <div
+                        role="radiogroup"
+                        aria-label="Tray icon focus"
+                        class="pace-segmented w-full flex-wrap"
+                      >
+                        <For each={TRAY_FOCUS_OPTIONS}>
+                          {(option, index) => {
+                            const checked = () => appearance().tray_focus === option.value;
+                            const rovingTabIndex = () => {
+                              const selectedIdx = TRAY_FOCUS_OPTIONS.findIndex(
+                                (o) => o.value === appearance().tray_focus,
+                              );
+                              const activeIdx = selectedIdx >= 0 ? selectedIdx : 0;
+                              return index() === activeIdx ? 0 : -1;
+                            };
+                            return (
+                              <button
+                                type="button"
+                                role="radio"
+                                aria-checked={checked()}
+                                tabIndex={rovingTabIndex()}
+                                onClick={() => props.onSetTrayFocus?.(option.value)}
+                                onKeyDown={(event) => {
+                                  handleRadioGroupKeyDown(
+                                    event,
+                                    TRAY_FOCUS_OPTIONS,
+                                    index(),
+                                    (next) => props.onSetTrayFocus?.(next),
+                                  );
+                                }}
+                                class="pace-seg-btn min-h-5 cursor-pointer"
+                              >
+                                {option.label}
+                              </button>
+                            );
+                          }}
+                        </For>
+                      </div>
+                    </div>
+                  )}
+                </Show>
+
+                <Show when={cliLink()?.kind !== undefined && cliLink()?.kind !== "not_applicable"}>
+                  <div class="flex items-center justify-between gap-2 text-xs">
+                    <div class="min-w-0">
+                      <span style={{ color: "var(--muted)" }}>pace CLI</span>
+                      <p class="truncate font-mono text-[10px]" style={{ color: "var(--muted)" }}>
+                        {(() => {
+                          const link = cliLink();
+                          if (link?.kind === "installed") {
+                            return link.path;
+                          }
+                          if (link?.kind === "installable") {
+                            return link.target_path;
+                          }
+                          return "";
+                        })()}
+                      </p>
+                    </div>
+                    <Show
+                      when={cliLink()?.kind === "installable"}
+                      fallback={
+                        <span class="shrink-0 text-[11px]" style={{ color: "var(--muted)" }}>
+                          Installed
+                        </span>
+                      }
+                    >
                       <button
                         type="button"
-                        disabled={props.setupBusy || !props.onConnectClaude}
-                        onClick={() => props.onConnectClaude?.(false)}
+                        disabled={props.setupBusy || !props.onInstallCli}
+                        onClick={() => props.onInstallCli?.()}
                         class="min-h-6 shrink-0 cursor-pointer rounded border px-2 py-0.5 text-[11px] font-medium disabled:cursor-default disabled:opacity-60"
                         style={{
                           "border-color": "var(--rule)",
@@ -569,203 +976,33 @@ export function InspectorView(props: InspectorViewProps) {
                           "background-color": "var(--surface-subtle)",
                         }}
                       >
-                        {props.setupBusy ? "Working…" : "Connect Claude Code"}
+                        {props.setupBusy ? "Working…" : "Install pace CLI"}
                       </button>
-                    }
-                  >
-                    <button
-                      type="button"
-                      disabled={props.setupBusy || !props.onConnectClaude}
-                      onClick={() => props.onConnectClaude?.(true)}
-                      class="min-h-6 shrink-0 cursor-pointer rounded border px-2 py-0.5 text-[11px] font-medium disabled:cursor-default disabled:opacity-60"
-                      style={{
-                        "border-color": "var(--warn)",
-                        color: "var(--warn)",
-                        "background-color": "var(--surface-subtle)",
-                      }}
-                    >
-                      {props.setupBusy ? "Working…" : "Replace hook"}
-                    </button>
-                  </Show>
+                    </Show>
+                  </div>
                 </Show>
-              </div>
 
-              <Show when={props.setupStatus?.launch_at_login_supported}>
-                <div class="flex items-center justify-between gap-2 text-xs">
-                  <span style={{ color: "var(--muted)" }}>Launch at login</span>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-label="Launch at login"
-                    aria-checked={props.setupStatus?.launch_at_login ?? false}
-                    disabled={props.setupBusy || !props.onToggleLaunchAtLogin}
-                    onClick={() => props.onToggleLaunchAtLogin?.()}
-                    class="pace-switch shrink-0 cursor-pointer disabled:cursor-default disabled:opacity-60"
-                  >
-                    <span class="pace-switch-thumb" aria-hidden="true" />
-                  </button>
-                </div>
-              </Show>
-
-              <Show
-                when={
-                  props.onSetMenuBarDisplay && props.uiAppearance?.tray_title_supported
-                    ? props.uiAppearance
-                    : null
-                }
-              >
-                {(appearance) => (
+                <Show when={props.onCheckUpdates}>
                   <div class="flex items-center justify-between gap-2 text-xs">
-                    <span style={{ color: "var(--muted)" }}>Menu bar</span>
-                    <div role="radiogroup" aria-label="Menu bar display" class="pace-segmented">
-                      <For each={MENU_BAR_OPTIONS}>
-                        {(option, index) => {
-                          const checked = () => appearance().menu_bar_display === option.value;
-                          const rovingTabIndex = () => {
-                            const selectedIdx = MENU_BAR_OPTIONS.findIndex(
-                              (o) => o.value === appearance().menu_bar_display,
-                            );
-                            const activeIdx = selectedIdx >= 0 ? selectedIdx : 0;
-                            return index() === activeIdx ? 0 : -1;
-                          };
-                          return (
-                            <button
-                              type="button"
-                              role="radio"
-                              aria-checked={checked()}
-                              tabIndex={rovingTabIndex()}
-                              onClick={() => props.onSetMenuBarDisplay?.(option.value)}
-                              onKeyDown={(event) => {
-                                handleRadioGroupKeyDown(event, MENU_BAR_OPTIONS, index(), (next) =>
-                                  props.onSetMenuBarDisplay?.(next),
-                                );
-                              }}
-                              class="pace-seg-btn min-h-5 cursor-pointer"
-                            >
-                              {option.label}
-                            </button>
-                          );
-                        }}
-                      </For>
+                    <div class="min-w-0">
+                      <span style={{ color: "var(--muted)" }}>Updates</span>
+                      <Show when={props.updateCheckMessage}>
+                        {(msg) => (
+                          <p
+                            aria-hidden="true"
+                            title={msg()}
+                            class="truncate text-[10px]"
+                            style={{ color: "var(--muted)" }}
+                          >
+                            {msg()}
+                          </p>
+                        )}
+                      </Show>
                     </div>
-                  </div>
-                )}
-              </Show>
-
-              <Show when={props.onSetPlatformTheme ? props.uiAppearance : null}>
-                {(appearance) => (
-                  <div class="flex items-center justify-between gap-2 text-xs">
-                    <span style={{ color: "var(--muted)" }}>Appearance</span>
-                    <div role="radiogroup" aria-label="OS appearance theme" class="pace-segmented">
-                      <For each={THEME_OPTIONS}>
-                        {(option, index) => {
-                          const checked = () => appearance().theme_override === option.value;
-                          const rovingTabIndex = () => {
-                            const selectedIdx = THEME_OPTIONS.findIndex(
-                              (o) => o.value === appearance().theme_override,
-                            );
-                            const activeIdx = selectedIdx >= 0 ? selectedIdx : 0;
-                            return index() === activeIdx ? 0 : -1;
-                          };
-                          return (
-                            <button
-                              type="button"
-                              role="radio"
-                              aria-checked={checked()}
-                              tabIndex={rovingTabIndex()}
-                              onClick={() => props.onSetPlatformTheme?.(option.value)}
-                              onKeyDown={(event) => {
-                                handleRadioGroupKeyDown(event, THEME_OPTIONS, index(), (next) =>
-                                  props.onSetPlatformTheme?.(next),
-                                );
-                              }}
-                              class="pace-seg-btn min-h-5 cursor-pointer"
-                            >
-                              {option.label}
-                            </button>
-                          );
-                        }}
-                      </For>
-                    </div>
-                  </div>
-                )}
-              </Show>
-
-              <Show when={props.onSetTrayFocus ? props.uiAppearance : null}>
-                {(appearance) => (
-                  <div class="flex flex-col gap-1 text-xs">
-                    <span style={{ color: "var(--muted)" }}>Tray focus</span>
-                    <div
-                      role="radiogroup"
-                      aria-label="Tray icon focus"
-                      class="pace-segmented w-full flex-wrap"
-                    >
-                      <For each={TRAY_FOCUS_OPTIONS}>
-                        {(option, index) => {
-                          const checked = () => appearance().tray_focus === option.value;
-                          const rovingTabIndex = () => {
-                            const selectedIdx = TRAY_FOCUS_OPTIONS.findIndex(
-                              (o) => o.value === appearance().tray_focus,
-                            );
-                            const activeIdx = selectedIdx >= 0 ? selectedIdx : 0;
-                            return index() === activeIdx ? 0 : -1;
-                          };
-                          return (
-                            <button
-                              type="button"
-                              role="radio"
-                              aria-checked={checked()}
-                              tabIndex={rovingTabIndex()}
-                              onClick={() => props.onSetTrayFocus?.(option.value)}
-                              onKeyDown={(event) => {
-                                handleRadioGroupKeyDown(
-                                  event,
-                                  TRAY_FOCUS_OPTIONS,
-                                  index(),
-                                  (next) => props.onSetTrayFocus?.(next),
-                                );
-                              }}
-                              class="pace-seg-btn min-h-5 cursor-pointer"
-                            >
-                              {option.label}
-                            </button>
-                          );
-                        }}
-                      </For>
-                    </div>
-                  </div>
-                )}
-              </Show>
-
-              <Show when={cliLink()?.kind !== undefined && cliLink()?.kind !== "not_applicable"}>
-                <div class="flex items-center justify-between gap-2 text-xs">
-                  <div class="min-w-0">
-                    <span style={{ color: "var(--muted)" }}>pace CLI</span>
-                    <p class="truncate font-mono text-[10px]" style={{ color: "var(--muted)" }}>
-                      {(() => {
-                        const link = cliLink();
-                        if (link?.kind === "installed") {
-                          return link.path;
-                        }
-                        if (link?.kind === "installable") {
-                          return link.target_path;
-                        }
-                        return "";
-                      })()}
-                    </p>
-                  </div>
-                  <Show
-                    when={cliLink()?.kind === "installable"}
-                    fallback={
-                      <span class="shrink-0 text-[11px]" style={{ color: "var(--muted)" }}>
-                        Installed
-                      </span>
-                    }
-                  >
                     <button
                       type="button"
-                      disabled={props.setupBusy || !props.onInstallCli}
-                      onClick={() => props.onInstallCli?.()}
+                      disabled={props.checkingUpdates}
+                      onClick={() => props.onCheckUpdates?.()}
                       class="min-h-6 shrink-0 cursor-pointer rounded border px-2 py-0.5 text-[11px] font-medium disabled:cursor-default disabled:opacity-60"
                       style={{
                         "border-color": "var(--rule)",
@@ -773,85 +1010,27 @@ export function InspectorView(props: InspectorViewProps) {
                         "background-color": "var(--surface-subtle)",
                       }}
                     >
-                      {props.setupBusy ? "Working…" : "Install pace CLI"}
+                      {props.checkingUpdates ? "Checking…" : "Check now"}
                     </button>
-                  </Show>
-                </div>
-              </Show>
-            </div>
-
-            <Show when={props.setupMessage}>
-              {(msg) => (
-                <p
-                  role="status"
-                  aria-live="polite"
-                  class="text-[11px] break-words [overflow-wrap:anywhere]"
-                  style={{ color: "var(--ink)" }}
-                >
-                  {msg()}
-                </p>
-              )}
-            </Show>
-          </section>
-        </Show>
-
-        <Show when={diagnosticProviders().length > 0}>
-          <details
-            class="rounded-lg border px-2.5 py-2 text-[11px]"
-            style={{
-              "border-color": "var(--rule)",
-              "background-color": "var(--surface-subtle)",
-              color: "var(--muted)",
-            }}
-          >
-            <summary class="cursor-pointer font-medium select-none" style={{ color: "var(--ink)" }}>
-              CLI paths &amp; diagnostics
-            </summary>
-            <div class="mt-2 flex flex-col gap-2">
-              <For each={diagnosticProviders()}>
-                {(provider) => (
-                  <div class="flex flex-col gap-0.5">
-                    <div class="flex items-baseline justify-between gap-2">
-                      <span class="font-medium" style={{ color: "var(--ink)" }}>
-                        {provider.display_name}
-                      </span>
-                      <Show when={pathOrOriginLabel(provider)}>
-                        {(origin) => (
-                          <span
-                            title={origin()}
-                            class="max-w-[180px] truncate font-mono text-[10px]"
-                          >
-                            {origin()}
-                          </span>
-                        )}
-                      </Show>
-                    </div>
-                    {provider.state.status === "unconfigured" && (
-                      <p class="text-[11px] leading-snug break-words [overflow-wrap:anywhere]">
-                        <For each={provider.state.hint.split(/(`[^`]+`)/g)}>
-                          {(part) =>
-                            part.startsWith("`") && part.endsWith("`") && part.length > 2 ? (
-                              <code
-                                class="rounded px-1 py-0.5 font-mono text-[10px]"
-                                style={{
-                                  "background-color": "var(--surface-subtle)",
-                                  color: "var(--ink)",
-                                }}
-                              >
-                                {part.slice(1, -1)}
-                              </code>
-                            ) : (
-                              part
-                            )
-                          }
-                        </For>
-                      </p>
-                    )}
                   </div>
+                </Show>
+              </div>
+
+              <Show when={props.setupMessage}>
+                {(msg) => (
+                  <p
+                    role="status"
+                    aria-live="polite"
+                    aria-label="Setup status"
+                    class="text-[11px] break-words [overflow-wrap:anywhere]"
+                    style={{ color: "var(--ink)" }}
+                  >
+                    {msg()}
+                  </p>
                 )}
-              </For>
-            </div>
-          </details>
+              </Show>
+            </section>
+          </div>
         </Show>
       </div>
 

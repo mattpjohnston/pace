@@ -100,7 +100,7 @@ fn parse_grok_usage(
                 None,
                 None,
             )],
-            sparkline: vec![used.percent_rounded()],
+            sparkline: Vec::new(),
             top_attribution: None,
         },
     })

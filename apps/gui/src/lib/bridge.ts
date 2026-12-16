@@ -238,6 +238,13 @@ export const PREVIEW_SETUP_STATUS: SetupStatus = {
       syncing: false,
       state: { kind: "disconnected" },
     },
+    {
+      provider: "open_code_go",
+      display_name: "OpenCode Go",
+      site_label: "opencode.ai",
+      syncing: false,
+      state: { kind: "disconnected" },
+    },
   ],
 };
 
@@ -269,6 +276,13 @@ export async function fetchUpdateNotice(): Promise<UpdateNotice | null> {
   return null;
 }
 
+export async function checkForUpdatesNow(): Promise<string> {
+  if (isTauriRuntime()) {
+    return invoke<string>("check_for_updates_now");
+  }
+  return "Up to date";
+}
+
 export async function fetchUpdateInstallState(): Promise<UpdateInstallState> {
   if (isTauriRuntime()) {
     return invoke<UpdateInstallState>("get_update_install_state");
@@ -297,9 +311,9 @@ export async function setLaunchAtLogin(enabled: boolean): Promise<SetupActionRes
   throw new Error("Launch at login requires the pace desktop runtime");
 }
 
-export async function connectClaudeCode(force = false): Promise<SetupActionResult> {
+export async function connectClaudeCode(force = false, chain = false): Promise<SetupActionResult> {
   if (isTauriRuntime()) {
-    return invoke<SetupActionResult>("connect_claude_code", { force });
+    return invoke<SetupActionResult>("connect_claude_code", { force, chain });
   }
   throw new Error("Claude Code setup requires the pace desktop runtime");
 }

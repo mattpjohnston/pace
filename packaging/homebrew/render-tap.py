@@ -167,6 +167,8 @@ def render_cask_ruby(version: str, tag: str, checksums: dict[str, str]) -> str:
   app "pace.app"
   binary "#{{appdir}}/pace.app/Contents/MacOS/pace"
 
+  uninstall quit: "dev.mattpjohnston.pace"
+
   caveats <<~EOS
     macOS builds are currently unsigned. Before the first launch, clear Gatekeeper quarantine:
       xattr -cr #{{appdir}}/pace.app

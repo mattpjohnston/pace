@@ -117,6 +117,17 @@ pub struct SetupActionResult {
     pub status: SetupStatus,
 }
 
+/// Mode controlling how `pace` installs its `statusLine` hook into `~/.claude/settings.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaudeHookInstallMode {
+    /// Fail with [`ClaudeSetupOutcome::Conflict`] if another `statusLine` command exists.
+    Safe,
+    /// Preserve an existing `statusLine` command by wrapping it with `pace hook claude-statusline --chain`.
+    Chain,
+    /// Replace any existing `statusLine` command with `pace hook claude-statusline`.
+    Replace,
+}
+
 /// Pure outcome of merging `pace` into Claude Code's `settings.json` content.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClaudeSetupOutcome {
@@ -188,25 +199,218 @@ fn parse_unwrapped_pace_executable(raw: &str) -> Option<&str> {
     Some(trimmed)
 }
 
-/// Returns `true` if `cmd` matches `expected_cmd` or invokes a `pace` binary with `hook claude-statusline`.
+/// Encodes a chained Claude `statusLine` command as lowercase hex (`[0-9a-f]`) so it passes
+/// verbatim through Git Bash, PowerShell, and `cmd.exe` without outer-shell quoting conflicts.
+#[must_use]
+pub fn encode_chain_hex(raw: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(raw.len().saturating_mul(2));
+    for byte in raw.as_bytes() {
+        out.push(HEX[usize::from(byte >> 4)] as char);
+        out.push(HEX[usize::from(byte & 0x0f)] as char);
+    }
+    out
+}
+
+const fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Decodes and validates a `--chain-hex` payload produced by [`encode_chain_hex`].
+///
+/// # Errors
+///
+/// Returns an error if `hex` is empty, has odd length, contains non-hex characters,
+/// is not valid UTF-8, trims to empty, or contains unsupported control characters.
+pub fn decode_chain_hex(hex: &str) -> Result<String, String> {
+    let bytes = hex.as_bytes();
+    let (pairs, remainder) = bytes.as_chunks::<2>();
+    if pairs.is_empty() || !remainder.is_empty() {
+        return Err("invalid `--chain-hex` payload: expected non-empty even-length hex".to_owned());
+    }
+    let mut decoded = Vec::with_capacity(pairs.len());
+    for pair in pairs {
+        let (Some(hi), Some(lo)) = (hex_nibble(pair[0]), hex_nibble(pair[1])) else {
+            return Err("invalid `--chain-hex` payload: non-hex byte".to_owned());
+        };
+        decoded.push((hi << 4) | lo);
+    }
+    let cmd = String::from_utf8(decoded)
+        .map_err(|_| "invalid `--chain-hex` payload: not valid UTF-8".to_owned())?;
+    if cmd.trim().is_empty() || cmd.contains(['\n', '\r', '\0']) {
+        return Err(
+            "invalid `--chain-hex` payload: empty or contains control characters".to_owned(),
+        );
+    }
+    Ok(cmd)
+}
+
+fn parse_single_quoted_unix_arg(raw: &str) -> Option<String> {
+    let mut rest = raw.strip_prefix('\'')?;
+    let mut out = String::new();
+    while let Some(pos) = rest.find('\'') {
+        out.push_str(rest.get(..pos)?);
+        let after = rest.get(pos + 1..).unwrap_or("");
+        if after.is_empty() {
+            return Some(out);
+        }
+        let next = after.strip_prefix(r"\''")?;
+        out.push('\'');
+        rest = next;
+    }
+    None
+}
+
+fn parse_double_quoted_arg(raw: &str) -> Option<String> {
+    let inner = raw.strip_prefix('"')?.strip_suffix('"')?;
+    let mut out = String::new();
+    let mut escaped = false;
+    for ch in inner.chars() {
+        if escaped {
+            out.push(ch);
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if matches!(ch, '"' | '$' | '`') {
+            return None;
+        }
+        out.push(ch);
+    }
+    (!escaped).then_some(out)
+}
+
+fn is_valid_chain_arg(raw: &str, allow_leading_dash: bool) -> bool {
+    if raw.is_empty() || raw.contains(['\n', '\r', '\0']) {
+        return false;
+    }
+    let decoded = if raw.starts_with('\'') {
+        let Some(val) = parse_single_quoted_unix_arg(raw) else {
+            return false;
+        };
+        val
+    } else if raw.starts_with('"') {
+        let Some(val) = parse_double_quoted_arg(raw) else {
+            return false;
+        };
+        val
+    } else {
+        if raw.starts_with('#')
+            || raw.chars().any(|c| {
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        ';' | '&'
+                            | '|'
+                            | '$'
+                            | '`'
+                            | '('
+                            | ')'
+                            | '<'
+                            | '>'
+                            | '\''
+                            | '"'
+                            | '\\'
+                            | '*'
+                            | '?'
+                            | '['
+                            | ']'
+                    )
+            })
+        {
+            return false;
+        }
+        raw.to_owned()
+    };
+    !decoded.trim().is_empty() && (allow_leading_dash || !decoded.starts_with('-'))
+}
+
+/// Builds a shell-safe `pace hook claude-statusline --chain` command string.
+///
+/// On Windows, encodes the wrapped command via `--chain-hex` so it passes verbatim through
+/// Git Bash, PowerShell, and `cmd.exe` without shell-specific quote corruption.
+///
+/// # Errors
+///
+/// Returns an error if `existing_cmd` is empty or contains control characters (`\n`, `\r`, `\0`).
+pub fn build_chained_claude_statusline_command(
+    pace_cmd: &str,
+    existing_cmd: &str,
+    target_os: &str,
+) -> Result<String, String> {
+    let existing = existing_cmd.trim();
+    if existing.is_empty() {
+        return Err("existing Claude statusLine command is empty".to_owned());
+    }
+    if existing.contains(['\n', '\r', '\0']) {
+        return Err(
+            "existing Claude statusLine command contains unsupported control characters".to_owned(),
+        );
+    }
+    if target_os == "windows" {
+        return Ok(format!(
+            "{} --chain-hex {}",
+            pace_cmd.trim(),
+            encode_chain_hex(existing)
+        ));
+    }
+    let quoted = format!("'{}'", existing.replace('\'', "'\\''"));
+    if existing.starts_with('-') {
+        Ok(format!("{} --chain={quoted}", pace_cmd.trim()))
+    } else {
+        Ok(format!("{} --chain {quoted}", pace_cmd.trim()))
+    }
+}
+
+/// Returns `true` if `cmd` matches `expected_cmd` or invokes a `pace` binary with `hook claude-statusline` (optionally `--chain` / `--chain-hex`).
 #[must_use]
 pub fn is_pace_statusline_command(cmd: &str, expected_cmd: &str) -> bool {
+    if cmd.contains(['\n', '\r', '\0']) {
+        return false;
+    }
     let trimmed = cmd.trim();
     if trimmed == expected_cmd.trim() {
         return true;
     }
-    let Some(exe_part) = trimmed.strip_suffix(CLAUDE_HOOK_SUFFIX) else {
+    let Some((exe_part, tail)) = trimmed.split_once(CLAUDE_HOOK_SUFFIX) else {
         return false;
     };
     let Some(exe) = parse_unwrapped_pace_executable(exe_part) else {
         return false;
     };
-    Path::new(exe)
+    let is_pace_bin = Path::new(exe)
         .file_name()
         .and_then(OsStr::to_str)
         .is_some_and(|name| {
             name.eq_ignore_ascii_case("pace") || name.eq_ignore_ascii_case("pace.exe")
-        })
+        });
+    if !is_pace_bin {
+        return false;
+    }
+    if tail.is_empty() {
+        return true;
+    }
+    if let Some(arg) = tail.strip_prefix(" --chain ") {
+        return is_valid_chain_arg(arg.trim_start_matches([' ', '\t']), false);
+    }
+    if let Some(arg) = tail.strip_prefix(" --chain=") {
+        return is_valid_chain_arg(arg, true);
+    }
+    if let Some(hex) = tail.strip_prefix(" --chain-hex ") {
+        return decode_chain_hex(hex.trim_start_matches([' ', '\t'])).is_ok();
+    }
+    if let Some(hex) = tail.strip_prefix(" --chain-hex=") {
+        return decode_chain_hex(hex).is_ok();
+    }
+    false
 }
 
 fn extract_existing_statusline_command(val: &Value) -> String {
@@ -278,6 +482,98 @@ pub fn inspect_claude_statusline_at(home_dir: &Path) -> ClaudeHookStatus {
     }
 }
 
+/// Safely merges `pace` into Claude Code's `settings.json` content with explicit conflict handling.
+///
+/// Preserves all existing keys. In [`ClaudeHookInstallMode::Chain`] mode, preserves an existing
+/// `statusLine` command (and extra fields like `refreshInterval`) by wrapping it with `--chain`.
+///
+/// # Errors
+///
+/// Returns an error string if `existing_json` is invalid JSON, not a JSON object,
+/// cannot be safely chained, or serialization fails.
+pub fn merge_claude_statusline_settings_with_mode(
+    existing_json: Option<&str>,
+    pace_cmd: &str,
+    mode: ClaudeHookInstallMode,
+    target_os: &str,
+) -> Result<ClaudeSetupOutcome, String> {
+    let mut root = match existing_json.map(str::trim).filter(|s| !s.is_empty()) {
+        None => serde_json::Map::new(),
+        Some(raw) => {
+            let parsed: Value = serde_json::from_str(raw)
+                .map_err(|err| format!("invalid Claude settings JSON: {err}"))?;
+            match parsed {
+                Value::Object(map) => map,
+                _ => return Err("Claude settings JSON root must be a JSON object".to_owned()),
+            }
+        }
+    };
+
+    let mut next_sl = serde_json::Map::new();
+    let mut final_cmd = pace_cmd.to_owned();
+
+    if let Some(existing_sl) = root.get("statusLine") {
+        let exact_match = existing_sl.get("type").and_then(Value::as_str) == Some("command")
+            && existing_sl
+                .get("command")
+                .and_then(Value::as_str)
+                .is_some_and(|cmd| {
+                    !cmd.contains(['\n', '\r', '\0']) && cmd.trim() == pace_cmd.trim()
+                });
+        if exact_match {
+            return Ok(ClaudeSetupOutcome::AlreadyConfigured);
+        }
+        match mode {
+            ClaudeHookInstallMode::Safe => {
+                if is_pace_statusline(existing_sl, pace_cmd) {
+                    return Ok(ClaudeSetupOutcome::AlreadyConfigured);
+                }
+                return Ok(ClaudeSetupOutcome::Conflict {
+                    existing_command: extract_existing_statusline_command(existing_sl),
+                });
+            }
+            ClaudeHookInstallMode::Chain => {
+                if is_pace_statusline(existing_sl, pace_cmd) {
+                    return Ok(ClaudeSetupOutcome::AlreadyConfigured);
+                }
+                let Some(existing_obj) = existing_sl.as_object() else {
+                    return Err(
+                        "existing statusLine entry is not a command object; use Replace to overwrite"
+                            .to_owned(),
+                    );
+                };
+                if existing_obj.get("type").and_then(Value::as_str) != Some("command") {
+                    return Err(
+                        "existing statusLine entry is not type `command`; use Replace to overwrite"
+                            .to_owned(),
+                    );
+                }
+                let Some(existing_cmd) = existing_obj.get("command").and_then(Value::as_str) else {
+                    return Err(
+                        "existing statusLine entry missing `command` string; use Replace to overwrite"
+                            .to_owned(),
+                    );
+                };
+                final_cmd =
+                    build_chained_claude_statusline_command(pace_cmd, existing_cmd, target_os)?;
+                next_sl.clone_from(existing_obj);
+            }
+            ClaudeHookInstallMode::Replace => {}
+        }
+    }
+
+    next_sl.insert("type".to_owned(), Value::String("command".to_owned()));
+    next_sl.insert("command".to_owned(), Value::String(final_cmd));
+    root.insert("statusLine".to_owned(), Value::Object(next_sl));
+
+    let mut encoded = serde_json::to_string_pretty(&Value::Object(root))
+        .map_err(|err| format!("failed to serialize settings JSON: {err}"))?;
+    encoded.push('\n');
+    Ok(ClaudeSetupOutcome::Updated {
+        settings_json: encoded,
+    })
+}
+
 /// Safely merges `pace` into Claude Code's `settings.json` content.
 ///
 /// Preserves all existing keys. Returns [`ClaudeSetupOutcome::Conflict`] if an existing
@@ -292,63 +588,24 @@ pub fn merge_claude_statusline_settings(
     pace_cmd: &str,
     force: bool,
 ) -> Result<ClaudeSetupOutcome, String> {
-    let mut root = match existing_json.map(str::trim).filter(|s| !s.is_empty()) {
-        None => serde_json::Map::new(),
-        Some(raw) => {
-            let parsed: Value = serde_json::from_str(raw)
-                .map_err(|err| format!("invalid Claude settings JSON: {err}"))?;
-            match parsed {
-                Value::Object(map) => map,
-                _ => return Err("Claude settings JSON root must be a JSON object".to_owned()),
-            }
-        }
+    let mode = if force {
+        ClaudeHookInstallMode::Replace
+    } else {
+        ClaudeHookInstallMode::Safe
     };
-
-    if let Some(existing_sl) = root.get("statusLine") {
-        let exact_match = existing_sl.get("type").and_then(Value::as_str) == Some("command")
-            && existing_sl
-                .get("command")
-                .and_then(Value::as_str)
-                .is_some_and(|cmd| cmd.trim() == pace_cmd.trim());
-        if exact_match {
-            return Ok(ClaudeSetupOutcome::AlreadyConfigured);
-        }
-        if !force {
-            if is_pace_statusline(existing_sl, pace_cmd) {
-                return Ok(ClaudeSetupOutcome::AlreadyConfigured);
-            }
-            return Ok(ClaudeSetupOutcome::Conflict {
-                existing_command: extract_existing_statusline_command(existing_sl),
-            });
-        }
-    }
-
-    root.insert(
-        "statusLine".to_owned(),
-        serde_json::json!({
-            "type": "command",
-            "command": pace_cmd,
-        }),
-    );
-
-    let mut encoded = serde_json::to_string_pretty(&Value::Object(root))
-        .map_err(|err| format!("failed to serialize settings JSON: {err}"))?;
-    encoded.push('\n');
-    Ok(ClaudeSetupOutcome::Updated {
-        settings_json: encoded,
-    })
+    merge_claude_statusline_settings_with_mode(existing_json, pace_cmd, mode, std::env::consts::OS)
 }
 
-/// Atomically installs `pace`'s `statusLine` hook into `<home_dir>/.claude/settings.json`.
+/// Atomically installs `pace`'s `statusLine` hook into `<home_dir>/.claude/settings.json` with explicit conflict mode.
 ///
 /// # Errors
 ///
 /// Returns an error string if reading, parsing, creating `~/.claude`, or atomically persisting
 /// `settings.json` fails.
-pub fn configure_claude_statusline_at(
+pub fn configure_claude_statusline_with_mode(
     home_dir: &Path,
     pace_cmd: &str,
-    force: bool,
+    mode: ClaudeHookInstallMode,
 ) -> Result<ClaudeHookInstallResult, String> {
     let claude_dir = home_dir.join(".claude");
     let target = claude_dir.join("settings.json");
@@ -359,7 +616,12 @@ pub fn configure_claude_statusline_at(
         Err(err) => return Err(format!("failed to read `{}`: {err}", target.display())),
     };
 
-    match merge_claude_statusline_settings(existing.as_deref(), pace_cmd, force)? {
+    match merge_claude_statusline_settings_with_mode(
+        existing.as_deref(),
+        pace_cmd,
+        mode,
+        std::env::consts::OS,
+    )? {
         ClaudeSetupOutcome::AlreadyConfigured => {
             Ok(ClaudeHookInstallResult::AlreadyConfigured { path: target })
         }
@@ -399,6 +661,25 @@ pub fn configure_claude_statusline_at(
             Ok(ClaudeHookInstallResult::Updated { path: target })
         }
     }
+}
+
+/// Atomically installs `pace`'s `statusLine` hook into `<home_dir>/.claude/settings.json`.
+///
+/// # Errors
+///
+/// Returns an error string if reading, parsing, creating `~/.claude`, or atomically persisting
+/// `settings.json` fails.
+pub fn configure_claude_statusline_at(
+    home_dir: &Path,
+    pace_cmd: &str,
+    force: bool,
+) -> Result<ClaudeHookInstallResult, String> {
+    let mode = if force {
+        ClaudeHookInstallMode::Replace
+    } else {
+        ClaudeHookInstallMode::Safe
+    };
+    configure_claude_statusline_with_mode(home_dir, pace_cmd, mode)
 }
 
 fn find_bin_in_path(bin_name: &str, path_var: Option<&OsStr>) -> Option<PathBuf> {
@@ -1135,6 +1416,113 @@ mod tests {
             assert!(!is_dir_in_path(&target_dir, Some(path_dir.as_os_str())));
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn chain_mode_wraps_existing_statusline_preserves_extra_fields_and_is_idempotent()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let existing = r#"{
+  "theme": "dark",
+  "statusLine": {
+    "type": "command",
+    "command": "~/.claude/statusline.py",
+    "refreshInterval": 60
+  }
+}"#;
+        let outcome = merge_claude_statusline_settings_with_mode(
+            Some(existing),
+            CLAUDE_STATUSLINE_COMMAND,
+            ClaudeHookInstallMode::Chain,
+            "macos",
+        )?;
+        let ClaudeSetupOutcome::Updated { settings_json } = outcome else {
+            return Err("expected Updated outcome for chain mode".into());
+        };
+        let parsed: serde_json::Value = serde_json::from_str(&settings_json)?;
+        assert_eq!(parsed["theme"], "dark");
+        assert_eq!(parsed["statusLine"]["refreshInterval"], 60);
+        assert_eq!(
+            parsed["statusLine"]["command"],
+            "pace hook claude-statusline --chain '~/.claude/statusline.py'"
+        );
+        assert_eq!(
+            inspect_claude_statusline_settings(Some(&settings_json), CLAUDE_STATUSLINE_COMMAND),
+            ClaudeHookStatus::Configured
+        );
+        assert_eq!(
+            merge_claude_statusline_settings_with_mode(
+                Some(&settings_json),
+                CLAUDE_STATUSLINE_COMMAND,
+                ClaudeHookInstallMode::Chain,
+                "macos",
+            )?,
+            ClaudeSetupOutcome::AlreadyConfigured
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn statusline_hook_validation_rejects_shell_edge_cases_and_allows_crlf_replace()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Compound shell injection, globs, comments, and invalid CLI args must be rejected.
+        for bad in [
+            "pace hook claude-statusline --chain '~/.claude/statusline.py' && evil",
+            "pace hook claude-statusline --chain --verbose",
+            "pace hook claude-statusline --chain #comment",
+            "pace hook claude-statusline --chain 'cat' #comment",
+            "pace hook claude-statusline --chain \\",
+            "pace hook claude-statusline --chain \ntrue",
+            "pace hook claude-statusline --chain-hex \n636174",
+            "pace hook claude-statusline --chain Cargo.*",
+            "pace hook claude-statusline --chain file?.sh",
+            "pace hook claude-statusline --chain [ab]",
+            "pace hook claude-statusline --chain ''",
+            "pace hook claude-statusline --chain '   '",
+            "pace hook claude-statusline --chain-hex zzzz",
+        ] {
+            assert!(
+                !is_pace_statusline_command(bad, CLAUDE_STATUSLINE_COMMAND),
+                "expected rejection for `{bad}`"
+            );
+        }
+
+        // A command with trailing CRLF is detected as Conflict and cleanly fixed by Replace.
+        let crlf_settings =
+            r#"{"statusLine":{"type":"command","command":"pace hook claude-statusline\r\n"}}"#;
+        assert!(matches!(
+            inspect_claude_statusline_settings(Some(crlf_settings), CLAUDE_STATUSLINE_COMMAND),
+            ClaudeHookStatus::Conflict { .. }
+        ));
+        let fixed = merge_claude_statusline_settings_with_mode(
+            Some(crlf_settings),
+            CLAUDE_STATUSLINE_COMMAND,
+            ClaudeHookInstallMode::Replace,
+            "macos",
+        )?;
+        assert!(matches!(fixed, ClaudeSetupOutcome::Updated { .. }));
+
+        // Working `--chain=<arg>` and Windows `--chain-hex` forms must be recognized idempotently.
+        assert!(is_pace_statusline_command(
+            "pace hook claude-statusline --chain=cat",
+            CLAUDE_STATUSLINE_COMMAND
+        ));
+        assert!(is_pace_statusline_command(
+            "pace hook claude-statusline --chain='other --flag'",
+            CLAUDE_STATUSLINE_COMMAND
+        ));
+        let win_cmd = r#"powershell -NoProfile -ExecutionPolicy Bypass -File "C:\Users\Matt Smith\.claude\statusline.ps1" && echo "$env:USERPROFILE""#;
+        let win_wrapped =
+            build_chained_claude_statusline_command(CLAUDE_STATUSLINE_COMMAND, win_cmd, "windows")?;
+        assert!(win_wrapped.starts_with("pace hook claude-statusline --chain-hex "));
+        assert!(is_pace_statusline_command(
+            &win_wrapped,
+            CLAUDE_STATUSLINE_COMMAND
+        ));
+        let hex_part = win_wrapped
+            .strip_prefix("pace hook claude-statusline --chain-hex ")
+            .ok_or("missing --chain-hex prefix")?;
+        assert_eq!(decode_chain_hex(hex_part)?, win_cmd);
         Ok(())
     }
 }

@@ -15,6 +15,7 @@ import {
   type UiAppearance,
   type UpdateInstallState,
   type UpdateNotice,
+  checkForUpdatesNow,
   connectClaudeCode,
   connectWebProvider,
   consumePendingOpenSetup,
@@ -44,7 +45,7 @@ import {
   subscribeUpdateNotice,
 } from "./lib/bridge";
 import { formatDurationOpt, formatFreshness } from "./lib/format";
-import { InspectorView } from "./components/InspectorView";
+import { type InspectorTab, InspectorView } from "./components/InspectorView";
 import { PopoverView } from "./components/PopoverView";
 
 type ViewMode = "popover" | "inspector";
@@ -82,11 +83,14 @@ function webConnectorStateChanged(
 
 export function App() {
   const [mode, setMode] = createSignal<ViewMode>("popover");
+  const [inspectorTab, setInspectorTab] = createSignal<InspectorTab>("details");
   const [store, setStore] = createStore<{ snapshot: DashboardSnapshot | null }>({
     snapshot: null,
   });
   const [errorMsg, setErrorMsg] = createSignal<string | null>(null);
   const [updateNotice, setUpdateNotice] = createSignal<UpdateNotice | null>(null);
+  const [checkingUpdates, setCheckingUpdates] = createSignal(false);
+  const [updateCheckMessage, setUpdateCheckMessage] = createSignal<string | null>(null);
   const [updateInstallState, setUpdateInstallState] = createSignal<UpdateInstallState>({
     installing: false,
     message: null,
@@ -104,6 +108,7 @@ export function App() {
   let setupRequestSeq = 0;
   let pendingSetupRefresh = false;
   let livePushGeneration = 0;
+  let updateNoticePushGen = 0;
   let maxAppearanceRevision = -1;
   let shellRef: HTMLDivElement | undefined;
   let resizeRaf: number | undefined;
@@ -148,11 +153,13 @@ export function App() {
     }
     void store.snapshot;
     void mode();
+    void inspectorTab();
     void setupStatus();
     void setupMessage();
     void errorMsg();
     void updateNotice();
     void updateInstallState();
+    void updateCheckMessage();
     void refreshing();
     scheduleResize();
   });
@@ -259,8 +266,40 @@ export function App() {
     void runSetupAction(() => setLaunchAtLogin(!current.launch_at_login));
   };
 
-  const handleConnectClaude = (force: boolean) => {
-    void runSetupAction(() => connectClaudeCode(force));
+  const handleConnectClaude = (force: boolean, chain = false) => {
+    void runSetupAction(() => connectClaudeCode(force, chain));
+  };
+
+  const handleCheckUpdates = () => {
+    if (checkingUpdates()) {
+      return;
+    }
+    setCheckingUpdates(true);
+    setUpdateCheckMessage(null);
+    void checkForUpdatesNow()
+      .then((msg) => {
+        if (!disposed) {
+          setUpdateCheckMessage(msg);
+          const seenGen = updateNoticePushGen;
+          void fetchUpdateNotice()
+            .then((notice) => {
+              if (!disposed && updateNoticePushGen === seenGen) {
+                setUpdateNotice(notice);
+              }
+            })
+            .catch(() => {});
+        }
+      })
+      .catch((err) => {
+        if (!disposed) {
+          setUpdateCheckMessage(err instanceof Error ? err.message : String(err));
+        }
+      })
+      .finally(() => {
+        if (!disposed) {
+          setCheckingUpdates(false);
+        }
+      });
   };
 
   const handleInstallCli = () => {
@@ -326,13 +365,7 @@ export function App() {
   onMount(() => {
     disposed = false;
     maxAppearanceRevision = -1;
-    void fetchUpdateNotice()
-      .then((notice) => {
-        if (!disposed) {
-          setUpdateNotice(notice);
-        }
-      })
-      .catch(() => {});
+    updateNoticePushGen = 0;
     void fetchUpdateInstallState()
       .then((state) => {
         if (!disposed) {
@@ -378,17 +411,33 @@ export function App() {
 
     void subscribeUpdateNotice((notice) => {
       if (!disposed) {
+        updateNoticePushGen += 1;
         setUpdateNotice(notice);
       }
     })
       .then((fn) => {
         if (disposed) {
           fn();
-        } else {
-          unlistenUpdate = fn;
+          return;
         }
+        unlistenUpdate = fn;
+        const seenGen = updateNoticePushGen;
+        return fetchUpdateNotice().then((notice) => {
+          if (!disposed && updateNoticePushGen === seenGen) {
+            setUpdateNotice(notice);
+          }
+        });
       })
-      .catch(() => {});
+      .catch(() => {
+        const seenGen = updateNoticePushGen;
+        void fetchUpdateNotice()
+          .then((notice) => {
+            if (!disposed && updateNoticePushGen === seenGen) {
+              setUpdateNotice(notice);
+            }
+          })
+          .catch(() => {});
+      });
 
     void subscribeUpdateInstallState((state) => {
       if (!disposed) {
@@ -407,6 +456,7 @@ export function App() {
     void subscribeOpenSetup(() => {
       if (disposed) return;
       void consumePendingOpenSetup();
+      setInspectorTab("settings");
       setMode("inspector");
       setFocusSetupNonce((n) => n + 1);
       void refreshSetup(true);
@@ -418,6 +468,7 @@ export function App() {
           unlistenOpenSetup = fn;
           void consumePendingOpenSetup().then((pending) => {
             if (!disposed && pending) {
+              setInspectorTab("settings");
               setMode("inspector");
               setFocusSetupNonce((n) => n + 1);
             }
@@ -487,13 +538,24 @@ export function App() {
     }, 15_000);
 
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "i" && !event.altKey && !event.ctrlKey && !event.metaKey) {
+      if (event.key === "," && (event.metaKey || event.ctrlKey) && !event.altKey) {
+        event.preventDefault();
+        setInspectorTab("settings");
+        setMode("inspector");
+        setFocusSetupNonce((n) => n + 1);
+      } else if (event.key.toLowerCase() === "r" && !event.altKey && !event.shiftKey) {
+        if (event.metaKey || event.ctrlKey) {
+          event.preventDefault();
+        }
+        void refresh(true, false);
+      } else if (event.key === "i" && !event.altKey && !event.ctrlKey && !event.metaKey) {
         event.preventDefault();
         setMode((m) => {
-          if (m === "inspector") {
+          if (m === "inspector" && inspectorTab() === "details") {
             setFocusSetupNonce(0);
             return "popover";
           }
+          setInspectorTab("details");
           return "inspector";
         });
       } else if (event.key === "Escape") {
@@ -503,8 +565,6 @@ export function App() {
         } else {
           void hidePopoverWindow();
         }
-      } else if (event.key === "r" && !event.altKey && !event.metaKey && !event.ctrlKey) {
-        void refresh(true, false);
       }
     };
 
@@ -626,6 +686,15 @@ export function App() {
         </div>
       </header>
 
+      <p
+        role="status"
+        aria-live="polite"
+        aria-atomic="true"
+        aria-label="Update check status"
+        class="sr-only"
+      >
+        {updateCheckMessage() ?? ""}
+      </p>
       <main class="mt-2 flex min-h-0 flex-1 flex-col">
         <Show when={errorMsg()}>
           {(err) => (
@@ -674,8 +743,16 @@ export function App() {
               fallback={
                 <InspectorView
                   snapshot={data()}
+                  activeTab={inspectorTab()}
+                  onChangeTab={(next) => {
+                    setFocusSetupNonce(0);
+                    setInspectorTab(next);
+                  }}
                   updateNotice={updateNotice()}
                   updateInstallState={updateInstallState()}
+                  checkingUpdates={checkingUpdates()}
+                  updateCheckMessage={updateCheckMessage()}
+                  onCheckUpdates={handleCheckUpdates}
                   setupStatus={setupStatus()}
                   setupBusy={setupBusy()}
                   setupMessage={setupMessage()}
@@ -708,8 +785,12 @@ export function App() {
                 onConnectClaude={handleConnectClaude}
                 onInstallCli={handleInstallCli}
                 onConnectWebProvider={handleConnectWebProvider}
-                onOpenInspector={() => setMode("inspector")}
+                onOpenInspector={() => {
+                  setInspectorTab("details");
+                  setMode("inspector");
+                }}
                 onOpenSetup={() => {
+                  setInspectorTab("settings");
                   setMode("inspector");
                   setFocusSetupNonce((n) => n + 1);
                 }}

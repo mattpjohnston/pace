@@ -246,12 +246,14 @@ fn cli_setup_claude_creates_preserves_idempotent_and_guards_conflicts() -> Resul
         .output()?;
     assert!(!conflict.status.success());
     let conflict_stderr = String::from_utf8(conflict.stderr)?;
+    assert!(conflict_stderr.contains("--chain"));
     assert!(conflict_stderr.contains("--force"));
     let still_custom: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&settings_path)?)?;
     assert_eq!(still_custom["statusLine"]["command"], "other-tool");
 
     // `--force` replaces statusLine while preserving unrelated keys.
+    std::fs::write(&settings_path, serde_json::to_string_pretty(&custom)?)?;
     let forced = Command::new(bin)
         .args(["setup", "--claude", "--force"])
         .env("HOME", tmp_home)
@@ -264,6 +266,185 @@ fn cli_setup_claude_creates_preserves_idempotent_and_guards_conflicts() -> Resul
         updated["statusLine"]["command"],
         "pace hook claude-statusline"
     );
+
+    Ok(())
+}
+
+#[test]
+fn cli_setup_claude_chain_wraps_and_forwards_hook_stdin() -> Result<(), Box<dyn Error>> {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let bin = env!("CARGO_BIN_EXE_pace");
+    let bin_dir = PathBuf::from(bin)
+        .parent()
+        .ok_or("missing pace binary parent")?
+        .to_path_buf();
+    let existing_path = std::env::var_os("PATH").unwrap_or_default();
+    let mut joined_dirs = vec![bin_dir];
+    joined_dirs.extend(std::env::split_paths(&existing_path));
+    let test_path = std::env::join_paths(joined_dirs)?;
+
+    let tmp_dir = tempfile::tempdir()?;
+    let tmp_home = tmp_dir.path();
+    let claude_dir = tmp_home.join(".claude");
+    std::fs::create_dir_all(&claude_dir)?;
+    let settings_path = claude_dir.join("settings.json");
+    let cache_dir = tmp_dir.path().join("chain-cache");
+    let hook_payload =
+        r#"{"rate_limits":{"five_hour":{"used_percentage":35,"resets_at":1893456000}}}"#;
+
+    #[cfg(unix)]
+    let orig_cmd = "cat | sed 's/35/chained-ok/'";
+    #[cfg(windows)]
+    let orig_cmd =
+        r#"$raw = [Console]::In.ReadToEnd(); Write-Output ($raw.Replace("35", "chained-ok"))"#;
+
+    let with_refresh = serde_json::json!({
+        "theme": "dark",
+        "statusLine": {
+            "type": "command",
+            "command": orig_cmd,
+            "refreshInterval": 60
+        }
+    });
+    std::fs::write(&settings_path, serde_json::to_string_pretty(&with_refresh)?)?;
+
+    let chained = Command::new(bin)
+        .args(["setup", "--claude", "--chain"])
+        .env("HOME", tmp_home)
+        .env("USERPROFILE", tmp_home)
+        .output()?;
+    assert!(
+        chained.status.success(),
+        "chain setup failed: {}",
+        String::from_utf8_lossy(&chained.stderr)
+    );
+    let chained_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&settings_path)?)?;
+    assert_eq!(chained_json["theme"], "dark");
+    assert_eq!(chained_json["statusLine"]["refreshInterval"], 60);
+    let chained_cmd = chained_json["statusLine"]["command"]
+        .as_str()
+        .ok_or("missing chained command")?;
+    assert!(chained_cmd.contains("hook claude-statusline --chain"));
+
+    // Execute the ACTUAL installed command string via the host shell (round-trip verification).
+    #[cfg(unix)]
+    let mut roundtrip = {
+        let mut c = Command::new("sh");
+        c.args(["-c", chained_cmd]);
+        c
+    };
+    #[cfg(windows)]
+    let mut roundtrip = {
+        let mut c = Command::new("powershell");
+        c.args(["-NoProfile", "-Command", chained_cmd]);
+        c.env("CLAUDE_CODE_USE_POWERSHELL_TOOL", "1");
+        c
+    };
+    let mut child = roundtrip
+        .env("PATH", &test_path)
+        .env("HOME", tmp_home)
+        .env("USERPROFILE", tmp_home)
+        .env("XDG_CACHE_HOME", &cache_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(hook_payload.as_bytes())?;
+    }
+    let out = child.wait_with_output()?;
+    assert!(
+        out.status.success(),
+        "installed chained command failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8(out.stdout)?.contains("chained-ok"));
+    let cached = std::fs::read_to_string(cache_dir.join("pace/claude-statusline.json"))?;
+    assert!(cached.contains("35"));
+
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_hook_claude_statusline_chain_preserves_failure_and_rejects_overflow()
+-> Result<(), Box<dyn Error>> {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let bin = env!("CARGO_BIN_EXE_pace");
+    let tmp_dir = tempfile::tempdir()?;
+    let cache_dir = tmp_dir.path().join("cache");
+
+    // 1. Failing chained command must preserve non-zero exit + stderr and NOT emit partial stdout.
+    let mut fail_child = Command::new(bin)
+        .args([
+            "hook",
+            "claude-statusline",
+            "--chain",
+            "printf 'partial'; printf 'boom\\n' >&2; exit 7",
+        ])
+        .env("HOME", tmp_dir.path())
+        .env("XDG_CACHE_HOME", &cache_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = fail_child.stdin.take() {
+        stdin.write_all(b"{}")?;
+    }
+    let fail_out = fail_child.wait_with_output()?;
+    assert_eq!(fail_out.status.code(), Some(7));
+    assert_eq!(
+        fail_out.stdout,
+        Vec::<u8>::new(),
+        "failed chained hook leaked stdout: {:?}",
+        String::from_utf8_lossy(&fail_out.stdout)
+    );
+    assert!(String::from_utf8_lossy(&fail_out.stderr).contains("boom"));
+
+    // 2. Oversized >64 KiB stdout must fail explicitly without emitting truncated output.
+    let mut big_out_child = Command::new(bin)
+        .args([
+            "hook",
+            "claude-statusline",
+            "--chain",
+            "head -c 70000 /dev/zero | tr '\\0' 'a'",
+        ])
+        .env("HOME", tmp_dir.path())
+        .env("XDG_CACHE_HOME", &cache_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = big_out_child.stdin.take() {
+        stdin.write_all(b"{}")?;
+    }
+    let big_out = big_out_child.wait_with_output()?;
+    assert!(!big_out.status.success());
+    assert_eq!(big_out.stdout, Vec::<u8>::new());
+    assert!(String::from_utf8_lossy(&big_out.stderr).contains("exceeded"));
+
+    // 3. Oversized >1 MiB stdin must fail explicitly without forwarding truncated JSON.
+    let mut big_in_child = Command::new(bin)
+        .args(["hook", "claude-statusline", "--chain", "cat"])
+        .env("HOME", tmp_dir.path())
+        .env("XDG_CACHE_HOME", &cache_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = big_in_child.stdin.take() {
+        let oversized = vec![b'x'; 1_048_577];
+        let _ = stdin.write_all(&oversized);
+    }
+    let big_in = big_in_child.wait_with_output()?;
+    assert!(!big_in.status.success());
+    assert_eq!(big_in.stdout, Vec::<u8>::new());
+    assert!(String::from_utf8_lossy(&big_in.stderr).contains("exceeded"));
 
     Ok(())
 }

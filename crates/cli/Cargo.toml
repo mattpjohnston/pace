@@ -27,3 +27,6 @@ tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
 insta = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+process-wrap = { version = "11.1", default-features = false, features = ["std", "job-object", "kill-on-drop"] }

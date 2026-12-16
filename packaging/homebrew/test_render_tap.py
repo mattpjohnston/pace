@@ -124,6 +124,7 @@ class RenderTapTests(unittest.TestCase):
         )
         self.assertNotIn("releases/download/v1.2.0/pace_#{version}", cask)
         self.assertNotIn("conflicts_with formula:", cask)
+        self.assertIn('uninstall quit: "dev.mattpjohnston.pace"', cask)
         self.assertIn('"~/.cache/pace"', cask)
         self.assertNotIn("~/Library/Caches/pace", cask)
 

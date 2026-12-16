@@ -329,13 +329,7 @@ pub fn snapshot_from_cache(
         })
     });
 
-    let sparkline: Vec<u8> = if entry.sparkline.is_empty() {
-        windows
-            .first()
-            .map_or_default(|w| vec![w.used.percent_rounded()])
-    } else {
-        entry.sparkline.iter().map(|&v| v.min(100)).collect()
-    };
+    let sparkline: Vec<u8> = entry.sparkline.iter().map(|&v| v.min(100)).collect();
 
     ProviderSnapshot {
         id,

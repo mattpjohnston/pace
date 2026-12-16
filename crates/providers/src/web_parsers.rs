@@ -321,13 +321,63 @@ fn parse_claude_payload(
     })
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum NumericOrString {
+    Number(f64),
+    String(String),
+}
+
+impl NumericOrString {
+    fn to_f64(&self) -> Option<f64> {
+        match self {
+            Self::Number(v) if v.is_finite() => Some(*v),
+            Self::Number(_) => None,
+            Self::String(s) => s.trim().parse::<f64>().ok().filter(|v| v.is_finite()),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenCodeRawWindow {
+    #[serde(default)]
+    percent: Option<f64>,
+    #[serde(default)]
+    used_percent: Option<f64>,
+    #[serde(default)]
+    used_micro_cents: Option<NumericOrString>,
+    #[serde(default)]
+    limit_micro_cents: Option<NumericOrString>,
+    #[serde(default)]
+    resets_at: Option<RawResetTime>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenCodeRawPayload {
+    #[serde(default)]
+    plan_label: Option<String>,
+    #[serde(default)]
+    ends_at: Option<RawResetTime>,
+    #[serde(default)]
+    five_hour: Option<OpenCodeRawWindow>,
+    #[serde(default)]
+    weekly: Option<OpenCodeRawWindow>,
+    #[serde(default)]
+    monthly: Option<OpenCodeRawWindow>,
+    #[serde(default)]
+    note: Option<String>,
+}
+
 fn map_chatgpt_plan_type(plan_type: Option<&str>) -> String {
     let lower = plan_type
         .and_then(|s| sanitize_telemetry_text(s, 32))
         .map(|s| s.to_ascii_lowercase());
     match lower.as_deref() {
+        Some("prolite" | "pro_lite" | "pro-lite") => "ChatGPT Pro Lite".to_owned(),
         Some("pro") => "ChatGPT Pro".to_owned(),
         Some("team") => "ChatGPT Team".to_owned(),
+        Some("enterprise") => "ChatGPT Enterprise".to_owned(),
+        Some("edu") => "ChatGPT Edu".to_owned(),
         Some("go") => "ChatGPT Go".to_owned(),
         Some("free") => "ChatGPT Free".to_owned(),
         _ => "ChatGPT Plus".to_owned(),
@@ -610,6 +660,144 @@ fn parse_gemini_payload(
     })
 }
 
+fn push_opencode_window(
+    out: &mut Vec<WebTelemetryWindow>,
+    raw: Option<&OpenCodeRawWindow>,
+    kind: WindowKind,
+    window_secs: u64,
+    fallback_reset: Option<&RawResetTime>,
+) {
+    let Some(metric) = raw else {
+        return;
+    };
+    let micro_pair = match (
+        metric
+            .used_micro_cents
+            .as_ref()
+            .and_then(NumericOrString::to_f64),
+        metric
+            .limit_micro_cents
+            .as_ref()
+            .and_then(NumericOrString::to_f64),
+    ) {
+        (Some(used), Some(limit)) if used >= 0.0 && limit > 0.0 => Some((used, limit)),
+        _ => None,
+    };
+    let (used_ratio, cost_usd, budget_usd) = if let Some((used, limit)) = micro_pair {
+        let Ok(ratio) = Ratio::clamped(used / limit) else {
+            return;
+        };
+        let cost = UsdAmount::new(used / 100_000_000.0)
+            .ok()
+            .map(UsdAmount::get);
+        let budget = UsdAmount::new(limit / 100_000_000.0)
+            .ok()
+            .map(UsdAmount::get);
+        (ratio.get(), cost, budget)
+    } else if let Some(ratio) = metric
+        .used_percent
+        .or(metric.percent)
+        .and_then(percent_to_ratio)
+    {
+        (ratio, None, None)
+    } else {
+        return;
+    };
+
+    let primary_reset = resolve_raw_reset(metric.resets_at.as_ref());
+    let (resets_at_unix, resets_at_iso) = if primary_reset.0.is_some() {
+        primary_reset
+    } else {
+        let fallback = resolve_raw_reset(fallback_reset);
+        if fallback.0.is_some() || primary_reset.1.is_none() {
+            fallback
+        } else {
+            primary_reset
+        }
+    };
+    out.push(WebTelemetryWindow {
+        kind,
+        pool_label: None,
+        used_ratio,
+        elapsed_ratio: None,
+        window_secs: Some(window_secs),
+        resets_at_unix,
+        resets_at_iso,
+        cost_usd,
+        budget_usd,
+    });
+}
+
+fn parse_opencode_payload(
+    raw_json: &str,
+    now_secs: u64,
+    unsupported: bool,
+) -> Result<WebTelemetryFile, String> {
+    let raw: OpenCodeRawPayload =
+        serde_json::from_str(raw_json).map_err(|err| format!("invalid OpenCode payload: {err}"))?;
+    let plan_label = raw
+        .plan_label
+        .as_deref()
+        .and_then(|s| sanitize_telemetry_text(s, 64))
+        .unwrap_or_else(|| "OpenCode Go".to_owned());
+
+    let mut windows = Vec::new();
+    if !unsupported {
+        push_opencode_window(
+            &mut windows,
+            raw.five_hour.as_ref(),
+            WindowKind::Rolling5h,
+            WindowDuration::ROLLING_5H.as_secs(),
+            None,
+        );
+        push_opencode_window(
+            &mut windows,
+            raw.weekly.as_ref(),
+            WindowKind::Weekly7d,
+            WindowDuration::WEEKLY_7D.as_secs(),
+            None,
+        );
+        push_opencode_window(
+            &mut windows,
+            raw.monthly.as_ref(),
+            WindowKind::Monthly,
+            WindowDuration::MONTHLY_30D.as_secs(),
+            raw.ends_at.as_ref(),
+        );
+    }
+
+    let (error_note, unsupported_note) = if unsupported {
+        (
+            None,
+            Some(clean_note(
+                raw.note.as_deref(),
+                "OpenCode web did not expose active OpenCode Go quota meters for this workspace",
+            )),
+        )
+    } else if windows.is_empty() {
+        (
+            Some(clean_note(
+                raw.note.as_deref(),
+                "OpenCode web usage format changed — click Sync or reconnect",
+            )),
+            None,
+        )
+    } else {
+        (None, None)
+    };
+
+    Ok(WebTelemetryFile {
+        schema_version: WEB_TELEMETRY_SCHEMA_VERSION,
+        provider: ProviderId::OpenCodeGo,
+        source: WebTelemetrySource::Webview,
+        plan_label,
+        captured_at_unix_secs: now_secs,
+        windows,
+        error_note,
+        unsupported_note,
+    })
+}
+
 /// Parses and validates a sanitized JSON message emitted by an in-page web extractor script.
 ///
 /// # Errors
@@ -658,9 +846,7 @@ pub fn parse_web_provider_payload(
         ProviderId::ChatGptPlus => parse_chatgpt_payload(raw_json, now_secs, unsupported)?,
         ProviderId::GrokUltra => parse_grok_payload(raw_json, now_secs, unsupported)?,
         ProviderId::GoogleUltra => parse_gemini_payload(raw_json, now_secs, unsupported)?,
-        ProviderId::OpenCodeGo => {
-            return Err("opencode-go does not support web connectors".to_owned());
-        }
+        ProviderId::OpenCodeGo => parse_opencode_payload(raw_json, now_secs, unsupported)?,
     };
 
     Ok(ParsedWebPayload::Telemetry(file))
@@ -925,6 +1111,83 @@ mod tests {
         };
         assert_eq!(grok_tokens_file.windows.len(), 1);
         assert!((grok_tokens_file.windows[0].used_ratio - 0.75).abs() < 1e-6);
+        Ok(())
+    }
+
+    #[test]
+    fn parses_opencode_go_micro_cents_and_ends_at_monthly_fallback()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_765_000_000;
+        let payload = r#"{
+            "status": "ok",
+            "plan_label": "OpenCode Go",
+            "ends_at": "2026-12-31T00:00:00Z",
+            "five_hour": {
+                "used_micro_cents": "0",
+                "limit_micro_cents": "1200000000",
+                "resets_at": "2026-12-16T05:00:00Z"
+            },
+            "weekly": {
+                "used_micro_cents": "2280000000",
+                "limit_micro_cents": "3000000000",
+                "resets_at": "2026-12-21T00:00:00Z"
+            },
+            "monthly": {
+                "used_micro_cents": "6000000000",
+                "limit_micro_cents": "6000000000"
+            }
+        }"#;
+        let ParsedWebPayload::Telemetry(file) =
+            parse_web_provider_payload(ProviderId::OpenCodeGo, payload, now)?
+        else {
+            return Err("expected OpenCode Telemetry outcome".into());
+        };
+        assert_eq!(file.plan_label, "OpenCode Go");
+        assert_eq!(file.windows.len(), 3);
+        assert_eq!(file.windows[0].kind, WindowKind::Rolling5h);
+        assert!((file.windows[0].used_ratio - 0.0).abs() < 1e-6);
+        assert_eq!(file.windows[1].kind, WindowKind::Weekly7d);
+        assert!((file.windows[1].used_ratio - 0.76).abs() < 1e-6);
+        assert_eq!(file.windows[1].cost_usd, Some(22.8));
+        assert_eq!(file.windows[1].budget_usd, Some(30.0));
+        assert_eq!(file.windows[2].kind, WindowKind::Monthly);
+        assert!((file.windows[2].used_ratio - 1.0).abs() < 1e-6);
+        assert!(file.windows[2].resets_at_unix.is_some());
+
+        // Zero or malformed monthly `resets_at` falls back cleanly to valid `ends_at`.
+        for bad_reset in ["0", "\"not-a-timestamp\""] {
+            let invalid_reset_payload = format!(
+                r#"{{
+                    "status": "ok",
+                    "ends_at": "2026-12-31T00:00:00Z",
+                    "monthly": {{
+                        "used_micro_cents": "3000000000",
+                        "limit_micro_cents": "6000000000",
+                        "resets_at": {bad_reset}
+                    }}
+                }}"#
+            );
+            let ParsedWebPayload::Telemetry(fallback_file) =
+                parse_web_provider_payload(ProviderId::OpenCodeGo, &invalid_reset_payload, now)?
+            else {
+                return Err("expected OpenCode fallback Telemetry outcome".into());
+            };
+            assert_eq!(fallback_file.windows.len(), 1);
+            assert_eq!(
+                fallback_file.windows[0].resets_at_unix,
+                file.windows[2].resets_at_unix
+            );
+            assert!(fallback_file.windows[0].resets_at_unix.is_some());
+        }
+
+        let unsup = r#"{"status":"unsupported","note":"No active OpenCode Go subscription"}"#;
+        let ParsedWebPayload::Telemetry(unsup_file) =
+            parse_web_provider_payload(ProviderId::OpenCodeGo, unsup, now)?
+        else {
+            return Err("expected OpenCode unsupported Telemetry outcome".into());
+        };
+        assert_eq!(unsup_file.windows.len(), 0);
+        assert!(unsup_file.unsupported_note.is_some());
         Ok(())
     }
 }

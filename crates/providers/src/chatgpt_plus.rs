@@ -15,7 +15,11 @@ const ROLLOUT_TAIL_BYTES: usize = 512 * 1024;
 const ROLLOUT_HEAD_BYTES: usize = 8 * 1024;
 const MAX_ROLLOUT_FILES: usize = 10;
 const CODEX_APP_SERVER_TIMEOUT_MS: u64 = 15_000;
-const APP_SERVER_REQUESTS: &str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"pace\",\"version\":\"1.3.3\"}}}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"account/rateLimits/read\",\"params\":{}}\n";
+const APP_SERVER_REQUESTS: &str = concat!(
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"pace\",\"version\":\"",
+    env!("CARGO_PKG_VERSION"),
+    "\"}}}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"account/rateLimits/read\",\"params\":{}}\n"
+);
 
 #[derive(Debug, Deserialize)]
 struct CodexEventLine {
@@ -735,10 +739,18 @@ fn build_codex_snapshot(
         return None;
     }
 
-    let plan_label = match rate_limits.plan_type.as_deref() {
+    let plan_label = match rate_limits
+        .plan_type
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("prolite" | "pro_lite" | "pro-lite") => static_label("ChatGPT Pro Lite"),
         Some("pro") => static_label("ChatGPT Pro"),
         Some("team") => static_label("ChatGPT Team"),
         Some("enterprise") => static_label("ChatGPT Enterprise"),
+        Some("edu") => static_label("ChatGPT Edu"),
+        Some("go") => static_label("ChatGPT Go"),
         Some("free") => static_label("ChatGPT Free"),
         _ => static_label("ChatGPT Plus"),
     };
@@ -759,7 +771,6 @@ fn build_codex_snapshot(
         _ => None,
     };
 
-    let sparkline = windows.iter().map(|w| w.used.percent_rounded()).collect();
     Some(ProviderSnapshot {
         id: ProviderId::ChatGptPlus,
         display_name: static_label(ProviderId::ChatGptPlus.display_name()),
@@ -769,7 +780,7 @@ fn build_codex_snapshot(
         state: ProviderState::Active {
             plan_label,
             windows,
-            sparkline,
+            sparkline: Vec::new(),
             top_attribution,
         },
     })
@@ -1250,13 +1261,47 @@ mod tests {
         };
         let clock = VirtualClock::new(now);
         let snap = probe_with_cache(&fs, &cmd, &clock, &CacheLoad::Missing);
-        let ProviderState::Active { windows, .. } = snap.state else {
+        let ProviderState::Active {
+            plan_label,
+            windows,
+            sparkline,
+            ..
+        } = snap.state
+        else {
             return Err("expected active snapshot with nullable fields".into());
         };
+        assert_eq!(plan_label.as_str(), "ChatGPT Plus");
+        assert_eq!(sparkline, Vec::<u8>::new());
         assert_eq!(windows.len(), 1);
         assert_eq!(windows[0].kind, WindowKind::Weekly7d);
         assert_eq!(windows[0].used.percent_rounded(), 25);
         assert!(matches!(windows[0].pace, PaceStatus::Unknown));
+
+        let prolite_resp = format!(
+            "{{\"id\":2,\"result\":{{\"rateLimits\":{{\"primary\":{{\"usedPercent\":0,\"windowDurationMins\":10080,\"resetsAt\":{}}},\"secondary\":null,\"planType\":\"prolite\"}}}}}}\n",
+            now + 603_000
+        );
+        let prolite_cmd = StubCmd {
+            res: Ok(CommandOutput {
+                exit_code: 0,
+                stdout: prolite_resp,
+                stderr: String::new(),
+            }),
+        };
+        let prolite_snap = probe_with_cache(&fs, &prolite_cmd, &clock, &CacheLoad::Missing);
+        let ProviderState::Active {
+            plan_label: prolite_plan,
+            windows: prolite_wins,
+            sparkline: prolite_spark,
+            ..
+        } = prolite_snap.state
+        else {
+            return Err("expected active prolite snapshot".into());
+        };
+        assert_eq!(prolite_plan.as_str(), "ChatGPT Pro Lite");
+        assert_eq!(prolite_wins.len(), 1);
+        assert_eq!(prolite_wins[0].kind, WindowKind::Weekly7d);
+        assert_eq!(prolite_spark, Vec::<u8>::new());
         Ok(())
     }
 

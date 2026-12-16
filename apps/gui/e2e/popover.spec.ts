@@ -13,7 +13,7 @@ test("popover renders bullet meters, preserves Tab focus, and switches to inspec
     "72",
   );
   await expect(page.getByText("5h·Gemini")).toBeVisible();
-  await expect(page.getByText("Idle: Grok")).toBeVisible();
+  await expect(page.getByText("Not connected: Grok")).toBeVisible();
 
   const meters = page.getByRole("meter");
   const count = await meters.count();
@@ -51,21 +51,30 @@ test("popover renders bullet meters, preserves Tab focus, and switches to inspec
   expect((connectBox?.x ?? 0) + (connectBox?.width ?? 0)).toBeLessThanOrEqual(376);
 
   await page.getByRole("button", { name: "Inspector" }).click();
+  await expect(page.getByRole("tab", { name: "Details" })).toHaveAttribute("aria-selected", "true");
   const diagnostics = page.locator("details", { hasText: "CLI paths & diagnostics" });
   await expect(diagnostics).toBeVisible();
   await expect(diagnostics).not.toHaveAttribute("open", "");
   await expect(page.locator("code", { hasText: "grok login" })).toBeHidden();
   await expect(page.getByRole("img", { name: "Claude Pro burn trend" })).toBeVisible();
-  await expect(page.getByRole("heading", { name: "Setup & Preferences", level: 2 })).toBeVisible();
-  await expect(page.getByRole("switch", { name: "Launch at login" })).toBeVisible();
-  await expect(page.getByRole("button", { name: "Connect Claude Code" })).toBeVisible();
-  await expect(page.getByText("Web accounts (isolated sign-in)")).toBeVisible();
-  await expect(page.getByRole("button", { name: "Sign in to Claude Pro" })).toBeVisible();
 
   await diagnostics.locator("summary").click();
   await expect(diagnostics).toHaveAttribute("open", "");
   await expect(page.locator("code", { hasText: "grok login" })).toBeVisible();
   await diagnostics.locator("summary").click();
+
+  await page.getByRole("tab", { name: "Settings" }).click();
+  await expect(page.getByRole("tab", { name: "Settings" })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+  await expect(page.getByRole("heading", { name: "Setup & Preferences", level: 2 })).toBeVisible();
+  await expect(page.getByRole("switch", { name: "Launch at login" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Connect Claude Code" })).toBeVisible();
+  await expect(page.getByText("Web accounts (isolated sign-in)")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Sign in to Claude Pro" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Sign in to OpenCode Go" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Check now" })).toBeVisible();
 
   const compactBtn = page.getByRole("button", { name: "Compact HUD" });
   const footerBox = await compactBtn.boundingBox();
@@ -84,7 +93,7 @@ test("popover renders bullet meters, preserves Tab focus, and switches to inspec
   expect(inspectorOverflow.overflows).toBe(false);
 
   await compactBtn.click();
-  await expect(page.getByText("Idle: Grok")).toBeVisible();
+  await expect(page.getByText("Not connected: Grok")).toBeVisible();
 
   await connectBtn.focus();
   await page.keyboard.press("Enter");
@@ -581,9 +590,10 @@ test("shrunken loading popover grows back to fit populated cards and inspector",
   );
 
   await inspectorBtn.click();
-  await expect(page.getByRole("heading", { name: "Setup & Preferences", level: 2 })).toBeVisible();
   await expect(page.getByText("pace · claude-sonnet-4-6")).toBeVisible();
   await expect(page.getByText(/undefined/)).toHaveCount(0);
+  await page.getByRole("tab", { name: "Settings" }).click();
+  await expect(page.getByRole("heading", { name: "Setup & Preferences", level: 2 })).toBeVisible();
   await expect
     .poll(() =>
       page.evaluate(() => ({

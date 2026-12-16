@@ -17,17 +17,18 @@ mod web_connectors;
 use pace_core::{DashboardSnapshot, FileSystem as _, PaceStatus, ProviderId, ProviderState};
 use pace_providers::RealFileSystem;
 use pace_providers::setup::{
-    ClaudeHookInstallResult, ClaudeHookStatus, SetupActionResult, SetupStatus, bundled_cli_sibling,
-    configure_claude_statusline_at, detect_claude_installed, find_pace_in_path,
-    inspect_bundled_cli_status, inspect_claude_statusline_at, install_bundled_cli_symlink_in_dirs,
-    is_standard_shell_bin_dir, macos_cli_candidate_dirs, resolve_claude_statusline_command,
+    ClaudeHookInstallMode, ClaudeHookInstallResult, ClaudeHookStatus, SetupActionResult,
+    SetupStatus, bundled_cli_sibling, configure_claude_statusline_with_mode,
+    detect_claude_installed, find_pace_in_path, inspect_bundled_cli_status,
+    inspect_claude_statusline_at, install_bundled_cli_symlink_in_dirs, is_standard_shell_bin_dir,
+    macos_cli_candidate_dirs, resolve_claude_statusline_command,
 };
 use pace_providers::update::{
     InAppUpdaterPolicyInput, InstallChannel, REPO_RELEASES_URL, UPDATE_CHECK_TTL_SECS,
-    UPDATE_ERROR_BACKOFF_SECS, UpdateCheckOutcome, UpdateNotice, can_self_update_in_app,
-    check_latest_release_cached_status, current_linux_exe_deleted, detect_current_install_channel,
-    has_configured_updater_pubkey, is_allowed_release_url, is_current_in_app_target_writable,
-    upgrade_guidance,
+    UPDATE_ERROR_BACKOFF_SECS, UpdateCheckOutcome, UpdateCheckStatus, UpdateNotice,
+    can_self_update_in_app, check_latest_release_cached_status, current_linux_exe_deleted,
+    detect_current_install_channel, has_configured_updater_pubkey, is_allowed_release_url,
+    is_current_in_app_target_writable, upgrade_guidance,
 };
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -138,11 +139,18 @@ impl UpdateInstallCoordinator {
 struct UpdateStateInner {
     current: Option<UpdateNotice>,
     last_remote: Option<UpdateNotice>,
-    generation: u64,
+    next_poll_seq: u64,
+    committed_seq: u64,
 }
 
 struct UpdateState {
     inner: Mutex<UpdateStateInner>,
+    /// Serializes remote release checks + disk cache writes so an older failed background check
+    /// cannot clobber a newer manual check's cache or outpace its publication.
+    check_lock: Mutex<()>,
+    /// Serializes state commit + tray/event publication from live state so an older commit can
+    /// never overwrite the tray or event stream after a newer commit.
+    publish_lock: Mutex<()>,
 }
 
 impl UpdateState {
@@ -151,9 +159,24 @@ impl UpdateState {
             inner: Mutex::new(UpdateStateInner {
                 current: None,
                 last_remote: None,
-                generation: 0,
+                next_poll_seq: 0,
+                committed_seq: 0,
             }),
+            check_lock: Mutex::new(()),
+            publish_lock: Mutex::new(()),
         }
+    }
+
+    fn lock_remote_check(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.check_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn lock_publish(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.publish_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn current(&self) -> Option<UpdateNotice> {
@@ -167,11 +190,12 @@ impl UpdateState {
     }
 
     fn snapshot_for_poll(&self) -> (u64, Option<UpdateNotice>) {
-        let guard = self
+        let mut guard = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let snap = (guard.generation, guard.last_remote.clone());
+        guard.next_poll_seq = guard.next_poll_seq.saturating_add(1);
+        let snap = (guard.next_poll_seq, guard.last_remote.clone());
         drop(guard);
         snap
     }
@@ -181,14 +205,15 @@ impl UpdateState {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.generation = guard.generation.wrapping_add(1);
+        guard.next_poll_seq = guard.next_poll_seq.saturating_add(1);
+        guard.committed_seq = guard.next_poll_seq;
         guard.last_remote = None;
         guard.current.take().is_some()
     }
 
     fn commit_poll_result(
         &self,
-        expected_gen: u64,
+        poll_seq: u64,
         next_current: Option<UpdateNotice>,
         next_remote: Option<UpdateNotice>,
         update_remote: bool,
@@ -197,9 +222,14 @@ impl UpdateState {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.generation != expected_gen {
+        if poll_seq < guard.committed_seq {
             return false;
         }
+        let is_restart_override = next_current.as_ref().is_some_and(|n| n.restart_required);
+        if !update_remote && !is_restart_override {
+            return false;
+        }
+        guard.committed_seq = poll_seq;
         if update_remote {
             guard.last_remote = next_remote;
         }
@@ -209,6 +239,39 @@ impl UpdateState {
         }
         drop(guard);
         changed
+    }
+
+    fn commit_and_publish<P>(
+        &self,
+        poll_seq: u64,
+        next_current: Option<UpdateNotice>,
+        next_remote: Option<UpdateNotice>,
+        update_remote: bool,
+        publish: P,
+    ) -> bool
+    where
+        P: FnOnce(Option<&UpdateNotice>),
+    {
+        let _publish_guard = self.lock_publish();
+        if !self.commit_poll_result(poll_seq, next_current, next_remote, update_remote) {
+            return false;
+        }
+        let live = self.current();
+        publish(live.as_ref());
+        true
+    }
+
+    fn clear_all_and_publish<P>(&self, publish: P) -> bool
+    where
+        P: FnOnce(Option<&UpdateNotice>),
+    {
+        let _publish_guard = self.lock_publish();
+        if !self.clear_all() {
+            return false;
+        }
+        let live = self.current();
+        publish(live.as_ref());
+        true
     }
 }
 
@@ -1045,6 +1108,69 @@ fn get_update_notice(app: tauri::AppHandle) -> Option<UpdateNotice> {
     app.state::<UpdateState>().current()
 }
 
+fn format_manual_update_check_message(
+    notice: Option<&UpdateNotice>,
+    status: Option<UpdateCheckStatus>,
+) -> String {
+    if notice.is_some_and(|n| n.restart_required) {
+        return "Updated on disk — restart pace from the tray.".to_owned();
+    }
+    match status {
+        Some(UpdateCheckStatus::Disabled) => {
+            "Update checks are disabled (PACE_NO_UPDATE_CHECK).".to_owned()
+        }
+        Some(UpdateCheckStatus::Failed) | None => {
+            "Unable to check for updates right now.".to_owned()
+        }
+        Some(UpdateCheckStatus::Checked) => notice.map_or_else(
+            || format!("Up to date (v{})", env!("CARGO_PKG_VERSION")),
+            |n| {
+                format!(
+                    "Update available: v{} → v{} ({})",
+                    n.current_version, n.latest_version, n.channel_hint
+                )
+            },
+        ),
+    }
+}
+
+#[tauri::command]
+async fn check_for_updates_now(app: tauri::AppHandle) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let update_state = app.state::<UpdateState>();
+        let _remote_guard = update_state.lock_remote_check();
+        let (poll_seq, mut last_remote) = update_state.snapshot_for_poll();
+        let (notice, check_status) = compute_update_notice_with(
+            &mut last_remote,
+            true,
+            current_linux_exe_deleted(),
+            &detect_current_install_channel(),
+            || in_app_update_eligible(&app),
+            || check_latest_release_cached_status(env!("CARGO_PKG_VERSION"), 0, 8),
+        );
+        let update_remote = matches!(check_status, Some(UpdateCheckStatus::Checked));
+        update_state.commit_and_publish(
+            poll_seq,
+            notice.clone(),
+            last_remote,
+            update_remote,
+            |live| {
+                let coordinator = app.state::<UpdateInstallCoordinator>();
+                if !coordinator.is_in_flight() {
+                    coordinator.set_message(None);
+                    let state = coordinator.snapshot();
+                    let _ = app.emit("pace://update-install", &state);
+                }
+                rebuild_tray_menu(&app, live);
+                let _ = app.emit("pace://update", &live);
+            },
+        );
+        format_manual_update_check_message(notice.as_ref(), check_status)
+    })
+    .await
+    .map_err(|err| format!("update check task failed: {err}"))
+}
+
 #[allow(
     clippy::needless_pass_by_value,
     reason = "2026-12-11: Tauri command extractor requires owned AppHandle"
@@ -1055,8 +1181,10 @@ fn get_update_install_state(app: tauri::AppHandle) -> UpdateInstallState {
 }
 
 fn publish_update_install_state(app: &tauri::AppHandle) {
+    let update_state = app.state::<UpdateState>();
+    let _publish_guard = update_state.lock_publish();
     let state = app.state::<UpdateInstallCoordinator>().snapshot();
-    rebuild_tray_menu(app, app.state::<UpdateState>().current().as_ref());
+    rebuild_tray_menu(app, update_state.current().as_ref());
     let _ = app.emit("pace://update-install", &state);
 }
 
@@ -1179,9 +1307,10 @@ async fn run_in_app_update(app: &tauri::AppHandle) -> Result<String, String> {
             Ok(format!("Installed v{target_version}"))
         }
         Ok(InAppUpdateOutcome::AlreadyUpToDate) => {
-            if app.state::<UpdateState>().clear_all() {
-                let _ = app.emit("pace://update", &Option::<UpdateNotice>::None);
-            }
+            app.state::<UpdateState>().clear_all_and_publish(|live| {
+                rebuild_tray_menu(app, live);
+                let _ = app.emit("pace://update", &live);
+            });
             coordinator.set_message(Some("Already up to date".to_owned()));
             drop(install_guard);
             publish_update_install_state(app);
@@ -1430,6 +1559,7 @@ async fn set_launch_at_login(
 async fn connect_claude_code(
     app: tauri::AppHandle,
     force: bool,
+    chain: Option<bool>,
 ) -> Result<SetupActionResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let fs_handle = RealFileSystem::from_env();
@@ -1447,12 +1577,27 @@ async fn connect_claude_code(
             path_var.as_deref(),
             std::env::consts::OS,
         );
-        match configure_claude_statusline_at(&home, &cmd, force) {
+        let mode = if chain.unwrap_or(false) {
+            ClaudeHookInstallMode::Chain
+        } else if force {
+            ClaudeHookInstallMode::Replace
+        } else {
+            ClaudeHookInstallMode::Safe
+        };
+        match configure_claude_statusline_with_mode(&home, &cmd, mode) {
             Ok(ClaudeHookInstallResult::Updated { path }) => {
                 refresh_async(&app);
+                let message = if mode == ClaudeHookInstallMode::Chain {
+                    format!(
+                        "Chained Claude Code hook (kept existing statusLine) in {}",
+                        path.display()
+                    )
+                } else {
+                    format!("Connected Claude Code hook in {}", path.display())
+                };
                 SetupActionResult {
                     ok: true,
-                    message: format!("Connected Claude Code hook in {}", path.display()),
+                    message,
                     status: collect_setup_status(&app),
                 }
             }
@@ -1469,7 +1614,7 @@ async fn connect_claude_code(
             }) => SetupActionResult {
                 ok: false,
                 message: format!(
-                    "Existing statusLine hook found ({existing_command}). Click Replace hook to overwrite."
+                    "Existing statusLine hook found ({existing_command}). Click Keep & connect to preserve it alongside pace, or Replace to overwrite."
                 ),
                 status: collect_setup_status(&app),
             },
@@ -1802,7 +1947,7 @@ fn compute_update_notice_with<F, E>(
     channel: &InstallChannel,
     in_app_eligible: E,
     remote_checker: F,
-) -> (Option<UpdateNotice>, Option<bool>)
+) -> (Option<UpdateNotice>, Option<UpdateCheckStatus>)
 where
     F: FnOnce() -> UpdateCheckOutcome,
     E: FnOnce() -> bool,
@@ -1827,13 +1972,13 @@ where
     }
     if check_remote {
         let outcome = remote_checker();
-        if outcome.checked_ok || outcome.notice.is_some() {
+        if outcome.status == UpdateCheckStatus::Checked {
             *last_remote = outcome.notice.map(|mut n| {
                 n.in_app_update_ready = in_app_eligible();
                 n
             });
         }
-        return (last_remote.clone(), Some(outcome.checked_ok));
+        return (last_remote.clone(), Some(outcome.status));
     }
     (last_remote.clone(), None)
 }
@@ -1842,7 +1987,7 @@ fn compute_update_notice<E>(
     last_remote: &mut Option<UpdateNotice>,
     check_remote: bool,
     in_app_eligible: E,
-) -> (Option<UpdateNotice>, Option<bool>)
+) -> (Option<UpdateNotice>, Option<UpdateCheckStatus>)
 where
     E: FnOnce() -> bool,
 {
@@ -1865,35 +2010,34 @@ fn spawn_update_poller(app: tauri::AppHandle) {
         loop {
             let check_remote =
                 should_check_remote(last_remote_check, Instant::now(), remote_cooldown);
-            let (poll_gen, mut last_remote) = app.state::<UpdateState>().snapshot_for_poll();
-            let (notice, checked_ok) =
+            let update_state = app.state::<UpdateState>();
+            let remote_guard = check_remote.then(|| update_state.lock_remote_check());
+            let (poll_seq, mut last_remote) = update_state.snapshot_for_poll();
+            let (notice, check_status) =
                 compute_update_notice(&mut last_remote, check_remote, || {
                     in_app_update_eligible(&app)
                 });
-            if let Some(ok) = checked_ok {
+            if let Some(status) = check_status {
                 last_remote_check = Some(Instant::now());
-                remote_cooldown = Duration::from_secs(if ok {
-                    UPDATE_CHECK_TTL_SECS
-                } else {
-                    UPDATE_ERROR_BACKOFF_SECS
+                remote_cooldown = Duration::from_secs(match status {
+                    UpdateCheckStatus::Checked | UpdateCheckStatus::Disabled => {
+                        UPDATE_CHECK_TTL_SECS
+                    }
+                    UpdateCheckStatus::Failed => UPDATE_ERROR_BACKOFF_SECS,
                 });
             }
-            let update_remote = checked_ok.is_some();
-            if app.state::<UpdateState>().commit_poll_result(
-                poll_gen,
-                notice.clone(),
-                last_remote,
-                update_remote,
-            ) {
+            let update_remote = matches!(check_status, Some(UpdateCheckStatus::Checked));
+            update_state.commit_and_publish(poll_seq, notice, last_remote, update_remote, |live| {
                 let coordinator = app.state::<UpdateInstallCoordinator>();
                 if !coordinator.is_in_flight() {
                     coordinator.set_message(None);
                     let state = coordinator.snapshot();
                     let _ = app.emit("pace://update-install", &state);
                 }
-                rebuild_tray_menu(&app, notice.as_ref());
-                let _ = app.emit("pace://update", &notice);
-            }
+                rebuild_tray_menu(&app, live);
+                let _ = app.emit("pace://update", &live);
+            });
+            drop(remote_guard);
             thread::sleep(UPDATE_POLL_INTERVAL);
         }
     });
@@ -2147,6 +2291,7 @@ pub fn run() {
             set_platform_theme,
             set_tray_focus,
             get_update_notice,
+            check_for_updates_now,
             get_update_install_state,
             install_in_app_update,
             get_setup_status,
@@ -2230,10 +2375,10 @@ mod tests {
     use super::{
         InstallChannel, LinuxAutostartBackend, ProbeCoordinator, ProbeStateSnapshot,
         StartupOnboardingState, TrayDebounce, TrayUpdateEntry, UpdateCheckOutcome,
-        UpdateInstallCoordinator, UpdateInstallState, UpdateNotice, UpdateState,
+        UpdateCheckStatus, UpdateInstallCoordinator, UpdateInstallState, UpdateNotice, UpdateState,
         cgroup_is_pace_service, clamp_popover_height_for_work_area, clamp_rect_to_work_area,
-        compute_update_notice_with, fallback_app_data_dir_with, format_tray_text,
-        format_tray_title, matches_updater_bundle_type, open_url_command,
+        compute_update_notice_with, fallback_app_data_dir_with, format_manual_update_check_message,
+        format_tray_text, format_tray_title, matches_updater_bundle_type, open_url_command,
         parse_systemctl_is_enabled_output, resolve_updater_pubkey, select_linux_autostart_backend,
         should_check_remote, tray_update_entry,
         ui_prefs::{MenuBarDisplay, TrayFocus},
@@ -2739,10 +2884,10 @@ mod tests {
             || false,
             || UpdateCheckOutcome {
                 notice: None,
-                checked_ok: false,
+                status: UpdateCheckStatus::Failed,
             },
         );
-        assert_eq!(failed.1, Some(false));
+        assert_eq!(failed.1, Some(UpdateCheckStatus::Failed));
         assert!(failed.0.is_none());
 
         let remote_notice = UpdateNotice {
@@ -2764,10 +2909,10 @@ mod tests {
             || false,
             || UpdateCheckOutcome {
                 notice: Some(remote_notice),
-                checked_ok: true,
+                status: UpdateCheckStatus::Checked,
             },
         );
-        assert_eq!(succeeded.1, Some(true));
+        assert_eq!(succeeded.1, Some(UpdateCheckStatus::Checked));
         assert_eq!(
             succeeded.0.as_ref().map(|n| n.latest_version.as_str()),
             Some("1.2.0")
@@ -2785,7 +2930,7 @@ mod tests {
             || true,
             || UpdateCheckOutcome {
                 notice: None,
-                checked_ok: true,
+                status: UpdateCheckStatus::Checked,
             },
         );
         assert_eq!(deleted_notice.1, None);
@@ -2837,7 +2982,7 @@ mod tests {
             bump_probe,
             || UpdateCheckOutcome {
                 notice: None,
-                checked_ok: false,
+                status: UpdateCheckStatus::Failed,
             },
         );
         assert_eq!(cached_tick.1, None);
@@ -2851,7 +2996,7 @@ mod tests {
             bump_probe,
             || UpdateCheckOutcome {
                 notice: None,
-                checked_ok: false,
+                status: UpdateCheckStatus::Failed,
             },
         );
         assert_eq!(deleted_tick.1, None);
@@ -2865,10 +3010,10 @@ mod tests {
             bump_probe,
             || UpdateCheckOutcome {
                 notice: None,
-                checked_ok: false,
+                status: UpdateCheckStatus::Failed,
             },
         );
-        assert_eq!(transient_fail.1, Some(false));
+        assert_eq!(transient_fail.1, Some(UpdateCheckStatus::Failed));
         assert_eq!(eligibility_probes.get(), 0);
         assert_eq!(
             transient_fail.0.as_ref().map(|n| n.latest_version.as_str()),
@@ -2891,7 +3036,7 @@ mod tests {
                     restart_required: false,
                     in_app_update_ready: false,
                 }),
-                checked_ok: true,
+                status: UpdateCheckStatus::Checked,
             },
         );
         assert_eq!(eligibility_probes.get(), 1);
@@ -2908,11 +3053,11 @@ mod tests {
             bump_probe,
             || UpdateCheckOutcome {
                 notice: None,
-                checked_ok: true,
+                status: UpdateCheckStatus::Checked,
             },
         );
         assert_eq!(eligibility_probes.get(), 1);
-        assert_eq!(now_current.1, Some(true));
+        assert_eq!(now_current.1, Some(UpdateCheckStatus::Checked));
         assert!(now_current.0.is_none());
         assert!(last_remote.is_none());
     }
@@ -3215,7 +3360,7 @@ mod tests {
 
         let (gen0, mut remote0) = state.snapshot_for_poll();
         assert!(remote0.is_none());
-        let (first_notice, checked_ok) = compute_update_notice_with(
+        let (first_notice, check_status) = compute_update_notice_with(
             &mut remote0,
             true,
             false,
@@ -3223,10 +3368,10 @@ mod tests {
             || true,
             || UpdateCheckOutcome {
                 notice: Some(notice.clone()),
-                checked_ok: true,
+                status: UpdateCheckStatus::Checked,
             },
         );
-        assert_eq!(checked_ok, Some(true));
+        assert_eq!(check_status, Some(UpdateCheckStatus::Checked));
         assert!(state.commit_poll_result(gen0, first_notice, remote0, true));
         assert_eq!(state.current(), Some(notice.clone()));
 
@@ -3243,14 +3388,19 @@ mod tests {
             || true,
             || UpdateCheckOutcome {
                 notice: Some(notice.clone()),
-                checked_ok: true,
+                status: UpdateCheckStatus::Checked,
             },
         );
         assert!(!state.commit_poll_result(stale_gen, stale_notice, racing_remote, false));
         assert!(state.current().is_none());
 
         // Even a stale remote check finished after `clear_all()` must not resurrect it.
-        assert!(!state.commit_poll_result(stale_gen, Some(notice.clone()), Some(notice), true));
+        assert!(!state.commit_poll_result(
+            stale_gen,
+            Some(notice.clone()),
+            Some(notice.clone()),
+            true
+        ));
         assert!(state.current().is_none());
 
         // Subsequent cached ticks read `last_remote == None` and keep state cleared.
@@ -3264,13 +3414,106 @@ mod tests {
             || true,
             || UpdateCheckOutcome {
                 notice: None,
-                checked_ok: false,
+                status: UpdateCheckStatus::Failed,
             },
         );
         assert_eq!(next_checked, None);
         assert!(next_notice.is_none());
         assert!(!state.commit_poll_result(gen_after, next_notice, remote_after, false));
         assert!(state.current().is_none());
+    }
+
+    #[test]
+    fn manual_update_check_beats_older_background_poll_and_formats_distinct_statuses() {
+        let state = UpdateState::new();
+        let notice = UpdateNotice {
+            current_version: "1.1.0".to_owned(),
+            latest_version: "1.2.0".to_owned(),
+            release_url: "https://github.com/mattpjohnston/pace/releases/tag/v1.2.0".to_owned(),
+            channel_hint: "Signed update ready".to_owned(),
+            restart_required: false,
+            in_app_update_ready: true,
+        };
+
+        // Background poll starts with None, manual check succeeds with v1.2.0,
+        // then background poll fails (or finishes later) and MUST NOT erase the manual notice.
+        let (bg_seq, mut bg_remote) = state.snapshot_for_poll();
+        let (manual_seq, mut manual_remote) = state.snapshot_for_poll();
+        let (manual_notice, manual_status) = compute_update_notice_with(
+            &mut manual_remote,
+            true,
+            false,
+            &InstallChannel::LinuxAppImage,
+            || true,
+            || UpdateCheckOutcome {
+                notice: Some(notice.clone()),
+                status: UpdateCheckStatus::Checked,
+            },
+        );
+        assert_eq!(manual_status, Some(UpdateCheckStatus::Checked));
+        assert!(state.commit_poll_result(manual_seq, manual_notice, manual_remote, true));
+        assert_eq!(state.current(), Some(notice.clone()));
+
+        let (bg_notice, bg_status) = compute_update_notice_with(
+            &mut bg_remote,
+            true,
+            false,
+            &InstallChannel::LinuxAppImage,
+            || true,
+            || UpdateCheckOutcome {
+                notice: None,
+                status: UpdateCheckStatus::Failed,
+            },
+        );
+        assert_eq!(bg_status, Some(UpdateCheckStatus::Failed));
+        assert!(!state.commit_poll_result(bg_seq, bg_notice, bg_remote, false));
+        assert_eq!(state.current(), Some(notice.clone()));
+
+        // Even if the older background poll had succeeded with None, its lower seq cannot erase manual.
+        assert!(!state.commit_poll_result(bg_seq, None, None, true));
+        assert_eq!(state.current(), Some(notice.clone()));
+
+        // Manual check message formatting distinguishes failed, disabled, up-to-date, and update available.
+        assert!(
+            format_manual_update_check_message(Some(&notice), Some(UpdateCheckStatus::Failed))
+                .contains("Unable to check")
+        );
+        assert!(
+            format_manual_update_check_message(Some(&notice), Some(UpdateCheckStatus::Disabled))
+                .contains("disabled")
+        );
+        assert!(
+            format_manual_update_check_message(None, Some(UpdateCheckStatus::Disabled))
+                .contains("disabled")
+        );
+        assert!(
+            format_manual_update_check_message(Some(&notice), Some(UpdateCheckStatus::Checked))
+                .contains("Update available: v1.1.0 → v1.2.0")
+        );
+        assert!(
+            format_manual_update_check_message(None, Some(UpdateCheckStatus::Checked))
+                .contains("Up to date")
+        );
+
+        // Serialized commit_and_publish + clear_all_and_publish always publish live committed state.
+        let mut published = Vec::new();
+        assert!(state.clear_all_and_publish(|live| published.push(live.cloned())));
+        assert_eq!(published, vec![None]);
+        let (seq_a, _) = state.snapshot_for_poll();
+        let (seq_b, _) = state.snapshot_for_poll();
+        assert!(state.commit_and_publish(
+            seq_b,
+            Some(notice.clone()),
+            Some(notice.clone()),
+            true,
+            |live| {
+                published.push(live.cloned());
+            }
+        ));
+        assert!(!state.commit_and_publish(seq_a, None, None, true, |live| {
+            published.push(live.cloned());
+        }));
+        assert_eq!(published, vec![None, Some(notice)]);
     }
 
     fn build_mock_updater_for_test(
