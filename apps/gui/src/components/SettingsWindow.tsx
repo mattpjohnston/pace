@@ -449,20 +449,18 @@ function formatBottleneckTitle(b: BottleneckSummary, degradedCount: number): str
   return `${b.provider_short} ${b.used_percent}%${resetSuffix}${marker}${degraded}`;
 }
 
-type TrayAlertBadge = "none" | "hollow" | "solid";
+function formatPercentTitle(b: BottleneckSummary, degradedCount: number): string {
+  const marker = paceMarker(b.pace);
+  const degraded = degradedCount > 0 ? ` !${degradedCount}` : "";
+  return `${b.used_percent}%${marker}${degraded}`;
+}
 
-function alertBadgeKind(
-  top: PreviewPill,
-  bottom: PreviewPill,
-  degradedCount: number,
-): TrayAlertBadge {
-  if (degradedCount > 0 || top.severity === "crit" || bottom.severity === "crit") {
-    return "solid";
-  }
-  if (top.severity === "warn" || bottom.severity === "warn") {
-    return "hollow";
-  }
-  return "none";
+function showsOfflineSlash(top: PreviewPill, bottom: PreviewPill, degradedCount: number): boolean {
+  return degradedCount > 0 && top.remaining === null && bottom.remaining === null;
+}
+
+function showsDegradedPip(top: PreviewPill, bottom: PreviewPill, degradedCount: number): boolean {
+  return degradedCount > 0 && (top.remaining !== null || bottom.remaining !== null);
 }
 
 function pinnedProviderId(focus: TrayFocus): ProviderId | null {
@@ -561,15 +559,12 @@ function computeTrayPreview(
       const p = snapshot.providers.find((x) => x.id === pinnedId);
       if (p?.state.status === "active") {
         const pb = selectProviderBottleneck(p);
-        text = pb ? `${pb.used_percent}%` : "";
+        text = pb ? formatPercentTitle(pb, 0) : "";
       } else if (p?.state.status === "degraded") {
         text = "!1";
       }
     } else if (snapshot.bottleneck) {
-      text =
-        snapshot.degraded_count > 0
-          ? `${snapshot.bottleneck.used_percent}% !${snapshot.degraded_count}`
-          : `${snapshot.bottleneck.used_percent}%`;
+      text = formatPercentTitle(snapshot.bottleneck, snapshot.degraded_count);
     } else if (snapshot.degraded_count > 0) {
       text = `!${snapshot.degraded_count}`;
     }
@@ -916,16 +911,43 @@ export function SettingsWindow(props: SettingsWindowProps) {
   const triggerReplay = () => setReplayNonce((n) => n + 1);
   const cliLink = () => props.setupStatus?.cli_link;
 
-  // Match apps/desktop/src/tray_icon.rs::sample_pill (`<= 0.01` suppresses fill; `>= 0.95` fills full pill).
+  const isTemplateTrayPreview = () => props.uiAppearance.host_platform === "macos";
+
+  // Match apps/desktop/src/tray_icon.rs borderless dual-track (`<= 0.01` suppresses fill and tints
+  // amber/crimson empty tracks on non-macOS hosts; `>= 0.95` fills full track; `null` renders an idle
+  // hairline capsule; macOS renders pure AppKit template monochrome).
+  const pillTrackStyle = (pill: PreviewPill) => {
+    if (pill.remaining === null) {
+      return {
+        background: "transparent",
+        border: "1px solid color-mix(in srgb, currentColor 50%, transparent)",
+      };
+    }
+    if (!isTemplateTrayPreview() && pill.severity === "crit") {
+      return {
+        background: "color-mix(in srgb, var(--crit-fill) 55%, transparent)",
+      };
+    }
+    if (!isTemplateTrayPreview() && pill.severity === "warn" && pill.remaining <= 0.01) {
+      return {
+        background: "color-mix(in srgb, var(--warn-fill) 55%, transparent)",
+      };
+    }
+    return {
+      background: "color-mix(in srgb, currentColor 30%, transparent)",
+    };
+  };
+
   const pillFillStyle = (pill: PreviewPill) => {
     if (pill.remaining === null || pill.remaining <= 0.01) {
       return { width: "0%", background: "transparent" };
     }
-    const widthPct = pill.remaining >= 0.95 ? 100 : Math.max(4, Math.round(pill.remaining * 100));
+    const widthPct = pill.remaining >= 0.95 ? 100 : Math.max(6, Math.round(pill.remaining * 100));
     return {
       width: `${widthPct}%`,
-      background:
-        pill.severity === "crit"
+      background: isTemplateTrayPreview()
+        ? "currentColor"
+        : pill.severity === "crit"
           ? "var(--crit-fill)"
           : pill.severity === "warn"
             ? "var(--warn-fill)"
@@ -933,9 +955,14 @@ export function SettingsWindow(props: SettingsWindowProps) {
     };
   };
 
-  const previewAlertBadge = createMemo(() => {
+  const previewOfflineSlash = createMemo(() => {
     const p = menuBarPreview();
-    return alertBadgeKind(p.top, p.bottom, p.degradedCount);
+    return showsOfflineSlash(p.top, p.bottom, p.degradedCount);
+  });
+
+  const previewDegradedPip = createMemo(() => {
+    const p = menuBarPreview();
+    return showsDegradedPip(p.top, p.bottom, p.degradedCount);
   });
 
   return (
@@ -1370,41 +1397,67 @@ export function SettingsWindow(props: SettingsWindowProps) {
                 <span class="opacity-55">Pace</span>
                 <span class="inline-flex items-center gap-1.5 font-medium">
                   <span
-                    class="relative inline-flex w-[17px] flex-col gap-[2.5px]"
+                    class="relative inline-flex w-[18px] flex-col gap-[3.5px] py-[2px]"
                     aria-hidden="true"
                   >
                     <span
-                      class="relative block h-[4.5px] overflow-hidden rounded-full"
-                      style={{ background: "color-mix(in srgb, currentColor 22%, transparent)" }}
+                      class="pace-tray-track block h-[4.5px] overflow-hidden rounded-full"
+                      style={pillTrackStyle(menuBarPreview().top)}
                     >
                       <i
-                        class="block h-full rounded-full"
+                        data-testid="tray-pill-top"
+                        class="pace-tray-fill block h-full rounded-full"
                         style={pillFillStyle(menuBarPreview().top)}
                       />
                     </span>
-                    <span
-                      class="relative block h-[3.5px] overflow-hidden rounded-full"
-                      style={{ background: "color-mix(in srgb, currentColor 22%, transparent)" }}
-                    >
-                      <i
-                        class="block h-full rounded-full"
-                        style={pillFillStyle(menuBarPreview().bottom)}
-                      />
+                    <span class="flex items-center gap-[1.5px]">
+                      <span
+                        class="pace-tray-track block h-[2.5px] min-w-0 flex-1 overflow-hidden rounded-full"
+                        style={pillTrackStyle(menuBarPreview().bottom)}
+                      >
+                        <i
+                          data-testid="tray-pill-bottom"
+                          class="pace-tray-fill block h-full rounded-full"
+                          style={pillFillStyle(menuBarPreview().bottom)}
+                        />
+                      </span>
+                      <Show when={previewDegradedPip()}>
+                        <i
+                          data-testid="tray-degraded-pip"
+                          class="pace-tray-pip block h-[2.5px] w-[2.5px] shrink-0 rounded-full"
+                          style={{
+                            background: isTemplateTrayPreview()
+                              ? "currentColor"
+                              : "var(--crit-fill)",
+                          }}
+                        />
+                      </Show>
                     </span>
-                    <Show when={previewAlertBadge() !== "none"}>
-                      <i
-                        data-testid="tray-alert-badge"
-                        data-badge={previewAlertBadge()}
-                        class="absolute -top-1 -right-1 h-1.5 w-1.5 rounded-full"
-                        style={
-                          previewAlertBadge() === "solid"
-                            ? { background: "var(--crit-fill)" }
-                            : {
-                                background: "var(--menubar-bg)",
-                                border: "1.5px solid var(--warn-fill)",
-                              }
-                        }
-                      />
+                    <Show when={previewOfflineSlash()}>
+                      <svg
+                        data-testid="tray-alert-slash"
+                        viewBox="0 0 22 18"
+                        class="pointer-events-none absolute top-1/2 left-0 h-[15px] w-[18px] -translate-y-1/2"
+                      >
+                        <line
+                          x1="6"
+                          y1="15.5"
+                          x2="16"
+                          y2="2.5"
+                          stroke="var(--menubar-bg)"
+                          stroke-width="3.2"
+                          stroke-linecap="round"
+                        />
+                        <line
+                          x1="6"
+                          y1="15.5"
+                          x2="16"
+                          y2="2.5"
+                          stroke={isTemplateTrayPreview() ? "currentColor" : "var(--crit-fill)"}
+                          stroke-width="1.6"
+                          stroke-linecap="round"
+                        />
+                      </svg>
                     </Show>
                   </span>
                   <span class="tabular-nums">{menuBarPreview().text || "(icon only)"}</span>

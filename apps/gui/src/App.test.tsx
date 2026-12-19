@@ -240,13 +240,20 @@ describe("App progressive disclosure & native settings", () => {
     ));
 
     // Persisted single-tab layout selects first connected provider immediately on initial render,
-    // and first Hide trace click switches to All while collapsing the trace cleanly.
+    // and clicking Hide trace or the provider name collapses trace in-place without leaving the tab.
     expect(screen.getByText("Claude Pro")).toBeTruthy();
     expect(screen.queryByText("ChatGPT Plus")).toBeNull();
     expect(screen.getByRole("button", { name: "Hide Claude Pro trace" })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Hide Claude Pro trace" }));
-    expect(screen.getByText("ChatGPT Plus")).toBeTruthy();
+    expect(screen.queryByText("ChatGPT Plus")).toBeNull();
     expect(screen.getByRole("button", { name: "Show Claude Pro trace" })).toBeTruthy();
+    // Clicking provider name re-expands trace in-place while staying on Claude's tab.
+    fireEvent.click(screen.getByRole("button", { name: "Claude Pro" }));
+    expect(screen.queryByText("ChatGPT Plus")).toBeNull();
+    expect(screen.getByRole("button", { name: "Hide Claude Pro trace" })).toBeTruthy();
+    // Clicking All restores the continuous list.
+    fireEvent.click(screen.getByRole("button", { name: "All" }));
+    expect(screen.getByText("ChatGPT Plus")).toBeTruthy();
     // Unknown pace never fabricates "all on pace".
     expect(screen.getByText("2 active")).toBeTruthy();
     expect(screen.queryByText(/all on pace/i)).toBeNull();
@@ -1001,7 +1008,17 @@ describe("App progressive disclosure & native settings", () => {
     vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue({
       ...bridge.PREVIEW_SNAPSHOT,
       degraded_count: 1,
-      providers: bridge.PREVIEW_SNAPSHOT.providers.filter((p) => p.id !== "chat_gpt_plus"),
+      providers: bridge.PREVIEW_SNAPSHOT.providers
+        .filter((p) => p.id !== "chat_gpt_plus")
+        .map((p) =>
+          p.id === "grok_ultra"
+            ? {
+                ...p,
+                source_health: "parse_error" as const,
+                state: { status: "degraded" as const, reason: "timeout" },
+              }
+            : p,
+        ),
     });
     vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue(bridge.PREVIEW_SETUP_STATUS);
     vi.spyOn(bridge, "fetchUiAppearance").mockResolvedValue(
@@ -1025,7 +1042,8 @@ describe("App progressive disclosure & native settings", () => {
     expect(screen.getByText("(icon only)")).toBeTruthy();
     expect(within(focusGroup).getByRole("radio", { name: "Codex" })).toBeTruthy();
 
-    // Switching back to Auto with degraded_count > 0 renders solid crimson alert badge matching tray_icon.rs.
+    // Switching back to Auto with active live meters keeps bars unobstructed (no diagonal slash
+    // over live bars even when another provider is degraded) and applies Windows amber warn tint.
     vi.spyOn(bridge, "updateUiPreferences").mockResolvedValueOnce(
       makeAppearance({
         host_platform: "windows",
@@ -1039,9 +1057,117 @@ describe("App progressive disclosure & native settings", () => {
     );
     fireEvent.click(within(focusGroup).getByRole("radio", { name: "Auto" }));
     await waitFor(() => {
-      const badge = screen.getByTestId("tray-alert-badge");
-      expect(badge.getAttribute("data-badge")).toBe("solid");
-      expect(badge.style.background).toBe("var(--crit-fill)");
+      expect(screen.queryByTestId("tray-alert-slash")).toBeNull();
+      expect(screen.getByTestId("tray-pill-top").style.background).toBe("var(--warn-fill)");
+      expect(screen.getByTestId("tray-degraded-pip").style.background).toBe("var(--crit-fill)");
+    });
+  });
+
+  test("renders offline diagonal slash in Menu Bar preview only when no live meters exist", async () => {
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue({
+      ...bridge.PREVIEW_SNAPSHOT,
+      bottleneck: null,
+      degraded_count: 1,
+      providers: [
+        {
+          id: "grok_ultra",
+          display_name: "Grok Ultra",
+          short_code: "Grok",
+          source_health: "parse_error",
+          detected_path: null,
+          state: { status: "degraded", reason: "timeout" },
+        },
+      ],
+    });
+    vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue(bridge.PREVIEW_SETUP_STATUS);
+    vi.spyOn(bridge, "fetchUiAppearance").mockResolvedValue(
+      makeAppearance({
+        host_platform: "windows",
+        effective_theme: "windows",
+        vibrancy: false,
+        tray_title_supported: false,
+        menu_bar_display: "icon_only",
+        tray_focus: "auto",
+        revision: 1,
+      }),
+    );
+    vi.spyOn(bridge, "subscribeUiAppearance").mockResolvedValue(() => {});
+
+    window.history.replaceState({}, "", "/?window=settings&tab=menubar");
+    render(() => <App />);
+    await waitFor(() => {
+      const slash = screen.getByTestId("tray-alert-slash");
+      const lines = slash.querySelectorAll("line");
+      expect(lines[1]?.getAttribute("stroke")).toBe("var(--crit-fill)");
+    });
+  });
+
+  test("tints empty burning-hot track amber at 99% usage on Windows/Linux Menu Bar preview", async () => {
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue({
+      ...bridge.PREVIEW_SNAPSHOT,
+      captured_at_unix_secs: 1_765_000_000,
+      degraded_count: 0,
+      active_count: 1,
+      total_providers: 1,
+      bottleneck: {
+        provider_id: "claude_pro",
+        provider_short: "Claude",
+        pool_label: null,
+        window_kind: "rolling_5h",
+        used_percent: 99,
+        resets_in_secs: 3600,
+        pace: { kind: "burning_hot", overrun_ratio: 2.0, projected_exhaustion_secs: 600 },
+      },
+      providers: [
+        {
+          id: "claude_pro",
+          display_name: "Claude Pro",
+          short_code: "Claude",
+          source_health: "live_local",
+          detected_path: "~/.claude",
+          state: {
+            status: "active",
+            plan_label: "Claude Pro",
+            windows: [
+              {
+                kind: "rolling_5h",
+                pool_label: null,
+                used: 0.99,
+                elapsed: 0.5,
+                window_secs: 18_000,
+                resets_in_secs: 3600,
+                pace: { kind: "burning_hot", overrun_ratio: 2.0, projected_exhaustion_secs: 600 },
+                observed_at_unix_secs: 1_765_000_000,
+                cost_usd: null,
+                budget_usd: null,
+              },
+            ],
+            sparkline: [],
+            top_attribution: null,
+          },
+        },
+      ],
+    });
+    vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue(bridge.PREVIEW_SETUP_STATUS);
+    vi.spyOn(bridge, "fetchUiAppearance").mockResolvedValue(
+      makeAppearance({
+        host_platform: "windows",
+        effective_theme: "windows",
+        vibrancy: false,
+        tray_title_supported: false,
+        menu_bar_display: "icon_only",
+        tray_focus: "auto",
+        revision: 1,
+      }),
+    );
+    vi.spyOn(bridge, "subscribeUiAppearance").mockResolvedValue(() => {});
+
+    window.history.replaceState({}, "", "/?window=settings&tab=menubar");
+    render(() => <App />);
+    await waitFor(() => {
+      const topFill = screen.getByTestId("tray-pill-top");
+      expect(topFill.style.width).toBe("0%");
+      expect(topFill.parentElement?.style.background).toContain("var(--warn-fill)");
     });
   });
 
@@ -1138,11 +1264,14 @@ describe("App progressive disclosure & native settings", () => {
     fireEvent.keyDown(iconRadio, { key: "ArrowRight" });
     await waitFor(() => {
       expect(updatePrefSpy).toHaveBeenCalledWith({ menu_bar_display: "icon_percent" });
+      expect(screen.getByText("72% !")).toBeTruthy();
     });
     fireEvent.click(within(menuGroup).getByRole("radio", { name: "Full" }));
     await waitFor(() => {
       expect(screen.getByText("Claude 72% · 3h00m !")).toBeTruthy();
-      expect(screen.getByTestId("tray-alert-badge").getAttribute("data-badge")).toBe("hollow");
+      expect(screen.queryByTestId("tray-alert-slash")).toBeNull();
+      expect(screen.queryByTestId("tray-degraded-pip")).toBeNull();
+      expect(screen.getByTestId("tray-pill-top").style.background).toBe("currentcolor");
     });
 
     // Leaving Motion after scrubbing an earlier bucket with motion off resets readout back to Latest.
@@ -1347,9 +1476,8 @@ describe("App progressive disclosure & native settings", () => {
     await waitFor(() => {
       expect(screen.getByText("Live menu bar preview")).toBeTruthy();
     });
-    const previewPills = document.querySelectorAll<HTMLElement>(".pace-menubar-preview i");
-    expect(previewPills[0]?.style.width).toBe("0%");
-    expect(previewPills[1]?.style.width).toBe("100%");
+    expect(screen.getByTestId("tray-pill-top").style.width).toBe("0%");
+    expect(screen.getByTestId("tray-pill-bottom").style.width).toBe("100%");
 
     // Preference errors live independently of setup status: a preference failure never overwrites
     // a setup-action status message, AND clearing an existing setup banner on background refresh

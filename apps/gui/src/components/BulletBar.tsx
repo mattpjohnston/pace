@@ -123,18 +123,30 @@ export function BulletBar(props: BulletBarProps) {
         }
         class="pace-meter-track"
       >
-        <div
-          data-testid="bullet-fill"
-          class="pace-bullet-fill"
-          style={{
-            width: `${usedBarPct()}%`,
-            "background-color": fillColor(),
-          }}
-        />
+        <div class="pace-meter-clip">
+          <Show when={elapsedPct() !== null}>
+            <div
+              aria-hidden="true"
+              class="pace-bullet-elapsed"
+              style={{ width: `${elapsedPct() ?? 0}%` }}
+            />
+          </Show>
+          <div
+            data-testid="bullet-fill"
+            class="pace-bullet-fill"
+            style={{
+              width: `${usedBarPct()}%`,
+              "background-color": fillColor(),
+            }}
+          />
+        </div>
         <Show when={elapsedPct() !== null}>
           <div
             aria-hidden="true"
             title={`Time elapsed: ${Math.round(elapsedPct() ?? 0)}%`}
+            data-over-fill={
+              usedBarPct() > 0 && usedBarPct() >= (elapsedPct() ?? 0) ? "true" : "false"
+            }
             class="pace-bullet-tick"
             style={{
               left: `${elapsedPct() ?? 0}%`,
@@ -145,7 +157,9 @@ export function BulletBar(props: BulletBarProps) {
 
       <div class="flex items-baseline justify-between gap-2 text-[11px]">
         <span
-          class="tabular-nums flex min-w-0 items-center gap-1 truncate font-medium"
+          class={`tabular-nums flex min-w-0 items-center gap-1 truncate ${
+            isHot() || isExhausted() ? "font-medium" : "font-normal"
+          }`}
           style={{ color: verdictColor() }}
         >
           {isHot() && (

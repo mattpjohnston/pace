@@ -107,6 +107,7 @@ describe("BulletBar", () => {
     render(() => <BulletBar providerName="Google Ultra" window={winZero} />);
     const tick = screen.getByTitle("Time elapsed: 0%");
     expect(tick.style.left).toBe("0%");
+    expect(tick.getAttribute("data-over-fill")).toBe("true");
 
     const winEdge: QuotaWindow = {
       kind: "weekly_7d",
@@ -126,6 +127,18 @@ describe("BulletBar", () => {
     const edgeFill = fills[1];
     expect(edgeFill).toBeDefined();
     expect(parseFloat(edgeFill?.style.width ?? "0")).toBeCloseTo(40.4, 2);
+    expect(screen.getByTitle("Time elapsed: 41%").getAttribute("data-over-fill")).toBe("false");
+
+    // Zero usage at 0% elapsed has no fill underneath, so the pace tick must not mark itself over-fill.
+    const winZeroZero: QuotaWindow = {
+      ...winZero,
+      used: 0,
+      elapsed: 0,
+      pace: { kind: "on_pace", headroom: 0 },
+    };
+    render(() => <BulletBar providerName="Grok Ultra" window={winZeroZero} />);
+    const ticksAtZero = screen.getAllByTitle("Time elapsed: 0%");
+    expect(ticksAtZero[1]?.getAttribute("data-over-fill")).toBe("false");
 
     // Integer-ppm rounding matches Rust `Ratio::percent_rounded` (0.145 -> 15%, not 14%).
     const winHalfEdge: QuotaWindow = { ...winEdge, used: 0.145 };

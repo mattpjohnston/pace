@@ -887,6 +887,16 @@ fn format_tray_text_for_focus(
     }
 }
 
+fn format_percent_title(b: &pace_core::BottleneckSummary, degraded_count: u8) -> String {
+    let marker = pace_marker(&b.pace);
+    let degraded = if degraded_count > 0 {
+        format!(" !{degraded_count}")
+    } else {
+        String::new()
+    };
+    format!("{}%{marker}{degraded}", b.used_percent)
+}
+
 fn format_tray_title(
     snapshot: &DashboardSnapshot,
     display: ui_prefs::MenuBarDisplay,
@@ -903,15 +913,14 @@ fn format_tray_title(
                     .map_or_else(String::new, |p| match &p.state {
                         ProviderState::Active { .. } => {
                             pace_core::select_bottleneck(std::slice::from_ref(p))
-                                .map_or_else(String::new, |b| format!("{}%", b.used_percent))
+                                .map_or_else(String::new, |b| format_percent_title(&b, 0))
                         }
                         ProviderState::Degraded { .. } => "!1".to_owned(),
                         ProviderState::Unconfigured { .. } => String::new(),
                     });
             }
             match (snapshot.bottleneck.as_ref(), snapshot.degraded_count) {
-                (Some(b), 0) => format!("{}%", b.used_percent),
-                (Some(b), count) => format!("{}% !{count}", b.used_percent),
+                (Some(b), count) => format_percent_title(b, count),
                 (None, 0) => String::new(),
                 (None, count) => format!("!{count}"),
             }
@@ -3595,7 +3604,7 @@ mod tests {
         );
         assert_eq!(
             format_tray_title(&snapshot, MenuBarDisplay::Percent, TrayFocus::Auto),
-            "72%"
+            "72% !"
         );
         assert_eq!(
             format_tray_title(&snapshot, MenuBarDisplay::Full, TrayFocus::Auto),
@@ -3603,7 +3612,7 @@ mod tests {
         );
         assert_eq!(
             format_tray_title(&snapshot, MenuBarDisplay::Percent, TrayFocus::ClaudePro),
-            "72%"
+            "72% !"
         );
         assert_eq!(
             format_tray_title(&snapshot, MenuBarDisplay::Full, TrayFocus::ChatGptPlus),
@@ -3618,16 +3627,48 @@ mod tests {
         with_degraded.degraded_count = 2;
         assert_eq!(
             format_tray_title(&with_degraded, MenuBarDisplay::Percent, TrayFocus::Auto),
-            "72% !2"
+            "72% ! !2"
         );
         assert_eq!(
             format_tray_title(&with_degraded, MenuBarDisplay::Percent, TrayFocus::Overall),
-            "72% !2"
+            "72% ! !2"
         );
         with_degraded.bottleneck = None;
         assert_eq!(
             format_tray_title(&with_degraded, MenuBarDisplay::Percent, TrayFocus::Auto),
             "!2"
+        );
+
+        // Healthy on-pace percent title stays clean without warning markers.
+        let healthy = build_dashboard(
+            now,
+            vec![ProviderSnapshot {
+                id: ProviderId::ClaudePro,
+                display_name: NonEmptyLabel::fallback(),
+                short_code: NonEmptyLabel::new("Claude")
+                    .unwrap_or_else(|_| NonEmptyLabel::fallback()),
+                source_health: SourceHealth::LiveLocal,
+                detected_path: None,
+                state: ProviderState::Active {
+                    plan_label: NonEmptyLabel::fallback(),
+                    windows: vec![make_quota_window(
+                        WindowKind::Rolling5h,
+                        None,
+                        Ratio::new(0.25).unwrap_or(Ratio::ZERO),
+                        Some(Ratio::new(0.50).unwrap_or(Ratio::ZERO)),
+                        WindowDuration::ROLLING_5H,
+                        Some(now + 9_000),
+                        None,
+                        None,
+                    )],
+                    sparkline: vec![25],
+                    top_attribution: None,
+                },
+            }],
+        );
+        assert_eq!(
+            format_tray_title(&healthy, MenuBarDisplay::Percent, TrayFocus::Auto),
+            "25%"
         );
     }
 
@@ -3678,7 +3719,7 @@ mod tests {
         );
         assert_eq!(
             format_tray_title(&snapshot, MenuBarDisplay::Percent, TrayFocus::ClaudePro),
-            "60%"
+            "60% !"
         );
     }
 

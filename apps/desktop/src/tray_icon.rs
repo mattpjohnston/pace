@@ -223,17 +223,29 @@ struct PillSpec {
 
 const TOP_PILL: PillSpec = PillSpec {
     cx: 22.0,
-    cy: 15.0,
-    half_w: 17.5,
-    half_h: 5.75,
+    cy: 16.5,
+    half_w: 16.5,
+    half_h: 4.4,
 };
 
 const BOTTOM_PILL: PillSpec = PillSpec {
     cx: 22.0,
-    cy: 30.25,
-    half_w: 17.5,
-    half_h: 4.5,
+    cy: 29.0,
+    half_w: 16.5,
+    half_h: 2.5,
 };
+
+/// Shortened bottom track used only when live meters coexist with a degraded provider,
+/// leaving flush space on the right (`x ∈ [33.5, 38.5]`) for the inline anomaly dot.
+const BOTTOM_PILL_WITH_PIP: PillSpec = PillSpec {
+    cx: 18.5,
+    cy: 29.0,
+    half_w: 13.0,
+    half_h: 2.5,
+};
+
+const DEGRADED_PIP_CENTER: (f32, f32) = (36.0, 29.0);
+const DEGRADED_PIP_RADIUS: f32 = 2.5;
 
 fn sd_rounded_box(px: f32, py: f32, pill: PillSpec, radius: f32) -> f32 {
     let qx = (px - pill.cx).abs() - (pill.half_w - radius);
@@ -241,6 +253,20 @@ fn sd_rounded_box(px: f32, py: f32, pill: PillSpec, radius: f32) -> f32 {
     let out_dist = qx.max(0.0).hypot(qy.max(0.0));
     let in_dist = qx.max(qy).min(0.0);
     out_dist + in_dist - radius
+}
+
+fn sd_segment(px: f32, py: f32, a: (f32, f32), b: (f32, f32)) -> f32 {
+    let pax = px - a.0;
+    let pay = py - a.1;
+    let bax = b.0 - a.0;
+    let bay = b.1 - a.1;
+    let denom = bax.mul_add(bax, bay * bay);
+    let h = if denom > 0.0 {
+        (pax.mul_add(bax, pay * bay) / denom).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    bax.mul_add(-h, pax).hypot(bay.mul_add(-h, pay))
 }
 
 fn smooth_coverage(dist: f32) -> f32 {
@@ -263,19 +289,13 @@ fn clamp_channel_u8(v: f32) -> u8 {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum AlertBadge {
-    None,
-    HollowRing,
-    Solid,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum PixelLayer {
-    Stroke,
+    TopTrack,
+    BottomTrack,
     TopFill,
     BottomFill,
-    BadgeSolid,
-    BadgeHot,
+    DegradedPip,
+    Slash,
 }
 
 #[derive(Clone, Copy)]
@@ -291,10 +311,27 @@ struct PillSample {
     is_fill: bool,
 }
 
-fn sample_pill(px: f32, py: f32, pill: PillSpec, remaining: Option<f32>) -> PillSample {
+fn empty_track_tinted(meter: PillMeter) -> bool {
+    match meter.severity {
+        PillSeverity::Exhausted => true,
+        PillSeverity::BurningHot => meter.remaining.is_some_and(|r| r.clamp(0.0, 1.0) <= 0.01),
+        PillSeverity::Normal => false,
+    }
+}
+
+/// Borderless dual-track meter: flush translucent track with proportional solid fill (hairline when idle).
+fn sample_pill(
+    px: f32,
+    py: f32,
+    pill: PillSpec,
+    meter: PillMeter,
+    highlight_empty_severity: bool,
+) -> PillSample {
     let outer_dist = sd_rounded_box(px, py, pill, pill.half_h);
-    let halo_cov = smooth_coverage(outer_dist - 1.15);
     let outer_cov = smooth_coverage(outer_dist);
+    // Restrict the contrast halo strictly to the exterior contour so translucent tracks
+    // and hollow idle interiors preserve their exact opacity and tint on Windows/Linux.
+    let halo_cov = (smooth_coverage(outer_dist - 1.15) - outer_cov).max(0.0);
     if outer_cov <= 0.0 {
         return PillSample {
             alpha: 0.0,
@@ -303,28 +340,43 @@ fn sample_pill(px: f32, py: f32, pill: PillSpec, remaining: Option<f32>) -> Pill
         };
     }
 
-    let Some(rem) = remaining else {
-        // Idle / unconfigured meter renders a crisp hollow pill outline.
+    let Some(rem) = meter.remaining else {
+        // Idle / unconfigured meter renders a refined hairline capsule.
+        let stroke = 1.4;
+        let inner_h = (pill.half_h - stroke).max(0.4);
         let inner_dist = sd_rounded_box(
             px,
             py,
             PillSpec {
                 cx: pill.cx,
                 cy: pill.cy,
-                half_w: pill.half_w - 2.0,
-                half_h: (pill.half_h - 2.0).max(0.5),
+                half_w: pill.half_w - stroke,
+                half_h: inner_h,
             },
-            (pill.half_h - 2.0).max(0.5),
+            inner_h,
         );
         let ring = (outer_cov * (1.0 - smooth_coverage(inner_dist))).clamp(0.0, 1.0);
         return PillSample {
-            alpha: ring * 0.72,
-            halo_cov: halo_cov * 0.65,
+            alpha: ring * 0.55,
+            halo_cov: halo_cov * 0.6,
             is_fill: false,
         };
     };
 
     let clamped = rem.clamp(0.0, 1.0);
+    let track_opacity = if highlight_empty_severity && empty_track_tinted(meter) {
+        0.55
+    } else {
+        0.30
+    };
+    let track_bg = outer_cov * track_opacity;
+    if clamped <= 0.01 {
+        return PillSample {
+            alpha: track_bg,
+            halo_cov,
+            is_fill: false,
+        };
+    }
     if clamped >= 0.95 {
         return PillSample {
             alpha: outer_cov,
@@ -333,127 +385,127 @@ fn sample_pill(px: f32, py: f32, pill: PillSpec, remaining: Option<f32>) -> Pill
         };
     }
 
-    let stroke_w = 1.65;
-    let inner_dist = sd_rounded_box(
-        px,
-        py,
-        PillSpec {
-            cx: pill.cx,
-            cy: pill.cy,
-            half_w: pill.half_w - stroke_w,
-            half_h: (pill.half_h - stroke_w).max(0.5),
-        },
-        (pill.half_h - stroke_w).max(0.5),
-    );
-    let inner_cov = smooth_coverage(inner_dist);
-    let ring = (outer_cov * (1.0 - inner_cov)).clamp(0.0, 1.0);
-    let track_bg = inner_cov * 0.16;
-
-    if clamped <= 0.01 {
-        return PillSample {
-            alpha: (ring + track_bg).clamp(0.0, 1.0),
-            halo_cov,
-            is_fill: false,
-        };
-    }
-
-    let inset = 3.2;
-    let bar_half_h = (pill.half_h - inset).max(1.0);
-    let total_fill_w = (pill.half_w - inset) * 2.0;
-    // Scale proportionally down to a tiny visible sliver rather than snapping wide percentages flat.
-    let fill_w = (total_fill_w * clamped).max(1.2);
-    let fill_radius = bar_half_h.min(fill_w * 0.5);
-    let fill_left = pill.cx - (pill.half_w - inset);
+    let total_w = pill.half_w * 2.0;
+    let fill_w = (total_w * clamped).max(2.0);
+    let fill_radius = pill.half_h.min(fill_w * 0.5);
+    let fill_left = pill.cx - pill.half_w;
     let fill_pill = PillSpec {
         cx: fill_w.mul_add(0.5, fill_left),
         cy: pill.cy,
         half_w: fill_w * 0.5,
-        half_h: bar_half_h,
+        half_h: pill.half_h,
     };
-    let bar_cov = smooth_coverage(sd_rounded_box(px, py, fill_pill, fill_radius));
+    let bar_cov = outer_cov * smooth_coverage(sd_rounded_box(px, py, fill_pill, fill_radius));
     PillSample {
-        alpha: (ring + track_bg.max(bar_cov)).clamp(0.0, 1.0),
+        alpha: track_bg.max(bar_cov),
         halo_cov,
         is_fill: bar_cov > 0.1,
     }
 }
 
-const fn alert_badge_kind(state: TrayMeterState) -> AlertBadge {
-    if state.degraded_count > 0
-        || matches!(state.top.severity, PillSeverity::Exhausted)
-        || matches!(state.bottom.severity, PillSeverity::Exhausted)
-    {
-        AlertBadge::Solid
-    } else if matches!(state.top.severity, PillSeverity::BurningHot)
-        || matches!(state.bottom.severity, PillSeverity::BurningHot)
-    {
-        AlertBadge::HollowRing
-    } else {
-        AlertBadge::None
-    }
+/// Diagonal slash is strictly reserved for offline/degraded states where no live meter bars exist,
+/// matching Apple SF Symbol `.slash` semantics instead of obstructing active quota bars.
+const fn shows_offline_slash(state: TrayMeterState) -> bool {
+    state.degraded_count > 0 && state.top.remaining.is_none() && state.bottom.remaining.is_none()
 }
 
-fn sample_icon_pixel(px: f32, py: f32, state: TrayMeterState) -> PixelSample {
-    let top = sample_pill(px, py, TOP_PILL, state.top.remaining);
-    let bot = sample_pill(px, py, BOTTOM_PILL, state.bottom.remaining);
-    let mut base_alpha = top.alpha.max(bot.alpha);
-    let mut halo_cov = top.halo_cov.max(bot.halo_cov);
-    let base_layer = if top.is_fill && top.alpha >= bot.alpha {
-        PixelLayer::TopFill
-    } else if bot.is_fill {
-        PixelLayer::BottomFill
+/// Inline bottom-right anomaly dot surfaces degraded providers alongside unobstructed live meters.
+const fn shows_degraded_pip(state: TrayMeterState) -> bool {
+    state.degraded_count > 0 && (state.top.remaining.is_some() || state.bottom.remaining.is_some())
+}
+
+fn sample_icon_pixel(
+    px: f32,
+    py: f32,
+    state: TrayMeterState,
+    highlight_exhausted_track: bool,
+) -> PixelSample {
+    let has_pip = shows_degraded_pip(state);
+    let bottom_spec = if has_pip {
+        BOTTOM_PILL_WITH_PIP
     } else {
-        PixelLayer::Stroke
+        BOTTOM_PILL
     };
-
-    let badge = alert_badge_kind(state);
-    if badge == AlertBadge::None {
-        return PixelSample {
-            fg_alpha: base_alpha,
-            halo_alpha: halo_cov,
-            layer: base_layer,
-        };
-    }
-
-    let badge_dist = (px - 39.0).hypot(py - 7.0) - 3.3;
-    let badge_cov = match badge {
-        AlertBadge::None => 0.0,
-        AlertBadge::Solid => smooth_coverage(badge_dist),
-        AlertBadge::HollowRing => {
-            let outer = smooth_coverage(badge_dist - 0.3);
-            let inner = smooth_coverage(badge_dist + 1.85);
-            (outer * (1.0 - inner)).clamp(0.0, 1.0)
-        }
-    };
-    let cutout_cov = smooth_coverage(badge_dist - 1.5);
-    base_alpha *= 1.0 - cutout_cov;
-    halo_cov = halo_cov.max(smooth_coverage(badge_dist - 1.15));
-
-    if badge_cov > 0.0 && badge_cov >= base_alpha {
-        let badge_layer = if badge == AlertBadge::Solid {
-            PixelLayer::BadgeSolid
+    let top = sample_pill(px, py, TOP_PILL, state.top, highlight_exhausted_track);
+    let bot = sample_pill(px, py, bottom_spec, state.bottom, highlight_exhausted_track);
+    let top_wins = top.alpha >= bot.alpha;
+    let mut sample = PixelSample {
+        fg_alpha: top.alpha.max(bot.alpha),
+        halo_alpha: top.halo_cov.max(bot.halo_cov),
+        layer: if top_wins {
+            if top.is_fill {
+                PixelLayer::TopFill
+            } else {
+                PixelLayer::TopTrack
+            }
+        } else if bot.is_fill {
+            PixelLayer::BottomFill
         } else {
-            PixelLayer::BadgeHot
-        };
-        PixelSample {
-            fg_alpha: (base_alpha + badge_cov).clamp(0.0, 1.0),
-            halo_alpha: halo_cov,
-            layer: badge_layer,
+            PixelLayer::BottomTrack
+        },
+    };
+
+    if has_pip {
+        let pip_dist =
+            (px - DEGRADED_PIP_CENTER.0).hypot(py - DEGRADED_PIP_CENTER.1) - DEGRADED_PIP_RADIUS;
+        let pip_cov = smooth_coverage(pip_dist);
+        let pip_halo = (smooth_coverage(pip_dist - 1.15) - pip_cov).max(0.0);
+        sample.halo_alpha = sample.halo_alpha.max(pip_halo);
+        if pip_cov > sample.fg_alpha {
+            sample.fg_alpha = pip_cov;
+            sample.layer = PixelLayer::DegradedPip;
         }
-    } else {
-        PixelSample {
-            fg_alpha: base_alpha,
-            halo_alpha: halo_cov,
-            layer: base_layer,
+    }
+
+    if shows_offline_slash(state) {
+        let seg = sd_segment(px, py, (13.5, 32.5), (30.5, 11.5));
+        let ko = smooth_coverage(seg - 2.8);
+        let slash = smooth_coverage(seg - 1.45);
+        let cut = sample.fg_alpha * (1.0 - ko);
+        let slash_halo = (smooth_coverage(seg - 2.6) - slash).max(0.0);
+        sample.halo_alpha = sample.halo_alpha.max(slash_halo);
+        if slash > 0.0 && slash >= cut {
+            sample.fg_alpha = cut.max(slash);
+            sample.layer = PixelLayer::Slash;
+        } else {
+            sample.fg_alpha = cut;
         }
+    }
+
+    sample.fg_alpha = sample.fg_alpha.clamp(0.0, 1.0);
+    sample
+}
+
+/// Calibrated light/dark accent colors matching `apps/gui/src/index.css` `--warn-fill` and `--crit-fill`.
+const fn severity_rgb(
+    severity: PillSeverity,
+    base_rgb: (u8, u8, u8),
+    dark_bar: bool,
+) -> (u8, u8, u8) {
+    match severity {
+        PillSeverity::Exhausted => {
+            if dark_bar {
+                (204, 61, 69)
+            } else {
+                (224, 86, 91)
+            }
+        }
+        PillSeverity::BurningHot => {
+            if dark_bar {
+                (200, 132, 27)
+            } else {
+                (217, 155, 56)
+            }
+        }
+        PillSeverity::Normal => base_rgb,
     }
 }
 
-const fn severity_rgb(severity: PillSeverity, base_rgb: (u8, u8, u8)) -> (u8, u8, u8) {
-    match severity {
-        PillSeverity::Exhausted => (239, 68, 68),
-        PillSeverity::BurningHot => (245, 158, 11),
-        PillSeverity::Normal => base_rgb,
+fn track_rgb(meter: PillMeter, base_rgb: (u8, u8, u8), dark_bar: bool) -> (u8, u8, u8) {
+    if empty_track_tinted(meter) {
+        severity_rgb(meter.severity, base_rgb, dark_bar)
+    } else {
+        base_rgb
     }
 }
 
@@ -464,11 +516,13 @@ fn monochrome_pixel(sample: PixelSample, state: TrayMeterState, dark_bar: bool) 
         (242, 244, 248)
     };
     let fg_rgb = match sample.layer {
-        PixelLayer::BadgeSolid => (239, 68, 68),
-        PixelLayer::BadgeHot => (245, 158, 11),
-        PixelLayer::TopFill => severity_rgb(state.top.severity, base_rgb),
-        PixelLayer::BottomFill => severity_rgb(state.bottom.severity, base_rgb),
-        PixelLayer::Stroke => base_rgb,
+        PixelLayer::Slash | PixelLayer::DegradedPip => {
+            severity_rgb(PillSeverity::Exhausted, base_rgb, dark_bar)
+        }
+        PixelLayer::TopFill => severity_rgb(state.top.severity, base_rgb, dark_bar),
+        PixelLayer::BottomFill => severity_rgb(state.bottom.severity, base_rgb, dark_bar),
+        PixelLayer::TopTrack => track_rgb(state.top, base_rgb, dark_bar),
+        PixelLayer::BottomTrack => track_rgb(state.bottom, base_rgb, dark_bar),
     };
     let halo_rgb = if dark_bar {
         (255_u8, 255_u8, 255_u8)
@@ -500,12 +554,13 @@ pub(super) fn render_dual_pill_rgba(
 ) -> (Vec<u8>, u32, u32) {
     let cap = usize::from(CANVAS_U16) * usize::from(CANVAS_U16) * 4;
     let mut rgba = Vec::with_capacity(cap);
+    let highlight_exhausted_track = !matches!(mode, TrayIconColorMode::Template);
 
     for py in 0..CANVAS_U16 {
         let fy = f32::from(py) + 0.5;
         for px in 0..CANVAS_U16 {
             let fx = f32::from(px) + 0.5;
-            let sample = sample_icon_pixel(fx, fy, state);
+            let sample = sample_icon_pixel(fx, fy, state, highlight_exhausted_track);
             let px_rgba = match mode {
                 TrayIconColorMode::Template => [0, 0, 0, clamp_channel_u8(sample.fg_alpha * 255.0)],
                 TrayIconColorMode::Monochrome { dark_bar } => {
@@ -709,22 +764,45 @@ mod tests {
         assert_eq!(pinned_deg.bottom, PillMeter::EMPTY);
         assert_eq!(pinned_deg.degraded_count, 1);
 
-        // Healthy fallback bottom pill must stay monochrome ink, never red from the exhausted top pill.
+        // Healthy fallback bottom pill stays monochrome ink, exhausted top track tints calibrated
+        // 55% crimson (with zero interior halo bleed), and no diagonal slash cuts across live meters.
         let (mono, _, _) =
             render_dual_pill_rgba(state, TrayIconColorMode::Monochrome { dark_bar: true });
-        assert_eq!(pixel_rgba(&mono, 14, 30), [26, 28, 34, 255]);
-        assert!(pixel_rgba(&mono, 39, 7)[0] > 200);
+        assert_eq!(pixel_rgba(&mono, 9, 29), [26, 28, 34, 255]);
+        assert_eq!(pixel_rgba(&mono, 22, 16), [204, 61, 69, 140]);
+        // Normal unfilled bottom track keeps exact 30% alpha without halo washout.
+        assert_eq!(pixel_rgba(&mono, 35, 29), [26, 28, 34, 77]);
+        assert_eq!(pixel_alpha(&mono, 22, 23), 0);
+
+        // Idle capsule interior stays completely transparent on Windows/Linux Monochrome mode.
+        let (idle_mono, _, _) = render_dual_pill_rgba(
+            TrayMeterState::IDLE,
+            TrayIconColorMode::Monochrome { dark_bar: true },
+        );
+        assert_eq!(pixel_alpha(&idle_mono, 22, 16), 0);
+
+        // Offline / pinned degraded state (no active meters) renders the calibrated crimson slash.
+        let (offline_mono, _, _) =
+            render_dual_pill_rgba(pinned_deg, TrayIconColorMode::Monochrome { dark_bar: true });
+        assert_eq!(pixel_rgba(&offline_mono, 22, 22), [204, 61, 69, 255]);
     }
 
     #[test]
-    fn render_dual_pill_rgba_scales_low_quotas_proportionally_and_marks_burning_hot_mask() {
-        let zero_rem = TrayMeterState {
+    fn render_dual_pill_rgba_scales_low_quotas_proportionally_and_keeps_live_bars_unobstructed() {
+        let mixed_live = TrayMeterState {
             top: PillMeter {
+                remaining: Some(0.81),
+                severity: PillSeverity::Normal,
+            },
+            bottom: PillMeter {
                 remaining: Some(0.0),
                 severity: PillSeverity::Exhausted,
             },
-            bottom: PillMeter::EMPTY,
             degraded_count: 0,
+        };
+        let mixed_live_with_degraded = TrayMeterState {
+            degraded_count: 1,
+            ..mixed_live
         };
         let two_pct = TrayMeterState {
             top: PillMeter {
@@ -742,29 +820,32 @@ mod tests {
             bottom: PillMeter::EMPTY,
             degraded_count: 0,
         };
-        let hot = TrayMeterState {
-            top: PillMeter {
-                remaining: Some(0.50),
-                severity: PillSeverity::BurningHot,
-            },
+        let offline = TrayMeterState {
+            top: PillMeter::EMPTY,
             bottom: PillMeter::EMPTY,
-            degraded_count: 0,
-        };
-        let cool = TrayMeterState {
-            top: PillMeter {
-                remaining: Some(0.50),
-                severity: PillSeverity::Normal,
-            },
-            bottom: PillMeter::EMPTY,
-            degraded_count: 0,
+            degraded_count: 1,
         };
 
-        let (zero_rgba, _, _) = render_dual_pill_rgba(zero_rem, TrayIconColorMode::Template);
+        let (mixed_rgba, _, _) = render_dual_pill_rgba(mixed_live, TrayIconColorMode::Template);
+        let (mixed_deg_rgba, _, _) =
+            render_dual_pill_rgba(mixed_live_with_degraded, TrayIconColorMode::Template);
         let (two_rgba, _, _) = render_dual_pill_rgba(two_pct, TrayIconColorMode::Template);
         let (seventeen_rgba, _, _) =
             render_dual_pill_rgba(seventeen_pct, TrayIconColorMode::Template);
-        let (hot_rgba, _, _) = render_dual_pill_rgba(hot, TrayIconColorMode::Template);
-        let (cool_rgba, _, _) = render_dual_pill_rgba(cool, TrayIconColorMode::Template);
+        let (offline_rgba, _, _) = render_dual_pill_rgba(offline, TrayIconColorMode::Template);
+
+        // Live meters + degraded provider keep the bars unobstructed (no center slash) and surface
+        // a flush inline bottom-right anomaly dot inside the icon silhouette.
+        assert_eq!(pixel_alpha(&mixed_deg_rgba, 22, 23), 0);
+        assert_eq!(pixel_alpha(&mixed_deg_rgba, 39, 7), 0);
+        assert_eq!(pixel_alpha(&mixed_deg_rgba, 20, 16), 255);
+        assert_eq!(pixel_alpha(&mixed_deg_rgba, 36, 29), 255);
+        assert!(pixel_alpha(&mixed_rgba, 36, 29) < 100);
+        let (mixed_deg_mono, _, _) = render_dual_pill_rgba(
+            mixed_live_with_degraded,
+            TrayIconColorMode::Monochrome { dark_bar: true },
+        );
+        assert_eq!(pixel_rgba(&mixed_deg_mono, 36, 29), [204, 61, 69, 255]);
 
         // Template mode always keeps RGB zeroed.
         assert!(
@@ -774,16 +855,33 @@ mod tests {
                 .iter()
                 .all(|px| px[0] == 0 && px[1] == 0 && px[2] == 0)
         );
-        // Zero, 2%, and 17% remaining produce strictly distinct fills at pixel x=8 and x=12.
-        assert!(pixel_alpha(&zero_rgba, 8, 15) < 60);
-        assert!(pixel_alpha(&two_rgba, 8, 15) > 180);
-        assert!(pixel_alpha(&two_rgba, 11, 15) < 80);
-        assert!(pixel_alpha(&seventeen_rgba, 11, 15) > 180);
+        // Zero (bottom), 2%, and 17% remaining produce strictly distinct fills on borderless tracks.
+        assert!(pixel_alpha(&mixed_rgba, 6, 29) < 100);
+        assert!(pixel_alpha(&two_rgba, 6, 16) > 180);
+        assert!(pixel_alpha(&two_rgba, 9, 16) < 100);
+        assert!(pixel_alpha(&seventeen_rgba, 9, 16) > 180);
 
-        // BurningHot renders a hollow ring badge in Template alpha mask vs none on Normal.
-        assert_ne!(hot_rgba, cool_rgba);
-        assert_eq!(pixel_alpha(&cool_rgba, 39, 7), 0);
-        assert_eq!(pixel_alpha(&hot_rgba, 39, 7), 0);
-        assert!(pixel_alpha(&hot_rgba, 36, 7) > 150);
+        // Mixed live state (healthy 81% top + exhausted 0% bottom) keeps bars unobstructed —
+        // no pace ticks cutting the top bar, no slash across the gap, no external corner dot.
+        assert_eq!(pixel_alpha(&mixed_rgba, 22, 23), 0);
+        assert_eq!(pixel_alpha(&mixed_rgba, 39, 7), 0);
+        assert_eq!(pixel_alpha(&mixed_rgba, 20, 16), 255);
+
+        // BurningHot at 99% used (<= 1% remaining, suppressed fill) retains an amber 55% empty track
+        // on Windows/Linux so the warning never vanishes right before exhaustion.
+        let burning_99 = TrayMeterState {
+            top: PillMeter {
+                remaining: Some(0.01),
+                severity: PillSeverity::BurningHot,
+            },
+            bottom: PillMeter::EMPTY,
+            degraded_count: 0,
+        };
+        let (burning_99_mono, _, _) =
+            render_dual_pill_rgba(burning_99, TrayIconColorMode::Monochrome { dark_bar: true });
+        assert_eq!(pixel_rgba(&burning_99_mono, 22, 16), [200, 132, 27, 140]);
+
+        // Only offline/degraded (no active bars) renders the diagonal slash across the center.
+        assert!(pixel_alpha(&offline_rgba, 22, 22) > 200);
     }
 }

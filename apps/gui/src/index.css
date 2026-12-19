@@ -25,18 +25,22 @@
   --accent-soft: rgba(0, 122, 255, 0.12);
   --accent-ink: #ffffff;
   --focus: #007aff;
-  --bar-track: rgba(24, 28, 38, 0.09);
-  --bar-neutral: #383c45;
+  --seg-track: rgba(24, 28, 38, 0.055);
+  --bar-track: rgba(24, 28, 38, 0.075);
+  --bar-track-edge: rgba(24, 28, 38, 0.07);
+  --bar-elapsed: rgba(24, 28, 38, 0.065);
+  --bar-neutral: #2f3542;
   --tick: #181a20;
-  --warn: #a14904;
-  --warn-fill: #c77710;
-  --crit: #c81e2b;
-  --crit-fill: #d42b35;
+  --tick-halo: rgba(255, 255, 255, 0.82);
+  --warn: #8a4f04;
+  --warn-fill: #c8841b;
+  --crit: #b62e35;
+  --crit-fill: #cc3d45;
   --ok-dot: #239063;
   --menubar-bg: rgba(248, 248, 251, 0.78);
 
-  --row-py: 11px;
-  --bar-h: 6.5px;
+  --row-py: 10px;
+  --bar-h: 5px;
   --radius-shell: 15px;
   --radius-group: 12px;
   --radius-control: 8px;
@@ -86,13 +90,17 @@ html[data-scheme="dark"] {
   --accent-soft: rgba(10, 132, 255, 0.2);
   --accent-ink: #ffffff;
   --focus: #0a84ff;
-  --bar-track: rgba(255, 255, 255, 0.14);
-  --bar-neutral: #cfd4df;
+  --seg-track: rgba(255, 255, 255, 0.07);
+  --bar-track: rgba(255, 255, 255, 0.11);
+  --bar-track-edge: rgba(255, 255, 255, 0.08);
+  --bar-elapsed: rgba(255, 255, 255, 0.065);
+  --bar-neutral: #cfd6e4;
   --tick: #f5f7fb;
-  --warn: #ffb340;
-  --warn-fill: #f59e0b;
-  --crit: #ff7670;
-  --crit-fill: #ef4444;
+  --tick-halo: rgba(22, 24, 30, 0.84);
+  --warn: #eab14c;
+  --warn-fill: #d99b38;
+  --crit: #f07175;
+  --crit-fill: #e0565b;
   --ok-dot: #4ade80;
   --menubar-bg: rgba(22, 24, 30, 0.78);
 }
@@ -156,7 +164,7 @@ html[data-theme="linux"][data-scheme="dark"] {
 /* Density */
 html[data-density="compact"] {
   --row-py: 7px;
-  --bar-h: 5.5px;
+  --bar-h: 4.5px;
 }
 
 /* Native OS vibrancy transparency (macOS Liquid Glass / Vibrancy, Windows Mica) */
@@ -262,14 +270,21 @@ html[data-material="classic"] .pace-shell {
   color: var(--ink);
 }
 
-/* Connected-only compact filter strip */
+/* Connected-only Rex-style recessed segmented filter strip */
+.pace-filter-wrap {
+  padding: 0 12px 8px;
+  border-bottom: 0.5px solid var(--rule);
+  flex-shrink: 0;
+}
+
 .pace-filter-strip {
   display: grid;
   grid-template-columns: repeat(var(--filter-cols, 5), minmax(0, 1fr));
-  gap: 3px;
-  padding: 0 10px 8px;
-  border-bottom: 0.5px solid var(--rule);
-  flex-shrink: 0;
+  gap: 2px;
+  padding: 2.5px;
+  border-radius: calc(var(--radius-control) + 2px);
+  background-color: var(--seg-track);
+  box-shadow: inset 0 0 0 0.5px var(--bar-track-edge);
 }
 
 .pace-f-pill {
@@ -278,16 +293,17 @@ html[data-material="classic"] .pace-shell {
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 2.5px;
-  padding: 5px 2px 4px;
-  border-radius: var(--radius-control);
+  gap: 2px;
+  padding: 4.5px 2px 4px;
+  border-radius: calc(var(--radius-control) - 0.5px);
   color: var(--muted);
   font-size: 10px;
-  font-weight: 520;
+  font-weight: 500;
   line-height: 1.1;
   transition:
     background-color var(--speed) var(--ease),
-    color var(--speed) var(--ease);
+    color var(--speed) var(--ease),
+    box-shadow var(--speed) var(--ease);
 }
 
 .pace-f-pill:hover {
@@ -296,15 +312,22 @@ html[data-material="classic"] .pace-shell {
 }
 
 .pace-f-pill[aria-pressed="true"] {
-  background-color: var(--accent);
-  color: var(--accent-ink);
-  font-weight: 580;
+  background-color: var(--active-pill);
+  color: var(--ink);
+  font-weight: 570;
+  box-shadow:
+    0 1px 3px rgba(0, 0, 0, 0.09),
+    0 0 0 0.5px var(--rule);
+}
+
+.pace-f-pill[aria-pressed="true"] svg {
+  color: var(--accent);
 }
 
 .pace-f-dot {
   position: absolute;
   top: 4px;
-  right: 6px;
+  right: 5px;
   width: 5px;
   height: 5px;
   border-radius: 9999px;
@@ -319,7 +342,7 @@ html[data-material="classic"] .pace-shell {
 }
 
 .pace-f-pill[aria-pressed="true"] .pace-f-dot {
-  box-shadow: 0 0 0 1.5px var(--accent);
+  box-shadow: 0 0 0 1.5px var(--active-pill);
 }
 
 /* Continuous scrollable provider rows with inset hairline dividers */
@@ -370,41 +393,74 @@ html[data-material="classic"] .pace-shell {
   color: var(--ink);
 }
 
-/* Stephen Few bullet bar */
+/* Stephen Few precision bullet bar (Rex / Baro instrument aesthetic) */
 .pace-meter-track {
   position: relative;
   height: var(--bar-h);
   width: 100%;
-  border-radius: 9999px;
+  border-radius: 3px;
   background-color: var(--bar-track);
+  box-shadow: inset 0 0 0 0.5px var(--bar-track-edge);
   overflow: visible;
 }
 
+.pace-meter-clip {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  overflow: hidden;
+}
+
+.pace-bullet-elapsed {
+  position: absolute;
+  inset: 0 auto 0 0;
+  background-color: var(--bar-elapsed);
+  pointer-events: none;
+  transition: width var(--speed) var(--ease);
+}
+
 .pace-bullet-fill {
+  position: relative;
   height: 100%;
-  border-radius: 9999px;
+  border-radius: 2.5px;
+  box-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.22);
   transition: width var(--speed) var(--ease);
 }
 
 .pace-bullet-tick {
   position: absolute;
-  top: -2.5px;
-  bottom: -2.5px;
-  width: 1.75px;
+  top: -1.5px;
+  bottom: -1.5px;
+  width: 1.5px;
   border-radius: 1px;
   background-color: var(--tick);
-  opacity: 0.72;
+  opacity: 0.62;
   transform: translateX(-50%);
   pointer-events: none;
 }
 
-/* Inline burn-rate scrubber drawer */
+.pace-bullet-tick[data-over-fill="true"] {
+  opacity: 0.9;
+  box-shadow: 0 0 0 1px var(--tick-halo);
+}
+
+/* Inline burn-rate scrubber drawer (zero-cage hairline row when flat; crisp glass well with trace) */
 .pace-scrub-drawer {
   margin-top: 9px;
   padding: 9px 10px 8px;
-  border-radius: 10px;
-  background-color: var(--hover);
+  border-radius: 9px;
+  background-color: color-mix(in srgb, var(--surface) 62%, transparent);
+  box-shadow: 0 0 0 0.5px var(--rule);
   animation: paceFadeSlide var(--speed) var(--ease);
+}
+
+.pace-scrub-drawer[data-has-trace="false"] {
+  margin-top: 8px;
+  padding: 7px 0 0;
+  border-radius: 0;
+  background-color: transparent;
+  box-shadow: none;
+  border-top: 0.5px solid var(--rule);
 }
 
 @keyframes paceFadeSlide {
@@ -924,7 +980,15 @@ summary:focus-visible,
   html[data-scheme],
   html[data-palette],
   html[data-material],
-  html[data-vibrancy="true"] {
+  html[data-theme][data-scheme],
+  html[data-scheme][data-palette],
+  html[data-vibrancy="true"],
+  html[data-vibrancy="true"][data-material="glass"]:not([data-theme="linux"]),
+  html[data-vibrancy="true"][data-material="glass"][data-palette]:not([data-theme="linux"]),
+  html[data-vibrancy="true"][data-material="glass"][data-scheme]:not([data-theme="linux"]),
+  html[data-vibrancy="true"][data-material="glass"][data-scheme][data-palette]:not(
+      [data-theme="linux"]
+    ) {
     --surface: Canvas;
     --surface-glass: Canvas;
     --pane: Canvas;
@@ -937,9 +1001,13 @@ summary:focus-visible,
     --ink: CanvasText;
     --muted: GrayText;
     --muted-soft: GrayText;
+    --seg-track: Canvas;
     --bar-track: Canvas;
+    --bar-track-edge: CanvasText;
+    --bar-elapsed: GrayText;
     --bar-neutral: Highlight;
     --tick: CanvasText;
+    --tick-halo: Canvas;
     --warn: Highlight;
     --warn-fill: Highlight;
     --crit: Highlight;
@@ -953,6 +1021,65 @@ summary:focus-visible,
 
   .pace-meter-track {
     border: 1px solid CanvasText;
+  }
+
+  .pace-bullet-elapsed {
+    forced-color-adjust: none;
+    background-color: GrayText;
+    opacity: 0.3;
+  }
+
+  .pace-bullet-fill {
+    forced-color-adjust: none;
+  }
+
+  .pace-bullet-tick {
+    forced-color-adjust: none;
+    opacity: 1;
+    background-color: CanvasText;
+  }
+
+  .pace-bullet-tick[data-over-fill="true"] {
+    background-color: HighlightText;
+    outline: 1px solid Canvas;
+  }
+
+  .pace-filter-strip {
+    border: 1px solid CanvasText;
+  }
+
+  .pace-f-pill[aria-pressed="true"] {
+    forced-color-adjust: none;
+    background-color: Highlight;
+    color: HighlightText;
+    border: 1px solid Highlight;
+    box-shadow: none;
+  }
+
+  .pace-f-pill[aria-pressed="true"] svg {
+    color: HighlightText;
+  }
+
+  .pace-f-dot {
+    forced-color-adjust: none;
+    background-color: Highlight;
+  }
+
+  .pace-f-pill[aria-pressed="true"] .pace-f-dot {
+    background-color: HighlightText;
+    box-shadow: none;
+  }
+
+  .pace-tray-track {
+    forced-color-adjust: none;
+    background: Canvas !important;
+    outline: 1px solid CanvasText;
+  }
+
+  .pace-tray-fill,
+  .pace-tray-pip {
+    forced-color-adjust: none;
+    background: Highlight !important;
   }
 
   .pace-switch-thumb {

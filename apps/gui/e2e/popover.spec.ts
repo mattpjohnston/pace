@@ -969,3 +969,82 @@ test("macOS native Settings overlay drag bar never obscures scrolled controls", 
   expect(hitCheck?.hitIsButton).toBe(true);
   expect(hitCheck?.hitHasDragRegion).toBe(false);
 });
+
+test("forced-colors mode keeps selected filter pill, severity dot, and meter fill legible across Slate and Stone dark palettes", async ({
+  page,
+}) => {
+  await page.emulateMedia({ colorScheme: "dark", forcedColors: "active" });
+
+  for (const palette of ["slate", "stone"] as const) {
+    await page.goto("/");
+    await expect(page.getByRole("navigation", { name: "Filter providers" })).toBeVisible();
+    await page.evaluate((pal) => {
+      document.documentElement.dataset.scheme = "dark";
+      document.documentElement.dataset.palette = pal;
+    }, palette);
+
+    const claudeTab = page
+      .getByRole("navigation", { name: "Filter providers" })
+      .getByRole("button", { name: "Claude" });
+    await claudeTab.click();
+    await expect(claudeTab).toHaveAttribute("aria-pressed", "true");
+
+    const styles = await page.evaluate(() => {
+      const selected = document.querySelector<HTMLElement>('.pace-f-pill[aria-pressed="true"]');
+      const dot = selected?.querySelector<HTMLElement>(".pace-f-dot");
+      const fill = document.querySelector<HTMLElement>('[data-testid="bullet-fill"]');
+      const track = document.querySelector<HTMLElement>(".pace-meter-track");
+      const tickOver = document.querySelector<HTMLElement>(
+        '.pace-bullet-tick[data-over-fill="true"]',
+      );
+      if (!selected || !dot || !fill || !track || !tickOver) {
+        return null;
+      }
+      const selStyle = getComputedStyle(selected);
+      const dotStyle = getComputedStyle(dot);
+      const fillStyle = getComputedStyle(fill);
+      const trackStyle = getComputedStyle(track);
+      const tickStyle = getComputedStyle(tickOver);
+      return {
+        selBg: selStyle.backgroundColor,
+        selFg: selStyle.color,
+        dotBg: dotStyle.backgroundColor,
+        fillBg: fillStyle.backgroundColor,
+        trackBg: trackStyle.backgroundColor,
+        tickBg: tickStyle.backgroundColor,
+      };
+    });
+
+    expect(styles).not.toBeNull();
+    // Selected pill text & dot must contrast against selected pill background (never same color).
+    expect(styles?.selFg).not.toBe(styles?.selBg);
+    expect(styles?.dotBg).not.toBe(styles?.selBg);
+    // Meter fill must contrast against track background, and over-fill pace tick must contrast against fill.
+    expect(styles?.fillBg).not.toBe(styles?.trackBg);
+    expect(styles?.tickBg).not.toBe(styles?.fillBg);
+  }
+
+  // Settings Menu Bar preview tracks and fills must also remain legible under forced colors.
+  await page.goto("/?window=settings&tab=menubar");
+  await expect(page.getByText("Live menu bar preview")).toBeVisible();
+  const trayPreviewStyles = await page.evaluate(() => {
+    const fill = document.querySelector<HTMLElement>('[data-testid="tray-pill-bottom"]');
+    const track = fill?.parentElement;
+    if (!fill || !track) {
+      return null;
+    }
+    const trackStyle = getComputedStyle(track);
+    return {
+      fillBg: getComputedStyle(fill).backgroundColor,
+      trackBg: trackStyle.backgroundColor,
+      trackOutlineColor: trackStyle.outlineColor,
+      trackOutlineStyle: trackStyle.outlineStyle,
+      trackOutlineWidth: Number.parseFloat(trackStyle.outlineWidth),
+    };
+  });
+  expect(trayPreviewStyles).not.toBeNull();
+  expect(trayPreviewStyles?.fillBg).not.toBe(trayPreviewStyles?.trackBg);
+  expect(trayPreviewStyles?.trackOutlineStyle).toBe("solid");
+  expect(trayPreviewStyles?.trackOutlineWidth).toBeGreaterThanOrEqual(1);
+  expect(trayPreviewStyles?.trackOutlineColor).not.toBe(trayPreviewStyles?.trackBg);
+});

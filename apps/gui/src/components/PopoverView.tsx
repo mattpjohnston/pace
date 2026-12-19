@@ -98,7 +98,7 @@ function ProviderTraceDrawer(props: {
   const readout = () => formatActivityReadout(props.samples, scrubIndex());
 
   return (
-    <div class="pace-scrub-drawer">
+    <div class="pace-scrub-drawer" data-has-trace={showTrace() ? "true" : "false"}>
       <Show when={showTrace()}>
         <div class="mb-1.5 flex items-baseline justify-between gap-2 text-[11px]">
           <strong class="font-semibold" style={{ color: "var(--ink)" }}>
@@ -168,6 +168,11 @@ export function PopoverView(props: PopoverViewProps) {
           const first = connected[0];
           if (first) {
             setSelectedFilter(first.id);
+            setExpandedIds((prev) => {
+              const next = new Set(prev);
+              next.add(first.id);
+              return next;
+            });
           }
           lastAppliedDefaultLayout = layoutPref;
           return;
@@ -207,19 +212,6 @@ export function PopoverView(props: PopoverViewProps) {
   });
 
   const toggleExpanded = (id: ProviderId) => {
-    const wasImplicitlyExpanded = selectedFilter() !== "all" && connectedProviders().length > 1;
-    if (wasImplicitlyExpanded) {
-      setSelectedFilter("all");
-      setExpandedIds((prev) => {
-        if (!prev.has(id)) {
-          return prev;
-        }
-        const next = new Set(prev);
-        next.delete(id);
-        return next;
-      });
-      return;
-    }
     setExpandedIds((prev) => {
       const next = new Set(prev);
       if (next.has(id)) {
@@ -262,47 +254,49 @@ export function PopoverView(props: PopoverViewProps) {
   return (
     <div class="flex min-h-0 flex-1 flex-col">
       <Show when={connectedProviders().length > 1}>
-        <nav
-          aria-label="Filter providers"
-          class="pace-filter-strip"
-          style={{ "--filter-cols": String(connectedProviders().length + 1) }}
-        >
-          <button
-            type="button"
-            class="pace-f-pill cursor-pointer"
-            aria-pressed={selectedFilter() === "all"}
-            onClick={() => setSelectedFilter("all")}
+        <div class="pace-filter-wrap">
+          <nav
+            aria-label="Filter providers"
+            class="pace-filter-strip"
+            style={{ "--filter-cols": String(connectedProviders().length + 1) }}
           >
-            <ProviderGlyph id="all" class="h-3.5 w-3.5" />
-            <span class="truncate">All</span>
-          </button>
-          <For each={connectedProviders()}>
-            {(provider) => {
-              const sev = () => providerSeverity(provider);
-              return (
-                <button
-                  type="button"
-                  class="pace-f-pill cursor-pointer"
-                  aria-pressed={selectedFilter() === provider.id}
-                  onClick={() => {
-                    setSelectedFilter(provider.id);
-                    setExpandedIds((prev) => {
-                      const next = new Set(prev);
-                      next.add(provider.id);
-                      return next;
-                    });
-                  }}
-                >
-                  <ProviderGlyph id={provider.id} class="h-3.5 w-3.5" />
-                  <span class="max-w-full truncate">{provider.short_code}</span>
-                  <Show when={sev() !== "ok"}>
-                    <i aria-hidden="true" class="pace-f-dot" data-severity={sev()} />
-                  </Show>
-                </button>
-              );
-            }}
-          </For>
-        </nav>
+            <button
+              type="button"
+              class="pace-f-pill cursor-pointer"
+              aria-pressed={selectedFilter() === "all"}
+              onClick={() => setSelectedFilter("all")}
+            >
+              <ProviderGlyph id="all" class="h-3.5 w-3.5" />
+              <span class="truncate">All</span>
+            </button>
+            <For each={connectedProviders()}>
+              {(provider) => {
+                const sev = () => providerSeverity(provider);
+                return (
+                  <button
+                    type="button"
+                    class="pace-f-pill cursor-pointer"
+                    aria-pressed={selectedFilter() === provider.id}
+                    onClick={() => {
+                      setSelectedFilter(provider.id);
+                      setExpandedIds((prev) => {
+                        const next = new Set(prev);
+                        next.add(provider.id);
+                        return next;
+                      });
+                    }}
+                  >
+                    <ProviderGlyph id={provider.id} class="h-3.5 w-3.5" />
+                    <span class="max-w-full truncate">{provider.short_code}</span>
+                    <Show when={sev() !== "ok"}>
+                      <i aria-hidden="true" class="pace-f-dot" data-severity={sev()} />
+                    </Show>
+                  </button>
+                );
+              }}
+            </For>
+          </nav>
+        </div>
       </Show>
 
       <div class="flex min-h-0 flex-1 flex-col overflow-y-auto py-0.5">
@@ -525,9 +519,7 @@ export function PopoverView(props: PopoverViewProps) {
         >
           <For each={visibleProviders()}>
             {(provider) => {
-              const isExpanded = () =>
-                expandedIds().has(provider.id) ||
-                (selectedFilter() !== "all" && connectedProviders().length > 1);
+              const isExpanded = () => expandedIds().has(provider.id);
               const sev = () => providerSeverity(provider);
 
               return (
