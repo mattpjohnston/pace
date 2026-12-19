@@ -1,5 +1,25 @@
 import type { PaceStatus, WindowKind } from "../generated";
 
+/** Mirrors `pace_core::Ratio::clamped` parts-per-million conversion (`0..=1_000_000`). */
+export function ratioToPpm(value: number): number {
+  if (!Number.isFinite(value) || value <= 0) {
+    return 0;
+  }
+  if (value >= 1) {
+    return 1_000_000;
+  }
+  return Math.min(999_999, Math.max(1, Math.floor(value * 1_000_000 + 0.5)));
+}
+
+/** Mirrors `pace_core::Ratio::percent_rounded` (`0..=100`, capping `< 1.0` at `99`). */
+export function ratioToPercentRounded(value: number): number {
+  const ppm = ratioToPpm(value);
+  if (ppm >= 1_000_000) {
+    return 100;
+  }
+  return Math.min(99, Math.floor((ppm + 5_000) / 10_000));
+}
+
 export function formatDurationCompact(totalSecs: number): string {
   if (totalSecs < 60) {
     return "<1m";

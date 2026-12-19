@@ -35,9 +35,10 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use tauri::{
-    Emitter, Manager, WindowEvent,
+    Emitter, Manager, WebviewUrl, WindowEvent,
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    webview::WebviewWindowBuilder,
 };
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt as _};
 #[cfg(not(target_os = "macos"))]
@@ -919,10 +920,28 @@ fn format_tray_title(
     }
 }
 
+#[cfg(target_os = "windows")]
+fn windows_system_uses_light_theme() -> Option<bool> {
+    let key = winreg::HKCU
+        .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
+        .ok()?;
+    let value: u32 = key.get_value("SystemUsesLightTheme").ok()?;
+    Some(value != 0)
+}
+
 fn tray_color_mode(app: &tauri::AppHandle) -> tray_icon::TrayIconColorMode {
     if cfg!(target_os = "macos") {
         return tray_icon::TrayIconColorMode::Template;
     }
+    #[cfg(target_os = "windows")]
+    let is_light_system = windows_system_uses_light_theme().unwrap_or_else(|| {
+        app.get_webview_window("main")
+            .and_then(|win| win.theme().ok())
+            .is_some_and(|theme| theme == tauri::Theme::Light)
+    });
+    // On Linux, `"main"` is frameless and never calls `set_theme`, so `main.theme()`
+    // always queries the live XDG desktop portal theme even when Pace forces Light or Dark.
+    #[cfg(not(target_os = "windows"))]
     let is_light_system = app
         .get_webview_window("main")
         .and_then(|win| win.theme().ok())
@@ -1703,6 +1722,13 @@ async fn resize_popover(app: tauri::AppHandle, height: f64) -> f64 {
     }
 }
 
+#[tauri::command]
+async fn manual_resize_popover(app: tauri::AppHandle, height: f64) -> f64 {
+    let applied = resize_popover(app.clone(), height).await;
+    let _ = app.emit("pace://popover-manual-resize", applied.round());
+    applied
+}
+
 #[allow(
     clippy::needless_pass_by_value,
     reason = "2026-12-10: Tauri command extractor requires owned AppHandle"
@@ -1724,22 +1750,227 @@ fn get_ui_appearance(app: tauri::AppHandle) -> ui_prefs::UiAppearance {
     app.state::<ui_prefs::UiPrefsManager>().appearance()
 }
 
-#[tauri::command]
-async fn set_menu_bar_display(
-    app: tauri::AppHandle,
-    display: ui_prefs::MenuBarDisplay,
-) -> Result<ui_prefs::UiAppearance, String> {
-    let persist_app = app.clone();
-    let appearance = tauri::async_runtime::spawn_blocking(move || {
-        persist_app
-            .state::<ui_prefs::UiPrefsManager>()
-            .set_menu_bar_display(display)
+const fn color_scheme_to_tauri_theme(scheme: ui_prefs::ColorScheme) -> Option<tauri::Theme> {
+    match scheme {
+        ui_prefs::ColorScheme::Auto => None,
+        ui_prefs::ColorScheme::Light => Some(tauri::Theme::Light),
+        ui_prefs::ColorScheme::Dark => Some(tauri::Theme::Dark),
+    }
+}
+
+fn sanitize_settings_tab(tab: Option<&str>) -> &'static str {
+    match tab.map(str::trim) {
+        Some("motion") => "motion",
+        Some("menubar") => "menubar",
+        Some("providers") => "providers",
+        Some("general") => "general",
+        _ => "appearance",
+    }
+}
+
+struct SettingsWindowState {
+    pending_tab: Mutex<Option<&'static str>>,
+}
+
+impl SettingsWindowState {
+    const fn new() -> Self {
+        Self {
+            pending_tab: Mutex::new(None),
+        }
+    }
+
+    fn set_pending_tab(&self, tab: &'static str) {
+        let mut guard = self
+            .pending_tab
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(tab);
+    }
+
+    fn take_pending_tab(&self) -> Option<&'static str> {
+        let mut guard = self
+            .pending_tab
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.take()
+    }
+
+    fn clear_pending_tab(&self) {
+        let mut guard = self
+            .pending_tab
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = None;
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn present_settings_window_macos(app: &tauri::AppHandle) {
+    run_on_macos_main_thread(app, |handle| {
+        if let Some(win) = handle.get_webview_window("settings") {
+            let _ = win.unminimize();
+            if let Some(ns_window) = find_macos_ns_window(&win) {
+                ns_window.orderFrontRegardless();
+            }
+            let _ = win.show();
+            let _ = win.set_focus();
+        }
+    });
+}
+
+fn focus_settings_if_visible(app: &tauri::AppHandle) -> bool {
+    let Some(existing) = app.get_webview_window("settings") else {
+        return false;
+    };
+    if !existing.is_visible().unwrap_or(false) {
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = existing;
+        present_settings_window_macos(app);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = existing.unminimize();
+        let _ = existing.show();
+        let _ = existing.set_focus();
+    }
+    true
+}
+
+fn hide_popover_if_visible(app: &tauri::AppHandle) {
+    if let Some(main_win) = app.get_webview_window("main")
+        && main_win.is_visible().unwrap_or(false)
+    {
+        app.state::<TrayDebounce>().clear_active_presentation();
+        let _ = main_win.hide();
+    }
+}
+
+async fn present_settings_window_checked(app: &tauri::AppHandle) -> Result<(), String> {
+    let handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+        let run_present = move |app_handle: &tauri::AppHandle| {
+            let outcome = app_handle.get_webview_window("settings").map_or_else(
+                || Err("Pace Settings window closed before showing".to_string()),
+                |win| {
+                    let _ = win.unminimize();
+                    #[cfg(target_os = "macos")]
+                    if let Some(ns_window) = find_macos_ns_window(&win) {
+                        ns_window.orderFrontRegardless();
+                    }
+                    win.show()
+                        .map_err(|err| format!("failed to show Pace Settings window: {err}"))?;
+                    let _ = win.set_focus();
+                    Ok(())
+                },
+            );
+            let _ = tx.send(outcome);
+        };
+        #[cfg(target_os = "macos")]
+        run_on_macos_main_thread(&handle, run_present);
+        #[cfg(not(target_os = "macos"))]
+        {
+            let main_handle = handle.clone();
+            if let Err(err) = handle.run_on_main_thread(move || run_present(&main_handle)) {
+                return Err(format!("failed to schedule Pace Settings show: {err}"));
+            }
+        }
+        rx.recv_timeout(Duration::from_secs(2))
+            .unwrap_or_else(|_| Err("timed out showing Pace Settings window".to_string()))
     })
     .await
-    .map_err(|err| format!("failed to join ui-prefs save task: {err}"))??;
-    sync_tray_widgets(&app);
-    let _ = app.emit("pace://ui-appearance", appearance);
-    Ok(appearance)
+    .map_err(|err| format!("failed to join settings show task: {err}"))?
+}
+
+async fn open_settings_window_inner(
+    app: &tauri::AppHandle,
+    tab: Option<&str>,
+) -> Result<(), String> {
+    let normalized = sanitize_settings_tab(tab);
+
+    if app.get_webview_window("settings").is_some() {
+        present_settings_window_checked(app).await?;
+        app.state::<StartupOnboardingState>().cancel_auto_open();
+        app.state::<SettingsWindowState>()
+            .set_pending_tab(normalized);
+        let _ = app.emit_to("settings", "pace://settings-tab", normalized);
+        hide_popover_if_visible(app);
+        return Ok(());
+    }
+
+    // Clear any stale pending tab left over from a previous Settings window before building
+    // the new window; the URL query parameter already delivers its initial requested tab.
+    app.state::<SettingsWindowState>().clear_pending_tab();
+
+    let url = WebviewUrl::App(PathBuf::from(format!(
+        "index.html?window=settings&tab={normalized}"
+    )));
+    let builder = WebviewWindowBuilder::new(app, "settings", url)
+        .title("Pace Settings")
+        .inner_size(720.0, 540.0)
+        .min_inner_size(640.0, 460.0)
+        .resizable(true)
+        .center()
+        .visible(false)
+        .focused(true);
+    #[cfg(target_os = "macos")]
+    let builder = builder
+        .title_bar_style(tauri::TitleBarStyle::Overlay)
+        .hidden_title(true);
+
+    let win = builder
+        .build()
+        .map_err(|err| format!("failed to open Pace Settings window: {err}"))?;
+    let destroy_handle = app.clone();
+    win.on_window_event(move |event| {
+        if matches!(event, tauri::WindowEvent::Destroyed)
+            && destroy_handle.get_webview_window("settings").is_none()
+        {
+            destroy_handle
+                .state::<SettingsWindowState>()
+                .clear_pending_tab();
+        }
+    });
+    let scheme = app.state::<ui_prefs::UiPrefsManager>().color_scheme();
+    let _ = win.set_theme(color_scheme_to_tauri_theme(scheme));
+
+    if let Err(err) = present_settings_window_checked(app).await {
+        let _ = win.close();
+        return Err(err);
+    }
+
+    app.state::<StartupOnboardingState>().cancel_auto_open();
+    hide_popover_if_visible(app);
+    Ok(())
+}
+
+#[tauri::command]
+async fn open_settings_window(app: tauri::AppHandle, tab: Option<String>) -> Result<(), String> {
+    open_settings_window_inner(&app, tab.as_deref()).await
+}
+
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "2026-12-19: Tauri command extractor requires owned AppHandle"
+)]
+#[tauri::command]
+fn close_settings_window(app: tauri::AppHandle) {
+    app.state::<SettingsWindowState>().clear_pending_tab();
+    if let Some(win) = app.get_webview_window("settings") {
+        let _ = win.close();
+    }
+}
+
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "2026-12-19: Tauri command extractor requires owned AppHandle"
+)]
+#[tauri::command]
+fn take_pending_settings_tab(app: tauri::AppHandle) -> Option<&'static str> {
+    app.state::<SettingsWindowState>().take_pending_tab()
 }
 
 async fn sync_window_material_on_main_thread(
@@ -1753,13 +1984,19 @@ async fn sync_window_material_on_main_thread(
         if handle
             .run_on_main_thread(move || {
                 let prefs_mgr = main_handle.state::<ui_prefs::UiPrefsManager>();
+                let scheme = prefs_mgr.color_scheme();
+                let target_theme = color_scheme_to_tauri_theme(scheme);
+                if let Some(settings_win) = main_handle.get_webview_window("settings") {
+                    let _ = settings_win.set_theme(target_theme);
+                }
                 let appearance = main_handle.get_webview_window("main").map_or_else(
                     || prefs_mgr.appearance(),
                     |win| {
-                        let wants_vibrancy =
-                            prefs_mgr.effective_theme() == ui_prefs::host_platform();
+                        #[cfg(any(target_os = "macos", target_os = "windows"))]
+                        let _ = win.set_theme(target_theme);
+                        let wants_vibrancy = prefs_mgr.wants_native_vibrancy();
                         let applied = if wants_vibrancy {
-                            apply_native_window_material(&win)
+                            apply_native_window_material(&win, scheme)
                         } else {
                             clear_native_window_material(&win);
                             false
@@ -1782,37 +2019,27 @@ async fn sync_window_material_on_main_thread(
 }
 
 #[tauri::command]
-async fn set_platform_theme(
+async fn update_ui_preferences(
     app: tauri::AppHandle,
-    theme: ui_prefs::PlatformTheme,
+    patch: ui_prefs::UiPreferencesPatch,
 ) -> Result<ui_prefs::UiAppearance, String> {
     let persist_app = app.clone();
     let persisted = tauri::async_runtime::spawn_blocking(move || {
         persist_app
             .state::<ui_prefs::UiPrefsManager>()
-            .set_platform_theme(theme)
+            .apply_patch(patch)
     })
     .await
     .map_err(|err| format!("failed to join ui-prefs save task: {err}"))??;
-    Ok(sync_window_material_on_main_thread(&app, persisted).await)
-}
-
-#[tauri::command]
-async fn set_tray_focus(
-    app: tauri::AppHandle,
-    focus: ui_prefs::TrayFocus,
-) -> Result<ui_prefs::UiAppearance, String> {
-    let persist_app = app.clone();
-    let appearance = tauri::async_runtime::spawn_blocking(move || {
-        persist_app
-            .state::<ui_prefs::UiPrefsManager>()
-            .set_tray_focus(focus)
-    })
-    .await
-    .map_err(|err| format!("failed to join ui-prefs save task: {err}"))??;
-    sync_tray_widgets(&app);
-    let _ = app.emit("pace://ui-appearance", appearance);
-    Ok(appearance)
+    if patch.affects_tray() {
+        sync_tray_widgets(&app);
+    }
+    if patch.affects_window_material() {
+        Ok(sync_window_material_on_main_thread(&app, persisted).await)
+    } else {
+        let _ = app.emit("pace://ui-appearance", persisted);
+        Ok(persisted)
+    }
 }
 
 #[allow(
@@ -2052,14 +2279,12 @@ async fn install_in_app_update(app: tauri::AppHandle) -> Result<String, String> 
 
 struct StartupOnboardingState {
     pending_auto_open: AtomicBool,
-    pending_open_setup: AtomicBool,
 }
 
 impl StartupOnboardingState {
     const fn new(launched_from_autostart: bool) -> Self {
         Self {
             pending_auto_open: AtomicBool::new(!launched_from_autostart),
-            pending_open_setup: AtomicBool::new(false),
         }
     }
 
@@ -2070,14 +2295,6 @@ impl StartupOnboardingState {
     fn consume_auto_open(&self, active_count: u8, degraded_count: u8) -> bool {
         let should_consider = self.pending_auto_open.swap(false, Ordering::AcqRel);
         should_consider && active_count == 0 && degraded_count == 0
-    }
-
-    fn mark_open_setup(&self) {
-        self.pending_open_setup.store(true, Ordering::Release);
-    }
-
-    fn take_open_setup(&self) -> bool {
-        self.pending_open_setup.swap(false, Ordering::AcqRel)
     }
 }
 
@@ -2208,15 +2425,6 @@ fn collect_setup_status(app: &tauri::AppHandle) -> SetupStatus {
         cli_link,
         web_connectors,
     }
-}
-
-#[allow(
-    clippy::needless_pass_by_value,
-    reason = "2026-12-13: Tauri command extractor requires owned AppHandle"
-)]
-#[tauri::command]
-fn take_pending_open_setup(app: tauri::AppHandle) -> bool {
-    app.state::<StartupOnboardingState>().take_open_setup()
 }
 
 #[tauri::command]
@@ -2528,7 +2736,7 @@ fn build_tray_menu(
 ) -> tauri::Result<Menu<tauri::Wry>> {
     let toggle_item = MenuItem::with_id(app, "toggle", "Toggle pace", true, None::<&str>)?;
     let refresh_item = MenuItem::with_id(app, "refresh", "Refresh now", true, None::<&str>)?;
-    let setup_item = MenuItem::with_id(app, "setup", "Setup & Preferences", true, None::<&str>)?;
+    let setup_item = MenuItem::with_id(app, "setup", "Settings…", true, None::<&str>)?;
     let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&toggle_item, &refresh_item, &setup_item])?;
 
@@ -2555,9 +2763,12 @@ fn handle_menu_event(app: &tauri::AppHandle, menu_id: &str) {
         "toggle" => toggle_popover(app),
         "refresh" => refresh_async(app),
         "setup" => {
-            app.state::<StartupOnboardingState>().mark_open_setup();
-            show_popover(app);
-            let _ = app.emit("pace://open-setup", ());
+            let handle = app.clone();
+            drop(tauri::async_runtime::spawn(async move {
+                if let Err(err) = open_settings_window_inner(&handle, Some("appearance")).await {
+                    eprintln!("pace-desktop failed to open settings window: {err}");
+                }
+            }));
         }
         "update-info" => {
             if let Some(notice) = app.state::<UpdateState>().current() {
@@ -2921,7 +3132,10 @@ fn refresh_if_idle_async(app: &tauri::AppHandle) {
 }
 
 #[cfg(target_os = "macos")]
-fn apply_native_window_material(win: &tauri::WebviewWindow) -> bool {
+fn apply_native_window_material(
+    win: &tauri::WebviewWindow,
+    _scheme: ui_prefs::ColorScheme,
+) -> bool {
     let _ = window_vibrancy::clear_liquid_glass(win);
     let _ = window_vibrancy::clear_vibrancy(win);
     let glass =
@@ -2949,9 +3163,21 @@ fn clear_native_window_material(win: &tauri::WebviewWindow) {
 }
 
 #[cfg(target_os = "windows")]
-fn apply_native_window_material(win: &tauri::WebviewWindow) -> bool {
+fn color_scheme_to_mica_dark(
+    win: &tauri::WebviewWindow,
+    scheme: ui_prefs::ColorScheme,
+) -> Option<bool> {
+    match scheme {
+        ui_prefs::ColorScheme::Auto => win.theme().ok().map(|theme| theme == tauri::Theme::Dark),
+        ui_prefs::ColorScheme::Light => Some(false),
+        ui_prefs::ColorScheme::Dark => Some(true),
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn apply_native_window_material(win: &tauri::WebviewWindow, scheme: ui_prefs::ColorScheme) -> bool {
     let _ = window_vibrancy::clear_mica(win);
-    window_vibrancy::apply_mica(win, None).is_ok()
+    window_vibrancy::apply_mica(win, color_scheme_to_mica_dark(win, scheme)).is_ok()
 }
 
 #[cfg(target_os = "windows")]
@@ -2960,7 +3186,10 @@ fn clear_native_window_material(win: &tauri::WebviewWindow) {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-const fn apply_native_window_material(_win: &tauri::WebviewWindow) -> bool {
+const fn apply_native_window_material(
+    _win: &tauri::WebviewWindow,
+    _scheme: ui_prefs::ColorScheme,
+) -> bool {
     false
 }
 
@@ -2970,8 +3199,11 @@ const fn clear_native_window_material(_win: &tauri::WebviewWindow) {}
 fn attach_main_window_events(app: &tauri::App) {
     if let Some(win) = app.get_webview_window("main") {
         let prefs_mgr = app.state::<ui_prefs::UiPrefsManager>();
-        let vibrancy = if prefs_mgr.effective_theme() == ui_prefs::host_platform() {
-            apply_native_window_material(&win)
+        let scheme = prefs_mgr.color_scheme();
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        let _ = win.set_theme(color_scheme_to_tauri_theme(scheme));
+        let vibrancy = if prefs_mgr.wants_native_vibrancy() {
+            apply_native_window_material(&win, scheme)
         } else {
             clear_native_window_material(&win);
             false
@@ -3033,6 +3265,14 @@ fn attach_main_window_events(app: &tauri::App) {
                 }
             }
             WindowEvent::ThemeChanged(_) => {
+                #[cfg(target_os = "windows")]
+                {
+                    let prefs_mgr = app_handle.state::<ui_prefs::UiPrefsManager>();
+                    let scheme = prefs_mgr.color_scheme();
+                    if prefs_mgr.wants_native_vibrancy() && scheme == ui_prefs::ColorScheme::Auto {
+                        let _ = apply_native_window_material(&win_handle, scheme);
+                    }
+                }
                 sync_tray_widgets(&app_handle);
             }
             _ => {}
@@ -3098,6 +3338,7 @@ pub fn run() {
         .manage(TrayDebounce::new())
         .manage(ProbeCoordinator::new())
         .manage(StartupOnboardingState::new(launched_from_autostart))
+        .manage(SettingsWindowState::new())
         .manage(UpdateState::new())
         .manage(UpdateInstallCoordinator::new())
         .plugin(tauri_plugin_autostart::init(
@@ -3111,16 +3352,17 @@ pub fn run() {
             is_probe_in_flight,
             hide_popover,
             resize_popover,
+            manual_resize_popover,
             get_ui_appearance,
-            set_menu_bar_display,
-            set_platform_theme,
-            set_tray_focus,
+            update_ui_preferences,
+            open_settings_window,
+            close_settings_window,
+            take_pending_settings_tab,
             get_update_notice,
             check_for_updates_now,
             get_update_install_state,
             install_in_app_update,
             get_setup_status,
-            take_pending_open_setup,
             set_launch_at_login,
             install_macos_cli,
             connect_web_provider,
@@ -3188,15 +3430,16 @@ pub fn run() {
 mod tests {
     use super::{
         InstallChannel, LinuxAutostartBackend, MacosPresentation, MacosScreenGeometry,
-        ProbeCoordinator, ProbeStateSnapshot, StartupOnboardingState, TrayDebounce,
-        TrayUpdateEntry, UpdateCheckOutcome, UpdateCheckStatus, UpdateInstallCoordinator,
-        UpdateInstallState, UpdateNotice, UpdateState, cgroup_is_pace_service,
-        clamp_popover_height_for_work_area, clamp_rect_to_work_area, compute_update_notice_with,
-        fallback_app_data_dir_with, format_manual_update_check_message, format_tray_text,
-        format_tray_title, matches_updater_bundle_type, open_url_command,
+        ProbeCoordinator, ProbeStateSnapshot, SettingsWindowState, StartupOnboardingState,
+        TrayDebounce, TrayUpdateEntry, UpdateCheckOutcome, UpdateCheckStatus,
+        UpdateInstallCoordinator, UpdateInstallState, UpdateNotice, UpdateState,
+        cgroup_is_pace_service, clamp_popover_height_for_work_area, clamp_rect_to_work_area,
+        compute_update_notice_with, fallback_app_data_dir_with, format_manual_update_check_message,
+        format_tray_text, format_tray_title, matches_updater_bundle_type, open_url_command,
         parse_systemctl_is_enabled_output, resolve_macos_presentation_frame,
-        resolve_macos_tray_anchor, resolve_updater_pubkey, select_linux_autostart_backend,
-        should_accept_popover_blur, should_check_remote, tray_update_entry,
+        resolve_macos_tray_anchor, resolve_updater_pubkey, sanitize_settings_tab,
+        select_linux_autostart_backend, should_accept_popover_blur, should_check_remote,
+        tray_update_entry,
         ui_prefs::{MenuBarDisplay, TrayFocus},
     };
     use pace_core::{
@@ -3207,7 +3450,7 @@ mod tests {
     use tauri_plugin_updater::UpdaterExt as _;
 
     #[test]
-    fn startup_onboarding_state_consumes_auto_open_once_and_queues_open_setup() {
+    fn startup_onboarding_and_settings_tab_state_behave_cleanly() {
         let manual_idle = StartupOnboardingState::new(false);
         assert!(manual_idle.consume_auto_open(0, 0));
         assert!(!manual_idle.consume_auto_open(0, 0));
@@ -3226,10 +3469,21 @@ mod tests {
         cancelled_before_probe.cancel_auto_open();
         assert!(!cancelled_before_probe.consume_auto_open(0, 0));
 
-        assert!(!manual_idle.take_open_setup());
-        manual_idle.mark_open_setup();
-        assert!(manual_idle.take_open_setup());
-        assert!(!manual_idle.take_open_setup());
+        assert_eq!(sanitize_settings_tab(None), "appearance");
+        assert_eq!(sanitize_settings_tab(Some("unknown")), "appearance");
+        assert_eq!(sanitize_settings_tab(Some(" motion ")), "motion");
+        assert_eq!(sanitize_settings_tab(Some("menubar")), "menubar");
+        assert_eq!(sanitize_settings_tab(Some("providers")), "providers");
+        assert_eq!(sanitize_settings_tab(Some("general")), "general");
+
+        let settings_state = SettingsWindowState::new();
+        assert_eq!(settings_state.take_pending_tab(), None);
+        settings_state.set_pending_tab("providers");
+        assert_eq!(settings_state.take_pending_tab(), Some("providers"));
+        assert_eq!(settings_state.take_pending_tab(), None);
+        settings_state.set_pending_tab("general");
+        settings_state.clear_pending_tab();
+        assert_eq!(settings_state.take_pending_tab(), None);
     }
 
     #[test]

@@ -2061,7 +2061,7 @@ fn dispatch_title_effect(app: &tauri::AppHandle, window_label: &str, effect: Tit
                 }
                 let _ = app_handle.emit("pace://setup-updated", ());
                 crate::refresh_async(&app_handle);
-                if show_main {
+                if show_main && !crate::focus_settings_if_visible(&app_handle) {
                     crate::show_popover(&app_handle);
                 }
             }));

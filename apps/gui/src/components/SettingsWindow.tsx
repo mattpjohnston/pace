@@ -1,0 +1,1853 @@
+import { batch, createEffect, createMemo, createSignal, For, on, Show } from "solid-js";
+import type {
+  BottleneckSummary,
+  DashboardSnapshot,
+  PaceStatus,
+  ProviderId,
+  ProviderSnapshot,
+  QuotaWindow,
+  SetupStatus,
+  UpdateNotice,
+  WebConnectorStatus,
+} from "../generated";
+import {
+  type AppIconVariant,
+  type ColorScheme,
+  type CursorEffect,
+  installInAppUpdate,
+  isTauriRuntime,
+  type MenuBarDisplay,
+  type MotionSpeed,
+  type PlatformTheme,
+  type PopoverLayout,
+  type RowDensity,
+  type SettingsTab,
+  type SurfaceMaterial,
+  type TrayFocus,
+  type UiAppearance,
+  type UiPalette,
+  type UiPreferencesPatch,
+  type UpdateInstallState,
+} from "../lib/bridge";
+import {
+  formatPaceVerdict,
+  formatWindowLabel,
+  ratioToPercentRounded,
+  ratioToPpm,
+} from "../lib/format";
+import { AboutDialog } from "./AboutDialog";
+import { BurnScrubber, type BurnSeverity } from "./BurnScrubber";
+import { PaceMark, ProviderGlyph, SettingsCategoryIcon } from "./Icons";
+
+export interface SettingsWindowProps {
+  snapshot: DashboardSnapshot;
+  activeTab: SettingsTab;
+  externalNavNonce?: number;
+  onChangeTab: (tab: SettingsTab) => void;
+  uiAppearance: UiAppearance;
+  updateNotice?: UpdateNotice | null;
+  updateInstallState?: UpdateInstallState;
+  checkingUpdates?: boolean;
+  updateCheckMessage?: string | null;
+  onCheckUpdates?: () => void;
+  setupStatus?: SetupStatus | null;
+  setupBusy?: boolean;
+  setupMessage?: string | null;
+  prefErrorMessage?: string | null;
+  onDismissPrefError?: () => void;
+  onToggleLaunchAtLogin?: () => void;
+  onInstallCli?: () => void;
+  onConnectWebProvider?: (provider: ProviderId) => void;
+  onRefreshWebProvider?: (provider: ProviderId) => void;
+  onDisconnectWebProvider?: (provider: ProviderId) => void;
+  onUpdatePreferences: (patch: UiPreferencesPatch) => Promise<boolean>;
+  onBack?: () => void;
+}
+
+interface NavItem {
+  id: SettingsTab;
+  label: string;
+  keywords: string;
+}
+
+const NAV_ITEMS: ReadonlyArray<NavItem> = [
+  {
+    id: "appearance",
+    label: "Appearance",
+    keywords:
+      "theme light dark auto glass classic vibrancy material slate stone palette density compact comfortable layout scroll single tab macos windows linux",
+  },
+  {
+    id: "motion",
+    label: "Motion & Shaders",
+    keywords: "animation speed snappy natural off cursor trail wake ripple warp scrubber reduced",
+  },
+  {
+    id: "menubar",
+    label: "Menu Bar",
+    keywords: "tray taskbar icon percent full focus auto bottleneck pinned allowance",
+  },
+  {
+    id: "providers",
+    label: "Providers",
+    keywords:
+      "claude codex chatgpt gemini google grok opencode sign in connect sync disconnect cli path diagnostics extension",
+  },
+  {
+    id: "general",
+    label: "General",
+    keywords: "launch login startup cli updates check version icon bright twilight mono about",
+  },
+];
+
+const SCHEME_OPTIONS: ReadonlyArray<{
+  value: ColorScheme;
+  label: string;
+  bg: string;
+  bar: string;
+  accent: string;
+}> = [
+  {
+    value: "auto",
+    label: "Auto",
+    bg: "linear-gradient(120deg, #ffffff 50%, #1d1f25 50%)",
+    bar: "#383c45",
+    accent: "#007aff",
+  },
+  { value: "light", label: "Light", bg: "#ffffff", bar: "#383c45", accent: "#007aff" },
+  { value: "dark", label: "Dark", bg: "#1d1f25", bar: "#cfd4df", accent: "#0a84ff" },
+];
+
+const MATERIAL_OPTIONS: ReadonlyArray<{ value: SurfaceMaterial; label: string }> = [
+  { value: "glass", label: "Glass" },
+  { value: "classic", label: "Classic" },
+];
+
+const PALETTE_OPTIONS: ReadonlyArray<{ value: UiPalette; label: string }> = [
+  { value: "slate", label: "Slate" },
+  { value: "stone", label: "Stone" },
+];
+
+const DENSITY_OPTIONS: ReadonlyArray<{ value: RowDensity; label: string }> = [
+  { value: "comfortable", label: "Comfortable" },
+  { value: "compact", label: "Compact" },
+];
+
+const LAYOUT_OPTIONS: ReadonlyArray<{ value: PopoverLayout; label: string }> = [
+  { value: "all", label: "All (scroll)" },
+  { value: "single", label: "Single tab" },
+];
+
+const OS_THEME_OPTIONS: ReadonlyArray<{ value: PlatformTheme; label: string }> = [
+  { value: "auto", label: "Auto" },
+  { value: "macos", label: "macOS" },
+  { value: "windows", label: "Win" },
+  { value: "linux", label: "Linux" },
+];
+
+const SPEED_OPTIONS: ReadonlyArray<{ value: MotionSpeed; label: string }> = [
+  { value: "snappy", label: "Snappy" },
+  { value: "natural", label: "Natural" },
+  { value: "off", label: "Off" },
+];
+
+const EFFECT_OPTIONS: ReadonlyArray<{ value: CursorEffect; label: string }> = [
+  { value: "wake", label: "Wake" },
+  { value: "ripple", label: "Ripple" },
+  { value: "warp", label: "Warp" },
+];
+
+const EFFECT_DESCRIPTIONS: Record<CursorEffect, string> = {
+  wake: "Subtle directional fade trailing behind the vertical time hairline",
+  ripple: "Crisp concentric sonar rings radiating from the exact data point",
+  warp: "Kinetic comet-arc stretching along the burn curve itself, snapping into the dot",
+};
+
+const MENU_BAR_OPTIONS: ReadonlyArray<{ value: MenuBarDisplay; label: string }> = [
+  { value: "icon_only", label: "Icon" },
+  { value: "icon_percent", label: "%" },
+  { value: "icon_full", label: "Full" },
+];
+
+const APP_ICON_OPTIONS: ReadonlyArray<{ value: AppIconVariant; label: string }> = [
+  { value: "bright", label: "Bright" },
+  { value: "twilight", label: "Twilight" },
+  { value: "mono", label: "Mono" },
+];
+
+const DEMO_TRACE: readonly number[] = [
+  8, 10, 12, 14, 15, 19, 24, 31, 35, 42, 48, 53, 58, 63, 68, 72,
+];
+
+function handleRadioGroupKeyDown<T>(
+  event: KeyboardEvent,
+  values: ReadonlyArray<T>,
+  activeIndex: number,
+  onSelect: (value: T) => void,
+) {
+  const { key } = event;
+  const boundedIndex = activeIndex >= 0 && activeIndex < values.length ? activeIndex : 0;
+  let nextIndex = -1;
+  if (key === "ArrowRight" || key === "ArrowDown") {
+    nextIndex = (boundedIndex + 1) % values.length;
+  } else if (key === "ArrowLeft" || key === "ArrowUp") {
+    nextIndex = (boundedIndex - 1 + values.length) % values.length;
+  } else if (key === "Home") {
+    nextIndex = 0;
+  } else if (key === "End") {
+    nextIndex = values.length - 1;
+  } else {
+    return;
+  }
+  event.preventDefault();
+  const targetVal = values[nextIndex];
+  if (targetVal === undefined) {
+    return;
+  }
+  onSelect(targetVal);
+  const currentTarget = event.currentTarget;
+  if (currentTarget instanceof HTMLElement) {
+    const group = currentTarget.closest('[role="radiogroup"]');
+    const radios = group?.querySelectorAll<HTMLElement>('[role="radio"]');
+    radios?.item(nextIndex)?.focus();
+  }
+}
+
+function SegmentedRadioGroup<T extends string>(props: {
+  ariaLabel: string;
+  options: ReadonlyArray<{ value: T; label: string }>;
+  value: T;
+  onChange: (next: T) => void;
+  fullWidth?: boolean;
+}) {
+  // Key `<For>` over primitive value strings so rebuilding option metadata never tears down
+  // existing `<button role="radio">` nodes or drops keyboard focus to `document.body`.
+  const optionValues = createMemo(() => props.options.map((o) => o.value));
+  const labelByValue = createMemo(() => {
+    const map = new Map<T, string>();
+    for (const opt of props.options) {
+      map.set(opt.value, opt.label);
+    }
+    return map;
+  });
+
+  return (
+    <div
+      role="radiogroup"
+      aria-label={props.ariaLabel}
+      class={props.fullWidth ? "pace-segmented grid w-full" : "pace-segmented"}
+      style={
+        props.fullWidth
+          ? {
+              "grid-template-columns": `repeat(${Math.max(1, optionValues().length)}, minmax(0, 1fr))`,
+            }
+          : undefined
+      }
+    >
+      <For each={optionValues()}>
+        {(optValue, index) => {
+          const checked = () => props.value === optValue;
+          const rovingTabIndex = () => {
+            const values = optionValues();
+            const selectedIdx = values.indexOf(props.value);
+            const activeIdx = selectedIdx >= 0 ? selectedIdx : 0;
+            return index() === activeIdx ? 0 : -1;
+          };
+          return (
+            <button
+              type="button"
+              role="radio"
+              aria-checked={checked()}
+              tabIndex={rovingTabIndex()}
+              onClick={() => props.onChange(optValue)}
+              onKeyDown={(event) =>
+                handleRadioGroupKeyDown(event, optionValues(), index(), props.onChange)
+              }
+              class="pace-seg-btn cursor-pointer truncate text-center"
+            >
+              {labelByValue().get(optValue) ?? optValue}
+            </button>
+          );
+        }}
+      </For>
+    </div>
+  );
+}
+
+// --- Canonical Rust tray preview mirror (pacing.rs + tray_icon.rs + lib.rs) ---
+
+interface PreviewPill {
+  remaining: number | null;
+  severity: BurnSeverity;
+}
+
+const EMPTY_PILL: PreviewPill = { remaining: null, severity: "ok" };
+
+function providerShortCode(id: ProviderId): string {
+  switch (id) {
+    case "google_ultra":
+      return "Gemini";
+    case "chat_gpt_plus":
+      return "Codex";
+    case "claude_pro":
+      return "Claude";
+    case "open_code_go":
+      return "OpenCode";
+    case "grok_ultra":
+      return "Grok";
+  }
+}
+
+function paceSeverityRank(pace: PaceStatus): number {
+  switch (pace.kind) {
+    case "exhausted":
+      return 2;
+    case "burning_hot":
+      return 1;
+    case "on_pace":
+    case "unknown":
+      return 0;
+  }
+}
+
+function paceBurnSeverity(pace: PaceStatus): BurnSeverity {
+  if (pace.kind === "exhausted") return "crit";
+  if (pace.kind === "burning_hot") return "warn";
+  return "ok";
+}
+
+function usedPercentRounded(used: number): number {
+  return ratioToPercentRounded(used);
+}
+
+function bottleneckSortKey(w: QuotaWindow): readonly [number, number, number] {
+  const usedPpm = ratioToPpm(w.used);
+  switch (w.pace.kind) {
+    case "exhausted":
+      return [3, w.resets_in_secs ?? 0, usedPpm];
+    case "burning_hot":
+      return [2, Number.MAX_SAFE_INTEGER - w.pace.projected_exhaustion_secs, usedPpm];
+    case "on_pace":
+      return [1, 1_000_000 - ratioToPpm(w.pace.headroom), usedPpm];
+    case "unknown":
+      return [0, usedPpm, 0];
+  }
+}
+
+function compareSortKeys(
+  a: readonly [number, number, number],
+  b: readonly [number, number, number],
+): number {
+  if (a[0] !== b[0]) return a[0] - b[0];
+  if (a[1] !== b[1]) return a[1] - b[1];
+  return a[2] - b[2];
+}
+
+function selectProviderBottleneck(provider: ProviderSnapshot): BottleneckSummary | null {
+  if (provider.state.status !== "active") {
+    return null;
+  }
+  let bestKey: readonly [number, number, number] | null = null;
+  let bestWin: QuotaWindow | null = null;
+  for (const w of provider.state.windows) {
+    const key = bottleneckSortKey(w);
+    if (!bestKey || compareSortKeys(key, bestKey) > 0) {
+      bestKey = key;
+      bestWin = w;
+    }
+  }
+  if (!bestWin) {
+    return null;
+  }
+  return {
+    provider_id: provider.id,
+    provider_short: provider.short_code,
+    pool_label: bestWin.pool_label,
+    window_kind: bestWin.kind,
+    used_percent: usedPercentRounded(bestWin.used),
+    resets_in_secs: bestWin.resets_in_secs,
+    pace: bestWin.pace,
+  };
+}
+
+function ratioRemainingFromUsed(used: number): number {
+  const usedPpm = ratioToPpm(used);
+  const remPer10k = Math.floor((1_000_000 - usedPpm) / 100);
+  return Math.max(0, Math.min(10_000, remPer10k)) / 10_000;
+}
+
+function windowPill(w: QuotaWindow): PreviewPill {
+  return {
+    remaining: ratioRemainingFromUsed(w.used),
+    severity: paceBurnSeverity(w.pace),
+  };
+}
+
+function severityOrder(sev: BurnSeverity): number {
+  if (sev === "crit") return 2;
+  if (sev === "warn") return 1;
+  return 0;
+}
+
+function tighterPill(current: PreviewPill | null, candidate: PreviewPill): PreviewPill {
+  if (!current) return candidate;
+  const candSev = severityOrder(candidate.severity);
+  const prevSev = severityOrder(current.severity);
+  const candRem = candidate.remaining ?? 1;
+  const prevRem = current.remaining ?? 1;
+  if (candSev > prevSev || (candSev === prevSev && candRem < prevRem)) {
+    return candidate;
+  }
+  return current;
+}
+
+function bucketWindows(windows: readonly QuotaWindow[]): {
+  short: PreviewPill | null;
+  long: PreviewPill | null;
+} {
+  let short: PreviewPill | null = null;
+  let long: PreviewPill | null = null;
+  for (const win of windows) {
+    const cand = windowPill(win);
+    if (win.kind === "rolling_5h" || win.kind === "daily_api") {
+      short = tighterPill(short, cand);
+    } else {
+      long = tighterPill(long, cand);
+    }
+  }
+  return { short, long };
+}
+
+function formatTrayCompactSecs(total: number): string {
+  if (total < 60) {
+    return "<1m";
+  }
+  const days = Math.floor(total / 86_400);
+  const hours = Math.floor((total % 86_400) / 3_600);
+  const mins = Math.floor((total % 3_600) / 60);
+  if (days > 0) {
+    return `${days}d${hours}h`;
+  }
+  if (hours > 0) {
+    return `${hours}h${String(mins).padStart(2, "0")}m`;
+  }
+  return `${mins}m`;
+}
+
+function paceMarker(pace: PaceStatus): string {
+  const rank = paceSeverityRank(pace);
+  if (rank === 2) return " x";
+  if (rank === 1) return " !";
+  return "";
+}
+
+function formatBottleneckTitle(b: BottleneckSummary, degradedCount: number): string {
+  const marker = paceMarker(b.pace);
+  const degraded = degradedCount > 0 ? ` !${degradedCount}` : "";
+  const resetSuffix =
+    b.resets_in_secs !== null ? ` · ${formatTrayCompactSecs(b.resets_in_secs)}` : "";
+  return `${b.provider_short} ${b.used_percent}%${resetSuffix}${marker}${degraded}`;
+}
+
+type TrayAlertBadge = "none" | "hollow" | "solid";
+
+function alertBadgeKind(
+  top: PreviewPill,
+  bottom: PreviewPill,
+  degradedCount: number,
+): TrayAlertBadge {
+  if (degradedCount > 0 || top.severity === "crit" || bottom.severity === "crit") {
+    return "solid";
+  }
+  if (top.severity === "warn" || bottom.severity === "warn") {
+    return "hollow";
+  }
+  return "none";
+}
+
+function pinnedProviderId(focus: TrayFocus): ProviderId | null {
+  if (focus === "auto" || focus === "overall") return null;
+  return focus;
+}
+
+function providerIdToTrayFocus(id: ProviderId): TrayFocus {
+  return id;
+}
+
+function computeTrayPreview(
+  snapshot: DashboardSnapshot,
+  display: MenuBarDisplay,
+  focus: TrayFocus,
+): {
+  top: PreviewPill;
+  bottom: PreviewPill;
+  degradedCount: number;
+  text: string;
+  explain: string;
+} {
+  const pinnedId = pinnedProviderId(focus);
+
+  // 1. Meter pills matching apps/desktop/src/tray_icon.rs::extract_tray_meter_state.
+  let top: PreviewPill = EMPTY_PILL;
+  let bottom: PreviewPill = EMPTY_PILL;
+  let degradedCount = snapshot.degraded_count;
+
+  if (pinnedId !== null) {
+    const provider = snapshot.providers.find((p) => p.id === pinnedId);
+    if (!provider) {
+      degradedCount = 0;
+    } else if (provider.state.status === "active") {
+      const { short, long } = bucketWindows(provider.state.windows);
+      if (short && long) {
+        top = short;
+        bottom = long;
+      } else if (short || long) {
+        top = short ?? long ?? EMPTY_PILL;
+        bottom = EMPTY_PILL;
+      }
+      degradedCount = 0;
+    } else if (provider.state.status === "degraded") {
+      degradedCount = 1;
+    } else {
+      degradedCount = 0;
+    }
+  } else if (focus === "overall") {
+    let short: PreviewPill | null = null;
+    let long: PreviewPill | null = null;
+    for (const p of snapshot.providers) {
+      if (p.state.status !== "active") continue;
+      const b = bucketWindows(p.state.windows);
+      if (b.short) short = tighterPill(short, b.short);
+      if (b.long) long = tighterPill(long, b.long);
+    }
+    top = short ?? EMPTY_PILL;
+    bottom = long ?? EMPTY_PILL;
+  } else if (snapshot.bottleneck) {
+    const b = snapshot.bottleneck;
+    let short: PreviewPill | null = null;
+    let long: PreviewPill | null = null;
+    let other: PreviewPill | null = null;
+    for (const p of snapshot.providers) {
+      if (p.state.status !== "active") continue;
+      if (p.id === b.provider_id) {
+        const bw = bucketWindows(p.state.windows);
+        short = bw.short;
+        long = bw.long;
+      } else {
+        for (const w of p.state.windows) {
+          other = tighterPill(other, windowPill(w));
+        }
+      }
+    }
+    if (short && long) {
+      top = short;
+      bottom = long;
+    } else if (short || long) {
+      top = short ?? long ?? EMPTY_PILL;
+      bottom = other ?? EMPTY_PILL;
+    } else {
+      top = {
+        remaining: Math.max(0, Math.min(1, (100 - b.used_percent) / 100)),
+        severity: paceBurnSeverity(b.pace),
+      };
+      bottom = other ?? EMPTY_PILL;
+    }
+  }
+
+  // 2. Title text matching apps/desktop/src/lib.rs::format_tray_title.
+  let text = "";
+  if (display === "icon_percent") {
+    if (pinnedId !== null) {
+      const p = snapshot.providers.find((x) => x.id === pinnedId);
+      if (p?.state.status === "active") {
+        const pb = selectProviderBottleneck(p);
+        text = pb ? `${pb.used_percent}%` : "";
+      } else if (p?.state.status === "degraded") {
+        text = "!1";
+      }
+    } else if (snapshot.bottleneck) {
+      text =
+        snapshot.degraded_count > 0
+          ? `${snapshot.bottleneck.used_percent}% !${snapshot.degraded_count}`
+          : `${snapshot.bottleneck.used_percent}%`;
+    } else if (snapshot.degraded_count > 0) {
+      text = `!${snapshot.degraded_count}`;
+    }
+  } else if (display === "icon_full") {
+    if (pinnedId !== null) {
+      const p = snapshot.providers.find((x) => x.id === pinnedId);
+      if (!p) {
+        text = providerShortCode(pinnedId);
+      } else if (p.state.status === "active") {
+        const pb = selectProviderBottleneck(p);
+        text = pb ? formatBottleneckTitle(pb, 0) : p.short_code;
+      } else if (p.state.status === "degraded") {
+        text = `${p.short_code} !`;
+      } else {
+        text = p.short_code;
+      }
+    } else if (snapshot.bottleneck) {
+      text = formatBottleneckTitle(snapshot.bottleneck, snapshot.degraded_count);
+    } else if (snapshot.degraded_count > 0) {
+      text = `! ${snapshot.degraded_count} deg`;
+    } else {
+      text = "pace";
+    }
+  }
+
+  // 3. Human explanation.
+  let explain: string;
+  if (pinnedId !== null) {
+    const p = snapshot.providers.find((x) => x.id === pinnedId);
+    if (!p || p.state.status === "unconfigured") {
+      explain = "Pinned provider is not currently connected.";
+    } else if (p.state.status === "degraded") {
+      explain = `Pinned to ${p.display_name}: currently degraded (${p.state.reason}).`;
+    } else {
+      const pb = selectProviderBottleneck(p);
+      explain = pb
+        ? `Pinned to ${p.display_name}: tracking ${p.short_code} ${formatWindowLabel(pb.window_kind, pb.pool_label)} (${pb.used_percent}%).`
+        : `Pinned to ${p.display_name}: waiting for quota windows.`;
+    }
+  } else if (focus === "overall") {
+    explain =
+      snapshot.degraded_count > 0
+        ? `All aggregates tightest short window (top) and long window (bottom), plus ${snapshot.degraded_count} degraded.`
+        : "All aggregates tightest short window on top pill and tightest long window on bottom pill.";
+  } else if (snapshot.bottleneck) {
+    const b = snapshot.bottleneck;
+    const lbl = formatWindowLabel(b.window_kind, b.pool_label);
+    const tier =
+      b.pace.kind === "exhausted"
+        ? `Exhausted (${b.provider_short} ${lbl})`
+        : b.pace.kind === "burning_hot"
+          ? `Burning hot (${b.provider_short} ${lbl}, ${formatPaceVerdict(b.pace, b.used_percent / 100)})`
+          : b.pace.kind === "on_pace"
+            ? `On pace (${b.provider_short} ${lbl}, ${b.used_percent}% used)`
+            : `Reset unknown (${b.provider_short} ${lbl}, ${b.used_percent}% used)`;
+    const degNote = snapshot.degraded_count > 0 ? ` · ${snapshot.degraded_count} degraded` : "";
+    explain = `Auto selected ${tier}${degNote}.`;
+  } else if (snapshot.degraded_count > 0) {
+    explain = `${snapshot.degraded_count} provider(s) degraded; tray surfaces anomaly count.`;
+  } else {
+    explain = "Connect a provider or use a local CLI to populate live menu bar telemetry.";
+  }
+
+  return { top, bottom, degradedCount, text, explain };
+}
+
+function unifiedProviderSubtitle(
+  provider: ProviderSnapshot,
+  connector: WebConnectorStatus | undefined,
+): { text: string; warn: boolean } {
+  if (connector?.state.kind === "signing_in") {
+    return { text: `Signing in at ${connector.site_label}…`, warn: false };
+  }
+  if (connector?.state.kind === "needs_attention") {
+    return { text: connector.state.reason, warn: true };
+  }
+  if (provider.state.status === "degraded") {
+    return { text: `▲ ${provider.state.reason}`, warn: true };
+  }
+  if (connector?.state.kind === "connected") {
+    if (connector.syncing) {
+      return { text: "Syncing…", warn: false };
+    }
+    if (connector.state.note) {
+      return { text: `${connector.site_label} · ${connector.state.note}`, warn: false };
+    }
+    if (provider.state.status === "active" && provider.source_health === "live_local") {
+      return { text: "Live via local CLI", warn: false };
+    }
+    return { text: `Synced from ${connector.site_label}`, warn: false };
+  }
+  if (provider.state.status === "active") {
+    if (provider.source_health === "snapshot_cache") {
+      return { text: "Cached local telemetry", warn: false };
+    }
+    if (provider.source_health === "web_session") {
+      return { text: "Synced from web session", warn: false };
+    }
+    if (provider.source_health === "browser_extension") {
+      return { text: "Synced from browser", warn: false };
+    }
+    return { text: "Live via local CLI", warn: false };
+  }
+  return {
+    text: connector ? `Not connected · ${connector.site_label}` : "Not connected",
+    warn: false,
+  };
+}
+
+function pathOrOriginLabel(provider: ProviderSnapshot): string {
+  if (provider.detected_path) {
+    return provider.detected_path;
+  }
+  if (provider.source_health === "browser_extension") {
+    return "browser extension";
+  }
+  if (provider.source_health === "web_session") {
+    return "web session";
+  }
+  return "not detected";
+}
+
+function formatDemoActivityReadout(samples: readonly number[], index: number | null): string {
+  const total = samples.length;
+  if (total === 0) return "No samples";
+  const resolved = index === null ? total - 1 : Math.max(0, Math.min(total - 1, index));
+  const val = Math.round(samples[resolved] ?? 0);
+  const stamp = resolved >= total - 1 ? "Latest" : `Bucket ${resolved + 1}/${total}`;
+  return `${stamp} · ${val}% of peak`;
+}
+
+export function SettingsWindow(props: SettingsWindowProps) {
+  const [searchQuery, setSearchQuery] = createSignal("");
+  const [aboutOpen, setAboutOpen] = createSignal(false);
+  const [replayNonce, setReplayNonce] = createSignal(0);
+  const [demoIndex, setDemoIndex] = createSignal<number | null>(null);
+  const [localInstalling, setLocalInstalling] = createSignal(false);
+  const [localStatus, setLocalStatus] = createSignal<string | null>(null);
+  let mainRef: HTMLElement | undefined;
+
+  const isMacosNativeOverlay = () =>
+    isTauriRuntime() && props.uiAppearance.host_platform === "macos";
+
+  const filteredNavItems = createMemo(() => {
+    const q = searchQuery().trim().toLowerCase();
+    if (!q) return NAV_ITEMS;
+    return NAV_ITEMS.filter(
+      (item) => item.label.toLowerCase().includes(q) || item.keywords.includes(q),
+    );
+  });
+
+  // If external navigation (e.g. `pace://settings-tab`) targets a category hidden by an active
+  // search query — including the already-active category — clear the search to reveal it.
+  createEffect(
+    on(
+      () => [props.activeTab, props.externalNavNonce ?? 0] as const,
+      ([tab]) => {
+        const q = searchQuery().trim().toLowerCase();
+        if (q.length > 0) {
+          const matches = NAV_ITEMS.some(
+            (item) =>
+              item.id === tab &&
+              (item.label.toLowerCase().includes(q) || item.keywords.includes(q)),
+          );
+          if (!matches) {
+            setSearchQuery("");
+          }
+        }
+      },
+      { defer: true },
+    ),
+  );
+
+  const handleSearchInput = (raw: string) => {
+    batch(() => {
+      setSearchQuery(raw);
+      const q = raw.trim().toLowerCase();
+      if (!q) return;
+      const matches = NAV_ITEMS.filter(
+        (item) => item.label.toLowerCase().includes(q) || item.keywords.includes(q),
+      );
+      const first = matches[0];
+      if (first && !matches.some((m) => m.id === props.activeTab)) {
+        props.onChangeTab(first.id);
+      }
+    });
+  };
+
+  const activeProviders = createMemo(() =>
+    props.snapshot.providers.filter(
+      (p): p is ProviderSnapshot & { state: { status: "active" } } => p.state.status === "active",
+    ),
+  );
+
+  const webConnectors = () => props.setupStatus?.web_connectors ?? [];
+  const connectorByProvider = createMemo(() => {
+    const map = new Map<ProviderId, WebConnectorStatus>();
+    for (const item of webConnectors()) {
+      map.set(item.provider, item);
+    }
+    return map;
+  });
+
+  const diagnosticProviders = createMemo(() =>
+    props.snapshot.providers.filter(
+      (p) => p.detected_path !== null || p.state.status === "unconfigured",
+    ),
+  );
+
+  // Connected-only Allowance Focus options (plus current pinned value if offline so it stays visible).
+  const trayFocusOptions = createMemo((): ReadonlyArray<{ value: TrayFocus; label: string }> => {
+    const opts: Array<{ value: TrayFocus; label: string }> = [
+      { value: "auto", label: "Auto" },
+      { value: "overall", label: "All" },
+    ];
+    for (const p of activeProviders()) {
+      opts.push({ value: providerIdToTrayFocus(p.id), label: p.short_code });
+    }
+    const current = props.uiAppearance.tray_focus;
+    if (current !== "auto" && current !== "overall" && !opts.some((opt) => opt.value === current)) {
+      const fallbackProv = props.snapshot.providers.find(
+        (p) => providerIdToTrayFocus(p.id) === current,
+      );
+      opts.push({
+        value: current,
+        label: fallbackProv ? fallbackProv.short_code : providerShortCode(current),
+      });
+    }
+    return opts;
+  });
+
+  const menuBarPreview = createMemo(() =>
+    computeTrayPreview(
+      props.snapshot,
+      props.uiAppearance.tray_title_supported ? props.uiAppearance.menu_bar_display : "icon_only",
+      props.uiAppearance.tray_focus,
+    ),
+  );
+
+  const demoTraceSource = createMemo(() => {
+    const live = activeProviders().find((p) => p.state.sparkline.length >= 4);
+    if (live) {
+      return {
+        title: `${live.state.plan_label} · activity trend`,
+        samples: live.state.sparkline,
+        severity: live.state.windows.some((w) => w.pace.kind === "exhausted")
+          ? ("crit" as BurnSeverity)
+          : live.state.windows.some((w) => w.pace.kind === "burning_hot")
+            ? ("warn" as BurnSeverity)
+            : ("ok" as BurnSeverity),
+      };
+    }
+    return {
+      title: "Sample activity trend",
+      samples: DEMO_TRACE,
+      severity: "warn" as BurnSeverity,
+    };
+  });
+
+  createEffect(() => {
+    void demoTraceSource().samples.join(",");
+    setDemoIndex(null);
+  });
+
+  // Reset scrubbed preview bucket and scroll position whenever switching Settings categories.
+  createEffect(
+    on(
+      () => props.activeTab,
+      (tab) => {
+        if (tab !== "motion") {
+          setDemoIndex(null);
+        }
+        if (mainRef) {
+          mainRef.scrollTop = 0;
+        }
+      },
+    ),
+  );
+
+  // Scroll the settings pane to the top when a new status or preference-error banner appears so it is never offscreen.
+  createEffect(
+    on(
+      () => [props.setupMessage, props.prefErrorMessage] as const,
+      ([setupMsg, prefErr]) => {
+        if ((setupMsg || prefErr) && mainRef) {
+          mainRef.scrollTop = 0;
+        }
+      },
+    ),
+  );
+
+  const demoReadout = () => formatDemoActivityReadout(demoTraceSource().samples, demoIndex());
+
+  const isInstalling = () => localInstalling() || (props.updateInstallState?.installing ?? false);
+  const installStatusMessage = () => {
+    if (props.updateNotice?.restart_required) {
+      return null;
+    }
+    if (
+      localInstalling() &&
+      !(props.updateInstallState?.installing && props.updateInstallState?.message)
+    ) {
+      return null;
+    }
+    return localStatus() ?? props.updateInstallState?.message ?? null;
+  };
+
+  createEffect(() => {
+    if (props.updateInstallState) {
+      setLocalStatus(null);
+    }
+  });
+
+  const noticeResetKey = () => {
+    const notice = props.updateNotice;
+    return notice
+      ? `${notice.latest_version}|${String(notice.restart_required)}|${String(notice.in_app_update_ready)}`
+      : "";
+  };
+
+  createEffect(() => {
+    noticeResetKey();
+    setLocalStatus(null);
+  });
+
+  const handleInstallUpdate = async (): Promise<void> => {
+    if (isInstalling()) return;
+    setLocalInstalling(true);
+    setLocalStatus(null);
+    try {
+      const outcome = await installInAppUpdate();
+      const trimmed = outcome.trim();
+      if (trimmed) {
+        setLocalStatus(trimmed);
+      }
+    } catch (error) {
+      const raw = error instanceof Error ? error.message : String(error);
+      setLocalStatus(raw.trim() || "Failed to install update");
+    } finally {
+      setLocalInstalling(false);
+    }
+  };
+
+  const triggerReplay = () => setReplayNonce((n) => n + 1);
+  const cliLink = () => props.setupStatus?.cli_link;
+
+  // Match apps/desktop/src/tray_icon.rs::sample_pill (`<= 0.01` suppresses fill; `>= 0.95` fills full pill).
+  const pillFillStyle = (pill: PreviewPill) => {
+    if (pill.remaining === null || pill.remaining <= 0.01) {
+      return { width: "0%", background: "transparent" };
+    }
+    const widthPct = pill.remaining >= 0.95 ? 100 : Math.max(4, Math.round(pill.remaining * 100));
+    return {
+      width: `${widthPct}%`,
+      background:
+        pill.severity === "crit"
+          ? "var(--crit-fill)"
+          : pill.severity === "warn"
+            ? "var(--warn-fill)"
+            : "currentColor",
+    };
+  };
+
+  const previewAlertBadge = createMemo(() => {
+    const p = menuBarPreview();
+    return alertBadgeKind(p.top, p.bottom, p.degradedCount);
+  });
+
+  return (
+    <div class="pace-settings-win" data-macos-overlay={isMacosNativeOverlay() ? "true" : "false"}>
+      <Show when={isMacosNativeOverlay()}>
+        <div data-tauri-drag-region="" class="pace-s-drag-sidebar" aria-hidden="true" />
+        <div data-tauri-drag-region="" class="pace-s-drag-pane" aria-hidden="true" />
+      </Show>
+
+      <aside class="pace-s-sidebar" aria-label="Settings navigation">
+        <Show when={props.onBack}>
+          <button
+            type="button"
+            onClick={() => props.onBack?.()}
+            class="pace-foot-link mb-1.5 self-start cursor-pointer text-left"
+          >
+            ← Back to Popover
+          </button>
+        </Show>
+
+        <input
+          type="search"
+          value={searchQuery()}
+          onInput={(e) => handleSearchInput(e.currentTarget.value)}
+          placeholder="Search Settings"
+          aria-label="Search Settings"
+          class="pace-s-search"
+        />
+
+        <div
+          role="tablist"
+          aria-orientation="vertical"
+          aria-label="Settings categories"
+          class="flex flex-col gap-0.5"
+        >
+          <For each={filteredNavItems()}>
+            {(item, index) => (
+              <button
+                type="button"
+                role="tab"
+                id={`settings-tab-${item.id}`}
+                aria-selected={props.activeTab === item.id}
+                aria-controls={`settings-panel-${item.id}`}
+                tabIndex={props.activeTab === item.id ? 0 : -1}
+                onClick={() => {
+                  props.onChangeTab(item.id);
+                  if (item.id === "motion") {
+                    triggerReplay();
+                  }
+                }}
+                onKeyDown={(event) => {
+                  const items = filteredNavItems();
+                  if (items.length === 0) return;
+                  let nextIdx = -1;
+                  if (event.key === "ArrowDown" || event.key === "ArrowRight") {
+                    nextIdx = (index() + 1) % items.length;
+                  } else if (event.key === "ArrowUp" || event.key === "ArrowLeft") {
+                    nextIdx = (index() - 1 + items.length) % items.length;
+                  } else if (event.key === "Home") {
+                    nextIdx = 0;
+                  } else if (event.key === "End") {
+                    nextIdx = items.length - 1;
+                  } else {
+                    return;
+                  }
+                  event.preventDefault();
+                  const nextItem = items[nextIdx];
+                  if (!nextItem) return;
+                  props.onChangeTab(nextItem.id);
+                  if (nextItem.id === "motion") {
+                    triggerReplay();
+                  }
+                  const list = event.currentTarget.closest('[role="tablist"]');
+                  list?.querySelectorAll<HTMLElement>('[role="tab"]').item(nextIdx)?.focus();
+                }}
+                class="pace-s-nav-btn cursor-pointer"
+              >
+                <SettingsCategoryIcon tab={item.id} />
+                <span class="truncate">{item.label}</span>
+              </button>
+            )}
+          </For>
+          <Show when={filteredNavItems().length === 0}>
+            <p class="px-2 py-2 text-xs" style={{ color: "var(--muted)" }}>
+              No matching settings.
+            </p>
+          </Show>
+        </div>
+
+        <div
+          class="mt-auto flex items-center justify-between border-t px-1.5 pt-2 text-[11px]"
+          style={{ "border-color": "var(--rule)", color: "var(--muted)" }}
+        >
+          <span>Pace {props.uiAppearance.app_version}</span>
+          <button
+            type="button"
+            onClick={() => setAboutOpen(true)}
+            class="pace-foot-link cursor-pointer px-1.5 py-0.5 text-[11px]"
+          >
+            About
+          </button>
+        </div>
+      </aside>
+
+      <main
+        ref={(el) => {
+          mainRef = el;
+        }}
+        class="pace-s-body"
+        aria-label="Settings content"
+      >
+        <Show when={props.prefErrorMessage}>
+          {(msg) => (
+            <div
+              role="alert"
+              aria-label="Preference save error"
+              class="mb-3 flex items-start justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-xs break-words [overflow-wrap:anywhere]"
+              style={{
+                "border-color": "var(--warn)",
+                "background-color": "var(--group)",
+                color: "var(--warn)",
+              }}
+            >
+              <span>{msg()}</span>
+              <Show when={props.onDismissPrefError}>
+                <button
+                  type="button"
+                  aria-label="Dismiss preference error"
+                  onClick={() => props.onDismissPrefError?.()}
+                  class="min-h-5 shrink-0 cursor-pointer rounded px-1 text-[11px]"
+                  style={{ color: "var(--muted)" }}
+                >
+                  ×
+                </button>
+              </Show>
+            </div>
+          )}
+        </Show>
+
+        <Show when={props.setupMessage}>
+          {(msg) => (
+            <p
+              role="status"
+              aria-live="polite"
+              aria-label="Setup status"
+              class="mb-3 rounded-lg border px-2.5 py-1.5 text-xs break-words [overflow-wrap:anywhere]"
+              style={{
+                "border-color": "var(--rule)",
+                "background-color": "var(--group)",
+                color: "var(--ink)",
+              }}
+            >
+              {msg()}
+            </p>
+          )}
+        </Show>
+
+        {/* APPEARANCE */}
+        <Show when={props.activeTab === "appearance"}>
+          <div
+            id="settings-panel-appearance"
+            role="tabpanel"
+            aria-labelledby="settings-tab-appearance"
+          >
+            <h1 class="mb-3.5 text-[15px] font-semibold tracking-tight">Appearance</h1>
+
+            <div class="pace-s-group-label">Theme &amp; Material</div>
+            <div class="pace-s-group">
+              <div role="radiogroup" aria-label="Color scheme" class="pace-swatch-grid">
+                <For each={SCHEME_OPTIONS}>
+                  {(opt, index) => {
+                    const checked = () => props.uiAppearance.color_scheme === opt.value;
+                    const rovingTabIndex = () => {
+                      const sel = SCHEME_OPTIONS.findIndex(
+                        (o) => o.value === props.uiAppearance.color_scheme,
+                      );
+                      return index() === (sel >= 0 ? sel : 0) ? 0 : -1;
+                    };
+                    return (
+                      <button
+                        type="button"
+                        role="radio"
+                        aria-checked={checked()}
+                        tabIndex={rovingTabIndex()}
+                        onClick={() => void props.onUpdatePreferences({ color_scheme: opt.value })}
+                        onKeyDown={(e) =>
+                          handleRadioGroupKeyDown(
+                            e,
+                            SCHEME_OPTIONS.map((o) => o.value),
+                            index(),
+                            (next) => void props.onUpdatePreferences({ color_scheme: next }),
+                          )
+                        }
+                        class="pace-swatch-btn cursor-pointer"
+                      >
+                        <span class="pace-swatch-box" style={{ background: opt.bg }}>
+                          <span
+                            class="block h-[5px] w-full overflow-hidden rounded-full"
+                            style={{ background: "rgba(128,134,148,0.24)" }}
+                          >
+                            <i
+                              class="block h-full rounded-full"
+                              style={{ width: "66%", background: opt.accent }}
+                            />
+                          </span>
+                          <span
+                            class="block h-[5px] w-full overflow-hidden rounded-full"
+                            style={{ background: "rgba(128,134,148,0.24)" }}
+                          >
+                            <i
+                              class="block h-full rounded-full"
+                              style={{ width: "42%", background: opt.bar }}
+                            />
+                          </span>
+                        </span>
+                        <span>{opt.label}</span>
+                      </button>
+                    );
+                  }}
+                </For>
+              </div>
+
+              <div class="pace-s-row">
+                <div>
+                  Surface material
+                  <span class="pace-s-sub">Liquid Glass translucency over your desktop</span>
+                </div>
+                <SegmentedRadioGroup
+                  ariaLabel="Surface material"
+                  options={MATERIAL_OPTIONS}
+                  value={props.uiAppearance.surface_material}
+                  onChange={(surface_material) =>
+                    void props.onUpdatePreferences({ surface_material })
+                  }
+                />
+              </div>
+
+              <div class="pace-s-row">
+                <div>
+                  Palette
+                  <span class="pace-s-sub">Cool Slate neutral or warm Stone tint</span>
+                </div>
+                <SegmentedRadioGroup
+                  ariaLabel="Palette"
+                  options={PALETTE_OPTIONS}
+                  value={props.uiAppearance.palette}
+                  onChange={(palette) => void props.onUpdatePreferences({ palette })}
+                />
+              </div>
+            </div>
+
+            <div class="pace-s-group-label">Popover Layout</div>
+            <div class="pace-s-group">
+              <div class="pace-s-row">
+                <div>
+                  Row density
+                  <span class="pace-s-sub">Fit more allowances above the fold</span>
+                </div>
+                <SegmentedRadioGroup
+                  ariaLabel="Row density"
+                  options={DENSITY_OPTIONS}
+                  value={props.uiAppearance.density}
+                  onChange={(density) => void props.onUpdatePreferences({ density })}
+                />
+              </div>
+
+              <div class="pace-s-row">
+                <div>
+                  Default view
+                  <span class="pace-s-sub">Keep all providers in one scrollable list</span>
+                </div>
+                <SegmentedRadioGroup
+                  ariaLabel="Default popover layout"
+                  options={LAYOUT_OPTIONS}
+                  value={props.uiAppearance.default_layout}
+                  onChange={(default_layout) => void props.onUpdatePreferences({ default_layout })}
+                />
+              </div>
+
+              <div class="pace-s-row">
+                <div>
+                  OS style
+                  <span class="pace-s-sub">Match native host chrome or preview another OS</span>
+                </div>
+                <SegmentedRadioGroup
+                  ariaLabel="OS appearance theme"
+                  options={OS_THEME_OPTIONS}
+                  value={props.uiAppearance.theme_override}
+                  onChange={(theme_override) => void props.onUpdatePreferences({ theme_override })}
+                />
+              </div>
+            </div>
+
+            <p class="pace-s-note">
+              Healthy bars stay calm monochrome. Amber and crimson appear only when a window burns
+              ahead of elapsed time or hits 100%.
+            </p>
+          </div>
+        </Show>
+
+        {/* MOTION & SHADERS */}
+        <Show when={props.activeTab === "motion"}>
+          <div id="settings-panel-motion" role="tabpanel" aria-labelledby="settings-tab-motion">
+            <h1 class="mb-3.5 text-[15px] font-semibold tracking-tight">Motion &amp; Shaders</h1>
+
+            <div class="pace-s-group-label">Animation feel</div>
+            <div class="pace-s-group">
+              <div class="pace-s-row">
+                <div>
+                  Transition style
+                  <span class="pace-s-sub">
+                    Interruptible popover &amp; tab motion; measurements stay exact
+                  </span>
+                </div>
+                <SegmentedRadioGroup
+                  ariaLabel="Transition style"
+                  options={SPEED_OPTIONS}
+                  value={props.uiAppearance.motion_speed}
+                  onChange={(motion_speed) => {
+                    void props.onUpdatePreferences({ motion_speed }).then((applied) => {
+                      if (applied && motion_speed !== "off") {
+                        triggerReplay();
+                      }
+                    });
+                  }}
+                />
+              </div>
+            </div>
+
+            <div class="pace-s-group-label">Pace scrubber effect</div>
+            <div class="pace-s-group pb-2.5">
+              <div class="pace-s-row">
+                <div>
+                  Cursor trail
+                  <span class="pace-s-sub">
+                    Renders only while scrubbing — 0% GPU/CPU when settled
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-label="Cursor trail"
+                  aria-checked={props.uiAppearance.cursor_trail}
+                  onClick={() => {
+                    const next = !props.uiAppearance.cursor_trail;
+                    void props.onUpdatePreferences({ cursor_trail: next }).then((applied) => {
+                      if (applied && next) {
+                        triggerReplay();
+                      }
+                    });
+                  }}
+                  class="pace-switch shrink-0 cursor-pointer"
+                >
+                  <span class="pace-switch-thumb" aria-hidden="true" />
+                </button>
+              </div>
+
+              <div class="pace-s-row">
+                <div class="min-w-0">
+                  Effect
+                  <span class="pace-s-sub">
+                    {EFFECT_DESCRIPTIONS[props.uiAppearance.cursor_effect]}
+                  </span>
+                </div>
+                <SegmentedRadioGroup
+                  ariaLabel="Cursor trail effect"
+                  options={EFFECT_OPTIONS}
+                  value={props.uiAppearance.cursor_effect}
+                  onChange={(cursor_effect) => {
+                    void props.onUpdatePreferences({ cursor_effect }).then((applied) => {
+                      if (applied) {
+                        triggerReplay();
+                      }
+                    });
+                  }}
+                />
+              </div>
+
+              <div class="pace-live-well">
+                <div class="mb-1.5 flex items-baseline justify-between gap-2 text-[11px]">
+                  <strong class="font-semibold" style={{ color: "var(--ink)" }}>
+                    {demoTraceSource().title}
+                  </strong>
+                  <span class="tabular-nums" style={{ color: "var(--muted)" }}>
+                    {demoReadout()}
+                  </span>
+                </div>
+                <BurnScrubber
+                  samples={demoTraceSource().samples}
+                  severity={demoTraceSource().severity}
+                  label="Motion preview trace"
+                  motionSpeed={props.uiAppearance.motion_speed}
+                  cursorTrail={props.uiAppearance.cursor_trail}
+                  cursorEffect={props.uiAppearance.cursor_effect}
+                  heightPx={68}
+                  replayNonce={replayNonce()}
+                  onIndexChange={(idx) => setDemoIndex(idx)}
+                />
+                <div
+                  class="mt-1.5 flex items-center justify-between gap-2 text-[10.5px]"
+                  style={{ color: "var(--muted)" }}
+                >
+                  <span>Drag across the trace or switch Wake / Ripple / Warp above</span>
+                  <button
+                    type="button"
+                    onClick={triggerReplay}
+                    class="pace-foot-link shrink-0 cursor-pointer px-2 py-0.5 text-[11px]"
+                  >
+                    Replay
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <p class="pace-s-note">
+              Respects OS Reduce Motion automatically. Lightweight SVG and Web Animations stop
+              immediately once the cursor settles.
+            </p>
+          </div>
+        </Show>
+
+        {/* MENU BAR */}
+        <Show when={props.activeTab === "menubar"}>
+          <div id="settings-panel-menubar" role="tabpanel" aria-labelledby="settings-tab-menubar">
+            <h1 class="mb-3.5 text-[15px] font-semibold tracking-tight">Menu Bar</h1>
+
+            <div class="pace-live-well mt-0">
+              <div class="mb-1.5 text-[11px]" style={{ color: "var(--muted)" }}>
+                Live menu bar preview
+              </div>
+              <div class="pace-menubar-preview">
+                <span class="opacity-55">Pace</span>
+                <span class="inline-flex items-center gap-1.5 font-medium">
+                  <span
+                    class="relative inline-flex w-[17px] flex-col gap-[2.5px]"
+                    aria-hidden="true"
+                  >
+                    <span
+                      class="relative block h-[4.5px] overflow-hidden rounded-full"
+                      style={{ background: "color-mix(in srgb, currentColor 22%, transparent)" }}
+                    >
+                      <i
+                        class="block h-full rounded-full"
+                        style={pillFillStyle(menuBarPreview().top)}
+                      />
+                    </span>
+                    <span
+                      class="relative block h-[3.5px] overflow-hidden rounded-full"
+                      style={{ background: "color-mix(in srgb, currentColor 22%, transparent)" }}
+                    >
+                      <i
+                        class="block h-full rounded-full"
+                        style={pillFillStyle(menuBarPreview().bottom)}
+                      />
+                    </span>
+                    <Show when={previewAlertBadge() !== "none"}>
+                      <i
+                        data-testid="tray-alert-badge"
+                        data-badge={previewAlertBadge()}
+                        class="absolute -top-1 -right-1 h-1.5 w-1.5 rounded-full"
+                        style={
+                          previewAlertBadge() === "solid"
+                            ? { background: "var(--crit-fill)" }
+                            : {
+                                background: "var(--menubar-bg)",
+                                border: "1.5px solid var(--warn-fill)",
+                              }
+                        }
+                      />
+                    </Show>
+                  </span>
+                  <span class="tabular-nums">{menuBarPreview().text || "(icon only)"}</span>
+                </span>
+              </div>
+              <p class="mt-2 mb-0 text-[11px]" style={{ color: "var(--muted)" }}>
+                {menuBarPreview().explain}
+              </p>
+            </div>
+
+            <div class="pace-s-group-label">Taskbar display</div>
+            <div class="pace-s-group">
+              <Show when={props.uiAppearance.tray_title_supported}>
+                <div class="pace-s-row">
+                  <div>Menu bar format</div>
+                  <SegmentedRadioGroup
+                    ariaLabel="Menu bar display"
+                    options={MENU_BAR_OPTIONS}
+                    value={props.uiAppearance.menu_bar_display}
+                    onChange={(menu_bar_display) =>
+                      void props.onUpdatePreferences({ menu_bar_display })
+                    }
+                  />
+                </div>
+              </Show>
+
+              <div class="pace-s-row-stacked">
+                <div>
+                  Allowance focus
+                  <span class="pace-s-sub">
+                    Auto picks longest lockout, then soonest burn-out ETA
+                  </span>
+                </div>
+                <SegmentedRadioGroup
+                  ariaLabel="Tray icon focus"
+                  options={trayFocusOptions()}
+                  value={props.uiAppearance.tray_focus}
+                  onChange={(tray_focus) => void props.onUpdatePreferences({ tray_focus })}
+                  fullWidth
+                />
+              </div>
+            </div>
+          </div>
+        </Show>
+
+        {/* PROVIDERS */}
+        <Show when={props.activeTab === "providers"}>
+          <div
+            id="settings-panel-providers"
+            role="tabpanel"
+            aria-labelledby="settings-tab-providers"
+          >
+            <h1 class="mb-3.5 text-[15px] font-semibold tracking-tight">Providers</h1>
+
+            <div class="pace-s-group-label">Connected &amp; available</div>
+            <section aria-label="Providers" class="pace-s-group">
+              <For each={props.snapshot.providers}>
+                {(provider) => {
+                  const connector = () => connectorByProvider().get(provider.id);
+                  const subtitle = () => unifiedProviderSubtitle(provider, connector());
+                  const connKind = () => connector()?.state.kind ?? "disconnected";
+                  const isActiveLocalCli = () =>
+                    provider.state.status === "active" && provider.source_health === "live_local";
+                  return (
+                    <div class="pace-s-row">
+                      <div class="flex min-w-0 items-center gap-2.5">
+                        <span style={{ color: "var(--muted)" }}>
+                          <ProviderGlyph id={provider.id} class="h-4 w-4" />
+                        </span>
+                        <div class="min-w-0">
+                          <div class="truncate font-medium" style={{ color: "var(--ink)" }}>
+                            {provider.display_name}
+                          </div>
+                          <span
+                            title={subtitle().text}
+                            class="pace-s-sub truncate"
+                            style={{ color: subtitle().warn ? "var(--warn)" : "var(--muted)" }}
+                          >
+                            {subtitle().text}
+                          </span>
+                        </div>
+                      </div>
+
+                      <div class="flex shrink-0 items-center gap-1.5">
+                        <Show when={connKind() === "signing_in"}>
+                          <button
+                            type="button"
+                            aria-label={`Focus ${provider.display_name} sign-in`}
+                            disabled={props.setupBusy || !props.onConnectWebProvider}
+                            onClick={() => props.onConnectWebProvider?.(provider.id)}
+                            class="pace-btn min-h-6 cursor-pointer px-2.5 py-0.5 text-[11.5px] font-medium disabled:cursor-default disabled:opacity-60"
+                          >
+                            Focus
+                          </button>
+                          <button
+                            type="button"
+                            aria-label={`Cancel ${provider.display_name} sign-in`}
+                            disabled={props.setupBusy || !props.onDisconnectWebProvider}
+                            onClick={() => props.onDisconnectWebProvider?.(provider.id)}
+                            class="pace-btn min-h-6 cursor-pointer px-2.5 py-0.5 text-[11.5px] font-medium disabled:cursor-default disabled:opacity-60"
+                            style={{ color: "var(--muted)" }}
+                          >
+                            Cancel
+                          </button>
+                        </Show>
+
+                        <Show when={connKind() === "needs_attention"}>
+                          <button
+                            type="button"
+                            aria-label={`Reconnect ${provider.display_name}`}
+                            disabled={props.setupBusy || !props.onConnectWebProvider}
+                            onClick={() => props.onConnectWebProvider?.(provider.id)}
+                            class="pace-btn min-h-6 cursor-pointer px-2.5 py-0.5 text-[11.5px] font-medium disabled:cursor-default disabled:opacity-60"
+                            style={{ "border-color": "var(--warn)", color: "var(--warn)" }}
+                          >
+                            Reconnect
+                          </button>
+                          <button
+                            type="button"
+                            aria-label={`Disconnect ${provider.display_name}`}
+                            disabled={props.setupBusy || !props.onDisconnectWebProvider}
+                            onClick={() => props.onDisconnectWebProvider?.(provider.id)}
+                            class="pace-btn min-h-6 cursor-pointer px-2.5 py-0.5 text-[11.5px] font-medium disabled:cursor-default disabled:opacity-60"
+                            style={{ color: "var(--muted)" }}
+                          >
+                            Disconnect
+                          </button>
+                        </Show>
+
+                        <Show when={connKind() === "connected"}>
+                          <button
+                            type="button"
+                            aria-label={`Sync ${provider.display_name}`}
+                            disabled={
+                              props.setupBusy ||
+                              Boolean(connector()?.syncing) ||
+                              !props.onRefreshWebProvider
+                            }
+                            onClick={() => props.onRefreshWebProvider?.(provider.id)}
+                            class="pace-btn min-h-6 cursor-pointer px-2.5 py-0.5 text-[11.5px] font-medium disabled:cursor-default disabled:opacity-60"
+                          >
+                            {connector()?.syncing ? "Syncing…" : "Sync"}
+                          </button>
+                          <button
+                            type="button"
+                            aria-label={`Disconnect ${provider.display_name}`}
+                            disabled={props.setupBusy || !props.onDisconnectWebProvider}
+                            onClick={() => props.onDisconnectWebProvider?.(provider.id)}
+                            class="pace-btn min-h-6 cursor-pointer px-2.5 py-0.5 text-[11.5px] font-medium disabled:cursor-default disabled:opacity-60"
+                            style={{ color: "var(--muted)" }}
+                          >
+                            Disconnect
+                          </button>
+                        </Show>
+
+                        <Show when={connKind() === "disconnected"}>
+                          <Show
+                            when={!isActiveLocalCli() && Boolean(connector())}
+                            fallback={
+                              <Show when={provider.state.status === "active"}>
+                                <span
+                                  class="inline-flex items-center gap-1.5 text-[11.5px] font-medium"
+                                  style={{ color: "var(--muted)" }}
+                                >
+                                  <i aria-hidden="true" class="pace-status-dot" />
+                                  Connected
+                                </span>
+                              </Show>
+                            }
+                          >
+                            <button
+                              type="button"
+                              aria-label={`Sign in to ${provider.display_name}`}
+                              disabled={props.setupBusy || !props.onConnectWebProvider}
+                              onClick={() => props.onConnectWebProvider?.(provider.id)}
+                              class="pace-btn min-h-6 cursor-pointer px-2.5 py-0.5 text-[11.5px] font-medium disabled:cursor-default disabled:opacity-60"
+                            >
+                              Sign in
+                            </button>
+                          </Show>
+                        </Show>
+                      </div>
+                    </div>
+                  );
+                }}
+              </For>
+            </section>
+
+            <p class="pace-s-note">
+              Local CLIs (Claude Code, Codex, Gemini, Grok) sync automatically with zero setup. Only
+              connected providers appear in your popover and menu bar selector.
+            </p>
+
+            <Show when={diagnosticProviders().length > 0}>
+              <details
+                open={activeProviders().length === 0}
+                class="rounded-xl px-3 py-2.5 text-xs"
+                style={{
+                  "background-color": "var(--group)",
+                  color: "var(--muted)",
+                }}
+              >
+                <summary
+                  class="cursor-pointer font-medium select-none"
+                  style={{ color: "var(--ink)" }}
+                >
+                  CLI paths &amp; diagnostics
+                </summary>
+                <div class="mt-2.5 flex flex-col gap-2">
+                  <For each={diagnosticProviders()}>
+                    {(provider) => (
+                      <div class="flex flex-col gap-0.5">
+                        <div class="flex items-baseline justify-between gap-2">
+                          <span class="font-medium" style={{ color: "var(--ink)" }}>
+                            {provider.display_name}
+                          </span>
+                          <span
+                            title={pathOrOriginLabel(provider)}
+                            class="max-w-[240px] truncate font-mono text-[10.5px]"
+                          >
+                            {pathOrOriginLabel(provider)}
+                          </span>
+                        </div>
+                        <Show when={provider.state.status === "unconfigured"}>
+                          <p class="m-0 text-[11px] leading-snug break-words [overflow-wrap:anywhere]">
+                            <For
+                              each={(provider.state.status === "unconfigured"
+                                ? provider.state.hint
+                                : ""
+                              ).split(/(`[^`]+`)/g)}
+                            >
+                              {(part) =>
+                                part.startsWith("`") && part.endsWith("`") && part.length > 2 ? (
+                                  <code
+                                    class="rounded px-1 py-0.5 font-mono text-[10px]"
+                                    style={{
+                                      "background-color": "var(--surface)",
+                                      color: "var(--ink)",
+                                    }}
+                                  >
+                                    {part.slice(1, -1)}
+                                  </code>
+                                ) : (
+                                  part
+                                )
+                              }
+                            </For>
+                          </p>
+                        </Show>
+                      </div>
+                    )}
+                  </For>
+                </div>
+              </details>
+            </Show>
+          </div>
+        </Show>
+
+        {/* GENERAL */}
+        <Show when={props.activeTab === "general"}>
+          <div id="settings-panel-general" role="tabpanel" aria-labelledby="settings-tab-general">
+            <h1 class="mb-3.5 text-[15px] font-semibold tracking-tight">General</h1>
+
+            <div class="pace-s-group-label">Startup &amp; Updates</div>
+            <div class="pace-s-group">
+              <Show when={props.setupStatus?.launch_at_login_supported}>
+                <div class="pace-s-row">
+                  <div>Launch Pace at login</div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-label="Launch at login"
+                    aria-checked={props.setupStatus?.launch_at_login ?? false}
+                    disabled={props.setupBusy || !props.onToggleLaunchAtLogin}
+                    onClick={() => props.onToggleLaunchAtLogin?.()}
+                    class="pace-switch shrink-0 cursor-pointer disabled:cursor-default disabled:opacity-60"
+                  >
+                    <span class="pace-switch-thumb" aria-hidden="true" />
+                  </button>
+                </div>
+              </Show>
+
+              <Show when={cliLink()?.kind !== undefined && cliLink()?.kind !== "not_applicable"}>
+                <div class="pace-s-row">
+                  <div class="min-w-0">
+                    Command-line tool
+                    <span class="pace-s-sub truncate font-mono text-[10.5px]">
+                      {(() => {
+                        const link = cliLink();
+                        if (link?.kind === "installed") return link.path;
+                        if (link?.kind === "installable") return link.target_path;
+                        return "";
+                      })()}
+                    </span>
+                  </div>
+                  <Show
+                    when={cliLink()?.kind === "installable"}
+                    fallback={
+                      <span
+                        class="inline-flex shrink-0 items-center gap-1.5 text-[11.5px] font-medium"
+                        style={{ color: "var(--muted)" }}
+                      >
+                        <i aria-hidden="true" class="pace-status-dot" />
+                        Installed
+                      </span>
+                    }
+                  >
+                    <button
+                      type="button"
+                      disabled={props.setupBusy || !props.onInstallCli}
+                      onClick={() => props.onInstallCli?.()}
+                      class="pace-btn min-h-6 shrink-0 cursor-pointer px-2.5 py-0.5 text-[11.5px] font-medium disabled:cursor-default disabled:opacity-60"
+                    >
+                      {props.setupBusy ? "Working…" : "Install pace CLI"}
+                    </button>
+                  </Show>
+                </div>
+              </Show>
+
+              <Show when={props.onCheckUpdates}>
+                <div class="pace-s-row">
+                  <div class="min-w-0">
+                    Updates
+                    <span
+                      class="pace-s-sub break-words [overflow-wrap:anywhere]"
+                      title={
+                        props.updateCheckMessage
+                          ? `Pace ${props.uiAppearance.app_version} · ${props.updateCheckMessage}`
+                          : undefined
+                      }
+                    >
+                      {props.updateCheckMessage
+                        ? `Pace ${props.uiAppearance.app_version} · ${props.updateCheckMessage}`
+                        : `Pace ${props.uiAppearance.app_version}`}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={props.checkingUpdates}
+                    onClick={() => props.onCheckUpdates?.()}
+                    class="pace-btn min-h-6 shrink-0 cursor-pointer px-2.5 py-0.5 text-[11.5px] font-medium disabled:cursor-default disabled:opacity-60"
+                  >
+                    {props.checkingUpdates ? "Checking…" : "Check Now"}
+                  </button>
+                </div>
+              </Show>
+
+              <Show when={Boolean(props.updateNotice) || Boolean(installStatusMessage())}>
+                <div class="pace-s-row">
+                  <div class="min-w-0 text-[11.5px] break-words [overflow-wrap:anywhere]">
+                    <Show when={props.updateNotice}>
+                      {(notice) => (
+                        <div>
+                          {notice().restart_required
+                            ? "Updated on disk · Restart pace from tray"
+                            : notice().in_app_update_ready
+                              ? `v${notice().current_version} → v${notice().latest_version} · Signed update ready`
+                              : `v${notice().current_version} → v${notice().latest_version} · ${notice().channel_hint}`}
+                        </div>
+                      )}
+                    </Show>
+                    <Show when={installStatusMessage()}>
+                      {(msg) => (
+                        <span class="pace-s-sub" style={{ color: "var(--muted)" }}>
+                          {msg()}
+                        </span>
+                      )}
+                    </Show>
+                  </div>
+                  <Show
+                    when={
+                      props.updateNotice &&
+                      !props.updateNotice.restart_required &&
+                      props.updateNotice.in_app_update_ready
+                    }
+                  >
+                    <button
+                      type="button"
+                      disabled={isInstalling()}
+                      onClick={() => {
+                        void handleInstallUpdate();
+                      }}
+                      class="pace-btn min-h-6 shrink-0 cursor-pointer px-2.5 py-0.5 text-[11px] font-medium disabled:cursor-default disabled:opacity-60"
+                    >
+                      {isInstalling() ? "Installing…" : "Install & Restart"}
+                    </button>
+                  </Show>
+                </div>
+              </Show>
+            </div>
+
+            <div class="pace-s-group-label">App Icon</div>
+            <div class="pace-s-group">
+              <div
+                role="radiogroup"
+                aria-label="App icon"
+                class="flex flex-wrap items-center gap-3 py-3"
+              >
+                <For each={APP_ICON_OPTIONS}>
+                  {(opt, index) => {
+                    const checked = () => props.uiAppearance.app_icon === opt.value;
+                    const rovingTabIndex = () => {
+                      const sel = APP_ICON_OPTIONS.findIndex(
+                        (o) => o.value === props.uiAppearance.app_icon,
+                      );
+                      return index() === (sel >= 0 ? sel : 0) ? 0 : -1;
+                    };
+                    return (
+                      <button
+                        type="button"
+                        role="radio"
+                        aria-checked={checked()}
+                        tabIndex={rovingTabIndex()}
+                        onClick={() => void props.onUpdatePreferences({ app_icon: opt.value })}
+                        onKeyDown={(e) =>
+                          handleRadioGroupKeyDown(
+                            e,
+                            APP_ICON_OPTIONS.map((o) => o.value),
+                            index(),
+                            (next) => void props.onUpdatePreferences({ app_icon: next }),
+                          )
+                        }
+                        class="pace-app-icon-choice cursor-pointer"
+                      >
+                        <PaceMark variant={opt.value} size="md" />
+                        <span>{opt.label}</span>
+                      </button>
+                    );
+                  }}
+                </For>
+              </div>
+            </div>
+          </div>
+        </Show>
+      </main>
+
+      <AboutDialog
+        open={aboutOpen()}
+        version={props.uiAppearance.app_version}
+        hostPlatform={props.uiAppearance.host_platform}
+        appIcon={props.uiAppearance.app_icon}
+        onClose={() => setAboutOpen(false)}
+      />
+    </div>
+  );
+}

@@ -8,16 +8,15 @@ import type {
   WebConnectorStatus,
 } from "./generated";
 import {
-  type MenuBarDisplay,
-  type PlatformTheme,
   type ProbeStateSnapshot,
-  type TrayFocus,
+  type SettingsTab,
   type UiAppearance,
+  type UiPreferencesPatch,
   type UpdateInstallState,
   type UpdateNotice,
   checkForUpdatesNow,
+  closeSettingsWindow,
   connectWebProvider,
-  consumePendingOpenSetup,
   defaultPreviewUiAppearance,
   disconnectWebProvider,
   fetchDashboardSnapshot,
@@ -29,29 +28,52 @@ import {
   hidePopoverWindow,
   installMacosCli,
   isTauriRuntime,
+  manualResizePopoverWindow,
+  openSettingsWindow,
   refreshWebProvider,
   resizePopoverWindow,
+  sanitizeSettingsTab,
   setLaunchAtLogin,
-  setMenuBarDisplay,
-  setPlatformTheme,
-  setTrayFocus,
-  subscribeOpenSetup,
+  startPopoverBottomResize,
   subscribePopoverAutoHeight,
   subscribePopoverManualResize,
   subscribeProbeState,
+  subscribeSettingsTab,
   subscribeSetupUpdated,
   subscribeSnapshotUpdates,
   subscribeUiAppearance,
   subscribeUpdateInstallState,
   subscribeUpdateNotice,
+  takePendingSettingsTab,
+  updateUiPreferences,
 } from "./lib/bridge";
 import { formatDurationOpt, formatFreshness } from "./lib/format";
-import { type InspectorTab, InspectorView } from "./components/InspectorView";
+import { GearIcon, PaceMark, RefreshIcon } from "./components/Icons";
 import { PopoverView } from "./components/PopoverView";
+import { SettingsWindow } from "./components/SettingsWindow";
 
-type ViewMode = "popover" | "inspector";
+const POPOVER_AUTO_MAX_HEIGHT = 540;
 
-const POPOVER_AUTO_MAX_HEIGHT = 520;
+function readInitialWindowRoute(): { isSettingsWindow: boolean; initialTab: SettingsTab } {
+  if (typeof window === "undefined") {
+    return { isSettingsWindow: false, initialTab: "appearance" };
+  }
+  const params = new URLSearchParams(window.location.search);
+  return {
+    isSettingsWindow: params.get("window") === "settings",
+    initialTab: sanitizeSettingsTab(params.get("tab")),
+  };
+}
+
+function resolveMotionSpeedMs(
+  speed: UiAppearance["motion_speed"],
+  prefersReduced: boolean,
+): number {
+  if (prefersReduced || speed === "off") {
+    return 0;
+  }
+  return speed === "natural" ? 340 : 155;
+}
 
 function webConnectorStateChanged(
   prev: ReadonlyArray<WebConnectorStatus> | undefined,
@@ -83,12 +105,19 @@ function webConnectorStateChanged(
 }
 
 export function App() {
-  const [mode, setMode] = createSignal<ViewMode>("popover");
-  const [inspectorTab, setInspectorTab] = createSignal<InspectorTab>("details");
+  const initialRoute = readInitialWindowRoute();
+  const isDedicatedSettingsWindow = initialRoute.isSettingsWindow;
+  const [inlineSettingsOpen, setInlineSettingsOpen] = createSignal(false);
+  const [settingsTab, setSettingsTab] = createSignal<SettingsTab>(initialRoute.initialTab);
+  const [externalSettingsNavNonce, setExternalSettingsNavNonce] = createSignal(0);
   const [store, setStore] = createStore<{ snapshot: DashboardSnapshot | null }>({
     snapshot: null,
   });
   const [errorMsg, setErrorMsg] = createSignal<string | null>(null);
+  const [settingsOpenError, setSettingsOpenError] = createSignal<{
+    tab: SettingsTab;
+    message: string;
+  } | null>(null);
   const [updateNotice, setUpdateNotice] = createSignal<UpdateNotice | null>(null);
   const [checkingUpdates, setCheckingUpdates] = createSignal(false);
   const [updateCheckMessage, setUpdateCheckMessage] = createSignal<string | null>(null);
@@ -99,17 +128,29 @@ export function App() {
   const [setupStatus, setSetupStatus] = createSignal<SetupStatus | null>(null);
   const [setupBusy, setSetupBusy] = createSignal(false);
   const [setupMessage, setSetupMessage] = createSignal<string | null>(null);
-  const [focusSetupNonce, setFocusSetupNonce] = createSignal(0);
+  const [prefErrorMessage, setPrefErrorMessage] = createSignal<string | null>(null);
   const [activeRequests, setActiveRequests] = createSignal(0);
   const [backendProbing, setBackendProbing] = createSignal(false);
   const [uiAppearance, setUiAppearance] = createSignal<UiAppearance>(defaultPreviewUiAppearance());
+  const [systemDark, setSystemDark] = createSignal<boolean>(
+    typeof window !== "undefined" && typeof window.matchMedia === "function"
+      ? window.matchMedia("(prefers-color-scheme: dark)").matches
+      : false,
+  );
+  const [reducedMotion, setReducedMotion] = createSignal<boolean>(
+    typeof window !== "undefined" && typeof window.matchMedia === "function"
+      ? window.matchMedia("(prefers-reduced-motion: reduce)").matches
+      : false,
+  );
   const [nowUnix, setNowUnix] = createSignal<number>(Math.floor(Date.now() / 1000));
   const refreshing = () => activeRequests() > 0 || backendProbing();
+  const showingSettings = () => isDedicatedSettingsWindow || inlineSettingsOpen();
 
   let setupRequestSeq = 0;
   let pendingSetupRefresh = false;
   let livePushGeneration = 0;
   let updateNoticePushGen = 0;
+  let updateInstallPushGen = 0;
   let maxAppearanceRevision = -1;
   let shellRef: HTMLDivElement | undefined;
   let resizeRaf: number | undefined;
@@ -127,7 +168,134 @@ export function App() {
   let queuedAutoResize = false;
   let pendingResizeDuringInFlight: number | null = null;
   let sawMatchingResizeDuringInFlight = false;
+  let dragCleanup: (() => void) | undefined;
   let disposed = false;
+
+  const beginManualHandleDrag = (event: PointerEvent) => {
+    if (event.button !== 0 || isDedicatedSettingsWindow) {
+      return;
+    }
+    event.preventDefault();
+    dragCleanup?.();
+    const target = event.currentTarget instanceof HTMLElement ? event.currentTarget : null;
+    const pointerId = event.pointerId;
+    const startScreenY = event.screenY;
+    const startHeight = Math.round(window.innerHeight);
+    let active = true;
+    let fallbackEnabled = false;
+    let dragRaf: number | undefined;
+    let pendingTargetHeight: number | null = null;
+    let lastFlushedHeight: number | null = null;
+
+    const computeDraggedHeight = (screenY: number) =>
+      Math.max(220, Math.min(860, Math.round(startHeight + (screenY - startScreenY))));
+
+    const flushDragResize = () => {
+      dragRaf = undefined;
+      if (!active || disposed || pendingTargetHeight === null) {
+        return;
+      }
+      const nextH = pendingTargetHeight;
+      pendingTargetHeight = null;
+      if (nextH === lastFlushedHeight) {
+        return;
+      }
+      lastFlushedHeight = nextH;
+      markManualHeight(nextH, true);
+      void manualResizePopoverWindow(nextH);
+    };
+
+    const onMove = (ev: PointerEvent) => {
+      if (!active || !fallbackEnabled || ev.pointerId !== pointerId) {
+        return;
+      }
+      pendingTargetHeight = computeDraggedHeight(ev.screenY);
+      if (dragRaf === undefined) {
+        dragRaf = window.requestAnimationFrame(flushDragResize);
+      }
+    };
+
+    const enableManualDragFallback = () => {
+      fallbackEnabled = true;
+      if (target && typeof target.setPointerCapture === "function") {
+        try {
+          target.setPointerCapture(pointerId);
+        } catch {
+          // Synthetic test events without active pointer id ignore capture cleanly.
+        }
+      }
+    };
+
+    const stop = (flushFinal: boolean) => {
+      if (dragRaf !== undefined) {
+        window.cancelAnimationFrame(dragRaf);
+        dragRaf = undefined;
+      }
+      if (flushFinal && active && !disposed && fallbackEnabled && pendingTargetHeight !== null) {
+        flushDragResize();
+      }
+      active = false;
+      pendingTargetHeight = null;
+      if (target && typeof target.releasePointerCapture === "function") {
+        try {
+          if (target.hasPointerCapture?.(pointerId)) {
+            target.releasePointerCapture(pointerId);
+          }
+        } catch {
+          // Ignore already-released or synthetic pointer ids.
+        }
+      }
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onPointerUp);
+      window.removeEventListener("pointercancel", onPointerCancel);
+      dragCleanup = undefined;
+    };
+
+    const onPointerUp = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) {
+        return;
+      }
+      if (
+        active &&
+        fallbackEnabled &&
+        (pendingTargetHeight !== null || lastFlushedHeight !== null || ev.screenY !== startScreenY)
+      ) {
+        pendingTargetHeight = computeDraggedHeight(ev.screenY);
+      }
+      stop(true);
+    };
+
+    const onPointerCancel = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) {
+        return;
+      }
+      stop(false);
+    };
+
+    dragCleanup = () => stop(false);
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onPointerUp);
+    window.addEventListener("pointercancel", onPointerCancel);
+
+    const hostPlatform = uiAppearance().host_platform;
+    if (hostPlatform === "macos") {
+      // Tauri Runtime Wry 2.13.0 discards Tao's NotSupported error on macOS, so
+      // `startResizeDragging("South")` resolves as a no-op; activate manual drag directly.
+      enableManualDragFallback();
+      return;
+    }
+
+    void startPopoverBottomResize(hostPlatform).then((nativeStarted) => {
+      if (!active || disposed) {
+        return;
+      }
+      if (nativeStarted) {
+        stop(false);
+        return;
+      }
+      enableManualDragFallback();
+    });
+  };
 
   const enqueuePendingAutoTarget = (height: number) => {
     const rounded = Math.round(height);
@@ -241,14 +409,19 @@ export function App() {
   };
 
   const flushQueuedAutoResize = () => {
-    if (queuedAutoResize && !autoResizeInFlight && userManualHeight === null) {
+    if (
+      !isDedicatedSettingsWindow &&
+      queuedAutoResize &&
+      !autoResizeInFlight &&
+      userManualHeight === null
+    ) {
       queuedAutoResize = false;
       scheduleResize();
     }
   };
 
   const scheduleResize = () => {
-    if (disposed || !isTauriRuntime() || !shellRef) {
+    if (isDedicatedSettingsWindow || disposed || !isTauriRuntime() || !shellRef) {
       return;
     }
     if (userManualHeight !== null) {
@@ -263,7 +436,7 @@ export function App() {
     }
     resizeRaf = window.requestAnimationFrame(() => {
       resizeRaf = undefined;
-      if (disposed || !shellRef || userManualHeight !== null) {
+      if (isDedicatedSettingsWindow || disposed || !shellRef || userManualHeight !== null) {
         return;
       }
       if (autoResizeInFlight) {
@@ -344,21 +517,36 @@ export function App() {
 
   createEffect(() => {
     const appearance = uiAppearance();
+    const dark =
+      appearance.color_scheme === "dark" || (appearance.color_scheme === "auto" && systemDark());
+    const speedMs = resolveMotionSpeedMs(appearance.motion_speed, reducedMotion());
+
     if (typeof document !== "undefined") {
-      document.documentElement.dataset.theme = appearance.effective_theme;
-      document.documentElement.dataset.vibrancy = appearance.vibrancy ? "true" : "false";
+      const root = document.documentElement;
+      root.dataset.window = isDedicatedSettingsWindow ? "settings" : "popover";
+      root.dataset.theme = appearance.effective_theme;
+      root.dataset.vibrancy = appearance.vibrancy ? "true" : "false";
+      root.dataset.scheme = dark ? "dark" : "light";
+      root.dataset.material = appearance.surface_material;
+      root.dataset.palette = appearance.palette;
+      root.dataset.density = appearance.density;
+      root.style.setProperty("--speed", `${speedMs}ms`);
     }
-    void store.snapshot;
-    void mode();
-    void inspectorTab();
-    void setupStatus();
-    void setupMessage();
-    void errorMsg();
-    void updateNotice();
-    void updateInstallState();
-    void updateCheckMessage();
-    void refreshing();
-    scheduleResize();
+
+    if (!isDedicatedSettingsWindow) {
+      void store.snapshot;
+      void inlineSettingsOpen();
+      void settingsTab();
+      void setupStatus();
+      void setupMessage();
+      void errorMsg();
+      void settingsOpenError();
+      void updateNotice();
+      void updateInstallState();
+      void updateCheckMessage();
+      void refreshing();
+      scheduleResize();
+    }
   });
 
   const applySnapshot = (next: DashboardSnapshot, force = false) => {
@@ -390,7 +578,7 @@ export function App() {
         setSetupMessage(null);
       }
     } catch {
-      // Non-fatal: Inspector and Popover hide unavailable controls cleanly when null.
+      // Non-fatal: Settings and Popover hide unavailable controls cleanly when null.
     }
   };
 
@@ -515,63 +703,114 @@ export function App() {
     setUiAppearance(next);
   };
 
-  const handleSetMenuBarDisplay = (display: MenuBarDisplay) => {
-    void setMenuBarDisplay(display)
+  const prefKeySeq = new Map<string, number>();
+  const prefKeyErrors = new Map<string, string>();
+  let prefSaveCounter = 0;
+
+  const syncPrefErrorBanner = () => {
+    const first = prefKeyErrors.values().next();
+    setPrefErrorMessage(first.done ? null : first.value);
+  };
+
+  const handleDismissPrefError = () => {
+    prefKeyErrors.clear();
+    setPrefErrorMessage(null);
+  };
+
+  const handleUpdatePreferences = (patch: UiPreferencesPatch): Promise<boolean> => {
+    const rawKeys = Object.keys(patch);
+    const trackedKeys = rawKeys.length > 0 ? rawKeys : ["__all__"];
+    const seq = ++prefSaveCounter;
+    for (const key of trackedKeys) {
+      prefKeySeq.set(key, seq);
+      prefKeyErrors.delete(key);
+    }
+    if (!disposed) {
+      syncPrefErrorBanner();
+    }
+    return updateUiPreferences(patch)
       .then((next) => {
         applyAppearance(next);
+        if (!disposed) {
+          for (const key of trackedKeys) {
+            if (prefKeySeq.get(key) === seq) {
+              prefKeyErrors.delete(key);
+            }
+          }
+          syncPrefErrorBanner();
+        }
+        return true;
       })
       .catch((err) => {
         if (!disposed) {
-          setSetupMessage(err instanceof Error ? err.message : String(err));
+          const message = err instanceof Error ? err.message : String(err);
+          for (const key of trackedKeys) {
+            if (prefKeySeq.get(key) === seq) {
+              prefKeyErrors.set(key, message);
+            }
+          }
+          syncPrefErrorBanner();
         }
+        return false;
       });
   };
 
-  const handleSetPlatformTheme = (theme: PlatformTheme) => {
-    void setPlatformTheme(theme)
-      .then((next) => {
-        applyAppearance(next);
-      })
-      .catch((err) => {
-        if (!disposed) {
-          setSetupMessage(err instanceof Error ? err.message : String(err));
-        }
-      });
+  let settingsTabGen = 0;
+
+  const selectSettingsTab = (tab: SettingsTab) => {
+    settingsTabGen += 1;
+    setSettingsTab(tab);
   };
 
-  const handleSetTrayFocus = (focus: TrayFocus) => {
-    void setTrayFocus(focus)
-      .then((next) => {
-        applyAppearance(next);
-      })
-      .catch((err) => {
+  const handleOpenSettings = (tab?: SettingsTab) => {
+    const target = tab ?? "appearance";
+    selectSettingsTab(target);
+    setExternalSettingsNavNonce((n) => n + 1);
+    setSettingsOpenError(null);
+    if (isTauriRuntime()) {
+      void openSettingsWindow(target).catch((err) => {
         if (!disposed) {
-          setSetupMessage(err instanceof Error ? err.message : String(err));
+          setSettingsOpenError({
+            tab: target,
+            message: err instanceof Error ? err.message : String(err),
+          });
         }
       });
+    } else {
+      setInlineSettingsOpen(true);
+    }
   };
 
   onMount(() => {
     disposed = false;
     maxAppearanceRevision = -1;
     updateNoticePushGen = 0;
-    void fetchUpdateInstallState()
-      .then((state) => {
-        if (!disposed) {
-          setUpdateInstallState(state);
-        }
-      })
-      .catch(() => {});
+    updateInstallPushGen = 0;
+
+    const darkQuery =
+      typeof window.matchMedia === "function"
+        ? window.matchMedia("(prefers-color-scheme: dark)")
+        : null;
+    const motionQuery =
+      typeof window.matchMedia === "function"
+        ? window.matchMedia("(prefers-reduced-motion: reduce)")
+        : null;
+    const onDarkChange = (e: MediaQueryListEvent) => setSystemDark(e.matches);
+    const onMotionChange = (e: MediaQueryListEvent) => setReducedMotion(e.matches);
+    darkQuery?.addEventListener?.("change", onDarkChange);
+    motionQuery?.addEventListener?.("change", onMotionChange);
+
     let unlisten: (() => void) | undefined;
     let unlistenUpdate: (() => void) | undefined;
     let unlistenInstallState: (() => void) | undefined;
-    let unlistenOpenSetup: (() => void) | undefined;
+    let unlistenSettingsTab: (() => void) | undefined;
     let unlistenSetupUpdated: (() => void) | undefined;
     let unlistenProbeState: (() => void) | undefined;
     let unlistenUiAppearance: (() => void) | undefined;
     let unlistenPopoverAutoHeight: (() => void) | undefined;
     let unlistenPopoverManualResize: (() => void) | undefined;
     let maxProbeSeq = -1;
+
     const applyProbeState = (state: ProbeStateSnapshot) => {
       if (disposed || state.seq <= maxProbeSeq) {
         return;
@@ -579,7 +818,7 @@ export function App() {
       maxProbeSeq = state.seq;
       setBackendProbing(state.probing);
     };
-    // Subscribe to live snapshot pushes before running the initial fetch so fast updates aren't missed.
+
     void subscribeSnapshotUpdates((next) => {
       if (disposed) return;
       livePushGeneration += 1;
@@ -632,41 +871,60 @@ export function App() {
 
     void subscribeUpdateInstallState((state) => {
       if (!disposed) {
+        updateInstallPushGen += 1;
         setUpdateInstallState(state);
       }
     })
       .then((fn) => {
         if (disposed) {
           fn();
-        } else {
-          unlistenInstallState = fn;
+          return;
         }
+        unlistenInstallState = fn;
+        const seenGen = updateInstallPushGen;
+        return fetchUpdateInstallState().then((state) => {
+          if (!disposed && updateInstallPushGen === seenGen) {
+            setUpdateInstallState(state);
+          }
+        });
       })
-      .catch(() => {});
-
-    void subscribeOpenSetup(() => {
-      if (disposed) return;
-      void consumePendingOpenSetup();
-      setInspectorTab("settings");
-      setMode("inspector");
-      setFocusSetupNonce((n) => n + 1);
-      void refreshSetup(true);
-    })
-      .then((fn) => {
-        if (disposed) {
-          fn();
-        } else {
-          unlistenOpenSetup = fn;
-          void consumePendingOpenSetup().then((pending) => {
-            if (!disposed && pending) {
-              setInspectorTab("settings");
-              setMode("inspector");
-              setFocusSetupNonce((n) => n + 1);
+      .catch(() => {
+        const seenGen = updateInstallPushGen;
+        void fetchUpdateInstallState()
+          .then((state) => {
+            if (!disposed && updateInstallPushGen === seenGen) {
+              setUpdateInstallState(state);
             }
-          });
+          })
+          .catch(() => {});
+      });
+
+    if (isDedicatedSettingsWindow) {
+      const seenTabGen = settingsTabGen;
+      void subscribeSettingsTab((tab) => {
+        if (!disposed) {
+          selectSettingsTab(tab);
+          setExternalSettingsNavNonce((n) => n + 1);
+          void refreshSetup(true);
         }
       })
-      .catch(() => {});
+        .then((fn) => {
+          if (disposed) {
+            fn();
+          } else {
+            unlistenSettingsTab = fn;
+            void takePendingSettingsTab()
+              .then((pending) => {
+                if (!disposed && pending && settingsTabGen === seenTabGen) {
+                  selectSettingsTab(pending);
+                  setExternalSettingsNavNonce((n) => n + 1);
+                }
+              })
+              .catch(() => {});
+          }
+        })
+        .catch(() => {});
+    }
 
     void subscribeSetupUpdated(() => {
       if (disposed) return;
@@ -685,7 +943,6 @@ export function App() {
       })
       .catch(() => {});
 
-    // Register appearance listener before querying initial state so live pushes win monotonically.
     void subscribeUiAppearance(applyAppearance)
       .then((fn) => {
         if (disposed) {
@@ -701,7 +958,6 @@ export function App() {
           .catch(() => {});
       });
 
-    // Register event listener before querying current state and ignore stale sequence numbers.
     void subscribeProbeState(applyProbeState)
       .then((fn) => {
         if (disposed) {
@@ -717,63 +973,66 @@ export function App() {
           .catch(() => {});
       });
 
-    void subscribePopoverAutoHeight((appliedHeight) => {
-      if (disposed) {
-        return;
-      }
-      const rounded = Math.round(appliedHeight);
-      if (rounded <= 0) {
-        return;
-      }
-      if (
-        !manualResizeAuthoritative &&
-        userManualHeight !== null &&
-        Math.abs(userManualHeight - rounded) <= 4 &&
-        performance.now() - heuristicManualAt <= 1000
-      ) {
-        // Recover auto mode if native `window.resize` beat Tauri's IPC event on a Rust clamp.
-        userManualHeight = null;
-        lastRequestedHeight = rounded;
-      } else if (userManualHeight === null) {
-        lastRequestedHeight = rounded;
-      }
-      const viewportH = Math.round(window.innerHeight);
-      if (autoResizeInFlight || Math.abs(viewportH - rounded) > 1) {
-        enqueuePendingAutoTarget(rounded);
-      }
-    })
-      .then((fn) => {
+    if (!isDedicatedSettingsWindow) {
+      void subscribePopoverAutoHeight((appliedHeight) => {
         if (disposed) {
-          fn();
-        } else {
-          unlistenPopoverAutoHeight = fn;
+          return;
+        }
+        const rounded = Math.round(appliedHeight);
+        if (rounded <= 0) {
+          return;
+        }
+        if (
+          !manualResizeAuthoritative &&
+          userManualHeight !== null &&
+          Math.abs(userManualHeight - rounded) <= 4 &&
+          performance.now() - heuristicManualAt <= 1000
+        ) {
+          // Recover auto mode if native `window.resize` beat Tauri's IPC event on a Rust clamp.
+          userManualHeight = null;
+          lastRequestedHeight = rounded;
+        } else if (userManualHeight === null) {
+          lastRequestedHeight = rounded;
+        }
+        const viewportH = Math.round(window.innerHeight);
+        if (autoResizeInFlight || Math.abs(viewportH - rounded) > 1) {
+          enqueuePendingAutoTarget(rounded);
         }
       })
-      .catch(() => {});
+        .then((fn) => {
+          if (disposed) {
+            fn();
+          } else {
+            unlistenPopoverAutoHeight = fn;
+          }
+        })
+        .catch(() => {});
 
-    void subscribePopoverManualResize((manualHeight) => {
-      if (!disposed) {
-        markManualHeight(manualHeight, true);
-      }
-    })
-      .then((fn) => {
-        if (disposed) {
-          fn();
-        } else {
-          unlistenPopoverManualResize = fn;
+      void subscribePopoverManualResize((manualHeight) => {
+        if (!disposed) {
+          markManualHeight(manualHeight, true);
         }
       })
-      .catch(() => {});
+        .then((fn) => {
+          if (disposed) {
+            fn();
+          } else {
+            unlistenPopoverManualResize = fn;
+          }
+        })
+        .catch(() => {});
+    }
 
     const onFocus = () => {
-      if (userManualHeight === null) {
+      if (!isDedicatedSettingsWindow && userManualHeight === null) {
         lastRequestedHeight = 0;
         scheduleResize();
       }
       void refresh(false, true);
     };
+
     const onWindowResize = () => {
-      if (!isTauriRuntime()) {
+      if (isDedicatedSettingsWindow || !isTauriRuntime()) {
         return;
       }
       const viewportH = Math.round(window.innerHeight);
@@ -794,8 +1053,6 @@ export function App() {
         }
         return;
       }
-      // Duplicate resize events reporting the already-settled height are never manual drags,
-      // even when they arrive while another automatic resize request is still in flight.
       if (prevObserved >= 120 && Math.abs(viewportH - prevObserved) <= 1) {
         return;
       }
@@ -805,6 +1062,7 @@ export function App() {
       }
       markManualHeight(viewportH, false);
     };
+
     const freshnessInterval = window.setInterval(() => {
       if (isTauriRuntime()) {
         setNowUnix(Math.floor(Date.now() / 1000));
@@ -812,39 +1070,45 @@ export function App() {
     }, 15_000);
 
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        if (event.defaultPrevented || document.querySelector("dialog[open]") !== null) {
+          return;
+        }
+        if (isDedicatedSettingsWindow) {
+          event.preventDefault();
+          void closeSettingsWindow();
+        } else if (inlineSettingsOpen()) {
+          event.preventDefault();
+          setInlineSettingsOpen(false);
+        } else {
+          void hidePopoverWindow();
+        }
+        return;
+      }
+      if (isDedicatedSettingsWindow) {
+        if (event.key.toLowerCase() === "w" && (event.metaKey || event.ctrlKey)) {
+          event.preventDefault();
+          void closeSettingsWindow();
+        }
+        return;
+      }
+      if (inlineSettingsOpen()) {
+        return;
+      }
       if (event.key === "," && (event.metaKey || event.ctrlKey) && !event.altKey) {
         event.preventDefault();
-        setInspectorTab("settings");
-        setMode("inspector");
-        setFocusSetupNonce((n) => n + 1);
+        handleOpenSettings("appearance");
       } else if (event.key.toLowerCase() === "r" && !event.altKey && !event.shiftKey) {
         if (event.metaKey || event.ctrlKey) {
           event.preventDefault();
         }
         void refresh(true, false);
-      } else if (event.key === "i" && !event.altKey && !event.ctrlKey && !event.metaKey) {
-        event.preventDefault();
-        setMode((m) => {
-          if (m === "inspector" && inspectorTab() === "details") {
-            setFocusSetupNonce(0);
-            return "popover";
-          }
-          setInspectorTab("details");
-          return "inspector";
-        });
-      } else if (event.key === "Escape") {
-        if (mode() === "inspector") {
-          setFocusSetupNonce(0);
-          setMode("popover");
-        } else {
-          void hidePopoverWindow();
-        }
       }
     };
 
     let resizeObserver: ResizeObserver | undefined;
     let mutationObserver: MutationObserver | undefined;
-    if (isTauriRuntime() && shellRef) {
+    if (!isDedicatedSettingsWindow && isTauriRuntime() && shellRef) {
       if (typeof ResizeObserver !== "undefined") {
         resizeObserver = new ResizeObserver(() => {
           scheduleResize();
@@ -868,8 +1132,12 @@ export function App() {
     window.addEventListener("focus", onFocus);
     window.addEventListener("resize", onWindowResize);
     window.addEventListener("keydown", onKeyDown);
+
     onCleanup(() => {
       disposed = true;
+      dragCleanup?.();
+      darkQuery?.removeEventListener?.("change", onDarkChange);
+      motionQuery?.removeEventListener?.("change", onMotionChange);
       resizeObserver?.disconnect();
       mutationObserver?.disconnect();
       if (resizeRaf !== undefined) {
@@ -879,93 +1147,20 @@ export function App() {
       window.removeEventListener("focus", onFocus);
       window.removeEventListener("resize", onWindowResize);
       window.removeEventListener("keydown", onKeyDown);
-      if (unlisten) {
-        unlisten();
-      }
-      if (unlistenUpdate) {
-        unlistenUpdate();
-      }
-      if (unlistenInstallState) {
-        unlistenInstallState();
-      }
-      if (unlistenOpenSetup) {
-        unlistenOpenSetup();
-      }
-      if (unlistenSetupUpdated) {
-        unlistenSetupUpdated();
-      }
-      if (unlistenProbeState) {
-        unlistenProbeState();
-      }
-      if (unlistenUiAppearance) {
-        unlistenUiAppearance();
-      }
-      if (unlistenPopoverAutoHeight) {
-        unlistenPopoverAutoHeight();
-      }
-      if (unlistenPopoverManualResize) {
-        unlistenPopoverManualResize();
-      }
+      unlisten?.();
+      unlistenUpdate?.();
+      unlistenInstallState?.();
+      unlistenSettingsTab?.();
+      unlistenSetupUpdated?.();
+      unlistenProbeState?.();
+      unlistenUiAppearance?.();
+      unlistenPopoverAutoHeight?.();
+      unlistenPopoverManualResize?.();
     });
   });
 
   return (
-    <div
-      ref={(el) => {
-        shellRef = el;
-      }}
-      class={`pace-shell mx-auto flex w-full max-w-[376px] flex-col overflow-hidden p-3 text-sm ${
-        isTauriRuntime() ? "h-screen min-h-0" : "h-screen max-h-[460px] min-h-[260px]"
-      }`}
-    >
-      <header
-        class="flex shrink-0 items-center justify-between gap-2 border-b pb-2"
-        style={{ "border-color": "var(--rule)" }}
-      >
-        <div class="flex min-w-0 items-baseline gap-2">
-          <h1 class="shrink-0 text-sm font-semibold tracking-tight">pace</h1>
-          <Show when={store.snapshot?.bottleneck}>
-            {(bottleneck) => (
-              <span
-                class="tabular-nums truncate text-[11px] font-medium"
-                style={{
-                  color:
-                    bottleneck().pace.kind === "burning_hot"
-                      ? "var(--warn)"
-                      : bottleneck().pace.kind === "exhausted"
-                        ? "var(--crit)"
-                        : "var(--muted)",
-                }}
-              >
-                {bottleneck().provider_short} {bottleneck().used_percent}%
-                {bottleneck().resets_in_secs !== null
-                  ? ` · ${formatDurationOpt(bottleneck().resets_in_secs)}`
-                  : ""}
-              </span>
-            )}
-          </Show>
-        </div>
-
-        <div class="flex shrink-0 items-center gap-1.5">
-          <Show when={store.snapshot}>
-            {(snap) => (
-              <span class="tabular-nums text-[10px]" style={{ color: "var(--muted)" }}>
-                {formatFreshness(snap().captured_at_unix_secs, nowUnix())}
-              </span>
-            )}
-          </Show>
-          <button
-            type="button"
-            onClick={() => void refresh(true, false)}
-            aria-label="Refresh quota telemetry"
-            class="min-h-6 min-w-6 cursor-pointer rounded px-1.5 text-xs transition-colors"
-            style={{ color: refreshing() ? "var(--ink)" : "var(--muted)" }}
-          >
-            <span class={refreshing() ? "inline-block animate-spin" : "inline-block"}>↻</span>
-          </button>
-        </div>
-      </header>
-
+    <>
       <p
         role="status"
         aria-live="polite"
@@ -975,110 +1170,239 @@ export function App() {
       >
         {updateCheckMessage() ?? ""}
       </p>
-      <main class="mt-2 flex min-h-0 flex-1 flex-col">
-        <Show when={errorMsg()}>
-          {(err) => (
-            <div
-              role="alert"
-              class="mb-2 flex shrink-0 items-center justify-between gap-2 rounded border px-2.5 py-1.5 text-xs"
-              style={{
-                "border-color": "var(--warn)",
-                color: "var(--warn)",
-                "background-color": "var(--surface-subtle)",
-              }}
-            >
-              <span class="truncate">Refresh error: {err()}</span>
-              <button
-                type="button"
-                onClick={() => void refresh(true, false)}
-                class="min-h-6 shrink-0 cursor-pointer rounded px-1.5 text-[11px] font-medium"
-                style={{ color: "var(--ink)" }}
+      <Show
+        when={!showingSettings()}
+        fallback={
+          <Show
+            when={store.snapshot}
+            fallback={
+              <div
+                class="flex h-screen flex-col items-center justify-center gap-3 px-6 text-center text-xs"
+                style={{ color: "var(--muted)", background: "var(--pane)" }}
               >
-                Retry
-              </button>
-            </div>
-          )}
-        </Show>
-
-        <Show
-          when={store.snapshot}
-          fallback={
-            <Show
-              when={!errorMsg()}
-              fallback={
-                <p class="py-4 text-xs" style={{ color: "var(--muted)" }}>
-                  Unable to load telemetry.
-                </p>
-              }
-            >
-              <p class="py-4 text-xs" style={{ color: "var(--muted)" }}>
-                Loading telemetry…
-              </p>
-            </Show>
-          }
-        >
-          {(data) => (
-            <Show
-              when={mode() === "popover"}
-              fallback={
-                <InspectorView
-                  snapshot={data()}
-                  activeTab={inspectorTab()}
-                  onChangeTab={(next) => {
-                    setFocusSetupNonce(0);
-                    setInspectorTab(next);
-                  }}
-                  updateNotice={updateNotice()}
-                  updateInstallState={updateInstallState()}
-                  checkingUpdates={checkingUpdates()}
-                  updateCheckMessage={updateCheckMessage()}
-                  onCheckUpdates={handleCheckUpdates}
-                  setupStatus={setupStatus()}
-                  setupBusy={setupBusy()}
-                  setupMessage={setupMessage()}
-                  uiAppearance={uiAppearance()}
-                  focusSetupNonce={focusSetupNonce()}
-                  onSetupFocused={() => setFocusSetupNonce(0)}
-                  onToggleLaunchAtLogin={handleToggleLaunchAtLogin}
-                  onInstallCli={handleInstallCli}
-                  onConnectWebProvider={handleConnectWebProvider}
-                  onRefreshWebProvider={handleRefreshWebProvider}
-                  onDisconnectWebProvider={handleDisconnectWebProvider}
-                  onSetMenuBarDisplay={handleSetMenuBarDisplay}
-                  onSetPlatformTheme={handleSetPlatformTheme}
-                  onSetTrayFocus={handleSetTrayFocus}
-                  onBackToPopover={() => {
-                    setFocusSetupNonce(0);
-                    setMode("popover");
-                  }}
-                />
-              }
-            >
-              <PopoverView
+                <Show when={errorMsg()} fallback={<p>Loading settings…</p>}>
+                  {(err) => (
+                    <div role="alert" class="flex flex-col items-center gap-2">
+                      <p style={{ color: "var(--warn)" }}>Refresh error: {err()}</p>
+                      <button
+                        type="button"
+                        onClick={() => void refresh(true, false)}
+                        class="pace-btn cursor-pointer px-3 py-1 text-xs font-medium"
+                      >
+                        Retry
+                      </button>
+                    </div>
+                  )}
+                </Show>
+              </div>
+            }
+          >
+            {(data) => (
+              <SettingsWindow
                 snapshot={data()}
-                refreshing={refreshing()}
+                activeTab={settingsTab()}
+                externalNavNonce={externalSettingsNavNonce()}
+                onChangeTab={selectSettingsTab}
+                uiAppearance={uiAppearance()}
+                updateNotice={updateNotice()}
+                updateInstallState={updateInstallState()}
+                checkingUpdates={checkingUpdates()}
+                updateCheckMessage={updateCheckMessage()}
+                onCheckUpdates={handleCheckUpdates}
                 setupStatus={setupStatus()}
                 setupBusy={setupBusy()}
                 setupMessage={setupMessage()}
+                prefErrorMessage={prefErrorMessage()}
+                onDismissPrefError={handleDismissPrefError}
                 onToggleLaunchAtLogin={handleToggleLaunchAtLogin}
                 onInstallCli={handleInstallCli}
                 onConnectWebProvider={handleConnectWebProvider}
                 onRefreshWebProvider={handleRefreshWebProvider}
-                onOpenInspector={() => {
-                  setInspectorTab("details");
-                  setMode("inspector");
-                }}
-                onOpenSetup={() => {
-                  setInspectorTab("settings");
-                  setMode("inspector");
-                  setFocusSetupNonce((n) => n + 1);
-                }}
+                onDisconnectWebProvider={handleDisconnectWebProvider}
+                onUpdatePreferences={handleUpdatePreferences}
+                {...(!isDedicatedSettingsWindow
+                  ? { onBack: () => setInlineSettingsOpen(false) }
+                  : {})}
               />
+            )}
+          </Show>
+        }
+      >
+        <div
+          ref={(el) => {
+            shellRef = el;
+          }}
+          class={`pace-shell mx-auto flex w-full max-w-[376px] flex-col overflow-hidden text-sm ${
+            isTauriRuntime() ? "h-screen min-h-0" : "h-screen max-h-[540px] min-h-[260px]"
+          }`}
+        >
+          <header class="flex shrink-0 items-center justify-between gap-2 px-3 pt-2.5 pb-2">
+            <div class="flex min-w-0 items-center gap-2">
+              <PaceMark variant={uiAppearance().app_icon} size="sm" />
+              <div class="flex min-w-0 items-baseline gap-1.5">
+                <h1 class="shrink-0 text-[13.5px] font-semibold tracking-tight">pace</h1>
+                <Show when={store.snapshot?.bottleneck}>
+                  {(bottleneck) => (
+                    <span
+                      class="tabular-nums truncate text-[11.5px] font-medium"
+                      style={{
+                        color:
+                          bottleneck().pace.kind === "burning_hot"
+                            ? "var(--warn)"
+                            : bottleneck().pace.kind === "exhausted"
+                              ? "var(--crit)"
+                              : "var(--muted)",
+                      }}
+                    >
+                      {bottleneck().provider_short} {bottleneck().used_percent}%
+                      {bottleneck().resets_in_secs !== null
+                        ? ` · ${formatDurationOpt(bottleneck().resets_in_secs)}`
+                        : ""}
+                    </span>
+                  )}
+                </Show>
+              </div>
+            </div>
+
+            <div class="flex shrink-0 items-center gap-1">
+              <Show when={store.snapshot}>
+                {(snap) => (
+                  <span
+                    class="tabular-nums mr-0.5 text-[10.5px]"
+                    style={{ color: "var(--muted-soft)" }}
+                  >
+                    {formatFreshness(snap().captured_at_unix_secs, nowUnix())}
+                  </span>
+                )}
+              </Show>
+              <button
+                type="button"
+                onClick={() => void refresh(true, false)}
+                aria-label="Refresh quota telemetry"
+                title="Refresh quotas (⌘R)"
+                class="pace-icon-btn cursor-pointer"
+                style={{ color: refreshing() ? "var(--ink)" : "var(--muted)" }}
+              >
+                <RefreshIcon spinning={refreshing()} />
+              </button>
+              <button
+                type="button"
+                onClick={() => handleOpenSettings("appearance")}
+                aria-label="Open Pace Settings"
+                title="Settings (⌘,)"
+                class="pace-icon-btn cursor-pointer"
+              >
+                <GearIcon />
+              </button>
+            </div>
+          </header>
+
+          <main class="flex min-h-0 flex-1 flex-col">
+            <Show when={settingsOpenError()}>
+              {(err) => (
+                <div
+                  role="alert"
+                  class="mx-3 mb-2 flex shrink-0 items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-xs"
+                  style={{
+                    "border-color": "var(--warn)",
+                    color: "var(--warn)",
+                    "background-color": "var(--surface-subtle)",
+                  }}
+                >
+                  <span class="truncate">Settings error: {err().message}</span>
+                  <div class="flex shrink-0 items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => handleOpenSettings(err().tab)}
+                      class="min-h-6 shrink-0 cursor-pointer rounded px-1.5 text-[11px] font-medium"
+                      style={{ color: "var(--ink)" }}
+                    >
+                      Retry
+                    </button>
+                    <button
+                      type="button"
+                      aria-label="Dismiss settings error"
+                      onClick={() => setSettingsOpenError(null)}
+                      class="min-h-6 shrink-0 cursor-pointer rounded px-1 text-[11px]"
+                      style={{ color: "var(--muted)" }}
+                    >
+                      ×
+                    </button>
+                  </div>
+                </div>
+              )}
             </Show>
-          )}
-        </Show>
-      </main>
-    </div>
+
+            <Show when={errorMsg()}>
+              {(err) => (
+                <div
+                  role="alert"
+                  class="mx-3 mb-2 flex shrink-0 items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-xs"
+                  style={{
+                    "border-color": "var(--warn)",
+                    color: "var(--warn)",
+                    "background-color": "var(--surface-subtle)",
+                  }}
+                >
+                  <span class="truncate">Refresh error: {err()}</span>
+                  <button
+                    type="button"
+                    onClick={() => void refresh(true, false)}
+                    class="min-h-6 shrink-0 cursor-pointer rounded px-1.5 text-[11px] font-medium"
+                    style={{ color: "var(--ink)" }}
+                  >
+                    Retry
+                  </button>
+                </div>
+              )}
+            </Show>
+
+            <Show
+              when={store.snapshot}
+              fallback={
+                <Show
+                  when={!errorMsg()}
+                  fallback={
+                    <p class="px-3.5 py-4 text-xs" style={{ color: "var(--muted)" }}>
+                      Unable to load telemetry.
+                    </p>
+                  }
+                >
+                  <p class="px-3.5 py-4 text-xs" style={{ color: "var(--muted)" }}>
+                    Loading telemetry…
+                  </p>
+                </Show>
+              }
+            >
+              {(data) => (
+                <PopoverView
+                  snapshot={data()}
+                  uiAppearance={uiAppearance()}
+                  refreshing={refreshing()}
+                  setupStatus={setupStatus()}
+                  setupBusy={setupBusy()}
+                  setupMessage={setupMessage()}
+                  onToggleLaunchAtLogin={handleToggleLaunchAtLogin}
+                  onInstallCli={handleInstallCli}
+                  onConnectWebProvider={handleConnectWebProvider}
+                  onRefreshWebProvider={handleRefreshWebProvider}
+                  onOpenSettings={handleOpenSettings}
+                />
+              )}
+            </Show>
+          </main>
+
+          <Show when={isTauriRuntime()}>
+            <div
+              aria-hidden="true"
+              title="Drag down to expand popover height"
+              class="pace-resize-handle"
+              onPointerDown={beginManualHandleDrag}
+            />
+          </Show>
+        </div>
+      </Show>
+    </>
   );
 }
 

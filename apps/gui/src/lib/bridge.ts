@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import type {
   DashboardSnapshot,
   ProviderId,
@@ -83,7 +84,7 @@ export const PREVIEW_SNAPSHOT: DashboardSnapshot = {
             budget_usd: null,
           },
         ],
-        sparkline: [14, 22, 35, 48, 61, 72],
+        sparkline: [8, 12, 16, 22, 29, 35, 42, 48, 54, 61, 67, 72],
         top_attribution: {
           top_project: "pace",
           top_model: "claude-sonnet-4-6",
@@ -117,7 +118,7 @@ export const PREVIEW_SNAPSHOT: DashboardSnapshot = {
             budget_usd: null,
           },
         ],
-        sparkline: [12, 18, 28, 34],
+        sparkline: [12, 16, 18, 23, 28, 31, 34],
         top_attribution: {
           top_project: "pace",
           top_model: "gemini-4-neon",
@@ -151,7 +152,7 @@ export const PREVIEW_SNAPSHOT: DashboardSnapshot = {
             budget_usd: null,
           },
         ],
-        sparkline: [10, 12, 18, 22, 24],
+        sparkline: [10, 12, 15, 18, 22, 24],
         top_attribution: {
           top_project: "pace",
           top_model: "gpt-5-codex",
@@ -185,7 +186,7 @@ export const PREVIEW_SNAPSHOT: DashboardSnapshot = {
             budget_usd: 10.0,
           },
         ],
-        sparkline: [15, 22, 30, 42],
+        sparkline: [15, 22, 30, 36, 42],
         top_attribution: null,
       },
     },
@@ -247,6 +248,78 @@ export const PREVIEW_SETUP_STATUS: SetupStatus = {
     },
   ],
 };
+
+export type MenuBarDisplay = "icon_only" | "icon_percent" | "icon_full";
+export type PlatformTheme = "auto" | "macos" | "windows" | "linux";
+export type EffectivePlatformTheme = "macos" | "windows" | "linux";
+export type TrayFocus =
+  | "auto"
+  | "overall"
+  | "claude_pro"
+  | "google_ultra"
+  | "chat_gpt_plus"
+  | "open_code_go"
+  | "grok_ultra";
+export type ColorScheme = "auto" | "light" | "dark";
+export type SurfaceMaterial = "glass" | "classic";
+export type UiPalette = "slate" | "stone";
+export type RowDensity = "comfortable" | "compact";
+export type PopoverLayout = "all" | "single";
+export type MotionSpeed = "snappy" | "natural" | "off";
+export type CursorEffect = "wake" | "ripple" | "warp";
+export type AppIconVariant = "bright" | "twilight" | "mono";
+export type SettingsTab = "appearance" | "motion" | "menubar" | "providers" | "general";
+
+export interface UiAppearance {
+  app_version: string;
+  host_platform: EffectivePlatformTheme;
+  effective_theme: EffectivePlatformTheme;
+  vibrancy: boolean;
+  tray_title_supported: boolean;
+  menu_bar_display: MenuBarDisplay;
+  theme_override: PlatformTheme;
+  tray_focus: TrayFocus;
+  color_scheme: ColorScheme;
+  surface_material: SurfaceMaterial;
+  palette: UiPalette;
+  density: RowDensity;
+  default_layout: PopoverLayout;
+  motion_speed: MotionSpeed;
+  cursor_trail: boolean;
+  cursor_effect: CursorEffect;
+  app_icon: AppIconVariant;
+  revision: number;
+}
+
+export interface UiPreferencesPatch {
+  menu_bar_display?: MenuBarDisplay;
+  theme_override?: PlatformTheme;
+  tray_focus?: TrayFocus;
+  color_scheme?: ColorScheme;
+  surface_material?: SurfaceMaterial;
+  palette?: UiPalette;
+  density?: RowDensity;
+  default_layout?: PopoverLayout;
+  motion_speed?: MotionSpeed;
+  cursor_trail?: boolean;
+  cursor_effect?: CursorEffect;
+  app_icon?: AppIconVariant;
+}
+
+export function sanitizeSettingsTab(raw: string | null | undefined): SettingsTab {
+  switch (raw?.trim()) {
+    case "motion":
+      return "motion";
+    case "menubar":
+      return "menubar";
+    case "providers":
+      return "providers";
+    case "general":
+      return "general";
+    default:
+      return "appearance";
+  }
+}
 
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -339,17 +412,63 @@ export async function disconnectWebProvider(provider: ProviderId): Promise<Setup
   throw new Error("Web account disconnect requires the pace desktop runtime");
 }
 
-export async function consumePendingOpenSetup(): Promise<boolean> {
+export async function openSettingsWindow(tab?: SettingsTab): Promise<void> {
   if (isTauriRuntime()) {
-    return invoke<boolean>("take_pending_open_setup");
+    await invoke("open_settings_window", { tab: tab ?? "appearance" });
   }
-  return false;
+}
+
+export async function closeSettingsWindow(): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke("close_settings_window");
+  }
+}
+
+export async function takePendingSettingsTab(): Promise<SettingsTab | null> {
+  if (isTauriRuntime()) {
+    const raw = await invoke<string | null>("take_pending_settings_tab");
+    return raw ? sanitizeSettingsTab(raw) : null;
+  }
+  return null;
+}
+
+export async function subscribeSettingsTab(onTab: (tab: SettingsTab) => void): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  return listen<string>("pace://settings-tab", (event) => {
+    onTab(sanitizeSettingsTab(event.payload));
+  });
 }
 
 export async function hidePopoverWindow(): Promise<void> {
   if (isTauriRuntime()) {
     await invoke("hide_popover");
   }
+}
+
+export async function startPopoverBottomResize(
+  hostPlatform: EffectivePlatformTheme = detectBrowserPlatform(),
+): Promise<boolean> {
+  if (!isTauriRuntime() || hostPlatform === "macos") {
+    // Tauri Runtime Wry 2.13.0 discards Tao's NotSupported error on macOS, so
+    // `startResizeDragging("South")` resolves as a no-op; caller uses manual drag directly.
+    return false;
+  }
+  try {
+    await getCurrentWindow().startResizeDragging("South");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function manualResizePopoverWindow(height: number): Promise<number | null> {
+  if (isTauriRuntime()) {
+    const applied = await invoke<number | null>("manual_resize_popover", { height });
+    return typeof applied === "number" && Number.isFinite(applied) ? applied : null;
+  }
+  return null;
 }
 
 export async function resizePopoverWindow(height: number): Promise<number | null> {
@@ -442,15 +561,6 @@ export async function subscribeUpdateInstallState(
   });
 }
 
-export async function subscribeOpenSetup(onOpenSetup: () => void): Promise<UnlistenFn> {
-  if (!isTauriRuntime()) {
-    return () => {};
-  }
-  return listen("pace://open-setup", () => {
-    onOpenSetup();
-  });
-}
-
 export async function subscribeSetupUpdated(onSetupUpdated: () => void): Promise<UnlistenFn> {
   if (!isTauriRuntime()) {
     return () => {};
@@ -458,29 +568,6 @@ export async function subscribeSetupUpdated(onSetupUpdated: () => void): Promise
   return listen("pace://setup-updated", () => {
     onSetupUpdated();
   });
-}
-
-export type MenuBarDisplay = "icon_only" | "icon_percent" | "icon_full";
-export type PlatformTheme = "auto" | "macos" | "windows" | "linux";
-export type EffectivePlatformTheme = "macos" | "windows" | "linux";
-export type TrayFocus =
-  | "auto"
-  | "overall"
-  | "claude_pro"
-  | "google_ultra"
-  | "chat_gpt_plus"
-  | "open_code_go"
-  | "grok_ultra";
-
-export interface UiAppearance {
-  host_platform: EffectivePlatformTheme;
-  effective_theme: EffectivePlatformTheme;
-  vibrancy: boolean;
-  tray_title_supported: boolean;
-  menu_bar_display: MenuBarDisplay;
-  theme_override: PlatformTheme;
-  tray_focus: TrayFocus;
-  revision: number;
 }
 
 export function detectBrowserPlatform(): EffectivePlatformTheme {
@@ -499,6 +586,7 @@ export function detectBrowserPlatform(): EffectivePlatformTheme {
 export function defaultPreviewUiAppearance(): UiAppearance {
   const host = detectBrowserPlatform();
   return {
+    app_version: "1.3.6",
     host_platform: host,
     effective_theme: host,
     vibrancy: false,
@@ -506,7 +594,25 @@ export function defaultPreviewUiAppearance(): UiAppearance {
     menu_bar_display: "icon_only",
     theme_override: "auto",
     tray_focus: "auto",
+    color_scheme: "auto",
+    surface_material: "glass",
+    palette: "slate",
+    density: "comfortable",
+    default_layout: "all",
+    motion_speed: "snappy",
+    cursor_trail: true,
+    cursor_effect: "warp",
+    app_icon: "bright",
     revision: 0,
+  };
+}
+
+export function normalizeUiAppearance(raw: Partial<UiAppearance>): UiAppearance {
+  const base = defaultPreviewUiAppearance();
+  return {
+    ...base,
+    ...raw,
+    cursor_trail: typeof raw.cursor_trail === "boolean" ? raw.cursor_trail : base.cursor_trail,
   };
 }
 
@@ -521,46 +627,30 @@ function getPreviewAppearanceState(): UiAppearance {
 
 export async function fetchUiAppearance(): Promise<UiAppearance> {
   if (isTauriRuntime()) {
-    return invoke<UiAppearance>("get_ui_appearance");
+    const raw = await invoke<Partial<UiAppearance>>("get_ui_appearance");
+    return normalizeUiAppearance(raw ?? {});
   }
   return { ...getPreviewAppearanceState() };
 }
 
-export async function setMenuBarDisplay(display: MenuBarDisplay): Promise<UiAppearance> {
+export async function updateUiPreferences(patch: UiPreferencesPatch): Promise<UiAppearance> {
   if (isTauriRuntime()) {
-    return invoke<UiAppearance>("set_menu_bar_display", { display });
+    const raw = await invoke<Partial<UiAppearance>>("update_ui_preferences", { patch });
+    return normalizeUiAppearance(raw ?? {});
   }
   const current = getPreviewAppearanceState();
+  const nextThemeOverride = patch.theme_override ?? current.theme_override;
+  const nextEffectiveTheme =
+    nextThemeOverride === "auto" ? current.host_platform : nextThemeOverride;
+  const nextMaterial = patch.surface_material ?? current.surface_material;
   previewAppearanceState = {
     ...current,
-    menu_bar_display: display,
-    revision: current.revision + 1,
-  };
-  return { ...previewAppearanceState };
-}
-
-export async function setPlatformTheme(theme: PlatformTheme): Promise<UiAppearance> {
-  if (isTauriRuntime()) {
-    return invoke<UiAppearance>("set_platform_theme", { theme });
-  }
-  const current = getPreviewAppearanceState();
-  previewAppearanceState = {
-    ...current,
-    theme_override: theme,
-    effective_theme: theme === "auto" ? current.host_platform : theme,
-    revision: current.revision + 1,
-  };
-  return { ...previewAppearanceState };
-}
-
-export async function setTrayFocus(focus: TrayFocus): Promise<UiAppearance> {
-  if (isTauriRuntime()) {
-    return invoke<UiAppearance>("set_tray_focus", { focus });
-  }
-  const current = getPreviewAppearanceState();
-  previewAppearanceState = {
-    ...current,
-    tray_focus: focus,
+    ...patch,
+    theme_override: nextThemeOverride,
+    effective_theme: nextEffectiveTheme,
+    surface_material: nextMaterial,
+    vibrancy:
+      current.vibrancy && nextEffectiveTheme === current.host_platform && nextMaterial === "glass",
     revision: current.revision + 1,
   };
   return { ...previewAppearanceState };
@@ -572,7 +662,7 @@ export async function subscribeUiAppearance(
   if (!isTauriRuntime()) {
     return () => {};
   }
-  return listen<UiAppearance>("pace://ui-appearance", (event) => {
-    onAppearance(event.payload);
+  return listen<Partial<UiAppearance>>("pace://ui-appearance", (event) => {
+    onAppearance(normalizeUiAppearance(event.payload ?? {}));
   });
 }

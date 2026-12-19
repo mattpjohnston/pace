@@ -5,7 +5,8 @@ import { BulletBar } from "./BulletBar";
 
 describe("BulletBar", () => {
   afterEach(cleanup);
-  test("renders accessible meter with burning hot verdict, pool label, and reset ETA", () => {
+
+  test("renders accessible meter with burning hot verdict, pool label, remaining %, and reset ETA", () => {
     const win: QuotaWindow = {
       kind: "rolling_5h",
       pool_label: "Gem",
@@ -30,7 +31,8 @@ describe("BulletBar", () => {
     expect(meter.getAttribute("aria-valuetext")).toBe("72% used, resets 3h 00m, out in ~46m");
     expect(screen.getByText("72%")).toBeTruthy();
     expect(screen.getByText("· 3h 00m")).toBeTruthy();
-    expect(screen.getByText("out in ~46m")).toBeTruthy();
+    expect(screen.getByText("1.8× pace · out in ~46m")).toBeTruthy();
+    expect(screen.getByText("28% left")).toBeTruthy();
   });
 
   test("renders spend ratio alongside pace verdict without dropping pace", () => {
@@ -52,6 +54,7 @@ describe("BulletBar", () => {
 
     render(() => <BulletBar providerName="OpenCode Go" window={win} />);
     expect(screen.getByText("$4.20/$10 · on pace")).toBeTruthy();
+    expect(screen.getByText("58% left")).toBeTruthy();
   });
 
   test("renders unknown pace cleanly when elapsed is null", () => {
@@ -123,5 +126,12 @@ describe("BulletBar", () => {
     const edgeFill = fills[1];
     expect(edgeFill).toBeDefined();
     expect(parseFloat(edgeFill?.style.width ?? "0")).toBeCloseTo(40.4, 2);
+
+    // Integer-ppm rounding matches Rust `Ratio::percent_rounded` (0.145 -> 15%, not 14%).
+    const winHalfEdge: QuotaWindow = { ...winEdge, used: 0.145 };
+    render(() => <BulletBar providerName="Codex" window={winHalfEdge} />);
+    expect(
+      screen.getByRole("meter", { name: "Codex 7d quota" }).getAttribute("aria-valuenow"),
+    ).toBe("15");
   });
 });

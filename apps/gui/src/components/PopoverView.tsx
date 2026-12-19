@@ -1,9 +1,19 @@
-import { For, Show } from "solid-js";
-import type { DashboardSnapshot, ProviderId, ProviderSnapshot, SetupStatus } from "../generated";
+import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
+import type {
+  DashboardSnapshot,
+  ProviderId,
+  ProviderSnapshot,
+  SetupStatus,
+  SourceHealth,
+} from "../generated";
+import type { PopoverLayout, SettingsTab, UiAppearance } from "../lib/bridge";
 import { BulletBar } from "./BulletBar";
+import { BurnScrubber, type BurnSeverity } from "./BurnScrubber";
+import { ProviderGlyph } from "./Icons";
 
 export interface PopoverViewProps {
   snapshot: DashboardSnapshot;
+  uiAppearance: UiAppearance;
   refreshing?: boolean;
   setupStatus?: SetupStatus | null;
   setupBusy?: boolean;
@@ -12,76 +22,297 @@ export interface PopoverViewProps {
   onInstallCli?: () => void;
   onConnectWebProvider?: (provider: ProviderId) => void;
   onRefreshWebProvider?: (provider: ProviderId) => void;
-  onOpenInspector: () => void;
-  onOpenSetup?: () => void;
+  onOpenSettings: (tab?: SettingsTab) => void;
 }
 
-function isActiveProvider(
-  provider: ProviderSnapshot,
-): provider is ProviderSnapshot & { state: { status: "active" } } {
-  return provider.state.status === "active";
+function isConnectedProvider(provider: ProviderSnapshot): boolean {
+  return provider.state.status === "active" || provider.state.status === "degraded";
 }
 
-function isDegradedProvider(
-  provider: ProviderSnapshot,
-): provider is ProviderSnapshot & { state: { status: "degraded" } } {
-  return provider.state.status === "degraded";
+function providerSeverity(provider: ProviderSnapshot): BurnSeverity {
+  if (provider.state.status === "degraded") {
+    return "warn";
+  }
+  if (provider.state.status !== "active") {
+    return "ok";
+  }
+  if (provider.state.windows.some((w) => w.pace.kind === "exhausted")) {
+    return "crit";
+  }
+  if (provider.state.windows.some((w) => w.pace.kind === "burning_hot")) {
+    return "warn";
+  }
+  return "ok";
+}
+
+function sourceNoteLabel(health: SourceHealth): string {
+  switch (health) {
+    case "live_local":
+      return "Live via local CLI";
+    case "browser_extension":
+      return "Synced from browser";
+    case "web_session":
+      return "Synced from web";
+    case "snapshot_cache":
+      return "Cached local telemetry";
+    case "detected_no_api":
+    case "missing":
+    case "parse_error":
+      return "Local telemetry";
+  }
+}
+
+function hasUsableTrace(samples: readonly number[]): boolean {
+  return samples.length >= 2 && samples.some((v, idx) => idx > 0 && v !== samples[idx - 1]);
+}
+
+function formatActivityReadout(samples: readonly number[], index: number | null): string {
+  const total = samples.length;
+  if (total === 0) {
+    return "No samples";
+  }
+  const resolvedIdx = index === null ? total - 1 : Math.max(0, Math.min(total - 1, index));
+  const val = Math.round(samples[resolvedIdx] ?? 0);
+  const stamp = resolvedIdx >= total - 1 ? "Latest" : `Bucket ${resolvedIdx + 1}/${total}`;
+  return `${stamp} · ${val}% of peak`;
+}
+
+function ProviderTraceDrawer(props: {
+  displayName: string;
+  samples: readonly number[];
+  severity: BurnSeverity;
+  attribution: string | null;
+  detectedPath: string | null;
+  sourceHealth: SourceHealth;
+  uiAppearance: UiAppearance;
+}) {
+  const [scrubIndex, setScrubIndex] = createSignal<number | null>(null);
+  const showTrace = createMemo(() => hasUsableTrace(props.samples));
+
+  // Reset scrubbed bucket index whenever underlying samples change.
+  createEffect(() => {
+    void props.samples.join(",");
+    setScrubIndex(null);
+  });
+
+  const readout = () => formatActivityReadout(props.samples, scrubIndex());
+
+  return (
+    <div class="pace-scrub-drawer">
+      <Show when={showTrace()}>
+        <div class="mb-1.5 flex items-baseline justify-between gap-2 text-[11px]">
+          <strong class="font-semibold" style={{ color: "var(--ink)" }}>
+            Activity trend
+          </strong>
+          <span class="tabular-nums truncate" style={{ color: "var(--muted)" }}>
+            {readout()}
+          </span>
+        </div>
+        <BurnScrubber
+          samples={props.samples}
+          severity={props.severity}
+          label={`Scrub ${props.displayName} activity history`}
+          motionSpeed={props.uiAppearance.motion_speed}
+          cursorTrail={props.uiAppearance.cursor_trail}
+          cursorEffect={props.uiAppearance.cursor_effect}
+          onIndexChange={(idx) => setScrubIndex(idx)}
+        />
+      </Show>
+
+      <div
+        class={`flex items-center justify-between gap-2 text-[10.5px] ${
+          showTrace() ? "mt-1.5" : ""
+        }`}
+        style={{ color: "var(--muted)" }}
+      >
+        <Show
+          when={props.attribution}
+          fallback={<span class="truncate">{props.detectedPath ?? "Local session"}</span>}
+        >
+          {(summary) => (
+            <code
+              title={summary()}
+              class="min-w-0 truncate font-mono text-[10px]"
+              style={{ color: "var(--ink)" }}
+            >
+              {summary()}
+            </code>
+          )}
+        </Show>
+        <span class="shrink-0 whitespace-nowrap">{sourceNoteLabel(props.sourceHealth)}</span>
+      </div>
+    </div>
+  );
 }
 
 export function PopoverView(props: PopoverViewProps) {
-  const activeProviders = () => props.snapshot.providers.filter(isActiveProvider);
-  const degradedProviders = () => props.snapshot.providers.filter(isDegradedProvider);
-  const unconfiguredNames = () =>
-    props.snapshot.providers
-      .filter((p) => p.state.status === "unconfigured")
-      .map((p) => p.short_code);
+  const [selectedFilter, setSelectedFilter] = createSignal<"all" | ProviderId>("all");
+  const [expandedIds, setExpandedIds] = createSignal<ReadonlySet<ProviderId>>(new Set());
+  let lastAppliedDefaultLayout: PopoverLayout | null = null;
+
+  const connectedProviders = createMemo(() => props.snapshot.providers.filter(isConnectedProvider));
+  const activeProviders = createMemo(() =>
+    props.snapshot.providers.filter((p) => p.state.status === "active"),
+  );
+  const degradedProviders = createMemo(() =>
+    props.snapshot.providers.filter((p) => p.state.status === "degraded"),
+  );
+
+  // Apply persisted default layout on first populated render and on preference changes.
+  createEffect(() => {
+    const connected = connectedProviders();
+    const layoutPref = props.uiAppearance.default_layout;
+    if (layoutPref !== lastAppliedDefaultLayout) {
+      if (layoutPref === "single") {
+        if (connected.length > 1) {
+          const first = connected[0];
+          if (first) {
+            setSelectedFilter(first.id);
+          }
+          lastAppliedDefaultLayout = layoutPref;
+          return;
+        }
+        if (connected.length === 1) {
+          setSelectedFilter("all");
+          lastAppliedDefaultLayout = layoutPref;
+          return;
+        }
+        // Wait for connected providers to populate before locking initial single-tab layout.
+        return;
+      }
+      setSelectedFilter("all");
+      lastAppliedDefaultLayout = layoutPref;
+      return;
+    }
+
+    const current = selectedFilter();
+    if (connected.length <= 1) {
+      if (current !== "all") {
+        setSelectedFilter("all");
+      }
+      return;
+    }
+    if (current !== "all" && !connected.some((p) => p.id === current)) {
+      setSelectedFilter("all");
+    }
+  });
+
+  const visibleProviders = createMemo(() => {
+    const connected = connectedProviders();
+    const filter = selectedFilter();
+    if (filter === "all" || connected.length <= 1) {
+      return connected;
+    }
+    return connected.filter((p) => p.id === filter);
+  });
+
+  const toggleExpanded = (id: ProviderId) => {
+    const wasImplicitlyExpanded = selectedFilter() !== "all" && connectedProviders().length > 1;
+    if (wasImplicitlyExpanded) {
+      setSelectedFilter("all");
+      setExpandedIds((prev) => {
+        if (!prev.has(id)) {
+          return prev;
+        }
+        const next = new Set(prev);
+        next.delete(id);
+        return next;
+      });
+      return;
+    }
+    setExpandedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) {
+        next.delete(id);
+      } else {
+        next.add(id);
+      }
+      return next;
+    });
+  };
+
+  const footerSummary = createMemo(() => {
+    const active = activeProviders();
+    const degraded = degradedProviders();
+    if (degraded.length > 0) {
+      const degradedNames = degraded.map((p) => p.short_code).join(", ");
+      return active.length > 0
+        ? `${active.length} active · Degraded: ${degradedNames}`
+        : `Degraded: ${degradedNames}`;
+    }
+    if (active.length === 0) {
+      return "No active providers";
+    }
+    const overPaceCount = active.filter((p) => providerSeverity(p) !== "ok").length;
+    if (overPaceCount > 0) {
+      return `${active.length} active · ${overPaceCount} over pace`;
+    }
+    const allKnownOnPace = active.every(
+      (p) =>
+        p.state.status === "active" &&
+        p.state.windows.length > 0 &&
+        p.state.windows.every((w) => w.pace.kind === "on_pace"),
+    );
+    return allKnownOnPace ? `${active.length} active · all on pace` : `${active.length} active`;
+  });
 
   const cliLink = () => props.setupStatus?.cli_link;
   const webConnectors = () => props.setupStatus?.web_connectors ?? [];
-  const hasConnectableProviders = () => {
-    if (
-      (props.snapshot.active_count === 0 && props.snapshot.degraded_count === 0) ||
-      props.snapshot.active_count >= props.snapshot.total_providers
-    ) {
-      return false;
-    }
-    const activeLocalIds = new Set(
-      props.snapshot.providers
-        .filter((p) => p.state.status === "active" && p.source_health === "live_local")
-        .map((p) => p.id),
-    );
-    return webConnectors().some(
-      (c) =>
-        !activeLocalIds.has(c.provider) &&
-        (c.state.kind === "disconnected" || c.state.kind === "needs_attention"),
-    );
-  };
-
-  const footerNote = () => {
-    const parts: string[] = [];
-    if (degradedProviders().length > 0) {
-      parts.push(
-        `Degraded: ${degradedProviders()
-          .map((p) => p.short_code)
-          .join(", ")}`,
-      );
-    }
-    if (unconfiguredNames().length > 0) {
-      parts.push(`Not connected: ${unconfiguredNames().join(", ")}`);
-    }
-    if (parts.length === 0) {
-      return `${props.snapshot.active_count}/${props.snapshot.total_providers} active`;
-    }
-    return parts.join(" · ");
-  };
 
   return (
-    <div class="flex min-h-0 flex-1 flex-col gap-2">
-      <div class="flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto pr-0.5">
+    <div class="flex min-h-0 flex-1 flex-col">
+      <Show when={connectedProviders().length > 1}>
+        <nav
+          aria-label="Filter providers"
+          class="pace-filter-strip"
+          style={{ "--filter-cols": String(connectedProviders().length + 1) }}
+        >
+          <button
+            type="button"
+            class="pace-f-pill cursor-pointer"
+            aria-pressed={selectedFilter() === "all"}
+            onClick={() => setSelectedFilter("all")}
+          >
+            <ProviderGlyph id="all" class="h-3.5 w-3.5" />
+            <span class="truncate">All</span>
+          </button>
+          <For each={connectedProviders()}>
+            {(provider) => {
+              const sev = () => providerSeverity(provider);
+              return (
+                <button
+                  type="button"
+                  class="pace-f-pill cursor-pointer"
+                  aria-pressed={selectedFilter() === provider.id}
+                  onClick={() => {
+                    setSelectedFilter(provider.id);
+                    setExpandedIds((prev) => {
+                      const next = new Set(prev);
+                      next.add(provider.id);
+                      return next;
+                    });
+                  }}
+                >
+                  <ProviderGlyph id={provider.id} class="h-3.5 w-3.5" />
+                  <span class="max-w-full truncate">{provider.short_code}</span>
+                  <Show when={sev() !== "ok"}>
+                    <i aria-hidden="true" class="pace-f-dot" data-severity={sev()} />
+                  </Show>
+                </button>
+              );
+            }}
+          </For>
+        </nav>
+      </Show>
+
+      <div class="flex min-h-0 flex-1 flex-col overflow-y-auto py-0.5">
         <Show
-          when={activeProviders().length > 0 || degradedProviders().length > 0}
+          when={connectedProviders().length > 0}
           fallback={
-            <div class="flex flex-col gap-2.5 py-2 text-xs" style={{ color: "var(--muted)" }}>
+            <div
+              class="flex flex-col gap-2.5 px-3.5 py-3 text-xs"
+              style={{ color: "var(--muted)" }}
+            >
               <div>
                 <p class="font-semibold" style={{ color: "var(--ink)" }}>
                   {props.refreshing ? "Checking local AI tools…" : "Get started"}
@@ -104,7 +335,7 @@ export function PopoverView(props: PopoverViewProps) {
                 <div class="flex flex-col gap-2">
                   <Show when={cliLink()?.kind === "installable"}>
                     <div
-                      class="flex items-center justify-between gap-2 rounded border px-2.5 py-2"
+                      class="flex items-center justify-between gap-2 rounded-lg border px-2.5 py-2"
                       style={{
                         "border-color": "var(--rule)",
                         "background-color": "var(--surface-subtle)",
@@ -125,12 +356,7 @@ export function PopoverView(props: PopoverViewProps) {
                         type="button"
                         disabled={props.setupBusy || !props.onInstallCli}
                         onClick={() => props.onInstallCli?.()}
-                        class="min-h-6 shrink-0 cursor-pointer rounded border px-2 py-1 text-[11px] font-medium disabled:cursor-default disabled:opacity-60"
-                        style={{
-                          "border-color": "var(--rule)",
-                          color: "var(--ink)",
-                          "background-color": "var(--surface)",
-                        }}
+                        class="pace-btn min-h-6 shrink-0 cursor-pointer px-2 py-1 text-[11px] font-medium disabled:cursor-default disabled:opacity-60"
                       >
                         {props.setupBusy ? "Working…" : "Install pace CLI"}
                       </button>
@@ -139,7 +365,7 @@ export function PopoverView(props: PopoverViewProps) {
 
                   <Show when={webConnectors().length > 0}>
                     <div
-                      class="flex flex-col gap-1.5 rounded border px-2.5 py-2"
+                      class="flex flex-col gap-1.5 rounded-lg border px-2.5 py-2"
                       style={{
                         "border-color": "var(--rule)",
                         "background-color": "var(--surface-subtle)",
@@ -208,7 +434,7 @@ export function PopoverView(props: PopoverViewProps) {
                                       onClick={() =>
                                         props.onConnectWebProvider?.(connector.provider)
                                       }
-                                      class="min-h-6 shrink-0 cursor-pointer rounded border px-2 py-0.5 text-[11px] font-medium disabled:cursor-default disabled:opacity-60"
+                                      class="pace-btn min-h-6 shrink-0 cursor-pointer px-2 py-0.5 text-[11px] font-medium disabled:cursor-default disabled:opacity-60"
                                       style={{
                                         "border-color":
                                           kind() === "needs_attention"
@@ -218,7 +444,6 @@ export function PopoverView(props: PopoverViewProps) {
                                           kind() === "needs_attention"
                                             ? "var(--warn)"
                                             : "var(--ink)",
-                                        "background-color": "var(--surface)",
                                       }}
                                     >
                                       {kind() === "signing_in"
@@ -238,12 +463,7 @@ export function PopoverView(props: PopoverViewProps) {
                                       !props.onRefreshWebProvider
                                     }
                                     onClick={() => props.onRefreshWebProvider?.(connector.provider)}
-                                    class="min-h-6 shrink-0 cursor-pointer rounded border px-2 py-0.5 text-[11px] font-medium disabled:cursor-default disabled:opacity-60"
-                                    style={{
-                                      "border-color": "var(--rule)",
-                                      color: "var(--ink)",
-                                      "background-color": "var(--surface)",
-                                    }}
+                                    class="pace-btn min-h-6 shrink-0 cursor-pointer px-2 py-0.5 text-[11px] font-medium disabled:cursor-default disabled:opacity-60"
                                   >
                                     {connector.syncing ? "Syncing…" : "Sync"}
                                   </button>
@@ -257,7 +477,13 @@ export function PopoverView(props: PopoverViewProps) {
                   </Show>
 
                   <Show when={props.setupStatus?.launch_at_login_supported}>
-                    <div class="pace-card flex items-center justify-between gap-2 px-2.5 py-1.5">
+                    <div
+                      class="flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5"
+                      style={{
+                        "border-color": "var(--rule)",
+                        "background-color": "var(--surface-subtle)",
+                      }}
+                    >
                       <span class="font-medium" style={{ color: "var(--ink)" }}>
                         Launch at login
                       </span>
@@ -297,86 +523,141 @@ export function PopoverView(props: PopoverViewProps) {
             </div>
           }
         >
-          <For each={activeProviders()}>
-            {(provider) => (
-              <section
-                aria-label={provider.display_name}
-                class="pace-card flex min-w-0 flex-col gap-1 px-2.5 py-1.5"
-              >
-                <h2
-                  title={
-                    provider.state.status === "active"
-                      ? provider.state.plan_label
-                      : provider.display_name
-                  }
-                  class="min-w-0 truncate text-[13px] font-semibold tracking-tight"
-                  style={{ color: "var(--ink)" }}
-                >
-                  {provider.state.status === "active"
-                    ? provider.state.plan_label
-                    : provider.display_name}
-                </h2>
-                <div class="flex flex-col">
-                  <For each={provider.state.status === "active" ? provider.state.windows : []}>
-                    {(win) => <BulletBar providerName={provider.display_name} window={win} />}
-                  </For>
-                </div>
-              </section>
-            )}
-          </For>
+          <For each={visibleProviders()}>
+            {(provider) => {
+              const isExpanded = () =>
+                expandedIds().has(provider.id) ||
+                (selectedFilter() !== "all" && connectedProviders().length > 1);
+              const sev = () => providerSeverity(provider);
 
-          <For each={degradedProviders()}>
-            {(provider) => (
-              <section
-                aria-label={`${provider.display_name} degraded`}
-                class="pace-card flex min-w-0 items-baseline justify-between gap-2 px-2.5 py-1.5 text-xs"
-              >
-                <span class="shrink-0 font-medium" style={{ color: "var(--warn)" }}>
-                  ▲ {provider.display_name}
-                </span>
-                <span
-                  title={provider.state.status === "degraded" ? provider.state.reason : ""}
-                  class="min-w-0 truncate"
-                  style={{ color: "var(--muted)" }}
+              return (
+                <Show
+                  when={provider.state.status === "active" ? provider.state : null}
+                  fallback={
+                    <section
+                      aria-label={`${provider.display_name} degraded`}
+                      class="pace-prov-section flex min-w-0 flex-col gap-1 text-xs"
+                    >
+                      <div class="flex min-w-0 items-center justify-between gap-2">
+                        <span
+                          class="inline-flex min-w-0 items-center gap-1.5 font-semibold"
+                          style={{ color: "var(--warn)" }}
+                        >
+                          <ProviderGlyph id={provider.id} class="h-3.5 w-3.5 shrink-0" />
+                          <span class="truncate">▲ {provider.display_name}</span>
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => props.onOpenSettings("providers")}
+                          class="pace-expand-cue shrink-0 cursor-pointer"
+                        >
+                          Fix
+                        </button>
+                      </div>
+                      <p
+                        title={provider.state.status === "degraded" ? provider.state.reason : ""}
+                        class="text-[11px] leading-snug break-words [overflow-wrap:anywhere]"
+                        style={{ color: "var(--muted)" }}
+                      >
+                        {provider.state.status === "degraded" ? provider.state.reason : ""}
+                      </p>
+                    </section>
+                  }
                 >
-                  {provider.state.status === "degraded" ? provider.state.reason : ""}
-                </span>
-              </section>
-            )}
+                  {(active) => {
+                    const attributionText = createMemo(() => {
+                      const attr = active().top_attribution;
+                      if (!attr) return null;
+                      const cache =
+                        attr.cache_hit_ratio !== null
+                          ? ` · ${Math.round(attr.cache_hit_ratio * 100)}% cache`
+                          : "";
+                      return `${attr.top_project} · ${attr.top_model}${cache}`;
+                    });
+
+                    return (
+                      <section
+                        aria-label={provider.display_name}
+                        class="pace-prov-section flex min-w-0 flex-col"
+                      >
+                        <div class="mb-1.5 flex min-w-0 items-center justify-between gap-2">
+                          <button
+                            type="button"
+                            aria-expanded={isExpanded()}
+                            onClick={() => toggleExpanded(provider.id)}
+                            class="pace-prov-btn cursor-pointer"
+                          >
+                            <span style={{ color: "var(--muted)" }}>
+                              <ProviderGlyph id={provider.id} class="h-[15px] w-[15px]" />
+                            </span>
+                            <h2
+                              title={active().plan_label}
+                              class="pace-prov-name min-w-0 truncate text-[13px] font-semibold tracking-tight"
+                            >
+                              {active().plan_label}
+                            </h2>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => toggleExpanded(provider.id)}
+                            aria-label={
+                              isExpanded()
+                                ? `Hide ${provider.display_name} trace`
+                                : `Show ${provider.display_name} trace`
+                            }
+                            class="pace-expand-cue shrink-0 cursor-pointer"
+                          >
+                            {isExpanded() ? "Hide trace" : "Trace"}
+                          </button>
+                        </div>
+
+                        <div class="flex flex-col gap-1">
+                          <For each={active().windows}>
+                            {(win) => (
+                              <BulletBar providerName={provider.display_name} window={win} />
+                            )}
+                          </For>
+                        </div>
+
+                        <Show when={isExpanded()}>
+                          <ProviderTraceDrawer
+                            displayName={provider.display_name}
+                            samples={active().sparkline}
+                            severity={sev()}
+                            attribution={attributionText()}
+                            detectedPath={provider.detected_path}
+                            sourceHealth={provider.source_health}
+                            uiAppearance={props.uiAppearance}
+                          />
+                        </Show>
+                      </section>
+                    );
+                  }}
+                </Show>
+              );
+            }}
           </For>
         </Show>
       </div>
 
-      <div
-        class="flex shrink-0 items-center justify-between gap-2 border-t pt-2 text-[11px]"
+      <footer
+        class="flex shrink-0 items-center justify-between gap-2 border-t px-3 py-2 text-[11px]"
         style={{ "border-color": "var(--rule)", color: "var(--muted)" }}
       >
         <span
           class="min-w-0 truncate"
           style={{ color: degradedProviders().length > 0 ? "var(--warn)" : "var(--muted)" }}
         >
-          {footerNote()}
+          {footerSummary()}
         </span>
-        <div class="flex shrink-0 items-center gap-1.5">
-          <button
-            type="button"
-            onClick={() => props.onOpenInspector()}
-            class="pace-btn-subtle min-h-6 shrink-0 cursor-pointer px-2 py-0.5 text-[11px] font-medium transition-colors"
-          >
-            Inspector
-          </button>
-          <Show when={props.onOpenSetup}>
-            <button
-              type="button"
-              onClick={() => props.onOpenSetup?.()}
-              class="pace-btn min-h-6 shrink-0 cursor-pointer px-2 py-0.5 text-[11px] font-medium transition-colors"
-              style={{ color: "var(--muted)" }}
-            >
-              {hasConnectableProviders() ? "Connect" : "Settings"}
-            </button>
-          </Show>
-        </div>
-      </div>
+        <button
+          type="button"
+          onClick={() => props.onOpenSettings("appearance")}
+          class="pace-foot-link shrink-0 cursor-pointer"
+        >
+          Settings…
+        </button>
+      </footer>
     </div>
   );
 }

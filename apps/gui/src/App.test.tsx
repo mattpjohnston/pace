@@ -4,14 +4,32 @@ import App from "./App";
 import { PopoverView } from "./components/PopoverView";
 import * as bridge from "./lib/bridge";
 
+function makeAppearance(overrides: Partial<bridge.UiAppearance> = {}): bridge.UiAppearance {
+  return {
+    ...bridge.defaultPreviewUiAppearance(),
+    host_platform: "macos",
+    effective_theme: "macos",
+    vibrancy: true,
+    tray_title_supported: true,
+    revision: 1,
+    ...overrides,
+  };
+}
+
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+  window.history.replaceState({}, "", "/");
+  delete document.documentElement.dataset.window;
   delete document.documentElement.dataset.theme;
   delete document.documentElement.dataset.vibrancy;
+  delete document.documentElement.dataset.scheme;
+  delete document.documentElement.dataset.material;
+  delete document.documentElement.dataset.palette;
+  delete document.documentElement.dataset.density;
 });
 
-describe("App progressive disclosure", () => {
+describe("App progressive disclosure & native settings", () => {
   test("passes force flag cleanly between focus refresh and explicit refresh triggers", async () => {
     const fetchSpy = vi
       .spyOn(bridge, "fetchDashboardSnapshot")
@@ -91,35 +109,150 @@ describe("App progressive disclosure", () => {
     expect(fetchSpy).toHaveBeenLastCalledWith(true);
   });
 
-  test("shows compact popover first, collapses idle Grok, and switches to Inspector", async () => {
+  test("displays only connected providers in popover, omits Not connected clutter, and expands inline burn trace", async () => {
     render(() => <App />);
 
     await waitFor(() => {
       expect(screen.getByText("Claude Pro")).toBeTruthy();
     });
 
-    expect(screen.getByText("Not connected: Grok")).toBeTruthy();
-    expect(screen.queryByText(/grok login/)).toBeNull();
+    // Unconfigured Grok never clutters the popover list, filter bar, or footer.
+    expect(screen.queryByText(/Not connected/i)).toBeNull();
+    expect(screen.queryByText("Grok Ultra")).toBeNull();
+    const filterNav = screen.getByRole("navigation", { name: "Filter providers" });
+    expect(
+      within(filterNav).getByRole("button", { name: "All" }).getAttribute("aria-pressed"),
+    ).toBe("true");
+    expect(within(filterNav).queryByRole("button", { name: "Grok" })).toBeNull();
+    expect(screen.getByText("4 active · 1 over pace")).toBeTruthy();
 
-    const inspectorBtn = screen.getByRole("button", { name: "Inspector" });
-    fireEvent.click(inspectorBtn);
-
+    // Expanding a provider reveals inline activity trend scrubber + local attribution.
+    fireEvent.click(screen.getByRole("button", { name: "Show Claude Pro trace" }));
     await waitFor(() => {
-      const diagnostics = screen.getByText("CLI paths & diagnostics").closest("details");
-      expect(diagnostics).toBeTruthy();
-      expect(diagnostics?.open).toBe(false);
-      expect(screen.getByText("grok login").tagName).toBe("CODE");
-      expect(screen.queryByText(/`grok login`/)).toBeNull();
-      expect(screen.getByRole("img", { name: "Claude Pro burn trend" })).toBeTruthy();
+      expect(screen.getByText("Activity trend")).toBeTruthy();
+      expect(
+        screen.getByRole("slider", { name: "Scrub Claude Pro activity history" }),
+      ).toBeTruthy();
+      expect(screen.getByText("pace · claude-sonnet-4-6 · 89% cache")).toBeTruthy();
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "Compact HUD" }));
+    // Scrubbing updates exact peak-relative readout & aria-valuetext; closing and reopening resets to Latest.
+    const slider = screen.getByRole("slider", { name: "Scrub Claude Pro activity history" });
+    expect(slider.getAttribute("aria-valuetext")).toBe("Latest, 72% of peak");
+    fireEvent.input(slider, { target: { value: "3" } });
     await waitFor(() => {
-      expect(screen.queryByText("CLI paths & diagnostics")).toBeNull();
+      expect(screen.getByText("Bucket 4/12 · 22% of peak")).toBeTruthy();
+      expect(slider.getAttribute("aria-valuetext")).toBe("Bucket 4 of 12, 22% of peak");
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Hide Claude Pro trace" }));
+    fireEvent.click(screen.getByRole("button", { name: "Show Claude Pro trace" }));
+    await waitFor(() => {
+      expect(screen.getByText("Latest · 72% of peak")).toBeTruthy();
+    });
+
+    // Filtering to one provider shows only that provider; clicking All restores the continuous list.
+    fireEvent.click(within(filterNav).getByRole("button", { name: "Codex" }));
+    await waitFor(() => {
+      expect(screen.queryByText("Claude Pro")).toBeNull();
+      expect(screen.getByText("ChatGPT Plus")).toBeTruthy();
+    });
+
+    fireEvent.click(within(filterNav).getByRole("button", { name: "All" }));
+    await waitFor(() => {
+      expect(screen.getByText("Claude Pro")).toBeTruthy();
+      expect(screen.getByText("ChatGPT Plus")).toBeTruthy();
     });
   });
 
-  test("surfaces degraded providers with amber warning instead of hiding them in Idle", () => {
+  test("hides filter strip automatically when only 1 provider is connected", () => {
+    const soloSnapshot = {
+      ...bridge.PREVIEW_SNAPSHOT,
+      active_count: 1,
+      degraded_count: 0,
+      providers: bridge.PREVIEW_SNAPSHOT.providers.map((p) =>
+        p.id === "claude_pro"
+          ? p
+          : {
+              ...p,
+              source_health: "missing" as const,
+              detected_path: null,
+              state: { status: "unconfigured" as const, hint: "Not configured" },
+            },
+      ),
+    };
+
+    render(() => (
+      <PopoverView
+        snapshot={soloSnapshot}
+        uiAppearance={makeAppearance()}
+        onOpenSettings={() => {}}
+      />
+    ));
+
+    expect(screen.getByText("Claude Pro")).toBeTruthy();
+    expect(screen.queryByRole("navigation", { name: "Filter providers" })).toBeNull();
+    expect(screen.getByText("1 active · 1 over pace")).toBeTruthy();
+  });
+
+  test("honors persisted single-tab layout on initial load and avoids claiming all on pace for unknown pace", () => {
+    const unknownOnlySnapshot = {
+      ...bridge.PREVIEW_SNAPSHOT,
+      active_count: 2,
+      degraded_count: 0,
+      providers: bridge.PREVIEW_SNAPSHOT.providers.map((p) => {
+        if ((p.id === "claude_pro" || p.id === "chat_gpt_plus") && p.state.status === "active") {
+          return {
+            ...p,
+            state: {
+              ...p.state,
+              windows: [
+                {
+                  kind: "rolling_5h" as const,
+                  pool_label: null,
+                  used: 0.25,
+                  elapsed: null,
+                  window_secs: 18_000,
+                  resets_in_secs: null,
+                  pace: { kind: "unknown" as const },
+                  observed_at_unix_secs: 1_765_000_000,
+                  cost_usd: null,
+                  budget_usd: null,
+                },
+              ],
+            },
+          };
+        }
+        return {
+          ...p,
+          source_health: "missing" as const,
+          detected_path: null,
+          state: { status: "unconfigured" as const, hint: "Not configured" },
+        };
+      }),
+    };
+
+    render(() => (
+      <PopoverView
+        snapshot={unknownOnlySnapshot}
+        uiAppearance={makeAppearance({ default_layout: "single" })}
+        onOpenSettings={() => {}}
+      />
+    ));
+
+    // Persisted single-tab layout selects first connected provider immediately on initial render,
+    // and first Hide trace click switches to All while collapsing the trace cleanly.
+    expect(screen.getByText("Claude Pro")).toBeTruthy();
+    expect(screen.queryByText("ChatGPT Plus")).toBeNull();
+    expect(screen.getByRole("button", { name: "Hide Claude Pro trace" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Hide Claude Pro trace" }));
+    expect(screen.getByText("ChatGPT Plus")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Show Claude Pro trace" })).toBeTruthy();
+    // Unknown pace never fabricates "all on pace".
+    expect(screen.getByText("2 active")).toBeTruthy();
+    expect(screen.queryByText(/all on pace/i)).toBeNull();
+  });
+
+  test("surfaces degraded providers with amber warning and Fix link to Settings Providers", () => {
     const withDegraded = {
       ...bridge.PREVIEW_SNAPSHOT,
       degraded_count: 1,
@@ -133,14 +266,24 @@ describe("App progressive disclosure", () => {
           : p,
       ),
     };
+    const onOpenSettings = vi.fn();
 
-    render(() => <PopoverView snapshot={withDegraded} onOpenInspector={() => {}} />);
+    render(() => (
+      <PopoverView
+        snapshot={withDegraded}
+        uiAppearance={makeAppearance()}
+        onOpenSettings={onOpenSettings}
+      />
+    ));
     expect(screen.getByText("▲ Grok Ultra")).toBeTruthy();
-    expect(screen.getByText("Degraded: Grok")).toBeTruthy();
-    expect(screen.queryByText(/Not connected:.*Grok/)).toBeNull();
+    expect(screen.getByText("4 active · Degraded: Grok")).toBeTruthy();
+    expect(screen.queryByText(/Not connected/i)).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Fix" }));
+    expect(onOpenSettings).toHaveBeenCalledWith("providers");
   });
 
-  test("renders neutral update notice in Inspector only and not Popover", async () => {
+  test("renders neutral update notice in Settings General only and not Popover", async () => {
     vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(bridge.PREVIEW_SNAPSHOT);
     vi.spyOn(bridge, "fetchUpdateNotice").mockResolvedValue({
       current_version: "1.1.0",
@@ -157,13 +300,14 @@ describe("App progressive disclosure", () => {
     });
     expect(screen.queryByText(/v1\.1\.0 → v1\.2\.0/)).toBeNull();
 
-    fireEvent.click(screen.getByRole("button", { name: "Inspector" }));
+    fireEvent.click(screen.getByRole("button", { name: "Settings…" }));
+    fireEvent.click(await screen.findByRole("tab", { name: "General" }));
     await waitFor(() => {
       expect(screen.getByText("v1.1.0 → v1.2.0 · Run `pace update`")).toBeTruthy();
     });
   });
 
-  test("renders restart notice in Inspector and applies live pace://update events", async () => {
+  test("renders restart notice in Settings General and applies live pace://update events", async () => {
     vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(bridge.PREVIEW_SNAPSHOT);
     vi.spyOn(bridge, "fetchUpdateNotice").mockResolvedValue(null);
     let pushUpdate: ((notice: bridge.UpdateNotice | null) => void) | undefined;
@@ -172,9 +316,10 @@ describe("App progressive disclosure", () => {
       return () => {};
     });
 
+    window.history.replaceState({}, "", "/?window=settings&tab=general");
     render(() => <App />);
     await waitFor(() => {
-      expect(screen.getByText("Claude Pro")).toBeTruthy();
+      expect(screen.getByRole("heading", { name: "General", level: 1 })).toBeTruthy();
       expect(pushUpdate).toBeDefined();
     });
 
@@ -182,14 +327,10 @@ describe("App progressive disclosure", () => {
       current_version: "1.1.0",
       latest_version: "1.2.0",
       release_url: "https://github.com/mattpjohnston/pace/releases/tag/v1.2.0",
-      channel_hint:
-        "Download the latest .rpm from https://github.com/mattpjohnston/pace/releases/tag/v1.2.0",
+      channel_hint: "Download the latest .rpm",
       restart_required: true,
       in_app_update_ready: false,
     });
-    expect(screen.queryByText(/Updated on disk/)).toBeNull();
-
-    fireEvent.click(screen.getByRole("button", { name: "Inspector" }));
     await waitFor(() => {
       expect(screen.getByText("Updated on disk · Restart pace from tray")).toBeTruthy();
     });
@@ -212,165 +353,13 @@ describe("App progressive disclosure", () => {
     });
   });
 
-  test("renders Install & Restart button only in Inspector when in-app updater is ready", async () => {
-    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(bridge.PREVIEW_SNAPSHOT);
-    vi.spyOn(bridge, "fetchUpdateNotice").mockResolvedValue({
-      current_version: "1.1.0",
-      latest_version: "1.2.0",
-      release_url: "https://github.com/mattpjohnston/pace/releases/tag/v1.2.0",
-      channel_hint:
-        "Download the latest NSIS installer from https://github.com/mattpjohnston/pace/releases/tag/v1.2.0",
-      restart_required: false,
-      in_app_update_ready: true,
-    });
-    let rejectInstall: ((reason?: unknown) => void) | undefined;
-    const installSpy = vi.spyOn(bridge, "installInAppUpdate").mockImplementation(
-      () =>
-        new Promise<string>((_resolve, reject) => {
-          rejectInstall = reject;
-        }),
-    );
-
-    render(() => <App />);
-    await waitFor(() => {
-      expect(screen.getByText("Claude Pro")).toBeTruthy();
-    });
-
-    expect(screen.queryByRole("button", { name: "Install & Restart" })).toBeNull();
-
-    fireEvent.click(screen.getByRole("button", { name: "Inspector" }));
-    const installButton = await screen.findByRole("button", { name: "Install & Restart" });
-    expect(screen.getByText("v1.1.0 → v1.2.0 · Signed update ready")).toBeTruthy();
-    expect(screen.queryByText(/Download the latest NSIS installer/)).toBeNull();
-    fireEvent.click(installButton);
-
-    await waitFor(() => {
-      const pendingButton = screen.getByRole("button", { name: "Installing…" });
-      expect((pendingButton as HTMLButtonElement).disabled).toBe(true);
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Installing…" }));
-    expect(installSpy).toHaveBeenCalledTimes(1);
-
-    rejectInstall?.(new Error("signature mismatch"));
-    await waitFor(() => {
-      expect(screen.getByText("signature mismatch")).toBeTruthy();
-      expect(screen.getByRole("button", { name: "Install & Restart" })).toBeTruthy();
-    });
-  });
-
-  test("surfaces non-restarting outcomes, tray install state across mode switches, and clears stale errors", async () => {
+  test("renders Install & Restart button in Settings General and handles live install state transitions", async () => {
     vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(bridge.PREVIEW_SNAPSHOT);
     vi.spyOn(bridge, "fetchUpdateNotice").mockResolvedValue({
       current_version: "1.1.0",
       latest_version: "1.2.0",
       release_url: "https://github.com/mattpjohnston/pace/releases/tag/v1.2.0",
       channel_hint: "Download the latest .AppImage",
-      restart_required: false,
-      in_app_update_ready: true,
-    });
-    vi.spyOn(bridge, "fetchUpdateInstallState").mockResolvedValue({
-      installing: false,
-      message: null,
-    });
-    let pushNotice: ((notice: bridge.UpdateNotice | null) => void) | undefined;
-    vi.spyOn(bridge, "subscribeUpdateNotice").mockImplementation(async (handler) => {
-      pushNotice = handler;
-      return () => {};
-    });
-    let pushInstallState: ((state: bridge.UpdateInstallState) => void) | undefined;
-    vi.spyOn(bridge, "subscribeUpdateInstallState").mockImplementation(async (handler) => {
-      pushInstallState = handler;
-      return () => {};
-    });
-    const installSpy = vi
-      .spyOn(bridge, "installInAppUpdate")
-      .mockResolvedValueOnce("Already up to date")
-      .mockRejectedValueOnce(new Error("stale local error"));
-
-    render(() => <App />);
-    await waitFor(() => {
-      expect(pushNotice).toBeDefined();
-      expect(pushInstallState).toBeDefined();
-    });
-
-    fireEvent.click(await screen.findByRole("button", { name: "Inspector" }));
-    fireEvent.click(await screen.findByRole("button", { name: "Install & Restart" }));
-
-    await waitFor(() => {
-      expect(screen.getByText("Already up to date")).toBeTruthy();
-    });
-
-    // Tray starts install, user switches back to Compact HUD and returns to Inspector.
-    pushInstallState?.({ installing: true, message: null });
-    await waitFor(() => {
-      const pendingButton = screen.getByRole("button", { name: "Installing…" });
-      expect((pendingButton as HTMLButtonElement).disabled).toBe(true);
-    });
-    expect(screen.queryByText("Already up to date")).toBeNull();
-
-    fireEvent.click(screen.getByRole("button", { name: "Compact HUD" }));
-    fireEvent.click(screen.getByRole("button", { name: "Inspector" }));
-    await waitFor(() => {
-      const pendingButton = screen.getByRole("button", { name: "Installing…" });
-      expect((pendingButton as HTMLButtonElement).disabled).toBe(true);
-    });
-
-    // Tray finishes with error -> surfaced neutrally in Inspector.
-    pushInstallState?.({ installing: false, message: "network timeout" });
-    await waitFor(() => {
-      expect(screen.getByText("network timeout")).toBeTruthy();
-      expect(screen.getByRole("button", { name: "Install & Restart" })).toBeTruthy();
-    });
-
-    // Clear backend message, trigger local error, then have tray overwrite it while STILL mounted.
-    pushInstallState?.({ installing: false, message: null });
-    fireEvent.click(screen.getByRole("button", { name: "Install & Restart" }));
-    await waitFor(() => {
-      expect(installSpy).toHaveBeenCalledTimes(2);
-      expect(screen.getByText("stale local error")).toBeTruthy();
-    });
-
-    pushInstallState?.({ installing: true, message: null });
-    await waitFor(() => {
-      expect(screen.queryByText("stale local error")).toBeNull();
-    });
-    pushInstallState?.({ installing: false, message: "tray error B" });
-    await waitFor(() => {
-      expect(screen.getByText("tray error B")).toBeTruthy();
-      expect(screen.queryByText("stale local error")).toBeNull();
-    });
-
-    // Restarting state renders status message even while `installing: true`.
-    pushInstallState?.({ installing: true, message: "Installed v1.2.0; restarting…" });
-    await waitFor(() => {
-      const pendingButton = screen.getByRole("button", { name: "Installing…" });
-      expect((pendingButton as HTMLButtonElement).disabled).toBe(true);
-      expect(screen.getByText("Installed v1.2.0; restarting…")).toBeTruthy();
-    });
-
-    // `restart_required: true` hides stale backend `updateInstallState.message`.
-    pushInstallState?.({ installing: false, message: "stale backend message" });
-    pushNotice?.({
-      current_version: "1.1.0",
-      latest_version: "1.2.0",
-      release_url: "https://github.com/mattpjohnston/pace/releases/tag/v1.2.0",
-      channel_hint: "Download the latest .AppImage",
-      restart_required: true,
-      in_app_update_ready: false,
-    });
-    await waitFor(() => {
-      expect(screen.getByText("Updated on disk · Restart pace from tray")).toBeTruthy();
-      expect(screen.queryByText("stale backend message")).toBeNull();
-    });
-  });
-
-  test("hides prior error during pending retry and clears local status on backend reset or newer release", async () => {
-    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(bridge.PREVIEW_SNAPSHOT);
-    vi.spyOn(bridge, "fetchUpdateNotice").mockResolvedValue({
-      current_version: "1.1.0",
-      latest_version: "1.2.0",
-      release_url: "https://github.com/mattpjohnston/pace/releases/tag/v1.2.0",
-      channel_hint: "Signed update ready",
       restart_required: false,
       in_app_update_ready: true,
     });
@@ -389,7 +378,8 @@ describe("App progressive disclosure", () => {
       return () => {};
     });
     let resolveRetry: ((value: string) => void) | undefined;
-    vi.spyOn(bridge, "installInAppUpdate")
+    const installSpy = vi
+      .spyOn(bridge, "installInAppUpdate")
       .mockImplementationOnce(
         () =>
           new Promise<string>((resolve) => {
@@ -398,16 +388,14 @@ describe("App progressive disclosure", () => {
       )
       .mockRejectedValueOnce(new Error("v1.2.0 install error"));
 
+    window.history.replaceState({}, "", "/?window=settings&tab=general");
     render(() => <App />);
     await waitFor(() => {
       expect(pushNotice).toBeDefined();
       expect(pushInstallState).toBeDefined();
     });
 
-    fireEvent.click(await screen.findByRole("button", { name: "Inspector" }));
     await screen.findByRole("button", { name: "Install & Restart" });
-
-    // Stale backend error hides immediately when retry click enters pending state.
     pushInstallState?.({ installing: false, message: "network timeout" });
     await waitFor(() => {
       expect(screen.getByText("network timeout")).toBeTruthy();
@@ -420,8 +408,8 @@ describe("App progressive disclosure", () => {
       ).toBe(true);
       expect(screen.queryByText("network timeout")).toBeNull();
     });
+    expect(installSpy).toHaveBeenCalledTimes(1);
 
-    // Backend emitting `{ installing: false, message: null }` clears localStatus cleanly.
     resolveRetry?.("Already up to date");
     await waitFor(() => {
       expect(screen.getByText("Already up to date")).toBeTruthy();
@@ -432,7 +420,6 @@ describe("App progressive disclosure", () => {
       expect(screen.queryByText("Already up to date")).toBeNull();
     });
 
-    // Transitioning to a newer eligible release version also clears localStatus without unmount.
     fireEvent.click(screen.getByRole("button", { name: "Install & Restart" }));
     await waitFor(() => {
       expect(screen.getByText("v1.2.0 install error")).toBeTruthy();
@@ -462,10 +449,7 @@ describe("App progressive disclosure", () => {
         ...p,
         source_health: "missing" as const,
         detected_path: null,
-        state: {
-          status: "unconfigured" as const,
-          hint: "Not configured yet",
-        },
+        state: { status: "unconfigured" as const, hint: "Not configured yet" },
       })),
     };
     const installableSetup: bridge.SetupStatus = {
@@ -502,7 +486,6 @@ describe("App progressive disclosure", () => {
       expect(screen.getByText("Get started")).toBeTruthy();
       expect(screen.getByRole("button", { name: "Install pace CLI" })).toBeTruthy();
     });
-    // Claude Code hook setup is CLI-only and never clutters desktop onboarding.
     expect(screen.queryByRole("button", { name: "Connect Claude Code" })).toBeNull();
 
     fireEvent.click(screen.getByRole("button", { name: "Install pace CLI" }));
@@ -517,129 +500,51 @@ describe("App progressive disclosure", () => {
     });
   });
 
-  test("opens Inspector Setup & Preferences on pace://open-setup and keeps active Popover uncluttered", async () => {
-    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(bridge.PREVIEW_SNAPSHOT);
-    vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue({
-      launch_at_login: true,
-      launch_at_login_supported: true,
-      claude_detected: true,
-      claude_hook: { kind: "not_configured" },
-      cli_link: { kind: "installed", path: "/opt/homebrew/bin/pace" },
-      web_connectors: bridge.PREVIEW_SETUP_STATUS.web_connectors,
-    });
-    let pushOpenSetup: (() => void) | undefined;
-    vi.spyOn(bridge, "subscribeOpenSetup").mockImplementation(async (handler) => {
-      pushOpenSetup = handler;
-      return () => {};
-    });
-
-    render(() => <App />);
-    await waitFor(() => {
-      expect(screen.getByText("Claude Pro")).toBeTruthy();
-      expect(pushOpenSetup).toBeDefined();
-    });
-
-    // Active Popover keeps setup controls hidden so Layer 1 stays uncluttered.
-    expect(screen.queryByRole("region", { name: "Providers" })).toBeNull();
-    expect(screen.queryByRole("switch", { name: "Launch at login" })).toBeNull();
-
-    pushOpenSetup?.();
-    await waitFor(() => {
-      expect(screen.getByRole("region", { name: "Providers" })).toBeTruthy();
-      expect(
-        screen.getByRole("switch", { name: "Launch at login" }).getAttribute("aria-checked"),
-      ).toBe("true");
-      expect(screen.getByText("/opt/homebrew/bin/pace")).toBeTruthy();
-    });
-    // Claude Code statusLine hook UI is intentionally omitted from desktop Settings.
-    expect(screen.queryByText(/Claude Code hook/i)).toBeNull();
-  });
-
-  test("prevents onboarding flash, ignores stale refreshSetup, scrolls on pending open-setup, and clears stale setupMessage on focus", async () => {
-    const emptySnapshot = {
-      ...bridge.PREVIEW_SNAPSHOT,
-      active_count: 0,
-      degraded_count: 0,
-      bottleneck: null,
-      providers: bridge.PREVIEW_SNAPSHOT.providers.map((p) => ({
-        ...p,
-        source_health: "missing" as const,
-        detected_path: null,
-        state: { status: "unconfigured" as const, hint: "Not configured yet" },
-      })),
-    };
+  test("dedicated settings window syncs pending tab, live pace://settings-tab events, and ignores stale refreshSetup", async () => {
     const baseSetup: bridge.SetupStatus = {
       launch_at_login: false,
       launch_at_login_supported: true,
       claude_detected: true,
       claude_hook: { kind: "not_configured" },
-      cli_link: { kind: "not_applicable" },
+      cli_link: { kind: "installed", path: "/opt/homebrew/bin/pace" },
       web_connectors: bridge.PREVIEW_SETUP_STATUS.web_connectors,
     };
 
-    let resolveInitialSetup!: (s: bridge.SetupStatus) => void;
     let resolveStaleFocusSetup!: (s: bridge.SetupStatus) => void;
-    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(emptySnapshot);
-    let pushOpenSetup: (() => void) | undefined;
-    vi.spyOn(bridge, "subscribeOpenSetup").mockImplementation(async (handler) => {
-      pushOpenSetup = handler;
+    let pushSettingsTab: ((tab: bridge.SettingsTab) => void) | undefined;
+
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(bridge.PREVIEW_SNAPSHOT);
+    vi.spyOn(bridge, "subscribeSettingsTab").mockImplementation(async (handler) => {
+      pushSettingsTab = handler;
       return () => {};
     });
-    vi.spyOn(bridge, "consumePendingOpenSetup").mockResolvedValue(true);
+    vi.spyOn(bridge, "takePendingSettingsTab").mockResolvedValue("general");
     const fetchSetupSpy = vi
       .spyOn(bridge, "fetchSetupStatus")
-      .mockImplementationOnce(
-        () =>
-          new Promise<bridge.SetupStatus>((resolve) => {
-            resolveInitialSetup = resolve;
-          }),
-      )
+      .mockResolvedValueOnce(baseSetup)
       .mockImplementationOnce(
         () =>
           new Promise<bridge.SetupStatus>((resolve) => {
             resolveStaleFocusSetup = resolve;
           }),
       )
-      .mockResolvedValue({
-        ...baseSetup,
-        launch_at_login: true,
-        claude_hook: { kind: "configured" },
-      });
+      .mockResolvedValue({ ...baseSetup, launch_at_login: true });
 
-    const scrollSpy = vi.fn();
-    Object.defineProperty(HTMLElement.prototype, "scrollIntoView", {
-      configurable: true,
-      value: scrollSpy,
+    vi.spyOn(bridge, "setLaunchAtLogin").mockResolvedValue({
+      ok: true,
+      message: "Launch at login enabled",
+      status: { ...baseSetup, launch_at_login: true },
     });
 
-    vi.spyOn(bridge, "setLaunchAtLogin")
-      .mockResolvedValueOnce({
-        ok: true,
-        message: "Launch at login enabled",
-        status: { ...baseSetup, launch_at_login: true },
-      })
-      .mockResolvedValue({
-        ok: false,
-        message: "Temporary launchd failure",
-        status: { ...baseSetup, launch_at_login: true },
-      });
-
+    window.history.replaceState({}, "", "/?window=settings");
     render(() => <App />);
 
-    // While setupStatus is pending, Providers controls must not flash prematurely.
     await waitFor(() => {
-      expect(fetchSetupSpy).toHaveBeenCalledTimes(1);
-    });
-    expect(screen.queryByRole("region", { name: "Providers" })).toBeNull();
-
-    // Resolving setupStatus triggers scrollIntoView for queued cold-start open-setup!
-    resolveInitialSetup(baseSetup);
-    await waitFor(() => {
-      expect(screen.getByRole("region", { name: "Providers" })).toBeTruthy();
-      expect(scrollSpy).toHaveBeenCalledTimes(1);
+      expect(screen.getByRole("heading", { name: "General", level: 1 })).toBeTruthy();
+      expect(screen.getByText("/opt/homebrew/bin/pace")).toBeTruthy();
+      expect(pushSettingsTab).toBeDefined();
     });
 
-    // Focus triggers stale fetchSetupStatus (#2), then user enables Launch at login before it finishes.
     fireEvent.focus(window);
     await waitFor(() => {
       expect(fetchSetupSpy).toHaveBeenCalledTimes(2);
@@ -651,7 +556,7 @@ describe("App progressive disclosure", () => {
       ).toBe("true");
     });
 
-    // Resolving the out-of-order fetchSetupStatus MUST NOT revert Launch at login back to false!
+    // Out-of-order focus refresh must never clobber newer toggle state.
     resolveStaleFocusSetup({ ...baseSetup, launch_at_login: false });
     await Promise.resolve();
     await Promise.resolve();
@@ -659,47 +564,22 @@ describe("App progressive disclosure", () => {
       screen.getByRole("switch", { name: "Launch at login" }).getAttribute("aria-checked"),
     ).toBe("true");
 
-    // Setup error message is shown with live region semantics, then cleared on focus refresh.
-    fireEvent.click(screen.getByRole("switch", { name: "Launch at login" }));
-    const statusMsg = await screen.findByRole("status", { name: "Setup status" });
-    expect(statusMsg.textContent).toContain("Temporary launchd failure");
-
-    fireEvent.focus(window);
+    // Active search is cleared when external pace://settings-tab routes to another category.
+    fireEvent.input(screen.getByRole("searchbox", { name: "Search Settings" }), {
+      target: { value: "motion" },
+    });
     await waitFor(() => {
-      expect(screen.queryByRole("status", { name: "Setup status" })).toBeNull();
+      expect(screen.getByRole("heading", { name: "Motion & Shaders", level: 1 })).toBeTruthy();
     });
 
-    // Returning to Compact HUD and reopening Inspector normally must NOT replay scrollIntoView.
-    fireEvent.click(screen.getByRole("button", { name: "Compact HUD" }));
+    pushSettingsTab?.("providers");
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: "Inspector" })).toBeTruthy();
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Inspector" }));
-    await waitFor(() => {
-      expect(screen.getByRole("tab", { name: "Details" }).getAttribute("aria-selected")).toBe(
-        "true",
-      );
-    });
-    fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
-    await waitFor(() => {
-      expect(screen.getByRole("region", { name: "Providers" })).toBeTruthy();
-    });
-    expect(scrollSpy).toHaveBeenCalledTimes(1);
-
-    // Tray Setup & Preferences (pace://open-setup) clears stale non-Claude setupMessage via refreshSetup(true).
-    fireEvent.click(screen.getByRole("switch", { name: "Launch at login" }));
-    expect((await screen.findByRole("status", { name: "Setup status" })).textContent).toContain(
-      "Temporary launchd failure",
-    );
-
-    pushOpenSetup?.();
-    await waitFor(() => {
-      expect(screen.queryByRole("status", { name: "Setup status" })).toBeNull();
-      expect(scrollSpy).toHaveBeenCalledTimes(2);
+      expect(screen.getByRole("heading", { name: "Providers", level: 1 })).toBeTruthy();
+      expect(screen.queryByText(/Claude Code hook/i)).toBeNull();
     });
   });
 
-  test("connects, syncs, reconnects, and disconnects isolated web accounts and shows provenance badges", async () => {
+  test("connects, syncs, reconnects, and disconnects isolated web accounts in Settings Providers", async () => {
     const emptySnapshot = {
       ...bridge.PREVIEW_SNAPSHOT,
       active_count: 0,
@@ -716,25 +596,12 @@ describe("App progressive disclosure", () => {
       ...bridge.PREVIEW_SNAPSHOT,
       active_count: 2,
       degraded_count: 0,
-      providers: bridge.PREVIEW_SNAPSHOT.providers.map((p) => {
-        if (p.id === "claude_pro") {
-          return {
-            ...p,
-            source_health: "web_session" as const,
-            detected_path: null,
-          };
-        }
-        if (p.id === "open_code_go") {
-          return {
-            ...p,
-            source_health: "web_session" as const,
-            detected_path: null,
-          };
-        }
-        return p;
-      }),
+      providers: bridge.PREVIEW_SNAPSHOT.providers.map((p) =>
+        p.id === "open_code_go"
+          ? { ...p, source_health: "web_session" as const, detected_path: null }
+          : p,
+      ),
     };
-
     const initialSetup: bridge.SetupStatus = {
       ...bridge.PREVIEW_SETUP_STATUS,
       web_connectors: bridge.PREVIEW_SETUP_STATUS.web_connectors.map((c) => {
@@ -759,85 +626,51 @@ describe("App progressive disclosure", () => {
       ),
     };
 
-    const fetchSnapshotSpy = vi
-      .spyOn(bridge, "fetchDashboardSnapshot")
+    vi.spyOn(bridge, "fetchDashboardSnapshot")
       .mockResolvedValueOnce(emptySnapshot)
       .mockResolvedValue(webSnapshot);
     vi.spyOn(bridge, "fetchSetupStatus")
       .mockResolvedValueOnce(initialSetup)
       .mockResolvedValue(connectedSetup);
-
-    let pushSnapshot: ((next: typeof bridge.PREVIEW_SNAPSHOT) => void) | undefined;
-    vi.spyOn(bridge, "subscribeSnapshotUpdates").mockImplementation(async (handler) => {
-      pushSnapshot = handler;
-      return () => {};
-    });
-
-    let pushSetupUpdated: (() => void) | undefined;
-    vi.spyOn(bridge, "subscribeSetupUpdated").mockImplementation(async (handler) => {
-      pushSetupUpdated = handler;
-      return () => {};
-    });
-
-    const connectWebSpy = vi.spyOn(bridge, "connectWebProvider").mockResolvedValue({
+    const connectSpy = vi.spyOn(bridge, "connectWebProvider").mockResolvedValue({
       ok: true,
       message: "Connected OpenCode Go",
       status: connectedSetup,
     });
-    const refreshWebSpy = vi.spyOn(bridge, "refreshWebProvider").mockResolvedValue({
+    const refreshSpy = vi.spyOn(bridge, "refreshWebProvider").mockResolvedValue({
       ok: true,
       message: "Syncing OpenCode Go…",
       status: connectedSetup,
     });
-    const disconnectWebSpy = vi.spyOn(bridge, "disconnectWebProvider").mockResolvedValue({
+    const disconnectSpy = vi.spyOn(bridge, "disconnectWebProvider").mockResolvedValue({
       ok: true,
       message: "Disconnected OpenCode Go",
       status: initialSetup,
     });
 
+    window.history.replaceState({}, "", "/?window=settings&tab=providers");
     render(() => <App />);
     await waitFor(() => {
-      expect(screen.getByText("Web accounts")).toBeTruthy();
       expect(screen.getByRole("button", { name: "Focus ChatGPT Plus sign-in" })).toBeTruthy();
+      expect(screen.getByRole("button", { name: "Cancel ChatGPT Plus sign-in" })).toBeTruthy();
       expect(screen.getByRole("button", { name: "Reconnect Grok Ultra" })).toBeTruthy();
-      expect(screen.getByText("Session expired")).toBeTruthy();
+      expect(screen.getByRole("button", { name: "Sign in to OpenCode Go" })).toBeTruthy();
     });
 
     fireEvent.click(screen.getByRole("button", { name: "Sign in to OpenCode Go" }));
     await waitFor(() => {
-      expect(connectWebSpy).toHaveBeenCalledWith("open_code_go");
-      expect(fetchSnapshotSpy).toHaveBeenCalledTimes(2);
-    });
-    pushSetupUpdated?.();
-    pushSnapshot?.(webSnapshot);
-    await waitFor(() => {
-      expect(screen.queryByText("Get started")).toBeNull();
-    });
-
-    // Open Inspector Details for clean single provenance badges without redundant right-hand text.
-    fireEvent.click(screen.getByRole("button", { name: "Inspector" }));
-    await waitFor(() => {
-      expect(screen.getAllByText("Web").length).toBeGreaterThan(0);
-      expect(screen.getAllByText("CLI").length).toBeGreaterThan(0);
-    });
-
-    fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
-    await waitFor(() => {
-      expect(screen.getByRole("region", { name: "Providers" })).toBeTruthy();
+      expect(connectSpy).toHaveBeenCalledWith("open_code_go");
       expect(screen.getByRole("button", { name: "Sync OpenCode Go" })).toBeTruthy();
-      expect(screen.getByRole("button", { name: "Focus ChatGPT Plus sign-in" })).toBeTruthy();
-      expect(screen.getByRole("button", { name: "Cancel ChatGPT Plus sign-in" })).toBeTruthy();
-      expect(screen.getByRole("button", { name: "Reconnect Grok Ultra" })).toBeTruthy();
     });
 
     fireEvent.click(screen.getByRole("button", { name: "Sync OpenCode Go" }));
     await waitFor(() => {
-      expect(refreshWebSpy).toHaveBeenCalledWith("open_code_go");
+      expect(refreshSpy).toHaveBeenCalledWith("open_code_go");
     });
 
     fireEvent.click(screen.getByRole("button", { name: "Disconnect OpenCode Go" }));
     await waitFor(() => {
-      expect(disconnectWebSpy).toHaveBeenCalledWith("open_code_go");
+      expect(disconnectSpy).toHaveBeenCalledWith("open_code_go");
     });
   });
 
@@ -854,9 +687,7 @@ describe("App progressive disclosure", () => {
         state: { status: "unconfigured" as const, hint: "Not configured" },
       })),
     };
-    const initialSetup: bridge.SetupStatus = {
-      ...bridge.PREVIEW_SETUP_STATUS,
-    };
+    const initialSetup: bridge.SetupStatus = { ...bridge.PREVIEW_SETUP_STATUS };
     const connectedSetup: bridge.SetupStatus = {
       ...initialSetup,
       web_connectors: initialSetup.web_connectors.map((c) =>
@@ -874,7 +705,6 @@ describe("App progressive disclosure", () => {
       .spyOn(bridge, "fetchSetupStatus")
       .mockResolvedValueOnce(initialSetup)
       .mockResolvedValue(connectedSetup);
-
     let pushSetupUpdated: (() => void) | undefined;
     vi.spyOn(bridge, "subscribeSetupUpdated").mockImplementation(async (handler) => {
       pushSetupUpdated = handler;
@@ -915,142 +745,27 @@ describe("App progressive disclosure", () => {
     });
   });
 
-  test("omits null resets, suppresses flat sparklines, prioritizes web setup, and surfaces Connect shortcut", async () => {
-    const partialIdleSnapshot = {
-      ...bridge.PREVIEW_SNAPSHOT,
-      active_count: 1,
-      degraded_count: 0,
-      bottleneck: {
-        provider_id: "chat_gpt_plus" as const,
-        provider_short: "Codex",
-        pool_label: null,
-        window_kind: "rolling_5h" as const,
-        used_percent: 0,
-        resets_in_secs: null,
-        pace: { kind: "unknown" as const },
-      },
-      providers: bridge.PREVIEW_SNAPSHOT.providers.map((p) => {
-        if (p.id === "chat_gpt_plus") {
-          return {
-            ...p,
-            detected_path: "/Users/matt/.codex",
-            state: {
-              status: "active" as const,
-              plan_label: "CLI",
-              windows: [
-                {
-                  kind: "rolling_5h" as const,
-                  pool_label: null,
-                  used: 0,
-                  elapsed: null,
-                  window_secs: 18_000,
-                  resets_in_secs: null,
-                  pace: { kind: "unknown" as const },
-                  observed_at_unix_secs: 1_765_000_000,
-                  cost_usd: null,
-                  budget_usd: null,
-                },
-              ],
-              sparkline: [0, 0, 0],
-              top_attribution: {
-                top_project: "matt",
-                top_model: "gpt-6.2-sol",
-                cache_hit_ratio: null,
-              },
-            },
-          };
-        }
-        return {
-          ...p,
-          state: {
-            status: "unconfigured" as const,
-            hint:
-              p.id === "claude_pro"
-                ? "Claude Code detected; wire `pace hook claude-statusline`"
-                : "Not configured",
-          },
-        };
-      }),
-    };
-
-    const setupWithDisconnected = {
-      ...bridge.PREVIEW_SETUP_STATUS,
-      launch_at_login_supported: true,
-    };
-    const scrollSpy = vi.fn();
-    Object.defineProperty(HTMLElement.prototype, "scrollIntoView", {
-      configurable: true,
-      value: scrollSpy,
-    });
-
-    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(partialIdleSnapshot);
-    vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue(setupWithDisconnected);
-
-    render(() => <App />);
-    await waitFor(() => {
-      expect(screen.getByText("Codex 0%")).toBeTruthy();
-    });
-
-    expect(screen.queryByText(/Codex 0% ·/)).toBeNull();
-    expect(screen.getByText("idle")).toBeTruthy();
-    expect(screen.queryByText("pace ?")).toBeNull();
-
-    const connectBtn = screen.getByRole("button", { name: "Connect" });
-    fireEvent.click(connectBtn);
-
-    await waitFor(() => {
-      expect(screen.getByRole("region", { name: "Providers" })).toBeTruthy();
-      expect(scrollSpy).toHaveBeenCalledTimes(1);
-    });
-    expect(document.activeElement).toBe(screen.getByRole("region", { name: "Providers" }));
-
-    expect(screen.getByText("Live via local CLI")).toBeTruthy();
-
-    const providersHeading = screen.getByRole("heading", { name: "Providers", level: 2 });
-    const preferencesHeading = screen.getByRole("heading", { name: "Preferences", level: 2 });
-    expect(
-      Boolean(
-        providersHeading.compareDocumentPosition(preferencesHeading) &
-        Node.DOCUMENT_POSITION_FOLLOWING,
-      ),
-    ).toBe(true);
-
-    fireEvent.click(screen.getByRole("tab", { name: "Details" }));
-    await waitFor(() => {
-      expect(screen.getByText("CLI paths & diagnostics")).toBeTruthy();
-    });
-
-    expect(screen.queryByRole("img", { name: "ChatGPT Plus burn trend" })).toBeNull();
-    const attrEl = screen.getByText("matt · gpt-6.2-sol");
-    expect(attrEl.getAttribute("title")).toBe("matt · gpt-6.2-sol");
-    expect(attrEl.className).toContain("text-left");
-
-    const diagnostics = screen.getByText("CLI paths & diagnostics").closest("details");
-    expect(diagnostics).toBeTruthy();
-    expect(diagnostics?.open).toBe(false);
-    expect(diagnostics?.textContent).toContain("/Users/matt/.codex");
-    const codexDiagPath = screen.getByText("/Users/matt/.codex");
-    expect(codexDiagPath.getAttribute("title")).toBe("/Users/matt/.codex");
-    expect(screen.queryByText("/Users/matt/.codex", { selector: "section span" })).toBeNull();
-  });
-
-  test("distinguishes cached telemetry from active CLI in disconnected web accounts", async () => {
+  test("distinguishes cached telemetry from active CLI and omits flat sparklines in trace drawer", async () => {
     const cacheOnlySnapshot = {
       ...bridge.PREVIEW_SNAPSHOT,
       active_count: 1,
       degraded_count: 0,
       providers: bridge.PREVIEW_SNAPSHOT.providers.map((p) =>
-        p.id === "google_ultra"
+        p.id === "google_ultra" && p.state.status === "active"
           ? {
               ...p,
               source_health: "snapshot_cache" as const,
               detected_path: "/Users/matt/.config/pace/usage.json",
+              state: {
+                ...p.state,
+                sparkline: [0, 0, 0],
+              },
             }
           : {
               ...p,
               source_health: "missing" as const,
               detected_path: null,
-              state: { status: "unconfigured" as const, hint: "Not configured" },
+              state: { status: "unconfigured" as const, hint: "Run `grok login`" },
             },
       ),
     };
@@ -1059,52 +774,27 @@ describe("App progressive disclosure", () => {
 
     render(() => <App />);
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: "Inspector" })).toBeTruthy();
+      expect(screen.getByText("Google AI Ultra")).toBeTruthy();
     });
-    fireEvent.click(screen.getByRole("button", { name: "Inspector" }));
-    fireEvent.click(await screen.findByRole("tab", { name: "Settings" }));
+
+    // Flat sparkline is omitted in the trace drawer while attribution + source note still appear.
+    fireEvent.click(screen.getByRole("button", { name: "Show Google Ultra trace" }));
+    await waitFor(() => {
+      expect(screen.getByText("pace · gemini-4-neon")).toBeTruthy();
+      expect(screen.getByText("Cached local telemetry")).toBeTruthy();
+      expect(
+        screen.queryByRole("slider", { name: "Scrub Google Ultra activity history" }),
+      ).toBeNull();
+    });
+
+    // Settings -> Providers shows Cached local telemetry and Sign in button + diagnostics.
+    fireEvent.click(screen.getByRole("button", { name: "Settings…" }));
+    fireEvent.click(await screen.findByRole("tab", { name: "Providers" }));
     await waitFor(() => {
       expect(screen.getByText("Cached local telemetry")).toBeTruthy();
       expect(screen.getByRole("button", { name: "Sign in to Google Ultra" })).toBeTruthy();
+      expect(screen.getByText("CLI paths & diagnostics")).toBeTruthy();
     });
-    expect(screen.queryByText("Live via local CLI")).toBeNull();
-  });
-
-  test("keeps Connect shortcut visible when only degraded providers exist", () => {
-    const degradedOnlySnapshot = {
-      ...bridge.PREVIEW_SNAPSHOT,
-      active_count: 0,
-      degraded_count: 1,
-      bottleneck: null,
-      providers: bridge.PREVIEW_SNAPSHOT.providers.map((p) =>
-        p.id === "grok_ultra"
-          ? {
-              ...p,
-              source_health: "parse_error" as const,
-              state: { status: "degraded" as const, reason: "Session expired" },
-            }
-          : {
-              ...p,
-              source_health: "missing" as const,
-              detected_path: null,
-              state: { status: "unconfigured" as const, hint: "Not configured" },
-            },
-      ),
-    };
-    const onOpenSetup = vi.fn();
-
-    render(() => (
-      <PopoverView
-        snapshot={degradedOnlySnapshot}
-        setupStatus={bridge.PREVIEW_SETUP_STATUS}
-        onOpenInspector={() => {}}
-        onOpenSetup={onOpenSetup}
-      />
-    ));
-
-    const connectBtn = screen.getByRole("button", { name: "Connect" });
-    fireEvent.click(connectBtn);
-    expect(onOpenSetup).toHaveBeenCalledTimes(1);
   });
 
   test("keeps refresh spinner active across overlapping requests and backend probing", async () => {
@@ -1126,32 +816,28 @@ describe("App progressive disclosure", () => {
     });
 
     render(() => <App />);
-    await screen.findByRole("button", { name: "Inspector" });
     const refreshBtn = await screen.findByRole("button", { name: "Refresh quota telemetry" });
-    const spinner = () => refreshBtn.querySelector("span");
+    const spinner = () => refreshBtn.querySelector("svg");
     await waitFor(() => {
-      expect(spinner()?.className).not.toContain("animate-spin");
+      expect(spinner()?.getAttribute("class") ?? "").not.toContain("animate-spin");
     });
 
-    // Start slow forced refresh, then trigger fast focus refresh that settles early.
     fireEvent.click(refreshBtn);
-    expect(spinner()?.className).toContain("animate-spin");
+    expect(spinner()?.getAttribute("class") ?? "").toContain("animate-spin");
     fireEvent.focus(window);
     await Promise.resolve();
     await Promise.resolve();
-    expect(spinner()?.className).toContain("animate-spin");
+    expect(spinner()?.getAttribute("class") ?? "").toContain("animate-spin");
 
-    // Spinner stops only after the slow forced refresh completes.
     resolveManual(bridge.PREVIEW_SNAPSHOT);
     await waitFor(() => {
-      expect(spinner()?.className).not.toContain("animate-spin");
+      expect(spinner()?.getAttribute("class") ?? "").not.toContain("animate-spin");
     });
 
-    // Backend live probe event keeps spinner synced independently of active IPC calls.
     pushProbing?.({ probing: true, seq: 1 });
-    expect(spinner()?.className).toContain("animate-spin");
+    expect(spinner()?.getAttribute("class") ?? "").toContain("animate-spin");
     pushProbing?.({ probing: false, seq: 2 });
-    expect(spinner()?.className).not.toContain("animate-spin");
+    expect(spinner()?.getAttribute("class") ?? "").not.toContain("animate-spin");
   });
 
   test("ignores stale is_probe_in_flight responses after a newer probe-state event", async () => {
@@ -1172,20 +858,19 @@ describe("App progressive disclosure", () => {
 
     render(() => <App />);
     const refreshBtn = await screen.findByRole("button", { name: "Refresh quota telemetry" });
-    const spinner = () => refreshBtn.querySelector("span");
+    const spinner = () => refreshBtn.querySelector("svg");
 
     await waitFor(() => {
       expect(pushProbing).toBeDefined();
     });
 
-    // Finish event (seq=2) lands before the in-flight query resolves with stale seq=1.
     pushProbing?.({ probing: false, seq: 2 });
-    expect(spinner()?.className).not.toContain("animate-spin");
+    expect(spinner()?.getAttribute("class") ?? "").not.toContain("animate-spin");
 
     resolveInitialProbe({ probing: true, seq: 1 });
     await Promise.resolve();
     await Promise.resolve();
-    expect(spinner()?.className).not.toContain("animate-spin");
+    expect(spinner()?.getAttribute("class") ?? "").not.toContain("animate-spin");
   });
 
   test("registers snapshot listener before initial fetch and keeps same-second live push over seed reply", async () => {
@@ -1224,7 +909,6 @@ describe("App progressive disclosure", () => {
       expect(eventsOrder).toEqual(["subscribe", "fetch"]);
     });
 
-    // Live probe finishes and emits in the same second before initial fetch resolves.
     pushSnapshot?.(bridge.PREVIEW_SNAPSHOT);
     expect(await screen.findByText("Claude Pro")).toBeTruthy();
 
@@ -1236,7 +920,7 @@ describe("App progressive disclosure", () => {
     expect(screen.queryByText("Get started")).toBeNull();
   });
 
-  test("syncs data-theme and data-vibrancy from fetchUiAppearance and live pace://ui-appearance events", async () => {
+  test("syncs data-theme, data-vibrancy, data-palette, data-material, and data-scheme monotonically", async () => {
     const eventsOrder: string[] = [];
     let pushAppearance: ((appearance: bridge.UiAppearance) => void) | undefined;
     let resolveInitial!: (appearance: bridge.UiAppearance) => void;
@@ -1262,318 +946,131 @@ describe("App progressive disclosure", () => {
       expect(pushAppearance).toBeDefined();
     });
 
-    // Live revision 2 arrives before delayed initial fetch (revision 1) resolves -> revision 2 wins.
-    pushAppearance?.({
-      host_platform: "macos",
-      effective_theme: "macos",
-      vibrancy: true,
-      tray_title_supported: true,
-      menu_bar_display: "icon_only",
-      theme_override: "auto",
-      tray_focus: "auto",
-      revision: 2,
-    });
+    // Revision 2 wins over delayed initial revision 1.
+    pushAppearance?.(
+      makeAppearance({
+        host_platform: "macos",
+        effective_theme: "macos",
+        vibrancy: true,
+        palette: "stone",
+        color_scheme: "dark",
+        surface_material: "glass",
+        revision: 2,
+      }),
+    );
     await waitFor(() => {
       expect(document.documentElement.dataset.theme).toBe("macos");
       expect(document.documentElement.dataset.vibrancy).toBe("true");
+      expect(document.documentElement.dataset.palette).toBe("stone");
+      expect(document.documentElement.dataset.scheme).toBe("dark");
+      expect(document.documentElement.dataset.material).toBe("glass");
     });
 
-    resolveInitial({
-      host_platform: "linux",
-      effective_theme: "linux",
-      vibrancy: false,
-      tray_title_supported: true,
-      menu_bar_display: "icon_full",
-      theme_override: "linux",
-      tray_focus: "auto",
-      revision: 1,
-    });
+    resolveInitial(
+      makeAppearance({
+        host_platform: "linux",
+        effective_theme: "linux",
+        vibrancy: false,
+        palette: "slate",
+        revision: 1,
+      }),
+    );
     await Promise.resolve();
     await Promise.resolve();
     expect(document.documentElement.dataset.theme).toBe("macos");
-    expect(document.documentElement.dataset.vibrancy).toBe("true");
+    expect(document.documentElement.dataset.palette).toBe("stone");
 
-    pushAppearance?.({
-      host_platform: "windows",
-      effective_theme: "windows",
-      vibrancy: false,
-      tray_title_supported: false,
-      menu_bar_display: "icon_percent",
-      theme_override: "windows",
-      tray_focus: "overall",
-      revision: 3,
-    });
+    pushAppearance?.(
+      makeAppearance({
+        host_platform: "macos",
+        effective_theme: "macos",
+        vibrancy: false,
+        surface_material: "classic",
+        density: "compact",
+        revision: 3,
+      }),
+    );
     await waitFor(() => {
-      expect(document.documentElement.dataset.theme).toBe("windows");
       expect(document.documentElement.dataset.vibrancy).toBe("false");
-    });
-
-    pushAppearance?.({
-      host_platform: "linux",
-      effective_theme: "linux",
-      vibrancy: false,
-      tray_title_supported: true,
-      menu_bar_display: "icon_full",
-      theme_override: "linux",
-      tray_focus: "chat_gpt_plus",
-      revision: 4,
-    });
-    await waitFor(() => {
-      expect(document.documentElement.dataset.theme).toBe("linux");
-      expect(document.documentElement.dataset.vibrancy).toBe("false");
+      expect(document.documentElement.dataset.material).toBe("classic");
+      expect(document.documentElement.dataset.density).toBe("compact");
     });
   });
 
-  test("hides Menu bar display when tray_title_supported is false on Windows hosts", async () => {
-    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(bridge.PREVIEW_SNAPSHOT);
-    vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue(bridge.PREVIEW_SETUP_STATUS);
-    vi.spyOn(bridge, "fetchUiAppearance").mockResolvedValue({
-      host_platform: "windows",
-      effective_theme: "windows",
-      vibrancy: false,
-      tray_title_supported: false,
-      menu_bar_display: "icon_only",
-      theme_override: "auto",
-      tray_focus: "auto",
-      revision: 1,
+  test("hides Menu bar display and forces icon-only preview when tray_title_supported is false on Windows hosts", async () => {
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue({
+      ...bridge.PREVIEW_SNAPSHOT,
+      degraded_count: 1,
+      providers: bridge.PREVIEW_SNAPSHOT.providers.filter((p) => p.id !== "chat_gpt_plus"),
     });
+    vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue(bridge.PREVIEW_SETUP_STATUS);
+    vi.spyOn(bridge, "fetchUiAppearance").mockResolvedValue(
+      makeAppearance({
+        host_platform: "windows",
+        effective_theme: "windows",
+        vibrancy: false,
+        tray_title_supported: false,
+        menu_bar_display: "icon_full",
+        tray_focus: "chat_gpt_plus",
+        revision: 1,
+      }),
+    );
     vi.spyOn(bridge, "subscribeUiAppearance").mockResolvedValue(() => {});
 
+    window.history.replaceState({}, "", "/?window=settings&tab=menubar");
     render(() => <App />);
-    fireEvent.click(await screen.findByRole("button", { name: "Inspector" }));
-    fireEvent.click(await screen.findByRole("tab", { name: "Settings" }));
-    await waitFor(() => {
-      expect(screen.getByRole("radiogroup", { name: "OS appearance theme" })).toBeTruthy();
-    });
+    const focusGroup = await screen.findByRole("radiogroup", { name: "Tray icon focus" });
     expect(screen.queryByRole("radiogroup", { name: "Menu bar display" })).toBeNull();
+    // Preview stays icon-only when tray titles are unsupported, and absent pinned provider uses canonical short_code.
+    expect(screen.getByText("(icon only)")).toBeTruthy();
+    expect(within(focusGroup).getByRole("radio", { name: "Codex" })).toBeTruthy();
+
+    // Switching back to Auto with degraded_count > 0 renders solid crimson alert badge matching tray_icon.rs.
+    vi.spyOn(bridge, "updateUiPreferences").mockResolvedValueOnce(
+      makeAppearance({
+        host_platform: "windows",
+        effective_theme: "windows",
+        vibrancy: false,
+        tray_title_supported: false,
+        menu_bar_display: "icon_full",
+        tray_focus: "auto",
+        revision: 2,
+      }),
+    );
+    fireEvent.click(within(focusGroup).getByRole("radio", { name: "Auto" }));
+    await waitFor(() => {
+      const badge = screen.getByTestId("tray-alert-badge");
+      expect(badge.getAttribute("data-badge")).toBe("solid");
+      expect(badge.style.background).toBe("var(--crit-fill)");
+    });
   });
 
-  test("updates Menu bar display, Appearance theme, keyboard radiogroups, and Launch at login switch from Inspector", async () => {
-    const setupBase = {
-      ...bridge.PREVIEW_SETUP_STATUS,
-      launch_at_login_supported: true,
-      launch_at_login: false,
-    };
-    let currentAppearance: bridge.UiAppearance = {
-      host_platform: "macos",
-      effective_theme: "macos",
-      vibrancy: true,
-      tray_title_supported: true,
-      menu_bar_display: "icon_only",
-      theme_override: "auto",
-      tray_focus: "auto",
-      revision: 1,
-    };
-
+  test("updates Slate/Stone, Glass/Classic, Motion effects, Menu bar focus, Search, Updates live region, and About dialog in Settings", async () => {
+    let currentAppearance = makeAppearance({ revision: 1 });
     vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(bridge.PREVIEW_SNAPSHOT);
-    vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue(setupBase);
+    vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue(bridge.PREVIEW_SETUP_STATUS);
     vi.spyOn(bridge, "fetchUiAppearance").mockImplementation(async () => ({
       ...currentAppearance,
     }));
     vi.spyOn(bridge, "subscribeUiAppearance").mockResolvedValue(() => {});
-    const menuSpy = vi.spyOn(bridge, "setMenuBarDisplay").mockImplementation(async (display) => {
-      currentAppearance = {
-        ...currentAppearance,
-        menu_bar_display: display,
-        revision: currentAppearance.revision + 1,
-      };
-      return { ...currentAppearance };
-    });
-    const themeSpy = vi.spyOn(bridge, "setPlatformTheme").mockImplementation(async (theme) => {
-      const effective = theme === "auto" ? currentAppearance.host_platform : theme;
-      currentAppearance = {
-        ...currentAppearance,
-        theme_override: theme,
-        effective_theme: effective,
-        vibrancy: effective === currentAppearance.host_platform,
-        revision: currentAppearance.revision + 1,
-      };
-      return { ...currentAppearance };
-    });
-    const focusSpy = vi.spyOn(bridge, "setTrayFocus").mockImplementation(async (focus) => {
-      currentAppearance = {
-        ...currentAppearance,
-        tray_focus: focus,
-        revision: currentAppearance.revision + 1,
-      };
-      return { ...currentAppearance };
-    });
-    const autostartSpy = vi.spyOn(bridge, "setLaunchAtLogin").mockResolvedValue({
-      ok: true,
-      message: "Launch at login enabled",
-      status: {
-        ...setupBase,
-        launch_at_login: true,
-      },
-    });
-
-    render(() => <App />);
-    await waitFor(() => {
-      expect(document.documentElement.dataset.theme).toBe("macos");
-      expect(document.documentElement.dataset.vibrancy).toBe("true");
-    });
-
-    fireEvent.click(await screen.findByRole("button", { name: "Inspector" }));
-    fireEvent.click(await screen.findByRole("tab", { name: "Settings" }));
-    expect(screen.getByRole("radiogroup", { name: "Menu bar display" })).toBeTruthy();
-    expect(screen.getByRole("radiogroup", { name: "OS appearance theme" })).toBeTruthy();
-
-    const iconRadio = screen.getByRole("radio", { name: "Icon" });
-    const pctRadio = screen.getByRole("radio", { name: "%" });
-    const fullRadio = screen.getByRole("radio", { name: "Full" });
-    expect(iconRadio.getAttribute("aria-checked")).toBe("true");
-    expect(iconRadio.getAttribute("tabindex")).toBe("0");
-    expect(pctRadio.getAttribute("tabindex")).toBe("-1");
-
-    // Rapid consecutive ArrowRight presses advance deterministically from DOM focus before async IPC resolves.
-    iconRadio.focus();
-    fireEvent.keyDown(iconRadio, { key: "ArrowRight" });
-    expect(document.activeElement).toBe(pctRadio);
-    fireEvent.keyDown(pctRadio, { key: "ArrowRight" });
-    expect(document.activeElement).toBe(fullRadio);
-    await waitFor(() => {
-      expect(menuSpy).toHaveBeenNthCalledWith(1, "icon_percent");
-      expect(menuSpy).toHaveBeenNthCalledWith(2, "icon_full");
-      expect(fullRadio.getAttribute("aria-checked")).toBe("true");
-      expect(fullRadio.getAttribute("tabindex")).toBe("0");
-      expect(iconRadio.getAttribute("tabindex")).toBe("-1");
-    });
-
-    fireEvent.keyDown(fullRadio, { key: "ArrowLeft" });
-    expect(document.activeElement).toBe(pctRadio);
-    await waitFor(() => {
-      expect(menuSpy).toHaveBeenLastCalledWith("icon_percent");
-      expect(pctRadio.getAttribute("aria-checked")).toBe("true");
-    });
-
-    fireEvent.keyDown(pctRadio, { key: "Home" });
-    expect(document.activeElement).toBe(iconRadio);
-    await waitFor(() => {
-      expect(menuSpy).toHaveBeenLastCalledWith("icon_only");
-      expect(iconRadio.getAttribute("aria-checked")).toBe("true");
-    });
-
-    fireEvent.keyDown(iconRadio, { key: "End" });
-    expect(document.activeElement).toBe(fullRadio);
-    await waitFor(() => {
-      expect(menuSpy).toHaveBeenLastCalledWith("icon_full");
-      expect(fullRadio.getAttribute("aria-checked")).toBe("true");
-    });
-
-    const themeGroup = screen.getByRole("radiogroup", { name: "OS appearance theme" });
-    const focusGroup = screen.getByRole("radiogroup", { name: "Tray icon focus" });
-    const autoRadio = within(themeGroup).getByRole("radio", { name: "Auto" });
-    const linuxRadio = within(themeGroup).getByRole("radio", { name: "Linux" });
-    const macRadio = within(themeGroup).getByRole("radio", { name: "macOS" });
-    const winRadio = within(themeGroup).getByRole("radio", { name: "Win" });
-    expect(autoRadio.getAttribute("aria-checked")).toBe("true");
-    expect(autoRadio.getAttribute("tabindex")).toBe("0");
-
-    const focusAuto = within(focusGroup).getByRole("radio", { name: "Auto" });
-    const focusAll = within(focusGroup).getByRole("radio", { name: "All" });
-    const focusCodex = within(focusGroup).getByRole("radio", { name: "Codex" });
-    const focusGrok = within(focusGroup).getByRole("radio", { name: "Grok" });
-    expect(focusAuto.getAttribute("aria-checked")).toBe("true");
-    expect(focusAuto.getAttribute("tabindex")).toBe("0");
-
-    fireEvent.click(focusCodex);
-    await waitFor(() => {
-      expect(focusSpy).toHaveBeenCalledWith("chat_gpt_plus");
-      expect(focusCodex.getAttribute("aria-checked")).toBe("true");
-      expect(focusCodex.getAttribute("tabindex")).toBe("0");
-    });
-
-    focusAuto.focus();
-    fireEvent.keyDown(focusAuto, { key: "ArrowRight" });
-    expect(document.activeElement).toBe(focusAll);
-    fireEvent.keyDown(focusAll, { key: "End" });
-    expect(document.activeElement).toBe(focusGrok);
-    fireEvent.keyDown(focusGrok, { key: "Home" });
-    expect(document.activeElement).toBe(focusAuto);
-    await waitFor(() => {
-      expect(focusSpy).toHaveBeenCalledWith("overall");
-      expect(focusSpy).toHaveBeenCalledWith("grok_ultra");
-      expect(focusSpy).toHaveBeenLastCalledWith("auto");
-      expect(focusAuto.getAttribute("aria-checked")).toBe("true");
-    });
-
-    fireEvent.click(winRadio);
-    await waitFor(() => {
-      expect(themeSpy).toHaveBeenCalledWith("windows");
-      expect(winRadio.getAttribute("aria-checked")).toBe("true");
-      expect(document.documentElement.dataset.theme).toBe("windows");
-      expect(document.documentElement.dataset.vibrancy).toBe("false");
-    });
-
-    winRadio.focus();
-    fireEvent.keyDown(winRadio, { key: "ArrowRight" });
-    expect(document.activeElement).toBe(linuxRadio);
-    await waitFor(() => {
-      expect(themeSpy).toHaveBeenCalledWith("linux");
-      expect(linuxRadio.getAttribute("aria-checked")).toBe("true");
-      expect(document.documentElement.dataset.theme).toBe("linux");
-    });
-
-    fireEvent.keyDown(linuxRadio, { key: "Home" });
-    expect(document.activeElement).toBe(autoRadio);
-    await waitFor(() => {
-      expect(themeSpy).toHaveBeenCalledWith("auto");
-      expect(autoRadio.getAttribute("aria-checked")).toBe("true");
-      expect(document.documentElement.dataset.theme).toBe("macos");
-      expect(document.documentElement.dataset.vibrancy).toBe("true");
-    });
-
-    fireEvent.click(macRadio);
-    await waitFor(() => {
-      expect(themeSpy).toHaveBeenCalledWith("macos");
-      expect(macRadio.getAttribute("aria-checked")).toBe("true");
-      expect(document.documentElement.dataset.theme).toBe("macos");
-      expect(document.documentElement.dataset.vibrancy).toBe("true");
-    });
-
-    const autostartSwitch = screen.getByRole("switch", { name: "Launch at login" });
-    expect(autostartSwitch.getAttribute("aria-checked")).toBe("false");
-    fireEvent.click(autostartSwitch);
-    await waitFor(() => {
-      expect(autostartSpy).toHaveBeenCalledWith(true);
-      expect(
-        screen.getByRole("switch", { name: "Launch at login" }).getAttribute("aria-checked"),
-      ).toBe("true");
-    });
-  });
-
-  test("supports Details/Settings tabs, Cmd+, shortcut, unified web sign-in, and Check now updates", async () => {
-    const proliteSnapshot = {
-      ...bridge.PREVIEW_SNAPSHOT,
-      providers: bridge.PREVIEW_SNAPSHOT.providers.map((p) =>
-        p.id === "chat_gpt_plus" && p.state.status === "active"
-          ? {
-              ...p,
-              state: {
-                ...p.state,
-                plan_label: "ChatGPT Pro Lite",
-              },
-            }
-          : p,
-      ),
-    };
-    const conflictSetup: bridge.SetupStatus = {
-      ...bridge.PREVIEW_SETUP_STATUS,
-      claude_hook: { kind: "conflict", existing_command: "~/.claude/statusline.py" },
-    };
-
-    const fetchSpy = vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(proliteSnapshot);
-    vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue(conflictSetup);
-    const connectWebSpy = vi.spyOn(bridge, "connectWebProvider").mockResolvedValue({
-      ok: true,
-      message: "Opened Grok Ultra sign-in window",
-      status: {
-        ...conflictSetup,
-        web_connectors: conflictSetup.web_connectors.map((c) =>
-          c.provider === "grok_ultra" ? { ...c, state: { kind: "signing_in" as const } } : c,
-        ),
-      },
-    });
+    const updatePrefSpy = vi
+      .spyOn(bridge, "updateUiPreferences")
+      .mockImplementation(async (patch) => {
+        const nextOverride = patch.theme_override ?? currentAppearance.theme_override;
+        const nextEffective =
+          nextOverride === "auto" ? currentAppearance.host_platform : nextOverride;
+        const nextMaterial = patch.surface_material ?? currentAppearance.surface_material;
+        currentAppearance = {
+          ...currentAppearance,
+          ...patch,
+          theme_override: nextOverride,
+          effective_theme: nextEffective,
+          surface_material: nextMaterial,
+          vibrancy: nextEffective === currentAppearance.host_platform && nextMaterial === "glass",
+          revision: currentAppearance.revision + 1,
+        };
+        return { ...currentAppearance };
+      });
     let resolveUpdateCheck!: (msg: string) => void;
     const checkUpdatesSpy = vi.spyOn(bridge, "checkForUpdatesNow").mockImplementation(
       () =>
@@ -1582,58 +1079,478 @@ describe("App progressive disclosure", () => {
         }),
     );
 
+    window.history.replaceState({}, "", "/?window=settings&tab=appearance");
     render(() => <App />);
+
     await waitFor(() => {
-      expect(screen.getByText("ChatGPT Pro Lite")).toBeTruthy();
+      expect(screen.getByRole("heading", { name: "Appearance", level: 1 })).toBeTruthy();
     });
 
-    // Cmd+R triggers forced refresh cleanly.
-    const callsBeforeMetaR = fetchSpy.mock.calls.length;
-    fireEvent.keyDown(window, { key: "r", metaKey: true });
+    // Switch Palette to Stone and Material to Classic.
+    const paletteGroup = screen.getByRole("radiogroup", { name: "Palette" });
+    fireEvent.click(within(paletteGroup).getByRole("radio", { name: "Stone" }));
+    const materialGroup = screen.getByRole("radiogroup", { name: "Surface material" });
+    fireEvent.click(within(materialGroup).getByRole("radio", { name: "Classic" }));
     await waitFor(() => {
-      expect(fetchSpy.mock.calls.length).toBe(callsBeforeMetaR + 1);
-      expect(fetchSpy).toHaveBeenLastCalledWith(true);
+      expect(updatePrefSpy).toHaveBeenCalledWith({ palette: "stone" });
+      expect(updatePrefSpy).toHaveBeenCalledWith({ surface_material: "classic" });
+      expect(document.documentElement.dataset.palette).toBe("stone");
+      expect(document.documentElement.dataset.material).toBe("classic");
+      expect(document.documentElement.dataset.vibrancy).toBe("false");
     });
 
-    // Cmd+, jumps directly to Inspector Settings tab without any Claude hook clutter.
-    fireEvent.keyDown(window, { key: ",", metaKey: true });
+    // Motion & Shaders tab switches between Wake / Ripple / Warp and updates effect description.
+    fireEvent.click(screen.getByRole("tab", { name: "Motion & Shaders" }));
     await waitFor(() => {
-      expect(screen.getByRole("tab", { name: "Settings" }).getAttribute("aria-selected")).toBe(
-        "true",
-      );
-      expect(screen.getByRole("button", { name: "Sign in to Grok Ultra" })).toBeTruthy();
+      expect(screen.getByRole("heading", { name: "Motion & Shaders", level: 1 })).toBeTruthy();
     });
-    expect(screen.queryByText(/Claude Code hook/i)).toBeNull();
-    expect(screen.queryByText(/Existing hook:/i)).toBeNull();
-
-    // Web account sign-in works directly from the unified Providers list.
-    fireEvent.click(screen.getByRole("button", { name: "Sign in to Grok Ultra" }));
+    const effectGroup = screen.getByRole("radiogroup", { name: "Cursor trail effect" });
+    fireEvent.click(within(effectGroup).getByRole("radio", { name: "Ripple" }));
     await waitFor(() => {
-      expect(connectWebSpy).toHaveBeenCalledWith("grok_ultra");
+      expect(updatePrefSpy).toHaveBeenCalledWith({ cursor_effect: "ripple" });
+      expect(screen.getByText(/Crisp concentric sonar rings/i)).toBeTruthy();
     });
 
-    // Manual update check keeps a persistent ARIA live region mounted even across tab switches.
+    // Menu Bar tab shows only connected providers in Allowance focus, mirrors Rust formatting,
+    // and preserves keyboard focus across consecutive arrow presses.
+    fireEvent.click(screen.getByRole("tab", { name: "Menu Bar" }));
+    const focusGroup = await screen.findByRole("radiogroup", { name: "Tray icon focus" });
+    expect(within(focusGroup).getByRole("radio", { name: "Claude" })).toBeTruthy();
+    expect(within(focusGroup).queryByRole("radio", { name: "Grok" })).toBeNull();
+    const focusAuto = within(focusGroup).getByRole("radio", { name: "Auto" });
+    const focusAll = within(focusGroup).getByRole("radio", { name: "All" });
+    const focusClaude = within(focusGroup).getByRole("radio", { name: "Claude" });
+    focusAuto.focus();
+    fireEvent.keyDown(focusAuto, { key: "ArrowRight" });
+    await waitFor(() => {
+      expect(updatePrefSpy).toHaveBeenCalledWith({ tray_focus: "overall" });
+      expect(document.activeElement).toBe(focusAll);
+    });
+    fireEvent.keyDown(focusAll, { key: "ArrowRight" });
+    await waitFor(() => {
+      expect(updatePrefSpy).toHaveBeenCalledWith({ tray_focus: "claude_pro" });
+      expect(document.activeElement).toBe(focusClaude);
+    });
+
+    const menuGroup = screen.getByRole("radiogroup", { name: "Menu bar display" });
+    const iconRadio = within(menuGroup).getByRole("radio", { name: "Icon" });
+    iconRadio.focus();
+    fireEvent.keyDown(iconRadio, { key: "ArrowRight" });
+    await waitFor(() => {
+      expect(updatePrefSpy).toHaveBeenCalledWith({ menu_bar_display: "icon_percent" });
+    });
+    fireEvent.click(within(menuGroup).getByRole("radio", { name: "Full" }));
+    await waitFor(() => {
+      expect(screen.getByText("Claude 72% · 3h00m !")).toBeTruthy();
+      expect(screen.getByTestId("tray-alert-badge").getAttribute("data-badge")).toBe("hollow");
+    });
+
+    // Leaving Motion after scrubbing an earlier bucket with motion off resets readout back to Latest.
+    fireEvent.click(screen.getByRole("tab", { name: "Motion & Shaders" }));
+    const speedGroup = screen.getByRole("radiogroup", { name: "Transition style" });
+    fireEvent.click(within(speedGroup).getByRole("radio", { name: "Off" }));
+    const demoSlider = await screen.findByRole("slider", { name: "Motion preview trace" });
+    fireEvent.input(demoSlider, { target: { value: "2" } });
+    await waitFor(() => {
+      expect(screen.getByText("Bucket 3/12 · 16% of peak")).toBeTruthy();
+    });
+    fireEvent.click(screen.getByRole("tab", { name: "Appearance" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Motion & Shaders" }));
+    await waitFor(() => {
+      expect(screen.getByText("Latest · 72% of peak")).toBeTruthy();
+    });
+
+    // Search filters sidebar categories by keyword ("warp" -> Motion & Shaders).
+    const searchInput = screen.getByRole("searchbox", { name: "Search Settings" });
+    fireEvent.input(searchInput, { target: { value: "warp" } });
+    await waitFor(() => {
+      expect(screen.getByRole("tab", { name: "Motion & Shaders" })).toBeTruthy();
+      expect(screen.queryByRole("tab", { name: "General" })).toBeNull();
+    });
+    fireEvent.input(searchInput, { target: { value: "" } });
+
+    // General tab update check updates persistent mounted live region across category switch.
+    fireEvent.click(screen.getByRole("tab", { name: "General" }));
     const updateLiveRegion = screen.getByRole("status", { name: "Update check status" });
-    expect(updateLiveRegion.textContent).toBe("");
-    fireEvent.click(screen.getByRole("button", { name: "Check now" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Check Now" }));
     expect(checkUpdatesSpy).toHaveBeenCalledTimes(1);
 
-    // ArrowLeft switches tablist from Settings back to Details while check is still pending.
-    const settingsTab = screen.getByRole("tab", { name: "Settings" });
-    settingsTab.focus();
-    fireEvent.keyDown(settingsTab, { key: "ArrowLeft" });
-    await waitFor(() => {
-      expect(screen.getByRole("tab", { name: "Details" }).getAttribute("aria-selected")).toBe(
-        "true",
-      );
-      expect(screen.getByRole("heading", { name: "ChatGPT Pro Lite", level: 2 })).toBeTruthy();
-    });
-
-    // Resolving the check while on Details updates the same persistent mounted live region!
-    resolveUpdateCheck("Up to date (v1.3.4)");
+    fireEvent.click(screen.getByRole("tab", { name: "Appearance" }));
+    resolveUpdateCheck("Up to date (v1.3.6)");
     await waitFor(() => {
       expect(updateLiveRegion.isConnected).toBe(true);
-      expect(updateLiveRegion.textContent).toBe("Up to date (v1.3.4)");
+      expect(updateLiveRegion.textContent).toBe("Up to date (v1.3.6)");
     });
+
+    // About dialog opens, Escape does not close native Settings while modal is open,
+    // and missing clipboard reports unavailable honestly.
+    const closeSettingsSpy = vi.spyOn(bridge, "closeSettingsWindow").mockResolvedValue();
+    fireEvent.click(screen.getByRole("button", { name: "About" }));
+    await waitFor(() => {
+      expect(screen.getByText("Local AI quota pacing instrument")).toBeTruthy();
+      expect(screen.getByRole("button", { name: "Copy Version Info" })).toBeTruthy();
+    });
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(closeSettingsSpy).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Copy Version Info" }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Copy unavailable" })).toBeTruthy();
+    });
+  });
+
+  test("opens native Settings window via IPC in Tauri runtime on Settings click and Cmd+,", async () => {
+    vi.spyOn(bridge, "isTauriRuntime").mockReturnValue(true);
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(bridge.PREVIEW_SNAPSHOT);
+    vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue(bridge.PREVIEW_SETUP_STATUS);
+    vi.spyOn(bridge, "fetchUiAppearance").mockResolvedValue(makeAppearance());
+    vi.spyOn(bridge, "subscribeSnapshotUpdates").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribeUpdateNotice").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribeUpdateInstallState").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribeSetupUpdated").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribeUiAppearance").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribeProbeState").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribePopoverAutoHeight").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribePopoverManualResize").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "fetchUpdateNotice").mockResolvedValue(null);
+    vi.spyOn(bridge, "fetchUpdateInstallState").mockResolvedValue({
+      installing: false,
+      message: null,
+    });
+    vi.spyOn(bridge, "fetchProbeInFlight").mockResolvedValue({ probing: false, seq: 0 });
+    vi.spyOn(bridge, "resizePopoverWindow").mockResolvedValue(null);
+    const openSettingsSpy = vi
+      .spyOn(bridge, "openSettingsWindow")
+      .mockRejectedValueOnce(new Error("window creation failed"))
+      .mockResolvedValue();
+
+    render(() => <App />);
+    await waitFor(() => {
+      expect(screen.getByText("Claude Pro")).toBeTruthy();
+    });
+
+    // Settings open error displays its own retryable banner that survives telemetry refresh.
+    fireEvent.click(screen.getByRole("button", { name: "Settings…" }));
+    await waitFor(() => {
+      expect(screen.getByText("Settings error: window creation failed")).toBeTruthy();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Refresh quota telemetry" }));
+    await waitFor(() => {
+      expect(screen.getByText("Settings error: window creation failed")).toBeTruthy();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => {
+      expect(openSettingsSpy).toHaveBeenCalledTimes(2);
+      expect(openSettingsSpy).toHaveBeenNthCalledWith(2, "appearance");
+      expect(screen.queryByText("Settings error: window creation failed")).toBeNull();
+    });
+
+    fireEvent.keyDown(window, { key: ",", metaKey: true });
+    expect(openSettingsSpy).toHaveBeenCalledTimes(3);
+  });
+
+  test("dedicated settings window shows retryable error on initial fetch failure, clears preference errors on retry, and matches tray pill 99%/5% thresholds", async () => {
+    const thresholdSnapshot: typeof bridge.PREVIEW_SNAPSHOT = {
+      ...bridge.PREVIEW_SNAPSHOT,
+      active_count: 1,
+      degraded_count: 0,
+      bottleneck: {
+        provider_id: "claude_pro",
+        provider_short: "Claude",
+        pool_label: null,
+        window_kind: "rolling_5h",
+        used_percent: 99,
+        resets_in_secs: 3600,
+        pace: { kind: "burning_hot", overrun_ratio: 2.0, projected_exhaustion_secs: 600 },
+      },
+      providers: [
+        {
+          id: "claude_pro",
+          display_name: "Claude Pro",
+          short_code: "Claude",
+          source_health: "live_local",
+          detected_path: "~/.claude",
+          state: {
+            status: "active",
+            plan_label: "Claude Pro",
+            windows: [
+              {
+                kind: "rolling_5h",
+                pool_label: null,
+                used: 0.99,
+                elapsed: 0.5,
+                window_secs: 18_000,
+                resets_in_secs: 3600,
+                pace: { kind: "burning_hot", overrun_ratio: 2.0, projected_exhaustion_secs: 600 },
+                observed_at_unix_secs: 1_765_000_000,
+                cost_usd: null,
+                budget_usd: null,
+              },
+              {
+                kind: "weekly_7d",
+                pool_label: null,
+                used: 0.05,
+                elapsed: 0.1,
+                window_secs: 604_800,
+                resets_in_secs: 540_000,
+                pace: { kind: "on_pace", headroom: 0.05 },
+                observed_at_unix_secs: 1_765_000_000,
+                cost_usd: null,
+                budget_usd: null,
+              },
+            ],
+            sparkline: [],
+            top_attribution: null,
+          },
+        },
+      ],
+    };
+    const fetchSpy = vi
+      .spyOn(bridge, "fetchDashboardSnapshot")
+      .mockRejectedValueOnce(new Error("probe offline"))
+      .mockResolvedValue(thresholdSnapshot);
+    vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue(bridge.PREVIEW_SETUP_STATUS);
+    vi.spyOn(bridge, "fetchUiAppearance").mockResolvedValue(makeAppearance({ revision: 1 }));
+    vi.spyOn(bridge, "updateUiPreferences")
+      .mockRejectedValueOnce(new Error("disk full"))
+      .mockResolvedValueOnce(makeAppearance({ palette: "stone", revision: 2 }));
+
+    window.history.replaceState({}, "", "/?window=settings&tab=appearance");
+    render(() => <App />);
+
+    await waitFor(() => {
+      expect(screen.getByText("Refresh error: probe offline")).toBeTruthy();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => {
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+      expect(screen.getByRole("heading", { name: "Appearance", level: 1 })).toBeTruthy();
+    });
+
+    // Preference error banner is visible on Appearance, then clears when a retry succeeds.
+    const stoneRadio = within(screen.getByRole("radiogroup", { name: "Palette" })).getByRole(
+      "radio",
+      { name: "Stone" },
+    );
+    fireEvent.click(stoneRadio);
+    await waitFor(() => {
+      expect(screen.getByRole("alert", { name: "Preference save error" }).textContent).toContain(
+        "disk full",
+      );
+    });
+    fireEvent.click(stoneRadio);
+    await waitFor(() => {
+      expect(screen.queryByRole("alert", { name: "Preference save error" })).toBeNull();
+    });
+
+    // Menu Bar preview suppresses fill at 99% used (0.01 remaining) and fills 100% at 5% used (0.95 remaining).
+    fireEvent.click(screen.getByRole("tab", { name: "Menu Bar" }));
+    await waitFor(() => {
+      expect(screen.getByText("Live menu bar preview")).toBeTruthy();
+    });
+    const previewPills = document.querySelectorAll<HTMLElement>(".pace-menubar-preview i");
+    expect(previewPills[0]?.style.width).toBe("0%");
+    expect(previewPills[1]?.style.width).toBe("100%");
+
+    // Preference errors live independently of setup status: a preference failure never overwrites
+    // a setup-action status message, AND clearing an existing setup banner on background refresh
+    // while a preference save is in flight still surfaces the subsequent preference save failure.
+    vi.spyOn(bridge, "setLaunchAtLogin").mockResolvedValueOnce({
+      ok: true,
+      message: "Launch at login enabled",
+      status: { ...bridge.PREVIEW_SETUP_STATUS, launch_at_login: true },
+    });
+    fireEvent.click(screen.getByRole("tab", { name: "General" }));
+    fireEvent.click(await screen.findByRole("switch", { name: "Launch at login" }));
+    await waitFor(() => {
+      expect(screen.getByRole("status", { name: "Setup status" }).textContent).toBe(
+        "Launch at login enabled",
+      );
+    });
+
+    let rejectInFlightPref!: (err: Error) => void;
+    vi.spyOn(bridge, "updateUiPreferences").mockImplementationOnce(
+      () =>
+        new Promise((_, reject) => {
+          rejectInFlightPref = reject;
+        }),
+    );
+    vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValueOnce({
+      ...bridge.PREVIEW_SETUP_STATUS,
+      web_connectors: bridge.PREVIEW_SETUP_STATUS.web_connectors.map((c, idx) =>
+        idx === 0 ? { ...c, syncing: true } : c,
+      ),
+    });
+    fireEvent.click(screen.getByRole("tab", { name: "Appearance" }));
+    fireEvent.click(
+      within(screen.getByRole("radiogroup", { name: "Palette" })).getByRole("radio", {
+        name: "Slate",
+      }),
+    );
+    // Focus refresh clears the non-empty "Launch at login enabled" setup banner while pref save is in flight.
+    window.dispatchEvent(new Event("focus"));
+    await waitFor(() => {
+      expect(screen.queryByRole("status", { name: "Setup status" })).toBeNull();
+    });
+    rejectInFlightPref(new Error("in-flight save error"));
+    await waitFor(() => {
+      expect(screen.getByRole("alert", { name: "Preference save error" }).textContent).toContain(
+        "in-flight save error",
+      );
+    });
+
+    // Delayed focus-triggered refreshSetup(true) AND background connector state transitions
+    // must not wipe an active preference error.
+    let resolveDelayedSetup!: (status: bridge.SetupStatus) => void;
+    vi.spyOn(bridge, "fetchSetupStatus").mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveDelayedSetup = resolve;
+        }),
+    );
+    window.dispatchEvent(new Event("focus"));
+    resolveDelayedSetup({
+      ...bridge.PREVIEW_SETUP_STATUS,
+      web_connectors: bridge.PREVIEW_SETUP_STATUS.web_connectors.map((c, idx) =>
+        idx === 0 ? { ...c, syncing: false } : c,
+      ),
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(screen.getByRole("alert", { name: "Preference save error" }).textContent).toContain(
+      "in-flight save error",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss preference error" }));
+    expect(screen.queryByRole("alert", { name: "Preference save error" })).toBeNull();
+
+    // Rapidly saving two different preferences must NOT let the second key's success
+    // suppress an error from the earlier unrelated in-flight key.
+    let rejectPalette!: (err: Error) => void;
+    vi.spyOn(bridge, "updateUiPreferences")
+      .mockImplementationOnce(
+        () =>
+          new Promise((_, reject) => {
+            rejectPalette = reject;
+          }),
+      )
+      .mockResolvedValueOnce(makeAppearance({ density: "compact", revision: 3 }));
+    fireEvent.click(
+      within(screen.getByRole("radiogroup", { name: "Palette" })).getByRole("radio", {
+        name: "Stone",
+      }),
+    );
+    fireEvent.click(
+      within(screen.getByRole("radiogroup", { name: "Row density" })).getByRole("radio", {
+        name: "Compact",
+      }),
+    );
+    await waitFor(() => {
+      expect(document.documentElement.dataset.density).toBe("compact");
+    });
+    rejectPalette(new Error("palette save failed"));
+    await waitFor(() => {
+      expect(screen.getByRole("alert", { name: "Preference save error" }).textContent).toContain(
+        "palette save failed",
+      );
+    });
+  });
+
+  test("delayed takePendingSettingsTab does not overwrite user tab, and live same-tab push clears no-match search", async () => {
+    let resolvePendingTab!: (tab: bridge.SettingsTab | null) => void;
+    let pushSettingsTab: ((tab: bridge.SettingsTab) => void) | undefined;
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(bridge.PREVIEW_SNAPSHOT);
+    vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue(bridge.PREVIEW_SETUP_STATUS);
+    vi.spyOn(bridge, "fetchUiAppearance").mockResolvedValue(makeAppearance({ revision: 1 }));
+    vi.spyOn(bridge, "subscribeSettingsTab").mockImplementation(async (handler) => {
+      pushSettingsTab = handler;
+      return () => {};
+    });
+    vi.spyOn(bridge, "takePendingSettingsTab").mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolvePendingTab = resolve;
+        }),
+    );
+
+    window.history.replaceState({}, "", "/?window=settings&tab=appearance");
+    render(() => <App />);
+    await waitFor(() => {
+      expect(screen.getByRole("heading", { name: "Appearance", level: 1 })).toBeTruthy();
+      expect(pushSettingsTab).toBeDefined();
+    });
+
+    fireEvent.click(screen.getByRole("tab", { name: "General" }));
+    await waitFor(() => {
+      expect(screen.getByRole("heading", { name: "General", level: 1 })).toBeTruthy();
+    });
+    resolvePendingTab("appearance");
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(screen.getByRole("heading", { name: "General", level: 1 })).toBeTruthy();
+
+    // External navigation to the already-active tab clears a no-match search hiding that tab.
+    const search = screen.getByRole("searchbox", { name: "Search Settings" }) as HTMLInputElement;
+    fireEvent.input(search, { target: { value: "zzzz-no-match" } });
+    await waitFor(() => {
+      expect(screen.queryByRole("tab", { name: "General" })).toBeNull();
+    });
+    pushSettingsTab?.("general");
+    await waitFor(() => {
+      expect(search.value).toBe("");
+      expect(screen.getByRole("tab", { name: "General" })).toBeTruthy();
+    });
+  });
+
+  test("macOS bottom resize handle bypasses no-op native drag and flushes quick pointerUp before next rAF", async () => {
+    vi.spyOn(bridge, "isTauriRuntime").mockReturnValue(true);
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(bridge.PREVIEW_SNAPSHOT);
+    vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue(bridge.PREVIEW_SETUP_STATUS);
+    vi.spyOn(bridge, "fetchUiAppearance").mockResolvedValue(
+      makeAppearance({ host_platform: "macos", effective_theme: "macos", revision: 1 }),
+    );
+    vi.spyOn(bridge, "subscribeSnapshotUpdates").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribeUpdateNotice").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribeUpdateInstallState").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribeSetupUpdated").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribeUiAppearance").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribeProbeState").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribePopoverAutoHeight").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribePopoverManualResize").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "fetchUpdateNotice").mockResolvedValue(null);
+    vi.spyOn(bridge, "fetchUpdateInstallState").mockResolvedValue({
+      installing: false,
+      message: null,
+    });
+    vi.spyOn(bridge, "fetchProbeInFlight").mockResolvedValue({ probing: false, seq: 0 });
+    vi.spyOn(bridge, "resizePopoverWindow").mockResolvedValue(null);
+    const nativeResizeSpy = vi.spyOn(bridge, "startPopoverBottomResize").mockResolvedValue(true);
+    const manualResizeSpy = vi.spyOn(bridge, "manualResizePopoverWindow").mockResolvedValue(500);
+
+    Object.defineProperty(window, "innerHeight", { value: 420, configurable: true });
+    render(() => <App />);
+    await waitFor(() => {
+      expect(screen.getByText("Claude Pro")).toBeTruthy();
+      expect(document.documentElement.dataset.theme).toBe("macos");
+    });
+
+    const handle = document.querySelector<HTMLElement>(".pace-resize-handle");
+    expect(handle).not.toBeNull();
+    // Quick drag released synchronously before the queued animation frame still flushes final height.
+    fireEvent.pointerDown(handle as HTMLElement, { button: 0, pointerId: 1, screenY: 400 });
+    fireEvent.pointerMove(window, { pointerId: 1, screenY: 460 });
+    fireEvent.pointerUp(window, { pointerId: 1, screenY: 480 });
+    expect(manualResizeSpy).toHaveBeenCalledTimes(1);
+    expect(manualResizeSpy).toHaveBeenCalledWith(500);
+    expect(nativeResizeSpy).not.toHaveBeenCalled();
+
+    // Dragging down, letting rAF flush, then releasing back at the starting screenY restores start height.
+    manualResizeSpy.mockClear();
+    fireEvent.pointerDown(handle as HTMLElement, { button: 0, pointerId: 2, screenY: 400 });
+    fireEvent.pointerMove(window, { pointerId: 2, screenY: 460 });
+    await waitFor(() => {
+      expect(manualResizeSpy).toHaveBeenCalledWith(480);
+    });
+    fireEvent.pointerUp(window, { pointerId: 2, screenY: 400 });
+    expect(manualResizeSpy).toHaveBeenCalledTimes(2);
+    expect(manualResizeSpy).toHaveBeenLastCalledWith(420);
   });
 });
