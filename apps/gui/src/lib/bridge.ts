@@ -586,7 +586,7 @@ export function detectBrowserPlatform(): EffectivePlatformTheme {
 export function defaultPreviewUiAppearance(): UiAppearance {
   const host = detectBrowserPlatform();
   return {
-    app_version: "1.3.6",
+    app_version: "1.4.0",
     host_platform: host,
     effective_theme: host,
     vibrancy: false,
