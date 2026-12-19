@@ -954,7 +954,7 @@ pub fn probe_with_cache(
                 && (cli_err.is_none()
                     || has_live_rollout_window(&parsed.rate_limits, now_secs)) =>
         {
-            if let Some(snapshot) = build_codex_snapshot(
+            if let Some(mut snapshot) = build_codex_snapshot(
                 &parsed.rate_limits,
                 parsed.top_project.as_deref(),
                 parsed.top_model.as_deref(),
@@ -962,6 +962,9 @@ pub fn probe_with_cache(
                 parsed.observed_at,
                 now_secs,
             ) {
+                if !has_live_rollout_window(&parsed.rate_limits, now_secs) {
+                    snapshot.source_health = SourceHealth::SnapshotCache;
+                }
                 return snapshot;
             }
         }

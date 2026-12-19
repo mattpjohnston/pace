@@ -133,6 +133,23 @@ pub trait CommandRunner: Send + Sync {
         timeout_ms: u64,
     ) -> Result<CommandOutput, CommandError>;
 
+    /// Executes `program` with `args`, writes `stdin_payload` then closes stdin (EOF),
+    /// and waits for process exit under a strict `timeout_ms` deadline.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CommandError`] if the binary is absent, fails to spawn, fails I/O, or times out.
+    fn run_with_stdin(
+        &self,
+        program: &str,
+        args: &[&str],
+        stdin_payload: &str,
+        timeout_ms: u64,
+    ) -> Result<CommandOutput, CommandError> {
+        let _ = (args, stdin_payload, timeout_ms);
+        Err(CommandError::NotFound(program.to_owned()))
+    }
+
     /// Executes `program` with `args`, writes `stdin_payload` while keeping stdin open, and stops
     /// as soon as an output line satisfies `stop_predicate` or `timeout_ms` expires.
     ///

@@ -225,6 +225,13 @@ export const PREVIEW_SETUP_STATUS: SetupStatus = {
       state: { kind: "disconnected" },
     },
     {
+      provider: "open_code_go",
+      display_name: "OpenCode Go",
+      site_label: "opencode.ai",
+      syncing: false,
+      state: { kind: "disconnected" },
+    },
+    {
       provider: "grok_ultra",
       display_name: "Grok Ultra",
       site_label: "grok.com",
@@ -235,13 +242,6 @@ export const PREVIEW_SETUP_STATUS: SetupStatus = {
       provider: "google_ultra",
       display_name: "Google Ultra",
       site_label: "gemini.google.com",
-      syncing: false,
-      state: { kind: "disconnected" },
-    },
-    {
-      provider: "open_code_go",
-      display_name: "OpenCode Go",
-      site_label: "opencode.ai",
       syncing: false,
       state: { kind: "disconnected" },
     },
@@ -311,13 +311,6 @@ export async function setLaunchAtLogin(enabled: boolean): Promise<SetupActionRes
   throw new Error("Launch at login requires the pace desktop runtime");
 }
 
-export async function connectClaudeCode(force = false, chain = false): Promise<SetupActionResult> {
-  if (isTauriRuntime()) {
-    return invoke<SetupActionResult>("connect_claude_code", { force, chain });
-  }
-  throw new Error("Claude Code setup requires the pace desktop runtime");
-}
-
 export async function installMacosCli(): Promise<SetupActionResult> {
   if (isTauriRuntime()) {
     return invoke<SetupActionResult>("install_macos_cli");
@@ -359,10 +352,38 @@ export async function hidePopoverWindow(): Promise<void> {
   }
 }
 
-export async function resizePopoverWindow(height: number): Promise<void> {
+export async function resizePopoverWindow(height: number): Promise<number | null> {
   if (isTauriRuntime()) {
-    await invoke("resize_popover", { height });
+    const applied = await invoke<number | null>("resize_popover", { height });
+    return typeof applied === "number" && Number.isFinite(applied) ? applied : null;
   }
+  return null;
+}
+
+export async function subscribePopoverAutoHeight(
+  onHeight: (height: number) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  return listen<number>("pace://popover-auto-height", (event) => {
+    if (typeof event.payload === "number" && Number.isFinite(event.payload)) {
+      onHeight(event.payload);
+    }
+  });
+}
+
+export async function subscribePopoverManualResize(
+  onHeight: (height: number) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  return listen<number>("pace://popover-manual-resize", (event) => {
+    if (typeof event.payload === "number" && Number.isFinite(event.payload)) {
+      onHeight(event.payload);
+    }
+  });
 }
 
 export interface ProbeStateSnapshot {

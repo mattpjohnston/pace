@@ -113,11 +113,11 @@ jobs:
             ext: ""
           - os: macos-latest
             target: aarch64-apple-darwin
-            bundles: dmg
+            bundles: app,dmg
             ext: ""
           - os: macos-latest
             target: x86_64-apple-darwin
-            bundles: dmg
+            bundles: app,dmg
             ext: ""
           - os: windows-latest
             target: x86_64-pc-windows-msvc
@@ -275,6 +275,10 @@ jobs:
             fi
           fi
           cargo tauri build --target "${{ matrix.target }}" --config tauri.release.conf.json --bundles "${{ matrix.bundles }}"
+          if [[ "${RUNNER_OS:-}" == "macOS" ]]; then
+            PLIST="target/${{ matrix.target }}/release/bundle/macos/pace.app/Contents/Info.plist"
+            test "$(plutil -extract LSUIElement raw "$PLIST")" = true
+          fi
 
       - name: Collect release installers
         shell: bash

@@ -17,11 +17,9 @@ mod web_connectors;
 use pace_core::{DashboardSnapshot, FileSystem as _, PaceStatus, ProviderId, ProviderState};
 use pace_providers::RealFileSystem;
 use pace_providers::setup::{
-    ClaudeHookInstallMode, ClaudeHookInstallResult, ClaudeHookStatus, SetupActionResult,
-    SetupStatus, bundled_cli_sibling, configure_claude_statusline_with_mode,
-    detect_claude_installed, find_pace_in_path, inspect_bundled_cli_status,
-    inspect_claude_statusline_at, install_bundled_cli_symlink_in_dirs, is_standard_shell_bin_dir,
-    macos_cli_candidate_dirs, resolve_claude_statusline_command,
+    ClaudeHookStatus, SetupActionResult, SetupStatus, bundled_cli_sibling, detect_claude_installed,
+    find_pace_in_path, inspect_bundled_cli_status, inspect_claude_statusline_at,
+    install_bundled_cli_symlink_in_dirs, is_standard_shell_bin_dir, macos_cli_candidate_dirs,
 };
 use pace_providers::update::{
     InAppUpdaterPolicyInput, InstallChannel, REPO_RELEASES_URL, UPDATE_CHECK_TTL_SECS,
@@ -32,7 +30,7 @@ use pace_providers::update::{
 };
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -42,6 +40,7 @@ use tauri::{
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 };
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt as _};
+#[cfg(not(target_os = "macos"))]
 use tauri_plugin_positioner::{Position, WindowExt};
 use tauri_plugin_updater::UpdaterExt;
 
@@ -50,7 +49,7 @@ const POLL_INTERVAL: Duration = Duration::from_secs(30);
 const UPDATE_INITIAL_DELAY: Duration = Duration::from_secs(60);
 const UPDATE_POLL_INTERVAL: Duration = Duration::from_secs(300);
 const SNAPSHOT_FRESH_COALESCE: Duration = Duration::from_secs(5);
-const COLD_START_WAIT_TIMEOUT: Duration = Duration::from_secs(20);
+const COLD_START_WAIT_TIMEOUT: Duration = Duration::from_secs(25);
 const UPDATER_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 const UPDATER_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 const MACOS_SIGNED_UPDATER_ENABLED: bool = false;
@@ -275,10 +274,67 @@ impl UpdateState {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct MacosScreenGeometry {
+    display_id: u32,
+    frame_x: f64,
+    frame_y: f64,
+    frame_w: f64,
+    frame_h: f64,
+    visible_x: f64,
+    visible_y: f64,
+    visible_w: f64,
+    visible_h: f64,
+    scale: f64,
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct MacosPinnedAnchor {
+    display_id: u32,
+    tray_offset_from_right: f64,
+    tray_top_inset: f64,
+    tray_height: f64,
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum MacosPresentation {
+    #[default]
+    Closed,
+    Centered,
+    Anchored(MacosPinnedAnchor),
+}
+
+struct ProgrammaticResizeGuard<'a> {
+    debounce: &'a TrayDebounce,
+}
+
+impl Drop for ProgrammaticResizeGuard<'_> {
+    fn drop(&mut self) {
+        self.debounce
+            .programmatic_resize_depth
+            .fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 struct TrayDebounce {
     last_blur: Mutex<Option<Instant>>,
     tray_anchor_seen: AtomicBool,
+    popover_pinned: AtomicBool,
+    #[cfg(any(target_os = "macos", test))]
+    hover_macos_anchor: Mutex<Option<MacosPinnedAnchor>>,
+    #[cfg(any(target_os = "macos", test))]
+    pending_click_macos_anchor: Mutex<Option<MacosPinnedAnchor>>,
+    #[cfg(any(target_os = "macos", test))]
+    macos_presentation: Mutex<MacosPresentation>,
+    #[cfg(any(target_os = "macos", test))]
+    last_positioned_macos_screens: Mutex<Option<Vec<MacosScreenGeometry>>>,
     last_requested_height: Mutex<f64>,
+    programmatic_resize_depth: AtomicUsize,
+    pending_programmatic_heights: Mutex<Vec<f64>>,
+    last_observed_height: Mutex<Option<f64>>,
 }
 
 impl TrayDebounce {
@@ -286,8 +342,82 @@ impl TrayDebounce {
         Self {
             last_blur: Mutex::new(None),
             tray_anchor_seen: AtomicBool::new(false),
+            popover_pinned: AtomicBool::new(false),
+            #[cfg(any(target_os = "macos", test))]
+            hover_macos_anchor: Mutex::new(None),
+            #[cfg(any(target_os = "macos", test))]
+            pending_click_macos_anchor: Mutex::new(None),
+            #[cfg(any(target_os = "macos", test))]
+            macos_presentation: Mutex::new(MacosPresentation::Closed),
+            #[cfg(any(target_os = "macos", test))]
+            last_positioned_macos_screens: Mutex::new(None),
             last_requested_height: Mutex::new(460.0),
+            programmatic_resize_depth: AtomicUsize::new(0),
+            pending_programmatic_heights: Mutex::new(Vec::new()),
+            last_observed_height: Mutex::new(None),
         }
+    }
+
+    fn begin_programmatic_resize(
+        &self,
+        expected_height: Option<f64>,
+    ) -> ProgrammaticResizeGuard<'_> {
+        if let Some(height) = expected_height
+            && height.is_finite()
+            && height > 0.0
+            && let Ok(mut pending) = self.pending_programmatic_heights.lock()
+        {
+            // Keep pending targets pairwise distinct (latest occurrence wins) so coalesced
+            // repeated heights like [420, 520, 420] -> 420 retire all obsolete entries cleanly.
+            pending.retain(|h| (*h - height).abs() > 2.0);
+            pending.push(height);
+            if pending.len() > 8 {
+                let excess = pending.len() - 8;
+                pending.drain(0..excess);
+            }
+        }
+        self.programmatic_resize_depth
+            .fetch_add(1, Ordering::AcqRel);
+        ProgrammaticResizeGuard { debounce: self }
+    }
+
+    /// Classifies a native `WindowEvent::Resized` event. Returns `true` ONLY for genuine
+    /// user/manual resizes; consumes matching programmatic targets (sync or delayed async)
+    /// and ignores duplicate notifications reporting the already-settled height.
+    fn classify_window_resize(&self, logical_height: f64, in_live_resize: bool) -> bool {
+        let prev_observed = self.last_observed_height.lock().ok().and_then(|mut guard| {
+            let prev = *guard;
+            *guard = Some(logical_height);
+            prev
+        });
+        if in_live_resize {
+            if let Ok(mut pending) = self.pending_programmatic_heights.lock() {
+                pending.clear();
+            }
+            return true;
+        }
+        let in_programmatic = self.programmatic_resize_depth.load(Ordering::Acquire) > 0;
+        if let Ok(mut pending) = self.pending_programmatic_heights.lock() {
+            if let Some(idx) = pending
+                .iter()
+                .rposition(|h| (*h - logical_height).abs() <= 2.0)
+            {
+                pending.drain(0..=idx);
+                return false;
+            }
+            if in_programmatic {
+                return false;
+            }
+            if prev_observed.is_some_and(|prev| (prev - logical_height).abs() <= 1.0) {
+                return false;
+            }
+            pending.clear();
+        } else if in_programmatic
+            || prev_observed.is_some_and(|prev| (prev - logical_height).abs() <= 1.0)
+        {
+            return false;
+        }
+        true
     }
 
     fn set_requested_height(&self, height: f64) {
@@ -323,8 +453,92 @@ impl TrayDebounce {
         self.tray_anchor_seen.store(true, Ordering::Release);
     }
 
+    #[cfg(any(not(target_os = "macos"), test))]
     fn has_tray_anchor(&self) -> bool {
         self.tray_anchor_seen.load(Ordering::Acquire)
+    }
+
+    #[cfg(any(not(target_os = "macos"), test))]
+    fn is_popover_pinned(&self) -> bool {
+        self.popover_pinned.load(Ordering::Acquire)
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn record_macos_click_anchor(&self, anchor: MacosPinnedAnchor) {
+        self.mark_tray_anchor();
+        if let Ok(mut guard) = self.pending_click_macos_anchor.lock() {
+            *guard = Some(anchor);
+        }
+        if let Ok(mut guard) = self.hover_macos_anchor.lock() {
+            *guard = Some(anchor);
+        }
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn record_macos_hover_anchor(&self, anchor: MacosPinnedAnchor) {
+        self.mark_tray_anchor();
+        if let Ok(mut guard) = self.hover_macos_anchor.lock() {
+            *guard = Some(anchor);
+        }
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn discard_pending_click(&self) {
+        if let Ok(mut guard) = self.pending_click_macos_anchor.lock() {
+            *guard = None;
+        }
+    }
+
+    fn begin_presentation(&self) {
+        self.popover_pinned.store(true, Ordering::Release);
+        #[cfg(any(target_os = "macos", test))]
+        {
+            let chosen = self
+                .pending_click_macos_anchor
+                .lock()
+                .ok()
+                .and_then(|mut g| g.take())
+                .or_else(|| self.hover_macos_anchor.lock().ok().and_then(|g| *g));
+            if let Ok(mut pres) = self.macos_presentation.lock() {
+                *pres = chosen.map_or(MacosPresentation::Centered, MacosPresentation::Anchored);
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn macos_presentation(&self) -> MacosPresentation {
+        self.macos_presentation
+            .lock()
+            .map_or(MacosPresentation::Closed, |guard| *guard)
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn record_positioned_macos_screens(&self, screens: Vec<MacosScreenGeometry>) {
+        if let Ok(mut guard) = self.last_positioned_macos_screens.lock() {
+            *guard = Some(screens);
+        }
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn macos_screens_changed_since_position(&self, fresh: &[MacosScreenGeometry]) -> bool {
+        self.last_positioned_macos_screens
+            .lock()
+            .ok()
+            .is_none_or(|guard| guard.as_deref() != Some(fresh))
+    }
+
+    fn clear_active_presentation(&self) {
+        self.popover_pinned.store(false, Ordering::Release);
+        #[cfg(any(target_os = "macos", test))]
+        {
+            self.discard_pending_click();
+            if let Ok(mut pres) = self.macos_presentation.lock() {
+                *pres = MacosPresentation::Closed;
+            }
+            if let Ok(mut guard) = self.last_positioned_macos_screens.lock() {
+                *guard = None;
+            }
+        }
     }
 }
 
@@ -895,15 +1109,24 @@ fn is_probe_in_flight(app: tauri::AppHandle) -> ProbeStateSnapshot {
     app.state::<ProbeCoordinator>().probe_state()
 }
 
+const POPOVER_WIDTH: f64 = 376.0;
+const POPOVER_MIN_LOGICAL_HEIGHT: f64 = 220.0;
+const POPOVER_MAX_LOGICAL_HEIGHT: f64 = 860.0;
+
+const fn popover_height_bounds_for_work_area(work_area_logical_height: Option<f64>) -> (f64, f64) {
+    let max_height = match work_area_logical_height {
+        Some(avail) if avail.is_finite() => (avail - 32.0).clamp(120.0, POPOVER_MAX_LOGICAL_HEIGHT),
+        _ => POPOVER_MAX_LOGICAL_HEIGHT,
+    };
+    let min_height = POPOVER_MIN_LOGICAL_HEIGHT.min(max_height);
+    (min_height, max_height)
+}
+
 const fn clamp_popover_height_for_work_area(
     height: f64,
     work_area_logical_height: Option<f64>,
 ) -> f64 {
-    let max_height = match work_area_logical_height {
-        Some(avail) if avail.is_finite() => (avail - 32.0).clamp(120.0, 520.0),
-        _ => 520.0,
-    };
-    let min_height = 220.0_f64.min(max_height);
+    let (min_height, max_height) = popover_height_bounds_for_work_area(work_area_logical_height);
     if height.is_finite() {
         height.clamp(min_height, max_height)
     } else {
@@ -911,6 +1134,26 @@ const fn clamp_popover_height_for_work_area(
     }
 }
 
+fn apply_popover_height_bounds(win: &tauri::WebviewWindow, min_height: f64, max_height: f64) {
+    let _ = win.set_min_size(Some(tauri::Size::Logical(tauri::LogicalSize::new(
+        POPOVER_WIDTH,
+        min_height,
+    ))));
+    let _ = win.set_max_size(Some(tauri::Size::Logical(tauri::LogicalSize::new(
+        POPOVER_WIDTH,
+        max_height,
+    ))));
+}
+
+fn apply_popover_size_constraints(
+    win: &tauri::WebviewWindow,
+    work_area_logical_height: Option<f64>,
+) {
+    let (min_height, max_height) = popover_height_bounds_for_work_area(work_area_logical_height);
+    apply_popover_height_bounds(win, min_height, max_height);
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
 fn clamp_rect_to_work_area(
     pos: (i32, i32),
     size: (u32, u32),
@@ -929,11 +1172,442 @@ fn clamp_rect_to_work_area(
     )
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn select_macos_screen_by_point(
+    screens: &[MacosScreenGeometry],
+    point: (f64, f64),
+) -> Option<MacosScreenGeometry> {
+    if screens.is_empty() {
+        return None;
+    }
+    if let Some(&screen) = screens.iter().find(|s| {
+        point.0 >= s.frame_x
+            && point.0 < s.frame_x + s.frame_w
+            && point.1 >= s.frame_y
+            && point.1 < s.frame_y + s.frame_h
+    }) {
+        return Some(screen);
+    }
+    if let Some(&screen) = screens.iter().find(|s| {
+        point.0 >= s.frame_x
+            && point.0 <= s.frame_x + s.frame_w
+            && point.1 >= s.frame_y
+            && point.1 <= s.frame_y + s.frame_h
+    }) {
+        return Some(screen);
+    }
+    screens
+        .iter()
+        .copied()
+        .min_by(|a, b| {
+            let dist = |s: &MacosScreenGeometry| {
+                let cx = point.0.clamp(s.frame_x, s.frame_x + s.frame_w);
+                let cy = point.1.clamp(s.frame_y, s.frame_y + s.frame_h);
+                (point.0 - cx).hypot(point.1 - cy)
+            };
+            dist(a).total_cmp(&dist(b))
+        })
+        .or_else(|| screens.first().copied())
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, Debug)]
+struct MacosCandidateScore {
+    implausible_bar_h: u8,
+    reveal_top_err: f64,
+    bar_h_err: f64,
+    top_err: f64,
+    live_dist: f64,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl MacosCandidateScore {
+    fn cmp_rank(self, other: Self) -> std::cmp::Ordering {
+        self.implausible_bar_h
+            .cmp(&other.implausible_bar_h)
+            .then_with(|| self.reveal_top_err.total_cmp(&other.reveal_top_err))
+            .then_with(|| self.bar_h_err.total_cmp(&other.bar_h_err))
+            .then_with(|| self.top_err.total_cmp(&other.top_err))
+            .then_with(|| self.live_dist.total_cmp(&other.live_dist))
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn score_macos_screen_candidate(
+    screen: MacosScreenGeometry,
+    primary_height: f64,
+    phys_pos: (f64, f64),
+    phys_size: (f64, f64),
+    event_cursor_phys: (f64, f64),
+    live_mouse_point: Option<(f64, f64)>,
+) -> Option<(MacosCandidateScore, MacosPinnedAnchor)> {
+    let scale = if screen.scale.is_finite() && screen.scale > 0.0 {
+        screen.scale
+    } else {
+        1.0
+    };
+    let tray_x = phys_pos.0 / scale;
+    let tray_w = phys_size.0 / scale;
+    let tray_h = phys_size.1 / scale;
+    if !tray_x.is_finite()
+        || !tray_w.is_finite()
+        || !tray_h.is_finite()
+        || tray_w <= 0.0
+        || tray_h <= 0.0
+    {
+        return None;
+    }
+    let tray_center_x = tray_x + tray_w / 2.0;
+    let tray_top_y = primary_height - (phys_pos.1 / scale);
+    let tray_bottom_y = tray_top_y - tray_h;
+    let screen_top = screen.frame_y + screen.frame_h;
+    let visible_top = screen.visible_y + screen.visible_h;
+    if !tray_top_y.is_finite()
+        || !tray_bottom_y.is_finite()
+        || tray_center_x < screen.frame_x - 4.0
+        || tray_center_x > screen.frame_x + screen.frame_w + 4.0
+        || tray_bottom_y < screen.frame_y
+        || tray_bottom_y > screen_top + 4.0
+        || tray_top_y < visible_top - 4.0
+        || tray_top_y > screen_top + tray_h + 4.0
+    {
+        return None;
+    }
+
+    let cursor_x = event_cursor_phys.0 / scale;
+    let cursor_y = primary_height - (event_cursor_phys.1 / scale);
+    let live_dist =
+        live_mouse_point.map_or(0.0, |live| (cursor_x - live.0).hypot(cursor_y - live.1));
+    let expected_bar_h = (screen_top - visible_top).max(24.0);
+    // Treat a partially revealed fullscreen menu bar sliding down from above screen_top
+    // ([screen_top, screen_top + tray_h]) as zero top-edge error so bar height decides mixed-DPI ties.
+    let reveal_top_err = if tray_top_y >= screen_top && tray_top_y <= screen_top + tray_h {
+        0.0
+    } else if tray_top_y < screen_top {
+        screen_top - tray_top_y
+    } else {
+        tray_top_y - (screen_top + tray_h)
+    };
+    let score = MacosCandidateScore {
+        implausible_bar_h: u8::from(!(18.0..=56.0).contains(&tray_h)),
+        reveal_top_err,
+        bar_h_err: (tray_h - expected_bar_h).abs(),
+        top_err: (tray_top_y - screen_top).abs(),
+        live_dist,
+    };
+    let anchor = MacosPinnedAnchor {
+        display_id: screen.display_id,
+        tray_offset_from_right: (screen.frame_x + screen.frame_w) - tray_center_x,
+        // Reserve full menu bar height from screen_top even if clicked mid-reveal animation.
+        tray_top_inset: (screen_top - tray_bottom_y).max(tray_h),
+        tray_height: tray_h,
+    };
+    Some((score, anchor))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn resolve_macos_tray_anchor(
+    screens: &[MacosScreenGeometry],
+    primary_height: f64,
+    phys_pos: (f64, f64),
+    phys_size: (f64, f64),
+    event_cursor_phys: (f64, f64),
+    live_mouse_point: Option<(f64, f64)>,
+) -> Option<MacosPinnedAnchor> {
+    let best = screens
+        .iter()
+        .filter_map(|&screen| {
+            score_macos_screen_candidate(
+                screen,
+                primary_height,
+                phys_pos,
+                phys_size,
+                event_cursor_phys,
+                live_mouse_point,
+            )
+        })
+        .min_by(|(a, _), (b, _)| a.cmp_rank(*b));
+    if let Some((_, anchor)) = best {
+        return Some(anchor);
+    }
+
+    let fallback_point = live_mouse_point?;
+    let screen = select_macos_screen_by_point(screens, fallback_point)?;
+    let screen_top = screen.frame_y + screen.frame_h;
+    let visible_top = screen.visible_y + screen.visible_h;
+    let bar_h = (screen_top - visible_top).max(24.0);
+    Some(MacosPinnedAnchor {
+        display_id: screen.display_id,
+        tray_offset_from_right: (screen.frame_x + screen.frame_w) - fallback_point.0,
+        tray_top_inset: bar_h,
+        tray_height: bar_h,
+    })
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn compute_macos_centered_frame(
+    screen: MacosScreenGeometry,
+    width: f64,
+    requested_height: f64,
+) -> (f64, f64, f64, f64) {
+    let height = clamp_popover_height_for_work_area(requested_height, Some(screen.visible_h));
+    let origin_x = screen.visible_x + (screen.visible_w - width).max(0.0) / 2.0;
+    let origin_y = screen.visible_y + (screen.visible_h - height).max(0.0) / 2.0;
+    (origin_x, origin_y, width, height)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn compute_macos_anchored_frame(
+    screen: MacosScreenGeometry,
+    anchor: MacosPinnedAnchor,
+    width: f64,
+    requested_height: f64,
+) -> (f64, f64, f64, f64) {
+    let screen_top = screen.frame_y + screen.frame_h;
+    let visible_top = screen.visible_y + screen.visible_h;
+    let bar_height = if anchor.tray_height.is_finite() && anchor.tray_height > 0.0 {
+        anchor.tray_height
+    } else {
+        0.0
+    };
+    let top_inset = if anchor.tray_top_inset.is_finite() && anchor.tray_top_inset > 0.0 {
+        anchor.tray_top_inset.max(bar_height)
+    } else {
+        bar_height
+    };
+    let max_top = visible_top
+        .min(screen_top - top_inset)
+        .clamp(screen.visible_y, screen_top);
+    let avail_height = (max_top - screen.visible_y).max(0.0);
+    let height = clamp_popover_height_for_work_area(requested_height, Some(avail_height));
+    let origin_y = (max_top - height).max(screen.visible_y);
+    let tray_center_x = (screen.frame_x + screen.frame_w) - anchor.tray_offset_from_right;
+    let min_x = screen.visible_x;
+    let max_x = (screen.visible_x + screen.visible_w - width).max(min_x);
+    let origin_x = (tray_center_x - width / 2.0).clamp(min_x, max_x);
+    (origin_x, origin_y, width, height)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn resolve_macos_presentation_frame(
+    presentation: MacosPresentation,
+    fresh_screens: &[MacosScreenGeometry],
+    main_display_id: Option<u32>,
+    width: f64,
+    requested_height: f64,
+) -> Option<(f64, f64, f64, f64)> {
+    let fallback_screen = || {
+        main_display_id
+            .and_then(|id| fresh_screens.iter().find(|s| s.display_id == id).copied())
+            .or_else(|| fresh_screens.first().copied())
+    };
+    match presentation {
+        MacosPresentation::Closed => None,
+        MacosPresentation::Centered => {
+            let screen = fallback_screen()?;
+            Some(compute_macos_centered_frame(
+                screen,
+                width,
+                requested_height,
+            ))
+        }
+        MacosPresentation::Anchored(anchor) => {
+            if let Some(&screen) = fresh_screens
+                .iter()
+                .find(|s| s.display_id == anchor.display_id)
+            {
+                Some(compute_macos_anchored_frame(
+                    screen,
+                    anchor,
+                    width,
+                    requested_height,
+                ))
+            } else {
+                // Anchored display was disconnected; recenter on a live screen rather than stale coords.
+                let screen = fallback_screen()?;
+                Some(compute_macos_centered_frame(
+                    screen,
+                    width,
+                    requested_height,
+                ))
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_screen_display_id(screen: &objc2_app_kit::NSScreen) -> u32 {
+    use objc2_foundation::{NSNumber, NSString};
+
+    let key = NSString::from_str("NSScreenNumber");
+    screen
+        .deviceDescription()
+        .objectForKey(&key)
+        .and_then(|val| val.downcast::<NSNumber>().ok())
+        .map_or(0, |num| num.unsignedIntValue())
+}
+
+#[cfg(target_os = "macos")]
+fn macos_screens_snapshot() -> (Vec<MacosScreenGeometry>, f64, Option<u32>) {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::NSScreen;
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return (Vec::new(), 0.0, None);
+    };
+    let screens: Vec<MacosScreenGeometry> = NSScreen::screens(mtm)
+        .iter()
+        .map(|screen| {
+            let frame = screen.frame();
+            let visible = screen.visibleFrame();
+            MacosScreenGeometry {
+                display_id: macos_screen_display_id(&screen),
+                frame_x: frame.origin.x,
+                frame_y: frame.origin.y,
+                frame_w: frame.size.width,
+                frame_h: frame.size.height,
+                visible_x: visible.origin.x,
+                visible_y: visible.origin.y,
+                visible_w: visible.size.width,
+                visible_h: visible.size.height,
+                scale: screen.backingScaleFactor(),
+            }
+        })
+        .collect();
+    let primary_height = screens.first().map_or(0.0, |s| s.frame_h);
+    let main_id = NSScreen::mainScreen(mtm).map(|s| macos_screen_display_id(&s));
+    (screens, primary_height, main_id)
+}
+
+#[cfg(target_os = "macos")]
+fn capture_macos_tray_anchor(
+    rect: tauri::Rect,
+    event_position: tauri::PhysicalPosition<f64>,
+) -> Option<MacosPinnedAnchor> {
+    use objc2_app_kit::NSEvent;
+
+    let (screens, primary_height, _) = macos_screens_snapshot();
+    let mouse = NSEvent::mouseLocation();
+    let pos: tauri::PhysicalPosition<f64> = rect.position.to_physical(1.0);
+    let size: tauri::PhysicalSize<f64> = rect.size.to_physical(1.0);
+    resolve_macos_tray_anchor(
+        &screens,
+        primary_height,
+        (pos.x, pos.y),
+        (size.width, size.height),
+        (event_position.x, event_position.y),
+        Some((mouse.x, mouse.y)),
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_macos_presentation_screen(
+    presentation: MacosPresentation,
+    fresh_screens: &[MacosScreenGeometry],
+    main_display_id: Option<u32>,
+) -> Option<MacosScreenGeometry> {
+    let fallback_screen = || {
+        main_display_id
+            .and_then(|id| fresh_screens.iter().find(|s| s.display_id == id).copied())
+            .or_else(|| fresh_screens.first().copied())
+    };
+    match presentation {
+        MacosPresentation::Closed => None,
+        MacosPresentation::Centered => fallback_screen(),
+        MacosPresentation::Anchored(anchor) => fresh_screens
+            .iter()
+            .find(|s| s.display_id == anchor.display_id)
+            .copied()
+            .or_else(fallback_screen),
+    }
+}
+
+#[cfg(target_os = "macos")]
 fn apply_popover_size_and_position(
     app: &tauri::AppHandle,
     win: &tauri::WebviewWindow,
     requested_height: f64,
-) {
+) -> Option<f64> {
+    use objc2_foundation::{NSPoint, NSRect, NSSize};
+
+    let presentation = app.state::<TrayDebounce>().macos_presentation();
+    if presentation == MacosPresentation::Closed {
+        return None;
+    }
+    let Some(ns_window) = find_macos_ns_window(win) else {
+        let clamped = clamp_popover_height_for_work_area(requested_height, None);
+        let scale = win.scale_factor().ok().filter(|s| *s > 0.0).unwrap_or(1.0);
+        let cur_logical_h = win.inner_size().ok().map(|s| f64::from(s.height) / scale);
+        let will_resize = cur_logical_h.is_none_or(|h| (h - clamped).abs() >= 0.5);
+        if will_resize {
+            let _ = app.emit("pace://popover-auto-height", clamped.round());
+        }
+        let debounce = app.state::<TrayDebounce>();
+        let _resize_guard = debounce.begin_programmatic_resize(will_resize.then_some(clamped));
+        let (min_h, max_h) = popover_height_bounds_for_work_area(None);
+        let cur_h = cur_logical_h.unwrap_or(clamped);
+        apply_popover_height_bounds(
+            win,
+            min_h.min(cur_h).min(clamped),
+            max_h.max(cur_h).max(clamped),
+        );
+        let _ = win.set_size(tauri::Size::Logical(tauri::LogicalSize::new(
+            POPOVER_WIDTH,
+            clamped,
+        )));
+        apply_popover_height_bounds(win, min_h, max_h);
+        let _ = win.center();
+        return Some(clamped);
+    };
+
+    let (screens, _, main_display_id) = macos_screens_snapshot();
+    let target_screen = resolve_macos_presentation_screen(presentation, &screens, main_display_id);
+    let target_frame = resolve_macos_presentation_frame(
+        presentation,
+        &screens,
+        main_display_id,
+        POPOVER_WIDTH,
+        requested_height,
+    )?;
+    let cur_before = ns_window.frame();
+    let applied_height = target_frame.3;
+    let will_resize = (cur_before.size.height - applied_height).abs() >= 0.5;
+    if will_resize {
+        let _ = app.emit("pace://popover-auto-height", applied_height.round());
+    }
+    let debounce = app.state::<TrayDebounce>();
+    let _resize_guard = debounce.begin_programmatic_resize(will_resize.then_some(applied_height));
+    let work_area_h = target_screen.map(|s| s.visible_h);
+    let (min_h, max_h) = popover_height_bounds_for_work_area(work_area_h);
+    // Widen bounds first so `set_max_size` never fires an intermediate clamp resize before `setFrame_display`.
+    apply_popover_height_bounds(
+        win,
+        min_h.min(cur_before.size.height).min(applied_height),
+        max_h.max(cur_before.size.height).max(applied_height),
+    );
+    debounce.record_positioned_macos_screens(screens);
+
+    let changed = (cur_before.origin.x - target_frame.0).abs() >= 0.5
+        || (cur_before.origin.y - target_frame.1).abs() >= 0.5
+        || (cur_before.size.width - target_frame.2).abs() >= 0.5
+        || will_resize;
+    if changed {
+        let rect = NSRect::new(
+            NSPoint::new(target_frame.0, target_frame.1),
+            NSSize::new(target_frame.2, target_frame.3),
+        );
+        ns_window.setFrame_display(rect, true);
+    }
+    apply_popover_height_bounds(win, min_h, max_h);
+    Some(applied_height)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn apply_popover_size_and_position(
+    app: &tauri::AppHandle,
+    win: &tauri::WebviewWindow,
+    requested_height: f64,
+) -> f64 {
     let has_tray = app.state::<TrayDebounce>().has_tray_anchor();
     if has_tray {
         // Resolve the destination monitor anchored to the tray before sizing.
@@ -953,9 +1627,26 @@ fn apply_popover_size_and_position(
     let work_area = monitor.as_ref().map(|m| *m.work_area());
     let avail_logical = work_area.map(|wa| f64::from(wa.size.height) / scale);
     let clamped = clamp_popover_height_for_work_area(requested_height, avail_logical);
+    let cur_logical_h = win.inner_size().ok().map(|s| f64::from(s.height) / scale);
+    let will_resize = cur_logical_h.is_none_or(|h| (h - clamped).abs() >= 0.5);
+    if will_resize {
+        let _ = app.emit("pace://popover-auto-height", clamped.round());
+    }
+    let debounce = app.state::<TrayDebounce>();
+    let _resize_guard = debounce.begin_programmatic_resize(will_resize.then_some(clamped));
+    let (min_h, max_h) = popover_height_bounds_for_work_area(avail_logical);
+    let cur_h = cur_logical_h.unwrap_or(clamped);
+    // Widen bounds before `set_size` so tightening `set_max_size` never fires an intermediate clamp resize.
+    apply_popover_height_bounds(
+        win,
+        min_h.min(cur_h).min(clamped),
+        max_h.max(cur_h).max(clamped),
+    );
     let _ = win.set_size(tauri::Size::Logical(tauri::LogicalSize::new(
-        376.0, clamped,
+        POPOVER_WIDTH,
+        clamped,
     )));
+    apply_popover_height_bounds(win, min_h, max_h);
     if has_tray {
         let _ = win.move_window_constrained(Position::TrayCenter);
     } else {
@@ -974,6 +1665,7 @@ fn apply_popover_size_and_position(
             )));
         }
     }
+    clamped
 }
 
 #[allow(
@@ -981,10 +1673,33 @@ fn apply_popover_size_and_position(
     reason = "2026-12-15: Tauri command extractor requires owned AppHandle"
 )]
 #[tauri::command]
-fn resize_popover(app: tauri::AppHandle, height: f64) {
+async fn resize_popover(app: tauri::AppHandle, height: f64) -> f64 {
     app.state::<TrayDebounce>().set_requested_height(height);
-    if let Some(win) = app.get_webview_window("main") {
-        apply_popover_size_and_position(&app, &win, height);
+    let fallback = clamp_popover_height_for_work_area(height, None);
+    #[cfg(target_os = "macos")]
+    {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Option<f64>>(1);
+        run_on_macos_main_thread(&app, move |app_handle| {
+            let applied = app_handle.get_webview_window("main").and_then(|win| {
+                let latest = app_handle.state::<TrayDebounce>().last_requested_height();
+                apply_popover_size_and_position(app_handle, &win, latest)
+            });
+            let _ = tx.send(applied);
+        });
+        tauri::async_runtime::spawn_blocking(move || {
+            rx.recv_timeout(Duration::from_secs(2))
+                .ok()
+                .flatten()
+                .unwrap_or(fallback)
+        })
+        .await
+        .unwrap_or(fallback)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        app.get_webview_window("main").map_or(fallback, |win| {
+            apply_popover_size_and_position(&app, &win, height)
+        })
     }
 }
 
@@ -994,6 +1709,7 @@ fn resize_popover(app: tauri::AppHandle, height: f64) {
 )]
 #[tauri::command]
 fn hide_popover(app: tauri::AppHandle) {
+    app.state::<TrayDebounce>().clear_active_presentation();
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.hide();
     }
@@ -1556,80 +2272,6 @@ async fn set_launch_at_login(
 }
 
 #[tauri::command]
-async fn connect_claude_code(
-    app: tauri::AppHandle,
-    force: bool,
-    chain: Option<bool>,
-) -> Result<SetupActionResult, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let fs_handle = RealFileSystem::from_env();
-        let Some(home) = fs_handle.home_dir().map(PathBuf::from) else {
-            return SetupActionResult {
-                ok: false,
-                message: "Unable to resolve home directory".to_owned(),
-                status: collect_setup_status(&app),
-            };
-        };
-        let path_var = std::env::var_os("PATH");
-        let current_exe = std::env::current_exe().ok();
-        let cmd = resolve_claude_statusline_command(
-            current_exe.as_deref(),
-            path_var.as_deref(),
-            std::env::consts::OS,
-        );
-        let mode = if chain.unwrap_or(false) {
-            ClaudeHookInstallMode::Chain
-        } else if force {
-            ClaudeHookInstallMode::Replace
-        } else {
-            ClaudeHookInstallMode::Safe
-        };
-        match configure_claude_statusline_with_mode(&home, &cmd, mode) {
-            Ok(ClaudeHookInstallResult::Updated { path }) => {
-                refresh_async(&app);
-                let message = if mode == ClaudeHookInstallMode::Chain {
-                    format!(
-                        "Chained Claude Code hook (kept existing statusLine) in {}",
-                        path.display()
-                    )
-                } else {
-                    format!("Connected Claude Code hook in {}", path.display())
-                };
-                SetupActionResult {
-                    ok: true,
-                    message,
-                    status: collect_setup_status(&app),
-                }
-            }
-            Ok(ClaudeHookInstallResult::AlreadyConfigured { path }) => {
-                refresh_async(&app);
-                SetupActionResult {
-                    ok: true,
-                    message: format!("Claude Code hook already configured in {}", path.display()),
-                    status: collect_setup_status(&app),
-                }
-            }
-            Ok(ClaudeHookInstallResult::Conflict {
-                existing_command, ..
-            }) => SetupActionResult {
-                ok: false,
-                message: format!(
-                    "Existing statusLine hook found ({existing_command}). Click Keep & connect to preserve it alongside pace, or Replace to overwrite."
-                ),
-                status: collect_setup_status(&app),
-            },
-            Err(err) => SetupActionResult {
-                ok: false,
-                message: err,
-                status: collect_setup_status(&app),
-            },
-        }
-    })
-    .await
-    .map_err(|err| format!("Claude Code setup task failed: {err}"))
-}
-
-#[tauri::command]
 async fn install_macos_cli(app: tauri::AppHandle) -> Result<SetupActionResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let fs_handle = RealFileSystem::from_env();
@@ -2043,13 +2685,104 @@ fn spawn_update_poller(app: tauri::AppHandle) {
     });
 }
 
+const fn should_accept_popover_blur(is_macos: bool, still_focused: bool) -> bool {
+    !(is_macos && still_focused)
+}
+
+#[cfg(target_os = "macos")]
+fn run_on_macos_main_thread<F>(app: &tauri::AppHandle, task: F)
+where
+    F: FnOnce(&tauri::AppHandle) + Send + 'static,
+{
+    if objc2::MainThreadMarker::new().is_some() {
+        task(app);
+    } else {
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || task(&handle));
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn find_macos_ns_window(
+    win: &tauri::WebviewWindow,
+) -> Option<objc2::rc::Retained<objc2_app_kit::NSWindow>> {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSApplication, NSWindow};
+
+    let raw_ptr = win.ns_window().ok()?;
+    let mtm = MainThreadMarker::new()?;
+    let ns_app = NSApplication::sharedApplication(mtm);
+    ns_app.windows().iter().find(|candidate| {
+        std::ptr::from_ref::<NSWindow>(&**candidate).cast::<std::ffi::c_void>() == raw_ptr
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn configure_macos_popover_window(win: &tauri::WebviewWindow) {
+    use objc2_app_kit::{NSPopUpMenuWindowLevel, NSWindowCollectionBehavior};
+    use objc2_foundation::NSProcessInfo;
+
+    let Some(ns_window) = find_macos_ns_window(win) else {
+        return;
+    };
+    let mut behavior = NSWindowCollectionBehavior::CanJoinAllSpaces
+        | NSWindowCollectionBehavior::FullScreenAuxiliary
+        | NSWindowCollectionBehavior::Transient
+        | NSWindowCollectionBehavior::IgnoresCycle
+        | NSWindowCollectionBehavior::FullScreenDisallowsTiling;
+    if NSProcessInfo::processInfo()
+        .operatingSystemVersion()
+        .majorVersion
+        >= 13
+    {
+        behavior |= NSWindowCollectionBehavior::CanJoinAllApplications;
+    }
+    ns_window.setCollectionBehavior(behavior);
+    ns_window.setLevel(NSPopUpMenuWindowLevel);
+    ns_window.setHidesOnDeactivate(false);
+    ns_window.setCanHide(false);
+}
+
+#[cfg(not(target_os = "macos"))]
+const fn configure_macos_popover_window(_win: &tauri::WebviewWindow) {}
+
+#[cfg(target_os = "macos")]
+fn present_popover_window(win: &tauri::WebviewWindow) {
+    configure_macos_popover_window(win);
+    if let Some(ns_window) = find_macos_ns_window(win) {
+        // Order into the active Space (including fullscreen Spaces) before activating focus.
+        ns_window.orderFrontRegardless();
+    }
+    let _ = win.show();
+    let _ = win.set_focus();
+}
+
+#[cfg(not(target_os = "macos"))]
+fn present_popover_window(win: &tauri::WebviewWindow) {
+    let _ = win.show();
+    let _ = win.set_focus();
+}
+
+fn present_popover_on_main_thread(app: &tauri::AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let debounce = app.state::<TrayDebounce>();
+        debounce.begin_presentation();
+        configure_macos_popover_window(&win);
+        let height = debounce.last_requested_height();
+        apply_popover_size_and_position(app, &win, height);
+        present_popover_window(&win);
+    }
+}
+
 fn show_popover(app: &tauri::AppHandle) {
     app.state::<StartupOnboardingState>().cancel_auto_open();
-    if let Some(win) = app.get_webview_window("main") {
-        let height = app.state::<TrayDebounce>().last_requested_height();
-        apply_popover_size_and_position(app, &win, height);
-        let _ = win.show();
-        let _ = win.set_focus();
+    #[cfg(target_os = "macos")]
+    {
+        run_on_macos_main_thread(app, present_popover_on_main_thread);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        present_popover_on_main_thread(app);
     }
 }
 
@@ -2057,12 +2790,15 @@ fn toggle_popover(app: &tauri::AppHandle) {
     app.state::<StartupOnboardingState>().cancel_auto_open();
     let debounce = app.state::<TrayDebounce>();
     if debounce.blurred_recently() {
+        #[cfg(any(target_os = "macos", test))]
+        debounce.discard_pending_click();
         return;
     }
 
     if let Some(win) = app.get_webview_window("main") {
         let visible = win.is_visible().unwrap_or(false);
         if visible {
+            debounce.clear_active_presentation();
             let _ = win.hide();
         } else {
             show_popover(app);
@@ -2241,23 +2977,112 @@ fn attach_main_window_events(app: &tauri::App) {
             false
         };
         let initial_appearance = prefs_mgr.set_vibrancy(vibrancy);
+        configure_macos_popover_window(&win);
+        {
+            let debounce = app.state::<TrayDebounce>();
+            let _resize_guard = debounce.begin_programmatic_resize(None);
+            apply_popover_size_constraints(&win, None);
+        }
         let _ = app.emit("pace://ui-appearance", initial_appearance);
         let win_handle = win.clone();
         let app_handle = app.handle().clone();
         win.on_window_event(move |event| match event {
             WindowEvent::Focused(false) => {
-                app_handle.state::<TrayDebounce>().mark_blurred();
+                let still_focused = win_handle.is_focused().unwrap_or(false);
+                if !should_accept_popover_blur(cfg!(target_os = "macos"), still_focused) {
+                    return;
+                }
+                let debounce = app_handle.state::<TrayDebounce>();
+                debounce.mark_blurred();
+                debounce.clear_active_presentation();
                 let _ = win_handle.hide();
+            }
+            WindowEvent::Resized(size) => {
+                if size.height > 0 {
+                    let scale = win_handle.scale_factor().unwrap_or(1.0);
+                    if scale.is_finite() && scale > 0.0 {
+                        let logical_h = f64::from(size.height) / scale;
+                        let debounce = app_handle.state::<TrayDebounce>();
+                        #[cfg(target_os = "macos")]
+                        let in_live_resize = find_macos_ns_window(&win_handle)
+                            .is_some_and(|ns_win| ns_win.inLiveResize());
+                        #[cfg(not(target_os = "macos"))]
+                        let in_live_resize = false;
+                        let is_manual = debounce.classify_window_resize(logical_h, in_live_resize);
+                        if is_manual && win_handle.is_visible().unwrap_or(false) {
+                            debounce.set_requested_height(logical_h);
+                            let _ =
+                                app_handle.emit("pace://popover-manual-resize", logical_h.round());
+                        }
+                    }
+                }
             }
             WindowEvent::ScaleFactorChanged { .. } => {
                 let height = app_handle.state::<TrayDebounce>().last_requested_height();
                 apply_popover_size_and_position(&app_handle, &win_handle, height);
+            }
+            #[cfg(target_os = "macos")]
+            WindowEvent::Moved(_) => {
+                let debounce = app_handle.state::<TrayDebounce>();
+                if debounce.macos_presentation() != MacosPresentation::Closed {
+                    let (screens, _, _) = macos_screens_snapshot();
+                    if debounce.macos_screens_changed_since_position(&screens) {
+                        let height = debounce.last_requested_height();
+                        apply_popover_size_and_position(&app_handle, &win_handle, height);
+                    }
+                }
             }
             WindowEvent::ThemeChanged(_) => {
                 sync_tray_widgets(&app_handle);
             }
             _ => {}
         });
+    }
+}
+
+fn handle_tray_icon_event(app_handle: &tauri::AppHandle, event: &TrayIconEvent) {
+    let debounce = app_handle.state::<TrayDebounce>();
+    #[cfg(target_os = "macos")]
+    {
+        match event {
+            TrayIconEvent::Click { position, rect, .. }
+            | TrayIconEvent::DoubleClick { position, rect, .. } => {
+                if let Some(anchor) = capture_macos_tray_anchor(*rect, *position) {
+                    debounce.record_macos_click_anchor(anchor);
+                } else {
+                    debounce.mark_tray_anchor();
+                }
+            }
+            TrayIconEvent::Enter { position, rect, .. }
+            | TrayIconEvent::Leave { position, rect, .. }
+            | TrayIconEvent::Move { position, rect, .. } => {
+                if let Some(anchor) = capture_macos_tray_anchor(*rect, *position) {
+                    debounce.record_macos_hover_anchor(anchor);
+                } else {
+                    debounce.mark_tray_anchor();
+                }
+            }
+            _ => debounce.mark_tray_anchor(),
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        debounce.mark_tray_anchor();
+        let is_click = matches!(
+            event,
+            TrayIconEvent::Click { .. } | TrayIconEvent::DoubleClick { .. }
+        );
+        if is_click || !debounce.is_popover_pinned() {
+            tauri_plugin_positioner::on_tray_event(app_handle, event);
+        }
+    }
+    if let TrayIconEvent::Click {
+        button: MouseButton::Left,
+        button_state: MouseButtonState::Up,
+        ..
+    } = event
+    {
+        toggle_popover(app_handle);
     }
 }
 
@@ -2297,7 +3122,6 @@ pub fn run() {
             get_setup_status,
             take_pending_open_setup,
             set_launch_at_login,
-            connect_claude_code,
             install_macos_cli,
             connect_web_provider,
             refresh_web_provider,
@@ -2312,10 +3136,10 @@ pub fn run() {
             app.manage(web_connectors::WebConnectorManager::load_or_default(
                 &app_data_dir,
             ));
-            attach_main_window_events(app);
-
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+
+            attach_main_window_events(app);
 
             let menu = build_tray_menu(app.handle(), None, false)?;
 
@@ -2330,17 +3154,7 @@ pub fn run() {
                 .icon_templated(tray_icon)
                 .on_menu_event(|app, event| handle_menu_event(app, event.id.as_ref()))
                 .on_tray_icon_event(|tray, event| {
-                    let app_handle = tray.app_handle();
-                    app_handle.state::<TrayDebounce>().mark_tray_anchor();
-                    tauri_plugin_positioner::on_tray_event(app_handle, &event);
-                    if let TrayIconEvent::Click {
-                        button: MouseButton::Left,
-                        button_state: MouseButtonState::Up,
-                        ..
-                    } = event
-                    {
-                        toggle_popover(app_handle);
-                    }
+                    handle_tray_icon_event(tray.app_handle(), &event);
                 });
 
             let _tray = tray_builder.build(app)?;
@@ -2373,14 +3187,16 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::{
-        InstallChannel, LinuxAutostartBackend, ProbeCoordinator, ProbeStateSnapshot,
-        StartupOnboardingState, TrayDebounce, TrayUpdateEntry, UpdateCheckOutcome,
-        UpdateCheckStatus, UpdateInstallCoordinator, UpdateInstallState, UpdateNotice, UpdateState,
-        cgroup_is_pace_service, clamp_popover_height_for_work_area, clamp_rect_to_work_area,
-        compute_update_notice_with, fallback_app_data_dir_with, format_manual_update_check_message,
-        format_tray_text, format_tray_title, matches_updater_bundle_type, open_url_command,
-        parse_systemctl_is_enabled_output, resolve_updater_pubkey, select_linux_autostart_backend,
-        should_check_remote, tray_update_entry,
+        InstallChannel, LinuxAutostartBackend, MacosPresentation, MacosScreenGeometry,
+        ProbeCoordinator, ProbeStateSnapshot, StartupOnboardingState, TrayDebounce,
+        TrayUpdateEntry, UpdateCheckOutcome, UpdateCheckStatus, UpdateInstallCoordinator,
+        UpdateInstallState, UpdateNotice, UpdateState, cgroup_is_pace_service,
+        clamp_popover_height_for_work_area, clamp_rect_to_work_area, compute_update_notice_with,
+        fallback_app_data_dir_with, format_manual_update_check_message, format_tray_text,
+        format_tray_title, matches_updater_bundle_type, open_url_command,
+        parse_systemctl_is_enabled_output, resolve_macos_presentation_frame,
+        resolve_macos_tray_anchor, resolve_updater_pubkey, select_linux_autostart_backend,
+        should_accept_popover_blur, should_check_remote, tray_update_entry,
         ui_prefs::{MenuBarDisplay, TrayFocus},
     };
     use pace_core::{
@@ -3679,11 +4495,455 @@ mod tests {
         );
     }
 
+    fn assert_frame_close(actual: (f64, f64, f64, f64), expected: (f64, f64, f64, f64)) {
+        assert!((actual.0 - expected.0).abs() < 1e-6);
+        assert!((actual.1 - expected.1).abs() < 1e-6);
+        assert!((actual.2 - expected.2).abs() < 1e-6);
+        assert!((actual.3 - expected.3).abs() < 1e-6);
+    }
+
+    #[test]
+    fn macos_popover_geometry_handles_mixed_dpi_negative_and_stacked_displays()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let primary_2x =
+            make_macos_screen(1, (0.0, 0.0, 1440.0, 900.0), (0.0, 0.0, 1440.0, 863.0), 2.0);
+        let right_1x = make_macos_screen(
+            2,
+            (1440.0, 180.0, 1280.0, 720.0),
+            (1440.0, 180.0, 1280.0, 696.0),
+            1.0,
+        );
+        let screens_2x_1x = [primary_2x, right_1x];
+        let anchor_2x_to_1x = resolve_macos_tray_anchor(
+            &screens_2x_1x,
+            primary_2x.frame_h,
+            (2560.0, 0.0),
+            (60.0, 24.0),
+            (2590.0, 12.0),
+            Some((2590.0, 888.0)),
+        )
+        .ok_or("expected 2x->1x anchor")?;
+        assert_eq!(anchor_2x_to_1x.display_id, 2);
+        assert_frame_close(
+            resolve_macos_presentation_frame(
+                MacosPresentation::Anchored(anchor_2x_to_1x),
+                &screens_2x_1x,
+                Some(1),
+                376.0,
+                460.0,
+            )
+            .ok_or("expected 2x->1x frame")?,
+            (2344.0, 416.0, 376.0, 460.0),
+        );
+
+        // 1x primary + 2x left secondary with negative X (-1440..0, 180..1080).
+        let primary_1x = make_macos_screen(
+            10,
+            (0.0, 0.0, 1920.0, 1080.0),
+            (0.0, 0.0, 1920.0, 1056.0),
+            1.0,
+        );
+        let left_2x = make_macos_screen(
+            11,
+            (-1440.0, 180.0, 1440.0, 900.0),
+            (-1440.0, 180.0, 1440.0, 863.0),
+            2.0,
+        );
+        let screens_1x_2x = [primary_1x, left_2x];
+        let anchor_1x_to_2x = resolve_macos_tray_anchor(
+            &screens_1x_2x,
+            primary_1x.frame_h,
+            (-400.0, 0.0),
+            (120.0, 74.0),
+            (-340.0, 40.0),
+            Some((-170.0, 1060.0)),
+        )
+        .ok_or("expected 1x->2x anchor")?;
+        assert_eq!(anchor_1x_to_2x.display_id, 11);
+        assert_frame_close(
+            resolve_macos_presentation_frame(
+                MacosPresentation::Anchored(anchor_1x_to_2x),
+                &screens_1x_2x,
+                Some(10),
+                376.0,
+                460.0,
+            )
+            .ok_or("expected 1x->2x frame")?,
+            (-376.0, 583.0, 376.0, 460.0),
+        );
+
+        // Delayed dispatch on mixed-DPI side-by-side displays (both 24pt menu bars):
+        // primary 2x click at phys (2500, 0, 120, 48) with live mouse moved onto right 1x (2560, 876)
+        // must still select primary 2x by captured geometry before live cursor proximity.
+        let primary_2x_24 = make_macos_screen(
+            30,
+            (0.0, 0.0, 1440.0, 900.0),
+            (0.0, 0.0, 1440.0, 876.0),
+            2.0,
+        );
+        let right_1x_24 = make_macos_screen(
+            31,
+            (1440.0, 180.0, 1280.0, 720.0),
+            (1440.0, 180.0, 1280.0, 696.0),
+            1.0,
+        );
+        let delayed_anchor = resolve_macos_tray_anchor(
+            &[primary_2x_24, right_1x_24],
+            primary_2x_24.frame_h,
+            (2500.0, 0.0),
+            (120.0, 48.0),
+            (2560.0, 24.0),
+            Some((2560.0, 876.0)),
+        )
+        .ok_or("expected delayed mixed-DPI anchor")?;
+        assert_eq!(delayed_anchor.display_id, 30);
+        assert_frame_close(
+            resolve_macos_presentation_frame(
+                MacosPresentation::Anchored(delayed_anchor),
+                &[primary_2x_24, right_1x_24],
+                Some(30),
+                376.0,
+                460.0,
+            )
+            .ok_or("expected delayed mixed-DPI frame")?,
+            (1064.0, 416.0, 376.0, 460.0),
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn macos_popover_partial_reveal_beats_vertically_offset_mixed_dpi_neighbor()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Primary 2x fullscreen (top=900) clicked mid-reveal (phys_y=-10 -> tray_top_y=905, tray_h=24pt)
+        // adjacent to a 1x display shifted 10pt upward (top=910 -> decoded tray_h=48pt, bar_h_err=24pt).
+        let primary_2x_fs = make_macos_screen(
+            30,
+            (0.0, 0.0, 1440.0, 900.0),
+            (0.0, 0.0, 1440.0, 900.0),
+            2.0,
+        );
+        let right_1x_offset = make_macos_screen(
+            31,
+            (1440.0, 190.0, 1280.0, 720.0),
+            (1440.0, 190.0, 1280.0, 696.0),
+            1.0,
+        );
+        let screens = [primary_2x_fs, right_1x_offset];
+        let anchor = resolve_macos_tray_anchor(
+            &screens,
+            primary_2x_fs.frame_h,
+            (2500.0, -10.0),
+            (120.0, 48.0),
+            (2560.0, 14.0),
+            Some((1280.0, 893.0)),
+        )
+        .ok_or("expected partial-reveal mixed-DPI anchor")?;
+        assert_eq!(anchor.display_id, 30);
+        assert_frame_close(
+            resolve_macos_presentation_frame(
+                MacosPresentation::Anchored(anchor),
+                &screens,
+                Some(30),
+                376.0,
+                460.0,
+            )
+            .ok_or("expected partial-reveal mixed-DPI frame")?,
+            (1064.0, 416.0, 376.0, 460.0),
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn macos_popover_stacked_boundary_and_delayed_dispatch_select_lower_display()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let primary_2x = MacosScreenGeometry {
+            display_id: 1,
+            frame_x: 0.0,
+            frame_y: 0.0,
+            frame_w: 1440.0,
+            frame_h: 900.0,
+            visible_x: 0.0,
+            visible_y: 0.0,
+            visible_w: 1440.0,
+            visible_h: 863.0,
+            scale: 2.0,
+        };
+        let top_1x = MacosScreenGeometry {
+            display_id: 3,
+            frame_x: 0.0,
+            frame_y: 900.0,
+            frame_w: 1920.0,
+            frame_h: 1080.0,
+            visible_x: 0.0,
+            visible_y: 900.0,
+            visible_w: 1920.0,
+            visible_h: 1056.0,
+            scale: 1.0,
+        };
+        let stacked = [primary_2x, top_1x];
+        // Shared boundary (y=900) and delayed dispatch after cursor crosses onto upper display.
+        for live_mouse in [(800.0, 890.0), (800.0, 900.0), (800.0, 1400.0)] {
+            let lower_anchor = resolve_macos_tray_anchor(
+                &stacked,
+                primary_2x.frame_h,
+                (1540.0, 0.0),
+                (120.0, 74.0),
+                (1600.0, 20.0),
+                Some(live_mouse),
+            )
+            .ok_or("expected lower display anchor")?;
+            assert_eq!(lower_anchor.display_id, 1);
+            assert_frame_close(
+                resolve_macos_presentation_frame(
+                    MacosPresentation::Anchored(lower_anchor),
+                    &stacked,
+                    Some(1),
+                    376.0,
+                    460.0,
+                )
+                .ok_or("expected lower display frame")?,
+                (612.0, 403.0, 376.0, 460.0),
+            );
+        }
+        let upper_anchor = resolve_macos_tray_anchor(
+            &stacked,
+            primary_2x.frame_h,
+            (1600.0, -1080.0),
+            (60.0, 24.0),
+            (1630.0, -1068.0),
+            Some((1630.0, 1968.0)),
+        )
+        .ok_or("expected upper display anchor")?;
+        assert_eq!(upper_anchor.display_id, 3);
+        assert_frame_close(
+            resolve_macos_presentation_frame(
+                MacosPresentation::Anchored(upper_anchor),
+                &stacked,
+                Some(1),
+                376.0,
+                460.0,
+            )
+            .ok_or("expected upper display frame")?,
+            (1442.0, 1496.0, 376.0, 460.0),
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn macos_popover_presentation_pinning_reconfig_and_blur_guard()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fullscreen = MacosScreenGeometry {
+            display_id: 20,
+            frame_x: 0.0,
+            frame_y: 0.0,
+            frame_w: 1512.0,
+            frame_h: 982.0,
+            visible_x: 0.0,
+            visible_y: 0.0,
+            visible_w: 1512.0,
+            visible_h: 982.0,
+            scale: 2.0,
+        };
+        let display_b = MacosScreenGeometry {
+            display_id: 21,
+            frame_x: 1512.0,
+            frame_y: 0.0,
+            frame_w: 1920.0,
+            frame_h: 1080.0,
+            visible_x: 1512.0,
+            visible_y: 0.0,
+            visible_w: 1920.0,
+            visible_h: 1056.0,
+            scale: 1.0,
+        };
+        let screens = [fullscreen, display_b];
+
+        // Clicked mid-reveal (phys_y = -10, height = 48px = 24pt): must reserve full 24pt from top (982-24=958).
+        let partial_anchor = resolve_macos_tray_anchor(
+            &screens,
+            fullscreen.frame_h,
+            (1900.0, -10.0),
+            (120.0, 48.0),
+            (1960.0, 14.0),
+            Some((980.0, 975.0)),
+        )
+        .ok_or("expected valid fullscreen anchor")?;
+        let hover_b = resolve_macos_tray_anchor(
+            &screens,
+            fullscreen.frame_h,
+            (3070.0, -98.0),
+            (60.0, 24.0),
+            (3100.0, -86.0),
+            Some((3100.0, 1068.0)),
+        )
+        .ok_or("expected valid secondary hover anchor")?;
+
+        // First-run centered onboarding stays centered even if user hovers another display before resize.
+        let debounce = TrayDebounce::new();
+        assert!(!debounce.is_popover_pinned());
+        debounce.begin_presentation();
+        assert!(debounce.is_popover_pinned());
+        assert_eq!(debounce.macos_presentation(), MacosPresentation::Centered);
+        debounce.record_macos_hover_anchor(hover_b);
+        assert_eq!(debounce.macos_presentation(), MacosPresentation::Centered);
+        assert_frame_close(
+            resolve_macos_presentation_frame(
+                debounce.macos_presentation(),
+                &screens,
+                Some(20),
+                376.0,
+                460.0,
+            )
+            .ok_or("expected centered frame")?,
+            (568.0, 261.0, 376.0, 460.0),
+        );
+
+        // Blur-suppressed click discards pending click so it cannot leak into later opens.
+        debounce.clear_active_presentation();
+        assert!(!debounce.is_popover_pinned());
+        debounce.record_macos_click_anchor(partial_anchor);
+        debounce.discard_pending_click();
+        debounce.record_macos_hover_anchor(hover_b);
+        debounce.begin_presentation();
+        assert_eq!(
+            debounce.macos_presentation(),
+            MacosPresentation::Anchored(hover_b)
+        );
+
+        assert!(!should_accept_popover_blur(true, true));
+        assert!(should_accept_popover_blur(true, false));
+        assert!(should_accept_popover_blur(false, true));
+        assert!(should_accept_popover_blur(false, false));
+        Ok(())
+    }
+
+    const fn make_macos_screen(
+        display_id: u32,
+        frame: (f64, f64, f64, f64),
+        visible: (f64, f64, f64, f64),
+        scale: f64,
+    ) -> MacosScreenGeometry {
+        MacosScreenGeometry {
+            display_id,
+            frame_x: frame.0,
+            frame_y: frame.1,
+            frame_w: frame.2,
+            frame_h: frame.3,
+            visible_x: visible.0,
+            visible_y: visible.1,
+            visible_w: visible.2,
+            visible_h: visible.3,
+            scale,
+        }
+    }
+
+    #[test]
+    fn macos_popover_reconfig_and_unplug_use_fresh_screen_geometry()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fullscreen = make_macos_screen(
+            20,
+            (0.0, 0.0, 1512.0, 982.0),
+            (0.0, 0.0, 1512.0, 982.0),
+            2.0,
+        );
+        let display_b = make_macos_screen(
+            21,
+            (1512.0, 0.0, 1920.0, 1080.0),
+            (1512.0, 0.0, 1920.0, 1056.0),
+            1.0,
+        );
+        let screens = [fullscreen, display_b];
+        let partial_anchor = resolve_macos_tray_anchor(
+            &screens,
+            fullscreen.frame_h,
+            (1900.0, -10.0),
+            (120.0, 48.0),
+            (1960.0, 14.0),
+            Some((980.0, 975.0)),
+        )
+        .ok_or("expected valid fullscreen anchor")?;
+        let hover_b = resolve_macos_tray_anchor(
+            &screens,
+            fullscreen.frame_h,
+            (3070.0, -98.0),
+            (60.0, 24.0),
+            (3100.0, -86.0),
+            Some((3100.0, 1068.0)),
+        )
+        .ok_or("expected valid secondary hover anchor")?;
+
+        let debounce = TrayDebounce::new();
+        debounce.record_macos_click_anchor(partial_anchor);
+        debounce.begin_presentation();
+        debounce.record_macos_hover_anchor(hover_b);
+        assert_eq!(
+            debounce.macos_presentation(),
+            MacosPresentation::Anchored(partial_anchor)
+        );
+        assert_frame_close(
+            resolve_macos_presentation_frame(
+                debounce.macos_presentation(),
+                &screens,
+                Some(20),
+                376.0,
+                460.0,
+            )
+            .ok_or("expected anchored frame")?,
+            (792.0, 498.0, 376.0, 460.0),
+        );
+        // Display A resolution changes live to 1728x1117: right-aligned menu-bar offset tracks fresh geometry!
+        let reconfigured_a = MacosScreenGeometry {
+            frame_w: 1728.0,
+            frame_h: 1117.0,
+            visible_w: 1728.0,
+            visible_h: 1117.0,
+            ..fullscreen
+        };
+        assert_frame_close(
+            resolve_macos_presentation_frame(
+                debounce.macos_presentation(),
+                &[reconfigured_a, display_b],
+                Some(20),
+                376.0,
+                520.0,
+            )
+            .ok_or("expected reconfigured frame")?,
+            (1008.0, 573.0, 376.0, 520.0),
+        );
+        // Display A unplugged: screen snapshot change triggers repositioning even at same DPI.
+        debounce.record_positioned_macos_screens(screens.to_vec());
+        assert!(!debounce.macos_screens_changed_since_position(&screens));
+        assert!(debounce.macos_screens_changed_since_position(&[display_b]));
+        assert_frame_close(
+            resolve_macos_presentation_frame(
+                debounce.macos_presentation(),
+                &[display_b],
+                Some(21),
+                376.0,
+                460.0,
+            )
+            .ok_or("expected fallback centered frame")?,
+            (2284.0, 298.0, 376.0, 460.0),
+        );
+        debounce.clear_active_presentation();
+        assert_eq!(
+            resolve_macos_presentation_frame(
+                debounce.macos_presentation(),
+                &screens,
+                Some(20),
+                376.0,
+                460.0
+            ),
+            None
+        );
+        Ok(())
+    }
+
     #[test]
     fn probe_coordinator_seed_and_clamp_popover_height_work() {
         assert!((clamp_popover_height_for_work_area(100.0, None) - 220.0).abs() < f64::EPSILON);
         assert!((clamp_popover_height_for_work_area(380.0, None) - 380.0).abs() < f64::EPSILON);
-        assert!((clamp_popover_height_for_work_area(900.0, None) - 520.0).abs() < f64::EPSILON);
+        assert!((clamp_popover_height_for_work_area(900.0, None) - 860.0).abs() < f64::EPSILON);
         assert!((clamp_popover_height_for_work_area(f64::NAN, None) - 460.0).abs() < f64::EPSILON);
         // Short 360px display leaves a 32px safety margin -> max height 328px.
         assert!(
@@ -3889,5 +5149,51 @@ mod tests {
         let mode = std::fs::symlink_metadata(&resolved)?.permissions().mode() & 0o777;
         assert_eq!(mode, 0o700);
         Ok(())
+    }
+
+    #[test]
+    fn tray_debounce_classifies_programmatic_delayed_coalesced_and_manual_resizes() {
+        let debounce = TrayDebounce::new();
+
+        // 1. Synchronous resize + duplicate post-guard notification for the same settled height stay programmatic.
+        {
+            let _guard = debounce.begin_programmatic_resize(Some(420.0));
+            assert!(!debounce.classify_window_resize(480.0, false));
+            assert!(!debounce.classify_window_resize(420.0, false));
+        }
+        // Duplicate notification reporting the already-settled 420.0 must NOT lock manual sizing.
+        assert!(!debounce.classify_window_resize(420.0, false));
+        // Dragging away to 560.0 and back to 420.0 MUST both be classified as manual.
+        assert!(debounce.classify_window_resize(560.0, false));
+        assert!(debounce.classify_window_resize(420.0, false));
+
+        // 2. Delayed async resize + duplicate notification after the guard drops stay programmatic.
+        {
+            let _guard = debounce.begin_programmatic_resize(Some(360.0));
+        }
+        assert!(!debounce.classify_window_resize(360.0, false));
+        assert!(!debounce.classify_window_resize(360.0, false));
+        assert!(debounce.classify_window_resize(510.0, false));
+
+        // 3. Coalesced repeated heights [420, 520, 420] -> final 420 must retire obsolete 520.
+        {
+            let _g1 = debounce.begin_programmatic_resize(Some(420.0));
+        }
+        {
+            let _g2 = debounce.begin_programmatic_resize(Some(520.0));
+        }
+        {
+            let _g3 = debounce.begin_programmatic_resize(Some(420.0));
+        }
+        assert!(!debounce.classify_window_resize(420.0, false));
+        // A genuine manual drag to 520.0 afterwards must NOT be swallowed by the obsolete target.
+        assert!(debounce.classify_window_resize(520.0, false));
+
+        // 4. Active native live-resize drag is always manual even if a target is pending.
+        {
+            let _guard = debounce.begin_programmatic_resize(Some(440.0));
+        }
+        assert!(debounce.classify_window_resize(440.0, true));
+        assert!(debounce.classify_window_resize(720.0, false));
     }
 }

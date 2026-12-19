@@ -464,6 +464,7 @@ fn serde_snake_case_usage_keys_and_expired_codex_resets_work_accurately()
         .iter()
         .find(|p| p.id == ProviderId::ChatGptPlus)
         .ok_or("missing ChatGptPlus")?;
+    assert_eq!(codex.source_health, SourceHealth::SnapshotCache);
     let ProviderState::Active { windows, .. } = &codex.state else {
         return Err("expected Active ChatGptPlus".into());
     };

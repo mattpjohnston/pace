@@ -6,6 +6,7 @@ use pace_core::{
     ProviderState, QuotaWindow, Ratio, SourceHealth, VirtualClock, build_dashboard,
     pacing::make_quota_window,
 };
+use serde::{Deserialize, Serialize};
 use std::io::Write as _;
 use std::path::Path;
 use std::thread;
@@ -13,6 +14,14 @@ use tempfile::NamedTempFile;
 
 const SNAPSHOT_INSTANT_MAX_AGE_SECS: u64 = 86_400;
 const RECENT_LIVE_GRACE_SECS: u64 = 600;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedSnapshotFile {
+    #[serde(flatten)]
+    snapshot: DashboardSnapshot,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    claude_auth: Option<claude_pro::ClaudeSnapshotAuth>,
+}
 
 fn run_provider_probe(
     fs: &dyn FileSystem,
@@ -25,25 +34,49 @@ fn run_provider_probe(
     (merged, finished_at)
 }
 
-/// Probes all 5 Tier-1 providers in parallel using the injected boundaries and a single cache load.
-#[must_use]
-pub fn probe_all(
+fn panicked_provider_result(
+    fs: &dyn FileSystem,
+    clock: &dyn Clock,
+    id: ProviderId,
+) -> (ProviderSnapshot, u64) {
+    tracing::error!(provider = id.cli_slug(), "provider probe thread panicked");
+    let merged = crate::web_telemetry::merge_with_web_telemetry(
+        fs,
+        clock,
+        make_degraded(id, None, "provider probe thread panicked"),
+    );
+    (merged, clock.now_unix_secs())
+}
+
+fn probe_all_internal(
     fs: &dyn FileSystem,
     cmd: &dyn CommandRunner,
     clock: &dyn Clock,
-) -> DashboardSnapshot {
+    persist_cache_root: Option<&Path>,
+    allow_macos_keychain: bool,
+) -> (DashboardSnapshot, claude_pro::ClaudeSnapshotAuth) {
     let cache = load_usage_cache(fs);
     let cache_ref: &CacheLoad = &cache;
 
-    let snapshots = thread::scope(|s| {
-        let h_claude = (
-            ProviderId::ClaudePro,
-            s.spawn(move || {
-                run_provider_probe(fs, clock, || {
-                    claude_pro::probe_with_cache(fs, clock, cache_ref)
-                })
-            }),
-        );
+    let (snapshots, mut claude_auth) = thread::scope(|s| {
+        let h_claude = s.spawn(move || {
+            let (raw, mut auth) = claude_pro::probe_with_auth_and_options(
+                fs,
+                cmd,
+                clock,
+                cache_ref,
+                persist_cache_root,
+                allow_macos_keychain,
+            );
+            let merged = crate::web_telemetry::merge_with_web_telemetry(fs, clock, raw);
+            if matches!(
+                merged.source_health,
+                SourceHealth::WebSession | SourceHealth::BrowserExtension
+            ) {
+                auth = claude_pro::ClaudeSnapshotAuth::NonOauth;
+            }
+            ((merged, clock.now_unix_secs()), auth)
+        });
         let h_google = (
             ProviderId::GoogleUltra,
             s.spawn(move || {
@@ -78,24 +111,25 @@ pub fn probe_all(
         );
 
         let mut results = Vec::with_capacity(5);
-        for (id, handle) in [h_claude, h_google, h_codex, h_opencode, h_grok] {
-            if let Ok(result) = handle.join() {
-                results.push(result);
-            } else {
-                tracing::error!(provider = id.cli_slug(), "provider probe thread panicked");
-                let merged = crate::web_telemetry::merge_with_web_telemetry(
-                    fs,
-                    clock,
-                    make_degraded(id, None, "provider probe thread panicked"),
-                );
-                results.push((merged, clock.now_unix_secs()));
-            }
+        let claude_auth = if let Ok((res, auth)) = h_claude.join() {
+            results.push(res);
+            auth
+        } else {
+            results.push(panicked_provider_result(fs, clock, ProviderId::ClaudePro));
+            claude_pro::ClaudeSnapshotAuth::NonOauth
+        };
+        for (id, handle) in [h_google, h_codex, h_opencode, h_grok] {
+            results.push(
+                handle
+                    .join()
+                    .unwrap_or_else(|_| panicked_provider_result(fs, clock, id)),
+            );
         }
-        results
+        (results, claude_auth)
     });
 
     let dashboard_now = clock.now_unix_secs();
-    let normalized = snapshots
+    let normalized: Vec<ProviderSnapshot> = snapshots
         .into_iter()
         .map(|(snap, provider_now)| {
             advance_provider_to_now(
@@ -107,8 +141,24 @@ pub fn probe_all(
             )
         })
         .collect();
+    if !normalized
+        .iter()
+        .any(|p| p.id == ProviderId::ClaudePro && matches!(p.state, ProviderState::Active { .. }))
+    {
+        claude_auth = claude_pro::ClaudeSnapshotAuth::NonOauth;
+    }
 
-    build_dashboard(dashboard_now, normalized)
+    (build_dashboard(dashboard_now, normalized), claude_auth)
+}
+
+/// Probes all 5 Tier-1 providers in parallel using the injected boundaries and a single cache load.
+#[must_use]
+pub fn probe_all(
+    fs: &dyn FileSystem,
+    cmd: &dyn CommandRunner,
+    clock: &dyn Clock,
+) -> DashboardSnapshot {
+    probe_all_internal(fs, cmd, clock, None, false).0
 }
 
 /// Probes the real host user environment (`$HOME` / XDG + real CLI subprocess probes).
@@ -117,26 +167,55 @@ pub fn probe_local_system() -> DashboardSnapshot {
     let fs = RealFileSystem::from_env();
     let cmd = RealCommandRunner;
     let clock = SystemClock;
-    probe_all(&fs, &cmd, &clock)
+    let persist_cache = fs.cache_dir().map(std::path::PathBuf::from);
+    probe_all_internal(
+        &fs,
+        &cmd,
+        &clock,
+        persist_cache.as_deref(),
+        cfg!(target_os = "macos"),
+    )
+    .0
 }
 
 fn load_cached_snapshot_at(
     fs: &dyn FileSystem,
+    cmd: &dyn CommandRunner,
     clock: &dyn Clock,
     max_age_secs: u64,
-) -> Option<(String, DashboardSnapshot)> {
+    allow_macos_keychain: bool,
+) -> Option<(String, DashboardSnapshot, claude_pro::ClaudeSnapshotAuth)> {
     let now = clock.now_unix_secs();
     let cache_path = fs
         .cache_dir()
         .map(|dir| join_path(&dir, &["pace", "last-snapshot.json"]))?;
 
     if let Ok(raw) = fs.read_to_string(&cache_path)
-        && let Ok(cached) = serde_json::from_str::<DashboardSnapshot>(&raw)
-        && cached.schema_version == pace_core::domain::SNAPSHOT_SCHEMA_VERSION
-        && cached.captured_at_unix_secs <= now
-        && (now - cached.captured_at_unix_secs) <= max_age_secs
+        && let Ok(cached) = serde_json::from_str::<CachedSnapshotFile>(&raw)
+        && cached.snapshot.schema_version == pace_core::domain::SNAPSHOT_SCHEMA_VERSION
+        && cached.snapshot.captured_at_unix_secs <= now
+        && (now - cached.snapshot.captured_at_unix_secs) <= max_age_secs
     {
-        return Some((cache_path, cached));
+        let claude_is_active = cached.snapshot.providers.iter().any(|p| {
+            p.id == ProviderId::ClaudePro && matches!(p.state, ProviderState::Active { .. })
+        });
+        let auth = match (claude_is_active, cached.claude_auth) {
+            (false, _) => claude_pro::ClaudeSnapshotAuth::NonOauth,
+            (true, Some(claude_pro::ClaudeSnapshotAuth::NonOauth)) => {
+                claude_pro::ClaudeSnapshotAuth::NonOauth
+            }
+            (true, Some(claude_pro::ClaudeSnapshotAuth::OauthKeyed { fingerprint })) => {
+                let current = claude_pro::current_oauth_fingerprint(fs, cmd, allow_macos_keychain);
+                if current.as_deref() != Some(fingerprint.as_str()) {
+                    return None;
+                }
+                claude_pro::ClaudeSnapshotAuth::OauthKeyed { fingerprint }
+            }
+            (true, Some(claude_pro::ClaudeSnapshotAuth::OauthUnkeyed) | None) => {
+                return None;
+            }
+        };
+        return Some((cache_path, cached.snapshot, auth));
     }
 
     None
@@ -146,10 +225,11 @@ fn load_cached_snapshot_at(
 #[must_use]
 pub fn load_cached_snapshot(max_age_secs: u64) -> Option<DashboardSnapshot> {
     let fs = RealFileSystem::from_env();
+    let cmd = RealCommandRunner;
     let clock = SystemClock;
     let now = clock.now_unix_secs();
-    load_cached_snapshot_at(&fs, &clock, max_age_secs)
-        .map(|(_, snap)| advance_cached_snapshot(snap, now))
+    load_cached_snapshot_at(&fs, &cmd, &clock, max_age_secs, cfg!(target_os = "macos"))
+        .map(|(_, snap, _)| advance_cached_snapshot(snap, now))
 }
 
 /// Fast directory-only presence check used on true cold cache misses (`<1ms`, zero history I/O).
@@ -398,20 +478,50 @@ pub fn preserve_recent_live_on_timeout(
     build_dashboard(captured_at, merged)
 }
 
-/// Returns a cached snapshot when younger than `ttl_secs`, otherwise probes live and writes atomically.
-#[must_use]
-pub fn probe_local_system_cached(ttl_secs: u64) -> DashboardSnapshot {
-    let fs = RealFileSystem::from_env();
-    let clock = SystemClock;
-    let now = clock.now_unix_secs();
+fn persist_cached_snapshot_file(
+    cache_path: &str,
+    snapshot: &DashboardSnapshot,
+    claude_auth: claude_pro::ClaudeSnapshotAuth,
+) {
+    let envelope = CachedSnapshotFile {
+        snapshot: snapshot.clone(),
+        claude_auth: Some(claude_auth),
+    };
+    if let Some(parent) = Path::new(cache_path).parent()
+        && std::fs::create_dir_all(parent).is_ok()
+        && let Ok(json) = serde_json::to_string(&envelope)
+        && let Ok(mut tmp) = NamedTempFile::new_in(parent)
+    {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = tmp
+                .as_file()
+                .set_permissions(std::fs::Permissions::from_mode(0o600));
+        }
+        if tmp.write_all(json.as_bytes()).is_ok() {
+            let _ = tmp.persist(cache_path);
+        }
+    }
+}
 
+fn probe_system_cached_with(
+    fs: &dyn FileSystem,
+    cmd: &dyn CommandRunner,
+    clock: &dyn Clock,
+    ttl_secs: u64,
+    persist_cache_root: Option<&Path>,
+    allow_macos_keychain: bool,
+) -> DashboardSnapshot {
+    let now = clock.now_unix_secs();
     let cache_path = fs
         .cache_dir()
         .map(|dir| join_path(&dir, &["pace", "last-snapshot.json"]));
-    let previous = load_cached_snapshot_at(&fs, &clock, RECENT_LIVE_GRACE_SECS).map(|(_, s)| s);
+    let previous =
+        load_cached_snapshot_at(fs, cmd, clock, RECENT_LIVE_GRACE_SECS, allow_macos_keychain);
 
     if ttl_secs > 0
-        && let Some(ref prev_snap) = previous
+        && let Some((_, ref prev_snap, _)) = previous
         && (now.saturating_sub(prev_snap.captured_at_unix_secs)) <= ttl_secs
     {
         tracing::debug!(
@@ -422,23 +532,48 @@ pub fn probe_local_system_cached(ttl_secs: u64) -> DashboardSnapshot {
     }
 
     tracing::debug!(ttl_secs, "probing live local providers");
-    let raw_snapshot = probe_local_system();
+    let (raw_snapshot, fresh_claude_auth) =
+        probe_all_internal(fs, cmd, clock, persist_cache_root, allow_macos_keychain);
+    let raw_claude_active = raw_snapshot
+        .providers
+        .iter()
+        .any(|p| p.id == ProviderId::ClaudePro && matches!(p.state, ProviderState::Active { .. }));
     let snapshot = preserve_recent_live_on_timeout(
-        previous.as_ref(),
+        previous.as_ref().map(|(_, s, _)| s),
         raw_snapshot,
         clock.now_unix_secs(),
         RECENT_LIVE_GRACE_SECS,
     );
-    if let Some(path) = &cache_path
-        && let Some(parent) = Path::new(path).parent()
-        && std::fs::create_dir_all(parent).is_ok()
-        && let Ok(json) = serde_json::to_string(&snapshot)
-        && let Ok(mut tmp) = NamedTempFile::new_in(parent)
-        && tmp.write_all(json.as_bytes()).is_ok()
-    {
-        let _ = tmp.persist(path);
+    let final_claude_active = snapshot
+        .providers
+        .iter()
+        .any(|p| p.id == ProviderId::ClaudePro && matches!(p.state, ProviderState::Active { .. }));
+    let persisted_auth = match (raw_claude_active, final_claude_active, previous) {
+        (false, true, Some((_, _, prev_auth))) => prev_auth,
+        (_, false, _) => claude_pro::ClaudeSnapshotAuth::NonOauth,
+        _ => fresh_claude_auth,
+    };
+    if let Some(path) = &cache_path {
+        persist_cached_snapshot_file(path, &snapshot, persisted_auth);
     }
     snapshot
+}
+
+/// Returns a cached snapshot when younger than `ttl_secs`, otherwise probes live and writes atomically.
+#[must_use]
+pub fn probe_local_system_cached(ttl_secs: u64) -> DashboardSnapshot {
+    let fs = RealFileSystem::from_env();
+    let cmd = RealCommandRunner;
+    let clock = SystemClock;
+    let persist_cache = fs.cache_dir().map(std::path::PathBuf::from);
+    probe_system_cached_with(
+        &fs,
+        &cmd,
+        &clock,
+        ttl_secs,
+        persist_cache.as_deref(),
+        cfg!(target_os = "macos"),
+    )
 }
 
 /// Probes a synthetic fixture home directory with [`NullCommandRunner`] and deterministic clock.
@@ -952,6 +1087,132 @@ mod tests {
         assert_eq!(windows[0].kind, WindowKind::Weekly7d);
         let rem = windows[0].resets_in_secs.ok_or("missing weekly reset")?;
         assert!(rem.abs_diff(100_000 - 15) <= 2);
+        Ok(())
+    }
+
+    struct OauthUsageRunner {
+        pct: f64,
+        curl_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl pace_core::CommandRunner for OauthUsageRunner {
+        fn run(
+            &self,
+            program: &str,
+            _args: &[&str],
+            _timeout_ms: u64,
+        ) -> Result<pace_core::CommandOutput, pace_core::CommandError> {
+            Err(pace_core::CommandError::NotFound(program.to_owned()))
+        }
+
+        fn run_with_stdin(
+            &self,
+            program: &str,
+            _args: &[&str],
+            _stdin: &str,
+            _timeout_ms: u64,
+        ) -> Result<pace_core::CommandOutput, pace_core::CommandError> {
+            if program == "curl" {
+                self.curl_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                return Ok(pace_core::CommandOutput {
+                    exit_code: 0,
+                    stdout: format!(
+                        "{{\"five_hour\":{{\"utilization\":{:.1},\"resets_at\":\"2026-12-18T20:00:00Z\"}}}}\n__PACE_HTTP_STATUS__:200\n",
+                        self.pct
+                    ),
+                    stderr: String::new(),
+                });
+            }
+            Err(pace_core::CommandError::NotFound(program.to_owned()))
+        }
+    }
+
+    #[test]
+    fn cached_dashboard_snapshot_invalidates_immediately_on_claude_oauth_change_or_signout()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::{load_cached_snapshot_at, probe_system_cached_with};
+        use crate::fs_adapter::RealFileSystem;
+        use pace_core::VirtualClock;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let tmp = tempfile::TempDir::new()?;
+        let claude_dir = tmp.path().join(".claude");
+        let cache_root = tmp.path().join(".cache");
+        std::fs::create_dir_all(&claude_dir)?;
+        std::fs::create_dir_all(&cache_root)?;
+        let cred_file = crate::claude_pro::test_credentials_path(&claude_dir);
+        std::fs::write(
+            &cred_file,
+            r#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-account-a","expiresAt":1900000000000,"subscriptionType":"pro"}}"#,
+        )?;
+        let fs = RealFileSystem::with_home(tmp.path().to_string_lossy().as_ref());
+        let now = 1_797_600_000;
+
+        let cmd_a = OauthUsageRunner {
+            pct: 25.0,
+            curl_calls: AtomicUsize::new(0),
+        };
+        let snap_a = probe_system_cached_with(
+            &fs,
+            &cmd_a,
+            &VirtualClock::new(now),
+            30,
+            Some(&cache_root),
+            false,
+        );
+        assert_eq!(cmd_a.curl_calls.load(Ordering::Acquire), 1);
+        assert_eq!(snap_a.active_count, 1);
+
+        // Same account within 30s hits `last-snapshot.json` with zero additional curl calls.
+        let cached_a = probe_system_cached_with(
+            &fs,
+            &cmd_a,
+            &VirtualClock::new(now + 10),
+            30,
+            Some(&cache_root),
+            false,
+        );
+        assert_eq!(cmd_a.curl_calls.load(Ordering::Acquire), 1);
+        assert_eq!(cached_a.active_count, 1);
+
+        // Switching accounts within 30s invalidates `last-snapshot.json` immediately.
+        std::fs::write(
+            &cred_file,
+            r#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-account-b","expiresAt":1900000000000,"subscriptionType":"max"}}"#,
+        )?;
+        assert!(
+            load_cached_snapshot_at(&fs, &cmd_a, &VirtualClock::new(now + 12), 30, false).is_none()
+        );
+        let cmd_b = OauthUsageRunner {
+            pct: 71.0,
+            curl_calls: AtomicUsize::new(0),
+        };
+        let snap_b = probe_system_cached_with(
+            &fs,
+            &cmd_b,
+            &VirtualClock::new(now + 12),
+            30,
+            Some(&cache_root),
+            false,
+        );
+        assert_eq!(cmd_b.curl_calls.load(Ordering::Acquire), 1);
+        let claude_b = snap_b
+            .providers
+            .iter()
+            .find(|p| p.id == ProviderId::ClaudePro)
+            .ok_or("missing claude")?;
+        let ProviderState::Active { windows, .. } = &claude_b.state else {
+            return Err("expected Account B active snapshot".into());
+        };
+        assert!((windows[0].used.get() - 0.71).abs() < 1e-4);
+
+        // Signing out invalidates `last-snapshot.json` immediately as well.
+        std::fs::remove_file(&cred_file)?;
+        assert!(
+            load_cached_snapshot_at(&fs, &cmd_b, &VirtualClock::new(now + 15), 86_400, false)
+                .is_none()
+        );
         Ok(())
     }
 }

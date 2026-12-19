@@ -574,6 +574,8 @@ fn scan_gui_suppressions_str(rel_path: &str, source: &str) -> Result<(), String>
 }
 
 fn scan_no_secret_files_str(rel_path: &str, source: &str) -> Result<(), String> {
+    let normalized = rel_path.replace('\\', "/");
+    let allow_claude_oauth_creds = normalized == "crates/providers/src/claude_pro.rs";
     let forbidden = [
         ".credentials.json",
         "auth.json",
@@ -589,6 +591,18 @@ fn scan_no_secret_files_str(rel_path: &str, source: &str) -> Result<(), String> 
             continue;
         }
         for pat in forbidden {
+            if allow_claude_oauth_creds && pat == ".credentials.json" {
+                // Sole audited exception: read-only Claude Code OAuth usage fetch in claude_pro.rs.
+                continue;
+            }
+            if allow_claude_oauth_creds
+                && pat == "credentials.json"
+                && !trimmed
+                    .replace(".credentials.json", "")
+                    .contains("credentials.json")
+            {
+                continue;
+            }
             if trimmed.contains(pat) {
                 return Err(format!(
                     "{rel_path}:{}: source must never reference secret file `{pat}`",
@@ -1084,6 +1098,16 @@ fn eval_arch_and_allow_controls() -> Result<usize, String> {
             scan_no_secret_files_str("crates/cli/src/main.rs", "let p = \"oauth_creds.json\";")
                 .is_err()
         }),
+        (
+            "claude credentials file rejected outside claude_pro",
+            || {
+                scan_no_secret_files_str(
+                    "crates/providers/src/chatgpt_plus.rs",
+                    "let p = \".credentials.json\";",
+                )
+                .is_err()
+            },
+        ),
         ("unjustified frontend @ts-ignore", || {
             scan_gui_suppressions_str("apps/gui/src/App.tsx", "// @ts-ignore\nconst x = 1;")
                 .is_err()

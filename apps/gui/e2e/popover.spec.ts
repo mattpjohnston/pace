@@ -68,13 +68,12 @@ test("popover renders bullet meters, preserves Tab focus, and switches to inspec
     "aria-selected",
     "true",
   );
-  await expect(page.getByRole("heading", { name: "Setup & Preferences", level: 2 })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Providers", level: 2 })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Preferences", level: 2 })).toBeVisible();
   await expect(page.getByRole("switch", { name: "Launch at login" })).toBeVisible();
-  await expect(page.getByRole("button", { name: "Connect Claude Code" })).toBeVisible();
-  await expect(page.getByText("Web accounts (isolated sign-in)")).toBeVisible();
-  await expect(page.getByRole("button", { name: "Sign in to Claude Pro" })).toBeVisible();
-  await expect(page.getByRole("button", { name: "Sign in to OpenCode Go" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Sign in to Grok Ultra" })).toBeVisible();
   await expect(page.getByRole("button", { name: "Check now" })).toBeVisible();
+  await expect(page.getByText(/Claude Code hook/i)).toHaveCount(0);
 
   const compactBtn = page.getByRole("button", { name: "Compact HUD" });
   const footerBox = await compactBtn.boundingBox();
@@ -97,7 +96,7 @@ test("popover renders bullet meters, preserves Tab focus, and switches to inspec
 
   await connectBtn.focus();
   await page.keyboard.press("Enter");
-  const setupRegion = page.getByRole("region", { name: "Setup & Preferences" });
+  const setupRegion = page.getByRole("region", { name: "Providers" });
   await expect(setupRegion).toBeVisible();
   await expect(setupRegion).toBeFocused();
 });
@@ -166,17 +165,10 @@ test("long plan labels and unbreakable degraded reasons stay within 376px", asyn
       const setupStatus = {
         launch_at_login: false,
         launch_at_login_supported: true,
-        claude_hook: { kind: "missing" },
+        claude_detected: false,
+        claude_hook: { kind: "not_configured" },
         cli_link: { kind: "not_applicable" },
-        web_connectors: [
-          {
-            provider: "claude_pro",
-            display_name: "Claude Pro",
-            site_label: "claude.ai",
-            syncing: false,
-            state: { kind: "disconnected" },
-          },
-        ],
+        web_connectors: [],
       };
 
       const resizeHeights: number[] = [];
@@ -302,6 +294,7 @@ test("shrunken loading popover grows back to fit populated cards and inspector",
     const clamped = Math.max(220, Math.min(520, Math.round(height)));
     resizeLog.push(clamped);
     await page.setViewportSize({ width: 376, height: clamped });
+    return clamped;
   });
 
   await page.addInitScript(() => {
@@ -324,7 +317,8 @@ test("shrunken loading popover grows back to fit populated cards and inspector",
     const setupStatus = {
       launch_at_login: false,
       launch_at_login_supported: true,
-      claude_hook: { kind: "missing" },
+      claude_detected: false,
+      claude_hook: { kind: "not_configured" },
       cli_link: { kind: "not_applicable" },
       web_connectors: [],
     };
@@ -372,11 +366,13 @@ test("shrunken loading popover grows back to fit populated cards and inspector",
               return { probing: true, seq: 1 };
             case "resize_popover":
               if (typeof args?.height === "number") {
-                await (
-                  window as unknown as {
-                    __paceTestResize?: (h: number) => Promise<void>;
-                  }
-                ).__paceTestResize?.(args.height);
+                return (
+                  (await (
+                    window as unknown as {
+                      __paceTestResize?: (h: number) => Promise<number>;
+                    }
+                  ).__paceTestResize?.(args.height)) ?? null
+                );
               }
               return null;
             case "get_setup_status":
@@ -593,7 +589,7 @@ test("shrunken loading popover grows back to fit populated cards and inspector",
   await expect(page.getByText("pace · claude-sonnet-4-6")).toBeVisible();
   await expect(page.getByText(/undefined/)).toHaveCount(0);
   await page.getByRole("tab", { name: "Settings" }).click();
-  await expect(page.getByRole("heading", { name: "Setup & Preferences", level: 2 })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Providers", level: 2 })).toBeVisible();
   await expect
     .poll(() =>
       page.evaluate(() => ({
@@ -692,4 +688,441 @@ test("shrunken loading popover grows back to fit populated cards and inspector",
   await expect.poll(() => page.viewportSize()?.height ?? 999).toBeLessThanOrEqual(520);
   expect(resizeLog.some((h) => h === 220)).toBe(true);
   expect(resizeLog.some((h) => h >= 340)).toBe(true);
+
+  // A backend-emitted monitor work-area clamp (even delayed) must NOT lock manual height.
+  await page.evaluate(() => {
+    const emit = (window as unknown as { __PACE_EMIT__?: (e: string, p: unknown) => void })
+      .__PACE_EMIT__;
+    emit?.("pace://popover-auto-height", 430);
+  });
+  await page.setViewportSize({ width: 376, height: 430 });
+  const resizesBeforeTab = resizeLog.length;
+  await page.getByRole("button", { name: "Compact HUD" }).click();
+  await expect.poll(() => resizeLog.length).toBeGreaterThan(resizesBeforeTab);
+  await page.getByRole("button", { name: "Inspector" }).click();
+  await page.getByRole("tab", { name: "Settings" }).click();
+  await page.evaluate(
+    () => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r()))),
+  );
+
+  // Manual resize back to a previously automatic height (430px) MUST lock manual height
+  // (settled historical automatic heights must never swallow later manual drags).
+  const resizesBeforeHistoricalManual = resizeLog.length;
+  await page.setViewportSize({ width: 376, height: 430 });
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await page.getByRole("tab", { name: "Details" }).click();
+  await page.getByRole("tab", { name: "Settings" }).click();
+  await page.evaluate(
+    () => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r()))),
+  );
+  expect(page.viewportSize()?.height).toBe(430);
+  expect(resizeLog.length).toBe(resizesBeforeHistoricalManual);
+});
+
+test("immediate manual drag from auto mode expands past 520px and tiny 188px work-area clamp fits cleanly", async ({
+  page,
+}) => {
+  const resizeLog: number[] = [];
+  await page.exposeFunction("__paceTestResizeDrag", async (height: number) => {
+    const clamped = Math.max(188, Math.min(520, Math.round(height)));
+    resizeLog.push(clamped);
+    await page.setViewportSize({ width: 376, height: clamped });
+    return clamped;
+  });
+
+  await page.addInitScript(() => {
+    const snapshot = {
+      schema_version: 2,
+      captured_at_unix_secs: 1_765_000_000,
+      active_count: 3,
+      degraded_count: 0,
+      total_providers: 5,
+      bottleneck: null,
+      providers: [
+        {
+          id: "claude_pro",
+          display_name: "Claude Pro",
+          short_code: "Claude",
+          source_health: "live_local",
+          detected_path: "/Users/matt/.claude",
+          state: {
+            status: "active",
+            plan_label: "Claude Pro",
+            sparkline: [20, 40],
+            top_attribution: null,
+            windows: [
+              {
+                kind: "rolling_5h",
+                pool_label: null,
+                used: 0.4,
+                elapsed: 0.5,
+                window_secs: 18_000,
+                resets_in_secs: 9_000,
+                pace: { kind: "on_pace", headroom: 0.1 },
+                observed_at_unix_secs: 1_765_000_000,
+                cost_usd: null,
+                budget_usd: null,
+              },
+            ],
+          },
+        },
+        {
+          id: "google_ultra",
+          display_name: "Google Ultra",
+          short_code: "Gemini",
+          source_health: "live_local",
+          detected_path: "/Users/matt/.gemini",
+          state: {
+            status: "active",
+            plan_label: "Google AI Ultra",
+            sparkline: [],
+            top_attribution: null,
+            windows: [
+              {
+                kind: "weekly_7d",
+                pool_label: null,
+                used: 0.2,
+                elapsed: 0.3,
+                window_secs: 604_800,
+                resets_in_secs: 400_000,
+                pace: { kind: "on_pace", headroom: 0.1 },
+                observed_at_unix_secs: 1_765_000_000,
+                cost_usd: null,
+                budget_usd: null,
+              },
+            ],
+          },
+        },
+        {
+          id: "chat_gpt_plus",
+          display_name: "ChatGPT Plus",
+          short_code: "Codex",
+          source_health: "live_local",
+          detected_path: "/Users/matt/.codex",
+          state: {
+            status: "active",
+            plan_label: "ChatGPT Plus",
+            sparkline: [],
+            top_attribution: null,
+            windows: [
+              {
+                kind: "weekly_7d",
+                pool_label: null,
+                used: 0.3,
+                elapsed: 0.35,
+                window_secs: 604_800,
+                resets_in_secs: 380_000,
+                pace: { kind: "on_pace", headroom: 0.05 },
+                observed_at_unix_secs: 1_765_000_000,
+                cost_usd: null,
+                budget_usd: null,
+              },
+            ],
+          },
+        },
+      ],
+    };
+    const setupStatus = {
+      launch_at_login: false,
+      launch_at_login_supported: true,
+      claude_detected: true,
+      claude_hook: { kind: "not_configured" },
+      cli_link: { kind: "not_applicable" },
+      web_connectors: [],
+    };
+    Object.defineProperty(window, "__TAURI_INTERNALS__", {
+      value: {
+        transformCallback: () => 0,
+        invoke: async (cmd: string, args?: { height?: number }) => {
+          switch (cmd) {
+            case "get_dashboard_snapshot":
+              return snapshot;
+            case "is_probe_in_flight":
+              return { probing: false, seq: 0 };
+            case "resize_popover":
+              if (typeof args?.height === "number") {
+                return (
+                  (await (
+                    window as unknown as {
+                      __paceTestResizeDrag?: (h: number) => Promise<number>;
+                    }
+                  ).__paceTestResizeDrag?.(args.height)) ?? null
+                );
+              }
+              return null;
+            case "get_setup_status":
+              return setupStatus;
+            case "get_update_notice":
+              return null;
+            case "get_update_install_state":
+              return { installing: false, message: null };
+            case "take_pending_open_setup":
+              return false;
+            case "get_ui_appearance":
+              return {
+                host_platform: "macos",
+                effective_theme: "macos",
+                vibrancy: true,
+                tray_title_supported: true,
+                menu_bar_display: "icon_only",
+                theme_override: "auto",
+                tray_focus: "auto",
+                revision: 0,
+              };
+            case "plugin:event|listen":
+              return 0;
+            default:
+              return null;
+          }
+        },
+      },
+      configurable: true,
+    });
+  });
+
+  await page.goto("/");
+  await expect(page.getByText("Google AI Ultra")).toBeVisible();
+  await page.getByRole("button", { name: "Inspector" }).click();
+  await page.getByRole("tab", { name: "Settings" }).click();
+  await expect(page.getByRole("heading", { name: "Providers", level: 2 })).toBeVisible();
+  await page.evaluate(
+    () => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r()))),
+  );
+
+  // Independently exercise immediate auto -> manual transition directly from automatic mode.
+  const resizesBeforeDrag = resizeLog.length;
+  const scrollerBeforeDrag = await page.evaluate(
+    () => document.querySelector<HTMLElement>(".overflow-y-auto")?.clientHeight ?? 0,
+  );
+  await page.setViewportSize({ width: 376, height: 740 });
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await page.getByRole("tab", { name: "Details" }).click();
+  await page.getByRole("tab", { name: "Settings" }).click();
+  await page.evaluate(
+    () => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r()))),
+  );
+  const expandedLayout = await page.evaluate(() => {
+    const shell = document.querySelector<HTMLElement>(".pace-shell");
+    const scroller = document.querySelector<HTMLElement>(".overflow-y-auto");
+    return {
+      shellHeight: shell ? Math.round(shell.getBoundingClientRect().height) : 0,
+      scrollerHeight: scroller ? scroller.clientHeight : 0,
+    };
+  });
+  const compactAfterDrag = await page.getByRole("button", { name: "Compact HUD" }).boundingBox();
+  expect(expandedLayout.shellHeight).toBe(740);
+  expect(expandedLayout.scrollerHeight).toBeGreaterThan(scrollerBeforeDrag + 180);
+  expect((compactAfterDrag?.y ?? 0) + (compactAfterDrag?.height ?? 0)).toBeGreaterThan(700);
+  expect(resizeLog.length).toBe(resizesBeforeDrag);
+
+  // Tiny 188px monitor work-area clamp keeps shell and footer inside viewport without overflow.
+  await page.setViewportSize({ width: 376, height: 188 });
+  const tinyLayout = await page.evaluate(() => {
+    const shell = document.querySelector<HTMLElement>(".pace-shell");
+    return shell ? Math.round(shell.getBoundingClientRect().height) : 0;
+  });
+  const compactTiny = await page.getByRole("button", { name: "Compact HUD" }).boundingBox();
+  expect(tinyLayout).toBe(188);
+  expect((compactTiny?.y ?? 0) + (compactTiny?.height ?? 0)).toBeLessThanOrEqual(188);
+});
+
+test("delayed native resize (>10 frames after resolve) preserves auto-sizing until manual resize", async ({
+  page,
+}) => {
+  const resizeLog: number[] = [];
+  let pendingDelayedApply: Promise<void> = Promise.resolve();
+  await page.exposeFunction("__paceTestDelayedResize", (height: number) => {
+    const clamped = Math.max(220, Math.min(520, Math.round(height)));
+    resizeLog.push(clamped);
+    // Simulate a compositor/AppKit window resize arriving ~250ms AFTER `resize_popover` resolves.
+    pendingDelayedApply = pendingDelayedApply.then(async () => {
+      await new Promise((r) => setTimeout(r, 250));
+      if (!page.isClosed()) {
+        await page.setViewportSize({ width: 376, height: clamped });
+      }
+    });
+    return clamped;
+  });
+
+  await page.addInitScript(() => {
+    const callbacks = new Map<number, (event: unknown) => void>();
+    const listeners = new Map<string, number[]>();
+    let nextCbId = 0;
+    const snapshot = {
+      schema_version: 2,
+      captured_at_unix_secs: 1_765_000_000,
+      active_count: 1,
+      degraded_count: 0,
+      total_providers: 5,
+      bottleneck: null,
+      providers: [
+        {
+          id: "claude_pro",
+          display_name: "Claude Pro",
+          short_code: "Claude",
+          source_health: "live_local",
+          detected_path: "/Users/matt/.claude",
+          state: {
+            status: "active",
+            plan_label: "Claude Pro",
+            sparkline: [20, 40],
+            top_attribution: null,
+            windows: [
+              {
+                kind: "rolling_5h",
+                pool_label: null,
+                used: 0.4,
+                elapsed: 0.5,
+                window_secs: 18_000,
+                resets_in_secs: 9_000,
+                pace: { kind: "on_pace", headroom: 0.1 },
+                observed_at_unix_secs: 1_765_000_000,
+                cost_usd: null,
+                budget_usd: null,
+              },
+            ],
+          },
+        },
+      ],
+    };
+    const setupStatus = {
+      launch_at_login: false,
+      launch_at_login_supported: true,
+      claude_detected: true,
+      claude_hook: { kind: "not_configured" },
+      cli_link: { kind: "not_applicable" },
+      web_connectors: [],
+    };
+    Object.defineProperty(window, "__PACE_EMIT__", {
+      value: (eventName: string, payload: unknown) => {
+        for (const id of listeners.get(eventName) ?? []) {
+          callbacks.get(id)?.({ event: eventName, id, payload });
+        }
+      },
+      configurable: true,
+    });
+    Object.defineProperty(window, "__TAURI_INTERNALS__", {
+      value: {
+        transformCallback: (fn: (event: unknown) => void) => {
+          const id = ++nextCbId;
+          callbacks.set(id, fn);
+          return id;
+        },
+        invoke: async (
+          cmd: string,
+          args?: { event?: string; handler?: number; height?: number },
+        ) => {
+          switch (cmd) {
+            case "get_dashboard_snapshot":
+              return snapshot;
+            case "is_probe_in_flight":
+              return { probing: false, seq: 0 };
+            case "resize_popover":
+              if (typeof args?.height === "number") {
+                return (
+                  (await (
+                    window as unknown as {
+                      __paceTestDelayedResize?: (h: number) => Promise<number>;
+                    }
+                  ).__paceTestDelayedResize?.(args.height)) ?? null
+                );
+              }
+              return null;
+            case "get_setup_status":
+              return setupStatus;
+            case "get_update_notice":
+              return null;
+            case "get_update_install_state":
+              return { installing: false, message: null };
+            case "take_pending_open_setup":
+              return false;
+            case "get_ui_appearance":
+              return {
+                host_platform: "macos",
+                effective_theme: "macos",
+                vibrancy: true,
+                tray_title_supported: true,
+                menu_bar_display: "icon_only",
+                theme_override: "auto",
+                tray_focus: "auto",
+                revision: 0,
+              };
+            case "plugin:event|listen":
+              if (typeof args?.event === "string" && typeof args?.handler === "number") {
+                const list = listeners.get(args.event) ?? [];
+                list.push(args.handler);
+                listeners.set(args.event, list);
+                return args.handler;
+              }
+              return 0;
+            default:
+              return null;
+          }
+        },
+      },
+      configurable: true,
+    });
+  });
+
+  await page.goto("/");
+  await expect(page.getByText("Claude Pro")).toBeVisible();
+  await expect.poll(() => resizeLog.length).toBeGreaterThan(0);
+  // Wait for the delayed 250ms viewport resize to arrive (well past 2 animation frames).
+  const initialTarget = resizeLog[resizeLog.length - 1] ?? 0;
+  await expect.poll(() => page.viewportSize()?.height ?? 0).toBe(initialTarget);
+  expect(initialTarget).toBeLessThan(360);
+
+  // Opening Settings must STILL auto-resize taller (delayed native resize did NOT disable auto-sizing).
+  // Also fire a duplicate resize event at the old height while the request is in flight.
+  await page.getByRole("button", { name: "Inspector" }).click();
+  await page.getByRole("tab", { name: "Settings" }).click();
+  await page.evaluate(() => window.dispatchEvent(new Event("resize")));
+  await expect
+    .poll(() => resizeLog[resizeLog.length - 1] ?? 0)
+    .toBeGreaterThan(initialTarget + 100);
+  const settingsTarget = resizeLog[resizeLog.length - 1] ?? 0;
+  await expect.poll(() => page.viewportSize()?.height ?? 0).toBe(settingsTarget);
+  await pendingDelayedApply;
+
+  // Duplicate native `resize` notification at the already-settled height must NOT disable auto-sizing.
+  await page.evaluate(() => window.dispatchEvent(new Event("resize")));
+  const resizesBeforeReturnCompact = resizeLog.length;
+  await page.getByRole("button", { name: "Compact HUD" }).click();
+  await expect.poll(() => resizeLog.length).toBeGreaterThan(resizesBeforeReturnCompact);
+  const compactTarget = resizeLog[resizeLog.length - 1] ?? 0;
+  await expect.poll(() => page.viewportSize()?.height ?? 0).toBe(compactTarget);
+  await pendingDelayedApply;
+
+  // Coalesced repeated auto heights [420, 520, 420] -> 420 must retire obsolete 520 so manual drag to 520 locks.
+  await page.evaluate(() => {
+    const emit = (window as unknown as { __PACE_EMIT__?: (e: string, p: unknown) => void })
+      .__PACE_EMIT__;
+    emit?.("pace://popover-auto-height", 420);
+    emit?.("pace://popover-auto-height", 520);
+    emit?.("pace://popover-auto-height", 420);
+  });
+  await page.setViewportSize({ width: 376, height: 420 });
+  const resizesBeforeCoalescedManual = resizeLog.length;
+  await page.setViewportSize({ width: 376, height: 520 });
+  await page.getByRole("button", { name: "Inspector" }).click();
+  await page.evaluate(
+    () => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r()))),
+  );
+  expect(page.viewportSize()?.height).toBe(520);
+  expect(resizeLog.length).toBe(resizesBeforeCoalescedManual);
+
+  // Authoritative backend `pace://popover-manual-resize` updates/locks manual height cleanly.
+  const resizesBeforeAuthoritativeManual = resizeLog.length;
+  await page.evaluate(() => {
+    const emit = (window as unknown as { __PACE_EMIT__?: (e: string, p: unknown) => void })
+      .__PACE_EMIT__;
+    emit?.("pace://popover-manual-resize", 680);
+  });
+  await page.setViewportSize({ width: 376, height: 680 });
+  await page.getByRole("button", { name: "Compact HUD" }).click();
+  await page.evaluate(
+    () => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r()))),
+  );
+  expect(page.viewportSize()?.height).toBe(680);
+  expect(resizeLog.length).toBe(resizesBeforeAuthoritativeManual);
 });

@@ -620,20 +620,44 @@ impl RealCommandRunner {
     fn run_with_env(
         program: &str,
         args: &[&str],
+        stdin_payload: Option<&str>,
         timeout_ms: u64,
         path_var: Option<&OsStr>,
         home: Option<&str>,
     ) -> Result<CommandOutput, CommandError> {
         let search_path = augmented_search_path(path_var, home, env::consts::OS);
         let candidates = resolve_program_candidates(program, path_var, home, env::consts::OS);
-        let mut child =
-            spawn_first_working_candidate(program, args, &candidates, &search_path, false)?;
+        let mut child = spawn_first_working_candidate(
+            program,
+            args,
+            &candidates,
+            &search_path,
+            stdin_payload.is_some(),
+        )?;
 
         let out_rx = spawn_pipe_reader(child.stdout.take());
         let err_rx = spawn_pipe_reader(child.stderr.take());
+        let stdin_done_rx =
+            stdin_payload.map(|payload| spawn_eof_stdin_writer(child.stdin.take(), payload));
+        let mut stdin_result: Option<Result<(), ErrorKind>> = None;
 
         let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(50));
         let exit_status = loop {
+            if let Some(ref rx) = stdin_done_rx
+                && stdin_result.is_none()
+                && let Ok(res) = rx.try_recv()
+            {
+                if let Err(kind) = res
+                    && kind != ErrorKind::BrokenPipe
+                {
+                    terminate_child(child);
+                    break Err(CommandError::ExecutionFailed {
+                        program: program.to_owned(),
+                        reason: kind.to_string(),
+                    });
+                }
+                stdin_result = Some(res);
+            }
             match child.try_wait() {
                 Ok(Some(status)) => break Ok(status),
                 Ok(None) => {
@@ -658,6 +682,22 @@ impl RealCommandRunner {
 
         let status = exit_status?;
         let drain_deadline = Instant::now() + PIPE_DRAIN_GRACE;
+        if let Some(ref rx) = stdin_done_rx
+            && stdin_result.is_none()
+        {
+            let wait = drain_deadline.saturating_duration_since(Instant::now());
+            stdin_result = rx.recv_timeout(wait).ok();
+        }
+        if status.success() && stdin_payload.is_some() && !matches!(stdin_result, Some(Ok(()))) {
+            let reason = match stdin_result {
+                Some(Err(kind)) => kind.to_string(),
+                _ => "incomplete stdin delivery".to_owned(),
+            };
+            return Err(CommandError::ExecutionFailed {
+                program: program.to_owned(),
+                reason,
+            });
+        }
         let stdout_bytes = drain_pipe_chunks(&out_rx, drain_deadline);
         let stderr_bytes = drain_pipe_chunks(&err_rx, drain_deadline);
 
@@ -742,6 +782,27 @@ impl StdinWriter {
     fn take_error(&self) -> Option<ErrorKind> {
         self.err_rx.try_recv().ok()
     }
+}
+
+fn spawn_eof_stdin_writer(
+    stdin: Option<std::process::ChildStdin>,
+    payload: &str,
+) -> mpsc::Receiver<Result<(), ErrorKind>> {
+    let (done_tx, done_rx) = mpsc::channel();
+    let Some(mut stdin) = stdin else {
+        let _ = done_tx.send(Err(ErrorKind::BrokenPipe));
+        return done_rx;
+    };
+    let bytes = payload.as_bytes().to_vec();
+    drop(thread::spawn(move || {
+        let res = stdin
+            .write_all(&bytes)
+            .and_then(|()| stdin.flush())
+            .map_err(|err| err.kind());
+        drop(stdin);
+        let _ = done_tx.send(res);
+    }));
+    done_rx
 }
 
 fn spawn_stdin_writer(stdin: Option<std::process::ChildStdin>, payload: &str) -> StdinWriter {
@@ -853,6 +914,28 @@ impl CommandRunner for RealCommandRunner {
         Self::run_with_env(
             program,
             args,
+            None,
+            timeout_ms,
+            path_var.as_deref(),
+            home.as_deref(),
+        )
+    }
+
+    fn run_with_stdin(
+        &self,
+        program: &str,
+        args: &[&str],
+        stdin_payload: &str,
+        timeout_ms: u64,
+    ) -> Result<CommandOutput, CommandError> {
+        let path_var = env::var_os("PATH");
+        let home = env::var("HOME")
+            .ok()
+            .or_else(|| env::var("USERPROFILE").ok());
+        Self::run_with_env(
+            program,
+            args,
+            Some(stdin_payload),
             timeout_ms,
             path_var.as_deref(),
             home.as_deref(),
@@ -1044,6 +1127,7 @@ mod tests {
         let out = RealCommandRunner::run_with_env(
             "pace-fallback-test",
             &[],
+            None,
             2_000,
             Some(joined_path.as_os_str()),
             None,
@@ -1134,6 +1218,53 @@ mod tests {
         assert!(out.stdout.len() <= MAX_CMD_OUTPUT_BYTES);
         assert!(out.stdout.contains("\"id\":2"));
         assert!(out.stdout.contains("\"pad\":\""));
+        Ok(())
+    }
+
+    #[test]
+    fn run_with_stdin_closes_stdin_handles_large_payloads_early_close_and_timeout()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let start = Instant::now();
+        let out = RealCommandRunner.run_with_stdin(
+            "sh",
+            &["-c", "cat"],
+            "header = \"Authorization: Bearer demo\"\n",
+            3_000,
+        )?;
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_eq!(out.exit_code, 0);
+        assert_eq!(out.stdout, "header = \"Authorization: Bearer demo\"\n");
+
+        // Large payload (> 128 KiB, exceeding typical OS pipe buffer) completes without deadlock.
+        let large_payload = "a".repeat(200_000);
+        let large_out =
+            RealCommandRunner.run_with_stdin("sh", &["-c", "wc -c"], &large_payload, 5_000)?;
+        assert_eq!(large_out.exit_code, 0);
+        assert_eq!(large_out.stdout.trim(), "200000");
+
+        // Early stdin closure on a child exiting 0 reports incomplete delivery as ExecutionFailed.
+        let early_err = RealCommandRunner.run_with_stdin(
+            "sh",
+            &["-c", "exec 0<&-; exit 0"],
+            &large_payload,
+            3_000,
+        );
+        assert!(matches!(
+            early_err,
+            Err(pace_core::CommandError::ExecutionFailed { .. })
+        ));
+
+        // Timeout terminates a stalled stdin-consuming child cleanly.
+        let timeout_err = RealCommandRunner.run_with_stdin(
+            "sh",
+            &["-c", "cat >/dev/null; sleep 5"],
+            "small\n",
+            150,
+        );
+        assert!(matches!(
+            timeout_err,
+            Err(pace_core::CommandError::TimedOut { .. })
+        ));
         Ok(())
     }
 }

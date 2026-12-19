@@ -3,18 +3,42 @@ use crate::cache::{
     parse_rfc3339_unix, push_unique_path, resolve_cache_fallback, static_label,
 };
 use pace_core::{
-    AttributionSummary, Clock, FileSystem, FsError, NonEmptyLabel, ProviderId, ProviderSnapshot,
-    ProviderState, QuotaWindow, Ratio, SourceHealth, WindowDuration, WindowKind,
-    pacing::make_quota_window,
+    AttributionSummary, Clock, CommandError, CommandRunner, FileSystem, FsError, NonEmptyLabel,
+    ProviderId, ProviderSnapshot, ProviderState, QuotaWindow, Ratio, SourceHealth, WindowDuration,
+    WindowKind, pacing::make_quota_window,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::io::Write as _;
 use std::path::Path;
+use tempfile::NamedTempFile;
 
 const MAX_RECENT_CLAUDE_FILES: usize = 12;
 const CLAUDE_SCAN_BYTES: usize = 4 * 1024 * 1024;
 const CLAUDE_KEPT_BYTES: usize = 512 * 1024;
 const STATUSLINE_STALE_SECS: u64 = 86_400;
+const STATUSLINE_LIVE_PREFER_SECS: u64 = 300;
+
+const CLAUDE_OAUTH_USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
+const CLAUDE_OAUTH_BETA_HEADER: &str = "oauth-2025-04-20";
+const CLAUDE_OAUTH_USER_AGENT: &str = "claude-code/2.1.352";
+const CLAUDE_KEYCHAIN_SERVICE: &str = "Claude Code-credentials";
+const CLAUDE_OAUTH_HTTP_MARKER: &str = "__PACE_HTTP_STATUS__:";
+const OAUTH_FRESH_TTL_SECS: u64 = 300;
+const OAUTH_GRACE_TTL_SECS: u64 = 1_800;
+const OAUTH_RATE_LIMIT_BACKOFF_SECS: u64 = 600;
+const OAUTH_TRANSIENT_BACKOFF_SECS: u64 = 120;
+const OAUTH_AUTH_BACKOFF_SECS: u64 = 300;
+const OAUTH_MISSING_CURL_BACKOFF_SECS: u64 = 1_800;
+const OAUTH_KEYCHAIN_DENIED_BACKOFF_SECS: u64 = 21_600;
+const MAX_CREDENTIALS_FILE_BYTES: usize = 128 * 1024;
+const MAX_OAUTH_TOKEN_BYTES: usize = 4096;
+const OAUTH_CURL_TIMEOUT_MS: u64 = 6_000;
+const KEYCHAIN_METADATA_TIMEOUT_MS: u64 = 2_000;
+const KEYCHAIN_TIMEOUT_MS: u64 = 10_000;
+const OAUTH_LOCK_WAIT_MS: u64 = 1_500;
 
 #[derive(Debug, Clone)]
 struct ParsedLineSample {
@@ -431,19 +455,1325 @@ fn load_statusline_cache(
     Ok(None)
 }
 
-/// Probes Claude Pro / Claude Code via statusline rate-limit cache or `usage.json`, enriched with deduped recent JSONL attribution.
+#[derive(Debug, Deserialize)]
+struct ClaudeCredentialsFile {
+    #[serde(default, rename = "claudeAiOauth")]
+    claude_ai_oauth: Option<ClaudeAiOauth>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ClaudeAiOauth {
+    #[serde(default, rename = "accessToken")]
+    access_token: Option<String>,
+    #[serde(default, rename = "expiresAt")]
+    expires_at: Option<u64>,
+    #[serde(default, rename = "subscriptionType")]
+    subscription_type: Option<String>,
+    #[serde(default, rename = "rateLimitTier")]
+    rate_limit_tier: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ClaudeOauthUsageResponse {
+    #[serde(default)]
+    five_hour: Option<ClaudeOauthUsageWindow>,
+    #[serde(default)]
+    seven_day: Option<ClaudeOauthUsageWindow>,
+    #[serde(default)]
+    seven_day_sonnet: Option<ClaudeOauthUsageWindow>,
+    #[serde(default)]
+    seven_day_opus: Option<ClaudeOauthUsageWindow>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ClaudeOauthUsageWindow {
+    #[serde(default)]
+    utilization: Option<f64>,
+    #[serde(default)]
+    utilization_precise: Option<f64>,
+    #[serde(default)]
+    resets_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ClaudeOauthUsageCache {
+    observed_at: u64,
+    #[serde(default)]
+    cred_fingerprint: Option<String>,
+    plan_label: String,
+    windows: Vec<ClaudeOauthCachedWindow>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ClaudeOauthCachedWindow {
+    kind: WindowKind,
+    #[serde(default)]
+    pool_label: Option<String>,
+    used_percentage: f64,
+    #[serde(default)]
+    resets_at: Option<u64>,
+    window_secs: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ClaudeOauthBackoff {
+    retry_after_unix: u64,
+    #[serde(default)]
+    written_at_unix: u64,
+    #[serde(default)]
+    cred_fingerprint: Option<String>,
+    #[serde(default)]
+    reason: String,
+}
+
+enum KeychainMetaOutcome {
+    Found { cred_fingerprint: Option<String> },
+    NotFound,
+    Unavailable,
+}
+
+enum KeychainReadOutcome {
+    Found(String),
+    NotFound,
+    InteractionNotAllowed,
+    DeniedOrFailed,
+}
+
+enum OauthFetchOutcome {
+    Success(ClaudeOauthUsageCache),
+    NoCredentials,
+    InteractionNotAllowed,
+    Backoff { secs: u64, reason: &'static str },
+}
+
+const fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_hex_utf8(raw: &str) -> Option<String> {
+    let stripped = raw
+        .trim()
+        .strip_prefix("0x")
+        .or_else(|| raw.trim().strip_prefix("0X"))
+        .unwrap_or_else(|| raw.trim());
+    let compact: Vec<u8> = stripped
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    let (pairs, rem) = compact.as_chunks::<2>();
+    if pairs.is_empty() || !rem.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(pairs.len());
+    for pair in pairs {
+        let hi = hex_nibble(pair[0])?;
+        let lo = hex_nibble(pair[1])?;
+        out.push((hi << 4) | lo);
+    }
+    String::from_utf8(out).ok()
+}
+
+fn decode_claude_credentials_payload(raw: &str) -> Option<ClaudeAiOauth> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = if trimmed.starts_with('{') {
+        serde_json::from_str::<ClaudeCredentialsFile>(trimmed).ok()
+    } else {
+        decode_hex_utf8(trimmed)
+            .and_then(|decoded| serde_json::from_str::<ClaudeCredentialsFile>(&decoded).ok())
+    };
+    parsed.and_then(|file| file.claude_ai_oauth)
+}
+
+fn is_valid_oauth_token(token: &str) -> bool {
+    !token.is_empty()
+        && token.len() <= MAX_OAUTH_TOKEN_BYTES
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && b != b'"' && b != b'\\')
+}
+
+const fn normalize_expires_at_secs(raw: u64) -> u64 {
+    if raw >= 100_000_000_000 {
+        raw / 1_000
+    } else {
+        raw
+    }
+}
+
+fn map_claude_oauth_plan_label(
+    subscription_type: Option<&str>,
+    rate_limit_tier: Option<&str>,
+) -> String {
+    let combined = format!(
+        "{} {}",
+        subscription_type.unwrap_or(""),
+        rate_limit_tier.unwrap_or("")
+    )
+    .to_ascii_lowercase();
+    if combined.contains("enterprise") {
+        "Claude Enterprise".to_owned()
+    } else if combined.contains("team") {
+        "Claude Team".to_owned()
+    } else if combined.contains("max") {
+        "Claude Max".to_owned()
+    } else {
+        "Claude Pro".to_owned()
+    }
+}
+
+fn build_curl_oauth_config(token: &str) -> Option<String> {
+    if !is_valid_oauth_token(token) {
+        return None;
+    }
+    Some(format!(
+        "url = \"{CLAUDE_OAUTH_USAGE_URL}\"\n\
+         header = \"Authorization: Bearer {token}\"\n\
+         header = \"Accept: application/json\"\n\
+         header = \"anthropic-beta: {CLAUDE_OAUTH_BETA_HEADER}\"\n\
+         header = \"User-Agent: {CLAUDE_OAUTH_USER_AGENT}\"\n"
+    ))
+}
+
+fn parse_curl_http_output(stdout: &str) -> Option<(&str, u16)> {
+    let idx = stdout.rfind(CLAUDE_OAUTH_HTTP_MARKER)?;
+    let body = stdout[..idx].trim_end();
+    let status_tail = &stdout[idx + CLAUDE_OAUTH_HTTP_MARKER.len()..];
+    let code_str = status_tail.lines().next()?.trim();
+    let code = code_str.parse::<u16>().ok()?;
+    Some((body, code))
+}
+
+fn push_oauth_window(
+    out: &mut Vec<ClaudeOauthCachedWindow>,
+    raw: Option<&ClaudeOauthUsageWindow>,
+    kind: WindowKind,
+    pool_label: Option<&str>,
+    duration: WindowDuration,
+) {
+    let Some(metric) = raw else {
+        return;
+    };
+    let used_pct = metric
+        .utilization_precise
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .or_else(|| metric.utilization.filter(|v| v.is_finite() && *v >= 0.0));
+    let Some(used_percentage) = used_pct else {
+        return;
+    };
+    let resets_at = metric
+        .resets_at
+        .as_deref()
+        .and_then(|iso| parse_rfc3339_unix(iso.trim()));
+    out.push(ClaudeOauthCachedWindow {
+        kind,
+        pool_label: pool_label.map(str::to_owned),
+        used_percentage: used_percentage.clamp(0.0, 100.0),
+        resets_at,
+        window_secs: duration.as_secs(),
+    });
+}
+
+fn parse_oauth_usage_response(
+    body: &str,
+    plan_label: String,
+    cred_fingerprint: Option<String>,
+    now_secs: u64,
+) -> Option<ClaudeOauthUsageCache> {
+    let parsed: ClaudeOauthUsageResponse = serde_json::from_str(body).ok()?;
+    let mut windows = Vec::new();
+    push_oauth_window(
+        &mut windows,
+        parsed.five_hour.as_ref(),
+        WindowKind::Rolling5h,
+        None,
+        WindowDuration::ROLLING_5H,
+    );
+    push_oauth_window(
+        &mut windows,
+        parsed.seven_day.as_ref(),
+        WindowKind::Weekly7d,
+        None,
+        WindowDuration::WEEKLY_7D,
+    );
+    push_oauth_window(
+        &mut windows,
+        parsed.seven_day_sonnet.as_ref(),
+        WindowKind::Weekly7d,
+        Some("Sonnet"),
+        WindowDuration::WEEKLY_7D,
+    );
+    push_oauth_window(
+        &mut windows,
+        parsed.seven_day_opus.as_ref(),
+        WindowKind::Weekly7d,
+        Some("Opus"),
+        WindowDuration::WEEKLY_7D,
+    );
+    if windows.is_empty() {
+        return None;
+    }
+    Some(ClaudeOauthUsageCache {
+        observed_at: now_secs,
+        cred_fingerprint,
+        plan_label,
+        windows,
+    })
+}
+
+fn hash_cred_generation(tag: &str, material: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut hasher = Sha256::new();
+    hasher.update(b"pace-claude-cred-gen-v1:");
+    hasher.update(tag.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(material);
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+fn oauth_cache_candidates(fs: &dyn FileSystem, home: &str, filename: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    if let Some(cache) = fs.cache_dir() {
+        push_unique_path(&mut paths, join_path(&cache, &["pace", filename]));
+    }
+    push_unique_path(&mut paths, join_path(home, &[".cache", "pace", filename]));
+    paths
+}
+
+fn cache_window_is_live(w: &ClaudeOauthCachedWindow, now_secs: u64) -> bool {
+    w.resets_at.is_none_or(|ts| ts > now_secs)
+}
+
+fn load_oauth_usage_cache(
+    fs: &dyn FileSystem,
+    home: &str,
+    now_secs: u64,
+    max_age_secs: u64,
+    current_fingerprint: Option<&str>,
+    require_all_windows_live: bool,
+) -> Option<ClaudeOauthUsageCache> {
+    // Require a concrete non-empty generation fingerprint so unavailable metadata (`None`)
+    // never matches another unkeyed cache entry across account changes.
+    let expected = current_fingerprint?;
+    for path in oauth_cache_candidates(fs, home, "claude-oauth-usage.json") {
+        let Ok(raw) = fs.read_to_string(&path) else {
+            continue;
+        };
+        let Ok(parsed) = serde_json::from_str::<ClaudeOauthUsageCache>(&raw) else {
+            continue;
+        };
+        if parsed.cred_fingerprint.as_deref() != Some(expected) {
+            continue;
+        }
+        let windows_eligible = if require_all_windows_live {
+            parsed
+                .windows
+                .iter()
+                .all(|w| cache_window_is_live(w, now_secs))
+        } else {
+            parsed
+                .windows
+                .iter()
+                .any(|w| cache_window_is_live(w, now_secs))
+        };
+        if parsed.observed_at > 0
+            && parsed.observed_at <= now_secs.saturating_add(300)
+            && now_secs.saturating_sub(parsed.observed_at) <= max_age_secs
+            && !parsed.windows.is_empty()
+            && windows_eligible
+        {
+            return Some(parsed);
+        }
+    }
+    None
+}
+
+fn is_credential_sensitive_backoff(reason: &str) -> bool {
+    matches!(reason, "keychain_denied" | "unauthorized" | "token_expired")
+}
+
+fn load_active_oauth_backoff(
+    fs: &dyn FileSystem,
+    home: &str,
+    now_secs: u64,
+    current_fingerprint: Option<&str>,
+) -> Option<ClaudeOauthBackoff> {
+    for path in oauth_cache_candidates(fs, home, "claude-oauth-backoff.json") {
+        let Ok(raw) = fs.read_to_string(&path) else {
+            continue;
+        };
+        let Ok(parsed) = serde_json::from_str::<ClaudeOauthBackoff>(&raw) else {
+            continue;
+        };
+        if parsed.retry_after_unix <= now_secs {
+            continue;
+        }
+        // Only credential-sensitive backoffs invalidate when credential generation changes;
+        // rate-limit (429), missing-curl, and transient network backoffs stay active until expiry.
+        if is_credential_sensitive_backoff(&parsed.reason) {
+            let matches_current = matches!(
+                (parsed.cred_fingerprint.as_deref(), current_fingerprint),
+                (Some(prev), Some(curr)) if prev == curr
+            );
+            if !matches_current {
+                continue;
+            }
+        }
+        return Some(parsed);
+    }
+    None
+}
+
+fn persist_pace_cache_json<T: Serialize>(cache_root: &Path, filename: &str, value: &T) {
+    let dir = cache_root.join("pace");
+    if fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let Ok(encoded) = serde_json::to_string(value) else {
+        return;
+    };
+    let Ok(mut tmp) = NamedTempFile::new_in(&dir) else {
+        return;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = tmp
+            .as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600));
+    }
+    if tmp.write_all(encoded.as_bytes()).is_ok() && tmp.flush().is_ok() {
+        let _ = tmp.persist(dir.join(filename));
+    }
+}
+
+fn acquire_oauth_refresh_lock(cache_root: &Path) -> Option<fs::File> {
+    let dir = cache_root.join("pace");
+    if fs::create_dir_all(&dir).is_err() {
+        return None;
+    }
+    let lock_path = dir.join("claude-oauth.lock");
+    let mut opts = fs::OpenOptions::new();
+    opts.create(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let file = opts.open(&lock_path).ok()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(OAUTH_LOCK_WAIT_MS);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Some(file),
+            Err(fs::TryLockError::WouldBlock) => {
+                if std::time::Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(fs::TryLockError::Error(_)) => return None,
+        }
+    }
+}
+
+fn clear_oauth_backoff_if_older(cache_root: &Path, fetch_started_at: u64, now_secs: u64) {
+    let path = cache_root.join("pace").join("claude-oauth-backoff.json");
+    if let Ok(raw) = fs::read_to_string(&path)
+        && let Ok(existing) = serde_json::from_str::<ClaudeOauthBackoff>(&raw)
+        && existing.retry_after_unix > now_secs
+        && existing.written_at_unix > fetch_started_at
+    {
+        return;
+    }
+    let _ = fs::remove_file(path);
+}
+
+fn parse_keychain_mdat_unix(stdout: &str) -> Option<u64> {
+    let line = stdout.lines().find(|l| l.contains("\"mdat\""))?;
+    let (_, after_eq) = line.split_once('=')?;
+    let start_quote = after_eq.find('"')?;
+    let rest = &after_eq[start_quote + 1..];
+    let end_quote = rest.find('"')?;
+    let raw = rest[..end_quote].trim();
+    // macOS `security` renders timedate attributes as `YYYYMMDDHHMMSSZ\000`.
+    let compact = raw.split('\\').next().unwrap_or(raw).trim();
+    if compact.len() < 15 || !compact.as_bytes()[..14].iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let iso = format!(
+        "{}-{}-{}T{}:{}:{}Z",
+        &compact[0..4],
+        &compact[4..6],
+        &compact[6..8],
+        &compact[8..10],
+        &compact[10..12],
+        &compact[12..14],
+    );
+    parse_rfc3339_unix(&iso)
+}
+
+fn keychain_metadata_fingerprint(stdout: &str) -> Option<String> {
+    let mdat = parse_keychain_mdat_unix(stdout)?;
+    let mut normalized = format!("mdat={mdat}\n");
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("\"acct\"") || trimmed.starts_with("\"cdat\"") {
+            normalized.push_str(trimmed);
+            normalized.push('\n');
+        }
+    }
+    Some(hash_cred_generation("keychain", normalized.as_bytes()))
+}
+
+fn read_macos_claude_keychain_metadata(cmd: &dyn CommandRunner) -> KeychainMetaOutcome {
+    // Querying without `-w` reads public metadata (`mdat`, `cdat`, `acct`) only — never prompts.
+    match cmd.run(
+        "security",
+        &["find-generic-password", "-s", CLAUDE_KEYCHAIN_SERVICE],
+        KEYCHAIN_METADATA_TIMEOUT_MS,
+    ) {
+        Ok(out) if out.exit_code == 0 => KeychainMetaOutcome::Found {
+            cred_fingerprint: keychain_metadata_fingerprint(&out.stdout),
+        },
+        Ok(out) if out.exit_code == 44 => KeychainMetaOutcome::NotFound,
+        Ok(out)
+            if out
+                .stderr
+                .to_ascii_lowercase()
+                .contains("could not be found") =>
+        {
+            KeychainMetaOutcome::NotFound
+        }
+        Err(CommandError::NotFound(_)) => KeychainMetaOutcome::NotFound,
+        Ok(_) | Err(CommandError::TimedOut { .. } | CommandError::ExecutionFailed { .. }) => {
+            KeychainMetaOutcome::Unavailable
+        }
+    }
+}
+
+fn read_macos_claude_keychain(cmd: &dyn CommandRunner) -> KeychainReadOutcome {
+    match cmd.run(
+        "security",
+        &["find-generic-password", "-s", CLAUDE_KEYCHAIN_SERVICE, "-w"],
+        KEYCHAIN_TIMEOUT_MS,
+    ) {
+        Ok(out) if out.exit_code == 0 => KeychainReadOutcome::Found(out.stdout),
+        Ok(out) if out.exit_code == 44 => KeychainReadOutcome::NotFound,
+        Ok(out)
+            if out
+                .stderr
+                .to_ascii_lowercase()
+                .contains("could not be found") =>
+        {
+            KeychainReadOutcome::NotFound
+        }
+        Ok(out)
+            if out.exit_code == 36
+                || out
+                    .stderr
+                    .to_ascii_lowercase()
+                    .contains("interaction is not allowed") =>
+        {
+            KeychainReadOutcome::InteractionNotAllowed
+        }
+        Ok(_) | Err(CommandError::TimedOut { .. } | CommandError::ExecutionFailed { .. }) => {
+            KeychainReadOutcome::DeniedOrFailed
+        }
+        Err(CommandError::NotFound(_)) => KeychainReadOutcome::NotFound,
+    }
+}
+
+enum LoadedOauthCreds {
+    Ready {
+        oauth: ClaudeAiOauth,
+        cred_fingerprint: Option<String>,
+    },
+    Outcome(OauthFetchOutcome),
+}
+
+fn load_claude_oauth_credentials(
+    fs: &dyn FileSystem,
+    cmd: &dyn CommandRunner,
+    claude_dir: &str,
+    keychain_fingerprint: Option<String>,
+    allow_macos_keychain: bool,
+) -> LoadedOauthCreds {
+    let cred_path = join_path(claude_dir, &[".credentials.json"]);
+    match fs.read_bytes_bounded(&cred_path, MAX_CREDENTIALS_FILE_BYTES) {
+        Ok((bytes, false)) if !bytes.is_empty() => {
+            // Derive file fingerprint and request credentials from the exact same bounded read
+            // so an A -> B -> A file swap can never bind B's usage response to A's fingerprint.
+            let file_fp = Some(hash_cred_generation("file", &bytes));
+            std::str::from_utf8(&bytes)
+                .ok()
+                .and_then(decode_claude_credentials_payload)
+                .map_or(
+                    LoadedOauthCreds::Outcome(OauthFetchOutcome::NoCredentials),
+                    |oauth| LoadedOauthCreds::Ready {
+                        oauth,
+                        cred_fingerprint: file_fp,
+                    },
+                )
+        }
+        Err(FsError::NotFound(_)) if allow_macos_keychain => {
+            match read_macos_claude_keychain(cmd) {
+                KeychainReadOutcome::Found(raw) => decode_claude_credentials_payload(&raw).map_or(
+                    LoadedOauthCreds::Outcome(OauthFetchOutcome::NoCredentials),
+                    |oauth| LoadedOauthCreds::Ready {
+                        oauth,
+                        cred_fingerprint: keychain_fingerprint,
+                    },
+                ),
+                KeychainReadOutcome::NotFound => {
+                    LoadedOauthCreds::Outcome(OauthFetchOutcome::NoCredentials)
+                }
+                KeychainReadOutcome::InteractionNotAllowed => {
+                    LoadedOauthCreds::Outcome(OauthFetchOutcome::InteractionNotAllowed)
+                }
+                KeychainReadOutcome::DeniedOrFailed => {
+                    LoadedOauthCreds::Outcome(OauthFetchOutcome::Backoff {
+                        secs: OAUTH_KEYCHAIN_DENIED_BACKOFF_SECS,
+                        reason: "keychain_denied",
+                    })
+                }
+            }
+        }
+        Ok(_) | Err(_) => LoadedOauthCreds::Outcome(OauthFetchOutcome::NoCredentials),
+    }
+}
+
+fn classify_oauth_http_response(
+    stdout: &str,
+    plan_label: String,
+    cred_fingerprint: Option<String>,
+    now_secs: u64,
+) -> OauthFetchOutcome {
+    let Some((body, http_status)) = parse_curl_http_output(stdout) else {
+        return OauthFetchOutcome::Backoff {
+            secs: OAUTH_TRANSIENT_BACKOFF_SECS,
+            reason: "invalid_http_output",
+        };
+    };
+    match http_status {
+        200 => parse_oauth_usage_response(body, plan_label, cred_fingerprint, now_secs).map_or(
+            OauthFetchOutcome::Backoff {
+                secs: OAUTH_TRANSIENT_BACKOFF_SECS,
+                reason: "parse_error",
+            },
+            OauthFetchOutcome::Success,
+        ),
+        401 | 403 => OauthFetchOutcome::Backoff {
+            secs: OAUTH_AUTH_BACKOFF_SECS,
+            reason: "unauthorized",
+        },
+        429 => OauthFetchOutcome::Backoff {
+            secs: OAUTH_RATE_LIMIT_BACKOFF_SECS,
+            reason: "rate_limited",
+        },
+        _ => OauthFetchOutcome::Backoff {
+            secs: OAUTH_TRANSIENT_BACKOFF_SECS,
+            reason: "http_error",
+        },
+    }
+}
+
+fn fetch_claude_oauth_usage(
+    fs: &dyn FileSystem,
+    cmd: &dyn CommandRunner,
+    claude_dir: &str,
+    keychain_fingerprint: Option<String>,
+    now_secs: u64,
+    allow_macos_keychain: bool,
+) -> (OauthFetchOutcome, Option<String>) {
+    let (oauth, cred_fingerprint) = match load_claude_oauth_credentials(
+        fs,
+        cmd,
+        claude_dir,
+        keychain_fingerprint.clone(),
+        allow_macos_keychain,
+    ) {
+        LoadedOauthCreds::Ready {
+            oauth,
+            cred_fingerprint,
+        } => (oauth, cred_fingerprint),
+        LoadedOauthCreds::Outcome(outcome) => return (outcome, keychain_fingerprint),
+    };
+    let Some(token) = oauth.access_token.as_deref() else {
+        return (OauthFetchOutcome::NoCredentials, cred_fingerprint);
+    };
+    if let Some(exp) = oauth.expires_at
+        && exp > 0
+        && normalize_expires_at_secs(exp) <= now_secs
+    {
+        return (
+            OauthFetchOutcome::Backoff {
+                secs: OAUTH_AUTH_BACKOFF_SECS,
+                reason: "token_expired",
+            },
+            cred_fingerprint,
+        );
+    }
+    let Some(curl_cfg) = build_curl_oauth_config(token) else {
+        return (OauthFetchOutcome::NoCredentials, cred_fingerprint);
+    };
+    let plan_label = map_claude_oauth_plan_label(
+        oauth.subscription_type.as_deref(),
+        oauth.rate_limit_tier.as_deref(),
+    );
+
+    let out = match cmd.run_with_stdin(
+        "curl",
+        &[
+            // `--disable` MUST be the first argument so curl never loads user `~/.curlrc`.
+            "--disable",
+            "--silent",
+            "--show-error",
+            "--max-time",
+            "5",
+            "--max-filesize",
+            "65536",
+            "--write-out",
+            "\n__PACE_HTTP_STATUS__:%{http_code}\n",
+            "--config",
+            "-",
+        ],
+        &curl_cfg,
+        OAUTH_CURL_TIMEOUT_MS,
+    ) {
+        Ok(out) if out.exit_code == 0 => out,
+        Ok(_) | Err(CommandError::TimedOut { .. } | CommandError::ExecutionFailed { .. }) => {
+            return (
+                OauthFetchOutcome::Backoff {
+                    secs: OAUTH_TRANSIENT_BACKOFF_SECS,
+                    reason: "network_error",
+                },
+                cred_fingerprint,
+            );
+        }
+        Err(CommandError::NotFound(_)) => {
+            return (
+                OauthFetchOutcome::Backoff {
+                    secs: OAUTH_MISSING_CURL_BACKOFF_SECS,
+                    reason: "curl_not_found",
+                },
+                cred_fingerprint,
+            );
+        }
+    };
+
+    let outcome =
+        classify_oauth_http_response(&out.stdout, plan_label, cred_fingerprint.clone(), now_secs);
+    (outcome, cred_fingerprint)
+}
+
+fn build_oauth_snapshot(
+    cached: &ClaudeOauthUsageCache,
+    source_health: SourceHealth,
+    detected_path: Option<String>,
+    now_secs: u64,
+    sparkline: Vec<u8>,
+    attribution: Option<AttributionSummary>,
+) -> Option<ProviderSnapshot> {
+    let mut windows = Vec::with_capacity(cached.windows.len());
+    for w in &cached.windows {
+        let duration = WindowDuration::new(w.window_secs).unwrap_or(match w.kind {
+            WindowKind::Rolling5h => WindowDuration::ROLLING_5H,
+            WindowKind::Weekly7d => WindowDuration::WEEKLY_7D,
+            WindowKind::DailyApi => WindowDuration::DAILY_24H,
+            WindowKind::Monthly => WindowDuration::MONTHLY_30D,
+        });
+        let pool_label = w
+            .pool_label
+            .as_deref()
+            .and_then(|s| NonEmptyLabel::new(s).ok());
+        if let Some(resets_at) = w.resets_at
+            && resets_at <= now_secs
+        {
+            // Discard windows whose reset has already passed rather than fabricating 0% usage.
+            continue;
+        }
+        let used = Ratio::clamped(w.used_percentage / 100.0).unwrap_or(Ratio::ZERO);
+        let elapsed = w
+            .resets_at
+            .and_then(|ts| elapsed_from_reset(ts, duration, now_secs));
+        windows.push(make_quota_window(
+            w.kind,
+            pool_label,
+            used,
+            elapsed,
+            duration,
+            Some(cached.observed_at),
+            None,
+            None,
+        ));
+    }
+    if windows.is_empty() {
+        return None;
+    }
+    let plan_label = NonEmptyLabel::new(&cached.plan_label)
+        .unwrap_or_else(|_| static_label(ProviderId::ClaudePro.display_name()));
+    Some(ProviderSnapshot {
+        id: ProviderId::ClaudePro,
+        display_name: static_label(ProviderId::ClaudePro.display_name()),
+        short_code: static_label(ProviderId::ClaudePro.short_code()),
+        source_health,
+        detected_path,
+        state: ProviderState::Active {
+            plan_label,
+            windows,
+            sparkline,
+            top_attribution: attribution,
+        },
+    })
+}
+
+fn build_statusline_snapshot(
+    sl: &ClaudeStatuslineCache,
+    source_health: SourceHealth,
+    detected_path: Option<String>,
+    now_secs: u64,
+    sparkline: Vec<u8>,
+    attribution: Option<AttributionSummary>,
+) -> Option<ProviderSnapshot> {
+    let limits = sl.rate_limits.as_ref()?;
+    let mut windows = Vec::new();
+    if let Some(w5) = &limits.five_hour {
+        windows.push(statusline_window(
+            w5,
+            WindowKind::Rolling5h,
+            WindowDuration::ROLLING_5H,
+            sl.observed_at,
+            now_secs,
+        ));
+    }
+    if let Some(w7) = &limits.seven_day {
+        windows.push(statusline_window(
+            w7,
+            WindowKind::Weekly7d,
+            WindowDuration::WEEKLY_7D,
+            sl.observed_at,
+            now_secs,
+        ));
+    }
+    if windows.is_empty() {
+        return None;
+    }
+    Some(ProviderSnapshot {
+        id: ProviderId::ClaudePro,
+        display_name: static_label(ProviderId::ClaudePro.display_name()),
+        short_code: static_label(ProviderId::ClaudePro.short_code()),
+        source_health,
+        detected_path,
+        state: ProviderState::Active {
+            plan_label: static_label("Claude Pro"),
+            windows,
+            sparkline,
+            top_attribution: attribution,
+        },
+    })
+}
+
+/// Probes Claude Pro / Claude Code via local statusline cache, read-only Claude Code OAuth usage,
+/// or `usage.json`, enriched with deduped recent JSONL attribution.
 #[must_use]
 pub fn probe_with_cache(
     fs: &dyn FileSystem,
+    cmd: &dyn CommandRunner,
     clock: &dyn Clock,
     cache: &CacheLoad,
 ) -> ProviderSnapshot {
+    probe_with_cache_and_options(fs, cmd, clock, cache, None, false)
+}
+
+struct OauthResolveCtx<'a> {
+    home: &'a str,
+    claude_dir: &'a str,
+    claude_exists: bool,
+    now_secs: u64,
+    skip_live_fetch: bool,
+    persist_cache_root: Option<&'a Path>,
+    allow_macos_keychain: bool,
+}
+
+struct ResolvedOauthEntry {
+    cache: ClaudeOauthUsageCache,
+    source_health: SourceHealth,
+}
+
+struct OauthResolution {
+    entry: Option<ResolvedOauthEntry>,
+    missing_curl: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum ClaudeSnapshotAuth {
+    NonOauth,
+    OauthKeyed { fingerprint: String },
+    OauthUnkeyed,
+}
+
+pub(crate) fn current_oauth_fingerprint(
+    fs: &dyn FileSystem,
+    cmd: &dyn CommandRunner,
+    allow_macos_keychain: bool,
+) -> Option<String> {
+    let home = fs.home_dir()?;
+    let claude_dir = join_path(home, &[".claude"]);
+    let claude_exists = fs.is_dir(&claude_dir);
+    let ctx = OauthResolveCtx {
+        home,
+        claude_dir: &claude_dir,
+        claude_exists,
+        now_secs: 0,
+        skip_live_fetch: true,
+        persist_cache_root: None,
+        allow_macos_keychain,
+    };
+    match resolve_credential_generation(fs, cmd, &ctx) {
+        CredentialGeneration::Present {
+            cred_fingerprint, ..
+        } => cred_fingerprint,
+        CredentialGeneration::Absent => None,
+    }
+}
+
+enum CredentialGeneration {
+    Present {
+        cred_fingerprint: Option<String>,
+        can_live_fetch: bool,
+    },
+    Absent,
+}
+
+fn resolve_credential_generation(
+    fs: &dyn FileSystem,
+    cmd: &dyn CommandRunner,
+    ctx: &OauthResolveCtx<'_>,
+) -> CredentialGeneration {
+    if !ctx.claude_exists {
+        return CredentialGeneration::Absent;
+    }
+    let cred_path = join_path(ctx.claude_dir, &[".credentials.json"]);
+    match fs.read_bytes_bounded(&cred_path, MAX_CREDENTIALS_FILE_BYTES) {
+        Ok((bytes, false)) if !bytes.is_empty() => {
+            return CredentialGeneration::Present {
+                cred_fingerprint: Some(hash_cred_generation("file", &bytes)),
+                can_live_fetch: true,
+            };
+        }
+        Err(FsError::NotFound(_)) => {}
+        Ok(_) | Err(_) => return CredentialGeneration::Absent,
+    }
+    if ctx.allow_macos_keychain {
+        return match read_macos_claude_keychain_metadata(cmd) {
+            KeychainMetaOutcome::Found { cred_fingerprint } => CredentialGeneration::Present {
+                cred_fingerprint,
+                can_live_fetch: true,
+            },
+            KeychainMetaOutcome::NotFound => CredentialGeneration::Absent,
+            KeychainMetaOutcome::Unavailable => CredentialGeneration::Present {
+                cred_fingerprint: None,
+                can_live_fetch: false,
+            },
+        };
+    }
+    CredentialGeneration::Absent
+}
+
+enum LockedRefreshOutcome {
+    Resolved(OauthResolution),
+    SignedOut,
+    FallBackToGrace {
+        missing_curl: bool,
+        cred_fingerprint: Option<String>,
+    },
+}
+
+fn commit_locked_oauth_outcome(
+    fs: &dyn FileSystem,
+    cmd: &dyn CommandRunner,
+    ctx: &OauthResolveCtx<'_>,
+    cred_fingerprint: Option<String>,
+    fetch_started_at: u64,
+    outcome: OauthFetchOutcome,
+) -> LockedRefreshOutcome {
+    if matches!(outcome, OauthFetchOutcome::NoCredentials) {
+        if let Some(root) = ctx.persist_cache_root {
+            let _ = fs::remove_file(root.join("pace").join("claude-oauth-usage.json"));
+        }
+        return LockedRefreshOutcome::SignedOut;
+    }
+
+    // Revalidate credential generation across ALL outcomes (success, backoff, and interaction
+    // errors) so mid-flight sign-out or account switches never persist stale backoffs or resurrect
+    // the previous account's grace cache.
+    let post_fp = match resolve_credential_generation(fs, cmd, ctx) {
+        CredentialGeneration::Absent => {
+            if let Some(root) = ctx.persist_cache_root {
+                let _ = fs::remove_file(root.join("pace").join("claude-oauth-usage.json"));
+            }
+            return LockedRefreshOutcome::SignedOut;
+        }
+        CredentialGeneration::Present {
+            cred_fingerprint: fp,
+            ..
+        } => fp,
+    };
+    let same_concrete_gen = match (cred_fingerprint.as_deref(), post_fp.as_deref()) {
+        (Some(before), Some(after)) => before == after,
+        _ => false,
+    };
+    if cred_fingerprint != post_fp {
+        return LockedRefreshOutcome::SignedOut;
+    }
+
+    match outcome {
+        OauthFetchOutcome::Success(entry) => {
+            if let Some(root) = ctx.persist_cache_root {
+                // Persist cache only when a concrete generation fingerprint is available so
+                // unavailable metadata never writes an unkeyed cache file.
+                if same_concrete_gen {
+                    persist_pace_cache_json(root, "claude-oauth-usage.json", &entry);
+                }
+                clear_oauth_backoff_if_older(root, fetch_started_at, ctx.now_secs);
+            }
+            LockedRefreshOutcome::Resolved(OauthResolution {
+                entry: Some(ResolvedOauthEntry {
+                    cache: entry,
+                    source_health: SourceHealth::LiveLocal,
+                }),
+                missing_curl: false,
+            })
+        }
+        OauthFetchOutcome::Backoff { secs, reason } => {
+            if let Some(root) = ctx.persist_cache_root
+                && (!is_credential_sensitive_backoff(reason) || same_concrete_gen)
+            {
+                let backoff = ClaudeOauthBackoff {
+                    retry_after_unix: ctx.now_secs.saturating_add(secs),
+                    written_at_unix: ctx.now_secs,
+                    cred_fingerprint: if same_concrete_gen {
+                        cred_fingerprint.clone()
+                    } else {
+                        None
+                    },
+                    reason: reason.to_owned(),
+                };
+                persist_pace_cache_json(root, "claude-oauth-backoff.json", &backoff);
+            }
+            LockedRefreshOutcome::FallBackToGrace {
+                missing_curl: reason == "curl_not_found",
+                cred_fingerprint: if same_concrete_gen {
+                    cred_fingerprint
+                } else {
+                    None
+                },
+            }
+        }
+        OauthFetchOutcome::InteractionNotAllowed => LockedRefreshOutcome::FallBackToGrace {
+            missing_curl: false,
+            cred_fingerprint: if same_concrete_gen {
+                cred_fingerprint
+            } else {
+                None
+            },
+        },
+        OauthFetchOutcome::NoCredentials => LockedRefreshOutcome::SignedOut,
+    }
+}
+
+fn attempt_locked_oauth_refresh(
+    fs: &dyn FileSystem,
+    cmd: &dyn CommandRunner,
+    ctx: &OauthResolveCtx<'_>,
+) -> LockedRefreshOutcome {
+    let _lock = if let Some(root) = ctx.persist_cache_root {
+        let Some(guard) = acquire_oauth_refresh_lock(root) else {
+            // Revalidate credential generation after lock wait timeout so a sign-out or
+            // account switch during contention never resurrects the previous account's cache.
+            return match resolve_credential_generation(fs, cmd, ctx) {
+                CredentialGeneration::Present {
+                    cred_fingerprint, ..
+                } => LockedRefreshOutcome::FallBackToGrace {
+                    missing_curl: false,
+                    cred_fingerprint,
+                },
+                CredentialGeneration::Absent => LockedRefreshOutcome::SignedOut,
+            };
+        };
+        Some(guard)
+    } else {
+        None
+    };
+
+    // Re-check credential generation, cache, and backoff under the cross-process lock.
+    let CredentialGeneration::Present {
+        cred_fingerprint,
+        can_live_fetch,
+    } = resolve_credential_generation(fs, cmd, ctx)
+    else {
+        if let Some(root) = ctx.persist_cache_root {
+            let _ = fs::remove_file(root.join("pace").join("claude-oauth-usage.json"));
+        }
+        return LockedRefreshOutcome::SignedOut;
+    };
+
+    if let Some(fresh) = load_oauth_usage_cache(
+        fs,
+        ctx.home,
+        ctx.now_secs,
+        OAUTH_FRESH_TTL_SECS,
+        cred_fingerprint.as_deref(),
+        true,
+    ) {
+        return LockedRefreshOutcome::Resolved(OauthResolution {
+            entry: Some(ResolvedOauthEntry {
+                cache: fresh,
+                source_health: SourceHealth::LiveLocal,
+            }),
+            missing_curl: false,
+        });
+    }
+    if !can_live_fetch {
+        return LockedRefreshOutcome::FallBackToGrace {
+            missing_curl: false,
+            cred_fingerprint,
+        };
+    }
+    if let Some(backoff) =
+        load_active_oauth_backoff(fs, ctx.home, ctx.now_secs, cred_fingerprint.as_deref())
+    {
+        return LockedRefreshOutcome::FallBackToGrace {
+            missing_curl: backoff.reason == "curl_not_found",
+            cred_fingerprint,
+        };
+    }
+
+    let fetch_started_at = ctx.now_secs;
+    let (outcome, used_fingerprint) = fetch_claude_oauth_usage(
+        fs,
+        cmd,
+        ctx.claude_dir,
+        cred_fingerprint,
+        ctx.now_secs,
+        ctx.allow_macos_keychain,
+    );
+    commit_locked_oauth_outcome(fs, cmd, ctx, used_fingerprint, fetch_started_at, outcome)
+}
+
+fn resolve_oauth_usage_entry(
+    fs: &dyn FileSystem,
+    cmd: &dyn CommandRunner,
+    ctx: &OauthResolveCtx<'_>,
+) -> OauthResolution {
+    let CredentialGeneration::Present {
+        cred_fingerprint,
+        can_live_fetch,
+    } = resolve_credential_generation(fs, cmd, ctx)
+    else {
+        if let Some(root) = ctx.persist_cache_root
+            && let Some(_lock) = acquire_oauth_refresh_lock(root)
+            && matches!(
+                resolve_credential_generation(fs, cmd, ctx),
+                CredentialGeneration::Absent
+            )
+        {
+            let _ = fs::remove_file(root.join("pace").join("claude-oauth-usage.json"));
+        }
+        return OauthResolution {
+            entry: None,
+            missing_curl: false,
+        };
+    };
+
+    if let Some(fresh) = load_oauth_usage_cache(
+        fs,
+        ctx.home,
+        ctx.now_secs,
+        OAUTH_FRESH_TTL_SECS,
+        cred_fingerprint.as_deref(),
+        true,
+    ) {
+        return OauthResolution {
+            entry: Some(ResolvedOauthEntry {
+                cache: fresh,
+                source_health: SourceHealth::LiveLocal,
+            }),
+            missing_curl: false,
+        };
+    }
+
+    let (missing_curl, grace_fingerprint) = if !ctx.skip_live_fetch && can_live_fetch {
+        match attempt_locked_oauth_refresh(fs, cmd, ctx) {
+            LockedRefreshOutcome::Resolved(res) => return res,
+            LockedRefreshOutcome::SignedOut => {
+                return OauthResolution {
+                    entry: None,
+                    missing_curl: false,
+                };
+            }
+            LockedRefreshOutcome::FallBackToGrace {
+                missing_curl,
+                cred_fingerprint: locked_fp,
+            } => (missing_curl, locked_fp),
+        }
+    } else {
+        (false, cred_fingerprint)
+    };
+
+    let grace = load_oauth_usage_cache(
+        fs,
+        ctx.home,
+        ctx.now_secs,
+        OAUTH_GRACE_TTL_SECS,
+        grace_fingerprint.as_deref(),
+        false,
+    )
+    .map(|cache| ResolvedOauthEntry {
+        cache,
+        source_health: SourceHealth::SnapshotCache,
+    });
+    OauthResolution {
+        entry: grace,
+        missing_curl,
+    }
+}
+
+fn statusline_has_limits(sl: &ClaudeStatuslineCache) -> bool {
+    sl.rate_limits
+        .as_ref()
+        .is_some_and(|l| l.five_hour.is_some() || l.seven_day.is_some())
+}
+
+fn select_live_claude_snapshot(
+    fresh_statusline: Option<&ClaudeStatuslineCache>,
+    oauth_entry: Option<&ResolvedOauthEntry>,
+    statusline: Option<&ClaudeStatuslineCache>,
+    detected_path: Option<String>,
+    now_secs: u64,
+    sparkline: Vec<u8>,
+    attribution: Option<AttributionSummary>,
+) -> Option<(ProviderSnapshot, ClaudeSnapshotAuth)> {
+    if let Some(sl) = fresh_statusline
+        && let Some(snap) = build_statusline_snapshot(
+            sl,
+            SourceHealth::LiveLocal,
+            detected_path.clone(),
+            now_secs,
+            sparkline.clone(),
+            attribution.clone(),
+        )
+    {
+        return Some((snap, ClaudeSnapshotAuth::NonOauth));
+    }
+
+    let valid_statusline = statusline.filter(|sl| statusline_has_limits(sl));
+    let prefer_statusline_over_oauth = match (oauth_entry, valid_statusline) {
+        (Some(oauth), Some(sl)) => sl.observed_at > oauth.cache.observed_at,
+        (None, Some(_)) => true,
+        _ => false,
+    };
+
+    if prefer_statusline_over_oauth
+        && let Some(sl) = valid_statusline
+        && let Some(snap) = build_statusline_snapshot(
+            sl,
+            SourceHealth::SnapshotCache,
+            detected_path.clone(),
+            now_secs,
+            sparkline.clone(),
+            attribution.clone(),
+        )
+    {
+        return Some((snap, ClaudeSnapshotAuth::NonOauth));
+    }
+    if let Some(oauth) = oauth_entry
+        && let Some(snap) = build_oauth_snapshot(
+            &oauth.cache,
+            oauth.source_health,
+            detected_path.clone(),
+            now_secs,
+            sparkline.clone(),
+            attribution.clone(),
+        )
+    {
+        let auth =
+            oauth
+                .cache
+                .cred_fingerprint
+                .as_ref()
+                .map_or(ClaudeSnapshotAuth::OauthUnkeyed, |fp| {
+                    ClaudeSnapshotAuth::OauthKeyed {
+                        fingerprint: fp.clone(),
+                    }
+                });
+        return Some((snap, auth));
+    }
+    valid_statusline
+        .and_then(|sl| {
+            build_statusline_snapshot(
+                sl,
+                SourceHealth::SnapshotCache,
+                detected_path,
+                now_secs,
+                sparkline,
+                attribution,
+            )
+        })
+        .map(|snap| (snap, ClaudeSnapshotAuth::NonOauth))
+}
+
+/// Probes Claude Pro with optional real-disk OAuth cache persistence and macOS Keychain lookup.
+#[must_use]
+pub fn probe_with_cache_and_options(
+    fs: &dyn FileSystem,
+    cmd: &dyn CommandRunner,
+    clock: &dyn Clock,
+    cache: &CacheLoad,
+    persist_cache_root: Option<&Path>,
+    allow_macos_keychain: bool,
+) -> ProviderSnapshot {
+    probe_with_auth_and_options(
+        fs,
+        cmd,
+        clock,
+        cache,
+        persist_cache_root,
+        allow_macos_keychain,
+    )
+    .0
+}
+
+pub(crate) fn probe_with_auth_and_options(
+    fs: &dyn FileSystem,
+    cmd: &dyn CommandRunner,
+    clock: &dyn Clock,
+    cache: &CacheLoad,
+    persist_cache_root: Option<&Path>,
+    allow_macos_keychain: bool,
+) -> (ProviderSnapshot, ClaudeSnapshotAuth) {
     let Some(home) = fs.home_dir() else {
-        return make_unconfigured(
-            ProviderId::ClaudePro,
-            SourceHealth::Missing,
-            None,
-            "No HOME directory available",
+        return (
+            make_unconfigured(
+                ProviderId::ClaudePro,
+                SourceHealth::Missing,
+                None,
+                "No HOME directory available",
+            ),
+            ClaudeSnapshotAuth::NonOauth,
         );
     };
 
@@ -454,65 +1784,54 @@ pub fn probe_with_cache(
 
     let statusline = match load_statusline_cache(fs, home, now_secs) {
         Ok(sl) => sl,
-        Err(err) => return make_degraded(ProviderId::ClaudePro, detected_path, &err),
+        Err(err) => {
+            return (
+                make_degraded(ProviderId::ClaudePro, detected_path, &err),
+                ClaudeSnapshotAuth::NonOauth,
+            );
+        }
     };
+    let fresh_statusline = statusline.as_ref().filter(|sl| {
+        statusline_has_limits(sl)
+            && now_secs.saturating_sub(sl.observed_at) <= STATUSLINE_LIVE_PREFER_SECS
+    });
+    let oauth_res = resolve_oauth_usage_entry(
+        fs,
+        cmd,
+        &OauthResolveCtx {
+            home,
+            claude_dir: &claude_dir,
+            claude_exists,
+            now_secs,
+            skip_live_fetch: fresh_statusline.is_some(),
+            persist_cache_root,
+            allow_macos_keychain,
+        },
+    );
 
     let has_cache_entry = matches!(
         cache,
         CacheLoad::Loaded(file) if find_cached_entry(file, ProviderId::ClaudePro).is_some()
     );
-
-    let has_statusline_limits = statusline.as_ref().is_some_and(|sl| {
-        sl.rate_limits
-            .as_ref()
-            .is_some_and(|l| l.five_hour.is_some() || l.seven_day.is_some())
-    });
-
-    let (attribution, sparkline) = if claude_exists && (has_statusline_limits || has_cache_entry) {
+    let has_live_source =
+        oauth_res.entry.is_some() || statusline.as_ref().is_some_and(statusline_has_limits);
+    let (attribution, sparkline) = if claude_exists && (has_live_source || has_cache_entry) {
         parse_claude_attribution(fs, &claude_dir, now_secs)
     } else {
         (None, Vec::new())
     };
 
-    if let Some(sl) = statusline
-        && let Some(limits) = &sl.rate_limits
-    {
-        let mut windows = Vec::new();
-        if let Some(w5) = &limits.five_hour {
-            windows.push(statusline_window(
-                w5,
-                WindowKind::Rolling5h,
-                WindowDuration::ROLLING_5H,
-                sl.observed_at,
-                now_secs,
-            ));
-        }
-        if let Some(w7) = &limits.seven_day {
-            windows.push(statusline_window(
-                w7,
-                WindowKind::Weekly7d,
-                WindowDuration::WEEKLY_7D,
-                sl.observed_at,
-                now_secs,
-            ));
-        }
-        if !windows.is_empty() {
-            return ProviderSnapshot {
-                id: ProviderId::ClaudePro,
-                display_name: static_label(ProviderId::ClaudePro.display_name()),
-                short_code: static_label(ProviderId::ClaudePro.short_code()),
-                source_health: SourceHealth::LiveLocal,
-                detected_path,
-                state: ProviderState::Active {
-                    plan_label: static_label("Claude Pro"),
-                    windows,
-                    sparkline,
-                    top_attribution: attribution,
-                },
-            };
-        }
+    if let Some((snap, auth)) = select_live_claude_snapshot(
+        fresh_statusline,
+        oauth_res.entry.as_ref(),
+        statusline.as_ref(),
+        detected_path.clone(),
+        now_secs,
+        sparkline,
+        attribution.clone(),
+    ) {
+        return (snap, auth);
     }
-
     if let Some(cached) = resolve_cache_fallback(
         ProviderId::ClaudePro,
         cache,
@@ -520,22 +1839,1207 @@ pub fn probe_with_cache(
         clock,
         attribution,
     ) {
-        return cached;
+        return (cached, ClaudeSnapshotAuth::NonOauth);
     }
 
     if claude_exists {
-        return make_unconfigured(
-            ProviderId::ClaudePro,
-            SourceHealth::DetectedNoApi,
-            detected_path,
-            "Claude Code detected (~/.claude); wire `pace hook claude-statusline` in ~/.claude/settings.json for live 5h/7d rate limits",
-        );
+        let hint = if oauth_res.missing_curl {
+            "Claude Code detected (~/.claude); install `curl` for OAuth usage, connect statusLine hook, or sign in via Settings"
+        } else {
+            "Claude Code detected (~/.claude); sign in via `claude` CLI or Settings"
+        };
+        (
+            make_unconfigured(
+                ProviderId::ClaudePro,
+                SourceHealth::DetectedNoApi,
+                detected_path,
+                hint,
+            ),
+            ClaudeSnapshotAuth::NonOauth,
+        )
+    } else {
+        (
+            make_unconfigured(
+                ProviderId::ClaudePro,
+                SourceHealth::Missing,
+                None,
+                "Install Claude Code (`claude`) or sign in via Settings",
+            ),
+            ClaudeSnapshotAuth::NonOauth,
+        )
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_credentials_path(claude_dir: &Path) -> std::path::PathBuf {
+    claude_dir.join(".credentials.json")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        CLAUDE_OAUTH_HTTP_MARKER, build_curl_oauth_config, clear_oauth_backoff_if_older,
+        decode_claude_credentials_payload, hash_cred_generation, keychain_metadata_fingerprint,
+        probe_with_cache_and_options,
+    };
+    use crate::RealFileSystem;
+    use crate::cache::CacheLoad;
+    use pace_core::{
+        CommandError, CommandOutput, CommandRunner, ProviderState, SourceHealth, VirtualClock,
+        WindowKind,
+    };
+    use std::fs;
+    use std::sync::Mutex;
+    use tempfile::TempDir;
+
+    const SAMPLE_KEYCHAIN_META: &str = r#"keychain: "/Users/matt/Library/Keychains/login.keychain-db"
+attributes:
+    "mdat"<timedate>=0x32303236313231383136303034305A00  "20261218160040Z\000"
+    "svce"<blob>="Claude Code-credentials"
+"#;
+
+    struct RecordedCall {
+        program: String,
+        args: Vec<String>,
+        stdin: Option<String>,
     }
 
-    make_unconfigured(
-        ProviderId::ClaudePro,
-        SourceHealth::Missing,
-        None,
-        "Install Claude Code (~/.claude) or wire `pace hook claude-statusline`",
-    )
+    struct FakeCmd {
+        keychain_meta_out: Option<Result<CommandOutput, CommandError>>,
+        keychain_secret_out: Option<Result<CommandOutput, CommandError>>,
+        curl_out: Option<Result<CommandOutput, CommandError>>,
+        calls: Mutex<Vec<RecordedCall>>,
+    }
+
+    impl FakeCmd {
+        fn new(
+            keychain_secret_out: Option<Result<CommandOutput, CommandError>>,
+            curl_out: Option<Result<CommandOutput, CommandError>>,
+        ) -> Self {
+            let meta = keychain_secret_out.as_ref().map(|_| {
+                Ok(CommandOutput {
+                    exit_code: 0,
+                    stdout: SAMPLE_KEYCHAIN_META.to_owned(),
+                    stderr: String::new(),
+                })
+            });
+            Self {
+                keychain_meta_out: meta,
+                keychain_secret_out,
+                curl_out,
+                calls: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn with_keychain_meta(
+            keychain_meta_out: Option<Result<CommandOutput, CommandError>>,
+            keychain_secret_out: Option<Result<CommandOutput, CommandError>>,
+            curl_out: Option<Result<CommandOutput, CommandError>>,
+        ) -> Self {
+            Self {
+                keychain_meta_out,
+                keychain_secret_out,
+                curl_out,
+                calls: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn call_count(&self, program: &str) -> usize {
+            self.calls.lock().map_or(0, |c| {
+                c.iter().filter(|call| call.program == program).count()
+            })
+        }
+
+        fn secret_keychain_calls(&self) -> usize {
+            self.calls.lock().map_or(0, |c| {
+                c.iter()
+                    .filter(|call| {
+                        call.program == "security" && call.args.iter().any(|a| a == "-w")
+                    })
+                    .count()
+            })
+        }
+    }
+
+    fn encode_hex(raw: &str) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::with_capacity(raw.len() * 2);
+        for byte in raw.bytes() {
+            let _ = write!(out, "{byte:02x}");
+        }
+        out
+    }
+
+    impl CommandRunner for FakeCmd {
+        fn run(
+            &self,
+            program: &str,
+            args: &[&str],
+            _timeout_ms: u64,
+        ) -> Result<CommandOutput, CommandError> {
+            if let Ok(mut calls) = self.calls.lock() {
+                calls.push(RecordedCall {
+                    program: program.to_owned(),
+                    args: args.iter().map(|s| (*s).to_owned()).collect(),
+                    stdin: None,
+                });
+            }
+            if program == "security" {
+                let wants_secret = args.contains(&"-w");
+                let selected = if wants_secret {
+                    &self.keychain_secret_out
+                } else {
+                    &self.keychain_meta_out
+                };
+                if let Some(out) = selected {
+                    return out.clone();
+                }
+            }
+            Err(CommandError::NotFound(program.to_owned()))
+        }
+
+        fn run_with_stdin(
+            &self,
+            program: &str,
+            args: &[&str],
+            stdin: &str,
+            _timeout_ms: u64,
+        ) -> Result<CommandOutput, CommandError> {
+            if let Ok(mut calls) = self.calls.lock() {
+                calls.push(RecordedCall {
+                    program: program.to_owned(),
+                    args: args.iter().map(|s| (*s).to_owned()).collect(),
+                    stdin: Some(stdin.to_owned()),
+                });
+            }
+            if program == "curl"
+                && let Some(out) = &self.curl_out
+            {
+                return out.clone();
+            }
+            Err(CommandError::NotFound(program.to_owned()))
+        }
+    }
+
+    #[test]
+    fn oauth_credentials_decode_plain_and_hex_and_reject_unsafe_tokens() {
+        let plain = r#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-test","expiresAt":1900000000000,"subscriptionType":"max"}}"#;
+        let decoded_plain = decode_claude_credentials_payload(plain);
+        assert_eq!(
+            decoded_plain
+                .as_ref()
+                .and_then(|c| c.access_token.as_deref()),
+            Some("sk-ant-oat01-test")
+        );
+
+        let hex = encode_hex(plain);
+        let decoded_hex = decode_claude_credentials_payload(&hex);
+        assert_eq!(
+            decoded_hex
+                .as_ref()
+                .and_then(|c| c.subscription_type.as_deref()),
+            Some("max")
+        );
+
+        assert!(build_curl_oauth_config("sk-ant-oat01-valid_token-123").is_some());
+        assert!(build_curl_oauth_config("bad\"quote").is_none());
+        assert!(build_curl_oauth_config("bad\nnewline").is_none());
+        assert!(build_curl_oauth_config("").is_none());
+    }
+
+    #[test]
+    fn linux_credentials_oauth_fetches_via_stdin_caches_and_never_persists_token()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let claude_dir = tmp.path().join(".claude");
+        let cache_dir = tmp.path().join(".cache");
+        fs::create_dir_all(&claude_dir)?;
+        fs::create_dir_all(&cache_dir)?;
+        let secret_token = "sk-ant-oat01-super-secret-value";
+        fs::write(
+            claude_dir.join(".credentials.json"),
+            format!(
+                r#"{{"claudeAiOauth":{{"accessToken":"{secret_token}","expiresAt":1900000000000,"subscriptionType":"max"}}}}"#
+            ),
+        )?;
+
+        let usage_body = format!(
+            "{{\"five_hour\":{{\"utilization\":16.0,\"utilization_precise\":15.4,\"resets_at\":\"2026-12-18T20:00:00Z\"}},\"seven_day\":{{\"utilization\":5.0,\"resets_at\":\"2026-12-24T00:00:00Z\"}}}}\n{CLAUDE_OAUTH_HTTP_MARKER}200\n"
+        );
+        let cmd = FakeCmd::new(
+            None,
+            Some(Ok(CommandOutput {
+                exit_code: 0,
+                stdout: usage_body,
+                stderr: String::new(),
+            })),
+        );
+        let fs_handle = RealFileSystem::with_home(tmp.path().to_string_lossy().into_owned());
+        let clock = VirtualClock::new(1_797_600_000);
+
+        let snap = probe_with_cache_and_options(
+            &fs_handle,
+            &cmd,
+            &clock,
+            &CacheLoad::Missing,
+            Some(&cache_dir),
+            false,
+        );
+        assert_eq!(snap.source_health, SourceHealth::LiveLocal);
+        assert_eq!(cmd.call_count("curl"), 1);
+        let ProviderState::Active {
+            plan_label,
+            windows,
+            ..
+        } = &snap.state
+        else {
+            return Err("expected Active snapshot".into());
+        };
+        assert_eq!(plan_label.as_str(), "Claude Max");
+        assert_eq!(windows.len(), 2);
+        assert_eq!(windows[0].kind, WindowKind::Rolling5h);
+        assert!((windows[0].used.get() - 0.154).abs() < 1e-4);
+
+        // Verify `--disable` is the first curl argument, token is only on stdin, and never cached.
+        let calls = cmd.calls.lock().map_err(|_| "lock poisoned")?;
+        assert_eq!(calls[0].args.first().map(String::as_str), Some("--disable"));
+        assert!(!calls[0].args.iter().any(|arg| arg.contains(secret_token)));
+        assert!(
+            calls[0]
+                .stdin
+                .as_deref()
+                .is_some_and(|s| s.contains(secret_token))
+        );
+        drop(calls);
+
+        let cached_raw = fs::read_to_string(cache_dir.join("pace/claude-oauth-usage.json"))?;
+        assert!(!cached_raw.contains(secret_token));
+
+        // Second probe within 5-min TTL uses disk cache with zero additional curl calls.
+        let snap2 = probe_with_cache_and_options(
+            &fs_handle,
+            &cmd,
+            &VirtualClock::new(1_797_600_120),
+            &CacheLoad::Missing,
+            Some(&cache_dir),
+            false,
+        );
+        assert_eq!(snap2.source_health, SourceHealth::LiveLocal);
+        assert_eq!(cmd.call_count("curl"), 1);
+
+        // Removing `.credentials.json` (sign-out) invalidates cached usage immediately.
+        fs::remove_file(claude_dir.join(".credentials.json"))?;
+        let signed_out = probe_with_cache_and_options(
+            &fs_handle,
+            &cmd,
+            &VirtualClock::new(1_797_600_130),
+            &CacheLoad::Missing,
+            Some(&cache_dir),
+            false,
+        );
+        assert!(matches!(
+            signed_out.state,
+            ProviderState::Unconfigured { .. }
+        ));
+        assert!(!cache_dir.join("pace/claude-oauth-usage.json").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn macos_keychain_denial_and_429_respect_backoff_without_reprompting()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let claude_dir = tmp.path().join(".claude");
+        let cache_dir = tmp.path().join(".cache");
+        fs::create_dir_all(&claude_dir)?;
+        fs::create_dir_all(&cache_dir)?;
+
+        let fs_handle = RealFileSystem::with_home(tmp.path().to_string_lossy().into_owned());
+        let now = 1_797_600_000;
+
+        // Non-GUI SSH/locked-screen exit 36 must NOT persist a 6-hour denial backoff.
+        let non_gui_cmd = FakeCmd::new(
+            Some(Ok(CommandOutput {
+                exit_code: 36,
+                stdout: String::new(),
+                stderr: "User interaction is not allowed.".to_owned(),
+            })),
+            None,
+        );
+        let _ = probe_with_cache_and_options(
+            &fs_handle,
+            &non_gui_cmd,
+            &VirtualClock::new(now),
+            &CacheLoad::Missing,
+            Some(&cache_dir),
+            true,
+        );
+        assert_eq!(non_gui_cmd.secret_keychain_calls(), 1);
+        assert!(!cache_dir.join("pace/claude-oauth-backoff.json").exists());
+
+        // Explicit user denial (exit 128) persists 6-hour backoff without re-prompting.
+        let denied_cmd = FakeCmd::new(
+            Some(Ok(CommandOutput {
+                exit_code: 128,
+                stdout: String::new(),
+                stderr: "User canceled the operation.".to_owned(),
+            })),
+            None,
+        );
+        let _ = probe_with_cache_and_options(
+            &fs_handle,
+            &denied_cmd,
+            &VirtualClock::new(now),
+            &CacheLoad::Missing,
+            Some(&cache_dir),
+            true,
+        );
+        assert_eq!(denied_cmd.secret_keychain_calls(), 1);
+        assert!(cache_dir.join("pace/claude-oauth-backoff.json").exists());
+
+        // Next poll 60s later must NOT re-invoke secret `security -w` while backoff is active.
+        let _ = probe_with_cache_and_options(
+            &fs_handle,
+            &denied_cmd,
+            &VirtualClock::new(now + 60),
+            &CacheLoad::Missing,
+            Some(&cache_dir),
+            true,
+        );
+        assert_eq!(denied_cmd.secret_keychain_calls(), 1);
+
+        // Creating `.credentials.json` clears stale Keychain denial backoff immediately.
+        fs::write(
+            claude_dir.join(".credentials.json"),
+            r#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-newfile","expiresAt":1900000000000,"subscriptionType":"pro"}}"#,
+        )?;
+        let fresh_curl_cmd = FakeCmd::new(
+            None,
+            Some(Ok(CommandOutput {
+                exit_code: 0,
+                stdout: format!(
+                    "{{\"five_hour\":{{\"utilization\":10.0,\"resets_at\":\"2026-12-18T20:00:00Z\"}}}}\n{CLAUDE_OAUTH_HTTP_MARKER}200\n"
+                ),
+                stderr: String::new(),
+            })),
+        );
+        let recovered = probe_with_cache_and_options(
+            &fs_handle,
+            &fresh_curl_cmd,
+            &VirtualClock::new(now + 65),
+            &CacheLoad::Missing,
+            Some(&cache_dir),
+            true,
+        );
+        assert_eq!(recovered.source_health, SourceHealth::LiveLocal);
+        assert_eq!(fresh_curl_cmd.call_count("curl"), 1);
+        assert!(!cache_dir.join("pace/claude-oauth-backoff.json").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn oauth_429_grace_cache_is_snapshot_cache_and_yields_to_newer_statusline()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let claude_dir = tmp.path().join(".claude");
+        let cache_dir = tmp.path().join(".cache");
+        fs::create_dir_all(&claude_dir)?;
+        fs::create_dir_all(cache_dir.join("pace"))?;
+        let fs_handle = RealFileSystem::with_home(tmp.path().to_string_lossy().into_owned());
+        let now = 1_797_600_000;
+
+        let plain = r#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-keychain","expiresAt":1900000000000,"subscriptionType":"pro"}}"#;
+        let hex = encode_hex(plain);
+        let meta_fp =
+            keychain_metadata_fingerprint(SAMPLE_KEYCHAIN_META).ok_or("missing keychain fp")?;
+        fs::write(
+            cache_dir.join("pace/claude-oauth-usage.json"),
+            format!(
+                r#"{{"observed_at":{},"cred_fingerprint":"{meta_fp}","plan_label":"Claude Pro","windows":[{{"kind":"rolling_5h","used_percentage":25.0,"resets_at":1797610000,"window_secs":18000}}]}}"#,
+                now - 600
+            ),
+        )?;
+        let rate_limited_cmd = FakeCmd::new(
+            Some(Ok(CommandOutput {
+                exit_code: 0,
+                stdout: hex,
+                stderr: String::new(),
+            })),
+            Some(Ok(CommandOutput {
+                exit_code: 0,
+                stdout: format!("{{\"error\":\"rate_limit\"}}\n{CLAUDE_OAUTH_HTTP_MARKER}429\n"),
+                stderr: String::new(),
+            })),
+        );
+        let grace_snap = probe_with_cache_and_options(
+            &fs_handle,
+            &rate_limited_cmd,
+            &VirtualClock::new(now),
+            &CacheLoad::Missing,
+            Some(&cache_dir),
+            true,
+        );
+        assert_eq!(grace_snap.source_health, SourceHealth::SnapshotCache);
+        assert!(matches!(grace_snap.state, ProviderState::Active { .. }));
+        assert!(cache_dir.join("pace/claude-oauth-backoff.json").exists());
+
+        // HTTP 429 rate-limit backoff must NOT be bypassed by creating/touching `.credentials.json`.
+        fs::write(
+            claude_dir.join(".credentials.json"),
+            r#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-touched","expiresAt":1900000000000,"subscriptionType":"pro"}}"#,
+        )?;
+        let _ = probe_with_cache_and_options(
+            &fs_handle,
+            &rate_limited_cmd,
+            &VirtualClock::new(now + 30),
+            &CacheLoad::Missing,
+            Some(&cache_dir),
+            true,
+        );
+        assert_eq!(rate_limited_cmd.call_count("curl"), 1);
+
+        // Newer statusline telemetry (301s old) must beat older OAuth grace cache (1700s old)
+        // AND classify non-fresh (>5m) statusline fallback as SnapshotCache.
+        fs::remove_file(claude_dir.join(".credentials.json"))?;
+        fs::write(
+            cache_dir.join("pace/claude-oauth-usage.json"),
+            format!(
+                r#"{{"observed_at":{},"cred_fingerprint":"{meta_fp}","plan_label":"Claude Pro","windows":[{{"kind":"rolling_5h","used_percentage":88.0,"resets_at":1797610000,"window_secs":18000}}]}}"#,
+                now - 1_700
+            ),
+        )?;
+        fs::write(
+            cache_dir.join("pace/claude-statusline.json"),
+            format!(
+                r#"{{"observed_at":{},"rate_limits":{{"five_hour":{{"used_percentage":12.0,"resets_at":1797610000}}}}}}"#,
+                now - 301
+            ),
+        )?;
+        let newer_sl = probe_with_cache_and_options(
+            &fs_handle,
+            &rate_limited_cmd,
+            &VirtualClock::new(now),
+            &CacheLoad::Missing,
+            Some(&cache_dir),
+            true,
+        );
+        assert_eq!(newer_sl.source_health, SourceHealth::SnapshotCache);
+        let ProviderState::Active { windows, .. } = newer_sl.state else {
+            return Err("expected Active snapshot from newer statusline".into());
+        };
+        assert!((windows[0].used.get() - 0.12).abs() < 1e-4);
+        Ok(())
+    }
+
+    #[test]
+    fn macos_keychain_signout_and_missing_curl_and_newer_backoff_behave_safely()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let claude_dir = tmp.path().join(".claude");
+        let cache_dir = tmp.path().join(".cache");
+        fs::create_dir_all(&claude_dir)?;
+        fs::create_dir_all(cache_dir.join("pace"))?;
+        let fs_handle = RealFileSystem::with_home(tmp.path().to_string_lossy().into_owned());
+        let now = 1_797_600_000;
+        let meta_fp =
+            keychain_metadata_fingerprint(SAMPLE_KEYCHAIN_META).ok_or("missing keychain fp")?;
+
+        // 1. Keychain sign-out (metadata exit 44) immediately invalidates fresh cache without calling `-w`.
+        fs::write(
+            cache_dir.join("pace/claude-oauth-usage.json"),
+            format!(
+                r#"{{"observed_at":{},"cred_fingerprint":"{meta_fp}","plan_label":"Claude Pro","windows":[{{"kind":"rolling_5h","used_percentage":40.0,"resets_at":1797610000,"window_secs":18000}}]}}"#,
+                now - 30
+            ),
+        )?;
+        let signed_out_cmd = FakeCmd::with_keychain_meta(
+            Some(Ok(CommandOutput {
+                exit_code: 44,
+                stdout: String::new(),
+                stderr: "The specified item could not be found in the keychain.".to_owned(),
+            })),
+            None,
+            None,
+        );
+        let signed_out = probe_with_cache_and_options(
+            &fs_handle,
+            &signed_out_cmd,
+            &VirtualClock::new(now),
+            &CacheLoad::Missing,
+            Some(&cache_dir),
+            true,
+        );
+        assert!(matches!(
+            signed_out.state,
+            ProviderState::Unconfigured { .. }
+        ));
+        assert_eq!(signed_out_cmd.secret_keychain_calls(), 0);
+        assert!(!cache_dir.join("pace/claude-oauth-usage.json").exists());
+
+        // 2. Missing `curl` does NOT delete cached usage, records backoff, and gives actionable hint.
+        fs::write(
+            claude_dir.join(".credentials.json"),
+            r#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-nocurl","expiresAt":1900000000000,"subscriptionType":"pro"}}"#,
+        )?;
+        let no_curl_cmd = FakeCmd::with_keychain_meta(None, None, None);
+        let no_curl_snap = probe_with_cache_and_options(
+            &fs_handle,
+            &no_curl_cmd,
+            &VirtualClock::new(now),
+            &CacheLoad::Missing,
+            Some(&cache_dir),
+            false,
+        );
+        let ProviderState::Unconfigured { hint } = no_curl_snap.state else {
+            return Err("expected Unconfigured with curl diagnostic".into());
+        };
+        assert!(hint.as_str().contains("curl"));
+        assert!(cache_dir.join("pace/claude-oauth-backoff.json").exists());
+
+        // 3. A newer backoff written concurrently (`written_at_unix > fetch_started_at`) is preserved.
+        fs::write(
+            cache_dir.join("pace/claude-oauth-backoff.json"),
+            format!(
+                r#"{{"retry_after_unix":{},"written_at_unix":{},"cred_fingerprint":null,"reason":"rate_limited"}}"#,
+                now + 600,
+                now + 5
+            ),
+        )?;
+        clear_oauth_backoff_if_older(&cache_dir, now, now + 6);
+        assert!(cache_dir.join("pace/claude-oauth-backoff.json").exists());
+        clear_oauth_backoff_if_older(&cache_dir, now + 10, now + 11);
+        assert!(!cache_dir.join("pace/claude-oauth-backoff.json").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn oauth_lock_contention_skips_fetch_and_midflight_signout_never_resurrects_cache()
+    -> Result<(), Box<dyn std::error::Error>> {
+        struct SignOutMidFlightCmd {
+            cred_to_delete: std::path::PathBuf,
+        }
+        impl CommandRunner for SignOutMidFlightCmd {
+            fn run(
+                &self,
+                program: &str,
+                _args: &[&str],
+                _timeout_ms: u64,
+            ) -> Result<CommandOutput, CommandError> {
+                Err(CommandError::NotFound(program.to_owned()))
+            }
+            fn run_with_stdin(
+                &self,
+                _program: &str,
+                _args: &[&str],
+                _stdin: &str,
+                _timeout_ms: u64,
+            ) -> Result<CommandOutput, CommandError> {
+                let _ = fs::remove_file(&self.cred_to_delete);
+                Ok(CommandOutput {
+                    exit_code: 0,
+                    stdout: format!(
+                        "{{\"five_hour\":{{\"utilization\":45.0,\"resets_at\":\"2026-12-18T20:00:00Z\"}}}}\n{CLAUDE_OAUTH_HTTP_MARKER}200\n"
+                    ),
+                    stderr: String::new(),
+                })
+            }
+        }
+
+        let tmp = TempDir::new()?;
+        let claude_dir = tmp.path().join(".claude");
+        let cache_dir = tmp.path().join(".cache");
+        fs::create_dir_all(&claude_dir)?;
+        fs::create_dir_all(cache_dir.join("pace"))?;
+        let cred_file = claude_dir.join(".credentials.json");
+        let cred_bytes = br#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-locktest","expiresAt":1900000000000,"subscriptionType":"pro"}}"#;
+        fs::write(&cred_file, cred_bytes)?;
+        let fs_handle = RealFileSystem::with_home(tmp.path().to_string_lossy().into_owned());
+        let cred_fp = hash_cred_generation("file", cred_bytes);
+        let now = 1_797_600_000;
+
+        // 1. Holding `claude-oauth.lock` prevents a contended probe from invoking curl or mutating backoff.
+        fs::write(
+            cache_dir.join("pace/claude-oauth-usage.json"),
+            format!(
+                r#"{{"observed_at":{},"cred_fingerprint":"{cred_fp}","plan_label":"Claude Pro","windows":[{{"kind":"rolling_5h","used_percentage":22.0,"resets_at":1797610000,"window_secs":18000}}]}}"#,
+                now - 600
+            ),
+        )?;
+        let lock_file = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(cache_dir.join("pace/claude-oauth.lock"))?;
+        lock_file.lock()?;
+        let contended_cmd = FakeCmd::new(
+            None,
+            Some(Ok(CommandOutput {
+                exit_code: 0,
+                stdout: format!(
+                    "{{\"five_hour\":{{\"utilization\":99.0,\"resets_at\":\"2026-12-18T20:00:00Z\"}}}}\n{CLAUDE_OAUTH_HTTP_MARKER}200\n"
+                ),
+                stderr: String::new(),
+            })),
+        );
+        let contended_snap = probe_with_cache_and_options(
+            &fs_handle,
+            &contended_cmd,
+            &VirtualClock::new(now),
+            &CacheLoad::Missing,
+            Some(&cache_dir),
+            false,
+        );
+        assert_eq!(contended_cmd.call_count("curl"), 0);
+        assert_eq!(contended_snap.source_health, SourceHealth::SnapshotCache);
+        drop(lock_file);
+
+        // 2. Deleting `.credentials.json` mid-flight prevents committing/resurrecting old account data.
+        let midflight = SignOutMidFlightCmd {
+            cred_to_delete: cred_file,
+        };
+        let post_signout = probe_with_cache_and_options(
+            &fs_handle,
+            &midflight,
+            &VirtualClock::new(now),
+            &CacheLoad::Missing,
+            Some(&cache_dir),
+            false,
+        );
+        assert!(matches!(
+            post_signout.state,
+            ProviderState::Unconfigured { .. }
+        ));
+        assert!(!cache_dir.join("pace/claude-oauth-usage.json").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn same_second_credentials_replacement_invalidates_cached_usage_immediately()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let claude_dir = tmp.path().join(".claude");
+        let cache_dir = tmp.path().join(".cache");
+        fs::create_dir_all(&claude_dir)?;
+        fs::create_dir_all(&cache_dir)?;
+        let cred_file = claude_dir.join(".credentials.json");
+        let fs_handle = RealFileSystem::with_home(tmp.path().to_string_lossy().into_owned());
+        let now = 1_797_600_000;
+
+        // First account populates cache with 15% usage.
+        fs::write(
+            &cred_file,
+            r#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-account-aaaa","expiresAt":1900000000000,"subscriptionType":"pro"}}"#,
+        )?;
+        let cmd_a = FakeCmd::new(
+            None,
+            Some(Ok(CommandOutput {
+                exit_code: 0,
+                stdout: format!(
+                    "{{\"five_hour\":{{\"utilization\":15.0,\"resets_at\":\"2026-12-18T20:00:00Z\"}}}}\n{CLAUDE_OAUTH_HTTP_MARKER}200\n"
+                ),
+                stderr: String::new(),
+            })),
+        );
+        let snap_a = probe_with_cache_and_options(
+            &fs_handle,
+            &cmd_a,
+            &VirtualClock::new(now),
+            &CacheLoad::Missing,
+            Some(&cache_dir),
+            false,
+        );
+        assert_eq!(snap_a.source_health, SourceHealth::LiveLocal);
+        assert_eq!(cmd_a.call_count("curl"), 1);
+
+        // Same-second, same-byte-length replacement for a different account must invalidate cache.
+        fs::write(
+            &cred_file,
+            r#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-account-bbbb","expiresAt":1900000000000,"subscriptionType":"max"}}"#,
+        )?;
+        let cmd_b = FakeCmd::new(
+            None,
+            Some(Ok(CommandOutput {
+                exit_code: 0,
+                stdout: format!(
+                    "{{\"five_hour\":{{\"utilization\":62.0,\"resets_at\":\"2026-12-18T20:00:00Z\"}}}}\n{CLAUDE_OAUTH_HTTP_MARKER}200\n"
+                ),
+                stderr: String::new(),
+            })),
+        );
+        let snap_b = probe_with_cache_and_options(
+            &fs_handle,
+            &cmd_b,
+            &VirtualClock::new(now),
+            &CacheLoad::Missing,
+            Some(&cache_dir),
+            false,
+        );
+        assert_eq!(cmd_b.call_count("curl"), 1);
+        let ProviderState::Active {
+            plan_label,
+            windows,
+            ..
+        } = snap_b.state
+        else {
+            return Err("expected Active snapshot for replacement account".into());
+        };
+        assert_eq!(plan_label.as_str(), "Claude Max");
+        assert!((windows[0].used.get() - 0.62).abs() < 1e-4);
+        Ok(())
+    }
+
+    #[test]
+    fn missing_keychain_mdat_never_matches_or_persists_unkeyed_cache()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let claude_dir = tmp.path().join(".claude");
+        let cache_dir = tmp.path().join(".cache");
+        fs::create_dir_all(&claude_dir)?;
+        fs::create_dir_all(cache_dir.join("pace"))?;
+        let fs_handle = RealFileSystem::with_home(tmp.path().to_string_lossy().into_owned());
+        let now = 1_797_600_000;
+
+        // Pre-seed an unkeyed (`cred_fingerprint: null`) cache entry; it must NEVER match.
+        fs::write(
+            cache_dir.join("pace/claude-oauth-usage.json"),
+            format!(
+                r#"{{"observed_at":{},"cred_fingerprint":null,"plan_label":"Stale","windows":[{{"kind":"rolling_5h","used_percentage":95.0,"resets_at":1797610000,"window_secs":18000}}]}}"#,
+                now - 10
+            ),
+        )?;
+        let meta_without_mdat = "attributes:\n    \"svce\"<blob>=\"Claude Code-credentials\"\n";
+        let plain = r#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-nomdat","expiresAt":1900000000000,"subscriptionType":"pro"}}"#;
+        let cmd = FakeCmd::with_keychain_meta(
+            Some(Ok(CommandOutput {
+                exit_code: 0,
+                stdout: meta_without_mdat.to_owned(),
+                stderr: String::new(),
+            })),
+            Some(Ok(CommandOutput {
+                exit_code: 0,
+                stdout: encode_hex(plain),
+                stderr: String::new(),
+            })),
+            Some(Ok(CommandOutput {
+                exit_code: 0,
+                stdout: format!(
+                    "{{\"five_hour\":{{\"utilization\":18.0,\"resets_at\":\"2026-12-18T20:00:00Z\"}}}}\n{CLAUDE_OAUTH_HTTP_MARKER}200\n"
+                ),
+                stderr: String::new(),
+            })),
+        );
+        let snap = probe_with_cache_and_options(
+            &fs_handle,
+            &cmd,
+            &VirtualClock::new(now),
+            &CacheLoad::Missing,
+            Some(&cache_dir),
+            true,
+        );
+        assert_eq!(cmd.call_count("curl"), 1);
+        assert_eq!(snap.source_health, SourceHealth::LiveLocal);
+        let ProviderState::Active { windows, .. } = snap.state else {
+            return Err("expected live Active snapshot when mdat is absent".into());
+        };
+        assert!((windows[0].used.get() - 0.18).abs() < 1e-4);
+
+        // Removing the stale file and re-probing confirms no unkeyed cache file is written.
+        fs::remove_file(cache_dir.join("pace/claude-oauth-usage.json"))?;
+        let _ = probe_with_cache_and_options(
+            &fs_handle,
+            &cmd,
+            &VirtualClock::new(now + 5),
+            &CacheLoad::Missing,
+            Some(&cache_dir),
+            true,
+        );
+        assert!(!cache_dir.join("pace/claude-oauth-usage.json").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn midflight_signout_during_429_deletes_cache_and_writes_no_backoff()
+    -> Result<(), Box<dyn std::error::Error>> {
+        struct SignOutOn429Cmd {
+            cred_to_delete: std::path::PathBuf,
+        }
+        impl CommandRunner for SignOutOn429Cmd {
+            fn run(
+                &self,
+                program: &str,
+                _args: &[&str],
+                _timeout_ms: u64,
+            ) -> Result<CommandOutput, CommandError> {
+                Err(CommandError::NotFound(program.to_owned()))
+            }
+            fn run_with_stdin(
+                &self,
+                _program: &str,
+                _args: &[&str],
+                _stdin: &str,
+                _timeout_ms: u64,
+            ) -> Result<CommandOutput, CommandError> {
+                let _ = fs::remove_file(&self.cred_to_delete);
+                Ok(CommandOutput {
+                    exit_code: 0,
+                    stdout: format!(
+                        "{{\"error\":\"rate_limit\"}}\n{CLAUDE_OAUTH_HTTP_MARKER}429\n"
+                    ),
+                    stderr: String::new(),
+                })
+            }
+        }
+
+        let tmp = TempDir::new()?;
+        let claude_dir = tmp.path().join(".claude");
+        let cache_dir = tmp.path().join(".cache");
+        fs::create_dir_all(&claude_dir)?;
+        fs::create_dir_all(cache_dir.join("pace"))?;
+        let cred_file = claude_dir.join(".credentials.json");
+        let cred_bytes = br#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-signout429","expiresAt":1900000000000,"subscriptionType":"pro"}}"#;
+        fs::write(&cred_file, cred_bytes)?;
+        let fs_handle = RealFileSystem::with_home(tmp.path().to_string_lossy().into_owned());
+        let cred_fp = hash_cred_generation("file", cred_bytes);
+        let now = 1_797_600_000;
+
+        // Pre-seed a stale-but-within-grace cache entry that must NOT be resurrected on sign-out.
+        fs::write(
+            cache_dir.join("pace/claude-oauth-usage.json"),
+            format!(
+                r#"{{"observed_at":{},"cred_fingerprint":"{cred_fp}","plan_label":"Claude Pro","windows":[{{"kind":"rolling_5h","used_percentage":77.0,"resets_at":1797610000,"window_secs":18000}}]}}"#,
+                now - 600
+            ),
+        )?;
+
+        let cmd = SignOutOn429Cmd {
+            cred_to_delete: cred_file,
+        };
+        let snap = probe_with_cache_and_options(
+            &fs_handle,
+            &cmd,
+            &VirtualClock::new(now),
+            &CacheLoad::Missing,
+            Some(&cache_dir),
+            false,
+        );
+        assert!(matches!(snap.state, ProviderState::Unconfigured { .. }));
+        assert!(!cache_dir.join("pace/claude-oauth-usage.json").exists());
+        assert!(!cache_dir.join("pace/claude-oauth-backoff.json").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn lock_contention_signout_never_resurrects_previous_account_grace_cache()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let claude_dir = tmp.path().join(".claude");
+        let cache_dir = tmp.path().join(".cache");
+        fs::create_dir_all(&claude_dir)?;
+        fs::create_dir_all(cache_dir.join("pace"))?;
+        let cred_file = claude_dir.join(".credentials.json");
+        let cred_bytes = br#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-contended","expiresAt":1900000000000,"subscriptionType":"pro"}}"#;
+        fs::write(&cred_file, cred_bytes)?;
+        let fs_handle = RealFileSystem::with_home(tmp.path().to_string_lossy().into_owned());
+        let cred_fp = hash_cred_generation("file", cred_bytes);
+        let now = 1_797_600_000;
+
+        fs::write(
+            cache_dir.join("pace/claude-oauth-usage.json"),
+            format!(
+                r#"{{"observed_at":{},"cred_fingerprint":"{cred_fp}","plan_label":"Claude Pro","windows":[{{"kind":"rolling_5h","used_percentage":55.0,"resets_at":1797610000,"window_secs":18000}}]}}"#,
+                now - 600
+            ),
+        )?;
+        let lock_file = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(cache_dir.join("pace/claude-oauth.lock"))?;
+        lock_file.lock()?;
+        let remover = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let _ = fs::remove_file(cred_file);
+        });
+        let contended_cmd = FakeCmd::new(None, None);
+        let contended_snap = probe_with_cache_and_options(
+            &fs_handle,
+            &contended_cmd,
+            &VirtualClock::new(now),
+            &CacheLoad::Missing,
+            Some(&cache_dir),
+            false,
+        );
+        let _ = remover.join();
+        drop(lock_file);
+        assert!(matches!(
+            contended_snap.state,
+            ProviderState::Unconfigured { .. }
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn missing_keychain_mdat_401_never_persists_or_matches_unkeyed_auth_backoff()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let claude_dir = tmp.path().join(".claude");
+        let cache_dir = tmp.path().join(".cache");
+        fs::create_dir_all(&claude_dir)?;
+        fs::create_dir_all(cache_dir.join("pace"))?;
+        let fs_handle = RealFileSystem::with_home(tmp.path().to_string_lossy().into_owned());
+        let now = 1_797_600_000;
+
+        let meta_without_mdat = "attributes:\n    \"svce\"<blob>=\"Claude Code-credentials\"\n";
+        let plain = r#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-unkeyed401","expiresAt":1900000000000,"subscriptionType":"pro"}}"#;
+        let cmd_401 = FakeCmd::with_keychain_meta(
+            Some(Ok(CommandOutput {
+                exit_code: 0,
+                stdout: meta_without_mdat.to_owned(),
+                stderr: String::new(),
+            })),
+            Some(Ok(CommandOutput {
+                exit_code: 0,
+                stdout: encode_hex(plain),
+                stderr: String::new(),
+            })),
+            Some(Ok(CommandOutput {
+                exit_code: 0,
+                stdout: format!("{{\"error\":\"unauthorized\"}}\n{CLAUDE_OAUTH_HTTP_MARKER}401\n"),
+                stderr: String::new(),
+            })),
+        );
+        let _ = probe_with_cache_and_options(
+            &fs_handle,
+            &cmd_401,
+            &VirtualClock::new(now),
+            &CacheLoad::Missing,
+            Some(&cache_dir),
+            true,
+        );
+        assert!(!cache_dir.join("pace/claude-oauth-backoff.json").exists());
+
+        // Even a pre-existing unkeyed auth backoff on disk must NOT suppress a subsequent account.
+        fs::write(
+            cache_dir.join("pace/claude-oauth-backoff.json"),
+            format!(
+                r#"{{"retry_after_unix":{},"written_at_unix":{},"cred_fingerprint":null,"reason":"unauthorized"}}"#,
+                now + 900,
+                now
+            ),
+        )?;
+        let cmd_200 = FakeCmd::with_keychain_meta(
+            Some(Ok(CommandOutput {
+                exit_code: 0,
+                stdout: meta_without_mdat.to_owned(),
+                stderr: String::new(),
+            })),
+            Some(Ok(CommandOutput {
+                exit_code: 0,
+                stdout: encode_hex(plain),
+                stderr: String::new(),
+            })),
+            Some(Ok(CommandOutput {
+                exit_code: 0,
+                stdout: format!(
+                    "{{\"five_hour\":{{\"utilization\":21.0,\"resets_at\":\"2026-12-18T20:00:00Z\"}}}}\n{CLAUDE_OAUTH_HTTP_MARKER}200\n"
+                ),
+                stderr: String::new(),
+            })),
+        );
+        let recovered = probe_with_cache_and_options(
+            &fs_handle,
+            &cmd_200,
+            &VirtualClock::new(now + 10),
+            &CacheLoad::Missing,
+            Some(&cache_dir),
+            true,
+        );
+        assert_eq!(cmd_200.call_count("curl"), 1);
+        assert_eq!(recovered.source_health, SourceHealth::LiveLocal);
+        Ok(())
+    }
+
+    struct AbaCredsFs {
+        inner: RealFileSystem,
+        cred_path: String,
+        reads: std::sync::atomic::AtomicUsize,
+    }
+
+    impl pace_core::FileSystem for AbaCredsFs {
+        fn home_dir(&self) -> Option<&str> {
+            self.inner.home_dir()
+        }
+        fn config_dir(&self) -> Option<String> {
+            self.inner.config_dir()
+        }
+        fn cache_dir(&self) -> Option<String> {
+            self.inner.cache_dir()
+        }
+        fn data_dir(&self) -> Option<String> {
+            self.inner.data_dir()
+        }
+        fn is_dir(&self, path: &str) -> bool {
+            self.inner.is_dir(path)
+        }
+        fn read_to_string(&self, path: &str) -> Result<String, pace_core::FsError> {
+            self.inner.read_to_string(path)
+        }
+        fn read_bytes_bounded(
+            &self,
+            path: &str,
+            max_bytes: usize,
+        ) -> Result<(Vec<u8>, bool), pace_core::FsError> {
+            if path == self.cred_path {
+                // Reads 0 & 1 (initial + locked generation check) see A;
+                // read 2 (credential load for curl) sees B; read 3 (post-fetch check) sees A again!
+                let n = self.reads.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                let raw = if n == 2 {
+                    br#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-account-b","expiresAt":1900000000000,"subscriptionType":"max"}}"#
+                } else {
+                    br#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-account-a","expiresAt":1900000000000,"subscriptionType":"pro"}}"#
+                };
+                return Ok((raw.to_vec(), false));
+            }
+            self.inner.read_bytes_bounded(path, max_bytes)
+        }
+        fn read_head(&self, path: &str, max_bytes: usize) -> Result<String, pace_core::FsError> {
+            self.inner.read_head(path, max_bytes)
+        }
+        fn read_tail(&self, path: &str, max_bytes: usize) -> Result<String, pace_core::FsError> {
+            self.inner.read_tail(path, max_bytes)
+        }
+        fn read_tail_filtered(
+            &self,
+            path: &str,
+            max_bytes: usize,
+            needle: &str,
+            max_matches: usize,
+        ) -> Result<Vec<String>, pace_core::FsError> {
+            self.inner
+                .read_tail_filtered(path, max_bytes, needle, max_matches)
+        }
+        fn list_dir(&self, path: &str) -> Result<Vec<String>, pace_core::FsError> {
+            self.inner.list_dir(path)
+        }
+        fn mtime_unix_secs(&self, path: &str) -> Result<u64, pace_core::FsError> {
+            self.inner.mtime_unix_secs(path)
+        }
+    }
+
+    #[test]
+    fn aba_credentials_swap_before_curl_is_rejected_and_never_persisted_under_wrong_account()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let claude_dir = tmp.path().join(".claude");
+        let cache_dir = tmp.path().join(".cache");
+        fs::create_dir_all(&claude_dir)?;
+        fs::create_dir_all(&cache_dir)?;
+        let cred_path = claude_dir.join(".credentials.json");
+        fs::write(
+            &cred_path,
+            r#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-account-a","expiresAt":1900000000000,"subscriptionType":"pro"}}"#,
+        )?;
+        let aba_fs = AbaCredsFs {
+            inner: RealFileSystem::with_home(tmp.path().to_string_lossy().into_owned()),
+            cred_path: cred_path.to_string_lossy().into_owned(),
+            reads: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let cmd = FakeCmd::new(
+            None,
+            Some(Ok(CommandOutput {
+                exit_code: 0,
+                stdout: format!(
+                    "{{\"five_hour\":{{\"utilization\":88.0,\"resets_at\":\"2026-12-18T20:00:00Z\"}}}}\n{CLAUDE_OAUTH_HTTP_MARKER}200\n"
+                ),
+                stderr: String::new(),
+            })),
+        );
+        let snap = probe_with_cache_and_options(
+            &aba_fs,
+            &cmd,
+            &VirtualClock::new(1_797_600_000),
+            &CacheLoad::Missing,
+            Some(&cache_dir),
+            false,
+        );
+        assert!(matches!(snap.state, ProviderState::Unconfigured { .. }));
+        assert!(!cache_dir.join("pace/claude-oauth-usage.json").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn expired_oauth_window_triggers_refresh_and_never_fabricates_zero_usage()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let claude_dir = tmp.path().join(".claude");
+        let cache_dir = tmp.path().join(".cache");
+        fs::create_dir_all(&claude_dir)?;
+        fs::create_dir_all(cache_dir.join("pace"))?;
+        let cred_bytes = br#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-expired-win","expiresAt":1900000000000,"subscriptionType":"pro"}}"#;
+        fs::write(claude_dir.join(".credentials.json"), cred_bytes)?;
+        let fs_handle = RealFileSystem::with_home(tmp.path().to_string_lossy().into_owned());
+        let cred_fp = hash_cred_generation("file", cred_bytes);
+        let now = 1_797_600_000;
+
+        // Seed a 20s-old cache whose 5h window reset 10s ago while 7d is still live.
+        fs::write(
+            cache_dir.join("pace/claude-oauth-usage.json"),
+            format!(
+                r#"{{"observed_at":{},"cred_fingerprint":"{cred_fp}","plan_label":"Claude Pro","windows":[{{"kind":"rolling_5h","used_percentage":98.0,"resets_at":{},"window_secs":18000}},{{"kind":"weekly_7d","used_percentage":33.0,"resets_at":{},"window_secs":604800}}]}}"#,
+                now - 20,
+                now - 10,
+                now + 200_000
+            ),
+        )?;
+
+        // 1. Under HTTP 429 grace fallback, drop the expired 5h window (keep only live 7d, never 0% 5h).
+        let cmd_429 = FakeCmd::new(
+            None,
+            Some(Ok(CommandOutput {
+                exit_code: 0,
+                stdout: format!("{{\"error\":\"rate_limit\"}}\n{CLAUDE_OAUTH_HTTP_MARKER}429\n"),
+                stderr: String::new(),
+            })),
+        );
+        let grace = probe_with_cache_and_options(
+            &fs_handle,
+            &cmd_429,
+            &VirtualClock::new(now),
+            &CacheLoad::Missing,
+            Some(&cache_dir),
+            false,
+        );
+        assert_eq!(cmd_429.call_count("curl"), 1);
+        assert_eq!(grace.source_health, SourceHealth::SnapshotCache);
+        let ProviderState::Active { windows, .. } = grace.state else {
+            return Err("expected live 7d window to remain active during 429 grace".into());
+        };
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].kind, WindowKind::Weekly7d);
+
+        // 2. When ALL cached windows are expired, even grace fallback must NOT fabricate 0% usage.
+        fs::write(
+            cache_dir.join("pace/claude-oauth-usage.json"),
+            format!(
+                r#"{{"observed_at":{},"cred_fingerprint":"{cred_fp}","plan_label":"Claude Pro","windows":[{{"kind":"rolling_5h","used_percentage":98.0,"resets_at":{},"window_secs":18000}}]}}"#,
+                now - 20,
+                now - 10
+            ),
+        )?;
+        let all_expired = probe_with_cache_and_options(
+            &fs_handle,
+            &cmd_429,
+            &VirtualClock::new(now),
+            &CacheLoad::Missing,
+            Some(&cache_dir),
+            false,
+        );
+        assert!(matches!(
+            all_expired.state,
+            ProviderState::Unconfigured { .. }
+        ));
+        Ok(())
+    }
 }

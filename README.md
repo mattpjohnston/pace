@@ -44,14 +44,11 @@ cargo install --git https://github.com/mattpjohnston/pace pace-cli --locked
 
 ## Quickstart
 
-Launch `pace` from your Applications menu / tray — when no providers have telemetry yet, the popover opens automatically with **1-click setup** for:
+Launch `pace` from your Applications menu / tray — local CLIs (Claude Code, Codex, Gemini `agy`, OpenCode, and Grok) auto-detect automatically once signed in locally. When no providers have telemetry yet, the popover opens with **1-click setup** for:
 
-- **Connect Claude Code** (wires `~/.claude/settings.json`'s `statusLine` hook directly from the GUI)
-- **Connect web account** (for Claude, ChatGPT, Grok, and Gemini desktop/web users without CLI installs — opens an isolated in-app sign-in window that stores only non-secret quota telemetry in `~/.cache/pace/web-telemetry/` with 1-click **Disconnect** to clear its isolated browsing session)
+- **Sign in to web accounts** (for Claude, ChatGPT, OpenCode Go, Grok, and Gemini desktop/web users without CLI installs — opens an isolated in-app sign-in window that stores only non-secret quota telemetry in `~/.cache/pace/web-telemetry/` with 1-click **Disconnect** to clear its isolated browsing session)
 - **Install `pace` CLI** (adds a `pace` symlink to `/opt/homebrew/bin`, `/usr/local/bin`, or `~/.local/bin` on macOS `.dmg` installs)
 - **Launch at login** (also configurable anytime from **Setup & Preferences** in the tray menu or Inspector)
-
-Codex, Gemini (`agy`), OpenCode, and Grok auto-detect automatically once used locally.
 
 Prefer the terminal or headless setup? Use the CLI directly:
 
@@ -99,7 +96,7 @@ pace update --check
 pace update
 ```
 
-When `pace` is owned by Cargo, Homebrew, `.rpm`, `.deb`, `.dmg`, or Windows installers, `pace update` leaves the files untouched and prints the matching upgrade command or release link. `pace doctor`, the tray menu, and the desktop Inspector surface neutral update notices on a 24-hour cache (`pace status` stays offline). Set `PACE_NO_UPDATE_CHECK=1` to disable update checks.
+When `pace` is owned by Cargo, Homebrew, `.rpm`, `.deb`, `.dmg`, or Windows installers, `pace update` leaves the files untouched and prints the matching upgrade command or release link. `pace doctor`, the tray menu, and the desktop Inspector surface neutral update notices on a 24-hour cache (`pace status` skips remote update checks). Set `PACE_NO_UPDATE_CHECK=1` to disable update checks.
 
 On **Windows NSIS** and **Linux AppImage** desktop installs, releases signed with Tauri's updater key enable an explicit **"Install vX.Y.Z & Restart"** tray item and **"Install & Restart"** Inspector action that verify `latest.json` signatures inside the Rust backend before applying the update (macOS `.dmg`, `.deb`, `.rpm`, Windows `.msi`, and Homebrew Cask remain owned by their installer/package manager). Releases built without `PACE_UPDATER_PUBKEY` / `TAURI_SIGNING_PRIVATE_KEY` default cleanly to neutral update links.
 
@@ -120,13 +117,13 @@ cargo tauri signer generate -w ~/.tauri/pace-updater.key
 
 ## Tier-1 providers & privacy
 
-`pace` never reads API keys, cookies, or credential files (`xtask` enforces a source-level secret-file ban):
+`pace` minimizes credential exposure and enforces a source-level secret-file ban in `xtask` (never reading `auth.json`, `.env`, or browser cookie databases, and never passing tokens in CLI arguments, logs, or persisted caches):
 
-1. **Claude Pro (`claude-pro`):** Reads cached non-secret `rate_limits` captured by `pace hook claude-statusline` (`~/.cache/pace/claude-statusline.json` or `~/.cache/rex-quota/claude-statusline.json`) plus mtime-filtered, `message.id`-deduplicated attribution from `~/.claude/projects`.
+1. **Claude Pro (`claude-pro`):** Prefers fresh local `rate_limits` captured by the optional `pace hook claude-statusline` (`~/.cache/pace/claude-statusline.json` or `~/.cache/rex-quota/claude-statusline.json`), and otherwise reuses Claude Code's existing local OAuth access token (`~/.claude/.credentials.json` or macOS Keychain `Claude Code-credentials`) strictly read-only to query `GET https://api.anthropic.com/api/oauth/usage` via stdin-piped `curl --disable --config -` (cached non-secret for 5 minutes), enriched with mtime-filtered, `message.id`-deduplicated attribution from `~/.claude/projects`.
 2. **Google Ultra (`google-ultra`):** Queries `agy usage --json` (reporting `Gemini` and `3P` pools), falling back to `~/.gemini/usage_cache.json` or `usage.json`.
-3. **ChatGPT Plus (`chatgpt-plus`):** Reads the tail of recent `~/.codex/sessions/**/rollout-*.jsonl` files for `token_count.rate_limits` (`5h` and `7d`) and model attribution.
-4. **OpenCode Go (`opencode-go`):** Combines `opencode stats --days 7 --json --models --cost` attribution with `~/.cache/opencode/allowance.json` or `usage.json`.
-5. **Grok Ultra (`grok-ultra`):** Queries `grok usage --json` when signed in, falling back to `usage.json`.
+3. **ChatGPT Plus (`chatgpt-plus`):** Queries `codex app-server` (`account/rateLimits/read`), falling back to recent `~/.codex/sessions/**/rollout-*.jsonl` files for `token_count.rate_limits` (`5h` and `7d`) and model attribution.
+4. **OpenCode Go (`opencode-go`):** Combines `opencode stats --days 7 --json --models --cost` attribution with `~/.cache/opencode/allowance.json`, `usage.json`, or an optional isolated in-app web sign-in.
+5. **Grok Ultra (`grok-ultra`):** Queries `grok usage --json` when signed in, falling back to `usage.json` or an optional isolated in-app web sign-in.
 
 ## Development
 
@@ -139,7 +136,7 @@ git config core.hooksPath .githooks
 Run the full verification suite:
 
 ```sh
-cargo xtask check                 # fmt, arch/DAG, secret ban, ts-rs sync, clippy, tests, Z3 proofs (5 theorems), 22 eval probes, SolidJS checks
+cargo xtask check                 # fmt, arch/DAG, secret ban, ts-rs sync, clippy, tests, Z3 proofs (5 theorems), 23 eval probes, SolidJS checks
 pnpm --dir apps/gui e2e           # Playwright E2E tests
 pnpm --dir apps/gui audit --audit-level=high
 ```

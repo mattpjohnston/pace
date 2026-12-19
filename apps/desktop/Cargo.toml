@@ -47,5 +47,29 @@ tempfile = "3"
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 window-vibrancy = "0.8"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+  "NSApplication",
+  "NSEvent",
+  "NSGraphics",
+  "NSResponder",
+  "NSScreen",
+  "NSWindow",
+  "objc2-core-foundation",
+  "std",
+] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+  "NSArray",
+  "NSBundle",
+  "NSDictionary",
+  "NSEnumerator",
+  "NSGeometry",
+  "NSProcessInfo",
+  "NSString",
+  "NSValue",
+  "std",
+] }
+
 [dev-dependencies]
 tauri = { version = "2", features = ["test"] }

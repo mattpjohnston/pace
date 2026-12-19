@@ -41,7 +41,12 @@ struct WebConnectorSpec {
     profile_id: [u8; 16],
     start_url: &'static str,
     target_hosts: &'static [&'static str],
+    /// First-party and primary identity-provider hosts permitted to open OAuth popups and navigate top-level.
     allowed_auth_hosts: &'static [&'static str],
+    /// Narrow verification/IdP-asset hosts permitted for subframes inside OAuth popups (Wry's URL-only `on_navigation` fires for subframes too).
+    allowed_popup_verification_hosts: &'static [&'static str],
+    /// Additional verification/payment-fraud hosts permitted only inside primary window navigation.
+    allowed_embedded_hosts: &'static [&'static str],
 }
 
 const CLAUDE_SPEC: WebConnectorSpec = WebConnectorSpec {
@@ -58,24 +63,33 @@ const CLAUDE_SPEC: WebConnectorSpec = WebConnectorSpec {
         "claude.ai",
         "claude.com",
         "anthropic.com",
-        "www.google.com",
         "accounts.google.com",
         "accounts.youtube.com",
         "consent.google.com",
+        "login.microsoftonline.com",
+        "login.live.com",
+        "appleid.apple.com",
+        "idmsa.apple.com",
+    ],
+    allowed_popup_verification_hosts: &[
+        "apis.google.com",
         "gds.google.com",
         "ogs.google.com",
         "gstatic.com",
-        "login.microsoftonline.com",
-        "login.live.com",
+        "googleusercontent.com",
+        "recaptcha.net",
+        "hcaptcha.com",
         "msftauth.net",
         "msauth.net",
-        "appleid.apple.com",
-        "idmsa.apple.com",
         "cdn-apple.com",
+    ],
+    allowed_embedded_hosts: &[
         "challenges.cloudflare.com",
-        "cloudflare.com",
+        "cloudflareinsights.com",
         "arkoselabs.com",
         "funcaptcha.com",
+        "js.stripe.com",
+        "m.stripe.network",
     ],
 };
 
@@ -94,22 +108,29 @@ const CHATGPT_SPEC: WebConnectorSpec = WebConnectorSpec {
         "openai.com",
         "auth.openai.com",
         "auth0.openai.com",
-        "www.google.com",
         "accounts.google.com",
         "accounts.youtube.com",
         "consent.google.com",
+        "login.microsoftonline.com",
+        "login.live.com",
+        "appleid.apple.com",
+        "idmsa.apple.com",
+    ],
+    allowed_popup_verification_hosts: &[
+        "apis.google.com",
         "gds.google.com",
         "ogs.google.com",
         "gstatic.com",
-        "login.microsoftonline.com",
-        "login.live.com",
+        "googleusercontent.com",
+        "recaptcha.net",
+        "hcaptcha.com",
         "msftauth.net",
         "msauth.net",
-        "appleid.apple.com",
-        "idmsa.apple.com",
         "cdn-apple.com",
+    ],
+    allowed_embedded_hosts: &[
         "challenges.cloudflare.com",
-        "cloudflare.com",
+        "cloudflareinsights.com",
         "arkoselabs.com",
         "funcaptcha.com",
     ],
@@ -131,18 +152,25 @@ const GROK_SPEC: WebConnectorSpec = WebConnectorSpec {
         "x.ai",
         "x.com",
         "twitter.com",
-        "www.google.com",
         "accounts.google.com",
         "accounts.youtube.com",
         "consent.google.com",
+        "appleid.apple.com",
+        "idmsa.apple.com",
+    ],
+    allowed_popup_verification_hosts: &[
+        "apis.google.com",
         "gds.google.com",
         "ogs.google.com",
         "gstatic.com",
-        "appleid.apple.com",
-        "idmsa.apple.com",
+        "googleusercontent.com",
+        "recaptcha.net",
+        "hcaptcha.com",
         "cdn-apple.com",
+    ],
+    allowed_embedded_hosts: &[
         "challenges.cloudflare.com",
-        "cloudflare.com",
+        "cloudflareinsights.com",
         "arkoselabs.com",
         "funcaptcha.com",
     ],
@@ -160,17 +188,20 @@ const GEMINI_SPEC: WebConnectorSpec = WebConnectorSpec {
     target_hosts: &["gemini.google.com"],
     allowed_auth_hosts: &[
         "gemini.google.com",
-        "www.google.com",
         "accounts.google.com",
         "accounts.youtube.com",
         "consent.google.com",
+        "myaccount.google.com",
+    ],
+    allowed_popup_verification_hosts: &[
+        "apis.google.com",
         "gds.google.com",
         "ogs.google.com",
         "gstatic.com",
-        "myaccount.google.com",
-        "challenges.cloudflare.com",
-        "cloudflare.com",
+        "googleusercontent.com",
+        "recaptcha.net",
     ],
+    allowed_embedded_hosts: &["challenges.cloudflare.com", "cloudflareinsights.com"],
 };
 
 const OPENCODE_SPEC: WebConnectorSpec = WebConnectorSpec {
@@ -186,22 +217,31 @@ const OPENCODE_SPEC: WebConnectorSpec = WebConnectorSpec {
     allowed_auth_hosts: &[
         "opencode.ai",
         "github.com",
-        "www.google.com",
         "accounts.google.com",
         "accounts.youtube.com",
         "consent.google.com",
+        "login.microsoftonline.com",
+        "login.live.com",
+        "appleid.apple.com",
+        "idmsa.apple.com",
+    ],
+    allowed_popup_verification_hosts: &[
+        "apis.google.com",
         "gds.google.com",
         "ogs.google.com",
         "gstatic.com",
-        "login.microsoftonline.com",
-        "login.live.com",
+        "googleusercontent.com",
+        "recaptcha.net",
+        "hcaptcha.com",
         "msftauth.net",
         "msauth.net",
-        "appleid.apple.com",
-        "idmsa.apple.com",
         "cdn-apple.com",
+    ],
+    allowed_embedded_hosts: &[
         "challenges.cloudflare.com",
-        "cloudflare.com",
+        "cloudflareinsights.com",
+        "js.stripe.com",
+        "m.stripe.network",
     ],
 };
 
@@ -222,18 +262,35 @@ fn host_matches(host_lower: &str, allowed: &str) -> bool {
     host_lower == allowed_lower || host_lower.ends_with(&format!(".{allowed_lower}"))
 }
 
-/// Returns `true` when `url` is permitted inside the connector window's navigation scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NavScope {
+    /// Opening a new OAuth popup (`on_new_window`): strictly primary auth hosts only.
+    PopupOpen,
+    /// Navigating inside an OAuth popup (`on_navigation`, which Wry invokes for subframes too):
+    /// primary auth hosts + narrow IdP/reCAPTCHA challenge frames, excluding payment/Turnstile hosts.
+    PopupNavigation,
+    /// Navigating inside the primary provider sign-in window.
+    PrimaryWindow,
+}
+
+fn is_google_recaptcha_url(url: &Url, host_lower: &str) -> bool {
+    host_lower == "www.google.com" && url.path().starts_with("/recaptcha/")
+}
+
+/// Returns `true` when `url` is permitted inside the given navigation scope.
 #[must_use]
-fn is_navigation_allowed(url: &Url, spec: &WebConnectorSpec) -> bool {
+fn is_navigation_allowed_with_scope(url: &Url, spec: &WebConnectorSpec, scope: NavScope) -> bool {
     let raw = url.as_str();
-    if raw == "about:blank" || raw == "about:srcdoc" {
+    if url.scheme() == "about" && matches!(url.path(), "blank" | "srcdoc") {
         return true;
     }
     if url.scheme() == "blob" {
         return raw
             .strip_prefix("blob:")
             .and_then(|inner| Url::parse(inner).ok())
-            .is_some_and(|inner| inner.scheme() == "https" && is_navigation_allowed(&inner, spec));
+            .is_some_and(|inner| {
+                inner.scheme() == "https" && is_navigation_allowed_with_scope(&inner, spec, scope)
+            });
     }
     if url.scheme() != "https" || url.port().is_some() {
         return false;
@@ -242,9 +299,102 @@ fn is_navigation_allowed(url: &Url, spec: &WebConnectorSpec) -> bool {
         return false;
     };
     let lower = host.to_ascii_lowercase();
-    spec.allowed_auth_hosts
+    if spec
+        .allowed_auth_hosts
         .iter()
         .any(|allowed| host_matches(&lower, allowed))
+    {
+        return true;
+    }
+    match scope {
+        NavScope::PopupOpen => false,
+        NavScope::PopupNavigation => {
+            is_google_recaptcha_url(url, &lower)
+                || spec
+                    .allowed_popup_verification_hosts
+                    .iter()
+                    .any(|allowed| host_matches(&lower, allowed))
+        }
+        NavScope::PrimaryWindow => {
+            is_google_recaptcha_url(url, &lower)
+                || spec
+                    .allowed_popup_verification_hosts
+                    .iter()
+                    .any(|allowed| host_matches(&lower, allowed))
+                || spec
+                    .allowed_embedded_hosts
+                    .iter()
+                    .any(|allowed| host_matches(&lower, allowed))
+        }
+    }
+}
+
+#[must_use]
+fn is_navigation_allowed(url: &Url, spec: &WebConnectorSpec) -> bool {
+    is_navigation_allowed_with_scope(url, spec, NavScope::PrimaryWindow)
+}
+
+#[must_use]
+fn is_popup_open_allowed(url: &Url, spec: &WebConnectorSpec) -> bool {
+    is_navigation_allowed_with_scope(url, spec, NavScope::PopupOpen)
+}
+
+#[must_use]
+fn is_popup_navigation_allowed(url: &Url, spec: &WebConnectorSpec) -> bool {
+    is_navigation_allowed_with_scope(url, spec, NavScope::PopupNavigation)
+}
+
+#[must_use]
+fn should_run_extractor_on_page_load(visible: bool, url: &Url, spec: &WebConnectorSpec) -> bool {
+    is_target_origin(url, spec) && (!visible || !is_login_or_auth_path(url))
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[must_use]
+fn sanitize_safari_short_version(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 16 {
+        return None;
+    }
+    let parts: Vec<&str> = trimmed.split('.').collect();
+    if parts.is_empty()
+        || parts.len() > 3
+        || parts
+            .iter()
+            .any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[must_use]
+fn format_macos_safari_user_agent(safari_version: Option<&str>) -> String {
+    let version = safari_version
+        .and_then(sanitize_safari_short_version)
+        .unwrap_or_else(|| "18.6".to_owned());
+    format!(
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/{version} Safari/605.1.15"
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn macos_safari_user_agent() -> &'static str {
+    use objc2_foundation::{NSBundle, NSString};
+    use std::sync::OnceLock;
+
+    static UA: OnceLock<String> = OnceLock::new();
+    UA.get_or_init(|| {
+        let safari_path = NSString::from_str("/Applications/Safari.app");
+        let version_key = NSString::from_str("CFBundleShortVersionString");
+        let detected = NSBundle::bundleWithPath(&safari_path)
+            .and_then(|bundle| bundle.infoDictionary())
+            .and_then(|info| info.objectForKey(&version_key))
+            .and_then(|val| val.downcast::<NSString>().ok())
+            .map(|s| s.to_string());
+        format_macos_safari_user_agent(detected.as_deref())
+    })
 }
 
 /// Returns `true` when `url` matches one of `spec.target_hosts` over default-port HTTPS.
@@ -1552,7 +1702,13 @@ fn build_oauth_popup(
     spec: &'static WebConnectorSpec,
     session_dir: &Path,
 ) -> NewWindowResponse<tauri::Wry> {
-    if !is_navigation_allowed(url, spec) {
+    if !is_popup_open_allowed(url, spec) {
+        let scheme = url.scheme();
+        let host = url.host_str().unwrap_or("<none>");
+        eprintln!(
+            "pace-desktop: blocked {} OAuth popup to `{scheme}://{host}`",
+            spec.site_label
+        );
         return NewWindowResponse::Deny;
     }
     let Ok(blank) = "about:blank".parse() else {
@@ -1567,8 +1723,21 @@ fn build_oauth_popup(
         .data_directory(session_dir.to_path_buf())
         .profile_identifier(spec.profile_id)
         .title(title)
-        .on_navigation(move |nav_url| is_navigation_allowed(nav_url, spec))
+        .on_navigation(move |nav_url| {
+            let allowed = is_popup_navigation_allowed(nav_url, spec);
+            if !allowed {
+                let scheme = nav_url.scheme();
+                let host = nav_url.host_str().unwrap_or("<none>");
+                eprintln!(
+                    "pace-desktop: blocked {} OAuth popup navigation to `{scheme}://{host}`",
+                    spec.site_label
+                );
+            }
+            allowed
+        })
         .on_new_window(|_, _| NewWindowResponse::Deny);
+    #[cfg(target_os = "macos")]
+    let popup_builder = popup_builder.user_agent(macos_safari_user_agent());
     match popup_builder.build() {
         Ok(window) => NewWindowResponse::Create { window },
         Err(err) => {
@@ -1678,9 +1847,10 @@ fn build_connector_webview(
         .on_navigation(move |url| {
             let allowed = is_navigation_allowed(url, spec);
             if !allowed {
-                let host = url.host_str().unwrap_or("<unknown>");
+                let scheme = url.scheme();
+                let host = url.host_str().unwrap_or("<none>");
                 eprintln!(
-                    "pace-desktop: blocked {} sign-in navigation to host `{host}`",
+                    "pace-desktop: blocked {} sign-in navigation to `{scheme}://{host}`",
                     spec.site_label
                 );
             }
@@ -1705,7 +1875,7 @@ fn build_connector_webview(
             if payload.event() != PageLoadEvent::Finished {
                 return;
             }
-            if is_target_origin(payload.url(), spec) {
+            if should_run_extractor_on_page_load(visible, payload.url(), spec) {
                 let _ = win.eval(extractor_on_load.as_str());
             } else if !visible && payload.url().scheme() == "https" {
                 let app_clone = app_for_page_load.clone();
@@ -1739,6 +1909,8 @@ fn build_connector_webview(
                 dispatch_title_effect(&app_clone, &label, effect);
             }));
         });
+    #[cfg(target_os = "macos")]
+    let builder = builder.user_agent(macos_safari_user_agent());
 
     let built = builder
         .build()
@@ -2190,9 +2362,11 @@ mod tests {
     use super::{
         ActiveWindowMode, ClaimOutcome, CommitTelemetryOutcome, TELEMETRY_TITLE_PREFIX,
         TitleMessageEffect, WebConnectorManager, WindowActivationOutcome, build_extractor_script,
-        format_disconnect_cleanup_result, is_navigation_allowed, is_target_origin,
+        format_disconnect_cleanup_result, format_macos_safari_user_agent, is_navigation_allowed,
+        is_popup_navigation_allowed, is_popup_open_allowed, is_target_origin,
         macos_version_supports_isolated_profiles, parse_macos_product_version_major,
-        should_clear_browsing_data_on_cancel, spec_for_provider,
+        sanitize_safari_short_version, should_clear_browsing_data_on_cancel,
+        should_run_extractor_on_page_load, spec_for_provider,
     };
     use pace_core::ProviderId;
     use pace_providers::setup::WebConnectorState;
@@ -2242,10 +2416,17 @@ mod tests {
 
         for allowed_subframe in [
             "about:blank",
+            "about:blank#turnstile",
             "about:srcdoc",
             "blob:https://claude.ai/550e8400-e29b-41d4-a716-446655440000",
             "https://www.google.com/recaptcha/api2/anchor",
+            "https://www.recaptcha.net/recaptcha/enterprise/anchor",
+            "https://newassets.hcaptcha.com/captcha/v1/checkbox.html",
+            "https://apis.google.com/js/api.js",
             "https://consent.google.com/m",
+            "https://challenges.cloudflare.com/turnstile/v0/api.js",
+            "https://js.stripe.com/v3/m-outer.html",
+            "https://m.stripe.network/inner.html",
         ] {
             let url: Url = allowed_subframe.parse()?;
             assert!(!is_target_origin(&url, spec));
@@ -2256,10 +2437,16 @@ mod tests {
         }
 
         for rejected in [
+            "about:config",
             "http://claude.ai/settings/usage",
             "https://claude.ai:8443/settings/usage",
             "https://evilclaude.ai/settings/usage",
             "https://evil.example.com/oauth",
+            "https://www.google.com/search?q=escape",
+            "https://untrusted.okta.com/login",
+            "https://untrusted.auth0.com/authorize",
+            "https://untrusted.workos.com/sso",
+            "https://dash.cloudflare.com/",
             "blob:http://claude.ai/123",
             "blob:https://evil.example.com/123",
             "javascript:alert(1)",
@@ -2271,6 +2458,12 @@ mod tests {
             );
             assert!(!is_target_origin(&url, spec));
         }
+
+        let login_url: Url = "https://claude.ai/login".parse()?;
+        assert!(!should_run_extractor_on_page_load(true, &login_url, spec));
+        assert!(should_run_extractor_on_page_load(false, &login_url, spec));
+        assert!(should_run_extractor_on_page_load(true, &target, spec));
+        assert!(!should_run_extractor_on_page_load(true, &console_sso, spec));
 
         let oc_spec = spec_for_provider(ProviderId::OpenCodeGo);
         let oc_ok: Url = "https://opencode.ai/console/wrk_123/go".parse()?;
@@ -2286,12 +2479,79 @@ mod tests {
         assert!(oc_script.contains("sameOcApi(sr.url,'/console/api/go/status')"));
         assert!(oc_script.contains("sawInconclusive=true;continue;"));
         assert!(oc_script.contains("if(sawInconclusive)return;"));
+        Ok(())
+    }
 
+    #[test]
+    fn oauth_popup_open_and_navigation_scopes_enforce_boundaries()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let spec = spec_for_provider(ProviderId::ClaudePro);
+        // OAuth popup creation requires primary auth hosts only; subsequent popup navigations
+        // allow narrow embedded IdP/reCAPTCHA verification frames while still blocking Stripe,
+        // Turnstile, general www.google.com search, and untrusted hosts.
+        assert!(is_popup_open_allowed(
+            &"https://accounts.google.com/o/oauth2/v2/auth".parse()?,
+            spec
+        ));
+        assert!(!is_popup_open_allowed(
+            &"https://www.google.com/recaptcha/api2/anchor".parse()?,
+            spec
+        ));
+        assert!(is_popup_navigation_allowed(
+            &"https://accounts.google.com/o/oauth2/v2/auth".parse()?,
+            spec
+        ));
+        assert!(is_popup_navigation_allowed(
+            &"https://claude.ai/api/auth/callback".parse()?,
+            spec
+        ));
+        assert!(is_popup_navigation_allowed(
+            &"https://www.google.com/recaptcha/api2/anchor".parse()?,
+            spec
+        ));
+        assert!(!is_popup_navigation_allowed(
+            &"https://www.google.com/search?q=phish".parse()?,
+            spec
+        ));
+        assert!(!is_popup_navigation_allowed(
+            &"https://js.stripe.com/v3/m-outer.html".parse()?,
+            spec
+        ));
+        assert!(!is_popup_navigation_allowed(
+            &"https://challenges.cloudflare.com/turnstile/v0/api.js".parse()?,
+            spec
+        ));
+        assert!(!is_popup_navigation_allowed(
+            &"https://evil.example.com/phish".parse()?,
+            spec
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn safari_user_agent_and_macos_version_gate_work() {
+        assert_eq!(
+            sanitize_safari_short_version(" 27.2\n").as_deref(),
+            Some("27.2")
+        );
+        assert_eq!(
+            sanitize_safari_short_version("18.6.1").as_deref(),
+            Some("18.6.1")
+        );
+        assert_eq!(sanitize_safari_short_version("27.2 (beta)"), None);
+        assert_eq!(sanitize_safari_short_version(""), None);
+        assert_eq!(
+            format_macos_safari_user_agent(Some("27.2")),
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.2 Safari/605.1.15"
+        );
+        assert_eq!(
+            format_macos_safari_user_agent(None),
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.6 Safari/605.1.15"
+        );
         assert_eq!(parse_macos_product_version_major("14.6.1\n"), Some(14));
         assert_eq!(parse_macos_product_version_major("13.7"), Some(13));
         assert!(!macos_version_supports_isolated_profiles(13));
         assert!(macos_version_supports_isolated_profiles(14));
-        Ok(())
     }
 
     #[test]
