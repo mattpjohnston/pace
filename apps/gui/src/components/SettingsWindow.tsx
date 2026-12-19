@@ -119,8 +119,8 @@ const SCHEME_OPTIONS: ReadonlyArray<{
 ];
 
 const MATERIAL_OPTIONS: ReadonlyArray<{ value: SurfaceMaterial; label: string }> = [
-  { value: "glass", label: "Glass" },
   { value: "classic", label: "Classic" },
+  { value: "glass", label: "Glass" },
 ];
 
 const PALETTE_OPTIONS: ReadonlyArray<{ value: UiPalette; label: string }> = [
@@ -1188,7 +1188,7 @@ export function SettingsWindow(props: SettingsWindowProps) {
               <div class="pace-s-row">
                 <div>
                   Surface material
-                  <span class="pace-s-sub">Liquid Glass translucency over your desktop</span>
+                  <span class="pace-s-sub">Solid Classic surface or translucent Liquid Glass</span>
                 </div>
                 <SegmentedRadioGroup
                   ariaLabel="Surface material"

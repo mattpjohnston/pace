@@ -48,7 +48,7 @@ Launch `pace` from your Applications menu / tray — local CLIs (Claude Code, Co
 
 - **Sign in to web accounts** (for Claude, ChatGPT, OpenCode Go, Grok, and Gemini desktop/web users without CLI installs — opens an isolated in-app sign-in window that stores only non-secret quota telemetry in `~/.cache/pace/web-telemetry/` with 1-click **Disconnect** to clear its isolated browsing session)
 - **Install `pace` CLI** (adds a `pace` symlink to `/opt/homebrew/bin`, `/usr/local/bin`, or `~/.local/bin` on macOS `.dmg` installs)
-- **Launch at login** (also configurable anytime from **Setup & Preferences** in the tray menu or Inspector)
+- **Launch at login** (also configurable anytime from **Settings** in the popover or tray menu)
 
 Prefer the terminal or headless setup? Use the CLI directly:
 

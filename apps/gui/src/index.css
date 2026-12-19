@@ -203,9 +203,8 @@ html[data-window="settings"] body {
   overflow: hidden;
 }
 
-html[data-window="popover"][data-vibrancy="true"][data-material="glass"]:not([data-theme="linux"]),
-html[data-window="popover"][data-vibrancy="true"][data-material="glass"]:not([data-theme="linux"])
-  body {
+html[data-window="popover"],
+html[data-window="popover"] body {
   background-color: transparent;
 }
 
@@ -221,13 +220,14 @@ html[data-window="popover"][data-vibrancy="true"][data-material="glass"]:not([da
   box-shadow: var(--shell-highlight);
 }
 
-html[data-material="glass"] .pace-shell {
+html[data-material="glass"][data-vibrancy="true"] .pace-shell {
   background-color: var(--surface-glass);
   backdrop-filter: blur(26px) saturate(180%);
   -webkit-backdrop-filter: blur(26px) saturate(180%);
 }
 
-html[data-material="classic"] .pace-shell {
+html[data-material="classic"] .pace-shell,
+html[data-material="glass"][data-vibrancy="false"] .pace-shell {
   background-color: var(--surface);
   backdrop-filter: none;
   -webkit-backdrop-filter: none;

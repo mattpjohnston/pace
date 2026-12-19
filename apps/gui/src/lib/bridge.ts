@@ -595,7 +595,7 @@ export function defaultPreviewUiAppearance(): UiAppearance {
     theme_override: "auto",
     tray_focus: "auto",
     color_scheme: "auto",
-    surface_material: "glass",
+    surface_material: "classic",
     palette: "slate",
     density: "comfortable",
     default_layout: "all",

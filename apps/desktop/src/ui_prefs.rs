@@ -67,8 +67,8 @@ pub(super) enum ColorScheme {
 #[serde(rename_all = "snake_case")]
 pub(super) enum SurfaceMaterial {
     #[default]
-    Glass,
     Classic,
+    Glass,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -479,7 +479,7 @@ mod tests {
         assert_eq!(initial.theme_override, PlatformTheme::Auto);
         assert_eq!(initial.tray_focus, TrayFocus::Auto);
         assert_eq!(initial.color_scheme, ColorScheme::Auto);
-        assert_eq!(initial.surface_material, SurfaceMaterial::Glass);
+        assert_eq!(initial.surface_material, SurfaceMaterial::Classic);
         assert_eq!(initial.palette, UiPalette::Slate);
         assert_eq!(initial.density, RowDensity::Comfortable);
         assert_eq!(initial.default_layout, PopoverLayout::All);
@@ -490,10 +490,16 @@ mod tests {
         assert_eq!(initial.tray_title_supported, tray_title_supported());
         assert_eq!(initial.revision, 0);
         assert!(!initial.vibrancy);
-        assert!(mgr.wants_native_vibrancy());
+        assert!(!mgr.wants_native_vibrancy());
 
+        // Switching to Glass opts into native vibrancy.
+        let opted_glass = mgr.apply_patch(UiPreferencesPatch {
+            surface_material: Some(SurfaceMaterial::Glass),
+            ..UiPreferencesPatch::default()
+        })?;
+        assert!(mgr.wants_native_vibrancy());
         let after_vib = mgr.set_vibrancy(true);
-        assert!(after_vib.revision > initial.revision);
+        assert!(after_vib.revision > opted_glass.revision);
         let updated = mgr.apply_patch(UiPreferencesPatch {
             menu_bar_display: Some(MenuBarDisplay::Percent),
             ..UiPreferencesPatch::default()
@@ -563,6 +569,10 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let tmp = tempfile::TempDir::new()?;
         let mgr = UiPrefsManager::load_or_default(tmp.path());
+        let _ = mgr.apply_patch(UiPreferencesPatch {
+            surface_material: Some(SurfaceMaterial::Glass),
+            ..UiPreferencesPatch::default()
+        })?;
         let _ = mgr.set_vibrancy(true);
         let cross_os = if host_platform() == "windows" {
             PlatformTheme::Macos
@@ -629,7 +639,7 @@ mod tests {
         assert_eq!(legacy.theme_override, PlatformTheme::Linux);
         assert_eq!(legacy.tray_focus, TrayFocus::Auto);
         assert_eq!(legacy.color_scheme, ColorScheme::Auto);
-        assert_eq!(legacy.surface_material, SurfaceMaterial::Glass);
+        assert_eq!(legacy.surface_material, SurfaceMaterial::Classic);
         assert_eq!(legacy.palette, UiPalette::Slate);
         assert!(legacy.cursor_trail);
         assert_eq!(legacy.cursor_effect, CursorEffect::Warp);

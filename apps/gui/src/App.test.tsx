@@ -9,7 +9,7 @@ function makeAppearance(overrides: Partial<bridge.UiAppearance> = {}): bridge.Ui
     ...bridge.defaultPreviewUiAppearance(),
     host_platform: "macos",
     effective_theme: "macos",
-    vibrancy: true,
+    vibrancy: false,
     tray_title_supported: true,
     revision: 1,
     ...overrides,
@@ -1212,17 +1212,19 @@ describe("App progressive disclosure & native settings", () => {
       expect(screen.getByRole("heading", { name: "Appearance", level: 1 })).toBeTruthy();
     });
 
-    // Switch Palette to Stone and Material to Classic.
+    // Default starts on Classic, then switches Palette to Stone and Material to Glass.
+    expect(document.documentElement.dataset.material).toBe("classic");
+    expect(document.documentElement.dataset.vibrancy).toBe("false");
     const paletteGroup = screen.getByRole("radiogroup", { name: "Palette" });
     fireEvent.click(within(paletteGroup).getByRole("radio", { name: "Stone" }));
     const materialGroup = screen.getByRole("radiogroup", { name: "Surface material" });
-    fireEvent.click(within(materialGroup).getByRole("radio", { name: "Classic" }));
+    fireEvent.click(within(materialGroup).getByRole("radio", { name: "Glass" }));
     await waitFor(() => {
       expect(updatePrefSpy).toHaveBeenCalledWith({ palette: "stone" });
-      expect(updatePrefSpy).toHaveBeenCalledWith({ surface_material: "classic" });
+      expect(updatePrefSpy).toHaveBeenCalledWith({ surface_material: "glass" });
       expect(document.documentElement.dataset.palette).toBe("stone");
-      expect(document.documentElement.dataset.material).toBe("classic");
-      expect(document.documentElement.dataset.vibrancy).toBe("false");
+      expect(document.documentElement.dataset.material).toBe("glass");
+      expect(document.documentElement.dataset.vibrancy).toBe("true");
     });
 
     // Motion & Shaders tab switches between Wake / Ripple / Warp and updates effect description.

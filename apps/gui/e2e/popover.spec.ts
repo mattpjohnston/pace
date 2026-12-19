@@ -85,7 +85,10 @@ test("dedicated native Settings window renders all 5 tabs, live previews, search
 
   await expect(page.getByRole("heading", { name: "Appearance", level: 1 })).toBeVisible();
 
-  // Switch to Stone + Dark + Classic and verify root data attributes update live.
+  // Default starts on Classic; switch to Stone + Dark + Glass and verify root data attributes update live.
+  await expect
+    .poll(() => page.evaluate(() => document.documentElement.dataset.material))
+    .toBe("classic");
   await page
     .getByRole("radiogroup", { name: "Color scheme" })
     .getByRole("radio", { name: "Dark" })
@@ -96,7 +99,7 @@ test("dedicated native Settings window renders all 5 tabs, live previews, search
     .click();
   await page
     .getByRole("radiogroup", { name: "Surface material" })
-    .getByRole("radio", { name: "Classic" })
+    .getByRole("radio", { name: "Glass" })
     .click();
   await expect
     .poll(() =>
@@ -111,7 +114,7 @@ test("dedicated native Settings window renders all 5 tabs, live previews, search
       window: "settings",
       scheme: "dark",
       palette: "stone",
-      material: "classic",
+      material: "glass",
     });
 
   // Switching away from a scrolled Settings category resets scrollTop so the new heading is in view.
