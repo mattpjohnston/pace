@@ -1119,14 +1119,15 @@ mod tests {
         // Sets other-execute only so is_executable_file passes while owner execve gets EACCES.
         std::fs::set_permissions(&denied_exe, std::fs::Permissions::from_mode(0o001))?;
 
+        // Symlink /bin/sh rather than creating a freshly written executable to avoid
+        // Linux parallel fork/exec ETXTBSY races across sibling test threads.
         let good_exe = good_dir.join("pace-fallback-test");
-        std::fs::write(&good_exe, b"#!/bin/sh\nprintf ok\n")?;
-        std::fs::set_permissions(&good_exe, std::fs::Permissions::from_mode(0o755))?;
+        std::os::unix::fs::symlink("/bin/sh", &good_exe)?;
 
         let joined_path = std::env::join_paths([&bad_dir, &good_dir])?;
         let out = RealCommandRunner::run_with_env(
             "pace-fallback-test",
-            &[],
+            &["-c", "printf ok"],
             None,
             2_000,
             Some(joined_path.as_os_str()),
