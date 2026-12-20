@@ -77,6 +77,12 @@ describe("BulletBar", () => {
     ).toBe("20% used, reset unknown");
     expect(screen.getByText("reset unknown")).toBeTruthy();
     expect(screen.queryByText(/· —/)).toBeNull();
+    // Tick fill-clip layer remains mounted even when elapsed is null so its clip-path
+    // transition stays synchronized with the fill bar once reset timing arrives.
+    const clipLayer = document.querySelector<HTMLElement>(".pace-tick-layer-fill");
+    expect(clipLayer).not.toBeNull();
+    expect(clipLayer?.style.clipPath).toBe("inset(0 80% 0 0)");
+    expect(clipLayer?.querySelector(".pace-bullet-tick-fill")).toBeNull();
 
     const idleWin: QuotaWindow = { ...win, used: 0 };
     render(() => <BulletBar providerName="Codex" window={idleWin} />);
@@ -106,8 +112,22 @@ describe("BulletBar", () => {
 
     render(() => <BulletBar providerName="Google Ultra" window={winZero} />);
     const tick = screen.getByTitle("Time elapsed: 0%");
-    expect(tick.style.left).toBe("0%");
+    expect(tick.parentElement?.classList.contains("pace-meter-clip")).toBe(true);
+    expect(tick.style.getPropertyValue("--tick-pct")).toBe("0%");
     expect(tick.getAttribute("data-over-fill")).toBe("true");
+
+    const winFull: QuotaWindow = {
+      ...winZero,
+      used: 1,
+      elapsed: 1,
+      resets_in_secs: 0,
+      pace: { kind: "exhausted" },
+    };
+    render(() => <BulletBar providerName="OpenCode Go" window={winFull} />);
+    const tickFull = screen.getByTitle("Time elapsed: 100%");
+    expect(tickFull.parentElement?.classList.contains("pace-meter-clip")).toBe(true);
+    expect(tickFull.style.getPropertyValue("--tick-pct")).toBe("100%");
+    expect(tickFull.getAttribute("data-over-fill")).toBe("true");
 
     const winEdge: QuotaWindow = {
       kind: "weekly_7d",
@@ -124,10 +144,20 @@ describe("BulletBar", () => {
 
     render(() => <BulletBar providerName="Claude Pro" window={winEdge} />);
     const fills = screen.getAllByTestId("bullet-fill");
-    const edgeFill = fills[1];
+    const edgeFill = fills[2];
     expect(edgeFill).toBeDefined();
     expect(parseFloat(edgeFill?.style.width ?? "0")).toBeCloseTo(40.4, 2);
     expect(screen.getByTitle("Time elapsed: 41%").getAttribute("data-over-fill")).toBe("false");
+
+    // Equal usage and elapsed marks the tick as over-fill so it keeps contrast over the bar edge.
+    const winEqual: QuotaWindow = {
+      ...winEdge,
+      used: 0.5,
+      elapsed: 0.5,
+      pace: { kind: "on_pace", headroom: 0 },
+    };
+    render(() => <BulletBar providerName="Equal Test" window={winEqual} />);
+    expect(screen.getByTitle("Time elapsed: 50%").getAttribute("data-over-fill")).toBe("true");
 
     // Zero usage at 0% elapsed has no fill underneath, so the pace tick must not mark itself over-fill.
     const winZeroZero: QuotaWindow = {

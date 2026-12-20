@@ -6,44 +6,45 @@
   --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
   --spring: cubic-bezier(0.22, 1.15, 0.36, 1);
 
-  /* Slate light palette (default) */
+  /* Slate light palette (Baro / macOS Aqua calibrated default) */
   --surface: #ffffff;
   --surface-glass: rgba(252, 252, 254, 0.78);
-  --pane: #f7f7f9;
+  --pane: #f2f2f5;
   --group: #efeff2;
   --card: #ffffff;
-  --surface-subtle: #efeff2;
-  --hover: rgba(0, 0, 0, 0.045);
+  --surface-subtle: #f2f2f5;
+  --hover: rgba(29, 29, 31, 0.05);
   --active-pill: #ffffff;
-  --ink: #1b1e24;
-  --muted: #5a5f69;
-  --muted-soft: #7e8490;
-  --rule: rgba(24, 28, 38, 0.095);
-  --shell-highlight: inset 0 0 0 0.5px rgba(0, 0, 0, 0.1), inset 0 0.5px 0 rgba(255, 255, 255, 0.8);
+  --ink: #1d1d1f;
+  --muted: #515155;
+  --muted-soft: #636368;
+  --rule: #dcdcde;
+  --shell-highlight:
+    inset 0 0 0 0.5px rgba(0, 0, 0, 0.11), inset 0 0.5px 0 rgba(255, 255, 255, 0.8);
 
   --accent: #007aff;
   --accent-soft: rgba(0, 122, 255, 0.12);
   --accent-ink: #ffffff;
   --focus: #007aff;
-  --seg-track: rgba(24, 28, 38, 0.055);
-  --bar-track: rgba(24, 28, 38, 0.075);
-  --bar-track-edge: rgba(24, 28, 38, 0.07);
-  --bar-elapsed: rgba(24, 28, 38, 0.065);
-  --bar-neutral: #2f3542;
-  --tick: #181a20;
-  --tick-halo: rgba(255, 255, 255, 0.82);
+  --seg-track: #f2f2f5;
+  --bar-track: #e9e9ee;
+  --bar-track-edge: rgba(29, 29, 31, 0.08);
+  --bar-elapsed: rgba(29, 29, 31, 0.085);
+  --bar-neutral: #2e333d;
+  --tick: #1d1d1f;
+  --tick-over: #ffffff;
   --warn: #8a4f04;
-  --warn-fill: #c8841b;
-  --crit: #b62e35;
-  --crit-fill: #cc3d45;
-  --ok-dot: #239063;
+  --warn-fill: #9e5c04;
+  --crit: #b52b27;
+  --crit-fill: #d13834;
+  --ok-dot: #2b8a5e;
   --menubar-bg: rgba(248, 248, 251, 0.78);
 
   --row-py: 10px;
-  --bar-h: 5px;
-  --radius-shell: 15px;
+  --bar-h: 6px;
+  --radius-shell: 14px;
   --radius-group: 12px;
-  --radius-control: 8px;
+  --radius-control: 7px;
 
   font-family:
     -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", system-ui, sans-serif;
@@ -60,49 +61,51 @@ html[data-palette="stone"] {
   --group: #ebe8e1;
   --card: #fdfcf9;
   --surface-subtle: #ebe8e1;
+  --seg-track: #f1eee8;
+  --bar-track: #e6e3dc;
   --ink: #22201d;
-  --muted: #625d56;
-  --muted-soft: #857f76;
-  --rule: rgba(45, 38, 28, 0.105);
-  --bar-neutral: #413d37;
+  --muted: #5a554e;
+  --muted-soft: #6a645d;
+  --rule: rgba(45, 38, 28, 0.12);
+  --bar-neutral: #3d3933;
   --menubar-bg: rgba(246, 244, 239, 0.8);
 }
 
-/* Slate dark palette */
+/* Slate dark palette (Baro / macOS Dark Aqua calibrated) */
 html[data-scheme="dark"] {
   color-scheme: dark;
-  --surface: #1d1f25;
-  --surface-glass: rgba(29, 31, 38, 0.72);
-  --pane: #22252c;
-  --group: #2a2d36;
-  --card: #282b33;
-  --surface-subtle: #2c303a;
+  --surface: #1e1e1e;
+  --surface-glass: rgba(30, 30, 34, 0.74);
+  --pane: #252527;
+  --group: #28282b;
+  --card: #28282b;
+  --surface-subtle: #2c2c30;
   --hover: rgba(255, 255, 255, 0.065);
-  --active-pill: #3a3e49;
-  --ink: #f0f2f6;
-  --muted: #a1a7b4;
-  --muted-soft: #7f8694;
-  --rule: rgba(255, 255, 255, 0.11);
+  --active-pill: #353539;
+  --ink: #f5f5f7;
+  --muted: #a1a1a6;
+  --muted-soft: #8e8e93;
+  --rule: #38383c;
   --shell-highlight:
-    inset 0 0 0 0.5px rgba(255, 255, 255, 0.16), inset 0 0.5px 0 rgba(255, 255, 255, 0.18);
+    inset 0 0 0 0.5px rgba(255, 255, 255, 0.14), inset 0 0.5px 0 rgba(255, 255, 255, 0.16);
 
   --accent: #0a84ff;
   --accent-soft: rgba(10, 132, 255, 0.2);
   --accent-ink: #ffffff;
   --focus: #0a84ff;
-  --seg-track: rgba(255, 255, 255, 0.07);
-  --bar-track: rgba(255, 255, 255, 0.11);
+  --seg-track: #252527;
+  --bar-track: #343438;
   --bar-track-edge: rgba(255, 255, 255, 0.08);
-  --bar-elapsed: rgba(255, 255, 255, 0.065);
-  --bar-neutral: #cfd6e4;
-  --tick: #f5f7fb;
-  --tick-halo: rgba(22, 24, 30, 0.84);
-  --warn: #eab14c;
-  --warn-fill: #d99b38;
-  --crit: #f07175;
-  --crit-fill: #e0565b;
-  --ok-dot: #4ade80;
-  --menubar-bg: rgba(22, 24, 30, 0.78);
+  --bar-elapsed: rgba(255, 255, 255, 0.085);
+  --bar-neutral: #c7ccd6;
+  --tick: #f5f5f7;
+  --tick-over: #141417;
+  --warn: #eab354;
+  --warn-fill: #e5a23c;
+  --crit: #f27974;
+  --crit-fill: #f4726c;
+  --ok-dot: #58b886;
+  --menubar-bg: rgba(24, 24, 27, 0.78);
 }
 
 /* Stone dark palette */
@@ -113,15 +116,17 @@ html[data-scheme="dark"][data-palette="stone"] {
   --group: #2f2c28;
   --card: #2c2925;
   --surface-subtle: #33302b;
-  --active-pill: #433f3a;
-  --bar-neutral: #d6d0c6;
+  --seg-track: #272522;
+  --bar-track: #373430;
+  --active-pill: #403c37;
+  --bar-neutral: #d4cec4;
   --menubar-bg: rgba(28, 26, 23, 0.78);
 }
 
-/* Host OS flavor adaptations */
+/* Host OS flavor adaptations (aligned with Baro native_tokens_for) */
 html[data-theme="macos"] {
-  --radius-shell: 15px;
-  --radius-control: 8px;
+  --radius-shell: 14px;
+  --radius-control: 7px;
   font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", sans-serif;
 }
 
@@ -136,11 +141,29 @@ html[data-theme="windows"] {
   font-family: "Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
 }
 
+html[data-theme="windows"]:not([data-palette="stone"]) {
+  --surface: #f9f9f9;
+  --pane: #f3f3f3;
+  --seg-track: #efefef;
+  --bar-track: #e5e5e5;
+  --rule: #e2e2e2;
+}
+
 html[data-theme="windows"][data-scheme="dark"] {
   --accent: #60cdff;
   --accent-soft: rgba(96, 205, 255, 0.18);
   --accent-ink: #001b36;
   --focus: #60cdff;
+}
+
+html[data-theme="windows"][data-scheme="dark"]:not([data-palette="stone"]) {
+  --surface: #202020;
+  --pane: #1c1c1c;
+  --group: #2a2a2a;
+  --card: #2c2c2c;
+  --seg-track: #272727;
+  --bar-track: #383838;
+  --rule: #353535;
 }
 
 html[data-theme="linux"] {
@@ -150,8 +173,16 @@ html[data-theme="linux"] {
   --focus: #3584e4;
   --radius-shell: 12px;
   --radius-group: 10px;
-  --radius-control: 7px;
+  --radius-control: 6px;
   font-family: "Adwaita Sans", "Cantarell", "Inter", system-ui, sans-serif;
+}
+
+html[data-theme="linux"]:not([data-palette="stone"]) {
+  --surface: #fafafa;
+  --pane: #efeff2;
+  --seg-track: #efeff2;
+  --bar-track: #dfdfe6;
+  --rule: #d9d9df;
 }
 
 html[data-theme="linux"][data-scheme="dark"] {
@@ -161,29 +192,57 @@ html[data-theme="linux"][data-scheme="dark"] {
   --focus: #78aeed;
 }
 
+html[data-theme="linux"][data-scheme="dark"]:not([data-palette="stone"]) {
+  --surface: #1e1e22;
+  --pane: #25252a;
+  --group: #2b2b30;
+  --card: #2b2b30;
+  --seg-track: #26262c;
+  --bar-track: #36363e;
+  --rule: #37373e;
+}
+
 /* Density */
 html[data-density="compact"] {
   --row-py: 7px;
-  --bar-h: 4.5px;
+  --bar-h: 5px;
 }
 
-/* Native OS vibrancy transparency (macOS Liquid Glass / Vibrancy, Windows Mica) */
-html[data-vibrancy="true"][data-material="glass"]:not([data-theme="linux"]) {
-  --surface-glass: rgba(248, 248, 251, 0.44);
+/* Native OS vibrancy translucency + WCAG AA scrim calibration (macOS Liquid Glass, Windows Mica) */
+html[data-vibrancy="true"][data-material="glass"] {
+  --surface-glass: rgba(250, 250, 253, 0.82);
+  --muted: #424247;
+  --muted-soft: #4c4c52;
+  --accent: #004eb0;
+  --accent-ink: #ffffff;
+  --focus: #004eb0;
+  --warn: #7c4602;
+  --crit: #a6221e;
+  --ok-dot: #1e754a;
 }
 
-html[data-vibrancy="true"][data-material="glass"][data-palette="stone"]:not([data-theme="linux"]) {
-  --surface-glass: rgba(250, 249, 245, 0.48);
+html[data-vibrancy="true"][data-material="glass"][data-palette="stone"] {
+  --surface-glass: rgba(250, 249, 245, 0.84);
+  --muted: #47433c;
+  --muted-soft: #514c45;
 }
 
-html[data-vibrancy="true"][data-material="glass"][data-scheme="dark"]:not([data-theme="linux"]) {
-  --surface-glass: rgba(26, 28, 34, 0.48);
+html[data-vibrancy="true"][data-material="glass"][data-scheme="dark"] {
+  --surface-glass: rgba(24, 24, 28, 0.84);
+  --muted: #c7c7cd;
+  --muted-soft: #babac2;
+  --accent: #78bcff;
+  --accent-ink: #081c36;
+  --focus: #78bcff;
+  --warn: #f3be5e;
+  --crit: #ff948f;
+  --ok-dot: #66d19a;
 }
 
-html[data-vibrancy="true"][data-material="glass"][data-scheme="dark"][data-palette="stone"]:not(
-    [data-theme="linux"]
-  ) {
-  --surface-glass: rgba(30, 28, 25, 0.5);
+html[data-vibrancy="true"][data-material="glass"][data-scheme="dark"][data-palette="stone"] {
+  --surface-glass: rgba(28, 26, 23, 0.84);
+  --muted: #c7c7cd;
+  --muted-soft: #babac2;
 }
 
 html,
@@ -270,7 +329,14 @@ html[data-material="glass"][data-vibrancy="false"] .pace-shell {
   color: var(--ink);
 }
 
-/* Connected-only Rex-style recessed segmented filter strip */
+.pace-header-dot {
+  width: 6.5px;
+  height: 6.5px;
+  border-radius: 9999px;
+  flex-shrink: 0;
+}
+
+/* Connected-only compact single-row Baro / Rex segmented filter rail */
 .pace-filter-wrap {
   padding: 0 12px 8px;
   border-bottom: 0.5px solid var(--rule);
@@ -278,28 +344,32 @@ html[data-material="glass"][data-vibrancy="false"] .pace-shell {
 }
 
 .pace-filter-strip {
-  display: grid;
-  grid-template-columns: repeat(var(--filter-cols, 5), minmax(0, 1fr));
+  display: flex;
+  align-items: stretch;
   gap: 2px;
-  padding: 2.5px;
-  border-radius: calc(var(--radius-control) + 2px);
+  height: 28px;
+  padding: 2px;
+  border-radius: var(--radius-control);
   background-color: var(--seg-track);
-  box-shadow: inset 0 0 0 0.5px var(--bar-track-edge);
+  box-shadow: inset 0 0 0 0.5px var(--rule);
 }
 
 .pace-f-pill {
   position: relative;
   display: flex;
-  flex-direction: column;
+  flex: 1 1 auto;
+  flex-direction: row;
   align-items: center;
   justify-content: center;
-  gap: 2px;
-  padding: 4.5px 2px 4px;
-  border-radius: calc(var(--radius-control) - 0.5px);
+  gap: 3.5px;
+  min-width: 0;
+  padding: 0 5px;
+  white-space: nowrap;
+  border-radius: calc(var(--radius-control) - 2px);
   color: var(--muted);
-  font-size: 10px;
+  font-size: 10.5px;
   font-weight: 500;
-  line-height: 1.1;
+  line-height: 1;
   transition:
     background-color var(--speed) var(--ease),
     color var(--speed) var(--ease),
@@ -316,8 +386,14 @@ html[data-material="glass"][data-vibrancy="false"] .pace-shell {
   color: var(--ink);
   font-weight: 570;
   box-shadow:
-    0 1px 3px rgba(0, 0, 0, 0.09),
+    0 1px 2px rgba(0, 0, 0, 0.08),
     0 0 0 0.5px var(--rule);
+}
+
+html[data-scheme="dark"] .pace-f-pill[aria-pressed="true"] {
+  box-shadow:
+    0 1px 2px rgba(0, 0, 0, 0.45),
+    0 0 0 0.5px rgba(255, 255, 255, 0.08);
 }
 
 .pace-f-pill[aria-pressed="true"] svg {
@@ -325,12 +401,11 @@ html[data-material="glass"][data-vibrancy="false"] .pace-shell {
 }
 
 .pace-f-dot {
-  position: absolute;
-  top: 4px;
-  right: 5px;
-  width: 5px;
-  height: 5px;
+  display: inline-block;
+  width: 4.5px;
+  height: 4.5px;
   border-radius: 9999px;
+  flex-shrink: 0;
 }
 
 .pace-f-dot[data-severity="warn"] {
@@ -339,10 +414,6 @@ html[data-material="glass"][data-vibrancy="false"] .pace-shell {
 
 .pace-f-dot[data-severity="crit"] {
   background-color: var(--crit-fill);
-}
-
-.pace-f-pill[aria-pressed="true"] .pace-f-dot {
-  box-shadow: 0 0 0 1.5px var(--active-pill);
 }
 
 /* Continuous scrollable provider rows with inset hairline dividers */
@@ -393,15 +464,14 @@ html[data-material="glass"][data-vibrancy="false"] .pace-shell {
   color: var(--ink);
 }
 
-/* Stephen Few precision bullet bar (Rex / Baro instrument aesthetic) */
+/* Stephen Few rectilinear precision bullet bar (Baro / Rex instrument aesthetic) */
 .pace-meter-track {
   position: relative;
   height: var(--bar-h);
   width: 100%;
-  border-radius: 3px;
+  border-radius: 1.5px;
   background-color: var(--bar-track);
-  box-shadow: inset 0 0 0 0.5px var(--bar-track-edge);
-  overflow: visible;
+  overflow: hidden;
 }
 
 .pace-meter-clip {
@@ -414,6 +484,7 @@ html[data-material="glass"][data-vibrancy="false"] .pace-shell {
 .pace-bullet-elapsed {
   position: absolute;
   inset: 0 auto 0 0;
+  z-index: 1;
   background-color: var(--bar-elapsed);
   pointer-events: none;
   transition: width var(--speed) var(--ease);
@@ -421,27 +492,36 @@ html[data-material="glass"][data-vibrancy="false"] .pace-shell {
 
 .pace-bullet-fill {
   position: relative;
+  z-index: 3;
   height: 100%;
-  border-radius: 2.5px;
-  box-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.22);
+  border-radius: 0;
   transition: width var(--speed) var(--ease);
 }
 
 .pace-bullet-tick {
   position: absolute;
-  top: -1.5px;
-  bottom: -1.5px;
-  width: 1.5px;
-  border-radius: 1px;
-  background-color: var(--tick);
-  opacity: 0.62;
-  transform: translateX(-50%);
+  top: 0;
+  bottom: 0;
+  left: clamp(0px, calc(var(--tick-pct, 0%) - 1px), calc(100% - 2px));
+  width: 2px;
   pointer-events: none;
 }
 
-.pace-bullet-tick[data-over-fill="true"] {
-  opacity: 0.9;
-  box-shadow: 0 0 0 1px var(--tick-halo);
+.pace-bullet-tick-track {
+  z-index: 2;
+  background-color: var(--tick);
+}
+
+.pace-tick-layer-fill {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  pointer-events: none;
+  transition: clip-path var(--speed) var(--ease);
+}
+
+.pace-bullet-tick-fill {
+  background-color: var(--tick-over);
 }
 
 /* Inline burn-rate scrubber drawer (zero-cage hairline row when flat; crisp glass well with trace) */
@@ -630,6 +710,7 @@ html[data-material="glass"][data-vibrancy="false"] .pace-shell {
 
 .pace-switch[aria-checked="true"] .pace-switch-thumb {
   transform: translateX(16px);
+  background-color: var(--accent-ink);
 }
 
 .pace-segmented {
@@ -894,15 +975,39 @@ html[data-theme="windows"] .pace-seg-btn[aria-pressed="true"] {
 }
 
 .pace-swatch-box {
+  position: relative;
   width: 100%;
   height: 54px;
   border-radius: 10px;
+  overflow: hidden;
+  box-shadow: 0 0 0 1px var(--rule);
+}
+
+.pace-swatch-layer {
+  position: absolute;
+  inset: 0;
   padding: 9px 10px;
   display: flex;
   flex-direction: column;
   justify-content: center;
   gap: 6px;
-  box-shadow: 0 0 0 1px var(--rule);
+}
+
+.pace-swatch-auto-dark {
+  clip-path: polygon(54% 0, 100% 0, 100% 100%, 46% 100%);
+}
+
+.pace-swatch-track {
+  display: block;
+  height: 5px;
+  width: 100%;
+  overflow: hidden;
+  border-radius: 1.5px;
+}
+
+.pace-swatch-fill {
+  display: block;
+  height: 100%;
 }
 
 .pace-swatch-btn[aria-checked="true"] .pace-swatch-box {
@@ -981,14 +1086,14 @@ summary:focus-visible,
   html[data-palette],
   html[data-material],
   html[data-theme][data-scheme],
+  html[data-theme]:not([data-palette="stone"]),
+  html[data-theme][data-scheme]:not([data-palette="stone"]),
   html[data-scheme][data-palette],
   html[data-vibrancy="true"],
-  html[data-vibrancy="true"][data-material="glass"]:not([data-theme="linux"]),
-  html[data-vibrancy="true"][data-material="glass"][data-palette]:not([data-theme="linux"]),
-  html[data-vibrancy="true"][data-material="glass"][data-scheme]:not([data-theme="linux"]),
-  html[data-vibrancy="true"][data-material="glass"][data-scheme][data-palette]:not(
-      [data-theme="linux"]
-    ) {
+  html[data-vibrancy="true"][data-material="glass"],
+  html[data-vibrancy="true"][data-material="glass"][data-palette],
+  html[data-vibrancy="true"][data-material="glass"][data-scheme],
+  html[data-vibrancy="true"][data-material="glass"][data-scheme][data-palette] {
     --surface: Canvas;
     --surface-glass: Canvas;
     --pane: Canvas;
@@ -1007,11 +1112,12 @@ summary:focus-visible,
     --bar-elapsed: GrayText;
     --bar-neutral: Highlight;
     --tick: CanvasText;
-    --tick-halo: Canvas;
+    --tick-over: HighlightText;
     --warn: Highlight;
     --warn-fill: Highlight;
     --crit: Highlight;
     --crit-fill: Highlight;
+    --ok-dot: Highlight;
     --accent: Highlight;
     --accent-ink: HighlightText;
     --focus: Highlight;
@@ -1035,13 +1141,58 @@ summary:focus-visible,
 
   .pace-bullet-tick {
     forced-color-adjust: none;
-    opacity: 1;
+    width: 2px;
+  }
+
+  .pace-bullet-tick-track {
     background-color: CanvasText;
   }
 
-  .pace-bullet-tick[data-over-fill="true"] {
+  .pace-bullet-tick-fill {
     background-color: HighlightText;
-    outline: 1px solid Canvas;
+  }
+
+  .pace-header-dot {
+    forced-color-adjust: none;
+    background-color: Highlight !important;
+  }
+
+  .pace-header-dot[data-status="neutral"] {
+    background-color: Canvas !important;
+    border: 1.5px solid CanvasText;
+  }
+
+  .pace-swatch-box {
+    forced-color-adjust: none;
+    background: Canvas !important;
+    border: 1px solid CanvasText;
+    box-shadow: none;
+  }
+
+  .pace-swatch-auto-dark {
+    display: none;
+  }
+
+  .pace-swatch-track {
+    forced-color-adjust: none;
+    background: Canvas !important;
+    border: 1px solid CanvasText;
+  }
+
+  .pace-swatch-fill {
+    forced-color-adjust: none;
+    background: CanvasText !important;
+  }
+
+  .pace-swatch-fill-accent {
+    background: Highlight !important;
+  }
+
+  .pace-menubar-preview {
+    forced-color-adjust: none;
+    background-color: Canvas !important;
+    color: CanvasText !important;
+    border-color: CanvasText !important;
   }
 
   .pace-filter-strip {
@@ -1080,6 +1231,16 @@ summary:focus-visible,
   .pace-tray-pip {
     forced-color-adjust: none;
     background: Highlight !important;
+  }
+
+  .pace-tray-slash-bg {
+    forced-color-adjust: none;
+    stroke: Canvas !important;
+  }
+
+  .pace-tray-slash-fg {
+    forced-color-adjust: none;
+    stroke: Highlight !important;
   }
 
   .pace-switch-thumb {

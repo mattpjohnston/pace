@@ -960,6 +960,18 @@ fn tray_color_mode(app: &tauri::AppHandle) -> tray_icon::TrayIconColorMode {
     }
 }
 
+const fn to_ui_tray_color_mode(mode: tray_icon::TrayIconColorMode) -> ui_prefs::TrayColorMode {
+    match mode {
+        tray_icon::TrayIconColorMode::Template => ui_prefs::TrayColorMode::Template,
+        tray_icon::TrayIconColorMode::Monochrome { dark_bar: true } => {
+            ui_prefs::TrayColorMode::DarkBar
+        }
+        tray_icon::TrayIconColorMode::Monochrome { dark_bar: false } => {
+            ui_prefs::TrayColorMode::LightBar
+        }
+    }
+}
+
 fn apply_tray_widgets_on_main_thread(app: &tauri::AppHandle) {
     let Some(tray) = app.tray_by_id("pace-tray") else {
         return;
@@ -969,6 +981,11 @@ fn apply_tray_widgets_on_main_thread(app: &tauri::AppHandle) {
     let display = prefs_mgr.menu_bar_display();
     let focus = prefs_mgr.tray_focus();
     let color_mode = tray_color_mode(app);
+    if let Some(updated_appearance) =
+        prefs_mgr.set_tray_color_mode(to_ui_tray_color_mode(color_mode))
+    {
+        let _ = app.emit("pace://ui-appearance", updated_appearance);
+    }
     let (meter, tooltip, title) = latest.as_ref().map_or_else(
         || {
             (
@@ -2010,7 +2027,8 @@ async fn sync_window_material_on_main_thread(
                             clear_native_window_material(&win);
                             false
                         };
-                        prefs_mgr.set_vibrancy(applied)
+                        let ui_tray_mode = to_ui_tray_color_mode(tray_color_mode(&main_handle));
+                        prefs_mgr.set_runtime_state(applied, ui_tray_mode)
                     },
                 );
                 let _ = tx.send(appearance);
@@ -3217,7 +3235,10 @@ fn attach_main_window_events(app: &tauri::App) {
             clear_native_window_material(&win);
             false
         };
-        let initial_appearance = prefs_mgr.set_vibrancy(vibrancy);
+        let initial_appearance = prefs_mgr.set_runtime_state(
+            vibrancy,
+            to_ui_tray_color_mode(tray_color_mode(app.handle())),
+        );
         configure_macos_popover_window(&win);
         {
             let debounce = app.state::<TrayDebounce>();

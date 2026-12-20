@@ -1,4 +1,4 @@
-import { createEffect, createSignal, onCleanup, onMount, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, onCleanup, onMount, Show } from "solid-js";
 import { createStore, reconcile } from "solid-js/store";
 import type {
   DashboardSnapshot,
@@ -47,8 +47,8 @@ import {
   takePendingSettingsTab,
   updateUiPreferences,
 } from "./lib/bridge";
-import { formatDurationOpt, formatFreshness } from "./lib/format";
-import { GearIcon, PaceMark, RefreshIcon } from "./components/Icons";
+import { formatDurationOpt, formatFreshness, summarizeSnapshotHealth } from "./lib/format";
+import { GearIcon, RefreshIcon } from "./components/Icons";
 import { PopoverView } from "./components/PopoverView";
 import { SettingsWindow } from "./components/SettingsWindow";
 
@@ -145,6 +145,19 @@ export function App() {
   const [nowUnix, setNowUnix] = createSignal<number>(Math.floor(Date.now() / 1000));
   const refreshing = () => activeRequests() > 0 || backendProbing();
   const showingSettings = () => isDedicatedSettingsWindow || inlineSettingsOpen();
+  const snapshotHealth = createMemo(() => summarizeSnapshotHealth(store.snapshot));
+  const headerDotColor = () => {
+    switch (snapshotHealth().kind) {
+      case "exhausted":
+        return "var(--crit-fill)";
+      case "warning":
+        return "var(--warn-fill)";
+      case "healthy":
+        return "var(--ok-dot)";
+      case "neutral":
+        return "var(--muted-soft)";
+    }
+  };
 
   let setupRequestSeq = 0;
   let pendingSetupRefresh = false;
@@ -795,7 +808,16 @@ export function App() {
       typeof window.matchMedia === "function"
         ? window.matchMedia("(prefers-reduced-motion: reduce)")
         : null;
-    const onDarkChange = (e: MediaQueryListEvent) => setSystemDark(e.matches);
+    const onDarkChange = (e: MediaQueryListEvent) => {
+      setSystemDark(e.matches);
+      if (!isTauriRuntime()) {
+        setUiAppearance((prev) =>
+          prev.host_platform === "macos"
+            ? prev
+            : { ...prev, tray_color_mode: e.matches ? "light_bar" : "dark_bar" },
+        );
+      }
+    };
     const onMotionChange = (e: MediaQueryListEvent) => setReducedMotion(e.matches);
     darkQuery?.addEventListener?.("change", onDarkChange);
     motionQuery?.addEventListener?.("change", onMotionChange);
@@ -1236,12 +1258,22 @@ export function App() {
             isTauriRuntime() ? "h-screen min-h-0" : "h-screen max-h-[540px] min-h-[260px]"
           }`}
         >
-          <header class="flex shrink-0 items-center justify-between gap-2 px-3 pt-2.5 pb-2">
+          <header class="flex shrink-0 items-center justify-between gap-2 px-3.5 pt-2.5 pb-2">
             <div class="flex min-w-0 items-center gap-2">
-              <PaceMark variant={uiAppearance().app_icon} size="sm" />
+              <span
+                role="img"
+                aria-label={snapshotHealth().label}
+                title={snapshotHealth().label}
+                data-testid="popover-status-dot"
+                data-status={snapshotHealth().kind}
+                class="pace-header-dot"
+                style={{
+                  "background-color": headerDotColor(),
+                }}
+              />
               <div class="flex min-w-0 items-baseline gap-1.5">
-                <h1 class="shrink-0 text-[13.5px] font-semibold tracking-tight">pace</h1>
-                <Show when={store.snapshot?.bottleneck}>
+                <h1 class="shrink-0 text-[13px] font-semibold tracking-tight">pace</h1>
+                <Show when={snapshotHealth().bottleneck}>
                   {(bottleneck) => (
                     <span
                       class="tabular-nums truncate text-[11.5px] font-medium"

@@ -14,6 +14,7 @@ import {
   type AppIconVariant,
   type ColorScheme,
   type CursorEffect,
+  type EffectivePlatformTheme,
   installInAppUpdate,
   isTauriRuntime,
   type MenuBarDisplay,
@@ -100,23 +101,65 @@ const NAV_ITEMS: ReadonlyArray<NavItem> = [
   },
 ];
 
-const SCHEME_OPTIONS: ReadonlyArray<{
-  value: ColorScheme;
-  label: string;
+const SCHEME_OPTIONS: ReadonlyArray<{ value: ColorScheme; label: string }> = [
+  { value: "auto", label: "Auto" },
+  { value: "light", label: "Light" },
+  { value: "dark", label: "Dark" },
+];
+
+interface SwatchTokens {
   bg: string;
+  track: string;
   bar: string;
   accent: string;
-}> = [
-  {
-    value: "auto",
-    label: "Auto",
-    bg: "linear-gradient(120deg, #ffffff 50%, #1d1f25 50%)",
-    bar: "#383c45",
-    accent: "#007aff",
-  },
-  { value: "light", label: "Light", bg: "#ffffff", bar: "#383c45", accent: "#007aff" },
-  { value: "dark", label: "Dark", bg: "#1d1f25", bar: "#cfd4df", accent: "#0a84ff" },
-];
+}
+
+/**
+ * Mirrors the per-OS and Slate/Stone light/dark tokens in `apps/gui/src/index.css`
+ * so Appearance scheme previews always match the active platform and palette.
+ */
+function swatchTokensFor(
+  theme: EffectivePlatformTheme,
+  palette: UiPalette,
+  scheme: "light" | "dark",
+): SwatchTokens {
+  const accent =
+    scheme === "dark"
+      ? theme === "windows"
+        ? "#60cdff"
+        : theme === "linux"
+          ? "#78aeed"
+          : "#0a84ff"
+      : theme === "windows"
+        ? "#0067c0"
+        : theme === "linux"
+          ? "#3584e4"
+          : "#007aff";
+
+  if (palette === "stone") {
+    return scheme === "dark"
+      ? { bg: "#1f1e1c", track: "#373430", bar: "#d4cec4", accent }
+      : { bg: "#faf9f6", track: "#e6e3dc", bar: "#3d3933", accent };
+  }
+
+  if (scheme === "dark") {
+    if (theme === "windows") {
+      return { bg: "#202020", track: "#383838", bar: "#c7ccd6", accent };
+    }
+    if (theme === "linux") {
+      return { bg: "#1e1e22", track: "#36363e", bar: "#c7ccd6", accent };
+    }
+    return { bg: "#1e1e1e", track: "#343438", bar: "#c7ccd6", accent };
+  }
+
+  if (theme === "windows") {
+    return { bg: "#f9f9f9", track: "#e5e5e5", bar: "#2e333d", accent };
+  }
+  if (theme === "linux") {
+    return { bg: "#fafafa", track: "#dfdfe6", bar: "#2e333d", accent };
+  }
+  return { bg: "#ffffff", track: "#e9e9ee", bar: "#2e333d", accent };
+}
 
 const MATERIAL_OPTIONS: ReadonlyArray<{ value: SurfaceMaterial; label: string }> = [
   { value: "classic", label: "Classic" },
@@ -911,30 +954,73 @@ export function SettingsWindow(props: SettingsWindowProps) {
   const triggerReplay = () => setReplayNonce((n) => n + 1);
   const cliLink = () => props.setupStatus?.cli_link;
 
-  const isTemplateTrayPreview = () => props.uiAppearance.host_platform === "macos";
+  const lightSwatch = createMemo(() =>
+    swatchTokensFor(props.uiAppearance.effective_theme, props.uiAppearance.palette, "light"),
+  );
+  const darkSwatch = createMemo(() =>
+    swatchTokensFor(props.uiAppearance.effective_theme, props.uiAppearance.palette, "dark"),
+  );
+
+  // Resolve menu bar preview colors from the actual native tray color mode (system taskbar
+  // appearance on Windows/Linux, pure AppKit template monochrome on macOS), matching
+  // `apps/desktop/src/tray_icon.rs::monochrome_pixel` independent of Pace's app theme override.
+  const trayColorMode = () => props.uiAppearance.tray_color_mode;
+  const isTemplateTrayPreview = () => trayColorMode() === "template";
+  const trayPreviewPalette = createMemo(() => {
+    const mode = trayColorMode();
+    if (mode === "template") {
+      return {
+        barBg: "var(--menubar-bg)",
+        textColor: "var(--ink)",
+        slashBackdrop: "var(--menubar-bg)",
+        neutral: "currentColor",
+        warn: "currentColor",
+        crit: "currentColor",
+      };
+    }
+    if (mode === "dark_bar") {
+      return {
+        barBg: "rgba(248, 248, 251, 0.92)",
+        textColor: "#1d1d1f",
+        slashBackdrop: "#f8f8fb",
+        neutral: "#1d1d1f",
+        warn: "#9e5c04",
+        crit: "#d13834",
+      };
+    }
+    return {
+      barBg: "rgba(24, 24, 27, 0.92)",
+      textColor: "#f5f5f7",
+      slashBackdrop: "#18181b",
+      neutral: "#f5f5f7",
+      warn: "#e5a23c",
+      crit: "#f4726c",
+    };
+  });
 
   // Match apps/desktop/src/tray_icon.rs borderless dual-track (`<= 0.01` suppresses fill and tints
   // amber/crimson empty tracks on non-macOS hosts; `>= 0.95` fills full track; `null` renders an idle
   // hairline capsule; macOS renders pure AppKit template monochrome).
   const pillTrackStyle = (pill: PreviewPill) => {
+    const pal = trayPreviewPalette();
     if (pill.remaining === null) {
       return {
         background: "transparent",
-        border: "1px solid color-mix(in srgb, currentColor 50%, transparent)",
+        border: `1px solid color-mix(in srgb, ${pal.neutral} 50%, transparent)`,
       };
     }
     if (!isTemplateTrayPreview() && pill.severity === "crit") {
       return {
-        background: "color-mix(in srgb, var(--crit-fill) 55%, transparent)",
+        background: `color-mix(in srgb, ${pal.crit} 55%, transparent)`,
       };
     }
     if (!isTemplateTrayPreview() && pill.severity === "warn" && pill.remaining <= 0.01) {
       return {
-        background: "color-mix(in srgb, var(--warn-fill) 55%, transparent)",
+        background: `color-mix(in srgb, ${pal.warn} 55%, transparent)`,
       };
     }
     return {
-      background: "color-mix(in srgb, currentColor 30%, transparent)",
+      background: `color-mix(in srgb, ${pal.neutral} 30%, transparent)`,
     };
   };
 
@@ -942,16 +1028,17 @@ export function SettingsWindow(props: SettingsWindowProps) {
     if (pill.remaining === null || pill.remaining <= 0.01) {
       return { width: "0%", background: "transparent" };
     }
+    const pal = trayPreviewPalette();
     const widthPct = pill.remaining >= 0.95 ? 100 : Math.max(6, Math.round(pill.remaining * 100));
     return {
       width: `${widthPct}%`,
       background: isTemplateTrayPreview()
-        ? "currentColor"
+        ? pal.neutral
         : pill.severity === "crit"
-          ? "var(--crit-fill)"
+          ? pal.crit
           : pill.severity === "warn"
-            ? "var(--warn-fill)"
-            : "currentColor",
+            ? pal.warn
+            : pal.neutral,
     };
   };
 
@@ -973,6 +1060,11 @@ export function SettingsWindow(props: SettingsWindowProps) {
       </Show>
 
       <aside class="pace-s-sidebar" aria-label="Settings navigation">
+        <div class="mb-2 flex items-center gap-2 px-1">
+          <PaceMark variant={props.uiAppearance.app_icon} size="sm" />
+          <span class="text-[13px] font-semibold tracking-tight">pace</span>
+        </div>
+
         <Show when={props.onBack}>
           <button
             type="button"
@@ -1141,6 +1233,7 @@ export function SettingsWindow(props: SettingsWindowProps) {
                       );
                       return index() === (sel >= 0 ? sel : 0) ? 0 : -1;
                     };
+                    const baseTokens = () => (opt.value === "dark" ? darkSwatch() : lightSwatch());
                     return (
                       <button
                         type="button"
@@ -1158,25 +1251,57 @@ export function SettingsWindow(props: SettingsWindowProps) {
                         }
                         class="pace-swatch-btn cursor-pointer"
                       >
-                        <span class="pace-swatch-box" style={{ background: opt.bg }}>
-                          <span
-                            class="block h-[5px] w-full overflow-hidden rounded-full"
-                            style={{ background: "rgba(128,134,148,0.24)" }}
-                          >
-                            <i
-                              class="block h-full rounded-full"
-                              style={{ width: "66%", background: opt.accent }}
-                            />
+                        <span
+                          class="pace-swatch-box"
+                          data-swatch={opt.value}
+                          style={{ background: baseTokens().bg }}
+                        >
+                          <span class="pace-swatch-layer">
+                            <span
+                              class="pace-swatch-track"
+                              style={{ background: baseTokens().track }}
+                            >
+                              <i
+                                class="pace-swatch-fill"
+                                style={{ width: "66%", background: baseTokens().bar }}
+                              />
+                            </span>
+                            <span
+                              class="pace-swatch-track"
+                              style={{ background: baseTokens().track }}
+                            >
+                              <i
+                                class="pace-swatch-fill pace-swatch-fill-accent"
+                                style={{ width: "42%", background: baseTokens().accent }}
+                              />
+                            </span>
                           </span>
-                          <span
-                            class="block h-[5px] w-full overflow-hidden rounded-full"
-                            style={{ background: "rgba(128,134,148,0.24)" }}
-                          >
-                            <i
-                              class="block h-full rounded-full"
-                              style={{ width: "42%", background: opt.bar }}
-                            />
-                          </span>
+                          <Show when={opt.value === "auto"}>
+                            <span
+                              aria-hidden="true"
+                              class="pace-swatch-layer pace-swatch-auto-dark"
+                              style={{ background: darkSwatch().bg }}
+                            >
+                              <span
+                                class="pace-swatch-track"
+                                style={{ background: darkSwatch().track }}
+                              >
+                                <i
+                                  class="pace-swatch-fill"
+                                  style={{ width: "66%", background: darkSwatch().bar }}
+                                />
+                              </span>
+                              <span
+                                class="pace-swatch-track"
+                                style={{ background: darkSwatch().track }}
+                              >
+                                <i
+                                  class="pace-swatch-fill pace-swatch-fill-accent"
+                                  style={{ width: "42%", background: darkSwatch().accent }}
+                                />
+                              </span>
+                            </span>
+                          </Show>
                         </span>
                         <span>{opt.label}</span>
                       </button>
@@ -1393,7 +1518,14 @@ export function SettingsWindow(props: SettingsWindowProps) {
               <div class="mb-1.5 text-[11px]" style={{ color: "var(--muted)" }}>
                 Live menu bar preview
               </div>
-              <div class="pace-menubar-preview">
+              <div
+                class="pace-menubar-preview"
+                data-tray-mode={trayColorMode()}
+                style={{
+                  "background-color": trayPreviewPalette().barBg,
+                  color: trayPreviewPalette().textColor,
+                }}
+              >
                 <span class="opacity-55">Pace</span>
                 <span class="inline-flex items-center gap-1.5 font-medium">
                   <span
@@ -1427,8 +1559,8 @@ export function SettingsWindow(props: SettingsWindowProps) {
                           class="pace-tray-pip block h-[2.5px] w-[2.5px] shrink-0 rounded-full"
                           style={{
                             background: isTemplateTrayPreview()
-                              ? "currentColor"
-                              : "var(--crit-fill)",
+                              ? trayPreviewPalette().neutral
+                              : trayPreviewPalette().crit,
                           }}
                         />
                       </Show>
@@ -1440,20 +1572,26 @@ export function SettingsWindow(props: SettingsWindowProps) {
                         class="pointer-events-none absolute top-1/2 left-0 h-[15px] w-[18px] -translate-y-1/2"
                       >
                         <line
+                          class="pace-tray-slash-bg"
                           x1="6"
                           y1="15.5"
                           x2="16"
                           y2="2.5"
-                          stroke="var(--menubar-bg)"
+                          stroke={trayPreviewPalette().slashBackdrop}
                           stroke-width="3.2"
                           stroke-linecap="round"
                         />
                         <line
+                          class="pace-tray-slash-fg"
                           x1="6"
                           y1="15.5"
                           x2="16"
                           y2="2.5"
-                          stroke={isTemplateTrayPreview() ? "currentColor" : "var(--crit-fill)"}
+                          stroke={
+                            isTemplateTrayPreview()
+                              ? trayPreviewPalette().neutral
+                              : trayPreviewPalette().crit
+                          }
                           stroke-width="1.6"
                           stroke-linecap="round"
                         />

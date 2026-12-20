@@ -232,12 +232,31 @@ impl UiPreferencesPatch {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum TrayColorMode {
+    Template,
+    DarkBar,
+    LightBar,
+}
+
+impl TrayColorMode {
+    pub(super) const fn host_default() -> Self {
+        if cfg!(target_os = "macos") {
+            Self::Template
+        } else {
+            Self::LightBar
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub(super) struct UiAppearance {
     pub(super) app_version: &'static str,
     pub(super) host_platform: &'static str,
     pub(super) effective_theme: &'static str,
     pub(super) vibrancy: bool,
     pub(super) tray_title_supported: bool,
+    pub(super) tray_color_mode: TrayColorMode,
     pub(super) menu_bar_display: MenuBarDisplay,
     pub(super) theme_override: PlatformTheme,
     pub(super) tray_focus: TrayFocus,
@@ -286,6 +305,7 @@ pub(super) const fn resolve_effective_theme(
 struct UiPrefsState {
     prefs: UiPreferences,
     hardware_vibrancy: bool,
+    tray_color_mode: TrayColorMode,
     revision: u64,
 }
 
@@ -305,6 +325,7 @@ fn build_appearance(state: UiPrefsState) -> UiAppearance {
             && effective_theme == host
             && state.prefs.surface_material == SurfaceMaterial::Glass,
         tray_title_supported: tray_title_supported(),
+        tray_color_mode: state.tray_color_mode,
         menu_bar_display: state.prefs.menu_bar_display,
         theme_override: state.prefs.theme_override,
         tray_focus: state.prefs.tray_focus,
@@ -336,11 +357,43 @@ impl UiPrefsManager {
             state: Mutex::new(UiPrefsState {
                 prefs,
                 hardware_vibrancy: false,
+                tray_color_mode: TrayColorMode::host_default(),
                 revision: 0,
             }),
         }
     }
 
+    pub(super) fn set_runtime_state(
+        &self,
+        vibrancy: bool,
+        tray_color_mode: TrayColorMode,
+    ) -> UiAppearance {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.hardware_vibrancy != vibrancy || guard.tray_color_mode != tray_color_mode {
+            guard.hardware_vibrancy = vibrancy;
+            guard.tray_color_mode = tray_color_mode;
+            guard.revision = guard.revision.saturating_add(1);
+        }
+        build_appearance(*guard)
+    }
+
+    pub(super) fn set_tray_color_mode(&self, mode: TrayColorMode) -> Option<UiAppearance> {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.tray_color_mode == mode {
+            return None;
+        }
+        guard.tray_color_mode = mode;
+        guard.revision = guard.revision.saturating_add(1);
+        Some(build_appearance(*guard))
+    }
+
+    #[cfg(test)]
     pub(super) fn set_vibrancy(&self, active: bool) -> UiAppearance {
         let mut guard = self
             .state
@@ -462,8 +515,9 @@ fn persist_atomic(path: &Path, parent: &Path, prefs: UiPreferences) -> Result<()
 mod tests {
     use super::{
         AppIconVariant, ColorScheme, CursorEffect, MenuBarDisplay, MotionSpeed, PlatformTheme,
-        PopoverLayout, RowDensity, SurfaceMaterial, TrayFocus, UiPalette, UiPreferencesPatch,
-        UiPrefsManager, host_platform, resolve_effective_theme, tray_title_supported,
+        PopoverLayout, RowDensity, SurfaceMaterial, TrayColorMode, TrayFocus, UiPalette,
+        UiPreferencesPatch, UiPrefsManager, host_platform, resolve_effective_theme,
+        tray_title_supported,
     };
 
     #[test]
@@ -488,9 +542,18 @@ mod tests {
         assert_eq!(initial.cursor_effect, CursorEffect::Warp);
         assert_eq!(initial.app_icon, AppIconVariant::Bright);
         assert_eq!(initial.tray_title_supported, tray_title_supported());
+        assert_eq!(initial.tray_color_mode, TrayColorMode::host_default());
         assert_eq!(initial.revision, 0);
         assert!(!initial.vibrancy);
         assert!(!mgr.wants_native_vibrancy());
+
+        let switched_tray = mgr.set_tray_color_mode(TrayColorMode::DarkBar);
+        assert!(switched_tray.is_some());
+        assert_eq!(
+            switched_tray.map(|a| a.tray_color_mode),
+            Some(TrayColorMode::DarkBar)
+        );
+        assert!(mgr.set_tray_color_mode(TrayColorMode::DarkBar).is_none());
 
         // Switching to Glass opts into native vibrancy.
         let opted_glass = mgr.apply_patch(UiPreferencesPatch {

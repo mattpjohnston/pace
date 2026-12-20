@@ -1,5 +1,21 @@
 import { expect, test } from "@playwright/test";
 
+function rgbContrastRatio(
+  a: readonly [number, number, number],
+  b: readonly [number, number, number],
+): number {
+  const lum = ([r, g, bl]: readonly [number, number, number]) => {
+    const ch = (v: number) => {
+      const s = v / 255;
+      return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+    };
+    return 0.2126 * ch(r) + 0.7152 * ch(g) + 0.0722 * ch(bl);
+  };
+  const l1 = lum(a);
+  const l2 = lum(b);
+  return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+}
+
 test.use({ viewport: { width: 376, height: 540 } });
 
 test("popover renders connected-only continuous sheet, inline scrubber, and opens Settings", async ({
@@ -958,9 +974,13 @@ test("macOS native Settings overlay drag bar never obscures scrolled controls", 
     body.scrollTop += btn.getBoundingClientRect().top - bodyRect.top;
     const rect = btn.getBoundingClientRect();
     const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+    const sidebarLogo = document.querySelector<HTMLElement>(".pace-s-sidebar .pace-mark");
+    const sidebarSearch = document.querySelector<HTMLElement>(".pace-s-search");
     return {
       bodyTop: bodyRect.top,
       btnTop: rect.top,
+      logoTop: sidebarLogo?.getBoundingClientRect().top ?? 0,
+      searchTop: sidebarSearch?.getBoundingClientRect().top ?? 0,
       hitIsButton: hit === btn || btn.contains(hit),
       hitHasDragRegion: hit?.hasAttribute("data-tauri-drag-region") ?? false,
     };
@@ -969,85 +989,560 @@ test("macOS native Settings overlay drag bar never obscures scrolled controls", 
   expect(hitCheck).not.toBeNull();
   expect(hitCheck?.bodyTop).toBeGreaterThanOrEqual(32);
   expect(hitCheck?.btnTop).toBeGreaterThanOrEqual(32);
+  expect(hitCheck?.logoTop).toBeGreaterThanOrEqual(32);
+  expect(hitCheck?.searchTop).toBeGreaterThanOrEqual(32);
   expect(hitCheck?.hitIsButton).toBe(true);
   expect(hitCheck?.hitHasDragRegion).toBe(false);
 });
 
-test("forced-colors mode keeps selected filter pill, severity dot, and meter fill legible across Slate and Stone dark palettes", async ({
+test("5-provider filter rail avoids label truncation and pace ticks stay flush inside tracks at 0% and 100%", async ({
   page,
 }) => {
-  await page.emulateMedia({ colorScheme: "dark", forcedColors: "active" });
+  await page.setViewportSize({ width: 376, height: 540 });
+  await page.addInitScript(() => {
+    const mkProvider = (
+      id: string,
+      displayName: string,
+      shortCode: string,
+      used: number,
+      elapsed: number,
+      pace: unknown,
+    ) => ({
+      id,
+      display_name: displayName,
+      short_code: shortCode,
+      source_health: "live_local",
+      detected_path: `~/.${shortCode.toLowerCase()}`,
+      state: {
+        status: "active",
+        plan_label: displayName,
+        windows: [
+          {
+            kind: "rolling_5h",
+            pool_label: null,
+            used,
+            elapsed,
+            window_secs: 18_000,
+            resets_in_secs: Math.round((1 - elapsed) * 18_000),
+            pace,
+            observed_at_unix_secs: 1_765_000_000,
+            cost_usd: null,
+            budget_usd: null,
+          },
+        ],
+        sparkline: [10, 20, 35, 50],
+        top_attribution: null,
+      },
+    });
+    const hot = { kind: "burning_hot", overrun_ratio: 1.5, projected_exhaustion_secs: 1800 };
+    const exh = { kind: "exhausted" };
+    Object.defineProperty(window, "__TAURI_INTERNALS__", {
+      value: {
+        transformCallback: () => 0,
+        invoke: async (cmd: string) => {
+          switch (cmd) {
+            case "get_dashboard_snapshot":
+              return {
+                schema_version: 2,
+                captured_at_unix_secs: 1_765_000_000,
+                active_count: 5,
+                degraded_count: 0,
+                total_providers: 5,
+                bottleneck: {
+                  provider_id: "grok_ultra",
+                  provider_short: "Grok",
+                  pool_label: null,
+                  window_kind: "rolling_5h",
+                  used_percent: 100,
+                  resets_in_secs: 0,
+                  pace: exh,
+                },
+                providers: [
+                  mkProvider("claude_pro", "Claude Pro", "Claude", 0.25, 0.0, hot),
+                  mkProvider("google_ultra", "Google Ultra", "Gemini", 0.5, 0.5, hot),
+                  mkProvider("chat_gpt_plus", "ChatGPT Plus", "Codex", 0.72, 0.4, hot),
+                  mkProvider("open_code_go", "OpenCode Go", "OpenCode", 0.85, 0.6, hot),
+                  mkProvider("grok_ultra", "Grok Ultra", "Grok", 1.0, 1.0, exh),
+                ],
+              };
+            case "get_setup_status":
+              return {
+                launch_at_login: false,
+                launch_at_login_supported: true,
+                claude_detected: true,
+                claude_hook: { kind: "not_configured" },
+                cli_link: { kind: "not_applicable" },
+                web_connectors: [],
+              };
+            case "get_ui_appearance":
+              return {
+                app_version: "1.4.0",
+                host_platform: "linux",
+                effective_theme: "linux",
+                vibrancy: false,
+                tray_title_supported: true,
+                tray_color_mode: "dark_bar",
+                menu_bar_display: "icon_only",
+                theme_override: "auto",
+                tray_focus: "auto",
+                color_scheme: "light",
+                surface_material: "classic",
+                palette: "slate",
+                density: "comfortable",
+                default_layout: "all",
+                motion_speed: "snappy",
+                cursor_trail: true,
+                cursor_effect: "warp",
+                app_icon: "bright",
+                revision: 1,
+              };
+            case "get_update_notice":
+              return null;
+            case "get_update_install_state":
+              return { installing: false, message: null };
+            case "is_probe_in_flight":
+              return { probing: false, seq: 0 };
+            case "plugin:event|listen":
+              return 0;
+            default:
+              return null;
+          }
+        },
+      },
+      configurable: true,
+    });
+  });
 
-  for (const palette of ["slate", "stone"] as const) {
-    await page.goto("/");
-    await expect(page.getByRole("navigation", { name: "Filter providers" })).toBeVisible();
-    await page.evaluate((pal) => {
-      document.documentElement.dataset.scheme = "dark";
-      document.documentElement.dataset.palette = pal;
-    }, palette);
-
-    const claudeTab = page
+  await page.goto("/");
+  await expect(
+    page
       .getByRole("navigation", { name: "Filter providers" })
-      .getByRole("button", { name: "Claude" });
-    await claudeTab.click();
-    await expect(claudeTab).toHaveAttribute("aria-pressed", "true");
+      .getByRole("button", { name: "OpenCode" }),
+  ).toBeVisible();
 
-    const styles = await page.evaluate(() => {
-      const selected = document.querySelector<HTMLElement>('.pace-f-pill[aria-pressed="true"]');
-      const dot = selected?.querySelector<HTMLElement>(".pace-f-dot");
-      const fill = document.querySelector<HTMLElement>('[data-testid="bullet-fill"]');
-      const track = document.querySelector<HTMLElement>(".pace-meter-track");
-      const tickOver = document.querySelector<HTMLElement>(
-        '.pace-bullet-tick[data-over-fill="true"]',
-      );
-      if (!selected || !dot || !fill || !track || !tickOver) {
-        return null;
-      }
-      const selStyle = getComputedStyle(selected);
-      const dotStyle = getComputedStyle(dot);
-      const fillStyle = getComputedStyle(fill);
-      const trackStyle = getComputedStyle(track);
-      const tickStyle = getComputedStyle(tickOver);
+  const geometry = await page.evaluate(() => {
+    const nav = document.querySelector<HTMLElement>(".pace-filter-strip");
+    const pills = Array.from(document.querySelectorAll<HTMLButtonElement>(".pace-f-pill"));
+    const pillReports = pills.map((pill) => {
+      const label = pill.querySelector<HTMLElement>("span");
       return {
-        selBg: selStyle.backgroundColor,
-        selFg: selStyle.color,
-        dotBg: dotStyle.backgroundColor,
-        fillBg: fillStyle.backgroundColor,
-        trackBg: trackStyle.backgroundColor,
-        tickBg: tickStyle.backgroundColor,
+        text: pill.textContent?.trim() ?? "",
+        truncated: label ? label.scrollWidth > label.clientWidth + 0.5 : false,
       };
     });
-
-    expect(styles).not.toBeNull();
-    // Selected pill text & dot must contrast against selected pill background (never same color).
-    expect(styles?.selFg).not.toBe(styles?.selBg);
-    expect(styles?.dotBg).not.toBe(styles?.selBg);
-    // Meter fill must contrast against track background, and over-fill pace tick must contrast against fill.
-    expect(styles?.fillBg).not.toBe(styles?.trackBg);
-    expect(styles?.tickBg).not.toBe(styles?.fillBg);
-  }
-
-  // Settings Menu Bar preview tracks and fills must also remain legible under forced colors.
-  await page.goto("/?window=settings&tab=menubar");
-  await expect(page.getByText("Live menu bar preview")).toBeVisible();
-  const trayPreviewStyles = await page.evaluate(() => {
-    const fill = document.querySelector<HTMLElement>('[data-testid="tray-pill-bottom"]');
-    const track = fill?.parentElement;
-    if (!fill || !track) {
-      return null;
-    }
-    const trackStyle = getComputedStyle(track);
+    const ticks = Array.from(document.querySelectorAll<HTMLElement>(".pace-bullet-tick-track")).map(
+      (tick) => {
+        const track = tick.closest<HTMLElement>(".pace-meter-track");
+        const tRect = tick.getBoundingClientRect();
+        const trRect = track?.getBoundingClientRect();
+        return {
+          title: tick.title,
+          width: tRect.width,
+          inside:
+            trRect !== undefined &&
+            tRect.left >= trRect.left - 0.1 &&
+            tRect.right <= trRect.right + 0.1,
+        };
+      },
+    );
     return {
-      fillBg: getComputedStyle(fill).backgroundColor,
-      trackBg: trackStyle.backgroundColor,
-      trackOutlineColor: trackStyle.outlineColor,
-      trackOutlineStyle: trackStyle.outlineStyle,
-      trackOutlineWidth: Number.parseFloat(trackStyle.outlineWidth),
+      navOverflow: nav ? nav.scrollWidth > nav.clientWidth + 0.5 : true,
+      pillReports,
+      ticks,
     };
   });
-  expect(trayPreviewStyles).not.toBeNull();
-  expect(trayPreviewStyles?.fillBg).not.toBe(trayPreviewStyles?.trackBg);
-  expect(trayPreviewStyles?.trackOutlineStyle).toBe("solid");
-  expect(trayPreviewStyles?.trackOutlineWidth).toBeGreaterThanOrEqual(1);
-  expect(trayPreviewStyles?.trackOutlineColor).not.toBe(trayPreviewStyles?.trackBg);
+
+  expect(geometry.navOverflow).toBe(false);
+  expect(geometry.pillReports.length).toBe(6);
+  for (const pill of geometry.pillReports) {
+    expect(pill.truncated, `Filter pill "${pill.text}" truncated`).toBe(false);
+  }
+  expect(geometry.ticks.length).toBe(5);
+  for (const tick of geometry.ticks) {
+    expect(tick.width, `Tick "${tick.title}" width`).toBeGreaterThanOrEqual(2);
+    expect(tick.inside, `Tick "${tick.title}" escaped track`).toBe(true);
+  }
+});
+
+test("forced-colors mode keeps popover meters, Appearance swatches, and Menu Bar previews legible across light and dark forced colors", async ({
+  page,
+}) => {
+  for (const scheme of ["dark", "light"] as const) {
+    await page.emulateMedia({ colorScheme: scheme, forcedColors: "active" });
+
+    for (const palette of ["slate", "stone"] as const) {
+      await page.goto("/");
+      await expect(page.getByRole("navigation", { name: "Filter providers" })).toBeVisible();
+      await page.evaluate(
+        ({ sch, pal }) => {
+          document.documentElement.dataset.scheme = sch;
+          document.documentElement.dataset.palette = pal;
+        },
+        { sch: scheme, pal: palette },
+      );
+
+      const claudeTab = page
+        .getByRole("navigation", { name: "Filter providers" })
+        .getByRole("button", { name: "Claude" });
+      await claudeTab.click();
+      await expect(claudeTab).toHaveAttribute("aria-pressed", "true");
+
+      const styles = await page.evaluate(() => {
+        const selected = document.querySelector<HTMLElement>('.pace-f-pill[aria-pressed="true"]');
+        const dot = selected?.querySelector<HTMLElement>(".pace-f-dot");
+        const fill = document.querySelector<HTMLElement>('[data-testid="bullet-fill"]');
+        const track = document.querySelector<HTMLElement>(".pace-meter-track");
+        const tickTrack = document.querySelector<HTMLElement>(".pace-bullet-tick-track");
+        const tickFill = document.querySelector<HTMLElement>(".pace-bullet-tick-fill");
+        const headerDot = document.querySelector<HTMLElement>('[data-testid="popover-status-dot"]');
+        const scrubberLine = document.querySelector<SVGPolylineElement>(
+          ".pace-scrub-graph polyline",
+        );
+        if (
+          !selected ||
+          !dot ||
+          !fill ||
+          !track ||
+          !tickTrack ||
+          !tickFill ||
+          !headerDot ||
+          !scrubberLine
+        ) {
+          return null;
+        }
+        const selStyle = getComputedStyle(selected);
+        const dotStyle = getComputedStyle(dot);
+        const fillStyle = getComputedStyle(fill);
+        const trackStyle = getComputedStyle(track);
+        return {
+          selBg: selStyle.backgroundColor,
+          selFg: selStyle.color,
+          dotBg: dotStyle.backgroundColor,
+          fillBg: fillStyle.backgroundColor,
+          trackBg: trackStyle.backgroundColor,
+          tickTrackBg: getComputedStyle(tickTrack).backgroundColor,
+          tickFillBg: getComputedStyle(tickFill).backgroundColor,
+          headerDotBg: getComputedStyle(headerDot).backgroundColor,
+          scrubberStroke: getComputedStyle(scrubberLine).stroke,
+        };
+      });
+
+      expect(styles).not.toBeNull();
+      // Selected pill text & dot must contrast against selected pill background (never same color).
+      expect(styles?.selFg).not.toBe(styles?.selBg);
+      expect(styles?.dotBg).not.toBe(styles?.selBg);
+      // Meter fill must contrast against track background, and both tick layers must contrast against their host surfaces.
+      expect(styles?.fillBg).not.toBe(styles?.trackBg);
+      expect(styles?.tickTrackBg).not.toBe(styles?.trackBg);
+      expect(styles?.tickFillBg).not.toBe(styles?.fillBg);
+      expect(styles?.headerDotBg).not.toBe(styles?.trackBg);
+      expect(styles?.scrubberStroke).not.toBe(styles?.trackBg);
+    }
+
+    // Settings Appearance swatches must stay visible (tracks & fills contrast against Canvas) under forced colors.
+    await page.goto("/?window=settings&tab=appearance");
+    await expect(page.getByRole("radiogroup", { name: "Color scheme" })).toBeVisible();
+    const swatchStyles = await page.evaluate(() => {
+      const box = document.querySelector<HTMLElement>('[data-swatch="auto"]');
+      const darkOverlay = box?.querySelector<HTMLElement>(".pace-swatch-auto-dark");
+      const track = box?.querySelector<HTMLElement>(".pace-swatch-track");
+      const fill = box?.querySelector<HTMLElement>(".pace-swatch-fill");
+      if (!box || !darkOverlay || !track || !fill) {
+        return null;
+      }
+      return {
+        boxBg: getComputedStyle(box).backgroundColor,
+        boxBorderColor: getComputedStyle(box).borderTopColor,
+        darkOverlayDisplay: getComputedStyle(darkOverlay).display,
+        trackBg: getComputedStyle(track).backgroundColor,
+        fillBg: getComputedStyle(fill).backgroundColor,
+      };
+    });
+    expect(swatchStyles).not.toBeNull();
+    expect(swatchStyles?.darkOverlayDisplay).toBe("none");
+    expect(swatchStyles?.boxBorderColor).not.toBe(swatchStyles?.boxBg);
+    expect(swatchStyles?.fillBg).not.toBe(swatchStyles?.trackBg);
+
+    // Settings Menu Bar preview tracks and fills must also remain legible under forced colors.
+    await page.goto("/?window=settings&tab=menubar");
+    await expect(page.getByText("Live menu bar preview")).toBeVisible();
+    const trayPreviewStyles = await page.evaluate(() => {
+      const fill = document.querySelector<HTMLElement>('[data-testid="tray-pill-bottom"]');
+      const track = fill?.parentElement;
+      if (!fill || !track) {
+        return null;
+      }
+      const trackStyle = getComputedStyle(track);
+      return {
+        fillBg: getComputedStyle(fill).backgroundColor,
+        trackBg: trackStyle.backgroundColor,
+        trackOutlineColor: trackStyle.outlineColor,
+        trackOutlineStyle: trackStyle.outlineStyle,
+        trackOutlineWidth: Number.parseFloat(trackStyle.outlineWidth),
+      };
+    });
+    expect(trayPreviewStyles).not.toBeNull();
+    expect(trayPreviewStyles?.fillBg).not.toBe(trayPreviewStyles?.trackBg);
+    expect(trayPreviewStyles?.trackOutlineStyle).toBe("solid");
+    expect(trayPreviewStyles?.trackOutlineWidth).toBeGreaterThanOrEqual(1);
+    expect(trayPreviewStyles?.trackOutlineColor).not.toBe(trayPreviewStyles?.trackBg);
+  }
+});
+
+test("dual-clipped pace tick keeps >= 3:1 rasterized contrast at fractional boundaries across 1x and 2x, Glass accents pass contrast, and browser tray preview persists across theme flips", async ({
+  browser,
+}) => {
+  const cases = [
+    {
+      name: "0.2% at 0%",
+      used: 0.002,
+      elapsed: 0.0,
+      pace: { kind: "burning_hot", overrun_ratio: 2.0, projected_exhaustion_secs: 600 },
+    },
+    {
+      name: "40.4% at 40.5%",
+      used: 0.404,
+      elapsed: 0.405,
+      pace: { kind: "on_pace", headroom: 0.001 },
+    },
+    { name: "50% at 50%", used: 0.5, elapsed: 0.5, pace: { kind: "on_pace", headroom: 0 } },
+    {
+      name: "99.8% at 100%",
+      used: 0.998,
+      elapsed: 1.0,
+      pace: { kind: "on_pace", headroom: 0.002 },
+    },
+    {
+      name: "99.95% at 100%",
+      used: 0.9995,
+      elapsed: 1.0,
+      pace: { kind: "on_pace", headroom: 0.0005 },
+    },
+  ];
+
+  for (const dpr of [1, 2] as const) {
+    const context = await browser.newContext({
+      viewport: { width: 376, height: 540 },
+      deviceScaleFactor: dpr,
+    });
+    const page = await context.newPage();
+    await page.addInitScript((boundaryCases) => {
+      Object.defineProperty(window, "__TAURI_INTERNALS__", {
+        value: {
+          transformCallback: () => 0,
+          invoke: async (cmd: string) => {
+            switch (cmd) {
+              case "get_dashboard_snapshot":
+                return {
+                  schema_version: 2,
+                  captured_at_unix_secs: 1_765_000_000,
+                  active_count: 1,
+                  degraded_count: 0,
+                  total_providers: 1,
+                  bottleneck: null,
+                  providers: [
+                    {
+                      id: "claude_pro",
+                      display_name: "Claude Pro",
+                      short_code: "Claude",
+                      source_health: "live_local",
+                      detected_path: "~/.claude",
+                      state: {
+                        status: "active",
+                        plan_label: "Claude Pro",
+                        windows: boundaryCases.map(
+                          (c: { name: string; used: number; elapsed: number; pace: unknown }) => ({
+                            kind: "rolling_5h",
+                            pool_label: c.name,
+                            used: c.used,
+                            elapsed: c.elapsed,
+                            window_secs: 18_000,
+                            resets_in_secs: Math.round((1 - c.elapsed) * 18_000),
+                            pace: c.pace,
+                            observed_at_unix_secs: 1_765_000_000,
+                            cost_usd: null,
+                            budget_usd: null,
+                          }),
+                        ),
+                        sparkline: [],
+                        top_attribution: null,
+                      },
+                    },
+                  ],
+                };
+              case "get_setup_status":
+                return {
+                  launch_at_login: false,
+                  launch_at_login_supported: true,
+                  claude_detected: true,
+                  claude_hook: { kind: "not_configured" },
+                  cli_link: { kind: "not_applicable" },
+                  web_connectors: [],
+                };
+              case "get_ui_appearance":
+                return {
+                  app_version: "1.4.0",
+                  host_platform: "linux",
+                  effective_theme: "linux",
+                  vibrancy: false,
+                  tray_title_supported: true,
+                  tray_color_mode: "dark_bar",
+                  menu_bar_display: "icon_only",
+                  theme_override: "auto",
+                  tray_focus: "auto",
+                  color_scheme: "light",
+                  surface_material: "classic",
+                  palette: "slate",
+                  density: "comfortable",
+                  default_layout: "all",
+                  motion_speed: "off",
+                  cursor_trail: false,
+                  cursor_effect: "warp",
+                  app_icon: "bright",
+                  revision: 1,
+                };
+              case "get_update_notice":
+                return null;
+              case "get_update_install_state":
+                return { installing: false, message: null };
+              case "is_probe_in_flight":
+                return { probing: false, seq: 0 };
+              case "plugin:event|listen":
+                return 0;
+              default:
+                return null;
+            }
+          },
+        },
+        configurable: true,
+      });
+    }, cases);
+
+    await page.goto("/");
+    const meters = page.getByRole("meter");
+    await expect(meters).toHaveCount(cases.length);
+
+    for (let idx = 0; idx < cases.length; idx += 1) {
+      const meter = meters.nth(idx);
+      const pngBytes: number[] = Array.from(new Uint8Array(await meter.screenshot()));
+      const png = await page.evaluate(async (bytes: number[]) => {
+        const blob = new Blob([new Uint8Array(bytes)], { type: "image/png" });
+        const bmp = await createImageBitmap(blob);
+        const width = bmp.width;
+        const height = bmp.height;
+        const canvas = document.createElement("canvas");
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) {
+          bmp.close();
+          throw new Error("2D canvas context unavailable");
+        }
+        ctx.drawImage(bmp, 0, 0);
+        const midY = Math.floor(height / 2);
+        const row = Array.from(ctx.getImageData(0, midY, width, 1).data);
+        bmp.close();
+        return { width, height, row };
+      }, pngBytes);
+      const px = (x: number): [number, number, number] => {
+        const clamped = Math.max(0, Math.min(png.width - 1, x));
+        const off = clamped * 4;
+        return [png.row[off] ?? 0, png.row[off + 1] ?? 0, png.row[off + 2] ?? 0];
+      };
+      const usedPx = cases[idx]!.used * png.width;
+      const rawTickLeft = cases[idx]!.elapsed * png.width - dpr;
+      const tickLeftPx = Math.max(0, Math.min(png.width - 2 * dpr, rawTickLeft));
+      const tickStart = Math.floor(tickLeftPx);
+      const tickEnd = Math.min(png.width - 1, Math.ceil(tickLeftPx + 2 * dpr) - 1);
+      // Reference samples well away from the 2px tick footprint.
+      const fillRef = usedPx >= 8 * dpr ? px(Math.floor(usedPx / 2)) : null;
+      const trackRef =
+        png.width - usedPx >= 8 * dpr ? px(Math.floor((usedPx + png.width) / 2)) : null;
+      let bestContrast = 1;
+      for (let x = tickStart; x <= tickEnd; x += 1) {
+        const p = px(x);
+        const bg = x + 0.5 < usedPx ? (fillRef ?? trackRef) : (trackRef ?? fillRef);
+        if (bg) {
+          bestContrast = Math.max(bestContrast, rgbContrastRatio(p, bg));
+        }
+      }
+      expect(
+        bestContrast,
+        `Tick "${cases[idx]!.name}" at ${dpr}x rasterized contrast`,
+      ).toBeGreaterThanOrEqual(3.0);
+    }
+
+    // Verify Native Glass accent/focus tokens maintain >= 4.5:1 over worst-case backdrops.
+    const glassTokens = await page.evaluate(() => {
+      const out: Array<{ mode: string; bg: string; accent: string; focus: string }> = [];
+      for (const scheme of ["light", "dark"] as const) {
+        for (const palette of ["slate", "stone"] as const) {
+          document.documentElement.dataset.vibrancy = "true";
+          document.documentElement.dataset.material = "glass";
+          document.documentElement.dataset.scheme = scheme;
+          document.documentElement.dataset.palette = palette;
+          const style = getComputedStyle(document.documentElement);
+          out.push({
+            mode: `${scheme}-${palette}`,
+            bg: style.getPropertyValue("--surface-glass").trim(),
+            accent: style.getPropertyValue("--accent").trim(),
+            focus: style.getPropertyValue("--focus").trim(),
+          });
+        }
+      }
+      return out;
+    });
+    const parseHex = (h: string): [number, number, number] => {
+      const s = h.replace("#", "");
+      return [
+        parseInt(s.slice(0, 2), 16),
+        parseInt(s.slice(2, 4), 16),
+        parseInt(s.slice(4, 6), 16),
+      ];
+    };
+    const parseRgba = (raw: string): [number, number, number, number] => {
+      const m = raw.match(/[\d.]+/g);
+      return [Number(m?.[0] ?? 0), Number(m?.[1] ?? 0), Number(m?.[2] ?? 0), Number(m?.[3] ?? 1)];
+    };
+    for (const row of glassTokens) {
+      const [r, g, b, a] = parseRgba(row.bg);
+      const worstBackdrop: [number, number, number] = row.mode.startsWith("light")
+        ? [0, 0, 0]
+        : [255, 255, 255];
+      const comp: [number, number, number] = [
+        r * a + worstBackdrop[0] * (1 - a),
+        g * a + worstBackdrop[1] * (1 - a),
+        b * a + worstBackdrop[2] * (1 - a),
+      ];
+      expect(
+        rgbContrastRatio(parseHex(row.accent), comp),
+        `Glass accent ${row.mode}`,
+      ).toBeGreaterThanOrEqual(4.5);
+      expect(
+        rgbContrastRatio(parseHex(row.focus), comp),
+        `Glass focus ${row.mode}`,
+      ).toBeGreaterThanOrEqual(4.5);
+    }
+
+    await context.close();
+  }
+
+  // Browser preview: system light -> dark flip followed by saving a preference must NOT revert tray_color_mode.
+  const previewCtx = await browser.newContext({
+    viewport: { width: 720, height: 540 },
+    colorScheme: "light",
+  });
+  const previewPage = await previewCtx.newPage();
+  await previewPage.goto("/?window=settings&tab=menubar");
+  const previewBar = previewPage.locator(".pace-menubar-preview");
+  await expect(previewBar).toHaveAttribute("data-tray-mode", "dark_bar");
+  await previewPage.emulateMedia({ colorScheme: "dark" });
+  await expect(previewBar).toHaveAttribute("data-tray-mode", "light_bar");
+  // Save a preference (Menu bar format -> %) and confirm tray preview stays `light_bar`.
+  await previewPage
+    .getByRole("radiogroup", { name: "Menu bar display" })
+    .getByRole("radio", { name: "%" })
+    .click();
+  await expect(previewBar).toHaveAttribute("data-tray-mode", "light_bar");
+  await previewCtx.close();
 });

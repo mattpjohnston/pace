@@ -7,6 +7,7 @@ import type {
   SourceHealth,
 } from "../generated";
 import type { PopoverLayout, SettingsTab, UiAppearance } from "../lib/bridge";
+import { summarizeSnapshotHealth } from "../lib/format";
 import { BulletBar } from "./BulletBar";
 import { BurnScrubber, type BurnSeverity } from "./BurnScrubber";
 import { ProviderGlyph } from "./Icons";
@@ -151,12 +152,7 @@ export function PopoverView(props: PopoverViewProps) {
   let lastAppliedDefaultLayout: PopoverLayout | null = null;
 
   const connectedProviders = createMemo(() => props.snapshot.providers.filter(isConnectedProvider));
-  const activeProviders = createMemo(() =>
-    props.snapshot.providers.filter((p) => p.state.status === "active"),
-  );
-  const degradedProviders = createMemo(() =>
-    props.snapshot.providers.filter((p) => p.state.status === "degraded"),
-  );
+  const snapshotHealth = createMemo(() => summarizeSnapshotHealth(props.snapshot));
 
   // Apply persisted default layout on first populated render and on preference changes.
   createEffect(() => {
@@ -223,31 +219,6 @@ export function PopoverView(props: PopoverViewProps) {
     });
   };
 
-  const footerSummary = createMemo(() => {
-    const active = activeProviders();
-    const degraded = degradedProviders();
-    if (degraded.length > 0) {
-      const degradedNames = degraded.map((p) => p.short_code).join(", ");
-      return active.length > 0
-        ? `${active.length} active · Degraded: ${degradedNames}`
-        : `Degraded: ${degradedNames}`;
-    }
-    if (active.length === 0) {
-      return "No active providers";
-    }
-    const overPaceCount = active.filter((p) => providerSeverity(p) !== "ok").length;
-    if (overPaceCount > 0) {
-      return `${active.length} active · ${overPaceCount} over pace`;
-    }
-    const allKnownOnPace = active.every(
-      (p) =>
-        p.state.status === "active" &&
-        p.state.windows.length > 0 &&
-        p.state.windows.every((w) => w.pace.kind === "on_pace"),
-    );
-    return allKnownOnPace ? `${active.length} active · all on pace` : `${active.length} active`;
-  });
-
   const cliLink = () => props.setupStatus?.cli_link;
   const webConnectors = () => props.setupStatus?.web_connectors ?? [];
 
@@ -255,18 +226,14 @@ export function PopoverView(props: PopoverViewProps) {
     <div class="flex min-h-0 flex-1 flex-col">
       <Show when={connectedProviders().length > 1}>
         <div class="pace-filter-wrap">
-          <nav
-            aria-label="Filter providers"
-            class="pace-filter-strip"
-            style={{ "--filter-cols": String(connectedProviders().length + 1) }}
-          >
+          <nav aria-label="Filter providers" class="pace-filter-strip">
             <button
               type="button"
               class="pace-f-pill cursor-pointer"
               aria-pressed={selectedFilter() === "all"}
               onClick={() => setSelectedFilter("all")}
             >
-              <ProviderGlyph id="all" class="h-3.5 w-3.5" />
+              <ProviderGlyph id="all" class="h-3 w-3 shrink-0" />
               <span class="truncate">All</span>
             </button>
             <For each={connectedProviders()}>
@@ -286,8 +253,7 @@ export function PopoverView(props: PopoverViewProps) {
                       });
                     }}
                   >
-                    <ProviderGlyph id={provider.id} class="h-3.5 w-3.5" />
-                    <span class="max-w-full truncate">{provider.short_code}</span>
+                    <span class="min-w-0 truncate">{provider.short_code}</span>
                     <Show when={sev() !== "ok"}>
                       <i aria-hidden="true" class="pace-f-dot" data-severity={sev()} />
                     </Show>
@@ -557,6 +523,7 @@ export function PopoverView(props: PopoverViewProps) {
                   }
                 >
                   {(active) => {
+                    const hasTrace = createMemo(() => hasUsableTrace(active().sparkline));
                     const attributionText = createMemo(() => {
                       const attr = active().top_attribution;
                       if (!attr) return null;
@@ -567,39 +534,53 @@ export function PopoverView(props: PopoverViewProps) {
                       return `${attr.top_project} · ${attr.top_model}${cache}`;
                     });
 
+                    const drawerId = `provider-drawer-${provider.id}`;
                     return (
                       <section
                         aria-label={provider.display_name}
                         class="pace-prov-section flex min-w-0 flex-col"
                       >
-                        <div class="mb-1.5 flex min-w-0 items-center justify-between gap-2">
+                        <div class="mb-1 flex min-w-0 items-center justify-between gap-2">
                           <button
                             type="button"
                             aria-expanded={isExpanded()}
+                            aria-controls={drawerId}
                             onClick={() => toggleExpanded(provider.id)}
                             class="pace-prov-btn cursor-pointer"
                           >
                             <span style={{ color: "var(--muted)" }}>
-                              <ProviderGlyph id={provider.id} class="h-[15px] w-[15px]" />
+                              <ProviderGlyph id={provider.id} class="h-3.5 w-3.5" />
                             </span>
                             <h2
                               title={active().plan_label}
-                              class="pace-prov-name min-w-0 truncate text-[13px] font-semibold tracking-tight"
+                              class="pace-prov-name min-w-0 truncate text-[12.5px] font-semibold tracking-tight"
                             >
                               {active().plan_label}
                             </h2>
                           </button>
                           <button
                             type="button"
+                            aria-expanded={isExpanded()}
+                            aria-controls={drawerId}
                             onClick={() => toggleExpanded(provider.id)}
                             aria-label={
-                              isExpanded()
-                                ? `Hide ${provider.display_name} trace`
-                                : `Show ${provider.display_name} trace`
+                              hasTrace()
+                                ? isExpanded()
+                                  ? `Hide ${provider.display_name} trace`
+                                  : `Show ${provider.display_name} trace`
+                                : isExpanded()
+                                  ? `Hide ${provider.display_name} details`
+                                  : `Show ${provider.display_name} details`
                             }
                             class="pace-expand-cue shrink-0 cursor-pointer"
                           >
-                            {isExpanded() ? "Hide trace" : "Trace"}
+                            {hasTrace()
+                              ? isExpanded()
+                                ? "Hide trace"
+                                : "Trace"
+                              : isExpanded()
+                                ? "Hide"
+                                : "Details"}
                           </button>
                         </div>
 
@@ -611,17 +592,19 @@ export function PopoverView(props: PopoverViewProps) {
                           </For>
                         </div>
 
-                        <Show when={isExpanded()}>
-                          <ProviderTraceDrawer
-                            displayName={provider.display_name}
-                            samples={active().sparkline}
-                            severity={sev()}
-                            attribution={attributionText()}
-                            detectedPath={provider.detected_path}
-                            sourceHealth={provider.source_health}
-                            uiAppearance={props.uiAppearance}
-                          />
-                        </Show>
+                        <div id={drawerId} hidden={!isExpanded()}>
+                          <Show when={isExpanded()}>
+                            <ProviderTraceDrawer
+                              displayName={provider.display_name}
+                              samples={active().sparkline}
+                              severity={sev()}
+                              attribution={attributionText()}
+                              detectedPath={provider.detected_path}
+                              sourceHealth={provider.source_health}
+                              uiAppearance={props.uiAppearance}
+                            />
+                          </Show>
+                        </div>
                       </section>
                     );
                   }}
@@ -638,9 +621,20 @@ export function PopoverView(props: PopoverViewProps) {
       >
         <span
           class="min-w-0 truncate"
-          style={{ color: degradedProviders().length > 0 ? "var(--warn)" : "var(--muted)" }}
+          title={snapshotHealth().footerTitle ?? undefined}
+          style={{
+            color:
+              snapshotHealth().kind === "exhausted"
+                ? "var(--crit)"
+                : snapshotHealth().kind === "warning"
+                  ? "var(--warn)"
+                  : "var(--muted)",
+          }}
         >
-          {footerSummary()}
+          {snapshotHealth().footerSummary}
+          <Show when={snapshotHealth().footerDetailSuffix}>
+            {(suffix) => <span class="sr-only"> {suffix()}</span>}
+          </Show>
         </span>
         <button
           type="button"

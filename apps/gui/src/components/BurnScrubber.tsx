@@ -371,13 +371,13 @@ export function BurnScrubber(props: BurnScrubberProps) {
         <polygon
           points={`0,${BASE_Y} ${polyPoints()} ${SVG_W},${BASE_Y}`}
           fill={strokeColor()}
-          opacity="0.11"
+          opacity="0.085"
         />
         <polyline
           points={polyPoints()}
           fill="none"
           stroke={strokeColor()}
-          stroke-width="1.75"
+          stroke-width="1.5"
           stroke-linejoin="round"
           stroke-linecap="round"
           vector-effect="non-scaling-stroke"

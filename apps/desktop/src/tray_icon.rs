@@ -476,7 +476,8 @@ fn sample_icon_pixel(
     sample
 }
 
-/// Calibrated light/dark accent colors matching `apps/gui/src/index.css` `--warn-fill` and `--crit-fill`.
+/// Calibrated light/dark accent colors matching `apps/gui/src/index.css` `--warn-fill` and `--crit-fill`
+/// (calibrated for >= 3:1 graphical contrast across light/dark Baro/Pace surfaces).
 const fn severity_rgb(
     severity: PillSeverity,
     base_rgb: (u8, u8, u8),
@@ -485,16 +486,16 @@ const fn severity_rgb(
     match severity {
         PillSeverity::Exhausted => {
             if dark_bar {
-                (204, 61, 69)
+                (209, 56, 52)
             } else {
-                (224, 86, 91)
+                (244, 114, 108)
             }
         }
         PillSeverity::BurningHot => {
             if dark_bar {
-                (200, 132, 27)
+                (158, 92, 4)
             } else {
-                (217, 155, 56)
+                (229, 162, 60)
             }
         }
         PillSeverity::Normal => base_rgb,
@@ -511,9 +512,9 @@ fn track_rgb(meter: PillMeter, base_rgb: (u8, u8, u8), dark_bar: bool) -> (u8, u
 
 fn monochrome_pixel(sample: PixelSample, state: TrayMeterState, dark_bar: bool) -> [u8; 4] {
     let base_rgb = if dark_bar {
-        (26, 28, 34)
+        (29, 29, 31)
     } else {
-        (242, 244, 248)
+        (245, 245, 247)
     };
     let fg_rgb = match sample.layer {
         PixelLayer::Slash | PixelLayer::DegradedPip => {
@@ -768,10 +769,10 @@ mod tests {
         // 55% crimson (with zero interior halo bleed), and no diagonal slash cuts across live meters.
         let (mono, _, _) =
             render_dual_pill_rgba(state, TrayIconColorMode::Monochrome { dark_bar: true });
-        assert_eq!(pixel_rgba(&mono, 9, 29), [26, 28, 34, 255]);
-        assert_eq!(pixel_rgba(&mono, 22, 16), [204, 61, 69, 140]);
+        assert_eq!(pixel_rgba(&mono, 9, 29), [29, 29, 31, 255]);
+        assert_eq!(pixel_rgba(&mono, 22, 16), [209, 56, 52, 140]);
         // Normal unfilled bottom track keeps exact 30% alpha without halo washout.
-        assert_eq!(pixel_rgba(&mono, 35, 29), [26, 28, 34, 77]);
+        assert_eq!(pixel_rgba(&mono, 35, 29), [29, 29, 31, 77]);
         assert_eq!(pixel_alpha(&mono, 22, 23), 0);
 
         // Idle capsule interior stays completely transparent on Windows/Linux Monochrome mode.
@@ -784,7 +785,7 @@ mod tests {
         // Offline / pinned degraded state (no active meters) renders the calibrated crimson slash.
         let (offline_mono, _, _) =
             render_dual_pill_rgba(pinned_deg, TrayIconColorMode::Monochrome { dark_bar: true });
-        assert_eq!(pixel_rgba(&offline_mono, 22, 22), [204, 61, 69, 255]);
+        assert_eq!(pixel_rgba(&offline_mono, 22, 22), [209, 56, 52, 255]);
     }
 
     #[test]
@@ -845,7 +846,7 @@ mod tests {
             mixed_live_with_degraded,
             TrayIconColorMode::Monochrome { dark_bar: true },
         );
-        assert_eq!(pixel_rgba(&mixed_deg_mono, 36, 29), [204, 61, 69, 255]);
+        assert_eq!(pixel_rgba(&mixed_deg_mono, 36, 29), [209, 56, 52, 255]);
 
         // Template mode always keeps RGB zeroed.
         assert!(
@@ -879,9 +880,71 @@ mod tests {
         };
         let (burning_99_mono, _, _) =
             render_dual_pill_rgba(burning_99, TrayIconColorMode::Monochrome { dark_bar: true });
-        assert_eq!(pixel_rgba(&burning_99_mono, 22, 16), [200, 132, 27, 140]);
+        assert_eq!(pixel_rgba(&burning_99_mono, 22, 16), [158, 92, 4, 140]);
 
         // Only offline/degraded (no active bars) renders the diagonal slash across the center.
         assert!(pixel_alpha(&offline_rgba, 22, 22) > 200);
+    }
+
+    #[test]
+    fn render_dual_pill_rgba_dark_taskbar_monochrome_uses_calibrated_light_ink_and_accents() {
+        let mode = TrayIconColorMode::Monochrome { dark_bar: false };
+
+        // Healthy bottom fill + exhausted top track + normal unfilled bottom track.
+        let exhausted_and_healthy = TrayMeterState {
+            top: PillMeter {
+                remaining: Some(0.0),
+                severity: PillSeverity::Exhausted,
+            },
+            bottom: PillMeter {
+                remaining: Some(0.25),
+                severity: PillSeverity::Normal,
+            },
+            degraded_count: 0,
+        };
+        let (rgba, _, _) = render_dual_pill_rgba(exhausted_and_healthy, mode);
+        assert_eq!(pixel_rgba(&rgba, 9, 29), [245, 245, 247, 255]);
+        assert_eq!(pixel_rgba(&rgba, 22, 16), [244, 114, 108, 140]);
+        assert_eq!(pixel_rgba(&rgba, 35, 29), [245, 245, 247, 77]);
+
+        // Burning-hot filled bar + empty 99% burning-hot amber track.
+        let burning_half = TrayMeterState {
+            top: PillMeter {
+                remaining: Some(0.5),
+                severity: PillSeverity::BurningHot,
+            },
+            bottom: PillMeter {
+                remaining: Some(0.01),
+                severity: PillSeverity::BurningHot,
+            },
+            degraded_count: 0,
+        };
+        let (burning_rgba, _, _) = render_dual_pill_rgba(burning_half, mode);
+        assert_eq!(pixel_rgba(&burning_rgba, 12, 16), [229, 162, 60, 255]);
+        assert_eq!(pixel_rgba(&burning_rgba, 22, 29), [229, 162, 60, 140]);
+
+        // Live meter with degraded pip uses calibrated dark-bar crimson.
+        let live_degraded = TrayMeterState {
+            top: PillMeter {
+                remaining: Some(0.8),
+                severity: PillSeverity::Normal,
+            },
+            bottom: PillMeter {
+                remaining: Some(0.0),
+                severity: PillSeverity::Exhausted,
+            },
+            degraded_count: 1,
+        };
+        let (pip_rgba, _, _) = render_dual_pill_rgba(live_degraded, mode);
+        assert_eq!(pixel_rgba(&pip_rgba, 36, 29), [244, 114, 108, 255]);
+
+        // Offline/degraded slash uses calibrated dark-bar crimson.
+        let offline = TrayMeterState {
+            top: PillMeter::EMPTY,
+            bottom: PillMeter::EMPTY,
+            degraded_count: 1,
+        };
+        let (slash_rgba, _, _) = render_dual_pill_rgba(offline, mode);
+        assert_eq!(pixel_rgba(&slash_rgba, 22, 22), [244, 114, 108, 255]);
     }
 }

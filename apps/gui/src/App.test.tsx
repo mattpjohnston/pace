@@ -5,12 +5,14 @@ import { PopoverView } from "./components/PopoverView";
 import * as bridge from "./lib/bridge";
 
 function makeAppearance(overrides: Partial<bridge.UiAppearance> = {}): bridge.UiAppearance {
+  const host = overrides.host_platform ?? "macos";
   return {
     ...bridge.defaultPreviewUiAppearance(),
-    host_platform: "macos",
-    effective_theme: "macos",
+    host_platform: host,
+    effective_theme: host,
     vibrancy: false,
-    tray_title_supported: true,
+    tray_title_supported: host !== "windows",
+    tray_color_mode: host === "macos" ? "template" : "dark_bar",
     revision: 1,
     ...overrides,
   };
@@ -283,7 +285,7 @@ describe("App progressive disclosure & native settings", () => {
       />
     ));
     expect(screen.getByText("▲ Grok Ultra")).toBeTruthy();
-    expect(screen.getByText("4 active · Degraded: Grok")).toBeTruthy();
+    expect(screen.getByText("4 active · 1 over pace · Degraded: Grok")).toBeTruthy();
     expect(screen.queryByText(/Not connected/i)).toBeNull();
 
     fireEvent.click(screen.getByRole("button", { name: "Fix" }));
@@ -757,6 +759,15 @@ describe("App progressive disclosure & native settings", () => {
       ...bridge.PREVIEW_SNAPSHOT,
       active_count: 1,
       degraded_count: 0,
+      bottleneck: {
+        provider_id: "google_ultra" as const,
+        provider_short: "Gemini",
+        pool_label: "Gemini",
+        window_kind: "rolling_5h" as const,
+        used_percent: 34,
+        resets_in_secs: 7_200,
+        pace: { kind: "on_pace" as const, headroom: 0.26 },
+      },
       providers: bridge.PREVIEW_SNAPSHOT.providers.map((p) =>
         p.id === "google_ultra" && p.state.status === "active"
           ? {
@@ -784,15 +795,34 @@ describe("App progressive disclosure & native settings", () => {
       expect(screen.getByText("Google AI Ultra")).toBeTruthy();
     });
 
-    // Flat sparkline is omitted in the trace drawer while attribution + source note still appear.
-    fireEvent.click(screen.getByRole("button", { name: "Show Google Ultra trace" }));
+    // Flat sparkline uses honest Details/Hide labeling and both controls expose aria-expanded +
+    // valid aria-controls pointing at the persistent drawer wrapper even while collapsed.
+    const detailsBtn = screen.getByRole("button", { name: "Show Google Ultra details" });
+    const nameBtn = screen.getByRole("button", { name: "Google AI Ultra" });
+    expect(detailsBtn.textContent).toBe("Details");
+    expect(detailsBtn.getAttribute("aria-expanded")).toBe("false");
+    expect(nameBtn.getAttribute("aria-expanded")).toBe("false");
+    expect(detailsBtn.getAttribute("aria-controls")).toBe("provider-drawer-google_ultra");
+    expect(nameBtn.getAttribute("aria-controls")).toBe("provider-drawer-google_ultra");
+    const drawerHost = document.getElementById("provider-drawer-google_ultra");
+    expect(drawerHost).not.toBeNull();
+    expect(drawerHost?.hidden).toBe(true);
+    fireEvent.click(detailsBtn);
     await waitFor(() => {
+      const hideBtn = screen.getByRole("button", { name: "Hide Google Ultra details" });
+      expect(hideBtn.textContent).toBe("Hide");
+      expect(hideBtn.getAttribute("aria-expanded")).toBe("true");
+      expect(nameBtn.getAttribute("aria-expanded")).toBe("true");
+      expect(document.getElementById("provider-drawer-google_ultra")?.hidden).toBe(false);
       expect(screen.getByText("pace · gemini-4-neon")).toBeTruthy();
       expect(screen.getByText("Cached local telemetry")).toBeTruthy();
       expect(
         screen.queryByRole("slider", { name: "Scrub Google Ultra activity history" }),
       ).toBeNull();
     });
+    const statusDot = screen.getByTestId("popover-status-dot");
+    expect(statusDot.getAttribute("data-status")).toBe("healthy");
+    expect(statusDot.getAttribute("aria-label")).toBe("All active quotas on pace");
 
     // Settings -> Providers shows Cached local telemetry and Sign in button + diagnostics.
     fireEvent.click(screen.getByRole("button", { name: "Settings…" }));
@@ -1058,8 +1088,8 @@ describe("App progressive disclosure & native settings", () => {
     fireEvent.click(within(focusGroup).getByRole("radio", { name: "Auto" }));
     await waitFor(() => {
       expect(screen.queryByTestId("tray-alert-slash")).toBeNull();
-      expect(screen.getByTestId("tray-pill-top").style.background).toBe("var(--warn-fill)");
-      expect(screen.getByTestId("tray-degraded-pip").style.background).toBe("var(--crit-fill)");
+      expect(screen.getByTestId("tray-pill-top").style.background).toBe("rgb(158, 92, 4)");
+      expect(screen.getByTestId("tray-degraded-pip").style.background).toBe("rgb(209, 56, 52)");
     });
   });
 
@@ -1098,7 +1128,7 @@ describe("App progressive disclosure & native settings", () => {
     await waitFor(() => {
       const slash = screen.getByTestId("tray-alert-slash");
       const lines = slash.querySelectorAll("line");
-      expect(lines[1]?.getAttribute("stroke")).toBe("var(--crit-fill)");
+      expect(lines[1]?.getAttribute("stroke")).toBe("#d13834");
     });
   });
 
@@ -1167,7 +1197,7 @@ describe("App progressive disclosure & native settings", () => {
     await waitFor(() => {
       const topFill = screen.getByTestId("tray-pill-top");
       expect(topFill.style.width).toBe("0%");
-      expect(topFill.parentElement?.style.background).toContain("var(--warn-fill)");
+      expect(topFill.parentElement?.style.background).toContain("rgb(158, 92, 4)");
     });
   });
 
@@ -1682,5 +1712,331 @@ describe("App progressive disclosure & native settings", () => {
     fireEvent.pointerUp(window, { pointerId: 2, screenY: 400 });
     expect(manualResizeSpy).toHaveBeenCalledTimes(2);
     expect(manualResizeSpy).toHaveBeenLastCalledWith(420);
+  });
+
+  test("header status dot tracks unknown, idle, healthy, warning, exhausted+degraded, and live drawer trace transitions", async () => {
+    let pushSnapshot: ((snap: typeof bridge.PREVIEW_SNAPSHOT) => void) | undefined;
+    const baseGoogle = bridge.PREVIEW_SNAPSHOT.providers.find((p) => p.id === "google_ultra");
+    if (!baseGoogle || baseGoogle.state.status !== "active") {
+      throw new Error("Expected active google_ultra provider in PREVIEW_SNAPSHOT");
+    }
+
+    const makeSingleProviderSnap = (
+      capturedAt: number,
+      used: number,
+      elapsed: number | null,
+      pace: (typeof baseGoogle.state.windows)[number]["pace"],
+      sparkline: number[],
+      extraDegraded = false,
+    ): typeof bridge.PREVIEW_SNAPSHOT => ({
+      ...bridge.PREVIEW_SNAPSHOT,
+      captured_at_unix_secs: capturedAt,
+      active_count: 1,
+      degraded_count: extraDegraded ? 1 : 0,
+      bottleneck: {
+        provider_id: "google_ultra",
+        provider_short: "Gemini",
+        pool_label: "Gemini",
+        window_kind: "rolling_5h",
+        used_percent: Math.round(used * 100),
+        resets_in_secs: elapsed === null ? null : 3600,
+        pace,
+      },
+      providers: bridge.PREVIEW_SNAPSHOT.providers.map((p) => {
+        if (p.id === "google_ultra" && p.state.status === "active") {
+          return {
+            ...p,
+            state: {
+              ...p.state,
+              sparkline,
+              windows: [
+                {
+                  ...p.state.windows[0]!,
+                  used,
+                  elapsed,
+                  resets_in_secs: elapsed === null ? null : 3600,
+                  pace,
+                },
+              ],
+            },
+          };
+        }
+        if (extraDegraded && p.id === "claude_pro") {
+          return {
+            ...p,
+            source_health: "parse_error" as const,
+            state: { status: "degraded" as const, reason: "CLI timed out" },
+          };
+        }
+        return {
+          ...p,
+          state: { status: "unconfigured" as const, hint: "Sign in" },
+        };
+      }),
+    });
+
+    // 1. Unknown active telemetry (nonzero usage, no elapsed) -> neutral dot, NOT green.
+    const unknownSnap = makeSingleProviderSnap(
+      1_765_000_100,
+      0.25,
+      null,
+      { kind: "unknown" },
+      [0, 0, 0],
+    );
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(unknownSnap);
+    vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue(bridge.PREVIEW_SETUP_STATUS);
+    vi.spyOn(bridge, "subscribeSnapshotUpdates").mockImplementation(async (handler) => {
+      pushSnapshot = handler;
+      return () => {};
+    });
+
+    render(() => <App />);
+    await waitFor(() => {
+      const dot = screen.getByTestId("popover-status-dot");
+      expect(dot.getAttribute("data-status")).toBe("neutral");
+      expect(dot.getAttribute("aria-label")).toBe("Pace unknown or idle");
+    });
+
+    // Expand via cue while flat, then transition flat -> usable -> flat live while keeping aria-expanded=true.
+    fireEvent.click(screen.getByRole("button", { name: "Show Google Ultra details" }));
+    await waitFor(() => {
+      const cue = screen.getByRole("button", { name: "Hide Google Ultra details" });
+      expect(cue.getAttribute("aria-expanded")).toBe("true");
+    });
+
+    // 2. Idle (0% unknown) -> still neutral dot.
+    pushSnapshot?.(makeSingleProviderSnap(1_765_000_200, 0, null, { kind: "unknown" }, [0, 0, 0]));
+    await waitFor(() => {
+      expect(screen.getByTestId("popover-status-dot").getAttribute("data-status")).toBe("neutral");
+    });
+
+    // 3. Confirmed on_pace with usable sparkline -> healthy green dot + drawer upgrades to Trace!
+    pushSnapshot?.(
+      makeSingleProviderSnap(
+        1_765_000_300,
+        0.3,
+        0.5,
+        { kind: "on_pace", headroom: 0.2 },
+        [5, 12, 20, 30],
+      ),
+    );
+    await waitFor(() => {
+      const dot = screen.getByTestId("popover-status-dot");
+      expect(dot.getAttribute("data-status")).toBe("healthy");
+      expect(dot.getAttribute("aria-label")).toBe("All active quotas on pace");
+      const cue = screen.getByRole("button", { name: "Hide Google Ultra trace" });
+      expect(cue.textContent).toBe("Hide trace");
+      expect(cue.getAttribute("aria-expanded")).toBe("true");
+      expect(
+        screen.getByRole("slider", { name: "Scrub Google Ultra activity history" }),
+      ).toBeTruthy();
+    });
+
+    // 4. Exhausted + degraded preserves exhausted priority in BOTH header dot AND footer, and flat sparkline downgrades cue back to Hide.
+    pushSnapshot?.(
+      makeSingleProviderSnap(1_765_000_400, 1.0, 0.8, { kind: "exhausted" }, [0, 0, 0], true),
+    );
+    await waitFor(() => {
+      const dot = screen.getByTestId("popover-status-dot");
+      expect(dot.getAttribute("data-status")).toBe("exhausted");
+      expect(dot.getAttribute("aria-label")).toBe("Quota exhausted and provider degraded");
+      expect(screen.getByText("1 exhausted · Degraded: Claude")).toBeTruthy();
+      const cue = screen.getByRole("button", { name: "Hide Google Ultra details" });
+      expect(cue.textContent).toBe("Hide");
+      expect(cue.getAttribute("aria-expanded")).toBe("true");
+    });
+
+    // Toggle closed from provider-name button syncs cue aria-expanded back to false and hides drawer host.
+    fireEvent.click(screen.getByRole("button", { name: "Google AI Ultra" }));
+    await waitFor(() => {
+      expect(
+        screen
+          .getByRole("button", { name: "Show Google Ultra details" })
+          .getAttribute("aria-expanded"),
+      ).toBe("false");
+      expect(document.getElementById("provider-drawer-google_ultra")?.hidden).toBe(true);
+    });
+
+    // 5. Stale exhausted bottleneck with exclusively on_pace windows must stay healthy (never false exhausted).
+    pushSnapshot?.({
+      ...makeSingleProviderSnap(
+        1_765_000_500,
+        0.3,
+        0.5,
+        { kind: "on_pace", headroom: 0.2 },
+        [5, 12, 20, 30],
+      ),
+      bottleneck: {
+        provider_id: "claude_pro",
+        provider_short: "Claude",
+        pool_label: null,
+        window_kind: "rolling_5h",
+        used_percent: 100,
+        resets_in_secs: 3600,
+        pace: { kind: "exhausted" },
+      },
+    });
+    await waitFor(() => {
+      const dot = screen.getByTestId("popover-status-dot");
+      expect(dot.getAttribute("data-status")).toBe("healthy");
+      expect(dot.getAttribute("aria-label")).toBe("All active quotas on pace");
+      expect(screen.queryByText(/Claude 100%/)).toBeNull();
+    });
+
+    // 6. Stale exhausted bottleneck with zero active providers stays neutral AND suppresses stale header bottleneck text.
+    pushSnapshot?.({
+      ...bridge.PREVIEW_SNAPSHOT,
+      captured_at_unix_secs: 1_765_000_600,
+      active_count: 0,
+      degraded_count: 0,
+      bottleneck: {
+        provider_id: "claude_pro",
+        provider_short: "Claude",
+        pool_label: null,
+        window_kind: "rolling_5h",
+        used_percent: 100,
+        resets_in_secs: 3600,
+        pace: { kind: "exhausted" },
+      },
+      providers: bridge.PREVIEW_SNAPSHOT.providers.map((p) => ({
+        ...p,
+        state: { status: "unconfigured" as const, hint: "Sign in" },
+      })),
+    });
+    await waitFor(() => {
+      const dot = screen.getByTestId("popover-status-dot");
+      expect(dot.getAttribute("data-status")).toBe("neutral");
+      expect(dot.getAttribute("aria-label")).toBe("No active providers");
+      expect(screen.queryByText(/Claude 100%/)).toBeNull();
+    });
+
+    // 7. Empty providers array with degraded_count: 1 surfaces degraded status in BOTH header and footer.
+    pushSnapshot?.({
+      ...bridge.PREVIEW_SNAPSHOT,
+      captured_at_unix_secs: 1_765_000_700,
+      active_count: 0,
+      degraded_count: 1,
+      bottleneck: null,
+      providers: [],
+    });
+    await waitFor(() => {
+      const dot = screen.getByTestId("popover-status-dot");
+      expect(dot.getAttribute("data-status")).toBe("warning");
+      expect(dot.getAttribute("aria-label")).toBe("Provider degraded");
+      expect(screen.getByText("1 degraded")).toBeTruthy();
+    });
+
+    // 8. Burning-hot-only snapshot uses warning amber color on the footer summary (not muted).
+    pushSnapshot?.(
+      makeSingleProviderSnap(
+        1_765_000_800,
+        0.8,
+        0.4,
+        { kind: "burning_hot", overrun_ratio: 2.0, projected_exhaustion_secs: 1800 },
+        [10, 30, 60, 80],
+      ),
+    );
+    await waitFor(() => {
+      const footerSpan = screen.getByText("1 active · 1 over pace");
+      expect(footerSpan.style.color).toBe("var(--warn)");
+    });
+
+    // 9. Multi-degraded combined summaries stay compact (`4 degraded`) and expose full provider list in title and sr-only text.
+    const hotPlusFourDegraded = {
+      ...makeSingleProviderSnap(
+        1_765_000_900,
+        0.8,
+        0.4,
+        { kind: "burning_hot", overrun_ratio: 2.0, projected_exhaustion_secs: 1800 },
+        [10, 30, 60, 80],
+      ),
+      degraded_count: 4,
+      providers: bridge.PREVIEW_SNAPSHOT.providers.map((p) => {
+        if (p.id === "google_ultra" && p.state.status === "active") {
+          return {
+            ...p,
+            state: {
+              ...p.state,
+              windows: [
+                {
+                  ...p.state.windows[0]!,
+                  used: 0.8,
+                  elapsed: 0.4,
+                  resets_in_secs: 3600,
+                  pace: {
+                    kind: "burning_hot" as const,
+                    overrun_ratio: 2.0,
+                    projected_exhaustion_secs: 1800,
+                  },
+                },
+              ],
+            },
+          };
+        }
+        return {
+          ...p,
+          source_health: "parse_error" as const,
+          state: { status: "degraded" as const, reason: "timeout" },
+        };
+      }),
+    };
+    pushSnapshot?.(hotPlusFourDegraded);
+    await waitFor(() => {
+      const footerSpan = screen.getByText(/1 active · 1 over pace · 4 degraded/);
+      expect(footerSpan.style.color).toBe("var(--warn)");
+      expect(footerSpan.getAttribute("aria-label")).toBeNull();
+      expect(footerSpan.getAttribute("title")).toBe(
+        "1 active · 1 over pace · 4 degraded (Claude Pro, ChatGPT Plus, OpenCode Go, Grok Ultra)",
+      );
+      expect(footerSpan.textContent).toBe(
+        "1 active · 1 over pace · 4 degraded (Claude Pro, ChatGPT Plus, OpenCode Go, Grok Ultra)",
+      );
+      expect(footerSpan.querySelector(".sr-only")?.textContent).toBe(
+        " (Claude Pro, ChatGPT Plus, OpenCode Go, Grok Ultra)",
+      );
+    });
+  });
+
+  test("Settings Menu Bar preview follows native tray_color_mode independently of app color scheme override", async () => {
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(bridge.PREVIEW_SNAPSHOT);
+    vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue(bridge.PREVIEW_SETUP_STATUS);
+    // Windows host with LIGHT system taskbar (`dark_bar`) while Pace app scheme is forced DARK.
+    vi.spyOn(bridge, "fetchUiAppearance").mockResolvedValue(
+      makeAppearance({
+        host_platform: "windows",
+        effective_theme: "windows",
+        color_scheme: "dark",
+        palette: "stone",
+        tray_color_mode: "dark_bar",
+        revision: 2,
+      }),
+    );
+
+    window.history.replaceState({}, "", "/?window=settings&tab=menubar");
+    render(() => <App />);
+    await waitFor(() => {
+      expect(screen.getByText("Live menu bar preview")).toBeTruthy();
+      expect(document.documentElement.dataset.scheme).toBe("dark");
+      expect(document.documentElement.dataset.palette).toBe("stone");
+    });
+
+    const preview = document.querySelector<HTMLElement>(".pace-menubar-preview");
+    const topFill = screen.getByTestId("tray-pill-top");
+    const bottomFill = screen.getByTestId("tray-pill-bottom");
+    expect(preview?.getAttribute("data-tray-mode")).toBe("dark_bar");
+    // Top is burning_hot -> light-taskbar calibrated amber `#9e5c04` (`rgb(158, 92, 4)`), NOT dark `#e5a23c`.
+    expect(topFill.style.background).toBe("rgb(158, 92, 4)");
+    // Bottom is normal -> light-taskbar dark ink `#1d1d1f` (`rgb(29, 29, 31)`), NOT Stone/dark `currentColor`.
+    expect(bottomFill.style.background).toBe("rgb(29, 29, 31)");
+
+    // Appearance tab swatches reflect Stone + Windows tokens and split Auto preview.
+    fireEvent.click(screen.getByRole("tab", { name: "Appearance" }));
+    await waitFor(() => {
+      const autoBox = document.querySelector<HTMLElement>('[data-swatch="auto"]');
+      const darkBox = document.querySelector<HTMLElement>('[data-swatch="dark"]');
+      expect(autoBox?.style.background).toBe("rgb(250, 249, 246)");
+      expect(autoBox?.querySelector(".pace-swatch-auto-dark")).not.toBeNull();
+      expect(darkBox?.style.background).toBe("rgb(31, 30, 28)");
+    });
   });
 });

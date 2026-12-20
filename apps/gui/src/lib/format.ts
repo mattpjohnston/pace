@@ -1,4 +1,4 @@
-import type { PaceStatus, WindowKind } from "../generated";
+import type { BottleneckSummary, DashboardSnapshot, PaceStatus, WindowKind } from "../generated";
 
 /** Mirrors `pace_core::Ratio::clamped` parts-per-million conversion (`0..=1_000_000`). */
 export function ratioToPpm(value: number): number {
@@ -82,4 +82,169 @@ export function formatFreshness(capturedAtUnix: number, nowUnix: number): string
     return `${age}s ago`;
   }
   return `${formatDurationCompact(age)} ago`;
+}
+
+export type SnapshotHealthKind = "exhausted" | "warning" | "healthy" | "neutral";
+
+export interface SnapshotHealthSummary {
+  kind: SnapshotHealthKind;
+  label: string;
+  allKnownOnPace: boolean;
+  hasDegraded: boolean;
+  footerSummary: string;
+  footerTitle: string | null;
+  footerDetailSuffix: string | null;
+  bottleneck: BottleneckSummary | null;
+}
+
+/**
+ * Single source of truth for aggregate popover health shared by the header status dot,
+ * header bottleneck summary, and footer summary. Validates `snapshot.bottleneck` against
+ * active provider windows so stale exceptions cannot contradict live state, uses neutral
+ * status for empty/idle/unknown telemetry, green only for confirmed `on_pace` windows,
+ * and exception priority `exhausted -> burning_hot / degraded -> healthy -> neutral`.
+ */
+export function summarizeSnapshotHealth(
+  snapshot: DashboardSnapshot | null | undefined,
+): SnapshotHealthSummary {
+  if (!snapshot) {
+    return {
+      kind: "neutral",
+      label: "Loading quota telemetry",
+      allKnownOnPace: false,
+      hasDegraded: false,
+      footerSummary: "No active providers",
+      footerTitle: null,
+      footerDetailSuffix: null,
+      bottleneck: null,
+    };
+  }
+
+  const active = snapshot.providers.filter((p) => p.state.status === "active");
+  const degraded = snapshot.providers.filter((p) => p.state.status === "degraded");
+  const rawBottleneck = snapshot.bottleneck;
+  const bottleneck = (() => {
+    if (!rawBottleneck) {
+      return null;
+    }
+    const prov = active.find((p) => p.id === rawBottleneck.provider_id);
+    if (!prov || prov.state.status !== "active") {
+      return null;
+    }
+    const matchesWindow = prov.state.windows.some(
+      (w) =>
+        w.kind === rawBottleneck.window_kind &&
+        w.pool_label === rawBottleneck.pool_label &&
+        w.pace.kind === rawBottleneck.pace.kind,
+    );
+    return matchesWindow ? rawBottleneck : null;
+  })();
+
+  const exhaustedCount = active.filter(
+    (p) => p.state.status === "active" && p.state.windows.some((w) => w.pace.kind === "exhausted"),
+  ).length;
+  const overPaceCount = active.filter(
+    (p) =>
+      p.state.status === "active" &&
+      p.state.windows.some((w) => w.pace.kind === "exhausted" || w.pace.kind === "burning_hot"),
+  ).length;
+  const hasExhaustedWindow = exhaustedCount > 0;
+  const hasBurningHotWindow = active.some(
+    (p) =>
+      p.state.status === "active" && p.state.windows.some((w) => w.pace.kind === "burning_hot"),
+  );
+  const hasFallbackDegraded = snapshot.providers.length === 0 && snapshot.degraded_count > 0;
+  const hasDegraded = degraded.length > 0 || hasFallbackDegraded;
+  const degradedShortNames = degraded.map((p) => p.short_code).join(", ");
+  const degradedDisplayNames = degraded.map((p) => p.display_name).join(", ");
+  const degradedPart =
+    degraded.length === 1
+      ? `Degraded: ${degradedShortNames}`
+      : degraded.length >= 2
+        ? `${degraded.length} degraded`
+        : hasFallbackDegraded
+          ? `${snapshot.degraded_count} degraded`
+          : null;
+  const footerDetailSuffix = degraded.length >= 2 ? `(${degradedDisplayNames})` : null;
+  const buildFooterTitle = (summary: string): string | null =>
+    footerDetailSuffix ? `${summary} ${footerDetailSuffix}` : null;
+
+  if (hasExhaustedWindow) {
+    const footerSummary = degradedPart
+      ? `${exhaustedCount} exhausted · ${degradedPart}`
+      : `${active.length} active · ${overPaceCount} over pace`;
+    return {
+      kind: "exhausted",
+      label: hasDegraded ? "Quota exhausted and provider degraded" : "Quota exhausted",
+      allKnownOnPace: false,
+      hasDegraded,
+      footerSummary,
+      footerTitle: buildFooterTitle(footerSummary),
+      footerDetailSuffix,
+      bottleneck,
+    };
+  }
+
+  if (hasBurningHotWindow || hasDegraded) {
+    const label =
+      hasBurningHotWindow && hasDegraded
+        ? "Ahead of pace and provider degraded"
+        : hasBurningHotWindow
+          ? "Ahead of pace"
+          : "Provider degraded";
+    let footerSummary: string;
+    if (degradedPart) {
+      if (overPaceCount > 0) {
+        footerSummary = `${active.length} active · ${overPaceCount} over pace · ${degradedPart}`;
+      } else {
+        footerSummary =
+          active.length > 0 ? `${active.length} active · ${degradedPart}` : degradedPart;
+      }
+    } else {
+      footerSummary = `${active.length} active · ${overPaceCount} over pace`;
+    }
+    return {
+      kind: "warning",
+      label,
+      allKnownOnPace: false,
+      hasDegraded,
+      footerSummary,
+      footerTitle: buildFooterTitle(footerSummary),
+      footerDetailSuffix,
+      bottleneck,
+    };
+  }
+
+  const allKnownOnPace =
+    active.length > 0 &&
+    active.every(
+      (p) =>
+        p.state.status === "active" &&
+        p.state.windows.length > 0 &&
+        p.state.windows.every((w) => w.pace.kind === "on_pace"),
+    );
+
+  if (allKnownOnPace) {
+    return {
+      kind: "healthy",
+      label: "All active quotas on pace",
+      allKnownOnPace: true,
+      hasDegraded: false,
+      footerSummary: `${active.length} active · all on pace`,
+      footerTitle: null,
+      footerDetailSuffix: null,
+      bottleneck,
+    };
+  }
+
+  return {
+    kind: "neutral",
+    label: active.length === 0 ? "No active providers" : "Pace unknown or idle",
+    allKnownOnPace: false,
+    hasDegraded: false,
+    footerSummary: active.length === 0 ? "No active providers" : `${active.length} active`,
+    footerTitle: null,
+    footerDetailSuffix: null,
+    bottleneck,
+  };
 }

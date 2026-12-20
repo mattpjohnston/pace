@@ -250,6 +250,7 @@ export const PREVIEW_SETUP_STATUS: SetupStatus = {
 };
 
 export type MenuBarDisplay = "icon_only" | "icon_percent" | "icon_full";
+export type TrayColorMode = "template" | "dark_bar" | "light_bar";
 export type PlatformTheme = "auto" | "macos" | "windows" | "linux";
 export type EffectivePlatformTheme = "macos" | "windows" | "linux";
 export type TrayFocus =
@@ -276,6 +277,7 @@ export interface UiAppearance {
   effective_theme: EffectivePlatformTheme;
   vibrancy: boolean;
   tray_title_supported: boolean;
+  tray_color_mode: TrayColorMode;
   menu_bar_display: MenuBarDisplay;
   theme_override: PlatformTheme;
   tray_focus: TrayFocus;
@@ -583,6 +585,24 @@ export function detectBrowserPlatform(): EffectivePlatformTheme {
   return "linux";
 }
 
+function defaultPreviewTrayColorMode(host: EffectivePlatformTheme): TrayColorMode {
+  if (host === "macos") {
+    return "template";
+  }
+  const prefersDark =
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(prefers-color-scheme: dark)").matches;
+  return prefersDark ? "light_bar" : "dark_bar";
+}
+
+function sanitizeTrayColorMode(raw: unknown, fallback: TrayColorMode): TrayColorMode {
+  if (raw === "template" || raw === "dark_bar" || raw === "light_bar") {
+    return raw;
+  }
+  return fallback;
+}
+
 export function defaultPreviewUiAppearance(): UiAppearance {
   const host = detectBrowserPlatform();
   return {
@@ -591,6 +611,7 @@ export function defaultPreviewUiAppearance(): UiAppearance {
     effective_theme: host,
     vibrancy: false,
     tray_title_supported: host !== "windows",
+    tray_color_mode: defaultPreviewTrayColorMode(host),
     menu_bar_display: "icon_only",
     theme_override: "auto",
     tray_focus: "auto",
@@ -609,9 +630,12 @@ export function defaultPreviewUiAppearance(): UiAppearance {
 
 export function normalizeUiAppearance(raw: Partial<UiAppearance>): UiAppearance {
   const base = defaultPreviewUiAppearance();
+  const host = raw.host_platform ?? base.host_platform;
+  const fallbackTrayMode = defaultPreviewTrayColorMode(host);
   return {
     ...base,
     ...raw,
+    tray_color_mode: sanitizeTrayColorMode(raw.tray_color_mode, fallbackTrayMode),
     cursor_trail: typeof raw.cursor_trail === "boolean" ? raw.cursor_trail : base.cursor_trail,
   };
 }
@@ -630,7 +654,11 @@ export async function fetchUiAppearance(): Promise<UiAppearance> {
     const raw = await invoke<Partial<UiAppearance>>("get_ui_appearance");
     return normalizeUiAppearance(raw ?? {});
   }
-  return { ...getPreviewAppearanceState() };
+  const current = getPreviewAppearanceState();
+  return {
+    ...current,
+    tray_color_mode: defaultPreviewTrayColorMode(current.host_platform),
+  };
 }
 
 export async function updateUiPreferences(patch: UiPreferencesPatch): Promise<UiAppearance> {
@@ -646,6 +674,7 @@ export async function updateUiPreferences(patch: UiPreferencesPatch): Promise<Ui
   previewAppearanceState = {
     ...current,
     ...patch,
+    tray_color_mode: defaultPreviewTrayColorMode(current.host_platform),
     theme_override: nextThemeOverride,
     effective_theme: nextEffectiveTheme,
     surface_material: nextMaterial,
