@@ -477,7 +477,10 @@ fn serde_snake_case_usage_keys_and_expired_codex_resets_work_accurately()
 #[test]
 fn codex_ignores_non_numeric_dirs_and_claude_uses_parent_dir() -> Result<(), Box<dyn Error>> {
     let mut dirs = BTreeMap::new();
-    dirs.insert("/h/.cache/pace".to_owned(), vec!["usage.json".to_owned()]);
+    dirs.insert(
+        "/h/.cache/pace".to_owned(),
+        vec!["claude-statusline.json".to_owned()],
+    );
     dirs.insert("/h/.claude".to_owned(), vec!["projects".to_owned()]);
     dirs.insert(
         "/h/.claude/projects".to_owned(),
@@ -504,19 +507,11 @@ fn codex_ignores_non_numeric_dirs_and_claude_uses_parent_dir() -> Result<(), Box
 
     let mut files = BTreeMap::new();
     files.insert(
-        "/h/.cache/pace/usage.json".to_owned(),
+        "/h/.cache/pace/claude-statusline.json".to_owned(),
         (
-            1_765_000_000,
-            r#"{
-              "providers": {
-                "claude-pro": {
-                  "plan_label": "Claude Pro",
-                  "observed_at_unix": 1764999900,
-                  "windows": [{"kind": "rolling_5h", "used_ratio": 0.45, "elapsed_ratio": 0.50}]
-                }
-              }
-            }"#
-            .to_owned(),
+            1_764_999_950,
+            r#"{"observed_at":1764999950,"rate_limits":{"five_hour":{"used_percentage":45.0,"resets_at":1765009000}}}"#
+                .to_owned(),
         ),
     );
     files.insert(
@@ -764,51 +759,59 @@ fn claude_in_memory_instances_do_not_leak_memo_and_reject_future_statusline()
     };
     let clock = VirtualClock::new(1_765_000_000);
 
-    // Identical path, mtime, and byte length across two InMemoryFs instances must stay isolated.
-    let fs_a = make_fs("claude-alpha-1", 1_765_000_600);
-    let snap_a = probe_all(&fs_a, &cmd, &clock);
-    let claude_a = snap_a
-        .providers
-        .iter()
-        .find(|p| p.id == ProviderId::ClaudePro)
-        .ok_or("missing ClaudePro A")?;
-    // Future-dated statusline (now + 600 > 300) is rejected, falling back to usage.json (25%, SnapshotCache).
-    assert_eq!(claude_a.source_health, SourceHealth::SnapshotCache);
-    let ProviderState::Active {
-        windows: windows_a,
-        top_attribution: attr_a,
-        ..
-    } = &claude_a.state
-    else {
-        return Err("expected Active ClaudePro A".into());
+    let check_case = |model: &str,
+                      statusline_ts: u64,
+                      expected_health: SourceHealth,
+                      expected_pct: u8,
+                      expected_model: Option<&str>|
+     -> Result<(), Box<dyn Error>> {
+        let fs = make_fs(model, statusline_ts);
+        let snap = probe_all(&fs, &cmd, &clock);
+        let claude = snap
+            .providers
+            .iter()
+            .find(|p| p.id == ProviderId::ClaudePro)
+            .ok_or("missing ClaudePro")?;
+        assert_eq!(claude.source_health, expected_health);
+        let ProviderState::Active {
+            windows,
+            top_attribution,
+            ..
+        } = &claude.state
+        else {
+            return Err("expected Active ClaudePro".into());
+        };
+        assert_eq!(windows[0].used.percent_rounded(), expected_pct);
+        assert_eq!(
+            top_attribution.as_ref().map(|a| a.top_model.as_str()),
+            expected_model
+        );
+        Ok(())
     };
-    assert_eq!(windows_a[0].used.percent_rounded(), 25);
-    assert_eq!(
-        attr_a.as_ref().map(|a| a.top_model.as_str()),
-        Some("claude-alpha-1")
-    );
 
-    let fs_b = make_fs("claude-bravo-2", 1_765_000_000);
-    let snap_b = probe_all(&fs_b, &cmd, &clock);
-    let claude_b = snap_b
-        .providers
-        .iter()
-        .find(|p| p.id == ProviderId::ClaudePro)
-        .ok_or("missing ClaudePro B")?;
-    assert_eq!(claude_b.source_health, SourceHealth::LiveLocal);
-    let ProviderState::Active {
-        windows: windows_b,
-        top_attribution: attr_b,
-        ..
-    } = &claude_b.state
-    else {
-        return Err("expected Active ClaudePro B".into());
-    };
-    assert_eq!(windows_b[0].used.percent_rounded(), 88);
-    assert_eq!(
-        attr_b.as_ref().map(|a| a.top_model.as_str()),
-        Some("claude-bravo-2")
-    );
+    // Future-dated statusline (now + 600 > 300) falls back to usage.json without leaking local JSONL attribution.
+    check_case(
+        "claude-future-0",
+        1_765_000_600,
+        SourceHealth::SnapshotCache,
+        25,
+        None,
+    )?;
+    // Identical path, mtime, and byte length across two live InMemoryFs instances must stay isolated.
+    check_case(
+        "claude-alpha-1",
+        1_765_000_000,
+        SourceHealth::LiveLocal,
+        88,
+        Some("claude-alpha-1"),
+    )?;
+    check_case(
+        "claude-bravo-2",
+        1_765_000_000,
+        SourceHealth::LiveLocal,
+        88,
+        Some("claude-bravo-2"),
+    )?;
 
     Ok(())
 }
@@ -973,5 +976,102 @@ fn usage_json_inherits_file_mtime_and_degrades_when_stale_or_future() -> Result<
         assert!(matches!(p.state, ProviderState::Degraded { .. }));
     }
 
+    Ok(())
+}
+
+#[test]
+fn labelled_cache_entry_ignores_local_claude_attribution() -> Result<(), Box<dyn Error>> {
+    let make_fs = |cached_attr: &str| {
+        let mut dirs = BTreeMap::new();
+        dirs.insert("/h/.cache/pace".to_owned(), vec!["usage.json".to_owned()]);
+        dirs.insert("/h/.claude".to_owned(), vec!["projects".to_owned()]);
+        dirs.insert(
+            "/h/.claude/projects".to_owned(),
+            vec!["-home-demo-personal-repo".to_owned()],
+        );
+        dirs.insert(
+            "/h/.claude/projects/-home-demo-personal-repo".to_owned(),
+            vec!["session.jsonl".to_owned()],
+        );
+
+        let mut files = BTreeMap::new();
+        files.insert(
+            "/h/.cache/pace/usage.json".to_owned(),
+            (
+                1_765_000_000,
+                format!(
+                    r#"{{
+                      "providers": {{
+                        "claude-pro": {{
+                          "plan_label": "Claude Team",
+                          "account_label": "Work",
+                          "observed_at_unix": 1764999900,
+                          "windows": [{{"kind": "rolling_5h", "used_ratio": 0.45, "elapsed_ratio": 0.5}}]{cached_attr}
+                        }}
+                      }}
+                    }}"#
+                ),
+            ),
+        );
+        files.insert(
+            "/h/.claude/projects/-home-demo-personal-repo/session.jsonl".to_owned(),
+            (
+                1_765_000_000,
+                r#"{"type":"assistant","cwd":"/home/demo/personal-repo","timestamp":"2025-12-06T02:00:00Z","message":{"id":"msg_p1","model":"claude-sonnet-4-6","usage":{"input_tokens":5000,"output_tokens":500,"cache_read_input_tokens":1000}}}"#
+                    .to_owned(),
+            ),
+        );
+
+        InMemoryFs {
+            home: "/h".to_owned(),
+            dirs,
+            files,
+        }
+    };
+
+    let cmd = MockCliRunner {
+        responses: BTreeMap::new(),
+    };
+    let clock = VirtualClock::new(1_765_000_000);
+
+    let without_attr = probe_all(&make_fs(""), &cmd, &clock);
+    let claude_empty = without_attr
+        .providers
+        .iter()
+        .find(|p| p.id == ProviderId::ClaudePro)
+        .ok_or("missing ClaudePro")?;
+    assert_eq!(claude_empty.source_health, SourceHealth::SnapshotCache);
+    let ProviderState::Active {
+        top_attribution: empty_attr,
+        ..
+    } = &claude_empty.state
+    else {
+        return Err("expected Active ClaudePro".into());
+    };
+    assert!(empty_attr.is_none());
+
+    let with_attr = probe_all(
+        &make_fs(
+            r#","top_attribution":{"top_project":"work-repo","top_model":"claude-opus-4-6","cache_hit_ratio":0.5}"#,
+        ),
+        &cmd,
+        &clock,
+    );
+    let claude_preserved = with_attr
+        .providers
+        .iter()
+        .find(|p| p.id == ProviderId::ClaudePro)
+        .ok_or("missing ClaudePro")?;
+    let ProviderState::Active {
+        top_attribution: preserved_attr,
+        ..
+    } = &claude_preserved.state
+    else {
+        return Err("expected Active ClaudePro".into());
+    };
+    assert_eq!(
+        preserved_attr.as_ref().map(|a| a.top_project.as_str()),
+        Some("work-repo")
+    );
     Ok(())
 }

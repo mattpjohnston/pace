@@ -1546,3 +1546,427 @@ test("dual-clipped pace tick keeps >= 3:1 rasterized contrast at fractional boun
   await expect(previewBar).toHaveAttribute("data-tray-mode", "light_bar");
   await previewCtx.close();
 });
+
+test("header warning handoff opens exact account drawer and Paper Mono columns hold across 1x/2x light, dark, and forced colors", async ({
+  browser,
+}) => {
+  const matrix: ReadonlyArray<{
+    name: string;
+    deviceScaleFactor: number;
+    colorScheme: "light" | "dark";
+    forcedColors: "none" | "active";
+  }> = [
+    { name: "1x light", deviceScaleFactor: 1, colorScheme: "light", forcedColors: "none" },
+    { name: "2x light", deviceScaleFactor: 2, colorScheme: "light", forcedColors: "none" },
+    { name: "1x dark", deviceScaleFactor: 1, colorScheme: "dark", forcedColors: "none" },
+    { name: "2x dark", deviceScaleFactor: 2, colorScheme: "dark", forcedColors: "none" },
+    {
+      name: "1x forced-colors",
+      deviceScaleFactor: 1,
+      colorScheme: "dark",
+      forcedColors: "active",
+    },
+  ];
+
+  for (const cfg of matrix) {
+    const context = await browser.newContext({
+      viewport: { width: 376, height: 540 },
+      deviceScaleFactor: cfg.deviceScaleFactor,
+      colorScheme: cfg.colorScheme,
+      forcedColors: cfg.forcedColors,
+    });
+    const page = await context.newPage();
+
+    await page.addInitScript(
+      ({ scheme }) => {
+        const now = 1_765_000_000;
+        const snapshot = {
+          schema_version: 2,
+          captured_at_unix_secs: now,
+          active_count: 2,
+          degraded_count: 0,
+          total_providers: 2,
+          bottleneck: {
+            provider_id: "google_ultra",
+            provider_short: "Gemini",
+            pool_label: "3P",
+            window_kind: "weekly_7d",
+            used_percent: 100,
+            resets_in_secs: 568_800,
+            pace: { kind: "exhausted" },
+            plan_label: "Google AI Ultra",
+            account_label: "Personal",
+            source_health: "live_local",
+            observed_at_unix_secs: now - 120,
+            observation_id: "obs-gem3p0000042",
+          },
+          providers: [
+            {
+              id: "claude_pro",
+              display_name: "Claude Pro",
+              short_code: "Claude",
+              account_label: "Work",
+              source_health: "live_local",
+              detected_path: "/Users/matt/.claude",
+              state: {
+                status: "active",
+                plan_label: "Claude Pro",
+                windows: [
+                  {
+                    kind: "rolling_5h",
+                    pool_label: null,
+                    used: 0.42,
+                    elapsed: 0.5,
+                    window_secs: 18_000,
+                    resets_in_secs: 9_000,
+                    pace: { kind: "on_pace", headroom: 0.08 },
+                    observed_at_unix_secs: now - 60,
+                    cost_usd: null,
+                    budget_usd: null,
+                  },
+                ],
+                sparkline: [],
+                top_attribution: null,
+              },
+            },
+            {
+              id: "google_ultra",
+              display_name: "Google Ultra",
+              short_code: "Gemini",
+              account_label: "Personal",
+              source_health: "live_local",
+              detected_path: "/Users/matt/.gemini",
+              state: {
+                status: "active",
+                plan_label: "Google AI Ultra",
+                windows: [
+                  {
+                    kind: "rolling_5h",
+                    pool_label: "Gemini",
+                    used: 0.09,
+                    elapsed: 0.4,
+                    window_secs: 18_000,
+                    resets_in_secs: 10_800,
+                    pace: { kind: "on_pace", headroom: 0.31 },
+                    observed_at_unix_secs: now - 120,
+                    cost_usd: null,
+                    budget_usd: null,
+                  },
+                  {
+                    kind: "rolling_5h",
+                    pool_label: "3P",
+                    used: 0,
+                    elapsed: null,
+                    window_secs: 18_000,
+                    resets_in_secs: null,
+                    pace: { kind: "unknown" },
+                    observed_at_unix_secs: now - 120,
+                    cost_usd: null,
+                    budget_usd: null,
+                  },
+                  {
+                    kind: "weekly_7d",
+                    pool_label: "3P",
+                    used: 1,
+                    elapsed: 0.2,
+                    window_secs: 604_800,
+                    resets_in_secs: 568_800,
+                    pace: { kind: "exhausted" },
+                    observed_at_unix_secs: now - 120,
+                    cost_usd: null,
+                    budget_usd: null,
+                  },
+                ],
+                sparkline: [],
+                top_attribution: null,
+              },
+            },
+          ],
+        };
+        const w = window as unknown as Record<string, unknown>;
+        w.__TAURI_INTERNALS__ = {
+          invoke: async (cmd: string) => {
+            if (cmd === "get_dashboard_snapshot") return snapshot;
+            if (cmd === "is_probe_in_flight") return { probing: false, seq: 1 };
+            if (cmd === "get_update_notice") return null;
+            if (cmd === "get_update_install_state") return { installing: false, message: null };
+            if (cmd === "get_setup_status") {
+              return {
+                launch_at_login: false,
+                launch_at_login_supported: false,
+                claude_detected: false,
+                claude_hook: { kind: "not_configured" },
+                cli_link: { kind: "not_applicable" },
+                web_connectors: [],
+              };
+            }
+            if (cmd === "get_ui_appearance") {
+              return {
+                host_platform: "linux",
+                effective_theme: "linux",
+                vibrancy: false,
+                tray_title_supported: true,
+                tray_color_mode: scheme === "dark" ? "light_bar" : "dark_bar",
+                app_version: "1.5.0",
+                revision: 1,
+                menu_bar_display: "icon_only",
+                theme_override: "auto",
+                tray_focus: "auto",
+                color_scheme: scheme,
+                surface_material: "classic",
+                palette: "slate",
+                density: "comfortable",
+                default_layout: "all",
+                motion_speed: "snappy",
+                cursor_trail: true,
+                cursor_effect: "warp",
+                app_icon: "bright",
+              };
+            }
+            return null;
+          },
+          transformCallback: () => 1,
+          unregisterCallback: () => {},
+          convertFileSrc: (p: string) => p,
+          metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main" } },
+        };
+      },
+      { scheme: cfg.colorScheme },
+    );
+
+    await page.goto("/");
+
+    const fontLoaded = await page.evaluate(async () => {
+      await document.fonts.ready;
+      return Array.from(document.fonts).some(
+        (face) => face.family.replace(/['"]/g, "") === "Paper Mono" && face.status === "loaded",
+      );
+    });
+    expect(fontLoaded, `${cfg.name}: Paper Mono loaded`).toBe(true);
+
+    const section = page.locator('[data-provider-section="google_ultra"]');
+    await expect(section).toBeVisible();
+
+    const typography = await section.evaluate((el) => {
+      const pct = el.querySelector<HTMLElement>(".pace-reading-pct");
+      const reset = el.querySelector<HTMLElement>(".pace-reading-reset");
+      const heading = el.querySelector<HTMLElement>("h2.pace-prov-name");
+      const filterPill = document.querySelector<HTMLElement>(".pace-f-pill");
+      const verdict = el.querySelector<HTMLElement>(".pace-window-row > div:last-child span");
+      return {
+        pctFamily: pct ? getComputedStyle(pct).fontFamily : "",
+        pctWeight: pct ? getComputedStyle(pct).fontWeight : "",
+        resetFamily: reset ? getComputedStyle(reset).fontFamily : "",
+        resetWeight: reset ? getComputedStyle(reset).fontWeight : "",
+        headingFamily: heading ? getComputedStyle(heading).fontFamily : "",
+        filterFamily: filterPill ? getComputedStyle(filterPill).fontFamily : "",
+        verdictFamily: verdict ? getComputedStyle(verdict).fontFamily : "",
+      };
+    });
+    expect(typography.pctFamily, `${cfg.name}: pct font`).toContain("Paper Mono");
+    expect(typography.pctWeight, `${cfg.name}: pct weight`).toBe("500");
+    expect(typography.resetFamily, `${cfg.name}: reset font`).toContain("Paper Mono");
+    expect(typography.resetWeight, `${cfg.name}: reset weight`).toBe("400");
+    expect(typography.headingFamily, `${cfg.name}: heading sans`).not.toContain("Paper Mono");
+    expect(typography.filterFamily, `${cfg.name}: filter sans`).not.toContain("Paper Mono");
+    expect(typography.verdictFamily, `${cfg.name}: verdict sans`).not.toContain("Paper Mono");
+
+    const checkGeometry = async (phase: string) => {
+      const geom = await section.evaluate((el) => {
+        const pctRights = Array.from(el.querySelectorAll<HTMLElement>(".pace-reading-pct")).map(
+          (node) => node.getBoundingClientRect().right,
+        );
+        const meters = Array.from(el.querySelectorAll<HTMLElement>('[role="meter"]')).map(
+          (node) => {
+            const rect = node.getBoundingClientRect();
+            return { left: rect.left, width: rect.width };
+          },
+        );
+        return {
+          pctRights,
+          meters,
+          scrollWidth: document.documentElement.scrollWidth,
+        };
+      });
+      expect(geom.pctRights, `${cfg.name} ${phase}: pct count`).toHaveLength(3);
+      expect(
+        Math.max(...geom.pctRights) - Math.min(...geom.pctRights),
+        `${cfg.name} ${phase}: pct right alignment`,
+      ).toBeLessThanOrEqual(1);
+      const lefts = geom.meters.map((m) => m.left);
+      const widths = geom.meters.map((m) => m.width);
+      expect(
+        Math.max(...lefts) - Math.min(...lefts),
+        `${cfg.name} ${phase}: meter left`,
+      ).toBeLessThanOrEqual(1);
+      expect(
+        Math.max(...widths) - Math.min(...widths),
+        `${cfg.name} ${phase}: meter width`,
+      ).toBeLessThanOrEqual(1);
+      expect(geom.scrollWidth, `${cfg.name} ${phase}: overflow`).toBeLessThanOrEqual(376);
+    };
+
+    await checkGeometry("before highlight");
+
+    const warningBtn = page.getByRole("button", {
+      name: "Follow Gemini 7d·3P 100%, resets 6d 14h warning",
+    });
+    await expect(warningBtn).toBeVisible();
+    await warningBtn.click();
+
+    const highlighted = section.locator('[data-highlighted="true"]');
+    await expect(highlighted).toContainText("100%");
+    await expect(section.getByText("Personal")).toBeVisible();
+    await expect(
+      section.getByRole("button", { name: "Copy Google Ultra observation reference" }),
+    ).toBeVisible();
+
+    if (cfg.forcedColors === "active") {
+      const borderLeft = await highlighted.evaluate((el) => getComputedStyle(el).borderLeftWidth);
+      expect(borderLeft, `${cfg.name}: forced-colors highlight border`).toBe("2px");
+    }
+
+    await checkGeometry("after highlight");
+    await context.close();
+  }
+});
+
+test("64-character account and 32-character pool truncate without hiding observation age, Stale, or Copy ref at 376px", async ({
+  page,
+}) => {
+  const longAccount = "A".repeat(64);
+  const longPool = "P".repeat(32);
+  await page.addInitScript(
+    ({ accountLabel, poolLabel }) => {
+      const now = 1_765_000_000;
+      const snapshot = {
+        schema_version: 2,
+        captured_at_unix_secs: now,
+        active_count: 1,
+        degraded_count: 0,
+        total_providers: 1,
+        bottleneck: {
+          provider_id: "google_ultra",
+          provider_short: "Gemini",
+          pool_label: poolLabel,
+          window_kind: "weekly_7d",
+          used_percent: 100,
+          used_ppm: 1_000_000,
+          resets_in_secs: 568_800,
+          resets_at_unix_secs: now + 568_800,
+          pace: { kind: "exhausted" },
+          plan_label: "Google AI Ultra",
+          account_label: accountLabel,
+          source_health: "snapshot_cache",
+          observed_at_unix_secs: now - 600,
+          observation_id: "obs-longacct0042",
+        },
+        providers: [
+          {
+            id: "google_ultra",
+            display_name: "Google Ultra",
+            short_code: "Gemini",
+            account_label: accountLabel,
+            source_health: "snapshot_cache",
+            detected_path: "/Users/matt/.gemini",
+            state: {
+              status: "active",
+              plan_label: "Google AI Ultra",
+              windows: [
+                {
+                  kind: "weekly_7d",
+                  pool_label: poolLabel,
+                  used: 1,
+                  elapsed: 0.2,
+                  window_secs: 604_800,
+                  resets_in_secs: 568_800,
+                  resets_at_unix_secs: now + 568_800,
+                  pace: { kind: "exhausted" },
+                  observed_at_unix_secs: now - 600,
+                  cost_usd: null,
+                  budget_usd: null,
+                },
+              ],
+              sparkline: [],
+              top_attribution: null,
+            },
+          },
+        ],
+      };
+      const w = window as unknown as Record<string, unknown>;
+      w.__TAURI_INTERNALS__ = {
+        invoke: async (cmd: string) => {
+          if (cmd === "get_dashboard_snapshot") return snapshot;
+          if (cmd === "is_probe_in_flight") return { probing: false, seq: 1 };
+          if (cmd === "get_update_notice") return null;
+          if (cmd === "get_update_install_state") return { installing: false, message: null };
+          if (cmd === "get_setup_status") {
+            return {
+              launch_at_login: false,
+              launch_at_login_supported: false,
+              claude_detected: false,
+              claude_hook: { kind: "not_configured" },
+              cli_link: { kind: "not_applicable" },
+              web_connectors: [],
+            };
+          }
+          if (cmd === "get_ui_appearance") {
+            return {
+              host_platform: "linux",
+              effective_theme: "linux",
+              vibrancy: false,
+              tray_title_supported: true,
+              tray_color_mode: "dark_bar",
+              app_version: "1.5.0",
+              revision: 1,
+              menu_bar_display: "icon_only",
+              theme_override: "auto",
+              tray_focus: "auto",
+              color_scheme: "light",
+              surface_material: "classic",
+              palette: "slate",
+              density: "comfortable",
+              default_layout: "all",
+              motion_speed: "snappy",
+              cursor_trail: true,
+              cursor_effect: "warp",
+              app_icon: "bright",
+            };
+          }
+          return null;
+        },
+        transformCallback: () => 1,
+        unregisterCallback: () => {},
+        convertFileSrc: (p: string) => p,
+        metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main" } },
+      };
+    },
+    { accountLabel: longAccount, poolLabel: longPool },
+  );
+
+  await page.setViewportSize({ width: 376, height: 540 });
+  await page.goto("/");
+  await page
+    .getByRole("button", { name: `Follow Gemini 7d·${longPool} 100%, resets 6d 14h warning` })
+    .click();
+
+  const staleEl = page.getByText("· Stale");
+  const ageEl = page.getByText(/100% · observed/);
+  const copyBtn = page.getByRole("button", { name: "Copy Google Ultra observation reference" });
+  await expect(staleEl).toBeVisible();
+  await expect(ageEl).toBeVisible();
+  await expect(copyBtn).toBeVisible();
+
+  for (const [name, locator] of [
+    ["age", ageEl],
+    ["stale", staleEl],
+    ["copyBtn", copyBtn],
+  ] as const) {
+    const box = await locator.boundingBox();
+    expect(box, `${name} box`).not.toBeNull();
+    expect((box?.width ?? 0) > 0, `${name} visible width`).toBe(true);
+    expect((box?.x ?? 0) + (box?.width ?? 0), `${name} fits 376px`).toBeLessThanOrEqual(376);
+  }
+  const overflow = await page.evaluate(() => document.documentElement.scrollWidth);
+  expect(overflow).toBeLessThanOrEqual(376);
+});

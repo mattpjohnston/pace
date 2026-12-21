@@ -627,6 +627,7 @@ mod tests {
             id: ProviderId::ClaudePro,
             display_name: label("Claude Pro"),
             short_code: label("Claude"),
+            account_label: None,
             source_health: SourceHealth::LiveLocal,
             detected_path: None,
             state: ProviderState::Active {
@@ -671,52 +672,63 @@ mod tests {
         assert_eq!(dual_state.degraded_count, 0);
     }
 
+    fn single_window_provider(
+        id: ProviderId,
+        display_name: &str,
+        short_code: &str,
+        kind: WindowKind,
+        used_pct: f64,
+        elapsed_pct: f64,
+    ) -> ProviderSnapshot {
+        let duration = match kind {
+            WindowKind::Rolling5h => WindowDuration::ROLLING_5H,
+            WindowKind::Weekly7d => WindowDuration::WEEKLY_7D,
+            WindowKind::Monthly => WindowDuration::MONTHLY_30D,
+            WindowKind::DailyApi => WindowDuration::DAILY_24H,
+        };
+        ProviderSnapshot {
+            id,
+            display_name: label(display_name),
+            short_code: label(short_code),
+            account_label: None,
+            source_health: SourceHealth::LiveLocal,
+            detected_path: None,
+            state: ProviderState::Active {
+                plan_label: label(display_name),
+                windows: vec![make_quota_window(
+                    kind,
+                    None,
+                    pct_ratio(used_pct),
+                    Some(pct_ratio(elapsed_pct)),
+                    duration,
+                    Some(1_765_000_000),
+                    None,
+                    None,
+                )],
+                sparkline: vec![u8::from(used_pct >= 50.0) * 100],
+                top_attribution: None,
+            },
+        }
+    }
+
     #[test]
     fn extract_tray_meter_state_keeps_per_pill_severity_isolated_across_providers() {
-        let grok_exhausted = ProviderSnapshot {
-            id: ProviderId::GrokUltra,
-            display_name: label("Grok Ultra"),
-            short_code: label("Grok"),
-            source_health: SourceHealth::LiveLocal,
-            detected_path: None,
-            state: ProviderState::Active {
-                plan_label: label("Grok Ultra"),
-                windows: vec![make_quota_window(
-                    WindowKind::Weekly7d,
-                    None,
-                    pct_ratio(100.0),
-                    Some(pct_ratio(40.0)),
-                    WindowDuration::WEEKLY_7D,
-                    Some(1_765_000_000),
-                    None,
-                    None,
-                )],
-                sparkline: vec![100],
-                top_attribution: None,
-            },
-        };
-        let codex_healthy = ProviderSnapshot {
-            id: ProviderId::ChatGptPlus,
-            display_name: label("ChatGPT Plus"),
-            short_code: label("Codex"),
-            source_health: SourceHealth::LiveLocal,
-            detected_path: None,
-            state: ProviderState::Active {
-                plan_label: label("ChatGPT Plus"),
-                windows: vec![make_quota_window(
-                    WindowKind::Rolling5h,
-                    None,
-                    pct_ratio(25.0),
-                    Some(pct_ratio(50.0)),
-                    WindowDuration::ROLLING_5H,
-                    Some(1_765_000_000),
-                    None,
-                    None,
-                )],
-                sparkline: vec![25],
-                top_attribution: None,
-            },
-        };
+        let grok_exhausted = single_window_provider(
+            ProviderId::GrokUltra,
+            "Grok Ultra",
+            "Grok",
+            WindowKind::Weekly7d,
+            100.0,
+            40.0,
+        );
+        let codex_healthy = single_window_provider(
+            ProviderId::ChatGptPlus,
+            "ChatGPT Plus",
+            "Codex",
+            WindowKind::Rolling5h,
+            25.0,
+            50.0,
+        );
         let cross_provider = build_dashboard(1_765_000_000, vec![grok_exhausted, codex_healthy]);
         let state = extract_tray_meter_state(&cross_provider, TrayFocus::Auto);
         assert!(state.top.remaining.is_some_and(|v| v <= 0.01));
@@ -753,6 +765,7 @@ mod tests {
             id: ProviderId::ChatGptPlus,
             display_name: label("ChatGPT Plus"),
             short_code: label("Codex"),
+            account_label: None,
             source_health: SourceHealth::ParseError,
             detected_path: None,
             state: ProviderState::Degraded {

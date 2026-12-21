@@ -1,6 +1,6 @@
 use crate::cache::{
     default_duration_for_kind, is_telemetry_stale_or_future, join_path, make_degraded,
-    make_unconfigured, parse_rfc3339_unix, push_unique_path, resolve_used_and_elapsed,
+    make_unconfigured, parse_rfc3339_unix, push_unique_path, resolve_window_with_anchor,
     static_label,
 };
 use pace_core::{
@@ -103,6 +103,9 @@ pub struct WebTelemetryFile {
     pub source: WebTelemetrySource,
     /// Display tier/plan label (e.g. `"Claude Pro"`, `"ChatGPT Plus"`).
     pub plan_label: String,
+    /// Optional non-secret account or workspace scope label (e.g. `"Personal"`, `"Work"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_label: Option<String>,
     /// Capture timestamp in UNIX seconds.
     pub captured_at_unix_secs: u64,
     /// Ordered list of normalized quota windows.
@@ -144,6 +147,22 @@ pub fn sanitize_telemetry_text(raw: &str, max_chars: usize) -> Option<String> {
         None
     } else {
         Some(trimmed.to_owned())
+    }
+}
+
+/// Sanitizes an account scope label without silently truncating oversized identifiers,
+/// treating labels exceeding [`MAX_PLAN_LABEL_CHARS`] as unverified (`None`).
+#[must_use]
+pub(crate) fn sanitize_account_label(raw: &str) -> Option<NonEmptyLabel> {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() || collapsed.chars().count() > MAX_PLAN_LABEL_CHARS {
+        None
+    } else {
+        NonEmptyLabel::new(collapsed).ok()
     }
 }
 
@@ -228,6 +247,11 @@ fn validate_and_normalize_file(file: &WebTelemetryFile) -> Result<WebTelemetryFi
 
     let plan_label = sanitize_telemetry_text(&file.plan_label, MAX_PLAN_LABEL_CHARS)
         .unwrap_or_else(|| file.provider.display_name().to_owned());
+    let account_label = file
+        .account_label
+        .as_deref()
+        .and_then(sanitize_account_label)
+        .map(|label| label.as_str().to_owned());
     let error_note = file
         .error_note
         .as_deref()
@@ -299,6 +323,7 @@ fn validate_and_normalize_file(file: &WebTelemetryFile) -> Result<WebTelemetryFi
         provider: file.provider,
         source: file.source,
         plan_label,
+        account_label,
         captured_at_unix_secs: file.captured_at_unix_secs,
         windows: normalized_windows,
         error_note,
@@ -427,8 +452,14 @@ fn build_web_quota_window(
         Some(r) => Some(Ratio::clamped(r).map_err(|_| "Invalid elapsed_ratio in web telemetry")?),
         None => None,
     };
-    let (effective_used, elapsed) =
-        resolve_used_and_elapsed(used, reset_ts, explicit_elapsed, duration, now);
+    let (effective_used, elapsed, anchored_reset) = resolve_window_with_anchor(
+        used,
+        reset_ts,
+        explicit_elapsed,
+        duration,
+        Some(captured_at),
+        now,
+    );
 
     Ok(make_quota_window(
         w.kind,
@@ -439,7 +470,8 @@ fn build_web_quota_window(
         Some(captured_at),
         cost_usd,
         budget_usd,
-    ))
+    )
+    .with_resets_at(anchored_reset))
 }
 
 /// Converts a [`WebTelemetryFile`] into a validated [`ProviderSnapshot`].
@@ -516,6 +548,10 @@ pub fn snapshot_from_web_telemetry(
     let plan_label = sanitize_telemetry_text(&file.plan_label, MAX_PLAN_LABEL_CHARS)
         .and_then(|s| NonEmptyLabel::new(s).ok())
         .unwrap_or_else(|| static_label(expected_id.display_name()));
+    let account_label = file
+        .account_label
+        .as_deref()
+        .and_then(sanitize_account_label);
 
     let source_health = match file.source {
         WebTelemetrySource::Webview => SourceHealth::WebSession,
@@ -526,6 +562,7 @@ pub fn snapshot_from_web_telemetry(
         id: expected_id,
         display_name: static_label(expected_id.display_name()),
         short_code: static_label(expected_id.short_code()),
+        account_label,
         source_health,
         detected_path,
         state: ProviderState::Active {
@@ -545,11 +582,23 @@ fn max_observed_secs(windows: &[QuotaWindow]) -> u64 {
         .unwrap_or(0)
 }
 
+fn accounts_match(local: Option<&NonEmptyLabel>, web: Option<&NonEmptyLabel>) -> bool {
+    match (local, web) {
+        (Some(a), Some(b)) => a.as_str().trim() == b.as_str().trim(),
+        _ => false,
+    }
+}
+
 fn enrich_web_snapshot_with_local(
     web: &mut ProviderSnapshot,
+    local_account: Option<&NonEmptyLabel>,
     local_sparkline: Vec<u8>,
     local_attribution: Option<pace_core::AttributionSummary>,
 ) {
+    if !accounts_match(local_account, web.account_label.as_ref()) {
+        // Keep unlabelled web accounts unknown and never carry local activity across unverified accounts.
+        return;
+    }
     if let ProviderState::Active {
         sparkline,
         top_attribution,
@@ -605,6 +654,7 @@ pub fn merge_with_web_telemetry(
                     if max_observed_secs(web_windows) > max_observed_secs(local_windows) {
                         enrich_web_snapshot_with_local(
                             &mut web,
+                            local.account_label.as_ref(),
                             local_sparkline.clone(),
                             local_attr.clone(),
                         );
@@ -651,6 +701,7 @@ mod tests {
             provider: ProviderId::ClaudePro,
             source,
             plan_label: "Claude Max\n\t".to_owned(),
+            account_label: None,
             captured_at_unix_secs: now,
             windows: vec![WebTelemetryWindow {
                 kind: WindowKind::Rolling5h,
@@ -784,6 +835,7 @@ mod tests {
             id: ProviderId::ClaudePro,
             display_name: NonEmptyLabel::new("Claude Pro")?,
             short_code: NonEmptyLabel::new("Claude")?,
+            account_label: None,
             source_health: SourceHealth::LiveLocal,
             detected_path: Some("~/.claude".to_owned()),
             state: ProviderState::Active {
@@ -811,8 +863,8 @@ mod tests {
             return Err("expected Active merged snapshot".into());
         };
         assert_eq!(windows[0].used.percent_rounded(), 44);
-        assert_eq!(sparkline, &vec![10, 15, 20, 25]);
-        assert!(top_attribution.is_some());
+        assert_eq!(*sparkline, Vec::<u8>::new());
+        assert!(top_attribution.is_none());
 
         // When local is even fresher (now - 10 > now - 100), local wins.
         let newer_win = make_quota_window(
@@ -829,6 +881,7 @@ mod tests {
             id: ProviderId::ClaudePro,
             display_name: NonEmptyLabel::new("Claude Pro")?,
             short_code: NonEmptyLabel::new("Claude")?,
+            account_label: None,
             source_health: SourceHealth::LiveLocal,
             detected_path: Some("~/.claude".to_owned()),
             state: ProviderState::Active {
@@ -840,6 +893,62 @@ mod tests {
         };
         let kept_local = merge_with_web_telemetry(&rfs, &clock, local_newer);
         assert_eq!(kept_local.source_health, SourceHealth::LiveLocal);
+        Ok(())
+    }
+
+    #[test]
+    fn merge_carries_local_attribution_for_matching_verified_accounts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let cache_root = tmp.path().join(".cache");
+        let now = 1_765_000_000;
+        let clock = VirtualClock::new(now);
+        let rfs = RealFileSystem::with_home(tmp.path().to_string_lossy().as_ref());
+
+        let mut verified_web_file = sample_web_file(now - 50, WebTelemetrySource::Webview);
+        verified_web_file.account_label = Some("Personal".to_owned());
+        write_web_telemetry_atomic(&cache_root, &verified_web_file)?;
+
+        let older_win = make_quota_window(
+            WindowKind::Rolling5h,
+            None,
+            Ratio::new(0.25)?,
+            Some(Ratio::new(0.40)?),
+            WindowDuration::ROLLING_5H,
+            Some(now - 300),
+            None,
+            None,
+        );
+        let verified_local = ProviderSnapshot {
+            id: ProviderId::ClaudePro,
+            display_name: NonEmptyLabel::new("Claude Pro")?,
+            short_code: NonEmptyLabel::new("Claude")?,
+            account_label: Some(NonEmptyLabel::new("Personal")?),
+            source_health: SourceHealth::LiveLocal,
+            detected_path: Some("~/.claude".to_owned()),
+            state: ProviderState::Active {
+                plan_label: NonEmptyLabel::new("Claude Pro")?,
+                windows: vec![older_win],
+                sparkline: vec![10, 15, 20, 25],
+                top_attribution: Some(AttributionSummary {
+                    top_project: NonEmptyLabel::new("pace")?,
+                    top_model: NonEmptyLabel::new("claude-sonnet-4-6")?,
+                    cache_hit_ratio: Some(Ratio::new(0.8)?),
+                }),
+            },
+        };
+        let verified_merged = merge_with_web_telemetry(&rfs, &clock, verified_local);
+        assert_eq!(verified_merged.source_health, SourceHealth::WebSession);
+        let ProviderState::Active {
+            sparkline,
+            top_attribution,
+            ..
+        } = &verified_merged.state
+        else {
+            return Err("expected Active verified merged snapshot".into());
+        };
+        assert_eq!(sparkline, &vec![10, 15, 20, 25]);
+        assert!(top_attribution.is_some());
         Ok(())
     }
 
@@ -886,6 +995,7 @@ mod tests {
             provider: ProviderId::GoogleUltra,
             source: WebTelemetrySource::Webview,
             plan_label: "Google AI Ultra".to_owned(),
+            account_label: None,
             captured_at_unix_secs: now,
             windows: Vec::new(),
             error_note: None,
@@ -896,6 +1006,7 @@ mod tests {
             id: ProviderId::GoogleUltra,
             display_name: NonEmptyLabel::new("Google Ultra")?,
             short_code: NonEmptyLabel::new("Gemini")?,
+            account_label: None,
             source_health: SourceHealth::Missing,
             detected_path: None,
             state: ProviderState::Unconfigured {
@@ -960,6 +1071,7 @@ mod tests {
             id: ProviderId::ClaudePro,
             display_name: NonEmptyLabel::new("Claude Pro")?,
             short_code: NonEmptyLabel::new("Claude")?,
+            account_label: None,
             source_health: SourceHealth::ParseError,
             detected_path: Some("~/.claude".to_owned()),
             state: ProviderState::Degraded {
@@ -988,6 +1100,7 @@ mod tests {
             id: ProviderId::ChatGptPlus,
             display_name: NonEmptyLabel::new("ChatGPT Plus")?,
             short_code: NonEmptyLabel::new("ChatGPT")?,
+            account_label: None,
             source_health: SourceHealth::LiveLocal,
             detected_path: Some("~/.codex".to_owned()),
             state: ProviderState::Active {
@@ -1000,6 +1113,303 @@ mod tests {
         let preserved = merge_with_web_telemetry(&rfs, &clock, active_local);
         assert_eq!(preserved.source_health, SourceHealth::LiveLocal);
         assert!(matches!(preserved.state, ProviderState::Active { .. }));
+        Ok(())
+    }
+
+    #[test]
+    fn merge_does_not_carry_local_attribution_across_mismatched_accounts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let cache_root = tmp.path().join(".cache");
+        let now = 1_765_000_000;
+        let clock = VirtualClock::new(now);
+        let rfs = RealFileSystem::with_home(tmp.path().to_string_lossy().as_ref());
+
+        let mut web_file = sample_web_file(now - 50, WebTelemetrySource::Webview);
+        web_file.account_label = Some("Work".to_owned());
+        write_web_telemetry_atomic(&cache_root, &web_file)?;
+
+        let older_win = make_quota_window(
+            WindowKind::Rolling5h,
+            None,
+            Ratio::new(0.20)?,
+            Some(Ratio::new(0.40)?),
+            WindowDuration::ROLLING_5H,
+            Some(now - 300),
+            None,
+            None,
+        );
+        let local_personal = ProviderSnapshot {
+            id: ProviderId::ClaudePro,
+            display_name: NonEmptyLabel::new("Claude Pro")?,
+            short_code: NonEmptyLabel::new("Claude")?,
+            account_label: Some(NonEmptyLabel::new("Personal")?),
+            source_health: SourceHealth::LiveLocal,
+            detected_path: Some("~/.claude".to_owned()),
+            state: ProviderState::Active {
+                plan_label: NonEmptyLabel::new("Claude Pro")?,
+                windows: vec![older_win],
+                sparkline: vec![10, 20, 30],
+                top_attribution: Some(AttributionSummary {
+                    top_project: NonEmptyLabel::new("private-repo")?,
+                    top_model: NonEmptyLabel::new("claude-sonnet-4-6")?,
+                    cache_hit_ratio: Some(Ratio::new(0.8)?),
+                }),
+            },
+        };
+
+        let merged = merge_with_web_telemetry(&rfs, &clock, local_personal);
+        assert_eq!(merged.source_health, SourceHealth::WebSession);
+        assert_eq!(
+            merged.account_label.as_ref().map(NonEmptyLabel::as_str),
+            Some("Work")
+        );
+        let ProviderState::Active {
+            sparkline,
+            top_attribution,
+            ..
+        } = merged.state
+        else {
+            return Err("expected Active merged snapshot".into());
+        };
+        assert_eq!(sparkline, Vec::<u8>::new());
+        assert!(top_attribution.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn unlabelled_web_reading_does_not_inherit_local_account_label()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let cache_root = tmp.path().join(".cache");
+        let now = 1_765_000_000;
+        let clock = VirtualClock::new(now);
+        let rfs = RealFileSystem::with_home(tmp.path().to_string_lossy().as_ref());
+
+        // Web file has account_label: None (unverified identity).
+        let web_file = sample_web_file(now - 50, WebTelemetrySource::Webview);
+        write_web_telemetry_atomic(&cache_root, &web_file)?;
+
+        let older_win = make_quota_window(
+            WindowKind::Rolling5h,
+            None,
+            Ratio::new(0.20)?,
+            Some(Ratio::new(0.40)?),
+            WindowDuration::ROLLING_5H,
+            Some(now - 300),
+            None,
+            None,
+        );
+        let local_personal = ProviderSnapshot {
+            id: ProviderId::ClaudePro,
+            display_name: NonEmptyLabel::new("Claude Pro")?,
+            short_code: NonEmptyLabel::new("Claude")?,
+            account_label: Some(NonEmptyLabel::new("Personal")?),
+            source_health: SourceHealth::LiveLocal,
+            detected_path: Some("~/.claude".to_owned()),
+            state: ProviderState::Active {
+                plan_label: NonEmptyLabel::new("Claude Pro")?,
+                windows: vec![older_win],
+                sparkline: vec![10, 20, 30],
+                top_attribution: Some(AttributionSummary {
+                    top_project: NonEmptyLabel::new("private-repo")?,
+                    top_model: NonEmptyLabel::new("claude-sonnet-4-6")?,
+                    cache_hit_ratio: Some(Ratio::new(0.8)?),
+                }),
+            },
+        };
+
+        let merged = merge_with_web_telemetry(&rfs, &clock, local_personal);
+        assert_eq!(merged.source_health, SourceHealth::WebSession);
+        assert!(merged.account_label.is_none());
+        let ProviderState::Active {
+            sparkline,
+            top_attribution,
+            ..
+        } = merged.state
+        else {
+            return Err("expected Active merged snapshot".into());
+        };
+        assert_eq!(sparkline, Vec::<u8>::new());
+        assert!(top_attribution.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn monthly_web_telemetry_keeps_resets_at_and_observation_id_across_refresh()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use pace_core::build_dashboard;
+
+        let now = 1_765_000_000;
+        let reset_at = now + 1_296_000;
+        let web_file = WebTelemetryFile {
+            schema_version: WEB_TELEMETRY_SCHEMA_VERSION,
+            provider: ProviderId::OpenCodeGo,
+            plan_label: "OpenCode Go".to_owned(),
+            account_label: Some("Personal".to_owned()),
+            captured_at_unix_secs: now,
+            source: WebTelemetrySource::Webview,
+            windows: vec![WebTelemetryWindow {
+                kind: WindowKind::Monthly,
+                pool_label: None,
+                used_ratio: 0.65,
+                elapsed_ratio: None,
+                window_secs: Some(WindowDuration::MONTHLY_30D.as_secs()),
+                resets_at_unix: Some(reset_at),
+                resets_at_iso: None,
+                cost_usd: None,
+                budget_usd: None,
+            }],
+            error_note: None,
+            unsupported_note: None,
+        };
+
+        let snap_1 = build_dashboard(
+            now,
+            vec![snapshot_from_web_telemetry(
+                ProviderId::OpenCodeGo,
+                &web_file,
+                None,
+                &VirtualClock::new(now),
+            )],
+        );
+        let snap_2 = build_dashboard(
+            now + 4,
+            vec![snapshot_from_web_telemetry(
+                ProviderId::OpenCodeGo,
+                &web_file,
+                None,
+                &VirtualClock::new(now + 4),
+            )],
+        );
+        let b1 = snap_1.bottleneck.as_ref().ok_or("missing b1")?;
+        let b2 = snap_2.bottleneck.as_ref().ok_or("missing b2")?;
+        assert_eq!(b1.resets_at_unix_secs, Some(reset_at));
+        assert_eq!(b2.resets_at_unix_secs, Some(reset_at));
+        assert_eq!(b1.observation_id, b2.observation_id);
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_account_labels_sharing_prefix_stay_isolated()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let cache_root = tmp.path().join(".cache");
+        let now = 1_765_000_000;
+        let clock = VirtualClock::new(now);
+        let rfs = RealFileSystem::with_home(tmp.path().to_string_lossy().as_ref());
+
+        let shared_prefix = "workspace-".repeat(6) + "abcd"; // 64 chars
+        let web_label = format!("{shared_prefix}-web-tenant");
+        let local_label = format!("{shared_prefix}-local-tenant");
+
+        let mut web_file = sample_web_file(now - 50, WebTelemetrySource::Webview);
+        web_file.account_label = Some(web_label);
+        write_web_telemetry_atomic(&cache_root, &web_file)?;
+
+        let older_win = make_quota_window(
+            WindowKind::Rolling5h,
+            None,
+            Ratio::new(0.20)?,
+            Some(Ratio::new(0.40)?),
+            WindowDuration::ROLLING_5H,
+            Some(now - 300),
+            None,
+            None,
+        );
+        let local = ProviderSnapshot {
+            id: ProviderId::ClaudePro,
+            display_name: NonEmptyLabel::new("Claude Pro")?,
+            short_code: NonEmptyLabel::new("Claude")?,
+            account_label: Some(NonEmptyLabel::new(local_label)?),
+            source_health: SourceHealth::LiveLocal,
+            detected_path: Some("~/.claude".to_owned()),
+            state: ProviderState::Active {
+                plan_label: NonEmptyLabel::new("Claude Pro")?,
+                windows: vec![older_win],
+                sparkline: vec![10, 20, 30],
+                top_attribution: Some(AttributionSummary {
+                    top_project: NonEmptyLabel::new("private-repo")?,
+                    top_model: NonEmptyLabel::new("claude-sonnet-4-6")?,
+                    cache_hit_ratio: Some(Ratio::new(0.8)?),
+                }),
+            },
+        };
+
+        let merged = merge_with_web_telemetry(&rfs, &clock, local);
+        assert_eq!(merged.source_health, SourceHealth::WebSession);
+        assert!(merged.account_label.is_none());
+        let ProviderState::Active {
+            sparkline,
+            top_attribution,
+            ..
+        } = merged.state
+        else {
+            return Err("expected Active merged snapshot".into());
+        };
+        assert_eq!(sparkline, Vec::<u8>::new());
+        assert!(top_attribution.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn merge_does_not_carry_local_attribution_across_case_distinct_accounts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let cache_root = tmp.path().join(".cache");
+        let now = 1_765_000_000;
+        let clock = VirtualClock::new(now);
+        let rfs = RealFileSystem::with_home(tmp.path().to_string_lossy().as_ref());
+
+        let mut web_file = sample_web_file(now - 50, WebTelemetrySource::Webview);
+        web_file.account_label = Some("teama".to_owned());
+        write_web_telemetry_atomic(&cache_root, &web_file)?;
+
+        let older_win = make_quota_window(
+            WindowKind::Rolling5h,
+            None,
+            Ratio::new(0.20)?,
+            Some(Ratio::new(0.40)?),
+            WindowDuration::ROLLING_5H,
+            Some(now - 300),
+            None,
+            None,
+        );
+        let local = ProviderSnapshot {
+            id: ProviderId::ClaudePro,
+            display_name: NonEmptyLabel::new("Claude Pro")?,
+            short_code: NonEmptyLabel::new("Claude")?,
+            account_label: Some(NonEmptyLabel::new("TeamA")?),
+            source_health: SourceHealth::LiveLocal,
+            detected_path: Some("~/.claude".to_owned()),
+            state: ProviderState::Active {
+                plan_label: NonEmptyLabel::new("Claude Pro")?,
+                windows: vec![older_win],
+                sparkline: vec![10, 20, 30],
+                top_attribution: Some(AttributionSummary {
+                    top_project: NonEmptyLabel::new("team-a-repo")?,
+                    top_model: NonEmptyLabel::new("claude-sonnet-4-6")?,
+                    cache_hit_ratio: Some(Ratio::new(0.8)?),
+                }),
+            },
+        };
+
+        let merged = merge_with_web_telemetry(&rfs, &clock, local);
+        assert_eq!(merged.source_health, SourceHealth::WebSession);
+        assert_eq!(
+            merged.account_label.as_ref().map(NonEmptyLabel::as_str),
+            Some("teama")
+        );
+        let ProviderState::Active {
+            sparkline,
+            top_attribution,
+            ..
+        } = merged.state
+        else {
+            return Err("expected Active merged snapshot".into());
+        };
+        assert_eq!(sparkline, Vec::<u8>::new());
+        assert!(top_attribution.is_none());
         Ok(())
     }
 }

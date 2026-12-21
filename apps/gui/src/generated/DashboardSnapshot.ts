@@ -5,31 +5,36 @@ import type { ProviderSnapshot } from "./ProviderSnapshot";
 /**
  * Top-level immutable snapshot shared across CLI, TUI, and GUI IPC.
  */
-export type DashboardSnapshot = { 
+export type DashboardSnapshot = {
 /**
  * Contract schema version.
  */
-schema_version: number, 
+schema_version: number,
 /**
  * Capture timestamp (injected via `Clock` trait).
  */
-captured_at_unix_secs: number, 
+captured_at_unix_secs: number,
+/**
+ * UNIX timestamp when cached window countdowns and pace verdicts were evaluated
+ * (`Some(now_secs)` when advanced or promoted from cache; defaults to `captured_at_unix_secs`).
+ */
+evaluated_at_unix_secs?: number | null,
 /**
  * Count of providers currently in `ProviderState::Active`.
  */
-active_count: number, 
+active_count: number,
 /**
  * Count of providers currently in `ProviderState::Degraded`.
  */
-degraded_count: number, 
+degraded_count: number,
 /**
  * Total Tier-1 providers evaluated (`5`).
  */
-total_providers: number, 
+total_providers: number,
 /**
  * Single highest-pressure window for Layer 0 ambient glanceability.
  */
-bottleneck: BottleneckSummary | null, 
+bottleneck: BottleneckSummary | null,
 /**
  * Ordered list of provider snapshots.
  */

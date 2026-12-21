@@ -187,6 +187,7 @@ export function BurnScrubber(props: BurnScrubberProps) {
   });
 
   const [activeIndex, setActiveIndex] = createSignal(Math.max(0, props.samples.length - 1));
+  let followingLatest = true;
   let graphRef: HTMLDivElement | undefined;
   let dotRef: HTMLElement | undefined;
   let replayTimer: number | undefined;
@@ -213,18 +214,32 @@ export function BurnScrubber(props: BurnScrubberProps) {
     }
   });
 
-  // Reset scrubber to the latest sample whenever the underlying telemetry trace changes.
+  // Follow the latest sample on refresh only if the user hasn't scrubbed earlier history.
   createEffect(() => {
     const pts = normalizedSamples();
     const signature = pts.join(",");
     void signature;
     const latest = Math.max(0, pts.length - 1);
-    setActiveIndex(latest);
+    const prev = activeIndex();
+    if (followingLatest) {
+      setActiveIndex(latest);
+      if (prev !== latest) {
+        props.onIndexChange?.(latest, pts[latest] ?? 0);
+      }
+    } else {
+      const clamped = Math.max(0, Math.min(latest, prev));
+      setActiveIndex(clamped);
+      if (prev !== clamped) {
+        props.onIndexChange?.(clamped, pts[clamped] ?? 0);
+      }
+    }
   });
 
   const commitIndex = (nextRaw: number, animate: boolean) => {
     const pts = normalizedSamples();
-    const clamped = Math.max(0, Math.min(pts.length - 1, Math.round(nextRaw)));
+    const latest = Math.max(0, pts.length - 1);
+    const clamped = Math.max(0, Math.min(latest, Math.round(nextRaw)));
+    followingLatest = clamped >= latest;
     const prev = activeIndex();
     setActiveIndex(clamped);
     props.onIndexChange?.(clamped, pts[clamped] ?? 0);

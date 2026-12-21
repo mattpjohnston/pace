@@ -7,27 +7,31 @@ import type { SourceHealth } from "./SourceHealth";
 /**
  * Complete status snapshot for one Tier-1 provider.
  */
-export type ProviderSnapshot = { 
+export type ProviderSnapshot = {
 /**
  * Closed provider identifier.
  */
-id: ProviderId, 
+id: ProviderId,
 /**
  * Human-readable display name.
  */
-display_name: NonEmptyLabel, 
+display_name: NonEmptyLabel,
 /**
  * Short name for compact surfaces.
  */
-short_code: NonEmptyLabel, 
+short_code: NonEmptyLabel,
+/**
+ * Optional non-secret account or workspace scope label when known (`None` when unknown).
+ */
+account_label?: NonEmptyLabel | null,
 /**
  * Telemetry source health.
  */
-source_health: SourceHealth, 
+source_health: SourceHealth,
 /**
  * Safe directory path detected locally (never points to raw secrets).
  */
-detected_path: string | null, 
+detected_path: string | null,
 /**
  * Current state (`Active`, `Unconfigured`, or `Degraded`).
  */

@@ -6,27 +6,27 @@ import type { QuotaWindow } from "./QuotaWindow";
 /**
  * Current operational state for a provider in the dashboard snapshot.
  */
-export type ProviderState = { "status": "active", 
+export type ProviderState = { "status": "active",
 /**
  * Subscription tier or runtime label (e.g. `Claude Pro`, `Google AI Ultra`).
  */
-plan_label: NonEmptyLabel, 
+plan_label: NonEmptyLabel,
 /**
  * Ordered quota windows.
  */
-windows: Array<QuotaWindow>, 
+windows: Array<QuotaWindow>,
 /**
  * Normalized recent burn samples (`0..=100`) for Layer 2 sparklines.
  */
-sparkline: Array<number>, 
+sparkline: Array<number>,
 /**
  * Optional top project/model attribution for Layer 2 inspector.
  */
-top_attribution: AttributionSummary | null, } | { "status": "unconfigured", 
+top_attribution: AttributionSummary | null, } | { "status": "unconfigured",
 /**
  * Short setup hint shown only in Inspector / `pace doctor`.
  */
-hint: NonEmptyLabel, } | { "status": "degraded", 
+hint: NonEmptyLabel, } | { "status": "degraded",
 /**
  * Sanitized reason (never contains secrets).
  */

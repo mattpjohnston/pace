@@ -167,6 +167,7 @@ fn layer0_surfaces_include_degraded_count_alongside_bottleneck() -> Result<(), B
                 id: ProviderId::ClaudePro,
                 display_name: NonEmptyLabel::new("Claude Pro")?,
                 short_code: NonEmptyLabel::new("Claude")?,
+                account_label: None,
                 source_health: SourceHealth::LiveLocal,
                 detected_path: None,
                 state: ProviderState::Active {
@@ -180,6 +181,7 @@ fn layer0_surfaces_include_degraded_count_alongside_bottleneck() -> Result<(), B
                 id: ProviderId::GrokUltra,
                 display_name: NonEmptyLabel::new("Grok Ultra")?,
                 short_code: NonEmptyLabel::new("Grok")?,
+                account_label: None,
                 source_health: SourceHealth::ParseError,
                 detected_path: None,
                 state: ProviderState::Degraded {
@@ -736,5 +738,116 @@ fn install_sh_resolves_latest_redirect_and_rejects_bad_redirects() -> Result<(),
         .output()?;
     assert!(!bad_redirect.status.success());
 
+    Ok(())
+}
+
+fn run_isolated_pace(
+    home: &std::path::Path,
+    args: &[&str],
+) -> Result<std::process::Output, Box<dyn Error>> {
+    let bin = env!("CARGO_BIN_EXE_pace");
+    let out = Command::new(bin)
+        .args(args)
+        .env("HOME", home)
+        .env("XDG_CACHE_HOME", home.join(".cache"))
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("PATH", "")
+        .output()?;
+    Ok(out)
+}
+
+#[test]
+fn cli_inspect_preserves_retained_warning_after_refresh_and_doctor_json()
+-> Result<(), Box<dyn Error>> {
+    use pace_core::Clock as _;
+    let home = tempfile::TempDir::new()?;
+    let cache_dir = home.path().join(".cache").join("pace");
+    std::fs::create_dir_all(&cache_dir)?;
+    let now = pace_providers::SystemClock.now_unix_secs();
+    let usage_path = cache_dir.join("usage.json");
+
+    let initial_usage = serde_json::json!({
+        "providers": {
+            "claude-pro": {
+                "plan_label": "Claude Pro",
+                "account_label": "Personal",
+                "observed_at_unix": now - 30,
+                "windows": [{
+                    "kind": "rolling_5h",
+                    "used_ratio": 0.72,
+                    "elapsed_ratio": 0.40,
+                    "resets_at_unix": now + 10_800
+                }]
+            }
+        }
+    });
+    std::fs::write(&usage_path, serde_json::to_string(&initial_usage)?)?;
+
+    let status_1 = run_isolated_pace(home.path(), &["status", "--format", "json", "--fresh"])?;
+    assert!(status_1.status.success());
+    assert!(!String::from_utf8_lossy(&status_1.stderr).contains("WARN"));
+    let snap_1: pace_core::DashboardSnapshot = serde_json::from_slice(&status_1.stdout)?;
+    let obs_1 = snap_1
+        .bottleneck
+        .as_ref()
+        .and_then(|b| b.observation_id.as_ref())
+        .ok_or("missing obs_1")?
+        .as_str()
+        .to_owned();
+    assert!(obs_1.starts_with("obs-"));
+    assert_eq!(
+        snap_1
+            .bottleneck
+            .as_ref()
+            .and_then(|b| b.account_label.as_ref())
+            .map(pace_core::NonEmptyLabel::as_str),
+        Some("Personal")
+    );
+
+    let updated_usage = serde_json::json!({
+        "providers": {
+            "chatgpt-plus": {
+                "plan_label": "ChatGPT Plus",
+                "account_label": "Work",
+                "observed_at_unix": now - 5,
+                "windows": [{
+                    "kind": "weekly_7d",
+                    "used_ratio": 0.96,
+                    "elapsed_ratio": 0.25,
+                    "resets_at_unix": now + 400_000
+                }]
+            }
+        }
+    });
+    std::fs::write(&usage_path, serde_json::to_string(&updated_usage)?)?;
+
+    let doctor_out = run_isolated_pace(home.path(), &["doctor", "--json"])?;
+    assert!(doctor_out.status.success());
+    let snap_2: pace_core::DashboardSnapshot = serde_json::from_slice(&doctor_out.stdout)?;
+    assert_eq!(
+        snap_2.bottleneck.as_ref().map(|b| b.provider_id),
+        Some(pace_core::ProviderId::ChatGptPlus)
+    );
+
+    let inspect_json = run_isolated_pace(home.path(), &["inspect", &obs_1, "--json"])?;
+    assert!(inspect_json.status.success());
+    let obs: pace_core::ObservedWarning = serde_json::from_slice(&inspect_json.stdout)?;
+    assert_eq!(obs.observation_id.as_str(), obs_1);
+    assert_eq!(obs.provider_id, pace_core::ProviderId::ClaudePro);
+    assert_eq!(
+        obs.account_label
+            .as_ref()
+            .map(pace_core::NonEmptyLabel::as_str),
+        Some("Personal")
+    );
+    assert_eq!(obs.window.kind, pace_core::WindowKind::Rolling5h);
+    assert_eq!(obs.window.used.percent_rounded(), 72);
+
+    let inspect_text = run_isolated_pace(home.path(), &["inspect", &obs_1])?;
+    assert!(inspect_text.status.success());
+    let text = String::from_utf8_lossy(&inspect_text.stdout);
+    assert!(text.contains(&obs_1) && text.contains("Personal") && text.contains("72% used"));
+    assert!(!text.contains(&home.path().to_string_lossy().into_owned()));
     Ok(())
 }

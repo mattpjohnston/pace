@@ -1,5 +1,5 @@
 use cargo_metadata::MetadataCommand;
-use pace_core::DashboardSnapshot;
+use pace_core::{DashboardSnapshot, ObservedWarning};
 use pace_providers::setup::{SetupActionResult, SetupStatus};
 use pace_providers::update::UpdateNotice;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -28,6 +28,7 @@ fn export_bindings_to(dir: &Path) -> Result<BTreeMap<String, String>, Box<dyn Er
 
     let cfg = Config::new().with_out_dir(dir).with_large_int("number");
     DashboardSnapshot::export_all(&cfg)?;
+    ObservedWarning::export_all(&cfg)?;
     UpdateNotice::export_all(&cfg)?;
     SetupStatus::export_all(&cfg)?;
     SetupActionResult::export_all(&cfg)?;
@@ -48,8 +49,17 @@ fn export_bindings_to(dir: &Path) -> Result<BTreeMap<String, String>, Box<dyn Er
         }
         let stem = name.trim_end_matches(".ts").to_owned();
         module_stems.push(stem);
-        let content = fs::read_to_string(&path)?;
-        files.insert(name.to_owned(), content);
+        let raw = fs::read_to_string(&path)?;
+        let mut normalized = raw
+            .lines()
+            .map(str::trim_end)
+            .collect::<Vec<_>>()
+            .join("\n");
+        normalized.push('\n');
+        if normalized != raw {
+            fs::write(&path, &normalized)?;
+        }
+        files.insert(name.to_owned(), normalized);
     }
 
     module_stems.sort();

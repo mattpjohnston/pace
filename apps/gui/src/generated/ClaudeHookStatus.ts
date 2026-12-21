@@ -3,11 +3,11 @@
 /**
  * Status of Claude Code's `statusLine` hook inside `~/.claude/settings.json`.
  */
-export type ClaudeHookStatus = { "kind": "configured" } | { "kind": "not_configured" } | { "kind": "conflict", 
+export type ClaudeHookStatus = { "kind": "configured" } | { "kind": "not_configured" } | { "kind": "conflict",
 /**
  * Existing command configured in `statusLine`.
  */
-existing_command: string, } | { "kind": "error", 
+existing_command: string, } | { "kind": "error",
 /**
  * Diagnostic failure message.
  */

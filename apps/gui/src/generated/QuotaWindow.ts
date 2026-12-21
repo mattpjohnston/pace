@@ -9,44 +9,48 @@ import type { WindowKind } from "./WindowKind";
 /**
  * Single quota bullet-graph window inside an active provider.
  */
-export type QuotaWindow = { 
+export type QuotaWindow = {
 /**
  * Window cadence (`5h`, `7d`, `30d`, `Day`).
  */
-kind: WindowKind, 
+kind: WindowKind,
 /**
  * Optional sub-pool label (e.g. `Gemini`, `3P`).
  */
-pool_label: NonEmptyLabel | null, 
+pool_label: NonEmptyLabel | null,
 /**
  * Fraction of quota consumed (`0.0..=1.0`).
  */
-used: Ratio, 
+used: Ratio,
 /**
  * Fraction of window time elapsed (`0.0..=1.0`) when known, omitted when unknown.
  */
-elapsed: Ratio | null, 
+elapsed: Ratio | null,
 /**
  * Non-zero duration of this window in seconds.
  */
-window_secs: WindowDuration, 
+window_secs: WindowDuration,
 /**
  * Remaining seconds until window reset when known.
  */
-resets_in_secs: number | null, 
+resets_in_secs: number | null,
 /**
  * Actionable pacing status derived from `(used, elapsed, window_secs)`.
  */
-pace: PaceStatus, 
+pace: PaceStatus,
 /**
  * UNIX timestamp when this window sample was observed.
  */
-observed_at_unix_secs: number | null, 
+observed_at_unix_secs: number | null,
 /**
  * Optional estimated spend in USD for this window.
  */
-cost_usd: UsdAmount | null, 
+cost_usd: UsdAmount | null,
 /**
  * Optional dollar cap in USD for pool-based plans (such as `OpenCode` Go).
  */
-budget_usd: UsdAmount | null, };
+budget_usd: UsdAmount | null,
+/**
+ * Immutable UNIX timestamp when this window resets when known.
+ */
+resets_at_unix_secs?: number | null, };

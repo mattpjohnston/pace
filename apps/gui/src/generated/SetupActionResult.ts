@@ -4,15 +4,15 @@ import type { SetupStatus } from "./SetupStatus";
 /**
  * Result returned by desktop setup actions (`set_launch_at_login`, `connect_claude_code`, `install_macos_cli`).
  */
-export type SetupActionResult = { 
+export type SetupActionResult = {
 /**
  * `true` when the requested action succeeded or was already satisfied.
  */
-ok: boolean, 
+ok: boolean,
 /**
  * Human-readable status summary for inline UI feedback.
  */
-message: string, 
+message: string,
 /**
  * Updated [`SetupStatus`] snapshot after the action.
  */

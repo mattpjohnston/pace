@@ -1,6 +1,9 @@
 use crate::bullet_graph::BulletGraph;
 use crate::format::{format_duration_compact, format_pace_verdict};
-use pace_core::{DashboardSnapshot, PaceStatus, ProviderState, QuotaWindow};
+use pace_core::{
+    DashboardSnapshot, ObservedWarning, PaceStatus, ProviderId, ProviderSnapshot, ProviderState,
+    QuotaWindow, SourceHealth, compute_observation_id, extract_observed_warning,
+};
 use ratatui::{
     Frame,
     layout::{Constraint, Direction, Layout, Rect},
@@ -26,6 +29,10 @@ pub struct TuiState {
     pub mode: UiMode,
     /// Selected provider index (used in Inspector mode).
     pub selected: usize,
+    /// Provider ID anchored across background refreshes so selection never drifts.
+    pub selected_provider: Option<ProviderId>,
+    /// Exact limiting warning observation anchored via `[w]` handoff.
+    pub focused_warning: Option<ObservedWarning>,
     /// Vertical line scroll offset for narrow/short terminals.
     pub scroll_offset: usize,
     /// Whether a background telemetry refresh is currently in flight.
@@ -40,6 +47,72 @@ impl TuiState {
             UiMode::Inspector => UiMode::CompactHud,
         };
         self.scroll_offset = 0;
+    }
+
+    /// Jumps to Inspector focused on `snapshot.bottleneck`'s exact provider and limiting window.
+    pub fn focus_warning(&mut self, snapshot: &DashboardSnapshot) -> bool {
+        let Some(warning) = extract_observed_warning(snapshot) else {
+            return false;
+        };
+        let Some(idx) = snapshot
+            .providers
+            .iter()
+            .position(|p| p.id == warning.provider_id)
+        else {
+            return false;
+        };
+        self.mode = UiMode::Inspector;
+        self.selected = idx;
+        self.selected_provider = Some(warning.provider_id);
+        self.focused_warning = Some(warning);
+        self.scroll_offset = 0;
+        true
+    }
+
+    /// Re-anchors `selected` to `selected_provider` after a background snapshot refresh.
+    pub fn sync_selection(&mut self, providers: &[ProviderSnapshot]) {
+        if let Some(target_id) = self.selected_provider
+            && let Some(idx) = providers.iter().position(|p| p.id == target_id)
+        {
+            self.selected = idx;
+        } else if !providers.is_empty() && self.selected >= providers.len() {
+            self.selected = providers.len() - 1;
+        }
+        if let Some(ref warning) = self.focused_warning {
+            let warn_provider = warning.provider_id;
+            let warn_account = &warning.account_label;
+            let still_exists = providers.iter().any(|p| {
+                p.id == warn_provider
+                    && &p.account_label == warn_account
+                    && matches!(
+                        &p.state,
+                        ProviderState::Active { windows, .. }
+                            if windows.iter().any(|w| {
+                                w.kind == warning.window.kind
+                                    && w.pool_label == warning.window.pool_label
+                            })
+                    )
+            });
+            if !still_exists {
+                self.focused_warning = None;
+            }
+        }
+    }
+
+    /// Moves selection (in Inspector) or scroll offset (in Compact HUD) up cleanly, syncing `selected_provider`.
+    pub fn move_prev(&mut self, providers: &[ProviderSnapshot]) {
+        self.select_prev(providers.len());
+        if self.mode == UiMode::Inspector {
+            self.selected_provider = providers.get(self.selected).map(|p| p.id);
+        }
+    }
+
+    /// Moves selection (in Inspector) or scroll offset (in Compact HUD) down cleanly, syncing `selected_provider`.
+    pub fn move_next(&mut self, providers: &[ProviderSnapshot]) {
+        self.select_next(providers.len());
+        if self.mode == UiMode::Inspector {
+            self.selected_provider = providers.get(self.selected).map(|p| p.id);
+        }
     }
 
     /// Moves selection (in Inspector) or scroll offset (in Compact HUD) up cleanly.
@@ -89,6 +162,16 @@ const fn pace_style(pace: &PaceStatus) -> Style {
 
 /// Renders the entire `pace` terminal dashboard into `frame`, clamping scroll state to valid bounds.
 pub fn render_dashboard(frame: &mut Frame<'_>, snapshot: &DashboardSnapshot, state: &mut TuiState) {
+    render_dashboard_at(frame, snapshot, state, snapshot.captured_at_unix_secs);
+}
+
+/// Renders the dashboard using an explicit wall-clock `now_unix` for observation age labels.
+pub fn render_dashboard_at(
+    frame: &mut Frame<'_>,
+    snapshot: &DashboardSnapshot,
+    state: &mut TuiState,
+    now_unix: u64,
+) {
     let area = frame.area();
     if area.width < 20 || area.height < 6 {
         return;
@@ -126,7 +209,9 @@ pub fn render_dashboard(frame: &mut Frame<'_>, snapshot: &DashboardSnapshot, sta
             chunks[1],
             snapshot,
             state.selected,
+            state.focused_warning.as_ref(),
             state.scroll_offset,
+            now_unix,
         ),
     };
 
@@ -215,7 +300,10 @@ enum HudRow<'a> {
         selected: bool,
         warn: bool,
     },
-    Window(&'a QuotaWindow),
+    Window {
+        window: &'a QuotaWindow,
+        focused: bool,
+    },
     Sparkline {
         data: Vec<u64>,
         note: String,
@@ -267,7 +355,9 @@ fn render_rows_scrolled(
                 selected,
                 warn,
             } => render_provider_title_row(frame, row_rect, left, right, *selected, *warn),
-            HudRow::Window(w) => render_window_row(frame, row_rect, w),
+            HudRow::Window { window, focused } => {
+                render_window_row(frame, row_rect, window, *focused);
+            }
             HudRow::Sparkline { data, note } => {
                 let cols = Layout::default()
                     .direction(Direction::Horizontal)
@@ -357,7 +447,10 @@ fn render_compact_hud(
                     warn: false,
                 });
                 for w in windows {
-                    rows.push(HudRow::Window(w));
+                    rows.push(HudRow::Window {
+                        window: w,
+                        focused: false,
+                    });
                 }
                 rows.push(HudRow::Blank);
             }
@@ -412,12 +505,118 @@ fn render_compact_hud(
     render_rows_scrolled(frame, area, &rows, scroll_offset, None)
 }
 
+fn format_inspector_evidence_line(warning: &ObservedWarning, now_unix: u64) -> String {
+    let account = warning
+        .account_label
+        .as_ref()
+        .map_or("unknown", pace_core::NonEmptyLabel::as_str);
+    let source = match warning.source_health {
+        SourceHealth::LiveLocal => "live-local",
+        SourceHealth::WebSession => "web-session",
+        SourceHealth::BrowserExtension => "browser-extension",
+        SourceHealth::SnapshotCache => "snapshot-cache",
+        SourceHealth::DetectedNoApi => "detected-no-api",
+        SourceHealth::Missing => "missing",
+        SourceHealth::ParseError => "parse-error",
+    };
+    let obs_ts = warning
+        .window
+        .observed_at_unix_secs
+        .unwrap_or(warning.captured_at_unix_secs);
+    let age_secs = now_unix.saturating_sub(obs_ts);
+    let age = if age_secs < 15 {
+        "now".to_owned()
+    } else {
+        format!("{} ago", format_duration_compact(age_secs))
+    };
+    format!(
+        "  {} · acct {account} · {}% {source} · observed {age}",
+        warning.observation_id,
+        warning.window.used.percent_rounded()
+    )
+}
+
+fn window_urgency_key(w: &QuotaWindow) -> (u8, u64, u64) {
+    let used_ppm = u64::from(w.used.to_ppm());
+    match w.pace {
+        PaceStatus::Exhausted => (3, w.resets_in_secs.unwrap_or(0), used_ppm),
+        PaceStatus::BurningHot {
+            projected_exhaustion_secs,
+            ..
+        } => (
+            2,
+            u64::MAX.saturating_sub(projected_exhaustion_secs),
+            used_ppm,
+        ),
+        PaceStatus::OnPace { headroom } => (
+            1,
+            u64::MAX.saturating_sub(u64::from(headroom.to_ppm())),
+            used_ppm,
+        ),
+        PaceStatus::Unknown => (0, used_ppm, 0),
+    }
+}
+
+fn find_focused_window_idx(
+    provider: &ProviderSnapshot,
+    windows: &[QuotaWindow],
+    focused_warning: Option<&ObservedWarning>,
+    captured_at: u64,
+) -> Option<usize> {
+    let fw = focused_warning?;
+    let warn_provider = fw.provider_id;
+    let warn_account = &fw.account_label;
+    if provider.id != warn_provider || &provider.account_label != warn_account {
+        return None;
+    }
+    let exact = windows.iter().position(|w| {
+        compute_observation_id(provider.id, provider.account_label.as_ref(), w, captured_at)
+            == fw.observation_id
+    });
+    if exact.is_some() {
+        return exact;
+    }
+    // After a cached countdown tick, match the same observation by closest reset timestamp before urgency fallback.
+    let target_kind = fw.window.kind;
+    let target_pool = fw.window.pool_label.as_ref();
+    let target_used = fw.window.used.to_ppm();
+    let target_obs = fw.window.observed_at_unix_secs;
+    let target_reset = fw.window.resets_in_secs;
+    let closest_tick = windows
+        .iter()
+        .enumerate()
+        .filter(|(_, w)| {
+            w.kind == target_kind
+                && w.pool_label.as_ref() == target_pool
+                && w.used.to_ppm() == target_used
+                && w.observed_at_unix_secs == target_obs
+                && w.window_secs == fw.window.window_secs
+        })
+        .min_by_key(|(_, w)| match (w.resets_in_secs, target_reset) {
+            (Some(a), Some(b)) => a.abs_diff(b),
+            (None, None) => 0,
+            _ => u64::MAX,
+        })
+        .map(|(idx, _)| idx);
+    if closest_tick.is_some() {
+        return closest_tick;
+    }
+    windows
+        .iter()
+        .enumerate()
+        .filter(|(_, w)| w.kind == target_kind && w.pool_label.as_ref() == target_pool)
+        .max_by_key(|(_, w)| window_urgency_key(w))
+        .map(|(idx, _)| idx)
+}
+
 fn render_inspector(
     frame: &mut Frame<'_>,
     area: Rect,
     snapshot: &DashboardSnapshot,
     selected: usize,
+    focused_warning: Option<&ObservedWarning>,
     scroll_offset: usize,
+    now_unix: u64,
 ) -> usize {
     let mut rows: Vec<HudRow<'_>> = Vec::new();
     let mut focus_range: Option<(usize, usize)> = None;
@@ -444,8 +643,28 @@ fn render_inspector(
                     selected: is_selected,
                     warn: false,
                 });
-                for w in windows {
-                    rows.push(HudRow::Window(w));
+                let focused_idx = find_focused_window_idx(
+                    provider,
+                    windows,
+                    focused_warning,
+                    snapshot.captured_at_unix_secs,
+                );
+                let mut evidence_line: Option<String> = None;
+                for (win_idx, w) in windows.iter().enumerate() {
+                    let is_focused = focused_idx == Some(win_idx);
+                    if is_focused && let Some(fw) = focused_warning {
+                        evidence_line = Some(format_inspector_evidence_line(fw, now_unix));
+                    }
+                    rows.push(HudRow::Window {
+                        window: w,
+                        focused: is_focused,
+                    });
+                }
+                if let Some(ev_text) = evidence_line {
+                    rows.push(HudRow::Text {
+                        text: ev_text,
+                        warn: false,
+                    });
                 }
                 let has_trend = sparkline.windows(2).any(|pair| pair[0] != pair[1]);
                 let attr_text = top_attribution.as_ref().map(|a| {
@@ -536,7 +755,7 @@ fn render_provider_title_row(
     );
 }
 
-fn render_window_row(frame: &mut Frame<'_>, area: Rect, w: &QuotaWindow) {
+fn render_window_row(frame: &mut Frame<'_>, area: Rect, w: &QuotaWindow, focused: bool) {
     let cols = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([
@@ -548,14 +767,19 @@ fn render_window_row(frame: &mut Frame<'_>, area: Rect, w: &QuotaWindow) {
         ])
         .split(area);
 
+    let prefix = if focused { "▸ " } else { "  " };
     let axis = w.pool_label.as_ref().map_or_else(
-        || format!("  {:>3}", w.kind.short_label()),
-        |pool| format!("  {}·{}", w.kind.short_label(), pool),
+        || format!("{prefix}{:>3}", w.kind.short_label()),
+        |pool| format!("{prefix}{}·{}", w.kind.short_label(), pool),
     );
-    frame.render_widget(
-        Paragraph::new(Span::styled(axis, Style::default().fg(Color::Gray))),
-        cols[0],
-    );
+    let axis_style = if focused {
+        Style::default()
+            .fg(Color::Reset)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::Gray)
+    };
+    frame.render_widget(Paragraph::new(Span::styled(axis, axis_style)), cols[0]);
 
     frame.render_widget(BulletGraph::new(w.used, w.elapsed, w.pace), cols[1]);
 

@@ -287,6 +287,7 @@ fn bottleneck_prefers_exhausted_longest_lockout_and_smallest_eta()
             id: ProviderId::ChatGptPlus,
             display_name: label("ChatGPT Plus"),
             short_code: label("Codex"),
+            account_label: None,
             source_health: SourceHealth::LiveLocal,
             detected_path: None,
             state: ProviderState::Active {
@@ -300,6 +301,7 @@ fn bottleneck_prefers_exhausted_longest_lockout_and_smallest_eta()
             id: ProviderId::ClaudePro,
             display_name: label("Claude Pro"),
             short_code: label("Claude"),
+            account_label: Some(label("Personal")),
             source_health: SourceHealth::LiveLocal,
             detected_path: None,
             state: ProviderState::Active {
@@ -333,6 +335,7 @@ fn bottleneck_prefers_exhausted_longest_lockout_and_smallest_eta()
         observed_at_unix_secs: None,
         cost_usd: None,
         budget_usd: None,
+        resets_at_unix_secs: None,
     };
     let weekly_exhausted = QuotaWindow {
         kind: WindowKind::Weekly7d,
@@ -345,11 +348,13 @@ fn bottleneck_prefers_exhausted_longest_lockout_and_smallest_eta()
         observed_at_unix_secs: None,
         cost_usd: None,
         budget_usd: None,
+        resets_at_unix_secs: None,
     };
     let ex_pick = select_bottleneck(&[ProviderSnapshot {
         id: ProviderId::GoogleUltra,
         display_name: label("Google Ultra"),
         short_code: label("Gemini"),
+        account_label: None,
         source_health: SourceHealth::LiveLocal,
         detected_path: None,
         state: ProviderState::Active {
@@ -376,6 +381,7 @@ fn bottleneck_tie_break_preserves_first_provider() -> Result<(), Box<dyn std::er
         observed_at_unix_secs: None,
         cost_usd: None,
         budget_usd: None,
+        resets_at_unix_secs: None,
     };
 
     // Stable tie-break: equal sort keys preserve the earlier provider (`>` rather than `>=`).
@@ -384,6 +390,7 @@ fn bottleneck_tie_break_preserves_first_provider() -> Result<(), Box<dyn std::er
             id: ProviderId::ClaudePro,
             display_name: label("Claude Pro"),
             short_code: label("Claude"),
+            account_label: None,
             source_health: SourceHealth::LiveLocal,
             detected_path: None,
             state: ProviderState::Active {
@@ -397,6 +404,7 @@ fn bottleneck_tie_break_preserves_first_provider() -> Result<(), Box<dyn std::er
             id: ProviderId::ChatGptPlus,
             display_name: label("ChatGPT Plus"),
             short_code: label("Codex"),
+            account_label: None,
             source_health: SourceHealth::LiveLocal,
             detected_path: None,
             state: ProviderState::Active {
@@ -410,6 +418,225 @@ fn bottleneck_tie_break_preserves_first_provider() -> Result<(), Box<dyn std::er
     assert_eq!(
         select_bottleneck(&tied).map(|b| b.provider_id),
         Some(ProviderId::ClaudePro)
+    );
+    Ok(())
+}
+
+#[test]
+fn observation_id_and_extracted_warning_bind_account_and_window()
+-> Result<(), Box<dyn std::error::Error>> {
+    let rolling_window = pace_core::make_quota_window(
+        WindowKind::Rolling5h,
+        None,
+        Ratio::new(0.72)?,
+        Some(Ratio::new(0.40)?),
+        WindowDuration::ROLLING_5H,
+        Some(1_765_000_000),
+        None,
+        None,
+    );
+    let weekly_window = pace_core::make_quota_window(
+        WindowKind::Weekly7d,
+        None,
+        Ratio::new(0.25)?,
+        Some(Ratio::new(0.50)?),
+        WindowDuration::WEEKLY_7D,
+        Some(1_765_000_000),
+        None,
+        None,
+    );
+
+    let id_personal = pace_core::compute_observation_id(
+        ProviderId::ClaudePro,
+        Some(&label("Personal")),
+        &rolling_window,
+        1_765_000_000,
+    );
+    let id_personal_again = pace_core::compute_observation_id(
+        ProviderId::ClaudePro,
+        Some(&label("Personal")),
+        &rolling_window,
+        1_765_000_000,
+    );
+    let id_work = pace_core::compute_observation_id(
+        ProviderId::ClaudePro,
+        Some(&label("Work")),
+        &rolling_window,
+        1_765_000_000,
+    );
+    assert_eq!(id_personal, id_personal_again);
+    assert_ne!(id_personal, id_work);
+    assert!(id_personal.as_str().starts_with("obs-"));
+    assert_eq!(id_personal.as_str().len(), 16);
+    assert!(
+        id_personal
+            .as_str()
+            .strip_prefix("obs-")
+            .is_some_and(|hex| hex
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
+    );
+
+    let snap = build_dashboard(
+        1_765_000_000,
+        vec![
+            ProviderSnapshot {
+                id: ProviderId::ClaudePro,
+                display_name: label("Claude Pro"),
+                short_code: label("Claude"),
+                account_label: Some(label("Personal")),
+                source_health: SourceHealth::LiveLocal,
+                detected_path: Some("/secret/local/path".to_owned()),
+                state: ProviderState::Active {
+                    plan_label: label("Claude Pro"),
+                    windows: vec![rolling_window.clone(), weekly_window],
+                    sparkline: vec![10, 72],
+                    top_attribution: None,
+                },
+            },
+            ProviderSnapshot {
+                id: ProviderId::GrokUltra,
+                display_name: label("Grok Ultra"),
+                short_code: label("Grok"),
+                account_label: None,
+                source_health: SourceHealth::ParseError,
+                detected_path: Some("/secret/grok".to_owned()),
+                state: ProviderState::Degraded {
+                    reason: label("timed out"),
+                },
+            },
+        ],
+    );
+    let warning = pace_core::extract_observed_warning(&snap).ok_or("missing warning")?;
+    assert_eq!(warning.observation_id, id_personal);
+    assert_eq!(warning.provider_id, ProviderId::ClaudePro);
+    assert_eq!(
+        warning.account_label.as_ref().map(NonEmptyLabel::as_str),
+        Some("Personal")
+    );
+    let expected_reset = rolling_window.resets_in_secs.map(|r| 1_765_000_000 + r);
+    assert_eq!(
+        warning.window,
+        rolling_window.with_resets_at(expected_reset)
+    );
+    assert_eq!(warning.source_health, SourceHealth::LiveLocal);
+    assert_eq!(warning.degraded_providers, vec![label("Grok")]);
+    let json = serde_json::to_string(&warning)?;
+    assert!(!json.contains("/secret/"));
+    Ok(())
+}
+
+#[test]
+fn extract_observed_warning_picks_exhausted_among_duplicate_windows()
+-> Result<(), Box<dyn std::error::Error>> {
+    // Duplicate (kind, pool_label: None) windows must extract the exhausted window, not the first one.
+    let low_5h = pace_core::make_quota_window(
+        WindowKind::Rolling5h,
+        None,
+        Ratio::new(0.20)?,
+        Some(Ratio::new(0.40)?),
+        WindowDuration::ROLLING_5H,
+        Some(1_765_000_000),
+        None,
+        None,
+    );
+    let exhausted_5h = pace_core::make_quota_window(
+        WindowKind::Rolling5h,
+        None,
+        Ratio::new(1.0)?,
+        Some(Ratio::new(0.40)?),
+        WindowDuration::ROLLING_5H,
+        Some(1_765_000_000),
+        None,
+        None,
+    );
+    let dup_snap = build_dashboard(
+        1_765_000_000,
+        vec![ProviderSnapshot {
+            id: ProviderId::ClaudePro,
+            display_name: label("Claude Pro"),
+            short_code: label("Claude"),
+            account_label: Some(label("Personal")),
+            source_health: SourceHealth::LiveLocal,
+            detected_path: None,
+            state: ProviderState::Active {
+                plan_label: label("Claude Pro"),
+                windows: vec![low_5h, exhausted_5h],
+                sparkline: Vec::new(),
+                top_attribution: None,
+            },
+        }],
+    );
+    let dup_warning =
+        pace_core::extract_observed_warning(&dup_snap).ok_or("missing dup warning")?;
+    assert_eq!(dup_warning.window.used.percent_rounded(), 100);
+    assert_eq!(
+        Some(dup_warning.observation_id),
+        dup_snap.bottleneck.and_then(|b| b.observation_id)
+    );
+    Ok(())
+}
+
+#[test]
+fn extract_observed_warning_distinguishes_duplicate_exhausted_lockouts()
+-> Result<(), Box<dyn std::error::Error>> {
+    // Two exhausted 5h windows with different lockouts get distinct IDs and extract the longer lockout.
+    let short_exhausted = pace_core::make_quota_window(
+        WindowKind::Rolling5h,
+        None,
+        Ratio::new(1.0)?,
+        Some(Ratio::new(0.80)?),
+        WindowDuration::ROLLING_5H,
+        Some(1_765_000_000),
+        None,
+        None,
+    );
+    let long_exhausted = pace_core::make_quota_window(
+        WindowKind::Rolling5h,
+        None,
+        Ratio::new(1.0)?,
+        Some(Ratio::new(0.20)?),
+        WindowDuration::ROLLING_5H,
+        Some(1_765_000_000),
+        None,
+        None,
+    );
+    assert_ne!(
+        pace_core::compute_observation_id(
+            ProviderId::ClaudePro,
+            Some(&label("Personal")),
+            &short_exhausted,
+            1_765_000_000,
+        ),
+        pace_core::compute_observation_id(
+            ProviderId::ClaudePro,
+            Some(&label("Personal")),
+            &long_exhausted,
+            1_765_000_000,
+        )
+    );
+    let lockout_snap = build_dashboard(
+        1_765_000_000,
+        vec![ProviderSnapshot {
+            id: ProviderId::ClaudePro,
+            display_name: label("Claude Pro"),
+            short_code: label("Claude"),
+            account_label: Some(label("Personal")),
+            source_health: SourceHealth::LiveLocal,
+            detected_path: None,
+            state: ProviderState::Active {
+                plan_label: label("Claude Pro"),
+                windows: vec![short_exhausted, long_exhausted.clone()],
+                sparkline: Vec::new(),
+                top_attribution: None,
+            },
+        }],
+    );
+    let lockout_warn =
+        pace_core::extract_observed_warning(&lockout_snap).ok_or("missing lockout warning")?;
+    assert_eq!(
+        lockout_warn.window.resets_in_secs,
+        long_exhausted.resets_in_secs
     );
     Ok(())
 }
@@ -518,6 +745,7 @@ proptest! {
                 id: ProviderId::ClaudePro,
                 display_name: label("Claude Pro"),
                 short_code: label("Claude"),
+                account_label: None,
                 source_health: SourceHealth::LiveLocal,
                 detected_path: Some("/tmp/claude".to_owned()),
                 state: ProviderState::Active {
@@ -535,4 +763,42 @@ proptest! {
             prop_assert_eq!(decoded, snapshot);
         }
     }
+}
+
+#[test]
+fn elapsed_only_window_anchors_to_observed_at_across_captures()
+-> Result<(), Box<dyn std::error::Error>> {
+    let obs_ts = 1_765_000_000;
+    let win = pace_core::pacing::make_quota_window(
+        WindowKind::Rolling5h,
+        None,
+        Ratio::new(0.72)?,
+        Some(Ratio::new(0.5)?),
+        WindowDuration::ROLLING_5H,
+        Some(obs_ts),
+        None,
+        None,
+    );
+    let provider = || ProviderSnapshot {
+        id: ProviderId::ClaudePro,
+        display_name: label("Claude Pro"),
+        short_code: label("Claude"),
+        account_label: Some(label("Personal")),
+        source_health: SourceHealth::SnapshotCache,
+        detected_path: Some("~/.claude".to_owned()),
+        state: ProviderState::Active {
+            plan_label: label("Claude Pro"),
+            windows: vec![win.clone()],
+            sparkline: Vec::new(),
+            top_attribution: None,
+        },
+    };
+    let s1 = build_dashboard(obs_ts, vec![provider()]);
+    let s2 = build_dashboard(obs_ts + 60, vec![provider()]);
+    let b1 = s1.bottleneck.as_ref().ok_or("missing b1")?;
+    let b2 = s2.bottleneck.as_ref().ok_or("missing b2")?;
+    assert_eq!(b1.resets_at_unix_secs, Some(obs_ts + 9_000));
+    assert_eq!(b2.resets_at_unix_secs, Some(obs_ts + 9_000));
+    assert_eq!(b1.observation_id, b2.observation_id);
+    Ok(())
 }

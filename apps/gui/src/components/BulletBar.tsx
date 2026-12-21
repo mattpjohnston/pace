@@ -10,6 +10,7 @@ import {
 export interface BulletBarProps {
   providerName: string;
   window: QuotaWindow;
+  highlighted?: boolean;
 }
 
 export function BulletBar(props: BulletBarProps) {
@@ -77,7 +78,10 @@ export function BulletBar(props: BulletBarProps) {
   };
 
   return (
-    <div class="flex flex-col gap-1 py-[3px] text-xs">
+    <div
+      class="pace-window-row flex flex-col gap-1 py-[3px] text-xs"
+      data-highlighted={props.highlighted ? "true" : undefined}
+    >
       <div class="flex items-baseline justify-between gap-2">
         <span class="tabular-nums min-w-0 truncate font-medium" style={{ color: "var(--ink)" }}>
           {baseLabel()}
@@ -92,13 +96,18 @@ export function BulletBar(props: BulletBarProps) {
         </span>
 
         <span
-          class="tabular-nums shrink-0 whitespace-nowrap text-right text-[11.5px]"
+          class="pace-reading-cols tabular-nums shrink-0 text-[11.5px]"
           style={{ color: "var(--muted)" }}
         >
-          <strong class="font-semibold" style={{ color: statAccentColor() }}>
+          <strong class="pace-reading-pct font-medium" style={{ color: statAccentColor() }}>
             {usedPct()}%
           </strong>
-          {props.window.resets_in_secs !== null && <span> · {resetText()}</span>}
+          <span
+            class="pace-reading-reset"
+            aria-hidden={props.window.resets_in_secs === null ? "true" : undefined}
+          >
+            {props.window.resets_in_secs !== null ? `· ${resetText()}` : ""}
+          </span>
         </span>
       </div>
 

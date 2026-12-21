@@ -767,6 +767,11 @@ describe("App progressive disclosure & native settings", () => {
         used_percent: 34,
         resets_in_secs: 7_200,
         pace: { kind: "on_pace" as const, headroom: 0.26 },
+        plan_label: "Google AI Ultra",
+        account_label: null,
+        source_health: "snapshot_cache" as const,
+        observed_at_unix_secs: 1_765_000_000,
+        observation_id: "obs-gem000000001",
       },
       providers: bridge.PREVIEW_SNAPSHOT.providers.map((p) =>
         p.id === "google_ultra" && p.state.status === "active"
@@ -1147,12 +1152,18 @@ describe("App progressive disclosure & native settings", () => {
         used_percent: 99,
         resets_in_secs: 3600,
         pace: { kind: "burning_hot", overrun_ratio: 2.0, projected_exhaustion_secs: 600 },
+        plan_label: "Claude Pro",
+        account_label: null,
+        source_health: "live_local",
+        observed_at_unix_secs: 1_765_000_000,
+        observation_id: null,
       },
       providers: [
         {
           id: "claude_pro",
           display_name: "Claude Pro",
           short_code: "Claude",
+          account_label: null,
           source_health: "live_local",
           detected_path: "~/.claude",
           state: {
@@ -1422,12 +1433,18 @@ describe("App progressive disclosure & native settings", () => {
         used_percent: 99,
         resets_in_secs: 3600,
         pace: { kind: "burning_hot", overrun_ratio: 2.0, projected_exhaustion_secs: 600 },
+        plan_label: "Claude Pro",
+        account_label: null,
+        source_health: "live_local",
+        observed_at_unix_secs: 1_765_000_000,
+        observation_id: null,
       },
       providers: [
         {
           id: "claude_pro",
           display_name: "Claude Pro",
           short_code: "Claude",
+          account_label: null,
           source_health: "live_local",
           detected_path: "~/.claude",
           state: {
@@ -1741,6 +1758,11 @@ describe("App progressive disclosure & native settings", () => {
         used_percent: Math.round(used * 100),
         resets_in_secs: elapsed === null ? null : 3600,
         pace,
+        plan_label: "Google AI Ultra",
+        account_label: null,
+        source_health: "live_local",
+        observed_at_unix_secs: capturedAt,
+        observation_id: null,
       },
       providers: bridge.PREVIEW_SNAPSHOT.providers.map((p) => {
         if (p.id === "google_ultra" && p.state.status === "active") {
@@ -1874,6 +1896,11 @@ describe("App progressive disclosure & native settings", () => {
         used_percent: 100,
         resets_in_secs: 3600,
         pace: { kind: "exhausted" },
+        plan_label: "Claude Pro",
+        account_label: null,
+        source_health: "live_local",
+        observed_at_unix_secs: 1_765_000_000,
+        observation_id: null,
       },
     });
     await waitFor(() => {
@@ -1897,6 +1924,11 @@ describe("App progressive disclosure & native settings", () => {
         used_percent: 100,
         resets_in_secs: 3600,
         pace: { kind: "exhausted" },
+        plan_label: "Claude Pro",
+        account_label: null,
+        source_health: "live_local",
+        observed_at_unix_secs: 1_765_000_000,
+        observation_id: null,
       },
       providers: bridge.PREVIEW_SNAPSHOT.providers.map((p) => ({
         ...p,
@@ -2037,6 +2069,871 @@ describe("App progressive disclosure & native settings", () => {
       expect(autoBox?.style.background).toBe("rgb(250, 249, 246)");
       expect(autoBox?.querySelector(".pace-swatch-auto-dark")).not.toBeNull();
       expect(darkBox?.style.background).toBe("rgb(31, 30, 28)");
+    });
+  });
+
+  test("follow-the-warning jumps from header warning to exact account/window drawer and preserves selection under refresh", async () => {
+    let pushSnapshot: ((snap: typeof bridge.PREVIEW_SNAPSHOT) => void) | undefined;
+    let pushFocus: ((target: bridge.FocusWarningTarget) => void) | undefined;
+    vi.spyOn(bridge, "subscribeSnapshotUpdates").mockImplementation(async (cb) => {
+      pushSnapshot = cb;
+      return () => {};
+    });
+    vi.spyOn(bridge, "subscribeFocusWarning").mockImplementation(async (cb) => {
+      pushFocus = cb;
+      return () => {};
+    });
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(bridge.PREVIEW_SNAPSHOT);
+    vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue(bridge.PREVIEW_SETUP_STATUS);
+
+    render(() => <App />);
+    const warningBtn = await screen.findByRole("button", {
+      name: "Follow Claude 5h 72%, resets 3h 00m warning",
+    });
+    fireEvent.click(warningBtn);
+
+    // Account, observed reading, source, Copy ref, and highlighted 5h window appear in-place.
+    await waitFor(() => {
+      const claudeSection = document.querySelector<HTMLElement>(
+        '[data-provider-section="claude_pro"]',
+      );
+      expect(claudeSection).not.toBeNull();
+      const highlighted = claudeSection?.querySelector('[data-highlighted="true"]');
+      expect(highlighted?.textContent).toContain("5h");
+      expect(screen.getByText("Personal")).toBeTruthy();
+      expect(screen.getByText(/72% · observed/)).toBeTruthy();
+      expect(
+        screen.getByRole("button", { name: "Copy Claude Pro observation reference" }),
+      ).toBeTruthy();
+    });
+
+    // Scrub earlier bucket in Claude's activity trend.
+    const slider = screen.getByRole("slider", { name: "Scrub Claude Pro activity history" });
+    fireEvent.input(slider, { target: { value: "3" } });
+    await waitFor(() => {
+      expect(screen.getByText("Bucket 4/12 · 22% of peak")).toBeTruthy();
+    });
+
+    // Background refresh shifts bottleneck to Google Ultra and updates Claude's samples.
+    const refreshed: typeof bridge.PREVIEW_SNAPSHOT = {
+      ...bridge.PREVIEW_SNAPSHOT,
+      captured_at_unix_secs: 1_765_000_060,
+      bottleneck: {
+        provider_id: "google_ultra",
+        provider_short: "Gemini",
+        pool_label: "Gemini",
+        window_kind: "rolling_5h",
+        used_percent: 96,
+        resets_in_secs: 3_600,
+        pace: { kind: "burning_hot", overrun_ratio: 2.5, projected_exhaustion_secs: 600 },
+        plan_label: "Google AI Ultra",
+        account_label: null,
+        source_health: "live_local",
+        observed_at_unix_secs: 1_765_000_060,
+        observation_id: "obs-gem96new0002",
+      },
+      providers: bridge.PREVIEW_SNAPSHOT.providers.map((p) =>
+        p.id === "claude_pro" && p.state.status === "active"
+          ? {
+              ...p,
+              state: {
+                ...p.state,
+                sparkline: [8, 12, 16, 22, 29, 35, 42, 48, 54, 61, 67, 74],
+              },
+            }
+          : p.id === "google_ultra" && p.state.status === "active"
+            ? {
+                ...p,
+                state: {
+                  ...p.state,
+                  windows: [
+                    {
+                      ...p.state.windows[0]!,
+                      used: 0.96,
+                      elapsed: 0.4,
+                      resets_in_secs: 3_600,
+                      pace: {
+                        kind: "burning_hot",
+                        overrun_ratio: 2.5,
+                        projected_exhaustion_secs: 600,
+                      },
+                    },
+                  ],
+                },
+              }
+            : p,
+      ),
+    };
+    pushSnapshot?.(refreshed);
+
+    // Claude's drawer, highlighted 5h window, retained Copy ref, and scrubbed bucket MUST stay anchored!
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: "Follow Gemini 5h·Gemini 96%, resets 1h 00m warning" }),
+      ).toBeTruthy();
+      expect(screen.getByText("Bucket 4/12 · 22% of peak")).toBeTruthy();
+      const claudeSection = document.querySelector<HTMLElement>(
+        '[data-provider-section="claude_pro"]',
+      );
+      expect(claudeSection?.querySelector('[data-highlighted="true"]')?.textContent).toContain(
+        "5h",
+      );
+      expect(
+        screen.getByRole("button", { name: "Copy Claude Pro observation reference" }),
+      ).toBeTruthy();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Copy Claude Pro observation reference" }));
+    await waitFor(() => {
+      expect(writeText).toHaveBeenCalledWith("obs-claude5h0001");
+    });
+
+    // Changing Claude's account scope from Personal to Work must NOT keep Personal's observation ref.
+    pushSnapshot?.({
+      ...refreshed,
+      captured_at_unix_secs: 1_765_000_120,
+      providers: refreshed.providers.map((p) =>
+        p.id === "claude_pro" ? { ...p, account_label: "Work" } : p,
+      ),
+    });
+    await waitFor(() => {
+      const claudeSection = document.querySelector<HTMLElement>(
+        '[data-provider-section="claude_pro"]',
+      );
+      expect(claudeSection?.textContent).toContain("Work");
+      expect(claudeSection?.querySelector('[data-highlighted="true"]')).toBeNull();
+      expect(
+        screen.queryByRole("button", { name: "Copy Claude Pro observation reference" }),
+      ).toBeNull();
+    });
+
+    // Clicking / receiving pace://focus-warning switches focus to the new warning.
+    pushFocus?.({
+      provider_id: "google_ultra",
+      account_label: null,
+      window_kind: "rolling_5h",
+      pool_label: "Gemini",
+      observation_id: "obs-gem96new0002",
+      used_percent: 96,
+      used_ppm: 960_000,
+      observed_at_unix_secs: 1_765_000_060,
+      resets_at_unix_secs: 1_765_003_660,
+      resets_in_secs: 3_600,
+      pace_kind: "burning_hot",
+    });
+    await waitFor(() => {
+      const gemSection = document.querySelector<HTMLElement>(
+        '[data-provider-section="google_ultra"]',
+      );
+      expect(gemSection?.querySelector('[data-highlighted="true"]')?.textContent).toContain(
+        "Gemini",
+      );
+      expect(screen.getByText("Account unknown")).toBeTruthy();
+    });
+  });
+
+  test("duplicate burning_hot windows highlight earliest projected exhaustion matching Rust ranking", async () => {
+    const dupSnapshot: typeof bridge.PREVIEW_SNAPSHOT = {
+      schema_version: 2,
+      captured_at_unix_secs: 1_765_000_000,
+      active_count: 1,
+      degraded_count: 0,
+      total_providers: 1,
+      bottleneck: {
+        provider_id: "claude_pro",
+        provider_short: "Claude",
+        pool_label: null,
+        window_kind: "rolling_5h",
+        used_percent: 70,
+        resets_in_secs: 16_200,
+        pace: { kind: "burning_hot", overrun_ratio: 7, projected_exhaustion_secs: 771 },
+        plan_label: "Claude Pro",
+        account_label: "Personal",
+        source_health: "live_local",
+        observed_at_unix_secs: 1_765_000_000,
+        observation_id: "obs-eta771000001",
+      },
+      providers: [
+        {
+          id: "claude_pro",
+          display_name: "Claude Pro",
+          short_code: "Claude",
+          account_label: "Personal",
+          source_health: "live_local",
+          detected_path: "~/.claude",
+          state: {
+            status: "active",
+            plan_label: "Claude Pro",
+            windows: [
+              {
+                kind: "rolling_5h",
+                pool_label: null,
+                used: 0.8,
+                elapsed: 0.6,
+                window_secs: 18_000,
+                resets_in_secs: 7_200,
+                pace: {
+                  kind: "burning_hot",
+                  overrun_ratio: 1.33,
+                  projected_exhaustion_secs: 2_700,
+                },
+                observed_at_unix_secs: 1_765_000_000,
+                cost_usd: null,
+                budget_usd: null,
+              },
+              {
+                kind: "rolling_5h",
+                pool_label: null,
+                used: 0.7,
+                elapsed: 0.1,
+                window_secs: 18_000,
+                resets_in_secs: 16_200,
+                pace: { kind: "burning_hot", overrun_ratio: 7, projected_exhaustion_secs: 771 },
+                observed_at_unix_secs: 1_765_000_000,
+                cost_usd: null,
+                budget_usd: null,
+              },
+            ],
+            sparkline: [],
+            top_attribution: null,
+          },
+        },
+      ],
+    };
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(dupSnapshot);
+    vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue(bridge.PREVIEW_SETUP_STATUS);
+
+    render(() => <App />);
+    const warningBtn = await screen.findByRole("button", {
+      name: "Follow Claude 5h 70%, resets 4h 30m warning",
+    });
+    fireEvent.click(warningBtn);
+
+    await waitFor(() => {
+      const highlighted = document.querySelector<HTMLElement>(
+        '[data-provider-section="claude_pro"] [data-highlighted="true"]',
+      );
+      expect(highlighted?.textContent).toContain("70%");
+      expect(screen.getByText(/70% · observed/)).toBeTruthy();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Copy Claude Pro observation reference" }));
+    await waitFor(() => {
+      expect(writeText).toHaveBeenCalledWith("obs-eta771000001");
+    });
+  });
+
+  test("copy ref drops on replaced exhausted lockout and activity readout follows appended latest sample", async () => {
+    let pushSnapshot: ((snap: typeof bridge.PREVIEW_SNAPSHOT) => void) | undefined;
+    vi.spyOn(bridge, "subscribeSnapshotUpdates").mockImplementation(async (cb) => {
+      pushSnapshot = cb;
+      return () => {};
+    });
+    const initial: typeof bridge.PREVIEW_SNAPSHOT = {
+      schema_version: 2,
+      captured_at_unix_secs: 1_765_000_000,
+      active_count: 1,
+      degraded_count: 0,
+      total_providers: 1,
+      bottleneck: {
+        provider_id: "claude_pro",
+        provider_short: "Claude",
+        pool_label: null,
+        window_kind: "rolling_5h",
+        used_percent: 100,
+        resets_in_secs: 14_400,
+        pace: { kind: "exhausted" },
+        plan_label: "Claude Pro",
+        account_label: "Personal",
+        source_health: "live_local",
+        observed_at_unix_secs: 1_765_000_000,
+        observation_id: "obs-long14400001",
+      },
+      providers: [
+        {
+          id: "claude_pro",
+          display_name: "Claude Pro",
+          short_code: "Claude",
+          account_label: "Personal",
+          source_health: "live_local",
+          detected_path: "~/.claude",
+          state: {
+            status: "active",
+            plan_label: "Claude Pro",
+            windows: [
+              {
+                kind: "rolling_5h",
+                pool_label: null,
+                used: 1,
+                elapsed: 0.2,
+                window_secs: 18_000,
+                resets_in_secs: 14_400,
+                pace: { kind: "exhausted" },
+                observed_at_unix_secs: 1_765_000_000,
+                cost_usd: null,
+                budget_usd: null,
+              },
+            ],
+            sparkline: [10, 40, 80],
+            top_attribution: null,
+          },
+        },
+      ],
+    };
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(initial);
+    vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue(bridge.PREVIEW_SETUP_STATUS);
+
+    render(() => <App />);
+    const warningBtn = await screen.findByRole("button", {
+      name: "Follow Claude 5h 100%, resets 4h 00m warning",
+    });
+    fireEvent.click(warningBtn);
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: "Copy Claude Pro observation reference" }),
+      ).toBeTruthy();
+      expect(screen.getByText("Latest · 80% of peak")).toBeTruthy();
+    });
+
+    // Scrub earlier then back to latest so followingLatest is explicitly re-armed.
+    const slider = screen.getByRole("slider", { name: "Scrub Claude Pro activity history" });
+    fireEvent.input(slider, { target: { value: "0" } });
+    fireEvent.input(slider, { target: { value: "2" } });
+    await waitFor(() => {
+      expect(screen.getByText("Latest · 80% of peak")).toBeTruthy();
+    });
+
+    // Replace the exhausted lockout with a different reset (1h) while keeping kind/pool/used/obs_ts identical,
+    // and append a new sparkline sample (95). Copy ref must drop the old ID and readout must show 95%.
+    pushSnapshot?.({
+      ...initial,
+      bottleneck: {
+        ...initial.bottleneck!,
+        resets_in_secs: 3_600,
+        observation_id: null,
+      },
+      providers: initial.providers.map((p) =>
+        p.state.status === "active"
+          ? {
+              ...p,
+              state: {
+                ...p.state,
+                windows: [{ ...p.state.windows[0]!, resets_in_secs: 3_600 }],
+                sparkline: [10, 40, 80, 95],
+              },
+            }
+          : p,
+      ),
+    });
+
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("button", { name: "Copy Claude Pro observation reference" }),
+      ).toBeNull();
+      expect(screen.getByText("Latest · 95% of peak")).toBeTruthy();
+    });
+  });
+
+  test("stale focus event cannot copy old ID onto replacement reading and flat refresh resets readout", async () => {
+    let pushSnapshot: ((snap: typeof bridge.PREVIEW_SNAPSHOT) => void) | undefined;
+    let pushFocus: ((target: bridge.FocusWarningTarget) => void) | undefined;
+    vi.spyOn(bridge, "subscribeSnapshotUpdates").mockImplementation(async (cb) => {
+      pushSnapshot = cb;
+      return () => {};
+    });
+    vi.spyOn(bridge, "subscribeFocusWarning").mockImplementation(async (cb) => {
+      pushFocus = cb;
+      return () => {};
+    });
+    const currentSnap: typeof bridge.PREVIEW_SNAPSHOT = {
+      schema_version: 2,
+      captured_at_unix_secs: 1_765_000_120,
+      active_count: 1,
+      degraded_count: 0,
+      total_providers: 1,
+      bottleneck: {
+        provider_id: "claude_pro",
+        provider_short: "Claude",
+        pool_label: null,
+        window_kind: "rolling_5h",
+        used_percent: 82,
+        resets_in_secs: 9_000,
+        resets_at_unix_secs: 1_765_009_120,
+        pace: { kind: "burning_hot", overrun_ratio: 1.6, projected_exhaustion_secs: 1_500 },
+        plan_label: "Claude Pro",
+        account_label: "Personal",
+        source_health: "live_local",
+        observed_at_unix_secs: 1_765_000_120,
+        used_ppm: 824_000,
+        observation_id: "obs-111111111111",
+      },
+      providers: [
+        {
+          id: "claude_pro",
+          display_name: "Claude Pro",
+          short_code: "Claude",
+          account_label: "Personal",
+          source_health: "live_local",
+          detected_path: "~/.claude",
+          state: {
+            status: "active",
+            plan_label: "Claude Pro",
+            windows: [
+              {
+                kind: "rolling_5h",
+                pool_label: null,
+                used: 0.824,
+                elapsed: 0.5,
+                window_secs: 18_000,
+                resets_in_secs: 9_000,
+                resets_at_unix_secs: 1_765_009_120,
+                pace: {
+                  kind: "burning_hot",
+                  overrun_ratio: 1.6,
+                  projected_exhaustion_secs: 1_500,
+                },
+                observed_at_unix_secs: 1_765_000_120,
+                cost_usd: null,
+                budget_usd: null,
+              },
+            ],
+            sparkline: [10, 40, 82],
+            top_attribution: null,
+          },
+        },
+      ],
+    };
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(currentSnap);
+    vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue(bridge.PREVIEW_SETUP_STATUS);
+
+    render(() => <App />);
+    await screen.findByRole("button", { name: "Follow Claude 5h 82%, resets 2h 30m warning" });
+
+    // Deliver a stale focus event at 82.0% (820_000 ppm) sharing the same rounded %, timestamp,
+    // reset anchor, and pace kind as the live 82.4% (824_000 ppm) observation.
+    pushFocus?.({
+      provider_id: "claude_pro",
+      account_label: "Personal",
+      window_kind: "rolling_5h",
+      pool_label: null,
+      observation_id: "obs-222222222222",
+      used_percent: 82,
+      used_ppm: 820_000,
+      observed_at_unix_secs: 1_765_000_120,
+      resets_at_unix_secs: 1_765_009_120,
+      resets_in_secs: 9_000,
+      pace_kind: "burning_hot",
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText(/82% · observed/)).toBeTruthy();
+      expect(
+        screen.getByRole("button", { name: "Copy Claude Pro observation reference" }),
+      ).toBeTruthy();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Copy Claude Pro observation reference" }));
+    await waitFor(() => {
+      expect(writeText).toHaveBeenCalledWith("obs-111111111111");
+    });
+
+    // Even once the global bottleneck shifts elsewhere, the stale 82.0% focus event must not attach to 82.4%.
+    pushSnapshot?.({
+      ...currentSnap,
+      bottleneck: null,
+    });
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("button", { name: "Copy Claude Pro observation reference" }),
+      ).toBeNull();
+    });
+    pushSnapshot?.(currentSnap);
+
+    // Scrub earlier, refresh to a flat series (unmounts BurnScrubber), then restore varying samples.
+    const slider = screen.getByRole("slider", { name: "Scrub Claude Pro activity history" });
+    fireEvent.input(slider, { target: { value: "0" } });
+    await waitFor(() => {
+      expect(screen.getByText("Bucket 1/3 · 10% of peak")).toBeTruthy();
+    });
+    pushSnapshot?.({
+      ...currentSnap,
+      providers: currentSnap.providers.map((p) =>
+        p.state.status === "active" ? { ...p, state: { ...p.state, sparkline: [50, 50, 50] } } : p,
+      ),
+    });
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("slider", { name: "Scrub Claude Pro activity history" }),
+      ).toBeNull();
+    });
+    pushSnapshot?.({
+      ...currentSnap,
+      providers: currentSnap.providers.map((p) =>
+        p.state.status === "active" ? { ...p, state: { ...p.state, sparkline: [12, 48, 88] } } : p,
+      ),
+    });
+    await waitFor(() => {
+      expect(screen.getByText("Latest · 88% of peak")).toBeTruthy();
+    });
+
+    // Healthy on-pace header button must announce "allowance", not "warning".
+    pushSnapshot?.({
+      ...currentSnap,
+      bottleneck: {
+        ...currentSnap.bottleneck!,
+        used_percent: 25,
+        used_ppm: 250_000,
+        pace: { kind: "on_pace", headroom: 0.25 },
+      },
+      providers: currentSnap.providers.map((p) =>
+        p.state.status === "active"
+          ? {
+              ...p,
+              state: {
+                ...p.state,
+                windows: [
+                  {
+                    ...p.state.windows[0]!,
+                    used: 0.25,
+                    pace: { kind: "on_pace", headroom: 0.25 },
+                  },
+                ],
+              },
+            }
+          : p,
+      ),
+    });
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: "Follow Claude 5h 25%, resets 2h 30m allowance" }),
+      ).toBeTruthy();
+    });
+  });
+
+  test("duplicate windows keep exact anchor highlight after sibling becomes more urgent and keyboard handoff moves focus once", async () => {
+    let pushSnapshot: ((snap: typeof bridge.PREVIEW_SNAPSHOT) => void) | undefined;
+    vi.spyOn(bridge, "subscribeSnapshotUpdates").mockImplementation(async (cb) => {
+      pushSnapshot = cb;
+      return () => {};
+    });
+    const baseTs = 1_765_000_120;
+    const winA = {
+      kind: "rolling_5h" as const,
+      pool_label: null,
+      used: 0.82,
+      elapsed: 0.45,
+      window_secs: 18_000,
+      resets_in_secs: 9_000,
+      resets_at_unix_secs: baseTs + 9_000,
+      pace: {
+        kind: "burning_hot" as const,
+        overrun_ratio: 1.8,
+        projected_exhaustion_secs: 1_200,
+      },
+      observed_at_unix_secs: baseTs,
+      cost_usd: null,
+      budget_usd: null,
+    };
+    const winB = {
+      kind: "rolling_5h" as const,
+      pool_label: null,
+      used: 0.7,
+      elapsed: 0.45,
+      window_secs: 18_000,
+      resets_in_secs: 6_000,
+      resets_at_unix_secs: baseTs + 6_000,
+      pace: {
+        kind: "burning_hot" as const,
+        overrun_ratio: 1.5,
+        projected_exhaustion_secs: 2_000,
+      },
+      observed_at_unix_secs: baseTs,
+      cost_usd: null,
+      budget_usd: null,
+    };
+    const initialSnap: typeof bridge.PREVIEW_SNAPSHOT = {
+      schema_version: 2,
+      captured_at_unix_secs: baseTs,
+      active_count: 1,
+      degraded_count: 0,
+      total_providers: 1,
+      bottleneck: {
+        provider_id: "claude_pro",
+        provider_short: "Claude",
+        pool_label: null,
+        window_kind: "rolling_5h",
+        used_percent: 82,
+        used_ppm: 820_000,
+        resets_in_secs: 9_000,
+        resets_at_unix_secs: baseTs + 9_000,
+        pace: {
+          kind: "burning_hot",
+          overrun_ratio: 1.8,
+          projected_exhaustion_secs: 1_200,
+        },
+        plan_label: "Claude Pro",
+        account_label: "Personal",
+        source_health: "live_local",
+        observed_at_unix_secs: baseTs,
+        observation_id: "obs-aaaaaaaaaaaa",
+      },
+      providers: [
+        {
+          id: "claude_pro",
+          display_name: "Claude Pro",
+          short_code: "Claude",
+          account_label: "Personal",
+          source_health: "live_local",
+          detected_path: "~/.claude",
+          state: {
+            status: "active",
+            plan_label: "Claude Pro",
+            windows: [winA, winB],
+            sparkline: [10, 40, 82],
+            top_attribution: null,
+          },
+        },
+      ],
+    };
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(initialSnap);
+    vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue(bridge.PREVIEW_SETUP_STATUS);
+
+    render(() => <App />);
+    const warningBtn = await screen.findByRole("button", {
+      name: "Follow Claude 5h 82%, resets 2h 30m warning",
+    });
+    warningBtn.focus();
+    fireEvent.keyDown(warningBtn, { key: "Enter" });
+    fireEvent.click(warningBtn);
+
+    // Keyboard handoff moves focus to the target provider disclosure button.
+    await waitFor(() => {
+      const disclosure = document.querySelector<HTMLButtonElement>(
+        '[data-provider-disclosure="claude_pro"]',
+      );
+      expect(disclosure).not.toBeNull();
+      expect(disclosure?.getAttribute("aria-expanded")).toBe("true");
+      expect(document.activeElement).toBe(disclosure);
+    });
+
+    const copyBtn = screen.getByRole("button", { name: "Copy Claude Pro observation reference" });
+    copyBtn.focus();
+    expect(document.activeElement).toBe(copyBtn);
+
+    // Refresh makes sibling duplicate window B exhausted (more urgent), while window A stays intact.
+    pushSnapshot?.({
+      ...initialSnap,
+      captured_at_unix_secs: baseTs + 30,
+      bottleneck: {
+        ...initialSnap.bottleneck!,
+        used_percent: 100,
+        used_ppm: 1_000_000,
+        resets_in_secs: 5_970,
+        resets_at_unix_secs: baseTs + 6_000,
+        pace: { kind: "exhausted" },
+        observation_id: "obs-bbbbbbbbbbbb",
+      },
+      providers: [
+        {
+          ...initialSnap.providers[0]!,
+          state: {
+            status: "active",
+            plan_label: "Claude Pro",
+            windows: [
+              winA,
+              {
+                ...winB,
+                used: 1.0,
+                resets_in_secs: 5_970,
+                pace: { kind: "exhausted" },
+              },
+            ],
+            sparkline: [10, 40, 82],
+            top_attribution: null,
+          },
+        },
+      ],
+    });
+
+    await waitFor(() => {
+      const highlighted = document.querySelectorAll('[data-highlighted="true"]');
+      expect(highlighted).toHaveLength(1);
+      expect(highlighted[0]?.textContent).toContain("82%");
+      expect(screen.getByText(/82% · observed/)).toBeTruthy();
+      expect(document.activeElement).toBe(copyBtn);
+    });
+    fireEvent.click(copyBtn);
+    await waitFor(() => {
+      expect(writeText).toHaveBeenCalledWith("obs-aaaaaaaaaaaa");
+    });
+
+    // Cached pace transition (window A turns on_pace while keeping exact usage/observed_at/resets_at)
+    // must keep window A highlighted instead of redirecting to burning_hot sibling B.
+    pushSnapshot?.({
+      ...initialSnap,
+      captured_at_unix_secs: baseTs + 60,
+      bottleneck: {
+        ...initialSnap.bottleneck!,
+        used_percent: 70,
+        used_ppm: 700_000,
+        resets_in_secs: 5_940,
+        resets_at_unix_secs: baseTs + 6_000,
+        pace: { kind: "burning_hot", overrun_ratio: 1.4, projected_exhaustion_secs: 2_500 },
+        observation_id: "obs-bbbbbbbbbbbb",
+      },
+      providers: [
+        {
+          ...initialSnap.providers[0]!,
+          state: {
+            status: "active",
+            plan_label: "Claude Pro",
+            windows: [
+              {
+                ...winA,
+                elapsed: 0.85,
+                resets_in_secs: 8_940,
+                pace: { kind: "on_pace", headroom: 0.03 },
+              },
+              {
+                ...winB,
+                resets_in_secs: 5_940,
+              },
+            ],
+            sparkline: [10, 40, 82],
+            top_attribution: null,
+          },
+        },
+      ],
+    });
+
+    await waitFor(() => {
+      const highlighted = document.querySelectorAll('[data-highlighted="true"]');
+      expect(highlighted).toHaveLength(1);
+      expect(highlighted[0]?.textContent).toContain("82%");
+      expect(screen.getByText(/82% · observed/)).toBeTruthy();
+    });
+    writeText.mockClear();
+    fireEvent.click(copyBtn);
+    await waitFor(() => {
+      expect(writeText).toHaveBeenCalledWith("obs-aaaaaaaaaaaa");
+    });
+  });
+
+  test("duplicate windows differing only in window_secs highlight and copy the burning-hot duration window", async () => {
+    const baseTs = 1_765_000_200;
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+    const longOnPace = {
+      kind: "rolling_5h" as const,
+      pool_label: null,
+      used: 0.7,
+      elapsed: 0.9,
+      window_secs: 18_000,
+      resets_in_secs: 1_800,
+      resets_at_unix_secs: baseTs + 1_800,
+      pace: { kind: "on_pace" as const, headroom: 0.2 },
+      observed_at_unix_secs: baseTs,
+      cost_usd: null,
+      budget_usd: null,
+    };
+    const shortHot = {
+      kind: "rolling_5h" as const,
+      pool_label: null,
+      used: 0.7,
+      elapsed: 0.5,
+      window_secs: 3_600,
+      resets_in_secs: 1_800,
+      resets_at_unix_secs: baseTs + 1_800,
+      pace: {
+        kind: "burning_hot" as const,
+        overrun_ratio: 1.4,
+        projected_exhaustion_secs: 1_542,
+      },
+      observed_at_unix_secs: baseTs,
+      cost_usd: null,
+      budget_usd: null,
+    };
+    const snap: typeof bridge.PREVIEW_SNAPSHOT = {
+      schema_version: 2,
+      captured_at_unix_secs: baseTs,
+      active_count: 1,
+      degraded_count: 0,
+      total_providers: 1,
+      bottleneck: {
+        provider_id: "claude_pro",
+        provider_short: "Claude",
+        pool_label: null,
+        window_kind: "rolling_5h",
+        used_percent: 70,
+        used_ppm: 700_000,
+        window_secs: 3_600,
+        resets_in_secs: 1_800,
+        resets_at_unix_secs: baseTs + 1_800,
+        pace: shortHot.pace,
+        plan_label: "Claude Pro",
+        account_label: "Personal",
+        source_health: "live_local",
+        observed_at_unix_secs: baseTs,
+        observation_id: "obs-short1h00001",
+      },
+      providers: [
+        {
+          id: "claude_pro",
+          display_name: "Claude Pro",
+          short_code: "Claude",
+          account_label: "Personal",
+          source_health: "live_local",
+          detected_path: "~/.claude",
+          state: {
+            status: "active",
+            plan_label: "Claude Pro",
+            windows: [longOnPace, shortHot],
+            sparkline: [10, 40, 70],
+            top_attribution: null,
+          },
+        },
+      ],
+    };
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(snap);
+    vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue(bridge.PREVIEW_SETUP_STATUS);
+
+    render(() => <App />);
+    const warningBtn = await screen.findByRole("button", {
+      name: "Follow Claude 5h 70%, resets 30m warning",
+    });
+    fireEvent.click(warningBtn);
+
+    await waitFor(() => {
+      const highlighted = document.querySelectorAll('[data-highlighted="true"]');
+      expect(highlighted).toHaveLength(1);
+      expect(highlighted[0]?.textContent).toContain("out in");
+      expect(
+        screen.getByRole("button", { name: "Copy Claude Pro observation reference" }),
+      ).toBeTruthy();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Copy Claude Pro observation reference" }));
+    await waitFor(() => {
+      expect(writeText).toHaveBeenCalledWith("obs-short1h00001");
     });
   });
 });

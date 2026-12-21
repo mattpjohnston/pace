@@ -410,6 +410,14 @@ function selectProviderBottleneck(provider: ProviderSnapshot): BottleneckSummary
     used_percent: usedPercentRounded(bestWin.used),
     resets_in_secs: bestWin.resets_in_secs,
     pace: bestWin.pace,
+    plan_label: provider.state.plan_label,
+    account_label: provider.account_label ?? null,
+    source_health: provider.source_health,
+    observed_at_unix_secs: bestWin.observed_at_unix_secs,
+    observation_id: null,
+    resets_at_unix_secs: bestWin.resets_at_unix_secs ?? null,
+    used_ppm: ratioToPpm(bestWin.used),
+    window_secs: bestWin.window_secs,
   };
 }
 

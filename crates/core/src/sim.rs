@@ -2,7 +2,7 @@ use crate::domain::{
     DashboardSnapshot, DomainError, NonEmptyLabel, PaceStatus, ProviderId, ProviderSnapshot,
     ProviderState, Ratio, SourceHealth, WindowDuration, WindowKind,
 };
-use crate::pacing::{build_dashboard, evaluate_pace, make_quota_window, select_bottleneck};
+use crate::pacing::{build_dashboard, evaluate_pace, make_quota_window, select_bottleneck_at};
 use crate::ports::Clock;
 use rand::{RngExt, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -161,6 +161,7 @@ impl SimProviderState {
                 id: self.id,
                 display_name,
                 short_code,
+                account_label: None,
                 source_health: SourceHealth::ParseError,
                 detected_path: Some(format!("sim://{}", self.id.cli_slug())),
                 state: ProviderState::Degraded {
@@ -215,6 +216,7 @@ impl SimProviderState {
             id: self.id,
             display_name,
             short_code,
+            account_label: None,
             source_health: SourceHealth::LiveLocal,
             detected_path: Some(format!("sim://{}", self.id.cli_slug())),
             state: ProviderState::Active {
@@ -286,7 +288,9 @@ fn verify_snapshot_invariants(
         });
     }
 
-    if snapshot.bottleneck != select_bottleneck(&snapshot.providers) {
+    if snapshot.bottleneck
+        != select_bottleneck_at(snapshot.captured_at_unix_secs, &snapshot.providers)
+    {
         return Err(SimViolation {
             seed,
             tick,
@@ -580,6 +584,7 @@ mod tests {
             observed_at_unix_secs: None,
             cost_usd: None,
             budget_usd: None,
+            resets_at_unix_secs: None,
         };
 
         let make_dash = |first_win: QuotaWindow,
@@ -608,6 +613,7 @@ mod tests {
                     id,
                     display_name: NonEmptyLabel::new(id.display_name())?,
                     short_code: NonEmptyLabel::new(id.short_code())?,
+                    account_label: None,
                     source_health: SourceHealth::LiveLocal,
                     detected_path: None,
                     state,

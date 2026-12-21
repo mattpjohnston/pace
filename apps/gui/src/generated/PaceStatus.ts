@@ -4,15 +4,15 @@ import type { Ratio } from "./Ratio";
 /**
  * Actionable pacing state derived by comparing consumed quota against elapsed window time.
  */
-export type PaceStatus = { "kind": "on_pace", 
+export type PaceStatus = { "kind": "on_pace",
 /**
  * Normalized headroom (`elapsed - used`).
  */
-headroom: Ratio, } | { "kind": "burning_hot", 
+headroom: Ratio, } | { "kind": "burning_hot",
 /**
  * Multiplier over neutral pace (`used / elapsed`, capped at `99.99`).
  */
-overrun_ratio: number, 
+overrun_ratio: number,
 /**
  * Projected seconds until 100% exhaustion at the current burn rate.
  */

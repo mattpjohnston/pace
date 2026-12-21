@@ -1,4 +1,10 @@
-import type { BottleneckSummary, DashboardSnapshot, PaceStatus, WindowKind } from "../generated";
+import type {
+  BottleneckSummary,
+  DashboardSnapshot,
+  PaceStatus,
+  SourceHealth,
+  WindowKind,
+} from "../generated";
 
 /** Mirrors `pace_core::Ratio::clamped` parts-per-million conversion (`0..=1_000_000`). */
 export function ratioToPpm(value: number): number {
@@ -82,6 +88,30 @@ export function formatFreshness(capturedAtUnix: number, nowUnix: number): string
     return `${age}s ago`;
   }
   return `${formatDurationCompact(age)} ago`;
+}
+
+export const STALE_OBSERVATION_SECS = 300;
+
+export function formatObservedAge(
+  observedAtUnix: number | null,
+  capturedAtUnix: number,
+  nowUnix: number,
+): string {
+  const ts = observedAtUnix ?? capturedAtUnix;
+  return formatFreshness(ts, nowUnix);
+}
+
+export function isStaleObservation(
+  sourceHealth: SourceHealth,
+  observedAtUnix: number | null,
+  capturedAtUnix: number,
+  nowUnix: number,
+): boolean {
+  if (sourceHealth === "snapshot_cache") {
+    return true;
+  }
+  const ts = observedAtUnix ?? capturedAtUnix;
+  return Math.max(0, nowUnix - ts) >= STALE_OBSERVATION_SECS;
 }
 
 export type SnapshotHealthKind = "exhausted" | "warning" | "healthy" | "neutral";

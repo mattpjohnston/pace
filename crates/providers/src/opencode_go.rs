@@ -1,6 +1,6 @@
 use crate::cache::{
     CacheLoad, is_telemetry_stale_or_future, join_path, make_degraded, make_unconfigured,
-    resolve_cache_fallback, static_label,
+    resolve_cache_fallback, resolve_window_with_anchor, static_label,
 };
 use pace_core::{
     AttributionSummary, Clock, CommandRunner, FileSystem, FsError, NonEmptyLabel, ProviderId,
@@ -144,41 +144,64 @@ fn parse_stats_attribution(raw: &str) -> Option<(AttributionSummary, u64)> {
 fn collect_allowance_windows(
     parsed: &OpenCodeAllowanceFile,
     observed_at: Option<u64>,
+    now_secs: u64,
 ) -> Result<Vec<QuotaWindow>, &'static str> {
     let mut windows = Vec::new();
 
     if let Some(u5) = parsed.five_hour_used_ratio {
         let used = Ratio::clamped(u5).unwrap_or(Ratio::ZERO);
-        let elapsed = parsed
+        let explicit_elapsed = parsed
             .five_hour_elapsed_ratio
             .and_then(|r| Ratio::clamped(r).ok());
-        windows.push(make_quota_window(
-            WindowKind::Rolling5h,
-            None,
+        let (eff_used, elapsed, anchored_reset) = resolve_window_with_anchor(
             used,
-            elapsed,
+            None,
+            explicit_elapsed,
             WindowDuration::ROLLING_5H,
             observed_at,
-            None,
-            None,
-        ));
+            now_secs,
+        );
+        windows.push(
+            make_quota_window(
+                WindowKind::Rolling5h,
+                None,
+                eff_used,
+                elapsed,
+                WindowDuration::ROLLING_5H,
+                observed_at,
+                None,
+                None,
+            )
+            .with_resets_at(anchored_reset),
+        );
     }
 
     if let Some(u7) = parsed.weekly_used_ratio {
         let used = Ratio::clamped(u7).unwrap_or(Ratio::ZERO);
-        let elapsed = parsed
+        let explicit_elapsed = parsed
             .weekly_elapsed_ratio
             .and_then(|r| Ratio::clamped(r).ok());
-        windows.push(make_quota_window(
-            WindowKind::Weekly7d,
-            None,
+        let (eff_used, elapsed, anchored_reset) = resolve_window_with_anchor(
             used,
-            elapsed,
+            None,
+            explicit_elapsed,
             WindowDuration::WEEKLY_7D,
             observed_at,
-            None,
-            None,
-        ));
+            now_secs,
+        );
+        windows.push(
+            make_quota_window(
+                WindowKind::Weekly7d,
+                None,
+                eff_used,
+                elapsed,
+                WindowDuration::WEEKLY_7D,
+                observed_at,
+                None,
+                None,
+            )
+            .with_resets_at(anchored_reset),
+        );
     }
 
     if let Some(spent_raw) = parsed.monthly_used_usd {
@@ -189,19 +212,30 @@ fn collect_allowance_windows(
             .map_err(|_| "Invalid monthly_budget_usd in allowance.json")?;
         let denom = budget.get().max(0.01);
         let used = Ratio::clamped(spent.get() / denom).unwrap_or(Ratio::ZERO);
-        let elapsed = parsed
+        let explicit_elapsed = parsed
             .monthly_elapsed_ratio
             .and_then(|r| Ratio::clamped(r).ok());
-        windows.push(make_quota_window(
-            WindowKind::Monthly,
-            None,
+        let (eff_used, elapsed, anchored_reset) = resolve_window_with_anchor(
             used,
-            elapsed,
+            None,
+            explicit_elapsed,
             WindowDuration::MONTHLY_30D,
             observed_at,
-            Some(spent),
-            Some(budget),
-        ));
+            now_secs,
+        );
+        windows.push(
+            make_quota_window(
+                WindowKind::Monthly,
+                None,
+                eff_used,
+                elapsed,
+                WindowDuration::MONTHLY_30D,
+                observed_at,
+                Some(spent),
+                Some(budget),
+            )
+            .with_resets_at(anchored_reset),
+        );
     }
 
     Ok(windows)
@@ -233,7 +267,7 @@ fn build_allowance_snapshot(
         );
     }
 
-    let windows = match collect_allowance_windows(&parsed, observed_at) {
+    let windows = match collect_allowance_windows(&parsed, observed_at, now_secs) {
         Ok(w) => w,
         Err(reason) => return make_degraded(ProviderId::OpenCodeGo, detected_path, reason),
     };
@@ -247,6 +281,7 @@ fn build_allowance_snapshot(
         id: ProviderId::OpenCodeGo,
         display_name: static_label(ProviderId::OpenCodeGo.display_name()),
         short_code: static_label(ProviderId::OpenCodeGo.short_code()),
+        account_label: None,
         source_health: SourceHealth::SnapshotCache,
         detected_path,
         state: ProviderState::Active {
@@ -376,7 +411,6 @@ pub fn probe_with_cache(
         cache,
         detected_path.as_deref(),
         clock,
-        attribution,
     ) {
         return cached;
     }

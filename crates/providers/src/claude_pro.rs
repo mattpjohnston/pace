@@ -1,6 +1,6 @@
 use crate::cache::{
-    CacheLoad, elapsed_from_reset, find_cached_entry, join_path, make_degraded, make_unconfigured,
-    parse_rfc3339_unix, push_unique_path, resolve_cache_fallback, static_label,
+    CacheLoad, elapsed_from_reset, join_path, make_degraded, make_unconfigured, parse_rfc3339_unix,
+    push_unique_path, resolve_cache_fallback, static_label,
 };
 use pace_core::{
     AttributionSummary, Clock, CommandError, CommandRunner, FileSystem, FsError, NonEmptyLabel,
@@ -408,6 +408,11 @@ fn statusline_window(
         Some(observed_at),
         None,
         None,
+    )
+    .with_resets_at(
+        metric
+            .resets_at
+            .filter(|&ts| elapsed.is_some() && ts > now_secs),
     )
 }
 
@@ -1208,16 +1213,19 @@ fn build_oauth_snapshot(
         let elapsed = w
             .resets_at
             .and_then(|ts| elapsed_from_reset(ts, duration, now_secs));
-        windows.push(make_quota_window(
-            w.kind,
-            pool_label,
-            used,
-            elapsed,
-            duration,
-            Some(cached.observed_at),
-            None,
-            None,
-        ));
+        windows.push(
+            make_quota_window(
+                w.kind,
+                pool_label,
+                used,
+                elapsed,
+                duration,
+                Some(cached.observed_at),
+                None,
+                None,
+            )
+            .with_resets_at(w.resets_at.filter(|&ts| elapsed.is_some() && ts > now_secs)),
+        );
     }
     if windows.is_empty() {
         return None;
@@ -1228,6 +1236,7 @@ fn build_oauth_snapshot(
         id: ProviderId::ClaudePro,
         display_name: static_label(ProviderId::ClaudePro.display_name()),
         short_code: static_label(ProviderId::ClaudePro.short_code()),
+        account_label: None,
         source_health,
         detected_path,
         state: ProviderState::Active {
@@ -1274,6 +1283,7 @@ fn build_statusline_snapshot(
         id: ProviderId::ClaudePro,
         display_name: static_label(ProviderId::ClaudePro.display_name()),
         short_code: static_label(ProviderId::ClaudePro.short_code()),
+        account_label: None,
         source_health,
         detected_path,
         state: ProviderState::Active {
@@ -1809,13 +1819,9 @@ pub(crate) fn probe_with_auth_and_options(
         },
     );
 
-    let has_cache_entry = matches!(
-        cache,
-        CacheLoad::Loaded(file) if find_cached_entry(file, ProviderId::ClaudePro).is_some()
-    );
     let has_live_source =
         oauth_res.entry.is_some() || statusline.as_ref().is_some_and(statusline_has_limits);
-    let (attribution, sparkline) = if claude_exists && (has_live_source || has_cache_entry) {
+    let (attribution, sparkline) = if claude_exists && has_live_source {
         parse_claude_attribution(fs, &claude_dir, now_secs)
     } else {
         (None, Vec::new())
@@ -1828,7 +1834,7 @@ pub(crate) fn probe_with_auth_and_options(
         detected_path.clone(),
         now_secs,
         sparkline,
-        attribution.clone(),
+        attribution,
     ) {
         return (snap, auth);
     }
@@ -1837,7 +1843,6 @@ pub(crate) fn probe_with_auth_and_options(
         cache,
         detected_path.as_deref(),
         clock,
-        attribution,
     ) {
         return (cached, ClaudeSnapshotAuth::NonOauth);
     }
