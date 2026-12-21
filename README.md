@@ -1,42 +1,41 @@
 # pace
 
-`pace` is a fast AI quota pacing monitor for macOS, Linux, and Windows. One unified app bundles the `pace-desktop` menu-bar/tray popover with the lightweight `pace` CLI and terminal UI, tracking **Claude Pro**, **Google Ultra**, **ChatGPT Plus**, **OpenCode Go**, and **Grok Ultra** from local, non-secret telemetry.
+`pace` tracks AI coding allowances across macOS, Linux, and Windows. It shows which allowance is running out, when it resets, and the local evidence behind that judgment. One installer bundles the `pace-desktop` tray popover with the `pace` CLI and terminal UI.
 
 ## Install
 
-### Desktop + CLI (recommended)
+### Desktop and CLI
 
-Every native installer bundles both `pace-desktop` (system tray & popover) and `pace` (CLI, TUI, and status-bar helpers):
+Each native installer bundles `pace-desktop` and `pace`.
 
-- **macOS (Apple Silicon & Intel):**
+- **macOS (Apple Silicon and Intel).** Install with Homebrew or download `pace_<version>_aarch64.dmg` or `x64.dmg` from [Releases](https://github.com/mattpjohnston/pace/releases). Until Apple Developer ID signing lands (Issue `#1`), clear the quarantine attribute before opening.
   ```sh
   brew install --cask mattpjohnston/tap/pace
   xattr -cr /Applications/pace.app
   open -a pace
   ```
-  *(Or download `pace_<version>_aarch64.dmg` / `x64.dmg` from [Releases](https://github.com/mattpjohnston/pace/releases), drag `pace.app` into **Applications**, run `xattr -cr /Applications/pace.app`, and open `pace`.)*
-- **Fedora / RHEL (`.rpm`):**
+- **Fedora and RHEL (`.rpm`).**
   ```sh
   sudo dnf install ./pace-<version>-1.x86_64.rpm
   systemctl --user enable --now pace
   ```
-- **Ubuntu / Debian (`.deb`):**
+- **Ubuntu and Debian (`.deb`).**
   ```sh
   sudo apt install ./pace_<version>_amd64.deb
   systemctl --user enable --now pace
   ```
-- **Linux AppImage:** Make the `.AppImage` executable and run it directly.
-- **Windows:** Run `pace_<version>_x64-setup.exe` (adds `pace` to your User `PATH` automatically) or `pace_<version>_x64_en-US.msi`.
+- **Linux AppImage.** Mark the `.AppImage` file executable and run it.
+- **Windows.** Run `pace_<version>_x64-setup.exe` (adds `pace` to your User `PATH`) or `pace_<version>_x64_en-US.msi`.
 
-### Headless Linux / macOS CLI-only
+### Headless CLI only
 
-Zero WebKit/GTK dependencies (`~3ms` cached shell-prompt runs):
+For machines without WebKit or GTK dependencies (about `3ms` on warm cached `pace status` runs), install the standalone CLI.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/mattpjohnston/pace/main/install.sh | sh
 ```
 
-Or build from source with Cargo:
+You can also build from source with Cargo.
 
 ```sh
 cargo install --git https://github.com/mattpjohnston/pace pace-cli --locked
@@ -44,36 +43,40 @@ cargo install --git https://github.com/mattpjohnston/pace pace-cli --locked
 
 ## Quickstart
 
-Launch `pace` from your Applications menu / tray — local CLIs (Claude Code, Codex, Gemini `agy`, OpenCode, and Grok) auto-detect automatically once signed in locally. When no providers have telemetry yet, the popover opens with **1-click setup** for:
+Launch `pace` from your Applications menu or tray. Signed-in local CLIs (Claude Code, Codex, Gemini `agy`, OpenCode, and Grok) detect automatically. When no providers return telemetry yet, the popover shows setup actions.
 
-- **Sign in to web accounts** (for Claude, ChatGPT, OpenCode Go, Grok, and Gemini desktop/web users without CLI installs — opens an isolated in-app sign-in window that stores only non-secret quota telemetry in `~/.cache/pace/web-telemetry/` with 1-click **Disconnect** to clear its isolated browsing session)
-- **Install `pace` CLI** (adds a `pace` symlink to `/opt/homebrew/bin`, `/usr/local/bin`, or `~/.local/bin` on macOS `.dmg` installs)
-- **Launch at login** (also configurable anytime from **Settings** in the popover or tray menu)
+- **Web accounts.** Open an isolated in-app sign-in window that writes only non-secret quota telemetry to `~/.cache/pace/web-telemetry/`. Use **Disconnect** to clear the session.
+- **Install `pace` CLI.** Add a `pace` symlink in `/opt/homebrew/bin`, `/usr/local/bin`, or `~/.local/bin` on macOS `.dmg` installs.
+- **Launch at login.** Toggle startup behavior during onboarding or later in **Settings**.
 
-Prefer the terminal or headless setup? Use the CLI directly:
+From a terminal, use these commands to inspect allowances, follow a warning reference, and diagnose local tools.
 
 ```sh
-# 1. Inspect detected local AI tools and recommended integrations
-pace setup
-
-# 2. Wire Claude Code's statusLine hook cleanly into ~/.claude/settings.json
-pace setup --claude
-
-# 3. Launch the interactive TUI (or run `pace` in any terminal)
+# Launch the interactive TUI (prints a single-line summary when not in a TTY)
 pace
 
-# 4. Launch the tray & popover desktop GUI
-pace gui
+# Bypass the 30-second cache for a live probe
+pace status --fresh
 
-# 5. Diagnose provider paths and health
-pace doctor
+# Emit structured health diagnostics
+pace doctor --json
+
+# Inspect a retained warning reference without probing live
+pace inspect obs-0123456789ab
+pace inspect obs-0123456789ab --json
+
+# Inspect detected local tools and integration snippets
+pace setup
+
+# Launch the tray and popover desktop app
+pace gui
 ```
 
-In a non-TTY context (scripts, bars, prompts), running `pace` with no arguments prints the single-line bottleneck summary automatically. Pass `--fresh` to `pace status` to bypass the 30-second local cache.
+Pass `--verbose` or set `PACE_LOG` when you want warning or debug logs. Default CLI runs keep stderr quiet unless an error occurs.
 
-## Bar, Prompt & Systemd Integrations
+## Bar, prompt, and systemd integrations
 
-Print copy-paste snippets with `pace setup`:
+Print copy-paste snippets with `pace setup`.
 
 ```sh
 pace setup --waybar     # ~/.config/waybar/config.jsonc ("custom/pace")
@@ -82,11 +85,11 @@ pace setup --starship   # ~/.config/starship.toml ([custom.pace])
 pace setup --systemd    # ~/.config/systemd/user/pace.service
 ```
 
-Supported `pace status --format <FMT>` outputs: `text`, `waybar`, `tmux`, `starship`, `json`.
+Supported `pace status --format <FMT>` outputs are `text`, `waybar`, `tmux`, `starship`, and `json`.
 
 ## Updating
 
-`pace` uses a single update owner per install method so CLI and desktop binaries stay in sync.
+Each install method has one update owner so the CLI and desktop binaries stay aligned.
 
 ```sh
 # Check whether a newer GitHub Release exists
@@ -96,47 +99,53 @@ pace update --check
 pace update
 ```
 
-When `pace` is owned by Cargo, Homebrew, `.rpm`, `.deb`, `.dmg`, or Windows installers, `pace update` leaves the files untouched and prints the matching upgrade command or release link. `pace doctor`, the tray menu, and the desktop Inspector surface neutral update notices on a 24-hour cache (`pace status` skips remote update checks). Set `PACE_NO_UPDATE_CHECK=1` to disable update checks.
+When Cargo, Homebrew, `.rpm`, `.deb`, `.dmg`, or Windows installers own `pace`, `pace update` leaves files untouched and prints the matching upgrade command or release link. `pace doctor`, the tray menu, and **Settings** surface update notices on a 24-hour cache. `pace status` skips remote update checks. Set `PACE_NO_UPDATE_CHECK=1` to disable update checks.
 
-On **Windows NSIS** and **Linux AppImage** desktop installs, releases signed with Tauri's updater key enable an explicit **"Install vX.Y.Z & Restart"** tray item and **"Install & Restart"** Inspector action that verify `latest.json` signatures inside the Rust backend before applying the update (macOS `.dmg`, `.deb`, `.rpm`, Windows `.msi`, and Homebrew Cask remain owned by their installer/package manager). Releases built without `PACE_UPDATER_PUBKEY` / `TAURI_SIGNING_PRIVATE_KEY` default cleanly to neutral update links.
+On Windows NSIS and Linux AppImage installs, releases signed with a Tauri updater key enable **Install vX.Y.Z & Restart** in the tray menu and **Settings**. The Rust backend verifies `latest.json` signatures before applying the update. Releases built without `PACE_UPDATER_PUBKEY` and `TAURI_SIGNING_PRIVATE_KEY` show neutral update links instead.
 
-To enable signed in-app desktop updates on future GitHub releases:
+To enable signed in-app desktop updates on future GitHub releases, generate a signing key and store it in repository settings.
 
 ```sh
 cargo tauri signer generate -w ~/.tauri/pace-updater.key
-# Store ~/.tauri/pace-updater.key as GitHub Actions secret TAURI_SIGNING_PRIVATE_KEY
-# (and TAURI_SIGNING_PRIVATE_KEY_PASSWORD if passphrase-protected), and store the
-# printed public key string as GitHub Actions repository variable PACE_UPDATER_PUBKEY.
+# Store ~/.tauri/pace-updater.key as secret TAURI_SIGNING_PRIVATE_KEY
+# (and TAURI_SIGNING_PRIVATE_KEY_PASSWORD if passphrase-protected), and store
+# the printed public key string as variable PACE_UPDATER_PUBKEY.
 ```
 
-## Why `pace`
+## Design and progressive disclosure
 
-- **At-a-glance pacing:** Uses Stephen Few bullet graphs to mark elapsed window time with a vertical pace tick (`│`), showing immediately whether current burn stays on pace or will exhaust before reset (`out in ~46m`). Missing reset timestamps report `PaceStatus::Unknown` rather than guessing.
-- **Calm visual hierarchy:** Layer 0 surfaces only the highest-pressure bottleneck (`pace status`); Layer 1 caps each provider at 4 chunks (`plan`, `bullet bar`, `% + reset`, `verdict`); Layer 2 holds sparklines and project/model attribution (`Tab` or `i` in TUI, click row in GUI).
-- **Exception-only color:** Healthy providers render monochrome. Amber (`!`) and crimson (`×`) appear only for `BurningHot`, `Exhausted`, and `Degraded` states.
+- **Rectilinear quota bars.** Each window renders consumed quota against an elapsed-time band and a vertical pace tick (`│`). When reset timing is unavailable and usage is under 100%, `pace` reports `PaceStatus::Unknown` instead of guessing. At 100% usage, `pace` reports `PaceStatus::Exhausted` even without reset timing.
+- **Three layers of detail.** Layer 0 shows the single limiting allowance (`pace status`, tray, Waybar, tmux, Starship). Layer 1 fits connected providers in a continuous `376px` list (`plan`, `quota bar`, `% + reset`, `verdict`). Layer 2 opens the inline trace drawer (`Tab` or `i` in TUI, `[w]` to jump to the active warning, click a row or the header warning in GUI) and **Settings**.
+- **Typography and color.** Quota and reset readings use self-hosted Paper Mono (`apps/gui/public/fonts/paper.woff2`, licensed under `OFL.txt`) with reserved right-aligned columns. Names, filters, and verdicts use native sans. Healthy bars stay monochrome. Amber (`▲`) and crimson (`×`) mark only `BurningHot`, `Exhausted`, and `Degraded` states.
 
-## Tier-1 providers & privacy
+## Provider capabilities and privacy
 
-`pace` minimizes credential exposure and enforces a source-level secret-file ban in `xtask` (never reading `auth.json`, `.env`, or browser cookie databases, and never passing tokens in CLI arguments, logs, or persisted caches):
+`pace` limits credential access and enforces a source-level secret-file ban in `xtask`. It never reads `auth.json`, `.env`, or browser cookie databases, and it never writes tokens to CLI arguments, logs, or persisted caches.
 
-1. **Claude Pro (`claude-pro`):** Prefers fresh local `rate_limits` captured by the optional `pace hook claude-statusline` (`~/.cache/pace/claude-statusline.json` or `~/.cache/rex-quota/claude-statusline.json`), and otherwise reuses Claude Code's existing local OAuth access token (`~/.claude/.credentials.json` or macOS Keychain `Claude Code-credentials`) strictly read-only to query `GET https://api.anthropic.com/api/oauth/usage` via stdin-piped `curl --disable --config -` (cached non-secret for 5 minutes), enriched with mtime-filtered, `message.id`-deduplicated attribution from `~/.claude/projects`.
-2. **Google Ultra (`google-ultra`):** Queries `agy usage --json` (reporting `Gemini` and `3P` pools), falling back to `~/.gemini/usage_cache.json` or `usage.json`.
-3. **ChatGPT Plus (`chatgpt-plus`):** Queries `codex app-server` (`account/rateLimits/read`), falling back to recent `~/.codex/sessions/**/rollout-*.jsonl` files for `token_count.rate_limits` (`5h` and `7d`) and model attribution.
-4. **OpenCode Go (`opencode-go`):** Combines `opencode stats --days 7 --json --models --cost` attribution with `~/.cache/opencode/allowance.json`, `usage.json`, or an optional isolated in-app web sign-in.
-5. **Grok Ultra (`grok-ultra`):** Queries `grok usage --json` when signed in, falling back to `usage.json` or an optional isolated in-app web sign-in.
+| Provider | Primary source | Reset timing | Local attribution | Web sign-in | Known limits |
+| --- | --- | --- | --- | --- | --- |
+| Claude Pro (`claude-pro`) | Fresh local status-line cache (`~/.cache/pace/claude-statusline.json`), otherwise read-only OAuth usage query using Claude Code's existing local token via stdin-piped `curl --disable --config -` | `5h` and `7d` when returned | `~/.claude/projects` (mtime-filtered, `message.id` deduplicated) | Optional isolated sign-in | OAuth endpoint rate limits apply; cached non-secret for 5 minutes |
+| Google Ultra (`google-ultra`) | `agy usage --json`, fallback `~/.gemini/usage_cache.json` or `usage.json` | `5h` and `7d` when returned (`Gemini` and `3P` pools) | None in CLI output | Optional isolated sign-in | `3P` pools can report `resets_in_secs: null` (`PaceStatus::Unknown`) |
+| ChatGPT Plus (`chatgpt-plus`) | `codex app-server` (`account/rateLimits/read`), fallback `~/.codex/sessions/**/rollout-*.jsonl` | `5h` and `7d` when returned | Rollout model attribution | Optional isolated sign-in | Slow app-server calls fall back to recent rollout logs |
+| OpenCode Go (`opencode-go`) | `opencode stats --days 7 --json --models --cost` with `~/.cache/opencode/allowance.json` or `usage.json` | Only when supplied by local file or web telemetry | Yes (7-day stats) | Optional isolated sign-in | Upstream CLI quota endpoint tracked in Issue `#2` |
+| Grok Ultra (`grok-ultra`) | `grok usage --json`, fallback `usage.json` | Only when returned | None in CLI output | Optional isolated sign-in | CLI timeouts can delay `--fresh` probes |
+
+## Roadmap
+
+Planned work and pending scope decisions live in [ROADMAP.md](ROADMAP.md).
 
 ## Development
 
-Enable the repository hooks once after cloning:
+Enable the repository Git hooks once after cloning.
 
 ```sh
 git config core.hooksPath .githooks
 ```
 
-Run the full verification suite:
+Run the verification suite.
 
 ```sh
-cargo xtask check                 # fmt, arch/DAG, secret ban, ts-rs sync, clippy, tests, Z3 proofs (5 theorems), 23 eval probes, SolidJS checks
-pnpm --dir apps/gui e2e           # Playwright E2E tests
+cargo xtask check
+pnpm --dir apps/gui e2e
 pnpm --dir apps/gui audit --audit-level=high
 ```

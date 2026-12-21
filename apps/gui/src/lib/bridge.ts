@@ -40,12 +40,18 @@ export const PREVIEW_SNAPSHOT: DashboardSnapshot = {
       overrun_ratio: 1.8,
       projected_exhaustion_secs: 2_800,
     },
+    plan_label: "Claude Pro",
+    account_label: "Personal",
+    source_health: "live_local",
+    observed_at_unix_secs: 1_764_999_900,
+    observation_id: "obs-claude5h0001",
   },
   providers: [
     {
       id: "claude_pro",
       display_name: "Claude Pro",
       short_code: "Claude",
+      account_label: "Personal",
       source_health: "live_local",
       detected_path: "~/.claude",
       state: {
@@ -96,6 +102,7 @@ export const PREVIEW_SNAPSHOT: DashboardSnapshot = {
       id: "google_ultra",
       display_name: "Google Ultra",
       short_code: "Gemini",
+      account_label: null,
       source_health: "live_local",
       detected_path: "~/.gemini",
       state: {
@@ -130,6 +137,7 @@ export const PREVIEW_SNAPSHOT: DashboardSnapshot = {
       id: "chat_gpt_plus",
       display_name: "ChatGPT Plus",
       short_code: "Codex",
+      account_label: null,
       source_health: "live_local",
       detected_path: "~/.codex",
       state: {
@@ -164,6 +172,7 @@ export const PREVIEW_SNAPSHOT: DashboardSnapshot = {
       id: "open_code_go",
       display_name: "OpenCode Go",
       short_code: "OpenCode",
+      account_label: null,
       source_health: "live_local",
       detected_path: "~/.config/opencode",
       state: {
@@ -194,6 +203,7 @@ export const PREVIEW_SNAPSHOT: DashboardSnapshot = {
       id: "grok_ultra",
       display_name: "Grok Ultra",
       short_code: "Grok",
+      account_label: null,
       source_health: "detected_no_api",
       detected_path: "~/.grok",
       state: {
@@ -527,6 +537,32 @@ export async function subscribeProbeState(
   }
   return listen<ProbeStateSnapshot>("pace://probe-state", (event) => {
     onProbing(event.payload);
+  });
+}
+
+export interface FocusWarningTarget {
+  provider_id: ProviderId;
+  account_label: string | null;
+  window_kind: import("../generated").WindowKind;
+  pool_label: string | null;
+  observation_id: string | null;
+  used_percent: number;
+  used_ppm: number | null;
+  window_secs?: number | null;
+  observed_at_unix_secs: number | null;
+  resets_at_unix_secs: number | null;
+  resets_in_secs: number | null;
+  pace_kind: import("../generated").PaceStatus["kind"];
+}
+
+export async function subscribeFocusWarning(
+  onFocus: (target: FocusWarningTarget) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  return listen<FocusWarningTarget>("pace://focus-warning", (event) => {
+    onFocus(event.payload);
   });
 }
 

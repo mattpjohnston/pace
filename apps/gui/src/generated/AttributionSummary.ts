@@ -5,15 +5,15 @@ import type { Ratio } from "./Ratio";
 /**
  * Layer 2 attribution summary pinpointing which repo and model consumed the most quota.
  */
-export type AttributionSummary = { 
+export type AttributionSummary = {
 /**
  * Most active local repository or workspace name.
  */
-top_project: NonEmptyLabel, 
+top_project: NonEmptyLabel,
 /**
  * Primary model driving token consumption.
  */
-top_model: NonEmptyLabel, 
+top_model: NonEmptyLabel,
 /**
  * Prompt cache hit ratio when observable locally.
  */

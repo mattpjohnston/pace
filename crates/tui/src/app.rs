@@ -1,4 +1,4 @@
-use crate::ui::{TuiState, render_dashboard};
+use crate::ui::{TuiState, render_dashboard_at};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use pace_core::DashboardSnapshot;
 use ratatui::DefaultTerminal;
@@ -104,6 +104,7 @@ where
 
     loop {
         while let Ok((completed_id, updated)) = snap_rx.try_recv() {
+            state.sync_selection(&updated.providers);
             snapshot = updated;
             state.refreshing = tracker.complete_request(completed_id);
             dirty = true;
@@ -118,7 +119,10 @@ where
         }
 
         if dirty {
-            terminal.draw(|frame| render_dashboard(frame, &snapshot, &mut state))?;
+            let now_unix = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(snapshot.captured_at_unix_secs, |d| d.as_secs());
+            terminal.draw(|frame| render_dashboard_at(frame, &snapshot, &mut state, now_unix))?;
             dirty = false;
         }
 
@@ -136,6 +140,11 @@ where
                             state.toggle_mode();
                             dirty = true;
                         }
+                        KeyCode::Char('w') => {
+                            if state.focus_warning(&snapshot) {
+                                dirty = true;
+                            }
+                        }
                         KeyCode::Char('r') => {
                             let req_id = tracker.begin_request();
                             state.refreshing = true;
@@ -144,11 +153,11 @@ where
                             dirty = true;
                         }
                         KeyCode::Up | KeyCode::Char('k') => {
-                            state.select_prev(snapshot.providers.len());
+                            state.move_prev(&snapshot.providers);
                             dirty = true;
                         }
                         KeyCode::Down | KeyCode::Char('j') => {
-                            state.select_next(snapshot.providers.len());
+                            state.move_next(&snapshot.providers);
                             dirty = true;
                         }
                         _ => {}

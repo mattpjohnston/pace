@@ -1,7 +1,7 @@
 use jiff::Timestamp;
 use pace_core::{
     AttributionSummary, Clock, FileSystem, FsError, NonEmptyLabel, ProviderId, ProviderSnapshot,
-    ProviderState, Ratio, SourceHealth, UsdAmount, WindowDuration, WindowKind,
+    ProviderState, QuotaWindow, Ratio, SourceHealth, UsdAmount, WindowDuration, WindowKind,
     pacing::make_quota_window,
 };
 use serde::Deserialize;
@@ -35,6 +35,9 @@ pub struct UsageCacheFile {
 pub struct CachedProviderEntry {
     /// Subscription label (e.g. `"Claude Pro"`, `"Google AI Ultra"`).
     pub plan_label: String,
+    /// Optional non-secret account or workspace scope label (e.g. `"Personal"`, `"Work"`).
+    #[serde(default)]
+    pub account_label: Option<String>,
     /// Active quota windows for this provider.
     pub windows: Vec<CachedWindow>,
     /// Optional 0..=100 recent activity samples for Layer 2 sparklines.
@@ -123,6 +126,63 @@ pub fn resolve_used_and_elapsed(
         return (Ratio::ZERO, None);
     }
     (raw_used, elapsed_from_reset(ts, duration, now_secs))
+}
+
+pub(crate) struct ResolvedWindowAnchor {
+    pub(crate) used: Ratio,
+    pub(crate) elapsed: Option<Ratio>,
+    pub(crate) anchored_reset: Option<u64>,
+    pub(crate) expired: bool,
+}
+
+/// Resolves effective `(used, elapsed, anchored_reset, expired)` from an explicit reset timestamp,
+/// or derives a fixed reset anchor from `observed_at + remaining_secs(explicit_elapsed)` so
+/// elapsed-only observations advance with wall time and preserve their observation identity across
+/// refreshes.
+#[must_use]
+pub(crate) fn resolve_window_with_anchor(
+    raw_used: Ratio,
+    reset_ts: Option<u64>,
+    explicit_elapsed: Option<Ratio>,
+    duration: WindowDuration,
+    observed_at: Option<u64>,
+    now_secs: u64,
+) -> ResolvedWindowAnchor {
+    let derived_reset = if reset_ts.is_none() {
+        explicit_elapsed
+            .zip(observed_at)
+            .map(|(e, obs)| obs.saturating_add(pace_core::pacing::remaining_secs(e, duration)))
+    } else {
+        None
+    };
+    let effective_reset = reset_ts.or(derived_reset);
+    if derived_reset.is_some()
+        && let Some(ts) = effective_reset
+        && ts == now_secs.saturating_add(duration.as_secs())
+        && explicit_elapsed.is_some_and(|e| e.to_ppm() == 0)
+    {
+        return ResolvedWindowAnchor {
+            used: raw_used,
+            elapsed: Some(Ratio::ZERO),
+            anchored_reset: Some(ts),
+            expired: false,
+        };
+    }
+    let expired = effective_reset.is_some_and(|ts| ts <= now_secs);
+    let (effective_used, elapsed) = resolve_used_and_elapsed(
+        raw_used,
+        effective_reset,
+        explicit_elapsed,
+        duration,
+        now_secs,
+    );
+    let anchored_reset = effective_reset.filter(|&ra| elapsed.is_some() && ra > now_secs);
+    ResolvedWindowAnchor {
+        used: effective_used,
+        elapsed,
+        anchored_reset,
+        expired,
+    }
 }
 
 /// Computes elapsed fraction in `(0.0..=1.0)` from a future `resets_at_unix` timestamp, or `None` if expired or skewed beyond `duration`.
@@ -225,7 +285,6 @@ pub fn resolve_cache_fallback(
     cache: &CacheLoad,
     detected_path: Option<&str>,
     clock: &dyn Clock,
-    attribution_override: Option<AttributionSummary>,
 ) -> Option<ProviderSnapshot> {
     match cache {
         CacheLoad::Loaded(file) => find_cached_entry(file, id).map(|entry| {
@@ -235,12 +294,54 @@ pub fn resolve_cache_fallback(
                 file.file_mtime_unix,
                 detected_path.map(str::to_owned),
                 clock,
-                attribution_override,
             )
         }),
         CacheLoad::Corrupt(err) => Some(make_degraded(id, detected_path.map(str::to_owned), err)),
         CacheLoad::Missing => None,
     }
+}
+
+fn build_cached_window(
+    cw: &CachedWindow,
+    observed_at: Option<u64>,
+    now: u64,
+) -> Result<QuotaWindow, &'static str> {
+    let used =
+        Ratio::clamped(cw.used_ratio).map_err(|_| "Invalid used_ratio in pace usage cache")?;
+    let duration = match cw.window_secs {
+        Some(secs) => WindowDuration::new(secs).map_err(|_| "Zero window_secs in cache")?,
+        None => default_duration_for_kind(cw.kind),
+    };
+    let cost_usd = match cw.cost_usd {
+        Some(v) => Some(UsdAmount::new(v).map_err(|_| "Invalid cost_usd in cache")?),
+        None => None,
+    };
+    let budget_usd = match cw.budget_usd {
+        Some(v) => Some(UsdAmount::new(v).map_err(|_| "Invalid budget_usd in cache")?),
+        None => None,
+    };
+    let pool_label = cw
+        .pool_label
+        .as_deref()
+        .and_then(|s| NonEmptyLabel::new(s).ok());
+    let reset_ts = cw
+        .resets_at_unix
+        .or_else(|| cw.resets_at_iso.as_deref().and_then(parse_rfc3339_unix));
+    let explicit_elapsed = cw.elapsed_ratio.and_then(|r| Ratio::clamped(r).ok());
+    let resolved =
+        resolve_window_with_anchor(used, reset_ts, explicit_elapsed, duration, observed_at, now);
+    let effective_cost = if resolved.expired { None } else { cost_usd };
+    Ok(make_quota_window(
+        cw.kind,
+        pool_label,
+        resolved.used,
+        resolved.elapsed,
+        duration,
+        observed_at,
+        effective_cost,
+        budget_usd,
+    )
+    .with_resets_at(resolved.anchored_reset))
 }
 
 /// Converts a [`CachedProviderEntry`] into a validated [`ProviderSnapshot`].
@@ -251,7 +352,6 @@ pub fn snapshot_from_cache(
     file_mtime_unix: Option<u64>,
     detected_path: Option<String>,
     clock: &dyn Clock,
-    attribution_override: Option<AttributionSummary>,
 ) -> ProviderSnapshot {
     if entry.windows.is_empty() {
         return make_degraded(id, detected_path, "Cached provider entry has zero windows");
@@ -269,63 +369,29 @@ pub fn snapshot_from_cache(
     let mut windows = Vec::with_capacity(entry.windows.len());
 
     for cw in &entry.windows {
-        let Ok(used) = Ratio::clamped(cw.used_ratio) else {
-            return make_degraded(id, detected_path, "Invalid used_ratio in pace usage cache");
-        };
-        let duration = match cw.window_secs {
-            Some(secs) => match WindowDuration::new(secs) {
-                Ok(d) => d,
-                Err(_) => return make_degraded(id, detected_path, "Zero window_secs in cache"),
-            },
-            None => default_duration_for_kind(cw.kind),
-        };
-
-        let cost_usd = match cw.cost_usd {
-            Some(v) => match UsdAmount::new(v) {
-                Ok(amt) => Some(amt),
-                Err(_) => return make_degraded(id, detected_path, "Invalid cost_usd in cache"),
-            },
-            None => None,
-        };
-        let budget_usd = match cw.budget_usd {
-            Some(v) => match UsdAmount::new(v) {
-                Ok(amt) => Some(amt),
-                Err(_) => return make_degraded(id, detected_path, "Invalid budget_usd in cache"),
-            },
-            None => None,
-        };
-
-        let pool_label = cw
-            .pool_label
-            .as_deref()
-            .and_then(|s| NonEmptyLabel::new(s).ok());
-
-        let (effective_used, elapsed) = resolve_window_state(cw, used, duration, now);
-        windows.push(make_quota_window(
-            cw.kind,
-            pool_label,
-            effective_used,
-            elapsed,
-            duration,
-            observed_at,
-            cost_usd,
-            budget_usd,
-        ));
+        match build_cached_window(cw, observed_at, now) {
+            Ok(win) => windows.push(win),
+            Err(reason) => return make_degraded(id, detected_path, reason),
+        }
     }
 
     let plan_label =
         NonEmptyLabel::new(&entry.plan_label).unwrap_or_else(|_| static_label(id.display_name()));
 
-    let top_attribution = attribution_override.or_else(|| {
-        entry.top_attribution.as_ref().and_then(|attr| {
-            let project = NonEmptyLabel::new(&attr.top_project).ok()?;
-            let model = NonEmptyLabel::new(&attr.top_model).ok()?;
-            let cache_hit_ratio = attr.cache_hit_ratio.and_then(|r| Ratio::clamped(r).ok());
-            Some(AttributionSummary {
-                top_project: project,
-                top_model: model,
-                cache_hit_ratio,
-            })
+    let account_label = entry
+        .account_label
+        .as_deref()
+        .and_then(crate::web_telemetry::sanitize_account_label);
+
+    // Derive attribution strictly from the cache entry so unverified local session data never leaks in.
+    let top_attribution = entry.top_attribution.as_ref().and_then(|attr| {
+        let project = NonEmptyLabel::new(&attr.top_project).ok()?;
+        let model = NonEmptyLabel::new(&attr.top_model).ok()?;
+        let cache_hit_ratio = attr.cache_hit_ratio.and_then(|r| Ratio::clamped(r).ok());
+        Some(AttributionSummary {
+            top_project: project,
+            top_model: model,
+            cache_hit_ratio,
         })
     });
 
@@ -335,6 +401,7 @@ pub fn snapshot_from_cache(
         id,
         display_name: static_label(id.display_name()),
         short_code: static_label(id.short_code()),
+        account_label,
         source_health: SourceHealth::SnapshotCache,
         detected_path,
         state: ProviderState::Active {
@@ -344,19 +411,6 @@ pub fn snapshot_from_cache(
             top_attribution,
         },
     }
-}
-
-fn resolve_window_state(
-    cw: &CachedWindow,
-    used: Ratio,
-    duration: WindowDuration,
-    now_secs: u64,
-) -> (Ratio, Option<Ratio>) {
-    let reset_ts = cw
-        .resets_at_unix
-        .or_else(|| cw.resets_at_iso.as_deref().and_then(parse_rfc3339_unix));
-    let explicit_elapsed = cw.elapsed_ratio.and_then(|r| Ratio::clamped(r).ok());
-    resolve_used_and_elapsed(used, reset_ts, explicit_elapsed, duration, now_secs)
 }
 
 /// Builds a standardized `Unconfigured` snapshot.
@@ -371,6 +425,7 @@ pub fn make_unconfigured(
         id,
         display_name: static_label(id.display_name()),
         short_code: static_label(id.short_code()),
+        account_label: None,
         source_health,
         detected_path,
         state: ProviderState::Unconfigured {
@@ -390,6 +445,7 @@ pub fn make_degraded(
         id,
         display_name: static_label(id.display_name()),
         short_code: static_label(id.short_code()),
+        account_label: None,
         source_health: SourceHealth::ParseError,
         detected_path,
         state: ProviderState::Degraded {
@@ -402,4 +458,250 @@ pub fn make_degraded(
 #[must_use]
 pub fn static_label(text: &'static str) -> NonEmptyLabel {
     NonEmptyLabel::new(text).unwrap_or_else(|_| NonEmptyLabel::fallback())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pace_core::{VirtualClock, build_dashboard};
+
+    #[test]
+    fn snapshot_from_cache_preserves_resets_at_iso_observation_id_across_refresh()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_765_000_000;
+        let reset_at = 1_766_296_000;
+        let entry = CachedProviderEntry {
+            plan_label: "OpenCode Go".to_owned(),
+            account_label: Some("Personal".to_owned()),
+            observed_at_unix: Some(now),
+            windows: vec![CachedWindow {
+                kind: WindowKind::Monthly,
+                pool_label: None,
+                used_ratio: 0.65,
+                elapsed_ratio: None,
+                resets_at_unix: None,
+                resets_at_iso: Some("2025-12-21T05:46:40Z".to_owned()),
+                window_secs: Some(WindowDuration::MONTHLY_30D.as_secs()),
+                cost_usd: None,
+                budget_usd: None,
+            }],
+            sparkline: Vec::new(),
+            top_attribution: None,
+        };
+
+        let s1 = build_dashboard(
+            now,
+            vec![snapshot_from_cache(
+                ProviderId::OpenCodeGo,
+                &entry,
+                None,
+                None,
+                &VirtualClock::new(now),
+            )],
+        );
+        let s2 = build_dashboard(
+            now + 4,
+            vec![snapshot_from_cache(
+                ProviderId::OpenCodeGo,
+                &entry,
+                None,
+                None,
+                &VirtualClock::new(now + 4),
+            )],
+        );
+        let b1 = s1.bottleneck.as_ref().ok_or("missing b1")?;
+        let b2 = s2.bottleneck.as_ref().ok_or("missing b2")?;
+        assert_eq!(b1.resets_at_unix_secs, Some(reset_at));
+        assert_eq!(b2.resets_at_unix_secs, Some(reset_at));
+        assert_eq!(b1.observation_id, b2.observation_id);
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_from_cache_uses_only_cached_attribution() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let now = 1_765_000_000;
+        let work_entry_empty = CachedProviderEntry {
+            plan_label: "Claude Team".to_owned(),
+            account_label: Some("Work".to_owned()),
+            observed_at_unix: Some(now),
+            windows: vec![CachedWindow {
+                kind: WindowKind::Rolling5h,
+                pool_label: None,
+                used_ratio: 0.45,
+                elapsed_ratio: Some(0.5),
+                resets_at_unix: None,
+                resets_at_iso: None,
+                window_secs: None,
+                cost_usd: None,
+                budget_usd: None,
+            }],
+            sparkline: Vec::new(),
+            top_attribution: None,
+        };
+        let snap_empty = snapshot_from_cache(
+            ProviderId::ClaudePro,
+            &work_entry_empty,
+            None,
+            None,
+            &VirtualClock::new(now),
+        );
+        let ProviderState::Active {
+            top_attribution: empty_attr,
+            ..
+        } = snap_empty.state
+        else {
+            return Err("expected Active snapshot".into());
+        };
+        assert!(empty_attr.is_none());
+
+        let work_entry_with_attr = CachedProviderEntry {
+            top_attribution: Some(CachedAttribution {
+                top_project: "work-repo".to_owned(),
+                top_model: "claude-opus-4-6".to_owned(),
+                cache_hit_ratio: Some(0.5),
+            }),
+            ..work_entry_empty
+        };
+        let snap_preserved = snapshot_from_cache(
+            ProviderId::ClaudePro,
+            &work_entry_with_attr,
+            None,
+            None,
+            &VirtualClock::new(now),
+        );
+        let ProviderState::Active {
+            top_attribution: preserved_attr,
+            ..
+        } = snap_preserved.state
+        else {
+            return Err("expected Active snapshot".into());
+        };
+        assert_eq!(
+            preserved_attr.as_ref().map(|a| a.top_project.as_str()),
+            Some("work-repo")
+        );
+
+        let oversized_entry = CachedProviderEntry {
+            account_label: Some("w".repeat(70)),
+            ..work_entry_with_attr
+        };
+        let snap_oversized = snapshot_from_cache(
+            ProviderId::ClaudePro,
+            &oversized_entry,
+            None,
+            None,
+            &VirtualClock::new(now),
+        );
+        assert!(snap_oversized.account_label.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_from_cache_clears_expired_spend() -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_765_000_000;
+        let obs_ts = now - 86_400;
+        let entry = CachedProviderEntry {
+            plan_label: "OpenCode Go".to_owned(),
+            account_label: None,
+            observed_at_unix: Some(obs_ts),
+            windows: vec![CachedWindow {
+                kind: WindowKind::Monthly,
+                pool_label: None,
+                used_ratio: 0.90,
+                elapsed_ratio: Some(0.99),
+                resets_at_unix: None,
+                resets_at_iso: None,
+                window_secs: Some(WindowDuration::MONTHLY_30D.as_secs()),
+                cost_usd: Some(9.0),
+                budget_usd: Some(10.0),
+            }],
+            sparkline: Vec::new(),
+            top_attribution: None,
+        };
+        let snap = snapshot_from_cache(
+            ProviderId::OpenCodeGo,
+            &entry,
+            None,
+            None,
+            &VirtualClock::new(now),
+        );
+        let ProviderState::Active { windows, .. } = snap.state else {
+            return Err("expected Active snapshot".into());
+        };
+        assert_eq!(windows[0].used, Ratio::ZERO);
+        assert!(windows[0].elapsed.is_none());
+        assert!(windows[0].cost_usd.is_none());
+        assert!(windows[0].budget_usd.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_from_cache_elapsed_only_anchors_reset_and_advances_across_refresh()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let obs_ts = 1_765_000_000;
+        let expected_reset = obs_ts + 9_000;
+        let entry = CachedProviderEntry {
+            plan_label: "Claude Pro".to_owned(),
+            account_label: Some("Personal".to_owned()),
+            observed_at_unix: Some(obs_ts),
+            windows: vec![CachedWindow {
+                kind: WindowKind::Rolling5h,
+                pool_label: None,
+                used_ratio: 0.72,
+                elapsed_ratio: Some(0.5),
+                resets_at_unix: None,
+                resets_at_iso: None,
+                window_secs: None,
+                cost_usd: None,
+                budget_usd: None,
+            }],
+            sparkline: Vec::new(),
+            top_attribution: None,
+        };
+
+        let s1 = build_dashboard(
+            obs_ts,
+            vec![snapshot_from_cache(
+                ProviderId::ClaudePro,
+                &entry,
+                None,
+                None,
+                &VirtualClock::new(obs_ts),
+            )],
+        );
+        let s2 = build_dashboard(
+            obs_ts + 60,
+            vec![snapshot_from_cache(
+                ProviderId::ClaudePro,
+                &entry,
+                None,
+                None,
+                &VirtualClock::new(obs_ts + 60),
+            )],
+        );
+        let s3 = build_dashboard(
+            obs_ts + 90,
+            vec![snapshot_from_cache(
+                ProviderId::ClaudePro,
+                &entry,
+                None,
+                None,
+                &VirtualClock::new(obs_ts + 90),
+            )],
+        );
+        let b1 = s1.bottleneck.as_ref().ok_or("missing b1")?;
+        let b2 = s2.bottleneck.as_ref().ok_or("missing b2")?;
+        let b3 = s3.bottleneck.as_ref().ok_or("missing b3")?;
+        assert_eq!(b1.resets_at_unix_secs, Some(expected_reset));
+        assert_eq!(b2.resets_at_unix_secs, Some(expected_reset));
+        assert_eq!(b3.resets_at_unix_secs, Some(expected_reset));
+        assert_eq!(b1.observation_id, b2.observation_id);
+        assert_eq!(b1.observation_id, b3.observation_id);
+        assert_eq!(b1.resets_in_secs, Some(9_000));
+        // Ratio::from_parts(9_060, 18_000) truncates to 503_333 ppm, yielding 8_941s remaining.
+        assert_eq!(b2.resets_in_secs, Some(8_941));
+        assert_eq!(b3.resets_in_secs, Some(8_910));
+        Ok(())
+    }
 }

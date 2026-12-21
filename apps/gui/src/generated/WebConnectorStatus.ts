@@ -5,23 +5,23 @@ import type { WebConnectorState } from "./WebConnectorState";
 /**
  * Status summary for one web-session provider connector surfaced in setup & onboarding.
  */
-export type WebConnectorStatus = { 
+export type WebConnectorStatus = {
 /**
  * Target Tier-1 provider identifier.
  */
-provider: ProviderId, 
+provider: ProviderId,
 /**
  * Human-readable provider label (e.g. `"Claude Pro"`).
  */
-display_name: string, 
+display_name: string,
 /**
  * Target site origin shown in settings (e.g. `"claude.ai"`).
  */
-site_label: string, 
+site_label: string,
 /**
  * Whether a hidden background sync is currently in flight.
  */
-syncing: boolean, 
+syncing: boolean,
 /**
  * Current connector state.
  */

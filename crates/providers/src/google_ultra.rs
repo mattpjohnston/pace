@@ -1,6 +1,7 @@
 use crate::cache::{
     CacheLoad, is_telemetry_stale_or_future, join_path, make_degraded, make_unconfigured,
-    parse_rfc3339_unix, resolve_cache_fallback, resolve_used_and_elapsed, static_label,
+    parse_rfc3339_unix, resolve_cache_fallback, resolve_used_and_elapsed,
+    resolve_window_with_anchor, static_label,
 };
 use pace_core::{
     AttributionSummary, Clock, CommandError, CommandRunner, FileSystem, FsError, NonEmptyLabel,
@@ -119,16 +120,19 @@ fn parse_agy_usage_json(
             let (used, elapsed) =
                 resolve_used_and_elapsed(raw_used, reset_ts, None, duration, now_secs);
 
-            group_windows.push(make_quota_window(
-                kind,
-                pool.clone(),
-                used,
-                elapsed,
-                duration,
-                Some(now_secs),
-                None,
-                None,
-            ));
+            group_windows.push(
+                make_quota_window(
+                    kind,
+                    pool.clone(),
+                    used,
+                    elapsed,
+                    duration,
+                    Some(now_secs),
+                    None,
+                    None,
+                )
+                .with_resets_at(reset_ts.filter(|&ts| elapsed.is_some() && ts > now_secs)),
+            );
         }
         group_windows.sort_by_key(|w| w.window_secs.as_secs());
         windows.extend(group_windows);
@@ -142,6 +146,7 @@ fn parse_agy_usage_json(
         id: ProviderId::GoogleUltra,
         display_name: static_label(ProviderId::GoogleUltra.display_name()),
         short_code: static_label(ProviderId::GoogleUltra.short_code()),
+        account_label: None,
         source_health: SourceHealth::LiveLocal,
         detected_path,
         state: ProviderState::Active {
@@ -185,18 +190,27 @@ fn build_gemini_cache_snapshot(
             let raw_used = Ratio::clamped(pct / 100.0).unwrap_or(Ratio::ZERO);
             let explicit_elapsed = elapsed_opt.and_then(|r| Ratio::clamped(r).ok());
             let reset_ts = reset_iso.and_then(parse_rfc3339_unix);
-            let (used, elapsed) =
-                resolve_used_and_elapsed(raw_used, reset_ts, explicit_elapsed, dur, now_secs);
-            windows.push(make_quota_window(
-                kind,
-                Some(static_label("Gemini")),
-                used,
-                elapsed,
+            let resolved = resolve_window_with_anchor(
+                raw_used,
+                reset_ts,
+                explicit_elapsed,
                 dur,
                 observed_at,
-                None,
-                None,
-            ));
+                now_secs,
+            );
+            windows.push(
+                make_quota_window(
+                    kind,
+                    Some(static_label("Gemini")),
+                    resolved.used,
+                    resolved.elapsed,
+                    dur,
+                    observed_at,
+                    None,
+                    None,
+                )
+                .with_resets_at(resolved.anchored_reset),
+            );
         }
     };
 
@@ -236,6 +250,7 @@ fn build_gemini_cache_snapshot(
         id: ProviderId::GoogleUltra,
         display_name: static_label(ProviderId::GoogleUltra.display_name()),
         short_code: static_label(ProviderId::GoogleUltra.short_code()),
+        account_label: None,
         source_health: SourceHealth::SnapshotCache,
         detected_path,
         state: ProviderState::Active {
@@ -338,7 +353,6 @@ pub fn probe_with_cache(
         cache,
         detected_path.as_deref(),
         clock,
-        None,
     ) {
         return cached;
     }

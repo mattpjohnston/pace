@@ -1,4 +1,10 @@
-import type { BottleneckSummary, DashboardSnapshot, PaceStatus, WindowKind } from "../generated";
+import type {
+  BottleneckSummary,
+  DashboardSnapshot,
+  PaceStatus,
+  SourceHealth,
+  WindowKind,
+} from "../generated";
 
 /** Mirrors `pace_core::Ratio::clamped` parts-per-million conversion (`0..=1_000_000`). */
 export function ratioToPpm(value: number): number {
@@ -44,19 +50,70 @@ export function formatDurationOpt(totalSecs: number | null): string {
   return formatDurationCompact(totalSecs);
 }
 
-export function formatWindowLabel(kind: WindowKind, poolLabel: string | null): string {
-  const base = (() => {
-    switch (kind) {
-      case "rolling_5h":
-        return "5h";
-      case "weekly_7d":
-        return "7d";
-      case "monthly":
-        return "30d";
-      case "daily_api":
-        return "Day";
-    }
-  })();
+function defaultWindowDurationSecs(kind: WindowKind): number {
+  switch (kind) {
+    case "rolling_5h":
+      return 18_000;
+    case "weekly_7d":
+      return 604_800;
+    case "monthly":
+      return 2_592_000;
+    case "daily_api":
+      return 86_400;
+  }
+}
+
+function formatWindowDurationShort(secs: number): string {
+  if (secs % 86_400 === 0) {
+    return `${secs / 86_400}d`;
+  }
+  if (secs % 3_600 === 0) {
+    return `${secs / 3_600}h`;
+  }
+  if (secs < 3_600 && secs % 60 === 0) {
+    return `${secs / 60}m`;
+  }
+  if (secs < 86_400 && secs % 60 === 0) {
+    return `${Math.floor(secs / 3_600)}h${Math.floor((secs % 3_600) / 60)}m`;
+  }
+  if (secs >= 86_400 && secs % 3_600 === 0) {
+    return `${Math.floor(secs / 86_400)}d${Math.floor((secs % 86_400) / 3_600)}h`;
+  }
+  if (secs < 60) {
+    return `${secs}s`;
+  }
+  if (secs < 3_600) {
+    return `${Math.floor(secs / 60)}m${secs % 60}s`;
+  }
+  if (secs < 86_400) {
+    return `${Math.floor(secs / 3_600)}h${Math.floor((secs % 3_600) / 60)}m`;
+  }
+  return `${Math.floor(secs / 86_400)}d${Math.floor((secs % 86_400) / 3_600)}h`;
+}
+
+export function formatWindowLabel(
+  kind: WindowKind,
+  poolLabel: string | null,
+  windowSecs?: number | null,
+): string {
+  const base =
+    windowSecs !== undefined &&
+    windowSecs !== null &&
+    windowSecs > 0 &&
+    windowSecs !== defaultWindowDurationSecs(kind)
+      ? formatWindowDurationShort(windowSecs)
+      : (() => {
+          switch (kind) {
+            case "rolling_5h":
+              return "5h";
+            case "weekly_7d":
+              return "7d";
+            case "monthly":
+              return "30d";
+            case "daily_api":
+              return "Day";
+          }
+        })();
   return poolLabel ? `${base}·${poolLabel}` : base;
 }
 
@@ -82,6 +139,30 @@ export function formatFreshness(capturedAtUnix: number, nowUnix: number): string
     return `${age}s ago`;
   }
   return `${formatDurationCompact(age)} ago`;
+}
+
+export const STALE_OBSERVATION_SECS = 300;
+
+export function formatObservedAge(
+  observedAtUnix: number | null,
+  capturedAtUnix: number,
+  nowUnix: number,
+): string {
+  const ts = observedAtUnix ?? capturedAtUnix;
+  return formatFreshness(ts, nowUnix);
+}
+
+export function isStaleObservation(
+  sourceHealth: SourceHealth,
+  observedAtUnix: number | null,
+  capturedAtUnix: number,
+  nowUnix: number,
+): boolean {
+  if (sourceHealth === "snapshot_cache") {
+    return true;
+  }
+  const ts = observedAtUnix ?? capturedAtUnix;
+  return Math.max(0, nowUnix - ts) >= STALE_OBSERVATION_SECS;
 }
 
 export type SnapshotHealthKind = "exhausted" | "warning" | "healthy" | "neutral";

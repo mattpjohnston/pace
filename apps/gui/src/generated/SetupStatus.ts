@@ -6,27 +6,27 @@ import type { WebConnectorStatus } from "./WebConnectorStatus";
 /**
  * Aggregated desktop onboarding and local setup status returned to the GUI.
  */
-export type SetupStatus = { 
+export type SetupStatus = {
 /**
  * Whether `pace` is registered to launch at login via the OS autostart mechanism.
  */
-launch_at_login: boolean, 
+launch_at_login: boolean,
 /**
  * Whether querying/toggling OS autostart succeeded in this desktop session.
  */
-launch_at_login_supported: boolean, 
+launch_at_login_supported: boolean,
 /**
  * Whether Claude Code artifacts (`~/.claude` or `claude` binary) were detected locally.
  */
-claude_detected: boolean, 
+claude_detected: boolean,
 /**
  * Status of `~/.claude/settings.json`'s `statusLine` hook.
  */
-claude_hook: ClaudeHookStatus, 
+claude_hook: ClaudeHookStatus,
 /**
  * Whether the bundled `pace` CLI is already on `PATH` or installable as a symlink.
  */
-cli_link: CliLinkStatus, 
+cli_link: CliLinkStatus,
 /**
  * Isolated in-app `WebView` connector states for supported non-CLI web accounts.
  */

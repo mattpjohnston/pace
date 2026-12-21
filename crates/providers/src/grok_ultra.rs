@@ -86,20 +86,24 @@ fn parse_grok_usage(
         id: ProviderId::GrokUltra,
         display_name: static_label(ProviderId::GrokUltra.display_name()),
         short_code: static_label(ProviderId::GrokUltra.short_code()),
+        account_label: None,
         source_health: SourceHealth::LiveLocal,
         detected_path,
         state: ProviderState::Active {
             plan_label,
-            windows: vec![make_quota_window(
-                kind,
-                None,
-                used,
-                elapsed,
-                duration,
-                Some(now_secs),
-                None,
-                None,
-            )],
+            windows: vec![
+                make_quota_window(
+                    kind,
+                    None,
+                    used,
+                    elapsed,
+                    duration,
+                    Some(now_secs),
+                    None,
+                    None,
+                )
+                .with_resets_at(resets_ts.filter(|&ts| elapsed.is_some() && ts > now_secs)),
+            ],
             sparkline: Vec::new(),
             top_attribution: None,
         },
@@ -169,7 +173,6 @@ pub fn probe_with_cache(
         cache,
         detected_path.as_deref(),
         clock,
-        None,
     ) {
         return cached;
     }

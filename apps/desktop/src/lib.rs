@@ -794,7 +794,7 @@ fn format_provider_tooltip_lines(p: &pace_core::ProviderSnapshot) -> Vec<String>
                 format!(
                     "{} {}{}: {}%{reset_part}",
                     p.short_code,
-                    w.kind.short_label(),
+                    w.kind.duration_label(Some(w.window_secs.as_secs())),
                     pool,
                     w.used.percent_rounded(),
                 )
@@ -864,7 +864,11 @@ fn format_tray_text_for_focus(
     };
     match &provider.state {
         ProviderState::Active { .. } => {
-            let title = pace_core::select_bottleneck(std::slice::from_ref(provider)).map_or_else(
+            let title = pace_core::select_bottleneck_at(
+                snapshot.captured_at_unix_secs,
+                std::slice::from_ref(provider),
+            )
+            .map_or_else(
                 || provider.short_code.to_string(),
                 |b| format_bottleneck_title(&b, 0),
             );
@@ -911,10 +915,11 @@ fn format_tray_title(
                     .iter()
                     .find(|p| p.id == pinned_id)
                     .map_or_else(String::new, |p| match &p.state {
-                        ProviderState::Active { .. } => {
-                            pace_core::select_bottleneck(std::slice::from_ref(p))
-                                .map_or_else(String::new, |b| format_percent_title(&b, 0))
-                        }
+                        ProviderState::Active { .. } => pace_core::select_bottleneck_at(
+                            snapshot.captured_at_unix_secs,
+                            std::slice::from_ref(p),
+                        )
+                        .map_or_else(String::new, |b| format_percent_title(&b, 0)),
                         ProviderState::Degraded { .. } => "!1".to_owned(),
                         ProviderState::Unconfigured { .. } => String::new(),
                     });
@@ -1043,6 +1048,13 @@ fn finish_tray_probe(
     guard: InFlightGuard<'_>,
     snapshot: &DashboardSnapshot,
 ) {
+    pace_providers::record_local_observation(snapshot);
+    let focus = app.state::<ui_prefs::UiPrefsManager>().tray_focus();
+    if focus.pinned_provider().is_some()
+        && let Some((_, warning)) = focus_warning_for_snapshot(snapshot, focus)
+    {
+        pace_providers::record_local_warning(warning);
+    }
     // Commit the live snapshot before emitting pace://snapshot so concurrent reads never see a stale seed.
     guard.publish_snapshot(snapshot.clone());
     sync_tray_widgets(app);
@@ -3012,8 +3024,92 @@ fn present_popover_on_main_thread(app: &tauri::AppHandle) {
     }
 }
 
+const FOCUS_WARNING_EVENT: &str = "pace://focus-warning";
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+struct FocusWarningPayload {
+    provider_id: ProviderId,
+    account_label: Option<String>,
+    window_kind: pace_core::WindowKind,
+    pool_label: Option<String>,
+    observation_id: Option<String>,
+    used_percent: u8,
+    used_ppm: Option<u32>,
+    window_secs: Option<u64>,
+    observed_at_unix_secs: Option<u64>,
+    resets_at_unix_secs: Option<u64>,
+    resets_in_secs: Option<u64>,
+    pace_kind: &'static str,
+}
+
+const fn pace_kind_slug(pace: &PaceStatus) -> &'static str {
+    match pace {
+        PaceStatus::OnPace { .. } => "on_pace",
+        PaceStatus::BurningHot { .. } => "burning_hot",
+        PaceStatus::Exhausted => "exhausted",
+        PaceStatus::Unknown => "unknown",
+    }
+}
+
+fn tray_bottleneck_for_focus(
+    snapshot: &DashboardSnapshot,
+    focus: ui_prefs::TrayFocus,
+) -> Option<pace_core::BottleneckSummary> {
+    let Some(pinned_id) = focus.pinned_provider() else {
+        return snapshot.bottleneck.clone();
+    };
+    let provider = snapshot.providers.iter().find(|p| p.id == pinned_id)?;
+    if !matches!(provider.state, ProviderState::Active { .. }) {
+        return None;
+    }
+    pace_core::select_bottleneck_at(
+        snapshot.captured_at_unix_secs,
+        std::slice::from_ref(provider),
+    )
+}
+
+fn focus_warning_for_snapshot(
+    snapshot: &DashboardSnapshot,
+    focus: ui_prefs::TrayFocus,
+) -> Option<(FocusWarningPayload, pace_core::ObservedWarning)> {
+    let b = tray_bottleneck_for_focus(snapshot, focus)?;
+    if !matches!(
+        b.pace,
+        PaceStatus::BurningHot { .. } | PaceStatus::Exhausted
+    ) {
+        return None;
+    }
+    let warning = pace_core::extract_observed_warning_for_bottleneck(snapshot, &b)?;
+    let payload = FocusWarningPayload {
+        provider_id: b.provider_id,
+        account_label: b.account_label.as_ref().map(|l| l.as_str().to_owned()),
+        window_kind: b.window_kind,
+        pool_label: b.pool_label.as_ref().map(|l| l.as_str().to_owned()),
+        observation_id: Some(warning.observation_id.as_str().to_owned()),
+        used_percent: b.used_percent,
+        used_ppm: b.used_ppm,
+        window_secs: b.window_secs,
+        observed_at_unix_secs: b.observed_at_unix_secs,
+        resets_at_unix_secs: b.resets_at_unix_secs,
+        resets_in_secs: b.resets_in_secs,
+        pace_kind: pace_kind_slug(&b.pace),
+    };
+    Some((payload, warning))
+}
+
+fn emit_focus_warning_if_active(app: &tauri::AppHandle) {
+    let focus = app.state::<ui_prefs::UiPrefsManager>().tray_focus();
+    if let Some(latest) = app.state::<ProbeCoordinator>().latest()
+        && let Some((payload, warning)) = focus_warning_for_snapshot(&latest, focus)
+    {
+        pace_providers::record_local_warning(warning);
+        let _ = app.emit_to("main", FOCUS_WARNING_EVENT, payload);
+    }
+}
+
 fn show_popover(app: &tauri::AppHandle) {
     app.state::<StartupOnboardingState>().cancel_auto_open();
+    emit_focus_warning_if_active(app);
     #[cfg(target_os = "macos")]
     {
         run_on_macos_main_thread(app, present_popover_on_main_thread);
@@ -3560,6 +3656,7 @@ mod tests {
                     display_name: NonEmptyLabel::fallback(),
                     short_code: NonEmptyLabel::new("Claude")
                         .unwrap_or_else(|_| NonEmptyLabel::fallback()),
+                    account_label: None,
                     source_health: SourceHealth::LiveLocal,
                     detected_path: None,
                     state: ProviderState::Active {
@@ -3574,6 +3671,7 @@ mod tests {
                     display_name: NonEmptyLabel::fallback(),
                     short_code: NonEmptyLabel::new("Grok")
                         .unwrap_or_else(|_| NonEmptyLabel::fallback()),
+                    account_label: None,
                     source_health: SourceHealth::ParseError,
                     detected_path: None,
                     state: ProviderState::Degraded {
@@ -3606,6 +3704,7 @@ mod tests {
             id: ProviderId::ClaudePro,
             display_name: NonEmptyLabel::fallback(),
             short_code: NonEmptyLabel::new("Claude").unwrap_or_else(|_| NonEmptyLabel::fallback()),
+            account_label: None,
             source_health: SourceHealth::LiveLocal,
             detected_path: None,
             state: ProviderState::Active {
@@ -3668,6 +3767,7 @@ mod tests {
                 display_name: NonEmptyLabel::fallback(),
                 short_code: NonEmptyLabel::new("Claude")
                     .unwrap_or_else(|_| NonEmptyLabel::fallback()),
+                account_label: None,
                 source_health: SourceHealth::LiveLocal,
                 detected_path: None,
                 state: ProviderState::Active {
@@ -3720,6 +3820,7 @@ mod tests {
             id: ProviderId::ClaudePro,
             display_name: NonEmptyLabel::fallback(),
             short_code: NonEmptyLabel::new("Claude").unwrap_or_else(|_| NonEmptyLabel::fallback()),
+            account_label: None,
             source_health: SourceHealth::LiveLocal,
             detected_path: None,
             state: ProviderState::Active {
@@ -3760,6 +3861,7 @@ mod tests {
             id: ProviderId::ChatGptPlus,
             display_name: NonEmptyLabel::new("ChatGPT Plus").unwrap_or_else(|_| unreachable!()),
             short_code: NonEmptyLabel::new("Codex").unwrap_or_else(|_| unreachable!()),
+            account_label: None,
             source_health: SourceHealth::LiveLocal,
             detected_path: Some("/Users/matt/.codex".to_owned()),
             state: ProviderState::Active {
@@ -3793,6 +3895,7 @@ mod tests {
             id: ProviderId::ChatGptPlus,
             display_name: NonEmptyLabel::new("ChatGPT Plus").unwrap_or_else(|_| unreachable!()),
             short_code: NonEmptyLabel::new("Codex").unwrap_or_else(|_| unreachable!()),
+            account_label: None,
             source_health: SourceHealth::LiveLocal,
             detected_path: None,
             state: ProviderState::Active {
@@ -3819,6 +3922,7 @@ mod tests {
             id: ProviderId::ChatGptPlus,
             display_name: NonEmptyLabel::new("ChatGPT Plus").unwrap_or_else(|_| unreachable!()),
             short_code: NonEmptyLabel::new("Codex").unwrap_or_else(|_| unreachable!()),
+            account_label: None,
             source_health: SourceHealth::LiveLocal,
             detected_path: None,
             state: ProviderState::Active {
@@ -3832,6 +3936,7 @@ mod tests {
             id: ProviderId::GrokUltra,
             display_name: NonEmptyLabel::new("Grok Ultra").unwrap_or_else(|_| unreachable!()),
             short_code: NonEmptyLabel::new("Grok").unwrap_or_else(|_| unreachable!()),
+            account_label: None,
             source_health: SourceHealth::ParseError,
             detected_path: None,
             state: ProviderState::Degraded {
@@ -5511,5 +5616,207 @@ mod tests {
         }
         assert!(debounce.classify_window_resize(440.0, true));
         assert!(debounce.classify_window_resize(720.0, false));
+    }
+
+    #[test]
+    fn focus_warning_payload_emits_only_for_burning_hot_or_exhausted() {
+        use super::{FocusWarningPayload, focus_warning_for_snapshot};
+        use crate::ui_prefs::TrayFocus;
+
+        let now = 1_765_000_000;
+        let make_provider = |id: ProviderId,
+                             name: &str,
+                             short: &str,
+                             pool: Option<&str>,
+                             used: f64,
+                             elapsed: Option<f64>| {
+            let win = make_quota_window(
+                WindowKind::Rolling5h,
+                pool.and_then(|p| NonEmptyLabel::new(p).ok()),
+                Ratio::new(used).unwrap_or(Ratio::ZERO),
+                elapsed.and_then(|e| Ratio::new(e).ok()),
+                WindowDuration::ROLLING_5H,
+                Some(now),
+                None,
+                None,
+            );
+            ProviderSnapshot {
+                id,
+                display_name: NonEmptyLabel::new(name)
+                    .unwrap_or_else(|_| NonEmptyLabel::fallback()),
+                short_code: NonEmptyLabel::new(short).unwrap_or_else(|_| NonEmptyLabel::fallback()),
+                account_label: NonEmptyLabel::new("Personal").ok(),
+                source_health: SourceHealth::LiveLocal,
+                detected_path: None,
+                state: ProviderState::Active {
+                    plan_label: NonEmptyLabel::new(name)
+                        .unwrap_or_else(|_| NonEmptyLabel::fallback()),
+                    windows: vec![win],
+                    sparkline: Vec::new(),
+                    top_attribution: None,
+                },
+            }
+        };
+        let make_snap = |used: f64, elapsed: Option<f64>| {
+            build_dashboard(
+                now,
+                vec![make_provider(
+                    ProviderId::GoogleUltra,
+                    "Google Ultra",
+                    "Gemini",
+                    Some("Gemini"),
+                    used,
+                    elapsed,
+                )],
+            )
+        };
+
+        let hot = make_snap(0.72, Some(0.40));
+        let expected_hot_id = hot
+            .bottleneck
+            .as_ref()
+            .and_then(|b| b.observation_id.as_ref())
+            .map(|l| l.as_str().to_owned());
+        let expected_reset_in = hot.bottleneck.as_ref().and_then(|b| b.resets_in_secs);
+        let expected_reset_at = hot.bottleneck.as_ref().and_then(|b| b.resets_at_unix_secs);
+        assert_eq!(
+            focus_warning_for_snapshot(&hot, TrayFocus::Auto).map(|(p, _)| p),
+            Some(FocusWarningPayload {
+                provider_id: ProviderId::GoogleUltra,
+                account_label: Some("Personal".to_owned()),
+                window_kind: WindowKind::Rolling5h,
+                pool_label: Some("Gemini".to_owned()),
+                observation_id: expected_hot_id,
+                used_percent: 72,
+                used_ppm: Some(720_000),
+                window_secs: Some(WindowDuration::ROLLING_5H.as_secs()),
+                observed_at_unix_secs: Some(now),
+                resets_at_unix_secs: expected_reset_at,
+                resets_in_secs: expected_reset_in,
+                pace_kind: "burning_hot",
+            })
+        );
+
+        let exhausted = make_snap(1.0, Some(0.50));
+        assert!(focus_warning_for_snapshot(&exhausted, TrayFocus::Auto).is_some());
+
+        let on_pace = make_snap(0.25, Some(0.50));
+        assert!(focus_warning_for_snapshot(&on_pace, TrayFocus::Auto).is_none());
+
+        let unknown = make_snap(0.20, None);
+        assert!(focus_warning_for_snapshot(&unknown, TrayFocus::Auto).is_none());
+
+        let empty = build_dashboard(now, Vec::new());
+        assert!(focus_warning_for_snapshot(&empty, TrayFocus::Auto).is_none());
+    }
+
+    #[test]
+    fn pinned_tray_focus_resolves_and_retains_pinned_provider()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::focus_warning_for_snapshot;
+        use crate::ui_prefs::TrayFocus;
+
+        let now = 1_765_000_000;
+        let make_provider = |id: ProviderId, name: &str, short: &str, used: f64, elapsed: f64| {
+            let win = make_quota_window(
+                WindowKind::Rolling5h,
+                None,
+                Ratio::new(used).unwrap_or(Ratio::ZERO),
+                Ratio::new(elapsed).ok(),
+                WindowDuration::ROLLING_5H,
+                Some(now),
+                None,
+                None,
+            );
+            ProviderSnapshot {
+                id,
+                display_name: NonEmptyLabel::new(name)
+                    .unwrap_or_else(|_| NonEmptyLabel::fallback()),
+                short_code: NonEmptyLabel::new(short).unwrap_or_else(|_| NonEmptyLabel::fallback()),
+                account_label: NonEmptyLabel::new("Personal").ok(),
+                source_health: SourceHealth::LiveLocal,
+                detected_path: None,
+                state: ProviderState::Active {
+                    plan_label: NonEmptyLabel::new(name)
+                        .unwrap_or_else(|_| NonEmptyLabel::fallback()),
+                    windows: vec![win],
+                    sparkline: Vec::new(),
+                    top_attribution: None,
+                },
+            }
+        };
+
+        // Pinned TrayFocus resolves and retains the pinned provider instead of global Codex bottleneck.
+        let mixed = build_dashboard(
+            now,
+            vec![
+                make_provider(ProviderId::ClaudePro, "Claude Pro", "Claude", 0.82, 0.45),
+                make_provider(ProviderId::ChatGptPlus, "ChatGPT Plus", "Codex", 1.0, 0.50),
+            ],
+        );
+        let (pinned_payload, pinned_warning) =
+            focus_warning_for_snapshot(&mixed, TrayFocus::ClaudePro)
+                .ok_or("expected pinned Claude warning")?;
+        assert_eq!(pinned_payload.provider_id, ProviderId::ClaudePro);
+        assert_eq!(pinned_payload.used_percent, 82);
+        assert_eq!(pinned_warning.provider_id, ProviderId::ClaudePro);
+        let tmp = tempfile::TempDir::new()?;
+        let cache_root = tmp.path().join(".cache");
+        pace_providers::record_warning_in_cache(&cache_root, pinned_warning);
+        let fs = pace_providers::RealFileSystem::with_home(tmp.path().to_string_lossy().as_ref());
+        let retained_id = pinned_payload
+            .observation_id
+            .as_deref()
+            .ok_or("pinned observation id")?;
+        let retained = pace_providers::load_retained_observation(&fs, retained_id)
+            .ok_or("pinned warning retained")?;
+        assert_eq!(retained.provider_id, ProviderId::ClaudePro);
+
+        assert_eq!(
+            focus_warning_for_snapshot(&mixed, TrayFocus::Auto)
+                .ok_or("expected global auto warning")?
+                .0
+                .provider_id,
+            ProviderId::ChatGptPlus
+        );
+        assert_eq!(
+            focus_warning_for_snapshot(&mixed, TrayFocus::Overall)
+                .ok_or("expected global overall warning")?
+                .0
+                .provider_id,
+            ProviderId::ChatGptPlus
+        );
+
+        let claude_healthy = build_dashboard(
+            now,
+            vec![
+                make_provider(ProviderId::ClaudePro, "Claude Pro", "Claude", 0.20, 0.50),
+                make_provider(ProviderId::ChatGptPlus, "ChatGPT Plus", "Codex", 1.0, 0.50),
+            ],
+        );
+        assert!(focus_warning_for_snapshot(&claude_healthy, TrayFocus::ClaudePro).is_none());
+
+        let claude_degraded = build_dashboard(
+            now,
+            vec![
+                ProviderSnapshot {
+                    id: ProviderId::ClaudePro,
+                    display_name: NonEmptyLabel::new("Claude Pro")
+                        .unwrap_or_else(|_| NonEmptyLabel::fallback()),
+                    short_code: NonEmptyLabel::new("Claude")
+                        .unwrap_or_else(|_| NonEmptyLabel::fallback()),
+                    account_label: None,
+                    source_health: SourceHealth::ParseError,
+                    detected_path: None,
+                    state: ProviderState::Degraded {
+                        reason: NonEmptyLabel::new("offline")
+                            .unwrap_or_else(|_| NonEmptyLabel::fallback()),
+                    },
+                },
+                make_provider(ProviderId::ChatGptPlus, "ChatGPT Plus", "Codex", 1.0, 0.50),
+            ],
+        );
+        assert!(focus_warning_for_snapshot(&claude_degraded, TrayFocus::ClaudePro).is_none());
+        Ok(())
     }
 }

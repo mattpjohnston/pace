@@ -5,6 +5,7 @@ export type * from "./ClaudeHookStatus";
 export type * from "./CliLinkStatus";
 export type * from "./DashboardSnapshot";
 export type * from "./NonEmptyLabel";
+export type * from "./ObservedWarning";
 export type * from "./PaceStatus";
 export type * from "./ProviderId";
 export type * from "./ProviderSnapshot";

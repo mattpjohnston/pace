@@ -1,5 +1,5 @@
 import { createEffect, createMemo, createSignal, onCleanup, onMount, Show } from "solid-js";
-import { createStore, reconcile } from "solid-js/store";
+import { createStore, reconcile, unwrap } from "solid-js/store";
 import type {
   DashboardSnapshot,
   ProviderId,
@@ -8,6 +8,7 @@ import type {
   WebConnectorStatus,
 } from "./generated";
 import {
+  type FocusWarningTarget,
   type ProbeStateSnapshot,
   type SettingsTab,
   type UiAppearance,
@@ -35,6 +36,7 @@ import {
   sanitizeSettingsTab,
   setLaunchAtLogin,
   startPopoverBottomResize,
+  subscribeFocusWarning,
   subscribePopoverAutoHeight,
   subscribePopoverManualResize,
   subscribeProbeState,
@@ -47,7 +49,12 @@ import {
   takePendingSettingsTab,
   updateUiPreferences,
 } from "./lib/bridge";
-import { formatDurationOpt, formatFreshness, summarizeSnapshotHealth } from "./lib/format";
+import {
+  formatDurationOpt,
+  formatFreshness,
+  formatWindowLabel,
+  summarizeSnapshotHealth,
+} from "./lib/format";
 import { GearIcon, RefreshIcon } from "./components/Icons";
 import { PopoverView } from "./components/PopoverView";
 import { SettingsWindow } from "./components/SettingsWindow";
@@ -143,6 +150,12 @@ export function App() {
       : false,
   );
   const [nowUnix, setNowUnix] = createSignal<number>(Math.floor(Date.now() / 1000));
+  const [focusTarget, setFocusTarget] = createSignal<FocusWarningTarget | null>(null);
+  const [focusNonce, setFocusNonce] = createSignal(0);
+  const triggerFocusWarning = (target: FocusWarningTarget) => {
+    setFocusTarget(target);
+    setFocusNonce((n) => n + 1);
+  };
   const refreshing = () => activeRequests() > 0 || backendProbing();
   const showingSettings = () => isDedicatedSettingsWindow || inlineSettingsOpen();
   const snapshotHealth = createMemo(() => summarizeSnapshotHealth(store.snapshot));
@@ -570,7 +583,7 @@ export function App() {
     ) {
       return;
     }
-    setStore("snapshot", reconcile(next));
+    setStore("snapshot", reconcile(structuredClone(unwrap(next))));
     setErrorMsg(null);
     setNowUnix(isTauriRuntime() ? Math.floor(Date.now() / 1000) : next.captured_at_unix_secs);
   };
@@ -828,6 +841,7 @@ export function App() {
     let unlistenSettingsTab: (() => void) | undefined;
     let unlistenSetupUpdated: (() => void) | undefined;
     let unlistenProbeState: (() => void) | undefined;
+    let unlistenFocusWarning: (() => void) | undefined;
     let unlistenUiAppearance: (() => void) | undefined;
     let unlistenPopoverAutoHeight: (() => void) | undefined;
     let unlistenPopoverManualResize: (() => void) | undefined;
@@ -996,6 +1010,21 @@ export function App() {
       });
 
     if (!isDedicatedSettingsWindow) {
+      void subscribeFocusWarning((target) => {
+        if (!disposed) {
+          setInlineSettingsOpen(false);
+          triggerFocusWarning(target);
+        }
+      })
+        .then((fn) => {
+          if (disposed) {
+            fn();
+          } else {
+            unlistenFocusWarning = fn;
+          }
+        })
+        .catch(() => {});
+
       void subscribePopoverAutoHeight((appliedHeight) => {
         if (disposed) {
           return;
@@ -1175,6 +1204,7 @@ export function App() {
       unlistenSettingsTab?.();
       unlistenSetupUpdated?.();
       unlistenProbeState?.();
+      unlistenFocusWarning?.();
       unlistenUiAppearance?.();
       unlistenPopoverAutoHeight?.();
       unlistenPopoverManualResize?.();
@@ -1275,8 +1305,35 @@ export function App() {
                 <h1 class="shrink-0 text-[13px] font-semibold tracking-tight">pace</h1>
                 <Show when={snapshotHealth().bottleneck}>
                   {(bottleneck) => (
-                    <span
-                      class="tabular-nums truncate text-[11.5px] font-medium"
+                    <button
+                      type="button"
+                      class="pace-header-warning-btn tabular-nums truncate text-[11.5px] font-medium cursor-pointer"
+                      aria-label={`Follow ${bottleneck().provider_short} ${formatWindowLabel(bottleneck().window_kind, bottleneck().pool_label, bottleneck().window_secs)} ${bottleneck().used_percent}%${
+                        bottleneck().resets_in_secs !== null
+                          ? `, resets ${formatDurationOpt(bottleneck().resets_in_secs)}`
+                          : ""
+                      } ${
+                        bottleneck().pace.kind === "burning_hot" ||
+                        bottleneck().pace.kind === "exhausted"
+                          ? "warning"
+                          : "allowance"
+                      }`}
+                      onClick={() =>
+                        triggerFocusWarning({
+                          provider_id: bottleneck().provider_id,
+                          account_label: bottleneck().account_label ?? null,
+                          window_kind: bottleneck().window_kind,
+                          pool_label: bottleneck().pool_label,
+                          observation_id: bottleneck().observation_id ?? null,
+                          used_percent: bottleneck().used_percent,
+                          used_ppm: bottleneck().used_ppm ?? null,
+                          window_secs: bottleneck().window_secs ?? null,
+                          observed_at_unix_secs: bottleneck().observed_at_unix_secs ?? null,
+                          resets_at_unix_secs: bottleneck().resets_at_unix_secs ?? null,
+                          resets_in_secs: bottleneck().resets_in_secs,
+                          pace_kind: bottleneck().pace.kind,
+                        })
+                      }
                       style={{
                         color:
                           bottleneck().pace.kind === "burning_hot"
@@ -1286,11 +1343,13 @@ export function App() {
                               : "var(--muted)",
                       }}
                     >
-                      {bottleneck().provider_short} {bottleneck().used_percent}%
-                      {bottleneck().resets_in_secs !== null
-                        ? ` · ${formatDurationOpt(bottleneck().resets_in_secs)}`
-                        : ""}
-                    </span>
+                      <span class="truncate">
+                        {bottleneck().provider_short} {bottleneck().used_percent}%
+                        {bottleneck().resets_in_secs !== null
+                          ? ` · ${formatDurationOpt(bottleneck().resets_in_secs)}`
+                          : ""}
+                      </span>
+                    </button>
                   )}
                 </Show>
               </div>
@@ -1411,6 +1470,9 @@ export function App() {
                   snapshot={data()}
                   uiAppearance={uiAppearance()}
                   refreshing={refreshing()}
+                  nowUnix={nowUnix()}
+                  focusTarget={focusTarget()}
+                  focusNonce={focusNonce()}
                   setupStatus={setupStatus()}
                   setupBusy={setupBusy()}
                   setupMessage={setupMessage()}

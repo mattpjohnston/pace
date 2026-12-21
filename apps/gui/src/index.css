@@ -1,12 +1,21 @@
 @import "tailwindcss";
 
+@font-face {
+  font-family: "Paper Mono";
+  src: url("/fonts/paper.woff2") format("woff2");
+  font-weight: 100 800;
+  font-style: normal;
+  font-display: swap;
+}
+
 :root {
   color-scheme: light;
   --speed: 155ms;
   --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
   --spring: cubic-bezier(0.22, 1.15, 0.36, 1);
+  --font-reading: "Paper Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 
-  /* Slate light palette (Baro / macOS Aqua calibrated default) */
+  /* Slate light palette (macOS Aqua calibrated default) */
   --surface: #ffffff;
   --surface-glass: rgba(252, 252, 254, 0.78);
   --pane: #f2f2f5;
@@ -71,7 +80,7 @@ html[data-palette="stone"] {
   --menubar-bg: rgba(246, 244, 239, 0.8);
 }
 
-/* Slate dark palette (Baro / macOS Dark Aqua calibrated) */
+/* Slate dark palette (macOS Dark Aqua calibrated) */
 html[data-scheme="dark"] {
   color-scheme: dark;
   --surface: #1e1e1e;
@@ -123,7 +132,7 @@ html[data-scheme="dark"][data-palette="stone"] {
   --menubar-bg: rgba(28, 26, 23, 0.78);
 }
 
-/* Host OS flavor adaptations (aligned with Baro native_tokens_for) */
+/* Host OS flavor adaptations */
 html[data-theme="macos"] {
   --radius-shell: 14px;
   --radius-control: 7px;
@@ -336,7 +345,7 @@ html[data-material="glass"][data-vibrancy="false"] .pace-shell {
   flex-shrink: 0;
 }
 
-/* Connected-only compact single-row Baro / Rex segmented filter rail */
+/* Connected-only compact single-row segmented filter rail */
 .pace-filter-wrap {
   padding: 0 12px 8px;
   border-bottom: 0.5px solid var(--rule);
@@ -464,7 +473,60 @@ html[data-scheme="dark"] .pace-f-pill[aria-pressed="true"] {
   color: var(--ink);
 }
 
-/* Stephen Few rectilinear precision bullet bar (Baro / Rex instrument aesthetic) */
+/* Rectilinear precision quota bar with elapsed band and pace tick */
+.pace-window-row {
+  border-radius: 4px;
+  transition: background-color var(--speed) var(--ease);
+}
+
+.pace-window-row[data-highlighted="true"] {
+  background-color: var(--accent-soft);
+  box-shadow: inset 2px 0 0 var(--accent);
+  margin: 0 -8px;
+  padding: 3px 8px;
+}
+
+.pace-reading-cols {
+  display: inline-flex;
+  align-items: baseline;
+  justify-content: flex-end;
+  gap: 0.25rem;
+  white-space: nowrap;
+  font-family: var(--font-reading);
+  font-variant-numeric: tabular-nums;
+  font-variant-ligatures: none;
+  font-feature-settings:
+    "zero" 0,
+    "calt" 0,
+    "liga" 0;
+}
+
+.pace-reading-pct {
+  min-width: 4ch;
+  font-weight: 500;
+  text-align: right;
+}
+
+.pace-reading-reset {
+  min-width: 9.5ch;
+  font-weight: 400;
+  text-align: right;
+}
+
+.pace-header-warning-btn {
+  display: inline-flex;
+  align-items: baseline;
+  min-width: 0;
+  padding: 1px 5px;
+  margin: -1px -5px -1px 0;
+  border-radius: 5px;
+  transition: background-color var(--speed) var(--ease);
+}
+
+.pace-header-warning-btn:hover {
+  background-color: var(--hover);
+}
+
 .pace-meter-track {
   position: relative;
   height: var(--bar-h);
@@ -753,7 +815,7 @@ html[data-theme="windows"] .pace-seg-btn[aria-pressed="true"] {
   box-shadow: none;
 }
 
-/* Native Settings Window (Rex-inspired two-pane sidebar + grouped wells) */
+/* Native Settings window (two-pane sidebar and grouped wells) */
 .pace-settings-win {
   display: grid;
   grid-template-columns: 205px minmax(0, 1fr);
@@ -1127,6 +1189,13 @@ summary:focus-visible,
 
   .pace-meter-track {
     border: 1px solid CanvasText;
+  }
+
+  .pace-window-row[data-highlighted="true"] {
+    background-color: Canvas;
+    box-shadow: none;
+    border-left: 2px solid Highlight;
+    padding-left: 6px;
   }
 
   .pace-bullet-elapsed {

@@ -3,15 +3,15 @@
 /**
  * Connection state for an isolated in-app `WebView` provider connector.
  */
-export type WebConnectorState = { "kind": "disconnected" } | { "kind": "signing_in" } | { "kind": "connected", 
+export type WebConnectorState = { "kind": "disconnected" } | { "kind": "signing_in" } | { "kind": "connected",
 /**
  * UNIX timestamp of the most recent captured telemetry, if available.
  */
-last_sync_unix: number | null, 
+last_sync_unix: number | null,
 /**
  * Optional sanitized status note (for example when a web UI lacks numeric meters).
  */
-note: string | null, } | { "kind": "needs_attention", 
+note: string | null, } | { "kind": "needs_attention",
 /**
  * Sanitized diagnostic message shown to the user.
  */

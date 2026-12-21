@@ -1,8 +1,59 @@
 use crate::domain::{
-    BottleneckSummary, DashboardSnapshot, NonEmptyLabel, PaceStatus, ProviderSnapshot,
-    ProviderState, QuotaWindow, Ratio, SNAPSHOT_SCHEMA_VERSION, UsdAmount, WindowDuration,
-    WindowKind,
+    BottleneckSummary, DashboardSnapshot, NonEmptyLabel, ObservedWarning, PaceStatus, ProviderId,
+    ProviderSnapshot, ProviderState, QuotaWindow, Ratio, SNAPSHOT_SCHEMA_VERSION, UsdAmount,
+    WindowDuration, WindowKind,
 };
+
+const FNV1A_64_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV1A_64_PRIME: u64 = 0x0000_0100_0000_01b3;
+const OBS_ID_MASK: u64 = 0x0000_ffff_ffff_ffff;
+
+const fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
+    let mut i = 0;
+    while i < bytes.len() {
+        hash ^= bytes[i] as u64;
+        hash = hash.wrapping_mul(FNV1A_64_PRIME);
+        i += 1;
+    }
+    hash
+}
+
+/// Computes a deterministic local opaque observation reference (`obs-<12 hex>`)
+/// free of credentials, email addresses, and filesystem paths.
+#[must_use]
+pub fn compute_observation_id(
+    provider_id: ProviderId,
+    account_label: Option<&NonEmptyLabel>,
+    window: &QuotaWindow,
+    captured_at_unix_secs: u64,
+) -> NonEmptyLabel {
+    let mut h = FNV1A_64_OFFSET;
+    h = fnv1a_update(h, provider_id.cli_slug().as_bytes());
+    h = fnv1a_update(h, &[0]);
+    if let Some(acct) = account_label {
+        h = fnv1a_update(h, acct.as_str().as_bytes());
+    }
+    h = fnv1a_update(h, &[0]);
+    h = fnv1a_update(h, window.kind.short_label().as_bytes());
+    h = fnv1a_update(h, &[0]);
+    if let Some(pool) = window.pool_label.as_ref() {
+        h = fnv1a_update(h, pool.as_str().as_bytes());
+    }
+    h = fnv1a_update(h, &[0]);
+    let ts = window
+        .observed_at_unix_secs
+        .unwrap_or(captured_at_unix_secs);
+    h = fnv1a_update(h, &ts.to_be_bytes());
+    h = fnv1a_update(h, &window.window_secs.as_secs().to_be_bytes());
+    h = fnv1a_update(h, &window.used.to_ppm().to_be_bytes());
+    let reset_anchor = window
+        .resets_at_unix_secs
+        .or_else(|| window.resets_in_secs.map(|r| ts.saturating_add(r)));
+    h = fnv1a_update(h, &[u8::from(reset_anchor.is_some())]);
+    h = fnv1a_update(h, &reset_anchor.unwrap_or(0).to_be_bytes());
+    let id_str = format!("obs-{:012x}", h & OBS_ID_MASK);
+    NonEmptyLabel::new(id_str).unwrap_or_else(|_| NonEmptyLabel::fallback())
+}
 
 #[must_use]
 fn overrun_from_bps(bps: u128) -> f64 {
@@ -113,6 +164,7 @@ pub fn make_quota_window(
         observed_at_unix_secs,
         cost_usd,
         budget_usd,
+        resets_at_unix_secs: None,
     }
 }
 
@@ -142,17 +194,37 @@ fn bottleneck_sort_key(window: &QuotaWindow) -> (u8, u64, u64) {
     }
 }
 
-/// Selects the single highest-pressure active window across all providers for Layer 0 display.
+/// Selects the single highest-pressure active window across all providers anchored to `captured_at_unix_secs`.
 #[must_use]
-pub fn select_bottleneck(providers: &[ProviderSnapshot]) -> Option<BottleneckSummary> {
+pub fn select_bottleneck_at(
+    captured_at_unix_secs: u64,
+    providers: &[ProviderSnapshot],
+) -> Option<BottleneckSummary> {
     let mut best: Option<((u8, u64, u64), BottleneckSummary)> = None;
 
     for provider in providers {
-        if let ProviderState::Active { windows, .. } = &provider.state {
+        if let ProviderState::Active {
+            plan_label,
+            windows,
+            ..
+        } = &provider.state
+        {
             for window in windows {
                 let key = bottleneck_sort_key(window);
                 let replace = best.as_ref().is_none_or(|(best_key, _)| key > *best_key);
                 if replace {
+                    let observation_id = compute_observation_id(
+                        provider.id,
+                        provider.account_label.as_ref(),
+                        window,
+                        captured_at_unix_secs,
+                    );
+                    let resets_at_unix_secs = window.resets_at_unix_secs.or_else(|| {
+                        let anchor_base = window
+                            .observed_at_unix_secs
+                            .unwrap_or(captured_at_unix_secs);
+                        window.resets_in_secs.map(|r| anchor_base.saturating_add(r))
+                    });
                     best = Some((
                         key,
                         BottleneckSummary {
@@ -163,6 +235,14 @@ pub fn select_bottleneck(providers: &[ProviderSnapshot]) -> Option<BottleneckSum
                             used_percent: window.used.percent_rounded(),
                             resets_in_secs: window.resets_in_secs,
                             pace: window.pace,
+                            plan_label: Some(plan_label.clone()),
+                            account_label: provider.account_label.clone(),
+                            source_health: Some(provider.source_health),
+                            observed_at_unix_secs: window.observed_at_unix_secs,
+                            observation_id: Some(observation_id),
+                            resets_at_unix_secs,
+                            used_ppm: Some(window.used.to_ppm()),
+                            window_secs: Some(window.window_secs.as_secs()),
                         },
                     ));
                 }
@@ -173,12 +253,134 @@ pub fn select_bottleneck(providers: &[ProviderSnapshot]) -> Option<BottleneckSum
     best.map(|(_, summary)| summary)
 }
 
+/// Selects the single highest-pressure active window across all providers for Layer 0 display.
+#[must_use]
+pub fn select_bottleneck(providers: &[ProviderSnapshot]) -> Option<BottleneckSummary> {
+    select_bottleneck_at(0, providers)
+}
+
+/// Resolves a specific `bottleneck` summary back to its exact active provider, account, and window observation.
+#[must_use]
+pub fn extract_observed_warning_for_bottleneck(
+    snapshot: &DashboardSnapshot,
+    bottleneck: &BottleneckSummary,
+) -> Option<ObservedWarning> {
+    let provider = snapshot
+        .providers
+        .iter()
+        .find(|p| p.id == bottleneck.provider_id)?;
+    let ProviderState::Active {
+        plan_label,
+        windows,
+        top_attribution,
+        ..
+    } = &provider.state
+    else {
+        return None;
+    };
+    let target_kind = bottleneck.window_kind;
+    let target_pool = bottleneck.pool_label.as_ref();
+    let target_reset_anchor = bottleneck.resets_at_unix_secs.or_else(|| {
+        let base = bottleneck
+            .observed_at_unix_secs
+            .unwrap_or(snapshot.captured_at_unix_secs);
+        bottleneck.resets_in_secs.map(|r| base.saturating_add(r))
+    });
+    let window = bottleneck
+        .observation_id
+        .as_ref()
+        .and_then(|obs_id| {
+            windows.iter().find(|w| {
+                let win_reset_anchor = w.resets_at_unix_secs.or_else(|| {
+                    let base = w
+                        .observed_at_unix_secs
+                        .unwrap_or(snapshot.captured_at_unix_secs);
+                    w.resets_in_secs.map(|r| base.saturating_add(r))
+                });
+                w.kind == target_kind
+                    && w.pool_label.as_ref() == target_pool
+                    && win_reset_anchor == target_reset_anchor
+                    && w.used.percent_rounded() == bottleneck.used_percent
+                    && bottleneck.used_ppm.is_none_or(|ppm| w.used.to_ppm() == ppm)
+                    && bottleneck
+                        .window_secs
+                        .is_none_or(|secs| w.window_secs.as_secs() == secs)
+                    && w.observed_at_unix_secs == bottleneck.observed_at_unix_secs
+                    && compute_observation_id(
+                        provider.id,
+                        provider.account_label.as_ref(),
+                        w,
+                        snapshot.captured_at_unix_secs,
+                    ) == *obs_id
+            })
+        })
+        .or_else(|| {
+            windows
+                .iter()
+                .filter(|w| {
+                    w.kind == target_kind
+                        && w.pool_label.as_ref() == target_pool
+                        && bottleneck
+                            .window_secs
+                            .is_none_or(|secs| w.window_secs.as_secs() == secs)
+                })
+                .max_by_key(|w| bottleneck_sort_key(w))
+        })?;
+    let observation_id = bottleneck.observation_id.clone().unwrap_or_else(|| {
+        compute_observation_id(
+            provider.id,
+            provider.account_label.as_ref(),
+            window,
+            snapshot.captured_at_unix_secs,
+        )
+    });
+    let degraded_providers = snapshot
+        .providers
+        .iter()
+        .filter(|p| matches!(p.state, ProviderState::Degraded { .. }))
+        .map(|p| p.short_code.clone())
+        .collect();
+
+    Some(ObservedWarning {
+        observation_id,
+        captured_at_unix_secs: snapshot.captured_at_unix_secs,
+        evaluated_at_unix_secs: snapshot.evaluated_at_unix_secs,
+        provider_id: provider.id,
+        display_name: provider.display_name.clone(),
+        short_code: provider.short_code.clone(),
+        plan_label: plan_label.clone(),
+        account_label: provider.account_label.clone(),
+        source_health: provider.source_health,
+        window: window.clone(),
+        top_attribution: top_attribution.clone(),
+        degraded_providers,
+    })
+}
+
+/// Resolves `snapshot.bottleneck` back to its exact active provider, account, and window observation.
+#[must_use]
+pub fn extract_observed_warning(snapshot: &DashboardSnapshot) -> Option<ObservedWarning> {
+    extract_observed_warning_for_bottleneck(snapshot, snapshot.bottleneck.as_ref()?)
+}
+
 /// Builds an immutable [`DashboardSnapshot`] from a list of probed provider snapshots.
 #[must_use]
 pub fn build_dashboard(
     captured_at_unix_secs: u64,
-    providers: Vec<ProviderSnapshot>,
+    mut providers: Vec<ProviderSnapshot>,
 ) -> DashboardSnapshot {
+    for provider in &mut providers {
+        if let ProviderState::Active { windows, .. } = &mut provider.state {
+            for w in windows {
+                if w.resets_at_unix_secs.is_none()
+                    && let Some(rem) = w.resets_in_secs
+                {
+                    let anchor_base = w.observed_at_unix_secs.unwrap_or(captured_at_unix_secs);
+                    w.resets_at_unix_secs = Some(anchor_base.saturating_add(rem));
+                }
+            }
+        }
+    }
     let active_count_usize = providers
         .iter()
         .filter(|p| matches!(p.state, ProviderState::Active { .. }))
@@ -190,11 +392,12 @@ pub fn build_dashboard(
     let active_count = u8::try_from(active_count_usize).unwrap_or(u8::MAX);
     let degraded_count = u8::try_from(degraded_count_usize).unwrap_or(u8::MAX);
     let total_providers = u8::try_from(providers.len()).unwrap_or(u8::MAX);
-    let bottleneck = select_bottleneck(&providers);
+    let bottleneck = select_bottleneck_at(captured_at_unix_secs, &providers);
 
     DashboardSnapshot {
         schema_version: SNAPSHOT_SCHEMA_VERSION,
         captured_at_unix_secs,
+        evaluated_at_unix_secs: None,
         active_count,
         degraded_count,
         total_providers,

@@ -373,6 +373,45 @@ impl WindowKind {
             Self::DailyApi => "Day",
         }
     }
+
+    /// Standard duration in seconds associated with this window cadence.
+    #[must_use]
+    pub const fn default_duration_secs(self) -> u64 {
+        match self {
+            Self::Rolling5h => 18_000,
+            Self::Weekly7d => 604_800,
+            Self::Monthly => 2_592_000,
+            Self::DailyApi => 86_400,
+        }
+    }
+
+    /// Display label for this window, deriving a compact duration label when `window_secs`
+    /// differs from the cadence's standard duration (e.g. `3_600` seconds renders `"1h"`).
+    #[must_use]
+    pub fn duration_label(self, window_secs: Option<u64>) -> String {
+        let Some(secs) = window_secs.filter(|&s| s > 0 && s != self.default_duration_secs()) else {
+            return self.short_label().to_owned();
+        };
+        if secs.is_multiple_of(86_400) {
+            format!("{}d", secs / 86_400)
+        } else if secs.is_multiple_of(3_600) {
+            format!("{}h", secs / 3_600)
+        } else if secs < 3_600 && secs.is_multiple_of(60) {
+            format!("{}m", secs / 60)
+        } else if secs < 86_400 && secs.is_multiple_of(60) {
+            format!("{}h{}m", secs / 3_600, (secs % 3_600) / 60)
+        } else if secs >= 86_400 && secs.is_multiple_of(3_600) {
+            format!("{}d{}h", secs / 86_400, (secs % 86_400) / 3_600)
+        } else if secs < 60 {
+            format!("{secs}s")
+        } else if secs < 3_600 {
+            format!("{}m{}s", secs / 60, secs % 60)
+        } else if secs < 86_400 {
+            format!("{}h{}m", secs / 3_600, (secs % 3_600) / 60)
+        } else {
+            format!("{}d{}h", secs / 86_400, (secs % 86_400) / 3_600)
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -459,6 +498,18 @@ pub struct QuotaWindow {
     pub cost_usd: Option<UsdAmount>,
     /// Optional dollar cap in USD for pool-based plans (such as `OpenCode` Go).
     pub budget_usd: Option<UsdAmount>,
+    /// Immutable UNIX timestamp when this window resets when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at_unix_secs: Option<u64>,
+}
+
+impl QuotaWindow {
+    /// Attaches an immutable reset UNIX timestamp anchor to this window.
+    #[must_use]
+    pub const fn with_resets_at(mut self, resets_at_unix_secs: Option<u64>) -> Self {
+        self.resets_at_unix_secs = resets_at_unix_secs;
+        self
+    }
 }
 
 /// Layer 2 attribution summary pinpointing which repo and model consumed the most quota.
@@ -528,6 +579,9 @@ pub struct ProviderSnapshot {
     pub display_name: NonEmptyLabel,
     /// Short name for compact surfaces.
     pub short_code: NonEmptyLabel,
+    /// Optional non-secret account or workspace scope label when known (`None` when unknown).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_label: Option<NonEmptyLabel>,
     /// Telemetry source health.
     pub source_health: SourceHealth,
     /// Safe directory path detected locally (never points to raw secrets).
@@ -553,6 +607,64 @@ pub struct BottleneckSummary {
     pub resets_in_secs: Option<u64>,
     /// Pacing verdict for exception-only color encoding.
     pub pace: PaceStatus,
+    /// Plan label of the limiting provider when active (e.g. `Claude Pro`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_label: Option<NonEmptyLabel>,
+    /// Optional non-secret account scope label when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_label: Option<NonEmptyLabel>,
+    /// Telemetry source health for the limiting provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_health: Option<SourceHealth>,
+    /// Observation UNIX timestamp for the limiting quota window when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_at_unix_secs: Option<u64>,
+    /// Deterministic local opaque observation reference (`obs-<12 hex>`) free of secrets/paths/emails.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observation_id: Option<NonEmptyLabel>,
+    /// Immutable UNIX timestamp when the limiting window resets when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at_unix_secs: Option<u64>,
+    /// Exact consumed quota in integer parts-per-million (`0..=1_000_000`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_ppm: Option<u32>,
+    /// Total duration of the limiting window in seconds when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_secs: Option<u64>,
+}
+
+/// Immutable, secret-free record of one limiting warning observation for `pace inspect` and handoff.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct ObservedWarning {
+    /// Deterministic local opaque observation reference (`obs-<12 hex>`).
+    pub observation_id: NonEmptyLabel,
+    /// Snapshot capture timestamp when this observation was recorded.
+    pub captured_at_unix_secs: u64,
+    /// UNIX timestamp when cached window countdowns and pace verdicts were evaluated
+    /// (`Some(now_secs)` when advanced or promoted from cache; defaults to `captured_at_unix_secs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evaluated_at_unix_secs: Option<u64>,
+    /// Provider owning the limiting window.
+    pub provider_id: ProviderId,
+    /// Human-readable provider display name.
+    pub display_name: NonEmptyLabel,
+    /// Short provider code.
+    pub short_code: NonEmptyLabel,
+    /// Active plan label (e.g. `Claude Pro`).
+    pub plan_label: NonEmptyLabel,
+    /// Optional non-secret account or workspace scope label (`None` when unknown).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_label: Option<NonEmptyLabel>,
+    /// Source health of the limiting provider observation.
+    pub source_health: SourceHealth,
+    /// Exact limiting quota window snapshot.
+    pub window: QuotaWindow,
+    /// Optional non-secret local project/model attribution observed alongside the warning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_attribution: Option<AttributionSummary>,
+    /// Short codes of providers that were degraded at the time of capture (no paths or secrets).
+    #[serde(default)]
+    pub degraded_providers: Vec<NonEmptyLabel>,
 }
 
 /// Top-level immutable snapshot shared across CLI, TUI, and GUI IPC.
@@ -562,6 +674,10 @@ pub struct DashboardSnapshot {
     pub schema_version: u32,
     /// Capture timestamp (injected via `Clock` trait).
     pub captured_at_unix_secs: u64,
+    /// UNIX timestamp when cached window countdowns and pace verdicts were evaluated
+    /// (`Some(now_secs)` when advanced or promoted from cache; defaults to `captured_at_unix_secs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evaluated_at_unix_secs: Option<u64>,
     /// Count of providers currently in `ProviderState::Active`.
     pub active_count: u8,
     /// Count of providers currently in `ProviderState::Degraded`.

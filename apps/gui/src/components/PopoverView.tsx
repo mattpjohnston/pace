@@ -1,13 +1,21 @@
-import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js";
 import type {
   DashboardSnapshot,
   ProviderId,
   ProviderSnapshot,
+  QuotaWindow,
   SetupStatus,
   SourceHealth,
 } from "../generated";
-import type { PopoverLayout, SettingsTab, UiAppearance } from "../lib/bridge";
-import { summarizeSnapshotHealth } from "../lib/format";
+import type { FocusWarningTarget, PopoverLayout, SettingsTab, UiAppearance } from "../lib/bridge";
+import {
+  formatObservedAge,
+  formatWindowLabel,
+  isStaleObservation,
+  ratioToPercentRounded,
+  ratioToPpm,
+  summarizeSnapshotHealth,
+} from "../lib/format";
 import { BulletBar } from "./BulletBar";
 import { BurnScrubber, type BurnSeverity } from "./BurnScrubber";
 import { ProviderGlyph } from "./Icons";
@@ -16,6 +24,9 @@ export interface PopoverViewProps {
   snapshot: DashboardSnapshot;
   uiAppearance: UiAppearance;
   refreshing?: boolean;
+  nowUnix?: number;
+  focusTarget?: FocusWarningTarget | null;
+  focusNonce?: number;
   setupStatus?: SetupStatus | null;
   setupBusy?: boolean;
   setupMessage?: string | null;
@@ -78,25 +89,197 @@ function formatActivityReadout(samples: readonly number[], index: number | null)
   return `${stamp} · ${val}% of peak`;
 }
 
+function windowMatches(
+  win: QuotaWindow,
+  kind: QuotaWindow["kind"],
+  poolLabel: string | null,
+  windowSecs: number | null = null,
+): boolean {
+  return (
+    win.kind === kind &&
+    (win.pool_label ?? null) === (poolLabel ?? null) &&
+    (windowSecs === null || win.window_secs === windowSecs)
+  );
+}
+
+function windowUrgencyTuple(win: QuotaWindow): readonly [number, number, number] {
+  const used = win.used;
+  switch (win.pace.kind) {
+    case "exhausted":
+      return [3, win.resets_in_secs ?? 0, used];
+    case "burning_hot":
+      return [2, -win.pace.projected_exhaustion_secs, used];
+    case "on_pace":
+      return [1, -win.pace.headroom, used];
+    case "unknown":
+      return [0, used, 0];
+  }
+}
+
+function isMoreUrgentWindow(candidate: QuotaWindow, current: QuotaWindow): boolean {
+  const a = windowUrgencyTuple(candidate);
+  const b = windowUrgencyTuple(current);
+  if (a[0] !== b[0]) return a[0] > b[0];
+  if (a[1] !== b[1]) return a[1] > b[1];
+  return a[2] > b[2];
+}
+
+function pickMatchingWindow(
+  windows: readonly QuotaWindow[],
+  kind: QuotaWindow["kind"],
+  poolLabel: string | null,
+  windowSecs: number | null = null,
+): QuotaWindow | null {
+  let best: QuotaWindow | null = null;
+  for (const w of windows) {
+    if (!windowMatches(w, kind, poolLabel, windowSecs)) {
+      continue;
+    }
+    if (!best || isMoreUrgentWindow(w, best)) {
+      best = w;
+    }
+  }
+  return best;
+}
+
+interface ObservationAnchor {
+  used_percent: number;
+  used_ppm: number | null;
+  window_secs: number | null;
+  observed_at_unix_secs: number | null;
+  resets_at_unix_secs: number | null;
+  resets_in_secs: number | null;
+}
+
+function windowMatchesAnchor(
+  win: QuotaWindow,
+  capturedAt: number,
+  anchor: ObservationAnchor,
+): boolean {
+  if (anchor.used_ppm !== null) {
+    if (ratioToPpm(win.used) !== anchor.used_ppm) {
+      return false;
+    }
+  } else if (ratioToPercentRounded(win.used) !== anchor.used_percent) {
+    return false;
+  }
+  if (anchor.window_secs !== null && win.window_secs !== anchor.window_secs) {
+    return false;
+  }
+  if (win.observed_at_unix_secs !== anchor.observed_at_unix_secs) {
+    return false;
+  }
+  const winResetAt =
+    win.resets_at_unix_secs ??
+    (win.resets_in_secs !== null
+      ? (win.observed_at_unix_secs ?? capturedAt) + win.resets_in_secs
+      : null);
+  if (anchor.resets_at_unix_secs !== null) {
+    return winResetAt === anchor.resets_at_unix_secs;
+  }
+  return win.resets_in_secs === anchor.resets_in_secs && (win.resets_at_unix_secs ?? null) === null;
+}
+
+function pickAnchoredOrUrgentWindow(
+  windows: readonly QuotaWindow[],
+  kind: QuotaWindow["kind"],
+  poolLabel: string | null,
+  capturedAt: number,
+  anchor: ObservationAnchor,
+): QuotaWindow | null {
+  for (const w of windows) {
+    if (
+      windowMatches(w, kind, poolLabel, anchor.window_secs) &&
+      windowMatchesAnchor(w, capturedAt, anchor)
+    ) {
+      return w;
+    }
+  }
+  return pickMatchingWindow(windows, kind, poolLabel, anchor.window_secs);
+}
+
 function ProviderTraceDrawer(props: {
   displayName: string;
+  accountLabel: string | null;
   samples: readonly number[];
   severity: BurnSeverity;
   attribution: string | null;
   detectedPath: string | null;
   sourceHealth: SourceHealth;
+  observedWindow: QuotaWindow | null;
+  capturedAtUnix: number;
+  nowUnix: number;
+  observationId: string | null;
   uiAppearance: UiAppearance;
 }) {
   const [scrubIndex, setScrubIndex] = createSignal<number | null>(null);
+  const [copyState, setCopyState] = createSignal<"idle" | "copied" | "failed">("idle");
   const showTrace = createMemo(() => hasUsableTrace(props.samples));
+  let copyTimer: number | undefined;
 
-  // Reset scrubbed bucket index whenever underlying samples change.
+  onCleanup(() => {
+    if (copyTimer !== undefined) {
+      window.clearTimeout(copyTimer);
+    }
+  });
+
+  // Preserve scrubbed bucket across live refreshes, clamping to length and resetting when trace disappears.
   createEffect(() => {
-    void props.samples.join(",");
-    setScrubIndex(null);
+    if (!showTrace()) {
+      setScrubIndex(null);
+      return;
+    }
+    const len = props.samples.length;
+    setScrubIndex((cur) => {
+      if (cur === null || len === 0) {
+        return cur;
+      }
+      return Math.max(0, Math.min(len - 1, cur));
+    });
   });
 
   const readout = () => formatActivityReadout(props.samples, scrubIndex());
+  const observedReading = () => {
+    const win = props.observedWindow;
+    if (!win) {
+      return null;
+    }
+    const age = formatObservedAge(win.observed_at_unix_secs, props.capturedAtUnix, props.nowUnix);
+    const stale = isStaleObservation(
+      props.sourceHealth,
+      win.observed_at_unix_secs,
+      props.capturedAtUnix,
+      props.nowUnix,
+    );
+    return {
+      windowLabel: formatWindowLabel(win.kind, win.pool_label, win.window_secs),
+      readingText: `${ratioToPercentRounded(win.used)}% · observed ${age}`,
+      stale,
+    };
+  };
+
+  const handleCopyObservation = async () => {
+    const obsId = props.observationId;
+    if (!obsId) {
+      return;
+    }
+    let ok = false;
+    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(obsId);
+        ok = true;
+      } catch {
+        ok = false;
+      }
+    }
+    setCopyState(ok ? "copied" : "failed");
+    if (copyTimer !== undefined) {
+      window.clearTimeout(copyTimer);
+    }
+    copyTimer = window.setTimeout(() => {
+      setCopyState("idle");
+    }, 1_400);
+  };
 
   return (
     <div class="pace-scrub-drawer" data-has-trace={showTrace() ? "true" : "false"}>
@@ -120,9 +303,55 @@ function ProviderTraceDrawer(props: {
         />
       </Show>
 
+      <Show when={observedReading()}>
+        {(obs) => (
+          <div
+            class={`text-[10.5px] ${showTrace() ? "mt-1.5" : ""}`}
+            style={{ color: "var(--muted)" }}
+          >
+            <div class="flex items-center justify-between gap-2">
+              <strong
+                title={props.accountLabel ?? "Account unknown"}
+                class="min-w-0 flex-1 truncate font-medium"
+                style={{ color: "var(--ink)" }}
+              >
+                {props.accountLabel ?? "Account unknown"}
+              </strong>
+              <Show when={props.observationId}>
+                <button
+                  type="button"
+                  aria-label={`Copy ${props.displayName} observation reference`}
+                  onClick={() => {
+                    void handleCopyObservation();
+                  }}
+                  class="pace-expand-cue shrink-0 cursor-pointer"
+                >
+                  {copyState() === "copied"
+                    ? "Copied"
+                    : copyState() === "failed"
+                      ? "Unavailable"
+                      : "Copy ref"}
+                </button>
+              </Show>
+            </div>
+            <div class="tabular-nums mt-0.5 flex min-w-0 items-baseline gap-1">
+              <span title={obs().windowLabel} class="min-w-0 truncate">
+                {obs().windowLabel}
+              </span>
+              <span class="shrink-0 whitespace-nowrap">
+                {obs().readingText}
+                <Show when={obs().stale}>
+                  <span style={{ color: "var(--warn)" }}> · Stale</span>
+                </Show>
+              </span>
+            </div>
+          </div>
+        )}
+      </Show>
+
       <div
         class={`flex items-center justify-between gap-2 text-[10.5px] ${
-          showTrace() ? "mt-1.5" : ""
+          showTrace() || observedReading() ? "mt-1.5" : ""
         }`}
         style={{ color: "var(--muted)" }}
       >
@@ -149,10 +378,25 @@ function ProviderTraceDrawer(props: {
 export function PopoverView(props: PopoverViewProps) {
   const [selectedFilter, setSelectedFilter] = createSignal<"all" | ProviderId>("all");
   const [expandedIds, setExpandedIds] = createSignal<ReadonlySet<ProviderId>>(new Set());
+  const [highlightedWindow, setHighlightedWindow] = createSignal<{
+    provider_id: ProviderId;
+    account_label: string | null;
+    window_kind: QuotaWindow["kind"];
+    pool_label: string | null;
+    observation_id: string | null;
+    anchored_used_percent: number;
+    anchored_used_ppm: number | null;
+    anchored_window_secs: number | null;
+    anchored_observed_at: number | null;
+    anchored_resets_at: number | null;
+    anchored_resets_in_secs: number | null;
+  } | null>(null);
   let lastAppliedDefaultLayout: PopoverLayout | null = null;
+  let lastHandledFocusNonce = 0;
 
   const connectedProviders = createMemo(() => props.snapshot.providers.filter(isConnectedProvider));
   const snapshotHealth = createMemo(() => summarizeSnapshotHealth(props.snapshot));
+  const effectiveNow = () => props.nowUnix ?? props.snapshot.captured_at_unix_secs;
 
   // Apply persisted default layout on first populated render and on preference changes.
   createEffect(() => {
@@ -195,6 +439,87 @@ export function PopoverView(props: PopoverViewProps) {
     }
     if (current !== "all" && !connected.some((p) => p.id === current)) {
       setSelectedFilter("all");
+    }
+  });
+
+  // Keep highlighted window valid across refreshes and jump when tray/header triggers focus.
+  createEffect(() => {
+    const connected = connectedProviders();
+    const hi = highlightedWindow();
+    if (hi) {
+      const stillPresent = connected.some(
+        (p) =>
+          p.id === hi.provider_id &&
+          (p.account_label ?? null) === hi.account_label &&
+          p.state.status === "active" &&
+          p.state.windows.some((w) =>
+            windowMatches(w, hi.window_kind, hi.pool_label, hi.anchored_window_secs),
+          ),
+      );
+      if (!stillPresent) {
+        setHighlightedWindow(null);
+      }
+    }
+
+    const nonce = props.focusNonce ?? 0;
+    const target = props.focusTarget;
+    if (!target || nonce === 0 || nonce === lastHandledFocusNonce) {
+      return;
+    }
+    const targetProvider = connected.find(
+      (p) =>
+        p.id === target.provider_id && (p.account_label ?? null) === (target.account_label ?? null),
+    );
+    if (!targetProvider || targetProvider.state.status !== "active") {
+      return;
+    }
+    lastHandledFocusNonce = nonce;
+    const current = selectedFilter();
+    if (connected.length > 1 && current !== "all" && current !== target.provider_id) {
+      setSelectedFilter(
+        props.uiAppearance.default_layout === "single" ? target.provider_id : "all",
+      );
+    }
+    setExpandedIds((prev) => {
+      const next = new Set(prev);
+      next.add(target.provider_id);
+      return next;
+    });
+    setHighlightedWindow({
+      provider_id: target.provider_id,
+      account_label: target.account_label ?? null,
+      window_kind: target.window_kind,
+      pool_label: target.pool_label,
+      observation_id: target.observation_id,
+      anchored_used_percent: target.used_percent,
+      anchored_used_ppm: target.used_ppm ?? null,
+      anchored_window_secs: target.window_secs ?? null,
+      anchored_observed_at: target.observed_at_unix_secs ?? null,
+      anchored_resets_at: target.resets_at_unix_secs ?? null,
+      anchored_resets_in_secs: target.resets_in_secs ?? null,
+    });
+    if (typeof document !== "undefined") {
+      const prefersReduced =
+        typeof window !== "undefined" &&
+        typeof window.matchMedia === "function" &&
+        window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      queueMicrotask(() => {
+        const el = document.querySelector<HTMLElement>(
+          `[data-provider-section="${target.provider_id}"]`,
+        );
+        if (el && typeof el.scrollIntoView === "function") {
+          el.scrollIntoView({
+            block: "nearest",
+            behavior: prefersReduced ? "auto" : "smooth",
+          });
+        }
+        const disclosure = el?.querySelector<HTMLButtonElement>(
+          `[data-provider-disclosure="${target.provider_id}"]`,
+        );
+        if (disclosure?.isConnected && typeof disclosure.focus === "function") {
+          disclosure.focus({ preventScroll: true });
+        }
+      });
     }
   });
 
@@ -535,14 +860,115 @@ export function PopoverView(props: PopoverViewProps) {
                     });
 
                     const drawerId = `provider-drawer-${provider.id}`;
+                    const bottleneckMatchesProvider = () => {
+                      const b = snapshotHealth().bottleneck;
+                      return b && b.provider_id === provider.id ? b : null;
+                    };
+                    const focusedWinForProvider = () => {
+                      const capturedAt = props.snapshot.captured_at_unix_secs;
+                      const hi = highlightedWindow();
+                      if (
+                        hi &&
+                        hi.provider_id === provider.id &&
+                        (provider.account_label ?? null) === hi.account_label
+                      ) {
+                        const hit = pickAnchoredOrUrgentWindow(
+                          active().windows,
+                          hi.window_kind,
+                          hi.pool_label,
+                          capturedAt,
+                          {
+                            used_percent: hi.anchored_used_percent,
+                            used_ppm: hi.anchored_used_ppm,
+                            window_secs: hi.anchored_window_secs,
+                            observed_at_unix_secs: hi.anchored_observed_at,
+                            resets_at_unix_secs: hi.anchored_resets_at,
+                            resets_in_secs: hi.anchored_resets_in_secs,
+                          },
+                        );
+                        if (hit) {
+                          return hit;
+                        }
+                      }
+                      const b = bottleneckMatchesProvider();
+                      if (b && (b.account_label ?? null) === (provider.account_label ?? null)) {
+                        const hit = pickAnchoredOrUrgentWindow(
+                          active().windows,
+                          b.window_kind,
+                          b.pool_label,
+                          capturedAt,
+                          {
+                            used_percent: b.used_percent,
+                            used_ppm: b.used_ppm ?? null,
+                            window_secs: b.window_secs ?? null,
+                            observed_at_unix_secs: b.observed_at_unix_secs ?? null,
+                            resets_at_unix_secs: b.resets_at_unix_secs ?? null,
+                            resets_in_secs: b.resets_in_secs,
+                          },
+                        );
+                        if (hit) {
+                          return hit;
+                        }
+                      }
+                      return active().windows[0] ?? null;
+                    };
+                    const drawerObservationId = () => {
+                      const hi = highlightedWindow();
+                      const win = focusedWinForProvider();
+                      const capturedAt = props.snapshot.captured_at_unix_secs;
+                      const b = bottleneckMatchesProvider();
+                      if (
+                        b &&
+                        win &&
+                        (b.account_label ?? null) === (provider.account_label ?? null) &&
+                        b.observation_id &&
+                        windowMatches(win, b.window_kind, b.pool_label, b.window_secs ?? null) &&
+                        windowMatchesAnchor(win, capturedAt, {
+                          used_percent: b.used_percent,
+                          used_ppm: b.used_ppm ?? null,
+                          window_secs: b.window_secs ?? null,
+                          observed_at_unix_secs: b.observed_at_unix_secs ?? null,
+                          resets_at_unix_secs: b.resets_at_unix_secs ?? null,
+                          resets_in_secs: b.resets_in_secs,
+                        })
+                      ) {
+                        return b.observation_id;
+                      }
+                      if (
+                        hi &&
+                        win &&
+                        hi.provider_id === provider.id &&
+                        (provider.account_label ?? null) === hi.account_label &&
+                        hi.observation_id &&
+                        windowMatches(
+                          win,
+                          hi.window_kind,
+                          hi.pool_label,
+                          hi.anchored_window_secs,
+                        ) &&
+                        windowMatchesAnchor(win, capturedAt, {
+                          used_percent: hi.anchored_used_percent,
+                          used_ppm: hi.anchored_used_ppm,
+                          window_secs: hi.anchored_window_secs,
+                          observed_at_unix_secs: hi.anchored_observed_at,
+                          resets_at_unix_secs: hi.anchored_resets_at,
+                          resets_in_secs: hi.anchored_resets_in_secs,
+                        })
+                      ) {
+                        return hi.observation_id;
+                      }
+                      return null;
+                    };
                     return (
                       <section
                         aria-label={provider.display_name}
+                        data-provider-section={provider.id}
                         class="pace-prov-section flex min-w-0 flex-col"
                       >
                         <div class="mb-1 flex min-w-0 items-center justify-between gap-2">
                           <button
                             type="button"
+                            data-provider-disclosure={provider.id}
                             aria-expanded={isExpanded()}
                             aria-controls={drawerId}
                             onClick={() => toggleExpanded(provider.id)}
@@ -586,9 +1012,24 @@ export function PopoverView(props: PopoverViewProps) {
 
                         <div class="flex flex-col gap-1">
                           <For each={active().windows}>
-                            {(win) => (
-                              <BulletBar providerName={provider.display_name} window={win} />
-                            )}
+                            {(win) => {
+                              const isHighlighted = () => {
+                                const hi = highlightedWindow();
+                                return (
+                                  hi !== null &&
+                                  hi.provider_id === provider.id &&
+                                  (provider.account_label ?? null) === hi.account_label &&
+                                  focusedWinForProvider() === win
+                                );
+                              };
+                              return (
+                                <BulletBar
+                                  providerName={provider.display_name}
+                                  window={win}
+                                  highlighted={isHighlighted()}
+                                />
+                              );
+                            }}
                           </For>
                         </div>
 
@@ -596,11 +1037,16 @@ export function PopoverView(props: PopoverViewProps) {
                           <Show when={isExpanded()}>
                             <ProviderTraceDrawer
                               displayName={provider.display_name}
+                              accountLabel={provider.account_label ?? null}
                               samples={active().sparkline}
                               severity={sev()}
                               attribution={attributionText()}
                               detectedPath={provider.detected_path}
                               sourceHealth={provider.source_health}
+                              observedWindow={focusedWinForProvider()}
+                              capturedAtUnix={props.snapshot.captured_at_unix_secs}
+                              nowUnix={effectiveNow()}
+                              observationId={drawerObservationId()}
                               uiAppearance={props.uiAppearance}
                             />
                           </Show>

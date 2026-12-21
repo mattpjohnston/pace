@@ -2,9 +2,9 @@ use crate::cache::{CacheLoad, join_path, load_usage_cache, make_degraded, make_u
 use crate::fs_adapter::{NullCommandRunner, RealCommandRunner, RealFileSystem, SystemClock};
 use crate::{chatgpt_plus, claude_pro, google_ultra, grok_ultra, opencode_go};
 use pace_core::{
-    Clock, CommandRunner, DashboardSnapshot, FileSystem, ProviderId, ProviderSnapshot,
-    ProviderState, QuotaWindow, Ratio, SourceHealth, VirtualClock, build_dashboard,
-    pacing::make_quota_window,
+    Clock, CommandRunner, DashboardSnapshot, FileSystem, ObservedWarning, ProviderId,
+    ProviderSnapshot, ProviderState, QuotaWindow, Ratio, SourceHealth, VirtualClock,
+    build_dashboard, extract_observed_warning, pacing::make_quota_window,
 };
 use serde::{Deserialize, Serialize};
 use std::io::Write as _;
@@ -14,6 +14,16 @@ use tempfile::NamedTempFile;
 
 const SNAPSHOT_INSTANT_MAX_AGE_SECS: u64 = 86_400;
 const RECENT_LIVE_GRACE_SECS: u64 = 600;
+const MAX_RETAINED_OBSERVATIONS: usize = 32;
+const MAX_OBSERVATIONS_FILE_BYTES: usize = 256 * 1024;
+const OBSERVATIONS_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RetainedObservationsFile {
+    schema_version: u32,
+    #[serde(default)]
+    observations: Vec<ObservedWarning>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CachedSnapshotFile {
@@ -228,8 +238,12 @@ pub fn load_cached_snapshot(max_age_secs: u64) -> Option<DashboardSnapshot> {
     let cmd = RealCommandRunner;
     let clock = SystemClock;
     let now = clock.now_unix_secs();
-    load_cached_snapshot_at(&fs, &cmd, &clock, max_age_secs, cfg!(target_os = "macos"))
-        .map(|(_, snap, _)| advance_cached_snapshot(snap, now))
+    let snap = load_cached_snapshot_at(&fs, &cmd, &clock, max_age_secs, cfg!(target_os = "macos"))
+        .map(|(_, snap, _)| advance_cached_snapshot(snap, now))?;
+    if let Some(cache) = fs.cache_dir() {
+        record_observation_in_cache(Path::new(&cache), &snap);
+    }
+    Some(snap)
 }
 
 /// Fast directory-only presence check used on true cold cache misses (`<1ms`, zero history I/O).
@@ -285,19 +299,25 @@ fn advance_window_clock(
     now_secs: u64,
 ) -> Option<QuotaWindow> {
     if now_secs <= snapshot_captured_at {
+        if w.resets_at_unix_secs.is_some_and(|ra| ra <= now_secs) {
+            return None;
+        }
         return Some(w.clone());
     }
-    let dt = now_secs - snapshot_captured_at;
     let rem_opt = w.resets_in_secs.or_else(|| {
         w.elapsed
             .map(|e| pace_core::pacing::remaining_secs(e, w.window_secs))
     });
+    let resets_at = w
+        .resets_at_unix_secs
+        .or_else(|| rem_opt.map(|rem| snapshot_captured_at.saturating_add(rem)));
+    let observed_at = w.observed_at_unix_secs.or(Some(snapshot_captured_at));
 
-    let new_elapsed = if let Some(rem) = rem_opt {
-        if rem <= dt {
+    let new_elapsed = if let Some(ra) = resets_at {
+        if ra <= now_secs {
             return None;
         }
-        let new_rem = rem - dt;
+        let new_rem = ra - now_secs;
         let total_secs = w.window_secs.as_secs();
         let elapsed_secs = total_secs.saturating_sub(new_rem);
         Some(Ratio::from_parts(elapsed_secs, total_secs).unwrap_or(Ratio::ONE))
@@ -305,17 +325,20 @@ fn advance_window_clock(
         None
     };
 
-    Some(make_quota_window(
-        w.kind,
-        w.pool_label.clone(),
-        w.used,
-        new_elapsed,
-        w.window_secs,
-        // Keep the original observation timestamp anchored so grace expiration doesn't drift across retries.
-        w.observed_at_unix_secs,
-        w.cost_usd,
-        w.budget_usd,
-    ))
+    Some(
+        make_quota_window(
+            w.kind,
+            w.pool_label.clone(),
+            w.used,
+            new_elapsed,
+            w.window_secs,
+            // Keep the original observation and reset timestamps anchored across retries.
+            observed_at,
+            w.cost_usd,
+            w.budget_usd,
+        )
+        .with_resets_at(resets_at),
+    )
 }
 
 fn advance_provider_to_now(
@@ -325,7 +348,13 @@ fn advance_provider_to_now(
     demote_live: bool,
     expired_hint: &str,
 ) -> ProviderSnapshot {
-    if now_secs <= base_ts {
+    let has_expired_anchor = match &p.state {
+        ProviderState::Active { windows, .. } => windows
+            .iter()
+            .any(|w| w.resets_at_unix_secs.is_some_and(|ra| ra <= now_secs)),
+        _ => false,
+    };
+    if now_secs <= base_ts && !has_expired_anchor {
         return p;
     }
     match p.state {
@@ -357,6 +386,7 @@ fn advance_provider_to_now(
                     id: p.id,
                     display_name: p.display_name,
                     short_code: p.short_code,
+                    account_label: p.account_label,
                     source_health,
                     detected_path: p.detected_path,
                     state: ProviderState::Active {
@@ -372,6 +402,7 @@ fn advance_provider_to_now(
             id: p.id,
             display_name: p.display_name,
             short_code: p.short_code,
+            account_label: p.account_label,
             source_health: p.source_health,
             detected_path: p.detected_path,
             state: other_state,
@@ -381,7 +412,8 @@ fn advance_provider_to_now(
 
 fn advance_cached_snapshot(cached: DashboardSnapshot, now_secs: u64) -> DashboardSnapshot {
     let orig_captured = cached.captured_at_unix_secs;
-    if now_secs <= orig_captured {
+    let eval_base = cached.evaluated_at_unix_secs.unwrap_or(orig_captured);
+    if now_secs <= eval_base {
         return cached;
     }
 
@@ -391,7 +423,7 @@ fn advance_cached_snapshot(cached: DashboardSnapshot, now_secs: u64) -> Dashboar
         .map(|p| {
             advance_provider_to_now(
                 p,
-                orig_captured,
+                eval_base,
                 now_secs,
                 true,
                 "Cached quota window expired; refreshing…",
@@ -399,7 +431,9 @@ fn advance_cached_snapshot(cached: DashboardSnapshot, now_secs: u64) -> Dashboar
         })
         .collect();
 
-    build_dashboard(orig_captured, updated_providers)
+    let mut advanced = build_dashboard(orig_captured, updated_providers);
+    advanced.evaluated_at_unix_secs = Some(now_secs);
+    advanced
 }
 
 /// Preserves recently-observed active telemetry as `SnapshotCache` across transient CLI timeouts.
@@ -454,6 +488,7 @@ pub fn preserve_recent_live_on_timeout(
                     id: prev_provider.id,
                     display_name: prev_provider.display_name.clone(),
                     short_code: prev_provider.short_code.clone(),
+                    account_label: prev_provider.account_label.clone(),
                     source_health: SourceHealth::SnapshotCache,
                     detected_path: prev_provider.detected_path.clone(),
                     state: ProviderState::Active {
@@ -476,6 +511,225 @@ pub fn preserve_recent_live_on_timeout(
         };
     }
     build_dashboard(captured_at, merged)
+}
+
+#[cfg(target_os = "macos")]
+const NOFOLLOW_NONBLOCK: i32 = 0x0100 | 0x0004;
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+const NOFOLLOW_NONBLOCK: i32 = 0x20000 | 0x0800;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const NOFOLLOW_NONBLOCK: i32 = 0x8000 | 0x0800;
+
+fn open_regular_file_nofollow(
+    path: &Path,
+    write: bool,
+) -> Option<(std::fs::File, std::fs::Metadata)> {
+    if let Ok(sym_meta) = std::fs::symlink_metadata(path) {
+        if !sym_meta.file_type().is_file() {
+            return None;
+        }
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true).write(write);
+        #[cfg(any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")
+            )
+        ))]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.custom_flags(NOFOLLOW_NONBLOCK);
+        }
+        let file = opts.open(path).ok()?;
+        let opened_meta = file.metadata().ok()?;
+        if !opened_meta.file_type().is_file() {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            if (opened_meta.dev(), opened_meta.ino()) != (sym_meta.dev(), sym_meta.ino()) {
+                return None;
+            }
+        }
+        return Some((file, opened_meta));
+    }
+    if !write {
+        return None;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let file = opts.open(path).ok()?;
+    let opened_meta = file.metadata().ok()?;
+    opened_meta
+        .file_type()
+        .is_file()
+        .then_some((file, opened_meta))
+}
+
+fn read_observations_file_nofollow(path: &Path) -> Option<Vec<ObservedWarning>> {
+    let (file, _) = open_regular_file_nofollow(path, false)?;
+    let mut raw = Vec::new();
+    std::io::Read::read_to_end(
+        &mut std::io::Read::take(file, (MAX_OBSERVATIONS_FILE_BYTES as u64) + 1),
+        &mut raw,
+    )
+    .ok()?;
+    if raw.len() > MAX_OBSERVATIONS_FILE_BYTES {
+        return None;
+    }
+    let parsed: RetainedObservationsFile = serde_json::from_slice(&raw).ok()?;
+    (parsed.schema_version == OBSERVATIONS_SCHEMA_VERSION).then_some(parsed.observations)
+}
+
+fn acquire_observations_lock(dir: &Path) -> Option<std::fs::File> {
+    let lock_path = dir.join("observations.lock");
+    // Retry if simultaneous first-time writers race on `create_new` creation of the sidecar lock file.
+    let (file, _) = (0..4).find_map(|_| open_regular_file_nofollow(&lock_path, true))?;
+    file.lock().ok()?;
+    Some(file)
+}
+
+/// Appends `warning` into `<cache_root>/pace/observations.json` without overwriting existing
+/// observation payloads and keeping the newest 32 records within the byte cap.
+pub fn record_warning_in_cache(cache_root: &Path, warning: ObservedWarning) {
+    let dir = cache_root.join("pace");
+    if let Ok(meta) = std::fs::symlink_metadata(&dir)
+        && !meta.file_type().is_dir()
+    {
+        return;
+    }
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let Some(_lock) = acquire_observations_lock(&dir) else {
+        return;
+    };
+    let path = dir.join("observations.json");
+    if let Ok(meta) = std::fs::symlink_metadata(&path)
+        && !meta.file_type().is_file()
+    {
+        return;
+    }
+    let mut entries = read_observations_file_nofollow(&path).unwrap_or_default();
+    if let Some(existing_idx) = entries
+        .iter()
+        .position(|obs| obs.observation_id == warning.observation_id)
+    {
+        // Keep the original observation payload immutable once recorded.
+        let existing = entries.remove(existing_idx);
+        entries.push(existing);
+    } else {
+        entries.push(warning);
+    }
+    if entries.len() > MAX_RETAINED_OBSERVATIONS {
+        let drop_count = entries.len() - MAX_RETAINED_OBSERVATIONS;
+        entries.drain(0..drop_count);
+    }
+    let json = loop {
+        let envelope = RetainedObservationsFile {
+            schema_version: OBSERVATIONS_SCHEMA_VERSION,
+            observations: entries.clone(),
+        };
+        let Ok(serialized) = serde_json::to_string(&envelope) else {
+            return;
+        };
+        if serialized.len() <= MAX_OBSERVATIONS_FILE_BYTES {
+            break serialized;
+        }
+        if entries.len() <= 1 {
+            // Never persist an unreadable file that breaks the retained observation ring.
+            return;
+        }
+        entries.remove(0);
+    };
+    if let Ok(mut tmp) = NamedTempFile::new_in(&dir) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = tmp
+                .as_file()
+                .set_permissions(std::fs::Permissions::from_mode(0o600));
+        }
+        if tmp.write_all(json.as_bytes()).is_ok() {
+            let _ = tmp.persist(&path);
+        }
+    }
+}
+
+/// Appends the limiting warning from `snapshot` into `<cache_root>/pace/observations.json`
+/// without overwriting existing observation payloads and keeping the newest 32 records.
+pub fn record_observation_in_cache(cache_root: &Path, snapshot: &DashboardSnapshot) {
+    if let Some(warning) = extract_observed_warning(snapshot) {
+        record_warning_in_cache(cache_root, warning);
+    }
+}
+
+/// Records `warning` into the local cache directory.
+pub fn record_local_warning(warning: ObservedWarning) {
+    let fs = RealFileSystem::from_env();
+    if let Some(cache) = fs.cache_dir() {
+        record_warning_in_cache(Path::new(&cache), warning);
+    }
+}
+
+/// Records the limiting warning observation from `snapshot` into the local cache directory.
+pub fn record_local_observation(snapshot: &DashboardSnapshot) {
+    let fs = RealFileSystem::from_env();
+    if let Some(cache) = fs.cache_dir() {
+        record_observation_in_cache(Path::new(&cache), snapshot);
+    }
+}
+
+/// Looks up a previously retained warning observation by opaque `observation_id` without probing live.
+#[must_use]
+pub fn load_retained_observation(
+    fs: &dyn FileSystem,
+    observation_id: &str,
+) -> Option<ObservedWarning> {
+    let needle = observation_id.trim();
+    if needle.is_empty() {
+        return None;
+    }
+    let mut candidates = Vec::new();
+    if let Some(cache) = fs.cache_dir() {
+        crate::cache::push_unique_path(
+            &mut candidates,
+            join_path(&cache, &["pace", "observations.json"]),
+        );
+    }
+    if let Some(home) = fs.home_dir() {
+        crate::cache::push_unique_path(
+            &mut candidates,
+            join_path(home, &[".cache", "pace", "observations.json"]),
+        );
+    }
+    for path in candidates {
+        let Some(observations) = read_observations_file_nofollow(Path::new(&path)) else {
+            continue;
+        };
+        if let Some(found) = observations
+            .into_iter()
+            .rev()
+            .find(|obs| obs.observation_id.as_str() == needle)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Looks up a retained warning observation from the host's local cache without triggering any probe.
+#[must_use]
+pub fn load_local_retained_observation(observation_id: &str) -> Option<ObservedWarning> {
+    let fs = RealFileSystem::from_env();
+    load_retained_observation(&fs, observation_id)
 }
 
 fn persist_cached_snapshot_file(
@@ -528,7 +782,11 @@ fn probe_system_cached_with(
             age_secs = now - prev_snap.captured_at_unix_secs,
             "returning cached snapshot"
         );
-        return advance_cached_snapshot(prev_snap.clone(), now);
+        let advanced = advance_cached_snapshot(prev_snap.clone(), now);
+        if let Some(root) = persist_cache_root {
+            record_observation_in_cache(root, &advanced);
+        }
+        return advanced;
     }
 
     tracing::debug!(ttl_secs, "probing live local providers");
@@ -555,6 +813,9 @@ fn probe_system_cached_with(
     };
     if let Some(path) = &cache_path {
         persist_cached_snapshot_file(path, &snapshot, persisted_auth);
+    }
+    if let Some(root) = persist_cache_root {
+        record_observation_in_cache(root, &snapshot);
     }
     snapshot
 }
@@ -616,6 +877,7 @@ mod tests {
                 id: ProviderId::GrokUltra,
                 display_name: label("Grok Ultra"),
                 short_code: label("Grok"),
+                account_label: None,
                 source_health: SourceHealth::DetectedNoApi,
                 detected_path: Some("/Users/matt/.grok".to_owned()),
                 state: ProviderState::Degraded {
@@ -649,6 +911,7 @@ mod tests {
                 id: ProviderId::GrokUltra,
                 display_name: label("Grok Ultra"),
                 short_code: label("Grok"),
+                account_label: None,
                 source_health: SourceHealth::LiveLocal,
                 detected_path: Some("/Users/matt/.grok".to_owned()),
                 state: ProviderState::Active {
@@ -695,9 +958,17 @@ mod tests {
         };
         let rem_2 = w2[0].resets_in_secs.ok_or("missing retry_2 reset")?;
         let elapsed_2 = w2[0].elapsed.ok_or("missing retry_2 elapsed")?.to_ppm();
-        // Verify countdown tracks obs+450 (not obs+120+450 double-subtraction).
+        // Verify countdown tracks obs+450 (not obs+120+450 double-subtraction) and preserves observation_id.
         assert!(rem_2.abs_diff(initial_rem - 450) <= 2);
         assert!(elapsed_2 > elapsed_1);
+        assert_eq!(
+            bottleneck_obs_id(&initial_live)?,
+            bottleneck_obs_id(&retry_1)?
+        );
+        assert_eq!(
+            bottleneck_obs_id(&initial_live)?,
+            bottleneck_obs_id(&retry_2)?
+        );
 
         let expired = preserve_recent_live_on_timeout(
             Some(&retry_2),
@@ -731,6 +1002,7 @@ mod tests {
                 id: ProviderId::GrokUltra,
                 display_name: label("Grok Ultra"),
                 short_code: label("Grok"),
+                account_label: None,
                 source_health: SourceHealth::LiveLocal,
                 detected_path: None,
                 state: ProviderState::Active {
@@ -830,6 +1102,7 @@ mod tests {
                     id: ProviderId::ChatGptPlus,
                     display_name: label("ChatGPT Plus"),
                     short_code: label("Codex"),
+                    account_label: None,
                     source_health: SourceHealth::LiveLocal,
                     detected_path: Some("/Users/matt/.codex".to_owned()),
                     state: ProviderState::Active {
@@ -843,6 +1116,7 @@ mod tests {
                     id: ProviderId::GrokUltra,
                     display_name: label("Grok Ultra"),
                     short_code: label("Grok"),
+                    account_label: None,
                     source_health: SourceHealth::LiveLocal,
                     detected_path: Some("/Users/matt/.grok".to_owned()),
                     state: ProviderState::Active {
@@ -910,6 +1184,7 @@ mod tests {
                 id: ProviderId::GrokUltra,
                 display_name: label("Grok Ultra"),
                 short_code: label("Grok"),
+                account_label: None,
                 source_health: SourceHealth::LiveLocal,
                 detected_path: Some("/Users/matt/.grok".to_owned()),
                 state: ProviderState::Active {
@@ -958,6 +1233,7 @@ mod tests {
                 id: ProviderId::GrokUltra,
                 display_name: label("Grok Ultra"),
                 short_code: label("Grok"),
+                account_label: None,
                 source_health: SourceHealth::LiveLocal,
                 detected_path: Some("/Users/matt/.grok".to_owned()),
                 state: ProviderState::Active {
@@ -1213,6 +1489,384 @@ mod tests {
             load_cached_snapshot_at(&fs, &cmd_b, &VirtualClock::new(now + 15), 86_400, false)
                 .is_none()
         );
+        Ok(())
+    }
+
+    fn bottleneck_obs_id(
+        snap: &pace_core::DashboardSnapshot,
+    ) -> Result<String, Box<dyn std::error::Error>> {
+        snap.bottleneck
+            .as_ref()
+            .and_then(|b| b.observation_id.as_ref())
+            .map(|id| id.as_str().to_owned())
+            .ok_or_else(|| "missing bottleneck observation_id".into())
+    }
+
+    #[test]
+    fn retained_observations_preserve_original_warning_across_bottleneck_change()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::{
+            advance_cached_snapshot, load_retained_observation, record_observation_in_cache,
+        };
+        use crate::fs_adapter::RealFileSystem;
+
+        let tmp = tempfile::TempDir::new()?;
+        let cache_root = tmp.path().join(".cache");
+        let fs = RealFileSystem::with_home(tmp.path().to_string_lossy().as_ref());
+        let t1 = 1_765_000_000;
+        let t2 = t1 + 120;
+
+        let snap_1 = build_dashboard(
+            t1,
+            vec![ProviderSnapshot {
+                id: ProviderId::ClaudePro,
+                display_name: label("Claude Pro"),
+                short_code: label("Claude"),
+                account_label: Some(label("Personal")),
+                source_health: SourceHealth::LiveLocal,
+                detected_path: Some("/secret/claude".to_owned()),
+                state: ProviderState::Active {
+                    plan_label: label("Claude Pro"),
+                    windows: vec![make_quota_window(
+                        WindowKind::Rolling5h,
+                        None,
+                        Ratio::new(0.72)?,
+                        Some(Ratio::new(0.40)?),
+                        WindowDuration::ROLLING_5H,
+                        Some(t1),
+                        None,
+                        None,
+                    )],
+                    sparkline: vec![10, 72],
+                    top_attribution: None,
+                },
+            }],
+        );
+        let obs_1 = bottleneck_obs_id(&snap_1)?;
+        record_observation_in_cache(&cache_root, &snap_1);
+
+        let snap_2 = build_dashboard(
+            t2,
+            vec![ProviderSnapshot {
+                id: ProviderId::ChatGptPlus,
+                display_name: label("ChatGPT Plus"),
+                short_code: label("Codex"),
+                account_label: Some(label("Work")),
+                source_health: SourceHealth::SnapshotCache,
+                detected_path: Some("/secret/codex".to_owned()),
+                state: ProviderState::Active {
+                    plan_label: label("ChatGPT Plus"),
+                    windows: vec![make_quota_window(
+                        WindowKind::Weekly7d,
+                        None,
+                        Ratio::new(0.95)?,
+                        Some(Ratio::new(0.30)?),
+                        WindowDuration::WEEKLY_7D,
+                        Some(t2),
+                        None,
+                        None,
+                    )],
+                    sparkline: Vec::new(),
+                    top_attribution: None,
+                },
+            }],
+        );
+        let obs_2 = bottleneck_obs_id(&snap_2)?;
+        assert_ne!(obs_1, obs_2);
+        record_observation_in_cache(&cache_root, &snap_2);
+
+        let loaded_1 = load_retained_observation(&fs, &obs_1).ok_or("missing retained obs_1")?;
+        assert_eq!(loaded_1.provider_id, ProviderId::ClaudePro);
+        assert_eq!(
+            loaded_1.account_label.as_ref().map(NonEmptyLabel::as_str),
+            Some("Personal")
+        );
+        assert_eq!(loaded_1.window.kind, WindowKind::Rolling5h);
+        assert_eq!(loaded_1.window.used.percent_rounded(), 72);
+        assert_eq!(loaded_1.window.observed_at_unix_secs, Some(t1));
+        assert_eq!(loaded_1.source_health, SourceHealth::LiveLocal);
+
+        let loaded_2 = load_retained_observation(&fs, &obs_2).ok_or("missing retained obs_2")?;
+        assert_eq!(loaded_2.provider_id, ProviderId::ChatGptPlus);
+        assert!(load_retained_observation(&fs, "obs-000000000000").is_none());
+
+        // Advancing a cached snapshot by 2 seconds keeps the same observation ID and remains inspectable.
+        let advanced = advance_cached_snapshot(snap_1, t1 + 2);
+        let advanced_id = bottleneck_obs_id(&advanced)?;
+        assert_eq!(advanced_id, obs_1);
+        assert!(load_retained_observation(&fs, &advanced_id).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn promoted_cached_bottleneck_keeps_stable_observation_id()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::{
+            advance_cached_snapshot, load_retained_observation, record_observation_in_cache,
+        };
+        use crate::fs_adapter::RealFileSystem;
+
+        let tmp = tempfile::TempDir::new()?;
+        let cache_root = tmp.path().join(".cache");
+        let fs = RealFileSystem::with_home(tmp.path().to_string_lossy().as_ref());
+        let t1 = 1_765_000_000;
+        // Promoted cached bottleneck after an exhausted short window expires must also keep one ID across ticks.
+        let promoted_snap = build_dashboard(
+            t1,
+            vec![ProviderSnapshot {
+                id: ProviderId::ClaudePro,
+                display_name: label("Claude Pro"),
+                short_code: label("Claude"),
+                account_label: Some(label("Personal")),
+                source_health: SourceHealth::LiveLocal,
+                detected_path: None,
+                state: ProviderState::Active {
+                    plan_label: label("Claude Pro"),
+                    windows: vec![
+                        make_quota_window(
+                            WindowKind::Rolling5h,
+                            None,
+                            Ratio::new(1.0)?,
+                            Some(Ratio::new(0.9999)?),
+                            WindowDuration::ROLLING_5H,
+                            Some(t1),
+                            None,
+                            None,
+                        ),
+                        make_quota_window(
+                            WindowKind::Weekly7d,
+                            None,
+                            Ratio::new(0.85)?,
+                            Some(Ratio::new(0.40)?),
+                            WindowDuration::WEEKLY_7D,
+                            Some(t1),
+                            None,
+                            None,
+                        ),
+                    ],
+                    sparkline: Vec::new(),
+                    top_attribution: None,
+                },
+            }],
+        );
+        let promo_1 = advance_cached_snapshot(promoted_snap.clone(), t1 + 5);
+        let promo_2 = advance_cached_snapshot(promoted_snap, t1 + 8);
+        assert_eq!(
+            promo_1.bottleneck.as_ref().map(|b| b.window_kind),
+            Some(WindowKind::Weekly7d)
+        );
+        assert_eq!(promo_1.captured_at_unix_secs, t1);
+        assert_eq!(promo_1.evaluated_at_unix_secs, Some(t1 + 5));
+        assert_eq!(promo_2.evaluated_at_unix_secs, Some(t1 + 8));
+        let promo_id = bottleneck_obs_id(&promo_1)?;
+        assert_eq!(promo_id, bottleneck_obs_id(&promo_2)?);
+        record_observation_in_cache(&cache_root, &promo_1);
+        record_observation_in_cache(&cache_root, &promo_2);
+        let retained = load_retained_observation(&fs, &promo_id).ok_or("missing promo warning")?;
+        assert_eq!(retained.captured_at_unix_secs, t1);
+        assert_eq!(retained.evaluated_at_unix_secs, Some(t1 + 5));
+        assert_eq!(retained.window.observed_at_unix_secs, Some(t1));
+
+        // Monthly 30-day window at 50% elapsed keeps the exact observation_id across integer-ppm rounding.
+        let monthly_snap = build_dashboard(
+            t1,
+            vec![ProviderSnapshot {
+                id: ProviderId::OpenCodeGo,
+                display_name: label("OpenCode Go"),
+                short_code: label("OpenCode"),
+                account_label: Some(label("Personal")),
+                source_health: SourceHealth::LiveLocal,
+                detected_path: None,
+                state: ProviderState::Active {
+                    plan_label: label("OpenCode Go"),
+                    windows: vec![make_quota_window(
+                        WindowKind::Monthly,
+                        None,
+                        Ratio::new(0.65)?,
+                        Some(Ratio::new(0.50)?),
+                        WindowDuration::MONTHLY_30D,
+                        Some(t1),
+                        None,
+                        None,
+                    )],
+                    sparkline: Vec::new(),
+                    top_attribution: None,
+                },
+            }],
+        );
+        let monthly_adv = advance_cached_snapshot(monthly_snap.clone(), t1 + 4);
+        assert_eq!(
+            bottleneck_obs_id(&monthly_snap)?,
+            bottleneck_obs_id(&monthly_adv)?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn retained_observations_survive_concurrent_writers() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use super::{load_retained_observation, record_observation_in_cache};
+        use crate::fs_adapter::RealFileSystem;
+
+        let t2 = 1_765_000_060;
+        let concurrent_dir = tempfile::TempDir::new()?;
+        let concurrent_root = concurrent_dir.path().join(".cache");
+        let mut expected_ids = Vec::new();
+        let mut handles = Vec::new();
+        for idx in 0_u64..8 {
+            let root_clone = concurrent_root.clone();
+            let ts = t2 + 100 + idx;
+            let snap = build_dashboard(
+                ts,
+                vec![ProviderSnapshot {
+                    id: ProviderId::GoogleUltra,
+                    display_name: label("Google Ultra"),
+                    short_code: label("Gemini"),
+                    account_label: Some(label(&format!("Acct{idx}"))),
+                    source_health: SourceHealth::LiveLocal,
+                    detected_path: None,
+                    state: ProviderState::Active {
+                        plan_label: label("Google AI Ultra"),
+                        windows: vec![make_quota_window(
+                            WindowKind::Rolling5h,
+                            Some(label("Gemini")),
+                            Ratio::new(0.80)?,
+                            Some(Ratio::new(0.30)?),
+                            WindowDuration::ROLLING_5H,
+                            Some(ts),
+                            None,
+                            None,
+                        )],
+                        sparkline: Vec::new(),
+                        top_attribution: None,
+                    },
+                }],
+            );
+            let id = bottleneck_obs_id(&snap)?;
+            expected_ids.push(id);
+            handles.push(std::thread::spawn(move || {
+                record_observation_in_cache(&root_clone, &snap);
+            }));
+        }
+        for handle in handles {
+            handle.join().map_err(|_| "writer thread panicked")?;
+        }
+        let concurrent_fs =
+            RealFileSystem::with_home(concurrent_dir.path().to_string_lossy().as_ref());
+        for id in expected_ids {
+            assert!(
+                load_retained_observation(&concurrent_fs, &id).is_some(),
+                "lost concurrent observation {id}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn retained_observations_cap_bytes_and_skip_fifo() -> Result<(), Box<dyn std::error::Error>> {
+        use super::{
+            MAX_OBSERVATIONS_FILE_BYTES, load_retained_observation, record_observation_in_cache,
+        };
+        use crate::fs_adapter::RealFileSystem;
+
+        let tmp = tempfile::TempDir::new()?;
+        let cache_root = tmp.path().join(".cache");
+        let fs = RealFileSystem::with_home(tmp.path().to_string_lossy().as_ref());
+        let big_plan = "P".repeat(9 * 1024);
+        let mut last_id = String::new();
+        for idx in 0_u64..32 {
+            let ts = 1_765_000_000 + idx;
+            let snap = build_dashboard(
+                ts,
+                vec![ProviderSnapshot {
+                    id: ProviderId::ClaudePro,
+                    display_name: label("Claude Pro"),
+                    short_code: label("Claude"),
+                    account_label: Some(label(&format!("Acct{idx}"))),
+                    source_health: SourceHealth::LiveLocal,
+                    detected_path: None,
+                    state: ProviderState::Active {
+                        plan_label: label(&big_plan),
+                        windows: vec![make_quota_window(
+                            WindowKind::Rolling5h,
+                            None,
+                            Ratio::new(0.90)?,
+                            Some(Ratio::new(0.30)?),
+                            WindowDuration::ROLLING_5H,
+                            Some(ts),
+                            None,
+                            None,
+                        )],
+                        sparkline: Vec::new(),
+                        top_attribution: None,
+                    },
+                }],
+            );
+            last_id = bottleneck_obs_id(&snap)?;
+            record_observation_in_cache(&cache_root, &snap);
+        }
+        let obs_path = cache_root.join("pace").join("observations.json");
+        assert!(std::fs::metadata(&obs_path)?.len() <= MAX_OBSERVATIONS_FILE_BYTES as u64);
+        assert!(load_retained_observation(&fs, &last_id).is_some());
+
+        #[cfg(unix)]
+        {
+            let fifo_dir = tempfile::TempDir::new()?;
+            let pace_dir = fifo_dir.path().join(".cache").join("pace");
+            std::fs::create_dir_all(&pace_dir)?;
+            let fifo_path = pace_dir.join("observations.json");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo_path)
+                .status()?;
+            assert!(status.success());
+            let fifo_fs = RealFileSystem::with_home(fifo_dir.path().to_string_lossy().as_ref());
+            assert!(load_retained_observation(&fifo_fs, "obs-0123456789ab").is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn advance_provider_drops_expired_window_when_timestamps_match()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::advance_provider_to_now;
+
+        let now = 1_765_000_000;
+        let expired_win = make_quota_window(
+            WindowKind::Rolling5h,
+            None,
+            Ratio::new(1.0)?,
+            Some(Ratio::new(0.99)?),
+            WindowDuration::ROLLING_5H,
+            Some(now - 20),
+            None,
+            None,
+        )
+        .with_resets_at(Some(now));
+        let provider = ProviderSnapshot {
+            id: ProviderId::ChatGptPlus,
+            display_name: label("ChatGPT Plus"),
+            short_code: label("Codex"),
+            account_label: None,
+            source_health: SourceHealth::LiveLocal,
+            detected_path: Some("~/.codex".to_owned()),
+            state: ProviderState::Active {
+                plan_label: label("ChatGPT Plus"),
+                windows: vec![expired_win],
+                sparkline: Vec::new(),
+                top_attribution: None,
+            },
+        };
+        let normalized = advance_provider_to_now(
+            provider,
+            now,
+            now,
+            false,
+            "Quota window expired; refreshing…",
+        );
+        assert!(matches!(
+            normalized.state,
+            ProviderState::Unconfigured { .. }
+        ));
         Ok(())
     }
 }

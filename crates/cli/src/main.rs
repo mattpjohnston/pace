@@ -4,16 +4,19 @@ use pace_cli::setup::{
     systemd_service_unit, tmux_snippet, waybar_snippet,
 };
 use pace_cli::update_cmd::run_update;
-use pace_cli::{OutputFormat, render_doctor, render_status};
+use pace_cli::{OutputFormat, render_doctor, render_inspect, render_status};
 use pace_core::Clock;
-use pace_core::{DashboardSnapshot, FileSystem, SimConfig, run_simulation};
+use pace_core::{
+    DashboardSnapshot, FileSystem, SimConfig, extract_observed_warning, run_simulation,
+};
 use pace_providers::setup::{
     CLAUDE_STATUSLINE_COMMAND, ClaudeHookInstallMode, ClaudeHookInstallResult,
     configure_claude_statusline_with_mode, decode_chain_hex,
 };
 use pace_providers::update::{UPDATE_CHECK_TTL_SECS, check_latest_release_cached};
 use pace_providers::{
-    RealFileSystem, SystemClock, probe_fixture_dir, probe_local_instant, probe_local_system_cached,
+    RealFileSystem, SystemClock, load_local_retained_observation, load_retained_observation,
+    probe_fixture_dir, probe_local_instant, probe_local_system_cached, record_observation_in_cache,
 };
 use std::fs;
 use std::io::{IsTerminal, Read, Write as _};
@@ -63,8 +66,25 @@ enum Command {
         #[arg(long, default_value_t = 1_765_000_000)]
         now: u64,
     },
+    /// Inspect the current limiting warning, or a retained observation ID without probing live.
+    Inspect {
+        /// Optional opaque observation reference (`obs-...`). Reads retained local history without probing live when supplied.
+        observation_id: Option<String>,
+        /// Emit structured JSON (`ObservedWarning`).
+        #[arg(long)]
+        json: bool,
+        /// Optional synthetic home directory for deterministic testing.
+        #[arg(long)]
+        fixture_dir: Option<String>,
+        /// Deterministic UNIX timestamp used alongside `--fixture-dir`.
+        #[arg(long, default_value_t = 1_765_000_000)]
+        now: u64,
+    },
     /// Inspect local provider detection paths and telemetry source health.
     Doctor {
+        /// Emit structured JSON (`DashboardSnapshot`).
+        #[arg(long)]
+        json: bool,
         /// Optional synthetic home directory for deterministic testing.
         #[arg(long)]
         fixture_dir: Option<String>,
@@ -955,9 +975,75 @@ fn run_sim_command(seed: u64, ticks: u64, step_secs: u64) -> ExitCode {
     }
 }
 
-fn run_doctor_command(fixture_dir: Option<&str>, now: u64) -> ExitCode {
+fn run_inspect_command(
+    observation_id: Option<&str>,
+    json: bool,
+    fixture_dir: Option<&str>,
+    now: u64,
+) -> ExitCode {
+    let warning = if let Some(id) = observation_id {
+        let found = fixture_dir.map_or_else(
+            || load_local_retained_observation(id),
+            |dir| {
+                let fs = RealFileSystem::with_home(dir);
+                load_retained_observation(&fs, id)
+            },
+        );
+        let Some(obs) = found else {
+            eprintln!("pace inspect: observation `{id}` not found in local retained observations");
+            return ExitCode::FAILURE;
+        };
+        obs
+    } else {
+        let snapshot = load_snapshot(fixture_dir, now, false);
+        if let Some(dir) = fixture_dir {
+            let fs = RealFileSystem::with_home(dir);
+            if let Some(cache) = fs.cache_dir() {
+                record_observation_in_cache(Path::new(&cache), &snapshot);
+            }
+        }
+        let Some(obs) = extract_observed_warning(&snapshot) else {
+            if json {
+                println!("null");
+            } else {
+                println!("No active warning observation available.");
+            }
+            return ExitCode::SUCCESS;
+        };
+        obs
+    };
+
+    // Read wall clock after any live probe so freshness checks reflect completion time.
+    let ref_now = if fixture_dir.is_some() {
+        now
+    } else {
+        SystemClock.now_unix_secs()
+    };
+    match render_inspect(&warning, ref_now, json) {
+        Ok(out) => {
+            println!("{out}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("pace inspect error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_doctor_command(json: bool, fixture_dir: Option<&str>, now: u64) -> ExitCode {
     tracing::info!("running pace doctor");
     let snapshot = load_snapshot(fixture_dir, now, true);
+    if json {
+        match serde_json::to_string_pretty(&snapshot) {
+            Ok(out) => println!("{out}"),
+            Err(err) => {
+                eprintln!("pace doctor error: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
     println!("{}", render_doctor(&snapshot));
     if fixture_dir.is_none()
         && let Some(notice) =
@@ -1021,7 +1107,7 @@ fn init_tracing(verbose: bool) {
     let filter = if verbose {
         EnvFilter::new("info")
     } else {
-        EnvFilter::try_from_env("PACE_LOG").unwrap_or_else(|_| EnvFilter::new("warn"))
+        EnvFilter::try_from_env("PACE_LOG").unwrap_or_else(|_| EnvFilter::new("error"))
     };
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
@@ -1079,7 +1165,17 @@ fn main() -> ExitCode {
             fixture_dir,
             now,
         } => run_status_command(format, fresh, fixture_dir.as_deref(), now),
-        Command::Doctor { fixture_dir, now } => run_doctor_command(fixture_dir.as_deref(), now),
+        Command::Inspect {
+            observation_id,
+            json,
+            fixture_dir,
+            now,
+        } => run_inspect_command(observation_id.as_deref(), json, fixture_dir.as_deref(), now),
+        Command::Doctor {
+            json,
+            fixture_dir,
+            now,
+        } => run_doctor_command(json, fixture_dir.as_deref(), now),
         Command::Sim {
             seed,
             ticks,

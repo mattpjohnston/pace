@@ -3,11 +3,11 @@
 /**
  * Availability of the `pace` CLI binary on `PATH` and macOS app bundle symlink target.
  */
-export type CliLinkStatus = { "kind": "installed", 
+export type CliLinkStatus = { "kind": "installed",
 /**
  * Resolved executable path found on `PATH`.
  */
-path: string, } | { "kind": "installable", 
+path: string, } | { "kind": "installable",
 /**
  * Destination symlink path that 1-click CLI installation will target.
  */

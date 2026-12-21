@@ -2,37 +2,70 @@
 import type { NonEmptyLabel } from "./NonEmptyLabel";
 import type { PaceStatus } from "./PaceStatus";
 import type { ProviderId } from "./ProviderId";
+import type { SourceHealth } from "./SourceHealth";
 import type { WindowKind } from "./WindowKind";
 
 /**
  * Single highest-pressure bottleneck surfaced in Layer 0 statusbar / tray icon.
  */
-export type BottleneckSummary = { 
+export type BottleneckSummary = {
 /**
  * Bottleneck provider ID.
  */
-provider_id: ProviderId, 
+provider_id: ProviderId,
 /**
  * Short label (e.g. `Claude`).
  */
-provider_short: NonEmptyLabel, 
+provider_short: NonEmptyLabel,
 /**
  * Optional sub-pool label (e.g. `Gemini`, `3P`).
  */
-pool_label: NonEmptyLabel | null, 
+pool_label: NonEmptyLabel | null,
 /**
  * Most constrained window (`5h`, `7d`, etc.).
  */
-window_kind: WindowKind, 
+window_kind: WindowKind,
 /**
  * Rounded used percentage (`0..=100`).
  */
-used_percent: number, 
+used_percent: number,
 /**
  * Seconds until reset when known.
  */
-resets_in_secs: number | null, 
+resets_in_secs: number | null,
 /**
  * Pacing verdict for exception-only color encoding.
  */
-pace: PaceStatus, };
+pace: PaceStatus,
+/**
+ * Plan label of the limiting provider when active (e.g. `Claude Pro`).
+ */
+plan_label?: NonEmptyLabel | null,
+/**
+ * Optional non-secret account scope label when known.
+ */
+account_label?: NonEmptyLabel | null,
+/**
+ * Telemetry source health for the limiting provider.
+ */
+source_health?: SourceHealth | null,
+/**
+ * Observation UNIX timestamp for the limiting quota window when known.
+ */
+observed_at_unix_secs?: number | null,
+/**
+ * Deterministic local opaque observation reference (`obs-<12 hex>`) free of secrets/paths/emails.
+ */
+observation_id?: NonEmptyLabel | null,
+/**
+ * Immutable UNIX timestamp when the limiting window resets when known.
+ */
+resets_at_unix_secs?: number | null,
+/**
+ * Exact consumed quota in integer parts-per-million (`0..=1_000_000`).
+ */
+used_ppm?: number | null,
+/**
+ * Total duration of the limiting window in seconds when known.
+ */
+window_secs?: number | null, };

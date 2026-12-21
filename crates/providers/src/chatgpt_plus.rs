@@ -654,6 +654,7 @@ fn build_codex_window(
         None,
         None,
     )
+    .with_resets_at(w.resets_at.filter(|&ts| elapsed.is_some() && ts > now_secs))
 }
 
 fn cwd_basename(cwd: &str) -> Option<String> {
@@ -775,6 +776,7 @@ fn build_codex_snapshot(
         id: ProviderId::ChatGptPlus,
         display_name: static_label(ProviderId::ChatGptPlus.display_name()),
         short_code: static_label(ProviderId::ChatGptPlus.short_code()),
+        account_label: None,
         source_health: SourceHealth::LiveLocal,
         detected_path,
         state: ProviderState::Active {
@@ -844,10 +846,10 @@ enum LiveProbeOutcome {
 
 fn probe_app_server(
     cmd: &dyn CommandRunner,
+    clock: &dyn Clock,
     top_project: Option<&str>,
     top_model: Option<&str>,
     detected_path: Option<&str>,
-    now_secs: u64,
 ) -> LiveProbeOutcome {
     match cmd.run_stdin_until(
         "codex",
@@ -857,21 +859,26 @@ fn probe_app_server(
         CODEX_APP_SERVER_TIMEOUT_MS,
     ) {
         Ok(out) => match parse_app_server_rate_limits(&out.stdout) {
-            Ok(limits) => build_codex_snapshot(
-                &limits,
-                top_project,
-                top_model,
-                detected_path.map(str::to_owned),
-                now_secs,
-                now_secs,
-            )
-            .map_or_else(
-                || LiveProbeOutcome::Failed {
-                    hint: None,
-                    err: Some("`codex app-server` response had no active quota windows".to_owned()),
-                },
-                LiveProbeOutcome::Snapshot,
-            ),
+            Ok(limits) => {
+                let now_secs = clock.now_unix_secs();
+                build_codex_snapshot(
+                    &limits,
+                    top_project,
+                    top_model,
+                    detected_path.map(str::to_owned),
+                    now_secs,
+                    now_secs,
+                )
+                .map_or_else(
+                    || LiveProbeOutcome::Failed {
+                        hint: None,
+                        err: Some(
+                            "`codex app-server` response had no active quota windows".to_owned(),
+                        ),
+                    },
+                    LiveProbeOutcome::Snapshot,
+                )
+            }
             Err(failure) => {
                 let (hint, err) = classify_app_server_failure(&failure, &out.stderr);
                 if let Some(err_msg) = &err {
@@ -919,7 +926,6 @@ pub fn probe_with_cache(
     let codex_dir = join_path(home, &[".codex"]);
     let exists = fs.is_dir(&codex_dir);
     let detected_path = exists.then(|| codex_dir.clone());
-    let now_secs = clock.now_unix_secs();
     let local_rollout = if exists {
         read_latest_rollout(fs, &codex_dir)
     } else {
@@ -936,23 +942,20 @@ pub fn probe_with_cache(
         .and_then(|r| r.as_ref())
         .and_then(|r| r.top_model.as_deref());
 
-    let (cli_hint, mut cli_err) = match probe_app_server(
-        cmd,
-        top_project,
-        top_model,
-        detected_path.as_deref(),
-        now_secs,
-    ) {
-        LiveProbeOutcome::Snapshot(snapshot) => return snapshot,
-        LiveProbeOutcome::Failed { hint, err } => (hint, err),
-        LiveProbeOutcome::NotFound => (None, None),
-    };
+    let (cli_hint, mut cli_err) =
+        match probe_app_server(cmd, clock, top_project, top_model, detected_path.as_deref()) {
+            LiveProbeOutcome::Snapshot(snapshot) => return snapshot,
+            LiveProbeOutcome::Failed { hint, err } => (hint, err),
+            LiveProbeOutcome::NotFound => (None, None),
+        };
 
+    // Re-read wall clock after potentially slow app-server probing so windows that expired in flight are dropped.
+    let fallback_now = clock.now_unix_secs();
     match local_rollout {
         Ok(Some(parsed))
             if cli_hint.is_none()
                 && (cli_err.is_none()
-                    || has_live_rollout_window(&parsed.rate_limits, now_secs)) =>
+                    || has_live_rollout_window(&parsed.rate_limits, fallback_now)) =>
         {
             if let Some(mut snapshot) = build_codex_snapshot(
                 &parsed.rate_limits,
@@ -960,9 +963,9 @@ pub fn probe_with_cache(
                 parsed.top_model.as_deref(),
                 detected_path.clone(),
                 parsed.observed_at,
-                now_secs,
+                fallback_now,
             ) {
-                if !has_live_rollout_window(&parsed.rate_limits, now_secs) {
+                if !has_live_rollout_window(&parsed.rate_limits, fallback_now) {
                     snapshot.source_health = SourceHealth::SnapshotCache;
                 }
                 return snapshot;
@@ -979,7 +982,6 @@ pub fn probe_with_cache(
         cache,
         detected_path.as_deref(),
         clock,
-        None,
     ) {
         return cached;
     }
