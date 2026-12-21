@@ -69,7 +69,7 @@ fn build_tooltip_lines(snapshot: &DashboardSnapshot) -> String {
                     lines.push(format!(
                         "{} {}{}: {}% (resets {}){}",
                         p.short_code,
-                        w.kind.short_label(),
+                        w.kind.duration_label(Some(w.window_secs.as_secs())),
                         pool,
                         w.used.percent_rounded(),
                         reset,
@@ -99,7 +99,7 @@ fn format_bottleneck_label(b: &pace_core::BottleneckSummary) -> String {
         "{}{} {}",
         b.provider_short,
         pool,
-        b.window_kind.short_label()
+        b.window_kind.duration_label(b.window_secs)
     )
 }
 
@@ -405,7 +405,10 @@ pub fn render_inspect(
         format!("  Account:  {account}"),
         format!(
             "  Window:   {}{} · {}% used · {window_timing}",
-            warning.window.kind.short_label(),
+            warning
+                .window
+                .kind
+                .duration_label(Some(warning.window.window_secs.as_secs())),
             pool,
             warning.window.used.percent_rounded()
         ),
@@ -554,6 +557,64 @@ mod tests {
             promoted_json.evaluated_at_unix_secs,
             Some(captured_at + 300)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn render_uses_duration_label_for_nonstandard_window() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let captured_at = 1_765_000_000;
+        let one_hour_win = make_quota_window(
+            WindowKind::Rolling5h,
+            None,
+            Ratio::new(0.70)?,
+            Some(Ratio::new(0.50)?),
+            WindowDuration::new(3_600)?,
+            Some(captured_at),
+            None,
+            None,
+        )
+        .with_resets_at(Some(captured_at + 1_800));
+        let one_hour_warning = ObservedWarning {
+            observation_id: NonEmptyLabel::new("obs-0123456789cd")?,
+            captured_at_unix_secs: captured_at,
+            evaluated_at_unix_secs: None,
+            provider_id: ProviderId::ClaudePro,
+            display_name: NonEmptyLabel::new("Claude Pro")?,
+            short_code: NonEmptyLabel::new("Claude")?,
+            plan_label: NonEmptyLabel::new("Claude Pro")?,
+            account_label: Some(NonEmptyLabel::new("Personal")?),
+            source_health: SourceHealth::LiveLocal,
+            window: one_hour_win.clone(),
+            top_attribution: None,
+            degraded_providers: Vec::new(),
+        };
+        let inspect_1h = render_inspect(&one_hour_warning, captured_at, false)?;
+        assert!(
+            inspect_1h.contains("Window:   1h · 70% used"),
+            "expected 1h label in inspect:\n{inspect_1h}"
+        );
+        let dash_1h = pace_core::build_dashboard(
+            captured_at,
+            vec![pace_core::ProviderSnapshot {
+                id: ProviderId::ClaudePro,
+                display_name: NonEmptyLabel::new("Claude Pro")?,
+                short_code: NonEmptyLabel::new("Claude")?,
+                account_label: Some(NonEmptyLabel::new("Personal")?),
+                source_health: SourceHealth::LiveLocal,
+                detected_path: None,
+                state: pace_core::ProviderState::Active {
+                    plan_label: NonEmptyLabel::new("Claude Pro")?,
+                    windows: vec![one_hour_win],
+                    sparkline: Vec::new(),
+                    top_attribution: None,
+                },
+            }],
+        );
+        let status_text = super::render_status(&dash_1h, super::OutputFormat::Text)?;
+        assert!(status_text.contains("Claude 1h 70%"), "{status_text}");
+        let status_waybar = super::render_status(&dash_1h, super::OutputFormat::Waybar)?;
+        assert!(status_waybar.contains("Claude 1h: 70%"), "{status_waybar}");
         Ok(())
     }
 }

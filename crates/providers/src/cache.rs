@@ -128,9 +128,17 @@ pub fn resolve_used_and_elapsed(
     (raw_used, elapsed_from_reset(ts, duration, now_secs))
 }
 
-/// Resolves `(used, elapsed, anchored_reset)` from an explicit reset timestamp, or derives a fixed
-/// reset anchor from `observed_at + remaining_secs(explicit_elapsed)` so elapsed-only observations
-/// advance with wall time and preserve their observation identity across refreshes.
+pub(crate) struct ResolvedWindowAnchor {
+    pub(crate) used: Ratio,
+    pub(crate) elapsed: Option<Ratio>,
+    pub(crate) anchored_reset: Option<u64>,
+    pub(crate) expired: bool,
+}
+
+/// Resolves effective `(used, elapsed, anchored_reset, expired)` from an explicit reset timestamp,
+/// or derives a fixed reset anchor from `observed_at + remaining_secs(explicit_elapsed)` so
+/// elapsed-only observations advance with wall time and preserve their observation identity across
+/// refreshes.
 #[must_use]
 pub(crate) fn resolve_window_with_anchor(
     raw_used: Ratio,
@@ -139,7 +147,7 @@ pub(crate) fn resolve_window_with_anchor(
     duration: WindowDuration,
     observed_at: Option<u64>,
     now_secs: u64,
-) -> (Ratio, Option<Ratio>, Option<u64>) {
+) -> ResolvedWindowAnchor {
     let derived_reset = if reset_ts.is_none() {
         explicit_elapsed
             .zip(observed_at)
@@ -153,8 +161,14 @@ pub(crate) fn resolve_window_with_anchor(
         && ts == now_secs.saturating_add(duration.as_secs())
         && explicit_elapsed.is_some_and(|e| e.to_ppm() == 0)
     {
-        return (raw_used, Some(Ratio::ZERO), Some(ts));
+        return ResolvedWindowAnchor {
+            used: raw_used,
+            elapsed: Some(Ratio::ZERO),
+            anchored_reset: Some(ts),
+            expired: false,
+        };
     }
+    let expired = effective_reset.is_some_and(|ts| ts <= now_secs);
     let (effective_used, elapsed) = resolve_used_and_elapsed(
         raw_used,
         effective_reset,
@@ -163,7 +177,12 @@ pub(crate) fn resolve_window_with_anchor(
         now_secs,
     );
     let anchored_reset = effective_reset.filter(|&ra| elapsed.is_some() && ra > now_secs);
-    (effective_used, elapsed, anchored_reset)
+    ResolvedWindowAnchor {
+        used: effective_used,
+        elapsed,
+        anchored_reset,
+        expired,
+    }
 }
 
 /// Computes elapsed fraction in `(0.0..=1.0)` from a future `resets_at_unix` timestamp, or `None` if expired or skewed beyond `duration`.
@@ -309,19 +328,20 @@ fn build_cached_window(
         .resets_at_unix
         .or_else(|| cw.resets_at_iso.as_deref().and_then(parse_rfc3339_unix));
     let explicit_elapsed = cw.elapsed_ratio.and_then(|r| Ratio::clamped(r).ok());
-    let (effective_used, elapsed, anchored_reset) =
+    let resolved =
         resolve_window_with_anchor(used, reset_ts, explicit_elapsed, duration, observed_at, now);
+    let effective_cost = if resolved.expired { None } else { cost_usd };
     Ok(make_quota_window(
         cw.kind,
         pool_label,
-        effective_used,
-        elapsed,
+        resolved.used,
+        resolved.elapsed,
         duration,
         observed_at,
-        cost_usd,
+        effective_cost,
         budget_usd,
     )
-    .with_resets_at(anchored_reset))
+    .with_resets_at(resolved.anchored_reset))
 }
 
 /// Converts a [`CachedProviderEntry`] into a validated [`ProviderSnapshot`].
@@ -574,6 +594,45 @@ mod tests {
             &VirtualClock::new(now),
         );
         assert!(snap_oversized.account_label.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_from_cache_clears_expired_spend() -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_765_000_000;
+        let obs_ts = now - 86_400;
+        let entry = CachedProviderEntry {
+            plan_label: "OpenCode Go".to_owned(),
+            account_label: None,
+            observed_at_unix: Some(obs_ts),
+            windows: vec![CachedWindow {
+                kind: WindowKind::Monthly,
+                pool_label: None,
+                used_ratio: 0.90,
+                elapsed_ratio: Some(0.99),
+                resets_at_unix: None,
+                resets_at_iso: None,
+                window_secs: Some(WindowDuration::MONTHLY_30D.as_secs()),
+                cost_usd: Some(9.0),
+                budget_usd: Some(10.0),
+            }],
+            sparkline: Vec::new(),
+            top_attribution: None,
+        };
+        let snap = snapshot_from_cache(
+            ProviderId::OpenCodeGo,
+            &entry,
+            None,
+            None,
+            &VirtualClock::new(now),
+        );
+        let ProviderState::Active { windows, .. } = snap.state else {
+            return Err("expected Active snapshot".into());
+        };
+        assert_eq!(windows[0].used, Ratio::ZERO);
+        assert!(windows[0].elapsed.is_none());
+        assert!(windows[0].cost_usd.is_none());
+        assert!(windows[0].budget_usd.is_some());
         Ok(())
     }
 

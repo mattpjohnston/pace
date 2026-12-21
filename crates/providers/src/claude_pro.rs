@@ -1099,7 +1099,7 @@ fn fetch_claude_oauth_usage(
     cmd: &dyn CommandRunner,
     claude_dir: &str,
     keychain_fingerprint: Option<String>,
-    now_secs: u64,
+    clock: &dyn Clock,
     allow_macos_keychain: bool,
 ) -> (OauthFetchOutcome, Option<String>) {
     let (oauth, cred_fingerprint) = match load_claude_oauth_credentials(
@@ -1120,7 +1120,7 @@ fn fetch_claude_oauth_usage(
     };
     if let Some(exp) = oauth.expires_at
         && exp > 0
-        && normalize_expires_at_secs(exp) <= now_secs
+        && normalize_expires_at_secs(exp) <= clock.now_unix_secs()
     {
         return (
             OauthFetchOutcome::Backoff {
@@ -1178,8 +1178,13 @@ fn fetch_claude_oauth_usage(
         }
     };
 
-    let outcome =
-        classify_oauth_http_response(&out.stdout, plan_label, cred_fingerprint.clone(), now_secs);
+    let completed_at = clock.now_unix_secs();
+    let outcome = classify_oauth_http_response(
+        &out.stdout,
+        plan_label,
+        cred_fingerprint.clone(),
+        completed_at,
+    );
     (outcome, cred_fingerprint)
 }
 
@@ -1311,7 +1316,7 @@ struct OauthResolveCtx<'a> {
     home: &'a str,
     claude_dir: &'a str,
     claude_exists: bool,
-    now_secs: u64,
+    clock: &'a dyn Clock,
     skip_live_fetch: bool,
     persist_cache_root: Option<&'a Path>,
     allow_macos_keychain: bool,
@@ -1343,11 +1348,12 @@ pub(crate) fn current_oauth_fingerprint(
     let home = fs.home_dir()?;
     let claude_dir = join_path(home, &[".claude"]);
     let claude_exists = fs.is_dir(&claude_dir);
+    let zero_clock = pace_core::VirtualClock::new(0);
     let ctx = OauthResolveCtx {
         home,
         claude_dir: &claude_dir,
         claude_exists,
-        now_secs: 0,
+        clock: &zero_clock,
         skip_live_fetch: true,
         persist_cache_root: None,
         allow_macos_keychain,
@@ -1450,6 +1456,7 @@ fn commit_locked_oauth_outcome(
         return LockedRefreshOutcome::SignedOut;
     }
 
+    let commit_now = ctx.clock.now_unix_secs();
     match outcome {
         OauthFetchOutcome::Success(entry) => {
             if let Some(root) = ctx.persist_cache_root {
@@ -1458,7 +1465,7 @@ fn commit_locked_oauth_outcome(
                 if same_concrete_gen {
                     persist_pace_cache_json(root, "claude-oauth-usage.json", &entry);
                 }
-                clear_oauth_backoff_if_older(root, fetch_started_at, ctx.now_secs);
+                clear_oauth_backoff_if_older(root, fetch_started_at, commit_now);
             }
             LockedRefreshOutcome::Resolved(OauthResolution {
                 entry: Some(ResolvedOauthEntry {
@@ -1473,8 +1480,8 @@ fn commit_locked_oauth_outcome(
                 && (!is_credential_sensitive_backoff(reason) || same_concrete_gen)
             {
                 let backoff = ClaudeOauthBackoff {
-                    retry_after_unix: ctx.now_secs.saturating_add(secs),
-                    written_at_unix: ctx.now_secs,
+                    retry_after_unix: commit_now.saturating_add(secs),
+                    written_at_unix: commit_now,
                     cred_fingerprint: if same_concrete_gen {
                         cred_fingerprint.clone()
                     } else {
@@ -1541,10 +1548,11 @@ fn attempt_locked_oauth_refresh(
         return LockedRefreshOutcome::SignedOut;
     };
 
+    let locked_now = ctx.clock.now_unix_secs();
     if let Some(fresh) = load_oauth_usage_cache(
         fs,
         ctx.home,
-        ctx.now_secs,
+        locked_now,
         OAUTH_FRESH_TTL_SECS,
         cred_fingerprint.as_deref(),
         true,
@@ -1564,7 +1572,7 @@ fn attempt_locked_oauth_refresh(
         };
     }
     if let Some(backoff) =
-        load_active_oauth_backoff(fs, ctx.home, ctx.now_secs, cred_fingerprint.as_deref())
+        load_active_oauth_backoff(fs, ctx.home, locked_now, cred_fingerprint.as_deref())
     {
         return LockedRefreshOutcome::FallBackToGrace {
             missing_curl: backoff.reason == "curl_not_found",
@@ -1572,13 +1580,13 @@ fn attempt_locked_oauth_refresh(
         };
     }
 
-    let fetch_started_at = ctx.now_secs;
+    let fetch_started_at = locked_now;
     let (outcome, used_fingerprint) = fetch_claude_oauth_usage(
         fs,
         cmd,
         ctx.claude_dir,
         cred_fingerprint,
-        ctx.now_secs,
+        ctx.clock,
         ctx.allow_macos_keychain,
     );
     commit_locked_oauth_outcome(fs, cmd, ctx, used_fingerprint, fetch_started_at, outcome)
@@ -1612,7 +1620,7 @@ fn resolve_oauth_usage_entry(
     if let Some(fresh) = load_oauth_usage_cache(
         fs,
         ctx.home,
-        ctx.now_secs,
+        ctx.clock.now_unix_secs(),
         OAUTH_FRESH_TTL_SECS,
         cred_fingerprint.as_deref(),
         true,
@@ -1647,7 +1655,7 @@ fn resolve_oauth_usage_entry(
     let grace = load_oauth_usage_cache(
         fs,
         ctx.home,
-        ctx.now_secs,
+        ctx.clock.now_unix_secs(),
         OAUTH_GRACE_TTL_SECS,
         grace_fingerprint.as_deref(),
         false,
@@ -1812,17 +1820,19 @@ pub(crate) fn probe_with_auth_and_options(
             home,
             claude_dir: &claude_dir,
             claude_exists,
-            now_secs,
+            clock,
             skip_live_fetch: fresh_statusline.is_some(),
             persist_cache_root,
             allow_macos_keychain,
         },
     );
+    // Re-read wall clock after potentially slow OAuth fetch so countdowns match post-request time.
+    let post_now_secs = clock.now_unix_secs();
 
     let has_live_source =
         oauth_res.entry.is_some() || statusline.as_ref().is_some_and(statusline_has_limits);
     let (attribution, sparkline) = if claude_exists && has_live_source {
-        parse_claude_attribution(fs, &claude_dir, now_secs)
+        parse_claude_attribution(fs, &claude_dir, post_now_secs)
     } else {
         (None, Vec::new())
     };
@@ -1832,7 +1842,7 @@ pub(crate) fn probe_with_auth_and_options(
         oauth_res.entry.as_ref(),
         statusline.as_ref(),
         detected_path.clone(),
-        now_secs,
+        post_now_secs,
         sparkline,
         attribution,
     ) {
@@ -3045,6 +3055,86 @@ attributes:
             all_expired.state,
             ProviderState::Unconfigured { .. }
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn oauth_countdown_uses_post_request_clock() -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct SharedClock(Arc<AtomicU64>);
+        impl pace_core::Clock for SharedClock {
+            fn now_unix_secs(&self) -> u64 {
+                self.0.load(Ordering::Acquire)
+            }
+        }
+        struct SteppingCurlCmd {
+            clock_now: Arc<AtomicU64>,
+            response: String,
+        }
+        impl CommandRunner for SteppingCurlCmd {
+            fn run(
+                &self,
+                _program: &str,
+                _args: &[&str],
+                _timeout_ms: u64,
+            ) -> Result<CommandOutput, CommandError> {
+                Err(CommandError::NotFound("unused".to_owned()))
+            }
+            fn run_with_stdin(
+                &self,
+                program: &str,
+                _args: &[&str],
+                _stdin: &str,
+                _timeout_ms: u64,
+            ) -> Result<CommandOutput, CommandError> {
+                if program == "curl" {
+                    self.clock_now.fetch_add(5, Ordering::AcqRel);
+                    return Ok(CommandOutput {
+                        exit_code: 0,
+                        stdout: self.response.clone(),
+                        stderr: String::new(),
+                    });
+                }
+                Err(CommandError::NotFound(program.to_owned()))
+            }
+        }
+
+        // 2025-12-06T05:47:42Z == 1_765_000_062 (62s after t0 = 1_765_000_000).
+        let t0 = 1_765_000_000;
+        let tmp = TempDir::new()?;
+        let claude_dir = tmp.path().join(".claude");
+        let cache_dir = tmp.path().join(".cache");
+        fs::create_dir_all(&claude_dir)?;
+        fs::create_dir_all(&cache_dir)?;
+        fs::write(
+            claude_dir.join(".credentials.json"),
+            r#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-demo","expiresAt":1900000000000,"subscriptionType":"pro"}}"#,
+        )?;
+        let clock_val = Arc::new(AtomicU64::new(t0));
+        let cmd = SteppingCurlCmd {
+            clock_now: Arc::clone(&clock_val),
+            response: format!(
+                "{{\"five_hour\":{{\"utilization\":80.0,\"resets_at\":\"2025-12-06T05:47:42Z\"}}}}\n{CLAUDE_OAUTH_HTTP_MARKER}200\n"
+            ),
+        };
+        let fs_handle = RealFileSystem::with_home(tmp.path().to_string_lossy().into_owned());
+        let snap = probe_with_cache_and_options(
+            &fs_handle,
+            &cmd,
+            &SharedClock(Arc::clone(&clock_val)),
+            &CacheLoad::Missing,
+            Some(&cache_dir),
+            false,
+        );
+        let ProviderState::Active { windows, .. } = snap.state else {
+            return Err("expected Active Claude snapshot".into());
+        };
+        assert_eq!(windows[0].observed_at_unix_secs, Some(t0 + 5));
+        let rem = windows[0].resets_in_secs.ok_or("missing resets_in_secs")?;
+        // 62s - 5s = 57s; Ratio::from_parts(17_943, 18_000) truncates to 996_833 ppm -> 58s (<1m), never pre-request 62s (1m).
+        assert_eq!(rem, 58);
         Ok(())
     }
 }

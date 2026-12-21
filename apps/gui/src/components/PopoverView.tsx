@@ -93,8 +93,13 @@ function windowMatches(
   win: QuotaWindow,
   kind: QuotaWindow["kind"],
   poolLabel: string | null,
+  windowSecs: number | null = null,
 ): boolean {
-  return win.kind === kind && (win.pool_label ?? null) === (poolLabel ?? null);
+  return (
+    win.kind === kind &&
+    (win.pool_label ?? null) === (poolLabel ?? null) &&
+    (windowSecs === null || win.window_secs === windowSecs)
+  );
 }
 
 function windowUrgencyTuple(win: QuotaWindow): readonly [number, number, number] {
@@ -123,10 +128,11 @@ function pickMatchingWindow(
   windows: readonly QuotaWindow[],
   kind: QuotaWindow["kind"],
   poolLabel: string | null,
+  windowSecs: number | null = null,
 ): QuotaWindow | null {
   let best: QuotaWindow | null = null;
   for (const w of windows) {
-    if (!windowMatches(w, kind, poolLabel)) {
+    if (!windowMatches(w, kind, poolLabel, windowSecs)) {
       continue;
     }
     if (!best || isMoreUrgentWindow(w, best)) {
@@ -182,11 +188,14 @@ function pickAnchoredOrUrgentWindow(
   anchor: ObservationAnchor,
 ): QuotaWindow | null {
   for (const w of windows) {
-    if (windowMatches(w, kind, poolLabel) && windowMatchesAnchor(w, capturedAt, anchor)) {
+    if (
+      windowMatches(w, kind, poolLabel, anchor.window_secs) &&
+      windowMatchesAnchor(w, capturedAt, anchor)
+    ) {
       return w;
     }
   }
-  return pickMatchingWindow(windows, kind, poolLabel);
+  return pickMatchingWindow(windows, kind, poolLabel, anchor.window_secs);
 }
 
 function ProviderTraceDrawer(props: {
@@ -243,7 +252,7 @@ function ProviderTraceDrawer(props: {
       props.nowUnix,
     );
     return {
-      windowLabel: formatWindowLabel(win.kind, win.pool_label),
+      windowLabel: formatWindowLabel(win.kind, win.pool_label, win.window_secs),
       readingText: `${ratioToPercentRounded(win.used)}% · observed ${age}`,
       stale,
     };
@@ -443,7 +452,9 @@ export function PopoverView(props: PopoverViewProps) {
           p.id === hi.provider_id &&
           (p.account_label ?? null) === hi.account_label &&
           p.state.status === "active" &&
-          p.state.windows.some((w) => windowMatches(w, hi.window_kind, hi.pool_label)),
+          p.state.windows.some((w) =>
+            windowMatches(w, hi.window_kind, hi.pool_label, hi.anchored_window_secs),
+          ),
       );
       if (!stillPresent) {
         setHighlightedWindow(null);
@@ -911,7 +922,7 @@ export function PopoverView(props: PopoverViewProps) {
                         win &&
                         (b.account_label ?? null) === (provider.account_label ?? null) &&
                         b.observation_id &&
-                        windowMatches(win, b.window_kind, b.pool_label) &&
+                        windowMatches(win, b.window_kind, b.pool_label, b.window_secs ?? null) &&
                         windowMatchesAnchor(win, capturedAt, {
                           used_percent: b.used_percent,
                           used_ppm: b.used_ppm ?? null,
@@ -929,7 +940,12 @@ export function PopoverView(props: PopoverViewProps) {
                         hi.provider_id === provider.id &&
                         (provider.account_label ?? null) === hi.account_label &&
                         hi.observation_id &&
-                        windowMatches(win, hi.window_kind, hi.pool_label) &&
+                        windowMatches(
+                          win,
+                          hi.window_kind,
+                          hi.pool_label,
+                          hi.anchored_window_secs,
+                        ) &&
                         windowMatchesAnchor(win, capturedAt, {
                           used_percent: hi.anchored_used_percent,
                           used_ppm: hi.anchored_used_ppm,

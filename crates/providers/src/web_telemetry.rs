@@ -452,7 +452,7 @@ fn build_web_quota_window(
         Some(r) => Some(Ratio::clamped(r).map_err(|_| "Invalid elapsed_ratio in web telemetry")?),
         None => None,
     };
-    let (effective_used, elapsed, anchored_reset) = resolve_window_with_anchor(
+    let resolved = resolve_window_with_anchor(
         used,
         reset_ts,
         explicit_elapsed,
@@ -460,18 +460,19 @@ fn build_web_quota_window(
         Some(captured_at),
         now,
     );
+    let effective_cost = if resolved.expired { None } else { cost_usd };
 
     Ok(make_quota_window(
         w.kind,
         pool_label,
-        effective_used,
-        elapsed,
+        resolved.used,
+        resolved.elapsed,
         duration,
         Some(captured_at),
-        cost_usd,
+        effective_cost,
         budget_usd,
     )
-    .with_resets_at(anchored_reset))
+    .with_resets_at(resolved.anchored_reset))
 }
 
 /// Converts a [`WebTelemetryFile`] into a validated [`ProviderSnapshot`].
@@ -1410,6 +1411,47 @@ mod tests {
         };
         assert_eq!(sparkline, Vec::<u8>::new());
         assert!(top_attribution.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_from_web_telemetry_clears_expired_spend() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let now = 1_765_000_000;
+        let web_file = WebTelemetryFile {
+            schema_version: WEB_TELEMETRY_SCHEMA_VERSION,
+            provider: ProviderId::OpenCodeGo,
+            plan_label: "OpenCode Go".to_owned(),
+            account_label: None,
+            captured_at_unix_secs: now - 86_400,
+            source: WebTelemetrySource::Webview,
+            windows: vec![WebTelemetryWindow {
+                kind: WindowKind::Monthly,
+                pool_label: None,
+                used_ratio: 0.90,
+                elapsed_ratio: Some(0.99),
+                window_secs: Some(WindowDuration::MONTHLY_30D.as_secs()),
+                resets_at_unix: None,
+                resets_at_iso: None,
+                cost_usd: Some(9.0),
+                budget_usd: Some(10.0),
+            }],
+            error_note: None,
+            unsupported_note: None,
+        };
+        let snap = snapshot_from_web_telemetry(
+            ProviderId::OpenCodeGo,
+            &web_file,
+            None,
+            &VirtualClock::new(now),
+        );
+        let ProviderState::Active { windows, .. } = snap.state else {
+            return Err("expected Active snapshot".into());
+        };
+        assert_eq!(windows[0].used, Ratio::ZERO);
+        assert!(windows[0].elapsed.is_none());
+        assert!(windows[0].cost_usd.is_none());
+        assert!(windows[0].budget_usd.is_some());
         Ok(())
     }
 }

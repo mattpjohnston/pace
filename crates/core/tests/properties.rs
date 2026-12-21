@@ -132,6 +132,14 @@ fn domain_accessors_and_virtual_clock_match_canonical_names()
     assert_eq!(WindowKind::Weekly7d.short_label(), "7d");
     assert_eq!(WindowKind::Monthly.short_label(), "30d");
     assert_eq!(WindowKind::DailyApi.short_label(), "Day");
+    assert_eq!(WindowKind::Rolling5h.duration_label(None), "5h");
+    assert_eq!(WindowKind::Rolling5h.duration_label(Some(18_000)), "5h");
+    assert_eq!(WindowKind::Rolling5h.duration_label(Some(3_600)), "1h");
+    assert_eq!(WindowKind::Rolling5h.duration_label(Some(5_400)), "1h30m");
+    assert_eq!(WindowKind::Rolling5h.duration_label(Some(1_800)), "30m");
+    assert_eq!(WindowKind::Weekly7d.duration_label(Some(604_800)), "7d");
+    assert_eq!(WindowKind::Weekly7d.duration_label(Some(1_209_600)), "14d");
+    assert_eq!(WindowKind::DailyApi.duration_label(Some(43_200)), "12h");
 
     let mut clock = VirtualClock::new(1_765_000_000);
     assert_eq!(clock.now_unix_secs(), 1_765_000_000);

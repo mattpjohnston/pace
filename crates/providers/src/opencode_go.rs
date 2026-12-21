@@ -153,7 +153,7 @@ fn collect_allowance_windows(
         let explicit_elapsed = parsed
             .five_hour_elapsed_ratio
             .and_then(|r| Ratio::clamped(r).ok());
-        let (eff_used, elapsed, anchored_reset) = resolve_window_with_anchor(
+        let resolved = resolve_window_with_anchor(
             used,
             None,
             explicit_elapsed,
@@ -165,14 +165,14 @@ fn collect_allowance_windows(
             make_quota_window(
                 WindowKind::Rolling5h,
                 None,
-                eff_used,
-                elapsed,
+                resolved.used,
+                resolved.elapsed,
                 WindowDuration::ROLLING_5H,
                 observed_at,
                 None,
                 None,
             )
-            .with_resets_at(anchored_reset),
+            .with_resets_at(resolved.anchored_reset),
         );
     }
 
@@ -181,7 +181,7 @@ fn collect_allowance_windows(
         let explicit_elapsed = parsed
             .weekly_elapsed_ratio
             .and_then(|r| Ratio::clamped(r).ok());
-        let (eff_used, elapsed, anchored_reset) = resolve_window_with_anchor(
+        let resolved = resolve_window_with_anchor(
             used,
             None,
             explicit_elapsed,
@@ -193,14 +193,14 @@ fn collect_allowance_windows(
             make_quota_window(
                 WindowKind::Weekly7d,
                 None,
-                eff_used,
-                elapsed,
+                resolved.used,
+                resolved.elapsed,
                 WindowDuration::WEEKLY_7D,
                 observed_at,
                 None,
                 None,
             )
-            .with_resets_at(anchored_reset),
+            .with_resets_at(resolved.anchored_reset),
         );
     }
 
@@ -215,7 +215,7 @@ fn collect_allowance_windows(
         let explicit_elapsed = parsed
             .monthly_elapsed_ratio
             .and_then(|r| Ratio::clamped(r).ok());
-        let (eff_used, elapsed, anchored_reset) = resolve_window_with_anchor(
+        let resolved = resolve_window_with_anchor(
             used,
             None,
             explicit_elapsed,
@@ -223,18 +223,19 @@ fn collect_allowance_windows(
             observed_at,
             now_secs,
         );
+        let effective_cost = if resolved.expired { None } else { Some(spent) };
         windows.push(
             make_quota_window(
                 WindowKind::Monthly,
                 None,
-                eff_used,
-                elapsed,
+                resolved.used,
+                resolved.elapsed,
                 WindowDuration::MONTHLY_30D,
                 observed_at,
-                Some(spent),
+                effective_cost,
                 Some(budget),
             )
-            .with_resets_at(anchored_reset),
+            .with_resets_at(resolved.anchored_reset),
         );
     }
 
@@ -416,4 +417,34 @@ pub fn probe_with_cache(
     }
 
     build_unconfigured_opencode(detected_path, stats_info)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expired_monthly_allowance_clears_stale_spend() -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_765_000_000;
+        let parsed = OpenCodeAllowanceFile {
+            plan: Some("OpenCode Go".to_owned()),
+            monthly_budget_usd: Some(10.0),
+            monthly_used_usd: Some(9.0),
+            five_hour_used_ratio: None,
+            weekly_used_ratio: None,
+            five_hour_elapsed_ratio: None,
+            weekly_elapsed_ratio: None,
+            monthly_elapsed_ratio: Some(0.99),
+            observed_at_unix: Some(now - 86_400),
+        };
+        let snap = build_allowance_snapshot(None, parsed, None, Some(now - 86_400), now);
+        let ProviderState::Active { windows, .. } = snap.state else {
+            return Err("expected Active snapshot".into());
+        };
+        assert_eq!(windows[0].used, Ratio::ZERO);
+        assert!(windows[0].elapsed.is_none());
+        assert!(windows[0].cost_usd.is_none());
+        assert!(windows[0].budget_usd.is_some());
+        Ok(())
+    }
 }

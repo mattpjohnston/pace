@@ -794,7 +794,7 @@ fn format_provider_tooltip_lines(p: &pace_core::ProviderSnapshot) -> Vec<String>
                 format!(
                     "{} {}{}: {}%{reset_part}",
                     p.short_code,
-                    w.kind.short_label(),
+                    w.kind.duration_label(Some(w.window_secs.as_secs())),
                     pool,
                     w.used.percent_rounded(),
                 )

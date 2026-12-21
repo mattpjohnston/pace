@@ -2837,6 +2837,11 @@ describe("App progressive disclosure & native settings", () => {
   });
 
   test("duplicate windows differing only in window_secs highlight and copy the burning-hot duration window", async () => {
+    let pushSnapshot: ((snap: typeof bridge.PREVIEW_SNAPSHOT) => void) | undefined;
+    vi.spyOn(bridge, "subscribeSnapshotUpdates").mockImplementation(async (cb) => {
+      pushSnapshot = cb;
+      return () => {};
+    });
     const baseTs = 1_765_000_200;
     const writeText = vi.fn().mockResolvedValue(undefined);
     Object.defineProperty(navigator, "clipboard", {
@@ -2919,14 +2924,16 @@ describe("App progressive disclosure & native settings", () => {
 
     render(() => <App />);
     const warningBtn = await screen.findByRole("button", {
-      name: "Follow Claude 5h 70%, resets 30m warning",
+      name: "Follow Claude 1h 70%, resets 30m warning",
     });
     fireEvent.click(warningBtn);
 
     await waitFor(() => {
       const highlighted = document.querySelectorAll('[data-highlighted="true"]');
       expect(highlighted).toHaveLength(1);
+      expect(highlighted[0]?.textContent).toContain("1h");
       expect(highlighted[0]?.textContent).toContain("out in");
+      expect(screen.getByText("5h")).toBeTruthy();
       expect(
         screen.getByRole("button", { name: "Copy Claude Pro observation reference" }),
       ).toBeTruthy();
@@ -2934,6 +2941,31 @@ describe("App progressive disclosure & native settings", () => {
     fireEvent.click(screen.getByRole("button", { name: "Copy Claude Pro observation reference" }));
     await waitFor(() => {
       expect(writeText).toHaveBeenCalledWith("obs-short1h00001");
+    });
+
+    // Removing the 3,600s window while keeping the 18,000s sibling clears highlight and Copy ref.
+    pushSnapshot?.({
+      ...snap,
+      captured_at_unix_secs: baseTs + 30,
+      bottleneck: null,
+      providers: [
+        {
+          ...snap.providers[0]!,
+          state: {
+            status: "active",
+            plan_label: "Claude Pro",
+            windows: [longOnPace],
+            sparkline: [10, 40, 70],
+            top_attribution: null,
+          },
+        },
+      ],
+    });
+    await waitFor(() => {
+      expect(document.querySelectorAll('[data-highlighted="true"]')).toHaveLength(0);
+      expect(
+        screen.queryByRole("button", { name: "Copy Claude Pro observation reference" }),
+      ).toBeNull();
     });
   });
 });

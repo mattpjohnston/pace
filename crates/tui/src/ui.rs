@@ -90,6 +90,7 @@ impl TuiState {
                             if windows.iter().any(|w| {
                                 w.kind == warning.window.kind
                                     && w.pool_label == warning.window.pool_label
+                                    && w.window_secs == warning.window.window_secs
                             })
                     )
             });
@@ -243,7 +244,7 @@ fn render_header(
             let txt = format!(
                 "{} {}{} {}%{reset_part}",
                 b.provider_short,
-                b.window_kind.short_label(),
+                b.window_kind.duration_label(b.window_secs),
                 pool,
                 b.used_percent,
             );
@@ -604,7 +605,11 @@ fn find_focused_window_idx(
     windows
         .iter()
         .enumerate()
-        .filter(|(_, w)| w.kind == target_kind && w.pool_label.as_ref() == target_pool)
+        .filter(|(_, w)| {
+            w.kind == target_kind
+                && w.pool_label.as_ref() == target_pool
+                && w.window_secs == fw.window.window_secs
+        })
         .max_by_key(|(_, w)| window_urgency_key(w))
         .map(|(idx, _)| idx)
 }
@@ -768,9 +773,10 @@ fn render_window_row(frame: &mut Frame<'_>, area: Rect, w: &QuotaWindow, focused
         .split(area);
 
     let prefix = if focused { "▸ " } else { "  " };
+    let win_label = w.kind.duration_label(Some(w.window_secs.as_secs()));
     let axis = w.pool_label.as_ref().map_or_else(
-        || format!("{prefix}{:>3}", w.kind.short_label()),
-        |pool| format!("{prefix}{}·{}", w.kind.short_label(), pool),
+        || format!("{prefix}{win_label:>3}"),
+        |pool| format!("{prefix}{win_label}·{pool}"),
     );
     let axis_style = if focused {
         Style::default()

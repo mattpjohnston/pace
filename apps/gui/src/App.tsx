@@ -1308,7 +1308,7 @@ export function App() {
                     <button
                       type="button"
                       class="pace-header-warning-btn tabular-nums truncate text-[11.5px] font-medium cursor-pointer"
-                      aria-label={`Follow ${bottleneck().provider_short} ${formatWindowLabel(bottleneck().window_kind, bottleneck().pool_label)} ${bottleneck().used_percent}%${
+                      aria-label={`Follow ${bottleneck().provider_short} ${formatWindowLabel(bottleneck().window_kind, bottleneck().pool_label, bottleneck().window_secs)} ${bottleneck().used_percent}%${
                         bottleneck().resets_in_secs !== null
                           ? `, resets ${formatDurationOpt(bottleneck().resets_in_secs)}`
                           : ""

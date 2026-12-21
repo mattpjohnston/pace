@@ -652,7 +652,7 @@ function computeTrayPreview(
     } else {
       const pb = selectProviderBottleneck(p);
       explain = pb
-        ? `Pinned to ${p.display_name}: tracking ${p.short_code} ${formatWindowLabel(pb.window_kind, pb.pool_label)} (${pb.used_percent}%).`
+        ? `Pinned to ${p.display_name}: tracking ${p.short_code} ${formatWindowLabel(pb.window_kind, pb.pool_label, pb.window_secs)} (${pb.used_percent}%).`
         : `Pinned to ${p.display_name}: waiting for quota windows.`;
     }
   } else if (focus === "overall") {
@@ -662,7 +662,7 @@ function computeTrayPreview(
         : "All aggregates tightest short window on top pill and tightest long window on bottom pill.";
   } else if (snapshot.bottleneck) {
     const b = snapshot.bottleneck;
-    const lbl = formatWindowLabel(b.window_kind, b.pool_label);
+    const lbl = formatWindowLabel(b.window_kind, b.pool_label, b.window_secs);
     const tier =
       b.pace.kind === "exhausted"
         ? `Exhausted (${b.provider_short} ${lbl})`

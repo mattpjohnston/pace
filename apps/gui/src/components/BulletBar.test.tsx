@@ -176,5 +176,16 @@ describe("BulletBar", () => {
     expect(
       screen.getByRole("meter", { name: "Codex 7d quota" }).getAttribute("aria-valuenow"),
     ).toBe("15");
+
+    // Nonstandard duration displays actual length ("1h") instead of fixed "5h".
+    const winOneHour: QuotaWindow = {
+      ...winZero,
+      pool_label: null,
+      window_secs: 3_600,
+      resets_in_secs: 1_800,
+    };
+    render(() => <BulletBar providerName="Claude Pro" window={winOneHour} />);
+    expect(screen.getByRole("meter", { name: "Claude Pro 1h quota" })).toBeTruthy();
+    expect(screen.getByText("1h")).toBeTruthy();
   });
 });

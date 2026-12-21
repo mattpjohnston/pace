@@ -21,8 +21,9 @@ export function BulletBar(props: BulletBarProps) {
     if (e === null) return null;
     return Math.min(Math.max(e, 0), 1) * 100;
   };
-  const baseLabel = () => formatWindowLabel(props.window.kind, null);
-  const fullLabel = () => formatWindowLabel(props.window.kind, props.window.pool_label);
+  const baseLabel = () => formatWindowLabel(props.window.kind, null, props.window.window_secs);
+  const fullLabel = () =>
+    formatWindowLabel(props.window.kind, props.window.pool_label, props.window.window_secs);
   const resetText = () => formatDurationOpt(props.window.resets_in_secs);
   const paceVerdict = () => formatPaceVerdict(props.window.pace, props.window.used);
 

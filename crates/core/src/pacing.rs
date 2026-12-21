@@ -317,7 +317,13 @@ pub fn extract_observed_warning_for_bottleneck(
         .or_else(|| {
             windows
                 .iter()
-                .filter(|w| w.kind == target_kind && w.pool_label.as_ref() == target_pool)
+                .filter(|w| {
+                    w.kind == target_kind
+                        && w.pool_label.as_ref() == target_pool
+                        && bottleneck
+                            .window_secs
+                            .is_none_or(|secs| w.window_secs.as_secs() == secs)
+                })
                 .max_by_key(|w| bottleneck_sort_key(w))
         })?;
     let observation_id = bottleneck.observation_id.clone().unwrap_or_else(|| {

@@ -190,7 +190,7 @@ fn build_gemini_cache_snapshot(
             let raw_used = Ratio::clamped(pct / 100.0).unwrap_or(Ratio::ZERO);
             let explicit_elapsed = elapsed_opt.and_then(|r| Ratio::clamped(r).ok());
             let reset_ts = reset_iso.and_then(parse_rfc3339_unix);
-            let (used, elapsed, anchored_reset) = resolve_window_with_anchor(
+            let resolved = resolve_window_with_anchor(
                 raw_used,
                 reset_ts,
                 explicit_elapsed,
@@ -202,14 +202,14 @@ fn build_gemini_cache_snapshot(
                 make_quota_window(
                     kind,
                     Some(static_label("Gemini")),
-                    used,
-                    elapsed,
+                    resolved.used,
+                    resolved.elapsed,
                     dur,
                     observed_at,
                     None,
                     None,
                 )
-                .with_resets_at(anchored_reset),
+                .with_resets_at(resolved.anchored_reset),
             );
         }
     };

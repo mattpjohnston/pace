@@ -523,3 +523,100 @@ fn stale_cached_warning_reports_real_age_and_keeps_longer_lockout_focused()
     );
     Ok(())
 }
+
+#[test]
+fn nonstandard_duration_shows_1h_and_removal_clears_focus_without_binding_5h_sibling()
+-> Result<(), Box<dyn Error>> {
+    use pace_tui::render_dashboard_at;
+
+    let t0 = 1_765_000_000;
+    let short_1h = make_quota_window(
+        WindowKind::Rolling5h,
+        None,
+        ratio(0.70),
+        Some(ratio(0.50)),
+        WindowDuration::new(3_600)?,
+        Some(t0),
+        None,
+        None,
+    );
+    let long_5h = make_quota_window(
+        WindowKind::Rolling5h,
+        None,
+        ratio(0.25),
+        Some(ratio(0.50)),
+        WindowDuration::ROLLING_5H,
+        Some(t0),
+        None,
+        None,
+    );
+    let snap = build_dashboard(
+        t0,
+        vec![ProviderSnapshot {
+            id: ProviderId::ClaudePro,
+            display_name: label("Claude Pro"),
+            short_code: label("Claude"),
+            account_label: Some(label("Personal")),
+            source_health: SourceHealth::LiveLocal,
+            detected_path: None,
+            state: ProviderState::Active {
+                plan_label: label("Claude Pro"),
+                windows: vec![long_5h.clone(), short_1h],
+                sparkline: Vec::new(),
+                top_attribution: None,
+            },
+        }],
+    );
+
+    let mut state = TuiState::default();
+    assert!(state.focus_warning(&snap));
+    let expected_obs = state
+        .focused_warning
+        .as_ref()
+        .ok_or("missing focused warning")?
+        .observation_id
+        .as_str()
+        .to_owned();
+
+    let mut term = Terminal::new(TestBackend::new(98, 16))?;
+    term.draw(|frame| render_dashboard_at(frame, &snap, &mut state, t0))?;
+    let rendered = buffer_to_string(&term);
+    assert!(
+        rendered.contains("▸  1h"),
+        "expected focused 1h label:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("   5h"),
+        "expected unfocused 5h sibling:\n{rendered}"
+    );
+
+    // Removing the 3,600s window while keeping the 18,000s sibling clears focus and evidence line.
+    let only_5h_providers = vec![ProviderSnapshot {
+        id: ProviderId::ClaudePro,
+        display_name: label("Claude Pro"),
+        short_code: label("Claude"),
+        account_label: Some(label("Personal")),
+        source_health: SourceHealth::LiveLocal,
+        detected_path: None,
+        state: ProviderState::Active {
+            plan_label: label("Claude Pro"),
+            windows: vec![long_5h],
+            sparkline: Vec::new(),
+            top_attribution: None,
+        },
+    }];
+    state.sync_selection(&only_5h_providers);
+    assert!(state.focused_warning.is_none());
+
+    let after_snap = build_dashboard(t0 + 10, only_5h_providers);
+    let mut term_after = Terminal::new(TestBackend::new(98, 16))?;
+    term_after.draw(|frame| render_dashboard_at(frame, &after_snap, &mut state, t0 + 10))?;
+    let rendered_after = buffer_to_string(&term_after);
+    assert!(
+        !rendered_after.contains("▸  5h")
+            && !rendered_after.contains("▸  1h")
+            && !rendered_after.contains(&expected_obs),
+        "expected window focus marker and old evidence cleared:\n{rendered_after}"
+    );
+    Ok(())
+}

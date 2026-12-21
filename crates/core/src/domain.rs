@@ -373,6 +373,45 @@ impl WindowKind {
             Self::DailyApi => "Day",
         }
     }
+
+    /// Standard duration in seconds associated with this window cadence.
+    #[must_use]
+    pub const fn default_duration_secs(self) -> u64 {
+        match self {
+            Self::Rolling5h => 18_000,
+            Self::Weekly7d => 604_800,
+            Self::Monthly => 2_592_000,
+            Self::DailyApi => 86_400,
+        }
+    }
+
+    /// Display label for this window, deriving a compact duration label when `window_secs`
+    /// differs from the cadence's standard duration (e.g. `3_600` seconds renders `"1h"`).
+    #[must_use]
+    pub fn duration_label(self, window_secs: Option<u64>) -> String {
+        let Some(secs) = window_secs.filter(|&s| s > 0 && s != self.default_duration_secs()) else {
+            return self.short_label().to_owned();
+        };
+        if secs.is_multiple_of(86_400) {
+            format!("{}d", secs / 86_400)
+        } else if secs.is_multiple_of(3_600) {
+            format!("{}h", secs / 3_600)
+        } else if secs < 3_600 && secs.is_multiple_of(60) {
+            format!("{}m", secs / 60)
+        } else if secs < 86_400 && secs.is_multiple_of(60) {
+            format!("{}h{}m", secs / 3_600, (secs % 3_600) / 60)
+        } else if secs >= 86_400 && secs.is_multiple_of(3_600) {
+            format!("{}d{}h", secs / 86_400, (secs % 86_400) / 3_600)
+        } else if secs < 60 {
+            format!("{secs}s")
+        } else if secs < 3_600 {
+            format!("{}m{}s", secs / 60, secs % 60)
+        } else if secs < 86_400 {
+            format!("{}h{}m", secs / 3_600, (secs % 3_600) / 60)
+        } else {
+            format!("{}d{}h", secs / 86_400, (secs % 86_400) / 3_600)
+        }
+    }
 }
 
 #[derive(Deserialize)]

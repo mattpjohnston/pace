@@ -981,11 +981,6 @@ fn run_inspect_command(
     fixture_dir: Option<&str>,
     now: u64,
 ) -> ExitCode {
-    let ref_now = if fixture_dir.is_some() {
-        now
-    } else {
-        SystemClock.now_unix_secs()
-    };
     let warning = if let Some(id) = observation_id {
         let found = fixture_dir.map_or_else(
             || load_local_retained_observation(id),
@@ -1018,6 +1013,12 @@ fn run_inspect_command(
         obs
     };
 
+    // Read wall clock after any live probe so freshness checks reflect completion time.
+    let ref_now = if fixture_dir.is_some() {
+        now
+    } else {
+        SystemClock.now_unix_secs()
+    };
     match render_inspect(&warning, ref_now, json) {
         Ok(out) => {
             println!("{out}");
