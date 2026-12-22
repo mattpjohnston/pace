@@ -386,7 +386,7 @@ jobs:
       - name: Audit root and desktop Cargo lockfiles
         run: |
           cargo deny --log-level warn --manifest-path ./Cargo.toml --all-features check
-          cargo deny --log-level warn --manifest-path apps/desktop/Cargo.toml --all-features check --disable-fetch
+          cargo deny --log-level warn --manifest-path apps/desktop/Cargo.toml --all-features check
 
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
