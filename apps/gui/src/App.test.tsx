@@ -2968,4 +2968,93 @@ describe("App progressive disclosure & native settings", () => {
       ).toBeNull();
     });
   });
+
+  test("clamped auto-resize whose native resize event fires after IPC resolve preserves auto-sizing", async () => {
+    vi.spyOn(bridge, "isTauriRuntime").mockReturnValue(true);
+    let resolveInitial: ((snap: typeof bridge.PREVIEW_SNAPSHOT) => void) | undefined;
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveInitial = resolve;
+        }),
+    );
+    vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue(bridge.PREVIEW_SETUP_STATUS);
+    vi.spyOn(bridge, "fetchUiAppearance").mockResolvedValue(
+      makeAppearance({ host_platform: "macos", effective_theme: "macos", revision: 1 }),
+    );
+    vi.spyOn(bridge, "subscribeSnapshotUpdates").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribeUpdateNotice").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribeUpdateInstallState").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribeSetupUpdated").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribeUiAppearance").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribeProbeState").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribePopoverAutoHeight").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribePopoverManualResize").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "fetchUpdateNotice").mockResolvedValue(null);
+    vi.spyOn(bridge, "fetchUpdateInstallState").mockResolvedValue({
+      installing: false,
+      message: null,
+    });
+    vi.spyOn(bridge, "fetchProbeInFlight").mockResolvedValue({ probing: true, seq: 1 });
+
+    let currentHeight = 720;
+    Object.defineProperty(window, "innerHeight", {
+      get: () => currentHeight,
+      configurable: true,
+    });
+    const origRect = HTMLElement.prototype.getBoundingClientRect;
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
+      function (this: HTMLElement) {
+        if (this.tagName === "HEADER") {
+          return {
+            ...origRect.call(this),
+            top: 0,
+            bottom: 40,
+            height: 40,
+          };
+        }
+        if (this.parentElement?.classList.contains("overflow-y-auto")) {
+          return {
+            ...origRect.call(this),
+            top: 40,
+            bottom: 420,
+            height: 380,
+          };
+        }
+        if (this.parentElement?.tagName === "MAIN") {
+          return {
+            ...origRect.call(this),
+            top: 40,
+            bottom: 160,
+            height: 120,
+          };
+        }
+        return origRect.call(this);
+      },
+    );
+    // Simulate a native clamped resize where window.innerHeight updates before the IPC
+    // promise settles, while the browser dispatches the corresponding `resize` event afterward.
+    const resizeSpy = vi.spyOn(bridge, "resizePopoverWindow").mockImplementation(async (height) => {
+      const clamped = Math.max(220, Math.min(540, Math.round(height)));
+      currentHeight = clamped;
+      return clamped;
+    });
+
+    render(() => <App />);
+    await waitFor(() => {
+      expect(resizeSpy).toHaveBeenCalledTimes(1);
+    });
+    // Allow .then/.finally on the first resizePopoverWindow promise to settle before
+    // the browser delivers the next-frame `resize` event for the clamped 220px height.
+    await Promise.resolve();
+    await Promise.resolve();
+    window.dispatchEvent(new Event("resize"));
+
+    // Resolve snapshot with taller content; auto-sizing must still grow back past 220px.
+    resolveInitial?.(bridge.PREVIEW_SNAPSHOT);
+    await waitFor(() => {
+      expect(resizeSpy).toHaveBeenCalledTimes(2);
+    });
+    expect(resizeSpy.mock.calls[1]?.[0]).toBeGreaterThanOrEqual(360);
+  });
 });

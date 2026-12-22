@@ -445,12 +445,20 @@ fn push_unique_dir(dirs: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>, candida
 }
 
 /// Builds a `PATH` value appending common user and package-manager bin directories.
+///
+/// An explicitly empty `PATH=""` (`Some("")`) is preserved as empty so sandboxed or
+/// hermetic callers can opt out of host binary discovery, while unset `PATH` (`None`)
+/// or minimal non-empty paths (e.g. macOS Finder `/usr/bin:/bin`) still get augmented.
 #[must_use]
 pub fn augmented_search_path(
     existing_path: Option<&OsStr>,
     home: Option<&str>,
     os: &str,
 ) -> OsString {
+    if existing_path.is_some_and(OsStr::is_empty) {
+        return OsString::new();
+    }
+
     let mut dirs = Vec::new();
     let mut seen = HashSet::new();
 
@@ -515,6 +523,10 @@ pub fn resolve_program_candidates(
 ) -> Vec<OsString> {
     if program.contains('/') || program.contains('\\') {
         return vec![OsString::from(program)];
+    }
+
+    if existing_path.is_some_and(OsStr::is_empty) {
+        return Vec::new();
     }
 
     let search = augmented_search_path(existing_path, home, os);
@@ -1078,6 +1090,36 @@ mod tests {
             "macos",
         );
         assert_eq!(resolved, exe_path);
+
+        // Unset PATH (`None`) still augments Homebrew/user bin directories.
+        let unset_augmented = augmented_search_path(None, Some(home_str), "macos");
+        let unset_dirs: Vec<std::path::PathBuf> = std::env::split_paths(&unset_augmented).collect();
+        assert!(unset_dirs.contains(&std::path::PathBuf::from("/opt/homebrew/bin")));
+        assert!(unset_dirs.contains(&local_bin));
+
+        // Explicit empty PATH (`""`) disables host/user binary discovery hermetically.
+        assert!(augmented_search_path(Some(OsStr::new("")), Some(home_str), "macos").is_empty());
+        assert_eq!(
+            super::resolve_program_candidates(
+                "agy-test-cli",
+                Some(OsStr::new("")),
+                Some(home_str),
+                "macos"
+            ),
+            Vec::<std::ffi::OsString>::new()
+        );
+        let empty_path_err = RealCommandRunner::run_with_env(
+            "sh",
+            &["-c", "printf ok"],
+            None,
+            1_000,
+            Some(OsStr::new("")),
+            Some(home_str),
+        );
+        assert!(matches!(
+            empty_path_err,
+            Err(pace_core::CommandError::NotFound(_))
+        ));
         Ok(())
     }
 

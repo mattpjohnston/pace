@@ -38,7 +38,14 @@ const MAX_OAUTH_TOKEN_BYTES: usize = 4096;
 const OAUTH_CURL_TIMEOUT_MS: u64 = 6_000;
 const KEYCHAIN_METADATA_TIMEOUT_MS: u64 = 2_000;
 const KEYCHAIN_TIMEOUT_MS: u64 = 10_000;
+#[cfg(not(test))]
 const OAUTH_LOCK_WAIT_MS: u64 = 1_500;
+#[cfg(test)]
+const OAUTH_LOCK_WAIT_MS: u64 = 60;
+#[cfg(not(test))]
+const OAUTH_LOCK_POLL_MS: u64 = 25;
+#[cfg(test)]
+const OAUTH_LOCK_POLL_MS: u64 = 5;
 
 #[derive(Debug, Clone)]
 struct ParsedLineSample {
@@ -864,6 +871,21 @@ fn persist_pace_cache_json<T: Serialize>(cache_root: &Path, filename: &str, valu
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_ON_LOCK_WOULD_BLOCK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn notify_test_lock_would_block() {
+    TEST_ON_LOCK_WOULD_BLOCK.with(|slot| {
+        if let Some(cb) = slot.borrow_mut().take() {
+            cb();
+        }
+    });
+}
+
 fn acquire_oauth_refresh_lock(cache_root: &Path) -> Option<fs::File> {
     let dir = cache_root.join("pace");
     if fs::create_dir_all(&dir).is_err() {
@@ -883,10 +905,12 @@ fn acquire_oauth_refresh_lock(cache_root: &Path) -> Option<fs::File> {
         match file.try_lock() {
             Ok(()) => return Some(file),
             Err(fs::TryLockError::WouldBlock) => {
+                #[cfg(test)]
+                notify_test_lock_would_block();
                 if std::time::Instant::now() >= deadline {
                     return None;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(25));
+                std::thread::sleep(std::time::Duration::from_millis(OAUTH_LOCK_POLL_MS));
             }
             Err(fs::TryLockError::Error(_)) => return None,
         }
@@ -2744,9 +2768,22 @@ attributes:
         Ok(())
     }
 
+    struct TestLockHookGuard;
+
+    impl Drop for TestLockHookGuard {
+        fn drop(&mut self) {
+            super::TEST_ON_LOCK_WOULD_BLOCK.with(|slot| {
+                *slot.borrow_mut() = None;
+            });
+        }
+    }
+
     #[test]
     fn lock_contention_signout_never_resurrects_previous_account_grace_cache()
     -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
         let tmp = TempDir::new()?;
         let claude_dir = tmp.path().join(".claude");
         let cache_dir = tmp.path().join(".cache");
@@ -2773,10 +2810,23 @@ attributes:
             .truncate(false)
             .open(cache_dir.join("pace/claude-oauth.lock"))?;
         lock_file.lock()?;
-        let remover = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(100));
-            let _ = fs::remove_file(cred_file);
+
+        // Delete credentials strictly when `WouldBlock` lock contention is first observed.
+        let saw_contention = Arc::new(AtomicBool::new(false));
+        let removed_ok = Arc::new(AtomicBool::new(false));
+        let saw_clone = Arc::clone(&saw_contention);
+        let removed_clone = Arc::clone(&removed_ok);
+        let cred_to_remove = cred_file.clone();
+        super::TEST_ON_LOCK_WOULD_BLOCK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                saw_clone.store(true, Ordering::Release);
+                if fs::remove_file(&cred_to_remove).is_ok() {
+                    removed_clone.store(true, Ordering::Release);
+                }
+            }));
         });
+        let _hook_guard = TestLockHookGuard;
+
         let contended_cmd = FakeCmd::new(None, None);
         let contended_snap = probe_with_cache_and_options(
             &fs_handle,
@@ -2786,8 +2836,15 @@ attributes:
             Some(&cache_dir),
             false,
         );
-        let _ = remover.join();
         drop(lock_file);
+        assert!(
+            saw_contention.load(Ordering::Acquire),
+            "expected lock contention (`WouldBlock`) before timeout"
+        );
+        assert!(
+            removed_ok.load(Ordering::Acquire) && !cred_file.exists(),
+            "expected credentials file to be removed during lock contention"
+        );
         assert!(matches!(
             contended_snap.state,
             ProviderState::Unconfigured { .. }

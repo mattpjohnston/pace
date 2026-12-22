@@ -1335,32 +1335,48 @@ mod tests {
     #[test]
     fn chained_hook_enforces_shared_deadline_across_stdout_and_stderr_and_captures_delayed_stderr()
     -> Result<(), Box<dyn std::error::Error>> {
-        // 1. Background descendant holding stdout open times out promptly.
-        let started = Instant::now();
-        let outcome =
-            run_chained_statusline_with_timeout("sleep 3 &", b"{}", Duration::from_millis(250));
-        assert!(outcome.is_err(), "expected stdout timeout error");
-        assert!(started.elapsed() < Duration::from_secs(2));
+        std::thread::scope(|s| -> Result<(), Box<dyn std::error::Error>> {
+            // 1. Background descendant holding stdout open times out promptly.
+            let h_stdout = s.spawn(|| {
+                let started = Instant::now();
+                let outcome = run_chained_statusline_with_timeout(
+                    "sleep 3 &",
+                    b"{}",
+                    Duration::from_millis(250),
+                );
+                assert!(outcome.is_err(), "expected stdout timeout error");
+                assert!(started.elapsed() < Duration::from_secs(2));
+            });
 
-        // 2. Background descendant holding stderr open times out promptly too.
-        let started_err = Instant::now();
-        let err_outcome = run_chained_statusline_with_timeout(
-            "sleep 3 >/dev/null &",
-            b"{}",
-            Duration::from_millis(250),
-        );
-        assert!(err_outcome.is_err(), "expected stderr timeout error");
-        assert!(started_err.elapsed() < Duration::from_secs(2));
+            // 2. Background descendant holding stderr open times out promptly too.
+            let h_stderr = s.spawn(|| {
+                let started_err = Instant::now();
+                let err_outcome = run_chained_statusline_with_timeout(
+                    "sleep 3 >/dev/null &",
+                    b"{}",
+                    Duration::from_millis(250),
+                );
+                assert!(err_outcome.is_err(), "expected stderr timeout error");
+                assert!(started_err.elapsed() < Duration::from_secs(2));
+            });
 
-        // 3. Delayed stderr emitted after root shell exits (within deadline) is preserved.
-        let delayed = run_chained_statusline_with_timeout(
-            "(sleep 0.15; printf 'delayed-err\\n' >&2) >/dev/null & exit 7",
-            b"{}",
-            Duration::from_secs(2),
-        )?;
-        assert_eq!(delayed.status.code(), Some(7));
-        assert!(String::from_utf8_lossy(&delayed.stderr).contains("delayed-err"));
-        Ok(())
+            // 3. Delayed stderr emitted after root shell exits (within deadline) is preserved.
+            let delayed = run_chained_statusline_with_timeout(
+                "(sleep 0.15; printf 'delayed-err\\n' >&2) >/dev/null & exit 7",
+                b"{}",
+                Duration::from_secs(2),
+            )?;
+            assert_eq!(delayed.status.code(), Some(7));
+            assert!(String::from_utf8_lossy(&delayed.stderr).contains("delayed-err"));
+
+            h_stdout
+                .join()
+                .map_err(|_| "stdout timeout thread panicked")?;
+            h_stderr
+                .join()
+                .map_err(|_| "stderr timeout thread panicked")?;
+            Ok(())
+        })
     }
 
     #[cfg(windows)]

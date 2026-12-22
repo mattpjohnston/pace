@@ -129,6 +129,8 @@ fn cli_hook_claude_statusline_writes_cache_and_pipes_status_when_non_tty()
         .arg("--verbose")
         .env("HOME", tmp_home)
         .env("XDG_CACHE_HOME", &cache_dir)
+        .env("XDG_CONFIG_HOME", tmp_home.join(".config"))
+        .env("XDG_DATA_HOME", tmp_home.join(".local/share"))
         .env("PATH", "")
         .output()?;
     assert!(no_arg.status.success());

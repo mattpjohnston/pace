@@ -650,7 +650,28 @@ test("delayed native resize (>10 frames after resolve) preserves auto-sizing unt
     const clamped = Math.max(220, Math.min(540, Math.round(height)));
     resizeLog.push(clamped);
     pendingDelayedApply = pendingDelayedApply.then(async () => {
-      await new Promise((r) => setTimeout(r, 250));
+      if (page.isClosed()) {
+        return;
+      }
+      try {
+        await page.evaluate(
+          () =>
+            new Promise<void>((resolve) => {
+              let frames = 0;
+              const tick = () => {
+                frames += 1;
+                if (frames >= 11) {
+                  resolve();
+                } else {
+                  requestAnimationFrame(tick);
+                }
+              };
+              requestAnimationFrame(tick);
+            }),
+        );
+      } catch {
+        return;
+      }
       if (!page.isClosed()) {
         await page.setViewportSize({ width: 376, height: clamped });
       }
@@ -790,28 +811,32 @@ test("delayed native resize (>10 frames after resolve) preserves auto-sizing unt
     });
   });
 
+  const fastPoll = { intervals: [25, 50, 100] };
+
   await page.goto("/");
   await expect(page.getByText("Claude Pro")).toBeVisible();
-  await expect.poll(() => resizeLog.length).toBeGreaterThan(0);
+  await expect.poll(() => resizeLog.length, fastPoll).toBeGreaterThan(0);
   const initialTarget = resizeLog[resizeLog.length - 1] ?? 0;
-  await expect.poll(() => page.viewportSize()?.height ?? 0).toBe(initialTarget);
+  await expect.poll(() => page.viewportSize()?.height ?? 0, fastPoll).toBe(initialTarget);
   expect(initialTarget).toBeLessThan(360);
 
   // Expanding the inline burn trace drawer must STILL auto-resize taller after delayed native resize.
   await page.getByRole("button", { name: "Show Claude Pro trace" }).click();
   await page.evaluate(() => window.dispatchEvent(new Event("resize")));
-  await expect.poll(() => resizeLog[resizeLog.length - 1] ?? 0).toBeGreaterThan(initialTarget + 50);
+  await expect
+    .poll(() => resizeLog[resizeLog.length - 1] ?? 0, fastPoll)
+    .toBeGreaterThan(initialTarget + 50);
   const expandedTarget = resizeLog[resizeLog.length - 1] ?? 0;
-  await expect.poll(() => page.viewportSize()?.height ?? 0).toBe(expandedTarget);
+  await expect.poll(() => page.viewportSize()?.height ?? 0, fastPoll).toBe(expandedTarget);
   await pendingDelayedApply;
 
   // Duplicate native resize at already-settled height must NOT disable auto-sizing.
   await page.evaluate(() => window.dispatchEvent(new Event("resize")));
   const resizesBeforeCollapse = resizeLog.length;
   await page.getByRole("button", { name: "Hide Claude Pro trace" }).click();
-  await expect.poll(() => resizeLog.length).toBeGreaterThan(resizesBeforeCollapse);
+  await expect.poll(() => resizeLog.length, fastPoll).toBeGreaterThan(resizesBeforeCollapse);
   const collapsedTarget = resizeLog[resizeLog.length - 1] ?? 0;
-  await expect.poll(() => page.viewportSize()?.height ?? 0).toBe(collapsedTarget);
+  await expect.poll(() => page.viewportSize()?.height ?? 0, fastPoll).toBe(collapsedTarget);
   await pendingDelayedApply;
 
   // Authoritative backend `pace://popover-manual-resize` locks manual height cleanly.
@@ -1164,670 +1189,775 @@ test("5-provider filter rail avoids label truncation and pace ticks stay flush i
   }
 });
 
-test("forced-colors mode keeps popover meters, Appearance swatches, and Menu Bar previews legible across light and dark forced colors", async ({
-  page,
-}) => {
+test.describe("forced-colors mode legibility", () => {
   for (const scheme of ["dark", "light"] as const) {
-    await page.emulateMedia({ colorScheme: scheme, forcedColors: "active" });
+    test(`keeps popover meters, Appearance swatches, and Menu Bar previews legible under ${scheme} forced colors`, async ({
+      page,
+    }) => {
+      await page.emulateMedia({ colorScheme: scheme, forcedColors: "active" });
 
-    for (const palette of ["slate", "stone"] as const) {
-      await page.goto("/");
-      await expect(page.getByRole("navigation", { name: "Filter providers" })).toBeVisible();
-      await page.evaluate(
-        ({ sch, pal }) => {
-          document.documentElement.dataset.scheme = sch;
-          document.documentElement.dataset.palette = pal;
-        },
-        { sch: scheme, pal: palette },
-      );
-
-      const claudeTab = page
-        .getByRole("navigation", { name: "Filter providers" })
-        .getByRole("button", { name: "Claude" });
-      await claudeTab.click();
-      await expect(claudeTab).toHaveAttribute("aria-pressed", "true");
-
-      const styles = await page.evaluate(() => {
-        const selected = document.querySelector<HTMLElement>('.pace-f-pill[aria-pressed="true"]');
-        const dot = selected?.querySelector<HTMLElement>(".pace-f-dot");
-        const fill = document.querySelector<HTMLElement>('[data-testid="bullet-fill"]');
-        const track = document.querySelector<HTMLElement>(".pace-meter-track");
-        const tickTrack = document.querySelector<HTMLElement>(".pace-bullet-tick-track");
-        const tickFill = document.querySelector<HTMLElement>(".pace-bullet-tick-fill");
-        const headerDot = document.querySelector<HTMLElement>('[data-testid="popover-status-dot"]');
-        const scrubberLine = document.querySelector<SVGPolylineElement>(
-          ".pace-scrub-graph polyline",
+      for (const palette of ["slate", "stone"] as const) {
+        await page.goto("/");
+        await expect(page.getByRole("navigation", { name: "Filter providers" })).toBeVisible();
+        await page.evaluate(
+          ({ sch, pal }) => {
+            document.documentElement.dataset.scheme = sch;
+            document.documentElement.dataset.palette = pal;
+          },
+          { sch: scheme, pal: palette },
         );
-        if (
-          !selected ||
-          !dot ||
-          !fill ||
-          !track ||
-          !tickTrack ||
-          !tickFill ||
-          !headerDot ||
-          !scrubberLine
-        ) {
+
+        const claudeTab = page
+          .getByRole("navigation", { name: "Filter providers" })
+          .getByRole("button", { name: "Claude" });
+        await claudeTab.click();
+        await expect(claudeTab).toHaveAttribute("aria-pressed", "true");
+
+        const styles = await page.evaluate(() => {
+          const selected = document.querySelector<HTMLElement>('.pace-f-pill[aria-pressed="true"]');
+          const dot = selected?.querySelector<HTMLElement>(".pace-f-dot");
+          const fill = document.querySelector<HTMLElement>('[data-testid="bullet-fill"]');
+          const track = document.querySelector<HTMLElement>(".pace-meter-track");
+          const tickTrack = document.querySelector<HTMLElement>(".pace-bullet-tick-track");
+          const tickFill = document.querySelector<HTMLElement>(".pace-bullet-tick-fill");
+          const headerDot = document.querySelector<HTMLElement>(
+            '[data-testid="popover-status-dot"]',
+          );
+          const scrubberLine = document.querySelector<SVGPolylineElement>(
+            ".pace-scrub-graph polyline",
+          );
+          if (
+            !selected ||
+            !dot ||
+            !fill ||
+            !track ||
+            !tickTrack ||
+            !tickFill ||
+            !headerDot ||
+            !scrubberLine
+          ) {
+            return null;
+          }
+          const selStyle = getComputedStyle(selected);
+          const dotStyle = getComputedStyle(dot);
+          const fillStyle = getComputedStyle(fill);
+          const trackStyle = getComputedStyle(track);
+          return {
+            selBg: selStyle.backgroundColor,
+            selFg: selStyle.color,
+            dotBg: dotStyle.backgroundColor,
+            fillBg: fillStyle.backgroundColor,
+            trackBg: trackStyle.backgroundColor,
+            tickTrackBg: getComputedStyle(tickTrack).backgroundColor,
+            tickFillBg: getComputedStyle(tickFill).backgroundColor,
+            headerDotBg: getComputedStyle(headerDot).backgroundColor,
+            scrubberStroke: getComputedStyle(scrubberLine).stroke,
+          };
+        });
+
+        expect(styles).not.toBeNull();
+        // Selected pill text & dot must contrast against selected pill background (never same color).
+        expect(styles?.selFg).not.toBe(styles?.selBg);
+        expect(styles?.dotBg).not.toBe(styles?.selBg);
+        // Meter fill must contrast against track background, and both tick layers must contrast against their host surfaces.
+        expect(styles?.fillBg).not.toBe(styles?.trackBg);
+        expect(styles?.tickTrackBg).not.toBe(styles?.trackBg);
+        expect(styles?.tickFillBg).not.toBe(styles?.fillBg);
+        expect(styles?.headerDotBg).not.toBe(styles?.trackBg);
+        expect(styles?.scrubberStroke).not.toBe(styles?.trackBg);
+      }
+
+      // Settings Appearance swatches must stay visible (tracks & fills contrast against Canvas) under forced colors.
+      await page.goto("/?window=settings&tab=appearance");
+      await expect(page.getByRole("radiogroup", { name: "Color scheme" })).toBeVisible();
+      const swatchStyles = await page.evaluate(() => {
+        const box = document.querySelector<HTMLElement>('[data-swatch="auto"]');
+        const darkOverlay = box?.querySelector<HTMLElement>(".pace-swatch-auto-dark");
+        const track = box?.querySelector<HTMLElement>(".pace-swatch-track");
+        const fill = box?.querySelector<HTMLElement>(".pace-swatch-fill");
+        if (!box || !darkOverlay || !track || !fill) {
           return null;
         }
-        const selStyle = getComputedStyle(selected);
-        const dotStyle = getComputedStyle(dot);
-        const fillStyle = getComputedStyle(fill);
+        return {
+          boxBg: getComputedStyle(box).backgroundColor,
+          boxBorderColor: getComputedStyle(box).borderTopColor,
+          darkOverlayDisplay: getComputedStyle(darkOverlay).display,
+          trackBg: getComputedStyle(track).backgroundColor,
+          fillBg: getComputedStyle(fill).backgroundColor,
+        };
+      });
+      expect(swatchStyles).not.toBeNull();
+      expect(swatchStyles?.darkOverlayDisplay).toBe("none");
+      expect(swatchStyles?.boxBorderColor).not.toBe(swatchStyles?.boxBg);
+      expect(swatchStyles?.fillBg).not.toBe(swatchStyles?.trackBg);
+
+      // Settings Menu Bar preview tracks and fills must also remain legible under forced colors.
+      await page.goto("/?window=settings&tab=menubar");
+      await expect(page.getByText("Live menu bar preview")).toBeVisible();
+      const trayPreviewStyles = await page.evaluate(() => {
+        const fill = document.querySelector<HTMLElement>('[data-testid="tray-pill-bottom"]');
+        const track = fill?.parentElement;
+        if (!fill || !track) {
+          return null;
+        }
         const trackStyle = getComputedStyle(track);
         return {
-          selBg: selStyle.backgroundColor,
-          selFg: selStyle.color,
-          dotBg: dotStyle.backgroundColor,
-          fillBg: fillStyle.backgroundColor,
+          fillBg: getComputedStyle(fill).backgroundColor,
           trackBg: trackStyle.backgroundColor,
-          tickTrackBg: getComputedStyle(tickTrack).backgroundColor,
-          tickFillBg: getComputedStyle(tickFill).backgroundColor,
-          headerDotBg: getComputedStyle(headerDot).backgroundColor,
-          scrubberStroke: getComputedStyle(scrubberLine).stroke,
+          trackOutlineColor: trackStyle.outlineColor,
+          trackOutlineStyle: trackStyle.outlineStyle,
+          trackOutlineWidth: Number.parseFloat(trackStyle.outlineWidth),
         };
       });
-
-      expect(styles).not.toBeNull();
-      // Selected pill text & dot must contrast against selected pill background (never same color).
-      expect(styles?.selFg).not.toBe(styles?.selBg);
-      expect(styles?.dotBg).not.toBe(styles?.selBg);
-      // Meter fill must contrast against track background, and both tick layers must contrast against their host surfaces.
-      expect(styles?.fillBg).not.toBe(styles?.trackBg);
-      expect(styles?.tickTrackBg).not.toBe(styles?.trackBg);
-      expect(styles?.tickFillBg).not.toBe(styles?.fillBg);
-      expect(styles?.headerDotBg).not.toBe(styles?.trackBg);
-      expect(styles?.scrubberStroke).not.toBe(styles?.trackBg);
-    }
-
-    // Settings Appearance swatches must stay visible (tracks & fills contrast against Canvas) under forced colors.
-    await page.goto("/?window=settings&tab=appearance");
-    await expect(page.getByRole("radiogroup", { name: "Color scheme" })).toBeVisible();
-    const swatchStyles = await page.evaluate(() => {
-      const box = document.querySelector<HTMLElement>('[data-swatch="auto"]');
-      const darkOverlay = box?.querySelector<HTMLElement>(".pace-swatch-auto-dark");
-      const track = box?.querySelector<HTMLElement>(".pace-swatch-track");
-      const fill = box?.querySelector<HTMLElement>(".pace-swatch-fill");
-      if (!box || !darkOverlay || !track || !fill) {
-        return null;
-      }
-      return {
-        boxBg: getComputedStyle(box).backgroundColor,
-        boxBorderColor: getComputedStyle(box).borderTopColor,
-        darkOverlayDisplay: getComputedStyle(darkOverlay).display,
-        trackBg: getComputedStyle(track).backgroundColor,
-        fillBg: getComputedStyle(fill).backgroundColor,
-      };
+      expect(trayPreviewStyles).not.toBeNull();
+      expect(trayPreviewStyles?.fillBg).not.toBe(trayPreviewStyles?.trackBg);
+      expect(trayPreviewStyles?.trackOutlineStyle).toBe("solid");
+      expect(trayPreviewStyles?.trackOutlineWidth).toBeGreaterThanOrEqual(1);
+      expect(trayPreviewStyles?.trackOutlineColor).not.toBe(trayPreviewStyles?.trackBg);
     });
-    expect(swatchStyles).not.toBeNull();
-    expect(swatchStyles?.darkOverlayDisplay).toBe("none");
-    expect(swatchStyles?.boxBorderColor).not.toBe(swatchStyles?.boxBg);
-    expect(swatchStyles?.fillBg).not.toBe(swatchStyles?.trackBg);
-
-    // Settings Menu Bar preview tracks and fills must also remain legible under forced colors.
-    await page.goto("/?window=settings&tab=menubar");
-    await expect(page.getByText("Live menu bar preview")).toBeVisible();
-    const trayPreviewStyles = await page.evaluate(() => {
-      const fill = document.querySelector<HTMLElement>('[data-testid="tray-pill-bottom"]');
-      const track = fill?.parentElement;
-      if (!fill || !track) {
-        return null;
-      }
-      const trackStyle = getComputedStyle(track);
-      return {
-        fillBg: getComputedStyle(fill).backgroundColor,
-        trackBg: trackStyle.backgroundColor,
-        trackOutlineColor: trackStyle.outlineColor,
-        trackOutlineStyle: trackStyle.outlineStyle,
-        trackOutlineWidth: Number.parseFloat(trackStyle.outlineWidth),
-      };
-    });
-    expect(trayPreviewStyles).not.toBeNull();
-    expect(trayPreviewStyles?.fillBg).not.toBe(trayPreviewStyles?.trackBg);
-    expect(trayPreviewStyles?.trackOutlineStyle).toBe("solid");
-    expect(trayPreviewStyles?.trackOutlineWidth).toBeGreaterThanOrEqual(1);
-    expect(trayPreviewStyles?.trackOutlineColor).not.toBe(trayPreviewStyles?.trackBg);
   }
 });
 
-test("dual-clipped pace tick keeps >= 3:1 rasterized contrast at fractional boundaries across 1x and 2x, Glass accents pass contrast, and browser tray preview persists across theme flips", async ({
-  browser,
-}) => {
-  const cases = [
-    {
-      name: "0.2% at 0%",
-      used: 0.002,
-      elapsed: 0.0,
-      pace: { kind: "burning_hot", overrun_ratio: 2.0, projected_exhaustion_secs: 600 },
-    },
-    {
-      name: "40.4% at 40.5%",
-      used: 0.404,
-      elapsed: 0.405,
-      pace: { kind: "on_pace", headroom: 0.001 },
-    },
-    { name: "50% at 50%", used: 0.5, elapsed: 0.5, pace: { kind: "on_pace", headroom: 0 } },
-    {
-      name: "99.8% at 100%",
-      used: 0.998,
-      elapsed: 1.0,
-      pace: { kind: "on_pace", headroom: 0.002 },
-    },
-    {
-      name: "99.95% at 100%",
-      used: 0.9995,
-      elapsed: 1.0,
-      pace: { kind: "on_pace", headroom: 0.0005 },
-    },
-  ];
+const BOUNDARY_TICK_CASES = [
+  {
+    name: "0.2% at 0%",
+    used: 0.002,
+    elapsed: 0.0,
+    pace: { kind: "burning_hot", overrun_ratio: 2.0, projected_exhaustion_secs: 600 },
+  },
+  {
+    name: "40.4% at 40.5%",
+    used: 0.404,
+    elapsed: 0.405,
+    pace: { kind: "on_pace", headroom: 0.001 },
+  },
+  { name: "50% at 50%", used: 0.5, elapsed: 0.5, pace: { kind: "on_pace", headroom: 0 } },
+  {
+    name: "99.8% at 100%",
+    used: 0.998,
+    elapsed: 1.0,
+    pace: { kind: "on_pace", headroom: 0.002 },
+  },
+  {
+    name: "99.95% at 100%",
+    used: 0.9995,
+    elapsed: 1.0,
+    pace: { kind: "on_pace", headroom: 0.0005 },
+  },
+] as const;
 
+test.describe("rasterized pace tick contrast, Glass contrast, and tray preview persistence", () => {
   for (const dpr of [1, 2] as const) {
-    const context = await browser.newContext({
-      viewport: { width: 376, height: 540 },
-      deviceScaleFactor: dpr,
-    });
-    const page = await context.newPage();
-    await page.addInitScript((boundaryCases) => {
-      Object.defineProperty(window, "__TAURI_INTERNALS__", {
-        value: {
-          transformCallback: () => 0,
-          invoke: async (cmd: string) => {
-            switch (cmd) {
-              case "get_dashboard_snapshot":
-                return {
-                  schema_version: 2,
-                  captured_at_unix_secs: 1_765_000_000,
-                  active_count: 1,
-                  degraded_count: 0,
-                  total_providers: 1,
-                  bottleneck: null,
-                  providers: [
-                    {
-                      id: "claude_pro",
-                      display_name: "Claude Pro",
-                      short_code: "Claude",
-                      source_health: "live_local",
-                      detected_path: "~/.claude",
-                      state: {
-                        status: "active",
-                        plan_label: "Claude Pro",
-                        windows: boundaryCases.map(
-                          (c: { name: string; used: number; elapsed: number; pace: unknown }) => ({
-                            kind: "rolling_5h",
-                            pool_label: c.name,
-                            used: c.used,
-                            elapsed: c.elapsed,
-                            window_secs: 18_000,
-                            resets_in_secs: Math.round((1 - c.elapsed) * 18_000),
-                            pace: c.pace,
-                            observed_at_unix_secs: 1_765_000_000,
-                            cost_usd: null,
-                            budget_usd: null,
-                          }),
-                        ),
-                        sparkline: [],
-                        top_attribution: null,
-                      },
-                    },
-                  ],
-                };
-              case "get_setup_status":
-                return {
-                  launch_at_login: false,
-                  launch_at_login_supported: true,
-                  claude_detected: true,
-                  claude_hook: { kind: "not_configured" },
-                  cli_link: { kind: "not_applicable" },
-                  web_connectors: [],
-                };
-              case "get_ui_appearance":
-                return {
-                  app_version: "1.4.0",
-                  host_platform: "linux",
-                  effective_theme: "linux",
-                  vibrancy: false,
-                  tray_title_supported: true,
-                  tray_color_mode: "dark_bar",
-                  menu_bar_display: "icon_only",
-                  theme_override: "auto",
-                  tray_focus: "auto",
-                  color_scheme: "light",
-                  surface_material: "classic",
-                  palette: "slate",
-                  density: "comfortable",
-                  default_layout: "all",
-                  motion_speed: "off",
-                  cursor_trail: false,
-                  cursor_effect: "warp",
-                  app_icon: "bright",
-                  revision: 1,
-                };
-              case "get_update_notice":
-                return null;
-              case "get_update_install_state":
-                return { installing: false, message: null };
-              case "is_probe_in_flight":
-                return { probing: false, seq: 0 };
-              case "plugin:event|listen":
-                return 0;
-              default:
-                return null;
-            }
-          },
-        },
-        configurable: true,
+    test(`dual-clipped pace tick keeps >= 3:1 rasterized contrast at fractional boundaries (${dpr}x)`, async ({
+      browser,
+    }) => {
+      const context = await browser.newContext({
+        viewport: { width: 376, height: 540 },
+        deviceScaleFactor: dpr,
       });
-    }, cases);
-
-    await page.goto("/");
-    const meters = page.getByRole("meter");
-    await expect(meters).toHaveCount(cases.length);
-
-    for (let idx = 0; idx < cases.length; idx += 1) {
-      const meter = meters.nth(idx);
-      const pngBytes: number[] = Array.from(new Uint8Array(await meter.screenshot()));
-      const png = await page.evaluate(async (bytes: number[]) => {
-        const blob = new Blob([new Uint8Array(bytes)], { type: "image/png" });
-        const bmp = await createImageBitmap(blob);
-        const width = bmp.width;
-        const height = bmp.height;
-        const canvas = document.createElement("canvas");
-        canvas.width = width;
-        canvas.height = height;
-        const ctx = canvas.getContext("2d");
-        if (!ctx) {
-          bmp.close();
-          throw new Error("2D canvas context unavailable");
-        }
-        ctx.drawImage(bmp, 0, 0);
-        const midY = Math.floor(height / 2);
-        const row = Array.from(ctx.getImageData(0, midY, width, 1).data);
-        bmp.close();
-        return { width, height, row };
-      }, pngBytes);
-      const px = (x: number): [number, number, number] => {
-        const clamped = Math.max(0, Math.min(png.width - 1, x));
-        const off = clamped * 4;
-        return [png.row[off] ?? 0, png.row[off + 1] ?? 0, png.row[off + 2] ?? 0];
-      };
-      const usedPx = cases[idx]!.used * png.width;
-      const rawTickLeft = cases[idx]!.elapsed * png.width - dpr;
-      const tickLeftPx = Math.max(0, Math.min(png.width - 2 * dpr, rawTickLeft));
-      const tickStart = Math.floor(tickLeftPx);
-      const tickEnd = Math.min(png.width - 1, Math.ceil(tickLeftPx + 2 * dpr) - 1);
-      // Reference samples well away from the 2px tick footprint.
-      const fillRef = usedPx >= 8 * dpr ? px(Math.floor(usedPx / 2)) : null;
-      const trackRef =
-        png.width - usedPx >= 8 * dpr ? px(Math.floor((usedPx + png.width) / 2)) : null;
-      let bestContrast = 1;
-      for (let x = tickStart; x <= tickEnd; x += 1) {
-        const p = px(x);
-        const bg = x + 0.5 < usedPx ? (fillRef ?? trackRef) : (trackRef ?? fillRef);
-        if (bg) {
-          bestContrast = Math.max(bestContrast, rgbContrastRatio(p, bg));
-        }
-      }
-      expect(
-        bestContrast,
-        `Tick "${cases[idx]!.name}" at ${dpr}x rasterized contrast`,
-      ).toBeGreaterThanOrEqual(3.0);
-    }
-
-    // Verify Native Glass accent/focus tokens maintain >= 4.5:1 over worst-case backdrops.
-    const glassTokens = await page.evaluate(() => {
-      const out: Array<{ mode: string; bg: string; accent: string; focus: string }> = [];
-      for (const scheme of ["light", "dark"] as const) {
-        for (const palette of ["slate", "stone"] as const) {
-          document.documentElement.dataset.vibrancy = "true";
-          document.documentElement.dataset.material = "glass";
-          document.documentElement.dataset.scheme = scheme;
-          document.documentElement.dataset.palette = palette;
-          const style = getComputedStyle(document.documentElement);
-          out.push({
-            mode: `${scheme}-${palette}`,
-            bg: style.getPropertyValue("--surface-glass").trim(),
-            accent: style.getPropertyValue("--accent").trim(),
-            focus: style.getPropertyValue("--focus").trim(),
+      try {
+        const page = await context.newPage();
+        await page.addInitScript((boundaryCases) => {
+          Object.defineProperty(window, "__TAURI_INTERNALS__", {
+            value: {
+              transformCallback: () => 0,
+              invoke: async (cmd: string) => {
+                switch (cmd) {
+                  case "get_dashboard_snapshot":
+                    return {
+                      schema_version: 2,
+                      captured_at_unix_secs: 1_765_000_000,
+                      active_count: 1,
+                      degraded_count: 0,
+                      total_providers: 1,
+                      bottleneck: null,
+                      providers: [
+                        {
+                          id: "claude_pro",
+                          display_name: "Claude Pro",
+                          short_code: "Claude",
+                          source_health: "live_local",
+                          detected_path: "~/.claude",
+                          state: {
+                            status: "active",
+                            plan_label: "Claude Pro",
+                            windows: boundaryCases.map(
+                              (c: {
+                                name: string;
+                                used: number;
+                                elapsed: number;
+                                pace: unknown;
+                              }) => ({
+                                kind: "rolling_5h",
+                                pool_label: c.name,
+                                used: c.used,
+                                elapsed: c.elapsed,
+                                window_secs: 18_000,
+                                resets_in_secs: Math.round((1 - c.elapsed) * 18_000),
+                                pace: c.pace,
+                                observed_at_unix_secs: 1_765_000_000,
+                                cost_usd: null,
+                                budget_usd: null,
+                              }),
+                            ),
+                            sparkline: [],
+                            top_attribution: null,
+                          },
+                        },
+                      ],
+                    };
+                  case "get_setup_status":
+                    return {
+                      launch_at_login: false,
+                      launch_at_login_supported: true,
+                      claude_detected: true,
+                      claude_hook: { kind: "not_configured" },
+                      cli_link: { kind: "not_applicable" },
+                      web_connectors: [],
+                    };
+                  case "get_ui_appearance":
+                    return {
+                      app_version: "1.4.0",
+                      host_platform: "linux",
+                      effective_theme: "linux",
+                      vibrancy: false,
+                      tray_title_supported: true,
+                      tray_color_mode: "dark_bar",
+                      menu_bar_display: "icon_only",
+                      theme_override: "auto",
+                      tray_focus: "auto",
+                      color_scheme: "light",
+                      surface_material: "classic",
+                      palette: "slate",
+                      density: "comfortable",
+                      default_layout: "all",
+                      motion_speed: "off",
+                      cursor_trail: false,
+                      cursor_effect: "warp",
+                      app_icon: "bright",
+                      revision: 1,
+                    };
+                  case "get_update_notice":
+                    return null;
+                  case "get_update_install_state":
+                    return { installing: false, message: null };
+                  case "is_probe_in_flight":
+                    return { probing: false, seq: 0 };
+                  case "plugin:event|listen":
+                    return 0;
+                  default:
+                    return null;
+                }
+              },
+            },
+            configurable: true,
           });
-        }
-      }
-      return out;
-    });
-    const parseHex = (h: string): [number, number, number] => {
-      const s = h.replace("#", "");
-      return [
-        parseInt(s.slice(0, 2), 16),
-        parseInt(s.slice(2, 4), 16),
-        parseInt(s.slice(4, 6), 16),
-      ];
-    };
-    const parseRgba = (raw: string): [number, number, number, number] => {
-      const m = raw.match(/[\d.]+/g);
-      return [Number(m?.[0] ?? 0), Number(m?.[1] ?? 0), Number(m?.[2] ?? 0), Number(m?.[3] ?? 1)];
-    };
-    for (const row of glassTokens) {
-      const [r, g, b, a] = parseRgba(row.bg);
-      const worstBackdrop: [number, number, number] = row.mode.startsWith("light")
-        ? [0, 0, 0]
-        : [255, 255, 255];
-      const comp: [number, number, number] = [
-        r * a + worstBackdrop[0] * (1 - a),
-        g * a + worstBackdrop[1] * (1 - a),
-        b * a + worstBackdrop[2] * (1 - a),
-      ];
-      expect(
-        rgbContrastRatio(parseHex(row.accent), comp),
-        `Glass accent ${row.mode}`,
-      ).toBeGreaterThanOrEqual(4.5);
-      expect(
-        rgbContrastRatio(parseHex(row.focus), comp),
-        `Glass focus ${row.mode}`,
-      ).toBeGreaterThanOrEqual(4.5);
-    }
+        }, BOUNDARY_TICK_CASES);
 
-    await context.close();
+        await page.goto("/");
+        const meters = page.getByRole("meter");
+        await expect(meters).toHaveCount(BOUNDARY_TICK_CASES.length);
+
+        for (let idx = 0; idx < BOUNDARY_TICK_CASES.length; idx += 1) {
+          const meter = meters.nth(idx);
+          const pngBytes: number[] = Array.from(new Uint8Array(await meter.screenshot()));
+          const png = await page.evaluate(async (bytes: number[]) => {
+            const blob = new Blob([new Uint8Array(bytes)], { type: "image/png" });
+            const bmp = await createImageBitmap(blob);
+            const width = bmp.width;
+            const height = bmp.height;
+            const canvas = document.createElement("canvas");
+            canvas.width = width;
+            canvas.height = height;
+            const ctx = canvas.getContext("2d");
+            if (!ctx) {
+              bmp.close();
+              throw new Error("2D canvas context unavailable");
+            }
+            ctx.drawImage(bmp, 0, 0);
+            const midY = Math.floor(height / 2);
+            const row = Array.from(ctx.getImageData(0, midY, width, 1).data);
+            bmp.close();
+            return { width, height, row };
+          }, pngBytes);
+          const px = (x: number): [number, number, number] => {
+            const clamped = Math.max(0, Math.min(png.width - 1, x));
+            const off = clamped * 4;
+            return [png.row[off] ?? 0, png.row[off + 1] ?? 0, png.row[off + 2] ?? 0];
+          };
+          const usedPx = BOUNDARY_TICK_CASES[idx]!.used * png.width;
+          const rawTickLeft = BOUNDARY_TICK_CASES[idx]!.elapsed * png.width - dpr;
+          const tickLeftPx = Math.max(0, Math.min(png.width - 2 * dpr, rawTickLeft));
+          const tickStart = Math.floor(tickLeftPx);
+          const tickEnd = Math.min(png.width - 1, Math.ceil(tickLeftPx + 2 * dpr) - 1);
+          // Reference samples well away from the 2px tick footprint.
+          const fillRef = usedPx >= 8 * dpr ? px(Math.floor(usedPx / 2)) : null;
+          const trackRef =
+            png.width - usedPx >= 8 * dpr ? px(Math.floor((usedPx + png.width) / 2)) : null;
+          let bestContrast = 1;
+          for (let x = tickStart; x <= tickEnd; x += 1) {
+            const p = px(x);
+            const bg = x + 0.5 < usedPx ? (fillRef ?? trackRef) : (trackRef ?? fillRef);
+            if (bg) {
+              bestContrast = Math.max(bestContrast, rgbContrastRatio(p, bg));
+            }
+          }
+          expect(
+            bestContrast,
+            `Tick "${BOUNDARY_TICK_CASES[idx]!.name}" at ${dpr}x rasterized contrast`,
+          ).toBeGreaterThanOrEqual(3.0);
+        }
+
+        // Verify Native Glass accent/focus tokens maintain >= 4.5:1 over worst-case backdrops.
+        // Resolve every CSS Color 4 format (dev rgba(...), minified #rrggbbaa, color(srgb ...),
+        // oklch(...)) to canonical sRGB bytes + alpha so non-rgb() serializations are never misparsed,
+        // and verify each custom property is explicitly declared before compositing alpha.
+        const glassAudit = await page.evaluate(() => {
+          type Rgba = [number, number, number, number];
+          const rgbRe =
+            /^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)$/;
+          const canvas = document.createElement("canvas");
+          canvas.width = 1;
+          canvas.height = 1;
+          const ctx = canvas.getContext("2d", { willReadFrequently: true, colorSpace: "srgb" });
+
+          const parseCssColorToSrgb = (cssColor: string): Rgba | null => {
+            const trimmed = cssColor.trim();
+            if (!trimmed) return null;
+            const rgbMatch = rgbRe.exec(trimmed);
+            if (rgbMatch) {
+              return [
+                Number(rgbMatch[1]),
+                Number(rgbMatch[2]),
+                Number(rgbMatch[3]),
+                rgbMatch[4] === undefined ? 1 : Number(rgbMatch[4]),
+              ];
+            }
+            if (!ctx) return null;
+            // Dual-sentinel check rejects invalid CSS color strings that Canvas 2D silently ignores.
+            ctx.fillStyle = "#010203";
+            const sentinelA = ctx.fillStyle;
+            ctx.fillStyle = trimmed;
+            const appliedA = ctx.fillStyle;
+            ctx.fillStyle = "#040506";
+            const sentinelB = ctx.fillStyle;
+            ctx.fillStyle = trimmed;
+            const appliedB = ctx.fillStyle;
+            if (appliedA === sentinelA && appliedB === sentinelB) {
+              return null;
+            }
+            ctx.clearRect(0, 0, 1, 1);
+            ctx.fillRect(0, 0, 1, 1);
+            const [r, g, b, a] = ctx.getImageData(0, 0, 1, 1).data;
+            return [r!, g!, b!, a! / 255];
+          };
+
+          const resolveCssVar = (
+            varName: string,
+          ): { declared: string; resolved: string; rgba: Rgba | null } => {
+            const declared = getComputedStyle(document.documentElement)
+              .getPropertyValue(varName)
+              .trim();
+            const probe = document.createElement("span");
+            probe.style.backgroundColor = `var(${varName})`;
+            document.body.appendChild(probe);
+            const resolved = getComputedStyle(probe).backgroundColor;
+            probe.remove();
+            return { declared, resolved, rgba: parseCssColorToSrgb(resolved) };
+          };
+
+          const tokens: Array<{
+            mode: string;
+            bg: { declared: string; resolved: string; rgba: Rgba | null };
+            accent: { declared: string; resolved: string; rgba: Rgba | null };
+            focus: { declared: string; resolved: string; rgba: Rgba | null };
+          }> = [];
+          for (const scheme of ["light", "dark"] as const) {
+            for (const palette of ["slate", "stone"] as const) {
+              document.documentElement.dataset.vibrancy = "true";
+              document.documentElement.dataset.material = "glass";
+              document.documentElement.dataset.scheme = scheme;
+              document.documentElement.dataset.palette = palette;
+              tokens.push({
+                mode: `${scheme}-${palette}`,
+                bg: resolveCssVar("--surface-glass"),
+                accent: resolveCssVar("--accent"),
+                focus: resolveCssVar("--focus"),
+              });
+            }
+          }
+          return {
+            tokens,
+            colorEquivalence: {
+              rgbWhite: parseCssColorToSrgb("rgb(255, 255, 255)"),
+              hexWhite: parseCssColorToSrgb("#ffffffff"),
+              srgbWhite: parseCssColorToSrgb("color(srgb 1 1 1)"),
+              oklchWhite: parseCssColorToSrgb("oklch(1 0 0)"),
+              oklchHalfBlack: parseCssColorToSrgb("oklch(0 0 0 / 0.5)"),
+              invalid: parseCssColorToSrgb("not-a-color"),
+            },
+          };
+        });
+        const compositeOver = (
+          fg: readonly [number, number, number, number],
+          bg: readonly [number, number, number],
+        ): [number, number, number] => [
+          fg[0] * fg[3] + bg[0] * (1 - fg[3]),
+          fg[1] * fg[3] + bg[1] * (1 - fg[3]),
+          fg[2] * fg[3] + bg[2] * (1 - fg[3]),
+        ];
+        // Regression: CSS Color 4 equivalents must produce identical sRGB values and never false-pass.
+        expect(glassAudit.colorEquivalence.rgbWhite).toEqual([255, 255, 255, 1]);
+        expect(glassAudit.colorEquivalence.hexWhite).toEqual([255, 255, 255, 1]);
+        expect(glassAudit.colorEquivalence.srgbWhite).toEqual([255, 255, 255, 1]);
+        expect(glassAudit.colorEquivalence.oklchWhite).toEqual([255, 255, 255, 1]);
+        expect(glassAudit.colorEquivalence.oklchHalfBlack?.[0]).toBe(0);
+        expect(glassAudit.colorEquivalence.oklchHalfBlack?.[1]).toBe(0);
+        expect(glassAudit.colorEquivalence.oklchHalfBlack?.[2]).toBe(0);
+        expect(glassAudit.colorEquivalence.oklchHalfBlack?.[3]).toBeCloseTo(0.5, 1);
+        expect(glassAudit.colorEquivalence.invalid).toBeNull();
+        for (const row of glassAudit.tokens) {
+          expect(row.bg.declared, `Glass --surface-glass ${row.mode}`).not.toBe("");
+          expect(row.accent.declared, `Glass --accent ${row.mode}`).not.toBe("");
+          expect(row.focus.declared, `Glass --focus ${row.mode}`).not.toBe("");
+          expect(row.bg.rgba, `Glass --surface-glass parsed (${row.bg.resolved})`).not.toBeNull();
+          expect(row.accent.rgba, `Glass --accent parsed (${row.accent.resolved})`).not.toBeNull();
+          expect(row.focus.rgba, `Glass --focus parsed (${row.focus.resolved})`).not.toBeNull();
+          const worstBackdrop: [number, number, number] = row.mode.startsWith("light")
+            ? [0, 0, 0]
+            : [255, 255, 255];
+          const comp = compositeOver(row.bg.rgba!, worstBackdrop);
+          const accentComp = compositeOver(row.accent.rgba!, comp);
+          const focusComp = compositeOver(row.focus.rgba!, comp);
+          expect(
+            rgbContrastRatio(accentComp, comp),
+            `Glass accent ${row.mode} at ${dpr}x`,
+          ).toBeGreaterThanOrEqual(4.5);
+          expect(
+            rgbContrastRatio(focusComp, comp),
+            `Glass focus ${row.mode} at ${dpr}x`,
+          ).toBeGreaterThanOrEqual(4.5);
+        }
+      } finally {
+        await context.close();
+      }
+    });
   }
 
-  // Browser preview: system light -> dark flip followed by saving a preference must NOT revert tray_color_mode.
-  const previewCtx = await browser.newContext({
-    viewport: { width: 720, height: 540 },
-    colorScheme: "light",
+  test("browser tray preview persists across system light/dark theme flips after saving preferences", async ({
+    browser,
+  }) => {
+    const previewCtx = await browser.newContext({
+      viewport: { width: 720, height: 540 },
+      colorScheme: "light",
+    });
+    try {
+      const previewPage = await previewCtx.newPage();
+      await previewPage.goto("/?window=settings&tab=menubar");
+      const previewBar = previewPage.locator(".pace-menubar-preview");
+      await expect(previewBar).toHaveAttribute("data-tray-mode", "dark_bar");
+      await previewPage.emulateMedia({ colorScheme: "dark" });
+      await expect(previewBar).toHaveAttribute("data-tray-mode", "light_bar");
+      // Save a preference (Menu bar format -> %) and confirm tray preview stays `light_bar`.
+      await previewPage
+        .getByRole("radiogroup", { name: "Menu bar display" })
+        .getByRole("radio", { name: "%" })
+        .click();
+      await expect(previewBar).toHaveAttribute("data-tray-mode", "light_bar");
+    } finally {
+      await previewCtx.close();
+    }
   });
-  const previewPage = await previewCtx.newPage();
-  await previewPage.goto("/?window=settings&tab=menubar");
-  const previewBar = previewPage.locator(".pace-menubar-preview");
-  await expect(previewBar).toHaveAttribute("data-tray-mode", "dark_bar");
-  await previewPage.emulateMedia({ colorScheme: "dark" });
-  await expect(previewBar).toHaveAttribute("data-tray-mode", "light_bar");
-  // Save a preference (Menu bar format -> %) and confirm tray preview stays `light_bar`.
-  await previewPage
-    .getByRole("radiogroup", { name: "Menu bar display" })
-    .getByRole("radio", { name: "%" })
-    .click();
-  await expect(previewBar).toHaveAttribute("data-tray-mode", "light_bar");
-  await previewCtx.close();
 });
 
-test("header warning handoff opens exact account drawer and Paper Mono columns hold across 1x/2x light, dark, and forced colors", async ({
-  browser,
-}) => {
-  const matrix: ReadonlyArray<{
-    name: string;
-    deviceScaleFactor: number;
-    colorScheme: "light" | "dark";
-    forcedColors: "none" | "active";
-  }> = [
-    { name: "1x light", deviceScaleFactor: 1, colorScheme: "light", forcedColors: "none" },
-    { name: "2x light", deviceScaleFactor: 2, colorScheme: "light", forcedColors: "none" },
-    { name: "1x dark", deviceScaleFactor: 1, colorScheme: "dark", forcedColors: "none" },
-    { name: "2x dark", deviceScaleFactor: 2, colorScheme: "dark", forcedColors: "none" },
-    {
-      name: "1x forced-colors",
-      deviceScaleFactor: 1,
-      colorScheme: "dark",
-      forcedColors: "active",
-    },
-  ];
+const WARNING_HANDOFF_MATRIX: ReadonlyArray<{
+  name: string;
+  deviceScaleFactor: number;
+  colorScheme: "light" | "dark";
+  forcedColors: "none" | "active";
+}> = [
+  { name: "1x light", deviceScaleFactor: 1, colorScheme: "light", forcedColors: "none" },
+  { name: "2x light", deviceScaleFactor: 2, colorScheme: "light", forcedColors: "none" },
+  { name: "1x dark", deviceScaleFactor: 1, colorScheme: "dark", forcedColors: "none" },
+  { name: "2x dark", deviceScaleFactor: 2, colorScheme: "dark", forcedColors: "none" },
+  {
+    name: "1x forced-colors",
+    deviceScaleFactor: 1,
+    colorScheme: "dark",
+    forcedColors: "active",
+  },
+];
 
-  for (const cfg of matrix) {
-    const context = await browser.newContext({
-      viewport: { width: 376, height: 540 },
-      deviceScaleFactor: cfg.deviceScaleFactor,
-      colorScheme: cfg.colorScheme,
-      forcedColors: cfg.forcedColors,
-    });
-    const page = await context.newPage();
-
-    await page.addInitScript(
-      ({ scheme }) => {
-        const now = 1_765_000_000;
-        const snapshot = {
-          schema_version: 2,
-          captured_at_unix_secs: now,
-          active_count: 2,
-          degraded_count: 0,
-          total_providers: 2,
-          bottleneck: {
-            provider_id: "google_ultra",
-            provider_short: "Gemini",
-            pool_label: "3P",
-            window_kind: "weekly_7d",
-            used_percent: 100,
-            resets_in_secs: 568_800,
-            pace: { kind: "exhausted" },
-            plan_label: "Google AI Ultra",
-            account_label: "Personal",
-            source_health: "live_local",
-            observed_at_unix_secs: now - 120,
-            observation_id: "obs-gem3p0000042",
-          },
-          providers: [
-            {
-              id: "claude_pro",
-              display_name: "Claude Pro",
-              short_code: "Claude",
-              account_label: "Work",
-              source_health: "live_local",
-              detected_path: "/Users/matt/.claude",
-              state: {
-                status: "active",
-                plan_label: "Claude Pro",
-                windows: [
-                  {
-                    kind: "rolling_5h",
-                    pool_label: null,
-                    used: 0.42,
-                    elapsed: 0.5,
-                    window_secs: 18_000,
-                    resets_in_secs: 9_000,
-                    pace: { kind: "on_pace", headroom: 0.08 },
-                    observed_at_unix_secs: now - 60,
-                    cost_usd: null,
-                    budget_usd: null,
-                  },
-                ],
-                sparkline: [],
-                top_attribution: null,
-              },
-            },
-            {
-              id: "google_ultra",
-              display_name: "Google Ultra",
-              short_code: "Gemini",
-              account_label: "Personal",
-              source_health: "live_local",
-              detected_path: "/Users/matt/.gemini",
-              state: {
-                status: "active",
-                plan_label: "Google AI Ultra",
-                windows: [
-                  {
-                    kind: "rolling_5h",
-                    pool_label: "Gemini",
-                    used: 0.09,
-                    elapsed: 0.4,
-                    window_secs: 18_000,
-                    resets_in_secs: 10_800,
-                    pace: { kind: "on_pace", headroom: 0.31 },
-                    observed_at_unix_secs: now - 120,
-                    cost_usd: null,
-                    budget_usd: null,
-                  },
-                  {
-                    kind: "rolling_5h",
-                    pool_label: "3P",
-                    used: 0,
-                    elapsed: null,
-                    window_secs: 18_000,
-                    resets_in_secs: null,
-                    pace: { kind: "unknown" },
-                    observed_at_unix_secs: now - 120,
-                    cost_usd: null,
-                    budget_usd: null,
-                  },
-                  {
-                    kind: "weekly_7d",
-                    pool_label: "3P",
-                    used: 1,
-                    elapsed: 0.2,
-                    window_secs: 604_800,
-                    resets_in_secs: 568_800,
-                    pace: { kind: "exhausted" },
-                    observed_at_unix_secs: now - 120,
-                    cost_usd: null,
-                    budget_usd: null,
-                  },
-                ],
-                sparkline: [],
-                top_attribution: null,
-              },
-            },
-          ],
-        };
-        const w = window as unknown as Record<string, unknown>;
-        w.__TAURI_INTERNALS__ = {
-          invoke: async (cmd: string) => {
-            if (cmd === "get_dashboard_snapshot") return snapshot;
-            if (cmd === "is_probe_in_flight") return { probing: false, seq: 1 };
-            if (cmd === "get_update_notice") return null;
-            if (cmd === "get_update_install_state") return { installing: false, message: null };
-            if (cmd === "get_setup_status") {
-              return {
-                launch_at_login: false,
-                launch_at_login_supported: false,
-                claude_detected: false,
-                claude_hook: { kind: "not_configured" },
-                cli_link: { kind: "not_applicable" },
-                web_connectors: [],
-              };
-            }
-            if (cmd === "get_ui_appearance") {
-              return {
-                host_platform: "linux",
-                effective_theme: "linux",
-                vibrancy: false,
-                tray_title_supported: true,
-                tray_color_mode: scheme === "dark" ? "light_bar" : "dark_bar",
-                app_version: "1.5.0",
-                revision: 1,
-                menu_bar_display: "icon_only",
-                theme_override: "auto",
-                tray_focus: "auto",
-                color_scheme: scheme,
-                surface_material: "classic",
-                palette: "slate",
-                density: "comfortable",
-                default_layout: "all",
-                motion_speed: "snappy",
-                cursor_trail: true,
-                cursor_effect: "warp",
-                app_icon: "bright",
-              };
-            }
-            return null;
-          },
-          transformCallback: () => 1,
-          unregisterCallback: () => {},
-          convertFileSrc: (p: string) => p,
-          metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main" } },
-        };
-      },
-      { scheme: cfg.colorScheme },
-    );
-
-    await page.goto("/");
-
-    const fontLoaded = await page.evaluate(async () => {
-      await document.fonts.ready;
-      return Array.from(document.fonts).some(
-        (face) => face.family.replace(/['"]/g, "") === "Paper Mono" && face.status === "loaded",
-      );
-    });
-    expect(fontLoaded, `${cfg.name}: Paper Mono loaded`).toBe(true);
-
-    const section = page.locator('[data-provider-section="google_ultra"]');
-    await expect(section).toBeVisible();
-
-    const typography = await section.evaluate((el) => {
-      const pct = el.querySelector<HTMLElement>(".pace-reading-pct");
-      const reset = el.querySelector<HTMLElement>(".pace-reading-reset");
-      const heading = el.querySelector<HTMLElement>("h2.pace-prov-name");
-      const filterPill = document.querySelector<HTMLElement>(".pace-f-pill");
-      const verdict = el.querySelector<HTMLElement>(".pace-window-row > div:last-child span");
-      return {
-        pctFamily: pct ? getComputedStyle(pct).fontFamily : "",
-        pctWeight: pct ? getComputedStyle(pct).fontWeight : "",
-        resetFamily: reset ? getComputedStyle(reset).fontFamily : "",
-        resetWeight: reset ? getComputedStyle(reset).fontWeight : "",
-        headingFamily: heading ? getComputedStyle(heading).fontFamily : "",
-        filterFamily: filterPill ? getComputedStyle(filterPill).fontFamily : "",
-        verdictFamily: verdict ? getComputedStyle(verdict).fontFamily : "",
-      };
-    });
-    expect(typography.pctFamily, `${cfg.name}: pct font`).toContain("Paper Mono");
-    expect(typography.pctWeight, `${cfg.name}: pct weight`).toBe("500");
-    expect(typography.resetFamily, `${cfg.name}: reset font`).toContain("Paper Mono");
-    expect(typography.resetWeight, `${cfg.name}: reset weight`).toBe("400");
-    expect(typography.headingFamily, `${cfg.name}: heading sans`).not.toContain("Paper Mono");
-    expect(typography.filterFamily, `${cfg.name}: filter sans`).not.toContain("Paper Mono");
-    expect(typography.verdictFamily, `${cfg.name}: verdict sans`).not.toContain("Paper Mono");
-
-    const checkGeometry = async (phase: string) => {
-      const geom = await section.evaluate((el) => {
-        const pctRights = Array.from(el.querySelectorAll<HTMLElement>(".pace-reading-pct")).map(
-          (node) => node.getBoundingClientRect().right,
-        );
-        const meters = Array.from(el.querySelectorAll<HTMLElement>('[role="meter"]')).map(
-          (node) => {
-            const rect = node.getBoundingClientRect();
-            return { left: rect.left, width: rect.width };
-          },
-        );
-        return {
-          pctRights,
-          meters,
-          scrollWidth: document.documentElement.scrollWidth,
-        };
+test.describe("header warning handoff and Paper Mono column alignment", () => {
+  for (const cfg of WARNING_HANDOFF_MATRIX) {
+    test(`opens exact account drawer and holds Paper Mono columns (${cfg.name})`, async ({
+      browser,
+    }) => {
+      const context = await browser.newContext({
+        viewport: { width: 376, height: 540 },
+        deviceScaleFactor: cfg.deviceScaleFactor,
+        colorScheme: cfg.colorScheme,
+        forcedColors: cfg.forcedColors,
       });
-      expect(geom.pctRights, `${cfg.name} ${phase}: pct count`).toHaveLength(3);
-      expect(
-        Math.max(...geom.pctRights) - Math.min(...geom.pctRights),
-        `${cfg.name} ${phase}: pct right alignment`,
-      ).toBeLessThanOrEqual(1);
-      const lefts = geom.meters.map((m) => m.left);
-      const widths = geom.meters.map((m) => m.width);
-      expect(
-        Math.max(...lefts) - Math.min(...lefts),
-        `${cfg.name} ${phase}: meter left`,
-      ).toBeLessThanOrEqual(1);
-      expect(
-        Math.max(...widths) - Math.min(...widths),
-        `${cfg.name} ${phase}: meter width`,
-      ).toBeLessThanOrEqual(1);
-      expect(geom.scrollWidth, `${cfg.name} ${phase}: overflow`).toBeLessThanOrEqual(376);
-    };
+      try {
+        const page = await context.newPage();
 
-    await checkGeometry("before highlight");
+        await page.addInitScript(
+          ({ scheme }) => {
+            const now = 1_765_000_000;
+            const snapshot = {
+              schema_version: 2,
+              captured_at_unix_secs: now,
+              active_count: 2,
+              degraded_count: 0,
+              total_providers: 2,
+              bottleneck: {
+                provider_id: "google_ultra",
+                provider_short: "Gemini",
+                pool_label: "3P",
+                window_kind: "weekly_7d",
+                used_percent: 100,
+                resets_in_secs: 568_800,
+                pace: { kind: "exhausted" },
+                plan_label: "Google AI Ultra",
+                account_label: "Personal",
+                source_health: "live_local",
+                observed_at_unix_secs: now - 120,
+                observation_id: "obs-gem3p0000042",
+              },
+              providers: [
+                {
+                  id: "claude_pro",
+                  display_name: "Claude Pro",
+                  short_code: "Claude",
+                  account_label: "Work",
+                  source_health: "live_local",
+                  detected_path: "/Users/matt/.claude",
+                  state: {
+                    status: "active",
+                    plan_label: "Claude Pro",
+                    windows: [
+                      {
+                        kind: "rolling_5h",
+                        pool_label: null,
+                        used: 0.42,
+                        elapsed: 0.5,
+                        window_secs: 18_000,
+                        resets_in_secs: 9_000,
+                        pace: { kind: "on_pace", headroom: 0.08 },
+                        observed_at_unix_secs: now - 60,
+                        cost_usd: null,
+                        budget_usd: null,
+                      },
+                    ],
+                    sparkline: [],
+                    top_attribution: null,
+                  },
+                },
+                {
+                  id: "google_ultra",
+                  display_name: "Google Ultra",
+                  short_code: "Gemini",
+                  account_label: "Personal",
+                  source_health: "live_local",
+                  detected_path: "/Users/matt/.gemini",
+                  state: {
+                    status: "active",
+                    plan_label: "Google AI Ultra",
+                    windows: [
+                      {
+                        kind: "rolling_5h",
+                        pool_label: "Gemini",
+                        used: 0.09,
+                        elapsed: 0.4,
+                        window_secs: 18_000,
+                        resets_in_secs: 10_800,
+                        pace: { kind: "on_pace", headroom: 0.31 },
+                        observed_at_unix_secs: now - 120,
+                        cost_usd: null,
+                        budget_usd: null,
+                      },
+                      {
+                        kind: "rolling_5h",
+                        pool_label: "3P",
+                        used: 0,
+                        elapsed: null,
+                        window_secs: 18_000,
+                        resets_in_secs: null,
+                        pace: { kind: "unknown" },
+                        observed_at_unix_secs: now - 120,
+                        cost_usd: null,
+                        budget_usd: null,
+                      },
+                      {
+                        kind: "weekly_7d",
+                        pool_label: "3P",
+                        used: 1,
+                        elapsed: 0.2,
+                        window_secs: 604_800,
+                        resets_in_secs: 568_800,
+                        pace: { kind: "exhausted" },
+                        observed_at_unix_secs: now - 120,
+                        cost_usd: null,
+                        budget_usd: null,
+                      },
+                    ],
+                    sparkline: [],
+                    top_attribution: null,
+                  },
+                },
+              ],
+            };
+            const w = window as unknown as Record<string, unknown>;
+            w.__TAURI_INTERNALS__ = {
+              invoke: async (cmd: string) => {
+                if (cmd === "get_dashboard_snapshot") return snapshot;
+                if (cmd === "is_probe_in_flight") return { probing: false, seq: 1 };
+                if (cmd === "get_update_notice") return null;
+                if (cmd === "get_update_install_state") return { installing: false, message: null };
+                if (cmd === "get_setup_status") {
+                  return {
+                    launch_at_login: false,
+                    launch_at_login_supported: false,
+                    claude_detected: false,
+                    claude_hook: { kind: "not_configured" },
+                    cli_link: { kind: "not_applicable" },
+                    web_connectors: [],
+                  };
+                }
+                if (cmd === "get_ui_appearance") {
+                  return {
+                    host_platform: "linux",
+                    effective_theme: "linux",
+                    vibrancy: false,
+                    tray_title_supported: true,
+                    tray_color_mode: scheme === "dark" ? "light_bar" : "dark_bar",
+                    app_version: "1.5.0",
+                    revision: 1,
+                    menu_bar_display: "icon_only",
+                    theme_override: "auto",
+                    tray_focus: "auto",
+                    color_scheme: scheme,
+                    surface_material: "classic",
+                    palette: "slate",
+                    density: "comfortable",
+                    default_layout: "all",
+                    motion_speed: "snappy",
+                    cursor_trail: true,
+                    cursor_effect: "warp",
+                    app_icon: "bright",
+                  };
+                }
+                return null;
+              },
+              transformCallback: () => 1,
+              unregisterCallback: () => {},
+              convertFileSrc: (p: string) => p,
+              metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main" } },
+            };
+          },
+          { scheme: cfg.colorScheme },
+        );
 
-    const warningBtn = page.getByRole("button", {
-      name: "Follow Gemini 7d·3P 100%, resets 6d 14h warning",
+        await page.goto("/");
+
+        const fontLoaded = await page.evaluate(async () => {
+          await document.fonts.ready;
+          return Array.from(document.fonts).some(
+            (face) => face.family.replace(/['"]/g, "") === "Paper Mono" && face.status === "loaded",
+          );
+        });
+        expect(fontLoaded, `${cfg.name}: Paper Mono loaded`).toBe(true);
+
+        const section = page.locator('[data-provider-section="google_ultra"]');
+        await expect(section).toBeVisible();
+
+        const typography = await section.evaluate((el) => {
+          const pct = el.querySelector<HTMLElement>(".pace-reading-pct");
+          const reset = el.querySelector<HTMLElement>(".pace-reading-reset");
+          const heading = el.querySelector<HTMLElement>("h2.pace-prov-name");
+          const filterPill = document.querySelector<HTMLElement>(".pace-f-pill");
+          const verdict = el.querySelector<HTMLElement>(".pace-window-row > div:last-child span");
+          return {
+            pctFamily: pct ? getComputedStyle(pct).fontFamily : "",
+            pctWeight: pct ? getComputedStyle(pct).fontWeight : "",
+            resetFamily: reset ? getComputedStyle(reset).fontFamily : "",
+            resetWeight: reset ? getComputedStyle(reset).fontWeight : "",
+            headingFamily: heading ? getComputedStyle(heading).fontFamily : "",
+            filterFamily: filterPill ? getComputedStyle(filterPill).fontFamily : "",
+            verdictFamily: verdict ? getComputedStyle(verdict).fontFamily : "",
+          };
+        });
+        expect(typography.pctFamily, `${cfg.name}: pct font`).toContain("Paper Mono");
+        expect(typography.pctWeight, `${cfg.name}: pct weight`).toBe("500");
+        expect(typography.resetFamily, `${cfg.name}: reset font`).toContain("Paper Mono");
+        expect(typography.resetWeight, `${cfg.name}: reset weight`).toBe("400");
+        expect(typography.headingFamily, `${cfg.name}: heading sans`).not.toContain("Paper Mono");
+        expect(typography.filterFamily, `${cfg.name}: filter sans`).not.toContain("Paper Mono");
+        expect(typography.verdictFamily, `${cfg.name}: verdict sans`).not.toContain("Paper Mono");
+
+        const checkGeometry = async (phase: string) => {
+          const geom = await section.evaluate((el) => {
+            const pctRights = Array.from(el.querySelectorAll<HTMLElement>(".pace-reading-pct")).map(
+              (node) => node.getBoundingClientRect().right,
+            );
+            const meters = Array.from(el.querySelectorAll<HTMLElement>('[role="meter"]')).map(
+              (node) => {
+                const rect = node.getBoundingClientRect();
+                return { left: rect.left, width: rect.width };
+              },
+            );
+            return {
+              pctRights,
+              meters,
+              scrollWidth: document.documentElement.scrollWidth,
+            };
+          });
+          expect(geom.pctRights, `${cfg.name} ${phase}: pct count`).toHaveLength(3);
+          expect(
+            Math.max(...geom.pctRights) - Math.min(...geom.pctRights),
+            `${cfg.name} ${phase}: pct right alignment`,
+          ).toBeLessThanOrEqual(1);
+          const lefts = geom.meters.map((m) => m.left);
+          const widths = geom.meters.map((m) => m.width);
+          expect(
+            Math.max(...lefts) - Math.min(...lefts),
+            `${cfg.name} ${phase}: meter left`,
+          ).toBeLessThanOrEqual(1);
+          expect(
+            Math.max(...widths) - Math.min(...widths),
+            `${cfg.name} ${phase}: meter width`,
+          ).toBeLessThanOrEqual(1);
+          expect(geom.scrollWidth, `${cfg.name} ${phase}: overflow`).toBeLessThanOrEqual(376);
+        };
+
+        await checkGeometry("before highlight");
+
+        const warningBtn = page.getByRole("button", {
+          name: "Follow Gemini 7d·3P 100%, resets 6d 14h warning",
+        });
+        await expect(warningBtn).toBeVisible();
+        await warningBtn.click();
+
+        const highlighted = section.locator('[data-highlighted="true"]');
+        await expect(highlighted).toContainText("100%");
+        await expect(section.getByText("Personal")).toBeVisible();
+        await expect(
+          section.getByRole("button", { name: "Copy Google Ultra observation reference" }),
+        ).toBeVisible();
+
+        if (cfg.forcedColors === "active") {
+          const borderLeft = await highlighted.evaluate(
+            (el) => getComputedStyle(el).borderLeftWidth,
+          );
+          expect(borderLeft, `${cfg.name}: forced-colors highlight border`).toBe("2px");
+        }
+
+        await checkGeometry("after highlight");
+      } finally {
+        await context.close();
+      }
     });
-    await expect(warningBtn).toBeVisible();
-    await warningBtn.click();
-
-    const highlighted = section.locator('[data-highlighted="true"]');
-    await expect(highlighted).toContainText("100%");
-    await expect(section.getByText("Personal")).toBeVisible();
-    await expect(
-      section.getByRole("button", { name: "Copy Google Ultra observation reference" }),
-    ).toBeVisible();
-
-    if (cfg.forcedColors === "active") {
-      const borderLeft = await highlighted.evaluate((el) => getComputedStyle(el).borderLeftWidth);
-      expect(borderLeft, `${cfg.name}: forced-colors highlight border`).toBe("2px");
-    }
-
-    await checkGeometry("after highlight");
-    await context.close();
   }
 });
 
