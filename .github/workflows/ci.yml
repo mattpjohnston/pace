@@ -15,6 +15,10 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   verify:
     name: Deterministic Gate & E2E
@@ -48,7 +52,7 @@ jobs:
       - name: Install GUI dependencies & Chromium
         run: |
           pnpm --dir apps/gui install --frozen-lockfile
-          pnpm --dir apps/gui exec playwright install --with-deps chromium
+          pnpm --dir apps/gui exec playwright install --with-deps --only-shell chromium
 
       - name: Run full workspace gate
         run: cargo xtask check
