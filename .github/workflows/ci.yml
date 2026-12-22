@@ -29,7 +29,7 @@ jobs:
       - name: Install Z3 solver
         run: |
           sudo apt-get update
-          sudo apt-get install -y z3
+          sudo apt-get install -y --no-install-recommends z3
 
       - name: Setup Rust 1.100.1
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
@@ -48,6 +48,12 @@ jobs:
           node-version: "24"
           cache: pnpm
           cache-dependency-path: apps/gui/pnpm-lock.yaml
+
+      - name: Cache Playwright headless Chromium
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-shell-${{ runner.os }}-${{ hashFiles('apps/gui/pnpm-lock.yaml') }}
 
       - name: Install GUI dependencies & Chromium
         run: |
@@ -58,10 +64,165 @@ jobs:
         run: cargo xtask check
 
       - name: Run Playwright GUI E2E
+        env:
+          PACE_E2E_PREBUILT: "1"
         run: pnpm --dir apps/gui e2e
+
+  changes:
+    name: Detect PR Scopes
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    outputs:
+      cross_os: ${{ steps.filter.outputs.cross_os }}
+      cross_os_rust: ${{ steps.filter.outputs.cross_os_rust }}
+      cross_os_gui: ${{ steps.filter.outputs.cross_os_gui }}
+      desktop_run: ${{ steps.filter.outputs.desktop_run }}
+      desktop_matrix: ${{ steps.filter.outputs.desktop_matrix }}
+      supply_chain: ${{ steps.filter.outputs.supply_chain }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Classify changed paths (default-to-full on unknown/error)
+        id: filter
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          emit_all() {
+            {
+              echo "cross_os=true"
+              echo "cross_os_rust=true"
+              echo "cross_os_gui=true"
+              echo "desktop_run=true"
+              echo 'desktop_matrix=["ubuntu-latest","macos-latest","windows-latest"]'
+              echo "supply_chain=true"
+            } >> "$GITHUB_OUTPUT"
+          }
+
+          DIFF_FILE="$(mktemp)"
+          trap 'rm -f "$DIFF_FILE"' EXIT
+          if ! git diff --no-renames --name-only -z "${BASE_SHA}...${HEAD_SHA}" > "$DIFF_FILE" 2>/dev/null || [ ! -s "$DIFF_FILE" ]; then
+            echo "Unable to compute diff cleanly; falling back to full PR matrix"
+            emit_all
+            exit 0
+          fi
+
+          cross_os_rust=false
+          cross_os_gui=false
+          desktop_linux=false
+          desktop_all_os=false
+          supply_chain=false
+
+          echo "Changed files:"
+          while IFS= read -r -d '' file; do
+            printf '  %s\n' "$file"
+            case "$file" in
+              # Safe non-cross-OS / non-desktop exclusions (still fully checked by `verify`):
+              README.md|ROADMAP.md|AGENTS.md|LICENSE|.editorconfig|.gitignore|rustfmt.toml|mutants.toml|.githooks/*|formal/*|packaging/systemd/*|packaging/homebrew/pace.rb|packaging/homebrew/Formula/*|packaging/homebrew/test_render_tap.py)
+                ;;
+              # Root & shared desktop-dependency manifests/lockfiles:
+              Cargo.toml|Cargo.lock|crates/core/Cargo.toml|crates/providers/Cargo.toml)
+                cross_os_rust=true
+                desktop_linux=true
+                desktop_all_os=true
+                supply_chain=true
+                ;;
+              crates/*/Cargo.toml)
+                cross_os_rust=true
+                supply_chain=true
+                ;;
+              deny.toml)
+                supply_chain=true
+                ;;
+              # Desktop crate & updater manifest generator:
+              apps/desktop/Cargo.toml|apps/desktop/Cargo.lock|apps/desktop/deny.toml)
+                desktop_linux=true
+                desktop_all_os=true
+                supply_chain=true
+                ;;
+              apps/desktop/*)
+                desktop_linux=true
+                desktop_all_os=true
+                ;;
+              packaging/homebrew/render-tap.py)
+                cross_os_rust=true
+                desktop_linux=true
+                desktop_all_os=true
+                ;;
+              # Shared Rust crates consumed directly by apps/desktop (including #[cfg(target_os)] APIs):
+              crates/core/*|crates/providers/*)
+                cross_os_rust=true
+                desktop_linux=true
+                desktop_all_os=true
+                ;;
+              crates/cli/*|crates/tui/*|crates/xtask/*|install.sh)
+                cross_os_rust=true
+                ;;
+              # GUI test/lint/tooling-only files (not bundled into desktop dist):
+              apps/gui/e2e/*|apps/gui/playwright.config.ts|apps/gui/vitest.config.ts|apps/gui/.oxfmtrc.json|apps/gui/.oxlintrc.json|apps/gui/scripts/*)
+                cross_os_gui=true
+                ;;
+              # GUI dependency manifests (bundled into desktop dist + audited):
+              apps/gui/package.json|apps/gui/pnpm-lock.yaml|apps/gui/pnpm-workspace.yaml)
+                cross_os_gui=true
+                desktop_linux=true
+                supply_chain=true
+                ;;
+              # GUI source/build inputs (bundled into desktop dist):
+              apps/gui/*)
+                cross_os_gui=true
+                desktop_linux=true
+                ;;
+              # Any unknown or shared root config (e.g. .cargo/config.toml, ci.yml, rust-toolchain.toml) defaults to full:
+              *)
+                cross_os_rust=true
+                cross_os_gui=true
+                desktop_linux=true
+                desktop_all_os=true
+                supply_chain=true
+                ;;
+            esac
+          done < "$DIFF_FILE"
+
+          if [ "$cross_os_rust" = "true" ] || [ "$cross_os_gui" = "true" ]; then
+            cross_os=true
+          else
+            cross_os=false
+          fi
+
+          if [ "$desktop_all_os" = "true" ]; then
+            desktop_run=true
+            desktop_matrix='["ubuntu-latest","macos-latest","windows-latest"]'
+          elif [ "$desktop_linux" = "true" ]; then
+            desktop_run=true
+            desktop_matrix='["ubuntu-latest"]'
+          else
+            desktop_run=false
+            desktop_matrix='["ubuntu-latest"]'
+          fi
+
+          {
+            echo "cross_os=${cross_os}"
+            echo "cross_os_rust=${cross_os_rust}"
+            echo "cross_os_gui=${cross_os_gui}"
+            echo "desktop_run=${desktop_run}"
+            echo "desktop_matrix=${desktop_matrix}"
+            echo "supply_chain=${supply_chain}"
+          } >> "$GITHUB_OUTPUT"
 
   cross-os-tests:
     name: Workspace Tests (${{ matrix.os }})
+    needs: [changes]
+    if: >-
+      !cancelled() && (
+        github.event_name != 'pull_request' ||
+        needs.changes.result != 'success' ||
+        needs.changes.outputs.cross_os != 'false'
+      )
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -71,40 +232,71 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup Rust 1.100.1
+        if: >-
+          github.event_name != 'pull_request' ||
+          needs.changes.result != 'success' ||
+          needs.changes.outputs.cross_os_rust != 'false'
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: "1.100.1"
           components: rustfmt, clippy
 
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - if: >-
+          github.event_name != 'pull_request' ||
+          needs.changes.result != 'success' ||
+          needs.changes.outputs.cross_os_rust != 'false'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
-      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+      - name: Run Rust workspace tests & clippy
+        if: >-
+          github.event_name != 'pull_request' ||
+          needs.changes.result != 'success' ||
+          needs.changes.outputs.cross_os_rust != 'false'
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+
+      - if: >-
+          github.event_name != 'pull_request' ||
+          needs.changes.result != 'success' ||
+          needs.changes.outputs.cross_os_gui != 'false'
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
           version: "12.28.0"
 
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - if: >-
+          github.event_name != 'pull_request' ||
+          needs.changes.result != 'success' ||
+          needs.changes.outputs.cross_os_gui != 'false'
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24"
           cache: pnpm
           cache-dependency-path: apps/gui/pnpm-lock.yaml
 
-      - name: Run Rust workspace tests & clippy
-        run: |
-          cargo clippy --workspace --all-targets -- -D warnings
-          cargo test --workspace
-
       - name: Check GUI build & tests
+        if: >-
+          github.event_name != 'pull_request' ||
+          needs.changes.result != 'success' ||
+          needs.changes.outputs.cross_os_gui != 'false'
         run: |
           pnpm --dir apps/gui install --frozen-lockfile
           pnpm --dir apps/gui check
 
   desktop-matrix:
     name: Tauri v2 Desktop (${{ matrix.os }})
+    needs: [changes]
+    if: >-
+      !cancelled() && (
+        github.event_name != 'pull_request' ||
+        needs.changes.result != 'success' ||
+        needs.changes.outputs.desktop_run != 'false'
+      )
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: ${{ fromJson((github.event_name == 'pull_request' && needs.changes.result == 'success' && needs.changes.outputs.desktop_matrix != '') && needs.changes.outputs.desktop_matrix || '["ubuntu-latest","macos-latest","windows-latest"]') }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -112,7 +304,7 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
 
       - name: Setup Rust 1.100.1
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
@@ -122,9 +314,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          workspaces: |
-            .
-            apps/desktop
+          workspaces: apps/desktop
 
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
@@ -167,33 +357,43 @@ jobs:
           assert base["plugins"]["updater"]["requireSignedVersion"] is True
           ' "$UPDATER_CONF" "$TEST_PUBKEY"
 
-          PACE_UPDATER_PUBKEY="$TEST_PUBKEY" cargo check --manifest-path apps/desktop/Cargo.toml
-          cargo check --manifest-path apps/desktop/Cargo.toml
           cargo clippy --manifest-path apps/desktop/Cargo.toml --all-targets -- -D warnings
           cargo test --manifest-path apps/desktop/Cargo.toml
+          PACE_UPDATER_PUBKEY="$TEST_PUBKEY" cargo check --manifest-path apps/desktop/Cargo.toml
 
   supply-chain:
     name: Supply Chain Audit
+    needs: [changes]
+    if: >-
+      !cancelled() && (
+        github.event_name != 'pull_request' ||
+        needs.changes.result != 'success' ||
+        needs.changes.outputs.supply_chain != 'false'
+      )
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
-      - name: Audit apps/desktop lockfile
-        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
+
+      - name: Setup Rust 1.100.1
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
-          manifest-path: apps/desktop/Cargo.toml
+          toolchain: "1.100.1"
+
+      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2
+        with:
+          tool: cargo-deny
+
+      - name: Audit root and desktop Cargo lockfiles
+        run: |
+          cargo deny --log-level warn --manifest-path ./Cargo.toml --all-features check
+          cargo deny --log-level warn --manifest-path apps/desktop/Cargo.toml --all-features check
+
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
           version: "12.28.0"
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: "24"
-          cache: pnpm
-          cache-dependency-path: apps/gui/pnpm-lock.yaml
+
       - name: Audit SolidJS frontend dependencies
-        run: |
-          pnpm --dir apps/gui install --frozen-lockfile
-          pnpm --dir apps/gui audit --audit-level=high
+        run: pnpm --dir apps/gui audit --audit-level=high
 
   mutants:
     name: Mutation Testing (pace-core)

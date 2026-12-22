@@ -496,10 +496,14 @@ export function App() {
             if (appliedHeight !== nextHeight && pushedNextTarget) {
               removeLastPendingTarget(nextHeight);
             }
-            const viewportH = Math.round(window.innerHeight);
+            const observedAppliedDuringInFlight =
+              (pendingResizeDuringInFlight !== null &&
+                Math.abs(pendingResizeDuringInFlight - appliedHeight) <= 1) ||
+              (sawMatchingResizeDuringInFlight &&
+                Math.abs(lastObservedViewportHeight - appliedHeight) <= 1);
             if (
               Math.abs(appliedHeight - heightBeforeResize) > 1 &&
-              Math.abs(viewportH - appliedHeight) > 1
+              !observedAppliedDuringInFlight
             ) {
               enqueuePendingAutoTarget(appliedHeight);
             }

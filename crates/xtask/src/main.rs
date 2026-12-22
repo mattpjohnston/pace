@@ -940,7 +940,7 @@ fn run_z3_on_file(smt_path: &Path) -> Result<Vec<String>, Box<dyn Error>> {
     Ok(lines)
 }
 
-fn cmd_prove(root: &Path) -> Result<(), Box<dyn Error>> {
+fn run_prove(root: &Path) -> Result<String, Box<dyn Error>> {
     let smt = root.join("formal/pacing_invariants.smt2");
     let results = run_z3_on_file(&smt)?;
     if results.len() < 5 {
@@ -955,10 +955,14 @@ fn cmd_prove(root: &Path) -> Result<(), Box<dyn Error>> {
             .into());
         }
     }
-    println!(
+    Ok(format!(
         "prove ok: Z3 QF_NIA verified {} integer-ppm pacing theorems (`unsat`)",
         results.len()
-    );
+    ))
+}
+
+fn cmd_prove(root: &Path) -> Result<(), Box<dyn Error>> {
+    println!("{}", run_prove(root)?);
     Ok(())
 }
 
@@ -1154,7 +1158,7 @@ fn eval_scanner_controls() -> Result<usize, String> {
     Ok(eval_purity_controls()? + eval_arch_and_allow_controls()?)
 }
 
-fn cmd_eval(root: &Path) -> Result<(), Box<dyn Error>> {
+fn run_eval(root: &Path) -> Result<String, Box<dyn Error>> {
     // Mutate a real Theorem from formal/pacing_invariants.smt2 into a false claim (`> 0` on clamped-eta when w == 1 -> `sat`).
     let smt_src = fs::read_to_string(root.join("formal/pacing_invariants.smt2"))?;
     let mut mutated = smt_src;
@@ -1174,9 +1178,13 @@ fn cmd_eval(root: &Path) -> Result<(), Box<dyn Error>> {
     let control_count =
         eval_scanner_controls().map_err(std::convert::Into::<Box<dyn Error>>::into)?;
     let total = control_count + 1;
-    println!(
+    Ok(format!(
         "eval ok: {total}/{total} negative-control guardrail probes caught regressions as expected"
-    );
+    ))
+}
+
+fn cmd_eval(root: &Path) -> Result<(), Box<dyn Error>> {
+    println!("{}", run_eval(root)?);
     Ok(())
 }
 
@@ -1189,6 +1197,34 @@ fn run_step(root: &Path, program: &str, args: &[&str]) -> Result<(), Box<dyn Err
         return Err(format!("command failed: `{program} {}` ({status})", args.join(" ")).into());
     }
     Ok(())
+}
+
+fn run_step_captured(root: &Path, program: &str, args: &[&str]) -> Result<String, String> {
+    let output = Command::new(program)
+        .args(args)
+        .current_dir(root)
+        .output()
+        .map_err(|err| format!("failed to spawn `{program} {}`: {err}", args.join(" ")))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let mut combined = String::new();
+    if !stdout.is_empty() {
+        combined.push_str(&stdout);
+    }
+    if !stderr.is_empty() {
+        if !combined.is_empty() && !combined.ends_with('\n') {
+            combined.push('\n');
+        }
+        combined.push_str(&stderr);
+    }
+    if !output.status.success() {
+        return Err(format!(
+            "command failed: `{program} {}` ({})\n{combined}",
+            args.join(" "),
+            output.status
+        ));
+    }
+    Ok(combined)
 }
 
 fn desktop_build_supported() -> bool {
@@ -1210,33 +1246,139 @@ fn find_python_binary() -> Option<&'static str> {
     })
 }
 
+fn run_formal_and_packaging_lane(root: &Path) -> Result<Vec<String>, String> {
+    let mut logs = Vec::new();
+    logs.push(run_prove(root).map_err(|err| err.to_string())?);
+    logs.push(run_eval(root).map_err(|err| err.to_string())?);
+    if let Some(python) = find_python_binary() {
+        let py_out = run_step_captured(
+            root,
+            python,
+            &[
+                "-B",
+                "-m",
+                "unittest",
+                "discover",
+                "-s",
+                "packaging/homebrew",
+                "-p",
+                "test_*.py",
+                "-v",
+            ],
+        )?;
+        logs.push(py_out.trim_end().to_owned());
+    } else {
+        logs.push(
+            "check note: skipping packaging/homebrew Python tests (python3 not found)".to_owned(),
+        );
+    }
+    Ok(logs)
+}
+
+fn find_pnpm_binary() -> &'static str {
+    if cfg!(windows) {
+        ["pnpm.cmd", "pnpm.exe", "pnpm"]
+            .into_iter()
+            .find(|bin| {
+                Command::new(bin)
+                    .arg("--version")
+                    .output()
+                    .is_ok_and(|out| out.status.success())
+            })
+            .unwrap_or("pnpm.cmd")
+    } else {
+        "pnpm"
+    }
+}
+
+fn run_gui_lane(root: &Path) -> Result<Option<String>, String> {
+    let gui_pkg = root.join("apps/gui/package.json");
+    if !gui_pkg.exists() {
+        return Ok(None);
+    }
+    let out = run_step_captured(root, find_pnpm_binary(), &["--dir", "apps/gui", "check"])?;
+    Ok(Some(out.trim_end().to_owned()))
+}
+
 fn cmd_check(root: &Path) -> Result<(), Box<dyn Error>> {
-    run_step(root, "cargo", &["fmt", "--all", "--", "--check"])?;
-    run_step(
-        root,
-        "cargo",
-        &[
-            "fmt",
-            "--manifest-path",
-            "apps/desktop/Cargo.toml",
-            "--",
-            "--check",
-        ],
-    )?;
-    cmd_arch(root)?;
-    run_step(
-        root,
-        "cargo",
-        &[
-            "clippy",
-            "--workspace",
-            "--all-targets",
-            "--",
-            "-D",
-            "warnings",
-        ],
-    )?;
-    run_step(root, "cargo", &["test", "--workspace"])?;
+    // Run independent verification lanes concurrently:
+    // 1. Rust workspace fmt + arch + clippy + test (main thread, streams live output)
+    // 2. Z3 formal proofs + negative-control evals + Python packaging tests
+    // 3. GUI fmt + lint + typecheck + Vitest + Vite production build
+    // apps/desktop runs after lanes 1 & 3 finish so `apps/gui/dist` is fresh and Cargo jobs do not overlap.
+    let (rust_res, formal_res, gui_res) = std::thread::scope(|s| {
+        let formal_handle = s.spawn(|| run_formal_and_packaging_lane(root));
+        let gui_handle = s.spawn(|| run_gui_lane(root));
+
+        let rust_res: Result<(), String> = (|| {
+            run_step(root, "cargo", &["fmt", "--all", "--", "--check"])
+                .map_err(|err| err.to_string())?;
+            run_step(
+                root,
+                "cargo",
+                &[
+                    "fmt",
+                    "--manifest-path",
+                    "apps/desktop/Cargo.toml",
+                    "--",
+                    "--check",
+                ],
+            )
+            .map_err(|err| err.to_string())?;
+            cmd_arch(root).map_err(|err| err.to_string())?;
+            run_step(
+                root,
+                "cargo",
+                &[
+                    "clippy",
+                    "--workspace",
+                    "--all-targets",
+                    "--",
+                    "-D",
+                    "warnings",
+                ],
+            )
+            .map_err(|err| err.to_string())?;
+            run_step(root, "cargo", &["test", "--workspace"]).map_err(|err| err.to_string())?;
+            Ok(())
+        })();
+
+        let formal_res = formal_handle
+            .join()
+            .unwrap_or_else(|_| Err("formal/packaging check lane panicked".to_owned()));
+        let gui_res = gui_handle
+            .join()
+            .unwrap_or_else(|_| Err("GUI check lane panicked".to_owned()));
+        (rust_res, formal_res, gui_res)
+    });
+
+    let mut errors = Vec::new();
+    if let Err(err) = rust_res {
+        errors.push(err);
+    }
+    match formal_res {
+        Ok(lines) => {
+            for line in lines {
+                if !line.is_empty() {
+                    println!("{line}");
+                }
+            }
+        }
+        Err(err) => errors.push(err),
+    }
+    match gui_res {
+        Ok(Some(out)) => {
+            if !out.is_empty() {
+                println!("{out}");
+            }
+        }
+        Ok(None) => {}
+        Err(err) => errors.push(err),
+    }
+    if !errors.is_empty() {
+        return Err(errors.join("\n").into());
+    }
+
     if desktop_build_supported() {
         run_step(
             root,
@@ -1260,33 +1402,6 @@ fn cmd_check(root: &Path) -> Result<(), Box<dyn Error>> {
         println!(
             "check note: skipping apps/desktop build/test on headless Linux without webkit2gtk-4.1"
         );
-    }
-    cmd_prove(root)?;
-    cmd_eval(root)?;
-
-    if let Some(python) = find_python_binary() {
-        run_step(
-            root,
-            python,
-            &[
-                "-B",
-                "-m",
-                "unittest",
-                "discover",
-                "-s",
-                "packaging/homebrew",
-                "-p",
-                "test_*.py",
-                "-v",
-            ],
-        )?;
-    } else {
-        println!("check note: skipping packaging/homebrew Python tests (python3 not found)");
-    }
-
-    let gui_pkg = root.join("apps/gui/package.json");
-    if gui_pkg.exists() {
-        run_step(root, "pnpm", &["--dir", "apps/gui", "check"])?;
     }
 
     println!("check ok: all deterministic gates passed");
