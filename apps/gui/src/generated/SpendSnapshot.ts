@@ -71,6 +71,10 @@ partial_providers: Array<ProviderId>,
  */
 has_estimated_daily: boolean,
 /**
+ * Active token burn rate in tokens/minute over the trailing 5-minute window (`None` when idle or `0`).
+ */
+recent_tokens_per_min: number | null,
+/**
  * Concise provenance note rendered in Layer 2 surfaces.
  */
 pricing_note: string, };

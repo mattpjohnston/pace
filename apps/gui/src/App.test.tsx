@@ -4279,6 +4279,7 @@ describe("App progressive disclosure & native settings", () => {
         {
           date: "2026-12-19",
           cost_usd: 0,
+          tokens: { input: 1000, output: 500, cache_read: 0, cache_write: 0, reasoning: 0 },
           total_tokens: 1500,
           has_unpriced: true,
           has_estimated_allocation: false,
@@ -4294,6 +4295,7 @@ describe("App progressive disclosure & native settings", () => {
         {
           date: "2026-12-20",
           cost_usd: 0,
+          tokens: { input: 0, output: 0, cache_read: 0, cache_write: 0, reasoning: 0 },
           total_tokens: 0,
           has_unpriced: false,
           has_estimated_allocation: false,
@@ -4423,6 +4425,22 @@ describe("App progressive disclosure & native settings", () => {
     for (const day of snap.daily) {
       expect(sumCost(day.by_provider)).toBe(Number(day.cost_usd.toFixed(2)));
       expect(sumTok(day.by_provider)).toBe(day.total_tokens);
+      expect(
+        day.tokens.input +
+          day.tokens.output +
+          day.tokens.cache_read +
+          day.tokens.cache_write +
+          day.tokens.reasoning,
+      ).toBe(day.total_tokens);
+    }
+    const sumTokenField = (
+      xs: ReadonlyArray<{ tokens: bridge.TokenCounts }>,
+      key: keyof bridge.TokenCounts,
+    ) => xs.reduce((acc, x) => acc + x.tokens[key], 0);
+    for (const key of ["input", "output", "cache_read", "cache_write", "reasoning"] as const) {
+      expect(lastDay?.tokens[key]).toBe(snap.today.tokens[key]);
+      expect(sumTokenField(snap.daily.slice(-7), key)).toBe(snap.last_7d.tokens[key]);
+      expect(sumTokenField(snap.daily, key)).toBe(snap.period.tokens[key]);
     }
     for (const prov of snap.by_provider) {
       const dailyEntries = snap.daily.flatMap((d) =>
@@ -4532,6 +4550,7 @@ describe("App progressive disclosure & native settings", () => {
         {
           date: "2026-12-18",
           cost_usd: 5,
+          tokens: { input: 1_000, output: 0, cache_read: 0, cache_write: 0, reasoning: 0 },
           total_tokens: 1_000,
           by_provider: [],
           has_unpriced: false,
@@ -4540,6 +4559,7 @@ describe("App progressive disclosure & native settings", () => {
         {
           date: "2026-12-19",
           cost_usd: 0,
+          tokens: { input: 1, output: 0, cache_read: 0, cache_write: 0, reasoning: 0 },
           total_tokens: 1,
           by_provider: [],
           has_unpriced: false,
@@ -4548,6 +4568,7 @@ describe("App progressive disclosure & native settings", () => {
         {
           date: "2026-12-20",
           cost_usd: 0,
+          tokens: { input: 1_000, output: 0, cache_read: 0, cache_write: 0, reasoning: 0 },
           total_tokens: 1_000,
           by_provider: [],
           has_unpriced: true,
@@ -4634,6 +4655,7 @@ describe("App progressive disclosure & native settings", () => {
         return {
           date,
           cost_usd: 1,
+          tokens: { input: 1_000, output: 0, cache_read: 0, cache_write: 0, reasoning: 0 },
           total_tokens: 1_000,
           by_provider: [],
           has_unpriced: false,
@@ -4766,6 +4788,7 @@ describe("App progressive disclosure & native settings", () => {
         {
           date: "2026-12-19",
           cost_usd: 0,
+          tokens: { input: 2000, output: 500, cache_read: 0, cache_write: 0, reasoning: 0 },
           total_tokens: 2500,
           by_provider: [
             { provider_id: "open_code_go", cost_usd: 0, total_tokens: 2500, has_unpriced: true },
@@ -4776,6 +4799,7 @@ describe("App progressive disclosure & native settings", () => {
         {
           date: "2026-12-20",
           cost_usd: 0,
+          tokens: { input: 1000, output: 500, cache_read: 0, cache_write: 0, reasoning: 0 },
           total_tokens: 1500,
           by_provider: [
             { provider_id: "open_code_go", cost_usd: 0, total_tokens: 1500, has_unpriced: true },
@@ -4940,6 +4964,7 @@ describe("App progressive disclosure & native settings", () => {
         {
           date: "2026-12-18",
           cost_usd: 1.25,
+          tokens: { input: 1_000_000, output: 0, cache_read: 0, cache_write: 0, reasoning: 0 },
           total_tokens: 1_000_000,
           has_unpriced: false,
           has_estimated_allocation: false,
@@ -4955,6 +4980,7 @@ describe("App progressive disclosure & native settings", () => {
         {
           date: "2026-12-19",
           cost_usd: 0,
+          tokens: { input: 0, output: 0, cache_read: 0, cache_write: 0, reasoning: 0 },
           total_tokens: 0,
           has_unpriced: false,
           has_estimated_allocation: false,
@@ -4963,6 +4989,7 @@ describe("App progressive disclosure & native settings", () => {
         {
           date: "2026-12-20",
           cost_usd: 0,
+          tokens: { input: 0, output: 0, cache_read: 0, cache_write: 0, reasoning: 0 },
           total_tokens: 0,
           has_unpriced: false,
           has_estimated_allocation: false,
@@ -5152,6 +5179,13 @@ describe("App progressive disclosure & native settings", () => {
       daily: [
         {
           date: "2026-12-23",
+          tokens: {
+            input: 7_500,
+            output: 1_200,
+            cache_read: 9_500,
+            cache_write: 0,
+            reasoning: 0,
+          },
           total_tokens: 18_200,
           cost_usd: 0.04,
           by_provider: [
@@ -5201,6 +5235,447 @@ describe("App progressive disclosure & native settings", () => {
     fireEvent.click(screen.getByRole("tab", { name: "Usage & Spend" }));
     await waitFor(() => {
       expect(screen.getByText("GitHub Copilot")).toBeTruthy();
+    });
+  });
+
+  test("SpendPanel switches 7d/30d/90d via get_spend_snapshot, shows scrubbed token split, and hides idle tok/min", async () => {
+    const fetchSpy = vi
+      .spyOn(bridge, "fetchSpendSnapshot")
+      .mockImplementation(async (_force, _wait, windowDays) =>
+        bridge.buildPreviewSpendSnapshot(windowDays ?? 30),
+      );
+
+    window.history.replaceState({}, "", "/?window=settings&tab=spend");
+    render(() => <App />);
+    await waitFor(() => {
+      expect(screen.getByTestId("spend-active-rate").textContent).toContain("14.2K tok/min");
+      expect(screen.getByTestId("spend-token-split").textContent).toContain("30d split");
+      expect(screen.getByTestId("spend-token-split").textContent).toContain("Reasoning");
+    });
+
+    const periodGroup = screen.getByRole("radiogroup", { name: "Spend lookback period" });
+    fireEvent.click(within(periodGroup).getByRole("radio", { name: "7d" }));
+    flush();
+    await waitFor(() => {
+      expect(fetchSpy).toHaveBeenCalledWith(false, true, 7);
+      expect(
+        screen.getByTestId("spend-daily-chart").querySelectorAll(".pace-spend-bar-col").length,
+      ).toBe(7);
+      expect(screen.getByTestId("spend-kpi-grid").getAttribute("data-cols")).toBe("3");
+    });
+
+    fireEvent.click(within(periodGroup).getByRole("radio", { name: "90d" }));
+    flush();
+    await waitFor(() => {
+      expect(fetchSpy).toHaveBeenCalledWith(false, true, 90);
+      expect(
+        screen.getByTestId("spend-daily-chart").querySelectorAll(".pace-spend-bar-col").length,
+      ).toBe(90);
+    });
+
+    // Focus Dec 6 (has reasoning 80K) -> ArrowLeft to Dec 5 (reasoning = 0 -> omitted).
+    const chart = screen.getByTestId("spend-daily-chart");
+    fireEvent.focus(chart);
+    flush();
+    await waitFor(() => {
+      const split = screen.getByTestId("spend-token-split").textContent ?? "";
+      expect(split).toContain("Dec 6");
+      expect(split).toContain("In");
+      expect(split).toContain("1.4M");
+      expect(split).toContain("Cache write");
+      expect(split).toContain("Reasoning");
+      expect(split).toContain("80.0K");
+    });
+    fireEvent.keyDown(chart, { key: "ArrowLeft" });
+    flush();
+    await waitFor(() => {
+      const split = screen.getByTestId("spend-token-split").textContent ?? "";
+      expect(split).toContain("Dec 5");
+      expect(split).not.toContain("Reasoning");
+    });
+
+    // Idle spend (recent_tokens_per_min: null) hides active rate readout completely.
+    cleanup();
+    render(() => (
+      <SpendPanel
+        spendSnapshot={{ ...bridge.PREVIEW_SPEND_SNAPSHOT, recent_tokens_per_min: null }}
+        showPopoverSpend={false}
+        onToggleShowPopoverSpend={() => {}}
+      />
+    ));
+    expect(screen.queryByTestId("spend-active-rate")).toBeNull();
+  });
+
+  test("show_tray_tokens defaults off and matches Rust tray preview parity across modes and focus pins", async () => {
+    const baseOff = computeTrayPreview(
+      bridge.PREVIEW_SNAPSHOT,
+      "icon_percent",
+      "auto",
+      bridge.PREVIEW_SNAPSHOT.captured_at_unix_secs,
+      false,
+      bridge.PREVIEW_SPEND_SNAPSHOT,
+    );
+    expect(baseOff.text).toBe("72% !");
+
+    const iconOn = computeTrayPreview(
+      bridge.PREVIEW_SNAPSHOT,
+      "icon_only",
+      "auto",
+      bridge.PREVIEW_SNAPSHOT.captured_at_unix_secs,
+      true,
+      bridge.PREVIEW_SPEND_SNAPSHOT,
+    );
+    expect(iconOn.text).toBe("18.4M tok");
+
+    const pctOn = computeTrayPreview(
+      bridge.PREVIEW_SNAPSHOT,
+      "icon_percent",
+      "auto",
+      bridge.PREVIEW_SNAPSHOT.captured_at_unix_secs,
+      true,
+      bridge.PREVIEW_SPEND_SNAPSHOT,
+    );
+    expect(pctOn.text).toBe("72% ! · 18.4M tok");
+
+    const pinnedFullOn = computeTrayPreview(
+      bridge.PREVIEW_SNAPSHOT,
+      "icon_full",
+      "claude_pro",
+      bridge.PREVIEW_SNAPSHOT.captured_at_unix_secs,
+      true,
+      bridge.PREVIEW_SPEND_SNAPSHOT,
+    );
+    expect(pinnedFullOn.text).toBe("Claude 72% · 3h00m ! · 10.6M tok");
+
+    const noSpendOn = computeTrayPreview(
+      bridge.PREVIEW_SNAPSHOT,
+      "icon_percent",
+      "auto",
+      bridge.PREVIEW_SNAPSHOT.captured_at_unix_secs,
+      true,
+      null,
+    );
+    expect(noSpendOn.text).toBe("72% !");
+
+    const uaSpy = vi.spyOn(window.navigator, "userAgent", "get");
+    try {
+      const uaCases: Array<[string, bridge.EffectivePlatformTheme]> = [
+        ["Mozilla/5.0 (darwin) AppleWebKit/537.36 (KHTML, like Gecko) jsdom/25.0.0", "macos"],
+        ["Mozilla/5.0 (Macintosh; Intel Mac OS X 14_5) AppleWebKit/537.36", "macos"],
+        ["Mozilla/5.0 (win32) AppleWebKit/537.36 (KHTML, like Gecko) jsdom/25.0.0", "windows"],
+        ["Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36", "windows"],
+        ["Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36", "linux"],
+      ];
+      for (const [ua, expected] of uaCases) {
+        uaSpy.mockReturnValue(ua);
+        expect(bridge.detectBrowserPlatform()).toBe(expected);
+      }
+    } finally {
+      uaSpy.mockRestore();
+    }
+
+    // Isolate Settings Menu Bar preview from the runner OS (macOS supports menu bar titles).
+    let macPref = makeAppearance({
+      host_platform: "macos",
+      effective_theme: "macos",
+      tray_title_supported: true,
+      menu_bar_display: "icon_only",
+      show_tray_tokens: false,
+    });
+    const fetchAppearanceSpy = vi
+      .spyOn(bridge, "fetchUiAppearance")
+      .mockImplementation(async () => ({ ...macPref }));
+    const updatePrefSpy = vi
+      .spyOn(bridge, "updateUiPreferences")
+      .mockImplementation(async (patch) => {
+        macPref = { ...macPref, ...patch, revision: macPref.revision + 1 };
+        return { ...macPref };
+      });
+    vi.spyOn(bridge, "subscribeUiAppearance").mockResolvedValue(() => {});
+
+    window.history.replaceState({}, "", "/?window=settings&tab=menubar");
+    render(() => <App />);
+    const toggle = await screen.findByRole("switch", {
+      name: "Show today's tokens in menu bar",
+    });
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+    fireEvent.click(toggle);
+    flush();
+    await waitFor(() => {
+      expect(toggle.getAttribute("aria-checked")).toBe("true");
+      expect(screen.getByText("18.4M tok")).toBeTruthy();
+    });
+    expect(updatePrefSpy).toHaveBeenCalledWith({ show_tray_tokens: true });
+
+    // Windows keeps menu bar preview icon-only and uses tooltip copy.
+    cleanup();
+    let winPref = makeAppearance({
+      host_platform: "windows",
+      effective_theme: "windows",
+      tray_title_supported: false,
+      menu_bar_display: "icon_only",
+      show_tray_tokens: false,
+    });
+    fetchAppearanceSpy.mockImplementation(async () => ({ ...winPref }));
+    updatePrefSpy.mockClear().mockImplementation(async (patch) => {
+      winPref = { ...winPref, ...patch, revision: winPref.revision + 1 };
+      return { ...winPref };
+    });
+
+    window.history.replaceState({}, "", "/?window=settings&tab=menubar");
+    render(() => <App />);
+    const winToggle = await screen.findByRole("switch", {
+      name: "Show today's tokens in menu bar",
+    });
+    expect(
+      screen.getByText("Include today's compact token count in the tray tooltip (off by default)"),
+    ).toBeTruthy();
+    expect(winToggle.getAttribute("aria-checked")).toBe("false");
+    fireEvent.click(winToggle);
+    flush();
+    await waitFor(() => {
+      expect(winToggle.getAttribute("aria-checked")).toBe("true");
+      expect(updatePrefSpy).toHaveBeenCalledWith({ show_tray_tokens: true });
+      expect(screen.getByText("(icon only)")).toBeTruthy();
+    });
+    expect(screen.queryByText("18.4M tok")).toBeNull();
+  });
+
+  test("reopened dedicated Settings restores coordinator active 90d period, accepts live 90d pushes, and syncs explicit 30d switch", async () => {
+    const snap90Init = bridge.buildPreviewSpendSnapshot(90);
+    const snap90Live: bridge.SpendSnapshot = {
+      ...snap90Init,
+      today: { ...snap90Init.today, cost_usd: 42.75 },
+    };
+    const snap30 = bridge.buildPreviewSpendSnapshot(30);
+
+    let pushSpend: ((spend: bridge.SpendSnapshot) => void) | undefined;
+    vi.spyOn(bridge, "isTauriRuntime").mockReturnValue(true);
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(bridge.PREVIEW_SNAPSHOT);
+    vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue(bridge.PREVIEW_SETUP_STATUS);
+    vi.spyOn(bridge, "fetchUiAppearance").mockResolvedValue(makeAppearance({ revision: 1 }));
+    vi.spyOn(bridge, "subscribeSnapshotUpdates").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribeUpdateNotice").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribeUpdateInstallState").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribeSetupUpdated").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribeSettingsTab").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribeUiAppearance").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribeProbeState").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "fetchUpdateNotice").mockResolvedValue(null);
+    vi.spyOn(bridge, "fetchUpdateInstallState").mockResolvedValue({
+      installing: false,
+      message: null,
+    });
+    vi.spyOn(bridge, "fetchProbeInFlight").mockResolvedValue({ probing: false, seq: 0 });
+    vi.spyOn(bridge, "takePendingSettingsTab").mockResolvedValue(null);
+    vi.spyOn(bridge, "subscribeSpendUpdates").mockImplementation(async (handler) => {
+      pushSpend = handler;
+      return () => {};
+    });
+    const fetchSpendSpy = vi
+      .spyOn(bridge, "fetchSpendSnapshot")
+      .mockImplementation(async (_force, _wait, windowDays) =>
+        windowDays === undefined ? snap90Init : bridge.buildPreviewSpendSnapshot(windowDays),
+      );
+
+    window.history.replaceState({}, "", "/?window=settings&tab=spend");
+    render(() => <App />);
+
+    const periodGroup = await screen.findByRole("radiogroup", { name: "Spend lookback period" });
+    await waitFor(() => {
+      expect(fetchSpendSpy).toHaveBeenCalledWith(false, false);
+      expect(
+        within(periodGroup).getByRole("radio", { name: "90d" }).getAttribute("aria-checked"),
+      ).toBe("true");
+      expect(
+        screen.getByTestId("spend-daily-chart").querySelectorAll(".pace-spend-bar-col").length,
+      ).toBe(90);
+      expect(pushSpend).toBeDefined();
+    });
+
+    // Live 90d pushes are accepted after reopening dedicated Settings.
+    pushSpend?.(snap90Live);
+    flush();
+    await waitFor(() => {
+      expect(screen.getByTestId("spend-kpi-grid").textContent).toContain("$42.75");
+    });
+
+    // Mismatched 30d push while on 90d is rejected.
+    pushSpend?.(snap30);
+    flush();
+    await Promise.resolve();
+    expect(
+      screen.getByTestId("spend-daily-chart").querySelectorAll(".pace-spend-bar-col").length,
+    ).toBe(90);
+
+    // Explicitly switching back to 30d registers windowDays=30 with waitForFresh=true, and Refresh keeps 30.
+    fireEvent.click(within(periodGroup).getByRole("radio", { name: "30d" }));
+    flush();
+    await waitFor(() => {
+      expect(fetchSpendSpy).toHaveBeenCalledWith(false, true, 30);
+      expect(
+        within(periodGroup).getByRole("radio", { name: "30d" }).getAttribute("aria-checked"),
+      ).toBe("true");
+      expect(
+        screen.getByTestId("spend-daily-chart").querySelectorAll(".pace-spend-bar-col").length,
+      ).toBe(30);
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    flush();
+    await waitFor(() => {
+      expect(fetchSpendSpy).toHaveBeenLastCalledWith(true, false, 30);
+    });
+  });
+
+  test("switching 30d -> 90d -> 30d ignores late 90d responses and mismatched pushes", async () => {
+    const snap30 = bridge.buildPreviewSpendSnapshot(30);
+    const snap90 = bridge.buildPreviewSpendSnapshot(90);
+    let resolveSlow90!: (snap: bridge.SpendSnapshot) => void;
+    const slow90 = new Promise<bridge.SpendSnapshot>((resolve) => {
+      resolveSlow90 = resolve;
+    });
+    let pushSpend: ((spend: bridge.SpendSnapshot) => void) | undefined;
+
+    vi.spyOn(bridge, "isTauriRuntime").mockReturnValue(true);
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(bridge.PREVIEW_SNAPSHOT);
+    vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue(bridge.PREVIEW_SETUP_STATUS);
+    vi.spyOn(bridge, "fetchUiAppearance").mockResolvedValue(makeAppearance({ revision: 1 }));
+    vi.spyOn(bridge, "subscribeSnapshotUpdates").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribeUpdateNotice").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribeUpdateInstallState").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribeSetupUpdated").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribeSettingsTab").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribeUiAppearance").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribeProbeState").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "fetchUpdateNotice").mockResolvedValue(null);
+    vi.spyOn(bridge, "fetchUpdateInstallState").mockResolvedValue({
+      installing: false,
+      message: null,
+    });
+    vi.spyOn(bridge, "fetchProbeInFlight").mockResolvedValue({ probing: false, seq: 0 });
+    vi.spyOn(bridge, "takePendingSettingsTab").mockResolvedValue(null);
+    vi.spyOn(bridge, "subscribeSpendUpdates").mockImplementation(async (handler) => {
+      pushSpend = handler;
+      return () => {};
+    });
+    vi.spyOn(bridge, "fetchSpendSnapshot").mockImplementation(async (_force, _wait, windowDays) => {
+      if (windowDays === 90) {
+        return slow90;
+      }
+      return snap30;
+    });
+
+    window.history.replaceState({}, "", "/?window=settings&tab=spend");
+    render(() => <App />);
+
+    const periodGroup = await screen.findByRole("radiogroup", { name: "Spend lookback period" });
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("spend-daily-chart").querySelectorAll(".pace-spend-bar-col").length,
+      ).toBe(30);
+    });
+
+    fireEvent.click(within(periodGroup).getByRole("radio", { name: "90d" }));
+    flush();
+    fireEvent.click(within(periodGroup).getByRole("radio", { name: "30d" }));
+    flush();
+
+    resolveSlow90(snap90);
+    pushSpend?.(snap90);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    await waitFor(() => {
+      expect(
+        within(periodGroup).getByRole("radio", { name: "30d" }).getAttribute("aria-checked"),
+      ).toBe("true");
+      expect(
+        screen.getByTestId("spend-daily-chart").querySelectorAll(".pace-spend-bar-col").length,
+      ).toBe(30);
+    });
+  });
+
+  test("switching back to an expired period requests waitForFresh=true and stays refreshing until fresh scan resolves", async () => {
+    const snap90Current: bridge.SpendSnapshot = {
+      ...bridge.buildPreviewSpendSnapshot(90),
+      today_date: "2026-12-21",
+      today: { ...bridge.PREVIEW_SPEND_SNAPSHOT.today, cost_usd: 42.5 },
+      recent_tokens_per_min: null,
+    };
+    const snap30Fresh: bridge.SpendSnapshot = {
+      ...bridge.buildPreviewSpendSnapshot(30),
+      today_date: "2026-12-21",
+      today: { ...bridge.PREVIEW_SPEND_SNAPSHOT.today, cost_usd: 42.5 },
+      recent_tokens_per_min: null,
+    };
+    let resolveFresh30!: (snap: bridge.SpendSnapshot) => void;
+    const pendingFresh30 = new Promise<bridge.SpendSnapshot>((resolve) => {
+      resolveFresh30 = resolve;
+    });
+
+    vi.spyOn(bridge, "isTauriRuntime").mockReturnValue(true);
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(bridge.PREVIEW_SNAPSHOT);
+    vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue(bridge.PREVIEW_SETUP_STATUS);
+    vi.spyOn(bridge, "fetchUiAppearance").mockResolvedValue(makeAppearance({ revision: 1 }));
+    vi.spyOn(bridge, "subscribeSnapshotUpdates").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribeUpdateNotice").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribeUpdateInstallState").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribeSetupUpdated").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribeSettingsTab").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribeUiAppearance").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribeProbeState").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "fetchUpdateNotice").mockResolvedValue(null);
+    vi.spyOn(bridge, "fetchUpdateInstallState").mockResolvedValue({
+      installing: false,
+      message: null,
+    });
+    vi.spyOn(bridge, "fetchProbeInFlight").mockResolvedValue({ probing: false, seq: 0 });
+    vi.spyOn(bridge, "takePendingSettingsTab").mockResolvedValue(null);
+    vi.spyOn(bridge, "subscribeSpendUpdates").mockResolvedValue(() => {});
+    const fetchSpendSpy = vi
+      .spyOn(bridge, "fetchSpendSnapshot")
+      .mockImplementation(async (_force, _waitForFresh, windowDays) => {
+        if (windowDays === 30) {
+          return pendingFresh30;
+        }
+        return snap90Current;
+      });
+
+    window.history.replaceState({}, "", "/?window=settings&tab=spend");
+    render(() => <App />);
+
+    const periodGroup = await screen.findByRole("radiogroup", { name: "Spend lookback period" });
+    await waitFor(() => {
+      expect(screen.getByTestId("spend-kpi-grid").textContent).toContain("$42.50");
+      expect(screen.queryByTestId("spend-active-rate")).toBeNull();
+    });
+
+    fireEvent.click(within(periodGroup).getByRole("radio", { name: "30d" }));
+    flush();
+
+    // Must request waitForFresh=true and stay refreshing until fresh 30d scan arrives.
+    await waitFor(() => {
+      expect(fetchSpendSpy).toHaveBeenCalledWith(false, true, 30);
+      expect(
+        within(periodGroup).getByRole("radio", { name: "30d" }).getAttribute("aria-checked"),
+      ).toBe("true");
+      const scanningBtn = screen.getByRole("button", { name: "Scanning…" });
+      expect((scanningBtn as HTMLButtonElement).disabled).toBe(true);
+    });
+    // Still shows current Today ($42.50) and idle rate — never flashes stale cached 30d values.
+    expect(screen.getByTestId("spend-kpi-grid").textContent).toContain("$42.50");
+    expect(screen.queryByTestId("spend-active-rate")).toBeNull();
+
+    resolveFresh30(snap30Fresh);
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("spend-daily-chart").querySelectorAll(".pace-spend-bar-col").length,
+      ).toBe(30);
+      expect(screen.getByTestId("spend-kpi-grid").textContent).toContain("$42.50");
+      expect(screen.queryByTestId("spend-active-rate")).toBeNull();
+      const refreshBtn = screen.getByRole("button", { name: "Refresh" });
+      expect((refreshBtn as HTMLButtonElement).disabled).toBe(false);
     });
   });
 });

@@ -1,4 +1,4 @@
-use crate::ui::{TuiState, render_dashboard_with_spend_at};
+use crate::ui::{TuiState, UiMode, render_dashboard_with_spend_at};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use pace_core::{DashboardSnapshot, SpendSnapshot};
 use ratatui::DefaultTerminal;
@@ -38,7 +38,7 @@ where
         None,
         auto_refresh,
         move |_| load_snapshot(),
-        |_| None,
+        |_, _| None,
     )
 }
 
@@ -56,7 +56,7 @@ pub fn run_tui_with_spend<F, S>(
 ) -> io::Result<()>
 where
     F: FnMut(bool) -> DashboardSnapshot + Send + 'static,
-    S: FnMut(bool) -> Option<SpendSnapshot> + Send + 'static,
+    S: FnMut(u16, bool) -> Option<SpendSnapshot> + Send + 'static,
 {
     let mut terminal = ratatui::init();
     let _ = terminal.clear();
@@ -96,18 +96,18 @@ impl RefreshTracker {
 type TuiChannels = (
     mpsc::Sender<(u64, bool)>,
     mpsc::Receiver<(u64, DashboardSnapshot)>,
-    mpsc::Sender<(u64, bool)>,
+    mpsc::Sender<(u64, u16, bool)>,
     mpsc::Receiver<(u64, Option<SpendSnapshot>)>,
 );
 
 fn spawn_tui_workers<F, S>(mut load_snapshot: F, mut load_spend: S) -> TuiChannels
 where
     F: FnMut(bool) -> DashboardSnapshot + Send + 'static,
-    S: FnMut(bool) -> Option<SpendSnapshot> + Send + 'static,
+    S: FnMut(u16, bool) -> Option<SpendSnapshot> + Send + 'static,
 {
     let (req_tx, req_rx) = mpsc::channel::<(u64, bool)>();
     let (snap_tx, snap_rx) = mpsc::channel::<(u64, DashboardSnapshot)>();
-    let (spend_req_tx, spend_req_rx) = mpsc::channel::<(u64, bool)>();
+    let (spend_req_tx, spend_req_rx) = mpsc::channel::<(u64, u16, bool)>();
     let (spend_tx, spend_rx) = mpsc::channel::<(u64, Option<SpendSnapshot>)>();
 
     thread::spawn(move || {
@@ -128,12 +128,13 @@ where
     // Run local spend log scans on an independent worker so slow CLI stats never block quota ticks.
     // Preserve `force = true` across coalesced requests so manual refresh never drops a forced scan.
     thread::spawn(move || {
-        while let Ok((mut latest_id, mut force)) = spend_req_rx.recv() {
-            while let Ok((newer_id, newer_force)) = spend_req_rx.try_recv() {
+        while let Ok((mut latest_id, mut window_days, mut force)) = spend_req_rx.recv() {
+            while let Ok((newer_id, newer_days, newer_force)) = spend_req_rx.try_recv() {
                 latest_id = newer_id;
+                window_days = newer_days;
                 force |= newer_force;
             }
-            let next_spend = load_spend(force);
+            let next_spend = load_spend(window_days, force);
             if spend_tx.send((latest_id, next_spend)).is_err() {
                 break;
             }
@@ -143,10 +144,12 @@ where
     (req_tx, snap_rx, spend_req_tx, spend_rx)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum KeyAction {
     Continue,
     Redraw,
     Refresh,
+    CycleSpendWindow,
     Quit,
 }
 
@@ -170,7 +173,10 @@ fn handle_key_press(
             KeyAction::Redraw
         }
         KeyCode::Char('w') => {
-            if state.focus_warning(snapshot) {
+            if state.mode == UiMode::Spend {
+                let _ = state.cycle_spend_period();
+                KeyAction::CycleSpendWindow
+            } else if state.focus_warning(snapshot) {
                 KeyAction::Redraw
             } else {
                 KeyAction::Continue
@@ -199,7 +205,7 @@ fn run_loop<F, S>(
 ) -> io::Result<()>
 where
     F: FnMut(bool) -> DashboardSnapshot + Send + 'static,
-    S: FnMut(bool) -> Option<SpendSnapshot> + Send + 'static,
+    S: FnMut(u16, bool) -> Option<SpendSnapshot> + Send + 'static,
 {
     let mut snapshot = initial;
     let mut spend = initial_spend;
@@ -212,7 +218,7 @@ where
         let req_id = tracker.begin_request();
         let spend_req_id = spend_tracker.begin_request();
         let _ = req_tx.send((req_id, false));
-        let _ = spend_req_tx.send((spend_req_id, false));
+        let _ = spend_req_tx.send((spend_req_id, state.spend_period.days(), false));
         state.refreshing = tracker.in_flight;
         state.spend_refreshing = spend_tracker.in_flight;
     }
@@ -229,10 +235,13 @@ where
             dirty = true;
         }
         while let Ok((completed_id, updated_spend)) = spend_rx.try_recv() {
-            if let Some(next_spend) = updated_spend {
+            let still_pending = spend_tracker.complete_request(completed_id);
+            if let Some(next_spend) = updated_spend
+                && (!still_pending || next_spend.window_days == state.spend_period.days())
+            {
                 spend = Some(next_spend);
             }
-            state.spend_refreshing = spend_tracker.complete_request(completed_id);
+            state.spend_refreshing = still_pending;
             dirty = true;
         }
 
@@ -242,7 +251,7 @@ where
             state.refreshing = true;
             state.spend_refreshing = true;
             let _ = req_tx.send((req_id, false));
-            let _ = spend_req_tx.send((spend_req_id, false));
+            let _ = spend_req_tx.send((spend_req_id, state.spend_period.days(), false));
             last_refresh_req = Instant::now();
             dirty = true;
         }
@@ -269,13 +278,21 @@ where
                     match handle_key_press(key.code, key.modifiers, &snapshot, &mut state) {
                         KeyAction::Quit => break,
                         KeyAction::Redraw => dirty = true,
+                        KeyAction::CycleSpendWindow => {
+                            let spend_req_id = spend_tracker.begin_request();
+                            state.spend_refreshing = true;
+                            let _ =
+                                spend_req_tx.send((spend_req_id, state.spend_period.days(), false));
+                            dirty = true;
+                        }
                         KeyAction::Refresh => {
                             let req_id = tracker.begin_request();
                             let spend_req_id = spend_tracker.begin_request();
                             state.refreshing = true;
                             state.spend_refreshing = true;
                             let _ = req_tx.send((req_id, true));
-                            let _ = spend_req_tx.send((spend_req_id, true));
+                            let _ =
+                                spend_req_tx.send((spend_req_id, state.spend_period.days(), true));
                             last_refresh_req = Instant::now();
                             dirty = true;
                         }
@@ -295,7 +312,10 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::RefreshTracker;
+    use super::{KeyAction, RefreshTracker, handle_key_press};
+    use crate::ui::{SpendPeriod, TuiState, UiMode};
+    use crossterm::event::{KeyCode, KeyModifiers};
+    use pace_core::build_dashboard;
 
     #[test]
     fn refresh_tracker_keeps_syncing_until_queued_request_completes() {
@@ -311,5 +331,42 @@ mod tests {
         // Queued request completes.
         assert!(!tracker.complete_request(manual));
         assert!(!tracker.in_flight);
+    }
+
+    #[test]
+    fn spend_mode_w_cycles_7d_30d_90d_while_hud_w_preserves_warning_focus() {
+        let empty = build_dashboard(1_765_000_000, Vec::new());
+        let mut state = TuiState {
+            mode: UiMode::Spend,
+            ..TuiState::default()
+        };
+        assert_eq!(state.spend_period, SpendPeriod::Days30);
+        assert_eq!(
+            handle_key_press(KeyCode::Char('w'), KeyModifiers::NONE, &empty, &mut state),
+            KeyAction::CycleSpendWindow
+        );
+        assert_eq!(state.spend_period, SpendPeriod::Days90);
+        assert_eq!(state.spend_period.days(), 90);
+
+        assert_eq!(
+            handle_key_press(KeyCode::Char('w'), KeyModifiers::NONE, &empty, &mut state),
+            KeyAction::CycleSpendWindow
+        );
+        assert_eq!(state.spend_period, SpendPeriod::Days7);
+        assert_eq!(state.spend_period.days(), 7);
+
+        assert_eq!(
+            handle_key_press(KeyCode::Char('w'), KeyModifiers::NONE, &empty, &mut state),
+            KeyAction::CycleSpendWindow
+        );
+        assert_eq!(state.spend_period, SpendPeriod::Days30);
+
+        // Outside Spend mode, `w` does not mutate spend_period.
+        state.mode = UiMode::CompactHud;
+        assert_eq!(
+            handle_key_press(KeyCode::Char('w'), KeyModifiers::NONE, &empty, &mut state),
+            KeyAction::Continue
+        );
+        assert_eq!(state.spend_period, SpendPeriod::Days30);
     }
 }

@@ -2143,9 +2143,12 @@ test("Usage & Spend tab, popover Today spend strip, chart scrubbing, Paper Mono 
     await page.setViewportSize({ width: 720, height: 560 });
     await page.getByRole("button", { name: "Usage ›" }).click();
     await expect(page.getByRole("heading", { name: "Usage & Spend", level: 1 })).toBeVisible();
+    await expect(page.getByTestId("spend-active-rate")).toContainText("14.2K tok/min");
     await expect(page.getByTestId("spend-kpi-grid")).toContainText("306M tok");
     await expect(page.getByTestId("spend-kpi-grid")).toContainText("est. $218.40");
     await expect(page.getByTestId("spend-kpi-grid")).not.toContainText("Cache saved");
+    await expect(page.getByTestId("spend-token-split")).toContainText("30d split");
+    await expect(page.getByTestId("spend-token-split")).toContainText("Reasoning");
 
     // Verify bundled Paper Mono applies to spend numerals while KPI labels remain native sans.
     const spendTypography = await page.evaluate(async () => {
@@ -2171,6 +2174,8 @@ test("Usage & Spend tab, popover Today spend strip, chart scrubbing, Paper Mono 
     );
     await expect(page.getByTestId("spend-chart-readout")).toContainText("Nov 12");
     await expect(page.getByTestId("spend-chart-readout")).not.toContainText("Dec 6");
+    await expect(page.getByTestId("spend-token-split")).toContainText("Nov 12");
+    await expect(page.getByTestId("spend-token-split")).not.toContainText("Reasoning");
 
     // Scrub via ArrowDown / ArrowUp / End / ArrowLeft without layout shift.
     await page.keyboard.press("ArrowDown");
@@ -2179,10 +2184,24 @@ test("Usage & Spend tab, popover Today spend strip, chart scrubbing, Paper Mono 
     await expect(page.getByTestId("spend-chart-readout")).toContainText("Nov 12");
     await page.keyboard.press("End");
     await expect(page.getByTestId("spend-chart-readout")).toContainText("Dec 6");
+    await expect(page.getByTestId("spend-token-split")).toContainText("Dec 6");
+    await expect(page.getByTestId("spend-token-split")).toContainText("Reasoning");
+    await expect(page.getByTestId("spend-token-split")).toContainText("80.0K");
     await page.keyboard.press("ArrowLeft");
     await expect(page.getByTestId("spend-chart-readout")).toContainText("Dec 5");
+    await expect(page.getByTestId("spend-token-split")).not.toContainText("Reasoning");
     const chartTopAfter = (await chart.boundingBox())?.y ?? 0;
     expect(Math.abs(chartTopAfter - chartTopBefore)).toBeLessThanOrEqual(1);
+
+    // Switch lookback periods: 30d -> 7d -> 90d -> 30d.
+    const periodGroup = page.getByRole("radiogroup", { name: "Spend lookback period" });
+    await periodGroup.getByRole("radio", { name: "7d" }).click();
+    await expect(chart.locator(".pace-spend-bar-col")).toHaveCount(7);
+    await expect(page.getByTestId("spend-kpi-grid")).toContainText("112M tok");
+    await periodGroup.getByRole("radio", { name: "90d" }).click();
+    await expect(chart.locator(".pace-spend-bar-col")).toHaveCount(90);
+    await periodGroup.getByRole("radio", { name: "30d" }).click();
+    await expect(chart.locator(".pace-spend-bar-col")).toHaveCount(30);
 
     // Switch breakdown tabs: Providers -> Models -> Projects.
     const breakdownGroup = page.getByRole("radiogroup", { name: "Spend breakdown grouping" });
@@ -2190,6 +2209,19 @@ test("Usage & Spend tab, popover Today spend strip, chart scrubbing, Paper Mono 
     await expect(page.getByTestId("spend-breakdown-list")).toContainText("claude-sonnet-4-6");
     await breakdownGroup.getByRole("radio", { name: "Projects" }).click();
     await expect(page.getByTestId("spend-breakdown-list")).toContainText("dotfiles");
+
+    // Verify Menu Bar optional tray tokens toggle stays off by default and updates live preview.
+    await page.getByRole("tab", { name: "Menu Bar" }).click();
+    const trayTokensToggle = page.getByRole("switch", {
+      name: "Show today's tokens in menu bar",
+    });
+    await expect(trayTokensToggle).toHaveAttribute("aria-checked", "false");
+    await trayTokensToggle.click();
+    await expect(trayTokensToggle).toHaveAttribute("aria-checked", "true");
+    await expect(page.locator(".pace-menubar-preview")).toContainText("18.4M tok");
+    await trayTokensToggle.click();
+    await expect(trayTokensToggle).toHaveAttribute("aria-checked", "false");
+    await page.getByRole("tab", { name: "Usage & Spend" }).click();
 
     // Verify zero horizontal overflow at 720x560.
     const overflow = await page.evaluate(() => ({

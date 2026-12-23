@@ -20,8 +20,10 @@ pub use sim::{SimConfig, SimReport, SimViolation, VirtualClock, run_simulation};
 pub use spend::{
     DEFAULT_SPEND_WINDOW_DAYS, DailySpendBucket, ExactMicroDecimal, ExactMicroDelta,
     MAX_OPENCODE_MICROUSD, MAX_SPEND_WINDOW_DAYS, ModelPricing, ModelSpendSummary,
-    ProjectSpendSummary, ProviderDaySpend, ProviderSpendSummary, SPEND_SCHEMA_VERSION,
-    SpendRollupEntry, SpendSnapshot, SpendTotals, TokenCounts, UNATTRIBUTED_PROJECT,
-    build_spend_snapshot, build_spend_snapshot_with_coverage, days_since_epoch_to_ymd,
-    lookup_model_pricing, unix_secs_to_ymd, ymd_to_days_since_epoch,
+    ProjectSpendSummary, ProviderDaySpend, ProviderSpendSummary, RECENT_RATE_WINDOW_SECS,
+    SPEND_SCHEMA_VERSION, SpendRollupEntry, SpendSnapshot, SpendTotals, TokenCounts,
+    UNATTRIBUTED_PROJECT, build_spend_snapshot, build_spend_snapshot_with_coverage,
+    days_since_epoch_to_ymd, format_token_split, format_tokens_compact, format_tokens_per_min,
+    lookup_model_pricing, tokens_per_min_over_recent_window, unix_secs_to_ymd,
+    ymd_to_days_since_epoch,
 };

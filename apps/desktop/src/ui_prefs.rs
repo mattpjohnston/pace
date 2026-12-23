@@ -145,6 +145,7 @@ pub(super) struct UiPreferences {
     pub(super) cursor_effect: CursorEffect,
     pub(super) app_icon: AppIconVariant,
     pub(super) show_popover_spend: bool,
+    pub(super) show_tray_tokens: bool,
 }
 
 impl Default for UiPreferences {
@@ -163,6 +164,7 @@ impl Default for UiPreferences {
             cursor_effect: CursorEffect::default(),
             app_icon: AppIconVariant::default(),
             show_popover_spend: false,
+            show_tray_tokens: false,
         }
     }
 }
@@ -183,11 +185,14 @@ pub(super) struct UiPreferencesPatch {
     pub(super) cursor_effect: Option<CursorEffect>,
     pub(super) app_icon: Option<AppIconVariant>,
     pub(super) show_popover_spend: Option<bool>,
+    pub(super) show_tray_tokens: Option<bool>,
 }
 
 impl UiPreferencesPatch {
     pub(super) const fn affects_tray(self) -> bool {
-        self.menu_bar_display.is_some() || self.tray_focus.is_some()
+        self.menu_bar_display.is_some()
+            || self.tray_focus.is_some()
+            || self.show_tray_tokens.is_some()
     }
 
     pub(super) const fn affects_window_material(self) -> bool {
@@ -236,6 +241,9 @@ impl UiPreferencesPatch {
         if let Some(v) = self.show_popover_spend {
             target.show_popover_spend = v;
         }
+        if let Some(v) = self.show_tray_tokens {
+            target.show_tray_tokens = v;
+        }
     }
 }
 
@@ -282,6 +290,7 @@ pub(super) struct UiAppearance {
     pub(super) cursor_effect: CursorEffect,
     pub(super) app_icon: AppIconVariant,
     pub(super) show_popover_spend: bool,
+    pub(super) show_tray_tokens: bool,
     pub(super) revision: u64,
 }
 
@@ -352,6 +361,7 @@ fn build_appearance(state: UiPrefsState) -> UiAppearance {
         cursor_effect: state.prefs.cursor_effect,
         app_icon: state.prefs.app_icon,
         show_popover_spend: state.prefs.show_popover_spend,
+        show_tray_tokens: state.prefs.show_tray_tokens,
         revision: state.revision,
     }
 }
@@ -451,6 +461,14 @@ impl UiPrefsManager {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .prefs
             .tray_focus
+    }
+
+    pub(super) fn show_tray_tokens(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .prefs
+            .show_tray_tokens
     }
 
     pub(super) fn appearance(&self) -> UiAppearance {
@@ -725,6 +743,7 @@ mod tests {
         assert!(legacy.cursor_trail);
         assert_eq!(legacy.cursor_effect, CursorEffect::Warp);
         assert!(!legacy.show_popover_spend);
+        assert!(!legacy.show_tray_tokens);
 
         // Corrupt JSON recovers safely to clean defaults without panicking or erroring.
         std::fs::write(tmp.path().join("ui-prefs.json"), "{not-valid-json")?;
@@ -742,6 +761,29 @@ mod tests {
             resolve_effective_theme("linux", PlatformTheme::Macos),
             "macos"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn ui_prefs_show_tray_tokens_defaults_off_affects_tray_and_persists()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::TempDir::new()?;
+        let mgr = UiPrefsManager::load_or_default(tmp.path());
+        assert!(!mgr.show_tray_tokens());
+        assert!(!mgr.appearance().show_tray_tokens);
+
+        let patch = UiPreferencesPatch {
+            show_tray_tokens: Some(true),
+            ..UiPreferencesPatch::default()
+        };
+        assert!(patch.affects_tray());
+        let updated = mgr.apply_patch(patch)?;
+        assert!(updated.show_tray_tokens);
+        assert!(mgr.show_tray_tokens());
+
+        let reloaded = UiPrefsManager::load_or_default(tmp.path());
+        assert!(reloaded.show_tray_tokens());
+        assert!(reloaded.appearance().show_tray_tokens);
         Ok(())
     }
 }

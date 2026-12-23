@@ -163,6 +163,7 @@ fn compact_hud_snapshot_matches_golden_layout() -> Result<(), Box<dyn Error>> {
         scroll_offset: 0,
         refreshing: false,
         spend_refreshing: false,
+        ..TuiState::default()
     };
     let backend = TestBackend::new(92, 18);
     let mut terminal = Terminal::new(backend)?;
@@ -182,6 +183,7 @@ fn inspector_snapshot_matches_golden_layout() -> Result<(), Box<dyn Error>> {
         scroll_offset: 0,
         refreshing: false,
         spend_refreshing: false,
+        ..TuiState::default()
     };
     let backend = TestBackend::new(98, 24);
     let mut terminal = Terminal::new(backend)?;
@@ -201,6 +203,7 @@ fn short_terminal_scroll_reaches_last_provider_and_final_row() -> Result<(), Box
         scroll_offset: 0,
         refreshing: false,
         spend_refreshing: false,
+        ..TuiState::default()
     };
     // Wrap backwards from index 0 to the final provider (`Grok Ultra`).
     state.select_prev(snapshot.providers.len());
@@ -232,6 +235,7 @@ fn compact_hud_scroll_clamps_without_accumulating_offset_debt() -> Result<(), Bo
         scroll_offset: 0,
         refreshing: false,
         spend_refreshing: false,
+        ..TuiState::default()
     };
     let backend = TestBackend::new(92, 12);
     let mut terminal = Terminal::new(backend)?;
@@ -290,6 +294,7 @@ fn idle_windows_and_refreshing_header_omit_placeholder_noise() -> Result<(), Box
         scroll_offset: 0,
         refreshing: true,
         spend_refreshing: false,
+        ..TuiState::default()
     };
     let mut hud_term = Terminal::new(TestBackend::new(92, 12))?;
     hud_term.draw(|frame| render_dashboard(frame, &snap, &mut state))?;
@@ -1490,6 +1495,106 @@ fn tui_renders_github_copilot_quota_and_spend() -> Result<(), Box<dyn std::error
     assert!(
         spend_rendered.contains("GitHub Copilot"),
         "{spend_rendered}"
+    );
+    Ok(())
+}
+
+#[test]
+fn spend_mode_renders_token_split_reasoning_active_rate_and_period_hint()
+-> Result<(), Box<dyn Error>> {
+    let snapshot = sample_snapshot();
+    let entries = vec![SpendRollupEntry {
+        date: "2025-12-06".to_owned(),
+        provider: ProviderId::ChatGptPlus,
+        model: label("gpt-5.4"),
+        project: label("pace"),
+        tokens: TokenCounts {
+            input: 1_400_000,
+            output: 310_000,
+            cache_read: 16_200_000,
+            cache_write: 420_000,
+            reasoning: 80_000,
+        },
+        cache_write_1h_tokens: 0,
+        reported_cost_microusd: None,
+        reported_cost_exact: None,
+        estimated_date: false,
+    }];
+    let active_spend = build_spend_snapshot(1_765_000_000, 0, 30, &entries)
+        .with_recent_tokens_per_min(Some(14_200));
+    let mut state = TuiState {
+        mode: UiMode::Spend,
+        ..TuiState::default()
+    };
+
+    let mut term = Terminal::new(TestBackend::new(108, 22))?;
+    term.draw(|frame| {
+        render_dashboard_with_spend(frame, &snapshot, Some(&active_spend), &mut state);
+    })?;
+    let wide = buffer_to_string(&term);
+    assert!(
+        wide.contains("14.2K tok/min"),
+        "missing active rate:\n{wide}"
+    );
+    assert!(
+        wide.contains("in 1.4M · out 310K · cache read 16.2M · cache write 420K · reasoning 80.0K"),
+        "missing token split with reasoning:\n{wide}"
+    );
+    assert!(wide.contains("[w] Period"), "missing period hint:\n{wide}");
+
+    // Narrow 40-col terminal splits token categories cleanly without dropping reasoning or active rate.
+    let mut narrow = Terminal::new(TestBackend::new(40, 22))?;
+    narrow.draw(|frame| {
+        render_dashboard_with_spend(frame, &snapshot, Some(&active_spend), &mut state);
+    })?;
+    let narrow_text = buffer_to_string(&narrow);
+    for needle in [
+        "14.2K tok/min",
+        "in 1.4M",
+        "out 310K",
+        "cache read 16.2M",
+        "reasoning 80.0K",
+    ] {
+        assert!(
+            narrow_text.contains(needle),
+            "narrow missing {needle}:\n{narrow_text}"
+        );
+    }
+
+    // Idle spend with zero reasoning omits both `tok/min` and `reasoning`.
+    let idle_entries = vec![SpendRollupEntry {
+        date: "2025-12-06".to_owned(),
+        provider: ProviderId::ClaudePro,
+        model: label("claude-sonnet-4-6"),
+        project: label("pace"),
+        tokens: TokenCounts {
+            input: 500_000,
+            output: 100_000,
+            cache_read: 2_000_000,
+            cache_write: 50_000,
+            reasoning: 0,
+        },
+        cache_write_1h_tokens: 0,
+        reported_cost_microusd: None,
+        reported_cost_exact: None,
+        estimated_date: false,
+    }];
+    let idle_spend = build_spend_snapshot(1_765_000_000, 0, 7, &idle_entries);
+    term.draw(|frame| {
+        render_dashboard_with_spend(frame, &snapshot, Some(&idle_spend), &mut state);
+    })?;
+    let idle_text = buffer_to_string(&term);
+    assert!(
+        !idle_text.contains("tok/min"),
+        "idle must hide rate:\n{idle_text}"
+    );
+    assert!(
+        !idle_text.contains("reasoning"),
+        "zero reasoning must be omitted:\n{idle_text}"
+    );
+    assert!(
+        idle_text.contains("in 500K · out 100K · cache read 2.0M · cache write 50.0K"),
+        "missing idle token split:\n{idle_text}"
     );
     Ok(())
 }

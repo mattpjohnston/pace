@@ -797,6 +797,9 @@ proptest! {
         input_k in prop::collection::vec(0_u64..50_000, 24),
         output_k in prop::collection::vec(0_u64..10_000, 24),
         cache_k in prop::collection::vec(0_u64..200_000, 24),
+        cache_write_k in prop::collection::vec(0_u64..20_000, 24),
+        reasoning_k in prop::collection::vec(0_u64..15_000, 24),
+        recent_tokens in 0_u64..500_000,
     ) {
         let now_secs = 1_776_600_000_u64;
         let today_ymd = unix_secs_to_ymd(now_secs, 0);
@@ -822,8 +825,8 @@ proptest! {
                 input: input_k[i] * 100,
                 output: output_k[i] * 100,
                 cache_read: cache_k[i] * 100,
-                cache_write: 0,
-                reasoning: 0,
+                cache_write: cache_write_k[i] * 100,
+                reasoning: reasoning_k[i] * 100,
             };
             if ago < 30 {
                 expected_30d_tokens = expected_30d_tokens.saturating_add(tokens.total());
@@ -847,8 +850,11 @@ proptest! {
             });
         }
 
-        let snap = build_spend_snapshot(now_secs, 0, 30, &entries);
+        let rate = pace_core::tokens_per_min_over_recent_window(recent_tokens);
+        let snap = build_spend_snapshot(now_secs, 0, 30, &entries).with_recent_tokens_per_min(rate);
         prop_assert_eq!(snap.daily.len(), 30);
+        prop_assert_eq!(snap.recent_tokens_per_min, rate);
+        prop_assert_ne!(snap.recent_tokens_per_min, Some(0));
         prop_assert_eq!(snap.today.total_tokens, expected_today_tokens);
         prop_assert_eq!(snap.last_7d.total_tokens, expected_7d_tokens);
         prop_assert_eq!(snap.period.total_tokens, expected_30d_tokens);
@@ -857,8 +863,13 @@ proptest! {
         prop_assert!(snap.today.cost_usd <= snap.last_7d.cost_usd + 1e-6);
         prop_assert!(snap.last_7d.cost_usd <= snap.period.cost_usd + 1e-6);
 
-        let sum_daily_tokens: u64 = snap.daily.iter().map(|d| d.total_tokens).sum();
-        prop_assert_eq!(sum_daily_tokens, snap.period.total_tokens);
+        let mut daily_tokens_sum = TokenCounts::default();
+        for d in &snap.daily {
+            prop_assert_eq!(d.tokens.total(), d.total_tokens);
+            daily_tokens_sum = daily_tokens_sum.saturating_add(d.tokens);
+        }
+        prop_assert_eq!(daily_tokens_sum, snap.period.tokens);
+        prop_assert_eq!(daily_tokens_sum.total(), snap.period.total_tokens);
 
         let sum_provider_tokens: u64 = snap.by_provider.iter().map(|p| p.tokens.total()).sum();
         prop_assert_eq!(sum_provider_tokens, snap.period.total_tokens);

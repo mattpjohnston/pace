@@ -1278,3 +1278,92 @@ fn cli_copilot_status_doctor_inspect_and_spend_work_end_to_end() -> Result<(), B
     );
     Ok(())
 }
+
+#[test]
+fn cli_usage_alias_matches_spend_and_renders_token_split_and_active_rate()
+-> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::TempDir::new()?;
+    let home = tmp.path();
+    let claude_dir = home.join(".claude/projects/-home-matt-repos-pace");
+    std::fs::create_dir_all(&claude_dir)?;
+    // Event 2m before now (1765026000 = 2025-12-06T13:00:00Z -> 12:58:00Z).
+    std::fs::write(
+        claude_dir.join("session.jsonl"),
+        concat!(
+            r#"{"timestamp":"2025-12-06T12:58:00Z","cwd":"/home/matt/repos/pace","message":{"id":"msg_recent","model":"claude-sonnet-4-6","usage":{"input_tokens":500000,"output_tokens":100000,"cache_read_input_tokens":2000000,"cache_creation_input_tokens":400000}}}"#,
+            "\n"
+        ),
+    )?;
+    let codex_dir = home.join(".codex/sessions/2025/12/06");
+    std::fs::create_dir_all(&codex_dir)?;
+    std::fs::write(
+        codex_dir.join("rollout-recent.jsonl"),
+        concat!(
+            r#"{"type":"session_meta","timestamp":"2025-12-06T12:57:00Z","payload":{"id":"codex-cli-1","cwd":"/home/matt/repos/pace"}}"#,
+            "\n",
+            r#"{"type":"turn_context","timestamp":"2025-12-06T12:57:05Z","payload":{"model":"gpt-5.4"}}"#,
+            "\n",
+            r#"{"type":"event_msg","timestamp":"2025-12-06T12:59:00Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":200000,"cached_input_tokens":100000,"output_tokens":80000,"reasoning_output_tokens":30000}}}}"#,
+            "\n"
+        ),
+    )?;
+
+    let home_str = home.to_string_lossy().into_owned();
+    let spend_json = run_pace(&[
+        "spend",
+        "--days",
+        "7",
+        "--json",
+        "--fixture-dir",
+        &home_str,
+        "--now",
+        "1765026000",
+    ])?;
+    let usage_json = run_pace(&[
+        "usage",
+        "--days",
+        "7",
+        "--json",
+        "--fixture-dir",
+        &home_str,
+        "--now",
+        "1765026000",
+    ])?;
+    assert_eq!(spend_json, usage_json);
+    let parsed: pace_core::SpendSnapshot = serde_json::from_str(&usage_json)?;
+    // 3_000_000 (Claude) + 280_000 (Codex) = 3_280_000 / 5 = 656_000 tok/min.
+    assert_eq!(parsed.recent_tokens_per_min, Some(656_000));
+    let today_bucket = parsed.daily.last().ok_or("missing today bucket")?;
+    assert_eq!(today_bucket.tokens, parsed.today.tokens);
+    assert_eq!(today_bucket.tokens.total(), today_bucket.total_tokens);
+
+    let usage_text = run_pace(&[
+        "usage",
+        "--days",
+        "7",
+        "--fixture-dir",
+        &home_str,
+        "--now",
+        "1765026000",
+    ])?;
+    assert!(usage_text.contains("656K tok/min"), "{usage_text}");
+    assert!(
+        usage_text.contains(
+            "tokens in 600K · out 150K · cache read 2.1M · cache write 400K · reasoning 30.0K"
+        ),
+        "{usage_text}"
+    );
+
+    // 10m later -> idle -> tok/min omitted.
+    let idle_text = run_pace(&[
+        "usage",
+        "--days",
+        "7",
+        "--fixture-dir",
+        &home_str,
+        "--now",
+        "1765026600",
+    ])?;
+    assert!(!idle_text.contains("tok/min"), "{idle_text}");
+    Ok(())
+}

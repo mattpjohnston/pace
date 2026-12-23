@@ -1142,8 +1142,13 @@ html[data-theme="windows"] .pace-seg-btn[aria-pressed="true"] {
   margin-bottom: 14px;
 }
 
+.pace-spend-kpi-grid[data-cols="3"] {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
 @media (max-width: 560px) {
-  .pace-spend-kpi-grid {
+  .pace-spend-kpi-grid,
+  .pace-spend-kpi-grid[data-cols="3"] {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }

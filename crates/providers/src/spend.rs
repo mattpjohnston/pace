@@ -5,9 +5,10 @@ use crate::fs_adapter::{
 };
 use pace_core::{
     Clock, CommandError, CommandRunner, ExactMicroDecimal, ExactMicroDelta, FileSystem, FsError,
-    NonEmptyLabel, ProviderId, SpendRollupEntry, SpendSnapshot, TokenCounts, UNATTRIBUTED_PROJECT,
-    VirtualClock, build_spend_snapshot_with_coverage, days_since_epoch_to_ymd,
-    lookup_model_pricing, unix_secs_to_ymd, ymd_to_days_since_epoch,
+    NonEmptyLabel, ProviderId, RECENT_RATE_WINDOW_SECS, SpendRollupEntry, SpendSnapshot,
+    TokenCounts, UNATTRIBUTED_PROJECT, VirtualClock, build_spend_snapshot_with_coverage,
+    days_since_epoch_to_ymd, lookup_model_pricing, tokens_per_min_over_recent_window,
+    unix_secs_to_ymd, ymd_to_days_since_epoch,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -30,6 +31,54 @@ const COPILOT_WORKSPACE_MAX_BYTES: usize = 64 * 1024;
 const COPILOT_OTEL_MAX_DEPTH: usize = 4;
 const COPILOT_OTEL_MAX_FILES: usize = 256;
 const SECS_PER_DAY: u64 = 86_400;
+
+const fn is_in_recent_window(ts_unix_secs: u64, now_secs: u64) -> bool {
+    ts_unix_secs <= now_secs && now_secs.saturating_sub(ts_unix_secs) <= RECENT_RATE_WINDOW_SECS
+}
+
+fn recent_tokens_from_agy_and_grok(
+    agy_events: &[CachedAntigravityEvent],
+    grok_project: &str,
+    grok_events: &[CachedGrokEvent],
+    now_secs: u64,
+) -> u64 {
+    let mut total = agy_events
+        .iter()
+        .filter(|ev| is_in_recent_window(ev.ts_unix_secs, now_secs))
+        .fold(0_u64, |acc, ev| acc.saturating_add(ev.tokens.total()));
+    if grok_events
+        .iter()
+        .any(|ev| is_in_recent_window(ev.ts_unix_secs, now_secs))
+    {
+        let reconciled = replay_grok_events_with_bucketer(grok_project, grok_events, |ts| {
+            if ts > now_secs {
+                "2_future".to_owned()
+            } else if is_in_recent_window(ts, now_secs) {
+                "1_recent".to_owned()
+            } else {
+                "0_older".to_owned()
+            }
+        });
+        for entry in reconciled {
+            if entry.date == "1_recent" {
+                total = total.saturating_add(entry.tokens.total());
+            }
+        }
+    }
+    total
+}
+
+fn recent_tokens_from_cached_file(cached: &CachedFileRollup, now_secs: u64) -> u64 {
+    recent_tokens_from_agy_and_grok(
+        &cached.agy_events,
+        cached
+            .grok_project
+            .as_deref()
+            .unwrap_or(UNATTRIBUTED_PROJECT),
+        &cached.grok_events,
+        now_secs,
+    )
+}
 
 #[derive(Clone)]
 enum DateMapper {
@@ -791,6 +840,7 @@ fn scan_cached_files<F>(
     fs: &dyn FileSystem,
     pruned_root: &str,
     zone_key: &str,
+    now_secs: u64,
     max_retention_cutoff: u64,
     candidates: Vec<CandidateFile>,
     dates: &DateMapper,
@@ -799,6 +849,7 @@ fn scan_cached_files<F>(
     seen_keys: &mut HashSet<String>,
     force: bool,
     partial: &mut bool,
+    recent_tokens: &mut u64,
     parse: F,
 ) -> Vec<SpendRollupEntry>
 where
@@ -816,6 +867,8 @@ where
             && cached.aux_size_bytes == file.aux_size_bytes
         {
             all.extend(cached.entries.iter().cloned());
+            *recent_tokens =
+                recent_tokens.saturating_add(recent_tokens_from_cached_file(cached, now_secs));
             continue;
         }
         // Only persist parsed entries on Ok + cacheable so transient read errors (including
@@ -830,6 +883,15 @@ where
             }
         };
         all.extend(parsed.entries.iter().cloned());
+        *recent_tokens = recent_tokens.saturating_add(recent_tokens_from_agy_and_grok(
+            &parsed.agy_events,
+            parsed
+                .grok_project
+                .as_deref()
+                .unwrap_or(UNATTRIBUTED_PROJECT),
+            &parsed.grok_events,
+            now_secs,
+        ));
         *partial |= parsed.partial;
         if parsed.cacheable {
             updates.files_put.insert(
@@ -866,6 +928,8 @@ where
         if mtime_secs < max_retention_cutoff || !is_missing_on_disk(fs, path) {
             continue;
         }
+        *recent_tokens =
+            recent_tokens.saturating_add(recent_tokens_from_cached_file(cached, now_secs));
         if cached.zone_key != zone_key {
             if !cached.agy_events.is_empty() {
                 all.extend(replay_antigravity_events(dates, &cached.agy_events));
@@ -1184,6 +1248,7 @@ fn scan_claude_files(
     fs: &dyn FileSystem,
     home: &str,
     zone_key: &str,
+    now_secs: u64,
     max_retention_cutoff: u64,
     candidates: Vec<CandidateFile>,
     dates: &DateMapper,
@@ -1192,6 +1257,7 @@ fn scan_claude_files(
     seen_claude_keys: &mut HashSet<String>,
     force: bool,
     partial: &mut bool,
+    recent_tokens: &mut u64,
 ) -> Vec<SpendRollupEntry> {
     let mut global_deduped: HashMap<String, ClaudeMessageRollup> = HashMap::new();
     let mut anonymous: Vec<ClaudeMessageRollup> = Vec::new();
@@ -1265,6 +1331,12 @@ fn scan_claude_files(
     for rec in anonymous.into_iter().chain(global_deduped.into_values()) {
         if rec.model.trim().is_empty() || rec.tokens.is_empty() {
             continue;
+        }
+        if rec
+            .ts_unix_secs
+            .is_some_and(|ts| is_in_recent_window(ts, now_secs))
+        {
+            *recent_tokens = recent_tokens.saturating_add(rec.tokens.total());
         }
         let clamped_1h = rec.cache_write_1h_tokens.min(rec.tokens.cache_write);
         bag.add(
@@ -1559,6 +1631,7 @@ struct CodexReplayState {
     high_water: CodexUsageBlock,
     bag: RollupBag,
     emitted: Vec<(RollupKey, u64, u64)>,
+    recent_tokens: u64,
 }
 
 type CodexContextStamp = Option<(String, i128)>;
@@ -1585,6 +1658,7 @@ struct CollectedCodexFile {
 
 fn ingest_codex_token_event(
     dates: &DateMapper,
+    now_secs: Option<u64>,
     fork_cutoff_nanos: Option<i128>,
     sample: &CodexTokenSample,
     model: &str,
@@ -1610,6 +1684,9 @@ fn ingest_codex_token_event(
     );
     if tokens.is_empty() {
         return;
+    }
+    if now_secs.is_some_and(|now| is_in_recent_window(sample.ts, now)) {
+        state.recent_tokens = state.recent_tokens.saturating_add(tokens.total());
     }
     let date = dates.to_ymd(sample.ts);
     let key = (
@@ -1880,9 +1957,10 @@ fn resolve_codex_ctx(
 
 fn replay_codex_timeline(
     dates: &DateMapper,
+    now_secs: Option<u64>,
     fork_cutoff_nanos: Option<i128>,
     mut items: Vec<CodexTimelineItem>,
-) -> Vec<SpendRollupEntry> {
+) -> (Vec<SpendRollupEntry>, u64) {
     items.sort_by_key(|e| {
         let u = e.sample.as_ref().map(|s| s.usage);
         (
@@ -1919,6 +1997,7 @@ fn replay_codex_timeline(
             let eff_project = resolve_codex_ctx(&item.project, &running_project, item.ev_nanos);
             ingest_codex_token_event(
                 dates,
+                now_secs,
                 fork_cutoff_nanos,
                 sample,
                 &eff_model,
@@ -1927,23 +2006,39 @@ fn replay_codex_timeline(
             );
         }
     }
-    state.bag.into_entries(ProviderId::ChatGptPlus)
+    (
+        state.bag.into_entries(ProviderId::ChatGptPlus),
+        state.recent_tokens,
+    )
 }
 
 fn select_best_codex_group(
     fs: &dyn FileSystem,
     dates: &DateMapper,
+    now_secs: u64,
     group: Vec<CodexScannedFile>,
     partial: &mut bool,
-) -> Vec<SpendRollupEntry> {
+) -> (Vec<SpendRollupEntry>, u64) {
     if group.len() <= 1 {
-        return group.into_iter().next().map_or_else(Vec::new, |item| {
-            if !item.zone_matches && !item.codex_items.is_empty() {
-                replay_codex_timeline(dates, item.fork_cutoff_nanos, item.codex_items)
-            } else {
-                item.entries
-            }
-        });
+        return group.into_iter().next().map_or_else(
+            || (Vec::new(), 0),
+            |item| {
+                let has_recent = item.codex_items.iter().any(|ev| {
+                    ev.sample
+                        .is_some_and(|s| is_in_recent_window(s.ts, now_secs))
+                });
+                if (!item.zone_matches || has_recent) && !item.codex_items.is_empty() {
+                    replay_codex_timeline(
+                        dates,
+                        Some(now_secs),
+                        item.fork_cutoff_nanos,
+                        item.codex_items,
+                    )
+                } else {
+                    (item.entries, 0)
+                }
+            },
+        );
     }
     let mut group_cutoff = group.iter().filter_map(|item| item.fork_cutoff_nanos).min();
     let mut items = Vec::new();
@@ -1978,12 +2073,15 @@ fn select_best_codex_group(
         items.extend(data.items);
     }
     if !any_timeline {
-        return group
-            .into_iter()
-            .max_by(|a, b| codex_item_rank(a).cmp(&codex_item_rank(b)))
-            .map_or_else(Vec::new, |best| best.entries);
+        return (
+            group
+                .into_iter()
+                .max_by(|a, b| codex_item_rank(a).cmp(&codex_item_rank(b)))
+                .map_or_else(Vec::new, |best| best.entries),
+            0,
+        );
     }
-    replay_codex_timeline(dates, group_cutoff, items)
+    replay_codex_timeline(dates, Some(now_secs), group_cutoff, items)
 }
 
 #[allow(
@@ -2255,6 +2353,7 @@ fn scan_codex_files(
     fs: &dyn FileSystem,
     home: &str,
     zone_key: &str,
+    now_secs: u64,
     candidates: Vec<CandidateFile>,
     cutoff_secs: u64,
     max_retention_cutoff: u64,
@@ -2265,6 +2364,7 @@ fn scan_codex_files(
     seen_codex_sid_keys: &mut HashSet<String>,
     force: bool,
     partial: &mut bool,
+    recent_tokens: &mut u64,
 ) -> Vec<SpendRollupEntry> {
     let (recent, older): (Vec<_>, Vec<_>) = candidates
         .into_iter()
@@ -2356,13 +2456,19 @@ fn scan_codex_files(
     }
     let mut out = Vec::new();
     for group in by_session.into_values() {
-        out.extend(select_best_codex_group(fs, dates, group, partial));
+        let (entries, recent) = select_best_codex_group(fs, dates, now_secs, group, partial);
+        *recent_tokens = recent_tokens.saturating_add(recent);
+        out.extend(entries);
     }
     for group in by_basename.into_values() {
-        out.extend(select_best_codex_group(fs, dates, group, partial));
+        let (entries, recent) = select_best_codex_group(fs, dates, now_secs, group, partial);
+        *recent_tokens = recent_tokens.saturating_add(recent);
+        out.extend(entries);
     }
     for item in unnamed {
-        out.extend(select_best_codex_group(fs, dates, vec![item], partial));
+        let (entries, recent) = select_best_codex_group(fs, dates, now_secs, vec![item], partial);
+        *recent_tokens = recent_tokens.saturating_add(recent);
+        out.extend(entries);
     }
     out
 }
@@ -2412,7 +2518,8 @@ fn parse_codex_file(
     dates: &DateMapper,
 ) -> Result<ParsedCodexFile, FsError> {
     let data = collect_codex_file_data(fs, file_path, !is_archived_codex_path(file_path), 0)?;
-    let entries = replay_codex_timeline(dates, data.fork_cutoff_nanos, data.items.clone());
+    let (entries, _) =
+        replay_codex_timeline(dates, None, data.fork_cutoff_nanos, data.items.clone());
     Ok(ParsedCodexFile {
         session_id: data.session_id,
         has_session_meta: data.has_session_meta,
@@ -3989,6 +4096,14 @@ fn replay_grok_events(
     project: &str,
     events: &[CachedGrokEvent],
 ) -> Vec<SpendRollupEntry> {
+    replay_grok_events_with_bucketer(project, events, |ts| dates.to_ymd(ts))
+}
+
+fn replay_grok_events_with_bucketer(
+    project: &str,
+    events: &[CachedGrokEvent],
+    bucket_for_ts: impl Fn(u64) -> String,
+) -> Vec<SpendRollupEntry> {
     let mut keyed_prompts: BTreeMap<(String, String), (u64, String, TokenCounts, u64)> =
         BTreeMap::new();
     let mut anonymous_turns: Vec<GrokMergedTurn> = Vec::new();
@@ -3997,7 +4112,7 @@ fn replay_grok_events(
     let mut event_seq = 0_u64;
 
     for ev in events {
-        let date = dates.to_ymd(ev.ts_unix_secs);
+        let date = bucket_for_ts(ev.ts_unix_secs);
         if ev.is_usage_update {
             for (model, cur) in &ev.model_usage {
                 cumulative.record(event_seq, &date, model.clone(), *cur);
@@ -5119,6 +5234,7 @@ struct CopilotScanCtx<'a> {
     fs: &'a dyn FileSystem,
     home: &'a str,
     zone_key: &'a str,
+    now_secs: u64,
     cutoff_secs: u64,
     max_retention_cutoff: u64,
     dates: &'a DateMapper,
@@ -5174,9 +5290,11 @@ impl CopilotSessionCoverage {
     fn record_events(
         &mut self,
         dates: &DateMapper,
+        now_secs: u64,
         default_project: &str,
         events: &[CachedCopilotEvent],
         bag: &mut RollupBag,
+        recent_tokens: &mut u64,
     ) {
         for ev in events {
             let proj = ev.project.as_deref().unwrap_or(default_project);
@@ -5197,6 +5315,9 @@ impl CopilotSessionCoverage {
                     tokens: ev.tokens,
                 });
                 continue;
+            }
+            if is_in_recent_window(ev.ts_unix_secs, now_secs) {
+                *recent_tokens = recent_tokens.saturating_add(ev.tokens.total());
             }
             let date = dates.to_ymd(ev.ts_unix_secs);
             bag.add(
@@ -5223,6 +5344,7 @@ fn scan_copilot_session_state(
     updates: &mut LedgerUpdates,
     seen_keys: &mut HashSet<String>,
     partial: &mut bool,
+    recent_tokens: &mut u64,
 ) -> (Vec<SpendRollupEntry>, CopilotSessionCoverage) {
     let mut bag = RollupBag::default();
     let mut coverage = CopilotSessionCoverage::default();
@@ -5243,7 +5365,14 @@ fn scan_copilot_session_state(
                 .copilot_project
                 .as_deref()
                 .unwrap_or(UNATTRIBUTED_PROJECT);
-            coverage.record_events(ctx.dates, proj, &cached.copilot_events, &mut bag);
+            coverage.record_events(
+                ctx.dates,
+                ctx.now_secs,
+                proj,
+                &cached.copilot_events,
+                &mut bag,
+                recent_tokens,
+            );
             continue;
         }
         let parsed = match parse_copilot_session_file(ctx.fs, &file.path, ctx.dates) {
@@ -5259,7 +5388,14 @@ fn scan_copilot_session_state(
             .copilot_project
             .as_deref()
             .unwrap_or(UNATTRIBUTED_PROJECT);
-        coverage.record_events(ctx.dates, proj, &parsed.copilot_events, &mut bag);
+        coverage.record_events(
+            ctx.dates,
+            ctx.now_secs,
+            proj,
+            &parsed.copilot_events,
+            &mut bag,
+            recent_tokens,
+        );
         *partial |= parsed.partial;
         if parsed.cacheable {
             updates.files_put.insert(
@@ -5282,7 +5418,14 @@ fn scan_copilot_session_state(
             .copilot_project
             .as_deref()
             .unwrap_or(UNATTRIBUTED_PROJECT);
-        coverage.record_events(ctx.dates, proj, &cached.copilot_events, &mut bag);
+        coverage.record_events(
+            ctx.dates,
+            ctx.now_secs,
+            proj,
+            &cached.copilot_events,
+            &mut bag,
+            recent_tokens,
+        );
     }
     coverage.shutdown_residuals.sort_by(|a, b| {
         a.shutdown_ts_unix_secs
@@ -5327,13 +5470,12 @@ fn deduct_otel_from_shutdown_residuals(
     }
 }
 
-fn scan_copilot_otel(
+fn collect_deduped_copilot_otel_events(
     ctx: &CopilotScanCtx<'_>,
     updates: &mut LedgerUpdates,
     seen_keys: &mut HashSet<String>,
-    mut coverage: CopilotSessionCoverage,
     partial: &mut bool,
-) -> Vec<SpendRollupEntry> {
+) -> Vec<CachedCopilotEvent> {
     let otel_root = join_path(ctx.home, &[".copilot", "otel"]);
     let otel_files = collect_copilot_otel_files(ctx.fs, ctx.home, ctx.cutoff_secs, partial);
     let mut keyed: BTreeMap<String, CachedCopilotEvent> = BTreeMap::new();
@@ -5391,6 +5533,18 @@ fn scan_copilot_otel(
             .then_with(|| a.span_id.cmp(&b.span_id))
             .then_with(|| a.model.cmp(&b.model))
     });
+    all_events
+}
+
+fn scan_copilot_otel(
+    ctx: &CopilotScanCtx<'_>,
+    updates: &mut LedgerUpdates,
+    seen_keys: &mut HashSet<String>,
+    mut coverage: CopilotSessionCoverage,
+    partial: &mut bool,
+    recent_tokens: &mut u64,
+) -> Vec<SpendRollupEntry> {
+    let all_events = collect_deduped_copilot_otel_events(ctx, updates, seen_keys, partial);
 
     let mut bag = RollupBag::default();
     for ev in all_events {
@@ -5409,6 +5563,9 @@ fn scan_copilot_otel(
         };
         if tokens.is_empty() {
             continue;
+        }
+        if is_in_recent_window(ev.ts_unix_secs, ctx.now_secs) {
+            *recent_tokens = recent_tokens.saturating_add(tokens.total());
         }
         let project = ev
             .project
@@ -5436,6 +5593,9 @@ fn scan_copilot_otel(
         if res.tokens.is_empty() {
             continue;
         }
+        if is_in_recent_window(res.shutdown_ts_unix_secs, ctx.now_secs) {
+            *recent_tokens = recent_tokens.saturating_add(res.tokens.total());
+        }
         let date = ctx.dates.to_ymd(res.shutdown_ts_unix_secs);
         bag.add(date, res.model, res.project, res.tokens, 0, None);
     }
@@ -5447,10 +5607,17 @@ fn scan_copilot_spend_logs(
     updates: &mut LedgerUpdates,
     seen_keys: &mut HashSet<String>,
     partial: &mut bool,
+    recent_tokens: &mut u64,
 ) -> Vec<SpendRollupEntry> {
-    let (mut entries, coverage) = scan_copilot_session_state(ctx, updates, seen_keys, partial);
+    let (mut entries, coverage) =
+        scan_copilot_session_state(ctx, updates, seen_keys, partial, recent_tokens);
     entries.extend(scan_copilot_otel(
-        ctx, updates, seen_keys, coverage, partial,
+        ctx,
+        updates,
+        seen_keys,
+        coverage,
+        partial,
+        recent_tokens,
     ));
     entries
 }
@@ -7364,14 +7531,71 @@ fn collect_invalidated_ledger_keys(
     }
 }
 
+fn scan_agy_and_grok(
+    ctx: &CopilotScanCtx<'_>,
+    updates: &mut LedgerUpdates,
+    seen_keys: &mut HashSet<String>,
+    partial_providers: &mut BTreeSet<ProviderId>,
+    recent_tokens: &mut u64,
+) -> Vec<SpendRollupEntry> {
+    let mut entries = Vec::new();
+    let mut agy_partial = false;
+    let agy_files = collect_antigravity_files(ctx.fs, ctx.home, ctx.cutoff_secs, &mut agy_partial);
+    let agy_root = join_path(ctx.home, &[".gemini"]);
+    entries.extend(scan_cached_files(
+        ctx.fs,
+        &agy_root,
+        ctx.zone_key,
+        ctx.now_secs,
+        ctx.max_retention_cutoff,
+        agy_files,
+        ctx.dates,
+        ctx.cache,
+        updates,
+        seen_keys,
+        ctx.force,
+        &mut agy_partial,
+        recent_tokens,
+        |p| parse_antigravity_file(ctx.fs, p, ctx.dates),
+    ));
+    if agy_partial {
+        partial_providers.insert(ProviderId::GoogleUltra);
+    }
+
+    let mut grok_partial = false;
+    let grok_files = collect_grok_files(ctx.fs, ctx.home, ctx.cutoff_secs, &mut grok_partial);
+    let grok_root = join_path(ctx.home, &[".grok"]);
+    entries.extend(scan_cached_files(
+        ctx.fs,
+        &grok_root,
+        ctx.zone_key,
+        ctx.now_secs,
+        ctx.max_retention_cutoff,
+        grok_files,
+        ctx.dates,
+        ctx.cache,
+        updates,
+        seen_keys,
+        ctx.force,
+        &mut grok_partial,
+        recent_tokens,
+        |p| parse_grok_file(ctx.fs, p, ctx.dates),
+    ));
+    if grok_partial {
+        partial_providers.insert(ProviderId::GrokUltra);
+    }
+    entries
+}
+
 #[allow(
     clippy::too_many_arguments,
-    reason = "file-log scan helper aggregates the 4 local file-based providers"
+    reason = "file-log scan helper aggregates the local file-based providers"
 )]
 fn scan_home_spend_logs(
     fs: &dyn FileSystem,
     home: &str,
     zone_key: &str,
+    now_secs: u64,
     cutoff_secs: u64,
     max_retention_cutoff: u64,
     dates: &DateMapper,
@@ -7382,6 +7606,7 @@ fn scan_home_spend_logs(
     seen_codex_sid_keys: &mut HashSet<String>,
     force: bool,
     partial_providers: &mut BTreeSet<ProviderId>,
+    recent_tokens: &mut u64,
 ) -> Vec<SpendRollupEntry> {
     let mut entries = Vec::new();
     let mut claude_partial = false;
@@ -7390,6 +7615,7 @@ fn scan_home_spend_logs(
         fs,
         home,
         zone_key,
+        now_secs,
         max_retention_cutoff,
         claude_files,
         dates,
@@ -7398,6 +7624,7 @@ fn scan_home_spend_logs(
         seen_claude_keys,
         force,
         &mut claude_partial,
+        recent_tokens,
     ));
     if claude_partial {
         partial_providers.insert(ProviderId::ClaudePro);
@@ -7409,6 +7636,7 @@ fn scan_home_spend_logs(
         fs,
         home,
         zone_key,
+        now_secs,
         codex_files,
         cutoff_secs,
         max_retention_cutoff,
@@ -7419,69 +7647,38 @@ fn scan_home_spend_logs(
         seen_codex_sid_keys,
         force,
         &mut codex_partial,
+        recent_tokens,
     ));
     if codex_partial {
         partial_providers.insert(ProviderId::ChatGptPlus);
     }
 
-    let mut agy_partial = false;
-    let agy_files = collect_antigravity_files(fs, home, cutoff_secs, &mut agy_partial);
-    let agy_root = join_path(home, &[".gemini"]);
-    entries.extend(scan_cached_files(
-        fs,
-        &agy_root,
-        zone_key,
-        max_retention_cutoff,
-        agy_files,
-        dates,
-        cache,
-        updates,
-        seen_keys,
-        force,
-        &mut agy_partial,
-        |p| parse_antigravity_file(fs, p, dates),
-    ));
-    if agy_partial {
-        partial_providers.insert(ProviderId::GoogleUltra);
-    }
-
-    let mut grok_partial = false;
-    let grok_files = collect_grok_files(fs, home, cutoff_secs, &mut grok_partial);
-    let grok_root = join_path(home, &[".grok"]);
-    entries.extend(scan_cached_files(
-        fs,
-        &grok_root,
-        zone_key,
-        max_retention_cutoff,
-        grok_files,
-        dates,
-        cache,
-        updates,
-        seen_keys,
-        force,
-        &mut grok_partial,
-        |p| parse_grok_file(fs, p, dates),
-    ));
-    if grok_partial {
-        partial_providers.insert(ProviderId::GrokUltra);
-    }
-
-    let mut copilot_partial = false;
-    let copilot_ctx = CopilotScanCtx {
+    let ctx = CopilotScanCtx {
         fs,
         home,
         zone_key,
+        now_secs,
         cutoff_secs,
         max_retention_cutoff,
         dates,
         cache,
         force,
     };
+    entries.extend(scan_agy_and_grok(
+        &ctx,
+        updates,
+        seen_keys,
+        partial_providers,
+        recent_tokens,
+    ));
+
+    let mut copilot_partial = false;
     entries.extend(scan_copilot_spend_logs(
-        &copilot_ctx,
+        &ctx,
         updates,
         seen_keys,
         &mut copilot_partial,
+        recent_tokens,
     ));
     if copilot_partial {
         partial_providers.insert(ProviderId::GitHubCopilot);
@@ -7533,11 +7730,13 @@ fn probe_spend_inner(
     let mut seen_keys: HashSet<String> = HashSet::new();
     let mut seen_codex_sid_keys: HashSet<String> = HashSet::new();
     let mut partial_providers: BTreeSet<ProviderId> = BTreeSet::new();
+    let mut recent_tokens = 0_u64;
     let mut entries = fs.home_dir().map_or_else(Vec::new, |home| {
         scan_home_spend_logs(
             fs,
             home,
             &zone_key,
+            now_secs,
             cutoff_secs,
             max_retention_cutoff,
             dates,
@@ -7548,6 +7747,7 @@ fn probe_spend_inner(
             &mut seen_codex_sid_keys,
             force,
             &mut partial_providers,
+            &mut recent_tokens,
         )
     });
 
@@ -7595,6 +7795,7 @@ fn probe_spend_inner(
         &entries,
         &partial_vec,
     )
+    .with_recent_tokens_per_min(tokens_per_min_over_recent_window(recent_tokens))
 }
 
 /// Probes the local workstation's 6 providers using DST-accurate system local time and incremental cache.
@@ -16202,6 +16403,210 @@ mod tests {
         assert_eq!(snap.period.total_tokens, 19_700);
         assert_eq!(snap.period.tokens.cache_write, 2_000);
         assert_eq!(snap.period.tokens.reasoning, 500);
+        Ok(())
+    }
+
+    #[test]
+    fn copilot_recent_tokens_per_min_reconciles_sessions_and_otel_across_cache_and_idle()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_798_048_800_u64; // 2026-12-23T18:00:00Z
+        let clock = VirtualClock::new(now);
+        let tmp = TempDir::new()?;
+        let cache_dir = tmp.path().join(".cache");
+
+        // assistant.usage at 17:58Z (10,000) + shutdown residual at 17:59Z (15,000 total -> 5,000 residual)
+        // + older run at 17:45Z (20,000, outside 5m window).
+        let sess = tmp.path().join(".copilot/session-state/sess-rate");
+        fs::create_dir_all(&sess)?;
+        fs::write(
+            sess.join("events.jsonl"),
+            concat!(
+                r#"{"type":"session.start","timestamp":"2026-12-23T17:44:00Z","data":{"sessionId":"sess-rate","startTime":"2026-12-23T17:44:00Z","selectedModel":"gpt-5"}}"#,
+                "\n",
+                r#"{"type":"assistant.usage","timestamp":"2026-12-23T17:45:00Z","data":{"model":"gpt-5","inputTokens":16000,"outputTokens":4000}}"#,
+                "\n",
+                r#"{"type":"session.shutdown","timestamp":"2026-12-23T17:46:00Z","data":{"sessionStartTime":1798047840000,"modelMetrics":{"gpt-5":{"usage":{"inputTokens":16000,"outputTokens":4000}}}}}"#,
+                "\n",
+                r#"{"type":"session.resume","timestamp":"2026-12-23T17:57:00Z","data":{"sessionId":"sess-rate","resumeTime":"2026-12-23T17:57:00Z","selectedModel":"gpt-5"}}"#,
+                "\n",
+                r#"{"type":"assistant.usage","timestamp":"2026-12-23T17:58:00Z","data":{"model":"gpt-5","inputTokens":8000,"outputTokens":2000}}"#,
+                "\n",
+                r#"{"type":"session.shutdown","timestamp":"2026-12-23T17:59:00Z","data":{"sessionStartTime":1798048620000,"modelMetrics":{"gpt-5":{"usage":{"inputTokens":12000,"outputTokens":3000}}}}}"#,
+                "\n"
+            ),
+        )?;
+
+        // OTel has: duplicate of 17:58Z turn (10,000 -> reconciled to 0), extra turn inside
+        // the resumed run window (3,000 -> deducted from the 5,000 shutdown residual), and
+        // an independent recent span on another session (5,000).
+        // Net trailing 5m tokens = 10,000 + 3,000 + 2,000 + 5,000 = 20,000 -> 4,000 tok/min.
+        let otel_dir = tmp.path().join(".copilot/otel");
+        fs::create_dir_all(&otel_dir)?;
+        fs::write(
+            otel_dir.join("traces.jsonl"),
+            concat!(
+                r#"{"spanId":"dup-rate","endTimeUnixNano":"1798048680000000000","attributes":{"gen_ai.conversation.id":"sess-rate","gen_ai.response.model":"gpt-5","gen_ai.usage.input_tokens":8000,"gen_ai.usage.output_tokens":2000}}"#,
+                "\n",
+                r#"{"spanId":"extra-rate","endTimeUnixNano":"1798048710000000000","attributes":{"gen_ai.conversation.id":"sess-rate","gen_ai.response.model":"gpt-5","gen_ai.usage.input_tokens":2400,"gen_ai.usage.output_tokens":600}}"#,
+                "\n",
+                r#"{"spanId":"other-rate","endTimeUnixNano":"1798048750000000000","attributes":{"gen_ai.conversation.id":"sess-other","gen_ai.response.model":"gpt-5","gen_ai.usage.input_tokens":4000,"gen_ai.usage.output_tokens":1000}}"#,
+                "\n"
+            ),
+        )?;
+
+        let fs_handle = RealFileSystem::with_home(tmp.path().to_string_lossy().into_owned());
+        let cold = probe_spend(
+            &fs_handle,
+            &NullCommandRunner,
+            &clock,
+            0,
+            7,
+            Some(&cache_dir),
+            false,
+        );
+        assert_eq!(cold.today.total_tokens, 40_000);
+        assert_eq!(cold.recent_tokens_per_min, Some(4_000));
+
+        let warm = probe_spend(
+            &fs_handle,
+            &NullCommandRunner,
+            &clock,
+            0,
+            7,
+            Some(&cache_dir),
+            false,
+        );
+        assert_eq!(warm.recent_tokens_per_min, Some(4_000));
+
+        let idle_clock = VirtualClock::new(now + 360);
+        let idle = probe_spend(
+            &fs_handle,
+            &NullCommandRunner,
+            &idle_clock,
+            0,
+            7,
+            Some(&cache_dir),
+            false,
+        );
+        assert_eq!(idle.recent_tokens_per_min, None);
+        Ok(())
+    }
+
+    fn seed_recent_rate_fixture(root: &Path, now: u64) -> Result<(), Box<dyn std::error::Error>> {
+        let claude_dir = root.join(".claude/projects/-src-pace");
+        fs::create_dir_all(&claude_dir)?;
+        fs::write(
+            claude_dir.join("sess.jsonl"),
+            concat!(
+                r#"{"timestamp":"2026-12-20T11:50:00Z","cwd":"/src/pace","message":{"id":"m_old","model":"claude-sonnet-4-6","usage":{"input_tokens":50000,"output_tokens":5000,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}"#,
+                "\n",
+                r#"{"timestamp":"2026-12-20T11:58:00Z","cwd":"/src/pace","message":{"id":"m_recent","model":"claude-sonnet-4-6","usage":{"input_tokens":6000,"output_tokens":1000,"cache_read_input_tokens":2000,"cache_creation_input_tokens":1000}}}"#,
+                "\n"
+            ),
+        )?;
+
+        let codex_dir = root.join(".codex/sessions/2026/12/20");
+        fs::create_dir_all(&codex_dir)?;
+        fs::write(
+            codex_dir.join("rollout-rate.jsonl"),
+            concat!(
+                r#"{"type":"session_meta","timestamp":"2026-12-20T11:49:00Z","payload":{"id":"codex-rate-1","cwd":"/src/pace"}}"#,
+                "\n",
+                r#"{"type":"turn_context","timestamp":"2026-12-20T11:49:05Z","payload":{"model":"gpt-5.4"}}"#,
+                "\n",
+                r#"{"type":"event_msg","timestamp":"2026-12-20T11:50:00Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":800,"cached_input_tokens":0,"output_tokens":200,"reasoning_output_tokens":0}}}}"#,
+                "\n",
+                r#"{"type":"event_msg","timestamp":"2026-12-20T11:59:00Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":4800,"cached_input_tokens":2000,"output_tokens":1200,"reasoning_output_tokens":400}}}}"#,
+                "\n"
+            ),
+        )?;
+
+        let agy_dir = root.join(".gemini/antigravity-cli/brain/conv-rate/.system_generated/logs");
+        fs::create_dir_all(&agy_dir)?;
+        fs::write(
+            agy_dir.join("transcript.jsonl"),
+            concat!(
+                r#"{"created_at":"2026-12-20T11:57:00Z","model":"gemini-4-neon","input_tokens":10000,"cache_read_tokens":4000,"output_tokens":1000}"#,
+                "\n"
+            ),
+        )?;
+
+        let grok_dir = root.join(".grok/sessions/ws/sess-rate");
+        fs::create_dir_all(&grok_dir)?;
+        fs::write(
+            grok_dir.join("summary.json"),
+            r#"{"info":{"cwd":"/src/pace"}}"#,
+        )?;
+        fs::write(
+            grok_dir.join("updates.jsonl"),
+            format!(
+                concat!(
+                    r#"{{"timestamp":{t_old},"params":{{"update":{{"sessionUpdate":"turn_completed","prompt_id":"p1","usage":{{"modelUsage":{{"grok-4.7-build":{{"inputTokens":1500,"outputTokens":500,"cachedReadTokens":0,"cacheCreationTokens":0,"reasoningTokens":0,"costUsdTicks":200000}}}}}}}}}}}}"#,
+                    "\n",
+                    r#"{{"timestamp":{t_delay},"params":{{"update":{{"sessionUpdate":"usage_update","usage":{{"modelUsage":{{"grok-4.7-build":{{"inputTokens":1500,"outputTokens":500,"cachedReadTokens":0,"cacheCreationTokens":0,"reasoningTokens":0,"costUsdTicks":200000}}}}}}}}}}}}"#,
+                    "\n",
+                    r#"{{"timestamp":{t_rec},"params":{{"update":{{"sessionUpdate":"turn_completed","prompt_id":"p2","usage":{{"modelUsage":{{"grok-4.7-build":{{"inputTokens":4000,"outputTokens":1000,"cachedReadTokens":0,"cacheCreationTokens":0,"reasoningTokens":0,"costUsdTicks":500000}}}}}}}}}}}}"#,
+                    "\n",
+                    r#"{{"timestamp":{t_rec},"params":{{"update":{{"sessionUpdate":"usage_update","usage":{{"modelUsage":{{"grok-4.7-build":{{"inputTokens":5500,"outputTokens":1500,"cachedReadTokens":0,"cacheCreationTokens":0,"reasoningTokens":0,"costUsdTicks":700000}}}}}}}}}}}}"#,
+                    "\n"
+                ),
+                t_old = now - 600,
+                t_delay = now - 120,
+                t_rec = now - 60,
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn recent_tokens_per_min_tracks_trailing_5m_across_providers_and_warm_cache()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_797_768_000_u64; // 2026-12-20T12:00:00Z
+        let tmp = TempDir::new()?;
+        let cache_root = tmp.path().join(".cache");
+        seed_recent_rate_fixture(tmp.path(), now)?;
+
+        let fs_adapter = RealFileSystem::with_home(tmp.path().to_string_lossy().into_owned());
+        let clock = VirtualClock::new(now);
+        // Cold scan: recent = 10_000 (Claude) + 5_000 (Codex) + 15_000 (Agy) + 5_000 (Grok) = 35_000 -> 7_000 tok/min
+        let cold = probe_spend(
+            &fs_adapter,
+            &NullCommandRunner,
+            &clock,
+            0,
+            7,
+            Some(&cache_root),
+            false,
+        );
+        assert_eq!(cold.recent_tokens_per_min, Some(7_000));
+        let today_bucket = cold.daily.last().ok_or("missing today bucket")?;
+        assert_eq!(today_bucket.tokens.total(), today_bucket.total_tokens);
+        assert_eq!(today_bucket.tokens, cold.today.tokens);
+        assert_eq!(today_bucket.tokens.reasoning, 400);
+        assert_eq!(today_bucket.tokens.cache_write, 1_000);
+
+        let warm = probe_spend(
+            &fs_adapter,
+            &NullCommandRunner,
+            &clock,
+            0,
+            7,
+            Some(&cache_root),
+            false,
+        );
+        assert_eq!(warm.recent_tokens_per_min, Some(7_000));
+
+        let idle_clock = VirtualClock::new(now + 360);
+        let idle = probe_spend(
+            &fs_adapter,
+            &NullCommandRunner,
+            &idle_clock,
+            0,
+            7,
+            Some(&cache_root),
+            false,
+        );
+        assert_eq!(idle.recent_tokens_per_min, None);
         Ok(())
     }
 }

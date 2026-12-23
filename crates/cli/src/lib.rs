@@ -6,7 +6,10 @@ use pace_core::{
     DashboardSnapshot, ObservedWarning, PaceStatus, ProviderState, SourceHealth, SpendSnapshot,
     provider_freshness_tag, snapshot_ref_now, summarize_snapshot_freshness,
 };
-use pace_tui::{format_duration_opt, format_tokens_compact, format_usd_compact};
+use pace_tui::{
+    format_duration_opt, format_token_split, format_tokens_compact, format_tokens_per_min,
+    format_usd_compact,
+};
 use serde::Serialize;
 
 /// Supported breakdown dimensions for `pace spend`.
@@ -984,8 +987,17 @@ pub fn render_spend(
     if let Some(ratio) = snapshot.period.cache_hit_ratio {
         kpis.push(format!("Cache hit  {}%", ratio.percent_rounded()));
     }
+    if let Some(rate) = snapshot.recent_tokens_per_min.filter(|&r| r > 0) {
+        kpis.push(format_tokens_per_min(rate));
+    }
     lines.push(format!("  {}", kpis.join("   ")));
 
+    if !snapshot.period.tokens.is_empty() {
+        lines.push(format!(
+            "  tokens {}",
+            format_token_split(snapshot.period.tokens)
+        ));
+    }
     lines.push(daily_spark_line(snapshot));
     lines.push(String::new());
     if snapshot.by_provider.is_empty() {

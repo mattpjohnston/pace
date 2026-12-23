@@ -1,6 +1,7 @@
 use crate::bullet_graph::BulletGraph;
 use crate::format::{
-    format_duration_compact, format_pace_verdict, format_tokens_compact, format_usd_compact,
+    format_duration_compact, format_pace_verdict, format_token_split, format_tokens_compact,
+    format_tokens_per_min, format_usd_compact,
 };
 use pace_core::{
     DashboardSnapshot, ObservedWarning, PaceStatus, ProviderId, ProviderSnapshot, ProviderState,
@@ -26,6 +27,50 @@ pub enum UiMode {
     Spend,
 }
 
+/// Supported lookback presets for interactive Spend views (`7d`, `30d`, `90d`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SpendPeriod {
+    /// Last 7 calendar days.
+    Days7,
+    /// Last 30 calendar days (default).
+    #[default]
+    Days30,
+    /// Last 90 calendar days.
+    Days90,
+}
+
+impl SpendPeriod {
+    /// Returns the lookback duration in days (`7`, `30`, or `90`).
+    #[must_use]
+    pub const fn days(self) -> u16 {
+        match self {
+            Self::Days7 => 7,
+            Self::Days30 => 30,
+            Self::Days90 => 90,
+        }
+    }
+
+    /// Advances to the next preset (`7d -> 30d -> 90d -> 7d`).
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Days7 => Self::Days30,
+            Self::Days30 => Self::Days90,
+            Self::Days90 => Self::Days7,
+        }
+    }
+
+    /// Concise display tag (`7d`, `30d`, `90d`).
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Days7 => "7d",
+            Self::Days30 => "30d",
+            Self::Days90 => "90d",
+        }
+    }
+}
+
 /// Interactive TUI navigation and view state.
 #[derive(Debug, Clone, Default)]
 pub struct TuiState {
@@ -43,6 +88,8 @@ pub struct TuiState {
     pub refreshing: bool,
     /// Whether a background local spend scan is currently in flight.
     pub spend_refreshing: bool,
+    /// Active lookback period for Spend mode (`7d`, `30d`, `90d`).
+    pub spend_period: SpendPeriod,
 }
 
 impl TuiState {
@@ -62,6 +109,13 @@ impl TuiState {
             UiMode::CompactHud | UiMode::Inspector => UiMode::Spend,
         };
         self.scroll_offset = 0;
+    }
+
+    /// Cycles the active Spend lookback period (`7d -> 30d -> 90d -> 7d`) and resets scroll offset.
+    pub const fn cycle_spend_period(&mut self) -> u16 {
+        self.spend_period = self.spend_period.next();
+        self.scroll_offset = 0;
+        self.spend_period.days()
     }
 
     /// Jumps to Inspector focused on `snapshot.bottleneck`'s exact provider and limiting window.
@@ -1054,6 +1108,54 @@ fn format_est_usd_tui(cost_usd: f64, total_tokens: u64, has_unpriced: bool) -> S
     format!("est. {}", format_usd_compact(0.0))
 }
 
+struct SpendKpiSegments<'a> {
+    window_days: u16,
+    has_partial_coverage: bool,
+    today: &'a str,
+    week: &'a str,
+    period: &'a str,
+    cache: &'a str,
+    rate: Option<&'a str>,
+    right: &'a str,
+}
+
+fn push_narrow_spend_kpi_rows(
+    rows: &mut Vec<HudRow<'_>>,
+    segs: &SpendKpiSegments<'_>,
+    width: usize,
+) {
+    let push_cache_and_rate = |rows: &mut Vec<HudRow<'_>>| {
+        if let Some(rate) = segs.rate {
+            push_pair_or_split(rows, segs.cache, rate, width);
+        } else {
+            rows.push(HudRow::Text {
+                text: format!("  {}", segs.cache),
+                warn: false,
+            });
+        }
+    };
+    if segs.window_days == 7 {
+        push_pair_or_split(rows, segs.today, segs.period, width);
+        push_cache_and_rate(rows);
+    } else if segs.window_days == 1 {
+        push_pair_or_split(rows, segs.today, segs.week, width);
+        if segs.has_partial_coverage {
+            push_pair_or_split(rows, "[partial]", segs.right, width);
+        } else {
+            push_cache_and_rate(rows);
+        }
+    } else {
+        push_pair_or_split(rows, segs.today, segs.week, width);
+        push_pair_or_split(rows, segs.period, segs.cache, width);
+        if let Some(rate) = segs.rate {
+            rows.push(HudRow::Text {
+                text: format!("  {rate}"),
+                warn: false,
+            });
+        }
+    }
+}
+
 fn push_spend_kpi_rows(rows: &mut Vec<HudRow<'_>>, snap: &SpendSnapshot, width: u16) {
     let today_has_unpriced = snap
         .daily
@@ -1101,6 +1203,13 @@ fn push_spend_kpi_rows(rows: &mut Vec<HudRow<'_>>, snap: &SpendSnapshot, width: 
         || "cache —".to_owned(),
         |r| format!("cache {}% hit", r.percent_rounded()),
     );
+    let rate_seg = snap
+        .recent_tokens_per_min
+        .filter(|&rate| rate > 0)
+        .map(format_tokens_per_min);
+    let right_seg = rate_seg
+        .as_ref()
+        .map_or_else(|| cache_seg.clone(), |rate| format!("{cache_seg} · {rate}"));
     let mut left_parts = vec![today_seg.as_str()];
     if snap.window_days != 7 {
         left_parts.push(week_seg.as_str());
@@ -1111,42 +1220,62 @@ fn push_spend_kpi_rows(rows: &mut Vec<HudRow<'_>>, snap: &SpendSnapshot, width: 
         left_parts.push("[partial]");
     }
     let left = left_parts.join("  ·  ");
-    let avail_left = usize::from(width).saturating_sub(28);
+    let right_reserved = right_seg.chars().count().max(28);
+    let avail_left = usize::from(width).saturating_sub(right_reserved);
     let w = usize::from(width);
     if width < 76
         || left.chars().count().saturating_add(3) > avail_left
-        || cache_seg.chars().count() > 28
+        || right_seg.chars().count() > w.saturating_sub(20)
     {
-        if snap.window_days == 7 {
-            push_pair_or_split(rows, &today_seg, &period_seg, w);
-            rows.push(HudRow::Text {
-                text: format!("  {cache_seg}"),
-                warn: false,
-            });
-        } else if snap.window_days == 1 {
-            push_pair_or_split(rows, &today_seg, &week_seg, w);
-            let second_left = if snap.has_partial_coverage {
-                "[partial]"
-            } else {
-                ""
-            };
-            if second_left.is_empty() {
-                rows.push(HudRow::Text {
-                    text: format!("  {cache_seg}"),
-                    warn: false,
-                });
-            } else {
-                push_pair_or_split(rows, second_left, &cache_seg, w);
-            }
-        } else {
-            push_pair_or_split(rows, &today_seg, &week_seg, w);
-            push_pair_or_split(rows, &period_seg, &cache_seg, w);
-        }
+        let segs = SpendKpiSegments {
+            window_days: snap.window_days,
+            has_partial_coverage: snap.has_partial_coverage,
+            today: &today_seg,
+            week: &week_seg,
+            period: &period_seg,
+            cache: &cache_seg,
+            rate: rate_seg.as_deref(),
+            right: &right_seg,
+        };
+        push_narrow_spend_kpi_rows(rows, &segs, w);
     } else {
         rows.push(HudRow::Title {
             left,
-            right: cache_seg,
+            right: right_seg,
             selected: false,
+            warn: false,
+        });
+    }
+}
+
+fn push_spend_token_split_rows(rows: &mut Vec<HudRow<'_>>, snap: &SpendSnapshot, width: u16) {
+    let tokens = snap.period.tokens;
+    if tokens.is_empty() {
+        return;
+    }
+    let full = format!("  tokens {}", format_token_split(tokens));
+    let w = usize::from(width);
+    if display_width(&full) <= w {
+        rows.push(HudRow::Text {
+            text: full,
+            warn: false,
+        });
+        return;
+    }
+    let io_part = format!(
+        "in {} · out {}",
+        format_tokens_compact(tokens.input),
+        format_tokens_compact(tokens.output),
+    );
+    let cache_part = format!(
+        "cache read {} · cache write {}",
+        format_tokens_compact(tokens.cache_read),
+        format_tokens_compact(tokens.cache_write),
+    );
+    push_pair_or_split(rows, &io_part, &cache_part, w);
+    if tokens.reasoning > 0 {
+        rows.push(HudRow::Text {
+            text: format!("  reasoning {}", format_tokens_compact(tokens.reasoning)),
             warn: false,
         });
     }
@@ -1155,6 +1284,7 @@ fn push_spend_kpi_rows(rows: &mut Vec<HudRow<'_>>, snap: &SpendSnapshot, width: 
 fn build_spend_rows(snap: &SpendSnapshot, width: u16) -> Vec<HudRow<'_>> {
     let mut rows: Vec<HudRow<'_>> = Vec::new();
     push_spend_kpi_rows(&mut rows, snap, width);
+    push_spend_token_split_rows(&mut rows, snap, width);
 
     let series: Vec<f64> = snap
         .daily
@@ -1789,7 +1919,7 @@ fn render_footer(
     };
     let spend_hint = if has_spend || mode == UiMode::Spend {
         match mode {
-            UiMode::Spend => "   [s] Quotas",
+            UiMode::Spend => "   [s] Quotas   [w] Period",
             UiMode::CompactHud | UiMode::Inspector => "   [s] Spend",
         }
     } else {

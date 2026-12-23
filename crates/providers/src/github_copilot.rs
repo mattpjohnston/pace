@@ -1788,7 +1788,9 @@ mod tests {
         // macOS `Library/Application Support/GitHub Copilot*` detection.
         let macos_dir = tmp
             .path()
-            .join("Library/Application Support/GitHub Copilot CLI");
+            .join("Library")
+            .join("Application Support")
+            .join("GitHub Copilot CLI");
         fs::create_dir_all(&macos_dir)?;
         let detected = detect_local_copilot_path(&fs_handle);
         assert_eq!(
