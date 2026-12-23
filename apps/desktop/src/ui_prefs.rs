@@ -38,6 +38,7 @@ pub(super) enum TrayFocus {
     ChatGptPlus,
     OpenCodeGo,
     GrokUltra,
+    GitHubCopilot,
 }
 
 impl TrayFocus {
@@ -50,6 +51,7 @@ impl TrayFocus {
             Self::ChatGptPlus => Some(ProviderId::ChatGptPlus),
             Self::OpenCodeGo => Some(ProviderId::OpenCodeGo),
             Self::GrokUltra => Some(ProviderId::GrokUltra),
+            Self::GitHubCopilot => Some(ProviderId::GitHubCopilot),
         }
     }
 }

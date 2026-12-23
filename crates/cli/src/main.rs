@@ -20,7 +20,7 @@ use pace_providers::update::{UPDATE_CHECK_TTL_SECS, check_latest_release_cached}
 use pace_providers::{
     RealFileSystem, SystemClock, load_local_retained_observation, load_retained_observation,
     probe_fixture_dir, probe_fixture_spend, probe_local_instant, probe_local_spend_cached,
-    probe_local_system_cached, record_observation_in_cache,
+    probe_local_system_cached, probe_local_system_fresh, record_observation_in_cache,
 };
 use std::fs;
 use std::io::{IsTerminal, Read, Write as _};
@@ -187,7 +187,13 @@ enum HookCommand {
 
 fn load_snapshot(fixture_dir: Option<&str>, now: u64, fresh: bool) -> DashboardSnapshot {
     fixture_dir.map_or_else(
-        || probe_local_system_cached(if fresh { 0 } else { 30 }),
+        || {
+            if fresh {
+                probe_local_system_fresh()
+            } else {
+                probe_local_system_cached(30)
+            }
+        },
         |dir| probe_fixture_dir(dir, now),
     )
 }
@@ -946,7 +952,7 @@ fn configure_claude_statusline(mode: ClaudeHookInstallMode) -> Result<(), String
 }
 
 fn print_setup_overview() {
-    let snapshot = probe_local_system_cached(0);
+    let snapshot = probe_local_system_fresh();
     println!("{}", render_doctor(&snapshot));
     println!(
         "\nNext steps:\n  \
@@ -1186,7 +1192,18 @@ fn run_tui_command(fixture_dir: Option<&str>, now: u64) -> ExitCode {
         initial,
         initial_spend,
         auto_refresh,
-        move || load_snapshot(fixture_owned.as_deref(), now, true),
+        move |force| {
+            fixture_owned.as_deref().map_or_else(
+                || {
+                    if force {
+                        probe_local_system_fresh()
+                    } else {
+                        probe_local_system_cached(0)
+                    }
+                },
+                |dir| probe_fixture_dir(dir, now),
+            )
+        },
         move |window_days, force| {
             Some(load_spend_snapshot(
                 spend_fixture.as_deref(),

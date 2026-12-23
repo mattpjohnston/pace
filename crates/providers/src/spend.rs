@@ -17,7 +17,8 @@ use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 
-const LEDGER_CACHE_VERSION: u32 = 21;
+const LEDGER_CACHE_VERSION: u32 = 22;
+const LEDGER_CACHE_MIGRATABLE_VERSION: u32 = 21;
 const LEDGER_CACHE_FILE: &str = "token-ledger-v2.json";
 const LEDGER_LOCK_FILE: &str = "token-ledger.lock";
 const MAX_LEDGER_CACHE_BYTES: u64 = 64 * 1024 * 1024;
@@ -26,6 +27,9 @@ const OPENCODE_FALLBACK_MAX_AGE_SECS: u64 = 900;
 const OPENCODE_TIMEOUT_MS: u64 = 10_000;
 const GROK_PICO_PER_TICK: u128 = 100;
 const GROK_SUMMARY_MAX_BYTES: usize = 64 * 1024;
+const COPILOT_WORKSPACE_MAX_BYTES: usize = 64 * 1024;
+const COPILOT_OTEL_MAX_DEPTH: usize = 4;
+const COPILOT_OTEL_MAX_FILES: usize = 256;
 const SECS_PER_DAY: u64 = 86_400;
 
 const fn is_in_recent_window(ts_unix_secs: u64, now_secs: u64) -> bool {
@@ -171,6 +175,23 @@ struct CachedGrokEvent {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedCopilotEvent {
+    ts_unix_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    run_start_unix_secs: Option<u64>,
+    #[serde(default)]
+    is_shutdown_residual: bool,
+    model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    span_id: Option<String>,
+    tokens: TokenCounts,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct CachedFileRollup {
     mtime_nanos: u128,
     file_size_bytes: u64,
@@ -194,6 +215,10 @@ struct CachedFileRollup {
     grok_project: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     grok_events: Vec<CachedGrokEvent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    copilot_project: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    copilot_events: Vec<CachedCopilotEvent>,
     entries: Vec<SpendRollupEntry>,
 }
 
@@ -367,7 +392,14 @@ fn load_ledger_cache(cache_root: Option<&Path>, zone_key: &str) -> TokenLedgerCa
         return TokenLedgerCacheFile::empty(zone_key.to_owned());
     }
     match serde_json::from_slice::<TokenLedgerCacheFile>(&bytes) {
-        Ok(mut parsed) if parsed.version == LEDGER_CACHE_VERSION => {
+        Ok(mut parsed)
+            if matches!(
+                parsed.version,
+                LEDGER_CACHE_MIGRATABLE_VERSION..=LEDGER_CACHE_VERSION
+            ) =>
+        {
+            // Preserve retained history from v21 ledgers on upgrade; new Copilot fields default empty.
+            parsed.version = LEDGER_CACHE_VERSION;
             // Backfill per-entry zone_key from legacy ledger-level zone_key so timezone changes
             // invalidate live files while preserving pruned history across time zones.
             let ledger_zone = parsed.zone_key.clone();
@@ -541,6 +573,7 @@ fn merge_ledger_updates(
                 .checked_sub(v.captured_at_unix_secs)
                 .is_some_and(|age| age <= OPENCODE_FALLBACK_MAX_AGE_SECS)
     });
+    latest.version = LEDGER_CACHE_VERSION;
     zone_key.clone_into(&mut latest.zone_key);
 }
 
@@ -795,6 +828,8 @@ struct ParsedCachedFile {
     agy_events: Vec<CachedAntigravityEvent>,
     grok_project: Option<String>,
     grok_events: Vec<CachedGrokEvent>,
+    copilot_project: Option<String>,
+    copilot_events: Vec<CachedCopilotEvent>,
 }
 
 #[allow(
@@ -874,6 +909,8 @@ where
                     agy_events: parsed.agy_events,
                     grok_project: parsed.grok_project,
                     grok_events: parsed.grok_events,
+                    copilot_project: parsed.copilot_project,
+                    copilot_events: parsed.copilot_events,
                     entries: parsed.entries,
                 },
             );
@@ -904,6 +941,18 @@ where
                     .as_deref()
                     .unwrap_or(UNATTRIBUTED_PROJECT);
                 all.extend(replay_grok_events(dates, project, &cached.grok_events));
+                continue;
+            }
+            if !cached.copilot_events.is_empty() {
+                let project = cached
+                    .copilot_project
+                    .as_deref()
+                    .unwrap_or(UNATTRIBUTED_PROJECT);
+                all.extend(replay_copilot_events(
+                    dates,
+                    project,
+                    &cached.copilot_events,
+                ));
                 continue;
             }
         }
@@ -2089,6 +2138,8 @@ fn load_codex_candidate(
                 agy_events: Vec::new(),
                 grok_project: None,
                 grok_events: Vec::new(),
+                copilot_project: None,
+                copilot_events: Vec::new(),
                 entries: parsed.entries.clone(),
             },
         );
@@ -2612,6 +2663,8 @@ fn parse_antigravity_file(
         agy_events,
         grok_project: None,
         grok_events: Vec::new(),
+        copilot_project: None,
+        copilot_events: Vec::new(),
     })
 }
 
@@ -4187,7 +4240,1386 @@ fn parse_grok_file(
         agy_events: Vec::new(),
         grok_project: Some(project),
         grok_events: events,
+        copilot_project: None,
+        copilot_events: Vec::new(),
     })
+}
+
+// --- 4b. GitHub Copilot (`~/.copilot/session-state/*/events.jsonl` + `~/.copilot/otel/**/*.jsonl`) ---
+
+#[derive(Debug, Default, Clone, Copy, Deserialize)]
+struct CopilotUsageTokens {
+    #[serde(default, alias = "inputTokens", alias = "input_tokens")]
+    input: u64,
+    #[serde(default, alias = "outputTokens", alias = "output_tokens")]
+    output: u64,
+    #[serde(
+        default,
+        alias = "cacheReadTokens",
+        alias = "cache_read_tokens",
+        alias = "cachedInputTokens"
+    )]
+    cache_read: u64,
+    #[serde(
+        default,
+        alias = "cacheWriteTokens",
+        alias = "cache_write_tokens",
+        alias = "cacheCreationTokens"
+    )]
+    cache_write: u64,
+    #[serde(default, alias = "reasoningTokens", alias = "reasoning_tokens")]
+    reasoning: u64,
+}
+
+impl CopilotUsageTokens {
+    const fn to_normalized(self) -> TokenCounts {
+        normalize_copilot_tokens(
+            self.input,
+            self.output,
+            self.cache_read,
+            self.cache_write,
+            self.reasoning,
+        )
+    }
+}
+
+const fn normalize_copilot_tokens(
+    raw_input: u64,
+    raw_output: u64,
+    cache_read: u64,
+    cache_write: u64,
+    reasoning: u64,
+) -> TokenCounts {
+    let cached_read_in_input = if cache_read < raw_input {
+        cache_read
+    } else {
+        raw_input
+    };
+    let rem_input = raw_input.saturating_sub(cached_read_in_input);
+    let cached_write_in_input = if cache_write < rem_input {
+        cache_write
+    } else {
+        rem_input
+    };
+    let uncached_input = rem_input.saturating_sub(cached_write_in_input);
+    let reason_in_output = if reasoning < raw_output {
+        reasoning
+    } else {
+        raw_output
+    };
+    TokenCounts {
+        input: uncached_input,
+        output: raw_output.saturating_sub(reason_in_output),
+        cache_read,
+        cache_write,
+        reasoning,
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct CopilotEventEnvelope {
+    #[serde(default, rename = "type")]
+    event_type: String,
+    #[serde(default)]
+    timestamp: Option<String>,
+    #[serde(default)]
+    data: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct CopilotSessionContext {
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default, alias = "gitRoot", alias = "git_root")]
+    git_root: Option<String>,
+    #[serde(default)]
+    repository: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct CopilotSessionStartData {
+    #[serde(default, alias = "sessionId", alias = "session_id")]
+    session_id: Option<String>,
+    #[serde(
+        default,
+        alias = "startTime",
+        alias = "start_time",
+        alias = "resumeTime",
+        alias = "resume_time"
+    )]
+    start_time: Option<String>,
+    #[serde(default, alias = "selectedModel", alias = "selected_model")]
+    selected_model: Option<String>,
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default)]
+    context: Option<CopilotSessionContext>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct CopilotModelChangeData {
+    #[serde(default, alias = "newModel", alias = "new_model")]
+    new_model: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct CopilotAssistantUsageData {
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(flatten)]
+    flat: CopilotUsageTokens,
+    #[serde(default)]
+    usage: Option<CopilotUsageTokens>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct CopilotModelMetric {
+    #[serde(default)]
+    usage: Option<CopilotUsageTokens>,
+    #[serde(flatten)]
+    flat: CopilotUsageTokens,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct CopilotShutdownData {
+    #[serde(default, alias = "sessionStartTime", alias = "session_start_time")]
+    session_start_time: Option<u64>,
+    #[serde(default, alias = "totalPremiumRequests")]
+    _total_premium_requests: f64,
+    #[serde(default, alias = "totalNanoAiu")]
+    _total_nano_aiu: f64,
+    #[serde(default, alias = "modelMetrics")]
+    model_metrics: BTreeMap<String, CopilotModelMetric>,
+}
+
+const fn normalize_epoch_secs(raw: u64) -> u64 {
+    if raw >= 100_000_000_000_000_000 {
+        raw / 1_000_000_000
+    } else if raw >= 100_000_000_000_000 {
+        raw / 1_000_000
+    } else if raw >= 100_000_000_000 {
+        raw / 1_000
+    } else {
+        raw
+    }
+}
+
+fn unquote_yaml_scalar(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || matches!(trimmed, "null" | "~" | "\"\"" | "''") {
+        return None;
+    }
+    if let Some(inner) = trimmed
+        .strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
+    {
+        let unescaped = inner.replace("''", "'");
+        return (!unescaped.trim().is_empty()).then_some(unescaped);
+    }
+    if let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        let unescaped = inner.replace("\\\"", "\"").replace("\\\\", "\\");
+        return (!unescaped.trim().is_empty()).then_some(unescaped);
+    }
+    Some(trimmed.to_owned())
+}
+
+fn parse_copilot_workspace_project(raw: &str) -> Option<String> {
+    let mut cwd_val: Option<String> = None;
+    let mut fallback_val: Option<String> = None;
+    for line in raw.lines() {
+        if line.starts_with([' ', '\t', '#']) {
+            continue;
+        }
+        let Some((key, val_part)) = line.split_once(':') else {
+            continue;
+        };
+        let key = key.trim();
+        let Some(val) = unquote_yaml_scalar(val_part) else {
+            continue;
+        };
+        match key {
+            "cwd" if cwd_val.is_none() => {
+                cwd_val = path_basename(&val);
+            }
+            "working_directory" | "workingDirectory" | "git_root" | "gitRoot" | "repository"
+                if fallback_val.is_none() =>
+            {
+                fallback_val = path_basename(&val);
+            }
+            _ => {}
+        }
+    }
+    cwd_val.or(fallback_val)
+}
+
+fn copilot_workspace_path(events_path: &str) -> Option<String> {
+    Path::new(events_path)
+        .parent()
+        .map(|p| p.join("workspace.yaml").to_string_lossy().into_owned())
+}
+
+fn copilot_session_dir_id(events_path: &str) -> Option<String> {
+    Path::new(events_path)
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(std::ffi::OsStr::to_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn copilot_project_for_events(
+    fs: &dyn FileSystem,
+    events_path: &str,
+) -> (Option<String>, bool, bool) {
+    let Some(wp) = copilot_workspace_path(events_path) else {
+        return (None, true, false);
+    };
+    match fs.read_regular_bytes_bounded(&wp, COPILOT_WORKSPACE_MAX_BYTES) {
+        Ok((bytes, truncated)) => {
+            if truncated {
+                return (None, true, false);
+            }
+            let proj = std::str::from_utf8(&bytes)
+                .ok()
+                .and_then(parse_copilot_workspace_project);
+            (proj, true, false)
+        }
+        Err(FsError::NotFound(_)) => (None, true, false),
+        Err(err) => (None, false, is_read_failure(&err)),
+    }
+}
+
+fn collect_copilot_session_files(
+    fs: &dyn FileSystem,
+    home: &str,
+    cutoff_secs: u64,
+    partial: &mut bool,
+) -> Vec<CandidateFile> {
+    let Some(state_dir) = resolve_real_dir_under(fs, home, &[".copilot", "session-state"], partial)
+    else {
+        return Vec::new();
+    };
+    let sessions = match fs.list_dir(&state_dir) {
+        Ok(s) => s,
+        Err(err) => {
+            if is_read_failure(&err) {
+                *partial = true;
+            }
+            return Vec::new();
+        }
+    };
+    let mut found = Vec::new();
+    for sess in sessions {
+        let sess_dir = join_path(&state_dir, &[&sess]);
+        if !is_real_dir_checked(fs, &sess_dir, partial) {
+            continue;
+        }
+        let events_path = join_path(&sess_dir, &["events.jsonl"]);
+        let ws_path = join_path(&sess_dir, &["workspace.yaml"]);
+        push_candidate_if_recent(
+            fs,
+            events_path,
+            Some(&ws_path),
+            cutoff_secs,
+            &mut found,
+            partial,
+        );
+    }
+    found.sort_by_key(|f| std::cmp::Reverse(f.mtime_secs));
+    found
+}
+
+fn collect_copilot_otel_files_in(
+    fs: &dyn FileSystem,
+    dir: &str,
+    depth: usize,
+    cutoff_secs: u64,
+    out: &mut Vec<CandidateFile>,
+    partial: &mut bool,
+) {
+    if depth > COPILOT_OTEL_MAX_DEPTH {
+        return;
+    }
+    let mut entries = match fs.list_dir(dir) {
+        Ok(list) => list,
+        Err(err) => {
+            if is_read_failure(&err) {
+                *partial = true;
+            }
+            return;
+        }
+    };
+    entries.sort();
+    for name in entries {
+        let child = join_path(dir, &[&name]);
+        if is_jsonl_name(&name) {
+            push_candidate_if_recent(fs, child, None, cutoff_secs, out, partial);
+        } else if is_real_dir_checked(fs, &child, partial) {
+            if depth < COPILOT_OTEL_MAX_DEPTH {
+                collect_copilot_otel_files_in(fs, &child, depth + 1, cutoff_secs, out, partial);
+            } else {
+                *partial = true;
+            }
+        }
+    }
+}
+
+fn collect_copilot_otel_files(
+    fs: &dyn FileSystem,
+    home: &str,
+    cutoff_secs: u64,
+    partial: &mut bool,
+) -> Vec<CandidateFile> {
+    let Some(otel_dir) = resolve_real_dir_under(fs, home, &[".copilot", "otel"], partial) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    collect_copilot_otel_files_in(fs, &otel_dir, 0, cutoff_secs, &mut found, partial);
+    found.sort_by(|a, b| {
+        b.mtime_nanos
+            .cmp(&a.mtime_nanos)
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    if found.len() > COPILOT_OTEL_MAX_FILES {
+        *partial = true;
+        found.truncate(COPILOT_OTEL_MAX_FILES);
+    }
+    found
+}
+
+fn clean_copilot_model(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("auto"))
+        .map(ToOwned::to_owned)
+}
+
+fn replay_copilot_events(
+    dates: &DateMapper,
+    default_project: &str,
+    events: &[CachedCopilotEvent],
+) -> Vec<SpendRollupEntry> {
+    let mut bag = RollupBag::default();
+    for ev in events {
+        let project = ev.project.as_deref().unwrap_or(default_project).to_owned();
+        bag.add(
+            dates.to_ymd(ev.ts_unix_secs),
+            ev.model.clone(),
+            project,
+            ev.tokens,
+            0,
+            None,
+        );
+    }
+    bag.into_entries(ProviderId::GitHubCopilot)
+}
+
+/// Reconciles `candidate` against `budget` by cancelling exact buckets first and then cross-matching
+/// remaining counts within inclusive input (`input + cache_read + cache_write`) and inclusive output
+/// (`output + reasoning`) totals so mismatched cache/reasoning detail never inflates token totals.
+fn reconcile_copilot_overlap(mut candidate: TokenCounts, budget: &mut TokenCounts) -> TokenCounts {
+    let exact = min_counts(candidate, *budget);
+    candidate = sub_counts(candidate, exact);
+    *budget = sub_counts(*budget, exact);
+
+    let _ = take_conserved_pair(&mut candidate.input, &mut budget.cache_read);
+    let _ = take_conserved_pair(&mut candidate.input, &mut budget.cache_write);
+    let _ = take_conserved_pair(&mut candidate.cache_read, &mut budget.input);
+    let _ = take_conserved_pair(&mut candidate.cache_read, &mut budget.cache_write);
+    let _ = take_conserved_pair(&mut candidate.cache_write, &mut budget.input);
+    let _ = take_conserved_pair(&mut candidate.cache_write, &mut budget.cache_read);
+
+    let _ = take_conserved_pair(&mut candidate.output, &mut budget.reasoning);
+    let _ = take_conserved_pair(&mut candidate.reasoning, &mut budget.output);
+
+    candidate
+}
+
+/// Picks the larger cumulative breakdown per inclusive input/output family without combining
+/// unsplit and split sub-buckets across duplicate shutdown summaries for the same run.
+const fn max_inclusive_counts(prev: TokenCounts, next: TokenCounts) -> TokenCounts {
+    let prev_in = prev
+        .input
+        .saturating_add(prev.cache_read)
+        .saturating_add(prev.cache_write);
+    let next_in = next
+        .input
+        .saturating_add(next.cache_read)
+        .saturating_add(next.cache_write);
+    let prev_cached = prev.cache_read.saturating_add(prev.cache_write);
+    let next_cached = next.cache_read.saturating_add(next.cache_write);
+    let (input, cache_read, cache_write) =
+        if next_in > prev_in || (next_in == prev_in && next_cached > prev_cached) {
+            (next.input, next.cache_read, next.cache_write)
+        } else {
+            (prev.input, prev.cache_read, prev.cache_write)
+        };
+
+    let prev_out = prev.output.saturating_add(prev.reasoning);
+    let next_out = next.output.saturating_add(next.reasoning);
+    let (output, reasoning) =
+        if next_out > prev_out || (next_out == prev_out && next.reasoning > prev.reasoning) {
+            (next.output, next.reasoning)
+        } else {
+            (prev.output, prev.reasoning)
+        };
+
+    TokenCounts {
+        input,
+        output,
+        cache_read,
+        cache_write,
+        reasoning,
+    }
+}
+
+#[derive(Default)]
+struct CopilotRunState {
+    run_key: Option<u64>,
+    start_ts: Option<u64>,
+    has_shutdown: bool,
+    usage_totals: BTreeMap<String, TokenCounts>,
+    shutdown_metrics: BTreeMap<String, (u64, TokenCounts)>,
+}
+
+#[derive(Default)]
+struct CopilotSessionParseState {
+    session_id: Option<String>,
+    session_start_ts: Option<u64>,
+    current_model: Option<String>,
+    start_project: Option<String>,
+    usage_events: Vec<CachedCopilotEvent>,
+    current_run: CopilotRunState,
+}
+
+impl CopilotSessionParseState {
+    fn flush_current_run(&mut self) {
+        let run = std::mem::take(&mut self.current_run);
+        for (model, (ts, shut_tok)) in run.shutdown_metrics {
+            let mut seen = run.usage_totals.get(&model).copied().unwrap_or_default();
+            let residual = reconcile_copilot_overlap(shut_tok, &mut seen);
+            if !residual.is_empty() {
+                self.usage_events.push(CachedCopilotEvent {
+                    ts_unix_secs: ts,
+                    run_start_unix_secs: run.start_ts.map(|start| start.min(ts)),
+                    is_shutdown_residual: true,
+                    model,
+                    project: None,
+                    session_id: None,
+                    span_id: None,
+                    tokens: residual,
+                });
+            }
+        }
+    }
+
+    fn handle_line(&mut self, raw: &str, fallback_ts: u64) {
+        let Ok(env) = serde_json::from_str::<CopilotEventEnvelope>(raw) else {
+            return;
+        };
+        let Some(data_val) = env.data else {
+            return;
+        };
+        let env_ts = env.timestamp.as_deref().and_then(parse_rfc3339_unix);
+        match env.event_type.as_str() {
+            "session.start" | "session.resume" => self.handle_start(data_val, env_ts),
+            "session.model_change" => {
+                if let Ok(mc) = serde_json::from_value::<CopilotModelChangeData>(data_val)
+                    && let Some(m) = clean_copilot_model(mc.new_model.as_deref())
+                {
+                    self.current_model = Some(m);
+                }
+            }
+            "assistant.usage" => self.handle_assistant_usage(data_val, env_ts, fallback_ts),
+            "session.shutdown" => self.handle_shutdown(data_val, env_ts, fallback_ts),
+            _ => {}
+        }
+    }
+
+    fn handle_start(&mut self, data_val: serde_json::Value, env_ts: Option<u64>) {
+        let Ok(start) = serde_json::from_value::<CopilotSessionStartData>(data_val) else {
+            return;
+        };
+        if self.current_run.has_shutdown
+            || !self.current_run.usage_totals.is_empty()
+            || !self.current_run.shutdown_metrics.is_empty()
+        {
+            self.flush_current_run();
+        }
+        if let Some(sid) = start.session_id.filter(|s| !s.trim().is_empty()) {
+            self.session_id = Some(sid);
+        }
+        let start_ts = start
+            .start_time
+            .as_deref()
+            .and_then(parse_rfc3339_unix)
+            .or(env_ts);
+        self.session_start_ts = start_ts;
+        self.current_run.run_key = start_ts;
+        self.current_run.start_ts = start_ts;
+        if let Some(m) = clean_copilot_model(start.selected_model.as_deref()) {
+            self.current_model = Some(m);
+        }
+        if self.start_project.is_none() {
+            let ctx = start.context.as_ref();
+            self.start_project = start
+                .cwd
+                .as_deref()
+                .or_else(|| ctx.and_then(|c| c.cwd.as_deref()))
+                .or_else(|| ctx.and_then(|c| c.git_root.as_deref()))
+                .or_else(|| ctx.and_then(|c| c.repository.as_deref()))
+                .and_then(path_basename);
+        }
+    }
+
+    fn handle_assistant_usage(
+        &mut self,
+        data_val: serde_json::Value,
+        env_ts: Option<u64>,
+        fallback_ts: u64,
+    ) {
+        let Ok(usage_data) = serde_json::from_value::<CopilotAssistantUsageData>(data_val) else {
+            return;
+        };
+        let raw_tokens = usage_data.usage.unwrap_or(usage_data.flat);
+        let tokens = raw_tokens.to_normalized();
+        if tokens.is_empty() {
+            return;
+        }
+        if self.current_run.has_shutdown {
+            // An `assistant.usage` after a prior `session.shutdown` starts a new resumed run even
+            // if the CLI omitted an explicit `session.resume` event.
+            self.flush_current_run();
+            self.session_start_ts = env_ts;
+            self.current_run.run_key = env_ts;
+            self.current_run.start_ts = env_ts;
+        } else if self.current_run.start_ts.is_none() {
+            self.current_run.start_ts = env_ts.or(self.session_start_ts);
+        }
+        let model = clean_copilot_model(usage_data.model.as_deref())
+            .or_else(|| self.current_model.clone())
+            .unwrap_or_else(|| "unknown".to_owned());
+        let ts = env_ts.or(self.session_start_ts).unwrap_or(fallback_ts);
+        let entry = self
+            .current_run
+            .usage_totals
+            .entry(model.clone())
+            .or_default();
+        *entry = entry.saturating_add(tokens);
+        self.usage_events.push(CachedCopilotEvent {
+            ts_unix_secs: ts,
+            run_start_unix_secs: None,
+            is_shutdown_residual: false,
+            model,
+            project: None,
+            session_id: None,
+            span_id: None,
+            tokens,
+        });
+    }
+
+    fn handle_shutdown(
+        &mut self,
+        data_val: serde_json::Value,
+        env_ts: Option<u64>,
+        fallback_ts: u64,
+    ) {
+        let Ok(shutdown) = serde_json::from_value::<CopilotShutdownData>(data_val) else {
+            return;
+        };
+        let shutdown_run_key = shutdown.session_start_time.map(normalize_epoch_secs);
+        if self.current_run.has_shutdown
+            && let (Some(new_key), Some(prev_key)) = (shutdown_run_key, self.current_run.run_key)
+            && new_key != prev_key
+        {
+            self.flush_current_run();
+            self.session_start_ts = Some(new_key);
+            self.current_run.start_ts = Some(new_key);
+        }
+        self.current_run.has_shutdown = true;
+        if let Some(key) = shutdown_run_key {
+            self.current_run.run_key = Some(key);
+            self.current_run.start_ts =
+                Some(self.current_run.start_ts.map_or(key, |prev| prev.min(key)));
+        } else {
+            if self.current_run.run_key.is_none() {
+                self.current_run.run_key = self.session_start_ts;
+            }
+            if self.current_run.start_ts.is_none() {
+                self.current_run.start_ts = self.session_start_ts;
+            }
+        }
+        let ts = env_ts
+            .or(shutdown_run_key)
+            .or(self.session_start_ts)
+            .unwrap_or(fallback_ts);
+        for (model_key, metric) in shutdown.model_metrics {
+            let tokens = metric.usage.unwrap_or(metric.flat).to_normalized();
+            if tokens.is_empty() {
+                continue;
+            }
+            let model = clean_copilot_model(Some(&model_key))
+                .or_else(|| self.current_model.clone())
+                .unwrap_or_else(|| "unknown".to_owned());
+            self.current_run
+                .shutdown_metrics
+                .entry(model)
+                .and_modify(|(prev_ts, prev_tok)| {
+                    *prev_ts = (*prev_ts).max(ts);
+                    *prev_tok = max_inclusive_counts(*prev_tok, tokens);
+                })
+                .or_insert((ts, tokens));
+        }
+    }
+
+    fn into_events(mut self, session_id: Option<&str>) -> Vec<CachedCopilotEvent> {
+        self.flush_current_run();
+        for ev in &mut self.usage_events {
+            ev.session_id = session_id.map(ToOwned::to_owned);
+        }
+        self.usage_events
+    }
+}
+
+fn parse_copilot_session_file(
+    fs: &dyn FileSystem,
+    file_path: &str,
+    dates: &DateMapper,
+) -> Result<ParsedCachedFile, FsError> {
+    let fallback_ts = fs.mtime_unix_secs(file_path).unwrap_or(0);
+    let (ws_project, ws_cacheable, ws_partial) = copilot_project_for_events(fs, file_path);
+    let mut state = CopilotSessionParseState::default();
+
+    fs.visit_lines_matching(
+        file_path,
+        &[
+            "\"session.start\"",
+            "\"session.resume\"",
+            "\"session.model_change\"",
+            "\"assistant.usage\"",
+            "\"session.shutdown\"",
+        ],
+        &mut |raw| state.handle_line(raw, fallback_ts),
+    )?;
+
+    let project = ws_project
+        .or_else(|| state.start_project.clone())
+        .unwrap_or_else(|| UNATTRIBUTED_PROJECT.to_owned());
+    let resolved_sid = state
+        .session_id
+        .clone()
+        .or_else(|| copilot_session_dir_id(file_path));
+    let events = state.into_events(resolved_sid.as_deref());
+    let entries = replay_copilot_events(dates, &project, &events);
+
+    Ok(ParsedCachedFile {
+        entries,
+        cacheable: ws_cacheable,
+        partial: ws_partial,
+        agy_events: Vec::new(),
+        grok_project: None,
+        grok_events: Vec::new(),
+        copilot_project: Some(project),
+        copilot_events: events,
+    })
+}
+
+fn otel_value_to_u64(val: &serde_json::Value) -> Option<u64> {
+    if let Some(n) = val.as_u64() {
+        return Some(n);
+    }
+    if let Some(s) = val.as_str() {
+        return s.trim().parse::<u64>().ok();
+    }
+    if let Some(obj) = val.as_object() {
+        if let Some(iv) = obj.get("intValue") {
+            return otel_value_to_u64(iv);
+        }
+        if let Some(dv) = obj.get("doubleValue").and_then(serde_json::Value::as_f64)
+            && dv.is_finite()
+            && dv >= 0.0
+        {
+            return format!("{dv:.0}").parse::<u64>().ok();
+        }
+    }
+    None
+}
+
+fn otel_value_to_str(val: &serde_json::Value) -> Option<String> {
+    if let Some(s) = val.as_str() {
+        let trimmed = s.trim();
+        return (!trimmed.is_empty()).then(|| trimmed.to_owned());
+    }
+    val.as_object()
+        .and_then(|obj| obj.get("stringValue"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn parse_otel_timestamp(span: &serde_json::Map<String, serde_json::Value>) -> Option<u64> {
+    for key in ["endTimeUnixNano", "startTimeUnixNano"] {
+        if let Some(ts) = span.get(key).and_then(otel_value_to_u64)
+            && ts > 0
+        {
+            return Some(normalize_epoch_secs(ts));
+        }
+    }
+    for key in ["endTime", "startTime", "timestamp"] {
+        let Some(val) = span.get(key) else {
+            continue;
+        };
+        if let Some(arr) = val.as_array()
+            && let Some(secs) = arr.first().and_then(otel_value_to_u64)
+            && secs > 0
+        {
+            return Some(normalize_epoch_secs(secs));
+        }
+        if let Some(s) = val.as_str()
+            && let Some(ts) = parse_rfc3339_unix(s)
+        {
+            return Some(ts);
+        }
+        if let Some(n) = otel_value_to_u64(val)
+            && n > 0
+        {
+            return Some(normalize_epoch_secs(n));
+        }
+    }
+    None
+}
+
+fn extract_otel_attr_map(
+    raw_attrs: Option<&serde_json::Value>,
+) -> BTreeMap<String, serde_json::Value> {
+    let mut out = BTreeMap::new();
+    match raw_attrs {
+        Some(serde_json::Value::Object(map)) => {
+            for (k, v) in map {
+                out.insert(k.clone(), v.clone());
+            }
+        }
+        Some(serde_json::Value::Array(items)) => {
+            for item in items {
+                if let Some(obj) = item.as_object()
+                    && let Some(k) = obj.get("key").and_then(serde_json::Value::as_str)
+                    && let Some(v) = obj.get("value")
+                {
+                    out.insert(k.to_owned(), v.clone());
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn extract_otel_span_event(
+    span: &serde_json::Map<String, serde_json::Value>,
+    fallback_ts: u64,
+) -> Option<CachedCopilotEvent> {
+    let attrs = extract_otel_attr_map(span.get("attributes"));
+    let first_str = |keys: &[&str]| -> Option<String> {
+        keys.iter()
+            .find_map(|k| attrs.get(*k).and_then(otel_value_to_str))
+    };
+    let is_parent_aggregate_op = |s: &str| {
+        let lower = s.trim().to_ascii_lowercase();
+        matches!(
+            lower.as_str(),
+            "invoke_agent" | "create_agent" | "execute_tool"
+        ) || lower.starts_with("invoke_agent ")
+            || lower.starts_with("invoke_agent.")
+            || lower.starts_with("create_agent ")
+            || lower.starts_with("create_agent.")
+            || lower.starts_with("execute_tool ")
+            || lower.starts_with("execute_tool.")
+    };
+    if first_str(&["gen_ai.operation.name"])
+        .as_deref()
+        .is_some_and(is_parent_aggregate_op)
+        || span
+            .get("name")
+            .and_then(otel_value_to_str)
+            .as_deref()
+            .is_some_and(is_parent_aggregate_op)
+    {
+        return None;
+    }
+    let first_u64 = |keys: &[&str]| -> u64 {
+        keys.iter()
+            .find_map(|k| attrs.get(*k).and_then(otel_value_to_u64))
+            .unwrap_or(0)
+    };
+    let raw_input = first_u64(&[
+        "gen_ai.usage.input_tokens",
+        "gen_ai.usage.prompt_tokens",
+        "input_tokens",
+    ]);
+    let raw_output = first_u64(&[
+        "gen_ai.usage.output_tokens",
+        "gen_ai.usage.completion_tokens",
+        "output_tokens",
+    ]);
+    let cache_read = first_u64(&[
+        "gen_ai.usage.cache_read.input_tokens",
+        "gen_ai.usage.cache_read_input_tokens",
+        "gen_ai.usage.cached_tokens",
+        "cache_read_tokens",
+    ]);
+    let cache_write = first_u64(&[
+        "gen_ai.usage.cache_write.input_tokens",
+        "gen_ai.usage.cache_creation.input_tokens",
+        "gen_ai.usage.cache_creation_input_tokens",
+        "cache_write_tokens",
+    ]);
+    let reasoning = first_u64(&[
+        "gen_ai.usage.reasoning.output_tokens",
+        "gen_ai.usage.reasoning_tokens",
+        "gen_ai.usage.output_tokens.reasoning",
+        "reasoning_tokens",
+    ]);
+    let tokens =
+        normalize_copilot_tokens(raw_input, raw_output, cache_read, cache_write, reasoning);
+    if tokens.is_empty() {
+        return None;
+    }
+
+    let model = clean_copilot_model(
+        first_str(&["gen_ai.response.model", "gen_ai.request.model", "model"]).as_deref(),
+    )
+    .unwrap_or_else(|| "unknown".to_owned());
+    let project = first_str(&["cwd", "copilot.cwd", "copilot.workspace", "workspace.path"])
+        .as_deref()
+        .and_then(path_basename);
+    let session_id = first_str(&["gen_ai.conversation.id", "copilot.session_id", "session.id"]);
+    let trace_id = span
+        .get("traceId")
+        .or_else(|| span.get("trace_id"))
+        .and_then(otel_value_to_str);
+    let raw_span_id = span
+        .get("spanId")
+        .or_else(|| span.get("span_id"))
+        .or_else(|| span.get("id"))
+        .and_then(otel_value_to_str)
+        .or_else(|| first_str(&["gen_ai.response.id"]));
+    let span_id = match (trace_id, raw_span_id) {
+        (Some(tid), Some(sid)) => Some(format!("{tid}:{sid}")),
+        (None, Some(sid)) => Some(sid),
+        _ => None,
+    };
+    let ts_unix_secs = parse_otel_timestamp(span).unwrap_or(fallback_ts);
+
+    Some(CachedCopilotEvent {
+        ts_unix_secs,
+        run_start_unix_secs: None,
+        is_shutdown_residual: false,
+        model,
+        project,
+        session_id,
+        span_id,
+        tokens,
+    })
+}
+
+fn should_replace_otel_span(prev: &CachedCopilotEvent, next: &CachedCopilotEvent) -> bool {
+    let next_total = next.tokens.total();
+    let prev_total = prev.tokens.total();
+    if next_total != prev_total {
+        return next_total > prev_total;
+    }
+    let next_meta = (next.project.is_some(), next.session_id.is_some());
+    let prev_meta = (prev.project.is_some(), prev.session_id.is_some());
+    next_meta > prev_meta
+}
+
+fn insert_deduped_otel_event(
+    ev: CachedCopilotEvent,
+    keyed: &mut BTreeMap<String, CachedCopilotEvent>,
+    anon: &mut Vec<CachedCopilotEvent>,
+) {
+    if let Some(sid) = ev.span_id.clone() {
+        let replace = keyed
+            .get(&sid)
+            .is_none_or(|prev| should_replace_otel_span(prev, &ev));
+        if replace {
+            keyed.insert(sid, ev);
+        }
+    } else {
+        anon.push(ev);
+    }
+}
+
+fn push_otel_span_record(
+    span: &serde_json::Map<String, serde_json::Value>,
+    fallback_ts: u64,
+    keyed: &mut BTreeMap<String, CachedCopilotEvent>,
+    anon: &mut Vec<CachedCopilotEvent>,
+) {
+    if let Some(ev) = extract_otel_span_event(span, fallback_ts) {
+        insert_deduped_otel_event(ev, keyed, anon);
+    }
+}
+
+fn parse_copilot_otel_file(
+    fs: &dyn FileSystem,
+    file_path: &str,
+    dates: &DateMapper,
+) -> Result<ParsedCachedFile, FsError> {
+    let fallback_ts = fs.mtime_unix_secs(file_path).unwrap_or(0);
+    let mut keyed: BTreeMap<String, CachedCopilotEvent> = BTreeMap::new();
+    let mut anon: Vec<CachedCopilotEvent> = Vec::new();
+
+    fs.visit_lines_matching(
+        file_path,
+        &[
+            "gen_ai.usage",
+            "input_tokens",
+            "output_tokens",
+            "prompt_tokens",
+            "completion_tokens",
+        ],
+        &mut |raw| {
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+                return;
+            };
+            let Some(obj) = val.as_object() else {
+                return;
+            };
+            if let Some(res_spans) = obj
+                .get("resourceSpans")
+                .and_then(serde_json::Value::as_array)
+            {
+                for rs in res_spans {
+                    let Some(scope_spans) =
+                        rs.get("scopeSpans").and_then(serde_json::Value::as_array)
+                    else {
+                        continue;
+                    };
+                    for ss in scope_spans {
+                        let Some(spans) = ss.get("spans").and_then(serde_json::Value::as_array)
+                        else {
+                            continue;
+                        };
+                        for span in spans {
+                            if let Some(span_obj) = span.as_object() {
+                                push_otel_span_record(span_obj, fallback_ts, &mut keyed, &mut anon);
+                            }
+                        }
+                    }
+                }
+            } else {
+                push_otel_span_record(obj, fallback_ts, &mut keyed, &mut anon);
+            }
+        },
+    )?;
+
+    let mut events = anon;
+    events.extend(keyed.into_values());
+    let entries = replay_copilot_events(dates, UNATTRIBUTED_PROJECT, &events);
+    Ok(ParsedCachedFile {
+        entries,
+        cacheable: true,
+        partial: false,
+        agy_events: Vec::new(),
+        grok_project: None,
+        grok_events: Vec::new(),
+        copilot_project: Some(UNATTRIBUTED_PROJECT.to_owned()),
+        copilot_events: events,
+    })
+}
+
+struct CopilotScanCtx<'a> {
+    fs: &'a dyn FileSystem,
+    home: &'a str,
+    zone_key: &'a str,
+    now_secs: u64,
+    cutoff_secs: u64,
+    max_retention_cutoff: u64,
+    dates: &'a DateMapper,
+    cache: &'a TokenLedgerCacheFile,
+    force: bool,
+}
+
+fn make_copilot_cached_rollup(
+    file: &CandidateFile,
+    zone_key: &str,
+    parsed: ParsedCachedFile,
+) -> CachedFileRollup {
+    CachedFileRollup {
+        mtime_nanos: file.mtime_nanos,
+        file_size_bytes: file.file_size_bytes,
+        aux_mtime_nanos: file.aux_mtime_nanos,
+        aux_size_bytes: file.aux_size_bytes,
+        zone_key: zone_key.to_owned(),
+        session_id: None,
+        has_session_meta: false,
+        fork_cutoff_nanos: None,
+        codex_items: Vec::new(),
+        agy_events: Vec::new(),
+        grok_project: None,
+        grok_events: Vec::new(),
+        copilot_project: parsed.copilot_project,
+        copilot_events: parsed.copilot_events,
+        entries: parsed.entries,
+    }
+}
+
+struct PendingShutdownResidual {
+    session_id: Option<String>,
+    model: String,
+    project: String,
+    run_start_unix_secs: Option<u64>,
+    shutdown_ts_unix_secs: u64,
+    tokens: TokenCounts,
+}
+
+#[derive(Default)]
+struct CopilotSessionCoverage {
+    /// Per-`(session_id, date, model)` token floor already counted from dated `assistant.usage` events.
+    day_model_totals: BTreeMap<(String, String, String), TokenCounts>,
+    /// Unassigned `session.shutdown` residuals reconciled against `OTel` spans across `[run_start, shutdown_ts]`
+    /// before attributing any remaining usage to the shutdown date.
+    shutdown_residuals: Vec<PendingShutdownResidual>,
+    /// Known non-default project label per `session_id` from `workspace.yaml` / `session.start`.
+    session_projects: HashMap<String, String>,
+}
+
+impl CopilotSessionCoverage {
+    fn record_events(
+        &mut self,
+        dates: &DateMapper,
+        now_secs: u64,
+        default_project: &str,
+        events: &[CachedCopilotEvent],
+        bag: &mut RollupBag,
+        recent_tokens: &mut u64,
+    ) {
+        for ev in events {
+            let proj = ev.project.as_deref().unwrap_or(default_project);
+            if let Some(sid) = ev.session_id.as_deref()
+                && proj != UNATTRIBUTED_PROJECT
+            {
+                self.session_projects
+                    .entry(sid.to_owned())
+                    .or_insert_with(|| proj.to_owned());
+            }
+            if ev.is_shutdown_residual {
+                self.shutdown_residuals.push(PendingShutdownResidual {
+                    session_id: ev.session_id.clone(),
+                    model: ev.model.clone(),
+                    project: proj.to_owned(),
+                    run_start_unix_secs: ev.run_start_unix_secs,
+                    shutdown_ts_unix_secs: ev.ts_unix_secs,
+                    tokens: ev.tokens,
+                });
+                continue;
+            }
+            if is_in_recent_window(ev.ts_unix_secs, now_secs) {
+                *recent_tokens = recent_tokens.saturating_add(ev.tokens.total());
+            }
+            let date = dates.to_ymd(ev.ts_unix_secs);
+            bag.add(
+                date.clone(),
+                ev.model.clone(),
+                proj.to_owned(),
+                ev.tokens,
+                0,
+                None,
+            );
+            if let Some(sid) = ev.session_id.as_deref() {
+                let slot = self
+                    .day_model_totals
+                    .entry((sid.to_owned(), date, ev.model.clone()))
+                    .or_default();
+                *slot = slot.saturating_add(ev.tokens);
+            }
+        }
+    }
+}
+
+fn scan_copilot_session_state(
+    ctx: &CopilotScanCtx<'_>,
+    updates: &mut LedgerUpdates,
+    seen_keys: &mut HashSet<String>,
+    partial: &mut bool,
+    recent_tokens: &mut u64,
+) -> (Vec<SpendRollupEntry>, CopilotSessionCoverage) {
+    let mut bag = RollupBag::default();
+    let mut coverage = CopilotSessionCoverage::default();
+    let sess_root = join_path(ctx.home, &[".copilot", "session-state"]);
+    let sess_files = collect_copilot_session_files(ctx.fs, ctx.home, ctx.cutoff_secs, partial);
+
+    for file in sess_files {
+        seen_keys.insert(file.path.clone());
+        if !ctx.force
+            && let Some(cached) = ctx.cache.files.get(&file.path)
+            && cached.zone_key == ctx.zone_key
+            && cached.mtime_nanos == file.mtime_nanos
+            && cached.file_size_bytes == file.file_size_bytes
+            && cached.aux_mtime_nanos == file.aux_mtime_nanos
+            && cached.aux_size_bytes == file.aux_size_bytes
+        {
+            let proj = cached
+                .copilot_project
+                .as_deref()
+                .unwrap_or(UNATTRIBUTED_PROJECT);
+            coverage.record_events(
+                ctx.dates,
+                ctx.now_secs,
+                proj,
+                &cached.copilot_events,
+                &mut bag,
+                recent_tokens,
+            );
+            continue;
+        }
+        let parsed = match parse_copilot_session_file(ctx.fs, &file.path, ctx.dates) {
+            Ok(p) => p,
+            Err(err) => {
+                if is_read_failure(&err) {
+                    *partial = true;
+                }
+                continue;
+            }
+        };
+        let proj = parsed
+            .copilot_project
+            .as_deref()
+            .unwrap_or(UNATTRIBUTED_PROJECT);
+        coverage.record_events(
+            ctx.dates,
+            ctx.now_secs,
+            proj,
+            &parsed.copilot_events,
+            &mut bag,
+            recent_tokens,
+        );
+        *partial |= parsed.partial;
+        if parsed.cacheable {
+            updates.files_put.insert(
+                file.path.clone(),
+                make_copilot_cached_rollup(&file, ctx.zone_key, parsed),
+            );
+        } else {
+            updates.files_remove.insert(file.path);
+        }
+    }
+    for (path, cached) in &ctx.cache.files {
+        if seen_keys.contains(path) || !path_under_dir(path, &sess_root) {
+            continue;
+        }
+        let mtime_secs = u64::try_from(cached.mtime_nanos / 1_000_000_000).unwrap_or(0);
+        if mtime_secs < ctx.max_retention_cutoff || !is_missing_on_disk(ctx.fs, path) {
+            continue;
+        }
+        let proj = cached
+            .copilot_project
+            .as_deref()
+            .unwrap_or(UNATTRIBUTED_PROJECT);
+        coverage.record_events(
+            ctx.dates,
+            ctx.now_secs,
+            proj,
+            &cached.copilot_events,
+            &mut bag,
+            recent_tokens,
+        );
+    }
+    coverage.shutdown_residuals.sort_by(|a, b| {
+        a.shutdown_ts_unix_secs
+            .cmp(&b.shutdown_ts_unix_secs)
+            .then_with(|| a.run_start_unix_secs.cmp(&b.run_start_unix_secs))
+            .then_with(|| a.session_id.cmp(&b.session_id))
+            .then_with(|| a.model.cmp(&b.model))
+    });
+    (bag.into_entries(ProviderId::GitHubCopilot), coverage)
+}
+
+fn deduct_otel_from_shutdown_residuals(
+    dates: &DateMapper,
+    residuals: &mut [PendingShutdownResidual],
+    ev: &CachedCopilotEvent,
+    ev_date: &str,
+    mut otel_budget: TokenCounts,
+) {
+    let Some(sid) = ev.session_id.as_deref() else {
+        return;
+    };
+    for res in residuals {
+        if otel_budget.is_empty() {
+            break;
+        }
+        if res.tokens.is_empty() || res.session_id.as_deref() != Some(sid) || res.model != ev.model
+        {
+            continue;
+        }
+        let in_run_window = match res.run_start_unix_secs {
+            Some(start_ts) => {
+                ev.ts_unix_secs >= start_ts && ev.ts_unix_secs <= res.shutdown_ts_unix_secs
+            }
+            None => {
+                ev.ts_unix_secs <= res.shutdown_ts_unix_secs
+                    && dates.to_ymd(res.shutdown_ts_unix_secs) == ev_date
+            }
+        };
+        if in_run_window {
+            res.tokens = reconcile_copilot_overlap(res.tokens, &mut otel_budget);
+        }
+    }
+}
+
+fn collect_deduped_copilot_otel_events(
+    ctx: &CopilotScanCtx<'_>,
+    updates: &mut LedgerUpdates,
+    seen_keys: &mut HashSet<String>,
+    partial: &mut bool,
+) -> Vec<CachedCopilotEvent> {
+    let otel_root = join_path(ctx.home, &[".copilot", "otel"]);
+    let otel_files = collect_copilot_otel_files(ctx.fs, ctx.home, ctx.cutoff_secs, partial);
+    let mut keyed: BTreeMap<String, CachedCopilotEvent> = BTreeMap::new();
+    let mut anon: Vec<CachedCopilotEvent> = Vec::new();
+
+    for file in otel_files {
+        seen_keys.insert(file.path.clone());
+        if !ctx.force
+            && let Some(cached) = ctx.cache.files.get(&file.path)
+            && cached.zone_key == ctx.zone_key
+            && cached.mtime_nanos == file.mtime_nanos
+            && cached.file_size_bytes == file.file_size_bytes
+        {
+            for ev in &cached.copilot_events {
+                insert_deduped_otel_event(ev.clone(), &mut keyed, &mut anon);
+            }
+            continue;
+        }
+        let parsed = match parse_copilot_otel_file(ctx.fs, &file.path, ctx.dates) {
+            Ok(p) => p,
+            Err(err) => {
+                if is_read_failure(&err) {
+                    *partial = true;
+                }
+                continue;
+            }
+        };
+        for ev in &parsed.copilot_events {
+            insert_deduped_otel_event(ev.clone(), &mut keyed, &mut anon);
+        }
+        *partial |= parsed.partial;
+        updates.files_put.insert(
+            file.path.clone(),
+            make_copilot_cached_rollup(&file, ctx.zone_key, parsed),
+        );
+    }
+    for (path, cached) in &ctx.cache.files {
+        if seen_keys.contains(path) || !path_under_dir(path, &otel_root) {
+            continue;
+        }
+        let mtime_secs = u64::try_from(cached.mtime_nanos / 1_000_000_000).unwrap_or(0);
+        if mtime_secs < ctx.max_retention_cutoff || !is_missing_on_disk(ctx.fs, path) {
+            continue;
+        }
+        for ev in &cached.copilot_events {
+            insert_deduped_otel_event(ev.clone(), &mut keyed, &mut anon);
+        }
+    }
+
+    let mut all_events = anon;
+    all_events.extend(keyed.into_values());
+    all_events.sort_by(|a, b| {
+        a.ts_unix_secs
+            .cmp(&b.ts_unix_secs)
+            .then_with(|| a.span_id.cmp(&b.span_id))
+            .then_with(|| a.model.cmp(&b.model))
+    });
+    all_events
+}
+
+fn scan_copilot_otel(
+    ctx: &CopilotScanCtx<'_>,
+    updates: &mut LedgerUpdates,
+    seen_keys: &mut HashSet<String>,
+    mut coverage: CopilotSessionCoverage,
+    partial: &mut bool,
+    recent_tokens: &mut u64,
+) -> Vec<SpendRollupEntry> {
+    let all_events = collect_deduped_copilot_otel_events(ctx, updates, seen_keys, partial);
+
+    let mut bag = RollupBag::default();
+    for ev in all_events {
+        let date = ctx.dates.to_ymd(ev.ts_unix_secs);
+        // Reconcile overlapping `assistant.usage` and OTel spans per `(session, day, model)` using
+        // inclusive input/output totals so mismatched cache/reasoning detail never double-counts.
+        let tokens = if let Some(sid) = ev.session_id.as_deref()
+            && let Some(budget) =
+                coverage
+                    .day_model_totals
+                    .get_mut(&(sid.to_owned(), date.clone(), ev.model.clone()))
+        {
+            reconcile_copilot_overlap(ev.tokens, budget)
+        } else {
+            ev.tokens
+        };
+        if tokens.is_empty() {
+            continue;
+        }
+        if is_in_recent_window(ev.ts_unix_secs, ctx.now_secs) {
+            *recent_tokens = recent_tokens.saturating_add(tokens.total());
+        }
+        let project = ev
+            .project
+            .as_deref()
+            .or_else(|| {
+                ev.session_id
+                    .as_deref()
+                    .and_then(|sid| coverage.session_projects.get(sid).map(String::as_str))
+            })
+            .unwrap_or(UNATTRIBUTED_PROJECT)
+            .to_owned();
+        bag.add(date.clone(), ev.model.clone(), project, tokens, 0, None);
+        // Deduct newly emitted OTel spans from matching run-level shutdown residuals across
+        // `[run_start, shutdown_ts]` so overnight shutdown summaries never double-count pre-midnight spans.
+        deduct_otel_from_shutdown_residuals(
+            ctx.dates,
+            &mut coverage.shutdown_residuals,
+            &ev,
+            &date,
+            tokens,
+        );
+    }
+
+    for res in coverage.shutdown_residuals {
+        if res.tokens.is_empty() {
+            continue;
+        }
+        if is_in_recent_window(res.shutdown_ts_unix_secs, ctx.now_secs) {
+            *recent_tokens = recent_tokens.saturating_add(res.tokens.total());
+        }
+        let date = ctx.dates.to_ymd(res.shutdown_ts_unix_secs);
+        bag.add(date, res.model, res.project, res.tokens, 0, None);
+    }
+    bag.into_entries(ProviderId::GitHubCopilot)
+}
+
+fn scan_copilot_spend_logs(
+    ctx: &CopilotScanCtx<'_>,
+    updates: &mut LedgerUpdates,
+    seen_keys: &mut HashSet<String>,
+    partial: &mut bool,
+    recent_tokens: &mut u64,
+) -> Vec<SpendRollupEntry> {
+    let (mut entries, coverage) =
+        scan_copilot_session_state(ctx, updates, seen_keys, partial, recent_tokens);
+    entries.extend(scan_copilot_otel(
+        ctx,
+        updates,
+        seen_keys,
+        coverage,
+        partial,
+        recent_tokens,
+    ));
+    entries
 }
 
 // --- 5. OpenCode Go (`opencode stats --days N --json --models --cost`) ---
@@ -6099,9 +7531,65 @@ fn collect_invalidated_ledger_keys(
     }
 }
 
+fn scan_agy_and_grok(
+    ctx: &CopilotScanCtx<'_>,
+    updates: &mut LedgerUpdates,
+    seen_keys: &mut HashSet<String>,
+    partial_providers: &mut BTreeSet<ProviderId>,
+    recent_tokens: &mut u64,
+) -> Vec<SpendRollupEntry> {
+    let mut entries = Vec::new();
+    let mut agy_partial = false;
+    let agy_files = collect_antigravity_files(ctx.fs, ctx.home, ctx.cutoff_secs, &mut agy_partial);
+    let agy_root = join_path(ctx.home, &[".gemini"]);
+    entries.extend(scan_cached_files(
+        ctx.fs,
+        &agy_root,
+        ctx.zone_key,
+        ctx.now_secs,
+        ctx.max_retention_cutoff,
+        agy_files,
+        ctx.dates,
+        ctx.cache,
+        updates,
+        seen_keys,
+        ctx.force,
+        &mut agy_partial,
+        recent_tokens,
+        |p| parse_antigravity_file(ctx.fs, p, ctx.dates),
+    ));
+    if agy_partial {
+        partial_providers.insert(ProviderId::GoogleUltra);
+    }
+
+    let mut grok_partial = false;
+    let grok_files = collect_grok_files(ctx.fs, ctx.home, ctx.cutoff_secs, &mut grok_partial);
+    let grok_root = join_path(ctx.home, &[".grok"]);
+    entries.extend(scan_cached_files(
+        ctx.fs,
+        &grok_root,
+        ctx.zone_key,
+        ctx.now_secs,
+        ctx.max_retention_cutoff,
+        grok_files,
+        ctx.dates,
+        ctx.cache,
+        updates,
+        seen_keys,
+        ctx.force,
+        &mut grok_partial,
+        recent_tokens,
+        |p| parse_grok_file(ctx.fs, p, ctx.dates),
+    ));
+    if grok_partial {
+        partial_providers.insert(ProviderId::GrokUltra);
+    }
+    entries
+}
+
 #[allow(
     clippy::too_many_arguments,
-    reason = "file-log scan helper aggregates the 4 local file-based providers"
+    reason = "file-log scan helper aggregates the local file-based providers"
 )]
 fn scan_home_spend_logs(
     fs: &dyn FileSystem,
@@ -6165,50 +7653,35 @@ fn scan_home_spend_logs(
         partial_providers.insert(ProviderId::ChatGptPlus);
     }
 
-    let mut agy_partial = false;
-    let agy_files = collect_antigravity_files(fs, home, cutoff_secs, &mut agy_partial);
-    let agy_root = join_path(home, &[".gemini"]);
-    entries.extend(scan_cached_files(
+    let ctx = CopilotScanCtx {
         fs,
-        &agy_root,
+        home,
         zone_key,
         now_secs,
+        cutoff_secs,
         max_retention_cutoff,
-        agy_files,
         dates,
         cache,
+        force,
+    };
+    entries.extend(scan_agy_and_grok(
+        &ctx,
         updates,
         seen_keys,
-        force,
-        &mut agy_partial,
+        partial_providers,
         recent_tokens,
-        |p| parse_antigravity_file(fs, p, dates),
     ));
-    if agy_partial {
-        partial_providers.insert(ProviderId::GoogleUltra);
-    }
 
-    let mut grok_partial = false;
-    let grok_files = collect_grok_files(fs, home, cutoff_secs, &mut grok_partial);
-    let grok_root = join_path(home, &[".grok"]);
-    entries.extend(scan_cached_files(
-        fs,
-        &grok_root,
-        zone_key,
-        now_secs,
-        max_retention_cutoff,
-        grok_files,
-        dates,
-        cache,
+    let mut copilot_partial = false;
+    entries.extend(scan_copilot_spend_logs(
+        &ctx,
         updates,
         seen_keys,
-        force,
-        &mut grok_partial,
+        &mut copilot_partial,
         recent_tokens,
-        |p| parse_grok_file(fs, p, dates),
     ));
-    if grok_partial {
-        partial_providers.insert(ProviderId::GrokUltra);
+    if copilot_partial {
+        partial_providers.insert(ProviderId::GitHubCopilot);
     }
     entries
 }
@@ -6325,7 +7798,7 @@ fn probe_spend_inner(
     .with_recent_tokens_per_min(tokens_per_min_over_recent_window(recent_tokens))
 }
 
-/// Probes the local workstation's 5 providers using DST-accurate system local time and incremental cache.
+/// Probes the local workstation's 6 providers using DST-accurate system local time and incremental cache.
 #[must_use]
 pub fn probe_local_spend_cached(window_days: u16, force: bool) -> SpendSnapshot {
     let fs = RealFileSystem::from_env();
@@ -9442,6 +10915,8 @@ mod tests {
                     agy_events: Vec::new(),
                     grok_project: None,
                     grok_events: Vec::new(),
+                    copilot_project: None,
+                    copilot_events: Vec::new(),
                     entries: Vec::new(),
                 },
             );
@@ -14226,6 +15701,794 @@ mod tests {
             vec![ProviderId::ClaudePro, ProviderId::GrokUltra]
         );
         assert!(snap.by_provider[0].has_partial_coverage);
+        Ok(())
+    }
+
+    #[test]
+    fn copilot_session_events_workspace_yaml_shutdown_reconciliation_and_zero_usage_work()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // 2026-12-23T18:00:00Z
+        let now = 1_798_048_800_u64;
+        let clock = VirtualClock::new(now);
+        let tmp = TempDir::new()?;
+
+        // Session 1: workspace.yaml + session.start + assistant.usage + session.shutdown with extra residual.
+        let s1 = tmp.path().join(".copilot/session-state/sess-1");
+        fs::create_dir_all(&s1)?;
+        fs::write(
+            s1.join("workspace.yaml"),
+            "id: sess-1\ncwd: /home/demo/repos/pace\nclient_name: copilot-cli\n",
+        )?;
+        fs::write(
+            s1.join("events.jsonl"),
+            concat!(
+                r#"{"type":"session.start","timestamp":"2026-12-23T17:00:00.000Z","data":{"sessionId":"sess-1","startTime":"2026-12-23T17:00:00.000Z","selectedModel":"gpt-6.2-sol"}}"#,
+                "\n",
+                r#"{"type":"assistant.usage","timestamp":"2026-12-23T17:05:00.000Z","data":{"model":"gpt-6.2-sol","inputTokens":10000,"outputTokens":500,"cacheReadTokens":6000,"cacheWriteTokens":0}}"#,
+                "\n",
+                r#"{"type":"session.shutdown","timestamp":"2026-12-23T17:10:00.000Z","data":{"shutdownType":"routine","totalPremiumRequests":2,"totalNanoAiu":1500,"sessionStartTime":1798045200000,"modelMetrics":{"gpt-6.2-sol":{"requests":{"count":2,"cost":2},"usage":{"inputTokens":15000,"outputTokens":800,"cacheReadTokens":9000,"cacheWriteTokens":0}}}}}"#,
+                "\n"
+            ),
+        )?;
+
+        // Session 2: zero-usage session (exact shape seen on idle Copilot runs) must not crash.
+        let s2 = tmp.path().join(".copilot/session-state/sess-empty");
+        fs::create_dir_all(&s2)?;
+        fs::write(
+            s2.join("events.jsonl"),
+            concat!(
+                r#"{"type":"session.start","timestamp":"2026-12-23T17:20:00.000Z","data":{"sessionId":"sess-empty","startTime":"2026-12-23T17:20:00.000Z","selectedModel":"gpt-6.2-sol"}}"#,
+                "\n",
+                r#"{"type":"session.shutdown","timestamp":"2026-12-23T17:20:02.000Z","data":{"shutdownType":"routine","totalPremiumRequests":0,"totalNanoAiu":0,"modelMetrics":{}}}"#,
+                "\n"
+            ),
+        )?;
+
+        // Optional OTel JSONL: one duplicate span for `sess-1` (must be skipped!) and one span for `sess-otel-only`.
+        let otel_dir = tmp.path().join(".copilot/otel/2026/12");
+        fs::create_dir_all(&otel_dir)?;
+        fs::write(
+            otel_dir.join("traces.jsonl"),
+            concat!(
+                r#"{"spanId":"dup-s1","startTime":[1798045500,0],"attributes":{"gen_ai.conversation.id":"sess-1","gen_ai.response.model":"gpt-6.2-sol","gen_ai.usage.input_tokens":10000,"gen_ai.usage.output_tokens":500,"gen_ai.usage.cache_read.input_tokens":6000}}"#,
+                "\n",
+                r#"{"resourceSpans":[{"scopeSpans":[{"spans":[{"spanId":"otel-2","startTimeUnixNano":"1798046000000000000","attributes":[{"key":"gen_ai.conversation.id","value":{"stringValue":"sess-otel-only"}},{"key":"gen_ai.response.model","value":{"stringValue":"claude-sonnet-4-6"}},{"key":"gen_ai.usage.input_tokens","value":{"intValue":"2000"}},{"key":"gen_ai.usage.output_tokens","value":{"intValue":"400"}},{"key":"gen_ai.usage.cache_read.input_tokens","value":{"intValue":"500"}},{"key":"cwd","value":{"stringValue":"/work/other-app"}}]}]}]}]}"#,
+                "\n"
+            ),
+        )?;
+
+        let fs_handle = RealFileSystem::with_home(tmp.path().to_string_lossy().into_owned());
+        let cache_dir = tmp.path().join(".cache");
+        let snap = probe_spend(
+            &fs_handle,
+            &NullCommandRunner,
+            &clock,
+            0,
+            7,
+            Some(&cache_dir),
+            false,
+        );
+
+        assert!(!snap.has_partial_coverage);
+        let copilot = snap
+            .by_provider
+            .iter()
+            .find(|p| p.provider_id == ProviderId::GitHubCopilot)
+            .ok_or("missing GitHubCopilot spend summary")?;
+        // sess-1 total: 15_000 input (6_000 uncached + 9_000 cache_read) + 800 output = 15_800
+        // otel-2 total: 2_000 input (1_500 uncached + 500 cache_read) + 400 output = 2_400
+        // Combined = 18_200 (dup-s1 skipped, zero double-count of assistant.usage + shutdown!)
+        assert_eq!(copilot.period_tokens, 18_200);
+        assert_eq!(copilot.today_tokens, 18_200);
+        assert_eq!(snap.today.tokens.input, 7_500);
+        assert_eq!(snap.today.tokens.cache_read, 9_500);
+        assert_eq!(snap.today.tokens.output, 1_200);
+
+        let proj_names: Vec<&str> = snap.by_project.iter().map(|p| p.project.as_str()).collect();
+        assert!(proj_names.contains(&"pace"));
+        assert!(proj_names.contains(&"other-app"));
+
+        // Second warm call hits ledger cache cleanly and returns identical totals.
+        let warm = probe_spend(
+            &fs_handle,
+            &NullCommandRunner,
+            &clock,
+            0,
+            7,
+            Some(&cache_dir),
+            false,
+        );
+        assert_eq!(warm.today.total_tokens, 18_200);
+        Ok(())
+    }
+
+    #[test]
+    fn migrates_v21_ledger_preserving_pruned_claude_and_codex_alongside_copilot()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // 2026-12-23T18:00:00Z
+        let now = 1_798_048_800_u64;
+        let clock = VirtualClock::new(now);
+        let tmp = TempDir::new()?;
+        let home = tmp.path().to_string_lossy().into_owned();
+        let cache_dir = tmp.path().join(".cache");
+        let ledger_path = cache_dir.join("pace").join(super::LEDGER_CACHE_FILE);
+
+        // 1. Seed real Claude and Codex logs and build a real ledger file on disk.
+        let claude_dir = tmp.path().join(".claude/projects/-src-pace");
+        let codex_dir = tmp.path().join(".codex/sessions/2026/12/23");
+        fs::create_dir_all(&claude_dir)?;
+        fs::create_dir_all(&codex_dir)?;
+        let claude_log = claude_dir.join("pruned.jsonl");
+        let codex_log = codex_dir.join("rollout-pruned.jsonl");
+        fs::write(
+            &claude_log,
+            r#"{"timestamp":"2026-12-23T17:00:00Z","cwd":"/src/pace","message":{"id":"msg-v21-1","model":"claude-sonnet-4-6","usage":{"input_tokens":8000,"output_tokens":2000}}}"#,
+        )?;
+        fs::write(
+            &codex_log,
+            concat!(
+                r#"{"type":"session_meta","timestamp":"2026-12-23T17:00:00Z","payload":{"id":"codex-v21-1","cwd":"/src/pace"}}"#,
+                "\n",
+                r#"{"type":"turn_context","timestamp":"2026-12-23T17:00:00Z","payload":{"cwd":"/src/pace","model":"gpt-5"}}"#,
+                "\n",
+                r#"{"type":"event_msg","timestamp":"2026-12-23T17:00:01Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":15000,"output_tokens":5000}}}}"#,
+                "\n",
+            ),
+        )?;
+
+        let fs_handle = RealFileSystem::with_home(home);
+        let seeded = probe_spend(
+            &fs_handle,
+            &NullCommandRunner,
+            &clock,
+            0,
+            7,
+            Some(&cache_dir),
+            false,
+        );
+        assert_eq!(seeded.today.total_tokens, 30_000);
+
+        // 2. Rewrite the persisted ledger to exact v21 format (version 21, zero Copilot fields)
+        // and prune the original Claude & Codex source logs from disk.
+        let mut ledger_val: serde_json::Value = serde_json::from_slice(&fs::read(&ledger_path)?)?;
+        let obj = ledger_val.as_object_mut().ok_or("ledger root")?;
+        obj.insert(
+            "version".to_owned(),
+            serde_json::Value::from(super::LEDGER_CACHE_MIGRATABLE_VERSION),
+        );
+        if let Some(files) = obj
+            .get_mut("files")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            for entry in files
+                .values_mut()
+                .filter_map(serde_json::Value::as_object_mut)
+            {
+                entry.remove("copilot_project");
+                entry.remove("copilot_events");
+            }
+        }
+        fs::write(&ledger_path, serde_json::to_vec(&ledger_val)?)?;
+        fs::remove_file(&claude_log)?;
+        fs::remove_file(&codex_log)?;
+
+        // 3. Add a live Copilot session alongside the migrated v21 pruned history.
+        let sess = tmp.path().join(".copilot/session-state/sess-mig");
+        fs::create_dir_all(&sess)?;
+        fs::write(
+            sess.join("events.jsonl"),
+            r#"{"type":"assistant.usage","timestamp":"2026-12-23T17:30:00Z","data":{"model":"gpt-5","inputTokens":4000,"outputTokens":1000}}"#,
+        )?;
+
+        let snap = probe_spend(
+            &fs_handle,
+            &NullCommandRunner,
+            &clock,
+            0,
+            7,
+            Some(&cache_dir),
+            false,
+        );
+        assert_eq!(snap.today.total_tokens, 35_000);
+        let provider_tokens = |id: ProviderId| {
+            snap.by_provider
+                .iter()
+                .find(|p| p.provider_id == id)
+                .map_or(0, |p| p.today_tokens)
+        };
+        assert_eq!(provider_tokens(ProviderId::ClaudePro), 10_000);
+        assert_eq!(provider_tokens(ProviderId::ChatGptPlus), 20_000);
+        assert_eq!(provider_tokens(ProviderId::GitHubCopilot), 5_000);
+
+        // 4. Persisted ledger is upgraded cleanly to current version with all retained entries intact.
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&ledger_path)?)?;
+        assert_eq!(
+            saved.get("version").and_then(serde_json::Value::as_u64),
+            Some(u64::from(super::LEDGER_CACHE_VERSION))
+        );
+        let warm = probe_spend(
+            &fs_handle,
+            &NullCommandRunner,
+            &clock,
+            0,
+            7,
+            Some(&cache_dir),
+            false,
+        );
+        assert_eq!(warm.today.total_tokens, 35_000);
+        Ok(())
+    }
+
+    #[test]
+    fn copilot_resumed_multiday_session_reconciles_each_run_independently()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // 2026-12-23T18:00:00Z (Wednesday)
+        let now = 1_798_048_800_u64;
+        let clock = VirtualClock::new(now);
+        let tmp = TempDir::new()?;
+
+        // Session A: Monday shutdown-only 1,000 + Tuesday resumed active `assistant.usage` 500
+        // (explicit `session.resume`) -> must total 1,500 across 2026-12-21 and 2026-12-22.
+        let sess_a = tmp
+            .path()
+            .join(".copilot/session-state/sess-resumed-explicit");
+        fs::create_dir_all(&sess_a)?;
+        fs::write(
+            sess_a.join("events.jsonl"),
+            concat!(
+                r#"{"type":"session.start","timestamp":"2026-12-21T10:00:00Z","data":{"sessionId":"sess-resumed-explicit","startTime":"2026-12-21T10:00:00Z","selectedModel":"gpt-5"}}"#,
+                "\n",
+                r#"{"type":"session.shutdown","timestamp":"2026-12-21T10:30:00Z","data":{"sessionStartTime":1797847200000,"modelMetrics":{"gpt-5":{"usage":{"inputTokens":800,"outputTokens":200}}}}}"#,
+                "\n",
+                r#"{"type":"session.resume","timestamp":"2026-12-22T14:00:00Z","data":{"sessionId":"sess-resumed-explicit","resumeTime":"2026-12-22T14:00:00Z","selectedModel":"gpt-5"}}"#,
+                "\n",
+                r#"{"type":"assistant.usage","timestamp":"2026-12-22T14:05:00Z","data":{"model":"gpt-5","inputTokens":400,"outputTokens":100}}"#,
+                "\n"
+            ),
+        )?;
+
+        // Session B: Monday shutdown-only 1,000 + Tuesday implicit-resume active `assistant.usage` 500
+        // (no `session.resume`) + Wednesday resumed run (`assistant.usage` 400 + `session.shutdown` 700).
+        let sess_b = tmp
+            .path()
+            .join(".copilot/session-state/sess-resumed-implicit");
+        fs::create_dir_all(&sess_b)?;
+        fs::write(
+            sess_b.join("events.jsonl"),
+            concat!(
+                r#"{"type":"session.start","timestamp":"2026-12-21T09:00:00Z","data":{"sessionId":"sess-resumed-implicit","startTime":"2026-12-21T09:00:00Z","selectedModel":"gpt-5"}}"#,
+                "\n",
+                r#"{"type":"session.shutdown","timestamp":"2026-12-21T09:20:00Z","data":{"sessionStartTime":1797843600000,"modelMetrics":{"gpt-5":{"usage":{"inputTokens":750,"outputTokens":250}}}}}"#,
+                "\n",
+                r#"{"type":"assistant.usage","timestamp":"2026-12-22T11:00:00Z","data":{"model":"gpt-5","inputTokens":350,"outputTokens":150}}"#,
+                "\n",
+                r#"{"type":"session.resume","timestamp":"2026-12-23T12:00:00Z","data":{"sessionId":"sess-resumed-implicit","resumeTime":"2026-12-23T12:00:00Z","selectedModel":"gpt-5"}}"#,
+                "\n",
+                r#"{"type":"assistant.usage","timestamp":"2026-12-23T12:05:00Z","data":{"model":"gpt-5","inputTokens":300,"outputTokens":100}}"#,
+                "\n",
+                r#"{"type":"session.shutdown","timestamp":"2026-12-23T12:15:00Z","data":{"sessionStartTime":1798027200000,"modelMetrics":{"gpt-5":{"usage":{"inputTokens":500,"outputTokens":200}}}}}"#,
+                "\n"
+            ),
+        )?;
+
+        let fs_handle = RealFileSystem::with_home(tmp.path().to_string_lossy().into_owned());
+        let snap = probe_spend(&fs_handle, &NullCommandRunner, &clock, 0, 7, None, true);
+        let day_tokens = |ymd: &str| {
+            snap.daily
+                .iter()
+                .find(|d| d.date.as_str() == ymd)
+                .map_or(0, |d| d.total_tokens)
+        };
+        assert_eq!(day_tokens("2026-12-21"), 2_000);
+        assert_eq!(day_tokens("2026-12-22"), 1_000);
+        assert_eq!(day_tokens("2026-12-23"), 700);
+        assert_eq!(snap.period.total_tokens, 3_700);
+        Ok(())
+    }
+
+    #[test]
+    fn copilot_otel_rotation_preserves_span_identity_across_live_and_retained_files()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_798_048_800_u64;
+        let clock = VirtualClock::new(now);
+        let tmp = TempDir::new()?;
+        let cache_dir = tmp.path().join(".cache");
+        let otel_dir = tmp.path().join(".copilot/otel");
+        fs::create_dir_all(&otel_dir)?;
+
+        let span1 = r#"{"traceId":"trace-1","spanId":"span-rot-1","endTimeUnixNano":"1798045500000000000","attributes":{"gen_ai.conversation.id":"sess-otel-rot","gen_ai.response.model":"gpt-5","gen_ai.usage.input_tokens":800,"gen_ai.usage.output_tokens":200}}"#;
+        let span2 = r#"{"traceId":"trace-1","spanId":"span-rot-2","endTimeUnixNano":"1798046000000000000","attributes":{"gen_ai.conversation.id":"sess-otel-rot","gen_ai.response.model":"gpt-5","gen_ai.usage.input_tokens":400,"gen_ai.usage.output_tokens":100}}"#;
+        let active_path = otel_dir.join("traces.jsonl");
+        let rotated_path = otel_dir.join("traces-1.jsonl");
+        fs::write(&active_path, format!("{span1}\n"))?;
+
+        let fs_handle = RealFileSystem::with_home(tmp.path().to_string_lossy().into_owned());
+        let first = probe_spend(
+            &fs_handle,
+            &NullCommandRunner,
+            &clock,
+            0,
+            7,
+            Some(&cache_dir),
+            false,
+        );
+        assert_eq!(first.today.total_tokens, 1_000);
+
+        // Rotate `traces.jsonl` -> `traces-1.jsonl`: `traces.jsonl` is now retained in cache
+        // while `traces-1.jsonl` is live on disk; span-rot-1 must still be counted once.
+        fs::rename(&active_path, &rotated_path)?;
+        let after_rotate = probe_spend(
+            &fs_handle,
+            &NullCommandRunner,
+            &clock,
+            0,
+            7,
+            Some(&cache_dir),
+            false,
+        );
+        assert_eq!(after_rotate.today.total_tokens, 1_000);
+
+        // Recreate live `traces.jsonl` with both overlapping `span-rot-1` and new `span-rot-2`.
+        fs::write(&active_path, format!("{span1}\n{span2}\n"))?;
+        let with_new_live = probe_spend(
+            &fs_handle,
+            &NullCommandRunner,
+            &clock,
+            0,
+            7,
+            Some(&cache_dir),
+            false,
+        );
+        assert_eq!(with_new_live.today.total_tokens, 1_500);
+        Ok(())
+    }
+
+    #[test]
+    fn copilot_partial_session_state_does_not_suppress_additional_otel_spans()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_798_048_800_u64; // 2026-12-23T18:00:00Z
+        let clock = VirtualClock::new(now);
+        let tmp = TempDir::new()?;
+
+        // Partial session-state: only one turn logged on 2026-12-22 for gpt-5 (1,000 tokens).
+        let sess = tmp.path().join(".copilot/session-state/sess-partial");
+        fs::create_dir_all(&sess)?;
+        fs::write(sess.join("workspace.yaml"), "cwd: /home/demo/repos/pace\n")?;
+        fs::write(
+            sess.join("events.jsonl"),
+            concat!(
+                r#"{"type":"session.start","timestamp":"2026-12-22T10:00:00Z","data":{"sessionId":"sess-partial","startTime":"2026-12-22T10:00:00Z","selectedModel":"gpt-5"}}"#,
+                "\n",
+                r#"{"type":"assistant.usage","timestamp":"2026-12-22T10:05:00Z","data":{"model":"gpt-5","inputTokens":800,"outputTokens":200}}"#,
+                "\n"
+            ),
+        )?;
+
+        // OTel contains: overlapping turn (1,000), extra same-day/same-model turn (1,500),
+        // another model in the same session (800), and a next-day turn (600).
+        let otel_dir = tmp.path().join(".copilot/otel");
+        fs::create_dir_all(&otel_dir)?;
+        fs::write(
+            otel_dir.join("traces.jsonl"),
+            concat!(
+                r#"{"spanId":"sp-1","endTimeUnixNano":"1797933900000000000","attributes":{"gen_ai.conversation.id":"sess-partial","gen_ai.response.model":"gpt-5","gen_ai.usage.input_tokens":800,"gen_ai.usage.output_tokens":200}}"#,
+                "\n",
+                r#"{"spanId":"sp-2","endTimeUnixNano":"1797934200000000000","attributes":{"gen_ai.conversation.id":"sess-partial","gen_ai.response.model":"gpt-5","gen_ai.usage.input_tokens":1200,"gen_ai.usage.output_tokens":300}}"#,
+                "\n",
+                r#"{"spanId":"sp-3","endTimeUnixNano":"1797934500000000000","attributes":{"gen_ai.conversation.id":"sess-partial","gen_ai.response.model":"claude-sonnet-4-6","gen_ai.usage.input_tokens":600,"gen_ai.usage.output_tokens":200}}"#,
+                "\n",
+                r#"{"spanId":"sp-4","endTimeUnixNano":"1798027200000000000","attributes":{"gen_ai.conversation.id":"sess-partial","gen_ai.response.model":"gpt-5","gen_ai.usage.input_tokens":500,"gen_ai.usage.output_tokens":100}}"#,
+                "\n"
+            ),
+        )?;
+
+        let fs_handle = RealFileSystem::with_home(tmp.path().to_string_lossy().into_owned());
+        let snap = probe_spend(&fs_handle, &NullCommandRunner, &clock, 0, 7, None, true);
+        let day_tokens = |ymd: &str| {
+            snap.daily
+                .iter()
+                .find(|d| d.date.as_str() == ymd)
+                .map_or(0, |d| d.total_tokens)
+        };
+        assert_eq!(day_tokens("2026-12-22"), 3_300);
+        assert_eq!(day_tokens("2026-12-23"), 600);
+        assert_eq!(snap.period.total_tokens, 3_900);
+        assert_eq!(snap.by_project.len(), 1);
+        assert_eq!(snap.by_project[0].project.as_str(), "pace");
+        Ok(())
+    }
+
+    #[test]
+    fn copilot_otel_sorts_by_mtime_before_cap_and_marks_partial_coverage()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_798_048_800_u64;
+        let clock = VirtualClock::new(now);
+        let tmp = TempDir::new()?;
+        let otel_dir = tmp.path().join(".copilot/otel");
+        fs::create_dir_all(&otel_dir)?;
+
+        let older_mtime = std::time::UNIX_EPOCH + std::time::Duration::from_secs(now - 3_600);
+        for i in 0..super::COPILOT_OTEL_MAX_FILES {
+            let p = otel_dir.join(format!("a-old-{i:03}.jsonl"));
+            fs::write(
+                &p,
+                format!(
+                    r#"{{"spanId":"old-{i}","endTimeUnixNano":"1798045200000000000","attributes":{{"gen_ai.response.model":"gpt-5","gen_ai.usage.input_tokens":100,"gen_ai.usage.output_tokens":0}}}}"#
+                ),
+            )?;
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&p)?
+                .set_modified(older_mtime)?;
+        }
+
+        let newer_mtime = std::time::UNIX_EPOCH + std::time::Duration::from_secs(now - 60);
+        for i in 0..4_usize {
+            let p = otel_dir.join(format!("z-newest-{i}.jsonl"));
+            fs::write(
+                &p,
+                format!(
+                    r#"{{"spanId":"new-{i}","endTimeUnixNano":"1798048700000000000","attributes":{{"gen_ai.response.model":"gpt-5","gen_ai.usage.input_tokens":10000,"gen_ai.usage.output_tokens":0}}}}"#
+                ),
+            )?;
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&p)?
+                .set_modified(newer_mtime)?;
+        }
+
+        let fs_handle = RealFileSystem::with_home(tmp.path().to_string_lossy().into_owned());
+        let snap = probe_spend(&fs_handle, &NullCommandRunner, &clock, 0, 7, None, true);
+        assert!(snap.has_partial_coverage);
+        assert_eq!(snap.partial_providers, vec![ProviderId::GitHubCopilot]);
+        // Newest 4 files (40,000) + 252 of the older files (25,200) = 65,200 (not 25,600).
+        assert_eq!(snap.today.total_tokens, 65_200);
+        Ok(())
+    }
+
+    #[test]
+    fn copilot_mismatched_cache_and_reasoning_detail_does_not_double_count()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // 2026-12-23T18:00:00Z
+        let now = 1_798_048_800_u64;
+        let clock = VirtualClock::new(now);
+        let tmp = TempDir::new()?;
+
+        // Case 1 (shutdown reconciliation): assistant.usage has unsplit input/output (10,000 / 1,000),
+        // while session.shutdown splits cache_read (4,000 + 6,000) and reasoning (400 + 600) with the
+        // exact same inclusive totals, followed by a second shutdown record with 5,000 extra input
+        // (15,000 total: 6,000 uncached + 9,000 cache_read).
+        let s_shut = tmp.path().join(".copilot/session-state/sess-shut-detail");
+        fs::create_dir_all(&s_shut)?;
+        fs::write(
+            s_shut.join("events.jsonl"),
+            concat!(
+                r#"{"type":"session.start","timestamp":"2026-12-23T15:00:00Z","data":{"sessionId":"sess-shut-detail","startTime":"2026-12-23T15:00:00Z","selectedModel":"gpt-5"}}"#,
+                "\n",
+                r#"{"type":"assistant.usage","timestamp":"2026-12-23T15:05:00Z","data":{"model":"gpt-5","inputTokens":10000,"outputTokens":1000}}"#,
+                "\n",
+                r#"{"type":"session.shutdown","timestamp":"2026-12-23T15:06:00Z","data":{"sessionStartTime":1798038000000,"modelMetrics":{"gpt-5":{"usage":{"inputTokens":10000,"cacheReadTokens":6000,"outputTokens":1000,"reasoningTokens":600}}}}}"#,
+                "\n",
+                r#"{"type":"session.shutdown","timestamp":"2026-12-23T15:10:00Z","data":{"sessionStartTime":1798038000000,"modelMetrics":{"gpt-5":{"usage":{"inputTokens":15000,"cacheReadTokens":9000,"outputTokens":1500,"reasoningTokens":900}}}}}"#,
+                "\n"
+            ),
+        )?;
+
+        // Case 2 (session-state <-> OTel reconciliation, unsplit session vs split OTel):
+        // session-state logs 10,000 unsplit input + 1,000 unsplit output; OTel logs 4,000 uncached +
+        // 6,000 cache_read (10,000 inclusive) and 400 output + 600 reasoning (1,000 inclusive),
+        // plus a second genuine turn of 2,000 uncached + 3,000 cache_read + 500 output.
+        let s_otel_a = tmp.path().join(".copilot/session-state/sess-otel-unsplit");
+        fs::create_dir_all(&s_otel_a)?;
+        fs::write(
+            s_otel_a.join("events.jsonl"),
+            concat!(
+                r#"{"type":"session.start","timestamp":"2026-12-23T16:00:00Z","data":{"sessionId":"sess-otel-unsplit","startTime":"2026-12-23T16:00:00Z","selectedModel":"claude-sonnet-4-6"}}"#,
+                "\n",
+                r#"{"type":"assistant.usage","timestamp":"2026-12-23T16:05:00Z","data":{"model":"claude-sonnet-4-6","inputTokens":10000,"outputTokens":1000}}"#,
+                "\n"
+            ),
+        )?;
+
+        // Case 3 (reverse direction: split session-state vs unsplit OTel):
+        // session-state logs 4,000 uncached + 6,000 cache_read + 400 output + 600 reasoning (11,000 total);
+        // OTel logs 10,000 unsplit input + 1,000 unsplit output (same 11,000 total).
+        let s_otel_b = tmp.path().join(".copilot/session-state/sess-otel-split");
+        fs::create_dir_all(&s_otel_b)?;
+        fs::write(
+            s_otel_b.join("events.jsonl"),
+            concat!(
+                r#"{"type":"session.start","timestamp":"2026-12-23T17:00:00Z","data":{"sessionId":"sess-otel-split","startTime":"2026-12-23T17:00:00Z","selectedModel":"gpt-6.2-sol"}}"#,
+                "\n",
+                r#"{"type":"assistant.usage","timestamp":"2026-12-23T17:05:00Z","data":{"model":"gpt-6.2-sol","inputTokens":10000,"cacheReadTokens":6000,"outputTokens":1000,"reasoningTokens":600}}"#,
+                "\n"
+            ),
+        )?;
+
+        let otel_dir = tmp.path().join(".copilot/otel");
+        fs::create_dir_all(&otel_dir)?;
+        fs::write(
+            otel_dir.join("traces.jsonl"),
+            concat!(
+                r#"{"spanId":"sp-a1","endTimeUnixNano":"1798041900000000000","attributes":{"gen_ai.conversation.id":"sess-otel-unsplit","gen_ai.response.model":"claude-sonnet-4-6","gen_ai.usage.input_tokens":10000,"gen_ai.usage.cache_read.input_tokens":6000,"gen_ai.usage.output_tokens":1000,"gen_ai.usage.reasoning_tokens":600}}"#,
+                "\n",
+                r#"{"spanId":"sp-a2","endTimeUnixNano":"1798042000000000000","attributes":{"gen_ai.conversation.id":"sess-otel-unsplit","gen_ai.response.model":"claude-sonnet-4-6","gen_ai.usage.input_tokens":5000,"gen_ai.usage.cache_read.input_tokens":3000,"gen_ai.usage.output_tokens":500}}"#,
+                "\n",
+                r#"{"spanId":"sp-b1","endTimeUnixNano":"1798045500000000000","attributes":{"gen_ai.conversation.id":"sess-otel-split","gen_ai.response.model":"gpt-6.2-sol","gen_ai.usage.input_tokens":10000,"gen_ai.usage.output_tokens":1000}}"#,
+                "\n"
+            ),
+        )?;
+
+        let fs_handle = RealFileSystem::with_home(tmp.path().to_string_lossy().into_owned());
+        let snap = probe_spend(&fs_handle, &NullCommandRunner, &clock, 0, 7, None, true);
+        let model_tokens = |model: &str| {
+            snap.by_model
+                .iter()
+                .find(|m| m.model.as_str() == model)
+                .map_or(0, |m| m.total_tokens)
+        };
+        // Case 1: 15,000 input + 1,500 output = 16,500 (not 26,400).
+        assert_eq!(model_tokens("gpt-5"), 16_500);
+        // Case 2: 11,000 (first turn) + 5,500 (second OTel turn) = 16,500 (not 23,100).
+        assert_eq!(model_tokens("claude-sonnet-4-6"), 16_500);
+        // Case 3: 11,000 (not 17,600).
+        assert_eq!(model_tokens("gpt-6.2-sol"), 11_000);
+        assert_eq!(snap.today.total_tokens, 44_000);
+        Ok(())
+    }
+
+    #[test]
+    fn copilot_overnight_shutdown_only_reconciles_against_otel_across_run_interval()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // 2026-12-23T18:00:00Z
+        let now = 1_798_048_800_u64;
+        let clock = VirtualClock::new(now);
+        let tmp = TempDir::new()?;
+        let cache_dir = tmp.path().join(".cache");
+
+        // Run A (full OTel coverage across midnight):
+        // session.start 2026-12-22T23:50:00Z (1797983400), shutdown 2026-12-23T00:10:00Z (1797984600),
+        // shutdown-only total = 12,000 input + 3,000 output = 15,000.
+        // OTel has turn 1 on 2026-12-22 (10,000) and turn 2 on 2026-12-23 (5,000).
+        let s_full = tmp
+            .path()
+            .join(".copilot/session-state/sess-overnight-full");
+        fs::create_dir_all(&s_full)?;
+        fs::write(
+            s_full.join("workspace.yaml"),
+            "cwd: /home/demo/repos/pace\n",
+        )?;
+        fs::write(
+            s_full.join("events.jsonl"),
+            concat!(
+                r#"{"type":"session.start","timestamp":"2026-12-22T23:50:00Z","data":{"sessionId":"sess-overnight-full","startTime":"2026-12-22T23:50:00Z","selectedModel":"gpt-5"}}"#,
+                "\n",
+                r#"{"type":"session.shutdown","timestamp":"2026-12-23T00:10:00Z","data":{"sessionStartTime":1797983400000,"modelMetrics":{"gpt-5":{"usage":{"inputTokens":12000,"outputTokens":3000}}}}}"#,
+                "\n"
+            ),
+        )?;
+
+        // Run B (partial OTel coverage across midnight + unrelated later resumed run on 2026-12-23):
+        // Overnight run: 2026-12-22T23:40:00Z (1797982800) -> 2026-12-23T00:20:00Z (1797985200),
+        // shutdown-only total = 15,000 (12,000 input + 3,000 output).
+        // OTel only captured pre-midnight span (10,000 on 2026-12-22); remaining 5,000 must stay on 2026-12-23.
+        // Later OTel span at 2026-12-23T14:00:00Z (4,000) is outside `[23:40, 00:20]` and must NOT cancel the 5,000 residual.
+        let s_part = tmp
+            .path()
+            .join(".copilot/session-state/sess-overnight-partial");
+        fs::create_dir_all(&s_part)?;
+        fs::write(
+            s_part.join("workspace.yaml"),
+            "cwd: /home/demo/repos/pace\n",
+        )?;
+        fs::write(
+            s_part.join("events.jsonl"),
+            concat!(
+                r#"{"type":"session.start","timestamp":"2026-12-22T23:40:00Z","data":{"sessionId":"sess-overnight-partial","startTime":"2026-12-22T23:40:00Z","selectedModel":"claude-sonnet-4-6"}}"#,
+                "\n",
+                r#"{"type":"session.shutdown","timestamp":"2026-12-23T00:20:00Z","data":{"sessionStartTime":1797982800000,"modelMetrics":{"claude-sonnet-4-6":{"usage":{"inputTokens":12000,"outputTokens":3000}}}}}"#,
+                "\n"
+            ),
+        )?;
+
+        let otel_dir = tmp.path().join(".copilot/otel");
+        fs::create_dir_all(&otel_dir)?;
+        fs::write(
+            otel_dir.join("traces.jsonl"),
+            concat!(
+                // Full-coverage session: pre-midnight 10,000 (23:55Z) + post-midnight 5,000 (00:05Z)
+                r#"{"spanId":"ov-full-1","endTimeUnixNano":"1797983700000000000","attributes":{"gen_ai.conversation.id":"sess-overnight-full","gen_ai.response.model":"gpt-5","gen_ai.usage.input_tokens":8000,"gen_ai.usage.cache_read.input_tokens":5000,"gen_ai.usage.output_tokens":2000}}"#,
+                "\n",
+                r#"{"spanId":"ov-full-2","endTimeUnixNano":"1797984300000000000","attributes":{"gen_ai.conversation.id":"sess-overnight-full","gen_ai.response.model":"gpt-5","gen_ai.usage.input_tokens":4000,"gen_ai.usage.output_tokens":1000}}"#,
+                "\n",
+                // Partial-coverage session: pre-midnight 10,000 (23:50Z) + outside-run-window 4,000 (14:00Z)
+                r#"{"spanId":"ov-part-1","endTimeUnixNano":"1797983400000000000","attributes":{"gen_ai.conversation.id":"sess-overnight-partial","gen_ai.response.model":"claude-sonnet-4-6","gen_ai.usage.input_tokens":8000,"gen_ai.usage.output_tokens":2000}}"#,
+                "\n",
+                r#"{"spanId":"ov-part-later","endTimeUnixNano":"1798034400000000000","attributes":{"gen_ai.conversation.id":"sess-overnight-partial","gen_ai.response.model":"claude-sonnet-4-6","gen_ai.usage.input_tokens":3200,"gen_ai.usage.output_tokens":800}}"#,
+                "\n"
+            ),
+        )?;
+
+        let fs_handle = RealFileSystem::with_home(tmp.path().to_string_lossy().into_owned());
+        let snap = probe_spend(
+            &fs_handle,
+            &NullCommandRunner,
+            &clock,
+            0,
+            7,
+            Some(&cache_dir),
+            false,
+        );
+        let day_tokens = |ymd: &str| {
+            snap.daily
+                .iter()
+                .find(|d| d.date.as_str() == ymd)
+                .map_or(0, |d| d.total_tokens)
+        };
+        let model_tokens = |model: &str| {
+            snap.by_model
+                .iter()
+                .find(|m| m.model.as_str() == model)
+                .map_or(0, |m| m.total_tokens)
+        };
+        // 2026-12-22: 10,000 (full pre-midnight) + 10,000 (partial pre-midnight) = 20,000
+        assert_eq!(day_tokens("2026-12-22"), 20_000);
+        // 2026-12-23: 5,000 (full post-midnight OTel) + 5,000 (partial shutdown residual) + 4,000 (later run OTel) = 14,000
+        assert_eq!(day_tokens("2026-12-23"), 14_000);
+        assert_eq!(model_tokens("gpt-5"), 15_000);
+        assert_eq!(model_tokens("claude-sonnet-4-6"), 19_000);
+        assert_eq!(snap.period.total_tokens, 34_000);
+        assert_eq!(snap.by_project.len(), 1);
+        assert_eq!(snap.by_project[0].project.as_str(), "pace");
+
+        // Warm ledger cache hit must produce identical daily and period totals.
+        let warm = probe_spend(
+            &fs_handle,
+            &NullCommandRunner,
+            &clock,
+            0,
+            7,
+            Some(&cache_dir),
+            false,
+        );
+        assert_eq!(warm.period.total_tokens, 34_000);
+        assert_eq!(warm.today.total_tokens, 14_000);
+        Ok(())
+    }
+
+    #[test]
+    fn copilot_otel_skips_parent_invoke_agent_totals_and_counts_chat_children_once()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::TempDir::new()?;
+        let cache_dir = tmp.path().join("cache");
+        let now = 1_798_034_400;
+        let clock = VirtualClock::new(now);
+        let otel_dir = tmp.path().join(".copilot/otel");
+        fs::create_dir_all(&otel_dir)?;
+        fs::write(
+            otel_dir.join("traces.jsonl"),
+            concat!(
+                // Parent invoke_agent span holding summed totals of both child chat spans (must be skipped).
+                r#"{"spanId":"parent-1","name":"invoke_agent copilot","endTimeUnixNano":"1798034390000000000","attributes":{"gen_ai.operation.name":"invoke_agent","gen_ai.conversation.id":"sess-agent","gen_ai.response.model":"gpt-5","gen_ai.usage.input_tokens":15000,"gen_ai.usage.output_tokens":3500}}"#,
+                "\n",
+                // Tool execution span (must be skipped).
+                r#"{"spanId":"tool-1","name":"execute_tool read_file","endTimeUnixNano":"1798034385000000000","attributes":{"gen_ai.operation.name":"execute_tool","gen_ai.conversation.id":"sess-agent","gen_ai.response.model":"gpt-5","gen_ai.usage.input_tokens":999,"gen_ai.usage.output_tokens":1}}"#,
+                "\n",
+                // Child chat span 1 with cache_write and reasoning aliases.
+                r#"{"spanId":"child-1","name":"chat gpt-5","endTimeUnixNano":"1798034380000000000","attributes":{"gen_ai.operation.name":"chat","gen_ai.conversation.id":"sess-agent","gen_ai.response.model":"gpt-5","gen_ai.usage.input_tokens":10000,"gen_ai.usage.cache_write.input_tokens":2000,"gen_ai.usage.output_tokens":2000,"gen_ai.usage.reasoning.output_tokens":500}}"#,
+                "\n",
+                // Child chat span 2.
+                r#"{"spanId":"child-2","name":"chat gpt-5","endTimeUnixNano":"1798034382000000000","attributes":{"gen_ai.operation.name":"chat","gen_ai.conversation.id":"sess-agent","gen_ai.response.model":"gpt-5","gen_ai.usage.input_tokens":5000,"gen_ai.usage.output_tokens":1500}}"#,
+                "\n",
+                // Bare span without operation name (must still be counted).
+                r#"{"spanId":"bare-1","endTimeUnixNano":"1798034383000000000","attributes":{"gen_ai.conversation.id":"sess-bare","gen_ai.response.model":"gpt-5","gen_ai.usage.input_tokens":1000,"gen_ai.usage.output_tokens":200}}"#,
+                "\n"
+            ),
+        )?;
+
+        let fs_handle = RealFileSystem::with_home(tmp.path().to_string_lossy().into_owned());
+        let snap = probe_spend(
+            &fs_handle,
+            &NullCommandRunner,
+            &clock,
+            0,
+            7,
+            Some(&cache_dir),
+            false,
+        );
+        // child-1: 10,000 input (includes 2,000 cache_write) + 2,000 output (includes 500 reasoning) = 12,000
+        // child-2: 5,000 input + 1,500 output = 6,500
+        // bare-1:  1,000 input + 200 output = 1,200
+        // Total = 19,700 (parent 18,500 and execute_tool 1,000 excluded).
+        assert_eq!(snap.period.total_tokens, 19_700);
+        assert_eq!(snap.period.tokens.cache_write, 2_000);
+        assert_eq!(snap.period.tokens.reasoning, 500);
+        Ok(())
+    }
+
+    #[test]
+    fn copilot_recent_tokens_per_min_reconciles_sessions_and_otel_across_cache_and_idle()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_798_048_800_u64; // 2026-12-23T18:00:00Z
+        let clock = VirtualClock::new(now);
+        let tmp = TempDir::new()?;
+        let cache_dir = tmp.path().join(".cache");
+
+        // assistant.usage at 17:58Z (10,000) + shutdown residual at 17:59Z (15,000 total -> 5,000 residual)
+        // + older run at 17:45Z (20,000, outside 5m window).
+        let sess = tmp.path().join(".copilot/session-state/sess-rate");
+        fs::create_dir_all(&sess)?;
+        fs::write(
+            sess.join("events.jsonl"),
+            concat!(
+                r#"{"type":"session.start","timestamp":"2026-12-23T17:44:00Z","data":{"sessionId":"sess-rate","startTime":"2026-12-23T17:44:00Z","selectedModel":"gpt-5"}}"#,
+                "\n",
+                r#"{"type":"assistant.usage","timestamp":"2026-12-23T17:45:00Z","data":{"model":"gpt-5","inputTokens":16000,"outputTokens":4000}}"#,
+                "\n",
+                r#"{"type":"session.shutdown","timestamp":"2026-12-23T17:46:00Z","data":{"sessionStartTime":1798047840000,"modelMetrics":{"gpt-5":{"usage":{"inputTokens":16000,"outputTokens":4000}}}}}"#,
+                "\n",
+                r#"{"type":"session.resume","timestamp":"2026-12-23T17:57:00Z","data":{"sessionId":"sess-rate","resumeTime":"2026-12-23T17:57:00Z","selectedModel":"gpt-5"}}"#,
+                "\n",
+                r#"{"type":"assistant.usage","timestamp":"2026-12-23T17:58:00Z","data":{"model":"gpt-5","inputTokens":8000,"outputTokens":2000}}"#,
+                "\n",
+                r#"{"type":"session.shutdown","timestamp":"2026-12-23T17:59:00Z","data":{"sessionStartTime":1798048620000,"modelMetrics":{"gpt-5":{"usage":{"inputTokens":12000,"outputTokens":3000}}}}}"#,
+                "\n"
+            ),
+        )?;
+
+        // OTel has: duplicate of 17:58Z turn (10,000 -> reconciled to 0), extra turn inside
+        // the resumed run window (3,000 -> deducted from the 5,000 shutdown residual), and
+        // an independent recent span on another session (5,000).
+        // Net trailing 5m tokens = 10,000 + 3,000 + 2,000 + 5,000 = 20,000 -> 4,000 tok/min.
+        let otel_dir = tmp.path().join(".copilot/otel");
+        fs::create_dir_all(&otel_dir)?;
+        fs::write(
+            otel_dir.join("traces.jsonl"),
+            concat!(
+                r#"{"spanId":"dup-rate","endTimeUnixNano":"1798048680000000000","attributes":{"gen_ai.conversation.id":"sess-rate","gen_ai.response.model":"gpt-5","gen_ai.usage.input_tokens":8000,"gen_ai.usage.output_tokens":2000}}"#,
+                "\n",
+                r#"{"spanId":"extra-rate","endTimeUnixNano":"1798048710000000000","attributes":{"gen_ai.conversation.id":"sess-rate","gen_ai.response.model":"gpt-5","gen_ai.usage.input_tokens":2400,"gen_ai.usage.output_tokens":600}}"#,
+                "\n",
+                r#"{"spanId":"other-rate","endTimeUnixNano":"1798048750000000000","attributes":{"gen_ai.conversation.id":"sess-other","gen_ai.response.model":"gpt-5","gen_ai.usage.input_tokens":4000,"gen_ai.usage.output_tokens":1000}}"#,
+                "\n"
+            ),
+        )?;
+
+        let fs_handle = RealFileSystem::with_home(tmp.path().to_string_lossy().into_owned());
+        let cold = probe_spend(
+            &fs_handle,
+            &NullCommandRunner,
+            &clock,
+            0,
+            7,
+            Some(&cache_dir),
+            false,
+        );
+        assert_eq!(cold.today.total_tokens, 40_000);
+        assert_eq!(cold.recent_tokens_per_min, Some(4_000));
+
+        let warm = probe_spend(
+            &fs_handle,
+            &NullCommandRunner,
+            &clock,
+            0,
+            7,
+            Some(&cache_dir),
+            false,
+        );
+        assert_eq!(warm.recent_tokens_per_min, Some(4_000));
+
+        let idle_clock = VirtualClock::new(now + 360);
+        let idle = probe_spend(
+            &fs_handle,
+            &NullCommandRunner,
+            &idle_clock,
+            0,
+            7,
+            Some(&cache_dir),
+            false,
+        );
+        assert_eq!(idle.recent_tokens_per_min, None);
         Ok(())
     }
 

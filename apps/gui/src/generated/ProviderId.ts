@@ -3,4 +3,4 @@
 /**
  * Closed set of Tier-1 AI providers tracked by `pace`.
  */
-export type ProviderId = "google_ultra" | "chat_gpt_plus" | "claude_pro" | "open_code_go" | "grok_ultra";
+export type ProviderId = "google_ultra" | "chat_gpt_plus" | "claude_pro" | "open_code_go" | "grok_ultra" | "git_hub_copilot";

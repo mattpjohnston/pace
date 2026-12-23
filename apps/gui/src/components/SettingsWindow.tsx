@@ -357,6 +357,8 @@ function providerShortCode(id: ProviderId): string {
       return "OpenCode";
     case "grok_ultra":
       return "Grok";
+    case "git_hub_copilot":
+      return "Copilot";
   }
 }
 
@@ -2042,8 +2044,8 @@ export function SettingsWindow(props: SettingsWindowProps) {
             </section>
 
             <p class="pace-s-note">
-              Local CLIs (Claude Code, Codex, Gemini, Grok) sync automatically with zero setup. Only
-              connected providers appear in your popover and menu bar selector.
+              Local CLIs (Claude Code, Codex, Gemini, GitHub Copilot, Grok) sync automatically with
+              zero setup. Only connected providers appear in your popover and menu bar selector.
             </p>
 
             <Show when={diagnosticProviders().length > 0}>

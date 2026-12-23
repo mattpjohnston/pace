@@ -478,6 +478,8 @@ fn render_rows_scrolled(
         }
     }
 
+    let axis_col_width = window_axis_width(rows);
+
     for (slot, row) in rows.iter().skip(start).take(visible_slots).enumerate() {
         let y = area.y + u16::try_from(slot).unwrap_or(0);
         let row_rect = Rect::new(area.x, y, area.width, 1);
@@ -489,7 +491,7 @@ fn render_rows_scrolled(
                 warn,
             } => render_provider_title_row(frame, row_rect, left, right, *selected, *warn),
             HudRow::Window { window, focused } => {
-                render_window_row(frame, row_rect, window, *focused);
+                render_window_row(frame, row_rect, window, *focused, axis_col_width);
             }
             HudRow::Sparkline { data, note } => {
                 let cols = Layout::default()
@@ -1719,7 +1721,7 @@ fn render_spend_view(
             Style::default().fg(Color::Gray),
         ));
         lines.push(Line::styled(
-            "  Session logs from Claude, Codex, Gemini, Grok, and OpenCode appear here automatically.",
+            "  Session logs from Claude, Codex, Gemini, Copilot, Grok, and OpenCode appear here automatically.",
             Style::default().fg(Color::DarkGray),
         ));
         if snap.has_partial_coverage {
@@ -1778,11 +1780,38 @@ fn render_provider_title_row(
     );
 }
 
-fn render_window_row(frame: &mut Frame<'_>, area: Rect, w: &QuotaWindow, focused: bool) {
+fn window_axis_width(rows: &[HudRow]) -> u16 {
+    let max_label = rows
+        .iter()
+        .filter_map(|row| match row {
+            HudRow::Window { window, .. } => {
+                let win_label = window
+                    .kind
+                    .duration_label(Some(window.window_secs.as_secs()));
+                let len = window.pool_label.as_ref().map_or_else(
+                    || win_label.chars().count().max(3),
+                    |pool| win_label.chars().count() + 1 + pool.as_str().chars().count(),
+                );
+                Some(len + 3)
+            }
+            _ => None,
+        })
+        .max()
+        .unwrap_or(12);
+    u16::try_from(max_label.clamp(12, 18)).unwrap_or(18)
+}
+
+fn render_window_row(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    w: &QuotaWindow,
+    focused: bool,
+    axis_col_width: u16,
+) {
     let cols = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([
-            Constraint::Length(12),
+            Constraint::Length(axis_col_width),
             Constraint::Min(10),
             Constraint::Length(6),
             Constraint::Length(8),

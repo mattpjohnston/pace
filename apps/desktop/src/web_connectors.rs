@@ -246,15 +246,16 @@ const OPENCODE_SPEC: WebConnectorSpec = WebConnectorSpec {
     ],
 };
 
-/// Returns the static connector specification for `provider`.
+/// Returns the static connector specification for `provider`, or `None` for CLI-only providers.
 #[must_use]
-const fn spec_for_provider(provider: ProviderId) -> &'static WebConnectorSpec {
+const fn spec_for_provider(provider: ProviderId) -> Option<&'static WebConnectorSpec> {
     match provider {
-        ProviderId::ClaudePro => &CLAUDE_SPEC,
-        ProviderId::ChatGptPlus => &CHATGPT_SPEC,
-        ProviderId::GrokUltra => &GROK_SPEC,
-        ProviderId::GoogleUltra => &GEMINI_SPEC,
-        ProviderId::OpenCodeGo => &OPENCODE_SPEC,
+        ProviderId::ClaudePro => Some(&CLAUDE_SPEC),
+        ProviderId::ChatGptPlus => Some(&CHATGPT_SPEC),
+        ProviderId::GrokUltra => Some(&GROK_SPEC),
+        ProviderId::GoogleUltra => Some(&GEMINI_SPEC),
+        ProviderId::OpenCodeGo => Some(&OPENCODE_SPEC),
+        ProviderId::GitHubCopilot => None,
     }
 }
 
@@ -843,7 +844,7 @@ impl WebConnectorManager {
         let statuses = WEB_CONNECTOR_PROVIDERS
             .iter()
             .filter_map(|&provider| {
-                let spec = spec_for_provider(provider);
+                let spec = spec_for_provider(provider)?;
                 let rt = guard.get(&provider)?;
                 let state = if rt.window_mode == ActiveWindowMode::SigningIn {
                     WebConnectorState::SigningIn
@@ -1223,7 +1224,9 @@ impl WebConnectorManager {
         title: &str,
         now_secs: u64,
     ) -> TitleMessageEffect {
-        let spec = spec_for_provider(provider);
+        let Some(spec) = spec_for_provider(provider) else {
+            return TitleMessageEffect::Ignored;
+        };
         let Some((nonce, raw_json)) = parse_title_envelope(title) else {
             return TitleMessageEffect::Ignored;
         };
@@ -1657,7 +1660,7 @@ fn is_login_or_auth_path(url: &Url) -> bool {
         || lower.contains("/oauth")
 }
 
-fn build_extractor_script(provider: ProviderId, nonce: &str) -> String {
+fn build_extractor_script(provider: ProviderId, nonce: &str) -> Option<String> {
     let nonce_lit = serde_json::to_string(nonce).unwrap_or_else(|_| "\"\"".to_owned());
     let body = match provider {
         ProviderId::ClaudePro => claude_extractor_body(),
@@ -1665,8 +1668,9 @@ fn build_extractor_script(provider: ProviderId, nonce: &str) -> String {
         ProviderId::GrokUltra => grok_extractor_body(),
         ProviderId::GoogleUltra => gemini_extractor_body(),
         ProviderId::OpenCodeGo => opencode_extractor_body(),
+        ProviderId::GitHubCopilot => return None,
     };
-    format!(
+    Some(format!(
         r#"(function(){{
   var NONCE={nonce_lit};
   var runId=(window.__paceRunId=(window.__paceRunId||0)+1);
@@ -1690,7 +1694,7 @@ fn build_extractor_script(provider: ProviderId, nonce: &str) -> String {
   }}
   setTimeout(function(){{run().catch(function(){{}});}},750);
 }})();"#
-    )
+    ))
 }
 
 const fn claude_extractor_body() -> &'static str {
@@ -2075,7 +2079,12 @@ fn build_connector_webview(
         .parse()
         .map_err(|err| format!("invalid connector start URL `{}`: {err}", spec.start_url))?;
 
-    let extractor = Arc::new(build_extractor_script(provider, nonce));
+    let extractor = Arc::new(build_extractor_script(provider, nonce).ok_or_else(|| {
+        format!(
+            "provider `{}` has no web extractor script",
+            provider.cli_slug()
+        )
+    })?);
     let oauth_seq = Arc::new(AtomicU64::new(1));
     let app_for_popup = app.clone();
     let parent_label_for_popup = window_label.to_owned();
@@ -2207,7 +2216,12 @@ pub(super) fn open_connector_window(
     visible: bool,
     require_connected: bool,
 ) -> Result<(), String> {
-    let spec = spec_for_provider(provider);
+    let Some(spec) = spec_for_provider(provider) else {
+        return Err(format!(
+            "provider `{}` does not support web sign-in",
+            provider.cli_slug()
+        ));
+    };
     #[cfg(target_os = "macos")]
     ensure_platform_profile_isolation_supported()?;
     let manager = app.state::<WebConnectorManager>();
@@ -2364,7 +2378,9 @@ fn spawn_interactive_poll_loop(
     nonce: String,
     extractor: Arc<String>,
 ) {
-    let spec = spec_for_provider(provider);
+    let Some(spec) = spec_for_provider(provider) else {
+        return;
+    };
     thread::spawn(move || {
         let mut last_url: Option<String> = None;
         let mut unchanged_ticks = 0_u32;
@@ -2526,7 +2542,12 @@ pub(super) async fn disconnect_provider(
     app: &tauri::AppHandle,
     provider: ProviderId,
 ) -> Result<(), String> {
-    let spec = spec_for_provider(provider);
+    let Some(spec) = spec_for_provider(provider) else {
+        return Err(format!(
+            "provider `{}` does not support web sign-in",
+            provider.cli_slug()
+        ));
+    };
 
     let manager = app.state::<WebConnectorManager>();
     let plan = manager.begin_disconnect(provider)?;
@@ -2654,7 +2675,9 @@ mod tests {
             assert_eq!(body.matches('(').count(), body.matches(')').count());
         }
         for provider in WEB_CONNECTOR_PROVIDERS {
-            let script = build_extractor_script(provider, nonce);
+            let Some(script) = build_extractor_script(provider, nonce) else {
+                continue;
+            };
             assert!(script.contains(nonce));
             assert!(!script.contains("{{"));
             assert!(!script.contains("usage:{{"));
@@ -2663,12 +2686,14 @@ mod tests {
             assert!(!script.contains("\"\"accounts."));
             assert!(!script.contains("\"\"cf-turnstile-response\"\""));
         }
+        assert!(build_extractor_script(ProviderId::GitHubCopilot, nonce).is_none());
+        assert!(spec_for_provider(ProviderId::GitHubCopilot).is_none());
     }
 
     #[test]
     fn navigation_and_target_origin_enforce_https_subframes_and_host_allowlists()
     -> Result<(), Box<dyn std::error::Error>> {
-        let spec = spec_for_provider(ProviderId::ClaudePro);
+        let spec = spec_for_provider(ProviderId::ClaudePro).ok_or("missing Claude spec")?;
 
         let target: Url = "https://claude.ai/settings/usage".parse()?;
         assert!(is_target_origin(&target, spec));
@@ -2729,7 +2754,7 @@ mod tests {
         assert!(should_run_extractor_on_page_load(true, &target, spec));
         assert!(!should_run_extractor_on_page_load(true, &console_sso, spec));
 
-        let oc_spec = spec_for_provider(ProviderId::OpenCodeGo);
+        let oc_spec = spec_for_provider(ProviderId::OpenCodeGo).ok_or("missing OpenCode spec")?;
         let oc_ok: Url = "https://opencode.ai/console/wrk_123/go".parse()?;
         let oc_443: Url = "https://opencode.ai:443/console/wrk_123/go".parse()?;
         let oc_alt_port: Url = "https://opencode.ai:8443/console/wrk_123/go".parse()?;
@@ -2737,7 +2762,8 @@ mod tests {
         assert!(is_target_origin(&oc_443, oc_spec));
         assert!(!is_target_origin(&oc_alt_port, oc_spec));
         assert!(!is_navigation_allowed(&oc_alt_port, oc_spec));
-        let oc_script = build_extractor_script(ProviderId::OpenCodeGo, "nonce-oc");
+        let oc_script = build_extractor_script(ProviderId::OpenCodeGo, "nonce-oc")
+            .ok_or("missing oc script")?;
         assert!(oc_script.contains("location.origin!=='https://opencode.ai'"));
         assert!(oc_script.contains("match(/^\\/console\\/([^\\/?#]+)/)"));
         assert!(oc_script.contains("sameOcApi(sr.url,'/console/api/go/status')"));
@@ -2749,7 +2775,7 @@ mod tests {
     #[test]
     fn oauth_popup_open_and_navigation_scopes_enforce_boundaries()
     -> Result<(), Box<dyn std::error::Error>> {
-        let spec = spec_for_provider(ProviderId::ClaudePro);
+        let spec = spec_for_provider(ProviderId::ClaudePro).ok_or("missing Claude spec")?;
         // OAuth popup creation requires primary auth hosts only; subsequent popup navigations
         // allow narrow embedded IdP/reCAPTCHA verification frames while still blocking Stripe,
         // Turnstile, general www.google.com search, and untrusted hosts.

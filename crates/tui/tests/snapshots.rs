@@ -1421,6 +1421,85 @@ fn spend_mode_preserves_provider_partial_marker_at_76_and_80_cols() -> Result<()
 }
 
 #[test]
+fn tui_renders_github_copilot_quota_and_spend() -> Result<(), Box<dyn std::error::Error>> {
+    let copilot = ProviderSnapshot {
+        id: ProviderId::GitHubCopilot,
+        display_name: label("GitHub Copilot"),
+        short_code: label("Copilot"),
+        account_label: None,
+        source_health: SourceHealth::LiveLocal,
+        detected_path: Some("/home/demo/.copilot".to_owned()),
+        state: ProviderState::Active {
+            plan_label: label("Copilot Student"),
+            windows: vec![make_quota_window(
+                WindowKind::Monthly,
+                Some(label("Premium")),
+                Ratio::new(0.40)?,
+                Some(Ratio::new(0.75)?),
+                WindowDuration::new(31 * 86_400)?,
+                Some(1_798_048_800),
+                None,
+                None,
+            )],
+            sparkline: Vec::new(),
+            top_attribution: None,
+        },
+        last_attempt: None,
+    };
+    let snapshot = build_dashboard(1_798_048_800, vec![copilot]);
+    let mut state = TuiState::default();
+    let mut term = Terminal::new(TestBackend::new(96, 20))?;
+    term.draw(|frame| {
+        render_dashboard(frame, &snapshot, &mut state);
+    })?;
+    let rendered = buffer_to_string(&term);
+    assert!(rendered.contains("Copilot 31d·Premium 40%"), "{rendered}");
+    assert!(rendered.contains("Copilot Student"), "{rendered}");
+    assert!(rendered.contains("  31d·Premium "), "{rendered}");
+
+    state.mode = UiMode::Inspector;
+    term.draw(|frame| {
+        render_dashboard(frame, &snapshot, &mut state);
+    })?;
+    let inspector = buffer_to_string(&term);
+    assert!(inspector.contains("GitHub Copilot"), "{inspector}");
+    assert!(inspector.contains("/home/demo/.copilot"), "{inspector}");
+
+    let spend = build_spend_snapshot(
+        1_798_048_800,
+        0,
+        7,
+        &[SpendRollupEntry {
+            date: "2026-12-23".to_owned(),
+            provider: ProviderId::GitHubCopilot,
+            model: label("gpt-6.2-sol"),
+            project: label("pace"),
+            tokens: TokenCounts {
+                input: 4_000,
+                output: 500,
+                cache_read: 1_000,
+                cache_write: 0,
+                reasoning: 0,
+            },
+            cache_write_1h_tokens: 0,
+            reported_cost_microusd: None,
+            reported_cost_exact: None,
+            estimated_date: false,
+        }],
+    );
+    state.mode = UiMode::Spend;
+    term.draw(|frame| {
+        render_dashboard_with_spend(frame, &snapshot, Some(&spend), &mut state);
+    })?;
+    let spend_rendered = buffer_to_string(&term);
+    assert!(
+        spend_rendered.contains("GitHub Copilot"),
+        "{spend_rendered}"
+    );
+    Ok(())
+}
+
+#[test]
 fn spend_mode_renders_token_split_reasoning_active_rate_and_period_hint()
 -> Result<(), Box<dyn Error>> {
     let snapshot = sample_snapshot();

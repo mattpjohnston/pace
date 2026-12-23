@@ -28,7 +28,7 @@ active_count: number,
  */
 degraded_count: number,
 /**
- * Total Tier-1 providers evaluated (`5`).
+ * Total Tier-1 providers evaluated (`6`).
  */
 total_providers: number,
 /**

@@ -864,6 +864,9 @@ const RATE_LIMIT_FAILURE_NEEDLES: &[&str] = &[
     "rate limit reached",
     "rate-limit reached",
     "rate_limit_error",
+    "secondary rate limit",
+    "secondary-rate-limit",
+    "secondary_rate_limit",
     "too many requests",
     "quota exceeded",
     "usage limit exceeded",
@@ -902,16 +905,16 @@ pub(crate) fn classify_cli_exit_failure(
 ) -> (RefreshAttemptKind, String) {
     let combined = format!("{stdout}\n{stderr}").to_ascii_lowercase();
     let contains_any = |needles: &[&str]| needles.iter().any(|needle| combined.contains(needle));
-    if is_auth_failure_text(&combined) {
-        return (
-            RefreshAttemptKind::AuthExpired,
-            format!("`{program}` requires sign-in (exit {exit_code})"),
-        );
-    }
     if is_rate_limit_failure_text(&combined) {
         return (
             RefreshAttemptKind::RateLimited,
             format!("`{program}` rate-limited (exit {exit_code})"),
+        );
+    }
+    if is_auth_failure_text(&combined) {
+        return (
+            RefreshAttemptKind::AuthExpired,
+            format!("`{program}` requires sign-in (exit {exit_code})"),
         );
     }
     if contains_any(&["timed out", "timeout", "deadline exceeded"]) {
@@ -1357,6 +1360,46 @@ mod tests {
             (
                 RefreshAttemptKind::RateLimited,
                 "`codex app-server` rate-limited (exit 1)".to_owned(),
+            )
+        );
+    }
+
+    #[test]
+    fn classify_cli_exit_failure_prioritizes_http_403_throttling_over_auth() {
+        assert_eq!(
+            classify_cli_exit_failure(
+                "gh api copilot_internal/user",
+                1,
+                "",
+                "gh: API rate limit exceeded for user ID 123 (HTTP 403)",
+            ),
+            (
+                RefreshAttemptKind::RateLimited,
+                "`gh api copilot_internal/user` rate-limited (exit 1)".to_owned(),
+            )
+        );
+        assert_eq!(
+            classify_cli_exit_failure(
+                "gh api copilot_internal/user",
+                1,
+                "",
+                "gh: You have exceeded a secondary rate limit. Please wait a few minutes before you try again. (HTTP 403)",
+            ),
+            (
+                RefreshAttemptKind::RateLimited,
+                "`gh api copilot_internal/user` rate-limited (exit 1)".to_owned(),
+            )
+        );
+        assert_eq!(
+            classify_cli_exit_failure(
+                "gh api copilot_internal/user",
+                1,
+                "",
+                "gh: Resource not accessible by integration (HTTP 403)",
+            ),
+            (
+                RefreshAttemptKind::AuthExpired,
+                "`gh api copilot_internal/user` requires sign-in (exit 1)".to_owned(),
             )
         );
     }

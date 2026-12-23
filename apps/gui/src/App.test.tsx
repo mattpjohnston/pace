@@ -5091,6 +5091,153 @@ describe("App progressive disclosure & native settings", () => {
     expect(fetchSpendSpy).not.toHaveBeenCalled();
   });
 
+  test("renders GitHub Copilot in PopoverView, SettingsWindow tray focus, and SpendPanel", async () => {
+    const copilotSnapshot: DashboardSnapshot = {
+      schema_version: 2,
+      captured_at_unix_secs: 1_798_048_800,
+      active_count: 1,
+      degraded_count: 0,
+      total_providers: 6,
+      bottleneck: {
+        provider_id: "git_hub_copilot",
+        provider_short: "Copilot",
+        pool_label: "Premium",
+        window_kind: "monthly",
+        used_percent: 25,
+        resets_in_secs: 712_800,
+        pace: { kind: "on_pace", headroom: 0.48 },
+        plan_label: "Copilot Student",
+        account_label: null,
+        source_health: "live_local",
+        observed_at_unix_secs: 1_798_048_800,
+        observation_id: "obs-copilot00001",
+      },
+      providers: [
+        {
+          id: "git_hub_copilot",
+          display_name: "GitHub Copilot",
+          short_code: "Copilot",
+          account_label: null,
+          source_health: "live_local",
+          detected_path: "~/.copilot",
+          state: {
+            status: "active",
+            plan_label: "Copilot Student",
+            windows: [
+              {
+                kind: "monthly",
+                pool_label: "Premium",
+                used: 0.25,
+                elapsed: 0.73,
+                window_secs: 2_678_400,
+                resets_in_secs: 712_800,
+                pace: { kind: "on_pace", headroom: 0.48 },
+                observed_at_unix_secs: 1_798_048_800,
+                cost_usd: null,
+                budget_usd: null,
+              },
+            ],
+            sparkline: [],
+            top_attribution: null,
+          },
+        },
+      ],
+    };
+
+    const copilotSpend: bridge.SpendSnapshot = {
+      ...bridge.PREVIEW_SPEND_SNAPSHOT,
+      today: {
+        ...bridge.PREVIEW_SPEND_SNAPSHOT.today,
+        total_tokens: 18_200,
+        cost_usd: 0.04,
+      },
+      by_provider: [
+        {
+          provider_id: "git_hub_copilot",
+          display_name: "GitHub Copilot",
+          short_code: "Copilot",
+          today_tokens: 18_200,
+          today_cost_usd: 0.04,
+          period_tokens: 18_200,
+          period_cost_usd: 0.04,
+          tokens: {
+            input: 7_500,
+            output: 1_200,
+            cache_read: 9_500,
+            cache_write: 0,
+            reasoning: 0,
+          },
+          cache_savings_usd: 0.01,
+          cache_hit_ratio: 0.5,
+          top_model: "gpt-6.2-sol",
+          top_project: "pace",
+          has_unpriced: false,
+          today_has_unpriced: false,
+          has_partial_coverage: false,
+        },
+      ],
+      daily: [
+        {
+          date: "2026-12-23",
+          tokens: {
+            input: 7_500,
+            output: 1_200,
+            cache_read: 9_500,
+            cache_write: 0,
+            reasoning: 0,
+          },
+          total_tokens: 18_200,
+          cost_usd: 0.04,
+          by_provider: [
+            {
+              provider_id: "git_hub_copilot",
+              total_tokens: 18_200,
+              cost_usd: 0.04,
+              has_unpriced: false,
+            },
+          ],
+          has_unpriced: false,
+          has_estimated_allocation: false,
+        },
+      ],
+    };
+
+    const { unmount } = render(() => (
+      <PopoverView
+        snapshot={copilotSnapshot}
+        spendSnapshot={copilotSpend}
+        uiAppearance={makeAppearance({ tray_focus: "git_hub_copilot" })}
+        onOpenSettings={vi.fn()}
+      />
+    ));
+    expect(screen.getByText("Copilot Student")).toBeTruthy();
+    expect(screen.getByRole("meter", { name: "GitHub Copilot 31d·Premium quota" })).toBeTruthy();
+    unmount();
+
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(copilotSnapshot);
+    vi.spyOn(bridge, "fetchSpendSnapshot").mockResolvedValue(copilotSpend);
+    vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue(bridge.PREVIEW_SETUP_STATUS);
+    vi.spyOn(bridge, "fetchUiAppearance").mockResolvedValue(
+      makeAppearance({
+        tray_focus: "git_hub_copilot",
+        menu_bar_display: "icon_full",
+        revision: 1,
+      }),
+    );
+    vi.spyOn(bridge, "subscribeUiAppearance").mockResolvedValue(() => {});
+
+    window.history.replaceState({}, "", "/?window=settings&tab=menubar");
+    render(() => <App />);
+    const focusGroup = await screen.findByRole("radiogroup", { name: "Tray icon focus" });
+    expect(within(focusGroup).getByRole("radio", { name: "Copilot" })).toBeTruthy();
+    expect(screen.getByText(/Copilot 25%/)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("tab", { name: "Usage & Spend" }));
+    await waitFor(() => {
+      expect(screen.getByText("GitHub Copilot")).toBeTruthy();
+    });
+  });
+
   test("SpendPanel switches 7d/30d/90d via get_spend_snapshot, shows scrubbed token split, and hides idle tok/min", async () => {
     const fetchSpy = vi
       .spyOn(bridge, "fetchSpendSnapshot")

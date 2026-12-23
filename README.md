@@ -43,7 +43,7 @@ cargo install --git https://github.com/mattpjohnston/pace pace-cli --locked
 
 ## Quickstart
 
-Launch `pace` from your Applications menu or tray. Signed-in local CLIs (Claude Code, Codex, Gemini `agy`, OpenCode, and Grok) detect automatically. When no providers return telemetry yet, the popover shows setup actions.
+Launch `pace` from your Applications menu or tray. Signed-in local CLIs (Claude Code, Codex, Gemini `agy`, GitHub Copilot via `gh`, OpenCode, and Grok) detect automatically. When no providers return telemetry yet, the popover shows setup actions.
 
 - **Web accounts.** Open an isolated in-app sign-in window that writes only non-secret quota telemetry to `~/.cache/pace/web-telemetry/`. Use **Disconnect** to clear the session.
 - **Install `pace` CLI.** Add a `pace` symlink in `/opt/homebrew/bin`, `/usr/local/bin`, or `~/.local/bin` on macOS `.dmg` installs.
@@ -129,6 +129,7 @@ cargo tauri signer generate -w ~/.tauri/pace-updater.key
 | ChatGPT Plus (`chatgpt-plus`) | `codex app-server` (`account/rateLimits/read`), fallback `~/.codex/sessions/**/rollout-*.jsonl` | `5h` and `7d` when returned | Rollout model attribution | Optional isolated sign-in | Slow app-server calls fall back to recent rollout logs |
 | OpenCode Go (`opencode-go`) | `opencode stats --days 7 --json --models --cost` with `~/.cache/opencode/allowance.json` or `usage.json` | Only when supplied by local file or web telemetry | Yes (7-day stats) | Optional isolated sign-in | Upstream CLI quota endpoint tracked in Issue `#2` |
 | Grok Ultra (`grok-ultra`) | `grok usage --json`, fallback `usage.json` | Only when returned | None in CLI output | Optional isolated sign-in | CLI timeouts can delay `--fresh` probes |
+| GitHub Copilot (`github-copilot`) | Read-only `gh api copilot_internal/user`, fallback `usage.json` | Calendar monthly reset when returned (`Premium`, plus `Chat`/`Completions`/`AI Credits` when metered) | `~/.copilot/session-state/*/events.jsonl` and optional `~/.copilot/otel/**/*.jsonl` | CLI `gh auth login` only | Cached non-secret for 5 minutes; never reads `hosts.yml` or token files |
 
 ## Roadmap
 

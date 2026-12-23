@@ -556,53 +556,111 @@ struct ProbeStateSnapshot {
     seq: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProbeKind {
+    Normal,
+    Forced,
+}
+
+impl ProbeKind {
+    const fn strongest(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Forced, _) | (_, Self::Forced) => Self::Forced,
+            (Self::Normal, Self::Normal) => Self::Normal,
+        }
+    }
+}
+
 struct ProbeState {
     last_snapshot: Option<(Instant, DashboardSnapshot, bool)>,
-    in_flight: bool,
-    pending_refresh: bool,
+    in_flight: Option<ProbeKind>,
+    pending: Option<ProbeKind>,
     generation: u64,
+    forced_generation: u64,
     state_seq: u64,
 }
 
-struct ProbeCoordinator {
+struct ProbeCoordinatorInner {
     state: Mutex<ProbeState>,
     done_cv: Condvar,
 }
 
-struct InFlightGuard<'a> {
-    coordinator: &'a ProbeCoordinator,
+impl ProbeCoordinatorInner {
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, ProbeState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+struct ProbeCoordinator {
+    inner: Arc<ProbeCoordinatorInner>,
+}
+
+struct InFlightGuard {
+    coordinator: Arc<ProbeCoordinatorInner>,
+    kind: ProbeKind,
     completed: bool,
 }
 
-impl InFlightGuard<'_> {
+impl InFlightGuard {
     fn publish_snapshot(&self, snapshot: DashboardSnapshot) {
         let mut state = self.coordinator.lock_state();
         state.last_snapshot = Some((Instant::now(), snapshot, true));
     }
 
+    fn finish_published_and_take_pending(mut self) -> Option<Self> {
+        let mut state = self.coordinator.lock_state();
+        state.generation = state.generation.saturating_add(1);
+        if self.kind == ProbeKind::Forced {
+            state.forced_generation = state.forced_generation.saturating_add(1);
+        }
+        let next_kind = state.pending.take();
+        state.in_flight = next_kind;
+        state.state_seq = state.state_seq.wrapping_add(1);
+        drop(state);
+        self.completed = true;
+        self.coordinator.done_cv.notify_all();
+        next_kind.map(|kind| Self {
+            coordinator: Arc::clone(&self.coordinator),
+            kind,
+            completed: false,
+        })
+    }
+
+    fn finish_and_take_pending(self, snapshot: DashboardSnapshot) -> Option<Self> {
+        self.publish_snapshot(snapshot);
+        self.finish_published_and_take_pending()
+    }
+
+    #[cfg(test)]
     fn finish_published(mut self) {
         let mut state = self.coordinator.lock_state();
-        state.in_flight = false;
+        state.in_flight = None;
         state.generation = state.generation.saturating_add(1);
+        if self.kind == ProbeKind::Forced {
+            state.forced_generation = state.forced_generation.saturating_add(1);
+        }
         state.state_seq = state.state_seq.wrapping_add(1);
         drop(state);
         self.completed = true;
         self.coordinator.done_cv.notify_all();
     }
 
+    #[cfg(test)]
     fn finish(self, snapshot: DashboardSnapshot) {
         self.publish_snapshot(snapshot);
         self.finish_published();
     }
 }
 
-impl Drop for InFlightGuard<'_> {
+impl Drop for InFlightGuard {
     fn drop(&mut self) {
         if !self.completed {
             let mut state = self.coordinator.lock_state();
-            state.in_flight = false;
+            state.in_flight = None;
             // Abandon any queued follow-up on unwind so probings never stay stuck active.
-            state.pending_refresh = false;
+            state.pending = None;
             state.state_seq = state.state_seq.wrapping_add(1);
             drop(state);
             self.coordinator.done_cv.notify_all();
@@ -611,23 +669,24 @@ impl Drop for InFlightGuard<'_> {
 }
 
 impl ProbeCoordinator {
-    const fn new() -> Self {
+    fn new() -> Self {
         Self {
-            state: Mutex::new(ProbeState {
-                last_snapshot: None,
-                in_flight: false,
-                pending_refresh: false,
-                generation: 0,
-                state_seq: 0,
+            inner: Arc::new(ProbeCoordinatorInner {
+                state: Mutex::new(ProbeState {
+                    last_snapshot: None,
+                    in_flight: None,
+                    pending: None,
+                    generation: 0,
+                    forced_generation: 0,
+                    state_seq: 0,
+                }),
+                done_cv: Condvar::new(),
             }),
-            done_cv: Condvar::new(),
         }
     }
 
     fn lock_state(&self) -> std::sync::MutexGuard<'_, ProbeState> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.inner.lock_state()
     }
 
     fn seed(&self, snapshot: DashboardSnapshot) {
@@ -653,18 +712,19 @@ impl ProbeCoordinator {
             .map(|(_, snap, _)| snap.clone())
     }
 
-    fn generation(&self) -> u64 {
-        self.lock_state().generation
+    fn forced_generation(&self) -> u64 {
+        self.lock_state().forced_generation
     }
 
+    #[cfg(test)]
     fn has_pending_refresh(&self) -> bool {
-        self.lock_state().pending_refresh
+        self.lock_state().pending.is_some()
     }
 
     fn probe_state(&self) -> ProbeStateSnapshot {
         let state = self.lock_state();
         ProbeStateSnapshot {
-            probing: state.in_flight || state.pending_refresh,
+            probing: state.in_flight.is_some() || state.pending.is_some(),
             seq: state.state_seq,
         }
     }
@@ -674,49 +734,86 @@ impl ProbeCoordinator {
         self.probe_state().probing
     }
 
-    fn try_begin_probe(&self) -> Option<InFlightGuard<'_>> {
+    fn try_begin_probe(&self) -> Option<InFlightGuard> {
+        self.try_begin_probe_with_kind(ProbeKind::Normal)
+    }
+
+    fn try_begin_probe_with_kind(&self, kind: ProbeKind) -> Option<InFlightGuard> {
         let mut state = self.lock_state();
-        if state.in_flight {
+        if state.in_flight.is_some() {
             return None;
         }
-        state.in_flight = true;
-        state.pending_refresh = false;
+        let effective_kind = state
+            .pending
+            .take()
+            .map_or(kind, |pending| kind.strongest(pending));
+        state.in_flight = Some(effective_kind);
         state.state_seq = state.state_seq.wrapping_add(1);
         drop(state);
         Some(InFlightGuard {
-            coordinator: self,
+            coordinator: Arc::clone(&self.inner),
+            kind: effective_kind,
             completed: false,
         })
     }
 
-    fn request_or_begin_probe(&self) -> Option<InFlightGuard<'_>> {
+    #[cfg(test)]
+    fn request_or_begin_probe(&self) -> Option<InFlightGuard> {
+        self.request_or_begin_probe_with_kind(ProbeKind::Normal)
+    }
+
+    fn request_or_begin_probe_forced(&self) -> Option<InFlightGuard> {
+        self.request_or_begin_probe_with_kind(ProbeKind::Forced)
+    }
+
+    fn request_or_begin_probe_with_kind(&self, kind: ProbeKind) -> Option<InFlightGuard> {
         let mut state = self.lock_state();
-        if state.in_flight {
-            if !state.pending_refresh {
-                state.pending_refresh = true;
+        if state.in_flight.is_some() {
+            let upgraded = match (state.pending, kind) {
+                (None, k) => Some(k),
+                (Some(ProbeKind::Normal), ProbeKind::Forced) => Some(ProbeKind::Forced),
+                _ => None,
+            };
+            if let Some(next_pending) = upgraded {
+                state.pending = Some(next_pending);
                 state.state_seq = state.state_seq.wrapping_add(1);
             }
             return None;
         }
-        state.in_flight = true;
-        state.pending_refresh = false;
+        let effective_kind = state
+            .pending
+            .take()
+            .map_or(kind, |pending| kind.strongest(pending));
+        state.in_flight = Some(effective_kind);
         state.state_seq = state.state_seq.wrapping_add(1);
         drop(state);
         Some(InFlightGuard {
-            coordinator: self,
+            coordinator: Arc::clone(&self.inner),
+            kind: effective_kind,
             completed: false,
         })
     }
 
-    fn take_pending_probe(&self) -> Option<InFlightGuard<'_>> {
+    fn ensure_forced_followup_if_non_forced_in_flight(&self) {
         let mut state = self.lock_state();
-        if !state.in_flight && state.pending_refresh {
-            state.in_flight = true;
-            state.pending_refresh = false;
+        if state.in_flight == Some(ProbeKind::Normal) && state.pending != Some(ProbeKind::Forced) {
+            state.pending = Some(ProbeKind::Forced);
+            state.state_seq = state.state_seq.wrapping_add(1);
+        }
+    }
+
+    #[cfg(test)]
+    fn take_pending_probe(&self) -> Option<InFlightGuard> {
+        let mut state = self.lock_state();
+        if state.in_flight.is_none()
+            && let Some(kind) = state.pending.take()
+        {
+            state.in_flight = Some(kind);
             state.state_seq = state.state_seq.wrapping_add(1);
             drop(state);
             return Some(InFlightGuard {
-                coordinator: self,
+                coordinator: Arc::clone(&self.inner),
+                kind,
                 completed: false,
             });
         }
@@ -725,8 +822,9 @@ impl ProbeCoordinator {
 
     fn wait_for_in_flight(&self, timeout: Duration) -> Option<DashboardSnapshot> {
         let state = self
+            .inner
             .done_cv
-            .wait_timeout_while(self.lock_state(), timeout, |s| s.in_flight)
+            .wait_timeout_while(self.lock_state(), timeout, |s| s.in_flight.is_some())
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .0;
         let result = state
@@ -737,15 +835,48 @@ impl ProbeCoordinator {
         result
     }
 
+    fn wait_for_forced_snapshot(
+        &self,
+        prior_forced_generation: u64,
+        timeout: Duration,
+    ) -> Option<DashboardSnapshot> {
+        let state = self
+            .inner
+            .done_cv
+            .wait_timeout_while(self.lock_state(), timeout, |s| {
+                (s.in_flight.is_some() || s.pending.is_some())
+                    && s.forced_generation <= prior_forced_generation
+            })
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .0;
+        let result = (state.forced_generation > prior_forced_generation)
+            .then(|| {
+                state
+                    .last_snapshot
+                    .as_ref()
+                    .map(|(_, snap, _)| snap.clone())
+            })
+            .flatten();
+        drop(state);
+        result
+    }
+
+    #[cfg(test)]
+    fn generation(&self) -> u64 {
+        self.lock_state().generation
+    }
+
+    #[cfg(test)]
     fn wait_for_fresh_snapshot(
         &self,
         prior_generation: u64,
         timeout: Duration,
     ) -> Option<DashboardSnapshot> {
         let state = self
+            .inner
             .done_cv
             .wait_timeout_while(self.lock_state(), timeout, |s| {
-                s.in_flight && s.generation <= prior_generation
+                s.in_flight.is_some() && s.generation <= prior_generation
             })
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .0;
@@ -1723,9 +1854,9 @@ impl Drop for ProbeStateNotifier<'_> {
 
 fn finish_tray_probe(
     app: &tauri::AppHandle,
-    guard: InFlightGuard<'_>,
+    guard: InFlightGuard,
     snapshot: &DashboardSnapshot,
-) {
+) -> Option<InFlightGuard> {
     pace_providers::record_local_observation(snapshot);
     let focus = app.state::<ui_prefs::UiPrefsManager>().tray_focus();
     if focus.pinned_provider().is_some()
@@ -1737,40 +1868,44 @@ fn finish_tray_probe(
     guard.publish_snapshot(snapshot.clone());
     sync_tray_widgets(app);
     let _ = app.emit("pace://snapshot", snapshot);
-    guard.finish_published();
+    let next_guard = guard.finish_published_and_take_pending();
     maybe_auto_open_after_probe(app, snapshot);
+    next_guard
 }
 
-fn run_refresh_loop(app: &tauri::AppHandle, initial_guard: InFlightGuard<'_>) {
+fn run_refresh_loop(app: &tauri::AppHandle, initial_guard: InFlightGuard) {
     let _notifier = ProbeStateNotifier::start(app);
-    let coordinator = app.state::<ProbeCoordinator>();
     // Keep guard declared after _notifier so panic unwinding drops the guard first and notifier emits probing=false.
     let mut current_guard = initial_guard;
     loop {
-        let snapshot = pace_providers::probe_local_system_cached(0);
-        finish_tray_probe(app, current_guard, &snapshot);
-        let Some(next_guard) = coordinator.take_pending_probe() else {
+        let snapshot = if current_guard.kind == ProbeKind::Forced {
+            pace_providers::probe_local_system_fresh()
+        } else {
+            pace_providers::probe_local_system_cached(0)
+        };
+        let Some(next_guard) = finish_tray_probe(app, current_guard, &snapshot) else {
             break;
         };
         current_guard = next_guard;
     }
 }
 
-fn run_guarded_probe(app: &tauri::AppHandle, guard: InFlightGuard<'_>) -> DashboardSnapshot {
+fn run_guarded_probe(app: &tauri::AppHandle, guard: InFlightGuard) -> DashboardSnapshot {
     let _notifier = ProbeStateNotifier::start(app);
     // Move guard below _notifier so panic unwinding releases in_flight before emitting final probe state.
     let guard = guard;
-    let snapshot = pace_providers::probe_local_system_cached(0);
-    guard.finish(snapshot.clone());
+    let snapshot = if guard.kind == ProbeKind::Forced {
+        pace_providers::probe_local_system_fresh()
+    } else {
+        pace_providers::probe_local_system_cached(0)
+    };
+    let next_guard = guard.finish_and_take_pending(snapshot.clone());
     sync_tray_widgets(app);
     maybe_auto_open_after_probe(app, &snapshot);
-    if app.state::<ProbeCoordinator>().has_pending_refresh() {
+    if let Some(pending_guard) = next_guard {
         let app_handle = app.clone();
         drop(tauri::async_runtime::spawn_blocking(move || {
-            if let Some(pending_guard) = app_handle.state::<ProbeCoordinator>().take_pending_probe()
-            {
-                run_refresh_loop(&app_handle, pending_guard);
-            }
+            run_refresh_loop(&app_handle, pending_guard);
         }));
     }
     snapshot
@@ -1782,7 +1917,7 @@ async fn get_dashboard_snapshot(
     force: Option<bool>,
 ) -> Result<DashboardSnapshot, String> {
     let force = force.unwrap_or(false);
-    let prior_generation = {
+    let prior_forced_generation = {
         let coordinator = app.state::<ProbeCoordinator>();
         if !force {
             if let Some(fresh) = coordinator.cached_if_fresh() {
@@ -1793,22 +1928,28 @@ async fn get_dashboard_snapshot(
                 return Ok(existing);
             }
         }
-        coordinator.generation()
+        coordinator.forced_generation()
     };
 
     tauri::async_runtime::spawn_blocking(move || {
         let coordinator = app.state::<ProbeCoordinator>();
-        if let Some(guard) = coordinator.try_begin_probe() {
+        let kind = if force {
+            ProbeKind::Forced
+        } else {
+            ProbeKind::Normal
+        };
+        if let Some(guard) = coordinator.try_begin_probe_with_kind(kind) {
             return Ok(run_guarded_probe(&app, guard));
         }
 
         if force {
-            if let Some(waited) =
-                coordinator.wait_for_fresh_snapshot(prior_generation, COLD_START_WAIT_TIMEOUT)
+            coordinator.ensure_forced_followup_if_non_forced_in_flight();
+            if let Some(waited) = coordinator
+                .wait_for_forced_snapshot(prior_forced_generation, COLD_START_WAIT_TIMEOUT)
             {
                 return Ok(waited);
             }
-            if let Some(guard) = coordinator.try_begin_probe() {
+            if let Some(guard) = coordinator.try_begin_probe_with_kind(ProbeKind::Forced) {
                 return Ok(run_guarded_probe(&app, guard));
             }
             return Err("Refresh timed out while provider probe is still running".to_owned());
@@ -4629,7 +4770,7 @@ fn refresh_async(app: &tauri::AppHandle) {
     drop(tauri::async_runtime::spawn_blocking(move || {
         if let Some(guard) = app_handle
             .state::<ProbeCoordinator>()
-            .request_or_begin_probe()
+            .request_or_begin_probe_forced()
         {
             run_refresh_loop(&app_handle, guard);
         }
@@ -4953,9 +5094,9 @@ pub fn run() {
 mod tests {
     use super::{
         InstallChannel, LinuxAutostartBackend, MacosPresentation, MacosScreenGeometry,
-        ProbeCoordinator, ProbeStateSnapshot, SettingsWindowState, StartupOnboardingState,
-        TrayDebounce, TrayUpdateEntry, UpdateCheckOutcome, UpdateCheckStatus,
-        UpdateInstallCoordinator, UpdateInstallState, UpdateNotice, UpdateState,
+        ProbeCoordinator, ProbeKind, ProbeStateSnapshot, SettingsWindowState,
+        StartupOnboardingState, TrayDebounce, TrayUpdateEntry, UpdateCheckOutcome,
+        UpdateCheckStatus, UpdateInstallCoordinator, UpdateInstallState, UpdateNotice, UpdateState,
         cgroup_is_pace_service, clamp_popover_height_for_work_area, clamp_rect_to_work_area,
         compute_update_notice_with, fallback_app_data_dir_with, format_manual_update_check_message,
         format_tray_text, format_tray_title, matches_updater_bundle_type, open_url_command,
@@ -7007,6 +7148,83 @@ mod tests {
         guard.finish_published();
         assert!(!coordinator.is_probing());
         assert_eq!(coordinator.generation(), 1);
+    }
+
+    #[test]
+    fn probe_coordinator_preserves_queued_forced_refresh_across_handoff_and_normal_race()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let coordinator = ProbeCoordinator::new();
+        assert_eq!(coordinator.forced_generation(), 0);
+
+        // 1. Atomic handoff transfers ownership under the mutex so a concurrent normal acquirer
+        // can never slip in between releasing the slot and starting the queued forced probe.
+        let normal_guard = coordinator
+            .try_begin_probe()
+            .ok_or("expected initial normal guard")?;
+        assert_eq!(normal_guard.kind, ProbeKind::Normal);
+        coordinator.ensure_forced_followup_if_non_forced_in_flight();
+        assert!(coordinator.has_pending_refresh());
+
+        let handed_off = normal_guard
+            .finish_and_take_pending(build_dashboard(1_765_000_100, Vec::new()))
+            .ok_or("expected atomic handoff to forced guard")?;
+        assert_eq!(handed_off.kind, ProbeKind::Forced);
+        assert!(coordinator.is_probing());
+        assert!(!coordinator.has_pending_refresh());
+        assert!(coordinator.try_begin_probe().is_none());
+
+        assert!(
+            handed_off
+                .finish_and_take_pending(build_dashboard(1_765_000_101, Vec::new()))
+                .is_none()
+        );
+        assert_eq!(coordinator.forced_generation(), 1);
+        assert!(!coordinator.is_probing());
+
+        // 2. Even if a normal acquirer claims an idle slot while a forced refresh is pending,
+        // it must promote to ProbeKind::Forced rather than wiping the queued forced request.
+        let normal_guard_2 = coordinator
+            .try_begin_probe()
+            .ok_or("expected second normal guard")?;
+        assert!(coordinator.request_or_begin_probe_forced().is_none());
+        let prior_forced = coordinator.forced_generation();
+
+        std::thread::scope(|s| -> Result<(), Box<dyn std::error::Error>> {
+            let waiter = s.spawn(|| {
+                coordinator
+                    .wait_for_forced_snapshot(prior_forced, std::time::Duration::from_secs(2))
+            });
+            // Release in_flight while leaving pending=Some(Forced), then race a Normal acquirer.
+            normal_guard_2.finish(build_dashboard(1_765_000_102, Vec::new()));
+            let raced_guard = coordinator
+                .try_begin_probe()
+                .ok_or("expected racing normal acquirer to take slot")?;
+            assert_eq!(raced_guard.kind, ProbeKind::Forced);
+            assert!(coordinator.take_pending_probe().is_none());
+
+            raced_guard.finish(build_dashboard(1_765_000_103, Vec::new()));
+            let awaited = waiter.join().ok().flatten();
+            assert_eq!(
+                awaited.map(|d| d.captured_at_unix_secs),
+                Some(1_765_000_103)
+            );
+            Ok(())
+        })?;
+        assert_eq!(coordinator.forced_generation(), 2);
+
+        // 3. Same promotion guarantee for `request_or_begin_probe` (Normal) racing a pending Forced.
+        let normal_guard_3 = coordinator
+            .try_begin_probe()
+            .ok_or("expected third normal guard")?;
+        coordinator.ensure_forced_followup_if_non_forced_in_flight();
+        normal_guard_3.finish(build_dashboard(1_765_000_104, Vec::new()));
+        let raced_req = coordinator
+            .request_or_begin_probe()
+            .ok_or("expected racing request_or_begin_probe to acquire slot")?;
+        assert_eq!(raced_req.kind, ProbeKind::Forced);
+        raced_req.finish(build_dashboard(1_765_000_105, Vec::new()));
+        assert_eq!(coordinator.forced_generation(), 3);
+        Ok(())
     }
 
     #[test]

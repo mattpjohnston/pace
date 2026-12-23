@@ -52,7 +52,7 @@ fn cli_status_formats_match_golden_snapshots() -> Result<(), Box<dyn Error>> {
     ])?;
     let parsed: pace_core::DashboardSnapshot = serde_json::from_str(&json_out)?;
     assert_eq!(parsed.active_count, 5);
-    assert_eq!(parsed.total_providers, 5);
+    assert_eq!(parsed.total_providers, 6);
 
     Ok(())
 }
@@ -66,6 +66,7 @@ fn cli_doctor_and_sim_succeed_deterministically() -> Result<(), Box<dyn Error>> 
     assert!(doctor.contains("chatgpt-plus"));
     assert!(doctor.contains("opencode-go"));
     assert!(doctor.contains("grok-ultra"));
+    assert!(doctor.contains("github-copilot"));
     assert!(!doctor.contains("Update available:"));
 
     let update_help = run_pace(&["update", "--help"])?;
@@ -1189,6 +1190,92 @@ fn cli_spend_isolates_xdg_data_home_with_trailing_space() -> Result<(), Box<dyn 
     assert_eq!(run_profile(&data_space, false)?, 12);
     assert_eq!(run_profile(&data_space, true)?, 12);
     assert_eq!(run_profile(&data_plain, false)?, 2);
+    Ok(())
+}
+
+#[test]
+fn cli_copilot_status_doctor_inspect_and_spend_work_end_to_end() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::TempDir::new()?;
+    let now = 1_798_048_800_u64;
+    let cache_dir = tmp.path().join(".cache/pace");
+    std::fs::create_dir_all(&cache_dir)?;
+    std::fs::write(
+        cache_dir.join("usage.json"),
+        format!(
+            r#"{{
+              "providers": {{
+                "github_copilot": {{
+                  "plan_label": "Copilot Student",
+                  "observed_at_unix": {now},
+                  "windows": [{{
+                    "kind": "monthly",
+                    "pool_label": "Premium",
+                    "used_ratio": 0.85,
+                    "resets_at_iso": "2027-01-01T00:00:00Z",
+                    "window_secs": 2678400
+                  }}]
+                }}
+              }}
+            }}"#
+        ),
+    )?;
+    let copilot_sess = tmp.path().join(".copilot/session-state/cli-sess-1");
+    std::fs::create_dir_all(&copilot_sess)?;
+    std::fs::write(
+        copilot_sess.join("workspace.yaml"),
+        "id: cli-sess-1\ncwd: /src/pace\n",
+    )?;
+    std::fs::write(
+        copilot_sess.join("events.jsonl"),
+        concat!(
+            r#"{"type":"session.start","timestamp":"2026-12-23T17:00:00.000Z","data":{"sessionId":"cli-sess-1","selectedModel":"gpt-6.2-sol"}}"#,
+            "\n",
+            r#"{"type":"session.shutdown","timestamp":"2026-12-23T17:30:00.000Z","data":{"totalPremiumRequests":1,"totalNanoAiu":0,"modelMetrics":{"gpt-6.2-sol":{"requests":{"count":1,"cost":1},"usage":{"inputTokens":4000,"outputTokens":500,"cacheReadTokens":1000,"cacheWriteTokens":0}}}}}"#,
+            "\n"
+        ),
+    )?;
+
+    let fixture = tmp.path().to_string_lossy().into_owned();
+    let now_str = now.to_string();
+
+    let status_text = run_pace(&[
+        "status",
+        "--format",
+        "text",
+        "--fixture-dir",
+        &fixture,
+        "--now",
+        &now_str,
+    ])?;
+    assert!(status_text.contains("Copilot"), "{status_text}");
+    assert!(status_text.contains("85%"), "{status_text}");
+
+    let doctor = run_pace(&["doctor", "--fixture-dir", &fixture, "--now", &now_str])?;
+    assert!(doctor.contains("github-copilot"), "{doctor}");
+    assert!(doctor.contains("Copilot Student"), "{doctor}");
+
+    let inspect = run_pace(&["inspect", "--fixture-dir", &fixture, "--now", &now_str])?;
+    assert!(inspect.contains("Copilot Student"), "{inspect}");
+    assert!(inspect.contains("Premium"), "{inspect}");
+
+    let spend_json = run_pace(&[
+        "spend",
+        "--json",
+        "--days",
+        "7",
+        "--fixture-dir",
+        &fixture,
+        "--now",
+        &now_str,
+    ])?;
+    let spend: pace_core::SpendSnapshot = serde_json::from_str(&spend_json)?;
+    assert_eq!(spend.today.total_tokens, 4_500);
+    assert!(
+        spend
+            .by_provider
+            .iter()
+            .any(|p| p.provider_id == pace_core::ProviderId::GitHubCopilot)
+    );
     Ok(())
 }
 
