@@ -286,7 +286,7 @@ fn live_cli_adapters_parse_agy_opencode_stats_and_grok_json() -> Result<(), Box<
     let ProviderState::Active { windows, .. } = &google.state else {
         return Err("expected Active GoogleUltra".into());
     };
-    // 3 active buckets (disabled 3p-5h skipped!), with pool labels Gemini & 3P.
+    // 3 active buckets (disabled 3p-5h skipped!), with pool labels Gemini & Claude & GPT.
     assert_eq!(windows.len(), 3);
     assert_eq!(
         windows[0]
@@ -300,7 +300,7 @@ fn live_cli_adapters_parse_agy_opencode_stats_and_grok_json() -> Result<(), Box<
             .pool_label
             .as_ref()
             .map(pace_core::NonEmptyLabel::as_str),
-        Some("3P")
+        Some("Claude & GPT")
     );
     assert_eq!(windows[2].pace, PaceStatus::Exhausted);
 

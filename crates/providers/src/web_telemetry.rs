@@ -4,8 +4,8 @@ use crate::cache::{
 };
 use pace_core::{
     Clock, FileSystem, FsError, NonEmptyLabel, ProviderId, ProviderSnapshot, ProviderState,
-    QuotaWindow, Ratio, RefreshAttempt, RefreshAttemptKind, SourceHealth, UsdAmount,
-    WindowDuration, WindowKind, pacing::make_quota_window,
+    QuotaWindow, Ratio, RefreshAttempt, RefreshAttemptKind, ResetTokensSummary, SourceHealth,
+    UsdAmount, WindowDuration, WindowKind, pacing::make_quota_window,
 };
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -94,6 +94,28 @@ pub struct WebTelemetryWindow {
     pub budget_usd: Option<f64>,
 }
 
+/// Sanitized non-secret reset-token availability stored inside `web-telemetry/<provider>.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebTelemetryResetTokens {
+    /// Count of active non-expired reset tokens (`>= 1`).
+    pub available_count: u16,
+    /// Whether at least one token can be redeemed immediately.
+    pub usable_now: bool,
+    /// Whether available tokens require reaching a limit before redemption.
+    #[serde(default)]
+    pub requires_limit: bool,
+    /// Optional earliest expiration timestamp in UNIX seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub earliest_expires_at_unix_secs: Option<u64>,
+    /// Optional concise scope label (e.g. `"5h & 7d"`, `"Codex limits"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_label: Option<String>,
+    /// Optional secret-free redemption instruction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redeem_hint: Option<String>,
+}
+
 /// Shared non-secret telemetry record written at `<cache_dir>/pace/web-telemetry/<provider>.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -120,6 +142,9 @@ pub struct WebTelemetryFile {
     /// Optional sanitized informational note when a signed-in web app exposes no numeric quota meters.
     #[serde(default)]
     pub unsupported_note: Option<String>,
+    /// Optional sanitized summary of redeemable quota-reset tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_tokens: Option<WebTelemetryResetTokens>,
 }
 
 /// Result of reading `<cache_dir>/pace/web-telemetry/<provider>.json`.
@@ -231,6 +256,45 @@ pub fn load_web_telemetry(fs: &dyn FileSystem, id: ProviderId) -> WebTelemetryLo
     WebTelemetryLoad::Missing
 }
 
+fn normalize_web_reset_tokens(
+    raw: Option<&WebTelemetryResetTokens>,
+) -> Option<WebTelemetryResetTokens> {
+    let rt = raw?;
+    if rt.available_count == 0 {
+        return None;
+    }
+    Some(WebTelemetryResetTokens {
+        available_count: rt.available_count,
+        usable_now: rt.usable_now,
+        requires_limit: rt.requires_limit,
+        earliest_expires_at_unix_secs: rt.earliest_expires_at_unix_secs.filter(|&ts| ts > 0),
+        scope_label: rt
+            .scope_label
+            .as_deref()
+            .and_then(|s| sanitize_telemetry_text(s, crate::cache::MAX_RESET_SCOPE_LABEL_CHARS)),
+        redeem_hint: rt
+            .redeem_hint
+            .as_deref()
+            .and_then(|s| sanitize_telemetry_text(s, crate::cache::MAX_RESET_REDEEM_HINT_CHARS)),
+    })
+}
+
+fn web_reset_tokens_to_summary(
+    raw: Option<&WebTelemetryResetTokens>,
+    now: u64,
+) -> Option<ResetTokensSummary> {
+    let norm = normalize_web_reset_tokens(raw)?;
+    let summary = ResetTokensSummary {
+        available_count: norm.available_count,
+        usable_now: norm.usable_now,
+        requires_limit: norm.requires_limit,
+        earliest_expires_at_unix_secs: norm.earliest_expires_at_unix_secs,
+        scope_label: norm.scope_label.and_then(|s| NonEmptyLabel::new(s).ok()),
+        redeem_hint: norm.redeem_hint.and_then(|s| NonEmptyLabel::new(s).ok()),
+    };
+    summary.is_active_at(now).then_some(summary)
+}
+
 fn validate_and_normalize_file(file: &WebTelemetryFile) -> Result<WebTelemetryFile, String> {
     if file.schema_version != WEB_TELEMETRY_SCHEMA_VERSION {
         return Err(format!(
@@ -321,6 +385,8 @@ fn validate_and_normalize_file(file: &WebTelemetryFile) -> Result<WebTelemetryFi
         });
     }
 
+    let reset_tokens = normalize_web_reset_tokens(file.reset_tokens.as_ref());
+
     Ok(WebTelemetryFile {
         schema_version: WEB_TELEMETRY_SCHEMA_VERSION,
         provider: file.provider,
@@ -331,6 +397,7 @@ fn validate_and_normalize_file(file: &WebTelemetryFile) -> Result<WebTelemetryFi
         windows: normalized_windows,
         error_note,
         unsupported_note,
+        reset_tokens,
     })
 }
 
@@ -812,6 +879,8 @@ pub fn snapshot_from_web_telemetry(
         )
     });
 
+    let reset_tokens = web_reset_tokens_to_summary(file.reset_tokens.as_ref(), now);
+
     ProviderSnapshot {
         id: expected_id,
         display_name: static_label(expected_id.display_name()),
@@ -826,6 +895,7 @@ pub fn snapshot_from_web_telemetry(
             top_attribution: None,
         },
         last_attempt,
+        reset_tokens,
     }
 }
 
@@ -1052,6 +1122,7 @@ mod tests {
             }],
             error_note: None,
             unsupported_note: None,
+            reset_tokens: None,
         }
     }
 
@@ -1201,6 +1272,7 @@ mod tests {
                 }),
             },
             last_attempt: None,
+            reset_tokens: None,
         };
 
         let merged = merge_with_web_telemetry(&rfs, &clock, local_older);
@@ -1244,6 +1316,7 @@ mod tests {
                 top_attribution: None,
             },
             last_attempt: None,
+            reset_tokens: None,
         };
         let kept_local = merge_with_web_telemetry(&rfs, &clock, local_newer);
         assert_eq!(kept_local.source_health, SourceHealth::LiveLocal);
@@ -1291,6 +1364,7 @@ mod tests {
                 }),
             },
             last_attempt: None,
+            reset_tokens: None,
         };
         let verified_merged = merge_with_web_telemetry(&rfs, &clock, verified_local);
         assert_eq!(verified_merged.source_health, SourceHealth::WebSession);
@@ -1355,6 +1429,7 @@ mod tests {
             windows: Vec::new(),
             error_note: None,
             unsupported_note: Some("Gemini web lacks numeric quota meters".to_owned()),
+            reset_tokens: None,
         };
         write_web_telemetry_atomic(&cache_root, &unsupported_file)?;
         let local_missing = ProviderSnapshot {
@@ -1368,6 +1443,7 @@ mod tests {
                 hint: NonEmptyLabel::new("missing")?,
             },
             last_attempt: None,
+            reset_tokens: None,
         };
         let merged = merge_with_web_telemetry(&rfs, &clock, local_missing);
         assert_eq!(merged.source_health, SourceHealth::DetectedNoApi);
@@ -1434,6 +1510,7 @@ mod tests {
                 reason: NonEmptyLabel::new("local CLI timeout")?,
             },
             last_attempt: None,
+            reset_tokens: None,
         };
         let rescued = merge_with_web_telemetry(&rfs, &clock, degraded_local);
         assert_eq!(rescued.source_health, SourceHealth::WebSession);
@@ -1467,6 +1544,7 @@ mod tests {
                 top_attribution: None,
             },
             last_attempt: None,
+            reset_tokens: None,
         };
         let preserved = merge_with_web_telemetry(&rfs, &clock, active_local);
         assert_eq!(preserved.source_health, SourceHealth::LiveLocal);
@@ -1515,6 +1593,7 @@ mod tests {
                 }),
             },
             last_attempt: None,
+            reset_tokens: None,
         };
 
         let merged = merge_with_web_telemetry(&rfs, &clock, local_personal);
@@ -1577,6 +1656,7 @@ mod tests {
                 }),
             },
             last_attempt: None,
+            reset_tokens: None,
         };
 
         let merged = merge_with_web_telemetry(&rfs, &clock, local_personal);
@@ -1622,6 +1702,7 @@ mod tests {
             }],
             error_note: None,
             unsupported_note: None,
+            reset_tokens: None,
         };
 
         let snap_1 = build_dashboard(
@@ -1695,6 +1776,7 @@ mod tests {
                 }),
             },
             last_attempt: None,
+            reset_tokens: None,
         };
 
         let merged = merge_with_web_telemetry(&rfs, &clock, local);
@@ -1754,6 +1836,7 @@ mod tests {
                 }),
             },
             last_attempt: None,
+            reset_tokens: None,
         };
 
         let merged = merge_with_web_telemetry(&rfs, &clock, local);
@@ -1800,6 +1883,7 @@ mod tests {
             }],
             error_note: None,
             unsupported_note: None,
+            reset_tokens: None,
         };
         let pre_snap = snapshot_from_web_telemetry(
             ProviderId::OpenCodeGo,
@@ -1879,6 +1963,7 @@ mod tests {
             ],
             error_note: None,
             unsupported_note: None,
+            reset_tokens: None,
         }
     }
 
@@ -1901,6 +1986,7 @@ mod tests {
                 detail: Some(NonEmptyLabel::new("OAuth token expired")?),
                 retry_after_unix_secs: None,
             }),
+            reset_tokens: None,
         })
     }
 
@@ -2009,6 +2095,7 @@ mod tests {
                 top_attribution: None,
             },
             last_attempt: None,
+            reset_tokens: None,
         };
         let live_merged = merge_with_web_telemetry(&rfs, &clock, local_live);
         assert_eq!(live_merged.source_health, SourceHealth::LiveLocal);
@@ -2036,6 +2123,7 @@ mod tests {
             windows: Vec::new(),
             error_note: None,
             unsupported_note: Some("Plan does not expose web meters".to_owned()),
+            reset_tokens: None,
         };
         write_web_telemetry_atomic(&cache_root, &unsupported)?;
         let merged_unsup = merge_with_web_telemetry(&rfs, &clock, sample_unconfigured_claude(now)?);
@@ -2094,6 +2182,58 @@ mod tests {
             merged.last_attempt.as_ref().map(|a| a.kind),
             Some(RefreshAttemptKind::DisconnectIncomplete)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn reset_tokens_roundtrip_expire_and_stay_account_isolated()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let cache_root = tmp.path().join(".cache");
+        let now = 1_765_000_000_u64;
+        let rfs = RealFileSystem::with_home(tmp.path().to_string_lossy().as_ref());
+
+        let mut file = sample_web_file(now, WebTelemetrySource::Webview);
+        file.account_label = Some("Work".to_owned());
+        file.reset_tokens = Some(super::WebTelemetryResetTokens {
+            available_count: 2,
+            usable_now: true,
+            requires_limit: false,
+            earliest_expires_at_unix_secs: Some(now + 3_600),
+            scope_label: Some("5h\n&\t7d".to_owned()),
+            redeem_hint: Some("Redeem\tin Settings".to_owned()),
+        });
+        write_web_telemetry_atomic(&cache_root, &file)?;
+
+        let mut local_other = sample_unconfigured_claude(now)?;
+        local_other.account_label = Some(NonEmptyLabel::new("Personal")?);
+        local_other.reset_tokens = Some(pace_core::ResetTokensSummary {
+            available_count: 9,
+            usable_now: true,
+            requires_limit: false,
+            earliest_expires_at_unix_secs: None,
+            scope_label: None,
+            redeem_hint: None,
+        });
+        let merged = merge_with_web_telemetry(&rfs, &VirtualClock::new(now), local_other);
+        let rt = merged.reset_tokens.ok_or("expected web reset_tokens")?;
+        assert_eq!(rt.available_count, 2);
+        assert_eq!(
+            rt.scope_label.as_ref().map(NonEmptyLabel::as_str),
+            Some("5h & 7d")
+        );
+        assert_eq!(
+            rt.redeem_hint.as_ref().map(NonEmptyLabel::as_str),
+            Some("Redeem in Settings")
+        );
+
+        let expired = snapshot_from_web_telemetry(
+            ProviderId::ClaudePro,
+            &file,
+            None,
+            &VirtualClock::new(now + 3_600),
+        );
+        assert!(expired.reset_tokens.is_none());
         Ok(())
     }
 }

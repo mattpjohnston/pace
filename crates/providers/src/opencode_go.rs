@@ -309,6 +309,7 @@ fn build_allowance_snapshot(
             top_attribution: attribution,
         },
         last_attempt,
+        reset_tokens: None,
     }
 }
 

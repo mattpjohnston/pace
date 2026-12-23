@@ -19,6 +19,7 @@ export type * from "./QuotaWindow";
 export type * from "./Ratio";
 export type * from "./RefreshAttempt";
 export type * from "./RefreshAttemptKind";
+export type * from "./ResetTokensSummary";
 export type * from "./SetupActionResult";
 export type * from "./SetupStatus";
 export type * from "./SourceHealth";

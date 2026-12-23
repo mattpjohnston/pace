@@ -1,10 +1,25 @@
-use crate::cache::parse_rfc3339_unix;
-use crate::web_telemetry::{
-    MAX_WEB_TELEMETRY_WINDOWS, WEB_TELEMETRY_SCHEMA_VERSION, WebTelemetryFile, WebTelemetrySource,
-    WebTelemetryWindow, sanitize_telemetry_text, supports_web_connector,
+use crate::cache::{
+    parse_claude_cedar_ember_value, parse_codex_reset_credits_value,
+    parse_google_banked_resets_value, parse_grok_reset_tokens_value, parse_rfc3339_unix,
 };
-use pace_core::{ProviderId, Ratio, UsdAmount, WindowDuration, WindowKind};
+use crate::web_telemetry::{
+    MAX_WEB_TELEMETRY_WINDOWS, WEB_TELEMETRY_SCHEMA_VERSION, WebTelemetryFile,
+    WebTelemetryResetTokens, WebTelemetrySource, WebTelemetryWindow, sanitize_telemetry_text,
+    supports_web_connector,
+};
+use pace_core::{ProviderId, Ratio, ResetTokensSummary, UsdAmount, WindowDuration, WindowKind};
 use serde::Deserialize;
+
+fn summary_to_web_reset_tokens(summary: ResetTokensSummary) -> WebTelemetryResetTokens {
+    WebTelemetryResetTokens {
+        available_count: summary.available_count,
+        usable_now: summary.usable_now,
+        requires_limit: summary.requires_limit,
+        earliest_expires_at_unix_secs: summary.earliest_expires_at_unix_secs,
+        scope_label: summary.scope_label.map(|l| l.as_str().to_owned()),
+        redeem_hint: summary.redeem_hint.map(|l| l.as_str().to_owned()),
+    }
+}
 
 /// Maximum serialized byte size accepted from an in-page web extractor message.
 pub const MAX_WEB_PAYLOAD_BYTES: usize = 16_384;
@@ -61,6 +76,8 @@ struct ClaudeRawPayload {
     #[serde(default)]
     usage: Option<ClaudeRawUsage>,
     #[serde(default)]
+    cedar_ember: Option<serde_json::Value>,
+    #[serde(default)]
     note: Option<String>,
 }
 
@@ -94,6 +111,8 @@ struct ChatGptRawPayload {
     secondary_window: Option<ChatGptRawWindow>,
     #[serde(default)]
     rate_limit: Option<ChatGptRawRateLimit>,
+    #[serde(default, alias = "rateLimitResetCredits")]
+    rate_limit_reset_credits: Option<serde_json::Value>,
     #[serde(default)]
     note: Option<String>,
 }
@@ -118,6 +137,15 @@ struct GrokRawPayload {
     reset_after_seconds: Option<f64>,
     #[serde(default)]
     resets_at_unix: Option<f64>,
+    #[serde(
+        default,
+        alias = "resetTokens",
+        alias = "reset_credits",
+        alias = "resetCredits",
+        alias = "banked_resets",
+        alias = "bankedResets"
+    )]
+    reset_tokens: Option<serde_json::Value>,
     #[serde(default)]
     note: Option<String>,
 }
@@ -128,6 +156,13 @@ struct GeminiRawPayload {
     plan_label: Option<String>,
     #[serde(default)]
     windows: Vec<WebTelemetryWindow>,
+    #[serde(
+        default,
+        alias = "bankedResets",
+        alias = "reset_tokens",
+        alias = "resetTokens"
+    )]
+    banked_resets: Option<serde_json::Value>,
     #[serde(default)]
     note: Option<String>,
 }
@@ -309,6 +344,15 @@ fn parse_claude_payload(
         (None, None)
     };
 
+    let reset_tokens = if unsupported || windows.is_empty() {
+        None
+    } else {
+        raw.cedar_ember
+            .as_ref()
+            .and_then(|ce| parse_claude_cedar_ember_value(ce, now_secs))
+            .map(summary_to_web_reset_tokens)
+    };
+
     Ok(WebTelemetryFile {
         schema_version: WEB_TELEMETRY_SCHEMA_VERSION,
         provider: ProviderId::ClaudePro,
@@ -319,6 +363,7 @@ fn parse_claude_payload(
         windows,
         error_note,
         unsupported_note,
+        reset_tokens,
     })
 }
 
@@ -473,6 +518,15 @@ fn parse_chatgpt_payload(
         (None, None)
     };
 
+    let reset_tokens = if unsupported || windows.is_empty() {
+        None
+    } else {
+        raw.rate_limit_reset_credits
+            .as_ref()
+            .and_then(|rc| parse_codex_reset_credits_value(rc, now_secs))
+            .map(summary_to_web_reset_tokens)
+    };
+
     Ok(WebTelemetryFile {
         schema_version: WEB_TELEMETRY_SCHEMA_VERSION,
         provider: ProviderId::ChatGptPlus,
@@ -483,6 +537,7 @@ fn parse_chatgpt_payload(
         windows,
         error_note,
         unsupported_note,
+        reset_tokens,
     })
 }
 
@@ -565,6 +620,15 @@ fn parse_grok_payload(
         (None, None)
     };
 
+    let reset_tokens = if unsupported || windows.is_empty() {
+        None
+    } else {
+        raw.reset_tokens
+            .as_ref()
+            .and_then(|v| parse_grok_reset_tokens_value(v, now_secs))
+            .map(summary_to_web_reset_tokens)
+    };
+
     Ok(WebTelemetryFile {
         schema_version: WEB_TELEMETRY_SCHEMA_VERSION,
         provider: ProviderId::GrokUltra,
@@ -575,6 +639,7 @@ fn parse_grok_payload(
         windows,
         error_note,
         unsupported_note,
+        reset_tokens,
     })
 }
 
@@ -651,6 +716,15 @@ fn parse_gemini_payload(
         (None, None)
     };
 
+    let reset_tokens = if unsupported || windows.is_empty() {
+        None
+    } else {
+        raw.banked_resets
+            .as_ref()
+            .and_then(|v| parse_google_banked_resets_value(v, now_secs))
+            .map(summary_to_web_reset_tokens)
+    };
+
     Ok(WebTelemetryFile {
         schema_version: WEB_TELEMETRY_SCHEMA_VERSION,
         provider: ProviderId::GoogleUltra,
@@ -661,6 +735,7 @@ fn parse_gemini_payload(
         windows,
         error_note,
         unsupported_note,
+        reset_tokens,
     })
 }
 
@@ -800,6 +875,7 @@ fn parse_opencode_payload(
         windows,
         error_note,
         unsupported_note,
+        reset_tokens: None,
     })
 }
 
@@ -1196,6 +1272,185 @@ mod tests {
         };
         assert_eq!(unsup_file.windows.len(), 0);
         assert!(unsup_file.unsupported_note.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn claude_and_chatgpt_web_payloads_parse_reset_tokens_without_ids()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_797_600_000_u64;
+        let claude_payload = serde_json::json!({
+            "status": "ok",
+            "plan_hint": "max",
+            "usage": {
+                "five_hour": { "utilization": 40.0, "resets_at": now + 7_200 }
+            },
+            "cedar_ember": {
+                "eligible": true,
+                "resets_left_total": 1,
+                "next_grant_id": "claude-next-id",
+                "grants": [{
+                    "id": "claude-grant-id",
+                    "resets_left": 1,
+                    "ends_at": now + 5_000,
+                    "clears": ["five_hour"],
+                    "usable_now": true
+                }]
+            }
+        })
+        .to_string();
+        let ParsedWebPayload::Telemetry(claude_file) =
+            parse_web_provider_payload(ProviderId::ClaudePro, &claude_payload, now)?
+        else {
+            return Err("expected Claude Telemetry".into());
+        };
+        let crt = claude_file
+            .reset_tokens
+            .as_ref()
+            .ok_or("expected Claude reset_tokens")?;
+        assert_eq!(crt.available_count, 1);
+        assert_eq!(crt.scope_label.as_deref(), Some("5h"));
+        let claude_json = serde_json::to_string(&claude_file)?;
+        assert!(!claude_json.contains("claude-grant-id"));
+        assert!(!claude_json.contains("claude-next-id"));
+
+        let chatgpt_payload = serde_json::json!({
+            "status": "ok",
+            "plan_type": "pro",
+            "primary_window": { "used_percent": 50.0, "limit_window_seconds": 18_000, "reset_at": now + 3_600 },
+            "rate_limit_reset_credits": {
+                "available_count": 2,
+                "credits": [{
+                    "id": "codex-credit-id",
+                    "status": "available",
+                    "reset_type": "codex_rate_limits",
+                    "expires_at": now + 9_000
+                }]
+            }
+        })
+        .to_string();
+        let ParsedWebPayload::Telemetry(cg_file) =
+            parse_web_provider_payload(ProviderId::ChatGptPlus, &chatgpt_payload, now)?
+        else {
+            return Err("expected ChatGPT Telemetry".into());
+        };
+        let grt = cg_file
+            .reset_tokens
+            .as_ref()
+            .ok_or("expected ChatGPT reset_tokens")?;
+        assert_eq!(grt.available_count, 2);
+        assert_eq!(grt.scope_label.as_deref(), Some("Codex limits"));
+        let cg_json = serde_json::to_string(&cg_file)?;
+        assert!(!cg_json.contains("codex-credit-id"));
+
+        // Malformed optional reset-token fields never discard the primary quota meters.
+        let bad_claude = serde_json::json!({
+            "status": "ok",
+            "usage": { "five_hour": { "utilization": 35.0, "resets_at": now + 3_600 } },
+            "cedar_ember": { "eligible": true, "grants": null, "cooldown_until": { "bad": 1 } }
+        })
+        .to_string();
+        let ParsedWebPayload::Telemetry(bad_claude_file) =
+            parse_web_provider_payload(ProviderId::ClaudePro, &bad_claude, now)?
+        else {
+            return Err("expected Claude Telemetry despite malformed cedar_ember".into());
+        };
+        assert_eq!(bad_claude_file.windows.len(), 1);
+        assert!(bad_claude_file.reset_tokens.is_none());
+
+        let bad_cg = serde_json::json!({
+            "status": "ok",
+            "primary_window": { "used_percent": 40.0, "limit_window_seconds": 18_000, "reset_at": now + 3_600 },
+            "rate_limit_reset_credits": { "available_count": "not-a-number", "credits": null }
+        })
+        .to_string();
+        let ParsedWebPayload::Telemetry(bad_cg_file) =
+            parse_web_provider_payload(ProviderId::ChatGptPlus, &bad_cg, now)?
+        else {
+            return Err("expected ChatGPT Telemetry despite malformed reset credits".into());
+        };
+        assert_eq!(bad_cg_file.windows.len(), 1);
+        assert!(bad_cg_file.reset_tokens.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn grok_and_gemini_web_payloads_parse_reset_tokens_leniently()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_797_600_000_u64;
+        let grok_payload = serde_json::json!({
+            "status": "ok",
+            "used_percent": 75.0,
+            "window_secs": 604_800,
+            "reset_after_seconds": 86_400,
+            "reset_tokens": [{
+                "id": "opaque-grok-web-id",
+                "status": "available",
+                "expires_at": now + 3_600,
+                "label": "Weekly reset"
+            }]
+        })
+        .to_string();
+        let ParsedWebPayload::Telemetry(grok_file) =
+            parse_web_provider_payload(ProviderId::GrokUltra, &grok_payload, now)?
+        else {
+            return Err("expected Grok Telemetry".into());
+        };
+        assert_eq!(
+            grok_file.reset_tokens.as_ref().map(|rt| rt.available_count),
+            Some(1)
+        );
+        assert!(!serde_json::to_string(&grok_file)?.contains("opaque-grok-web-id"));
+
+        let bad_grok = serde_json::json!({
+            "status": "ok",
+            "used_percent": 25.0,
+            "reset_tokens": { "bad": true }
+        })
+        .to_string();
+        let ParsedWebPayload::Telemetry(bad_grok_file) =
+            parse_web_provider_payload(ProviderId::GrokUltra, &bad_grok, now)?
+        else {
+            return Err("expected Grok Telemetry despite bad reset_tokens".into());
+        };
+        assert_eq!(bad_grok_file.windows.len(), 1);
+        assert!(bad_grok_file.reset_tokens.is_none());
+
+        let gemini_payload = serde_json::json!({
+            "status": "ok",
+            "windows": [{ "kind": "rolling_5h", "used_ratio": 0.4, "window_secs": 18_000 }],
+            "banked_resets": [{
+                "reset_id": "opaque-gemini-web-id",
+                "display_label": "Bonus reset",
+                "expire_time": { "seconds": now + 7_200 },
+                "claimable": true
+            }]
+        })
+        .to_string();
+        let ParsedWebPayload::Telemetry(gem_file) =
+            parse_web_provider_payload(ProviderId::GoogleUltra, &gemini_payload, now)?
+        else {
+            return Err("expected Gemini Telemetry".into());
+        };
+        assert_eq!(
+            gem_file.reset_tokens.as_ref().map(|rt| rt.available_count),
+            Some(1)
+        );
+        assert!(!serde_json::to_string(&gem_file)?.contains("opaque-gemini-web-id"));
+
+        let bad_gemini = serde_json::json!({
+            "status": "ok",
+            "windows": [{ "kind": "rolling_5h", "used_ratio": 0.3, "window_secs": 18_000 }],
+            "banked_resets": "bad"
+        })
+        .to_string();
+        let ParsedWebPayload::Telemetry(bad_gem_file) =
+            parse_web_provider_payload(ProviderId::GoogleUltra, &bad_gemini, now)?
+        else {
+            return Err("expected Gemini Telemetry despite bad banked_resets".into());
+        };
+        assert_eq!(bad_gem_file.windows.len(), 1);
+        assert!(bad_gem_file.reset_tokens.is_none());
         Ok(())
     }
 }

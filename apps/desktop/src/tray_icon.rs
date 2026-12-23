@@ -673,6 +673,7 @@ mod tests {
                 top_attribution: None,
             },
             last_attempt: None,
+            reset_tokens: None,
         };
         let dual = build_dashboard(1_765_000_000, vec![claude]);
         let dual_state = extract_tray_meter_state(&dual, TrayFocus::Auto);
@@ -725,6 +726,7 @@ mod tests {
                 top_attribution: None,
             },
             last_attempt: None,
+            reset_tokens: None,
         }
     }
 
@@ -808,6 +810,7 @@ mod tests {
                 reason: label("timeout"),
             },
             last_attempt: None,
+            reset_tokens: None,
         };
         let deg_dash = build_dashboard(1_765_000_000, vec![degraded_codex]);
         let pinned_deg = extract_tray_meter_state(&deg_dash, TrayFocus::ChatGptPlus);
@@ -1019,6 +1022,7 @@ mod tests {
                     detail: Some(label("OAuth token expired")),
                     retry_after_unix_secs: None,
                 }),
+                reset_tokens: None,
             }],
         );
         assert_eq!(

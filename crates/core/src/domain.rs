@@ -486,7 +486,7 @@ impl<'de> Deserialize<'de> for PaceStatus {
 pub struct QuotaWindow {
     /// Window cadence (`5h`, `7d`, `30d`, `Day`).
     pub kind: WindowKind,
-    /// Optional sub-pool label (e.g. `Gemini`, `3P`).
+    /// Optional sub-pool label (e.g. `Gemini`, `Claude & GPT`).
     pub pool_label: Option<NonEmptyLabel>,
     /// Fraction of quota consumed (`0.0..=1.0`).
     pub used: Ratio,
@@ -639,6 +639,39 @@ impl RefreshAttempt {
     }
 }
 
+/// Non-secret summary of redeemable usage-limit reset tokens available on a provider account.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ResetTokensSummary {
+    /// Count of active, non-expired reset tokens available (`>= 1` when present on a snapshot).
+    pub available_count: u16,
+    /// Whether at least one available token can be redeemed immediately.
+    pub usable_now: bool,
+    /// Whether available tokens require reaching a quota limit before redemption.
+    #[serde(default)]
+    pub requires_limit: bool,
+    /// Earliest expiration timestamp (UNIX seconds) among active tokens, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub earliest_expires_at_unix_secs: Option<u64>,
+    /// Optional concise scope or grant label (e.g. `5h & 7d`, `Codex limits`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_label: Option<NonEmptyLabel>,
+    /// Optional secret-free instruction showing where to redeem the token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redeem_hint: Option<NonEmptyLabel>,
+}
+
+impl ResetTokensSummary {
+    /// Returns `true` when at least one token is available and its earliest known expiry is still in the future.
+    #[must_use]
+    pub const fn is_active_at(&self, now_secs: u64) -> bool {
+        self.available_count > 0
+            && match self.earliest_expires_at_unix_secs {
+                Some(exp) => exp > now_secs,
+                None => true,
+            }
+    }
+}
+
 /// Complete status snapshot for one Tier-1 provider.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct ProviderSnapshot {
@@ -660,6 +693,9 @@ pub struct ProviderSnapshot {
     /// Outcome of the most recent refresh attempt when distinct from or explaining `state`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_attempt: Option<RefreshAttempt>,
+    /// Optional non-secret summary of redeemable quota-reset tokens available on this provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_tokens: Option<ResetTokensSummary>,
 }
 
 impl ProviderSnapshot {
@@ -667,6 +703,13 @@ impl ProviderSnapshot {
     #[must_use]
     pub fn with_last_attempt(mut self, last_attempt: Option<RefreshAttempt>) -> Self {
         self.last_attempt = last_attempt;
+        self
+    }
+
+    /// Attaches an active reset-token summary to this provider snapshot.
+    #[must_use]
+    pub fn with_reset_tokens(mut self, reset_tokens: Option<ResetTokensSummary>) -> Self {
+        self.reset_tokens = reset_tokens.filter(|rt| rt.available_count > 0);
         self
     }
 }
@@ -678,7 +721,7 @@ pub struct BottleneckSummary {
     pub provider_id: ProviderId,
     /// Short label (e.g. `Claude`).
     pub provider_short: NonEmptyLabel,
-    /// Optional sub-pool label (e.g. `Gemini`, `3P`).
+    /// Optional sub-pool label (e.g. `Gemini`, `Claude & GPT`).
     pub pool_label: Option<NonEmptyLabel>,
     /// Most constrained window (`5h`, `7d`, etc.).
     pub window_kind: WindowKind,

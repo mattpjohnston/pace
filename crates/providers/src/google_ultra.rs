@@ -30,6 +30,13 @@ struct AgyCommand {
 struct AgyUsageData {
     #[serde(default)]
     groups: Vec<AgyGroup>,
+    #[serde(
+        default,
+        alias = "bankedResets",
+        alias = "reset_tokens",
+        alias = "resetTokens"
+    )]
+    banked_resets: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -74,13 +81,20 @@ struct GeminiUsageCache {
     top_model: Option<String>,
     #[serde(default)]
     observed_at_unix: Option<u64>,
+    #[serde(
+        default,
+        alias = "bankedResets",
+        alias = "reset_tokens",
+        alias = "resetTokens"
+    )]
+    banked_resets: Option<serde_json::Value>,
 }
 
 fn pool_short_name(group_name: &str) -> &'static str {
     if group_name.to_ascii_lowercase().contains("gemini") {
         "Gemini"
     } else {
-        "3P"
+        "Claude & GPT"
     }
 }
 
@@ -95,12 +109,16 @@ fn parse_agy_usage_json(
         let status = parsed.status.as_deref().unwrap_or("unknown");
         return Err(format!("`agy usage --json` returned status `{status}`"));
     }
-    let Some(groups) = parsed.command.and_then(|c| c.data).map(|d| d.groups) else {
+    let Some(data) = parsed.command.and_then(|c| c.data) else {
         return Ok(None);
     };
+    let reset_tokens = data
+        .banked_resets
+        .as_ref()
+        .and_then(|v| crate::cache::parse_google_banked_resets_value(v, now_secs));
     let mut windows = Vec::new();
 
-    for group in groups {
+    for group in data.groups {
         let pool = NonEmptyLabel::new(pool_short_name(&group.name)).ok();
         let mut group_windows = Vec::new();
         for bucket in group.buckets {
@@ -156,6 +174,7 @@ fn parse_agy_usage_json(
             top_attribution: None,
         },
         last_attempt: None,
+        reset_tokens,
     }))
 }
 
@@ -260,6 +279,10 @@ fn build_gemini_cache_snapshot(
             .with_last_attempt(Some(make_stale_attempt(now_secs, msg)));
     }
 
+    let reset_tokens = parsed
+        .banked_resets
+        .as_ref()
+        .and_then(|v| crate::cache::parse_google_banked_resets_value(v, now_secs));
     let (plan_label, top_attribution) = gemini_cache_attribution(parsed);
     let last_attempt = (dropped_expired > 0).then(|| {
         make_stale_attempt(
@@ -282,6 +305,7 @@ fn build_gemini_cache_snapshot(
             top_attribution,
         },
         last_attempt,
+        reset_tokens,
     }
 }
 
@@ -497,7 +521,7 @@ mod tests {
                 .pool_label
                 .as_ref()
                 .map(pace_core::NonEmptyLabel::as_str),
-            Some("3P")
+            Some("Claude & GPT")
         );
         Ok(())
     }
@@ -685,6 +709,68 @@ mod tests {
             rate_snap.last_attempt.as_ref().map(|a| a.kind),
             Some(RefreshAttemptKind::RateLimited)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn agy_usage_and_cache_parse_banked_resets_leniently() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let now = 1_797_381_600_u64;
+        let payload = serde_json::json!({
+            "status": "SUCCESS",
+            "command": {
+                "data": {
+                    "groups": [{
+                        "name": "Gemini Models",
+                        "buckets": [{ "window": "5h", "remaining_fraction": 0.4, "reset_time": "2026-12-23T00:00:00Z" }]
+                    }],
+                    "banked_resets": [{
+                        "reset_id": "opaque-agy-id",
+                        "display_label": "Bonus reset",
+                        "expire_time": { "seconds": now + 3_600 },
+                        "claimable": true,
+                        "remaining_count": 1
+                    }]
+                }
+            }
+        })
+        .to_string();
+        let snap = super::parse_agy_usage_json(&payload, None, now)?.ok_or("expected snapshot")?;
+        let rt = snap.reset_tokens.as_ref().ok_or("expected reset_tokens")?;
+        assert_eq!(rt.available_count, 1);
+        assert!(rt.usable_now);
+        assert!(!serde_json::to_string(&snap)?.contains("opaque-agy-id"));
+
+        let bad_payload = serde_json::json!({
+            "status": "SUCCESS",
+            "command": {
+                "data": {
+                    "groups": [{
+                        "name": "Gemini Models",
+                        "buckets": [{ "window": "5h", "remaining_fraction": 0.4, "reset_time": "2026-12-23T00:00:00Z" }]
+                    }],
+                    "banked_resets": { "unexpected": "shape" }
+                }
+            }
+        })
+        .to_string();
+        let bad_snap =
+            super::parse_agy_usage_json(&bad_payload, None, now)?.ok_or("expected snapshot")?;
+        assert!(matches!(bad_snap.state, ProviderState::Active { .. }));
+        assert!(bad_snap.reset_tokens.is_none());
+
+        let cache_entry: super::GeminiUsageCache = serde_json::from_value(serde_json::json!({
+            "five_hour_used_pct": 20.0,
+            "five_hour_elapsed_ratio": 0.5,
+            "banked_resets": { "total_remaining": 1, "claimable_count": 0 }
+        }))?;
+        let cache_snap = super::build_gemini_cache_snapshot(None, cache_entry, Some(now), now);
+        let crt = cache_snap
+            .reset_tokens
+            .ok_or("expected cached reset_tokens")?;
+        assert_eq!(crt.available_count, 1);
+        assert!(!crt.usable_now);
+        assert!(crt.requires_limit);
         Ok(())
     }
 }

@@ -479,6 +479,7 @@ fn build_copilot_snapshot(
             top_attribution: None,
         },
         last_attempt,
+        reset_tokens: None,
     })
 }
 
