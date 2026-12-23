@@ -380,6 +380,9 @@ jobs:
     name: Update Homebrew Tap
     needs: [publish]
     runs-on: ubuntu-latest
+    concurrency:
+      group: pace-homebrew-tap-update
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -427,16 +430,9 @@ jobs:
             --tag "$TAG" \
             --checksums tap-stage/SHA256SUMS.txt \
             --tap-out-dir tap-stage/out
-          mkdir -p tap-repo/Formula tap-repo/Casks
-          cp tap-stage/out/Formula/pace.rb tap-repo/Formula/pace.rb
-          cp tap-stage/out/Casks/pace.rb tap-repo/Casks/pace.rb
-          cd tap-repo
-          if git status --porcelain | grep -q .; then
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add Formula/pace.rb Casks/pace.rb
-            git commit -m "Update pace to ${TAG}"
-            git push -u origin HEAD
-          else
-            echo "homebrew-tap already up to date for ${TAG}"
-          fi
+          python3 tap-repo/scripts/update-tap.py \
+            --package pace \
+            --tag "$TAG" \
+            --staged-dir tap-stage/out \
+            --tap-repo tap-repo \
+            --stable-only
