@@ -20,6 +20,7 @@ import {
   type FocusWarningTarget,
   type ProbeStateSnapshot,
   type SettingsTab,
+  type SpendWindowDays,
   type UiAppearance,
   type UiPreferencesPatch,
   type UpdateInstallState,
@@ -71,6 +72,10 @@ import { PopoverView } from "./components/PopoverView";
 import { SettingsWindow } from "./components/SettingsWindow";
 
 const POPOVER_AUTO_MAX_HEIGHT = 540;
+
+function isSpendWindowDays(days: number): days is SpendWindowDays {
+  return days === 7 || days === 30 || days === 90;
+}
 
 function readInitialWindowRoute(): { isSettingsWindow: boolean; initialTab: SettingsTab } {
   if (typeof window === "undefined") {
@@ -150,6 +155,9 @@ export function App() {
   const [setupBusy, setSetupBusy] = createSignal(false);
   const [setupMessage, setSetupMessage] = createSignal<string | null>(null);
   const [spendSnapshot, setSpendSnapshot] = createSignal<SpendSnapshot | null>(null);
+  const [spendWindowDays, setSpendWindowDays] = createSignal<SpendWindowDays | undefined>(
+    undefined,
+  );
   const [spendRefreshing, setSpendRefreshing] = createSignal(false);
   const [spendError, setSpendError] = createSignal<string | null>(null);
   const [prefErrorMessage, setPrefErrorMessage] = createSignal<string | null>(null);
@@ -198,6 +206,7 @@ export function App() {
   let livePushGeneration = 0;
   let spendPushGen = 0;
   let spendRequestSeq = 0;
+  let currentSpendWindowDays: SpendWindowDays | null = null;
   let spendSubscribed = false;
   let spendSubscribeInFlight = false;
   let retrySpendSubscribe: (() => void) | null = null;
@@ -671,15 +680,42 @@ export function App() {
     }
   };
 
-  const refreshSpend = async (force = false, waitForFresh = false) => {
+  const refreshSpend = async (
+    force = false,
+    waitForFresh = false,
+    windowDaysOverride?: SpendWindowDays,
+  ) => {
+    if (windowDaysOverride !== undefined) {
+      currentSpendWindowDays = windowDaysOverride;
+      setSpendWindowDays(windowDaysOverride);
+    }
+    const targetDays = currentSpendWindowDays;
+    const effectiveWaitForFresh = waitForFresh || windowDaysOverride !== undefined;
     const seenGen = spendPushGen;
     const seq = ++spendRequestSeq;
     setSpendRefreshing(true);
     try {
-      const next = await fetchSpendSnapshot(force, waitForFresh);
-      if (!disposed && seq === spendRequestSeq && spendPushGen === seenGen) {
+      const next =
+        windowDaysOverride !== undefined || targetDays !== null
+          ? await fetchSpendSnapshot(force, effectiveWaitForFresh, targetDays ?? undefined)
+          : await fetchSpendSnapshot(force, effectiveWaitForFresh);
+      if (
+        !disposed &&
+        seq === spendRequestSeq &&
+        spendPushGen === seenGen &&
+        currentSpendWindowDays === targetDays &&
+        (targetDays === null || next.window_days === targetDays)
+      ) {
         setSpendSnapshot(next);
         setSpendError(null);
+        if (
+          showingSettings() &&
+          currentSpendWindowDays === null &&
+          isSpendWindowDays(next.window_days)
+        ) {
+          currentSpendWindowDays = next.window_days;
+          setSpendWindowDays(next.window_days);
+        }
       } else if (!disposed && seq === spendRequestSeq) {
         setSpendError(null);
       }
@@ -960,10 +996,33 @@ export function App() {
       }
       spendSubscribeInFlight = true;
       void subscribeSpendUpdates((next) => {
-        if (!disposed) {
-          spendPushGen += 1;
-          setSpendSnapshot(next);
-          setSpendError(null);
+        if (disposed) {
+          return;
+        }
+        if (
+          showingSettings() &&
+          currentSpendWindowDays !== null &&
+          next.window_days !== currentSpendWindowDays
+        ) {
+          return;
+        }
+        spendPushGen += 1;
+        setSpendSnapshot(next);
+        setSpendError(null);
+        if (
+          showingSettings() &&
+          currentSpendWindowDays === null &&
+          isSpendWindowDays(next.window_days)
+        ) {
+          currentSpendWindowDays = next.window_days;
+          setSpendWindowDays(next.window_days);
+        } else if (
+          !showingSettings() &&
+          currentSpendWindowDays !== null &&
+          isSpendWindowDays(next.window_days)
+        ) {
+          currentSpendWindowDays = next.window_days;
+          setSpendWindowDays(next.window_days);
         }
       })
         .then((fn) => {
@@ -1369,9 +1428,11 @@ export function App() {
               <SettingsWindow
                 snapshot={data()}
                 spendSnapshot={spendSnapshot()}
+                spendWindowDays={spendWindowDays()}
                 spendRefreshing={spendRefreshing()}
                 spendError={spendError()}
                 onRefreshSpend={() => void refreshSpend(true)}
+                onChangeSpendWindowDays={(days) => void refreshSpend(false, true, days)}
                 activeTab={settingsTab()}
                 externalNavNonce={externalSettingsNavNonce()}
                 onChangeTab={selectSettingsTab}

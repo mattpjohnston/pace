@@ -1,23 +1,34 @@
 import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
 import type { DailySpendBucket, ProviderId, SpendSnapshot } from "../generated";
+import type { SpendWindowDays } from "../lib/bridge";
 import {
+  buildTokenSplitSegments,
   formatSpendDateShort,
   formatSpendEstimate,
   formatTokensCompact,
+  formatTokensPerMin,
   ratioToPercentRounded,
 } from "../lib/format";
 import { ProviderGlyph } from "./Icons";
 
 export interface SpendPanelProps {
   spendSnapshot: SpendSnapshot | null;
+  windowDays?: SpendWindowDays | undefined;
   refreshing?: boolean | undefined;
   errorMessage?: string | null | undefined;
   onRefreshSpend?: (() => void) | undefined;
+  onChangeWindowDays?: ((days: SpendWindowDays) => void) | undefined;
   showPopoverSpend: boolean;
   onToggleShowPopoverSpend: (next: boolean) => void;
 }
 
 type BreakdownTab = "providers" | "models" | "projects";
+
+const PERIOD_OPTIONS: ReadonlyArray<{ value: SpendWindowDays; label: string }> = [
+  { value: 7, label: "7d" },
+  { value: 30, label: "30d" },
+  { value: 90, label: "90d" },
+];
 
 const BREAKDOWN_OPTIONS: ReadonlyArray<{ value: BreakdownTab; label: string }> = [
   { value: "providers", label: "Providers" },
@@ -192,6 +203,48 @@ export function SpendPanel(props: SpendPanelProps) {
     return snap.by_project.reduce((acc, p) => Math.max(acc, p.total_tokens), 0);
   });
 
+  const selectedWindowDays = (): SpendWindowDays => {
+    if (props.windowDays !== undefined) {
+      return props.windowDays;
+    }
+    const w = props.spendSnapshot?.window_days;
+    if (w === 7 || w === 30 || w === 90) {
+      return w;
+    }
+    return 30;
+  };
+
+  const activeBurnRate = (): number | null => {
+    const rate = props.spendSnapshot?.recent_tokens_per_min;
+    return typeof rate === "number" && Number.isFinite(rate) && rate > 0 ? rate : null;
+  };
+
+  const handlePeriodKeyDown = (event: KeyboardEvent, idx: number) => {
+    const vals = PERIOD_OPTIONS.map((o) => o.value);
+    let next = -1;
+    if (event.key === "ArrowRight" || event.key === "ArrowDown") {
+      next = (idx + 1) % vals.length;
+    } else if (event.key === "ArrowLeft" || event.key === "ArrowUp") {
+      next = (idx - 1 + vals.length) % vals.length;
+    } else if (event.key === "Home") {
+      next = 0;
+    } else if (event.key === "End") {
+      next = vals.length - 1;
+    } else {
+      return;
+    }
+    event.preventDefault();
+    const target = vals[next];
+    if (target !== undefined) {
+      props.onChangeWindowDays?.(target);
+      const currentTarget = event.currentTarget;
+      if (currentTarget instanceof HTMLElement) {
+        const group = currentTarget.closest('[role="radiogroup"]');
+        group?.querySelectorAll<HTMLElement>('[role="radio"]').item(next)?.focus();
+      }
+    }
+  };
+
   const handleBreakdownKeyDown = (event: KeyboardEvent, idx: number) => {
     const vals = BREAKDOWN_OPTIONS.map((o) => o.value);
     let next = -1;
@@ -220,18 +273,52 @@ export function SpendPanel(props: SpendPanelProps) {
 
   return (
     <div id="settings-panel-spend" role="tabpanel" aria-labelledby="settings-tab-spend">
-      <div class="mb-3.5 flex items-center justify-between gap-2">
-        <h1 class="text-[15px] font-semibold tracking-tight">Usage &amp; Spend</h1>
-        <Show when={props.onRefreshSpend}>
-          <button
-            type="button"
-            disabled={Boolean(props.refreshing)}
-            onClick={() => props.onRefreshSpend?.()}
-            class="pace-btn min-h-6 shrink-0 cursor-pointer px-2.5 py-0.5 text-[11.5px] font-medium disabled:cursor-default disabled:opacity-60"
-          >
-            {props.refreshing ? "Scanning…" : "Refresh"}
-          </button>
-        </Show>
+      <div class="mb-3.5 flex flex-wrap items-center justify-between gap-2">
+        <div class="flex min-w-0 items-baseline gap-2">
+          <h1 class="text-[15px] font-semibold tracking-tight">Usage &amp; Spend</h1>
+          <Show when={activeBurnRate()}>
+            {(rate) => (
+              <span
+                data-testid="spend-active-rate"
+                class="pace-spend-num tabular-nums shrink-0 text-[11px]"
+                style={{ color: "var(--muted)" }}
+              >
+                {formatTokensPerMin(rate())}
+              </span>
+            )}
+          </Show>
+        </div>
+        <div class="flex shrink-0 items-center gap-1.5">
+          <Show when={props.onChangeWindowDays}>
+            <div role="radiogroup" aria-label="Spend lookback period" class="pace-segmented">
+              <For each={PERIOD_OPTIONS}>
+                {(opt, idx) => (
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={selectedWindowDays() === opt.value ? "true" : "false"}
+                    tabindex={selectedWindowDays() === opt.value ? 0 : -1}
+                    onClick={() => props.onChangeWindowDays?.(opt.value)}
+                    onKeyDown={(e) => handlePeriodKeyDown(e, idx())}
+                    class="pace-seg-btn cursor-pointer"
+                  >
+                    {opt.label}
+                  </button>
+                )}
+              </For>
+            </div>
+          </Show>
+          <Show when={props.onRefreshSpend}>
+            <button
+              type="button"
+              disabled={Boolean(props.refreshing)}
+              onClick={() => props.onRefreshSpend?.()}
+              class="pace-btn min-h-6 shrink-0 cursor-pointer px-2.5 py-0.5 text-[11.5px] font-medium disabled:cursor-default disabled:opacity-60"
+            >
+              {props.refreshing ? "Scanning…" : "Refresh"}
+            </button>
+          </Show>
+        </div>
       </div>
 
       <Show when={props.errorMessage && props.spendSnapshot}>
@@ -355,7 +442,11 @@ export function SpendPanel(props: SpendPanelProps) {
                 }
               >
                 {/* Token-First KPI Summary Strip */}
-                <div class="pace-spend-kpi-grid" data-testid="spend-kpi-grid">
+                <div
+                  class="pace-spend-kpi-grid"
+                  data-testid="spend-kpi-grid"
+                  data-cols={snap().window_days === 7 || snap().window_days === 1 ? "3" : "4"}
+                >
                   <div class="pace-spend-kpi">
                     <span class="pace-spend-kpi-label">Today</span>
                     <strong class="pace-spend-kpi-val pace-spend-num tabular-nums">
@@ -557,6 +648,45 @@ export function SpendPanel(props: SpendPanelProps) {
                       <span>{formatSpendDateShort(days()[days().length - 1]?.date ?? "")}</span>
                     </div>
                   </Show>
+                  <div
+                    data-testid="spend-token-split"
+                    class="mt-2 flex min-h-4 flex-wrap items-baseline gap-x-2.5 gap-y-0.5 border-t pt-1.5 text-[10.5px]"
+                    style={{ "border-color": "var(--rule)", color: "var(--muted)" }}
+                  >
+                    {(() => {
+                      const scrubbed = activeDay();
+                      const scopeLabel = scrubbed
+                        ? formatSpendDateShort(scrubbed.date)
+                        : `${snap().window_days}d split`;
+                      const tokens = scrubbed ? scrubbed.tokens : snap().period.tokens;
+                      const isEmpty = scrubbed
+                        ? scrubbed.total_tokens === 0
+                        : snap().period.total_tokens === 0;
+                      const segments = buildTokenSplitSegments(tokens);
+                      return (
+                        <>
+                          <span class="shrink-0 font-medium" style={{ color: "var(--ink)" }}>
+                            {scopeLabel}
+                          </span>
+                          <Show when={!isEmpty} fallback={<span>No tokens logged</span>}>
+                            <For each={segments}>
+                              {(seg) => (
+                                <span class="inline-flex items-baseline gap-1 whitespace-nowrap">
+                                  <span>{seg.label}</span>
+                                  <span
+                                    class="pace-spend-num tabular-nums"
+                                    style={{ color: "var(--ink)" }}
+                                  >
+                                    {seg.value}
+                                  </span>
+                                </span>
+                              )}
+                            </For>
+                          </Show>
+                        </>
+                      );
+                    })()}
+                  </div>
                   <Show when={snap().has_estimated_daily}>
                     <p
                       data-testid="spend-estimated-note"
