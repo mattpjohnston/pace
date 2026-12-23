@@ -35,6 +35,12 @@ For machines without WebKit or GTK dependencies (about `3ms` on warm cached `pac
 curl -fsSL https://raw.githubusercontent.com/mattpjohnston/pace/main/install.sh | sh
 ```
 
+On Windows (PowerShell):
+
+```powershell
+irm https://raw.githubusercontent.com/mattpjohnston/pace/main/install.ps1 | iex
+```
+
 You can also build from source with Cargo.
 
 ```sh
