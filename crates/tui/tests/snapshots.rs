@@ -33,6 +33,7 @@ fn sample_grok_unconfigured() -> ProviderSnapshot {
             hint: label("Run `grok login` or add grok_ultra to usage.json"),
         },
         last_attempt: None,
+        reset_tokens: None,
     }
 }
 
@@ -77,6 +78,7 @@ fn sample_snapshot() -> pace_core::DashboardSnapshot {
                 }),
             },
             last_attempt: None,
+            reset_tokens: None,
         },
         ProviderSnapshot {
             id: ProviderId::GoogleUltra,
@@ -105,6 +107,7 @@ fn sample_snapshot() -> pace_core::DashboardSnapshot {
                 }),
             },
             last_attempt: None,
+            reset_tokens: None,
         },
         ProviderSnapshot {
             id: ProviderId::OpenCodeGo,
@@ -129,6 +132,7 @@ fn sample_snapshot() -> pace_core::DashboardSnapshot {
                 top_attribution: None,
             },
             last_attempt: None,
+            reset_tokens: None,
         },
         sample_grok_unconfigured(),
     ];
@@ -283,17 +287,12 @@ fn idle_windows_and_refreshing_header_omit_placeholder_noise() -> Result<(), Box
             }),
         },
         last_attempt: None,
+        reset_tokens: None,
     };
     let snap = build_dashboard(1_765_000_000, vec![codex]);
 
     let mut state = TuiState {
-        mode: UiMode::CompactHud,
-        selected: 0,
-        selected_provider: None,
-        focused_warning: None,
-        scroll_offset: 0,
         refreshing: true,
-        spend_refreshing: false,
         ..TuiState::default()
     };
     let mut hud_term = Terminal::new(TestBackend::new(92, 12))?;
@@ -504,6 +503,7 @@ fn stale_cached_warning_reports_real_age_and_keeps_longer_lockout_focused()
                 top_attribution: None,
             },
             last_attempt: None,
+            reset_tokens: None,
         }],
     );
     if let Some(b) = snap.bottleneck.as_mut() {
@@ -585,6 +585,7 @@ fn nonstandard_duration_shows_1h_and_removal_clears_focus_without_binding_5h_sib
                 top_attribution: None,
             },
             last_attempt: None,
+            reset_tokens: None,
         }],
     );
 
@@ -625,6 +626,7 @@ fn nonstandard_duration_shows_1h_and_removal_clears_focus_without_binding_5h_sib
             top_attribution: None,
         },
         last_attempt: None,
+        reset_tokens: None,
     }];
     state.sync_selection(&only_5h_providers);
     assert!(state.focused_warning.is_none());
@@ -679,6 +681,7 @@ fn stale_and_needs_attention_render_in_compact_hud_and_inspector()
                 detail: Some(label("Session expired — click Reconnect")),
                 retry_after_unix_secs: None,
             }),
+            reset_tokens: None,
         }],
     );
 
@@ -730,6 +733,7 @@ fn auth_expired_unconfigured_header_and_footer_show_attention_not_idle()
                 detail: Some(label("Claude OAuth token expired")),
                 retry_after_unix_secs: None,
             }),
+            reset_tokens: None,
         }],
     );
     let mut hud_state = TuiState::default();
@@ -766,6 +770,7 @@ fn mixed_auth_expired_and_degraded_header_omits_idle_and_shows_both() -> Result<
                     detail: Some(label("Claude OAuth token expired")),
                     retry_after_unix_secs: None,
                 }),
+                reset_tokens: None,
             },
             ProviderSnapshot {
                 id: ProviderId::GrokUltra,
@@ -778,6 +783,7 @@ fn mixed_auth_expired_and_degraded_header_omits_idle_and_shows_both() -> Result<
                     reason: label("`grok usage --json` exited with status 1"),
                 },
                 last_attempt: None,
+                reset_tokens: None,
             },
         ],
     );
@@ -819,6 +825,7 @@ fn degraded_disconnect_incomplete_prioritizes_cleanup_warning_in_compact_hud()
                 )),
                 retry_after_unix_secs: None,
             }),
+            reset_tokens: None,
         }],
     );
     let mut hud_state = TuiState::default();
@@ -869,6 +876,7 @@ fn degraded_disconnect_incomplete_prioritizes_cleanup_warning_in_compact_hud()
                 )),
                 retry_after_unix_secs: None,
             }),
+            reset_tokens: None,
         }],
     );
     let mut unconf_state = TuiState::default();
@@ -1445,6 +1453,7 @@ fn tui_renders_github_copilot_quota_and_spend() -> Result<(), Box<dyn std::error
             top_attribution: None,
         },
         last_attempt: None,
+        reset_tokens: None,
     };
     let snapshot = build_dashboard(1_798_048_800, vec![copilot]);
     let mut state = TuiState::default();
@@ -1495,6 +1504,106 @@ fn tui_renders_github_copilot_quota_and_spend() -> Result<(), Box<dyn std::error
     assert!(
         spend_rendered.contains("GitHub Copilot"),
         "{spend_rendered}"
+    );
+    Ok(())
+}
+
+#[test]
+fn tui_renders_reset_tokens_and_hides_expired() -> Result<(), Box<dyn std::error::Error>> {
+    let now = 1_798_048_800_u64;
+    let claude = ProviderSnapshot {
+        id: ProviderId::ClaudePro,
+        display_name: label("Claude Pro"),
+        short_code: label("Claude"),
+        account_label: None,
+        source_health: SourceHealth::LiveLocal,
+        detected_path: Some("/home/demo/.claude".to_owned()),
+        state: ProviderState::Active {
+            plan_label: label("Claude Pro"),
+            windows: vec![make_quota_window(
+                WindowKind::Rolling5h,
+                None,
+                Ratio::new(0.25)?,
+                Some(Ratio::new(0.5)?),
+                WindowDuration::ROLLING_5H,
+                Some(now),
+                None,
+                None,
+            )],
+            sparkline: Vec::new(),
+            top_attribution: None,
+        },
+        last_attempt: None,
+        reset_tokens: Some(pace_core::ResetTokensSummary {
+            available_count: 1,
+            usable_now: true,
+            requires_limit: false,
+            earliest_expires_at_unix_secs: Some(now + 2 * 86_400),
+            scope_label: Some(label("5h & 7d")),
+            redeem_hint: Some(label("Redeem in Claude Settings -> Usage")),
+        }),
+    };
+    let codex = ProviderSnapshot {
+        id: ProviderId::ChatGptPlus,
+        display_name: label("ChatGPT Plus"),
+        short_code: label("Codex"),
+        account_label: None,
+        source_health: SourceHealth::LiveLocal,
+        detected_path: Some("/home/demo/.codex".to_owned()),
+        state: ProviderState::Active {
+            plan_label: label("ChatGPT Pro"),
+            windows: vec![make_quota_window(
+                WindowKind::Rolling5h,
+                None,
+                Ratio::new(0.30)?,
+                Some(Ratio::new(0.5)?),
+                WindowDuration::ROLLING_5H,
+                Some(now),
+                None,
+                None,
+            )],
+            sparkline: Vec::new(),
+            top_attribution: None,
+        },
+        last_attempt: None,
+        reset_tokens: Some(pace_core::ResetTokensSummary {
+            available_count: 2,
+            usable_now: false,
+            requires_limit: true,
+            earliest_expires_at_unix_secs: Some(now - 10),
+            scope_label: Some(label("Codex limits")),
+            redeem_hint: Some(label("Redeem in ChatGPT Settings")),
+        }),
+    };
+    let snapshot = build_dashboard(now, vec![claude, codex]);
+    let mut state = TuiState::default();
+    let mut term = Terminal::new(TestBackend::new(96, 24))?;
+    term.draw(|frame| {
+        render_dashboard(frame, &snapshot, &mut state);
+    })?;
+    let hud = buffer_to_string(&term);
+    assert!(
+        hud.contains("1 reset available · 5h & 7d · exp 2d"),
+        "{hud}"
+    );
+    assert!(!hud.contains("2 resets banked"), "{hud}");
+
+    state.mode = UiMode::Inspector;
+    term.draw(|frame| {
+        render_dashboard(frame, &snapshot, &mut state);
+    })?;
+    let inspector = buffer_to_string(&term);
+    assert!(
+        inspector.contains("1 reset available · 5h & 7d · exp 2d"),
+        "{inspector}"
+    );
+    assert!(
+        inspector.contains("Redeem in Claude Settings -> Usage"),
+        "{inspector}"
+    );
+    assert!(
+        !inspector.contains("Redeem in ChatGPT Settings"),
+        "{inspector}"
     );
     Ok(())
 }

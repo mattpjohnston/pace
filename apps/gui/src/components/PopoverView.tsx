@@ -6,6 +6,7 @@ import type {
   ProviderSpendSummary,
   QuotaWindow,
   RefreshAttempt,
+  ResetTokensSummary,
   SetupStatus,
   SourceHealth,
   SpendSnapshot,
@@ -221,6 +222,44 @@ function pickAnchoredOrUrgentWindow(
   return pickMatchingWindow(windows, kind, poolLabel, anchor.window_secs);
 }
 
+function activeResetTokens(
+  rt: ResetTokensSummary | null | undefined,
+  nowUnix: number,
+): ResetTokensSummary | null {
+  if (!rt || rt.available_count <= 0) {
+    return null;
+  }
+  const exp = rt.earliest_expires_at_unix_secs ?? null;
+  if (exp !== null && exp <= nowUnix) {
+    return null;
+  }
+  return rt;
+}
+
+function formatResetTokensHeadline(rt: ResetTokensSummary): string {
+  const noun = rt.available_count === 1 ? "reset" : "resets";
+  const state = rt.usable_now ? "available" : "banked";
+  return `${rt.available_count} ${noun} ${state}`;
+}
+
+function formatResetTokensRightStatus(rt: ResetTokensSummary, nowUnix: number): string {
+  const exp = rt.earliest_expires_at_unix_secs ?? null;
+  if (exp !== null) {
+    return `exp ${formatDurationCompact(exp - nowUnix)}`;
+  }
+  if (rt.usable_now) {
+    return "ready";
+  }
+  return rt.requires_limit ? "at limit" : "cooldown";
+}
+
+function formatResetTokensDrawerStatus(rt: ResetTokensSummary): string {
+  if (rt.usable_now) {
+    return "Ready to redeem";
+  }
+  return rt.requires_limit ? "Usable at limit" : "On cooldown";
+}
+
 function ProviderTraceDrawer(props: {
   displayName: string;
   accountLabel: string | null;
@@ -232,6 +271,7 @@ function ProviderTraceDrawer(props: {
   detectedPath: string | null;
   sourceHealth: SourceHealth;
   lastAttempt: RefreshAttempt | null;
+  resetTokens: ResetTokensSummary | null;
   observedWindow: QuotaWindow | null;
   capturedAtUnix: number;
   nowUnix: number;
@@ -384,6 +424,47 @@ function ProviderTraceDrawer(props: {
         )}
       </Show>
 
+      <Show when={props.resetTokens}>
+        {(rt) => {
+          const expiryText = () => {
+            const exp = rt().earliest_expires_at_unix_secs ?? null;
+            return exp !== null ? `exp ${formatDurationCompact(exp - props.nowUnix)}` : null;
+          };
+          const detailLine = () => {
+            const parts: string[] = [];
+            if (rt().scope_label) {
+              parts.push(rt().scope_label ?? "");
+            }
+            if (rt().redeem_hint) {
+              parts.push(rt().redeem_hint ?? "");
+            }
+            return parts.join(" · ");
+          };
+          return (
+            <div
+              data-drawer-reset-tokens="true"
+              class={`text-[10.5px] ${showTrace() || observedReading() ? "mt-1.5" : ""}`}
+              style={{ color: "var(--muted)" }}
+            >
+              <div class="flex items-baseline justify-between gap-2">
+                <strong class="min-w-0 truncate font-medium" style={{ color: "var(--ink)" }}>
+                  ↻ {formatResetTokensHeadline(rt())}
+                </strong>
+                <span class="tabular-nums shrink-0 whitespace-nowrap">
+                  {formatResetTokensDrawerStatus(rt())}
+                  {expiryText() ? ` · ${expiryText()}` : ""}
+                </span>
+              </div>
+              <Show when={detailLine()}>
+                {(line) => (
+                  <p class="mt-0.5 leading-snug break-words [overflow-wrap:anywhere]">{line()}</p>
+                )}
+              </Show>
+            </div>
+          );
+        }}
+      </Show>
+
       <Show when={props.lastAttempt && props.lastAttempt.kind !== "ok" ? props.lastAttempt : null}>
         {(att) => {
           const retryNote = () => {
@@ -415,7 +496,7 @@ function ProviderTraceDrawer(props: {
             );
           return (
             <div
-              class={`text-[10.5px] ${showTrace() || observedReading() ? "mt-1.5" : ""}`}
+              class={`text-[10.5px] ${showTrace() || observedReading() || props.resetTokens !== null ? "mt-1.5" : ""}`}
               style={{ color: "var(--muted)" }}
             >
               <div class="flex items-center justify-between gap-2">
@@ -451,7 +532,9 @@ function ProviderTraceDrawer(props: {
 
       <div
         class={`flex items-center justify-between gap-2 text-[10.5px] ${
-          showTrace() || observedReading() || hasSpend() ? "mt-1.5" : ""
+          showTrace() || observedReading() || props.resetTokens !== null || hasSpend()
+            ? "mt-1.5"
+            : ""
         }`}
         style={{ color: "var(--muted)" }}
       >
@@ -1308,6 +1391,29 @@ export function PopoverView(props: PopoverViewProps) {
                           </For>
                         </div>
 
+                        <Show when={activeResetTokens(provider.reset_tokens, effectiveNow())}>
+                          {(rt) => (
+                            <div
+                              data-provider-reset-tokens={provider.id}
+                              class="tabular-nums mt-0.5 flex min-w-0 items-baseline justify-between gap-2 text-[10.5px]"
+                              style={{ color: "var(--muted)" }}
+                            >
+                              <span
+                                title={rt().redeem_hint ?? undefined}
+                                class="min-w-0 flex-1 truncate"
+                              >
+                                <span style={{ color: "var(--ink)" }} class="font-medium">
+                                  ↻ {formatResetTokensHeadline(rt())}
+                                </span>
+                                {rt().scope_label ? ` · ${rt().scope_label}` : ""}
+                              </span>
+                              <span class="shrink-0 whitespace-nowrap">
+                                {formatResetTokensRightStatus(rt(), effectiveNow())}
+                              </span>
+                            </div>
+                          )}
+                        </Show>
+
                         <Show
                           when={
                             isProviderStaleOrFailing(
@@ -1436,6 +1542,7 @@ export function PopoverView(props: PopoverViewProps) {
                               detectedPath={provider.detected_path}
                               sourceHealth={provider.source_health}
                               lastAttempt={provider.last_attempt ?? null}
+                              resetTokens={activeResetTokens(provider.reset_tokens, effectiveNow())}
                               observedWindow={focusedWinForProvider()}
                               capturedAtUnix={props.snapshot.captured_at_unix_secs}
                               nowUnix={effectiveNow()}

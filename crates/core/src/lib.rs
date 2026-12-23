@@ -7,7 +7,8 @@ pub mod spend;
 pub use domain::{
     AttributionSummary, BottleneckSummary, DashboardSnapshot, DomainError, NonEmptyLabel,
     ObservedWarning, PaceStatus, ProviderId, ProviderSnapshot, ProviderState, QuotaWindow, Ratio,
-    RefreshAttempt, RefreshAttemptKind, SourceHealth, UsdAmount, WindowDuration, WindowKind,
+    RefreshAttempt, RefreshAttemptKind, ResetTokensSummary, SourceHealth, UsdAmount,
+    WindowDuration, WindowKind,
 };
 pub use pacing::{
     STALE_OBSERVATION_SECS, SnapshotFreshnessSummary, build_dashboard, compute_observation_id,

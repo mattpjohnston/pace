@@ -1,8 +1,8 @@
 use jiff::Timestamp;
 use pace_core::{
     AttributionSummary, Clock, FileSystem, FsError, NonEmptyLabel, ProviderId, ProviderSnapshot,
-    ProviderState, QuotaWindow, Ratio, RefreshAttempt, RefreshAttemptKind, SourceHealth, UsdAmount,
-    WindowDuration, WindowKind, pacing::make_quota_window,
+    ProviderState, QuotaWindow, Ratio, RefreshAttempt, RefreshAttemptKind, ResetTokensSummary,
+    SourceHealth, UsdAmount, WindowDuration, WindowKind, pacing::make_quota_window,
 };
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -30,6 +30,35 @@ pub struct UsageCacheFile {
     pub file_mtime_unix: Option<u64>,
 }
 
+const fn default_true() -> bool {
+    true
+}
+
+/// Cached non-secret reset-token availability for a single provider in `usage.json`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct CachedResetTokens {
+    /// Count of active, non-expired reset tokens available (`>= 1`).
+    pub available_count: u16,
+    /// Whether at least one token can be redeemed immediately.
+    #[serde(default = "default_true")]
+    pub usable_now: bool,
+    /// Whether available tokens require reaching a quota limit before redemption.
+    #[serde(default)]
+    pub requires_limit: bool,
+    /// Optional earliest expiration timestamp in UNIX seconds.
+    #[serde(default)]
+    pub earliest_expires_at_unix: Option<u64>,
+    /// Optional ISO-8601 earliest expiration timestamp.
+    #[serde(default)]
+    pub earliest_expires_at_iso: Option<String>,
+    /// Optional concise scope or grant label.
+    #[serde(default)]
+    pub scope_label: Option<String>,
+    /// Optional secret-free redemption instruction.
+    #[serde(default)]
+    pub redeem_hint: Option<String>,
+}
+
 /// Cached non-secret usage snapshot for a single provider.
 #[derive(Debug, Clone, Deserialize)]
 pub struct CachedProviderEntry {
@@ -49,6 +78,9 @@ pub struct CachedProviderEntry {
     /// Optional UNIX observation timestamp for cache freshness.
     #[serde(default)]
     pub observed_at_unix: Option<u64>,
+    /// Optional non-secret summary of redeemable quota-reset tokens.
+    #[serde(default)]
+    pub reset_tokens: Option<CachedResetTokens>,
 }
 
 /// Single cached quota window.
@@ -56,7 +88,7 @@ pub struct CachedProviderEntry {
 pub struct CachedWindow {
     /// Window cadence (`rolling_5h`, `weekly_7d`, `monthly`, `daily_api`).
     pub kind: WindowKind,
-    /// Optional sub-pool label (e.g. `"Gemini"`, `"3P"`).
+    /// Optional sub-pool label (e.g. `"Gemini"`, `"Claude & GPT"`).
     #[serde(default)]
     pub pool_label: Option<String>,
     /// Normalized consumed ratio in `0.0..=1.0`.
@@ -382,6 +414,44 @@ fn build_cached_window(
     ))
 }
 
+fn normalize_cached_reset_tokens(
+    raw: Option<&CachedResetTokens>,
+    now: u64,
+) -> Option<ResetTokensSummary> {
+    let rt = raw?;
+    if rt.available_count == 0 {
+        return None;
+    }
+    let earliest_expires_at_unix_secs =
+        rt.earliest_expires_at_unix
+            .filter(|&ts| ts > 0)
+            .or_else(|| {
+                rt.earliest_expires_at_iso
+                    .as_deref()
+                    .and_then(|iso| parse_rfc3339_unix(iso.trim()))
+                    .filter(|&ts| ts > 0)
+            });
+    let scope_label = rt
+        .scope_label
+        .as_deref()
+        .and_then(|s| crate::web_telemetry::sanitize_telemetry_text(s, MAX_RESET_SCOPE_LABEL_CHARS))
+        .and_then(|s| NonEmptyLabel::new(s).ok());
+    let redeem_hint = rt
+        .redeem_hint
+        .as_deref()
+        .and_then(|s| crate::web_telemetry::sanitize_telemetry_text(s, MAX_RESET_REDEEM_HINT_CHARS))
+        .and_then(|s| NonEmptyLabel::new(s).ok());
+    let summary = ResetTokensSummary {
+        available_count: rt.available_count,
+        usable_now: rt.usable_now,
+        requires_limit: rt.requires_limit,
+        earliest_expires_at_unix_secs,
+        scope_label,
+        redeem_hint,
+    };
+    summary.is_active_at(now).then_some(summary)
+}
+
 /// Converts a [`CachedProviderEntry`] into a validated [`ProviderSnapshot`].
 #[must_use]
 pub fn snapshot_from_cache(
@@ -448,6 +518,7 @@ pub fn snapshot_from_cache(
     let sparkline: Vec<u8> = entry.sparkline.iter().map(|&v| v.min(100)).collect();
     let last_attempt = (dropped_expired > 0)
         .then(|| make_stale_attempt(now, "Shorter window reset since last cached observation"));
+    let reset_tokens = normalize_cached_reset_tokens(entry.reset_tokens.as_ref(), now);
 
     ProviderSnapshot {
         id,
@@ -463,6 +534,7 @@ pub fn snapshot_from_cache(
             top_attribution,
         },
         last_attempt,
+        reset_tokens,
     }
 }
 
@@ -485,6 +557,7 @@ pub fn make_unconfigured(
             hint: NonEmptyLabel::new(hint).unwrap_or_else(|_| static_label("Not configured")),
         },
         last_attempt: None,
+        reset_tokens: None,
     }
 }
 
@@ -508,6 +581,7 @@ pub fn make_degraded(
                 .unwrap_or_else(|_| static_label("Telemetry error")),
         },
         last_attempt: None,
+        reset_tokens: None,
     }
 }
 
@@ -963,6 +1037,730 @@ pub(crate) fn sanitize_cli_diagnostic(raw: &str) -> String {
     clipped
 }
 
+const MAX_RESET_TOKEN_ENTRIES: usize = 32;
+pub(crate) const MAX_RESET_SCOPE_LABEL_CHARS: usize = 48;
+pub(crate) const MAX_RESET_REDEEM_HINT_CHARS: usize = 120;
+const MAX_UNIX_EPOCH_SECS: f64 = 253_402_300_799.0;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum RawTimestamp {
+    Number(f64),
+    Iso(String),
+}
+
+fn parse_raw_timestamp_secs(raw: Option<&RawTimestamp>) -> Option<u64> {
+    match raw? {
+        RawTimestamp::Number(val) => {
+            if !val.is_finite() || *val <= 0.0 {
+                return None;
+            }
+            let secs = if *val >= 100_000_000_000.0 {
+                *val / 1_000.0
+            } else {
+                *val
+            };
+            if !(1.0..=MAX_UNIX_EPOCH_SECS).contains(&secs) {
+                return None;
+            }
+            let floored = secs.floor();
+            format!("{floored:.0}").parse::<u64>().ok()
+        }
+        RawTimestamp::Iso(iso) => parse_rfc3339_unix(iso.trim()).filter(|&ts| ts > 0),
+    }
+}
+
+fn u64_to_u16_sat(val: u64) -> u16 {
+    u16::try_from(val.min(u64::from(u16::MAX))).unwrap_or(u16::MAX)
+}
+
+/// Raw Claude `cedar_ember` reset-token payload (opaque IDs intentionally omitted).
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct RawClaudeCedarEmber {
+    #[serde(default)]
+    pub(crate) eligible: Option<bool>,
+    #[serde(default)]
+    pub(crate) resets_left_total: Option<u64>,
+    #[serde(default)]
+    pub(crate) cooldown_until: Option<RawTimestamp>,
+    #[serde(default)]
+    pub(crate) grants: Vec<RawCedarEmberGrant>,
+}
+
+/// Raw Claude `cedar_ember` grant entry (never stores `id` or `next_grant_id`).
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct RawCedarEmberGrant {
+    #[serde(default)]
+    pub(crate) label: Option<String>,
+    #[serde(default)]
+    pub(crate) resets_left: Option<u64>,
+    #[serde(default)]
+    pub(crate) starts_at: Option<RawTimestamp>,
+    #[serde(default)]
+    pub(crate) ends_at: Option<RawTimestamp>,
+    #[serde(default)]
+    pub(crate) clears: Vec<String>,
+    #[serde(default)]
+    pub(crate) paused: Option<bool>,
+    #[serde(default)]
+    pub(crate) usable_now: Option<bool>,
+    #[serde(default)]
+    pub(crate) use_requires_limit: Option<bool>,
+}
+
+struct ActiveGrant<'a> {
+    raw: &'a RawCedarEmberGrant,
+    resets_left: u64,
+    ends_at: Option<u64>,
+}
+
+fn format_claude_clears_scope(active: &[ActiveGrant<'_>]) -> Option<NonEmptyLabel> {
+    const ORDER: [(&str, &str); 4] = [
+        ("five_hour", "5h"),
+        ("seven_day", "7d"),
+        ("seven_day_sonnet", "Sonnet"),
+        ("seven_day_opus", "Opus"),
+    ];
+    let mut parts = Vec::new();
+    for (key, short) in ORDER {
+        if active
+            .iter()
+            .any(|g| g.raw.clears.iter().any(|c| c.trim() == key))
+        {
+            parts.push(short);
+        }
+    }
+    if !parts.is_empty() {
+        return NonEmptyLabel::new(parts.join(" & ")).ok();
+    }
+    active
+        .iter()
+        .find_map(|g| {
+            g.raw.label.as_deref().and_then(|s| {
+                crate::web_telemetry::sanitize_telemetry_text(s, MAX_RESET_SCOPE_LABEL_CHARS)
+            })
+        })
+        .and_then(|s| NonEmptyLabel::new(s).ok())
+}
+
+/// Parses a Claude `cedar_ember` response into a non-secret [`ResetTokensSummary`].
+#[must_use]
+pub(crate) fn parse_claude_cedar_ember(
+    raw: &RawClaudeCedarEmber,
+    now_secs: u64,
+) -> Option<ResetTokensSummary> {
+    if raw.eligible == Some(false) {
+        return None;
+    }
+    let cooldown_active =
+        parse_raw_timestamp_secs(raw.cooldown_until.as_ref()).is_some_and(|ts| ts > now_secs);
+
+    let (available_count, usable_now, requires_limit, earliest_expires_at_unix_secs, scope_label) =
+        if raw.grants.is_empty() {
+            let count = u64_to_u16_sat(raw.resets_left_total.unwrap_or(0));
+            if count == 0 {
+                return None;
+            }
+            (count, !cooldown_active, false, None, None)
+        } else {
+            let mut active = Vec::new();
+            for grant in raw.grants.iter().take(MAX_RESET_TOKEN_ENTRIES) {
+                let left = grant.resets_left.unwrap_or(0);
+                if left == 0 || grant.paused == Some(true) {
+                    continue;
+                }
+                let starts_at = parse_raw_timestamp_secs(grant.starts_at.as_ref());
+                if starts_at.is_some_and(|s| s > now_secs) {
+                    continue;
+                }
+                let ends_at = parse_raw_timestamp_secs(grant.ends_at.as_ref());
+                if ends_at.is_some_and(|e| e <= now_secs) {
+                    continue;
+                }
+                active.push(ActiveGrant {
+                    raw: grant,
+                    resets_left: left,
+                    ends_at,
+                });
+            }
+            let total_left = active
+                .iter()
+                .fold(0_u64, |acc, g| acc.saturating_add(g.resets_left));
+            let count = u64_to_u16_sat(total_left);
+            if count == 0 {
+                return None;
+            }
+            let any_usable_now = !cooldown_active
+                && active.iter().any(|g| {
+                    g.raw
+                        .usable_now
+                        .unwrap_or_else(|| !g.raw.use_requires_limit.unwrap_or(false))
+                });
+            let any_requires_limit = !any_usable_now
+                && !cooldown_active
+                && active
+                    .iter()
+                    .any(|g| g.raw.use_requires_limit == Some(true));
+            let earliest_exp = active.iter().filter_map(|g| g.ends_at).min();
+            let scope = format_claude_clears_scope(&active);
+            (
+                count,
+                any_usable_now,
+                any_requires_limit,
+                earliest_exp,
+                scope,
+            )
+        };
+
+    let summary = ResetTokensSummary {
+        available_count,
+        usable_now,
+        requires_limit,
+        earliest_expires_at_unix_secs,
+        scope_label,
+        redeem_hint: Some(static_label(
+            "Redeem in Claude Settings → Usage or /limit-reset",
+        )),
+    };
+    summary.is_active_at(now_secs).then_some(summary)
+}
+
+/// Raw `ChatGPT` / Codex `rateLimitResetCredits` payload (opaque IDs intentionally omitted).
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct RawCodexResetCredits {
+    #[serde(default, alias = "availableCount")]
+    pub(crate) available_count: Option<u64>,
+    #[serde(default)]
+    pub(crate) credits: Option<Vec<RawCodexResetCredit>>,
+}
+
+/// Raw `ChatGPT` / Codex credit entry (never stores `id`).
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct RawCodexResetCredit {
+    #[serde(default)]
+    pub(crate) status: Option<String>,
+    #[serde(default, alias = "resetType")]
+    pub(crate) reset_type: Option<String>,
+    #[serde(default, alias = "expiresAt")]
+    pub(crate) expires_at: Option<RawTimestamp>,
+    #[serde(default)]
+    pub(crate) title: Option<String>,
+}
+
+/// Parses a `ChatGPT` / Codex `rateLimitResetCredits` payload into a non-secret [`ResetTokensSummary`].
+#[must_use]
+pub(crate) fn parse_codex_reset_credits(
+    raw: &RawCodexResetCredits,
+    now_secs: u64,
+) -> Option<ResetTokensSummary> {
+    let raw_count = raw.available_count.unwrap_or(0);
+    if raw_count == 0 {
+        return None;
+    }
+
+    let (effective_count, earliest_expires_at_unix_secs, scope_label) = match &raw.credits {
+        Some(rows) if !rows.is_empty() => {
+            let bounded = &rows[..rows.len().min(MAX_RESET_TOKEN_ENTRIES)];
+            let mut live_rows = Vec::new();
+            for row in bounded {
+                let is_available = row
+                    .status
+                    .as_deref()
+                    .is_none_or(|s| s.trim().eq_ignore_ascii_case("available"));
+                let exp = parse_raw_timestamp_secs(row.expires_at.as_ref());
+                let not_expired = exp.is_none_or(|ts| ts > now_secs);
+                if is_available && not_expired {
+                    live_rows.push((row, exp));
+                }
+            }
+            let live_count = u64::try_from(live_rows.len()).unwrap_or(u64::MAX);
+            let bounded_len = u64::try_from(bounded.len()).unwrap_or(u64::MAX);
+            let inactive_count = bounded_len.saturating_sub(live_count);
+            let effective = if bounded_len >= raw_count {
+                live_count
+            } else {
+                raw_count.saturating_sub(inactive_count).max(live_count)
+            };
+            if effective == 0 {
+                return None;
+            }
+            let earliest_exp = live_rows.iter().filter_map(|(_, exp)| *exp).min();
+            let scope = live_rows
+                .iter()
+                .find_map(|(row, _)| {
+                    row.title.as_deref().and_then(|s| {
+                        crate::web_telemetry::sanitize_telemetry_text(
+                            s,
+                            MAX_RESET_SCOPE_LABEL_CHARS,
+                        )
+                    })
+                })
+                .and_then(|s| NonEmptyLabel::new(s).ok())
+                .or_else(|| {
+                    if live_rows.iter().any(|(row, _)| {
+                        row.reset_type.as_deref().is_some_and(|t| {
+                            let lower = t.trim().to_ascii_lowercase();
+                            lower == "codexratelimits" || lower == "codex_rate_limits"
+                        })
+                    }) {
+                        Some(static_label("Codex limits"))
+                    } else if live_rows.iter().any(|(row, _)| {
+                        row.reset_type
+                            .as_deref()
+                            .is_some_and(|t| !t.trim().is_empty())
+                    }) {
+                        Some(static_label("Usage limits"))
+                    } else {
+                        Some(static_label("Codex limits"))
+                    }
+                });
+            (u64_to_u16_sat(effective), earliest_exp, scope)
+        }
+        _ => (
+            u64_to_u16_sat(raw_count),
+            None,
+            Some(static_label("Codex limits")),
+        ),
+    };
+
+    if effective_count == 0 {
+        return None;
+    }
+
+    let summary = ResetTokensSummary {
+        available_count: effective_count,
+        usable_now: true,
+        requires_limit: false,
+        earliest_expires_at_unix_secs,
+        scope_label,
+        redeem_hint: Some(static_label("Redeem in ChatGPT Settings → Usage or /usage")),
+    };
+    summary.is_active_at(now_secs).then_some(summary)
+}
+
+fn parse_json_timestamp(val: Option<&serde_json::Value>) -> Option<RawTimestamp> {
+    let val = val?;
+    val.as_f64().map_or_else(
+        || {
+            val.as_str()
+                .map(|s| RawTimestamp::Iso(s.to_owned()))
+                .or_else(|| {
+                    let secs = val.as_object()?.get("seconds")?;
+                    secs.as_f64().map(RawTimestamp::Number).or_else(|| {
+                        secs.as_str()
+                            .and_then(|s| s.trim().parse::<f64>().ok())
+                            .map(RawTimestamp::Number)
+                    })
+                })
+        },
+        |num| Some(RawTimestamp::Number(num)),
+    )
+}
+
+fn json_first_u64(obj: &serde_json::Map<String, serde_json::Value>, keys: &[&str]) -> Option<u64> {
+    keys.iter()
+        .find_map(|k| obj.get(*k).and_then(serde_json::Value::as_u64))
+}
+
+fn json_first_bool(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    keys: &[&str],
+) -> Option<bool> {
+    keys.iter()
+        .find_map(|k| obj.get(*k).and_then(serde_json::Value::as_bool))
+}
+
+fn json_first_ts(obj: &serde_json::Map<String, serde_json::Value>, keys: &[&str]) -> Option<u64> {
+    keys.iter()
+        .find_map(|k| parse_raw_timestamp_secs(parse_json_timestamp(obj.get(*k)).as_ref()))
+}
+
+fn json_first_label(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    keys: &[&str],
+) -> Option<NonEmptyLabel> {
+    keys.iter()
+        .find_map(|k| obj.get(*k).and_then(serde_json::Value::as_str))
+        .and_then(|s| crate::web_telemetry::sanitize_telemetry_text(s, MAX_RESET_SCOPE_LABEL_CHARS))
+        .and_then(|s| NonEmptyLabel::new(s).ok())
+}
+
+fn google_ineligible_kind(val: Option<&serde_json::Value>) -> (bool, bool) {
+    match val {
+        Some(serde_json::Value::String(s)) => {
+            let upper = s.trim().to_ascii_uppercase();
+            (
+                upper.contains("PLAN_MANAGER_ONLY"),
+                upper.contains("USAGE_BELOW_THRESHOLD"),
+            )
+        }
+        Some(serde_json::Value::Number(n)) => {
+            let code = n.as_u64();
+            (code == Some(2), code == Some(1))
+        }
+        _ => (false, false),
+    }
+}
+
+fn parse_google_banked_resets_array(
+    items: &[serde_json::Value],
+    now_secs: u64,
+) -> Option<ResetTokensSummary> {
+    let mut total_count = 0_u64;
+    let mut any_usable = false;
+    let mut any_requires_limit = false;
+    let mut earliest_exp: Option<u64> = None;
+    let mut scope_label: Option<NonEmptyLabel> = None;
+
+    for item in items.iter().take(MAX_RESET_TOKEN_ENTRIES) {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let count =
+            json_first_u64(obj, &["remaining_count", "remainingCount", "count"]).unwrap_or(1);
+        if count == 0 {
+            continue;
+        }
+        let exp = json_first_ts(
+            obj,
+            &["expire_time", "expireTime", "expires_at", "expiresAt"],
+        );
+        if exp.is_some_and(|ts| ts <= now_secs) {
+            continue;
+        }
+        let claimable = obj.get("claimable").and_then(serde_json::Value::as_bool);
+        let (plan_manager_only, below_threshold) = google_ineligible_kind(
+            obj.get("ineligible_reason")
+                .or_else(|| obj.get("ineligibleReason")),
+        );
+        if plan_manager_only && claimable != Some(true) {
+            continue;
+        }
+        total_count = total_count.saturating_add(count);
+        let item_usable = claimable.unwrap_or(!below_threshold);
+        if item_usable {
+            any_usable = true;
+        } else if below_threshold || claimable == Some(false) {
+            any_requires_limit = true;
+        }
+        if let Some(ts) = exp {
+            earliest_exp = Some(earliest_exp.map_or(ts, |cur| cur.min(ts)));
+        }
+        if scope_label.is_none() {
+            scope_label = json_first_label(obj, &["display_label", "displayLabel", "label"]);
+        }
+    }
+
+    let available_count = u64_to_u16_sat(total_count);
+    if available_count == 0 {
+        return None;
+    }
+    let summary = ResetTokensSummary {
+        available_count,
+        usable_now: any_usable,
+        requires_limit: !any_usable && any_requires_limit,
+        earliest_expires_at_unix_secs: earliest_exp,
+        scope_label,
+        redeem_hint: Some(static_label("Redeem in Antigravity /usage")),
+    };
+    summary.is_active_at(now_secs).then_some(summary)
+}
+
+/// Leniently parses Google AI Ultra / Antigravity `banked_resets` (`QuotaSummary.banked_resets`
+/// or `statusLineBankedResets`) into a non-secret [`ResetTokensSummary`], omitting `reset_id`.
+#[must_use]
+pub(crate) fn parse_google_banked_resets_value(
+    val: &serde_json::Value,
+    now_secs: u64,
+) -> Option<ResetTokensSummary> {
+    if let Some(items) = val.as_array() {
+        return parse_google_banked_resets_array(items, now_secs);
+    }
+    let obj = val.as_object()?;
+    if let Some(items) = ["banked_resets", "bankedResets", "resets"]
+        .iter()
+        .find_map(|k| obj.get(*k).and_then(serde_json::Value::as_array))
+    {
+        return parse_google_banked_resets_array(items, now_secs);
+    }
+    let count = json_first_u64(
+        obj,
+        &[
+            "total_remaining",
+            "totalRemaining",
+            "available_count",
+            "availableCount",
+            "count",
+        ],
+    )?;
+    if count == 0 {
+        return None;
+    }
+    let usable_now = json_first_u64(obj, &["claimable_count", "claimableCount"]).map_or_else(
+        || json_first_bool(obj, &["usable_now", "usableNow", "claimable"]).unwrap_or(true),
+        |c| c > 0,
+    );
+    let summary = ResetTokensSummary {
+        available_count: u64_to_u16_sat(count),
+        usable_now,
+        requires_limit: !usable_now,
+        earliest_expires_at_unix_secs: json_first_ts(
+            obj,
+            &["expire_time", "expireTime", "expires_at", "expiresAt"],
+        ),
+        scope_label: json_first_label(obj, &["display_label", "displayLabel", "label"]),
+        redeem_hint: Some(static_label("Redeem in Antigravity /usage")),
+    };
+    summary.is_active_at(now_secs).then_some(summary)
+}
+
+fn is_grok_reset_inactive_status(status: Option<&str>) -> bool {
+    status.is_some_and(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "redeemed" | "used" | "consumed" | "expired" | "claimed" | "unavailable" | "paused"
+        )
+    })
+}
+
+fn parse_grok_reset_tokens_array(
+    items: &[serde_json::Value],
+    now_secs: u64,
+) -> Option<ResetTokensSummary> {
+    let mut total_count = 0_u64;
+    let mut any_usable = false;
+    let mut any_requires_limit = false;
+    let mut earliest_exp: Option<u64> = None;
+    let mut scope_label: Option<NonEmptyLabel> = None;
+
+    for item in items.iter().take(MAX_RESET_TOKEN_ENTRIES) {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        if obj.get("paused").and_then(serde_json::Value::as_bool) == Some(true)
+            || is_grok_reset_inactive_status(obj.get("status").and_then(serde_json::Value::as_str))
+        {
+            continue;
+        }
+        let count = json_first_u64(
+            obj,
+            &["remaining_count", "remainingCount", "resets_left", "count"],
+        )
+        .unwrap_or(1);
+        if count == 0 {
+            continue;
+        }
+        let exp = json_first_ts(
+            obj,
+            &["expires_at", "expiresAt", "expire_time", "expireTime"],
+        );
+        if exp.is_some_and(|ts| ts <= now_secs) {
+            continue;
+        }
+        total_count = total_count.saturating_add(count);
+        let req_limit = json_first_bool(
+            obj,
+            &["requires_limit", "requiresLimit", "use_requires_limit"],
+        )
+        .unwrap_or(false);
+        let item_usable =
+            json_first_bool(obj, &["usable_now", "usableNow", "claimable"]).unwrap_or(!req_limit);
+        if item_usable {
+            any_usable = true;
+        } else if req_limit {
+            any_requires_limit = true;
+        }
+        if let Some(ts) = exp {
+            earliest_exp = Some(earliest_exp.map_or(ts, |cur| cur.min(ts)));
+        }
+        if scope_label.is_none() {
+            scope_label =
+                json_first_label(obj, &["label", "title", "display_label", "displayLabel"]);
+        }
+    }
+
+    let available_count = u64_to_u16_sat(total_count);
+    if available_count == 0 {
+        return None;
+    }
+    let summary = ResetTokensSummary {
+        available_count,
+        usable_now: any_usable,
+        requires_limit: !any_usable && any_requires_limit,
+        earliest_expires_at_unix_secs: earliest_exp,
+        scope_label,
+        redeem_hint: Some(static_label("Redeem in Grok Settings → Usage")),
+    };
+    summary.is_active_at(now_secs).then_some(summary)
+}
+
+/// Leniently parses optional Grok reset-token JSON payloads into a non-secret [`ResetTokensSummary`],
+/// ignoring opaque IDs (`id`, `token_id`, `reset_id`).
+#[must_use]
+pub(crate) fn parse_grok_reset_tokens_value(
+    val: &serde_json::Value,
+    now_secs: u64,
+) -> Option<ResetTokensSummary> {
+    if let Some(count) = val.as_u64() {
+        return (count > 0).then(|| ResetTokensSummary {
+            available_count: u64_to_u16_sat(count),
+            usable_now: true,
+            requires_limit: false,
+            earliest_expires_at_unix_secs: None,
+            scope_label: None,
+            redeem_hint: Some(static_label("Redeem in Grok Settings → Usage")),
+        });
+    }
+    if let Some(items) = val.as_array() {
+        return parse_grok_reset_tokens_array(items, now_secs);
+    }
+    let obj = val.as_object()?;
+    if let Some(items) = ["tokens", "credits", "grants", "resets"]
+        .iter()
+        .find_map(|k| obj.get(*k).and_then(serde_json::Value::as_array))
+    {
+        return parse_grok_reset_tokens_array(items, now_secs);
+    }
+    let count = json_first_u64(
+        obj,
+        &[
+            "available_count",
+            "availableCount",
+            "remaining_count",
+            "remainingCount",
+            "total_remaining",
+            "resets_left_total",
+            "count",
+        ],
+    )?;
+    if count == 0 {
+        return None;
+    }
+    let req_limit = json_first_bool(
+        obj,
+        &["requires_limit", "requiresLimit", "use_requires_limit"],
+    )
+    .unwrap_or(false);
+    let usable_now =
+        json_first_bool(obj, &["usable_now", "usableNow", "claimable"]).unwrap_or(!req_limit);
+    let summary = ResetTokensSummary {
+        available_count: u64_to_u16_sat(count),
+        usable_now,
+        requires_limit: !usable_now && req_limit,
+        earliest_expires_at_unix_secs: json_first_ts(
+            obj,
+            &["expires_at", "expiresAt", "expire_time", "expireTime"],
+        ),
+        scope_label: json_first_label(obj, &["label", "title", "display_label", "displayLabel"]),
+        redeem_hint: Some(static_label("Redeem in Grok Settings → Usage")),
+    };
+    summary.is_active_at(now_secs).then_some(summary)
+}
+
+/// Leniently parses an untyped JSON `cedar_ember` field into a non-secret [`ResetTokensSummary`],
+/// ignoring malformed optional fields or `"grants": null` so main quota windows never fail.
+#[must_use]
+pub(crate) fn parse_claude_cedar_ember_value(
+    val: &serde_json::Value,
+    now_secs: u64,
+) -> Option<ResetTokensSummary> {
+    let obj = val.as_object()?;
+    let grants = obj
+        .get("grants")
+        .and_then(serde_json::Value::as_array)
+        .map_or_default(|items| {
+            items
+                .iter()
+                .take(MAX_RESET_TOKEN_ENTRIES)
+                .filter_map(|item| {
+                    let g = item.as_object()?;
+                    let clears = g
+                        .get("clears")
+                        .and_then(serde_json::Value::as_array)
+                        .map_or_default(|arr| {
+                            arr.iter()
+                                .filter_map(serde_json::Value::as_str)
+                                .map(str::to_owned)
+                                .collect()
+                        });
+                    Some(RawCedarEmberGrant {
+                        label: g
+                            .get("label")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned),
+                        resets_left: g.get("resets_left").and_then(serde_json::Value::as_u64),
+                        starts_at: parse_json_timestamp(g.get("starts_at")),
+                        ends_at: parse_json_timestamp(g.get("ends_at")),
+                        clears,
+                        paused: g.get("paused").and_then(serde_json::Value::as_bool),
+                        usable_now: g.get("usable_now").and_then(serde_json::Value::as_bool),
+                        use_requires_limit: g
+                            .get("use_requires_limit")
+                            .and_then(serde_json::Value::as_bool),
+                    })
+                })
+                .collect()
+        });
+    let raw = RawClaudeCedarEmber {
+        eligible: obj.get("eligible").and_then(serde_json::Value::as_bool),
+        resets_left_total: obj
+            .get("resets_left_total")
+            .and_then(serde_json::Value::as_u64),
+        cooldown_until: parse_json_timestamp(obj.get("cooldown_until")),
+        grants,
+    };
+    parse_claude_cedar_ember(&raw, now_secs)
+}
+
+/// Leniently parses an untyped JSON `rateLimitResetCredits` field into a non-secret [`ResetTokensSummary`],
+/// ignoring malformed optional fields or `"credits": null` so main quota windows never fail.
+#[must_use]
+pub(crate) fn parse_codex_reset_credits_value(
+    val: &serde_json::Value,
+    now_secs: u64,
+) -> Option<ResetTokensSummary> {
+    let obj = val.as_object()?;
+    let available_count = obj
+        .get("available_count")
+        .or_else(|| obj.get("availableCount"))
+        .and_then(serde_json::Value::as_u64);
+    let credits = obj
+        .get("credits")
+        .and_then(serde_json::Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .take(MAX_RESET_TOKEN_ENTRIES)
+                .filter_map(|item| {
+                    let c = item.as_object()?;
+                    Some(RawCodexResetCredit {
+                        status: c
+                            .get("status")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned),
+                        reset_type: c
+                            .get("reset_type")
+                            .or_else(|| c.get("resetType"))
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned),
+                        expires_at: parse_json_timestamp(
+                            c.get("expires_at").or_else(|| c.get("expiresAt")),
+                        ),
+                        title: c
+                            .get("title")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned),
+                    })
+                })
+                .collect()
+        });
+    let raw = RawCodexResetCredits {
+        available_count,
+        credits,
+    };
+    parse_codex_reset_credits(&raw, now_secs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -990,6 +1788,7 @@ mod tests {
             }],
             sparkline: Vec::new(),
             top_attribution: None,
+            reset_tokens: None,
         };
 
         let s1 = build_dashboard(
@@ -1041,6 +1840,7 @@ mod tests {
             }],
             sparkline: Vec::new(),
             top_attribution: None,
+            reset_tokens: None,
         };
         let snap_empty = snapshot_from_cache(
             ProviderId::ClaudePro,
@@ -1121,6 +1921,7 @@ mod tests {
             }],
             sparkline: Vec::new(),
             top_attribution: None,
+            reset_tokens: None,
         };
         let pre_snap = snapshot_from_cache(
             ProviderId::OpenCodeGo,
@@ -1190,6 +1991,7 @@ mod tests {
             }],
             sparkline: Vec::new(),
             top_attribution: None,
+            reset_tokens: None,
         };
 
         let s1 = build_dashboard(
@@ -1402,5 +2204,388 @@ mod tests {
                 "`gh api copilot_internal/user` requires sign-in (exit 1)".to_owned(),
             )
         );
+    }
+
+    #[test]
+    fn snapshot_from_cache_surfaces_and_expires_reset_tokens()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_765_000_000;
+        let json = serde_json::json!({
+            "providers": {
+                "claude-pro": {
+                    "plan_label": "Claude Pro",
+                    "observed_at_unix": now,
+                    "windows": [{
+                        "kind": "rolling_5h",
+                        "used_ratio": 0.25,
+                        "resets_at_unix": now + 9_000
+                    }],
+                    "reset_tokens": {
+                        "available_count": 2,
+                        "usable_now": false,
+                        "requires_limit": true,
+                        "earliest_expires_at_unix": now + 3_600,
+                        "scope_label": "5h & 7d",
+                        "redeem_hint": "Redeem in Settings"
+                    }
+                }
+            }
+        });
+        let file: UsageCacheFile = serde_json::from_value(json)?;
+        let entry = file.providers.get("claude-pro").ok_or("missing entry")?;
+        let live = snapshot_from_cache(
+            ProviderId::ClaudePro,
+            entry,
+            None,
+            None,
+            &VirtualClock::new(now),
+        );
+        let rt = live.reset_tokens.ok_or("expected reset_tokens")?;
+        assert_eq!(rt.available_count, 2);
+        assert!(!rt.usable_now);
+        assert!(rt.requires_limit);
+        assert_eq!(
+            rt.scope_label.as_ref().map(NonEmptyLabel::as_str),
+            Some("5h & 7d")
+        );
+
+        let expired = snapshot_from_cache(
+            ProviderId::ClaudePro,
+            entry,
+            None,
+            None,
+            &VirtualClock::new(now + 3_600),
+        );
+        assert!(expired.reset_tokens.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn claude_cedar_ember_parses_active_usable_grant_and_omits_opaque_ids()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let raw = r#"{
+            "eligible": true,
+            "resets_left_total": 1,
+            "cooldown_until": null,
+            "next_grant_id": "secret-next-grant-id",
+            "grants": [
+                {
+                    "id": "secret-grant-id-123",
+                    "label": "Holiday Reset",
+                    "resets_total": 1,
+                    "resets_left": 1,
+                    "starts_at": "2026-12-20T00:00:00Z",
+                    "ends_at": "2027-01-05T00:00:00Z",
+                    "clears": ["seven_day", "five_hour"],
+                    "paused": false,
+                    "usable_now": true,
+                    "use_requires_limit": false
+                }
+            ]
+        }"#;
+        let parsed: RawClaudeCedarEmber = serde_json::from_str(raw)?;
+        let now = parse_rfc3339_unix("2026-12-23T12:00:00Z").ok_or("bad now")?;
+        let summary = parse_claude_cedar_ember(&parsed, now).ok_or("expected summary")?;
+        assert_eq!(summary.available_count, 1);
+        assert!(summary.usable_now);
+        assert!(!summary.requires_limit);
+        assert_eq!(
+            summary.scope_label.as_ref().map(NonEmptyLabel::as_str),
+            Some("5h & 7d")
+        );
+        assert_eq!(
+            summary.earliest_expires_at_unix_secs,
+            parse_rfc3339_unix("2027-01-05T00:00:00Z")
+        );
+        let serialized = serde_json::to_string(&summary)?;
+        assert!(!serialized.contains("secret-grant-id-123"));
+        assert!(!serialized.contains("secret-next-grant-id"));
+        Ok(())
+    }
+
+    #[test]
+    fn claude_cedar_ember_handles_banked_cooldown_and_inactive_grants()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_800_000_000_u64;
+        let banked: RawClaudeCedarEmber = serde_json::from_value(serde_json::json!({
+            "eligible": true,
+            "resets_left_total": 2,
+            "grants": [
+                {
+                    "label": "Reserve reset",
+                    "resets_left": 1,
+                    "starts_at": now - 60,
+                    "ends_at": now + 3_600,
+                    "paused": false,
+                    "usable_now": false,
+                    "use_requires_limit": true
+                },
+                {
+                    "label": "Expired",
+                    "resets_left": 1,
+                    "ends_at": now - 1,
+                    "usable_now": true
+                },
+                {
+                    "label": "Paused",
+                    "resets_left": 3,
+                    "paused": true,
+                    "usable_now": true
+                },
+                {
+                    "label": "Future",
+                    "resets_left": 2,
+                    "starts_at": now + 100,
+                    "usable_now": true
+                }
+            ]
+        }))?;
+        let summary = parse_claude_cedar_ember(&banked, now).ok_or("expected banked")?;
+        assert_eq!(summary.available_count, 1);
+        assert!(!summary.usable_now);
+        assert!(summary.requires_limit);
+        assert_eq!(
+            summary.scope_label.as_ref().map(NonEmptyLabel::as_str),
+            Some("Reserve reset")
+        );
+
+        let cooling: RawClaudeCedarEmber = serde_json::from_value(serde_json::json!({
+            "eligible": true,
+            "cooldown_until": now + 600,
+            "grants": [{ "resets_left": 1, "usable_now": true, "use_requires_limit": true }]
+        }))?;
+        let cooling_summary = parse_claude_cedar_ember(&cooling, now).ok_or("expected cooling")?;
+        assert!(!cooling_summary.usable_now);
+        assert!(!cooling_summary.requires_limit);
+
+        let past_cooldown: RawClaudeCedarEmber = serde_json::from_value(serde_json::json!({
+            "eligible": true,
+            "cooldown_until": now - 1,
+            "resets_left_total": 2,
+            "grants": []
+        }))?;
+        let fallback = parse_claude_cedar_ember(&past_cooldown, now).ok_or("expected fallback")?;
+        assert_eq!(fallback.available_count, 2);
+        assert!(fallback.usable_now);
+
+        let ineligible: RawClaudeCedarEmber = serde_json::from_value(serde_json::json!({
+            "eligible": false,
+            "resets_left_total": 2,
+            "grants": []
+        }))?;
+        assert!(parse_claude_cedar_ember(&ineligible, now).is_none());
+
+        let ineligible_with_grants: RawClaudeCedarEmber =
+            serde_json::from_value(serde_json::json!({
+                "eligible": false,
+                "resets_left_total": 1,
+                "grants": [{
+                    "resets_left": 1,
+                    "ends_at": now + 3_600,
+                    "usable_now": true
+                }]
+            }))?;
+        assert!(parse_claude_cedar_ember(&ineligible_with_grants, now).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn codex_reset_credits_filters_expired_supports_snake_case_and_omits_ids()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_800_000_000_u64;
+        let zero: RawCodexResetCredits = serde_json::from_value(serde_json::json!({
+            "availableCount": 0,
+            "credits": []
+        }))?;
+        assert!(parse_codex_reset_credits(&zero, now).is_none());
+
+        let count_only: RawCodexResetCredits = serde_json::from_value(serde_json::json!({
+            "availableCount": 2,
+            "credits": null
+        }))?;
+        let summary_only = parse_codex_reset_credits(&count_only, now).ok_or("expected summary")?;
+        assert_eq!(summary_only.available_count, 2);
+        assert_eq!(summary_only.earliest_expires_at_unix_secs, None);
+        assert_eq!(
+            summary_only.scope_label.as_ref().map(NonEmptyLabel::as_str),
+            Some("Codex limits")
+        );
+
+        let truncated_with_expired: RawCodexResetCredits =
+            serde_json::from_value(serde_json::json!({
+                "availableCount": 3,
+                "credits": [
+                    {
+                        "id": "opaque-credit-id-999",
+                        "resetType": "codexRateLimits",
+                        "status": "available",
+                        "expiresAt": now + 7_200,
+                        "title": "Full reset"
+                    },
+                    {
+                        "id": "opaque-credit-id-expired",
+                        "resetType": "codexRateLimits",
+                        "status": "available",
+                        "expiresAt": now - 5
+                    }
+                ]
+            }))?;
+        let live =
+            parse_codex_reset_credits(&truncated_with_expired, now).ok_or("expected live")?;
+        assert_eq!(live.available_count, 2);
+        assert_eq!(live.earliest_expires_at_unix_secs, Some(now + 7_200));
+        assert_eq!(
+            live.scope_label.as_ref().map(NonEmptyLabel::as_str),
+            Some("Full reset")
+        );
+        let serialized = serde_json::to_string(&live)?;
+        assert!(!serialized.contains("opaque-credit-id-999"));
+        assert!(!serialized.contains("opaque-credit-id-expired"));
+
+        let snake: RawCodexResetCredits = serde_json::from_value(serde_json::json!({
+            "available_count": 1,
+            "credits": [
+                {
+                    "status": "redeemed",
+                    "reset_type": "codex_rate_limits",
+                    "expires_at": now + 10_000
+                }
+            ]
+        }))?;
+        assert!(parse_codex_reset_credits(&snake, now).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn lenient_value_parsers_survive_null_arrays_and_object_timestamps() {
+        let now = 1_800_000_000_u64;
+        let claude_null = serde_json::json!({
+            "eligible": true,
+            "resets_left_total": 1,
+            "cooldown_until": { "unexpected": true },
+            "grants": null
+        });
+        let claude_summary = parse_claude_cedar_ember_value(&claude_null, now);
+        assert_eq!(claude_summary.map(|s| s.available_count), Some(1));
+
+        let claude_null_clears = serde_json::json!({
+            "eligible": true,
+            "grants": [
+                { "resets_left": 1, "clears": null, "ends_at": { "nested": 1 }, "usable_now": true },
+                "not-an-object"
+            ]
+        });
+        let clears_summary = parse_claude_cedar_ember_value(&claude_null_clears, now);
+        assert_eq!(clears_summary.map(|s| s.available_count), Some(1));
+
+        let codex_weird = serde_json::json!({
+            "availableCount": 1,
+            "credits": [
+                { "status": "available", "expiresAt": { "nested": true }, "title": 123 },
+                "bad-entry"
+            ]
+        });
+        let codex_summary = parse_codex_reset_credits_value(&codex_weird, now);
+        assert_eq!(codex_summary.map(|s| s.available_count), Some(1));
+    }
+
+    #[test]
+    fn google_banked_resets_parses_array_object_proto_ts_and_omits_reset_id()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_800_000_000_u64;
+        let arr = serde_json::json!([
+            {
+                "reset_id": "opaque-agy-reset-1",
+                "display_label": "Anniversary reset",
+                "expire_time": { "seconds": now + 86_400 },
+                "claimable": true,
+                "remaining_count": 1
+            },
+            {
+                "reset_id": "opaque-agy-below",
+                "display_label": "Threshold banked",
+                "expire_time": { "seconds": (now + 172_800).to_string() },
+                "ineligible_reason": "QUOTA_SUMMARY_BANKED_RESET_INELIGIBLE_REASON_USAGE_BELOW_THRESHOLD",
+                "remaining_count": 1
+            },
+            {
+                "reset_id": "opaque-agy-mgr",
+                "ineligible_reason": "QUOTA_SUMMARY_BANKED_RESET_INELIGIBLE_REASON_PLAN_MANAGER_ONLY",
+                "claimable": false,
+                "remaining_count": 5
+            },
+            {
+                "reset_id": "opaque-agy-expired",
+                "expire_time": now - 10,
+                "claimable": true,
+                "remaining_count": 2
+            }
+        ]);
+        let parsed =
+            parse_google_banked_resets_value(&arr, now).ok_or("expected google summary")?;
+        assert_eq!(parsed.available_count, 2);
+        assert!(parsed.usable_now);
+        assert!(!parsed.requires_limit);
+        assert_eq!(parsed.earliest_expires_at_unix_secs, Some(now + 86_400));
+        assert_eq!(
+            parsed.scope_label.as_ref().map(NonEmptyLabel::as_str),
+            Some("Anniversary reset")
+        );
+        assert!(!serde_json::to_string(&parsed)?.contains("opaque-agy"));
+
+        let threshold_only = serde_json::json!([
+            { "ineligible_reason": 1, "remaining_count": 1, "expire_time": now + 3_600 }
+        ]);
+        let banked =
+            parse_google_banked_resets_value(&threshold_only, now).ok_or("expected banked")?;
+        assert!(!banked.usable_now);
+        assert!(banked.requires_limit);
+
+        let obj_summary = serde_json::json!({ "total_remaining": 2, "claimable_count": 0 });
+        let statusline =
+            parse_google_banked_resets_value(&obj_summary, now).ok_or("expected statusline obj")?;
+        assert_eq!(statusline.available_count, 2);
+        assert!(!statusline.usable_now);
+        assert!(statusline.requires_limit);
+
+        assert!(parse_google_banked_resets_value(&serde_json::json!("bad"), now).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn grok_reset_tokens_parses_int_array_object_and_omits_ids()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_800_000_000_u64;
+        let int_sum = parse_grok_reset_tokens_value(&serde_json::json!(2), now)
+            .ok_or("expected int summary")?;
+        assert_eq!(int_sum.available_count, 2);
+        assert!(int_sum.usable_now);
+
+        let arr = serde_json::json!([
+            { "id": "opaque-grok-1", "status": "available", "expires_at": now + 3_600, "title": "Weekly reset" },
+            { "id": "opaque-grok-2", "status": "redeemed", "expires_at": now + 7_200 },
+            { "id": "opaque-grok-3", "status": "available", "expires_at": now - 1 }
+        ]);
+        let arr_sum =
+            parse_grok_reset_tokens_value(&arr, now).ok_or("expected grok array summary")?;
+        assert_eq!(arr_sum.available_count, 1);
+        assert_eq!(arr_sum.earliest_expires_at_unix_secs, Some(now + 3_600));
+        assert_eq!(
+            arr_sum.scope_label.as_ref().map(NonEmptyLabel::as_str),
+            Some("Weekly reset")
+        );
+        assert!(!serde_json::to_string(&arr_sum)?.contains("opaque-grok"));
+
+        let obj_sum = parse_grok_reset_tokens_value(
+            &serde_json::json!({ "availableCount": 1, "requiresLimit": true }),
+            now,
+        )
+        .ok_or("expected grok object summary")?;
+        assert!(!obj_sum.usable_now);
+        assert!(obj_sum.requires_limit);
+
+        assert!(parse_grok_reset_tokens_value(&serde_json::json!(0), now).is_none());
+        assert!(parse_grok_reset_tokens_value(&serde_json::json!({"bad": true}), now).is_none());
+        Ok(())
     }
 }

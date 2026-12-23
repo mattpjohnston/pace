@@ -72,10 +72,20 @@ struct AppServerRpcError {
 
 #[derive(Debug, Deserialize)]
 struct AppServerRateLimitsResult {
-    #[serde(default, alias = "rateLimits")]
-    rate_limits: Option<CodexRateLimits>,
-    #[serde(default, alias = "rateLimitsByLimitId")]
-    rate_limits_by_limit_id: Option<BTreeMap<String, CodexRateLimits>>,
+    #[serde(default, rename = "rate_limits", alias = "rateLimits")]
+    limits: Option<CodexRateLimits>,
+    #[serde(
+        default,
+        rename = "rate_limits_by_limit_id",
+        alias = "rateLimitsByLimitId"
+    )]
+    limits_by_limit_id: Option<BTreeMap<String, CodexRateLimits>>,
+    #[serde(
+        default,
+        rename = "rate_limit_reset_credits",
+        alias = "rateLimitResetCredits"
+    )]
+    reset_credits: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -253,7 +263,9 @@ const fn has_any_window(limits: &CodexRateLimits) -> bool {
     limits.primary.is_some() || limits.secondary.is_some()
 }
 
-fn parse_app_server_rate_limits(stdout: &str) -> Result<CodexRateLimits, AppServerParseFailure> {
+fn parse_app_server_rate_limits(
+    stdout: &str,
+) -> Result<(CodexRateLimits, Option<serde_json::Value>), AppServerParseFailure> {
     for line in stdout.lines().rev() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -291,20 +303,21 @@ fn parse_app_server_rate_limits(stdout: &str) -> Result<CodexRateLimits, AppServ
                 "`codex app-server` rate-limit response missing `result`".to_owned(),
             ));
         };
-        let saw_bucket = result.rate_limits.is_some()
+        let saw_bucket = result.limits.is_some()
             || result
-                .rate_limits_by_limit_id
+                .limits_by_limit_id
                 .as_ref()
                 .is_some_and(|m| !m.is_empty());
-        if let Some(limits) = result.rate_limits.filter(has_any_window).or_else(|| {
-            result.rate_limits_by_limit_id.and_then(|mut by_id| {
+        let reset_credits = result.reset_credits;
+        if let Some(limits) = result.limits.filter(has_any_window).or_else(|| {
+            result.limits_by_limit_id.and_then(|mut by_id| {
                 by_id
                     .remove("codex")
                     .filter(has_any_window)
                     .or_else(|| by_id.into_values().find(has_any_window))
             })
         }) {
-            return Ok(limits);
+            return Ok((limits, reset_credits));
         }
         return Err(AppServerParseFailure::InvalidResponse(
             if saw_bucket {
@@ -524,6 +537,7 @@ fn build_codex_snapshot(
             top_attribution,
         },
         last_attempt,
+        reset_tokens: None,
     })
 }
 
@@ -599,8 +613,11 @@ fn probe_app_server(
         CODEX_APP_SERVER_TIMEOUT_MS,
     ) {
         Ok(out) => match parse_app_server_rate_limits(&out.stdout) {
-            Ok(limits) => {
+            Ok((limits, raw_credits)) => {
                 let now_secs = clock.now_unix_secs();
+                let reset_tokens = raw_credits
+                    .as_ref()
+                    .and_then(|rc| crate::cache::parse_codex_reset_credits_value(rc, now_secs));
                 build_codex_snapshot(
                     &limits,
                     top_project,
@@ -610,6 +627,9 @@ fn probe_app_server(
                     now_secs,
                     false,
                 )
+                .map(|snap| {
+                    snap.with_reset_tokens(reset_tokens.filter(|rt| rt.is_active_at(now_secs)))
+                })
                 .map_or_else(
                     || LiveProbeOutcome::Failed {
                         hint: None,
@@ -1571,6 +1591,133 @@ mod tests {
         };
         let attr = top_attribution.ok_or("expected rollout attribution")?;
         assert_eq!(attr.top_project.as_str(), "pace");
+        Ok(())
+    }
+
+    #[test]
+    fn app_server_surfaces_and_filters_rate_limit_reset_credits()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use pace_core::NonEmptyLabel;
+
+        let now = 1_797_369_500_u64;
+        let tmp = tempfile::TempDir::new()?;
+        std::fs::create_dir_all(tmp.path().join(".codex"))?;
+        let fs_adapter =
+            crate::fs_adapter::RealFileSystem::with_home(tmp.path().to_string_lossy().into_owned());
+        let clock = VirtualClock::new(now);
+
+        let rpc_with_credits = serde_json::json!({
+            "id": 2,
+            "result": {
+                "rateLimits": {
+                    "planType": "pro",
+                    "primary": { "usedPercent": 20.0, "windowDurationMins": 300, "resetsAt": now + 3_600 }
+                },
+                "rateLimitResetCredits": {
+                    "availableCount": 2,
+                    "credits": [
+                        {
+                            "id": "opaque-codex-id-1",
+                            "resetType": "codexRateLimits",
+                            "status": "available",
+                            "expiresAt": now + 86_400,
+                            "title": "Full reset"
+                        },
+                        {
+                            "id": "opaque-codex-id-expired",
+                            "resetType": "codexRateLimits",
+                            "status": "available",
+                            "expiresAt": now - 10
+                        }
+                    ]
+                }
+            }
+        });
+        let cmd = StubCmd {
+            res: Ok(CommandOutput {
+                exit_code: 0,
+                stdout: format!("{rpc_with_credits}\n"),
+                stderr: String::new(),
+            }),
+        };
+        let snap = probe_with_cache(&fs_adapter, &cmd, &clock, &CacheLoad::Missing);
+        let rt = snap.reset_tokens.ok_or("expected reset_tokens")?;
+        assert_eq!(rt.available_count, 1);
+        assert!(rt.usable_now);
+        assert_eq!(rt.earliest_expires_at_unix_secs, Some(now + 86_400));
+        assert_eq!(
+            rt.scope_label.as_ref().map(NonEmptyLabel::as_str),
+            Some("Full reset")
+        );
+        let json = serde_json::to_string(&rt)?;
+        assert!(!json.contains("opaque-codex-id-1"));
+        assert!(!json.contains("opaque-codex-id-expired"));
+
+        let rpc_zero = serde_json::json!({
+            "id": 2,
+            "result": {
+                "rateLimits": {
+                    "planType": "plus",
+                    "primary": { "usedPercent": 10.0, "windowDurationMins": 300, "resetsAt": now + 3_600 }
+                },
+                "rateLimitResetCredits": {
+                    "availableCount": 0,
+                    "credits": []
+                }
+            }
+        });
+        let cmd_zero = StubCmd {
+            res: Ok(CommandOutput {
+                exit_code: 0,
+                stdout: format!("{rpc_zero}\n"),
+                stderr: String::new(),
+            }),
+        };
+        let zero_snap = probe_with_cache(&fs_adapter, &cmd_zero, &clock, &CacheLoad::Missing);
+        assert!(zero_snap.reset_tokens.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn app_server_malformed_reset_credits_preserves_windows()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_797_369_500_u64;
+        let tmp = tempfile::TempDir::new()?;
+        std::fs::create_dir_all(tmp.path().join(".codex"))?;
+        let fs_adapter =
+            crate::fs_adapter::RealFileSystem::with_home(tmp.path().to_string_lossy().into_owned());
+        let clock = VirtualClock::new(now);
+
+        let rpc_malformed = serde_json::json!({
+            "id": 2,
+            "result": {
+                "rateLimits": {
+                    "planType": "plus",
+                    "primary": { "usedPercent": 15.0, "windowDurationMins": 300, "resetsAt": now + 3_600 }
+                },
+                "rateLimitResetCredits": {
+                    "availableCount": 1,
+                    "credits": [{ "status": "available", "expiresAt": { "bad": true } }]
+                }
+            }
+        });
+        let cmd_malformed = StubCmd {
+            res: Ok(CommandOutput {
+                exit_code: 0,
+                stdout: format!("{rpc_malformed}\n"),
+                stderr: String::new(),
+            }),
+        };
+        let malformed_snap =
+            probe_with_cache(&fs_adapter, &cmd_malformed, &clock, &CacheLoad::Missing);
+        assert!(matches!(malformed_snap.state, ProviderState::Active { .. }));
+        assert_eq!(
+            malformed_snap
+                .reset_tokens
+                .as_ref()
+                .map(|rt| rt.available_count),
+            Some(1)
+        );
         Ok(())
     }
 }

@@ -402,6 +402,13 @@ fn provider_age_cap_reason(
     }
 }
 
+fn active_reset_tokens_at(
+    rt: Option<pace_core::ResetTokensSummary>,
+    now_secs: u64,
+) -> Option<pace_core::ResetTokensSummary> {
+    rt.filter(|tokens| tokens.is_active_at(now_secs))
+}
+
 fn advance_provider_to_now(
     p: ProviderSnapshot,
     base_ts: u64,
@@ -416,89 +423,90 @@ fn advance_provider_to_now(
             .any(|w| w.resets_at_unix_secs.is_some_and(|ra| ra <= now_secs)),
         _ => false,
     };
-    if now_secs <= base_ts && !has_expired_anchor && age_cap_reason.is_none() {
+    let has_expired_reset_tokens = p
+        .reset_tokens
+        .as_ref()
+        .is_some_and(|rt| !rt.is_active_at(now_secs));
+    if now_secs <= base_ts
+        && !has_expired_anchor
+        && !has_expired_reset_tokens
+        && age_cap_reason.is_none()
+    {
         return p;
     }
+    let reset_tokens = active_reset_tokens_at(p.reset_tokens, now_secs);
     if let Some(msg) = age_cap_reason {
         return crate::cache::make_degraded(p.id, p.detected_path, msg).with_last_attempt(
             p.last_attempt
                 .or_else(|| Some(crate::cache::make_stale_attempt(now_secs, msg))),
         );
     }
-    match p.state {
-        ProviderState::Active {
+    let ProviderState::Active {
+        plan_label,
+        windows,
+        sparkline,
+        top_attribution,
+    } = p.state
+    else {
+        return ProviderSnapshot {
+            reset_tokens: None,
+            ..p
+        };
+    };
+    let orig_len = windows.len();
+    let had_windows = orig_len > 0;
+    let remaining: Vec<QuotaWindow> = windows
+        .into_iter()
+        .filter_map(|w| advance_window_clock(&w, base_ts, now_secs))
+        .collect();
+    let dropped_any = remaining.len() < orig_len;
+    if had_windows && remaining.is_empty() {
+        return make_unconfigured(
+            p.id,
+            SourceHealth::DetectedNoApi,
+            p.detected_path,
+            expired_hint,
+        )
+        .with_last_attempt(
+            p.last_attempt
+                .or_else(|| Some(crate::cache::make_stale_attempt(now_secs, expired_hint))),
+        );
+    }
+    let obs_ts = remaining
+        .iter()
+        .filter_map(|w| w.observed_at_unix_secs)
+        .min()
+        .unwrap_or(base_ts);
+    let source_health = if demote_live
+        && p.source_health == SourceHealth::LiveLocal
+        && (dropped_any || now_secs.saturating_sub(obs_ts) >= pace_core::STALE_OBSERVATION_SECS)
+    {
+        SourceHealth::SnapshotCache
+    } else {
+        p.source_health
+    };
+    ProviderSnapshot {
+        id: p.id,
+        display_name: p.display_name,
+        short_code: p.short_code,
+        account_label: p.account_label,
+        source_health,
+        detected_path: p.detected_path,
+        state: ProviderState::Active {
             plan_label,
-            windows,
+            windows: remaining,
             sparkline,
             top_attribution,
-        } => {
-            let orig_len = windows.len();
-            let had_windows = orig_len > 0;
-            let remaining: Vec<QuotaWindow> = windows
-                .into_iter()
-                .filter_map(|w| advance_window_clock(&w, base_ts, now_secs))
-                .collect();
-            let dropped_any = remaining.len() < orig_len;
-            if had_windows && remaining.is_empty() {
-                make_unconfigured(
-                    p.id,
-                    SourceHealth::DetectedNoApi,
-                    p.detected_path,
-                    expired_hint,
-                )
-                .with_last_attempt(
-                    p.last_attempt
-                        .or_else(|| Some(crate::cache::make_stale_attempt(now_secs, expired_hint))),
-                )
-            } else {
-                let obs_ts = remaining
-                    .iter()
-                    .filter_map(|w| w.observed_at_unix_secs)
-                    .min()
-                    .unwrap_or(base_ts);
-                let source_health = if demote_live
-                    && p.source_health == SourceHealth::LiveLocal
-                    && (dropped_any
-                        || now_secs.saturating_sub(obs_ts) >= pace_core::STALE_OBSERVATION_SECS)
-                {
-                    SourceHealth::SnapshotCache
-                } else {
-                    p.source_health
-                };
-                ProviderSnapshot {
-                    id: p.id,
-                    display_name: p.display_name,
-                    short_code: p.short_code,
-                    account_label: p.account_label,
-                    source_health,
-                    detected_path: p.detected_path,
-                    state: ProviderState::Active {
-                        plan_label,
-                        windows: remaining,
-                        sparkline,
-                        top_attribution,
-                    },
-                    last_attempt: p.last_attempt.or_else(|| {
-                        dropped_any.then(|| {
-                            crate::cache::make_stale_attempt(
-                                now_secs,
-                                "Shorter window reset since last cached observation",
-                            )
-                        })
-                    }),
-                }
-            }
-        }
-        other_state => ProviderSnapshot {
-            id: p.id,
-            display_name: p.display_name,
-            short_code: p.short_code,
-            account_label: p.account_label,
-            source_health: p.source_health,
-            detected_path: p.detected_path,
-            state: other_state,
-            last_attempt: p.last_attempt,
         },
+        last_attempt: p.last_attempt.or_else(|| {
+            dropped_any.then(|| {
+                crate::cache::make_stale_attempt(
+                    now_secs,
+                    "Shorter window reset since last cached observation",
+                )
+            })
+        }),
+        reset_tokens,
     }
 }
 
@@ -611,6 +619,10 @@ pub fn preserve_recent_live_on_timeout(
                         top_attribution: top_attribution.clone(),
                     },
                     last_attempt,
+                    reset_tokens: prev_provider
+                        .reset_tokens
+                        .clone()
+                        .filter(|rt| rt.is_active_at(now_secs)),
                 });
                 continue;
             }
@@ -1052,6 +1064,7 @@ mod tests {
                     reason: label("command `grok` timed out after 15000ms"),
                 },
                 last_attempt: None,
+                reset_tokens: None,
             }],
         )
     }
@@ -1090,6 +1103,7 @@ mod tests {
                     top_attribution: None,
                 },
                 last_attempt: None,
+                reset_tokens: None,
             }],
         );
 
@@ -1182,6 +1196,7 @@ mod tests {
                     top_attribution: None,
                 },
                 last_attempt: None,
+                reset_tokens: None,
             }],
         );
         let after_reset = preserve_recent_live_on_timeout(
@@ -1230,40 +1245,33 @@ mod tests {
         use super::advance_cached_snapshot;
 
         let captured = 1_765_000_000;
-        let short_5h = make_quota_window(
+        let mk_win = |kind, used, elapsed, dur| {
+            make_quota_window(
+                kind,
+                None,
+                Ratio::new(used).unwrap_or(Ratio::ZERO),
+                Some(Ratio::new(elapsed).unwrap_or(Ratio::ZERO)),
+                dur,
+                Some(captured),
+                None,
+                None,
+            )
+        };
+        let short_5h = mk_win(
             WindowKind::Rolling5h,
-            None,
-            Ratio::new(0.95).unwrap_or(Ratio::ZERO),
-            Some(Ratio::new(0.99).unwrap_or(Ratio::ZERO)),
+            0.95,
+            0.99,
             WindowDuration::ROLLING_5H,
-            Some(captured),
-            None,
-            None,
         );
         let rolling_reset_rem = short_5h.resets_in_secs.ok_or("missing 5h reset")?;
         assert!(rolling_reset_rem <= 200);
-
-        let live_7d = make_quota_window(
-            WindowKind::Weekly7d,
-            None,
-            Ratio::new(0.30).unwrap_or(Ratio::ZERO),
-            Some(Ratio::new(0.20).unwrap_or(Ratio::ZERO)),
-            WindowDuration::WEEKLY_7D,
-            Some(captured),
-            None,
-            None,
-        );
+        let live_7d = mk_win(WindowKind::Weekly7d, 0.30, 0.20, WindowDuration::WEEKLY_7D);
         let weekly_reset_rem = live_7d.resets_in_secs.ok_or("missing 7d reset")?;
-
-        let solo_5h = make_quota_window(
+        let solo_5h = mk_win(
             WindowKind::Rolling5h,
-            None,
-            Ratio::new(0.80).unwrap_or(Ratio::ZERO),
-            Some(Ratio::new(0.99).unwrap_or(Ratio::ZERO)),
+            0.80,
+            0.99,
             WindowDuration::ROLLING_5H,
-            Some(captured),
-            None,
-            None,
         );
 
         let cached = build_dashboard(
@@ -1283,6 +1291,7 @@ mod tests {
                         top_attribution: None,
                     },
                     last_attempt: None,
+                    reset_tokens: None,
                 },
                 ProviderSnapshot {
                     id: ProviderId::GrokUltra,
@@ -1298,6 +1307,7 @@ mod tests {
                         top_attribution: None,
                     },
                     last_attempt: None,
+                    reset_tokens: None,
                 },
             ],
         );
@@ -1367,6 +1377,7 @@ mod tests {
                     top_attribution: None,
                 },
                 last_attempt: None,
+                reset_tokens: None,
             }],
         );
         let advanced = advance_cached_snapshot(cached, captured + 300);
@@ -1417,6 +1428,7 @@ mod tests {
                     top_attribution: None,
                 },
                 last_attempt: None,
+                reset_tokens: None,
             }],
         );
 
@@ -1736,6 +1748,7 @@ mod tests {
                     top_attribution: None,
                 },
                 last_attempt: None,
+                reset_tokens: None,
             }],
         );
         let obs_1 = bottleneck_obs_id(&snap_1)?;
@@ -1766,6 +1779,7 @@ mod tests {
                     top_attribution: None,
                 },
                 last_attempt: None,
+                reset_tokens: None,
             }],
         );
         let obs_2 = bottleneck_obs_id(&snap_2)?;
@@ -1845,6 +1859,7 @@ mod tests {
                     top_attribution: None,
                 },
                 last_attempt: None,
+                reset_tokens: None,
             }],
         );
         let promo_1 = advance_cached_snapshot(promoted_snap.clone(), t1 + 5);
@@ -1891,6 +1906,7 @@ mod tests {
                     top_attribution: None,
                 },
                 last_attempt: None,
+                reset_tokens: None,
             }],
         );
         let monthly_adv = advance_cached_snapshot(monthly_snap.clone(), t1 + 4);
@@ -1940,6 +1956,7 @@ mod tests {
                         top_attribution: None,
                     },
                     last_attempt: None,
+                    reset_tokens: None,
                 }],
             );
             let id = bottleneck_obs_id(&snap)?;
@@ -2001,6 +2018,7 @@ mod tests {
                         top_attribution: None,
                     },
                     last_attempt: None,
+                    reset_tokens: None,
                 }],
             );
             last_id = bottleneck_obs_id(&snap)?;
@@ -2057,6 +2075,7 @@ mod tests {
                 top_attribution: None,
             },
             last_attempt: None,
+            reset_tokens: None,
         };
         let normalized = advance_provider_to_now(
             provider,
@@ -2104,6 +2123,7 @@ mod tests {
                     top_attribution: None,
                 },
                 last_attempt: None,
+                reset_tokens: None,
             }],
         );
         let advanced = super::advance_cached_snapshot(cached, captured + 2 * 3_600);
@@ -2152,6 +2172,7 @@ mod tests {
                     top_attribution: None,
                 },
                 last_attempt: None,
+                reset_tokens: None,
             }],
         );
         let reused = super::advance_cached_snapshot(cached, captured + 1);
@@ -2285,6 +2306,7 @@ mod tests {
                     top_attribution: None,
                 },
                 last_attempt: None,
+                reset_tokens: None,
             }],
         );
         let timed_out = build_dashboard(
@@ -2307,6 +2329,7 @@ mod tests {
                     )),
                     retry_after_unix_secs: None,
                 }),
+                reset_tokens: None,
             }],
         );
         let merged = super::preserve_recent_live_on_timeout(Some(&prev), timed_out, now, 600);
@@ -2431,6 +2454,81 @@ mod tests {
         };
         assert_eq!(plan_label.as_str(), "Copilot Enterprise");
         assert_eq!(windows[0].used.percent_rounded(), 60);
+        Ok(())
+    }
+
+    #[test]
+    fn advance_provider_to_now_preserves_live_and_drops_expired_reset_tokens()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let base_ts = 1_765_000_000_u64;
+        let provider = ProviderSnapshot {
+            id: ProviderId::ClaudePro,
+            display_name: pace_core::NonEmptyLabel::new("Claude Pro")?,
+            short_code: pace_core::NonEmptyLabel::new("Claude")?,
+            account_label: None,
+            source_health: SourceHealth::LiveLocal,
+            detected_path: Some("/home/demo/.claude".to_owned()),
+            state: ProviderState::Active {
+                plan_label: pace_core::NonEmptyLabel::new("Claude Pro")?,
+                windows: vec![
+                    make_quota_window(
+                        pace_core::WindowKind::Rolling5h,
+                        None,
+                        Ratio::new(0.2)?,
+                        Some(Ratio::new(0.5)?),
+                        pace_core::WindowDuration::ROLLING_5H,
+                        Some(base_ts),
+                        None,
+                        None,
+                    )
+                    .with_resets_at(Some(base_ts + 9_000)),
+                ],
+                sparkline: Vec::new(),
+                top_attribution: None,
+            },
+            last_attempt: None,
+            reset_tokens: Some(pace_core::ResetTokensSummary {
+                available_count: 1,
+                usable_now: true,
+                requires_limit: false,
+                earliest_expires_at_unix_secs: Some(base_ts + 1_200),
+                scope_label: Some(pace_core::NonEmptyLabel::new("5h & 7d")?),
+                redeem_hint: None,
+            }),
+        };
+
+        let still_live = super::advance_provider_to_now(
+            provider.clone(),
+            base_ts,
+            base_ts + 60,
+            false,
+            "expired",
+        );
+        assert_eq!(
+            still_live
+                .reset_tokens
+                .as_ref()
+                .map(|rt| rt.available_count),
+            Some(1)
+        );
+
+        let expired_after = super::advance_provider_to_now(
+            provider.clone(),
+            base_ts,
+            base_ts + 1_200,
+            false,
+            "expired",
+        );
+        assert!(expired_after.reset_tokens.is_none());
+
+        // Even when now_secs <= base_ts, already-expired reset_tokens must be dropped.
+        let mut already_expired = provider;
+        if let Some(rt) = already_expired.reset_tokens.as_mut() {
+            rt.earliest_expires_at_unix_secs = Some(base_ts - 10);
+        }
+        let dropped_same_ts =
+            super::advance_provider_to_now(already_expired, base_ts, base_ts, false, "expired");
+        assert!(dropped_same_ts.reset_tokens.is_none());
         Ok(())
     }
 }

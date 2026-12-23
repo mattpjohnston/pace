@@ -29,6 +29,15 @@ struct GrokUsageJson {
     resets_at: Option<String>,
     #[serde(default, alias = "resetsAtUnix")]
     resets_at_unix: Option<u64>,
+    #[serde(
+        default,
+        alias = "resetTokens",
+        alias = "reset_credits",
+        alias = "resetCredits",
+        alias = "banked_resets",
+        alias = "bankedResets"
+    )]
+    reset_tokens: Option<serde_json::Value>,
 }
 
 fn parse_grok_usage(
@@ -83,6 +92,11 @@ fn parse_grok_usage(
         })
         .unwrap_or_else(|| static_label("Grok Ultra"));
 
+    let reset_tokens = parsed
+        .reset_tokens
+        .as_ref()
+        .and_then(|v| crate::cache::parse_grok_reset_tokens_value(v, now_secs));
+
     Ok(ProviderSnapshot {
         id: ProviderId::GrokUltra,
         display_name: static_label(ProviderId::GrokUltra.display_name()),
@@ -109,6 +123,7 @@ fn parse_grok_usage(
             top_attribution: None,
         },
         last_attempt: None,
+        reset_tokens,
     })
 }
 
@@ -466,6 +481,44 @@ mod tests {
             not_signed_in_unconf.last_attempt.as_ref().map(|a| a.kind),
             Some(RefreshAttemptKind::AuthExpired)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn grok_usage_parses_optional_reset_tokens_leniently() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let now = 1_797_381_600_u64;
+        let payload = serde_json::json!({
+            "status": "ok",
+            "plan": "Super",
+            "period": "weekly",
+            "usedPercent": 80.0,
+            "resetsAtUnix": now + 86_400,
+            "resetTokens": [{
+                "id": "opaque-grok-tok",
+                "status": "available",
+                "expires_at": now + 3_600,
+                "label": "Weekly reset"
+            }]
+        })
+        .to_string();
+        let snap = super::parse_grok_usage(&payload, None, now)?;
+        let rt = snap.reset_tokens.as_ref().ok_or("expected reset_tokens")?;
+        assert_eq!(rt.available_count, 1);
+        assert!(rt.usable_now);
+        assert!(!serde_json::to_string(&snap)?.contains("opaque-grok-tok"));
+
+        let bad_payload = serde_json::json!({
+            "status": "ok",
+            "period": "weekly",
+            "usedPercent": 45.0,
+            "resetsAtUnix": now + 86_400,
+            "resetTokens": { "unexpected": true }
+        })
+        .to_string();
+        let bad_snap = super::parse_grok_usage(&bad_payload, None, now)?;
+        assert!(matches!(bad_snap.state, ProviderState::Active { .. }));
+        assert!(bad_snap.reset_tokens.is_none());
         Ok(())
     }
 }

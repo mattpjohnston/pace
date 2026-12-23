@@ -1723,7 +1723,10 @@ const fn claude_extractor_body() -> &'static str {
     if(caps.indexOf('enterprise')!==-1||tier.indexOf('enterprise')!==-1)hint='enterprise';
     else if(caps.indexOf('team')!==-1||tier.indexOf('team')!==-1)hint='team';
     else if(caps.indexOf('max')!==-1||tier.indexOf('max')!==-1)hint='max';
-    var uRes=await fetch('/api/organizations/'+encodeURIComponent(org.uuid)+'/usage',{credentials:'include',headers:{Accept:'application/json'}});
+    var uRes=await fetch('/api/organizations/'+encodeURIComponent(org.uuid)+'/usage?cedar_ember=1',{credentials:'include',headers:{Accept:'application/json'}});
+    if(uRes.status===400){
+      uRes=await fetch('/api/organizations/'+encodeURIComponent(org.uuid)+'/usage',{credentials:'include',headers:{Accept:'application/json'}});
+    }
     if(uRes.status===401){emit({status:'auth_required',note:'Sign in to Claude'});return;}
     if(uRes.status===403||(uRes.headers.get('cf-mitigated')||'')==='challenge'){
       var uct=(uRes.headers.get('content-type')||'').toLowerCase();
@@ -1743,6 +1746,30 @@ const fn claude_extractor_body() -> &'static str {
       if(!w||typeof w!=='object')return null;
       return {utilization:typeof w.utilization==='number'?w.utilization:null,resets_at:w.resets_at??null};
     }
+    function capStr(v,n){return typeof v==='string'?v.slice(0,n):null;}
+    function capTs(v){return typeof v==='number'?v:(typeof v==='string'?v.slice(0,64):null);}
+    function pickCedarEmber(ce){
+      if(!ce||typeof ce!=='object')return null;
+      var rawGrants=Array.isArray(ce.grants)?ce.grants.slice(0,16):[];
+      var grants=rawGrants.filter(function(g){return g&&typeof g==='object';}).map(function(g){
+        return {
+          label:capStr(g.label,64),
+          resets_left:typeof g.resets_left==='number'?g.resets_left:null,
+          starts_at:capTs(g.starts_at),
+          ends_at:capTs(g.ends_at),
+          clears:Array.isArray(g.clears)?g.clears.filter(function(c){return typeof c==='string';}).map(function(c){return c.slice(0,32);}).slice(0,8):[],
+          paused:typeof g.paused==='boolean'?g.paused:null,
+          usable_now:typeof g.usable_now==='boolean'?g.usable_now:null,
+          use_requires_limit:typeof g.use_requires_limit==='boolean'?g.use_requires_limit:null
+        };
+      });
+      return {
+        eligible:typeof ce.eligible==='boolean'?ce.eligible:null,
+        resets_left_total:typeof ce.resets_left_total==='number'?ce.resets_left_total:null,
+        cooldown_until:capTs(ce.cooldown_until),
+        grants:grants
+      };
+    }
     emit({
       status:'ok',
       plan_hint:hint,
@@ -1751,7 +1778,8 @@ const fn claude_extractor_body() -> &'static str {
         seven_day:pickWin(u.seven_day),
         seven_day_sonnet:pickWin(u.seven_day_sonnet),
         seven_day_opus:pickWin(u.seven_day_opus)
-      }
+      },
+      cedar_ember:pickCedarEmber(u.cedar_ember)
     });
     "
 }
@@ -1805,11 +1833,38 @@ const fn chatgpt_extractor_body() -> &'static str {
         reset_after_seconds:typeof w.reset_after_seconds==='number'?w.reset_after_seconds:null
       };
     }
+    function capStr(v,n){return typeof v==='string'?v.slice(0,n):null;}
+    function capTs(v){return typeof v==='number'?v:(typeof v==='string'?v.slice(0,64):null);}
+    function pickResetCredits(rc){
+      if(!rc||typeof rc!=='object')return null;
+      var count=typeof rc.available_count==='number'?rc.available_count:(typeof rc.availableCount==='number'?rc.availableCount:null);
+      var rawCredits=Array.isArray(rc.credits)?rc.credits.slice(0,16):null;
+      var credits=rawCredits?rawCredits.filter(function(c){return c&&typeof c==='object';}).map(function(c){
+        return {
+          status:capStr(c.status,32),
+          reset_type:capStr(c.reset_type,48)??capStr(c.resetType,48),
+          expires_at:capTs(c.expires_at??c.expiresAt),
+          title:capStr(c.title,64)
+        };
+      }):null;
+      return {available_count:count,credits:credits};
+    }
+    var rawCredits=(u&&(u.rate_limit_reset_credits||u.rateLimitResetCredits))||null;
+    if(!rawCredits){
+      try{
+        var cr=await fetch('/backend-api/wham/rate-limit-reset-credits',{credentials:'include',headers:{Accept:'application/json',Authorization:'Bearer '+bearer}});
+        var cCt=(cr.headers.get('content-type')||'').toLowerCase();
+        if(cr.ok&&cCt.indexOf('json')!==-1){
+          rawCredits=await cr.json();
+        }
+      }catch(e){}
+    }
     emit({
       status:'ok',
       plan_type:(u&&u.plan_type)||(sess.account&&sess.account.planType)||'plus',
       primary_window:pickCg(rl.primary_window),
-      secondary_window:pickCg(rl.secondary_window)
+      secondary_window:pickCg(rl.secondary_window),
+      rate_limit_reset_credits:pickResetCredits(rawCredits)
     });
     "
 }
@@ -1832,6 +1887,36 @@ const fn grok_extractor_body() -> &'static str {
     var ct=(r.headers.get('content-type')||'').toLowerCase();
     if(r.ok&&ct.indexOf('json')!==-1){
       var g=await r.json();
+      function capStr(v,n){return typeof v==='string'?v.slice(0,n):null;}
+      function capTs(v){return typeof v==='number'?v:(typeof v==='string'?v.slice(0,64):null);}
+      function pickGrokResets(v){
+        if(typeof v==='number'&&isFinite(v)&&v>0)return v;
+        if(!v||typeof v!=='object')return null;
+        if(Array.isArray(v)){
+          return v.slice(0,16).filter(function(x){return x&&typeof x==='object';}).map(function(x){
+            return {
+              status:capStr(x.status,32),
+              expires_at:capTs(x.expires_at??x.expiresAt??x.expire_time??x.expireTime),
+              usable_now:typeof x.usable_now==='boolean'?x.usable_now:(typeof x.usableNow==='boolean'?x.usableNow:(typeof x.claimable==='boolean'?x.claimable:null)),
+              requires_limit:typeof x.requires_limit==='boolean'?x.requires_limit:(typeof x.requiresLimit==='boolean'?x.requiresLimit:null),
+              remaining_count:typeof x.remaining_count==='number'?x.remaining_count:(typeof x.remainingCount==='number'?x.remainingCount:(typeof x.resets_left==='number'?x.resets_left:(typeof x.count==='number'?x.count:null))),
+              paused:typeof x.paused==='boolean'?x.paused:null,
+              label:capStr(x.label??x.title??x.display_label??x.displayLabel,64)
+            };
+          });
+        }
+        var nested=Array.isArray(v.tokens)?v.tokens:(Array.isArray(v.credits)?v.credits:(Array.isArray(v.grants)?v.grants:(Array.isArray(v.resets)?v.resets:null)));
+        if(nested)return pickGrokResets(nested);
+        var cnt=typeof v.available_count==='number'?v.available_count:(typeof v.availableCount==='number'?v.availableCount:(typeof v.remaining_count==='number'?v.remaining_count:(typeof v.remainingCount==='number'?v.remainingCount:(typeof v.total_remaining==='number'?v.total_remaining:(typeof v.resets_left_total==='number'?v.resets_left_total:(typeof v.count==='number'?v.count:null))))));
+        return {
+          available_count:cnt,
+          usable_now:typeof v.usable_now==='boolean'?v.usable_now:(typeof v.usableNow==='boolean'?v.usableNow:(typeof v.claimable==='boolean'?v.claimable:null)),
+          requires_limit:typeof v.requires_limit==='boolean'?v.requires_limit:(typeof v.requiresLimit==='boolean'?v.requiresLimit:null),
+          expires_at:capTs(v.expires_at??v.expiresAt??v.expire_time??v.expireTime),
+          label:capStr(v.label??v.title??v.display_label??v.displayLabel,64)
+        };
+      }
+      var rawGrokResets=g&&(g.resetTokens??g.reset_tokens??g.resetCredits??g.reset_credits??g.bankedResets??g.banked_resets??g.manualResets??g.manual_resets);
       emit({
         status:'ok',
         plan_label:'Grok',
@@ -1841,7 +1926,8 @@ const fn grok_extractor_body() -> &'static str {
         total_tokens:typeof g.totalTokens==='number'?g.totalTokens:null,
         used_percent:typeof g.usedPercent==='number'?g.usedPercent:null,
         window_secs:typeof g.windowSizeSeconds==='number'?g.windowSizeSeconds:null,
-        reset_after_seconds:typeof g.resetAfterSeconds==='number'?g.resetAfterSeconds:null
+        reset_after_seconds:typeof g.resetAfterSeconds==='number'?g.resetAfterSeconds:null,
+        reset_tokens:pickGrokResets(rawGrokResets)
       });
       return;
     }
@@ -3447,6 +3533,7 @@ mod tests {
                 }],
                 error_note: None,
                 unsupported_note: None,
+                reset_tokens: None,
             },
         )?;
         let _mgr2 = WebConnectorManager::for_paths(state_path, session_root, Some(cache_root));
@@ -3491,6 +3578,7 @@ mod tests {
                 }],
                 error_note: None,
                 unsupported_note: None,
+                reset_tokens: None,
             },
         )?;
         let mut inc_providers = BTreeMap::new();
@@ -3560,6 +3648,7 @@ mod tests {
                 }],
                 error_note: None,
                 unsupported_note: None,
+                reset_tokens: None,
             },
         )?;
         fs::write(
@@ -3697,6 +3786,7 @@ mod tests {
                 }],
                 error_note: None,
                 unsupported_note: None,
+                reset_tokens: None,
             },
         )?;
 
@@ -3968,5 +4058,37 @@ mod tests {
             .saturating_add(super::BACKGROUND_WATCHDOG_TIMEOUT)
             .saturating_add(crate::POLL_INTERVAL);
         assert!(worst_case_healthy_age.as_secs() < pace_core::STALE_OBSERVATION_SECS);
+    }
+
+    #[test]
+    fn extractors_fetch_reset_tokens_read_only_without_opaque_ids() {
+        let claude = super::claude_extractor_body();
+        assert!(claude.contains("/usage?cedar_ember=1"));
+        assert!(claude.contains("cedar_ember:pickCedarEmber"));
+        assert!(claude.contains("capStr(g.label,64)"));
+        assert!(claude.contains("capTs(ce.cooldown_until)"));
+        assert!(!claude.contains("/consume"));
+        assert!(!claude.contains("/reset_rate_limits"));
+        assert!(!claude.contains("g.id"));
+        assert!(!claude.contains("next_grant_id"));
+
+        let chatgpt = super::chatgpt_extractor_body();
+        assert!(chatgpt.contains("/backend-api/wham/rate-limit-reset-credits"));
+        assert!(chatgpt.contains("rate_limit_reset_credits:pickResetCredits"));
+        assert!(chatgpt.contains("capStr(c.title,64)"));
+        assert!(chatgpt.contains("capTs(c.expires_at??c.expiresAt)"));
+        assert!(!chatgpt.contains("/consume"));
+        assert!(!chatgpt.contains("/reset_rate_limits"));
+        assert!(!chatgpt.contains("c.id"));
+
+        let grok = super::grok_extractor_body();
+        assert!(grok.contains("reset_tokens:pickGrokResets"));
+        assert!(grok.contains("capStr("));
+        assert!(grok.contains("capTs("));
+        assert!(!grok.contains("/consume"));
+        assert!(!grok.contains("/reset"));
+        assert!(!grok.contains("x.id"));
+        assert!(!grok.contains("token_id"));
+        assert!(!grok.contains("reset_id"));
     }
 }

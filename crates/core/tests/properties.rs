@@ -309,6 +309,7 @@ fn bottleneck_prefers_exhausted_longest_lockout_and_smallest_eta()
                 top_attribution: None,
             },
             last_attempt: None,
+            reset_tokens: None,
         },
         ProviderSnapshot {
             id: ProviderId::ClaudePro,
@@ -324,6 +325,7 @@ fn bottleneck_prefers_exhausted_longest_lockout_and_smallest_eta()
                 top_attribution: None,
             },
             last_attempt: None,
+            reset_tokens: None,
         },
     ];
 
@@ -357,7 +359,7 @@ fn bottleneck_exhausted_prefers_longest_lockout() -> Result<(), Box<dyn std::err
     };
     let weekly_exhausted = QuotaWindow {
         kind: WindowKind::Weekly7d,
-        pool_label: Some(label("3P")),
+        pool_label: Some(label("Claude & GPT")),
         used: Ratio::ONE,
         elapsed: Some(Ratio::new(0.5)?),
         window_secs: WindowDuration::WEEKLY_7D,
@@ -382,6 +384,7 @@ fn bottleneck_exhausted_prefers_longest_lockout() -> Result<(), Box<dyn std::err
             top_attribution: None,
         },
         last_attempt: None,
+        reset_tokens: None,
     }]);
     assert_eq!(ex_pick.map(|b| b.window_kind), Some(WindowKind::Weekly7d));
     Ok(())
@@ -419,6 +422,7 @@ fn bottleneck_tie_break_preserves_first_provider() -> Result<(), Box<dyn std::er
                 top_attribution: None,
             },
             last_attempt: None,
+            reset_tokens: None,
         },
         ProviderSnapshot {
             id: ProviderId::ChatGptPlus,
@@ -434,6 +438,7 @@ fn bottleneck_tie_break_preserves_first_provider() -> Result<(), Box<dyn std::er
                 top_attribution: None,
             },
             last_attempt: None,
+            reset_tokens: None,
         },
     ];
     assert_eq!(
@@ -446,13 +451,14 @@ fn bottleneck_tie_break_preserves_first_provider() -> Result<(), Box<dyn std::er
 #[test]
 fn observation_id_and_extracted_warning_bind_account_and_window()
 -> Result<(), Box<dyn std::error::Error>> {
+    let now = 1_765_000_000;
     let rolling_window = pace_core::make_quota_window(
         WindowKind::Rolling5h,
         None,
         Ratio::new(0.72)?,
         Some(Ratio::new(0.40)?),
         WindowDuration::ROLLING_5H,
-        Some(1_765_000_000),
+        Some(now),
         None,
         None,
     );
@@ -462,33 +468,31 @@ fn observation_id_and_extracted_warning_bind_account_and_window()
         Ratio::new(0.25)?,
         Some(Ratio::new(0.50)?),
         WindowDuration::WEEKLY_7D,
-        Some(1_765_000_000),
+        Some(now),
         None,
         None,
     );
-
     let id_personal = pace_core::compute_observation_id(
         ProviderId::ClaudePro,
         Some(&label("Personal")),
         &rolling_window,
-        1_765_000_000,
+        now,
     );
     let id_personal_again = pace_core::compute_observation_id(
         ProviderId::ClaudePro,
         Some(&label("Personal")),
         &rolling_window,
-        1_765_000_000,
+        now,
     );
     let id_work = pace_core::compute_observation_id(
         ProviderId::ClaudePro,
         Some(&label("Work")),
         &rolling_window,
-        1_765_000_000,
+        now,
     );
     assert_eq!(id_personal, id_personal_again);
     assert_ne!(id_personal, id_work);
-    assert!(id_personal.as_str().starts_with("obs-"));
-    assert_eq!(id_personal.as_str().len(), 16);
+    assert!(id_personal.as_str().starts_with("obs-") && id_personal.as_str().len() == 16);
     assert!(
         id_personal
             .as_str()
@@ -497,9 +501,8 @@ fn observation_id_and_extracted_warning_bind_account_and_window()
                 .bytes()
                 .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
     );
-
     let snap = build_dashboard(
-        1_765_000_000,
+        now,
         vec![
             ProviderSnapshot {
                 id: ProviderId::ClaudePro,
@@ -515,6 +518,7 @@ fn observation_id_and_extracted_warning_bind_account_and_window()
                     top_attribution: None,
                 },
                 last_attempt: None,
+                reset_tokens: None,
             },
             ProviderSnapshot {
                 id: ProviderId::GrokUltra,
@@ -527,6 +531,7 @@ fn observation_id_and_extracted_warning_bind_account_and_window()
                     reason: label("timed out"),
                 },
                 last_attempt: None,
+                reset_tokens: None,
             },
         ],
     );
@@ -537,15 +542,14 @@ fn observation_id_and_extracted_warning_bind_account_and_window()
         warning.account_label.as_ref().map(NonEmptyLabel::as_str),
         Some("Personal")
     );
-    let expected_reset = rolling_window.resets_in_secs.map(|r| 1_765_000_000 + r);
+    let expected_reset = rolling_window.resets_in_secs.map(|r| now + r);
     assert_eq!(
         warning.window,
         rolling_window.with_resets_at(expected_reset)
     );
     assert_eq!(warning.source_health, SourceHealth::LiveLocal);
     assert_eq!(warning.degraded_providers, vec![label("Grok")]);
-    let json = serde_json::to_string(&warning)?;
-    assert!(!json.contains("/secret/"));
+    assert!(!serde_json::to_string(&warning)?.contains("/secret/"));
     Ok(())
 }
 
@@ -589,6 +593,7 @@ fn extract_observed_warning_picks_exhausted_among_duplicate_windows()
                 top_attribution: None,
             },
             last_attempt: None,
+            reset_tokens: None,
         }],
     );
     let dup_warning =
@@ -655,6 +660,7 @@ fn extract_observed_warning_distinguishes_duplicate_exhausted_lockouts()
                 top_attribution: None,
             },
             last_attempt: None,
+            reset_tokens: None,
         }],
     );
     let lockout_warn =
@@ -780,6 +786,7 @@ proptest! {
                     top_attribution: None,
                 },
                 last_attempt: None,
+                reset_tokens: None,
             }],
         );
         let encoded = serde_json::to_string(&snapshot).unwrap_or_default();
@@ -911,6 +918,7 @@ fn elapsed_only_window_anchors_to_observed_at_across_captures()
             top_attribution: None,
         },
         last_attempt: None,
+        reset_tokens: None,
     };
     let s1 = build_dashboard(obs_ts, vec![provider()]);
     let s2 = build_dashboard(obs_ts + 60, vec![provider()]);

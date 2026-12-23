@@ -168,6 +168,7 @@ impl SimProviderState {
                     reason: NonEmptyLabel::new("Simulated transient rate-limit probe failure")?,
                 },
                 last_attempt: None,
+                reset_tokens: None,
             });
         }
 
@@ -227,6 +228,7 @@ impl SimProviderState {
                 top_attribution: None,
             },
             last_attempt: None,
+            reset_tokens: None,
         })
     }
 }
@@ -625,6 +627,7 @@ mod tests {
                     detected_path: None,
                     state,
                     last_attempt: None,
+                    reset_tokens: None,
                 });
             }
             Ok(build_dashboard(1_765_000_000, providers))

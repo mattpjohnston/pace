@@ -1728,7 +1728,7 @@ test.describe("header warning handoff and Paper Mono column alignment", () => {
               bottleneck: {
                 provider_id: "google_ultra",
                 provider_short: "Gemini",
-                pool_label: "3P",
+                pool_label: "Claude & GPT",
                 window_kind: "weekly_7d",
                 used_percent: 100,
                 resets_in_secs: 568_800,
@@ -1793,7 +1793,7 @@ test.describe("header warning handoff and Paper Mono column alignment", () => {
                       },
                       {
                         kind: "rolling_5h",
-                        pool_label: "3P",
+                        pool_label: "Claude & GPT",
                         used: 0,
                         elapsed: null,
                         window_secs: 18_000,
@@ -1805,7 +1805,7 @@ test.describe("header warning handoff and Paper Mono column alignment", () => {
                       },
                       {
                         kind: "weekly_7d",
-                        pool_label: "3P",
+                        pool_label: "Claude & GPT",
                         used: 1,
                         elapsed: 0.2,
                         window_secs: 604_800,
@@ -1948,7 +1948,7 @@ test.describe("header warning handoff and Paper Mono column alignment", () => {
         await checkGeometry("before highlight");
 
         const warningBtn = page.getByRole("button", {
-          name: "Follow Gemini 7d·3P 100%, resets 6d 14h warning",
+          name: "Follow Gemini 7d·Claude & GPT 100%, resets 6d 14h warning",
         });
         await expect(warningBtn).toBeVisible();
         await warningBtn.click();
@@ -2279,5 +2279,125 @@ test("Usage & Spend tab, popover Today spend strip, chart scrubbing, Paper Mono 
     expect(hcCheck.meterBg).not.toBe("");
   } finally {
     await hcCtx.close();
+  }
+});
+
+test("popover displays active reset tokens without horizontal overflow at 376px", async ({
+  browser,
+}) => {
+  const ctx = await browser.newContext({ viewport: { width: 376, height: 540 } });
+  try {
+    const page = await ctx.newPage();
+    await page.addInitScript(() => {
+      const now = 1_765_000_000;
+      const snapshot = {
+        schema_version: 2,
+        captured_at_unix_secs: now,
+        active_count: 1,
+        degraded_count: 0,
+        total_providers: 1,
+        bottleneck: null,
+        providers: [
+          {
+            id: "claude_pro",
+            display_name: "Claude Pro",
+            short_code: "Claude",
+            account_label: "Work",
+            source_health: "live_local",
+            detected_path: "/Users/matt/.claude",
+            reset_tokens: {
+              available_count: 1,
+              usable_now: true,
+              requires_limit: false,
+              earliest_expires_at_unix_secs: now + 259_200,
+              scope_label: "5h & 7d",
+              redeem_hint: "Redeem in Claude Settings → Usage or /limit-reset",
+            },
+            state: {
+              status: "active",
+              plan_label: "Claude Pro",
+              windows: [
+                {
+                  kind: "rolling_5h",
+                  pool_label: null,
+                  used: 0.35,
+                  elapsed: 0.5,
+                  window_secs: 18_000,
+                  resets_in_secs: 9_000,
+                  pace: { kind: "on_pace", headroom: 0.15 },
+                  observed_at_unix_secs: now - 30,
+                  cost_usd: null,
+                  budget_usd: null,
+                },
+              ],
+              sparkline: [],
+              top_attribution: null,
+            },
+          },
+        ],
+      };
+      const w = window as unknown as Record<string, unknown>;
+      w.__TAURI_INTERNALS__ = {
+        invoke: async (cmd: string) => {
+          if (cmd === "get_dashboard_snapshot") return snapshot;
+          if (cmd === "is_probe_in_flight") return { probing: false, seq: 1 };
+          if (cmd === "get_update_notice") return null;
+          if (cmd === "get_update_install_state") return { installing: false, message: null };
+          if (cmd === "get_setup_status") {
+            return {
+              launch_at_login: false,
+              launch_at_login_supported: false,
+              claude_detected: false,
+              claude_hook: { kind: "not_configured" },
+              cli_link: { kind: "not_applicable" },
+              web_connectors: [],
+            };
+          }
+          if (cmd === "get_ui_appearance") {
+            return {
+              host_platform: "linux",
+              effective_theme: "linux",
+              vibrancy: false,
+              tray_title_supported: true,
+              tray_color_mode: "dark_bar",
+              app_version: "1.5.0",
+              revision: 1,
+              menu_bar_display: "icon_only",
+              theme_override: "auto",
+              tray_focus: "auto",
+              color_scheme: "light",
+              surface_material: "classic",
+              palette: "slate",
+              density: "comfortable",
+              default_layout: "all",
+              motion_speed: "snappy",
+              cursor_trail: false,
+              cursor_effect: "none",
+              app_icon: "bright",
+            };
+          }
+          return null;
+        },
+        transformCallback: () => 1,
+        unregisterCallback: () => {},
+        convertFileSrc: (p: string) => p,
+        metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main" } },
+      };
+    });
+    await page.clock.install({ time: 1_765_000_000_000 });
+    await page.goto("/");
+    const row = page.locator('[data-provider-reset-tokens="claude_pro"]');
+    await expect(row).toBeVisible();
+    await expect(row).toContainText("1 reset available");
+    await expect(row).toContainText("5h & 7d");
+    await expect(row).toContainText("exp 3d");
+    const overflow = await page.evaluate(() => ({
+      scrollWidth: document.documentElement.scrollWidth,
+      clientWidth: document.documentElement.clientWidth,
+    }));
+    expect(overflow.scrollWidth).toBeLessThanOrEqual(376);
+    expect(overflow.scrollWidth).toBeLessThanOrEqual(overflow.clientWidth);
+  } finally {
+    await ctx.close();
   }
 });

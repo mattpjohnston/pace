@@ -18,7 +18,7 @@ provider_id: ProviderId,
  */
 provider_short: NonEmptyLabel,
 /**
- * Optional sub-pool label (e.g. `Gemini`, `3P`).
+ * Optional sub-pool label (e.g. `Gemini`, `Claude & GPT`).
  */
 pool_label: NonEmptyLabel | null,
 /**

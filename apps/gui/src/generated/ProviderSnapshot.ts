@@ -3,6 +3,7 @@ import type { NonEmptyLabel } from "./NonEmptyLabel";
 import type { ProviderId } from "./ProviderId";
 import type { ProviderState } from "./ProviderState";
 import type { RefreshAttempt } from "./RefreshAttempt";
+import type { ResetTokensSummary } from "./ResetTokensSummary";
 import type { SourceHealth } from "./SourceHealth";
 
 /**
@@ -40,4 +41,8 @@ state: ProviderState,
 /**
  * Outcome of the most recent refresh attempt when distinct from or explaining `state`.
  */
-last_attempt?: RefreshAttempt | null, };
+last_attempt?: RefreshAttempt | null,
+/**
+ * Optional non-secret summary of redeemable quota-reset tokens available on this provider.
+ */
+reset_tokens?: ResetTokensSummary | null, };

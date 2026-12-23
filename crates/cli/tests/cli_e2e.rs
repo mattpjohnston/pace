@@ -180,6 +180,7 @@ fn layer0_surfaces_include_degraded_count_alongside_bottleneck() -> Result<(), B
                     top_attribution: None,
                 },
                 last_attempt: None,
+                reset_tokens: None,
             },
             ProviderSnapshot {
                 id: ProviderId::GrokUltra,
@@ -192,6 +193,7 @@ fn layer0_surfaces_include_degraded_count_alongside_bottleneck() -> Result<(), B
                     reason: NonEmptyLabel::new("cli failed")?,
                 },
                 last_attempt: None,
+                reset_tokens: None,
             },
         ],
     );

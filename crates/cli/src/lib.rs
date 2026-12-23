@@ -232,6 +232,21 @@ fn render_text(snapshot: &DashboardSnapshot) -> String {
     )
 }
 
+/// Escapes Pango/XML markup metacharacters for Waybar JSON `text` and `tooltip` fields.
+/// Waybar parses both fields as Pango markup by default (without `escape: true`).
+fn escape_pango_markup(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 fn render_waybar(snapshot: &DashboardSnapshot) -> Result<String, serde_json::Error> {
     let fresh = summarize_snapshot_freshness(snapshot);
     let payload = snapshot.bottleneck.as_ref().map_or_else(
@@ -257,8 +272,8 @@ fn render_waybar(snapshot: &DashboardSnapshot) -> Result<String, serde_json::Err
                 ("AI idle".to_owned(), "idle")
             };
             WaybarPayload {
-                text,
-                tooltip: build_tooltip_lines(snapshot),
+                text: escape_pango_markup(&text),
+                tooltip: escape_pango_markup(&build_tooltip_lines(snapshot)),
                 class,
                 percentage: 0,
             }
@@ -287,7 +302,7 @@ fn render_waybar(snapshot: &DashboardSnapshot) -> Result<String, serde_json::Err
                 String::new()
             };
             WaybarPayload {
-                text: format!(
+                text: escape_pango_markup(&format!(
                     "{} {}% · {}{}{}{}{}",
                     b.provider_short,
                     b.used_percent,
@@ -296,8 +311,8 @@ fn render_waybar(snapshot: &DashboardSnapshot) -> Result<String, serde_json::Err
                     stale_marker,
                     degraded,
                     stale_other
-                ),
-                tooltip: build_tooltip_lines(snapshot),
+                )),
+                tooltip: escape_pango_markup(&build_tooltip_lines(snapshot)),
                 class: pace_css_class(
                     &b.pace,
                     snapshot.degraded_count,
@@ -666,7 +681,23 @@ pub fn render_doctor(snapshot: &DashboardSnapshot) -> String {
                 } else {
                     String::new()
                 };
-                format!("{plan_label} ({} windows{age_note})", windows.len())
+                let reset_note = p
+                    .reset_tokens
+                    .as_ref()
+                    .filter(|rt| rt.is_active_at(ref_now))
+                    .map_or_else(String::new, |rt| {
+                        let noun = if rt.available_count == 1 {
+                            "reset"
+                        } else {
+                            "resets"
+                        };
+                        let state = if rt.usable_now { "available" } else { "banked" };
+                        format!(", {} {noun} {state}", rt.available_count)
+                    });
+                format!(
+                    "{plan_label} ({} windows{age_note}{reset_note})",
+                    windows.len()
+                )
             }
             ProviderState::Unconfigured { hint } => {
                 disconnect_detail.unwrap_or_else(|| hint.to_string())
@@ -1153,6 +1184,7 @@ mod tests {
                     top_attribution: None,
                 },
                 last_attempt: None,
+                reset_tokens: None,
             }],
         );
         let status_text = super::render_status(&dash_1h, super::OutputFormat::Text)?;
@@ -1213,6 +1245,7 @@ mod tests {
                         top_attribution: None,
                     },
                     last_attempt: Some(attn),
+                    reset_tokens: None,
                 },
                 pace_core::ProviderSnapshot {
                     id: ProviderId::ChatGptPlus,
@@ -1225,6 +1258,7 @@ mod tests {
                         hint: NonEmptyLabel::new("Run codex login")?,
                     },
                     last_attempt: Some(auth),
+                    reset_tokens: None,
                 },
                 pace_core::ProviderSnapshot {
                     id: ProviderId::GrokUltra,
@@ -1237,6 +1271,7 @@ mod tests {
                         reason: NonEmptyLabel::new("CLI timed out")?,
                     },
                     last_attempt: Some(err),
+                    reset_tokens: None,
                 },
             ],
         );
@@ -1339,6 +1374,7 @@ mod tests {
                     top_attribution: None,
                 },
                 last_attempt: None,
+                reset_tokens: None,
             }],
         );
         stale_dash.evaluated_at_unix_secs = Some(now);
@@ -1374,6 +1410,7 @@ mod tests {
                     detail: Some(NonEmptyLabel::new("Session expired")?),
                     retry_after_unix_secs: None,
                 }),
+                reset_tokens: None,
             }],
         );
         let waybar_attn = render_status(&attn_dash, OutputFormat::Waybar)?;
@@ -1409,6 +1446,7 @@ mod tests {
                     detail: Some(NonEmptyLabel::new("OAuth token expired")?),
                     retry_after_unix_secs: None,
                 }),
+                reset_tokens: None,
             }],
         );
         let waybar_auth = render_status(&auth_dash, OutputFormat::Waybar)?;
@@ -1454,6 +1492,7 @@ mod tests {
                 detail: Some(NonEmptyLabel::new("OAuth token expired")?),
                 retry_after_unix_secs: None,
             }),
+            reset_tokens: None,
         };
         let active_plus_auth = build_dashboard(
             now,
@@ -1472,6 +1511,7 @@ mod tests {
                         top_attribution: None,
                     },
                     last_attempt: None,
+                    reset_tokens: None,
                 },
                 auth_claude.clone(),
             ],
@@ -1494,6 +1534,7 @@ mod tests {
                         reason: NonEmptyLabel::new("probe failed")?,
                     },
                     last_attempt: None,
+                    reset_tokens: None,
                 },
                 auth_claude,
             ],
@@ -1531,6 +1572,7 @@ mod tests {
                     )?),
                     retry_after_unix_secs: None,
                 }),
+                reset_tokens: None,
             }],
         );
         let waybar_disconnect = render_status(&degraded_disconnect, OutputFormat::Waybar)?;
@@ -1581,6 +1623,7 @@ mod tests {
                     )?),
                     retry_after_unix_secs: None,
                 }),
+                reset_tokens: None,
             }],
         );
         let doctor_unconf = crate::render_doctor(&unconfigured_disconnect);
@@ -1685,6 +1728,156 @@ mod tests {
         assert!(
             !short_text.contains("3d  1.0M (est. $1.25+)"),
             "{short_text}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn render_doctor_and_status_json_handle_reset_tokens_and_expiry()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::{OutputFormat, render_doctor, render_status};
+        use pace_core::{ProviderSnapshot, ProviderState, build_dashboard};
+
+        let now = 1_765_000_000_u64;
+        let claude = ProviderSnapshot {
+            id: ProviderId::ClaudePro,
+            display_name: NonEmptyLabel::new("Claude Pro")?,
+            short_code: NonEmptyLabel::new("Claude")?,
+            account_label: None,
+            source_health: SourceHealth::LiveLocal,
+            detected_path: Some("/home/demo/.claude".to_owned()),
+            state: ProviderState::Active {
+                plan_label: NonEmptyLabel::new("Claude Pro")?,
+                windows: vec![pace_core::pacing::make_quota_window(
+                    WindowKind::Rolling5h,
+                    None,
+                    Ratio::new(0.2)?,
+                    Some(Ratio::new(0.5)?),
+                    WindowDuration::ROLLING_5H,
+                    Some(now),
+                    None,
+                    None,
+                )],
+                sparkline: Vec::new(),
+                top_attribution: None,
+            },
+            last_attempt: None,
+            reset_tokens: Some(pace_core::ResetTokensSummary {
+                available_count: 1,
+                usable_now: true,
+                requires_limit: false,
+                earliest_expires_at_unix_secs: Some(now + 3_600),
+                scope_label: Some(NonEmptyLabel::new("5h & 7d")?),
+                redeem_hint: Some(NonEmptyLabel::new("Redeem in Claude Settings")?),
+            }),
+        };
+        let codex = ProviderSnapshot {
+            id: ProviderId::ChatGptPlus,
+            display_name: NonEmptyLabel::new("ChatGPT Plus")?,
+            short_code: NonEmptyLabel::new("Codex")?,
+            account_label: None,
+            source_health: SourceHealth::LiveLocal,
+            detected_path: Some("/home/demo/.codex".to_owned()),
+            state: ProviderState::Active {
+                plan_label: NonEmptyLabel::new("ChatGPT Pro")?,
+                windows: vec![pace_core::pacing::make_quota_window(
+                    WindowKind::Rolling5h,
+                    None,
+                    Ratio::new(0.3)?,
+                    Some(Ratio::new(0.5)?),
+                    WindowDuration::ROLLING_5H,
+                    Some(now),
+                    None,
+                    None,
+                )],
+                sparkline: Vec::new(),
+                top_attribution: None,
+            },
+            last_attempt: None,
+            reset_tokens: Some(pace_core::ResetTokensSummary {
+                available_count: 2,
+                usable_now: false,
+                requires_limit: true,
+                earliest_expires_at_unix_secs: Some(now - 5),
+                scope_label: None,
+                redeem_hint: None,
+            }),
+        };
+        let snap = build_dashboard(now, vec![claude, codex]);
+        let doctor = render_doctor(&snap);
+        assert!(doctor.contains("1 windows, 1 reset available"), "{doctor}");
+        assert!(
+            doctor.contains("ChatGPT Pro (1 windows)"),
+            "expired reset tokens must be omitted from doctor: {doctor}"
+        );
+        assert!(!doctor.contains("2 resets banked"), "{doctor}");
+
+        let json = render_status(&snap, OutputFormat::Json)?;
+        assert!(json.contains("\"reset_tokens\""), "{json}");
+        assert!(json.contains("\"available_count\": 1"), "{json}");
+
+        let mut none_snap = snap;
+        none_snap.providers[0].reset_tokens = None;
+        none_snap.providers[1].reset_tokens = None;
+        let json_none = render_status(&none_snap, OutputFormat::Json)?;
+        assert!(!json_none.contains("reset_tokens"), "{json_none}");
+        Ok(())
+    }
+
+    #[test]
+    fn render_waybar_escapes_pango_markup_in_pool_label_and_errors()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::{OutputFormat, render_status};
+        use pace_core::{ProviderSnapshot, ProviderState, build_dashboard};
+
+        let now = 1_765_000_000_u64;
+        let gemini = ProviderSnapshot {
+            id: ProviderId::GoogleUltra,
+            display_name: NonEmptyLabel::new("Google Ultra")?,
+            short_code: NonEmptyLabel::new("Gemini")?,
+            account_label: None,
+            source_health: SourceHealth::LiveLocal,
+            detected_path: None,
+            state: ProviderState::Active {
+                plan_label: NonEmptyLabel::new("Google AI Ultra")?,
+                windows: vec![pace_core::pacing::make_quota_window(
+                    WindowKind::Weekly7d,
+                    Some(NonEmptyLabel::new("Claude & GPT")?),
+                    Ratio::new(0.4)?,
+                    Some(Ratio::new(0.5)?),
+                    WindowDuration::WEEKLY_7D,
+                    Some(now),
+                    None,
+                    None,
+                )],
+                sparkline: Vec::new(),
+                top_attribution: None,
+            },
+            last_attempt: None,
+            reset_tokens: None,
+        };
+        let degraded = ProviderSnapshot {
+            id: ProviderId::GrokUltra,
+            display_name: NonEmptyLabel::new("Grok Ultra")?,
+            short_code: NonEmptyLabel::new("Grok")?,
+            account_label: None,
+            source_health: SourceHealth::ParseError,
+            detected_path: None,
+            state: ProviderState::Degraded {
+                reason: NonEmptyLabel::new("status <500> & retry")?,
+            },
+            last_attempt: None,
+            reset_tokens: None,
+        };
+        let snap = build_dashboard(now, vec![gemini, degraded]);
+        let waybar = render_status(&snap, OutputFormat::Waybar)?;
+        let parsed: serde_json::Value = serde_json::from_str(&waybar)?;
+        let tooltip = parsed["tooltip"].as_str().ok_or("missing tooltip")?;
+        assert!(tooltip.contains("7d·Claude &amp; GPT: 40%"), "{tooltip}");
+        assert!(!tooltip.contains("Claude & GPT"), "{tooltip}");
+        assert!(
+            tooltip.contains("status &lt;500&gt; &amp; retry"),
+            "{tooltip}"
         );
         Ok(())
     }

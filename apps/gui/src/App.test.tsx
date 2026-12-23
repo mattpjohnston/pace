@@ -5706,4 +5706,111 @@ describe("App progressive disclosure & native settings", () => {
       expect((refreshBtn as HTMLButtonElement).disabled).toBe(false);
     });
   });
+
+  test("Popover surfaces active and banked reset tokens, hides expired tokens, and shows redeem hint in drawer", async () => {
+    const nowSecs = Math.floor(Date.now() / 1000);
+    const baseClaude = bridge.PREVIEW_SNAPSHOT.providers.find((p) => p.id === "claude_pro");
+    const baseCodex = bridge.PREVIEW_SNAPSHOT.providers.find((p) => p.id === "chat_gpt_plus");
+    const baseGemini = bridge.PREVIEW_SNAPSHOT.providers.find((p) => p.id === "google_ultra");
+    if (
+      !baseClaude ||
+      baseClaude.state.status !== "active" ||
+      !baseCodex ||
+      baseCodex.state.status !== "active" ||
+      !baseGemini ||
+      baseGemini.state.status !== "active"
+    ) {
+      throw new Error("Expected active preview providers");
+    }
+
+    const snap: DashboardSnapshot = {
+      ...bridge.PREVIEW_SNAPSHOT,
+      captured_at_unix_secs: nowSecs,
+      active_count: 3,
+      degraded_count: 0,
+      total_providers: 3,
+      bottleneck: null,
+      providers: [
+        {
+          ...baseClaude,
+          reset_tokens: {
+            available_count: 1,
+            usable_now: true,
+            requires_limit: false,
+            earliest_expires_at_unix_secs: nowSecs + 7_200,
+            scope_label: "5h & 7d",
+            redeem_hint: "Redeem in Claude Settings → Usage or /limit-reset",
+          },
+        },
+        {
+          ...baseCodex,
+          reset_tokens: {
+            available_count: 2,
+            usable_now: false,
+            requires_limit: true,
+            earliest_expires_at_unix_secs: null,
+            scope_label: "Codex limits",
+            redeem_hint: "Redeem in ChatGPT Settings → Usage or /usage",
+          },
+        },
+        {
+          ...baseGemini,
+          reset_tokens: {
+            available_count: 1,
+            usable_now: true,
+            requires_limit: false,
+            earliest_expires_at_unix_secs: nowSecs - 5,
+            scope_label: "Expired",
+            redeem_hint: "Should be hidden",
+          },
+        },
+      ],
+    };
+
+    vi.spyOn(bridge, "isTauriRuntime").mockReturnValue(true);
+    vi.spyOn(bridge, "subscribeSnapshotUpdates").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribeUpdateNotice").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribeUpdateInstallState").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribeSetupUpdated").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribeUiAppearance").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribeProbeState").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribeFocusWarning").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribePopoverAutoHeight").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribePopoverManualResize").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(snap);
+    vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue(bridge.PREVIEW_SETUP_STATUS);
+    vi.spyOn(bridge, "fetchUpdateNotice").mockResolvedValue(null);
+    vi.spyOn(bridge, "fetchUpdateInstallState").mockResolvedValue({
+      installing: false,
+      message: null,
+    });
+    vi.spyOn(bridge, "fetchProbeInFlight").mockResolvedValue({ probing: false, seq: 0 });
+    vi.spyOn(bridge, "resizePopoverWindow").mockResolvedValue(null);
+    vi.spyOn(bridge, "fetchUiAppearance").mockResolvedValue(makeAppearance({ revision: 1 }));
+
+    render(() => <App />);
+
+    await waitFor(() => {
+      const claudeRow = document.querySelector('[data-provider-reset-tokens="claude_pro"]');
+      expect(claudeRow?.textContent).toContain("1 reset available");
+      expect(claudeRow?.textContent).toContain("5h & 7d");
+      expect(claudeRow?.textContent).toContain("exp ");
+    });
+    const codexRow = document.querySelector('[data-provider-reset-tokens="chat_gpt_plus"]');
+    expect(codexRow?.textContent).toContain("2 resets banked");
+    expect(codexRow?.textContent).toContain("at limit");
+    expect(document.querySelector('[data-provider-reset-tokens="google_ultra"]')).toBeNull();
+
+    const disclosure = document.querySelector(
+      '[data-provider-disclosure="claude_pro"]',
+    ) as HTMLButtonElement;
+    fireEvent.click(disclosure);
+    await waitFor(() => {
+      const drawerBlock = document.querySelector('[data-drawer-reset-tokens="true"]');
+      expect(drawerBlock?.textContent).toContain("Ready to redeem");
+      expect(drawerBlock?.textContent).toContain(
+        "Redeem in Claude Settings → Usage or /limit-reset",
+      );
+    });
+  });
 });

@@ -5,7 +5,8 @@ use crate::format::{
 };
 use pace_core::{
     DashboardSnapshot, ObservedWarning, PaceStatus, ProviderId, ProviderSnapshot, ProviderState,
-    QuotaWindow, SourceHealth, SpendSnapshot, compute_observation_id, extract_observed_warning,
+    QuotaWindow, ResetTokensSummary, SourceHealth, SpendSnapshot, compute_observation_id,
+    extract_observed_warning,
 };
 use ratatui::{
     Frame,
@@ -592,6 +593,35 @@ fn provider_stale_note(
     None
 }
 
+fn format_reset_tokens_compact(rt: &ResetTokensSummary, now_unix: u64) -> String {
+    let noun = if rt.available_count == 1 {
+        "reset"
+    } else {
+        "resets"
+    };
+    let state = if rt.usable_now { "available" } else { "banked" };
+    let mut parts = vec![format!("  ↻ {} {noun} {state}", rt.available_count)];
+    if let Some(scope) = &rt.scope_label {
+        parts.push(scope.to_string());
+    }
+    if let Some(exp) = rt.earliest_expires_at_unix_secs {
+        parts.push(format!(
+            "exp {}",
+            format_duration_compact(exp.saturating_sub(now_unix))
+        ));
+    } else if !rt.usable_now {
+        parts.push(
+            if rt.requires_limit {
+                "at limit"
+            } else {
+                "cooldown"
+            }
+            .to_owned(),
+        );
+    }
+    parts.join(" · ")
+}
+
 fn push_compact_hud_provider_rows<'a>(
     rows: &mut Vec<HudRow<'a>>,
     provider: &'a ProviderSnapshot,
@@ -625,6 +655,16 @@ fn push_compact_hud_provider_rows<'a>(
                 rows.push(HudRow::Window {
                     window: w,
                     focused: false,
+                });
+            }
+            if let Some(rt) = provider
+                .reset_tokens
+                .as_ref()
+                .filter(|rt| rt.is_active_at(now_unix))
+            {
+                rows.push(HudRow::Text {
+                    text: format_reset_tokens_compact(rt, now_unix),
+                    warn: false,
                 });
             }
             if let Some(att) = provider.last_attempt.as_ref().filter(|a| a.is_failure())
@@ -938,6 +978,22 @@ fn push_inspector_provider_rows<'a>(
                 });
             }
             push_inspector_attempt_row(rows, provider);
+            if let Some(rt) = provider
+                .reset_tokens
+                .as_ref()
+                .filter(|rt| rt.is_active_at(now_unix))
+            {
+                rows.push(HudRow::Text {
+                    text: format_reset_tokens_compact(rt, now_unix),
+                    warn: false,
+                });
+                if let Some(hint) = &rt.redeem_hint {
+                    rows.push(HudRow::Text {
+                        text: format!("    {hint}"),
+                        warn: false,
+                    });
+                }
+            }
             if let Some(ev_text) = evidence_line {
                 rows.push(HudRow::Text {
                     text: ev_text,
