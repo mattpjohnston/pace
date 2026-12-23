@@ -26,6 +26,14 @@ Round 1 links a warning to its exact provider, account scope, window, and retain
 - Simplify Settings by retiring ornamental `Motion & Shaders` and OS-style override preferences, keeping reading surfaces opaque, and adding a live scrubbable preview inside Appearance.
 - Honor `NO_COLOR=1` in both the CLI and TUI.
 
+### Allowance readings for other tools (Issue `#13`)
+
+Let a tool such as OAP check an allowance before it chooses a subscription. Build on the observation freshness work above and keep the choice itself outside `pace`.
+
+- Document `pace status --format json` as a versioned contract. Give each account and window its used share, reset time, observation age, and source.
+- Distinguish a current reading, an older reading kept after a timeout, and no reading. Never let a caller mistake the last two for unused allowance.
+- Do not choose a model, start work, or reserve allowance in `pace`.
+
 ### Token-first local usage and spend (Issue `#4`, pending on local `main`)
 
 The uncommitted `#4` work remains paused in the separate local `main` checkout while Round 1 finishes. When work resumes on `#4`, narrow it to these rules.
