@@ -13,6 +13,7 @@ import type {
   ProviderId,
   SetupActionResult,
   SetupStatus,
+  SpendSnapshot,
   WebConnectorStatus,
 } from "./generated";
 import {
@@ -31,6 +32,7 @@ import {
   fetchDashboardSnapshot,
   fetchProbeInFlight,
   fetchSetupStatus,
+  fetchSpendSnapshot,
   fetchUiAppearance,
   fetchUpdateInstallState,
   fetchUpdateNotice,
@@ -51,6 +53,7 @@ import {
   subscribeSettingsTab,
   subscribeSetupUpdated,
   subscribeSnapshotUpdates,
+  subscribeSpendUpdates,
   subscribeUiAppearance,
   subscribeUpdateInstallState,
   subscribeUpdateNotice,
@@ -143,6 +146,9 @@ export function App() {
   const [setupStatus, setSetupStatus] = createSignal<SetupStatus | null>(null);
   const [setupBusy, setSetupBusy] = createSignal(false);
   const [setupMessage, setSetupMessage] = createSignal<string | null>(null);
+  const [spendSnapshot, setSpendSnapshot] = createSignal<SpendSnapshot | null>(null);
+  const [spendRefreshing, setSpendRefreshing] = createSignal(false);
+  const [spendError, setSpendError] = createSignal<string | null>(null);
   const [prefErrorMessage, setPrefErrorMessage] = createSignal<string | null>(null);
   const [activeRequests, setActiveRequests] = createSignal(0);
   const [backendProbing, setBackendProbing] = createSignal(false);
@@ -187,6 +193,11 @@ export function App() {
   let lastAppliedCapturedAt: number | null = null;
   let pendingSetupRefresh = false;
   let livePushGeneration = 0;
+  let spendPushGen = 0;
+  let spendRequestSeq = 0;
+  let spendSubscribed = false;
+  let spendSubscribeInFlight = false;
+  let retrySpendSubscribe: (() => void) | null = null;
   let updateNoticePushGen = 0;
   let updateInstallPushGen = 0;
   let maxAppearanceRevision = -1;
@@ -384,6 +395,10 @@ export function App() {
       heuristicManualAt = performance.now();
     }
     queuedAutoResize = false;
+    if (resizeRaf !== undefined) {
+      window.cancelAnimationFrame(resizeRaf);
+      resizeRaf = undefined;
+    }
     pendingAutoQueue.length = 0;
     pendingResizeDuringInFlight = null;
     sawMatchingResizeDuringInFlight = false;
@@ -567,6 +582,7 @@ export function App() {
       if (!isDedicatedSettingsWindow) {
         void store.snapshot;
         void store.snapshot?.captured_at_unix_secs;
+        void spendSnapshot();
         void inlineSettingsOpen();
         void settingsTab();
         void setupStatus();
@@ -652,10 +668,40 @@ export function App() {
     }
   };
 
+  const refreshSpend = async (force = false, waitForFresh = false) => {
+    const seenGen = spendPushGen;
+    const seq = ++spendRequestSeq;
+    setSpendRefreshing(true);
+    try {
+      const next = await fetchSpendSnapshot(force, waitForFresh);
+      if (!disposed && seq === spendRequestSeq && spendPushGen === seenGen) {
+        setSpendSnapshot(next);
+        setSpendError(null);
+      } else if (!disposed && seq === spendRequestSeq) {
+        setSpendError(null);
+      }
+    } catch (err) {
+      if (!disposed && seq === spendRequestSeq) {
+        setSpendError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      if (!disposed && seq === spendRequestSeq) {
+        setSpendRefreshing(false);
+      }
+    }
+  };
+
   const refresh = async (force = false, clearSetupMessage = false) => {
+    if (!spendSubscribed && !spendSubscribeInFlight) {
+      retrySpendSubscribe?.();
+    }
     const setupPromise = refreshSetup(clearSetupMessage);
     const snapPromise = refreshSnapshotOnly(force);
-    await Promise.all([snapPromise, setupPromise]);
+    const spendPromise =
+      force || (!spendSubscribed && !spendSubscribeInFlight)
+        ? refreshSpend(false, !spendSubscribed)
+        : Promise.resolve();
+    await Promise.all([snapPromise, setupPromise, spendPromise]);
   };
 
   const runSetupAction = async (action: () => Promise<SetupActionResult>) => {
@@ -865,6 +911,7 @@ export function App() {
     motionQuery?.addEventListener?.("change", onMotionChange);
 
     let unlisten: (() => void) | undefined;
+    let unlistenSpend: (() => void) | undefined;
     let unlistenUpdate: (() => void) | undefined;
     let unlistenInstallState: (() => void) | undefined;
     let unlistenSettingsTab: (() => void) | undefined;
@@ -903,6 +950,39 @@ export function App() {
           void refresh(false, false);
         }
       });
+
+    const ensureSpendSubscription = () => {
+      if (disposed || spendSubscribed || spendSubscribeInFlight) {
+        return;
+      }
+      spendSubscribeInFlight = true;
+      void subscribeSpendUpdates((next) => {
+        if (!disposed) {
+          spendPushGen += 1;
+          setSpendSnapshot(next);
+          setSpendError(null);
+        }
+      })
+        .then((fn) => {
+          spendSubscribeInFlight = false;
+          if (disposed) {
+            fn();
+            return;
+          }
+          spendSubscribed = true;
+          unlistenSpend = fn;
+          void refreshSpend(false);
+        })
+        .catch(() => {
+          spendSubscribeInFlight = false;
+          spendSubscribed = false;
+          if (!disposed) {
+            void refreshSpend(false, true);
+          }
+        });
+    };
+    retrySpendSubscribe = ensureSpendSubscription;
+    ensureSpendSubscription();
 
     void subscribeUpdateNotice((notice) => {
       if (!disposed) {
@@ -1228,6 +1308,10 @@ export function App() {
       window.removeEventListener("resize", onWindowResize);
       window.removeEventListener("keydown", onKeyDown);
       unlisten?.();
+      retrySpendSubscribe = null;
+      spendSubscribed = false;
+      spendSubscribeInFlight = false;
+      unlistenSpend?.();
       unlistenUpdate?.();
       unlistenInstallState?.();
       unlistenSettingsTab?.();
@@ -1281,6 +1365,10 @@ export function App() {
             {(data) => (
               <SettingsWindow
                 snapshot={data()}
+                spendSnapshot={spendSnapshot()}
+                spendRefreshing={spendRefreshing()}
+                spendError={spendError()}
+                onRefreshSpend={() => void refreshSpend(true)}
                 activeTab={settingsTab()}
                 externalNavNonce={externalSettingsNavNonce()}
                 onChangeTab={selectSettingsTab}
@@ -1497,6 +1585,7 @@ export function App() {
               {(data) => (
                 <PopoverView
                   snapshot={data()}
+                  spendSnapshot={spendSnapshot()}
                   uiAppearance={uiAppearance()}
                   refreshing={refreshing()}
                   nowUnix={nowUnix()}

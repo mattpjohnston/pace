@@ -7,6 +7,7 @@ import type {
   ProviderSnapshot,
   QuotaWindow,
   SetupStatus,
+  SpendSnapshot,
   UpdateNotice,
   WebConnectorStatus,
 } from "../generated";
@@ -39,9 +40,14 @@ import {
 import { AboutDialog } from "./AboutDialog";
 import { BurnScrubber, type BurnSeverity } from "./BurnScrubber";
 import { PaceMark, ProviderGlyph, SettingsCategoryIcon } from "./Icons";
+import { SpendPanel } from "./SpendPanel";
 
 export interface SettingsWindowProps {
   snapshot: DashboardSnapshot;
+  spendSnapshot?: SpendSnapshot | null;
+  spendRefreshing?: boolean;
+  spendError?: string | null;
+  onRefreshSpend?: () => void;
   activeTab: SettingsTab;
   externalNavNonce?: number;
   onChangeTab: (tab: SettingsTab) => void;
@@ -93,6 +99,12 @@ const NAV_ITEMS: ReadonlyArray<NavItem> = [
     label: "Providers",
     keywords:
       "claude codex chatgpt gemini google grok opencode sign in connect sync disconnect cli path diagnostics extension",
+  },
+  {
+    id: "spend",
+    label: "Usage & Spend",
+    keywords:
+      "usage spend tokens cost usd cache savings daily chart models projects history billing analytics api equivalent",
   },
   {
     id: "general",
@@ -1386,6 +1398,29 @@ export function SettingsWindow(props: SettingsWindowProps) {
 
               <div class="pace-s-row">
                 <div>
+                  Today&apos;s usage strip
+                  <span class="pace-s-sub">
+                    Opt-in daily tokens &amp; API-estimate line in the popover (off by default)
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-label="Show today's spend in popover"
+                  aria-checked={props.uiAppearance.show_popover_spend ? "true" : "false"}
+                  onClick={() =>
+                    void props.onUpdatePreferences({
+                      show_popover_spend: !props.uiAppearance.show_popover_spend,
+                    })
+                  }
+                  class="pace-switch shrink-0 cursor-pointer"
+                >
+                  <span class="pace-switch-thumb" aria-hidden="true" />
+                </button>
+              </div>
+
+              <div class="pace-s-row">
+                <div>
                   OS style
                   <span class="pace-s-sub">Match native host chrome or preview another OS</span>
                 </div>
@@ -1869,6 +1904,20 @@ export function SettingsWindow(props: SettingsWindowProps) {
               </details>
             </Show>
           </div>
+        </Show>
+
+        {/* USAGE & SPEND */}
+        <Show when={props.activeTab === "spend"}>
+          <SpendPanel
+            spendSnapshot={props.spendSnapshot ?? null}
+            refreshing={props.spendRefreshing}
+            errorMessage={props.spendError ?? null}
+            onRefreshSpend={props.onRefreshSpend}
+            showPopoverSpend={props.uiAppearance.show_popover_spend}
+            onToggleShowPopoverSpend={(show_popover_spend) =>
+              void props.onUpdatePreferences({ show_popover_spend })
+            }
+          />
         </Show>
 
         {/* GENERAL */}

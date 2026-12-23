@@ -1,8 +1,9 @@
 use pace_core::{
     AttributionSummary, NonEmptyLabel, ProviderId, ProviderSnapshot, ProviderState, Ratio,
-    SourceHealth, UsdAmount, WindowDuration, WindowKind, build_dashboard, make_quota_window,
+    SourceHealth, SpendRollupEntry, TokenCounts, UsdAmount, WindowDuration, WindowKind,
+    build_dashboard, build_spend_snapshot, make_quota_window,
 };
-use pace_tui::{TuiState, UiMode, render_dashboard};
+use pace_tui::{TuiState, UiMode, render_dashboard, render_dashboard_with_spend};
 use ratatui::{Terminal, backend::TestBackend};
 use std::error::Error;
 
@@ -155,6 +156,7 @@ fn compact_hud_snapshot_matches_golden_layout() -> Result<(), Box<dyn Error>> {
         focused_warning: None,
         scroll_offset: 0,
         refreshing: false,
+        spend_refreshing: false,
     };
     let backend = TestBackend::new(92, 18);
     let mut terminal = Terminal::new(backend)?;
@@ -173,6 +175,7 @@ fn inspector_snapshot_matches_golden_layout() -> Result<(), Box<dyn Error>> {
         focused_warning: None,
         scroll_offset: 0,
         refreshing: false,
+        spend_refreshing: false,
     };
     let backend = TestBackend::new(98, 24);
     let mut terminal = Terminal::new(backend)?;
@@ -191,6 +194,7 @@ fn short_terminal_scroll_reaches_last_provider_and_final_row() -> Result<(), Box
         focused_warning: None,
         scroll_offset: 0,
         refreshing: false,
+        spend_refreshing: false,
     };
     // Wrap backwards from index 0 to the final provider (`Grok Ultra`).
     state.select_prev(snapshot.providers.len());
@@ -221,6 +225,7 @@ fn compact_hud_scroll_clamps_without_accumulating_offset_debt() -> Result<(), Bo
         focused_warning: None,
         scroll_offset: 0,
         refreshing: false,
+        spend_refreshing: false,
     };
     let backend = TestBackend::new(92, 12);
     let mut terminal = Terminal::new(backend)?;
@@ -277,6 +282,7 @@ fn idle_windows_and_refreshing_header_omit_placeholder_noise() -> Result<(), Box
         focused_warning: None,
         scroll_offset: 0,
         refreshing: true,
+        spend_refreshing: false,
     };
     let mut hud_term = Terminal::new(TestBackend::new(92, 12))?;
     hud_term.draw(|frame| render_dashboard(frame, &snap, &mut state))?;
@@ -618,5 +624,534 @@ fn nonstandard_duration_shows_1h_and_removal_clears_focus_without_binding_5h_sib
             && !rendered_after.contains(&expected_obs),
         "expected window focus marker and old evidence cleared:\n{rendered_after}"
     );
+    Ok(())
+}
+
+#[test]
+fn spend_mode_renders_kpis_daily_bars_and_breakdowns() -> Result<(), Box<dyn Error>> {
+    let snapshot = sample_snapshot();
+    let entries = vec![
+        SpendRollupEntry {
+            date: "2025-12-06".to_owned(),
+            provider: ProviderId::ClaudePro,
+            model: label("claude-sonnet-4-6"),
+            project: label("pace"),
+            tokens: TokenCounts {
+                input: 1_000_000,
+                output: 200_000,
+                cache_read: 5_000_000,
+                cache_write: 0,
+                reasoning: 0,
+            },
+            cache_write_1h_tokens: 0,
+            reported_cost_microusd: None,
+            reported_cost_exact: None,
+            estimated_date: false,
+        },
+        SpendRollupEntry {
+            date: "2025-12-05".to_owned(),
+            provider: ProviderId::ChatGptPlus,
+            model: label("gpt-5.4"),
+            project: label("pace"),
+            tokens: TokenCounts {
+                input: 500_000,
+                output: 100_000,
+                cache_read: 1_000_000,
+                cache_write: 0,
+                reasoning: 50_000,
+            },
+            cache_write_1h_tokens: 0,
+            reported_cost_microusd: None,
+            reported_cost_exact: None,
+            estimated_date: false,
+        },
+    ];
+    let spend = build_spend_snapshot(1_765_000_000, 0, 14, &entries);
+    let mut state = TuiState {
+        mode: UiMode::Spend,
+        spend_refreshing: true,
+        ..TuiState::default()
+    };
+    let mut term = Terminal::new(TestBackend::new(98, 22))?;
+    // While quota refresh is already idle, an in-flight spend worker still shows scanning state.
+    term.draw(|frame| render_dashboard_with_spend(frame, &snapshot, None, &mut state))?;
+    let loading = buffer_to_string(&term);
+    assert!(
+        loading.contains("syncing…"),
+        "missing spend syncing tag:\n{loading}"
+    );
+    assert!(
+        loading.contains("Scanning local session logs"),
+        "missing spend scanning status:\n{loading}"
+    );
+
+    state.spend_refreshing = false;
+    term.draw(|frame| render_dashboard_with_spend(frame, &snapshot, None, &mut state))?;
+    let unloaded = buffer_to_string(&term);
+    assert!(
+        unloaded.contains("No local token spend telemetry loaded yet."),
+        "missing unloaded spend status:\n{unloaded}"
+    );
+
+    term.draw(|frame| render_dashboard_with_spend(frame, &snapshot, Some(&spend), &mut state))?;
+    let rendered = buffer_to_string(&term);
+    assert!(
+        rendered.contains("[SPEND]"),
+        "missing SPEND tag:\n{rendered}"
+    );
+    assert!(rendered.contains("Today"), "missing Today KPI:\n{rendered}");
+    assert!(
+        rendered.contains("By Provider"),
+        "missing provider breakdown:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("Claude Pro"),
+        "missing Claude Pro row:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("claude-sonnet-4-6 (Claude)"),
+        "missing labeled model row:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("[s] Quotas"),
+        "missing footer spend toggle:\n{rendered}"
+    );
+
+    // Narrow 40-column terminal keeps Today, 7d, period cost, and provider USD/tokens legible.
+    let mut narrow_term = Terminal::new(TestBackend::new(40, 20))?;
+    narrow_term
+        .draw(|frame| render_dashboard_with_spend(frame, &snapshot, Some(&spend), &mut state))?;
+    let narrow = buffer_to_string(&narrow_term);
+    for needle in ["Today ", "7d ", "14d ", "Claude", "tok"] {
+        assert!(
+            narrow.contains(needle),
+            "narrow missing {needle}:\n{narrow}"
+        );
+    }
+    assert!(
+        !narrow.contains("saved $"),
+        "no counterfactual savings:\n{narrow}"
+    );
+    Ok(())
+}
+
+#[test]
+fn spend_mode_wraps_large_kpis_at_76_columns_without_truncation() -> Result<(), Box<dyn Error>> {
+    let snapshot = sample_snapshot();
+    let mut state = TuiState {
+        mode: UiMode::Spend,
+        ..TuiState::default()
+    };
+    let large_entries = vec![SpendRollupEntry {
+        date: "2025-12-06".to_owned(),
+        provider: ProviderId::ClaudePro,
+        model: label("claude-sonnet-4-6"),
+        project: label("pace"),
+        tokens: TokenCounts {
+            input: 800_000_000,
+            output: 0,
+            cache_read: 0,
+            cache_write: 0,
+            reasoning: 0,
+        },
+        cache_write_1h_tokens: 0,
+        reported_cost_microusd: None,
+        reported_cost_exact: None,
+        estimated_date: false,
+    }];
+    let large_spend = build_spend_snapshot(1_765_000_000, 0, 30, &large_entries);
+    let mut term_76 = Terminal::new(TestBackend::new(76, 20))?;
+    term_76.draw(|frame| {
+        render_dashboard_with_spend(frame, &snapshot, Some(&large_spend), &mut state);
+    })?;
+    let rendered_76 = buffer_to_string(&term_76);
+    assert!(
+        rendered_76.contains("30d 800M (est. $2,400)"),
+        "expected untruncated 30d 800M (est. $2,400) KPI at 76 cols:\n{rendered_76}"
+    );
+
+    let partial_spend = pace_core::build_spend_snapshot_with_coverage(
+        1_765_000_000,
+        0,
+        30,
+        &[SpendRollupEntry {
+            estimated_date: true,
+            ..large_entries[0].clone()
+        }],
+        &[ProviderId::ClaudePro],
+    );
+    let mut term_partial = Terminal::new(TestBackend::new(98, 22))?;
+    term_partial.draw(|frame| {
+        render_dashboard_with_spend(frame, &snapshot, Some(&partial_spend), &mut state);
+    })?;
+    let rendered_partial = buffer_to_string(&term_partial);
+    assert!(
+        rendered_partial.contains("[partial]"),
+        "expected [partial] tag in spend KPI:\n{rendered_partial}"
+    );
+    assert!(
+        rendered_partial.contains("step-weighted"),
+        "expected step-weighted qualifier in spend note:\n{rendered_partial}"
+    );
+
+    // Empty spend snapshot with a failed provider probe still surfaces partial coverage in TUI.
+    let empty_partial = pace_core::build_spend_snapshot_with_coverage(
+        1_765_000_000,
+        0,
+        30,
+        &[],
+        &[ProviderId::OpenCodeGo],
+    );
+    let mut term_empty_partial = Terminal::new(TestBackend::new(80, 16))?;
+    term_empty_partial.draw(|frame| {
+        render_dashboard_with_spend(frame, &snapshot, Some(&empty_partial), &mut state);
+    })?;
+    let rendered_empty_partial = buffer_to_string(&term_empty_partial);
+    assert!(
+        rendered_empty_partial.contains("Partial coverage"),
+        "expected partial coverage notice on empty spend screen:\n{rendered_empty_partial}"
+    );
+    Ok(())
+}
+
+#[test]
+fn spend_mode_handles_narrow_32_40_columns_and_empty_1d_window() -> Result<(), Box<dyn Error>> {
+    let snapshot = sample_snapshot();
+    let mut state = TuiState {
+        mode: UiMode::Spend,
+        ..TuiState::default()
+    };
+
+    // Narrow 32-col and 40-col terminals keep model readings and today's daily block visible.
+    let narrow_entries = vec![SpendRollupEntry {
+        date: "2025-12-06".to_owned(),
+        provider: ProviderId::ClaudePro,
+        model: label("claude-sonnet-4-6-20250929"),
+        project: label("pace"),
+        tokens: TokenCounts {
+            input: 1_000_000,
+            output: 0,
+            cache_read: 0,
+            cache_write: 0,
+            reasoning: 0,
+        },
+        cache_write_1h_tokens: 0,
+        reported_cost_microusd: None,
+        reported_cost_exact: None,
+        estimated_date: false,
+    }];
+    let narrow_spend = build_spend_snapshot(1_765_000_000, 0, 30, &narrow_entries);
+    for width in [32_u16, 40_u16] {
+        let mut narrow_term = Terminal::new(TestBackend::new(width, 24))?;
+        narrow_term.draw(|frame| {
+            render_dashboard_with_spend(frame, &snapshot, Some(&narrow_spend), &mut state);
+        })?;
+        let rendered = buffer_to_string(&narrow_term);
+        assert!(
+            rendered.contains("1.0M · est. $3.00"),
+            "expected unclipped token-first reading at {width} cols:\n{rendered}"
+        );
+        assert!(
+            rendered.contains('█'),
+            "expected today's daily block at {width} cols:\n{rendered}"
+        );
+    }
+
+    // 32-col $30/10M wraps weekly spend cleanly, and empty 1d unpriced 7d shows 7d token count.
+    let large_today = vec![SpendRollupEntry {
+        date: "2025-12-06".to_owned(),
+        provider: ProviderId::ClaudePro,
+        model: label("claude-sonnet-4-6"),
+        project: label("pace"),
+        tokens: TokenCounts {
+            input: 10_000_000,
+            output: 0,
+            cache_read: 0,
+            cache_write: 0,
+            reasoning: 0,
+        },
+        cache_write_1h_tokens: 0,
+        reported_cost_microusd: None,
+        reported_cost_exact: None,
+        estimated_date: false,
+    }];
+    let large_today_snap = build_spend_snapshot(1_765_000_000, 0, 30, &large_today);
+    let mut wide_kpi_term = Terminal::new(TestBackend::new(32, 24))?;
+    wide_kpi_term.draw(|frame| {
+        render_dashboard_with_spend(frame, &snapshot, Some(&large_today_snap), &mut state);
+    })?;
+    let r32 = buffer_to_string(&wide_kpi_term);
+    assert!(
+        r32.contains("7d 10.0M (est. $30.00)"),
+        "expected untruncated 7d KPI at 32 cols:\n{r32}"
+    );
+
+    let yday_unpriced = vec![SpendRollupEntry {
+        date: "2025-12-05".to_owned(),
+        provider: ProviderId::ClaudePro,
+        model: label("local-custom-7b"),
+        project: label("pace"),
+        tokens: TokenCounts {
+            input: 1_000_000,
+            output: 0,
+            cache_read: 0,
+            cache_write: 0,
+            reasoning: 0,
+        },
+        cache_write_1h_tokens: 0,
+        reported_cost_microusd: None,
+        reported_cost_exact: None,
+        estimated_date: false,
+    }];
+    let yday_snap = build_spend_snapshot(1_765_000_000, 0, 1, &yday_unpriced);
+    let mut empty_window_term = Terminal::new(TestBackend::new(40, 20))?;
+    empty_window_term.draw(|frame| {
+        render_dashboard_with_spend(frame, &snapshot, Some(&yday_snap), &mut state);
+    })?;
+    let r1d = buffer_to_string(&empty_window_term);
+    assert!(
+        r1d.contains("7d 1.0M (unpriced)"),
+        "expected populated 7d tokens when 1d window is empty:\n{r1d}"
+    );
+    Ok(())
+}
+
+#[test]
+fn spend_mode_wraps_pricing_note_and_keeps_unpriced_marker_at_60_cols() -> Result<(), Box<dyn Error>>
+{
+    let snapshot = sample_snapshot();
+    let mut state = TuiState {
+        mode: UiMode::Spend,
+        ..TuiState::default()
+    };
+    let yday_unpriced = vec![SpendRollupEntry {
+        date: "2025-12-05".to_owned(),
+        provider: ProviderId::ClaudePro,
+        model: label("local-custom-7b"),
+        project: label("pace"),
+        tokens: TokenCounts {
+            input: 1_000_000,
+            output: 0,
+            cache_read: 0,
+            cache_write: 0,
+            reasoning: 0,
+        },
+        cache_write_1h_tokens: 0,
+        reported_cost_microusd: None,
+        reported_cost_exact: None,
+        estimated_date: false,
+    }];
+    let yday_snap = build_spend_snapshot(1_765_000_000, 0, 1, &yday_unpriced);
+    let yday_30d = build_spend_snapshot(1_765_000_000, 0, 30, &yday_unpriced);
+
+    // 32-col and 60-col terminals wrap the full unpriced-model pricing note instead of clipping.
+    for width in [32_u16, 60_u16] {
+        let mut term = Terminal::new(TestBackend::new(width, 24))?;
+        term.draw(|frame| {
+            render_dashboard_with_spend(frame, &snapshot, Some(&yday_snap), &mut state);
+        })?;
+        let normalized = buffer_to_string(&term)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            normalized.contains("(some unrecognized models counted at $0)"),
+            "expected full wrapped pricing note at {width} cols:\n{}",
+            buffer_to_string(&term)
+        );
+    }
+
+    // 60-col unpriced model keeps `(unpriced)` intact.
+    let mut term_60 = Terminal::new(TestBackend::new(60, 24))?;
+    term_60.draw(|frame| {
+        render_dashboard_with_spend(frame, &snapshot, Some(&yday_30d), &mut state);
+    })?;
+    let r60_model = buffer_to_string(&term_60);
+    assert!(
+        r60_model.contains("(unpriced)"),
+        "expected untruncated (unpriced) marker at 60 cols:\n{r60_model}"
+    );
+    Ok(())
+}
+
+#[test]
+fn spend_mode_wide_unicode_project_and_model_keep_readings_visible() -> Result<(), Box<dyn Error>> {
+    let snapshot = sample_snapshot();
+    let mut state = TuiState {
+        mode: UiMode::Spend,
+        ..TuiState::default()
+    };
+    for sample in ["漢".repeat(32), "❤️".repeat(32)] {
+        let entries = vec![SpendRollupEntry {
+            date: "2025-12-06".to_owned(),
+            provider: ProviderId::ClaudePro,
+            model: label(&format!("claude-sonnet-4-6-{sample}")),
+            project: label(&sample),
+            tokens: TokenCounts {
+                input: 1_000_000,
+                output: 0,
+                cache_read: 0,
+                cache_write: 0,
+                reasoning: 0,
+            },
+            cache_write_1h_tokens: 0,
+            reported_cost_microusd: Some(3_000_000),
+            reported_cost_exact: None,
+            estimated_date: false,
+        }];
+        let spend = build_spend_snapshot(1_765_000_000, 0, 30, &entries);
+        for width in [40_u16, 60_u16] {
+            let mut term = Terminal::new(TestBackend::new(width, 28))?;
+            term.draw(|frame| {
+                render_dashboard_with_spend(frame, &snapshot, Some(&spend), &mut state);
+            })?;
+            let rendered = buffer_to_string(&term);
+            let lines: Vec<&str> = rendered.lines().collect();
+            for section in ["Top Models", "Top Projects"] {
+                let row = lines
+                    .iter()
+                    .position(|l| l.contains(section))
+                    .and_then(|i| lines.get(i + 1))
+                    .copied()
+                    .ok_or_else(|| format!("missing row under {section} at {width} cols"))?;
+                assert!(
+                    row.contains("$3.00") && row.contains("1.0M"),
+                    "expected $3.00 and 1.0M on {section} row at {width} cols for {sample:?}:\n{row}\nfull:\n{rendered}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn spend_mode_short_window_scopes_unpriced_qualifier_to_7d_not_period() -> Result<(), Box<dyn Error>>
+{
+    let snapshot = sample_snapshot();
+    let mut state = TuiState {
+        mode: UiMode::Spend,
+        ..TuiState::default()
+    };
+    let entries = vec![
+        SpendRollupEntry {
+            date: "2025-12-06".to_owned(),
+            provider: ProviderId::ChatGptPlus,
+            model: label("gpt-5"),
+            project: label("pace"),
+            tokens: TokenCounts {
+                input: 1_000_000,
+                output: 0,
+                cache_read: 0,
+                cache_write: 0,
+                reasoning: 0,
+            },
+            cache_write_1h_tokens: 0,
+            reported_cost_microusd: None,
+            reported_cost_exact: None,
+            estimated_date: false,
+        },
+        SpendRollupEntry {
+            date: "2025-12-01".to_owned(),
+            provider: ProviderId::OpenCodeGo,
+            model: label("local-custom-7b"),
+            project: label("sandbox"),
+            tokens: TokenCounts {
+                input: 500_000,
+                output: 0,
+                cache_read: 0,
+                cache_write: 0,
+                reasoning: 0,
+            },
+            cache_write_1h_tokens: 0,
+            reported_cost_microusd: None,
+            reported_cost_exact: None,
+            estimated_date: false,
+        },
+    ];
+    let spend = build_spend_snapshot(1_765_000_000, 0, 3, &entries);
+    let mut term = Terminal::new(TestBackend::new(100, 28))?;
+    term.draw(|frame| {
+        render_dashboard_with_spend(frame, &snapshot, Some(&spend), &mut state);
+    })?;
+    let rendered = buffer_to_string(&term);
+    assert!(rendered.contains("7d 1.5M (est. $1.25+)"), "{rendered}");
+    assert!(rendered.contains("3d 1.0M (est. $1.25)"), "{rendered}");
+    assert!(!rendered.contains("3d 1.0M (est. $1.25+)"), "{rendered}");
+    Ok(())
+}
+
+#[test]
+fn spend_mode_preserves_provider_partial_marker_at_76_and_80_cols() -> Result<(), Box<dyn Error>> {
+    let snapshot = sample_snapshot();
+    let mut state = TuiState {
+        mode: UiMode::Spend,
+        ..TuiState::default()
+    };
+    let entries = vec![
+        SpendRollupEntry {
+            date: "2025-12-06".to_owned(),
+            provider: ProviderId::OpenCodeGo,
+            model: label("gpt-5"),
+            project: label("pace"),
+            tokens: TokenCounts {
+                input: 1_800_000,
+                output: 200_000,
+                cache_read: 8_200_000,
+                cache_write: 0,
+                reasoning: 0,
+            },
+            cache_write_1h_tokens: 0,
+            reported_cost_microusd: Some(102_450_000),
+            reported_cost_exact: None,
+            estimated_date: false,
+        },
+        SpendRollupEntry {
+            date: "2025-12-06".to_owned(),
+            provider: ProviderId::GoogleUltra,
+            model: label("gemini-2.5-pro"),
+            project: label("pace"),
+            tokens: TokenCounts {
+                input: 500_000,
+                output: 100_000,
+                cache_read: 4_500_000,
+                cache_write: 0,
+                reasoning: 0,
+            },
+            cache_write_1h_tokens: 0,
+            reported_cost_microusd: Some(12_340_000),
+            reported_cost_exact: None,
+            estimated_date: false,
+        },
+    ];
+    let spend = pace_core::build_spend_snapshot_with_coverage(
+        1_765_000_000,
+        0,
+        30,
+        &entries,
+        &[ProviderId::OpenCodeGo, ProviderId::GoogleUltra],
+    );
+    for width in [76_u16, 80_u16] {
+        let mut term = Terminal::new(TestBackend::new(width, 28))?;
+        term.draw(|frame| {
+            render_dashboard_with_spend(frame, &snapshot, Some(&spend), &mut state);
+        })?;
+        let rendered = buffer_to_string(&term);
+        let oc_line = rendered
+            .lines()
+            .find(|l| l.contains("OpenCode Go"))
+            .ok_or_else(|| format!("missing OpenCode Go row at {width} cols:\n{rendered}"))?;
+        assert!(
+            oc_line.contains("[partial]"),
+            "OpenCode Go [partial] clipped at {width} cols:\n{oc_line}"
+        );
+        let google_line = rendered
+            .lines()
+            .find(|l| l.contains("Google Ultra"))
+            .ok_or_else(|| format!("missing Google Ultra row at {width} cols:\n{rendered}"))?;
+        assert!(
+            google_line.contains("[partial]"),
+            "Google Ultra [partial] clipped at {width} cols:\n{google_line}"
+        );
+    }
     Ok(())
 }

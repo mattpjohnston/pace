@@ -14,7 +14,10 @@ mod ui_prefs;
 )]
 mod web_connectors;
 
-use pace_core::{DashboardSnapshot, FileSystem as _, PaceStatus, ProviderId, ProviderState};
+use pace_core::{
+    DEFAULT_SPEND_WINDOW_DAYS, DashboardSnapshot, FileSystem as _, PaceStatus, ProviderId,
+    ProviderState, SpendSnapshot,
+};
 use pace_providers::RealFileSystem;
 use pace_providers::setup::{
     ClaudeHookStatus, SetupActionResult, SetupStatus, bundled_cli_sibling, detect_claude_installed,
@@ -47,6 +50,9 @@ use tauri_plugin_updater::UpdaterExt;
 
 const BLUR_DEBOUNCE: Duration = Duration::from_millis(250);
 const POLL_INTERVAL: Duration = Duration::from_secs(30);
+const SPEND_POLL_INITIAL_DELAY: Duration = Duration::from_secs(2);
+const SPEND_POLL_INTERVAL: Duration = Duration::from_secs(60);
+const SPEND_FRESH_COALESCE: Duration = Duration::from_secs(15);
 const UPDATE_INITIAL_DELAY: Duration = Duration::from_secs(60);
 const UPDATE_POLL_INTERVAL: Duration = Duration::from_secs(300);
 const SNAPSHOT_FRESH_COALESCE: Duration = Duration::from_secs(5);
@@ -1166,6 +1172,338 @@ fn is_probe_in_flight(app: tauri::AppHandle) -> ProbeStateSnapshot {
     app.state::<ProbeCoordinator>().probe_state()
 }
 
+struct SpendCoordinatorState {
+    last_snapshot: Option<(Instant, SpendSnapshot)>,
+    in_flight: bool,
+    pending_force: bool,
+    generation: u64,
+    requested_force_seq: u64,
+    completed_force_seq: u64,
+}
+
+enum BeginSpend<'a> {
+    Acquired(SpendGuard<'a>),
+    Wait {
+        target_seq: u64,
+        require_force: bool,
+    },
+}
+
+enum WaitRecovery<'a> {
+    Completed(Box<SpendSnapshot>),
+    Acquired(SpendGuard<'a>),
+    StillRunning,
+}
+
+struct SpendCoordinator {
+    state: Mutex<SpendCoordinatorState>,
+    /// Serializes state commit + `pace://spend` event emission so older scans can never publish
+    /// over a newer committed snapshot.
+    publish_lock: Mutex<()>,
+    done_cv: Condvar,
+}
+
+struct SpendGuard<'a> {
+    coordinator: &'a SpendCoordinator,
+    is_force: bool,
+    force_seq: u64,
+    completed: bool,
+}
+
+impl SpendGuard<'_> {
+    /// Commits `snapshot` and invokes `publish` under `publish_lock` in commit order.
+    /// Returns `true` if a forced follow-up refresh was queued while this scan was running.
+    fn commit_and_check_followup(
+        &mut self,
+        snapshot: &SpendSnapshot,
+        publish: impl FnOnce(&SpendSnapshot),
+    ) -> bool {
+        let _publish_guard = self.coordinator.lock_publish();
+        let (changed, follow_up) = {
+            let mut state = self.coordinator.lock_state();
+            let changed = state
+                .last_snapshot
+                .as_ref()
+                .is_none_or(|(_, prev)| prev != snapshot);
+            state.last_snapshot = Some((Instant::now(), snapshot.clone()));
+            state.generation = state.generation.saturating_add(1);
+            if self.is_force {
+                state.completed_force_seq = state.completed_force_seq.max(self.force_seq);
+            }
+            let follow_up = state.pending_force;
+            if follow_up {
+                state.pending_force = false;
+                self.is_force = true;
+                self.force_seq = state.requested_force_seq;
+            } else {
+                state.in_flight = false;
+                self.completed = true;
+            }
+            drop(state);
+            (changed, follow_up)
+        };
+        if changed {
+            publish(snapshot);
+        }
+        self.coordinator.done_cv.notify_all();
+        follow_up
+    }
+}
+
+impl Drop for SpendGuard<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            let mut state = self.coordinator.lock_state();
+            state.in_flight = false;
+            state.pending_force = false;
+            drop(state);
+            self.coordinator.done_cv.notify_all();
+        }
+    }
+}
+
+impl SpendCoordinator {
+    const fn new() -> Self {
+        Self {
+            state: Mutex::new(SpendCoordinatorState {
+                last_snapshot: None,
+                in_flight: false,
+                pending_force: false,
+                generation: 0,
+                requested_force_seq: 0,
+                completed_force_seq: 0,
+            }),
+            publish_lock: Mutex::new(()),
+            done_cv: Condvar::new(),
+        }
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, SpendCoordinatorState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn lock_publish(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.publish_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn cached_if_fresh(&self) -> Option<SpendSnapshot> {
+        self.lock_state()
+            .last_snapshot
+            .as_ref()
+            .and_then(|(ts, snap)| (ts.elapsed() < SPEND_FRESH_COALESCE).then(|| snap.clone()))
+    }
+
+    fn latest(&self) -> Option<SpendSnapshot> {
+        self.lock_state()
+            .last_snapshot
+            .as_ref()
+            .map(|(_, snap)| snap.clone())
+    }
+
+    fn begin_or_queue(&self, is_force: bool) -> BeginSpend<'_> {
+        let mut state = self.lock_state();
+        if state.in_flight {
+            let (target_seq, require_force) = if is_force {
+                if !state.pending_force {
+                    state.pending_force = true;
+                    state.requested_force_seq = state.requested_force_seq.saturating_add(1);
+                }
+                (state.requested_force_seq, true)
+            } else {
+                (state.generation.saturating_add(1), false)
+            };
+            drop(state);
+            return BeginSpend::Wait {
+                target_seq,
+                require_force,
+            };
+        }
+        state.in_flight = true;
+        state.pending_force = false;
+        let force_seq = if is_force {
+            state.requested_force_seq = state.requested_force_seq.saturating_add(1);
+            state.requested_force_seq
+        } else {
+            0
+        };
+        drop(state);
+        BeginSpend::Acquired(SpendGuard {
+            coordinator: self,
+            is_force,
+            force_seq,
+            completed: false,
+        })
+    }
+
+    fn wait_for_target(
+        &self,
+        target_seq: u64,
+        require_force: bool,
+        timeout: Duration,
+    ) -> Option<SpendSnapshot> {
+        let deadline = Instant::now() + timeout;
+        let mut state = self.lock_state();
+        let reached = |s: &SpendCoordinatorState| {
+            if require_force {
+                s.completed_force_seq >= target_seq
+            } else {
+                s.generation >= target_seq
+            }
+        };
+        while state.in_flight && !reached(&state) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let (next_state, wait_res) = self
+                .done_cv
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state = next_state;
+            if wait_res.timed_out() {
+                break;
+            }
+        }
+        let res = reached(&state)
+            .then(|| state.last_snapshot.as_ref().map(|(_, s)| s.clone()))
+            .flatten();
+        drop(state);
+        res
+    }
+
+    /// Atomically rechecks completion after a wait timeout or dropped guard, acquiring a fresh
+    /// guard ONLY if idle — never enqueueing an extra `pending_force` scan when still in flight.
+    fn recover_after_wait(&self, target_seq: u64, require_force: bool) -> WaitRecovery<'_> {
+        let mut state = self.lock_state();
+        let reached = if require_force {
+            state.completed_force_seq >= target_seq
+        } else {
+            state.generation >= target_seq
+        };
+        if reached && let Some((_, snap)) = state.last_snapshot.as_ref() {
+            let out = Box::new(snap.clone());
+            drop(state);
+            return WaitRecovery::Completed(out);
+        }
+        if state.in_flight {
+            drop(state);
+            return WaitRecovery::StillRunning;
+        }
+        state.in_flight = true;
+        state.pending_force = false;
+        let force_seq = if require_force {
+            state.requested_force_seq = state.requested_force_seq.saturating_add(1);
+            state.requested_force_seq
+        } else {
+            0
+        };
+        drop(state);
+        WaitRecovery::Acquired(SpendGuard {
+            coordinator: self,
+            is_force: require_force,
+            force_seq,
+            completed: false,
+        })
+    }
+}
+
+fn run_guarded_spend_probe(app: &tauri::AppHandle, mut guard: SpendGuard<'_>) -> SpendSnapshot {
+    loop {
+        let snapshot =
+            pace_providers::probe_local_spend_cached(DEFAULT_SPEND_WINDOW_DAYS, guard.is_force);
+        let follow_up = guard.commit_and_check_followup(&snapshot, |committed| {
+            let _ = app.emit("pace://spend", committed);
+        });
+        if !follow_up {
+            return snapshot;
+        }
+    }
+}
+
+fn refresh_spend_if_idle_async(app: &tauri::AppHandle) {
+    let handle = app.clone();
+    drop(thread::spawn(move || {
+        if let BeginSpend::Acquired(guard) =
+            handle.state::<SpendCoordinator>().begin_or_queue(false)
+        {
+            let _ = run_guarded_spend_probe(&handle, guard);
+        }
+    }));
+}
+
+fn spawn_spend_poller(app: tauri::AppHandle) {
+    drop(thread::spawn(move || {
+        thread::sleep(SPEND_POLL_INITIAL_DELAY);
+        loop {
+            if let BeginSpend::Acquired(guard) =
+                app.state::<SpendCoordinator>().begin_or_queue(false)
+            {
+                let _ = run_guarded_spend_probe(&app, guard);
+            }
+            thread::sleep(SPEND_POLL_INTERVAL);
+        }
+    }));
+}
+
+#[tauri::command]
+async fn get_spend_snapshot(
+    app: tauri::AppHandle,
+    force: Option<bool>,
+    wait_for_fresh: Option<bool>,
+) -> Result<SpendSnapshot, String> {
+    let force = force.unwrap_or(false);
+    let wait_for_fresh = wait_for_fresh.unwrap_or(false);
+    if !force {
+        let coordinator = app.state::<SpendCoordinator>();
+        if let Some(fresh) = coordinator.cached_if_fresh() {
+            return Ok(fresh);
+        }
+        if !wait_for_fresh && let Some(existing) = coordinator.latest() {
+            refresh_spend_if_idle_async(&app);
+            return Ok(existing);
+        }
+    }
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let coordinator = app.state::<SpendCoordinator>();
+        if !force && let Some(fresh) = coordinator.cached_if_fresh() {
+            return Ok(fresh);
+        }
+        match coordinator.begin_or_queue(force) {
+            BeginSpend::Acquired(guard) => Ok(run_guarded_spend_probe(&app, guard)),
+            BeginSpend::Wait {
+                target_seq,
+                require_force,
+            } => {
+                if let Some(waited) =
+                    coordinator.wait_for_target(target_seq, require_force, COLD_START_WAIT_TIMEOUT)
+                {
+                    return Ok(waited);
+                }
+                match coordinator.recover_after_wait(target_seq, require_force) {
+                    WaitRecovery::Completed(snap) => return Ok(*snap),
+                    WaitRecovery::Acquired(guard) => {
+                        return Ok(run_guarded_spend_probe(&app, guard));
+                    }
+                    WaitRecovery::StillRunning => {}
+                }
+                if force {
+                    return Err("Spend refresh timed out while scan is still running".to_owned());
+                }
+                coordinator
+                    .latest()
+                    .ok_or_else(|| "Spend scanner is still initializing".to_owned())
+            }
+        }
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+
 const POPOVER_WIDTH: f64 = 376.0;
 const POPOVER_MIN_LOGICAL_HEIGHT: f64 = 220.0;
 const POPOVER_MAX_LOGICAL_HEIGHT: f64 = 860.0;
@@ -1801,6 +2139,7 @@ fn sanitize_settings_tab(tab: Option<&str>) -> &'static str {
         Some("motion") => "motion",
         Some("menubar") => "menubar",
         Some("providers") => "providers",
+        Some("spend") => "spend",
         Some("general") => "general",
         _ => "appearance",
     }
@@ -3463,6 +3802,7 @@ pub fn run() {
     let builder = tauri::Builder::default()
         .manage(TrayDebounce::new())
         .manage(ProbeCoordinator::new())
+        .manage(SpendCoordinator::new())
         .manage(StartupOnboardingState::new(launched_from_autostart))
         .manage(SettingsWindowState::new())
         .manage(UpdateState::new())
@@ -3476,6 +3816,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_dashboard_snapshot,
             is_probe_in_flight,
+            get_spend_snapshot,
             hide_popover,
             resize_popover,
             manual_resize_popover,
@@ -3541,6 +3882,7 @@ pub fn run() {
                 }
             });
 
+            spawn_spend_poller(app.handle().clone());
             spawn_update_poller(app.handle().clone());
             web_connectors::spawn_web_connector_poller(app.handle().clone());
 
@@ -3600,7 +3942,47 @@ mod tests {
         assert_eq!(sanitize_settings_tab(Some(" motion ")), "motion");
         assert_eq!(sanitize_settings_tab(Some("menubar")), "menubar");
         assert_eq!(sanitize_settings_tab(Some("providers")), "providers");
+        assert_eq!(sanitize_settings_tab(Some("spend")), "spend");
         assert_eq!(sanitize_settings_tab(Some("general")), "general");
+
+        // Verify SpendCoordinator force-queue semantics, Drop guard recovery, and serialized publish.
+        let spend_coord = super::SpendCoordinator::new();
+        assert!(spend_coord.latest().is_none());
+        {
+            let guard = spend_coord.begin_or_queue(false);
+            assert!(matches!(guard, super::BeginSpend::Acquired(_)));
+            assert!(matches!(
+                spend_coord.begin_or_queue(true),
+                super::BeginSpend::Wait {
+                    target_seq: 1,
+                    require_force: true
+                }
+            ));
+            // Drop guard without finishing simulates unwind -> clears in_flight and pending_force.
+        }
+        let guard2 = spend_coord.begin_or_queue(false);
+        assert!(matches!(guard2, super::BeginSpend::Acquired(_)));
+        if let super::BeginSpend::Acquired(mut g) = guard2 {
+            // Queue a forced refresh while the background scan is in flight.
+            assert!(matches!(
+                spend_coord.begin_or_queue(true),
+                super::BeginSpend::Wait {
+                    target_seq: 2,
+                    require_force: true
+                }
+            ));
+            let bg_snap = pace_core::build_spend_snapshot(1_765_000_000, 0, 30, &[]);
+            let mut published = 0_u32;
+            let follow_up = g.commit_and_check_followup(&bg_snap, |_| published += 1);
+            assert!(follow_up);
+            assert_eq!(published, 1);
+
+            let forced_snap = pace_core::build_spend_snapshot(1_765_000_010, 0, 30, &[]);
+            let follow_up2 = g.commit_and_check_followup(&forced_snap, |_| published += 1);
+            assert!(!follow_up2);
+            assert_eq!(published, 2);
+        }
+        assert!(spend_coord.cached_if_fresh().is_some());
 
         let settings_state = SettingsWindowState::new();
         assert_eq!(settings_state.take_pending_tab(), None);
@@ -5817,6 +6199,91 @@ mod tests {
             ],
         );
         assert!(focus_warning_for_snapshot(&claude_degraded, TrayFocus::ClaudePro).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn spend_coordinator_waits_for_queued_followup_when_concurrent_force_arrives()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let coord = std::sync::Arc::new(super::SpendCoordinator::new());
+
+        // First forced scan acquires the single in-flight slot (seq = 1).
+        let super::BeginSpend::Acquired(mut guard) = coord.begin_or_queue(true) else {
+            return Err("expected first force to acquire guard".into());
+        };
+        assert_eq!(guard.force_seq, 1);
+
+        // Second forced scan arrives while force #1 is running -> queues follow-up seq = 2.
+        let super::BeginSpend::Wait {
+            target_seq,
+            require_force,
+        } = coord.begin_or_queue(true)
+        else {
+            return Err("expected second force to wait for queued follow-up".into());
+        };
+        assert!(require_force);
+        assert_eq!(target_seq, 2);
+
+        // A third forced scan arriving before the queued follow-up starts shares seq = 2.
+        let super::BeginSpend::Wait {
+            target_seq: coalesced_seq,
+            require_force: coalesced_force,
+        } = coord.begin_or_queue(true)
+        else {
+            return Err("expected third force to coalesce onto queued follow-up".into());
+        };
+        assert!(coalesced_force);
+        assert_eq!(coalesced_seq, 2);
+
+        // Spawn waiter thread for seq = 2.
+        let waiter_coord = std::sync::Arc::clone(&coord);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let res =
+                waiter_coord.wait_for_target(target_seq, require_force, Duration::from_secs(2));
+            let _ = done_tx.send(res);
+        });
+
+        let snap1 = pace_core::build_spend_snapshot(1_797_768_001, 0, 30, &[]);
+        let snap2 = pace_core::build_spend_snapshot(1_797_768_002, 0, 30, &[]);
+
+        // Committing scan #1 must request follow-up AND must NOT satisfy waiter for seq = 2!
+        let mut published = Vec::new();
+        let follow_up = guard.commit_and_check_followup(&snap1, |s| {
+            published.push(s.captured_at_unix_secs);
+        });
+        assert!(follow_up);
+        assert_eq!(guard.force_seq, 2);
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(60)).is_err(),
+            "concurrent force waiter returned early on scan #1 before queued follow-up scan #2"
+        );
+
+        // A timed-out caller calling `recover_after_wait` while follow-up scan #2 is running
+        // must see StillRunning and MUST NOT enqueue an unnecessary 3rd scan!
+        assert!(matches!(
+            coord.recover_after_wait(target_seq, true),
+            super::WaitRecovery::StillRunning
+        ));
+
+        // Committing follow-up scan #2 releases the waiter with scan #2's snapshot (and NO 3rd scan!).
+        let follow_up_2 = guard.commit_and_check_followup(&snap2, |s| {
+            published.push(s.captured_at_unix_secs);
+        });
+        assert!(!follow_up_2);
+        assert_eq!(published, vec![1_797_768_001, 1_797_768_002]);
+
+        // Rechecking `recover_after_wait` after completion returns Completed without re-scanning.
+        assert!(matches!(
+            coord.recover_after_wait(target_seq, true),
+            super::WaitRecovery::Completed(s) if s.captured_at_unix_secs == 1_797_768_002
+        ));
+
+        let received = done_rx
+            .recv_timeout(Duration::from_secs(2))?
+            .ok_or("waiter timed out after follow-up commit")?;
+        assert_eq!(received.captured_at_unix_secs, 1_797_768_002);
+        waiter.join().map_err(|_| "waiter thread panicked")?;
         Ok(())
     }
 }
