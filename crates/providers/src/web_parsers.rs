@@ -852,6 +852,9 @@ pub fn parse_web_provider_payload(
         ProviderId::GrokUltra => parse_grok_payload(raw_json, now_secs, unsupported)?,
         ProviderId::GoogleUltra => parse_gemini_payload(raw_json, now_secs, unsupported)?,
         ProviderId::OpenCodeGo => parse_opencode_payload(raw_json, now_secs, unsupported)?,
+        ProviderId::GitHubCopilot => {
+            return Err("GitHub Copilot does not use web-session extraction".to_owned());
+        }
     };
 
     Ok(ParsedWebPayload::Telemetry(file))

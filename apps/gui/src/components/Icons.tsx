@@ -131,6 +131,23 @@ export function ProviderGlyph(props: { id: ProviderId | "all"; class?: string })
             <path d="M9 10l2.5 2L9 14m4.5 0h2" />
           </svg>
         );
+      case "git_hub_copilot":
+        return (
+          <svg
+            class={cls()}
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.9"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M5 10.5a7 7 0 0 1 14 0v1.5a4.5 4.5 0 0 1-4.5 4.5h-5A4.5 4.5 0 0 1 5 12v-1.5z" />
+            <path d="M3 11.5h2m14 0h2" />
+            <path d="M9.5 11.2v1.6m5-1.6v1.6" />
+          </svg>
+        );
     }
   };
   return <>{renderIcon()}</>;

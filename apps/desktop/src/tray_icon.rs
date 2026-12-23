@@ -765,6 +765,25 @@ mod tests {
         assert_eq!(pinned_grok.bottom, PillMeter::EMPTY);
         assert_eq!(pinned_grok.degraded_count, 0);
 
+        let copilot_active = single_window_provider(
+            ProviderId::GitHubCopilot,
+            "GitHub Copilot",
+            "Copilot",
+            WindowKind::Monthly,
+            30.0,
+            60.0,
+        );
+        let copilot_dash = build_dashboard(1_765_000_000, vec![copilot_active]);
+        let pinned_copilot = extract_tray_meter_state(&copilot_dash, TrayFocus::GitHubCopilot);
+        assert!(
+            pinned_copilot
+                .top
+                .remaining
+                .is_some_and(|v| (v - 0.70).abs() < 0.02)
+        );
+        assert_eq!(pinned_copilot.top.severity, PillSeverity::Normal);
+        assert_eq!(pinned_copilot.bottom, PillMeter::EMPTY);
+
         // Overall aggregates tightest short and tightest long window across all active providers.
         let overall = extract_tray_meter_state(&cross_provider, TrayFocus::Overall);
         assert!(

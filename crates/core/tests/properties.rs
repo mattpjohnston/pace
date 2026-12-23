@@ -116,18 +116,21 @@ fn domain_accessors_and_virtual_clock_match_canonical_names()
     assert_eq!(ProviderId::ClaudePro.display_name(), "Claude Pro");
     assert_eq!(ProviderId::OpenCodeGo.display_name(), "OpenCode Go");
     assert_eq!(ProviderId::GrokUltra.display_name(), "Grok Ultra");
+    assert_eq!(ProviderId::GitHubCopilot.display_name(), "GitHub Copilot");
 
     assert_eq!(ProviderId::GoogleUltra.short_code(), "Gemini");
     assert_eq!(ProviderId::ChatGptPlus.short_code(), "Codex");
     assert_eq!(ProviderId::ClaudePro.short_code(), "Claude");
     assert_eq!(ProviderId::OpenCodeGo.short_code(), "OpenCode");
     assert_eq!(ProviderId::GrokUltra.short_code(), "Grok");
+    assert_eq!(ProviderId::GitHubCopilot.short_code(), "Copilot");
 
     assert_eq!(ProviderId::GoogleUltra.cli_slug(), "google-ultra");
     assert_eq!(ProviderId::ChatGptPlus.cli_slug(), "chatgpt-plus");
     assert_eq!(ProviderId::ClaudePro.cli_slug(), "claude-pro");
     assert_eq!(ProviderId::OpenCodeGo.cli_slug(), "opencode-go");
     assert_eq!(ProviderId::GrokUltra.cli_slug(), "grok-ultra");
+    assert_eq!(ProviderId::GitHubCopilot.cli_slug(), "github-copilot");
 
     assert_eq!(WindowKind::Rolling5h.short_label(), "5h");
     assert_eq!(WindowKind::Weekly7d.short_label(), "7d");
@@ -237,16 +240,16 @@ fn deterministic_simulation_is_reproducible_and_handles_zero_ticks()
         ticks: 0,
         step_secs: 300,
     })?;
-    assert_eq!(zero_tick.final_snapshot.total_providers, 5);
+    assert_eq!(zero_tick.final_snapshot.total_providers, 6);
 
     let golden = run_simulation(SimConfig {
         seed: 42,
         ticks: 120,
         step_secs: 300,
     })?;
-    assert_eq!(golden.resets_observed, 10);
-    assert_eq!(golden.burning_hot_events, 502);
-    assert_eq!(golden.exhausted_events, 628);
+    assert_eq!(golden.resets_observed, 12);
+    assert_eq!(golden.burning_hot_events, 566);
+    assert_eq!(golden.exhausted_events, 791);
 
     for seed in [1_u64, 7, 42, 1337, 99_999] {
         let cfg = SimConfig {
@@ -261,7 +264,7 @@ fn deterministic_simulation_is_reproducible_and_handles_zero_ticks()
         assert!(report.resets_observed > 0);
         assert!(report.burning_hot_events > 0);
         assert!(report.exhausted_events > 0);
-        assert_eq!(report.final_snapshot.total_providers, 5);
+        assert_eq!(report.final_snapshot.total_providers, 6);
     }
     Ok(())
 }

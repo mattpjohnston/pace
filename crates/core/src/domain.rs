@@ -297,16 +297,19 @@ pub enum ProviderId {
     OpenCodeGo,
     /// xAI Grok Ultra / Grok Build weekly pool.
     GrokUltra,
+    /// GitHub Copilot monthly premium requests and local CLI/app telemetry.
+    GitHubCopilot,
 }
 
 impl ProviderId {
     /// Canonical ordered list of all Tier-1 providers.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::ClaudePro,
         Self::GoogleUltra,
         Self::ChatGptPlus,
         Self::OpenCodeGo,
         Self::GrokUltra,
+        Self::GitHubCopilot,
     ];
 
     /// Human-readable provider name.
@@ -318,6 +321,7 @@ impl ProviderId {
             Self::ClaudePro => "Claude Pro",
             Self::OpenCodeGo => "OpenCode Go",
             Self::GrokUltra => "Grok Ultra",
+            Self::GitHubCopilot => "GitHub Copilot",
         }
     }
 
@@ -330,6 +334,7 @@ impl ProviderId {
             Self::ClaudePro => "Claude",
             Self::OpenCodeGo => "OpenCode",
             Self::GrokUltra => "Grok",
+            Self::GitHubCopilot => "Copilot",
         }
     }
 
@@ -342,6 +347,7 @@ impl ProviderId {
             Self::ClaudePro => "claude-pro",
             Self::OpenCodeGo => "opencode-go",
             Self::GrokUltra => "grok-ultra",
+            Self::GitHubCopilot => "github-copilot",
         }
     }
 }
@@ -760,7 +766,7 @@ pub struct DashboardSnapshot {
     pub active_count: u8,
     /// Count of providers currently in `ProviderState::Degraded`.
     pub degraded_count: u8,
-    /// Total Tier-1 providers evaluated (`5`).
+    /// Total Tier-1 providers evaluated (`6`).
     pub total_providers: u8,
     /// Single highest-pressure window for Layer 0 ambient glanceability.
     pub bottleneck: Option<BottleneckSummary>,

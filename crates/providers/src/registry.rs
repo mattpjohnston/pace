@@ -1,6 +1,6 @@
 use crate::cache::{CacheLoad, join_path, load_usage_cache, make_degraded, make_unconfigured};
 use crate::fs_adapter::{NullCommandRunner, RealCommandRunner, RealFileSystem, SystemClock};
-use crate::{chatgpt_plus, claude_pro, google_ultra, grok_ultra, opencode_go};
+use crate::{chatgpt_plus, claude_pro, github_copilot, google_ultra, grok_ultra, opencode_go};
 use pace_core::{
     Clock, CommandRunner, DashboardSnapshot, FileSystem, ObservedWarning, ProviderId,
     ProviderSnapshot, ProviderState, QuotaWindow, Ratio, SourceHealth, VirtualClock,
@@ -60,15 +60,49 @@ fn panicked_provider_result(
     (merged, clock.now_unix_secs())
 }
 
+fn probe_non_claude_provider(
+    id: ProviderId,
+    fs: &dyn FileSystem,
+    cmd: &dyn CommandRunner,
+    clock: &dyn Clock,
+    cache: &CacheLoad,
+    persist_cache_root: Option<&Path>,
+    force_live: bool,
+) -> (ProviderSnapshot, u64) {
+    run_provider_probe(fs, clock, || match id {
+        ProviderId::GoogleUltra => google_ultra::probe_with_cache(fs, cmd, clock, cache),
+        ProviderId::ChatGptPlus => chatgpt_plus::probe_with_cache(fs, cmd, clock, cache),
+        ProviderId::OpenCodeGo => opencode_go::probe_with_cache(fs, cmd, clock, cache),
+        ProviderId::GrokUltra => grok_ultra::probe_with_cache(fs, cmd, clock, cache),
+        ProviderId::GitHubCopilot => github_copilot::probe_with_cache_and_options(
+            fs,
+            cmd,
+            clock,
+            cache,
+            persist_cache_root,
+            force_live,
+        ),
+        ProviderId::ClaudePro => claude_pro::probe_with_cache(fs, cmd, clock, cache),
+    })
+}
+
 fn probe_all_internal(
     fs: &dyn FileSystem,
     cmd: &dyn CommandRunner,
     clock: &dyn Clock,
     persist_cache_root: Option<&Path>,
     allow_macos_keychain: bool,
+    force_live: bool,
 ) -> (DashboardSnapshot, claude_pro::ClaudeSnapshotAuth) {
     let cache = load_usage_cache(fs);
     let cache_ref: &CacheLoad = &cache;
+    let non_claude = [
+        ProviderId::GoogleUltra,
+        ProviderId::ChatGptPlus,
+        ProviderId::OpenCodeGo,
+        ProviderId::GrokUltra,
+        ProviderId::GitHubCopilot,
+    ];
 
     let (snapshots, mut claude_auth) = thread::scope(|s| {
         let h_claude = s.spawn(move || {
@@ -89,40 +123,27 @@ fn probe_all_internal(
             }
             ((merged, clock.now_unix_secs()), auth)
         });
-        let h_google = (
-            ProviderId::GoogleUltra,
-            s.spawn(move || {
-                run_provider_probe(fs, clock, || {
-                    google_ultra::probe_with_cache(fs, cmd, clock, cache_ref)
-                })
-            }),
-        );
-        let h_codex = (
-            ProviderId::ChatGptPlus,
-            s.spawn(move || {
-                run_provider_probe(fs, clock, || {
-                    chatgpt_plus::probe_with_cache(fs, cmd, clock, cache_ref)
-                })
-            }),
-        );
-        let h_opencode = (
-            ProviderId::OpenCodeGo,
-            s.spawn(move || {
-                run_provider_probe(fs, clock, || {
-                    opencode_go::probe_with_cache(fs, cmd, clock, cache_ref)
-                })
-            }),
-        );
-        let h_grok = (
-            ProviderId::GrokUltra,
-            s.spawn(move || {
-                run_provider_probe(fs, clock, || {
-                    grok_ultra::probe_with_cache(fs, cmd, clock, cache_ref)
-                })
-            }),
-        );
+        let handles: Vec<_> = non_claude
+            .into_iter()
+            .map(|id| {
+                (
+                    id,
+                    s.spawn(move || {
+                        probe_non_claude_provider(
+                            id,
+                            fs,
+                            cmd,
+                            clock,
+                            cache_ref,
+                            persist_cache_root,
+                            force_live,
+                        )
+                    }),
+                )
+            })
+            .collect();
 
-        let mut results = Vec::with_capacity(5);
+        let mut results = Vec::with_capacity(ProviderId::ALL.len());
         let claude_auth = if let Ok((res, auth)) = h_claude.join() {
             results.push(res);
             auth
@@ -130,7 +151,7 @@ fn probe_all_internal(
             results.push(panicked_provider_result(fs, clock, ProviderId::ClaudePro));
             claude_pro::ClaudeSnapshotAuth::NonOauth
         };
-        for (id, handle) in [h_google, h_codex, h_opencode, h_grok] {
+        for (id, handle) in handles {
             results.push(
                 handle
                     .join()
@@ -163,14 +184,14 @@ fn probe_all_internal(
     (build_dashboard(dashboard_now, normalized), claude_auth)
 }
 
-/// Probes all 5 Tier-1 providers in parallel using the injected boundaries and a single cache load.
+/// Probes all 6 Tier-1 providers in parallel using the injected boundaries and a single cache load.
 #[must_use]
 pub fn probe_all(
     fs: &dyn FileSystem,
     cmd: &dyn CommandRunner,
     clock: &dyn Clock,
 ) -> DashboardSnapshot {
-    probe_all_internal(fs, cmd, clock, None, false).0
+    probe_all_internal(fs, cmd, clock, None, false, false).0
 }
 
 /// Probes the real host user environment (`$HOME` / XDG + real CLI subprocess probes).
@@ -186,6 +207,7 @@ pub fn probe_local_system() -> DashboardSnapshot {
         &clock,
         persist_cache.as_deref(),
         cfg!(target_os = "macos"),
+        true,
     )
     .0
 }
@@ -265,16 +287,20 @@ fn probe_presence_with_fs(fs: &dyn FileSystem, clock: &dyn Clock) -> DashboardSn
     let home = fs.home_dir();
     let mut providers = Vec::with_capacity(ProviderId::ALL.len());
     for id in ProviderId::ALL {
-        let rel: &[&str] = match id {
-            ProviderId::ClaudePro => &[".claude"],
-            ProviderId::GoogleUltra => &[".gemini"],
-            ProviderId::ChatGptPlus => &[".codex"],
-            ProviderId::OpenCodeGo => &[".config", "opencode"],
-            ProviderId::GrokUltra => &[".grok"],
+        let detected_path = if id == ProviderId::GitHubCopilot {
+            github_copilot::detect_local_copilot_path(fs)
+        } else {
+            let rel: &[&str] = match id {
+                ProviderId::ClaudePro => &[".claude"],
+                ProviderId::GoogleUltra => &[".gemini"],
+                ProviderId::ChatGptPlus => &[".codex"],
+                ProviderId::OpenCodeGo => &[".config", "opencode"],
+                ProviderId::GrokUltra => &[".grok"],
+                ProviderId::GitHubCopilot => &[".copilot"],
+            };
+            home.map(|h| join_path(h, rel))
+                .filter(|path| fs.is_dir(path))
         };
-        let detected_path = home
-            .map(|h| join_path(h, rel))
-            .filter(|path| fs.is_dir(path));
         let (source_health, hint) = if detected_path.is_some() {
             (SourceHealth::DetectedNoApi, "Checking local telemetry…")
         } else {
@@ -849,40 +875,62 @@ fn persist_cached_snapshot_file(
     }
 }
 
+#[derive(Clone, Copy)]
+struct ProbeCacheOpts<'a> {
+    ttl_secs: u64,
+    persist_cache_root: Option<&'a Path>,
+    allow_macos_keychain: bool,
+    force_live: bool,
+}
+
 fn probe_system_cached_with(
     fs: &dyn FileSystem,
     cmd: &dyn CommandRunner,
     clock: &dyn Clock,
-    ttl_secs: u64,
-    persist_cache_root: Option<&Path>,
-    allow_macos_keychain: bool,
+    opts: ProbeCacheOpts<'_>,
 ) -> DashboardSnapshot {
     let now = clock.now_unix_secs();
     let cache_path = fs
         .cache_dir()
         .map(|dir| join_path(&dir, &["pace", "last-snapshot.json"]));
-    let previous =
-        load_cached_snapshot_at(fs, cmd, clock, RECENT_LIVE_GRACE_SECS, allow_macos_keychain);
+    let previous = load_cached_snapshot_at(
+        fs,
+        cmd,
+        clock,
+        RECENT_LIVE_GRACE_SECS,
+        opts.allow_macos_keychain,
+    );
 
-    if ttl_secs > 0
+    if !opts.force_live
+        && opts.ttl_secs > 0
         && let Some((_, ref prev_snap, _)) = previous
-        && (now.saturating_sub(prev_snap.captured_at_unix_secs)) <= ttl_secs
+        && (now.saturating_sub(prev_snap.captured_at_unix_secs)) <= opts.ttl_secs
     {
         tracing::debug!(
             age_secs = now - prev_snap.captured_at_unix_secs,
             "returning cached snapshot"
         );
         let advanced = advance_cached_snapshot(prev_snap.clone(), now);
-        if let Some(root) = persist_cache_root {
+        if let Some(root) = opts.persist_cache_root {
             record_observation_in_cache(root, &advanced);
         }
         return advanced;
     }
 
-    tracing::debug!(ttl_secs, "probing live local providers");
+    tracing::debug!(
+        ttl_secs = opts.ttl_secs,
+        force_live = opts.force_live,
+        "probing live local providers"
+    );
     let pre_web_fp = crate::web_telemetry::web_telemetry_state_fingerprint(fs);
-    let (raw_snapshot, fresh_claude_auth) =
-        probe_all_internal(fs, cmd, clock, persist_cache_root, allow_macos_keychain);
+    let (raw_snapshot, fresh_claude_auth) = probe_all_internal(
+        fs,
+        cmd,
+        clock,
+        opts.persist_cache_root,
+        opts.allow_macos_keychain,
+        opts.force_live,
+    );
     let post_web_fp = crate::web_telemetry::web_telemetry_state_fingerprint(fs);
     let raw_claude_active = raw_snapshot
         .providers
@@ -910,7 +958,7 @@ fn probe_system_cached_with(
             let _ = std::fs::remove_file(path);
         }
     }
-    if let Some(root) = persist_cache_root {
+    if let Some(root) = opts.persist_cache_root {
         record_observation_in_cache(root, &snapshot);
     }
     snapshot
@@ -927,9 +975,33 @@ pub fn probe_local_system_cached(ttl_secs: u64) -> DashboardSnapshot {
         &fs,
         &cmd,
         &clock,
-        ttl_secs,
-        persist_cache.as_deref(),
-        cfg!(target_os = "macos"),
+        ProbeCacheOpts {
+            ttl_secs,
+            persist_cache_root: persist_cache.as_deref(),
+            allow_macos_keychain: cfg!(target_os = "macos"),
+            force_live: false,
+        },
+    )
+}
+
+/// Forces a live probe bypassing both `last-snapshot.json` and per-provider fresh caches
+/// (such as GitHub Copilot's 5-minute cache), then updates the local snapshot cache atomically.
+#[must_use]
+pub fn probe_local_system_fresh() -> DashboardSnapshot {
+    let fs = RealFileSystem::from_env();
+    let cmd = RealCommandRunner;
+    let clock = SystemClock;
+    let persist_cache = fs.cache_dir().map(std::path::PathBuf::from);
+    probe_system_cached_with(
+        &fs,
+        &cmd,
+        &clock,
+        ProbeCacheOpts {
+            ttl_secs: 0,
+            persist_cache_root: persist_cache.as_deref(),
+            allow_macos_keychain: cfg!(target_os = "macos"),
+            force_live: true,
+        },
     )
 }
 
@@ -1141,7 +1213,7 @@ mod tests {
         let fs = RealFileSystem::with_home(tmp.path().to_string_lossy().as_ref());
         let clock = VirtualClock::new(1_765_000_000);
         let snap = probe_presence_with_fs(&fs, &clock);
-        assert_eq!(snap.total_providers, 5);
+        assert_eq!(snap.total_providers, 6);
         assert_eq!(snap.active_count, 0);
         let codex = snap
             .providers
@@ -1547,9 +1619,12 @@ mod tests {
             &fs,
             &cmd_a,
             &VirtualClock::new(now),
-            30,
-            Some(&cache_root),
-            false,
+            super::ProbeCacheOpts {
+                ttl_secs: 30,
+                persist_cache_root: Some(&cache_root),
+                allow_macos_keychain: false,
+                force_live: false,
+            },
         );
         assert_eq!(cmd_a.curl_calls.load(Ordering::Acquire), 1);
         assert_eq!(snap_a.active_count, 1);
@@ -1559,9 +1634,12 @@ mod tests {
             &fs,
             &cmd_a,
             &VirtualClock::new(now + 10),
-            30,
-            Some(&cache_root),
-            false,
+            super::ProbeCacheOpts {
+                ttl_secs: 30,
+                persist_cache_root: Some(&cache_root),
+                allow_macos_keychain: false,
+                force_live: false,
+            },
         );
         assert_eq!(cmd_a.curl_calls.load(Ordering::Acquire), 1);
         assert_eq!(cached_a.active_count, 1);
@@ -1582,9 +1660,12 @@ mod tests {
             &fs,
             &cmd_b,
             &VirtualClock::new(now + 12),
-            30,
-            Some(&cache_root),
-            false,
+            super::ProbeCacheOpts {
+                ttl_secs: 30,
+                persist_cache_root: Some(&cache_root),
+                allow_macos_keychain: false,
+                force_live: false,
+            },
         );
         assert_eq!(cmd_b.curl_calls.load(Ordering::Acquire), 1);
         let claude_b = snap_b
@@ -2130,8 +2211,17 @@ mod tests {
         };
         let clock = VirtualClock::new(now);
 
-        let _first =
-            super::probe_system_cached_with(&fs, &cmd, &clock, 300, Some(&cache_root), false);
+        let _first = super::probe_system_cached_with(
+            &fs,
+            &cmd,
+            &clock,
+            super::ProbeCacheOpts {
+                ttl_secs: 300,
+                persist_cache_root: Some(&cache_root),
+                allow_macos_keychain: false,
+                force_live: false,
+            },
+        );
         // Because Claude's attention file changed while `grok` ran, stale cache must not be written.
         assert!(
             !cache_root.join("pace").join("last-snapshot.json").exists(),
@@ -2142,9 +2232,12 @@ mod tests {
             &fs,
             &NullCommandRunner,
             &clock,
-            300,
-            Some(&cache_root),
-            false,
+            super::ProbeCacheOpts {
+                ttl_secs: 300,
+                persist_cache_root: Some(&cache_root),
+                allow_macos_keychain: false,
+                force_live: false,
+            },
         );
         let claude = second
             .providers
@@ -2225,6 +2318,119 @@ mod tests {
             merged.providers[0].source_health,
             SourceHealth::SnapshotCache
         );
+        Ok(())
+    }
+
+    #[test]
+    fn forced_system_refresh_bypasses_copilot_five_minute_cache_for_account_switches()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::fs_adapter::RealFileSystem;
+        use pace_core::{CommandError, CommandOutput, CommandRunner, VirtualClock};
+
+        struct GhPayloadRunner {
+            stdout: String,
+        }
+
+        impl CommandRunner for GhPayloadRunner {
+            fn run(
+                &self,
+                program: &str,
+                args: &[&str],
+                _timeout_ms: u64,
+            ) -> Result<CommandOutput, CommandError> {
+                if program == "gh" && args == ["api", "copilot_internal/user"] {
+                    return Ok(CommandOutput {
+                        exit_code: 0,
+                        stdout: self.stdout.clone(),
+                        stderr: String::new(),
+                    });
+                }
+                Err(CommandError::NotFound(program.to_owned()))
+            }
+        }
+
+        let tmp = tempfile::TempDir::new()?;
+        let cache_root = tmp.path().join(".cache");
+        let fs = RealFileSystem::with_home(tmp.path().to_string_lossy().as_ref());
+        let now = 1_798_027_200_u64;
+
+        let runner_a = GhPayloadRunner {
+            stdout: r#"{"copilot_plan":"individual","access_type_sku":"free_educational_quota","quota_reset_date_utc":"2027-01-01T00:00:00.000Z","quota_snapshots":{"premium_interactions":{"unlimited":false,"has_quota":true,"percent_remaining":90.0,"entitlement":200,"remaining":180}}}"#.to_owned(),
+        };
+        let runner_b = GhPayloadRunner {
+            stdout: r#"{"copilot_plan":"enterprise","quota_reset_date_utc":"2027-01-01T00:00:00.000Z","quota_snapshots":{"premium_interactions":{"unlimited":false,"has_quota":true,"percent_remaining":40.0,"entitlement":500,"remaining":200}}}"#.to_owned(),
+        };
+
+        let snap_a = super::probe_system_cached_with(
+            &fs,
+            &runner_a,
+            &VirtualClock::new(now),
+            super::ProbeCacheOpts {
+                ttl_secs: 30,
+                persist_cache_root: Some(&cache_root),
+                allow_macos_keychain: false,
+                force_live: false,
+            },
+        );
+        let cp_a = snap_a
+            .providers
+            .iter()
+            .find(|p| p.id == ProviderId::GitHubCopilot)
+            .ok_or("missing GitHubCopilot")?;
+        let ProviderState::Active { plan_label, .. } = &cp_a.state else {
+            return Err("expected Active Copilot Student".into());
+        };
+        assert_eq!(plan_label.as_str(), "Copilot Student");
+
+        // Routine non-forced refresh within 5m keeps cached Student quota.
+        let routine = super::probe_system_cached_with(
+            &fs,
+            &runner_b,
+            &VirtualClock::new(now + 60),
+            super::ProbeCacheOpts {
+                ttl_secs: 0,
+                persist_cache_root: Some(&cache_root),
+                allow_macos_keychain: false,
+                force_live: false,
+            },
+        );
+        let cp_routine = routine
+            .providers
+            .iter()
+            .find(|p| p.id == ProviderId::GitHubCopilot)
+            .ok_or("missing GitHubCopilot")?;
+        let ProviderState::Active { plan_label, .. } = &cp_routine.state else {
+            return Err("expected cached Copilot Student".into());
+        };
+        assert_eq!(plan_label.as_str(), "Copilot Student");
+
+        // Forced live refresh (`--fresh`) bypasses both `last-snapshot.json` and Copilot's 5m cache.
+        let forced = super::probe_system_cached_with(
+            &fs,
+            &runner_b,
+            &VirtualClock::new(now + 65),
+            super::ProbeCacheOpts {
+                ttl_secs: 0,
+                persist_cache_root: Some(&cache_root),
+                allow_macos_keychain: false,
+                force_live: true,
+            },
+        );
+        let cp_forced = forced
+            .providers
+            .iter()
+            .find(|p| p.id == ProviderId::GitHubCopilot)
+            .ok_or("missing GitHubCopilot")?;
+        let ProviderState::Active {
+            plan_label,
+            windows,
+            ..
+        } = &cp_forced.state
+        else {
+            return Err("expected fresh Copilot Enterprise".into());
+        };
+        assert_eq!(plan_label.as_str(), "Copilot Enterprise");
+        assert_eq!(windows[0].used.percent_rounded(), 60);
         Ok(())
     }
 }

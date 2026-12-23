@@ -37,6 +37,8 @@ function providerShortName(id: ProviderId): string {
       return "OpenCode";
     case "grok_ultra":
       return "Grok";
+    case "git_hub_copilot":
+      return "Copilot";
   }
 }
 

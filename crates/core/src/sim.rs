@@ -244,7 +244,11 @@ fn verify_snapshot_invariants(
         return Err(SimViolation {
             seed,
             tick,
-            reason: format!("expected 5 providers, got {}", snapshot.providers.len()),
+            reason: format!(
+                "expected {} providers, got {}",
+                ProviderId::ALL.len(),
+                snapshot.providers.len()
+            ),
         });
     }
 
@@ -404,6 +408,7 @@ pub fn run_simulation(config: SimConfig) -> Result<SimReport, SimViolation> {
         SimProviderState::new(ProviderId::ChatGptPlus, 9_600),
         SimProviderState::new(ProviderId::OpenCodeGo, 14_400),
         SimProviderState::new(ProviderId::GrokUltra, 21_600),
+        SimProviderState::new(ProviderId::GitHubCopilot, 28_800),
     ];
 
     let mut resets_observed = 0_u64;

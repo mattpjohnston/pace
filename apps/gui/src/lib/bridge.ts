@@ -1029,7 +1029,8 @@ export type TrayFocus =
   | "google_ultra"
   | "chat_gpt_plus"
   | "open_code_go"
-  | "grok_ultra";
+  | "grok_ultra"
+  | "git_hub_copilot";
 export type ColorScheme = "auto" | "light" | "dark";
 export type SurfaceMaterial = "glass" | "classic";
 export type UiPalette = "slate" | "stone";

@@ -140,7 +140,7 @@ fn full_active_fixture_loads_live_claude_codex_gemini_opencode_and_grok()
     let dir = fixture_path("full_active");
     let snapshot = probe_fixture_dir(&dir, 1_765_000_000);
 
-    assert_eq!(snapshot.total_providers, 5);
+    assert_eq!(snapshot.total_providers, 6);
     assert_eq!(snapshot.active_count, 5);
     assert_eq!(snapshot.degraded_count, 0);
 
@@ -249,6 +249,26 @@ fn build_mock_cli_runner() -> MockCliRunner {
                 .to_owned(),
         },
     );
+    responses.insert(
+        "gh api copilot_internal/user".to_owned(),
+        CommandOutput {
+            exit_code: 0,
+            stderr: String::new(),
+            stdout: r#"{
+              "login": "demo-user",
+              "analytics_tracking_id": "trk-demo",
+              "copilot_plan": "individual",
+              "access_type_sku": "free_educational_quota",
+              "quota_reset_date_utc": "2026-01-01T00:00:00.000Z",
+              "quota_snapshots": {
+                "chat": {"unlimited": true, "has_quota": true, "percent_remaining": 100.0, "entitlement": 0},
+                "completions": {"unlimited": true, "has_quota": true, "percent_remaining": 100.0, "entitlement": 0},
+                "premium_interactions": {"unlimited": false, "has_quota": true, "percent_remaining": 82.0, "entitlement": 200, "remaining": 164, "overage_permitted": true, "overage_entitlement": 1000, "overage_count": 0, "credits_used": 0, "token_based_billing": true}
+              }
+            }"#
+            .to_owned(),
+        },
+    );
     MockCliRunner { responses }
 }
 
@@ -315,6 +335,28 @@ fn live_cli_adapters_parse_agy_opencode_stats_and_grok_json() -> Result<(), Box<
     };
     assert_eq!(windows[0].used.percent_rounded(), 35);
 
+    let copilot = snapshot
+        .providers
+        .iter()
+        .find(|p| p.id == ProviderId::GitHubCopilot)
+        .ok_or("missing GitHubCopilot")?;
+    assert_eq!(copilot.source_health, SourceHealth::LiveLocal);
+    assert!(copilot.account_label.is_none());
+    let ProviderState::Active {
+        plan_label,
+        windows,
+        ..
+    } = &copilot.state
+    else {
+        return Err("expected Active GitHubCopilot".into());
+    };
+    assert_eq!(plan_label.as_str(), "Copilot Student");
+    assert_eq!(windows.len(), 1);
+    assert_eq!(windows[0].used.percent_rounded(), 18);
+    let encoded = serde_json::to_string(&snapshot)?;
+    assert!(!encoded.contains("demo-user"));
+    assert!(!encoded.contains("trk-demo"));
+
     Ok(())
 }
 
@@ -376,7 +418,7 @@ fn corrupt_usage_cache_does_not_poison_live_providers() {
 #[test]
 fn empty_home_and_corrupt_home_behave_safely() {
     let empty = probe_fixture_dir(&fixture_path("empty_home"), 1_765_000_000);
-    assert_eq!(empty.total_providers, 5);
+    assert_eq!(empty.total_providers, 6);
     assert_eq!(empty.active_count, 0);
     assert_eq!(empty.degraded_count, 0);
     assert!(empty.bottleneck.is_none());
@@ -386,9 +428,9 @@ fn empty_home_and_corrupt_home_behave_safely() {
     }
 
     let corrupt = probe_fixture_dir(&fixture_path("corrupt_home"), 1_765_000_000);
-    assert_eq!(corrupt.total_providers, 5);
+    assert_eq!(corrupt.total_providers, 6);
     assert_eq!(corrupt.active_count, 0);
-    assert_eq!(corrupt.degraded_count, 5);
+    assert_eq!(corrupt.degraded_count, 6);
     for p in &corrupt.providers {
         assert_eq!(p.source_health, SourceHealth::ParseError);
         assert!(matches!(p.state, ProviderState::Degraded { .. }));

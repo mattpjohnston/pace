@@ -28,12 +28,18 @@ where
 pub fn run_tui_with_initial<F>(
     initial: DashboardSnapshot,
     auto_refresh: bool,
-    load_snapshot: F,
+    mut load_snapshot: F,
 ) -> io::Result<()>
 where
     F: FnMut() -> DashboardSnapshot + Send + 'static,
 {
-    run_tui_with_spend(initial, None, auto_refresh, load_snapshot, |_| None)
+    run_tui_with_spend(
+        initial,
+        None,
+        auto_refresh,
+        move |_| load_snapshot(),
+        |_| None,
+    )
 }
 
 /// Launches the interactive TUI with both quota and local spend telemetry refreshed asynchronously.
@@ -49,7 +55,7 @@ pub fn run_tui_with_spend<F, S>(
     load_spend: S,
 ) -> io::Result<()>
 where
-    F: FnMut() -> DashboardSnapshot + Send + 'static,
+    F: FnMut(bool) -> DashboardSnapshot + Send + 'static,
     S: FnMut(bool) -> Option<SpendSnapshot> + Send + 'static,
 {
     let mut terminal = ratatui::init();
@@ -88,7 +94,7 @@ impl RefreshTracker {
 }
 
 type TuiChannels = (
-    mpsc::Sender<u64>,
+    mpsc::Sender<(u64, bool)>,
     mpsc::Receiver<(u64, DashboardSnapshot)>,
     mpsc::Sender<(u64, bool)>,
     mpsc::Receiver<(u64, Option<SpendSnapshot>)>,
@@ -96,21 +102,23 @@ type TuiChannels = (
 
 fn spawn_tui_workers<F, S>(mut load_snapshot: F, mut load_spend: S) -> TuiChannels
 where
-    F: FnMut() -> DashboardSnapshot + Send + 'static,
+    F: FnMut(bool) -> DashboardSnapshot + Send + 'static,
     S: FnMut(bool) -> Option<SpendSnapshot> + Send + 'static,
 {
-    let (req_tx, req_rx) = mpsc::channel::<u64>();
+    let (req_tx, req_rx) = mpsc::channel::<(u64, bool)>();
     let (snap_tx, snap_rx) = mpsc::channel::<(u64, DashboardSnapshot)>();
     let (spend_req_tx, spend_req_rx) = mpsc::channel::<(u64, bool)>();
     let (spend_tx, spend_rx) = mpsc::channel::<(u64, Option<SpendSnapshot>)>();
 
     thread::spawn(move || {
-        while let Ok(mut latest_id) = req_rx.recv() {
-            // Drain coalesced refresh requests before probing, advancing to the newest request ID.
-            while let Ok(newer_id) = req_rx.try_recv() {
+        while let Ok((mut latest_id, mut force)) = req_rx.recv() {
+            // Drain coalesced refresh requests before probing, advancing to the newest request ID
+            // while preserving `force = true` from explicit user refresh.
+            while let Ok((newer_id, newer_force)) = req_rx.try_recv() {
                 latest_id = newer_id;
+                force |= newer_force;
             }
-            let next = load_snapshot();
+            let next = load_snapshot(force);
             if snap_tx.send((latest_id, next)).is_err() {
                 break;
             }
@@ -190,7 +198,7 @@ fn run_loop<F, S>(
     load_spend: S,
 ) -> io::Result<()>
 where
-    F: FnMut() -> DashboardSnapshot + Send + 'static,
+    F: FnMut(bool) -> DashboardSnapshot + Send + 'static,
     S: FnMut(bool) -> Option<SpendSnapshot> + Send + 'static,
 {
     let mut snapshot = initial;
@@ -203,7 +211,7 @@ where
     if auto_refresh {
         let req_id = tracker.begin_request();
         let spend_req_id = spend_tracker.begin_request();
-        let _ = req_tx.send(req_id);
+        let _ = req_tx.send((req_id, false));
         let _ = spend_req_tx.send((spend_req_id, false));
         state.refreshing = tracker.in_flight;
         state.spend_refreshing = spend_tracker.in_flight;
@@ -233,7 +241,7 @@ where
             let spend_req_id = spend_tracker.begin_request();
             state.refreshing = true;
             state.spend_refreshing = true;
-            let _ = req_tx.send(req_id);
+            let _ = req_tx.send((req_id, false));
             let _ = spend_req_tx.send((spend_req_id, false));
             last_refresh_req = Instant::now();
             dirty = true;
@@ -266,7 +274,7 @@ where
                             let spend_req_id = spend_tracker.begin_request();
                             state.refreshing = true;
                             state.spend_refreshing = true;
-                            let _ = req_tx.send(req_id);
+                            let _ = req_tx.send((req_id, true));
                             let _ = spend_req_tx.send((spend_req_id, true));
                             last_refresh_req = Instant::now();
                             dirty = true;
