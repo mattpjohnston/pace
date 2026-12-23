@@ -5015,38 +5015,20 @@ fn extract_otel_attr_map(
     out
 }
 
-fn extract_otel_span_event(
-    span: &serde_json::Map<String, serde_json::Value>,
-    fallback_ts: u64,
-) -> Option<CachedCopilotEvent> {
-    let attrs = extract_otel_attr_map(span.get("attributes"));
-    let first_str = |keys: &[&str]| -> Option<String> {
-        keys.iter()
-            .find_map(|k| attrs.get(*k).and_then(otel_value_to_str))
-    };
-    let is_parent_aggregate_op = |s: &str| {
-        let lower = s.trim().to_ascii_lowercase();
-        matches!(
-            lower.as_str(),
-            "invoke_agent" | "create_agent" | "execute_tool"
-        ) || lower.starts_with("invoke_agent ")
-            || lower.starts_with("invoke_agent.")
-            || lower.starts_with("create_agent ")
-            || lower.starts_with("create_agent.")
-            || lower.starts_with("execute_tool ")
-            || lower.starts_with("execute_tool.")
-    };
-    if first_str(&["gen_ai.operation.name"])
-        .as_deref()
-        .is_some_and(is_parent_aggregate_op)
-        || span
-            .get("name")
-            .and_then(otel_value_to_str)
-            .as_deref()
-            .is_some_and(is_parent_aggregate_op)
-    {
-        return None;
-    }
+fn is_parent_aggregate_otel_op(s: &str) -> bool {
+    let lower = s.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "invoke_agent" | "create_agent" | "execute_tool"
+    ) || lower.starts_with("invoke_agent ")
+        || lower.starts_with("invoke_agent.")
+        || lower.starts_with("create_agent ")
+        || lower.starts_with("create_agent.")
+        || lower.starts_with("execute_tool ")
+        || lower.starts_with("execute_tool.")
+}
+
+fn extract_otel_span_tokens(attrs: &BTreeMap<String, serde_json::Value>) -> TokenCounts {
     let first_u64 = |keys: &[&str]| -> u64 {
         keys.iter()
             .find_map(|k| attrs.get(*k).and_then(otel_value_to_u64))
@@ -5080,8 +5062,37 @@ fn extract_otel_span_event(
         "gen_ai.usage.output_tokens.reasoning",
         "reasoning_tokens",
     ]);
-    let tokens =
-        normalize_copilot_tokens(raw_input, raw_output, cache_read, cache_write, reasoning);
+    normalize_copilot_tokens(raw_input, raw_output, cache_read, cache_write, reasoning)
+}
+
+fn extract_otel_span_event(
+    span: &serde_json::Map<String, serde_json::Value>,
+    resource_attrs: &BTreeMap<String, serde_json::Value>,
+    fallback_ts: u64,
+) -> Option<CachedCopilotEvent> {
+    let attrs = extract_otel_attr_map(span.get("attributes"));
+    let first_str = |keys: &[&str]| -> Option<String> {
+        keys.iter()
+            .find_map(|k| attrs.get(*k).and_then(otel_value_to_str))
+    };
+    let first_str_with_resource = |keys: &[&str]| -> Option<String> {
+        first_str(keys).or_else(|| {
+            keys.iter()
+                .find_map(|k| resource_attrs.get(*k).and_then(otel_value_to_str))
+        })
+    };
+    if first_str(&["gen_ai.operation.name"])
+        .as_deref()
+        .is_some_and(is_parent_aggregate_otel_op)
+        || span
+            .get("name")
+            .and_then(otel_value_to_str)
+            .as_deref()
+            .is_some_and(is_parent_aggregate_otel_op)
+    {
+        return None;
+    }
+    let tokens = extract_otel_span_tokens(&attrs);
     if tokens.is_empty() {
         return None;
     }
@@ -5090,10 +5101,18 @@ fn extract_otel_span_event(
         first_str(&["gen_ai.response.model", "gen_ai.request.model", "model"]).as_deref(),
     )
     .unwrap_or_else(|| "unknown".to_owned());
-    let project = first_str(&["cwd", "copilot.cwd", "copilot.workspace", "workspace.path"])
-        .as_deref()
-        .and_then(path_basename);
-    let session_id = first_str(&["gen_ai.conversation.id", "copilot.session_id", "session.id"]);
+    let project =
+        first_str_with_resource(&["cwd", "copilot.cwd", "copilot.workspace", "workspace.path"])
+            .as_deref()
+            .and_then(path_basename);
+    let session_id = first_str_with_resource(&[
+        "gen_ai.conversation.id",
+        "gen_ai.session.id",
+        "copilot.session_id",
+        "copilot.sessionId",
+        "session.id",
+        "sessionId",
+    ]);
     let trace_id = span
         .get("traceId")
         .or_else(|| span.get("trace_id"))
@@ -5153,11 +5172,12 @@ fn insert_deduped_otel_event(
 
 fn push_otel_span_record(
     span: &serde_json::Map<String, serde_json::Value>,
+    resource_attrs: &BTreeMap<String, serde_json::Value>,
     fallback_ts: u64,
     keyed: &mut BTreeMap<String, CachedCopilotEvent>,
     anon: &mut Vec<CachedCopilotEvent>,
 ) {
-    if let Some(ev) = extract_otel_span_event(span, fallback_ts) {
+    if let Some(ev) = extract_otel_span_event(span, resource_attrs, fallback_ts) {
         insert_deduped_otel_event(ev, keyed, anon);
     }
 }
@@ -5170,6 +5190,7 @@ fn parse_copilot_otel_file(
     let fallback_ts = fs.mtime_unix_secs(file_path).unwrap_or(0);
     let mut keyed: BTreeMap<String, CachedCopilotEvent> = BTreeMap::new();
     let mut anon: Vec<CachedCopilotEvent> = Vec::new();
+    let empty_resource_attrs = BTreeMap::new();
 
     fs.visit_lines_matching(
         file_path,
@@ -5192,6 +5213,8 @@ fn parse_copilot_otel_file(
                 .and_then(serde_json::Value::as_array)
             {
                 for rs in res_spans {
+                    let resource_attrs =
+                        extract_otel_attr_map(rs.get("resource").and_then(|r| r.get("attributes")));
                     let Some(scope_spans) =
                         rs.get("scopeSpans").and_then(serde_json::Value::as_array)
                     else {
@@ -5204,13 +5227,25 @@ fn parse_copilot_otel_file(
                         };
                         for span in spans {
                             if let Some(span_obj) = span.as_object() {
-                                push_otel_span_record(span_obj, fallback_ts, &mut keyed, &mut anon);
+                                push_otel_span_record(
+                                    span_obj,
+                                    &resource_attrs,
+                                    fallback_ts,
+                                    &mut keyed,
+                                    &mut anon,
+                                );
                             }
                         }
                     }
                 }
             } else {
-                push_otel_span_record(obj, fallback_ts, &mut keyed, &mut anon);
+                push_otel_span_record(
+                    obj,
+                    &empty_resource_attrs,
+                    fallback_ts,
+                    &mut keyed,
+                    &mut anon,
+                );
             }
         },
     )?;
@@ -5275,10 +5310,65 @@ struct PendingShutdownResidual {
     tokens: TokenCounts,
 }
 
+const COPILOT_SESSIONLESS_OTEL_WINDOW_TOLERANCE_SECS: u64 = 120;
+
+fn recent_tokens_for_shutdown_residual(res: &PendingShutdownResidual, now_secs: u64) -> u64 {
+    let total = res.tokens.total();
+    if total == 0 || res.shutdown_ts_unix_secs > now_secs {
+        return 0;
+    }
+    let window_start = now_secs.saturating_sub(RECENT_RATE_WINDOW_SECS);
+    if res.shutdown_ts_unix_secs < window_start {
+        return 0;
+    }
+    // Without a known run start, skip rate contribution rather than spiking a long session into 5m.
+    let Some(raw_start) = res.run_start_unix_secs else {
+        return 0;
+    };
+    let start_ts = raw_start.min(res.shutdown_ts_unix_secs);
+    if start_ts >= window_start {
+        return total;
+    }
+    let run_dur = res.shutdown_ts_unix_secs.saturating_sub(start_ts);
+    let overlap = res.shutdown_ts_unix_secs.saturating_sub(window_start);
+    if run_dur == 0 {
+        return total;
+    }
+    if overlap == 0 {
+        return 0;
+    }
+    let num = u128::from(total)
+        .saturating_mul(u128::from(overlap))
+        .saturating_add(u128::from(run_dur / 2));
+    u64::try_from(num / u128::from(run_dur)).unwrap_or(u64::MAX)
+}
+
+fn copilot_project_compatible(otel_project: Option<&str>, session_project: &str) -> bool {
+    otel_project.is_none()
+        || session_project == UNATTRIBUTED_PROJECT
+        || otel_project == Some(session_project)
+}
+
+fn is_exact_copilot_project(otel_project: Option<&str>, session_project: &str) -> bool {
+    otel_project.is_some()
+        && session_project != UNATTRIBUTED_PROJECT
+        && otel_project == Some(session_project)
+}
+
+const fn timestamp_distance_to_range(ts: u64, min_ts: u64, max_ts: u64) -> u64 {
+    if ts < min_ts {
+        min_ts - ts
+    } else {
+        ts.saturating_sub(max_ts)
+    }
+}
+
 #[derive(Default)]
 struct CopilotSessionCoverage {
     /// Per-`(session_id, date, model)` token floor already counted from dated `assistant.usage` events.
     day_model_totals: BTreeMap<(String, String, String), TokenCounts>,
+    /// Earliest and latest `assistant.usage` timestamps per `(session_id, date, model)` for sessionless `OTel` matching.
+    day_model_time_bounds: BTreeMap<(String, String, String), (u64, u64)>,
     /// Unassigned `session.shutdown` residuals reconciled against `OTel` spans across `[run_start, shutdown_ts]`
     /// before attributing any remaining usage to the shutdown date.
     shutdown_residuals: Vec<PendingShutdownResidual>,
@@ -5329,11 +5419,16 @@ impl CopilotSessionCoverage {
                 None,
             );
             if let Some(sid) = ev.session_id.as_deref() {
-                let slot = self
-                    .day_model_totals
-                    .entry((sid.to_owned(), date, ev.model.clone()))
-                    .or_default();
+                let key = (sid.to_owned(), date, ev.model.clone());
+                let slot = self.day_model_totals.entry(key.clone()).or_default();
                 *slot = slot.saturating_add(ev.tokens);
+                self.day_model_time_bounds
+                    .entry(key)
+                    .and_modify(|(min_ts, max_ts)| {
+                        *min_ts = (*min_ts).min(ev.ts_unix_secs);
+                        *max_ts = (*max_ts).max(ev.ts_unix_secs);
+                    })
+                    .or_insert((ev.ts_unix_secs, ev.ts_unix_secs));
             }
         }
     }
@@ -5437,37 +5532,158 @@ fn scan_copilot_session_state(
     (bag.into_entries(ProviderId::GitHubCopilot), coverage)
 }
 
+struct SessionlessOtelCandidate {
+    key: (String, String, String),
+    exact_project: bool,
+    distance_secs: u64,
+    project: String,
+}
+
+fn reconcile_otel_against_session_usage(
+    coverage: &mut CopilotSessionCoverage,
+    ev: &CachedCopilotEvent,
+    date: &str,
+) -> (TokenCounts, Option<String>) {
+    if let Some(sid) = ev.session_id.as_deref() {
+        let tokens = coverage
+            .day_model_totals
+            .get_mut(&(sid.to_owned(), date.to_owned(), ev.model.clone()))
+            .map_or(ev.tokens, |budget| {
+                reconcile_copilot_overlap(ev.tokens, budget)
+            });
+        return (tokens, None);
+    }
+
+    let mut candidates: Vec<SessionlessOtelCandidate> = coverage
+        .day_model_totals
+        .iter()
+        .filter_map(|(key, budget)| {
+            if key.1 != date || key.2 != ev.model || budget.is_empty() {
+                return None;
+            }
+            let &(min_ts, max_ts) = coverage.day_model_time_bounds.get(key)?;
+            let within = min_ts.saturating_sub(COPILOT_SESSIONLESS_OTEL_WINDOW_TOLERANCE_SECS)
+                <= ev.ts_unix_secs
+                && ev.ts_unix_secs
+                    <= max_ts.saturating_add(COPILOT_SESSIONLESS_OTEL_WINDOW_TOLERANCE_SECS);
+            if !within {
+                return None;
+            }
+            let sess_proj = coverage
+                .session_projects
+                .get(&key.0)
+                .map_or(UNATTRIBUTED_PROJECT, String::as_str);
+            if !copilot_project_compatible(ev.project.as_deref(), sess_proj) {
+                return None;
+            }
+            Some(SessionlessOtelCandidate {
+                key: key.clone(),
+                exact_project: is_exact_copilot_project(ev.project.as_deref(), sess_proj),
+                distance_secs: timestamp_distance_to_range(ev.ts_unix_secs, min_ts, max_ts),
+                project: sess_proj.to_owned(),
+            })
+        })
+        .collect();
+    candidates.sort_by(|a, b| {
+        (!a.exact_project)
+            .cmp(&(!b.exact_project))
+            .then_with(|| a.distance_secs.cmp(&b.distance_secs))
+            .then_with(|| a.key.0.cmp(&b.key.0))
+    });
+
+    let mut remaining = ev.tokens;
+    let mut matched_projects: BTreeSet<String> = BTreeSet::new();
+    for candidate in candidates {
+        if remaining.is_empty() {
+            break;
+        }
+        if let Some(budget) = coverage.day_model_totals.get_mut(&candidate.key) {
+            let before = remaining;
+            remaining = reconcile_copilot_overlap(remaining, budget);
+            if remaining != before && candidate.project != UNATTRIBUTED_PROJECT {
+                matched_projects.insert(candidate.project);
+            }
+        }
+    }
+    let inherited_project = if ev.project.is_none() && matched_projects.len() == 1 {
+        matched_projects.into_iter().next()
+    } else {
+        None
+    };
+    (remaining, inherited_project)
+}
+
 fn deduct_otel_from_shutdown_residuals(
     dates: &DateMapper,
     residuals: &mut [PendingShutdownResidual],
     ev: &CachedCopilotEvent,
     ev_date: &str,
     mut otel_budget: TokenCounts,
-) {
-    let Some(sid) = ev.session_id.as_deref() else {
-        return;
-    };
-    for res in residuals {
+) -> Option<String> {
+    if let Some(sid) = ev.session_id.as_deref() {
+        for res in residuals {
+            if otel_budget.is_empty() {
+                break;
+            }
+            if res.tokens.is_empty()
+                || res.session_id.as_deref() != Some(sid)
+                || res.model != ev.model
+            {
+                continue;
+            }
+            let in_run_window = match res.run_start_unix_secs {
+                Some(start_ts) => {
+                    ev.ts_unix_secs >= start_ts && ev.ts_unix_secs <= res.shutdown_ts_unix_secs
+                }
+                None => {
+                    ev.ts_unix_secs <= res.shutdown_ts_unix_secs
+                        && dates.to_ymd(res.shutdown_ts_unix_secs) == ev_date
+                }
+            };
+            if in_run_window {
+                res.tokens = reconcile_copilot_overlap(res.tokens, &mut otel_budget);
+            }
+        }
+        return None;
+    }
+
+    let mut matching: Vec<(bool, usize)> = residuals
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, res)| {
+            if res.tokens.is_empty()
+                || res.model != ev.model
+                || !copilot_project_compatible(ev.project.as_deref(), &res.project)
+            {
+                return None;
+            }
+            let start_ts = res.run_start_unix_secs?;
+            if ev.ts_unix_secs < start_ts || ev.ts_unix_secs > res.shutdown_ts_unix_secs {
+                return None;
+            }
+            let exact = is_exact_copilot_project(ev.project.as_deref(), &res.project);
+            Some((exact, idx))
+        })
+        .collect();
+    matching.sort_by(|a, b| (!a.0).cmp(&(!b.0)).then_with(|| a.1.cmp(&b.1)));
+
+    let mut inherited_project = None;
+    for (_, idx) in matching {
         if otel_budget.is_empty() {
             break;
         }
-        if res.tokens.is_empty() || res.session_id.as_deref() != Some(sid) || res.model != ev.model
+        let res = &mut residuals[idx];
+        let before = res.tokens;
+        res.tokens = reconcile_copilot_overlap(res.tokens, &mut otel_budget);
+        if res.tokens != before
+            && inherited_project.is_none()
+            && ev.project.is_none()
+            && res.project != UNATTRIBUTED_PROJECT
         {
-            continue;
-        }
-        let in_run_window = match res.run_start_unix_secs {
-            Some(start_ts) => {
-                ev.ts_unix_secs >= start_ts && ev.ts_unix_secs <= res.shutdown_ts_unix_secs
-            }
-            None => {
-                ev.ts_unix_secs <= res.shutdown_ts_unix_secs
-                    && dates.to_ymd(res.shutdown_ts_unix_secs) == ev_date
-            }
-        };
-        if in_run_window {
-            res.tokens = reconcile_copilot_overlap(res.tokens, &mut otel_budget);
+            inherited_project = Some(res.project.clone());
         }
     }
+    inherited_project
 }
 
 fn collect_deduped_copilot_otel_events(
@@ -5527,9 +5743,12 @@ fn collect_deduped_copilot_otel_events(
 
     let mut all_events = anon;
     all_events.extend(keyed.into_values());
+    // Reconcile session-ID-tagged spans first so sessionless fallback matching only sees leftovers.
     all_events.sort_by(|a, b| {
-        a.ts_unix_secs
-            .cmp(&b.ts_unix_secs)
+        a.session_id
+            .is_none()
+            .cmp(&b.session_id.is_none())
+            .then_with(|| a.ts_unix_secs.cmp(&b.ts_unix_secs))
             .then_with(|| a.span_id.cmp(&b.span_id))
             .then_with(|| a.model.cmp(&b.model))
     });
@@ -5549,24 +5768,25 @@ fn scan_copilot_otel(
     let mut bag = RollupBag::default();
     for ev in all_events {
         let date = ctx.dates.to_ymd(ev.ts_unix_secs);
-        // Reconcile overlapping `assistant.usage` and OTel spans per `(session, day, model)` using
-        // inclusive input/output totals so mismatched cache/reasoning detail never double-counts.
-        let tokens = if let Some(sid) = ev.session_id.as_deref()
-            && let Some(budget) =
-                coverage
-                    .day_model_totals
-                    .get_mut(&(sid.to_owned(), date.clone(), ev.model.clone()))
-        {
-            reconcile_copilot_overlap(ev.tokens, budget)
-        } else {
-            ev.tokens
-        };
+        // Reconcile overlapping `assistant.usage` and OTel spans using inclusive input/output totals
+        // so mismatched cache/reasoning detail never double-counts.
+        let (tokens, usage_project) =
+            reconcile_otel_against_session_usage(&mut coverage, &ev, &date);
         if tokens.is_empty() {
             continue;
         }
         if is_in_recent_window(ev.ts_unix_secs, ctx.now_secs) {
             *recent_tokens = recent_tokens.saturating_add(tokens.total());
         }
+        // Deduct newly emitted OTel spans from matching run-level shutdown residuals across
+        // `[run_start, shutdown_ts]` so overnight shutdown summaries never double-count pre-midnight spans.
+        let residual_project = deduct_otel_from_shutdown_residuals(
+            ctx.dates,
+            &mut coverage.shutdown_residuals,
+            &ev,
+            &date,
+            tokens,
+        );
         let project = ev
             .project
             .as_deref()
@@ -5575,27 +5795,19 @@ fn scan_copilot_otel(
                     .as_deref()
                     .and_then(|sid| coverage.session_projects.get(sid).map(String::as_str))
             })
+            .or(residual_project.as_deref())
+            .or(usage_project.as_deref())
             .unwrap_or(UNATTRIBUTED_PROJECT)
             .to_owned();
-        bag.add(date.clone(), ev.model.clone(), project, tokens, 0, None);
-        // Deduct newly emitted OTel spans from matching run-level shutdown residuals across
-        // `[run_start, shutdown_ts]` so overnight shutdown summaries never double-count pre-midnight spans.
-        deduct_otel_from_shutdown_residuals(
-            ctx.dates,
-            &mut coverage.shutdown_residuals,
-            &ev,
-            &date,
-            tokens,
-        );
+        bag.add(date, ev.model, project, tokens, 0, None);
     }
 
     for res in coverage.shutdown_residuals {
         if res.tokens.is_empty() {
             continue;
         }
-        if is_in_recent_window(res.shutdown_ts_unix_secs, ctx.now_secs) {
-            *recent_tokens = recent_tokens.saturating_add(res.tokens.total());
-        }
+        *recent_tokens =
+            recent_tokens.saturating_add(recent_tokens_for_shutdown_residual(&res, ctx.now_secs));
         let date = ctx.dates.to_ymd(res.shutdown_ts_unix_secs);
         bag.add(date, res.model, res.project, res.tokens, 0, None);
     }
@@ -16607,6 +16819,239 @@ mod tests {
             false,
         );
         assert_eq!(idle.recent_tokens_per_min, None);
+        Ok(())
+    }
+
+    #[test]
+    fn copilot_shutdown_only_recent_rate_prorates_long_runs_and_skips_unknown_start()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // 2026-12-23T18:00:00Z
+        let now = 1_798_048_800_u64;
+        let tmp = TempDir::new()?;
+        let cache_dir = tmp.path().join(".cache");
+
+        // 60-minute shutdown-only session (17:00Z -> 18:00Z) with 60,000 total tokens.
+        let sess = tmp.path().join(".copilot/session-state/sess-long-shutdown");
+        fs::create_dir_all(&sess)?;
+        fs::write(
+            sess.join("events.jsonl"),
+            concat!(
+                r#"{"type":"session.start","timestamp":"2026-12-23T17:00:00Z","data":{"sessionId":"sess-long-shutdown","startTime":"2026-12-23T17:00:00Z","selectedModel":"gpt-5"}}"#,
+                "\n",
+                r#"{"type":"session.shutdown","timestamp":"2026-12-23T18:00:00Z","data":{"sessionStartTime":1798045200000,"modelMetrics":{"gpt-5":{"usage":{"inputTokens":48000,"outputTokens":12000}}}}}"#,
+                "\n"
+            ),
+        )?;
+
+        let fs_handle = RealFileSystem::with_home(tmp.path().to_string_lossy().into_owned());
+        let cold = probe_spend(
+            &fs_handle,
+            &NullCommandRunner,
+            &VirtualClock::new(now),
+            0,
+            7,
+            Some(&cache_dir),
+            false,
+        );
+        assert_eq!(cold.today.total_tokens, 60_000);
+        // 5m overlap / 60m duration = 5,000 tokens -> 1,000 tok/min (not 12,000).
+        assert_eq!(cold.recent_tokens_per_min, Some(1_000));
+
+        let warm = probe_spend(
+            &fs_handle,
+            &NullCommandRunner,
+            &VirtualClock::new(now),
+            0,
+            7,
+            Some(&cache_dir),
+            false,
+        );
+        assert_eq!(warm.recent_tokens_per_min, Some(1_000));
+
+        // 2m after shutdown: 3m overlap / 60m duration = 3,000 tokens -> 600 tok/min.
+        let later = probe_spend(
+            &fs_handle,
+            &NullCommandRunner,
+            &VirtualClock::new(now + 120),
+            0,
+            7,
+            Some(&cache_dir),
+            false,
+        );
+        assert_eq!(later.recent_tokens_per_min, Some(600));
+
+        // 5m after shutdown: 0m overlap -> idle.
+        let idle = probe_spend(
+            &fs_handle,
+            &NullCommandRunner,
+            &VirtualClock::new(now + 300),
+            0,
+            7,
+            Some(&cache_dir),
+            false,
+        );
+        assert_eq!(idle.recent_tokens_per_min, None);
+
+        // Shutdown-only session with unknown start time keeps daily totals but skips 5m rate.
+        let unknown_tmp = TempDir::new()?;
+        let unknown_sess = unknown_tmp
+            .path()
+            .join(".copilot/session-state/sess-no-start");
+        fs::create_dir_all(&unknown_sess)?;
+        fs::write(
+            unknown_sess.join("events.jsonl"),
+            concat!(
+                r#"{"type":"session.shutdown","timestamp":"2026-12-23T17:59:00Z","data":{"modelMetrics":{"gpt-5":{"usage":{"inputTokens":20000,"outputTokens":5000}}}}}"#,
+                "\n"
+            ),
+        )?;
+        let unknown_fs =
+            RealFileSystem::with_home(unknown_tmp.path().to_string_lossy().into_owned());
+        let unknown_snap = probe_spend(
+            &unknown_fs,
+            &NullCommandRunner,
+            &VirtualClock::new(now),
+            0,
+            7,
+            None,
+            true,
+        );
+        assert_eq!(unknown_snap.today.total_tokens, 25_000);
+        assert_eq!(unknown_snap.recent_tokens_per_min, None);
+        Ok(())
+    }
+
+    fn seed_sessionless_otel_fixture(root: &Path) -> Result<(), Box<dyn std::error::Error>> {
+        // Case A: session with assistant.usage at 17:05:00Z (10,000 gpt-5, cwd /src/pace).
+        let sess_usage = root.join(".copilot/session-state/sess-usage");
+        fs::create_dir_all(&sess_usage)?;
+        fs::write(sess_usage.join("workspace.yaml"), "cwd: /src/pace\n")?;
+        fs::write(
+            sess_usage.join("events.jsonl"),
+            concat!(
+                r#"{"type":"session.start","timestamp":"2026-12-23T17:00:00Z","data":{"sessionId":"sess-usage","startTime":"2026-12-23T17:00:00Z","selectedModel":"gpt-5"}}"#,
+                "\n",
+                r#"{"type":"assistant.usage","timestamp":"2026-12-23T17:05:00Z","data":{"model":"gpt-5","inputTokens":8000,"outputTokens":2000}}"#,
+                "\n"
+            ),
+        )?;
+
+        // Case B: overnight shutdown-only session [2026-12-22T23:50Z, 2026-12-23T00:10Z] (12,000 claude-sonnet-4-6, cwd /src/alpha).
+        let sess_shut = root.join(".copilot/session-state/sess-alpha-shut");
+        fs::create_dir_all(&sess_shut)?;
+        fs::write(sess_shut.join("workspace.yaml"), "cwd: /src/alpha\n")?;
+        fs::write(
+            sess_shut.join("events.jsonl"),
+            concat!(
+                r#"{"type":"session.start","timestamp":"2026-12-22T23:50:00Z","data":{"sessionId":"sess-alpha-shut","startTime":"2026-12-22T23:50:00Z","selectedModel":"claude-sonnet-4-6"}}"#,
+                "\n",
+                r#"{"type":"session.shutdown","timestamp":"2026-12-23T00:10:00Z","data":{"sessionStartTime":1797983400000,"modelMetrics":{"claude-sonnet-4-6":{"usage":{"inputTokens":9600,"outputTokens":2400}}}}}"#,
+                "\n"
+            ),
+        )?;
+
+        // Case C: session matched via OTLP resource.attributes (no span-level session ID or cwd).
+        let sess_res = root.join(".copilot/session-state/sess-resource");
+        fs::create_dir_all(&sess_res)?;
+        fs::write(
+            sess_res.join("events.jsonl"),
+            concat!(
+                r#"{"type":"session.start","timestamp":"2026-12-23T16:00:00Z","data":{"sessionId":"sess-resource","startTime":"2026-12-23T16:00:00Z","selectedModel":"gpt-6.2-sol"}}"#,
+                "\n",
+                r#"{"type":"assistant.usage","timestamp":"2026-12-23T16:05:00Z","data":{"model":"gpt-6.2-sol","inputTokens":4000,"outputTokens":1000}}"#,
+                "\n"
+            ),
+        )?;
+
+        let otel_dir = root.join(".copilot/otel");
+        fs::create_dir_all(&otel_dir)?;
+        fs::write(
+            otel_dir.join("traces.jsonl"),
+            concat!(
+                // Case A duplicate (sessionless, +5s from 17:05:00Z = 1798045505).
+                r#"{"spanId":"anon-dup-a","endTimeUnixNano":"1798045505000000000","attributes":{"gen_ai.response.model":"gpt-5","gen_ai.usage.input_tokens":8000,"gen_ai.usage.output_tokens":2000}}"#,
+                "\n",
+                // Case A unrelated project at +10s (must be preserved).
+                r#"{"spanId":"anon-other-proj","endTimeUnixNano":"1798045510000000000","attributes":{"cwd":"/src/other-app","gen_ai.response.model":"gpt-5","gen_ai.usage.input_tokens":2400,"gen_ai.usage.output_tokens":600}}"#,
+                "\n",
+                // Case A unrelated timestamp outside 120s window (17:30:00Z = 1798047000, must be preserved).
+                r#"{"spanId":"anon-outside","endTimeUnixNano":"1798047000000000000","attributes":{"gen_ai.response.model":"gpt-5","gen_ai.usage.input_tokens":1600,"gen_ai.usage.output_tokens":400}}"#,
+                "\n",
+                // Case B sessionless span inside overnight shutdown run (2026-12-22T23:55Z = 1797983700).
+                r#"{"spanId":"anon-overnight-b","endTimeUnixNano":"1797983700000000000","attributes":{"gen_ai.response.model":"claude-sonnet-4-6","gen_ai.usage.input_tokens":6400,"gen_ai.usage.output_tokens":1600}}"#,
+                "\n",
+                // Case C OTLP resourceSpans with session ID + cwd only in resource.attributes.
+                r#"{"resourceSpans":[{"resource":{"attributes":[{"key":"gen_ai.conversation.id","value":{"stringValue":"sess-resource"}},{"key":"cwd","value":{"stringValue":"/src/res-proj"}}]},"scopeSpans":[{"spans":[{"spanId":"res-dup-c","endTimeUnixNano":"1798041900000000000","attributes":[{"key":"gen_ai.response.model","value":{"stringValue":"gpt-6.2-sol"}},{"key":"gen_ai.usage.input_tokens","value":{"intValue":"4000"}},{"key":"gen_ai.usage.output_tokens","value":{"intValue":"1000"}}]},{"spanId":"res-extra-c","endTimeUnixNano":"1798041960000000000","attributes":[{"key":"gen_ai.response.model","value":{"stringValue":"gpt-6.2-sol"}},{"key":"gen_ai.usage.input_tokens","value":{"intValue":"800"}},{"key":"gen_ai.usage.output_tokens","value":{"intValue":"200"}}]}]}]}]}"#,
+                "\n"
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn copilot_sessionless_otel_reconciles_against_session_usage_shutdown_and_resource_attrs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // 2026-12-23T18:00:00Z
+        let now = 1_798_048_800_u64;
+        let clock = VirtualClock::new(now);
+        let tmp = TempDir::new()?;
+        let cache_dir = tmp.path().join(".cache");
+        seed_sessionless_otel_fixture(tmp.path())?;
+
+        let fs_handle = RealFileSystem::with_home(tmp.path().to_string_lossy().into_owned());
+        let cold = probe_spend(
+            &fs_handle,
+            &NullCommandRunner,
+            &clock,
+            0,
+            7,
+            Some(&cache_dir),
+            false,
+        );
+        let day_tokens = |snap: &pace_core::SpendSnapshot, ymd: &str| {
+            snap.daily
+                .iter()
+                .find(|d| d.date.as_str() == ymd)
+                .map_or(0, |d| d.total_tokens)
+        };
+        let proj_tokens = |snap: &pace_core::SpendSnapshot, name: &str| {
+            snap.by_project
+                .iter()
+                .find(|p| p.project.as_str() == name)
+                .map_or(0, |p| p.total_tokens)
+        };
+        let model_tokens = |snap: &pace_core::SpendSnapshot, name: &str| {
+            snap.by_model
+                .iter()
+                .find(|m| m.model.as_str() == name)
+                .map_or(0, |m| m.total_tokens)
+        };
+
+        // Case A: 10,000 + 3,000 + 2,000 = 15,000 (anon-dup-a reconciled to 0).
+        assert_eq!(model_tokens(&cold, "gpt-5"), 15_000);
+        // Case B: Dec 22 = 8,000 (inherited alpha), Dec 23 = 4,000 residual -> 12,000 total.
+        assert_eq!(model_tokens(&cold, "claude-sonnet-4-6"), 12_000);
+        assert_eq!(day_tokens(&cold, "2026-12-22"), 8_000);
+        assert_eq!(proj_tokens(&cold, "alpha"), 12_000);
+        // Case C: 5,000 + 1,000 extra = 6,000 (res-dup-c reconciled to 0, res-extra-c attributed to res-proj).
+        assert_eq!(model_tokens(&cold, "gpt-6.2-sol"), 6_000);
+        assert_eq!(proj_tokens(&cold, "res-proj"), 1_000);
+        assert_eq!(cold.period.total_tokens, 33_000);
+        assert_eq!(day_tokens(&cold, "2026-12-23"), 25_000);
+
+        // Warm ledger cache returns identical totals.
+        let warm = probe_spend(
+            &fs_handle,
+            &NullCommandRunner,
+            &clock,
+            0,
+            7,
+            Some(&cache_dir),
+            false,
+        );
+        assert_eq!(warm.period.total_tokens, 33_000);
+        assert_eq!(day_tokens(&warm, "2026-12-22"), 8_000);
+        assert_eq!(proj_tokens(&warm, "alpha"), 12_000);
         Ok(())
     }
 }

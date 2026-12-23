@@ -23,9 +23,21 @@ function makeAppearance(overrides: Partial<bridge.UiAppearance> = {}): bridge.Ui
   };
 }
 
+const INITIAL_CLIPBOARD_DESC = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+const INITIAL_INNER_HEIGHT_DESC = Object.getOwnPropertyDescriptor(window, "innerHeight");
+
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+  vi.useRealTimers();
+  if (INITIAL_CLIPBOARD_DESC) {
+    Object.defineProperty(navigator, "clipboard", INITIAL_CLIPBOARD_DESC);
+  } else {
+    Reflect.deleteProperty(navigator, "clipboard");
+  }
+  if (INITIAL_INNER_HEIGHT_DESC) {
+    Object.defineProperty(window, "innerHeight", INITIAL_INNER_HEIGHT_DESC);
+  }
   window.history.replaceState({}, "", "/");
   delete document.documentElement.dataset.window;
   delete document.documentElement.dataset.theme;
@@ -3341,6 +3353,9 @@ describe("App progressive disclosure & native settings", () => {
       expect(screen.getByText("Bucket 4/10 · 22% of peak")).toBeTruthy();
       expect(slider.getAttribute("aria-valuetext")).toBe("Bucket 4 of 10, 22% of peak");
     } finally {
+      cleanup();
+      // Drain jsdom RenderingScheduler's private timer before restoring real timers so future rAF runs.
+      vi.advanceTimersByTime(20);
       vi.useRealTimers();
     }
   });
@@ -4170,6 +4185,14 @@ describe("App progressive disclosure & native settings", () => {
   });
 
   test("popover Today usage strip is opt-in off by default, token-first when enabled, and links to Usage & Spend", async () => {
+    let pref = makeAppearance({ show_popover_spend: false });
+    vi.spyOn(bridge, "fetchUiAppearance").mockImplementation(async () => ({ ...pref }));
+    vi.spyOn(bridge, "updateUiPreferences").mockImplementation(async (patch) => {
+      pref = { ...pref, ...patch, revision: pref.revision + 1 };
+      return { ...pref };
+    });
+    vi.spyOn(bridge, "subscribeUiAppearance").mockResolvedValue(() => {});
+
     render(() => <App />);
 
     // Compact popover usage strip is opt-in and OFF by default.
@@ -4247,8 +4270,6 @@ describe("App progressive disclosure & native settings", () => {
       expect(strip.textContent).toContain("est. $14.20");
       expect(strip.textContent).toContain("30d 306M");
     });
-    // Restore default-off preview appearance state so subsequent tests remain order-independent.
-    await bridge.updateUiPreferences({ show_popover_spend: false });
   });
 
   test("Usage & Spend panel handles empty logs, unpriced models, and mixed priced+unpriced models honestly", async () => {
@@ -5357,23 +5378,6 @@ describe("App progressive disclosure & native settings", () => {
     );
     expect(noSpendOn.text).toBe("72% !");
 
-    const uaSpy = vi.spyOn(window.navigator, "userAgent", "get");
-    try {
-      const uaCases: Array<[string, bridge.EffectivePlatformTheme]> = [
-        ["Mozilla/5.0 (darwin) AppleWebKit/537.36 (KHTML, like Gecko) jsdom/25.0.0", "macos"],
-        ["Mozilla/5.0 (Macintosh; Intel Mac OS X 14_5) AppleWebKit/537.36", "macos"],
-        ["Mozilla/5.0 (win32) AppleWebKit/537.36 (KHTML, like Gecko) jsdom/25.0.0", "windows"],
-        ["Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36", "windows"],
-        ["Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36", "linux"],
-      ];
-      for (const [ua, expected] of uaCases) {
-        uaSpy.mockReturnValue(ua);
-        expect(bridge.detectBrowserPlatform()).toBe(expected);
-      }
-    } finally {
-      uaSpy.mockRestore();
-    }
-
     // Isolate Settings Menu Bar preview from the runner OS (macOS supports menu bar titles).
     let macPref = makeAppearance({
       host_platform: "macos",
@@ -5391,6 +5395,9 @@ describe("App progressive disclosure & native settings", () => {
         macPref = { ...macPref, ...patch, revision: macPref.revision + 1 };
         return { ...macPref };
       });
+    const fetchSpendSpy = vi
+      .spyOn(bridge, "fetchSpendSnapshot")
+      .mockResolvedValue(bridge.PREVIEW_SPEND_SNAPSHOT);
     vi.spyOn(bridge, "subscribeUiAppearance").mockResolvedValue(() => {});
 
     window.history.replaceState({}, "", "/?window=settings&tab=menubar");
@@ -5409,6 +5416,7 @@ describe("App progressive disclosure & native settings", () => {
 
     // Windows keeps menu bar preview icon-only and uses tooltip copy.
     cleanup();
+    fetchSpendSpy.mockClear();
     let winPref = makeAppearance({
       host_platform: "windows",
       effective_theme: "windows",
@@ -5434,11 +5442,31 @@ describe("App progressive disclosure & native settings", () => {
     fireEvent.click(winToggle);
     flush();
     await waitFor(() => {
+      expect(fetchSpendSpy).toHaveBeenCalled();
       expect(winToggle.getAttribute("aria-checked")).toBe("true");
       expect(updatePrefSpy).toHaveBeenCalledWith({ show_tray_tokens: true });
       expect(screen.getByText("(icon only)")).toBeTruthy();
     });
     expect(screen.queryByText("18.4M tok")).toBeNull();
+  });
+
+  test("detectBrowserPlatform classifies darwin, macOS, Windows, and Linux user agents cleanly", () => {
+    const uaSpy = vi.spyOn(window.navigator, "userAgent", "get");
+    try {
+      const uaCases: Array<[string, bridge.EffectivePlatformTheme]> = [
+        ["Mozilla/5.0 (darwin) AppleWebKit/537.36 (KHTML, like Gecko) jsdom/25.0.0", "macos"],
+        ["Mozilla/5.0 (Macintosh; Intel Mac OS X 14_5) AppleWebKit/537.36", "macos"],
+        ["Mozilla/5.0 (win32) AppleWebKit/537.36 (KHTML, like Gecko) jsdom/25.0.0", "windows"],
+        ["Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36", "windows"],
+        ["Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36", "linux"],
+      ];
+      for (const [ua, expected] of uaCases) {
+        uaSpy.mockReturnValue(ua);
+        expect(bridge.detectBrowserPlatform()).toBe(expected);
+      }
+    } finally {
+      uaSpy.mockRestore();
+    }
   });
 
   test("reopened dedicated Settings restores coordinator active 90d period, accepts live 90d pushes, and syncs explicit 30d switch", async () => {
