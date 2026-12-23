@@ -115,6 +115,7 @@ class RenderTapTests(unittest.TestCase):
         self.assertIn("on_intel do", formula)
         self.assertIn("depends_on arch: :x86_64", formula)
         self.assertNotIn("Hardware::CPU", formula)
+        self.assertNotIn('version "1.2.0"', formula)
         self.assertIn(f'sha256 "{"2" * 64}"', formula)
 
         cask = render_tap.render_cask_ruby("1.2.0", "v1.2.0", checksums)
@@ -124,8 +125,10 @@ class RenderTapTests(unittest.TestCase):
         )
         self.assertNotIn("releases/download/v1.2.0/pace_#{version}", cask)
         self.assertNotIn("conflicts_with formula:", cask)
+        self.assertIn("depends_on :macos", cask)
         self.assertIn('uninstall quit: "dev.mattpjohnston.pace"', cask)
-        self.assertIn('"~/.cache/pace"', cask)
+        self.assertIn('zap trash: "~/.cache/pace"', cask)
+        self.assertLess(cask.index("zap trash:"), cask.index("caveats <<~EOS"))
         self.assertNotIn("~/Library/Caches/pace", cask)
 
         missing = dict(checksums)

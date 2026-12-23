@@ -3,10 +3,12 @@ import type {
   DashboardSnapshot,
   ProviderId,
   ProviderSnapshot,
+  ProviderSpendSummary,
   QuotaWindow,
   RefreshAttempt,
   SetupStatus,
   SourceHealth,
+  SpendSnapshot,
   WebConnectorStatus,
 } from "../generated";
 import type { FocusWarningTarget, PopoverLayout, SettingsTab, UiAppearance } from "../lib/bridge";
@@ -14,6 +16,8 @@ import {
   formatDurationCompact,
   formatObservedAge,
   formatRefreshAttemptShort,
+  formatSpendEstimate,
+  formatTokensCompact,
   formatWindowLabel,
   isProviderStaleOrFailing,
   isStaleObservation,
@@ -28,6 +32,7 @@ import { ProviderGlyph } from "./Icons";
 
 export interface PopoverViewProps {
   snapshot: DashboardSnapshot;
+  spendSnapshot?: SpendSnapshot | null;
   uiAppearance: UiAppearance;
   refreshing?: boolean;
   nowUnix?: number;
@@ -222,6 +227,8 @@ function ProviderTraceDrawer(props: {
   samples: readonly number[];
   severity: BurnSeverity;
   attribution: string | null;
+  providerSpend: ProviderSpendSummary | null;
+  windowDays: number;
   detectedPath: string | null;
   sourceHealth: SourceHealth;
   lastAttempt: RefreshAttempt | null;
@@ -230,6 +237,7 @@ function ProviderTraceDrawer(props: {
   nowUnix: number;
   observationId: string | null;
   uiAppearance: UiAppearance;
+  onOpenSpend: () => void;
 }) {
   const [scrubIndex, setScrubIndex] = createSignal<number | null>(null);
   const [copyState, setCopyState] = createSignal<"idle" | "copied" | "failed">("idle");
@@ -260,6 +268,12 @@ function ProviderTraceDrawer(props: {
   );
 
   const readout = () => formatActivityReadout(props.samples, scrubIndex());
+  const hasSpend = () =>
+    props.providerSpend !== null &&
+    (props.providerSpend.today_tokens > 0 ||
+      props.providerSpend.today_cost_usd > 0 ||
+      props.providerSpend.period_tokens > 0 ||
+      props.providerSpend.period_cost_usd > 0);
   const observedReading = () => {
     const win = props.observedWindow;
     if (!win) {
@@ -391,9 +405,53 @@ function ProviderTraceDrawer(props: {
         }}
       </Show>
 
+      <Show when={hasSpend() ? props.providerSpend : null}>
+        {(spend) => {
+          const periodFmt = () =>
+            formatSpendEstimate(
+              spend().period_cost_usd,
+              spend().period_tokens,
+              spend().has_unpriced,
+            );
+          return (
+            <div
+              class={`text-[10.5px] ${showTrace() || observedReading() ? "mt-1.5" : ""}`}
+              style={{ color: "var(--muted)" }}
+            >
+              <div class="flex items-center justify-between gap-2">
+                <span class="min-w-0 truncate">Local usage (all accounts)</span>
+                <button
+                  type="button"
+                  onClick={() => props.onOpenSpend()}
+                  class="pace-foot-link shrink-0 cursor-pointer text-[10.5px]"
+                >
+                  Usage ›
+                </button>
+              </div>
+              <div class="pace-spend-num tabular-nums mt-0.5 truncate">
+                <strong class="font-medium" style={{ color: "var(--ink)" }}>
+                  Today {formatTokensCompact(spend().today_tokens)} tok
+                </strong>{" "}
+                · {props.windowDays}d {formatTokensCompact(spend().period_tokens)} ·{" "}
+                <span>
+                  {periodFmt().text}
+                  <Show when={periodFmt().hasPartialQualification}>
+                    <span class="sr-only"> (excludes unpriced models)</span>
+                  </Show>
+                </span>
+                {spend().has_partial_coverage ? " (partial)" : ""}
+                {spend().cache_hit_ratio !== null
+                  ? ` · ${ratioToPercentRounded(spend().cache_hit_ratio ?? 0)}% cache`
+                  : ""}
+              </div>
+            </div>
+          );
+        }}
+      </Show>
+
       <div
         class={`flex items-center justify-between gap-2 text-[10.5px] ${
-          showTrace() || observedReading() ? "mt-1.5" : ""
+          showTrace() || observedReading() || hasSpend() ? "mt-1.5" : ""
         }`}
         style={{ color: "var(--muted)" }}
       >
@@ -437,6 +495,25 @@ export function PopoverView(props: PopoverViewProps) {
   let lastHandledFocusNonce = 0;
 
   const connectedProviders = createMemo(() => props.snapshot.providers.filter(isConnectedProvider));
+  const spendByProvider = createMemo(() => {
+    const map = new Map<ProviderId, ProviderSpendSummary>();
+    for (const item of props.spendSnapshot?.by_provider ?? []) {
+      map.set(item.provider_id, item);
+    }
+    return map;
+  });
+  const showPopoverSpendStrip = createMemo(() => {
+    const spend = props.spendSnapshot;
+    return (
+      props.uiAppearance.show_popover_spend &&
+      spend !== null &&
+      spend !== undefined &&
+      (spend.today.total_tokens > 0 ||
+        spend.today.cost_usd > 0 ||
+        spend.period.total_tokens > 0 ||
+        spend.period.cost_usd > 0)
+    );
+  });
   const effectiveNow = () => props.nowUnix ?? props.snapshot.captured_at_unix_secs;
   const snapshotHealth = createMemo(() => summarizeSnapshotHealth(props.snapshot, effectiveNow()));
   const connectorForProvider = (id: ProviderId): WebConnectorStatus | undefined =>
@@ -649,8 +726,8 @@ export function PopoverView(props: PopoverViewProps) {
               aria-pressed={selectedFilter() === "all" ? "true" : "false"}
               onClick={() => setSelectedFilter("all")}
             >
-              <ProviderGlyph id="all" class="h-3 w-3 shrink-0" />
-              <span class="truncate">All</span>
+              <ProviderGlyph id="all" class="h-3.5 w-3.5 shrink-0" />
+              <span class="max-w-full truncate">All</span>
             </button>
             <For each={connectedProviders()}>
               {(provider) => {
@@ -670,7 +747,8 @@ export function PopoverView(props: PopoverViewProps) {
                       });
                     }}
                   >
-                    <span class="min-w-0 truncate">{provider.short_code}</span>
+                    <ProviderGlyph id={provider.id} class="h-3.5 w-3.5 shrink-0" />
+                    <span class="max-w-full truncate">{provider.short_code}</span>
                     <Show when={sev() !== "ok"}>
                       <i aria-hidden="true" class="pace-f-dot" data-severity={sev()} />
                     </Show>
@@ -1353,6 +1431,8 @@ export function PopoverView(props: PopoverViewProps) {
                               samples={active().sparkline}
                               severity={sev()}
                               attribution={attributionText()}
+                              providerSpend={spendByProvider().get(provider.id) ?? null}
+                              windowDays={props.spendSnapshot?.window_days ?? 30}
                               detectedPath={provider.detected_path}
                               sourceHealth={provider.source_health}
                               lastAttempt={provider.last_attempt ?? null}
@@ -1361,6 +1441,7 @@ export function PopoverView(props: PopoverViewProps) {
                               nowUnix={effectiveNow()}
                               observationId={drawerObservationId()}
                               uiAppearance={props.uiAppearance}
+                              onOpenSpend={() => props.onOpenSettings("spend")}
                             />
                           </Show>
                         </div>
@@ -1389,6 +1470,75 @@ export function PopoverView(props: PopoverViewProps) {
             {msg()}
           </p>
         )}
+      </Show>
+
+      <Show when={showPopoverSpendStrip() ? props.spendSnapshot : null}>
+        {(spend) => {
+          const hasToday = () => spend().today.total_tokens > 0 || spend().today.cost_usd > 0;
+          const todayHasUnpriced = () =>
+            spend().daily.find((d) => d.date === spend().today_date)?.has_unpriced ?? false;
+          const periodHasUnpriced = () =>
+            spend().daily.some((d) => d.has_unpriced) ||
+            spend().by_provider.some((p) => p.has_unpriced);
+          const todayFmt = () =>
+            formatSpendEstimate(
+              spend().today.cost_usd,
+              spend().today.total_tokens,
+              todayHasUnpriced(),
+            );
+          const periodFmt = () =>
+            formatSpendEstimate(
+              spend().period.cost_usd,
+              spend().period.total_tokens,
+              periodHasUnpriced(),
+            );
+          const partialSuffix = () => (spend().has_partial_coverage ? " (partial)" : "");
+          const partialSpoken = () =>
+            spend().has_partial_coverage ? ", incomplete provider coverage" : "";
+          return (
+            <button
+              type="button"
+              data-testid="popover-spend-strip"
+              onClick={() => props.onOpenSettings("spend")}
+              class="pace-popover-spend shrink-0 cursor-pointer"
+              aria-label={`Open Usage and Spend details: ${
+                hasToday()
+                  ? `Today ${formatTokensCompact(spend().today.total_tokens)} tokens, ${todayFmt().spoken}, ${spend().window_days} day ${formatTokensCompact(spend().period.total_tokens)} tokens, ${periodFmt().spoken}${partialSpoken()}`
+                  : `${spend().window_days} day ${formatTokensCompact(spend().period.total_tokens)} tokens, ${periodFmt().spoken}${partialSpoken()}`
+              }`}
+            >
+              <span class="pace-spend-num tabular-nums min-w-0 truncate">
+                <Show
+                  when={hasToday()}
+                  fallback={
+                    <>
+                      <strong class="font-medium" style={{ color: "var(--ink)" }}>
+                        {spend().window_days}d {formatTokensCompact(spend().period.total_tokens)}{" "}
+                        tok
+                      </strong>
+                      <span>
+                        {" "}
+                        · {periodFmt().text}
+                        {partialSuffix()}
+                      </span>
+                    </>
+                  }
+                >
+                  <strong class="font-medium" style={{ color: "var(--ink)" }}>
+                    Today {formatTokensCompact(spend().today.total_tokens)} tok
+                  </strong>
+                  <span> · {todayFmt().text}</span>
+                </Show>
+              </span>
+              <span class="pace-spend-num tabular-nums shrink-0 whitespace-nowrap">
+                <Show when={hasToday()} fallback={<span>Usage ›</span>}>
+                  {spend().window_days}d {formatTokensCompact(spend().period.total_tokens)}
+                  {partialSuffix()} ›
+                </Show>
+              </span>
+            </button>
+          );
+        }}
       </Show>
 
       <footer

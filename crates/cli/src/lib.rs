@@ -3,11 +3,22 @@ pub mod update_cmd;
 
 use clap::ValueEnum;
 use pace_core::{
-    DashboardSnapshot, ObservedWarning, PaceStatus, ProviderState, SourceHealth,
+    DashboardSnapshot, ObservedWarning, PaceStatus, ProviderState, SourceHealth, SpendSnapshot,
     provider_freshness_tag, snapshot_ref_now, summarize_snapshot_freshness,
 };
-use pace_tui::format_duration_opt;
+use pace_tui::{format_duration_opt, format_tokens_compact, format_usd_compact};
 use serde::Serialize;
+
+/// Supported breakdown dimensions for `pace spend`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SpendGroupBy {
+    /// Group by AI provider.
+    Provider,
+    /// Group by model identifier.
+    Model,
+    /// Group by local workspace/project basename.
+    Project,
+}
 
 /// Supported output formats for `pace status`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -692,6 +703,305 @@ pub fn render_doctor(snapshot: &DashboardSnapshot) -> String {
     lines.join("\n")
 }
 
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    reason = "small terminal proportion bar width (<= 32) scaled by clamped unit fraction"
+)]
+fn spend_bar(fraction: f64, width: usize) -> String {
+    let clamped = fraction.clamp(0.0, 1.0);
+    let filled = (clamped * width as f64).round().min(width as f64) as usize;
+    let filled = if clamped > 0.0 && filled == 0 {
+        1
+    } else {
+        filled
+    };
+    format!(
+        "{}{}",
+        "█".repeat(filled),
+        "░".repeat(width.saturating_sub(filled))
+    )
+}
+
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "proportional terminal scaling uses relative token counts"
+)]
+const fn tokens_f64(tokens: u64) -> f64 {
+    tokens as f64
+}
+
+fn format_est_usd_cli(cost_usd: f64, total_tokens: u64, has_unpriced: bool) -> String {
+    if !has_unpriced {
+        return format!("est. {}", format_usd_compact(cost_usd));
+    }
+    if cost_usd <= 0.0 && total_tokens > 0 {
+        return "unpriced".to_owned();
+    }
+    if cost_usd > 0.0 {
+        return format!("est. {}+", format_usd_compact(cost_usd));
+    }
+    format!("est. {}", format_usd_compact(0.0))
+}
+
+fn daily_spark_line(snapshot: &SpendSnapshot) -> String {
+    const BLOCKS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    let vals: Vec<f64> = snapshot
+        .daily
+        .iter()
+        .map(|d| tokens_f64(d.total_tokens))
+        .collect();
+    let max_val = vals.iter().copied().fold(0.0_f64, f64::max);
+    let bars: String = vals
+        .iter()
+        .map(|&v| {
+            if max_val <= 0.0 || v <= 0.0 {
+                '·'
+            } else {
+                #[allow(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "clamped normalized index in 0..=7 for 8-level Unicode block"
+                )]
+                let idx = ((v / max_val).clamp(0.0, 1.0) * 7.0).round() as usize;
+                BLOCKS[idx.min(7)]
+            }
+        })
+        .collect();
+    let first = snapshot.daily.first().map_or("", |d| d.date.as_str());
+    let last = snapshot.daily.last().map_or("", |d| d.date.as_str());
+    let peak = snapshot
+        .daily
+        .iter()
+        .max_by(|a, b| {
+            a.total_tokens
+                .cmp(&b.total_tokens)
+                .then_with(|| a.cost_usd.total_cmp(&b.cost_usd))
+        })
+        .filter(|d| d.total_tokens > 0 || d.cost_usd > 0.0)
+        .map_or_else(String::new, |d| {
+            let est = format_est_usd_cli(d.cost_usd, d.total_tokens, d.has_unpriced);
+            format!(
+                "  (peak {} tok / {est} on {})",
+                format_tokens_compact(d.total_tokens),
+                d.date
+            )
+        });
+    format!("  daily  {bars}   {first} .. {last}{peak}")
+}
+
+/// Escapes terminal control characters (`\n`, `\r`, `\x1b`, etc.) from session-derived labels
+/// before human-readable CLI output while keeping JSON snapshots untouched.
+fn sanitize_terminal_label(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_control() {
+            for esc in ch.escape_default() {
+                out.push(esc);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn push_spend_table(lines: &mut Vec<String>, snapshot: &SpendSnapshot, by: SpendGroupBy) {
+    match by {
+        SpendGroupBy::Provider => {
+            lines.push("By provider:".to_owned());
+            let max_v = snapshot
+                .by_provider
+                .iter()
+                .map(|p| tokens_f64(p.period_tokens))
+                .fold(0.0_f64, f64::max);
+            for p in &snapshot.by_provider {
+                let ratio = if max_v > 0.0 {
+                    tokens_f64(p.period_tokens) / max_v
+                } else {
+                    0.0
+                };
+                let est = format_est_usd_cli(p.period_cost_usd, p.period_tokens, p.has_unpriced);
+                let cache = p
+                    .cache_hit_ratio
+                    .map_or_else(String::new, |r| format!("  {}% cache", r.percent_rounded()));
+                let partial = if p.has_partial_coverage {
+                    "  [partial]"
+                } else {
+                    ""
+                };
+                lines.push(format!(
+                    "  {:<14} {}  {:>7} tok  {:>13}{cache}{partial}",
+                    p.display_name.as_str(),
+                    spend_bar(ratio, 18),
+                    format_tokens_compact(p.period_tokens),
+                    est,
+                ));
+            }
+        }
+        SpendGroupBy::Model => {
+            lines.push("By model:".to_owned());
+            let max_v = snapshot
+                .by_model
+                .iter()
+                .map(|m| tokens_f64(m.total_tokens))
+                .fold(0.0_f64, f64::max);
+            for m in &snapshot.by_model {
+                let ratio = if max_v > 0.0 {
+                    tokens_f64(m.total_tokens) / max_v
+                } else {
+                    0.0
+                };
+                let est =
+                    format_est_usd_cli(m.cost_usd, m.total_tokens, m.has_unpriced || !m.priced);
+                let marker = if !m.priced {
+                    "  [unpriced]"
+                } else if m.has_unpriced {
+                    "  [partial]"
+                } else {
+                    ""
+                };
+                let labeled = format!(
+                    "{} ({})",
+                    sanitize_terminal_label(m.model.as_str()),
+                    m.provider_id.short_code()
+                );
+                lines.push(format!(
+                    "  {:<32} {}  {:>7} tok  {:>13}{marker}",
+                    labeled,
+                    spend_bar(ratio, 14),
+                    format_tokens_compact(m.total_tokens),
+                    est,
+                ));
+            }
+        }
+        SpendGroupBy::Project => {
+            lines.push("By project:".to_owned());
+            let max_v = snapshot
+                .by_project
+                .iter()
+                .map(|p| tokens_f64(p.total_tokens))
+                .fold(0.0_f64, f64::max);
+            for p in &snapshot.by_project {
+                let ratio = if max_v > 0.0 {
+                    tokens_f64(p.total_tokens) / max_v
+                } else {
+                    0.0
+                };
+                let est = format_est_usd_cli(p.cost_usd, p.total_tokens, p.has_unpriced);
+                let project = sanitize_terminal_label(p.project.as_str());
+                lines.push(format!(
+                    "  {:<24} {}  {:>7} tok  {:>13}",
+                    project,
+                    spend_bar(ratio, 16),
+                    format_tokens_compact(p.total_tokens),
+                    est,
+                ));
+            }
+        }
+    }
+}
+
+/// Renders local-first daily token usage and API-equivalent spend (`pace spend`).
+///
+/// # Errors
+///
+/// Returns [`serde_json::Error`] if JSON serialization fails.
+pub fn render_spend(
+    snapshot: &SpendSnapshot,
+    by: SpendGroupBy,
+    json: bool,
+) -> Result<String, serde_json::Error> {
+    if json {
+        return serde_json::to_string_pretty(snapshot);
+    }
+
+    let partial_tag = if snapshot.has_partial_coverage {
+        " [partial coverage]"
+    } else {
+        ""
+    };
+    let mut lines = vec![format!(
+        "pace spend — last {}d (tokens + API-equivalent estimate){partial_tag}",
+        snapshot.window_days
+    )];
+
+    if snapshot.today.total_tokens == 0
+        && snapshot.today.cost_usd <= 0.0
+        && snapshot.last_7d.total_tokens == 0
+        && snapshot.last_7d.cost_usd <= 0.0
+        && snapshot.period.total_tokens == 0
+        && snapshot.period.cost_usd <= 0.0
+        && snapshot.by_provider.is_empty()
+    {
+        lines.push("  No local token usage logs found in this window.".to_owned());
+        lines.push(format!("  {}", snapshot.pricing_note));
+        return Ok(lines.join("\n"));
+    }
+
+    let today_has_unpriced = snapshot
+        .daily
+        .iter()
+        .find(|d| d.date == snapshot.today_date)
+        .is_some_and(|d| d.has_unpriced);
+    let period_has_unpriced = snapshot.daily.iter().any(|d| d.has_unpriced)
+        || snapshot.by_provider.iter().any(|p| p.has_unpriced);
+    let week_has_unpriced = snapshot.daily.iter().rev().take(7).any(|d| d.has_unpriced)
+        || (snapshot.window_days < 7 && snapshot.has_unpriced_models);
+    let mut kpis = vec![format!(
+        "Today  {} tok ({})",
+        format_tokens_compact(snapshot.today.total_tokens),
+        format_est_usd_cli(
+            snapshot.today.cost_usd,
+            snapshot.today.total_tokens,
+            today_has_unpriced,
+        ),
+    )];
+    if snapshot.window_days != 7 {
+        kpis.push(format!(
+            "7d  {} ({})",
+            format_tokens_compact(snapshot.last_7d.total_tokens),
+            format_est_usd_cli(
+                snapshot.last_7d.cost_usd,
+                snapshot.last_7d.total_tokens,
+                week_has_unpriced,
+            ),
+        ));
+    }
+    if snapshot.window_days != 1 {
+        kpis.push(format!(
+            "{}d  {} ({})",
+            snapshot.window_days,
+            format_tokens_compact(snapshot.period.total_tokens),
+            format_est_usd_cli(
+                snapshot.period.cost_usd,
+                snapshot.period.total_tokens,
+                period_has_unpriced,
+            ),
+        ));
+    }
+    if let Some(ratio) = snapshot.period.cache_hit_ratio {
+        kpis.push(format!("Cache hit  {}%", ratio.percent_rounded()));
+    }
+    lines.push(format!("  {}", kpis.join("   ")));
+
+    lines.push(daily_spark_line(snapshot));
+    lines.push(String::new());
+    if snapshot.by_provider.is_empty() {
+        lines.push(format!(
+            "  No local token usage logs found in the last {}d window.",
+            snapshot.window_days
+        ));
+    } else {
+        push_spend_table(&mut lines, snapshot, by);
+    }
+    lines.push(String::new());
+    lines.push(format!("  Note: {}", snapshot.pricing_note));
+
+    Ok(lines.join("\n"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::render_inspect;
@@ -1271,6 +1581,99 @@ mod tests {
             "{doctor_unconf}"
         );
         assert!(!doctor_unconf.contains("sign in via"), "{doctor_unconf}");
+        Ok(())
+    }
+
+    #[test]
+    fn render_spend_surfaces_partial_coverage_and_estimated_daily_qualifiers()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let entries = vec![pace_core::SpendRollupEntry {
+            date: "2025-12-05".to_owned(),
+            provider: ProviderId::OpenCodeGo,
+            model: NonEmptyLabel::new("gpt-5")?,
+            project: NonEmptyLabel::new("(unattributed)")?,
+            tokens: pace_core::TokenCounts {
+                input: 1_000_000,
+                output: 0,
+                cache_read: 0,
+                cache_write: 0,
+                reasoning: 0,
+            },
+            cache_write_1h_tokens: 0,
+            reported_cost_microusd: Some(1_250_000),
+            reported_cost_exact: None,
+            estimated_date: true,
+        }];
+        let snap = pace_core::build_spend_snapshot_with_coverage(
+            1_765_000_000,
+            0,
+            30,
+            &entries,
+            &[ProviderId::OpenCodeGo],
+        );
+        let text = super::render_spend(&snap, super::SpendGroupBy::Provider, false)?;
+        assert!(text.contains("[partial coverage]"), "{text}");
+        assert!(text.contains("incomplete provider coverage"), "{text}");
+        assert!(text.contains("step-weighted"), "{text}");
+        assert!(text.contains("[partial]"), "{text}");
+        assert!(!text.contains("Cache saved"), "{text}");
+
+        // `--days 7` must not duplicate the `7d` horizon.
+        let week_snap =
+            pace_core::build_spend_snapshot_with_coverage(1_765_000_000, 0, 7, &entries, &[]);
+        let week_text = super::render_spend(&week_snap, super::SpendGroupBy::Provider, false)?;
+        assert_eq!(week_text.matches("7d  ").count(), 1, "{week_text}");
+
+        // `--days 3` with fully priced recent usage and an unpriced model 5d ago must qualify
+        // `7d` with `+` while keeping `Today` and `3d` free of spurious `+`.
+        let short_entries = vec![
+            pace_core::SpendRollupEntry {
+                date: "2025-12-06".to_owned(),
+                provider: ProviderId::ChatGptPlus,
+                model: NonEmptyLabel::new("gpt-5")?,
+                project: NonEmptyLabel::new("pace")?,
+                tokens: pace_core::TokenCounts {
+                    input: 1_000_000,
+                    output: 0,
+                    cache_read: 0,
+                    cache_write: 0,
+                    reasoning: 0,
+                },
+                cache_write_1h_tokens: 0,
+                reported_cost_microusd: None,
+                reported_cost_exact: None,
+                estimated_date: false,
+            },
+            pace_core::SpendRollupEntry {
+                date: "2025-12-01".to_owned(),
+                provider: ProviderId::OpenCodeGo,
+                model: NonEmptyLabel::new("local-custom-7b")?,
+                project: NonEmptyLabel::new("sandbox")?,
+                tokens: pace_core::TokenCounts {
+                    input: 500_000,
+                    output: 0,
+                    cache_read: 0,
+                    cache_write: 0,
+                    reasoning: 0,
+                },
+                cache_write_1h_tokens: 0,
+                reported_cost_microusd: None,
+                reported_cost_exact: None,
+                estimated_date: false,
+            },
+        ];
+        let short_snap =
+            pace_core::build_spend_snapshot_with_coverage(1_765_000_000, 0, 3, &short_entries, &[]);
+        let short_text = super::render_spend(&short_snap, super::SpendGroupBy::Provider, false)?;
+        assert!(
+            short_text.contains("7d  1.5M (est. $1.25+)"),
+            "{short_text}"
+        );
+        assert!(short_text.contains("3d  1.0M (est. $1.25)"), "{short_text}");
+        assert!(
+            !short_text.contains("3d  1.0M (est. $1.25+)"),
+            "{short_text}"
+        );
         Ok(())
     }
 }

@@ -37,7 +37,7 @@ getrandom = "0.4"
 pace-core = { path = "../../crates/core" }
 pace-providers = { path = "../../crates/providers" }
 serde = { version = "1.0", features = ["derive"] }
-serde_json = { version = "1.0" }
+serde_json = { version = "1.0", features = ["raw_value"] }
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-autostart = "2"
 tauri-plugin-positioner = { version = "2", features = ["tray-icon"] }

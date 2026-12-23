@@ -855,3 +855,339 @@ fn cli_inspect_preserves_retained_warning_after_refresh_and_doctor_json()
     assert!(!text.contains(&home.path().to_string_lossy().into_owned()));
     Ok(())
 }
+
+#[test]
+fn cli_spend_renders_text_groupings_and_json_deterministically() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::TempDir::new()?;
+    let home = tmp.path();
+
+    // Seed Claude and Grok local logs inside the synthetic fixture home.
+    let claude_dir = home.join(".claude/projects/-home-matt-repos-pace");
+    std::fs::create_dir_all(&claude_dir)?;
+    std::fs::write(
+        claude_dir.join("session.jsonl"),
+        concat!(
+            r#"{"timestamp":"2025-12-06T12:00:00Z","cwd":"/home/matt/repos/pace","message":{"id":"msg_1","model":"claude-sonnet-4-6","usage":{"input_tokens":500000,"output_tokens":100000,"cache_read_input_tokens":2000000,"cache_creation_input_tokens":0}}}"#,
+            "\n"
+        ),
+    )?;
+
+    let grok_dir = home.join(".grok/sessions/proj-hash/sess-1");
+    std::fs::create_dir_all(&grok_dir)?;
+    std::fs::write(
+        grok_dir.join("summary.json"),
+        r#"{"info":{"cwd":"/home/matt/repos/baro"}}"#,
+    )?;
+    std::fs::write(
+        grok_dir.join("updates.jsonl"),
+        concat!(
+            r#"{"timestamp":1764928800,"method":"_x.ai/session/update","params":{"update":{"sessionUpdate":"usage_update","usage":{"modelUsage":{"grok-4.7-build":{"inputTokens":1200000,"outputTokens":100000,"cachedReadTokens":1000000,"cacheCreationTokens":0,"reasoningTokens":0,"costUsdTicks":5100000000}}}}}}"#,
+            "\n"
+        ),
+    )?;
+
+    let home_str = home.to_string_lossy().into_owned();
+    let json_out = run_pace(&[
+        "spend",
+        "--days",
+        "14",
+        "--json",
+        "--fixture-dir",
+        &home_str,
+        "--now",
+        "1765026000",
+    ])?;
+    let parsed: pace_core::SpendSnapshot = serde_json::from_str(&json_out)?;
+    assert_eq!(parsed.window_days, 14);
+    assert_eq!(parsed.by_provider.len(), 2);
+    assert!(parsed.today.total_tokens > 0);
+    assert!(parsed.period.cost_usd > parsed.today.cost_usd);
+
+    let by_provider = run_pace(&[
+        "spend",
+        "--days",
+        "14",
+        "--by",
+        "provider",
+        "--fixture-dir",
+        &home_str,
+        "--now",
+        "1765026000",
+    ])?;
+    assert!(by_provider.contains("pace spend — last 14d"));
+    assert!(by_provider.contains("Claude Pro"));
+    assert!(by_provider.contains("Grok Ultra"));
+
+    let by_model = run_pace(&[
+        "spend",
+        "--days",
+        "14",
+        "--by",
+        "model",
+        "--fixture-dir",
+        &home_str,
+        "--now",
+        "1765026000",
+    ])?;
+    assert!(by_model.contains("claude-sonnet-4-6"));
+    assert!(by_model.contains("grok-4.7-build"));
+
+    let by_project = run_pace(&[
+        "spend",
+        "--days",
+        "14",
+        "--by",
+        "project",
+        "--fixture-dir",
+        &home_str,
+        "--now",
+        "1765026000",
+    ])?;
+    assert!(by_project.contains("pace"));
+    assert!(by_project.contains("baro"));
+
+    let empty = tempfile::TempDir::new()?;
+    let empty_out = run_pace(&[
+        "spend",
+        "--fixture-dir",
+        &empty.path().to_string_lossy(),
+        "--now",
+        "1765026000",
+    ])?;
+    assert!(empty_out.contains("No local token usage logs found"));
+
+    // Out-of-range `--days` must fail argument validation cleanly instead of silently clamping.
+    let bin = env!("CARGO_BIN_EXE_pace");
+    for bad_days in ["0", "91"] {
+        let bad = Command::new(bin)
+            .args(["spend", "--days", bad_days])
+            .output()?;
+        assert!(!bad.status.success(), "expected --days {bad_days} to fail");
+    }
+
+    Ok(())
+}
+
+#[test]
+fn cli_spend_escapes_control_chars_in_text_only() -> Result<(), Box<dyn Error>> {
+    // Control characters (newlines, ANSI ESC) in session-derived project/model labels must be
+    // escaped in human-readable CLI tables while remaining intact in structured JSON output.
+    let ctrl_tmp = tempfile::TempDir::new()?;
+    let ctrl_claude = ctrl_tmp.path().join(".claude/projects/ctrl");
+    std::fs::create_dir_all(&ctrl_claude)?;
+    std::fs::write(
+        ctrl_claude.join("session.jsonl"),
+        concat!(
+            r#"{"timestamp":"2025-12-06T12:00:00Z","cwd":"/tmp/evil\n\u001b[31mproj","message":{"id":"msg_ctrl","model":"claude-sonnet-4-6\n\u001b[31m","usage":{"input_tokens":1000,"output_tokens":100,"cache_read_input_tokens":0,"cache_write_input_tokens":0}}}"#,
+            "\n"
+        ),
+    )?;
+    let ctrl_home = ctrl_tmp.path().to_string_lossy().into_owned();
+    let ctrl_proj_out = run_pace(&[
+        "spend",
+        "--days",
+        "7",
+        "--by",
+        "project",
+        "--fixture-dir",
+        &ctrl_home,
+        "--now",
+        "1765026000",
+    ])?;
+    assert!(!ctrl_proj_out.contains('\u{1b}'));
+    assert!(ctrl_proj_out.contains(r"evil\n\u{1b}[31mproj"));
+    assert_eq!(ctrl_proj_out.matches("7d  ").count(), 1, "{ctrl_proj_out}");
+    assert!(!ctrl_proj_out.contains("Cache saved"), "{ctrl_proj_out}");
+    let ctrl_json_out = run_pace(&[
+        "spend",
+        "--days",
+        "7",
+        "--json",
+        "--fixture-dir",
+        &ctrl_home,
+        "--now",
+        "1765026000",
+    ])?;
+    let ctrl_parsed: pace_core::SpendSnapshot = serde_json::from_str(&ctrl_json_out)?;
+    assert_eq!(
+        ctrl_parsed.by_project[0].project.as_str(),
+        "evil\n\u{1b}[31mproj"
+    );
+
+    // `--days 1` with usage yesterday and zero today must still print populated 7d totals.
+    let yday_tmp = tempfile::TempDir::new()?;
+    let yday_claude = yday_tmp.path().join(".claude/projects/p");
+    std::fs::create_dir_all(&yday_claude)?;
+    std::fs::write(
+        yday_claude.join("s.jsonl"),
+        concat!(
+            r#"{"timestamp":"2025-12-05T12:00:00Z","cwd":"/home/matt/repos/pace","message":{"id":"msg_y","model":"claude-sonnet-4-6","usage":{"input_tokens":1000000,"output_tokens":0,"cache_read_input_tokens":1600000,"cache_creation_input_tokens":0}}}"#,
+            "\n"
+        ),
+    )?;
+    let yday_out = run_pace(&[
+        "spend",
+        "--days",
+        "1",
+        "--fixture-dir",
+        &yday_tmp.path().to_string_lossy(),
+        "--now",
+        "1765026000",
+    ])?;
+    assert!(
+        yday_out.contains("7d  2.6M (est. $3.48)"),
+        "got:\n{yday_out}"
+    );
+    assert!(
+        !yday_out.contains("1d  "),
+        "duplicate 1d horizon:\n{yday_out}"
+    );
+    assert!(yday_out.contains("No local token usage logs found in the last 1d window."));
+    Ok(())
+}
+
+#[test]
+fn cli_spend_respects_system_tz_env_and_cache_zone_key() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::TempDir::new()?;
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs();
+    let event_day_secs = now_secs.saturating_sub(2 * 86_400);
+    let utc_day = pace_core::unix_secs_to_ymd(event_day_secs, 0);
+    let next_day = pace_core::unix_secs_to_ymd(event_day_secs.saturating_add(86_400), 0);
+    let mut parts = utc_day.split('-');
+    let (Some(yyyy), Some(mm), Some(dd)) = (parts.next(), parts.next(), parts.next()) else {
+        return Err("invalid computed utc_day".into());
+    };
+    let codex_dir = tmp
+        .path()
+        .join(".codex/sessions")
+        .join(yyyy)
+        .join(mm)
+        .join(dd);
+    std::fs::create_dir_all(&codex_dir)?;
+    let rollout_body = format!(
+        concat!(
+            r#"{{"type":"session_meta","timestamp":"{d}T20:00:00Z","payload":{{"id":"tz-1","cwd":"/src/pace"}}}}"#,
+            "\n",
+            r#"{{"type":"turn_context","timestamp":"{d}T20:00:00Z","payload":{{"cwd":"/src/pace","model":"gpt-5"}}}}"#,
+            "\n",
+            r#"{{"type":"event_msg","timestamp":"{d}T20:00:01Z","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":1000000,"output_tokens":0}}}}}}}}"#,
+            "\n"
+        ),
+        d = utc_day,
+    );
+    std::fs::write(codex_dir.join("rollout-tz.jsonl"), rollout_body)?;
+    let bin = env!("CARGO_BIN_EXE_pace");
+    let cache_home = tmp.path().join(".cache");
+    let empty_path = tmp.path().join("bin");
+    std::fs::create_dir_all(&empty_path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let stub = empty_path.join("opencode");
+        std::fs::write(&stub, "#!/bin/sh\nexit 1\n")?;
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755))?;
+    }
+
+    let run_tz = |tz: &str| -> Result<serde_json::Value, Box<dyn Error>> {
+        let out = Command::new(bin)
+            .args(["spend", "--json", "--fresh", "--days", "7"])
+            .env("HOME", tmp.path())
+            .env("XDG_CACHE_HOME", &cache_home)
+            .env("PATH", &empty_path)
+            .env("TZ", tz)
+            .output()?;
+        assert!(
+            out.status.success(),
+            "pace spend TZ={tz} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(serde_json::from_slice(&out.stdout)?)
+    };
+    let active_days = |snap: &serde_json::Value| -> Result<Vec<String>, Box<dyn Error>> {
+        Ok(snap["daily"]
+            .as_array()
+            .ok_or("missing daily array")?
+            .iter()
+            .filter(|d| d["total_tokens"].as_u64().unwrap_or(0) > 0)
+            .filter_map(|d| d["date"].as_str().map(ToOwned::to_owned))
+            .collect())
+    };
+
+    let utc = run_tz("UTC")?;
+    assert_eq!(utc["last_7d"]["total_tokens"], 1_000_000);
+    assert_eq!(active_days(&utc)?, vec![utc_day]);
+
+    let nz = run_tz("Pacific/Auckland")?;
+    assert_eq!(nz["last_7d"]["total_tokens"], 1_000_000);
+    assert_eq!(active_days(&nz)?, vec![next_day]);
+
+    let ledger_path = cache_home.join("pace").join("token-ledger-v2.json");
+    let ledger: serde_json::Value = serde_json::from_slice(&std::fs::read(ledger_path)?)?;
+    assert_eq!(ledger["zone_key"], "Pacific/Auckland");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_spend_isolates_xdg_data_home_with_trailing_space() -> Result<(), Box<dyn Error>> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp = tempfile::TempDir::new()?;
+    let bin = env!("CARGO_BIN_EXE_pace");
+    let cache_home = tmp.path().join(".cache");
+    let data_plain = tmp.path().join("b");
+    let data_space = tmp.path().join("b ");
+    let fake_bin = tmp.path().join("bin");
+    std::fs::create_dir_all(&data_plain)?;
+    std::fs::create_dir_all(&data_space)?;
+    std::fs::create_dir_all(&fake_bin)?;
+
+    let stub = fake_bin.join("opencode");
+    std::fs::write(
+        &stub,
+        concat!(
+            "#!/bin/sh\n",
+            "case \"$XDG_DATA_HOME\" in\n",
+            "  *\"/b \") tok=12 ;;\n",
+            "  *\"/b\") tok=2 ;;\n",
+            "  *) exit 1 ;;\n",
+            "esac\n",
+            "today=$(date -u +%Y-%m-%d)\n",
+            "printf '{\"activity\":[{\"date\":\"%s\",\"steps\":1}],\"models\":[{\"model\":{\"id\":\"gpt-4.1-mini\",\"providerID\":\"openai\"},\"tokens\":{\"input\":%s,\"output\":0,\"reasoning\":0,\"cache\":{\"read\":0,\"write\":0}}}]}' \"$today\" \"$tok\"\n",
+        ),
+    )?;
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755))?;
+
+    let run_profile = |data_dir: &std::path::Path, fresh: bool| -> Result<u64, Box<dyn Error>> {
+        let mut args = vec!["spend", "--json", "--days", "7"];
+        if fresh {
+            args.push("--fresh");
+        }
+        let out = Command::new(bin)
+            .args(&args)
+            .env("HOME", tmp.path())
+            .env("XDG_CACHE_HOME", &cache_home)
+            .env("XDG_DATA_HOME", data_dir)
+            .env("PATH", &fake_bin)
+            .env("TZ", "UTC")
+            .output()?;
+        assert!(
+            out.status.success(),
+            "pace spend data={} fresh={fresh} failed: {}",
+            data_dir.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let snap: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+        snap["today"]["total_tokens"]
+            .as_u64()
+            .ok_or_else(|| "missing today.total_tokens".into())
+    };
+
+    assert_eq!(run_profile(&data_plain, false)?, 2);
+    assert_eq!(run_profile(&data_space, false)?, 12);
+    assert_eq!(run_profile(&data_space, true)?, 12);
+    assert_eq!(run_profile(&data_plain, false)?, 2);
+    Ok(())
+}

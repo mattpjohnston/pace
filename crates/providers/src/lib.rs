@@ -7,6 +7,7 @@ pub mod grok_ultra;
 pub mod opencode_go;
 pub mod registry;
 pub mod setup;
+pub mod spend;
 pub mod update;
 pub mod web_parsers;
 pub mod web_telemetry;
@@ -22,3 +23,4 @@ pub use registry::{
     record_local_observation, record_local_warning, record_observation_in_cache,
     record_warning_in_cache,
 };
+pub use spend::{local_tz_offset_secs, probe_fixture_spend, probe_local_spend_cached, probe_spend};

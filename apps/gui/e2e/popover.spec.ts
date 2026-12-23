@@ -345,6 +345,10 @@ test("long plan labels and unbreakable degraded reasons stay within 376px", asyn
   await expect(page.getByRole("heading", { name: longPlan })).toBeVisible();
   await expect(page.getByText("▲ Grok Ultra")).toBeVisible();
   await expect(page.getByText(longDegradedUrl)).toBeVisible();
+  await page.waitForFunction(() => {
+    const recorded = (window as unknown as { __PACE_RESIZES__?: number[] }).__PACE_RESIZES__;
+    return recorded && recorded.length > 0;
+  });
 
   const popoverOverflow = await page.evaluate(() => {
     const els = Array.from(
@@ -816,6 +820,7 @@ test("delayed native resize (>10 frames after resolve) preserves auto-sizing unt
 
   await page.goto("/");
   await expect(page.getByText("Claude Pro")).toBeVisible();
+  await page.evaluate(() => document.fonts.ready);
   await expect.poll(() => resizeLog.length, fastPoll).toBeGreaterThan(0);
   const initialTarget = resizeLog[resizeLog.length - 1] ?? 0;
   await expect.poll(() => page.viewportSize()?.height ?? 0, fastPoll).toBe(initialTarget);
@@ -841,13 +846,13 @@ test("delayed native resize (>10 frames after resolve) preserves auto-sizing unt
   await pendingDelayedApply;
 
   // Authoritative backend `pace://popover-manual-resize` locks manual height cleanly.
-  const resizesBeforeManual = resizeLog.length;
   await page.evaluate(() => {
     const emit = (window as unknown as { __PACE_EMIT__?: (e: string, p: unknown) => void })
       .__PACE_EMIT__;
     emit?.("pace://popover-manual-resize", 680);
   });
   await page.setViewportSize({ width: 376, height: 680 });
+  const resizesBeforeManual = resizeLog.length;
   await page.getByRole("button", { name: "Show Claude Pro trace" }).click();
   await page.evaluate(
     () => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r()))),
@@ -1153,6 +1158,7 @@ test("5-provider filter rail avoids label truncation and pace ticks stay flush i
       const label = pill.querySelector<HTMLElement>("span");
       return {
         text: pill.textContent?.trim() ?? "",
+        hasGlyph: pill.querySelector("svg") !== null,
         truncated: label ? label.scrollWidth > label.clientWidth + 0.5 : false,
       };
     });
@@ -1181,6 +1187,7 @@ test("5-provider filter rail avoids label truncation and pace ticks stay flush i
   expect(geometry.navOverflow).toBe(false);
   expect(geometry.pillReports.length).toBe(6);
   for (const pill of geometry.pillReports) {
+    expect(pill.hasGlyph, `Filter pill "${pill.text}" missing provider glyph`).toBe(true);
     expect(pill.truncated, `Filter pill "${pill.text}" truncated`).toBe(false);
   }
   expect(geometry.ticks.length).toBe(5);
@@ -1648,25 +1655,31 @@ test.describe("rasterized pace tick contrast, Glass contrast, and tray preview p
   test("browser tray preview persists across system light/dark theme flips after saving preferences", async ({
     browser,
   }) => {
-    const previewCtx = await browser.newContext({
-      viewport: { width: 720, height: 540 },
-      colorScheme: "light",
-    });
-    try {
-      const previewPage = await previewCtx.newPage();
-      await previewPage.goto("/?window=settings&tab=menubar");
-      const previewBar = previewPage.locator(".pace-menubar-preview");
-      await expect(previewBar).toHaveAttribute("data-tray-mode", "dark_bar");
-      await previewPage.emulateMedia({ colorScheme: "dark" });
-      await expect(previewBar).toHaveAttribute("data-tray-mode", "light_bar");
-      // Save a preference (Menu bar format -> %) and confirm tray preview stays `light_bar`.
-      await previewPage
-        .getByRole("radiogroup", { name: "Menu bar display" })
-        .getByRole("radio", { name: "%" })
-        .click();
-      await expect(previewBar).toHaveAttribute("data-tray-mode", "light_bar");
-    } finally {
-      await previewCtx.close();
+    for (const [userAgent, lightMode, darkMode] of [
+      ["Mozilla/5.0 (X11; Linux x86_64)", "dark_bar", "light_bar"],
+      ["Mozilla/5.0 (Macintosh; Intel Mac OS X)", "template", "template"],
+    ] as const) {
+      const previewCtx = await browser.newContext({
+        userAgent,
+        viewport: { width: 720, height: 540 },
+        colorScheme: "light",
+      });
+      try {
+        const previewPage = await previewCtx.newPage();
+        await previewPage.goto("/?window=settings&tab=menubar");
+        const previewBar = previewPage.locator(".pace-menubar-preview");
+        await expect(previewBar).toHaveAttribute("data-tray-mode", lightMode);
+        await previewPage.emulateMedia({ colorScheme: "dark" });
+        await expect(previewBar).toHaveAttribute("data-tray-mode", darkMode);
+        // Save a preference (Menu bar format -> %) and confirm tray preview stays consistent.
+        await previewPage
+          .getByRole("radiogroup", { name: "Menu bar display" })
+          .getByRole("radio", { name: "%" })
+          .click();
+        await expect(previewBar).toHaveAttribute("data-tray-mode", darkMode);
+      } finally {
+        await previewCtx.close();
+      }
     }
   });
 });
@@ -2100,4 +2113,139 @@ test("64-character account and 32-character pool truncate without hiding observa
   }
   const overflow = await page.evaluate(() => document.documentElement.scrollWidth);
   expect(overflow).toBeLessThanOrEqual(376);
+});
+
+test("Usage & Spend tab, popover Today spend strip, chart scrubbing, Paper Mono numerals, and forced-colors legibility work end-to-end", async ({
+  browser,
+}) => {
+  const ctx = await browser.newContext({ viewport: { width: 376, height: 540 } });
+  try {
+    const page = await ctx.newPage();
+    const consoleErrors: string[] = [];
+    page.on("pageerror", (err) => consoleErrors.push(err.message));
+    page.on("console", (msg) => {
+      if (msg.type() === "error" || msg.type() === "warning") {
+        consoleErrors.push(msg.text());
+      }
+    });
+    await page.goto("/");
+
+    // Popover Today usage strip is opt-in and OFF by default.
+    await expect(page.getByText("Claude Pro")).toBeVisible();
+    await expect(page.getByTestId("popover-spend-strip")).toHaveCount(0);
+
+    // Expanding Claude Pro drawer clearly labels local all-account usage separately from account evidence.
+    await page.getByRole("button", { name: "Show Claude Pro trace" }).click();
+    await expect(page.getByText("Local usage (all accounts)")).toBeVisible();
+    await expect(page.getByText("Today 10.6M tok")).toBeVisible();
+
+    // Click drawer `Usage ›` -> opens Settings directly on Usage & Spend tab.
+    await page.setViewportSize({ width: 720, height: 560 });
+    await page.getByRole("button", { name: "Usage ›" }).click();
+    await expect(page.getByRole("heading", { name: "Usage & Spend", level: 1 })).toBeVisible();
+    await expect(page.getByTestId("spend-kpi-grid")).toContainText("306M tok");
+    await expect(page.getByTestId("spend-kpi-grid")).toContainText("est. $218.40");
+    await expect(page.getByTestId("spend-kpi-grid")).not.toContainText("Cache saved");
+
+    // Verify bundled Paper Mono applies to spend numerals while KPI labels remain native sans.
+    const spendTypography = await page.evaluate(async () => {
+      await document.fonts.ready;
+      const kpiVal = document.querySelector<HTMLElement>(".pace-spend-kpi-val");
+      const kpiLabel = document.querySelector<HTMLElement>(".pace-spend-kpi-label");
+      return {
+        valFamily: kpiVal ? getComputedStyle(kpiVal).fontFamily : "",
+        labelFamily: kpiLabel ? getComputedStyle(kpiLabel).fontFamily : "",
+      };
+    });
+    expect(spendTypography.valFamily).toContain("Paper Mono");
+    expect(spendTypography.labelFamily).not.toContain("Paper Mono");
+
+    // First pointer click on unfocused chart selects the clicked earlier day (not today) without layout shift.
+    const chart = page.getByTestId("spend-daily-chart");
+    const chartBox = await chart.boundingBox();
+    expect(chartBox).not.toBeNull();
+    const chartTopBefore = chartBox?.y ?? 0;
+    await page.mouse.click(
+      (chartBox?.x ?? 0) + (chartBox?.width ?? 0) * 0.18,
+      (chartBox?.y ?? 0) + (chartBox?.height ?? 0) * 0.5,
+    );
+    await expect(page.getByTestId("spend-chart-readout")).toContainText("Nov 12");
+    await expect(page.getByTestId("spend-chart-readout")).not.toContainText("Dec 6");
+
+    // Scrub via ArrowDown / ArrowUp / End / ArrowLeft without layout shift.
+    await page.keyboard.press("ArrowDown");
+    await expect(page.getByTestId("spend-chart-readout")).toContainText("Nov 11");
+    await page.keyboard.press("ArrowUp");
+    await expect(page.getByTestId("spend-chart-readout")).toContainText("Nov 12");
+    await page.keyboard.press("End");
+    await expect(page.getByTestId("spend-chart-readout")).toContainText("Dec 6");
+    await page.keyboard.press("ArrowLeft");
+    await expect(page.getByTestId("spend-chart-readout")).toContainText("Dec 5");
+    const chartTopAfter = (await chart.boundingBox())?.y ?? 0;
+    expect(Math.abs(chartTopAfter - chartTopBefore)).toBeLessThanOrEqual(1);
+
+    // Switch breakdown tabs: Providers -> Models -> Projects.
+    const breakdownGroup = page.getByRole("radiogroup", { name: "Spend breakdown grouping" });
+    await breakdownGroup.getByRole("radio", { name: "Models" }).click();
+    await expect(page.getByTestId("spend-breakdown-list")).toContainText("claude-sonnet-4-6");
+    await breakdownGroup.getByRole("radio", { name: "Projects" }).click();
+    await expect(page.getByTestId("spend-breakdown-list")).toContainText("dotfiles");
+
+    // Verify zero horizontal overflow at 720x560.
+    const overflow = await page.evaluate(() => ({
+      doc: document.documentElement.scrollWidth,
+      client: document.documentElement.clientWidth,
+    }));
+    expect(overflow.doc).toBeLessThanOrEqual(overflow.client);
+
+    // Opt into popover Today usage strip and confirm token-first strip appears cleanly on Popover.
+    const stripToggle = page.getByRole("switch", { name: "Show today's spend in popover" });
+    await expect(stripToggle).toHaveAttribute("aria-checked", "false");
+    await stripToggle.click();
+    await expect(stripToggle).toHaveAttribute("aria-checked", "true");
+    await page.getByRole("button", { name: "← Back to Popover" }).click();
+    await page.setViewportSize({ width: 376, height: 540 });
+    const strip = page.getByTestId("popover-spend-strip");
+    await expect(strip).toBeVisible();
+    await expect(strip).toContainText("Today 18.4M tok");
+    await expect(strip).toContainText("est. $14.20");
+    await expect(strip).toContainText("30d 306M");
+    expect(consoleErrors).toEqual([]);
+  } finally {
+    await ctx.close();
+  }
+
+  // Forced-colors accessibility check on Usage & Spend chart and breakdown meters.
+  const hcCtx = await browser.newContext({
+    viewport: { width: 720, height: 560 },
+    forcedColors: "active",
+    colorScheme: "dark",
+  });
+  try {
+    const hcPage = await hcCtx.newPage();
+    await hcPage.goto("/?window=settings&tab=spend");
+    await expect(hcPage.getByTestId("spend-daily-chart")).toBeVisible();
+    await hcPage.getByTestId("spend-daily-chart").focus();
+    const hcCheck = await hcPage.evaluate(() => {
+      const activeFill = document.querySelector<HTMLElement>(
+        '.pace-spend-bar-col[data-active="true"] .pace-spend-bar-fill',
+      );
+      const idleFill = document.querySelector<HTMLElement>(
+        '.pace-spend-bar-col[data-active="false"] .pace-spend-bar-fill',
+      );
+      const meter = document.querySelector<HTMLElement>(".pace-spend-bar-meter");
+      return {
+        activeBg: activeFill ? getComputedStyle(activeFill).backgroundColor : "",
+        idleBg: idleFill ? getComputedStyle(idleFill).backgroundColor : "",
+        meterBg: meter ? getComputedStyle(meter).backgroundColor : "",
+        barHeight: activeFill ? activeFill.getBoundingClientRect().height : 0,
+      };
+    });
+    expect(hcCheck.barHeight).toBeGreaterThan(4);
+    expect(hcCheck.activeBg).not.toBe("");
+    expect(hcCheck.activeBg).not.toBe(hcCheck.idleBg);
+    expect(hcCheck.meterBg).not.toBe("");
+  } finally {
+    await hcCtx.close();
+  }
 });

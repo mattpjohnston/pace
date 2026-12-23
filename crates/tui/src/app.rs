@@ -1,6 +1,6 @@
-use crate::ui::{TuiState, render_dashboard_at};
+use crate::ui::{TuiState, render_dashboard_with_spend_at};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
-use pace_core::DashboardSnapshot;
+use pace_core::{DashboardSnapshot, SpendSnapshot};
 use ratatui::DefaultTerminal;
 use std::io;
 use std::sync::mpsc;
@@ -33,9 +33,35 @@ pub fn run_tui_with_initial<F>(
 where
     F: FnMut() -> DashboardSnapshot + Send + 'static,
 {
+    run_tui_with_spend(initial, None, auto_refresh, load_snapshot, |_| None)
+}
+
+/// Launches the interactive TUI with both quota and local spend telemetry refreshed asynchronously.
+///
+/// # Errors
+///
+/// Returns any terminal I/O error encountered while reading events or drawing frames.
+pub fn run_tui_with_spend<F, S>(
+    initial: DashboardSnapshot,
+    initial_spend: Option<SpendSnapshot>,
+    auto_refresh: bool,
+    load_snapshot: F,
+    load_spend: S,
+) -> io::Result<()>
+where
+    F: FnMut() -> DashboardSnapshot + Send + 'static,
+    S: FnMut(bool) -> Option<SpendSnapshot> + Send + 'static,
+{
     let mut terminal = ratatui::init();
     let _ = terminal.clear();
-    let result = run_loop(&mut terminal, initial, auto_refresh, load_snapshot);
+    let result = run_loop(
+        &mut terminal,
+        initial,
+        initial_spend,
+        auto_refresh,
+        load_snapshot,
+        load_spend,
+    );
     ratatui::restore();
     result
 }
@@ -61,19 +87,22 @@ impl RefreshTracker {
     }
 }
 
-fn run_loop<F>(
-    terminal: &mut DefaultTerminal,
-    initial: DashboardSnapshot,
-    auto_refresh: bool,
-    mut load_snapshot: F,
-) -> io::Result<()>
+type TuiChannels = (
+    mpsc::Sender<u64>,
+    mpsc::Receiver<(u64, DashboardSnapshot)>,
+    mpsc::Sender<(u64, bool)>,
+    mpsc::Receiver<(u64, Option<SpendSnapshot>)>,
+);
+
+fn spawn_tui_workers<F, S>(mut load_snapshot: F, mut load_spend: S) -> TuiChannels
 where
     F: FnMut() -> DashboardSnapshot + Send + 'static,
+    S: FnMut(bool) -> Option<SpendSnapshot> + Send + 'static,
 {
-    let mut snapshot = initial;
-    let mut tracker = RefreshTracker::default();
     let (req_tx, req_rx) = mpsc::channel::<u64>();
     let (snap_tx, snap_rx) = mpsc::channel::<(u64, DashboardSnapshot)>();
+    let (spend_req_tx, spend_req_rx) = mpsc::channel::<(u64, bool)>();
+    let (spend_tx, spend_rx) = mpsc::channel::<(u64, Option<SpendSnapshot>)>();
 
     thread::spawn(move || {
         while let Ok(mut latest_id) = req_rx.recv() {
@@ -88,15 +117,97 @@ where
         }
     });
 
+    // Run local spend log scans on an independent worker so slow CLI stats never block quota ticks.
+    // Preserve `force = true` across coalesced requests so manual refresh never drops a forced scan.
+    thread::spawn(move || {
+        while let Ok((mut latest_id, mut force)) = spend_req_rx.recv() {
+            while let Ok((newer_id, newer_force)) = spend_req_rx.try_recv() {
+                latest_id = newer_id;
+                force |= newer_force;
+            }
+            let next_spend = load_spend(force);
+            if spend_tx.send((latest_id, next_spend)).is_err() {
+                break;
+            }
+        }
+    });
+
+    (req_tx, snap_rx, spend_req_tx, spend_rx)
+}
+
+enum KeyAction {
+    Continue,
+    Redraw,
+    Refresh,
+    Quit,
+}
+
+fn handle_key_press(
+    code: KeyCode,
+    modifiers: KeyModifiers,
+    snapshot: &DashboardSnapshot,
+    state: &mut TuiState,
+) -> KeyAction {
+    if code == KeyCode::Char('c') && modifiers.contains(KeyModifiers::CONTROL) {
+        return KeyAction::Quit;
+    }
+    match code {
+        KeyCode::Char('q') | KeyCode::Esc => KeyAction::Quit,
+        KeyCode::Tab | KeyCode::Char('i') => {
+            state.toggle_mode();
+            KeyAction::Redraw
+        }
+        KeyCode::Char('s') => {
+            state.toggle_spend();
+            KeyAction::Redraw
+        }
+        KeyCode::Char('w') => {
+            if state.focus_warning(snapshot) {
+                KeyAction::Redraw
+            } else {
+                KeyAction::Continue
+            }
+        }
+        KeyCode::Char('r') => KeyAction::Refresh,
+        KeyCode::Up | KeyCode::Char('k') => {
+            state.move_prev(&snapshot.providers);
+            KeyAction::Redraw
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            state.move_next(&snapshot.providers);
+            KeyAction::Redraw
+        }
+        _ => KeyAction::Continue,
+    }
+}
+
+fn run_loop<F, S>(
+    terminal: &mut DefaultTerminal,
+    initial: DashboardSnapshot,
+    initial_spend: Option<SpendSnapshot>,
+    auto_refresh: bool,
+    load_snapshot: F,
+    load_spend: S,
+) -> io::Result<()>
+where
+    F: FnMut() -> DashboardSnapshot + Send + 'static,
+    S: FnMut(bool) -> Option<SpendSnapshot> + Send + 'static,
+{
+    let mut snapshot = initial;
+    let mut spend = initial_spend;
+    let mut tracker = RefreshTracker::default();
+    let mut spend_tracker = RefreshTracker::default();
+    let (req_tx, snap_rx, spend_req_tx, spend_rx) = spawn_tui_workers(load_snapshot, load_spend);
+
+    let mut state = TuiState::default();
     if auto_refresh {
         let req_id = tracker.begin_request();
+        let spend_req_id = spend_tracker.begin_request();
         let _ = req_tx.send(req_id);
+        let _ = spend_req_tx.send((spend_req_id, false));
+        state.refreshing = tracker.in_flight;
+        state.spend_refreshing = spend_tracker.in_flight;
     }
-
-    let mut state = TuiState {
-        refreshing: tracker.in_flight,
-        ..TuiState::default()
-    };
 
     let mut last_refresh_req = Instant::now();
     let refresh_interval = Duration::from_secs(30);
@@ -109,11 +220,21 @@ where
             state.refreshing = tracker.complete_request(completed_id);
             dirty = true;
         }
+        while let Ok((completed_id, updated_spend)) = spend_rx.try_recv() {
+            if let Some(next_spend) = updated_spend {
+                spend = Some(next_spend);
+            }
+            state.spend_refreshing = spend_tracker.complete_request(completed_id);
+            dirty = true;
+        }
 
         if auto_refresh && last_refresh_req.elapsed() >= refresh_interval {
             let req_id = tracker.begin_request();
+            let spend_req_id = spend_tracker.begin_request();
             state.refreshing = true;
+            state.spend_refreshing = true;
             let _ = req_tx.send(req_id);
+            let _ = spend_req_tx.send((spend_req_id, false));
             last_refresh_req = Instant::now();
             dirty = true;
         }
@@ -122,45 +243,35 @@ where
             let now_unix = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(snapshot.captured_at_unix_secs, |d| d.as_secs());
-            terminal.draw(|frame| render_dashboard_at(frame, &snapshot, &mut state, now_unix))?;
+            terminal.draw(|frame| {
+                render_dashboard_with_spend_at(
+                    frame,
+                    &snapshot,
+                    spend.as_ref(),
+                    &mut state,
+                    now_unix,
+                );
+            })?;
             dirty = false;
         }
 
         if event::poll(Duration::from_millis(80))? {
             match event::read()? {
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
-                    let is_ctrl_c = key.code == KeyCode::Char('c')
-                        && key.modifiers.contains(KeyModifiers::CONTROL);
-                    if is_ctrl_c {
-                        break;
-                    }
-                    match key.code {
-                        KeyCode::Char('q') | KeyCode::Esc => break,
-                        KeyCode::Tab | KeyCode::Char('i') => {
-                            state.toggle_mode();
-                            dirty = true;
-                        }
-                        KeyCode::Char('w') => {
-                            if state.focus_warning(&snapshot) {
-                                dirty = true;
-                            }
-                        }
-                        KeyCode::Char('r') => {
+                    match handle_key_press(key.code, key.modifiers, &snapshot, &mut state) {
+                        KeyAction::Quit => break,
+                        KeyAction::Redraw => dirty = true,
+                        KeyAction::Refresh => {
                             let req_id = tracker.begin_request();
+                            let spend_req_id = spend_tracker.begin_request();
                             state.refreshing = true;
+                            state.spend_refreshing = true;
                             let _ = req_tx.send(req_id);
+                            let _ = spend_req_tx.send((spend_req_id, true));
                             last_refresh_req = Instant::now();
                             dirty = true;
                         }
-                        KeyCode::Up | KeyCode::Char('k') => {
-                            state.move_prev(&snapshot.providers);
-                            dirty = true;
-                        }
-                        KeyCode::Down | KeyCode::Char('j') => {
-                            state.move_next(&snapshot.providers);
-                            dirty = true;
-                        }
-                        _ => {}
+                        KeyAction::Continue => {}
                     }
                 }
                 Event::Resize(_, _) => {

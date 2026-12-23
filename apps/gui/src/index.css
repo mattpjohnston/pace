@@ -356,9 +356,8 @@ html[data-material="glass"][data-vibrancy="false"] .pace-shell {
   display: flex;
   align-items: stretch;
   gap: 2px;
-  height: 28px;
-  padding: 2px;
-  border-radius: var(--radius-control);
+  padding: 2.5px;
+  border-radius: calc(var(--radius-control) + 1px);
   background-color: var(--seg-track);
   box-shadow: inset 0 0 0 0.5px var(--rule);
 }
@@ -367,18 +366,18 @@ html[data-material="glass"][data-vibrancy="false"] .pace-shell {
   position: relative;
   display: flex;
   flex: 1 1 auto;
-  flex-direction: row;
+  flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 3.5px;
+  gap: 2.5px;
   min-width: 0;
-  padding: 0 5px;
+  padding: 4.5px 4px 4px;
   white-space: nowrap;
   border-radius: calc(var(--radius-control) - 2px);
   color: var(--muted);
-  font-size: 10.5px;
+  font-size: 10px;
   font-weight: 500;
-  line-height: 1;
+  line-height: 1.1;
   transition:
     background-color var(--speed) var(--ease),
     color var(--speed) var(--ease),
@@ -410,11 +409,12 @@ html[data-scheme="dark"] .pace-f-pill[aria-pressed="true"] {
 }
 
 .pace-f-dot {
-  display: inline-block;
+  position: absolute;
+  top: 4px;
+  right: 5px;
   width: 4.5px;
   height: 4.5px;
   border-radius: 9999px;
-  flex-shrink: 0;
 }
 
 .pace-f-dot[data-severity="warn"] {
@@ -1103,6 +1103,152 @@ html[data-theme="windows"] .pace-seg-btn[aria-pressed="true"] {
   flex-shrink: 0;
 }
 
+/* Numeric spend readings in bundled Paper Mono with zero ligature/width jitter */
+.pace-spend-num {
+  font-family: var(--font-reading);
+  font-variant-numeric: tabular-nums;
+  font-variant-ligatures: none;
+  font-feature-settings:
+    "zero" 0,
+    "calt" 0,
+    "liga" 0;
+}
+
+/* Popover compact Today spend strip */
+.pace-popover-spend {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  border-top: 0.5px solid var(--rule);
+  padding: 5.5px 12px;
+  font-size: 11px;
+  color: var(--muted);
+  text-align: left;
+  background: transparent;
+  transition: background-color var(--speed) var(--ease);
+}
+
+.pace-popover-spend:hover {
+  background-color: var(--hover);
+}
+
+/* Settings Usage & Spend panel (rectilinear instrument styling) */
+.pace-spend-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 14px;
+}
+
+@media (max-width: 560px) {
+  .pace-spend-kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.pace-spend-kpi {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 9px 10px;
+  border-radius: var(--radius-control);
+  background-color: var(--group);
+  box-shadow: 0 0 0 0.5px var(--rule);
+}
+
+.pace-spend-kpi-label {
+  font-size: 10.5px;
+  color: var(--muted);
+}
+
+.pace-spend-kpi-val {
+  font-size: 14.5px;
+  font-weight: 500;
+  line-height: 1.2;
+  letter-spacing: -0.015em;
+  color: var(--ink);
+}
+
+.pace-spend-kpi-sub {
+  font-size: 10.5px;
+  font-weight: 400;
+  color: var(--muted-soft);
+}
+
+.pace-spend-bars {
+  display: flex;
+  align-items: flex-end;
+  gap: 2px;
+  height: 82px;
+  padding-top: 4px;
+  border-bottom: 0.5px solid var(--rule);
+  cursor: crosshair;
+  user-select: none;
+  touch-action: none;
+}
+
+.pace-spend-bar-col {
+  flex: 1 1 0;
+  min-width: 0;
+  height: 100%;
+  display: flex;
+  align-items: flex-end;
+}
+
+.pace-spend-bar-fill {
+  width: 100%;
+  min-height: 2px;
+  border-radius: 1.5px 1.5px 0 0;
+  background-color: var(--bar-neutral);
+  transition:
+    background-color var(--speed) var(--ease),
+    height var(--speed) var(--ease);
+}
+
+.pace-spend-bar-col[data-today="true"] .pace-spend-bar-fill {
+  background-color: color-mix(in srgb, var(--ink) 78%, transparent);
+}
+
+.pace-spend-bar-col[data-unpriced="true"] .pace-spend-bar-fill {
+  background-color: transparent;
+  box-shadow: inset 0 0 0 1px var(--muted);
+}
+
+.pace-spend-bar-col[data-active="true"] .pace-spend-bar-fill {
+  background-color: var(--accent);
+  box-shadow: none;
+}
+
+.pace-spend-row {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 8.5px 0;
+}
+
+.pace-spend-row + .pace-spend-row {
+  border-top: 0.5px solid var(--rule);
+}
+
+.pace-spend-bar-track {
+  position: relative;
+  width: 100%;
+  height: 5px;
+  border-radius: 1.5px;
+  background-color: var(--bar-track);
+  box-shadow: inset 0 0 0 0.5px var(--bar-track-edge);
+  overflow: hidden;
+}
+
+.pace-spend-bar-meter {
+  height: 100%;
+  border-radius: 1.5px;
+  background-color: var(--bar-neutral);
+  transition: width var(--speed) var(--ease);
+}
+
 .pace-about-dlg {
   margin: auto;
   border: 0;
@@ -1332,5 +1478,36 @@ summary:focus-visible,
     border-color: Highlight;
     background-color: Highlight;
     color: HighlightText;
+  }
+
+  .pace-spend-kpi {
+    border: 1px solid CanvasText;
+    box-shadow: none;
+  }
+
+  .pace-spend-bar-fill {
+    forced-color-adjust: none;
+    background-color: CanvasText;
+  }
+
+  .pace-spend-bar-col[data-unpriced="true"] .pace-spend-bar-fill {
+    background-color: Canvas;
+    border: 1px solid CanvasText;
+    box-shadow: none;
+  }
+
+  .pace-spend-bar-col[data-active="true"] .pace-spend-bar-fill {
+    background-color: Highlight;
+    border-color: Highlight;
+  }
+
+  .pace-spend-bar-track {
+    border: 1px solid CanvasText;
+    box-shadow: none;
+  }
+
+  .pace-spend-bar-meter {
+    forced-color-adjust: none;
+    background-color: Highlight;
   }
 }

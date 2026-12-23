@@ -143,6 +143,123 @@ export function formatFreshness(capturedAtUnix: number, nowUnix: number): string
   return `${formatDurationCompact(age)} ago`;
 }
 
+/** Mirrors `pace_tui::format_tokens_compact` (`850`, `18.4K`, `420K`, `12.6M`, `1.4B`). */
+export function formatTokensCompact(tokens: number): string {
+  if (!Number.isFinite(tokens) || tokens <= 0) {
+    return "0";
+  }
+  const n = Math.floor(tokens);
+  if (n < 1_000) {
+    return String(n);
+  }
+  if (n < 99_950) {
+    const tenths = Math.floor((n + 50) / 100);
+    return `${Math.floor(tenths / 10)}.${tenths % 10}K`;
+  }
+  if (n < 999_500) {
+    return `${Math.floor((n + 500) / 1_000)}K`;
+  }
+  if (n < 99_950_000) {
+    const tenths = Math.floor((n + 50_000) / 100_000);
+    return `${Math.floor(tenths / 10)}.${tenths % 10}M`;
+  }
+  if (n < 999_500_000) {
+    return `${Math.floor((n + 500_000) / 1_000_000)}M`;
+  }
+  const tenths = Math.floor((n + 50_000_000) / 100_000_000);
+  return `${Math.floor(tenths / 10)}.${tenths % 10}B`;
+}
+
+/** Mirrors `pace_tui::format_usd_compact` (`$0.00`, `<$0.01`, `$14.20`, `$1,240`). */
+export function formatUsdCompact(usd: number): string {
+  if (!Number.isFinite(usd) || usd <= 0) {
+    return "$0.00";
+  }
+  if (usd < 0.005) {
+    return "<$0.01";
+  }
+  if (usd < 1_000) {
+    const micro = Math.round(usd * 1_000_000);
+    const cents = Math.floor((micro + 5_000) / 10_000);
+    if (cents < 100_000) {
+      return `$${Math.floor(cents / 100)}.${String(cents % 100).padStart(2, "0")}`;
+    }
+  }
+  const whole = Math.round(usd);
+  return `$${String(whole).replace(/\B(?=(\d{3})+(?!\d))/g, ",")}`;
+}
+
+/**
+ * Formats an API-equivalent USD reading honestly with an explicit `est.` label when priced,
+ * `unpriced` / `Unpriced` for unpriced-only buckets, and `est. $X.XX+` for mixed buckets.
+ */
+export function formatSpendEstimate(
+  costUsd: number,
+  totalTokens: number,
+  hasUnpriced: boolean,
+  capitalize = false,
+): { text: string; spoken: string; hasPartialQualification: boolean } {
+  if (!hasUnpriced) {
+    const formatted = formatUsdCompact(costUsd);
+    return {
+      text: `est. ${formatted}`,
+      spoken: `API-equivalent estimate ${formatted}`,
+      hasPartialQualification: false,
+    };
+  }
+  if (costUsd <= 0 && totalTokens > 0) {
+    return {
+      text: capitalize ? "Unpriced" : "unpriced",
+      spoken: "unpriced",
+      hasPartialQualification: false,
+    };
+  }
+  if (costUsd > 0) {
+    const formatted = formatUsdCompact(costUsd);
+    return {
+      text: `est. ${formatted}+`,
+      spoken: `API-equivalent estimate ${formatted} plus unpriced models`,
+      hasPartialQualification: true,
+    };
+  }
+  const formatted = formatUsdCompact(0);
+  return {
+    text: `est. ${formatted}`,
+    spoken: `API-equivalent estimate ${formatted}`,
+    hasPartialQualification: false,
+  };
+}
+
+const SHORT_MONTHS = [
+  "Jan",
+  "Feb",
+  "Mar",
+  "Apr",
+  "May",
+  "Jun",
+  "Jul",
+  "Aug",
+  "Sep",
+  "Oct",
+  "Nov",
+  "Dec",
+] as const;
+
+/** Formats `YYYY-MM-DD` to `Dec 20` without local timezone shifting. */
+export function formatSpendDateShort(ymd: string): string {
+  const parts = ymd.split("-");
+  if (parts.length !== 3) {
+    return ymd;
+  }
+  const monthIdx = Number.parseInt(parts[1] ?? "", 10) - 1;
+  const day = Number.parseInt(parts[2] ?? "", 10);
+  const month = SHORT_MONTHS[monthIdx];
+  if (!month || !Number.isFinite(day)) {
+    return ymd;
+  }
+  return `${month} ${day}`;
+}
+
 export const STALE_OBSERVATION_SECS = 600;
 
 export function formatObservedAge(

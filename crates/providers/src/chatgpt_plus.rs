@@ -1532,4 +1532,45 @@ mod tests {
             );
         }
     }
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_rollout_quota_fallback_remains_active_with_project()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_797_369_500;
+        let tmp = tempfile::TempDir::new()?;
+        let sess_dir = tmp.path().join(".codex/sessions/2026/12/15");
+        std::fs::create_dir_all(&sess_dir)?;
+        let real = sess_dir.join("real.jsonl");
+        let link = sess_dir.join("rollout-test.jsonl");
+        let body = format!(
+            concat!(
+                r#"{{"type":"session_meta","payload":{{"cwd":"/src/pace"}}}}"#,
+                "\n",
+                r#"{{"type":"event_msg","payload":{{"type":"token_count","rate_limits":{{"primary":{{"used_percent":42.0,"window_minutes":300,"resets_at":{}}},"secondary":{{"used_percent":12.0,"window_minutes":10080,"resets_at":{}}}}}}}}}"#,
+                "\n"
+            ),
+            now + 3_600,
+            now + 400_000
+        );
+        std::fs::write(&real, body)?;
+        std::os::unix::fs::symlink(&real, &link)?;
+
+        let fs_adapter =
+            crate::fs_adapter::RealFileSystem::with_home(tmp.path().to_string_lossy().into_owned());
+        let cmd = StubCmd {
+            res: Err(CommandError::NotFound("codex".to_owned())),
+        };
+        let clock = VirtualClock::new(now);
+        let snap = probe_with_cache(&fs_adapter, &cmd, &clock, &CacheLoad::Missing);
+        assert_eq!(snap.source_health, SourceHealth::LiveLocal);
+        let ProviderState::Active {
+            top_attribution, ..
+        } = snap.state
+        else {
+            return Err(format!("expected active snapshot, got {:?}", snap.state).into());
+        };
+        let attr = top_attribution.ok_or("expected rollout attribution")?;
+        assert_eq!(attr.top_project.as_str(), "pace");
+        Ok(())
+    }
 }

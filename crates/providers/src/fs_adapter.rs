@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::env;
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -28,6 +28,157 @@ impl Clock for SystemClock {
     }
 }
 
+/// Opens an existing regular file without following symlinks or blocking on FIFOs/devices.
+///
+/// Checks `symlink_metadata` before `open()` so special files such as FIFOs are rejected
+/// immediately, passes `O_NOFOLLOW | O_NONBLOCK` on verified Unix targets, and verifies post-open
+/// `fstat` matches the checked `(dev, ino)` regular file.
+pub(crate) fn open_regular_file_nofollow(path: &Path) -> std::io::Result<File> {
+    let sym_meta = fs::symlink_metadata(path)?;
+    if !sym_meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        #[cfg(target_os = "macos")]
+        const NOFOLLOW_NONBLOCK: i32 = 0x0100 | 0x0004;
+        #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+        const NOFOLLOW_NONBLOCK: i32 = 0x20000 | 0x0800;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        const NOFOLLOW_NONBLOCK: i32 = 0x8000 | 0x0800;
+        #[cfg(any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")
+            )
+        ))]
+        opts.custom_flags(NOFOLLOW_NONBLOCK);
+    }
+
+    let file = opts.open(path)?;
+    let opened_meta = file.metadata()?;
+    if !opened_meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (opened_meta.dev(), opened_meta.ino()) != (sym_meta.dev(), sym_meta.ino()) {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidInput,
+                "file changed during open",
+            ));
+        }
+    }
+    Ok(file)
+}
+
+/// Opens or creates a regular lock file without following symlinks or blocking on FIFOs/devices.
+pub(crate) fn open_lock_file_nofollow(path: &Path) -> std::io::Result<File> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidInput,
+                "lock target is not a regular file",
+            ));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.create(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        #[cfg(target_os = "macos")]
+        const NOFOLLOW_NONBLOCK: i32 = 0x0100 | 0x0004;
+        #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+        const NOFOLLOW_NONBLOCK: i32 = 0x20000 | 0x0800;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        const NOFOLLOW_NONBLOCK: i32 = 0x8000 | 0x0800;
+        opts.mode(0o600);
+        #[cfg(any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")
+            )
+        ))]
+        opts.custom_flags(NOFOLLOW_NONBLOCK);
+    }
+
+    let file = opts.open(path)?;
+    let opened_meta = file.metadata()?;
+    if !opened_meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "lock target is not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+fn read_file_bounded(file: File, path: &str, max_bytes: usize) -> Result<(Vec<u8>, bool), FsError> {
+    let limit = u64::try_from(max_bytes.saturating_add(1)).unwrap_or(u64::MAX);
+    let mut buf = Vec::new();
+    file.take(limit)
+        .read_to_end(&mut buf)
+        .map_err(|err| map_io_err(path, &err))?;
+    let truncated = buf.len() > max_bytes;
+    if truncated {
+        buf.truncate(max_bytes);
+    }
+    Ok((buf, truncated))
+}
+
+/// Fast raw-byte substring prefilter avoiding `slice::windows` overhead on multi-gigabyte logs.
+fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    let n = needle.len();
+    if n == 0 || haystack.len() < n {
+        return false;
+    }
+    if n == 1 {
+        return haystack.contains(&needle[0]);
+    }
+    // Anchor on `needle[1]` (the first key character after `"` for JSON key needles) to skip
+    // frequent quote delimiters before verifying full slice equality.
+    let anchor = needle[1];
+    let first = needle[0];
+    let last = needle[n - 1];
+    let limit = haystack.len() - n;
+    let mut i = 0;
+    while i <= limit {
+        let Some(offset) = haystack[i + 1..=limit + 1]
+            .iter()
+            .position(|&b| b == anchor)
+        else {
+            return false;
+        };
+        let pos = i + offset;
+        if haystack[pos] == first
+            && haystack[pos + n - 1] == last
+            && &haystack[pos..pos + n] == needle
+        {
+            return true;
+        }
+        i = pos + 1;
+    }
+    false
+}
+
 /// Real local filesystem boundary scoped to an explicit home and XDG directories.
 #[derive(Debug, Clone)]
 pub struct RealFileSystem {
@@ -41,12 +192,7 @@ impl RealFileSystem {
     /// Reads `HOME`/`USERPROFILE` and XDG environment variables once at boundary initialization.
     #[must_use]
     pub fn from_env() -> Self {
-        let non_empty_env = |key: &str| {
-            env::var(key)
-                .ok()
-                .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty())
-        };
+        let non_empty_env = |key: &str| env::var(key).ok().filter(|v| !v.is_empty());
         let home = non_empty_env("HOME").or_else(|| non_empty_env("USERPROFILE"));
         Self {
             home,
@@ -85,12 +231,150 @@ impl RealFileSystem {
 fn map_io_err(path: &str, err: &std::io::Error) -> FsError {
     if err.kind() == ErrorKind::NotFound {
         FsError::NotFound(path.to_owned())
+    } else if err.kind() == ErrorKind::InvalidInput && err.to_string() == "not a regular file" {
+        FsError::ReadFailed {
+            path: path.to_owned(),
+            reason: "not a regular file".to_owned(),
+        }
     } else {
         FsError::ReadFailed {
             path: path.to_owned(),
             reason: err.kind().to_string(),
         }
     }
+}
+
+enum CompactStrState {
+    Outside,
+    Keeping { escaped: bool },
+    Dropping { escaped: bool },
+}
+
+struct JsonStringCompactor {
+    out: Vec<u8>,
+    state: CompactStrState,
+    str_open_pos: usize,
+    str_bytes: usize,
+    overflowed: bool,
+}
+
+impl JsonStringCompactor {
+    const MAX_COMPACT_STR_BYTES: usize = 4096;
+    const MAX_COMPACT_LINE_BYTES: usize = 16 * 1024 * 1024;
+
+    fn from_initial(initial: &[u8]) -> Self {
+        let mut compactor = Self {
+            out: Vec::with_capacity(initial.len().min(64 * 1024)),
+            state: CompactStrState::Outside,
+            str_open_pos: 0,
+            str_bytes: 0,
+            overflowed: false,
+        };
+        compactor.push_bytes(initial);
+        compactor
+    }
+
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        if self.overflowed {
+            return;
+        }
+        for &b in bytes {
+            match self.state {
+                CompactStrState::Outside => {
+                    self.push_raw(b);
+                    if b == b'"' {
+                        self.state = CompactStrState::Keeping { escaped: false };
+                        self.str_open_pos = self.out.len();
+                        self.str_bytes = 0;
+                    }
+                }
+                CompactStrState::Keeping { escaped: true } => {
+                    self.state = CompactStrState::Keeping { escaped: false };
+                    self.push_content_byte(b);
+                }
+                CompactStrState::Keeping { escaped: false } => {
+                    if b == b'\\' {
+                        self.state = CompactStrState::Keeping { escaped: true };
+                        self.push_content_byte(b);
+                    } else if b == b'"' {
+                        self.state = CompactStrState::Outside;
+                        self.push_raw(b'"');
+                    } else {
+                        self.push_content_byte(b);
+                    }
+                }
+                CompactStrState::Dropping { escaped: true } => {
+                    self.state = CompactStrState::Dropping { escaped: false };
+                }
+                CompactStrState::Dropping { escaped: false } => {
+                    if b == b'\\' {
+                        self.state = CompactStrState::Dropping { escaped: true };
+                    } else if b == b'"' {
+                        self.state = CompactStrState::Outside;
+                        self.push_raw(b'"');
+                    }
+                }
+            }
+            if self.overflowed {
+                return;
+            }
+        }
+    }
+
+    fn push_content_byte(&mut self, b: u8) {
+        self.str_bytes = self.str_bytes.saturating_add(1);
+        if self.str_bytes > Self::MAX_COMPACT_STR_BYTES {
+            self.out.truncate(self.str_open_pos);
+            self.state = CompactStrState::Dropping {
+                escaped: matches!(self.state, CompactStrState::Keeping { escaped: true }),
+            };
+            return;
+        }
+        self.push_raw(b);
+    }
+
+    fn push_raw(&mut self, b: u8) {
+        if self.out.len() >= Self::MAX_COMPACT_LINE_BYTES {
+            self.overflowed = true;
+            self.out.clear();
+            return;
+        }
+        self.out.push(b);
+    }
+}
+
+fn read_visit_line(
+    reader: &mut BufReader<File>,
+    path: &str,
+    scratch: &mut Vec<u8>,
+) -> Result<Option<JsonStringCompactor>, FsError> {
+    const COMPACT_TRIGGER_BYTES: usize = 1024 * 1024;
+    scratch.clear();
+    let mut compactor: Option<JsonStringCompactor> = None;
+    loop {
+        let buf = reader.fill_buf().map_err(|err| map_io_err(path, &err))?;
+        if buf.is_empty() {
+            break;
+        }
+        let newline_pos = buf.iter().position(|&b| b == b'\n');
+        let take_len = newline_pos.map_or(buf.len(), |pos| pos + 1);
+        let chunk = &buf[..take_len];
+        if let Some(ref mut comp) = compactor {
+            comp.push_bytes(chunk);
+        } else if scratch.len().saturating_add(take_len) <= COMPACT_TRIGGER_BYTES {
+            scratch.extend_from_slice(chunk);
+        } else {
+            let mut comp = JsonStringCompactor::from_initial(scratch);
+            scratch.clear();
+            comp.push_bytes(chunk);
+            compactor = Some(comp);
+        }
+        reader.consume(take_len);
+        if newline_pos.is_some() {
+            break;
+        }
+    }
+    Ok(compactor)
 }
 
 impl FileSystem for RealFileSystem {
@@ -130,6 +414,25 @@ impl FileSystem for RealFileSystem {
         fs::metadata(path).is_ok_and(|meta| meta.is_dir())
     }
 
+    fn is_real_dir(&self, path: &str) -> bool {
+        self.check_real_dir(path).unwrap_or(false)
+    }
+
+    fn check_real_dir(&self, path: &str) -> Result<bool, FsError> {
+        let p = Path::new(path);
+        let norm: PathBuf = p.components().collect();
+        let target = if norm.as_os_str().is_empty() {
+            p
+        } else {
+            norm.as_path()
+        };
+        match fs::symlink_metadata(target) {
+            Ok(meta) => Ok(meta.file_type().is_dir()),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(map_io_err(path, &err)),
+        }
+    }
+
     fn mtime_unix_secs(&self, path: &str) -> Result<u64, FsError> {
         let meta = fs::metadata(path).map_err(|err| map_io_err(path, &err))?;
         let modified = meta.modified().map_err(|err| map_io_err(path, &err))?;
@@ -137,6 +440,31 @@ impl FileSystem for RealFileSystem {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         Ok(secs)
+    }
+
+    fn file_mtime_nanos(&self, path: &str) -> Result<u128, FsError> {
+        let meta = fs::symlink_metadata(path).map_err(|err| map_io_err(path, &err))?;
+        if !meta.file_type().is_file() {
+            return Err(FsError::ReadFailed {
+                path: path.to_owned(),
+                reason: "not a regular file".to_owned(),
+            });
+        }
+        let modified = meta.modified().map_err(|err| map_io_err(path, &err))?;
+        Ok(modified
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos()))
+    }
+
+    fn file_size_bytes(&self, path: &str) -> Result<u64, FsError> {
+        let meta = fs::symlink_metadata(path).map_err(|err| map_io_err(path, &err))?;
+        if !meta.file_type().is_file() {
+            return Err(FsError::ReadFailed {
+                path: path.to_owned(),
+                reason: "not a regular file".to_owned(),
+            });
+        }
+        Ok(meta.len())
     }
 
     fn read_to_string(&self, path: &str) -> Result<String, FsError> {
@@ -154,16 +482,17 @@ impl FileSystem for RealFileSystem {
 
     fn read_bytes_bounded(&self, path: &str, max_bytes: usize) -> Result<(Vec<u8>, bool), FsError> {
         let file = File::open(path).map_err(|err| map_io_err(path, &err))?;
-        let limit = u64::try_from(max_bytes.saturating_add(1)).unwrap_or(u64::MAX);
-        let mut buf = Vec::new();
-        file.take(limit)
-            .read_to_end(&mut buf)
-            .map_err(|err| map_io_err(path, &err))?;
-        let truncated = buf.len() > max_bytes;
-        if truncated {
-            buf.truncate(max_bytes);
-        }
-        Ok((buf, truncated))
+        read_file_bounded(file, path, max_bytes)
+    }
+
+    fn read_regular_bytes_bounded(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<(Vec<u8>, bool), FsError> {
+        let file =
+            open_regular_file_nofollow(Path::new(path)).map_err(|err| map_io_err(path, &err))?;
+        read_file_bounded(file, path, max_bytes)
     }
 
     fn read_tail(&self, path: &str, max_bytes: usize) -> Result<String, FsError> {
@@ -241,10 +570,56 @@ impl FileSystem for RealFileSystem {
         Ok(Vec::from(kept))
     }
 
+    fn visit_lines_matching(
+        &self,
+        path: &str,
+        needles: &[&str],
+        visit: &mut dyn FnMut(&str),
+    ) -> Result<(), FsError> {
+        let file =
+            open_regular_file_nofollow(Path::new(path)).map_err(|err| map_io_err(path, &err))?;
+        let mut reader = BufReader::with_capacity(64 * 1024, file);
+        let mut scratch = Vec::with_capacity(8 * 1024);
+        let needle_bytes: Vec<&[u8]> = needles.iter().map(|n| n.as_bytes()).collect();
+
+        loop {
+            let compactor = read_visit_line(&mut reader, path, &mut scratch)?;
+            let slice = if let Some(ref comp) = compactor {
+                if comp.overflowed {
+                    // The reader consumed this entire record. Keep valid records on either side.
+                    continue;
+                }
+                comp.out.as_slice()
+            } else {
+                if scratch.is_empty() {
+                    break;
+                }
+                scratch.as_slice()
+            };
+            if slice.is_empty() {
+                continue;
+            }
+            // Fast raw-byte prefilter avoids UTF-8/JSON work on unrelated lines.
+            let matched = needle_bytes
+                .iter()
+                .any(|needle| contains_subslice(slice, needle));
+            if !matched {
+                continue;
+            }
+            let line = String::from_utf8_lossy(slice);
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                visit(trimmed);
+            }
+        }
+        Ok(())
+    }
+
     fn list_dir(&self, dir_path: &str) -> Result<Vec<String>, FsError> {
         let entries = fs::read_dir(dir_path).map_err(|err| map_io_err(dir_path, &err))?;
         let mut names = Vec::new();
-        for entry in entries.flatten() {
+        for entry in entries {
+            let entry = entry.map_err(|err| map_io_err(dir_path, &err))?;
             if let Some(name) = entry.file_name().to_str() {
                 names.push(name.to_owned());
             }
@@ -479,7 +854,7 @@ pub fn augmented_search_path(
         }
     }
 
-    if let Some(home_dir) = home.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(home_dir) = home.filter(|s| !s.is_empty()) {
         let home_path = Path::new(home_dir);
         let rels: &[&str] = if os == "windows" {
             &[".local/bin", ".cargo/bin", ".bun/bin"]
@@ -912,6 +1287,13 @@ fn wait_for_matching_line(
     }
 }
 
+fn env_home() -> Option<String> {
+    env::var("HOME")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .or_else(|| env::var("USERPROFILE").ok().filter(|v| !v.is_empty()))
+}
+
 impl CommandRunner for RealCommandRunner {
     fn run(
         &self,
@@ -920,9 +1302,7 @@ impl CommandRunner for RealCommandRunner {
         timeout_ms: u64,
     ) -> Result<CommandOutput, CommandError> {
         let path_var = env::var_os("PATH");
-        let home = env::var("HOME")
-            .ok()
-            .or_else(|| env::var("USERPROFILE").ok());
+        let home = env_home();
         Self::run_with_env(
             program,
             args,
@@ -941,9 +1321,7 @@ impl CommandRunner for RealCommandRunner {
         timeout_ms: u64,
     ) -> Result<CommandOutput, CommandError> {
         let path_var = env::var_os("PATH");
-        let home = env::var("HOME")
-            .ok()
-            .or_else(|| env::var("USERPROFILE").ok());
+        let home = env_home();
         Self::run_with_env(
             program,
             args,
@@ -963,9 +1341,7 @@ impl CommandRunner for RealCommandRunner {
         timeout_ms: u64,
     ) -> Result<CommandOutput, CommandError> {
         let path_var = env::var_os("PATH");
-        let home = env::var("HOME")
-            .ok()
-            .or_else(|| env::var("USERPROFILE").ok());
+        let home = env_home();
         Self::run_stdin_until_with_env(
             program,
             args,
@@ -1120,6 +1496,98 @@ mod tests {
             empty_path_err,
             Err(pace_core::CommandError::NotFound(_))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn augmented_search_path_preserves_trailing_space_in_home() {
+        use super::augmented_search_path;
+        use std::ffi::OsStr;
+
+        let plain =
+            augmented_search_path(Some(OsStr::new("/usr/bin:/bin")), Some("/tmp/b"), "linux");
+        let spaced =
+            augmented_search_path(Some(OsStr::new("/usr/bin:/bin")), Some("/tmp/b "), "linux");
+        let plain_dirs: Vec<std::path::PathBuf> = std::env::split_paths(&plain).collect();
+        let spaced_dirs: Vec<std::path::PathBuf> = std::env::split_paths(&spaced).collect();
+        assert!(plain_dirs.contains(&std::path::PathBuf::from("/tmp/b/.opencode/bin")));
+        assert!(!plain_dirs.contains(&std::path::PathBuf::from("/tmp/b /.opencode/bin")));
+        assert!(spaced_dirs.contains(&std::path::PathBuf::from("/tmp/b /.opencode/bin")));
+        assert!(!spaced_dirs.contains(&std::path::PathBuf::from("/tmp/b/.opencode/bin")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn real_command_runner_isolates_home_binary_with_trailing_space()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::RealCommandRunner;
+        use std::ffi::OsStr;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::TempDir::new()?;
+        let home_plain = tmp.path().join("b");
+        let home_space = tmp.path().join("b ");
+        for (home, label) in [(&home_plain, "plain"), (&home_space, "spaced")] {
+            let bin_dir = home.join(".opencode/bin");
+            std::fs::create_dir_all(&bin_dir)?;
+            let exe = bin_dir.join("pace-test-home-space-cli");
+            std::fs::write(&exe, format!("#!/bin/sh\necho {label}\n"))?;
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755))?;
+        }
+        let plain_str = home_plain.to_str().ok_or("non-utf8 plain home")?;
+        let space_str = home_space.to_str().ok_or("non-utf8 spaced home")?;
+        let out_plain = RealCommandRunner::run_with_env(
+            "pace-test-home-space-cli",
+            &[],
+            None,
+            5_000,
+            Some(OsStr::new("/usr/bin:/bin")),
+            Some(plain_str),
+        )?;
+        let out_space = RealCommandRunner::run_with_env(
+            "pace-test-home-space-cli",
+            &[],
+            None,
+            5_000,
+            Some(OsStr::new("/usr/bin:/bin")),
+            Some(space_str),
+        )?;
+        assert_eq!(out_plain.stdout, "plain\n");
+        assert_eq!(out_space.stdout, "spaced\n");
+        Ok(())
+    }
+
+    #[test]
+    fn visit_lines_matching_compacts_oversized_json_string_blobs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::RealFileSystem;
+        use pace_core::FileSystem as _;
+
+        let tmp = tempfile::TempDir::new()?;
+        let path = tmp.path().join("huge.jsonl");
+        let chunk = r#"abc\"def\\ghi"#;
+        let repeats = (16 * 1024 * 1024) / chunk.len() + 1;
+        let huge_blob = chunk.repeat(repeats);
+        let line = format!(
+            r#"{{"type":"assistant","message":{{"id":"m1","model":"claude-sonnet-4-6","content":"{huge_blob}","usage":{{"input_tokens":1000,"output_tokens":50}}}}}}"#
+        );
+        assert!(line.len() > 16 * 1024 * 1024);
+        let oversized_array = "0,".repeat(8 * 1024 * 1024);
+        std::fs::write(&path, format!("{line}\n[{oversized_array}0]\n{line}\n"))?;
+
+        let fs = RealFileSystem::with_home(tmp.path().to_string_lossy().into_owned());
+        let mut seen = Vec::new();
+        fs.visit_lines_matching(
+            path.to_str().ok_or("non-utf8 path")?,
+            &["\"usage\""],
+            &mut |raw| {
+                seen.push(raw.to_owned());
+            },
+        )?;
+        assert_eq!(seen.len(), 2);
+        let parsed: serde_json::Value = serde_json::from_str(&seen[0])?;
+        assert_eq!(parsed["message"]["usage"]["input_tokens"], 1000);
+        assert_eq!(parsed["message"]["content"], "");
         Ok(())
     }
 
