@@ -1,4 +1,5 @@
 use pace_core::{PaceStatus, Ratio};
+pub use pace_core::{format_token_split, format_tokens_compact, format_tokens_per_min};
 
 /// Formats optional seconds into a compact human-readable duration (`3d 4h`, `1h 42m`, `<1m`, or `—`).
 #[must_use]
@@ -46,32 +47,6 @@ pub fn format_pace_verdict(pace: &PaceStatus, used: Ratio) -> String {
             }
         }
     }
-}
-
-/// Formats a token count into compact human-readable form (`850`, `18.4K`, `420K`, `12.6M`, `1.4B`).
-#[must_use]
-pub fn format_tokens_compact(tokens: u64) -> String {
-    if tokens < 1_000 {
-        return tokens.to_string();
-    }
-    if tokens < 99_950 {
-        let tenths = (tokens + 50) / 100;
-        return format!("{}.{}K", tenths / 10, tenths % 10);
-    }
-    if tokens < 999_500 {
-        let k = (tokens + 500) / 1_000;
-        return format!("{k}K");
-    }
-    if tokens < 99_950_000 {
-        let tenths = (tokens + 50_000) / 100_000;
-        return format!("{}.{}M", tenths / 10, tenths % 10);
-    }
-    if tokens < 999_500_000 {
-        let m = (tokens + 500_000) / 1_000_000;
-        return format!("{m}M");
-    }
-    let tenths = tokens.saturating_add(50_000_000) / 100_000_000;
-    format!("{}.{}B", tenths / 10, tenths % 10)
 }
 
 /// Formats a non-negative USD figure compactly (`$0.00`, `<$0.01`, `$14.20`, `$1,240`).

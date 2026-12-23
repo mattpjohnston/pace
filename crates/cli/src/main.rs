@@ -71,6 +71,7 @@ enum Command {
         now: u64,
     },
     /// Summarize local-first daily token usage and API-equivalent spend across providers.
+    #[command(visible_alias = "usage")]
     Spend {
         /// Rolling lookback window in days (1..=90).
         #[arg(long, default_value_t = DEFAULT_SPEND_WINDOW_DAYS, value_parser = clap::value_parser!(u16).range(1..=90))]
@@ -1186,11 +1187,11 @@ fn run_tui_command(fixture_dir: Option<&str>, now: u64) -> ExitCode {
         initial_spend,
         auto_refresh,
         move || load_snapshot(fixture_owned.as_deref(), now, true),
-        move |force| {
+        move |window_days, force| {
             Some(load_spend_snapshot(
                 spend_fixture.as_deref(),
                 now,
-                DEFAULT_SPEND_WINDOW_DAYS,
+                window_days,
                 force,
             ))
         },

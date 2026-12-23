@@ -12,6 +12,7 @@ import type {
   SetupStatus,
   SpendSnapshot,
   SpendTotals,
+  TokenCounts,
   UpdateNotice,
   WebConnectorState,
   WebConnectorStatus,
@@ -26,6 +27,7 @@ export type {
   SetupStatus,
   SpendSnapshot,
   SpendTotals,
+  TokenCounts,
   UpdateNotice,
   WebConnectorState,
   WebConnectorStatus,
@@ -271,547 +273,679 @@ export const PREVIEW_SETUP_STATUS: SetupStatus = {
   ],
 };
 
+const ZERO_TOKENS: TokenCounts = {
+  input: 0,
+  output: 0,
+  cache_read: 0,
+  cache_write: 0,
+  reasoning: 0,
+};
+
+function addTokenCounts(a: TokenCounts, b: TokenCounts): TokenCounts {
+  return {
+    input: a.input + b.input,
+    output: a.output + b.output,
+    cache_read: a.cache_read + b.cache_read,
+    cache_write: a.cache_write + b.cache_write,
+    reasoning: a.reasoning + b.reasoning,
+  };
+}
+
+function subTokenCounts(a: TokenCounts, b: TokenCounts): TokenCounts {
+  return {
+    input: Math.max(0, a.input - b.input),
+    output: Math.max(0, a.output - b.output),
+    cache_read: Math.max(0, a.cache_read - b.cache_read),
+    cache_write: Math.max(0, a.cache_write - b.cache_write),
+    reasoning: Math.max(0, a.reasoning - b.reasoning),
+  };
+}
+
+function allocateBandTokens(
+  days: ReadonlyArray<Omit<DailySpendBucket, "tokens">>,
+  target: TokenCounts,
+): DailySpendBucket[] {
+  const activeIndices = days
+    .map((d, idx) => (d.total_tokens > 0 ? idx : -1))
+    .filter((idx) => idx >= 0);
+  const reasoningIndices = activeIndices.filter((idx) =>
+    days[idx]?.by_provider.some((p) => p.provider_id === "chat_gpt_plus"),
+  );
+  const totalBandTokens = activeIndices.reduce(
+    (acc, idx) => acc + (days[idx]?.total_tokens ?? 0),
+    0,
+  );
+  const totalReasonCap = reasoningIndices.reduce(
+    (acc, idx) => acc + (days[idx]?.total_tokens ?? 0),
+    0,
+  );
+  const lastActiveIdx = activeIndices.at(-1) ?? -1;
+  const lastReasonIdx = reasoningIndices.at(-1) ?? -1;
+
+  let remInput = target.input;
+  let remOutput = target.output;
+  let remCacheWrite = target.cache_write;
+  let remReasoning = target.reasoning;
+
+  const out: DailySpendBucket[] = days.map((d) => ({ ...d, tokens: { ...ZERO_TOKENS } }));
+  for (const idx of activeIndices) {
+    const day = days[idx];
+    if (!day) continue;
+    const isLastActive = idx === lastActiveIdx;
+    const hasReason = reasoningIndices.includes(idx);
+    const reasoning = hasReason
+      ? idx === lastReasonIdx
+        ? remReasoning
+        : Math.min(
+            remReasoning,
+            Math.round((target.reasoning * day.total_tokens) / Math.max(1, totalReasonCap)),
+          )
+      : 0;
+    remReasoning -= reasoning;
+
+    const input = isLastActive
+      ? remInput
+      : Math.min(
+          remInput,
+          Math.round((target.input * day.total_tokens) / Math.max(1, totalBandTokens)),
+        );
+    remInput -= input;
+
+    const output = isLastActive
+      ? remOutput
+      : Math.min(
+          remOutput,
+          Math.round((target.output * day.total_tokens) / Math.max(1, totalBandTokens)),
+        );
+    remOutput -= output;
+
+    const cacheWrite = isLastActive
+      ? remCacheWrite
+      : Math.min(
+          remCacheWrite,
+          Math.round((target.cache_write * day.total_tokens) / Math.max(1, totalBandTokens)),
+        );
+    remCacheWrite -= cacheWrite;
+
+    const cacheRead = Math.max(0, day.total_tokens - input - output - cacheWrite - reasoning);
+    out[idx] = {
+      ...day,
+      tokens: {
+        input,
+        output,
+        cache_read: cacheRead,
+        cache_write: cacheWrite,
+        reasoning,
+      },
+    };
+  }
+  return out;
+}
+
+const PREVIEW_SPEND_TODAY: SpendTotals = {
+  tokens: {
+    input: 1_420_000,
+    output: 310_000,
+    cache_read: 16_200_000,
+    cache_write: 420_000,
+    reasoning: 80_000,
+  },
+  total_tokens: 18_430_000,
+  cost_usd: 14.2,
+  cache_savings_usd: 41.8,
+  cache_hit_ratio: 0.898,
+};
+
+const PREVIEW_SPEND_LAST_7D: SpendTotals = {
+  tokens: {
+    input: 8_950_000,
+    output: 1_940_000,
+    cache_read: 98_400_000,
+    cache_write: 2_310_000,
+    reasoning: 520_000,
+  },
+  total_tokens: 112_120_000,
+  cost_usd: 86.45,
+  cache_savings_usd: 254.2,
+  cache_hit_ratio: 0.897,
+};
+
+const PREVIEW_SPEND_PERIOD_30D: SpendTotals = {
+  tokens: {
+    input: 24_600_000,
+    output: 5_180_000,
+    cache_read: 268_400_000,
+    cache_write: 6_120_000,
+    reasoning: 1_480_000,
+  },
+  total_tokens: 305_780_000,
+  cost_usd: 218.4,
+  cache_savings_usd: 684.5,
+  cache_hit_ratio: 0.897,
+};
+
+const RAW_PREVIEW_DAILY_30D: ReadonlyArray<Omit<DailySpendBucket, "tokens">> = [
+  {
+    date: "2025-11-07",
+    cost_usd: 3.1,
+    total_tokens: 4_200_000,
+    by_provider: [
+      { provider_id: "claude_pro", cost_usd: 3.1, total_tokens: 4_200_000, has_unpriced: false },
+    ],
+    has_unpriced: false,
+    has_estimated_allocation: false,
+  },
+  {
+    date: "2025-11-08",
+    cost_usd: 0,
+    total_tokens: 0,
+    by_provider: [],
+    has_unpriced: false,
+    has_estimated_allocation: false,
+  },
+  {
+    date: "2025-11-09",
+    cost_usd: 1.8,
+    total_tokens: 2_500_000,
+    by_provider: [
+      {
+        provider_id: "google_ultra",
+        cost_usd: 1.8,
+        total_tokens: 2_500_000,
+        has_unpriced: false,
+      },
+    ],
+    has_unpriced: false,
+    has_estimated_allocation: false,
+  },
+  {
+    date: "2025-11-10",
+    cost_usd: 6.4,
+    total_tokens: 8_900_000,
+    by_provider: [
+      { provider_id: "claude_pro", cost_usd: 4.2, total_tokens: 5_400_000, has_unpriced: false },
+      {
+        provider_id: "chat_gpt_plus",
+        cost_usd: 2.2,
+        total_tokens: 3_500_000,
+        has_unpriced: false,
+      },
+    ],
+    has_unpriced: false,
+    has_estimated_allocation: false,
+  },
+  {
+    date: "2025-11-11",
+    cost_usd: 8.2,
+    total_tokens: 12_100_000,
+    by_provider: [
+      { provider_id: "claude_pro", cost_usd: 2.5, total_tokens: 3_200_000, has_unpriced: false },
+      {
+        provider_id: "google_ultra",
+        cost_usd: 2.7,
+        total_tokens: 3_900_000,
+        has_unpriced: false,
+      },
+      {
+        provider_id: "chat_gpt_plus",
+        cost_usd: 3.0,
+        total_tokens: 5_000_000,
+        has_unpriced: false,
+      },
+    ],
+    has_unpriced: false,
+    has_estimated_allocation: false,
+  },
+  {
+    date: "2025-11-12",
+    cost_usd: 5.1,
+    total_tokens: 7_300_000,
+    by_provider: [
+      {
+        provider_id: "google_ultra",
+        cost_usd: 3.2,
+        total_tokens: 4_600_000,
+        has_unpriced: false,
+      },
+      { provider_id: "claude_pro", cost_usd: 1.9, total_tokens: 2_700_000, has_unpriced: false },
+    ],
+    has_unpriced: false,
+    has_estimated_allocation: false,
+  },
+  {
+    date: "2025-11-13",
+    cost_usd: 4.9,
+    total_tokens: 6_800_000,
+    by_provider: [
+      { provider_id: "claude_pro", cost_usd: 4.9, total_tokens: 6_800_000, has_unpriced: false },
+    ],
+    has_unpriced: false,
+    has_estimated_allocation: false,
+  },
+  {
+    date: "2025-11-14",
+    cost_usd: 9.6,
+    total_tokens: 13_400_000,
+    by_provider: [
+      { provider_id: "claude_pro", cost_usd: 6.1, total_tokens: 8_300_000, has_unpriced: false },
+      {
+        provider_id: "google_ultra",
+        cost_usd: 3.5,
+        total_tokens: 5_100_000,
+        has_unpriced: false,
+      },
+    ],
+    has_unpriced: false,
+    has_estimated_allocation: false,
+  },
+  {
+    date: "2025-11-15",
+    cost_usd: 2.2,
+    total_tokens: 3_100_000,
+    by_provider: [
+      {
+        provider_id: "chat_gpt_plus",
+        cost_usd: 2.2,
+        total_tokens: 3_100_000,
+        has_unpriced: false,
+      },
+    ],
+    has_unpriced: false,
+    has_estimated_allocation: false,
+  },
+  {
+    date: "2025-11-16",
+    cost_usd: 0,
+    total_tokens: 0,
+    by_provider: [],
+    has_unpriced: false,
+    has_estimated_allocation: false,
+  },
+  {
+    date: "2025-11-17",
+    cost_usd: 7.5,
+    total_tokens: 10_600_000,
+    by_provider: [
+      { provider_id: "claude_pro", cost_usd: 4.6, total_tokens: 6_200_000, has_unpriced: false },
+      {
+        provider_id: "google_ultra",
+        cost_usd: 2.9,
+        total_tokens: 4_400_000,
+        has_unpriced: false,
+      },
+    ],
+    has_unpriced: false,
+    has_estimated_allocation: false,
+  },
+  {
+    date: "2025-11-18",
+    cost_usd: 11.4,
+    total_tokens: 18_600_000,
+    by_provider: [
+      { provider_id: "claude_pro", cost_usd: 3.6, total_tokens: 6_400_000, has_unpriced: false },
+      {
+        provider_id: "google_ultra",
+        cost_usd: 4.4,
+        total_tokens: 6_300_000,
+        has_unpriced: false,
+      },
+      {
+        provider_id: "chat_gpt_plus",
+        cost_usd: 3.4,
+        total_tokens: 5_900_000,
+        has_unpriced: false,
+      },
+    ],
+    has_unpriced: false,
+    has_estimated_allocation: false,
+  },
+  {
+    date: "2025-11-19",
+    cost_usd: 6.8,
+    total_tokens: 9_500_000,
+    by_provider: [
+      {
+        provider_id: "google_ultra",
+        cost_usd: 4.1,
+        total_tokens: 5_900_000,
+        has_unpriced: false,
+      },
+      {
+        provider_id: "chat_gpt_plus",
+        cost_usd: 2.7,
+        total_tokens: 3_600_000,
+        has_unpriced: false,
+      },
+    ],
+    has_unpriced: false,
+    has_estimated_allocation: false,
+  },
+  {
+    date: "2025-11-20",
+    cost_usd: 5.9,
+    total_tokens: 8_200_000,
+    by_provider: [
+      { provider_id: "claude_pro", cost_usd: 5.9, total_tokens: 8_200_000, has_unpriced: false },
+    ],
+    has_unpriced: false,
+    has_estimated_allocation: false,
+  },
+  {
+    date: "2025-11-21",
+    cost_usd: 8.7,
+    total_tokens: 12_100_000,
+    by_provider: [
+      { provider_id: "claude_pro", cost_usd: 5.1, total_tokens: 7_000_000, has_unpriced: false },
+      {
+        provider_id: "google_ultra",
+        cost_usd: 3.6,
+        total_tokens: 5_100_000,
+        has_unpriced: false,
+      },
+    ],
+    has_unpriced: false,
+    has_estimated_allocation: false,
+  },
+  {
+    date: "2025-11-22",
+    cost_usd: 3.4,
+    total_tokens: 4_900_000,
+    by_provider: [
+      {
+        provider_id: "open_code_go",
+        cost_usd: 1.2,
+        total_tokens: 2_100_000,
+        has_unpriced: false,
+      },
+      { provider_id: "claude_pro", cost_usd: 2.2, total_tokens: 2_800_000, has_unpriced: false },
+    ],
+    has_unpriced: false,
+    has_estimated_allocation: false,
+  },
+  {
+    date: "2025-11-23",
+    cost_usd: 1.5,
+    total_tokens: 2_300_000,
+    by_provider: [
+      {
+        provider_id: "google_ultra",
+        cost_usd: 1.5,
+        total_tokens: 2_300_000,
+        has_unpriced: false,
+      },
+    ],
+    has_unpriced: false,
+    has_estimated_allocation: false,
+  },
+  {
+    date: "2025-11-24",
+    cost_usd: 9.2,
+    total_tokens: 13_480_000,
+    by_provider: [
+      { provider_id: "claude_pro", cost_usd: 5.8, total_tokens: 7_900_000, has_unpriced: false },
+      {
+        provider_id: "google_ultra",
+        cost_usd: 1.4,
+        total_tokens: 2_200_000,
+        has_unpriced: false,
+      },
+      {
+        provider_id: "chat_gpt_plus",
+        cost_usd: 2.0,
+        total_tokens: 3_380_000,
+        has_unpriced: false,
+      },
+    ],
+    has_unpriced: false,
+    has_estimated_allocation: false,
+  },
+  {
+    date: "2025-11-25",
+    cost_usd: 10.1,
+    total_tokens: 14_200_000,
+    by_provider: [
+      { provider_id: "claude_pro", cost_usd: 6.4, total_tokens: 8_800_000, has_unpriced: false },
+      {
+        provider_id: "chat_gpt_plus",
+        cost_usd: 3.7,
+        total_tokens: 5_400_000,
+        has_unpriced: false,
+      },
+    ],
+    has_unpriced: false,
+    has_estimated_allocation: false,
+  },
+  {
+    date: "2025-11-26",
+    cost_usd: 7.3,
+    total_tokens: 10_400_000,
+    by_provider: [
+      {
+        provider_id: "google_ultra",
+        cost_usd: 4.5,
+        total_tokens: 6_400_000,
+        has_unpriced: false,
+      },
+      { provider_id: "claude_pro", cost_usd: 2.8, total_tokens: 4_000_000, has_unpriced: false },
+    ],
+    has_unpriced: false,
+    has_estimated_allocation: false,
+  },
+  {
+    date: "2025-11-27",
+    cost_usd: 6.2,
+    total_tokens: 8_600_000,
+    by_provider: [
+      { provider_id: "claude_pro", cost_usd: 4.0, total_tokens: 5_500_000, has_unpriced: false },
+      {
+        provider_id: "chat_gpt_plus",
+        cost_usd: 2.2,
+        total_tokens: 3_100_000,
+        has_unpriced: false,
+      },
+    ],
+    has_unpriced: false,
+    has_estimated_allocation: false,
+  },
+  {
+    date: "2025-11-28",
+    cost_usd: 8.9,
+    total_tokens: 16_820_000,
+    by_provider: [
+      { provider_id: "claude_pro", cost_usd: 5.3, total_tokens: 7_400_000, has_unpriced: false },
+      {
+        provider_id: "google_ultra",
+        cost_usd: 0.6,
+        total_tokens: 3_020_000,
+        has_unpriced: false,
+      },
+      {
+        provider_id: "chat_gpt_plus",
+        cost_usd: 1.5,
+        total_tokens: 2_200_000,
+        has_unpriced: false,
+      },
+      {
+        provider_id: "open_code_go",
+        cost_usd: 1.5,
+        total_tokens: 4_200_000,
+        has_unpriced: false,
+      },
+    ],
+    has_unpriced: false,
+    has_estimated_allocation: false,
+  },
+  {
+    date: "2025-11-29",
+    cost_usd: 3.75,
+    total_tokens: 5_660_000,
+    by_provider: [
+      {
+        provider_id: "google_ultra",
+        cost_usd: 2.25,
+        total_tokens: 3_460_000,
+        has_unpriced: false,
+      },
+      {
+        provider_id: "open_code_go",
+        cost_usd: 1.5,
+        total_tokens: 2_200_000,
+        has_unpriced: false,
+      },
+    ],
+    has_unpriced: false,
+    has_estimated_allocation: false,
+  },
+  {
+    date: "2025-11-30",
+    cost_usd: 9.8,
+    total_tokens: 13_900_000,
+    by_provider: [
+      { provider_id: "claude_pro", cost_usd: 6.0, total_tokens: 8_200_000, has_unpriced: false },
+      {
+        provider_id: "google_ultra",
+        cost_usd: 3.8,
+        total_tokens: 5_700_000,
+        has_unpriced: false,
+      },
+    ],
+    has_unpriced: false,
+    has_estimated_allocation: false,
+  },
+  {
+    date: "2025-12-01",
+    cost_usd: 12.6,
+    total_tokens: 15_400_000,
+    by_provider: [
+      { provider_id: "claude_pro", cost_usd: 7.4, total_tokens: 8_100_000, has_unpriced: false },
+      {
+        provider_id: "google_ultra",
+        cost_usd: 5.2,
+        total_tokens: 7_300_000,
+        has_unpriced: false,
+      },
+    ],
+    has_unpriced: false,
+    has_estimated_allocation: false,
+  },
+  {
+    date: "2025-12-02",
+    cost_usd: 15.8,
+    total_tokens: 17_900_000,
+    by_provider: [
+      { provider_id: "claude_pro", cost_usd: 9.5, total_tokens: 9_400_000, has_unpriced: false },
+      {
+        provider_id: "google_ultra",
+        cost_usd: 4.1,
+        total_tokens: 5_800_000,
+        has_unpriced: false,
+      },
+      {
+        provider_id: "chat_gpt_plus",
+        cost_usd: 2.2,
+        total_tokens: 2_700_000,
+        has_unpriced: false,
+      },
+    ],
+    has_unpriced: false,
+    has_estimated_allocation: false,
+  },
+  {
+    date: "2025-12-03",
+    cost_usd: 11.2,
+    total_tokens: 15_300_000,
+    by_provider: [
+      { provider_id: "claude_pro", cost_usd: 6.8, total_tokens: 9_100_000, has_unpriced: false },
+      {
+        provider_id: "chat_gpt_plus",
+        cost_usd: 4.4,
+        total_tokens: 6_200_000,
+        has_unpriced: false,
+      },
+    ],
+    has_unpriced: false,
+    has_estimated_allocation: false,
+  },
+  {
+    date: "2025-12-04",
+    cost_usd: 13.45,
+    total_tokens: 17_990_000,
+    by_provider: [
+      {
+        provider_id: "google_ultra",
+        cost_usd: 7.25,
+        total_tokens: 9_890_000,
+        has_unpriced: false,
+      },
+      { provider_id: "claude_pro", cost_usd: 6.2, total_tokens: 8_100_000, has_unpriced: false },
+    ],
+    has_unpriced: false,
+    has_estimated_allocation: false,
+  },
+  {
+    date: "2025-12-05",
+    cost_usd: 9.4,
+    total_tokens: 13_200_000,
+    by_provider: [
+      { provider_id: "claude_pro", cost_usd: 5.9, total_tokens: 7_900_000, has_unpriced: false },
+      {
+        provider_id: "google_ultra",
+        cost_usd: 3.5,
+        total_tokens: 5_300_000,
+        has_unpriced: false,
+      },
+    ],
+    has_unpriced: false,
+    has_estimated_allocation: false,
+  },
+  {
+    date: "2025-12-06",
+    cost_usd: 14.2,
+    total_tokens: 18_430_000,
+    by_provider: [
+      { provider_id: "claude_pro", cost_usd: 8.4, total_tokens: 10_600_000, has_unpriced: false },
+      {
+        provider_id: "google_ultra",
+        cost_usd: 4.2,
+        total_tokens: 5_630_000,
+        has_unpriced: false,
+      },
+      {
+        provider_id: "chat_gpt_plus",
+        cost_usd: 1.6,
+        total_tokens: 2_200_000,
+        has_unpriced: false,
+      },
+    ],
+    has_unpriced: false,
+    has_estimated_allocation: false,
+  },
+];
+
+const PREVIEW_DAILY_30D: DailySpendBucket[] = [
+  ...allocateBandTokens(
+    RAW_PREVIEW_DAILY_30D.slice(0, 23),
+    subTokenCounts(PREVIEW_SPEND_PERIOD_30D.tokens, PREVIEW_SPEND_LAST_7D.tokens),
+  ),
+  ...allocateBandTokens(
+    RAW_PREVIEW_DAILY_30D.slice(23, 29),
+    subTokenCounts(PREVIEW_SPEND_LAST_7D.tokens, PREVIEW_SPEND_TODAY.tokens),
+  ),
+  {
+    ...(RAW_PREVIEW_DAILY_30D[29] as Omit<DailySpendBucket, "tokens">),
+    tokens: { ...PREVIEW_SPEND_TODAY.tokens },
+  },
+];
+
 export const PREVIEW_SPEND_SNAPSHOT: SpendSnapshot = {
   schema_version: 1,
   captured_at_unix_secs: 1_765_000_000,
   today_date: "2025-12-06",
   window_days: 30,
-  today: {
-    tokens: {
-      input: 1_420_000,
-      output: 310_000,
-      cache_read: 16_200_000,
-      cache_write: 420_000,
-      reasoning: 80_000,
-    },
-    total_tokens: 18_430_000,
-    cost_usd: 14.2,
-    cache_savings_usd: 41.8,
-    cache_hit_ratio: 0.898,
-  },
-  last_7d: {
-    tokens: {
-      input: 8_950_000,
-      output: 1_940_000,
-      cache_read: 98_400_000,
-      cache_write: 2_310_000,
-      reasoning: 520_000,
-    },
-    total_tokens: 112_120_000,
-    cost_usd: 86.45,
-    cache_savings_usd: 254.2,
-    cache_hit_ratio: 0.897,
-  },
-  period: {
-    tokens: {
-      input: 24_600_000,
-      output: 5_180_000,
-      cache_read: 268_400_000,
-      cache_write: 6_120_000,
-      reasoning: 1_480_000,
-    },
-    total_tokens: 305_780_000,
-    cost_usd: 218.4,
-    cache_savings_usd: 684.5,
-    cache_hit_ratio: 0.897,
-  },
-  daily: [
-    {
-      date: "2025-11-07",
-      cost_usd: 3.1,
-      total_tokens: 4_200_000,
-      by_provider: [
-        { provider_id: "claude_pro", cost_usd: 3.1, total_tokens: 4_200_000, has_unpriced: false },
-      ],
-      has_unpriced: false,
-      has_estimated_allocation: false,
-    },
-    {
-      date: "2025-11-08",
-      cost_usd: 0,
-      total_tokens: 0,
-      by_provider: [],
-      has_unpriced: false,
-      has_estimated_allocation: false,
-    },
-    {
-      date: "2025-11-09",
-      cost_usd: 1.8,
-      total_tokens: 2_500_000,
-      by_provider: [
-        {
-          provider_id: "google_ultra",
-          cost_usd: 1.8,
-          total_tokens: 2_500_000,
-          has_unpriced: false,
-        },
-      ],
-      has_unpriced: false,
-      has_estimated_allocation: false,
-    },
-    {
-      date: "2025-11-10",
-      cost_usd: 6.4,
-      total_tokens: 8_900_000,
-      by_provider: [
-        { provider_id: "claude_pro", cost_usd: 4.2, total_tokens: 5_400_000, has_unpriced: false },
-        {
-          provider_id: "chat_gpt_plus",
-          cost_usd: 2.2,
-          total_tokens: 3_500_000,
-          has_unpriced: false,
-        },
-      ],
-      has_unpriced: false,
-      has_estimated_allocation: false,
-    },
-    {
-      date: "2025-11-11",
-      cost_usd: 8.2,
-      total_tokens: 12_100_000,
-      by_provider: [
-        { provider_id: "claude_pro", cost_usd: 2.5, total_tokens: 3_200_000, has_unpriced: false },
-        {
-          provider_id: "google_ultra",
-          cost_usd: 2.7,
-          total_tokens: 3_900_000,
-          has_unpriced: false,
-        },
-        {
-          provider_id: "chat_gpt_plus",
-          cost_usd: 3.0,
-          total_tokens: 5_000_000,
-          has_unpriced: false,
-        },
-      ],
-      has_unpriced: false,
-      has_estimated_allocation: false,
-    },
-    {
-      date: "2025-11-12",
-      cost_usd: 5.1,
-      total_tokens: 7_300_000,
-      by_provider: [
-        {
-          provider_id: "google_ultra",
-          cost_usd: 3.2,
-          total_tokens: 4_600_000,
-          has_unpriced: false,
-        },
-        { provider_id: "claude_pro", cost_usd: 1.9, total_tokens: 2_700_000, has_unpriced: false },
-      ],
-      has_unpriced: false,
-      has_estimated_allocation: false,
-    },
-    {
-      date: "2025-11-13",
-      cost_usd: 4.9,
-      total_tokens: 6_800_000,
-      by_provider: [
-        { provider_id: "claude_pro", cost_usd: 4.9, total_tokens: 6_800_000, has_unpriced: false },
-      ],
-      has_unpriced: false,
-      has_estimated_allocation: false,
-    },
-    {
-      date: "2025-11-14",
-      cost_usd: 9.6,
-      total_tokens: 13_400_000,
-      by_provider: [
-        { provider_id: "claude_pro", cost_usd: 6.1, total_tokens: 8_300_000, has_unpriced: false },
-        {
-          provider_id: "google_ultra",
-          cost_usd: 3.5,
-          total_tokens: 5_100_000,
-          has_unpriced: false,
-        },
-      ],
-      has_unpriced: false,
-      has_estimated_allocation: false,
-    },
-    {
-      date: "2025-11-15",
-      cost_usd: 2.2,
-      total_tokens: 3_100_000,
-      by_provider: [
-        {
-          provider_id: "chat_gpt_plus",
-          cost_usd: 2.2,
-          total_tokens: 3_100_000,
-          has_unpriced: false,
-        },
-      ],
-      has_unpriced: false,
-      has_estimated_allocation: false,
-    },
-    {
-      date: "2025-11-16",
-      cost_usd: 0,
-      total_tokens: 0,
-      by_provider: [],
-      has_unpriced: false,
-      has_estimated_allocation: false,
-    },
-    {
-      date: "2025-11-17",
-      cost_usd: 7.5,
-      total_tokens: 10_600_000,
-      by_provider: [
-        { provider_id: "claude_pro", cost_usd: 4.6, total_tokens: 6_200_000, has_unpriced: false },
-        {
-          provider_id: "google_ultra",
-          cost_usd: 2.9,
-          total_tokens: 4_400_000,
-          has_unpriced: false,
-        },
-      ],
-      has_unpriced: false,
-      has_estimated_allocation: false,
-    },
-    {
-      date: "2025-11-18",
-      cost_usd: 11.4,
-      total_tokens: 18_600_000,
-      by_provider: [
-        { provider_id: "claude_pro", cost_usd: 3.6, total_tokens: 6_400_000, has_unpriced: false },
-        {
-          provider_id: "google_ultra",
-          cost_usd: 4.4,
-          total_tokens: 6_300_000,
-          has_unpriced: false,
-        },
-        {
-          provider_id: "chat_gpt_plus",
-          cost_usd: 3.4,
-          total_tokens: 5_900_000,
-          has_unpriced: false,
-        },
-      ],
-      has_unpriced: false,
-      has_estimated_allocation: false,
-    },
-    {
-      date: "2025-11-19",
-      cost_usd: 6.8,
-      total_tokens: 9_500_000,
-      by_provider: [
-        {
-          provider_id: "google_ultra",
-          cost_usd: 4.1,
-          total_tokens: 5_900_000,
-          has_unpriced: false,
-        },
-        {
-          provider_id: "chat_gpt_plus",
-          cost_usd: 2.7,
-          total_tokens: 3_600_000,
-          has_unpriced: false,
-        },
-      ],
-      has_unpriced: false,
-      has_estimated_allocation: false,
-    },
-    {
-      date: "2025-11-20",
-      cost_usd: 5.9,
-      total_tokens: 8_200_000,
-      by_provider: [
-        { provider_id: "claude_pro", cost_usd: 5.9, total_tokens: 8_200_000, has_unpriced: false },
-      ],
-      has_unpriced: false,
-      has_estimated_allocation: false,
-    },
-    {
-      date: "2025-11-21",
-      cost_usd: 8.7,
-      total_tokens: 12_100_000,
-      by_provider: [
-        { provider_id: "claude_pro", cost_usd: 5.1, total_tokens: 7_000_000, has_unpriced: false },
-        {
-          provider_id: "google_ultra",
-          cost_usd: 3.6,
-          total_tokens: 5_100_000,
-          has_unpriced: false,
-        },
-      ],
-      has_unpriced: false,
-      has_estimated_allocation: false,
-    },
-    {
-      date: "2025-11-22",
-      cost_usd: 3.4,
-      total_tokens: 4_900_000,
-      by_provider: [
-        {
-          provider_id: "open_code_go",
-          cost_usd: 1.2,
-          total_tokens: 2_100_000,
-          has_unpriced: false,
-        },
-        { provider_id: "claude_pro", cost_usd: 2.2, total_tokens: 2_800_000, has_unpriced: false },
-      ],
-      has_unpriced: false,
-      has_estimated_allocation: false,
-    },
-    {
-      date: "2025-11-23",
-      cost_usd: 1.5,
-      total_tokens: 2_300_000,
-      by_provider: [
-        {
-          provider_id: "google_ultra",
-          cost_usd: 1.5,
-          total_tokens: 2_300_000,
-          has_unpriced: false,
-        },
-      ],
-      has_unpriced: false,
-      has_estimated_allocation: false,
-    },
-    {
-      date: "2025-11-24",
-      cost_usd: 9.2,
-      total_tokens: 13_480_000,
-      by_provider: [
-        { provider_id: "claude_pro", cost_usd: 5.8, total_tokens: 7_900_000, has_unpriced: false },
-        {
-          provider_id: "google_ultra",
-          cost_usd: 1.4,
-          total_tokens: 2_200_000,
-          has_unpriced: false,
-        },
-        {
-          provider_id: "chat_gpt_plus",
-          cost_usd: 2.0,
-          total_tokens: 3_380_000,
-          has_unpriced: false,
-        },
-      ],
-      has_unpriced: false,
-      has_estimated_allocation: false,
-    },
-    {
-      date: "2025-11-25",
-      cost_usd: 10.1,
-      total_tokens: 14_200_000,
-      by_provider: [
-        { provider_id: "claude_pro", cost_usd: 6.4, total_tokens: 8_800_000, has_unpriced: false },
-        {
-          provider_id: "chat_gpt_plus",
-          cost_usd: 3.7,
-          total_tokens: 5_400_000,
-          has_unpriced: false,
-        },
-      ],
-      has_unpriced: false,
-      has_estimated_allocation: false,
-    },
-    {
-      date: "2025-11-26",
-      cost_usd: 7.3,
-      total_tokens: 10_400_000,
-      by_provider: [
-        {
-          provider_id: "google_ultra",
-          cost_usd: 4.5,
-          total_tokens: 6_400_000,
-          has_unpriced: false,
-        },
-        { provider_id: "claude_pro", cost_usd: 2.8, total_tokens: 4_000_000, has_unpriced: false },
-      ],
-      has_unpriced: false,
-      has_estimated_allocation: false,
-    },
-    {
-      date: "2025-11-27",
-      cost_usd: 6.2,
-      total_tokens: 8_600_000,
-      by_provider: [
-        { provider_id: "claude_pro", cost_usd: 4.0, total_tokens: 5_500_000, has_unpriced: false },
-        {
-          provider_id: "chat_gpt_plus",
-          cost_usd: 2.2,
-          total_tokens: 3_100_000,
-          has_unpriced: false,
-        },
-      ],
-      has_unpriced: false,
-      has_estimated_allocation: false,
-    },
-    {
-      date: "2025-11-28",
-      cost_usd: 8.9,
-      total_tokens: 16_820_000,
-      by_provider: [
-        { provider_id: "claude_pro", cost_usd: 5.3, total_tokens: 7_400_000, has_unpriced: false },
-        {
-          provider_id: "google_ultra",
-          cost_usd: 0.6,
-          total_tokens: 3_020_000,
-          has_unpriced: false,
-        },
-        {
-          provider_id: "chat_gpt_plus",
-          cost_usd: 1.5,
-          total_tokens: 2_200_000,
-          has_unpriced: false,
-        },
-        {
-          provider_id: "open_code_go",
-          cost_usd: 1.5,
-          total_tokens: 4_200_000,
-          has_unpriced: false,
-        },
-      ],
-      has_unpriced: false,
-      has_estimated_allocation: false,
-    },
-    {
-      date: "2025-11-29",
-      cost_usd: 3.75,
-      total_tokens: 5_660_000,
-      by_provider: [
-        {
-          provider_id: "google_ultra",
-          cost_usd: 2.25,
-          total_tokens: 3_460_000,
-          has_unpriced: false,
-        },
-        {
-          provider_id: "open_code_go",
-          cost_usd: 1.5,
-          total_tokens: 2_200_000,
-          has_unpriced: false,
-        },
-      ],
-      has_unpriced: false,
-      has_estimated_allocation: false,
-    },
-    {
-      date: "2025-11-30",
-      cost_usd: 9.8,
-      total_tokens: 13_900_000,
-      by_provider: [
-        { provider_id: "claude_pro", cost_usd: 6.0, total_tokens: 8_200_000, has_unpriced: false },
-        {
-          provider_id: "google_ultra",
-          cost_usd: 3.8,
-          total_tokens: 5_700_000,
-          has_unpriced: false,
-        },
-      ],
-      has_unpriced: false,
-      has_estimated_allocation: false,
-    },
-    {
-      date: "2025-12-01",
-      cost_usd: 12.6,
-      total_tokens: 15_400_000,
-      by_provider: [
-        { provider_id: "claude_pro", cost_usd: 7.4, total_tokens: 8_100_000, has_unpriced: false },
-        {
-          provider_id: "google_ultra",
-          cost_usd: 5.2,
-          total_tokens: 7_300_000,
-          has_unpriced: false,
-        },
-      ],
-      has_unpriced: false,
-      has_estimated_allocation: false,
-    },
-    {
-      date: "2025-12-02",
-      cost_usd: 15.8,
-      total_tokens: 17_900_000,
-      by_provider: [
-        { provider_id: "claude_pro", cost_usd: 9.5, total_tokens: 9_400_000, has_unpriced: false },
-        {
-          provider_id: "google_ultra",
-          cost_usd: 4.1,
-          total_tokens: 5_800_000,
-          has_unpriced: false,
-        },
-        {
-          provider_id: "chat_gpt_plus",
-          cost_usd: 2.2,
-          total_tokens: 2_700_000,
-          has_unpriced: false,
-        },
-      ],
-      has_unpriced: false,
-      has_estimated_allocation: false,
-    },
-    {
-      date: "2025-12-03",
-      cost_usd: 11.2,
-      total_tokens: 15_300_000,
-      by_provider: [
-        { provider_id: "claude_pro", cost_usd: 6.8, total_tokens: 9_100_000, has_unpriced: false },
-        {
-          provider_id: "chat_gpt_plus",
-          cost_usd: 4.4,
-          total_tokens: 6_200_000,
-          has_unpriced: false,
-        },
-      ],
-      has_unpriced: false,
-      has_estimated_allocation: false,
-    },
-    {
-      date: "2025-12-04",
-      cost_usd: 13.45,
-      total_tokens: 17_990_000,
-      by_provider: [
-        {
-          provider_id: "google_ultra",
-          cost_usd: 7.25,
-          total_tokens: 9_890_000,
-          has_unpriced: false,
-        },
-        { provider_id: "claude_pro", cost_usd: 6.2, total_tokens: 8_100_000, has_unpriced: false },
-      ],
-      has_unpriced: false,
-      has_estimated_allocation: false,
-    },
-    {
-      date: "2025-12-05",
-      cost_usd: 9.4,
-      total_tokens: 13_200_000,
-      by_provider: [
-        { provider_id: "claude_pro", cost_usd: 5.9, total_tokens: 7_900_000, has_unpriced: false },
-        {
-          provider_id: "google_ultra",
-          cost_usd: 3.5,
-          total_tokens: 5_300_000,
-          has_unpriced: false,
-        },
-      ],
-      has_unpriced: false,
-      has_estimated_allocation: false,
-    },
-    {
-      date: "2025-12-06",
-      cost_usd: 14.2,
-      total_tokens: 18_430_000,
-      by_provider: [
-        { provider_id: "claude_pro", cost_usd: 8.4, total_tokens: 10_600_000, has_unpriced: false },
-        {
-          provider_id: "google_ultra",
-          cost_usd: 4.2,
-          total_tokens: 5_630_000,
-          has_unpriced: false,
-        },
-        {
-          provider_id: "chat_gpt_plus",
-          cost_usd: 1.6,
-          total_tokens: 2_200_000,
-          has_unpriced: false,
-        },
-      ],
-      has_unpriced: false,
-      has_estimated_allocation: false,
-    },
-  ],
+  today: PREVIEW_SPEND_TODAY,
+  last_7d: PREVIEW_SPEND_LAST_7D,
+  period: PREVIEW_SPEND_PERIOD_30D,
+  daily: PREVIEW_DAILY_30D,
   by_provider: [
     {
       provider_id: "claude_pro",
@@ -1015,8 +1149,131 @@ export const PREVIEW_SPEND_SNAPSHOT: SpendSnapshot = {
   has_partial_coverage: false,
   partial_providers: [],
   has_estimated_daily: false,
+  recent_tokens_per_min: 14_200,
   pricing_note: "API-equivalent estimate from local session logs",
 };
+
+export type SpendWindowDays = 7 | 30 | 90;
+
+function formatUtcIsoDate(ms: number): string {
+  return new Date(ms).toISOString().slice(0, 10);
+}
+
+/** Builds a deterministic, conserved preview SpendSnapshot for `7d`, `30d`, or `90d`. */
+export function buildPreviewSpendSnapshot(windowDays: number): SpendSnapshot {
+  if (windowDays === 30) {
+    return PREVIEW_SPEND_SNAPSHOT;
+  }
+  if (windowDays <= 7) {
+    const daily = PREVIEW_SPEND_SNAPSHOT.daily.slice(-7);
+    const byProvider: ProviderSpendSummary[] = [];
+    for (const base of PREVIEW_SPEND_SNAPSHOT.by_provider) {
+      let periodTokens = 0;
+      let periodCost = 0;
+      for (const day of daily) {
+        const slice = day.by_provider.find((p) => p.provider_id === base.provider_id);
+        if (slice) {
+          periodTokens += slice.total_tokens;
+          periodCost += slice.cost_usd;
+        }
+      }
+      if (periodTokens === 0 && periodCost === 0) {
+        continue;
+      }
+      const scale = base.period_tokens > 0 ? periodTokens / base.period_tokens : 0;
+      const input = Math.round(base.tokens.input * scale);
+      const output = Math.round(base.tokens.output * scale);
+      const cacheWrite = Math.round(base.tokens.cache_write * scale);
+      const reasoning = Math.round(base.tokens.reasoning * scale);
+      const cacheRead = Math.max(0, periodTokens - input - output - cacheWrite - reasoning);
+      byProvider.push({
+        ...base,
+        period_tokens: periodTokens,
+        period_cost_usd: Number(periodCost.toFixed(2)),
+        tokens: { input, output, cache_read: cacheRead, cache_write: cacheWrite, reasoning },
+      });
+    }
+    byProvider.sort((a, b) => b.period_tokens - a.period_tokens);
+    return {
+      ...PREVIEW_SPEND_SNAPSHOT,
+      window_days: 7,
+      period: PREVIEW_SPEND_SNAPSHOT.last_7d,
+      daily,
+      by_provider: byProvider,
+    };
+  }
+
+  // 90-day preview: deterministically prepend 60 historical days before 2025-11-07.
+  const firstMs = Date.parse("2025-11-07T00:00:00Z");
+  const earlier: DailySpendBucket[] = [];
+  let extraTokens = { ...ZERO_TOKENS };
+  let extraCost = 0;
+  for (let i = 60; i >= 1; i -= 1) {
+    const template = PREVIEW_DAILY_30D[(60 - i) % PREVIEW_DAILY_30D.length];
+    const date = formatUtcIsoDate(firstMs - i * 86_400_000);
+    if (!template) continue;
+    const cost = Number((template.cost_usd * 0.75).toFixed(2));
+    const tokens: TokenCounts = {
+      input: Math.round(template.tokens.input * 0.75),
+      output: Math.round(template.tokens.output * 0.75),
+      cache_read: Math.round(template.tokens.cache_read * 0.75),
+      cache_write: Math.round(template.tokens.cache_write * 0.75),
+      reasoning: Math.round(template.tokens.reasoning * 0.75),
+    };
+    const total =
+      tokens.input + tokens.output + tokens.cache_read + tokens.cache_write + tokens.reasoning;
+    extraTokens = addTokenCounts(extraTokens, tokens);
+    extraCost += cost;
+    earlier.push({
+      date,
+      cost_usd: cost,
+      tokens,
+      total_tokens: total,
+      by_provider: template.by_provider.map((p) => ({
+        ...p,
+        cost_usd: Number((p.cost_usd * 0.75).toFixed(2)),
+        total_tokens: Math.round(p.total_tokens * 0.75),
+      })),
+      has_unpriced: false,
+      has_estimated_allocation: false,
+    });
+  }
+  const periodTokens = addTokenCounts(PREVIEW_SPEND_SNAPSHOT.period.tokens, extraTokens);
+  const periodTotal =
+    periodTokens.input +
+    periodTokens.output +
+    periodTokens.cache_read +
+    periodTokens.cache_write +
+    periodTokens.reasoning;
+  const cacheDenom = periodTokens.input + periodTokens.cache_read + periodTokens.cache_write;
+  return {
+    ...PREVIEW_SPEND_SNAPSHOT,
+    window_days: 90,
+    period: {
+      tokens: periodTokens,
+      total_tokens: periodTotal,
+      cost_usd: Number((PREVIEW_SPEND_SNAPSHOT.period.cost_usd + extraCost).toFixed(2)),
+      cache_savings_usd: Number((PREVIEW_SPEND_SNAPSHOT.period.cache_savings_usd * 2.5).toFixed(2)),
+      cache_hit_ratio: cacheDenom > 0 ? periodTokens.cache_read / cacheDenom : null,
+    },
+    daily: [...earlier, ...PREVIEW_SPEND_SNAPSHOT.daily],
+    by_provider: PREVIEW_SPEND_SNAPSHOT.by_provider.map((p) => ({
+      ...p,
+      period_tokens: Math.round(p.period_tokens * 2.5),
+      period_cost_usd: Number((p.period_cost_usd * 2.5).toFixed(2)),
+    })),
+    by_model: PREVIEW_SPEND_SNAPSHOT.by_model.map((m) => ({
+      ...m,
+      total_tokens: Math.round(m.total_tokens * 2.5),
+      cost_usd: Number((m.cost_usd * 2.5).toFixed(2)),
+    })),
+    by_project: PREVIEW_SPEND_SNAPSHOT.by_project.map((proj) => ({
+      ...proj,
+      total_tokens: Math.round(proj.total_tokens * 2.5),
+      cost_usd: Number((proj.cost_usd * 2.5).toFixed(2)),
+    })),
+  };
+}
 
 export type MenuBarDisplay = "icon_only" | "icon_percent" | "icon_full";
 export type TrayColorMode = "template" | "dark_bar" | "light_bar";
@@ -1060,6 +1317,7 @@ export interface UiAppearance {
   cursor_effect: CursorEffect;
   app_icon: AppIconVariant;
   show_popover_spend: boolean;
+  show_tray_tokens: boolean;
   revision: number;
 }
 
@@ -1077,6 +1335,7 @@ export interface UiPreferencesPatch {
   cursor_effect?: CursorEffect;
   app_icon?: AppIconVariant;
   show_popover_spend?: boolean;
+  show_tray_tokens?: boolean;
 }
 
 export function sanitizeSettingsTab(raw: string | null | undefined): SettingsTab {
@@ -1147,11 +1406,16 @@ export async function fetchDashboardSnapshot(force = false): Promise<DashboardSn
 export async function fetchSpendSnapshot(
   force = false,
   waitForFresh = false,
+  windowDays?: number,
 ): Promise<SpendSnapshot> {
   if (isTauriRuntime()) {
-    return invoke<SpendSnapshot>("get_spend_snapshot", { force, waitForFresh });
+    return invoke<SpendSnapshot>("get_spend_snapshot", {
+      force,
+      waitForFresh,
+      ...(windowDays !== undefined ? { windowDays } : {}),
+    });
   }
-  return PREVIEW_SPEND_SNAPSHOT;
+  return buildPreviewSpendSnapshot(windowDays ?? 30);
 }
 
 export interface UpdateInstallState {
@@ -1482,6 +1746,7 @@ export function defaultPreviewUiAppearance(): UiAppearance {
     cursor_effect: "warp",
     app_icon: "bright",
     show_popover_spend: false,
+    show_tray_tokens: false,
     revision: 0,
   };
 }
@@ -1499,6 +1764,8 @@ export function normalizeUiAppearance(raw: Partial<UiAppearance>): UiAppearance 
       typeof raw.show_popover_spend === "boolean"
         ? raw.show_popover_spend
         : base.show_popover_spend,
+    show_tray_tokens:
+      typeof raw.show_tray_tokens === "boolean" ? raw.show_tray_tokens : base.show_tray_tokens,
   };
 }
 

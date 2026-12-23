@@ -5,6 +5,7 @@ import type {
   ProviderSnapshot,
   RefreshAttempt,
   SourceHealth,
+  TokenCounts,
   WindowKind,
 } from "../generated";
 
@@ -168,6 +169,37 @@ export function formatTokensCompact(tokens: number): string {
   }
   const tenths = Math.floor((n + 50_000_000) / 100_000_000);
   return `${Math.floor(tenths / 10)}.${tenths % 10}B`;
+}
+
+/** Mirrors `pace_core::format_tokens_per_min` (`14.2K tok/min`). */
+export function formatTokensPerMin(rate: number): string {
+  return `${formatTokensCompact(rate)} tok/min`;
+}
+
+export interface TokenSplitSegment {
+  label: string;
+  value: string;
+}
+
+/** Builds ordered token category split items (`In`, `Out`, `Cache read`, `Cache write`, + `Reasoning` when > 0). */
+export function buildTokenSplitSegments(tokens: TokenCounts): ReadonlyArray<TokenSplitSegment> {
+  const segments: TokenSplitSegment[] = [
+    { label: "In", value: formatTokensCompact(tokens.input) },
+    { label: "Out", value: formatTokensCompact(tokens.output) },
+    { label: "Cache read", value: formatTokensCompact(tokens.cache_read) },
+    { label: "Cache write", value: formatTokensCompact(tokens.cache_write) },
+  ];
+  if (tokens.reasoning > 0) {
+    segments.push({ label: "Reasoning", value: formatTokensCompact(tokens.reasoning) });
+  }
+  return segments;
+}
+
+/** Mirrors `pace_core::format_token_split`. */
+export function formatTokenSplit(tokens: TokenCounts): string {
+  return buildTokenSplitSegments(tokens)
+    .map((seg) => `${seg.label} ${seg.value}`)
+    .join(" · ");
 }
 
 /** Mirrors `pace_tui::format_usd_compact` (`$0.00`, `<$0.01`, `$14.20`, `$1,240`). */

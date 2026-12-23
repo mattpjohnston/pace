@@ -24,6 +24,7 @@ import {
   type PopoverLayout,
   type RowDensity,
   type SettingsTab,
+  type SpendWindowDays,
   type SurfaceMaterial,
   type TrayFocus,
   type UiAppearance,
@@ -34,6 +35,7 @@ import {
 import {
   formatPaceVerdict,
   formatRefreshAttemptShort,
+  formatTokensCompact,
   formatWindowLabel,
   providerFreshnessTag,
   ratioToPercentRounded,
@@ -48,9 +50,11 @@ import { SpendPanel } from "./SpendPanel";
 export interface SettingsWindowProps {
   snapshot: DashboardSnapshot;
   spendSnapshot?: SpendSnapshot | null;
+  spendWindowDays?: SpendWindowDays | undefined;
   spendRefreshing?: boolean;
   spendError?: string | null;
   onRefreshSpend?: () => void;
+  onChangeSpendWindowDays?: (days: SpendWindowDays) => void;
   activeTab: SettingsTab;
   externalNavNonce?: number;
   onChangeTab: (tab: SettingsTab) => void;
@@ -95,7 +99,7 @@ const NAV_ITEMS: ReadonlyArray<NavItem> = [
   {
     id: "menubar",
     label: "Menu Bar",
-    keywords: "tray taskbar icon percent full focus auto bottleneck pinned allowance",
+    keywords: "tray taskbar icon percent full focus auto bottleneck pinned allowance tokens spend",
   },
   {
     id: "providers",
@@ -579,11 +583,21 @@ function formatFreshnessTagLabel(tag: string | null, provider?: ProviderSnapshot
   }
 }
 
+function trayTodayTokens(spend: SpendSnapshot, focus: TrayFocus): number {
+  const pinnedId = pinnedProviderId(focus);
+  if (pinnedId !== null) {
+    return spend.by_provider.find((p) => p.provider_id === pinnedId)?.today_tokens ?? 0;
+  }
+  return spend.today.total_tokens;
+}
+
 export function computeTrayPreview(
   snapshot: DashboardSnapshot,
   display: MenuBarDisplay,
   focus: TrayFocus,
   nowUnix?: number,
+  showTrayTokens = false,
+  spendSnapshot?: SpendSnapshot | null,
 ): {
   top: PreviewPill;
   bottom: PreviewPill;
@@ -733,6 +747,12 @@ export function computeTrayPreview(
     }
   }
 
+  let trayTokenChunk: string | null = null;
+  if (showTrayTokens && spendSnapshot) {
+    trayTokenChunk = `${formatTokensCompact(trayTodayTokens(spendSnapshot, focus))} tok`;
+    text = text ? `${text} · ${trayTokenChunk}` : trayTokenChunk;
+  }
+
   // 3. Human explanation.
   const attnPhrase = fresh.hasNonStaleFailure ? "needing attention" : "stale";
   let explain: string;
@@ -811,6 +831,13 @@ export function computeTrayPreview(
     explain = `${fresh.attentionCount} provider(s) ${attnPhrase}; tray surfaces anomaly count.`;
   } else {
     explain = "Connect a provider or use a local CLI to populate live menu bar telemetry.";
+  }
+
+  if (showTrayTokens) {
+    explain =
+      trayTokenChunk !== null
+        ? `${explain} Today's tokens (${trayTokenChunk}) shown alongside quota.`
+        : `${explain} Today's tokens appear once local usage finishes scanning.`;
   }
 
   return { top, bottom, degradedCount, text, explain };
@@ -989,6 +1016,8 @@ export function SettingsWindow(props: SettingsWindowProps) {
       props.uiAppearance.tray_title_supported ? props.uiAppearance.menu_bar_display : "icon_only",
       props.uiAppearance.tray_focus,
       props.snapshot.evaluated_at_unix_secs ?? props.snapshot.captured_at_unix_secs,
+      props.uiAppearance.tray_title_supported && props.uiAppearance.show_tray_tokens,
+      props.spendSnapshot ?? null,
     ),
   );
 
@@ -1800,6 +1829,31 @@ export function SettingsWindow(props: SettingsWindowProps) {
                 </div>
               </Show>
 
+              <div class="pace-s-row">
+                <div>
+                  Today&apos;s tokens
+                  <span class="pace-s-sub">
+                    {props.uiAppearance.tray_title_supported
+                      ? "Append today's compact token count to the menu bar (off by default)"
+                      : "Include today's compact token count in the tray tooltip (off by default)"}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-label="Show today's tokens in menu bar"
+                  aria-checked={props.uiAppearance.show_tray_tokens ? "true" : "false"}
+                  onClick={() =>
+                    void props.onUpdatePreferences({
+                      show_tray_tokens: !props.uiAppearance.show_tray_tokens,
+                    })
+                  }
+                  class="pace-switch shrink-0 cursor-pointer"
+                >
+                  <span class="pace-switch-thumb" aria-hidden="true" />
+                </button>
+              </div>
+
               <div class="pace-s-row-stacked">
                 <div>
                   Allowance focus
@@ -2064,9 +2118,11 @@ export function SettingsWindow(props: SettingsWindowProps) {
         <Show when={props.activeTab === "spend"}>
           <SpendPanel
             spendSnapshot={props.spendSnapshot ?? null}
+            windowDays={props.spendWindowDays}
             refreshing={props.spendRefreshing}
             errorMessage={props.spendError ?? null}
             onRefreshSpend={props.onRefreshSpend}
+            onChangeWindowDays={props.onChangeSpendWindowDays}
             showPopoverSpend={props.uiAppearance.show_popover_spend}
             onToggleShowPopoverSpend={(show_popover_spend) =>
               void props.onUpdatePreferences({ show_popover_spend })

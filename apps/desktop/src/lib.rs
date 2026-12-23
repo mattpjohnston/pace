@@ -15,8 +15,8 @@ mod ui_prefs;
 mod web_connectors;
 
 use pace_core::{
-    DEFAULT_SPEND_WINDOW_DAYS, DashboardSnapshot, FileSystem as _, PaceStatus, ProviderId,
-    ProviderState, SpendSnapshot,
+    DEFAULT_SPEND_WINDOW_DAYS, DashboardSnapshot, FileSystem as _, MAX_SPEND_WINDOW_DAYS,
+    PaceStatus, ProviderId, ProviderState, SpendSnapshot,
 };
 use pace_providers::RealFileSystem;
 use pace_providers::setup::{
@@ -31,6 +31,7 @@ use pace_providers::update::{
     detect_current_install_channel, has_configured_updater_pubkey, is_allowed_release_url,
     is_current_in_app_target_writable, upgrade_guidance,
 };
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -785,64 +786,348 @@ const fn pace_marker(pace: &PaceStatus) -> &'static str {
     }
 }
 
-fn format_provider_tooltip_lines(
+fn format_window_tooltip_line(
+    short_code: &str,
+    w: &pace_core::QuotaWindow,
+    stale_suffix: &str,
+) -> String {
+    let pool = w
+        .pool_label
+        .as_ref()
+        .map_or_else(String::new, |lbl| format!("·{lbl}"));
+    let reset_part = w.resets_in_secs.map_or_else(String::new, |secs| {
+        format!(" ({})", format_compact_secs(secs))
+    });
+    format!(
+        "{short_code} {}{pool}: {}%{reset_part}{stale_suffix}",
+        w.kind.duration_label(Some(w.window_secs.as_secs())),
+        w.used.percent_rounded(),
+    )
+}
+
+fn format_degraded_tooltip_line(
     p: &pace_core::ProviderSnapshot,
-    captured_at: u64,
-    ref_now: u64,
-) -> Vec<String> {
-    match &p.state {
-        ProviderState::Active { windows, .. } => {
-            let stale_suffix = pace_core::provider_freshness_tag(p, captured_at, ref_now)
-                .map_or_else(String::new, |tag| format!(" [{tag}]"));
-            windows
-                .iter()
-                .map(|w| {
-                    let pool = w
-                        .pool_label
-                        .as_ref()
-                        .map_or_else(String::new, |lbl| format!("·{lbl}"));
-                    let reset_part = w.resets_in_secs.map_or_else(String::new, |secs| {
-                        format!(" ({})", format_compact_secs(secs))
-                    });
-                    format!(
-                        "{} {}{}: {}%{reset_part}{stale_suffix}",
-                        p.short_code,
-                        w.kind.duration_label(Some(w.window_secs.as_secs())),
-                        pool,
-                        w.used.percent_rounded(),
-                    )
-                })
-                .collect()
-        }
-        ProviderState::Degraded { reason } => {
-            let text = p
-                .last_attempt
-                .as_ref()
-                .filter(|a| a.kind == pace_core::RefreshAttemptKind::DisconnectIncomplete)
-                .map_or_else(
-                    || format!("! {} degraded: {reason}", p.short_code),
-                    |att| {
-                        let detail = att
-                            .detail
-                            .as_ref()
-                            .map_or_else(String::new, |d| format!(": {d}"));
-                        format!("! {}: {}{detail}", p.short_code, att.kind.slug())
-                    },
-                );
-            vec![text]
-        }
-        ProviderState::Unconfigured { .. } => p
-            .last_attempt
-            .as_ref()
-            .filter(|a| a.is_failure())
-            .map_or_else(Vec::new, |att| {
+    reason: &pace_core::NonEmptyLabel,
+) -> String {
+    p.last_attempt
+        .as_ref()
+        .filter(|a| a.kind == pace_core::RefreshAttemptKind::DisconnectIncomplete)
+        .map_or_else(
+            || format!("! {} degraded: {reason}", p.short_code),
+            |att| {
                 let detail = att
                     .detail
                     .as_ref()
                     .map_or_else(String::new, |d| format!(": {d}"));
-                vec![format!("! {}: {}{detail}", p.short_code, att.kind.slug())]
-            }),
+                format!("! {}: {}{detail}", p.short_code, att.kind.slug())
+            },
+        )
+}
+
+fn format_failure_attempt_tooltip_line(
+    p: &pace_core::ProviderSnapshot,
+    att: &pace_core::RefreshAttempt,
+) -> String {
+    let detail = att
+        .detail
+        .as_ref()
+        .map_or_else(String::new, |d| format!(": {d}"));
+    format!("! {}: {}{detail}", p.short_code, att.kind.slug())
+}
+
+fn format_bottleneck_fallback_line(
+    b: &pace_core::BottleneckSummary,
+    stale_tag: Option<&str>,
+) -> String {
+    let pool = b
+        .pool_label
+        .as_ref()
+        .map_or_else(String::new, |lbl| format!("·{lbl}"));
+    let reset_part = b.resets_in_secs.map_or_else(String::new, |secs| {
+        format!(" ({})", format_compact_secs(secs))
+    });
+    let stale_suffix = stale_tag.map_or_else(String::new, |tag| format!(" [{tag}]"));
+    format!(
+        "{} {}{pool}: {}%{reset_part}{stale_suffix}",
+        b.provider_short,
+        b.window_kind.duration_label(b.window_secs),
+        b.used_percent,
+    )
+}
+
+fn format_anomaly_summary(
+    degraded_names: &[&str],
+    attention_names: &[&str],
+    has_non_stale_attention: bool,
+) -> Option<String> {
+    let mut parts = Vec::new();
+    if !degraded_names.is_empty() {
+        parts.push(format!(
+            "{} deg ({})",
+            degraded_names.len(),
+            degraded_names.join(", ")
+        ));
     }
+    if !attention_names.is_empty() {
+        let label = if has_non_stale_attention {
+            "attn"
+        } else {
+            "stale"
+        };
+        parts.push(format!(
+            "{} {label} ({})",
+            attention_names.len(),
+            attention_names.join(", ")
+        ));
+    }
+    (!parts.is_empty()).then(|| format!("! {}", parts.join(" · ")))
+}
+
+struct TrayTooltipSections {
+    bottleneck: Option<String>,
+    anomalies: Vec<String>,
+    anomaly_summary: Option<String>,
+    supplementary: Vec<String>,
+    fallback: String,
+}
+
+impl TrayTooltipSections {
+    fn all_lines(&self) -> Vec<&str> {
+        let mut lines = Vec::with_capacity(
+            usize::from(self.bottleneck.is_some())
+                + self.anomalies.len()
+                + self.supplementary.len(),
+        );
+        if let Some(b) = self.bottleneck.as_deref() {
+            lines.push(b);
+        }
+        lines.extend(self.anomalies.iter().map(String::as_str));
+        lines.extend(self.supplementary.iter().map(String::as_str));
+        lines
+    }
+
+    fn render_full(&self) -> String {
+        let lines = self.all_lines();
+        if lines.is_empty() {
+            self.fallback.clone()
+        } else {
+            lines.join("\n")
+        }
+    }
+}
+
+fn find_provider_limiting_window_idx(
+    snapshot: &DashboardSnapshot,
+    provider: &pace_core::ProviderSnapshot,
+    windows: &[pace_core::QuotaWindow],
+) -> Option<usize> {
+    let bottleneck = pace_core::select_bottleneck_at(
+        snapshot.captured_at_unix_secs,
+        std::slice::from_ref(provider),
+    )?;
+    let obs = pace_core::extract_observed_warning_for_bottleneck(snapshot, &bottleneck)?;
+    windows.iter().position(|w| w == &obs.window)
+}
+
+fn build_pinned_tooltip_sections(
+    snapshot: &DashboardSnapshot,
+    pinned_id: ProviderId,
+) -> TrayTooltipSections {
+    let Some(provider) = snapshot.providers.iter().find(|p| p.id == pinned_id) else {
+        return TrayTooltipSections {
+            bottleneck: None,
+            anomalies: Vec::new(),
+            anomaly_summary: None,
+            supplementary: Vec::new(),
+            fallback: format!("{} — unconfigured", pinned_id.display_name()),
+        };
+    };
+    let captured_at = snapshot.captured_at_unix_secs;
+    let ref_now = pace_core::snapshot_ref_now(snapshot);
+    match &provider.state {
+        ProviderState::Active { windows, .. } => {
+            if windows.is_empty() {
+                return TrayTooltipSections {
+                    bottleneck: None,
+                    anomalies: Vec::new(),
+                    anomaly_summary: None,
+                    supplementary: Vec::new(),
+                    fallback: format!("{} — idle", provider.display_name),
+                };
+            }
+            let stale_suffix = pace_core::provider_freshness_tag(provider, captured_at, ref_now)
+                .map_or_else(String::new, |tag| format!(" [{tag}]"));
+            let limiting_idx =
+                find_provider_limiting_window_idx(snapshot, provider, windows).unwrap_or(0);
+            let mut bottleneck = None;
+            let mut supplementary = Vec::new();
+            for (idx, w) in windows.iter().enumerate() {
+                let line =
+                    format_window_tooltip_line(provider.short_code.as_str(), w, &stale_suffix);
+                if idx == limiting_idx {
+                    bottleneck = Some(line);
+                } else {
+                    supplementary.push(line);
+                }
+            }
+            TrayTooltipSections {
+                bottleneck,
+                anomalies: Vec::new(),
+                anomaly_summary: None,
+                supplementary,
+                fallback: format!("{} — idle", provider.display_name),
+            }
+        }
+        ProviderState::Degraded { reason } => {
+            let short = provider.short_code.as_str();
+            TrayTooltipSections {
+                bottleneck: None,
+                anomalies: vec![format_degraded_tooltip_line(provider, reason)],
+                anomaly_summary: format_anomaly_summary(&[short], &[], false),
+                supplementary: Vec::new(),
+                fallback: format!("{} — degraded", provider.display_name),
+            }
+        }
+        ProviderState::Unconfigured { hint } => provider
+            .last_attempt
+            .as_ref()
+            .filter(|a| a.is_failure())
+            .map_or_else(
+                || TrayTooltipSections {
+                    bottleneck: None,
+                    anomalies: Vec::new(),
+                    anomaly_summary: None,
+                    supplementary: Vec::new(),
+                    fallback: format!("{} — {hint}", provider.display_name),
+                },
+                |att| {
+                    let short = provider.short_code.as_str();
+                    let non_stale = att.kind != pace_core::RefreshAttemptKind::Stale;
+                    TrayTooltipSections {
+                        bottleneck: None,
+                        anomalies: vec![format_failure_attempt_tooltip_line(provider, att)],
+                        anomaly_summary: format_anomaly_summary(&[], &[short], non_stale),
+                        supplementary: Vec::new(),
+                        fallback: format!("{} — {hint}", provider.display_name),
+                    }
+                },
+            ),
+    }
+}
+
+fn build_auto_tooltip_sections(snapshot: &DashboardSnapshot) -> TrayTooltipSections {
+    let captured_at = snapshot.captured_at_unix_secs;
+    let ref_now = pace_core::snapshot_ref_now(snapshot);
+    let fresh = pace_core::summarize_snapshot_freshness(snapshot);
+
+    let limiting_obs = snapshot
+        .bottleneck
+        .as_ref()
+        .and_then(|b| pace_core::extract_observed_warning_for_bottleneck(snapshot, b));
+    let mut bottleneck_target: Option<(ProviderId, usize)> = None;
+    let mut bottleneck_line: Option<String> = None;
+    if let Some(obs) = &limiting_obs {
+        for p in &snapshot.providers {
+            if p.id != obs.provider_id {
+                continue;
+            }
+            if let ProviderState::Active { windows, .. } = &p.state
+                && let Some(idx) = windows.iter().position(|w| w == &obs.window)
+            {
+                let stale_suffix = pace_core::provider_freshness_tag(p, captured_at, ref_now)
+                    .map_or_else(String::new, |tag| format!(" [{tag}]"));
+                bottleneck_line = Some(format_window_tooltip_line(
+                    p.short_code.as_str(),
+                    &windows[idx],
+                    &stale_suffix,
+                ));
+                bottleneck_target = Some((p.id, idx));
+                break;
+            }
+        }
+    }
+    if bottleneck_line.is_none()
+        && let Some(b) = &snapshot.bottleneck
+    {
+        bottleneck_line = Some(format_bottleneck_fallback_line(b, fresh.bottleneck_tag));
+    }
+
+    let mut degraded_lines = Vec::new();
+    let mut degraded_names: Vec<&str> = Vec::new();
+    let mut attention_lines = Vec::new();
+    let mut attention_names: Vec<&str> = Vec::new();
+    let mut has_non_stale_attention = false;
+    let mut supplementary = Vec::new();
+
+    for p in &snapshot.providers {
+        match &p.state {
+            ProviderState::Degraded { reason } => {
+                degraded_lines.push(format_degraded_tooltip_line(p, reason));
+                degraded_names.push(p.short_code.as_str());
+            }
+            ProviderState::Unconfigured { .. } => {
+                if let Some(att) = p.last_attempt.as_ref().filter(|a| a.is_failure()) {
+                    attention_lines.push(format_failure_attempt_tooltip_line(p, att));
+                    attention_names.push(p.short_code.as_str());
+                    if att.kind != pace_core::RefreshAttemptKind::Stale {
+                        has_non_stale_attention = true;
+                    }
+                }
+            }
+            ProviderState::Active { windows, .. } => {
+                let tag = pace_core::provider_freshness_tag(p, captured_at, ref_now);
+                let stale_suffix = tag.map_or_else(String::new, |t| format!(" [{t}]"));
+                let is_bottleneck_provider = bottleneck_target.is_some_and(|(bid, _)| bid == p.id);
+                let attention_idx =
+                    if tag.is_some() && !is_bottleneck_provider && !windows.is_empty() {
+                        attention_names.push(p.short_code.as_str());
+                        if p.last_attempt.as_ref().is_some_and(|a| {
+                            a.is_failure() && a.kind != pace_core::RefreshAttemptKind::Stale
+                        }) {
+                            has_non_stale_attention = true;
+                        }
+                        Some(find_provider_limiting_window_idx(snapshot, p, windows).unwrap_or(0))
+                    } else {
+                        None
+                    };
+
+                for (idx, w) in windows.iter().enumerate() {
+                    if bottleneck_target == Some((p.id, idx)) {
+                        continue;
+                    }
+                    let line = format_window_tooltip_line(p.short_code.as_str(), w, &stale_suffix);
+                    if attention_idx == Some(idx) {
+                        attention_lines.push(line);
+                    } else {
+                        supplementary.push(line);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut anomalies = degraded_lines;
+    anomalies.extend(attention_lines);
+    let anomaly_summary =
+        format_anomaly_summary(&degraded_names, &attention_names, has_non_stale_attention);
+
+    TrayTooltipSections {
+        bottleneck: bottleneck_line,
+        anomalies,
+        anomaly_summary,
+        supplementary,
+        fallback: "pace — no active AI providers configured".to_owned(),
+    }
+}
+
+fn build_tooltip_sections(
+    snapshot: &DashboardSnapshot,
+    focus: ui_prefs::TrayFocus,
+) -> TrayTooltipSections {
+    focus.pinned_provider().map_or_else(
+        || build_auto_tooltip_sections(snapshot),
+        |pinned_id| build_pinned_tooltip_sections(snapshot, pinned_id),
+    )
 }
 
 fn format_bottleneck_title(
@@ -873,7 +1158,6 @@ fn format_bottleneck_title(
 }
 
 fn format_tray_text(snapshot: &DashboardSnapshot) -> (String, String) {
-    let ref_now = pace_core::snapshot_ref_now(snapshot);
     let fresh = pace_core::summarize_snapshot_freshness(snapshot);
     let title = snapshot.bottleneck.as_ref().map_or_else(
         || {
@@ -905,17 +1189,7 @@ fn format_tray_text(snapshot: &DashboardSnapshot) -> (String, String) {
         },
     );
 
-    let lines: Vec<String> = snapshot
-        .providers
-        .iter()
-        .flat_map(|p| format_provider_tooltip_lines(p, snapshot.captured_at_unix_secs, ref_now))
-        .collect();
-    let tooltip = if lines.is_empty() {
-        "pace — no active AI providers configured".to_owned()
-    } else {
-        lines.join("\n")
-    };
-
+    let tooltip = build_auto_tooltip_sections(snapshot).render_full();
     (title, tooltip)
 }
 
@@ -926,86 +1200,43 @@ fn format_tray_text_for_focus(
     let Some(pinned_id) = focus.pinned_provider() else {
         return format_tray_text(snapshot);
     };
+    let tooltip = build_pinned_tooltip_sections(snapshot, pinned_id).render_full();
     let Some(provider) = snapshot.providers.iter().find(|p| p.id == pinned_id) else {
-        return (
-            pinned_id.short_code().to_owned(),
-            format!("{} — unconfigured", pinned_id.display_name()),
-        );
+        return (pinned_id.short_code().to_owned(), tooltip);
     };
     let ref_now = pace_core::snapshot_ref_now(snapshot);
     let pinned_stale =
         pace_core::provider_freshness_tag(provider, snapshot.captured_at_unix_secs, ref_now)
             .is_some();
-    match &provider.state {
-        ProviderState::Active { .. } => {
-            let title = pace_core::select_bottleneck_at(
-                snapshot.captured_at_unix_secs,
-                std::slice::from_ref(provider),
-            )
-            .map_or_else(
-                || {
-                    if pinned_stale {
-                        format!("{} ~", provider.short_code)
-                    } else {
-                        provider.short_code.to_string()
-                    }
-                },
-                |b| format_bottleneck_title(&b, 0, pinned_stale, 0),
-            );
-            let lines =
-                format_provider_tooltip_lines(provider, snapshot.captured_at_unix_secs, ref_now);
-            let tooltip = if lines.is_empty() {
-                format!("{} — idle", provider.display_name)
+    let title = match &provider.state {
+        ProviderState::Active { .. } => pace_core::select_bottleneck_at(
+            snapshot.captured_at_unix_secs,
+            std::slice::from_ref(provider),
+        )
+        .map_or_else(
+            || {
+                if pinned_stale {
+                    format!("{} ~", provider.short_code)
+                } else {
+                    provider.short_code.to_string()
+                }
+            },
+            |b| format_bottleneck_title(&b, 0, pinned_stale, 0),
+        ),
+        ProviderState::Degraded { .. } => format!("{} !", provider.short_code),
+        ProviderState::Unconfigured { .. } => {
+            if provider
+                .last_attempt
+                .as_ref()
+                .is_some_and(pace_core::RefreshAttempt::is_failure)
+            {
+                format!("{} ~", provider.short_code)
             } else {
-                lines.join("\n")
-            };
-            (title, tooltip)
+                provider.short_code.to_string()
+            }
         }
-        ProviderState::Degraded { reason } => provider
-            .last_attempt
-            .as_ref()
-            .filter(|a| a.kind == pace_core::RefreshAttemptKind::DisconnectIncomplete)
-            .map_or_else(
-                || {
-                    (
-                        format!("{} !", provider.short_code),
-                        format!("! {} degraded: {reason}", provider.short_code),
-                    )
-                },
-                |att| {
-                    let detail = att
-                        .detail
-                        .as_ref()
-                        .map_or_else(String::new, |d| format!(": {d}"));
-                    (
-                        format!("{} !", provider.short_code),
-                        format!("! {}: {}{detail}", provider.short_code, att.kind.slug()),
-                    )
-                },
-            ),
-        ProviderState::Unconfigured { hint } => provider
-            .last_attempt
-            .as_ref()
-            .filter(|a| a.is_failure())
-            .map_or_else(
-                || {
-                    (
-                        provider.short_code.to_string(),
-                        format!("{} — {hint}", provider.display_name),
-                    )
-                },
-                |att| {
-                    let detail = att
-                        .detail
-                        .as_ref()
-                        .map_or_else(String::new, |d| format!(": {d}"));
-                    (
-                        format!("{} ~", provider.short_code),
-                        format!("! {}: {}{detail}", provider.short_code, att.kind.slug()),
-                    )
-                },
-            ),
-    }
+    };
+    (title, tooltip)
 }
 
 fn format_percent_title(
@@ -1098,6 +1329,272 @@ fn format_tray_title(
     }
 }
 
+fn tray_today_tokens(spend: &SpendSnapshot, focus: ui_prefs::TrayFocus) -> u64 {
+    focus
+        .pinned_provider()
+        .map_or(spend.today.total_tokens, |pinned_id| {
+            spend
+                .by_provider
+                .iter()
+                .find(|p| p.provider_id == pinned_id)
+                .map_or(0, |p| p.today_tokens)
+        })
+}
+
+fn format_tray_title_with_spend(
+    snapshot: &DashboardSnapshot,
+    display: ui_prefs::MenuBarDisplay,
+    focus: ui_prefs::TrayFocus,
+    show_tray_tokens: bool,
+    spend: Option<&SpendSnapshot>,
+) -> String {
+    let base = format_tray_title(snapshot, display, focus);
+    if !show_tray_tokens {
+        return base;
+    }
+    let Some(spend) = spend else {
+        return base;
+    };
+    let tok_chunk = format!(
+        "{} tok",
+        pace_core::format_tokens_compact(tray_today_tokens(spend, focus))
+    );
+    if base.is_empty() {
+        tok_chunk
+    } else {
+        format!("{base} · {tok_chunk}")
+    }
+}
+
+/// Windows `NOTIFYICONDATAW.szTip` holds 128 UTF-16 code units including the trailing NUL
+/// terminator appended by `tray-icon` 0.27.0 (`util::encode_wide`), leaving 127 usable units.
+const WINDOWS_TRAY_TOOLTIP_MAX_UTF16: usize = 127;
+
+fn utf16_len(s: &str) -> usize {
+    s.encode_utf16().count()
+}
+
+fn truncate_utf16_with_ellipsis(s: &str, max_units: usize, force_ellipsis: bool) -> String {
+    if !force_ellipsis && utf16_len(s) <= max_units {
+        return s.to_owned();
+    }
+    if max_units == 0 {
+        return String::new();
+    }
+    // Single-character horizontal ellipsis U+2026 occupies 1 UTF-16 code unit.
+    let content_budget = max_units.saturating_sub(1);
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in s.chars() {
+        let ch_units = ch.len_utf16();
+        if used + ch_units > content_budget {
+            break;
+        }
+        out.push(ch);
+        used += ch_units;
+    }
+    while out.ends_with([' ', '\n', '·']) {
+        out.pop();
+    }
+    out.push('…');
+    out
+}
+
+fn fit_tooltip_lines_utf16(lines: &[&str], max_units: usize) -> String {
+    if max_units == 0 || lines.is_empty() {
+        return String::new();
+    }
+    if lines.len() == 1 {
+        return truncate_utf16_with_ellipsis(lines[0], max_units, false);
+    }
+    let mut kept = String::new();
+    let mut kept_units = 0usize;
+    let mut kept_count = 0usize;
+    for (idx, line) in lines.iter().enumerate() {
+        let line_units = utf16_len(line);
+        let sep_units = usize::from(!kept.is_empty());
+        let remaining_after = lines.len().saturating_sub(idx + 1);
+        // Reserve "\n…" (2 UTF-16 units) whenever lower-priority lines follow.
+        let tail_reserve = if remaining_after > 0 { 2 } else { 0 };
+        if kept_units + sep_units + line_units + tail_reserve <= max_units {
+            if !kept.is_empty() {
+                kept.push('\n');
+                kept_units += 1;
+            }
+            kept.push_str(line);
+            kept_units += line_units;
+            kept_count += 1;
+        } else {
+            break;
+        }
+    }
+    if kept_count == 0 {
+        return truncate_utf16_with_ellipsis(lines[0], max_units, true);
+    }
+    let omitted = lines.len().saturating_sub(kept_count);
+    if omitted > 0 {
+        let more = format!("+{omitted} more");
+        let more_units = utf16_len(&more);
+        if kept_units + 1 + more_units <= max_units {
+            kept.push('\n');
+            kept.push_str(&more);
+        } else if kept_units + 2 <= max_units {
+            kept.push_str("\n…");
+        }
+    }
+    kept
+}
+
+fn fit_tooltip_lines_with_head_utf16(
+    head: &[&str],
+    tail: &[&str],
+    max_units: usize,
+) -> Option<String> {
+    if head.is_empty() || max_units == 0 {
+        return None;
+    }
+    let mut kept = String::new();
+    let mut kept_units = 0usize;
+    for line in head {
+        let sep_units = usize::from(!kept.is_empty());
+        let line_units = utf16_len(line);
+        kept_units = kept_units.saturating_add(sep_units + line_units);
+        if !kept.is_empty() {
+            kept.push('\n');
+        }
+        kept.push_str(line);
+    }
+    let initial_tail_reserve = if tail.is_empty() { 0 } else { 2 };
+    if kept_units + initial_tail_reserve > max_units {
+        return None;
+    }
+
+    let mut kept_tail = 0usize;
+    for (idx, line) in tail.iter().enumerate() {
+        let line_units = utf16_len(line);
+        let remaining_after = tail.len().saturating_sub(idx + 1);
+        let tail_reserve = if remaining_after > 0 { 2 } else { 0 };
+        if kept_units + 1 + line_units + tail_reserve <= max_units {
+            kept.push('\n');
+            kept.push_str(line);
+            kept_units += 1 + line_units;
+            kept_tail += 1;
+        } else {
+            break;
+        }
+    }
+    let omitted = tail.len().saturating_sub(kept_tail);
+    if omitted > 0 {
+        let more = format!("+{omitted} more");
+        let more_units = utf16_len(&more);
+        if kept_units + 1 + more_units <= max_units {
+            kept.push('\n');
+            kept.push_str(&more);
+        } else if kept_units + 2 <= max_units {
+            kept.push_str("\n…");
+        }
+    }
+    Some(kept)
+}
+
+fn fit_tooltip_sections_utf16(sections: &TrayTooltipSections, max_units: usize) -> String {
+    if max_units == 0 {
+        return String::new();
+    }
+    let all = sections.all_lines();
+    if all.is_empty() {
+        return truncate_utf16_with_ellipsis(&sections.fallback, max_units, false);
+    }
+    let full = all.join("\n");
+    if utf16_len(&full) <= max_units {
+        return full;
+    }
+
+    let supp_refs: Vec<&str> = sections.supplementary.iter().map(String::as_str).collect();
+    let mut detailed_head =
+        Vec::with_capacity(usize::from(sections.bottleneck.is_some()) + sections.anomalies.len());
+    if let Some(b) = sections.bottleneck.as_deref() {
+        detailed_head.push(b);
+    }
+    detailed_head.extend(sections.anomalies.iter().map(String::as_str));
+    if let Some(fitted) = fit_tooltip_lines_with_head_utf16(&detailed_head, &supp_refs, max_units) {
+        return fitted;
+    }
+
+    if sections.bottleneck.is_none()
+        && sections.anomalies.len() == 1
+        && sections.supplementary.is_empty()
+    {
+        return truncate_utf16_with_ellipsis(&sections.anomalies[0], max_units, true);
+    }
+
+    if let Some(summary) = sections.anomaly_summary.as_deref() {
+        let mut compact_head = Vec::with_capacity(2);
+        if let Some(b) = sections.bottleneck.as_deref() {
+            compact_head.push(b);
+        }
+        compact_head.push(summary);
+        if let Some(fitted) =
+            fit_tooltip_lines_with_head_utf16(&compact_head, &supp_refs, max_units)
+        {
+            return fitted;
+        }
+        if let Some(fitted) = fit_tooltip_lines_with_head_utf16(&compact_head, &[], max_units) {
+            return fitted;
+        }
+        return fit_tooltip_lines_utf16(&compact_head, max_units);
+    }
+
+    fit_tooltip_lines_utf16(&all, max_units)
+}
+
+fn format_tray_spend_tooltip_line(focus: ui_prefs::TrayFocus, spend: &SpendSnapshot) -> String {
+    let tok = pace_core::format_tokens_compact(tray_today_tokens(spend, focus));
+    let rate_suffix = if focus.pinned_provider().is_none() {
+        spend
+            .recent_tokens_per_min
+            .filter(|&r| r > 0)
+            .map_or_else(String::new, |r| {
+                format!(" · {}", pace_core::format_tokens_per_min(r))
+            })
+    } else {
+        String::new()
+    };
+    format!("Today: {tok} tok{rate_suffix}")
+}
+
+fn format_tray_tooltip_for_focus(
+    snapshot: &DashboardSnapshot,
+    focus: ui_prefs::TrayFocus,
+    spend: Option<&SpendSnapshot>,
+    max_utf16: Option<usize>,
+) -> String {
+    let sections = build_tooltip_sections(snapshot, focus);
+    let spend_line = spend.map(|s| format_tray_spend_tooltip_line(focus, s));
+    let Some(budget) = max_utf16 else {
+        let base = sections.render_full();
+        return match spend_line {
+            None => base,
+            Some(line) if base.is_empty() => line,
+            Some(line) => format!("{base}\n{line}"),
+        };
+    };
+    let Some(line) = spend_line else {
+        return fit_tooltip_sections_utf16(&sections, budget);
+    };
+    let line_units = utf16_len(&line);
+    if line_units >= budget {
+        return truncate_utf16_with_ellipsis(&line, budget, false);
+    }
+    let base_budget = budget.saturating_sub(line_units + 1);
+    let trimmed_base = fit_tooltip_sections_utf16(&sections, base_budget);
+    if trimmed_base.is_empty() {
+        line
+    } else {
+        format!("{trimmed_base}\n{line}")
+    }
+}
+
 #[cfg(target_os = "windows")]
 fn windows_system_uses_light_theme() -> Option<bool> {
     let key = winreg::HKCU
@@ -1149,6 +1646,12 @@ fn apply_tray_widgets_on_main_thread(app: &tauri::AppHandle) {
     let prefs_mgr = app.state::<ui_prefs::UiPrefsManager>();
     let display = prefs_mgr.menu_bar_display();
     let focus = prefs_mgr.tray_focus();
+    let show_tray_tokens = prefs_mgr.show_tray_tokens();
+    let latest_spend = if show_tray_tokens {
+        app.state::<SpendCoordinator>().latest_for_tray()
+    } else {
+        None
+    };
     let color_mode = tray_color_mode(app);
     if let Some(updated_appearance) =
         prefs_mgr.set_tray_color_mode(to_ui_tray_color_mode(color_mode))
@@ -1164,9 +1667,20 @@ fn apply_tray_widgets_on_main_thread(app: &tauri::AppHandle) {
             )
         },
         |snapshot| {
-            let (_, tip) = format_tray_text_for_focus(snapshot, focus);
+            let tip = format_tray_tooltip_for_focus(
+                snapshot,
+                focus,
+                latest_spend.as_ref(),
+                cfg!(target_os = "windows").then_some(WINDOWS_TRAY_TOOLTIP_MAX_UTF16),
+            );
             let title = if ui_prefs::tray_title_supported() {
-                format_tray_title(snapshot, display, focus)
+                format_tray_title_with_spend(
+                    snapshot,
+                    display,
+                    focus,
+                    show_tray_tokens,
+                    latest_spend.as_ref(),
+                )
             } else {
                 String::new()
             };
@@ -1330,18 +1844,35 @@ fn is_probe_in_flight(app: tauri::AppHandle) -> ProbeStateSnapshot {
     app.state::<ProbeCoordinator>().probe_state()
 }
 
+#[derive(Clone, Copy, Debug)]
+struct PendingSpendRequest {
+    is_force: bool,
+    force_seq: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SpendPublishFlags {
+    emit_spend: bool,
+    sync_tray: bool,
+}
+
 struct SpendCoordinatorState {
-    last_snapshot: Option<(Instant, SpendSnapshot)>,
+    snapshots: BTreeMap<u16, (Instant, SpendSnapshot)>,
+    latest_any: Option<(Instant, SpendSnapshot)>,
+    last_published: Option<SpendSnapshot>,
+    active_window_days: u16,
     in_flight: bool,
-    pending_force: bool,
-    generation: u64,
-    requested_force_seq: u64,
-    completed_force_seq: u64,
+    in_flight_window_days: u16,
+    pending: BTreeMap<u16, PendingSpendRequest>,
+    generations: BTreeMap<u16, u64>,
+    requested_force_seqs: BTreeMap<u16, u64>,
+    completed_force_seqs: BTreeMap<u16, u64>,
 }
 
 enum BeginSpend<'a> {
     Acquired(SpendGuard<'a>),
     Wait {
+        window_days: u16,
         target_seq: u64,
         require_force: bool,
     },
@@ -1363,6 +1894,7 @@ struct SpendCoordinator {
 
 struct SpendGuard<'a> {
     coordinator: &'a SpendCoordinator,
+    window_days: u16,
     is_force: bool,
     force_seq: u64,
     completed: bool,
@@ -1370,39 +1902,75 @@ struct SpendGuard<'a> {
 
 impl SpendGuard<'_> {
     /// Commits `snapshot` and invokes `publish` under `publish_lock` in commit order.
-    /// Returns `true` if a forced follow-up refresh was queued while this scan was running.
+    /// `emit_spend` is only set when `snapshot` matches `active_window_days` and differs from the
+    /// last published snapshot so late superseded window scans never overwrite Popover or Settings.
+    /// Returns `true` if another window or forced follow-up refresh was queued while this scan ran.
     fn commit_and_check_followup(
         &mut self,
         snapshot: &SpendSnapshot,
-        publish: impl FnOnce(&SpendSnapshot),
+        publish: impl FnOnce(&SpendSnapshot, SpendPublishFlags),
     ) -> bool {
-        let _publish_guard = self.coordinator.lock_publish();
-        let (changed, follow_up) = {
+        let publish_guard = self.coordinator.lock_publish();
+        let (flags, follow_up) = {
             let mut state = self.coordinator.lock_state();
-            let changed = state
-                .last_snapshot
+            let win = self.window_days;
+            let sync_tray = state
+                .latest_any
                 .as_ref()
                 .is_none_or(|(_, prev)| prev != snapshot);
-            state.last_snapshot = Some((Instant::now(), snapshot.clone()));
-            state.generation = state.generation.saturating_add(1);
-            if self.is_force {
-                state.completed_force_seq = state.completed_force_seq.max(self.force_seq);
+            let emit_spend = win == state.active_window_days
+                && state
+                    .last_published
+                    .as_ref()
+                    .is_none_or(|prev| prev != snapshot);
+            let captured_at = Instant::now();
+            state.snapshots.insert(win, (captured_at, snapshot.clone()));
+            state.latest_any = Some((captured_at, snapshot.clone()));
+            if emit_spend {
+                state.last_published = Some(snapshot.clone());
             }
-            let follow_up = state.pending_force;
-            if follow_up {
-                state.pending_force = false;
-                self.is_force = true;
-                self.force_seq = state.requested_force_seq;
+            let next_gen = state
+                .generations
+                .get(&win)
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(1);
+            state.generations.insert(win, next_gen);
+            if self.is_force {
+                let prev_done = state.completed_force_seqs.get(&win).copied().unwrap_or(0);
+                state
+                    .completed_force_seqs
+                    .insert(win, prev_done.max(self.force_seq));
+            }
+            let active = state.active_window_days;
+            let next_pending = state
+                .pending
+                .remove_entry(&active)
+                .or_else(|| state.pending.pop_first());
+            let follow_up = if let Some((next_win, req)) = next_pending {
+                state.in_flight_window_days = next_win;
+                self.window_days = next_win;
+                self.is_force = req.is_force;
+                self.force_seq = req.force_seq;
+                true
             } else {
                 state.in_flight = false;
                 self.completed = true;
-            }
+                false
+            };
             drop(state);
-            (changed, follow_up)
+            (
+                SpendPublishFlags {
+                    emit_spend,
+                    sync_tray,
+                },
+                follow_up,
+            )
         };
-        if changed {
-            publish(snapshot);
+        if flags.emit_spend || flags.sync_tray {
+            publish(snapshot, flags);
         }
+        drop(publish_guard);
         self.coordinator.done_cv.notify_all();
         follow_up
     }
@@ -1413,23 +1981,58 @@ impl Drop for SpendGuard<'_> {
         if !self.completed {
             let mut state = self.coordinator.lock_state();
             state.in_flight = false;
-            state.pending_force = false;
+            state.pending.clear();
             drop(state);
             self.coordinator.done_cv.notify_all();
         }
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+enum CachedSpendHit {
+    /// Cached snapshot is within TTL and matches `current_today_date`.
+    Fresh(Box<SpendSnapshot>),
+    /// Cached snapshot is past TTL on the already-active period for today (`!wait_for_fresh`);
+    /// caller may serve it immediately while kicking off a background refresh.
+    StaleToday(Box<SpendSnapshot>),
+    /// Caller must run or wait for a fresh scan (missing, expired on period switch, `wait_for_fresh`,
+    /// `force`, or `today_date` rollover).
+    MustScan,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct SpendRequestPlan {
+    target_days: u16,
+    require_fresh: bool,
+    cached: CachedSpendHit,
+}
+
+fn current_local_clock() -> (u64, String) {
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let tz_offset = pace_providers::local_tz_offset_secs(now_secs);
+    (now_secs, pace_core::unix_secs_to_ymd(now_secs, tz_offset))
+}
+
+fn current_local_today_date() -> String {
+    current_local_clock().1
+}
+
 impl SpendCoordinator {
     const fn new() -> Self {
         Self {
             state: Mutex::new(SpendCoordinatorState {
-                last_snapshot: None,
+                snapshots: BTreeMap::new(),
+                latest_any: None,
+                last_published: None,
+                active_window_days: DEFAULT_SPEND_WINDOW_DAYS,
                 in_flight: false,
-                pending_force: false,
-                generation: 0,
-                requested_force_seq: 0,
-                completed_force_seq: 0,
+                in_flight_window_days: DEFAULT_SPEND_WINDOW_DAYS,
+                pending: BTreeMap::new(),
+                generations: BTreeMap::new(),
+                requested_force_seqs: BTreeMap::new(),
+                completed_force_seqs: BTreeMap::new(),
             }),
             publish_lock: Mutex::new(()),
             done_cv: Condvar::new(),
@@ -1448,49 +2051,271 @@ impl SpendCoordinator {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn cached_if_fresh(&self) -> Option<SpendSnapshot> {
-        self.lock_state()
-            .last_snapshot
-            .as_ref()
-            .and_then(|(ts, snap)| (ts.elapsed() < SPEND_FRESH_COALESCE).then(|| snap.clone()))
+    fn is_snapshot_fresh_at(
+        captured_at: Instant,
+        snap: &SpendSnapshot,
+        now: Instant,
+        current_today_date: &str,
+    ) -> bool {
+        now.saturating_duration_since(captured_at) < SPEND_FRESH_COALESCE
+            && snap.today_date == current_today_date
     }
 
-    fn latest(&self) -> Option<SpendSnapshot> {
+    /// Atomically updates `active_window_days`, evicts stale entries on period switch or local
+    /// calendar rollover, and decides whether a cached snapshot may be served without scanning.
+    fn prepare_request_at(
+        &self,
+        window_days: Option<u16>,
+        force: bool,
+        wait_for_fresh: bool,
+        now: Instant,
+        current_today_date: &str,
+    ) -> SpendRequestPlan {
+        let mut state = self.lock_state();
+        let (target_days, switched_period) = if let Some(days) = window_days {
+            let clamped = days.clamp(1, MAX_SPEND_WINDOW_DAYS);
+            let switched = state.active_window_days != clamped;
+            state.active_window_days = clamped;
+            (clamped, switched)
+        } else {
+            (state.active_window_days, false)
+        };
+
+        let should_evict = state.snapshots.get(&target_days).is_some_and(|(ts, snap)| {
+            snap.today_date != current_today_date
+                || (switched_period
+                    && !Self::is_snapshot_fresh_at(*ts, snap, now, current_today_date))
+        });
+        if should_evict {
+            state.snapshots.remove(&target_days);
+        }
+
+        let require_fresh = force || wait_for_fresh || switched_period;
+        let cached = if force {
+            CachedSpendHit::MustScan
+        } else if let Some((ts, snap)) = state.snapshots.get(&target_days) {
+            if Self::is_snapshot_fresh_at(*ts, snap, now, current_today_date) {
+                CachedSpendHit::Fresh(Box::new(snap.clone()))
+            } else if !require_fresh && snap.today_date == current_today_date {
+                CachedSpendHit::StaleToday(Box::new(snap.clone()))
+            } else {
+                CachedSpendHit::MustScan
+            }
+        } else {
+            CachedSpendHit::MustScan
+        };
+        drop(state);
+        SpendRequestPlan {
+            target_days,
+            require_fresh,
+            cached,
+        }
+    }
+
+    fn prepare_request(
+        &self,
+        window_days: Option<u16>,
+        force: bool,
+        wait_for_fresh: bool,
+    ) -> SpendRequestPlan {
+        let today = current_local_today_date();
+        self.prepare_request_at(window_days, force, wait_for_fresh, Instant::now(), &today)
+    }
+
+    /// Resolves the target window for a fetch: explicit callers register a new active period,
+    /// while omitted `window_days` inherits the coordinator's active period so reopened Settings
+    /// and Popover stay synchronized with the background poller.
+    #[cfg(test)]
+    fn resolve_target_window_days(&self, window_days: Option<u16>) -> u16 {
+        let mut state = self.lock_state();
+        if let Some(days) = window_days {
+            let clamped = days.clamp(1, MAX_SPEND_WINDOW_DAYS);
+            state.active_window_days = clamped;
+            clamped
+        } else {
+            state.active_window_days
+        }
+    }
+
+    fn active_window_days(&self) -> u16 {
+        self.lock_state().active_window_days
+    }
+
+    /// Emits `snapshot` under `publish_lock` when `window_days` is still the active period and
+    /// differs from the last published snapshot (e.g. when switching back to a cached period).
+    fn publish_if_active(
+        &self,
+        window_days: u16,
+        snapshot: &SpendSnapshot,
+        emit_spend: impl FnOnce(&SpendSnapshot),
+    ) {
+        let publish_guard = self.lock_publish();
+        let should_emit = {
+            let mut state = self.lock_state();
+            let emit = state.active_window_days == window_days
+                && state
+                    .last_published
+                    .as_ref()
+                    .is_none_or(|prev| prev != snapshot);
+            if emit {
+                state.last_published = Some(snapshot.clone());
+            }
+            drop(state);
+            emit
+        };
+        if should_emit {
+            emit_spend(snapshot);
+        }
+        drop(publish_guard);
+    }
+
+    fn cached_if_fresh_at(
+        &self,
+        window_days: u16,
+        now: Instant,
+        current_today_date: &str,
+    ) -> Option<SpendSnapshot> {
         self.lock_state()
-            .last_snapshot
+            .snapshots
+            .get(&window_days)
+            .and_then(|(ts, snap)| {
+                Self::is_snapshot_fresh_at(*ts, snap, now, current_today_date).then(|| snap.clone())
+            })
+    }
+
+    fn cached_if_fresh(&self, window_days: u16) -> Option<SpendSnapshot> {
+        let today = current_local_today_date();
+        self.cached_if_fresh_at(window_days, Instant::now(), &today)
+    }
+
+    fn cached_if_today_at(
+        &self,
+        window_days: u16,
+        current_today_date: &str,
+    ) -> Option<SpendSnapshot> {
+        self.lock_state()
+            .snapshots
+            .get(&window_days)
+            .and_then(|(_, snap)| (snap.today_date == current_today_date).then(|| snap.clone()))
+    }
+
+    #[cfg(test)]
+    fn latest(&self, window_days: u16) -> Option<SpendSnapshot> {
+        self.lock_state()
+            .snapshots
+            .get(&window_days)
+            .map(|(_, snap)| snap.clone())
+    }
+
+    #[cfg(test)]
+    fn latest_any(&self) -> Option<SpendSnapshot> {
+        self.lock_state()
+            .latest_any
             .as_ref()
             .map(|(_, snap)| snap.clone())
     }
 
-    fn begin_or_queue(&self, is_force: bool) -> BeginSpend<'_> {
+    /// Returns the most recently committed spend snapshot sanitized for the tray:
+    /// drops previous-day snapshots after local midnight rollover, and clears
+    /// `recent_tokens_per_min` once the snapshot is older than the 5-minute burn window.
+    fn latest_for_tray_at(
+        &self,
+        now_instant: Instant,
+        now_unix_secs: u64,
+        current_today_date: &str,
+    ) -> Option<SpendSnapshot> {
+        let (captured_instant, mut snap) = self.lock_state().latest_any.clone()?;
+        if snap.today_date != current_today_date {
+            return None;
+        }
+        let wall_stale = now_unix_secs.saturating_sub(snap.captured_at_unix_secs)
+            > pace_core::RECENT_RATE_WINDOW_SECS
+            || snap.captured_at_unix_secs.saturating_sub(now_unix_secs)
+                > pace_core::RECENT_RATE_WINDOW_SECS;
+        let mono_stale = now_instant.saturating_duration_since(captured_instant)
+            > Duration::from_secs(pace_core::RECENT_RATE_WINDOW_SECS);
+        if wall_stale || mono_stale {
+            snap.recent_tokens_per_min = None;
+        }
+        Some(snap)
+    }
+
+    fn latest_for_tray(&self) -> Option<SpendSnapshot> {
+        let (now_unix_secs, today) = current_local_clock();
+        self.latest_for_tray_at(Instant::now(), now_unix_secs, &today)
+    }
+
+    fn begin_or_queue(&self, window_days: u16, is_force: bool) -> BeginSpend<'_> {
         let mut state = self.lock_state();
         if state.in_flight {
             let (target_seq, require_force) = if is_force {
-                if !state.pending_force {
-                    state.pending_force = true;
-                    state.requested_force_seq = state.requested_force_seq.saturating_add(1);
-                }
-                (state.requested_force_seq, true)
+                let existing_force = state
+                    .pending
+                    .get(&window_days)
+                    .filter(|e| e.is_force)
+                    .map(|e| e.force_seq);
+                let force_seq = existing_force.unwrap_or_else(|| {
+                    let next_seq = state
+                        .requested_force_seqs
+                        .get(&window_days)
+                        .copied()
+                        .unwrap_or(0)
+                        .saturating_add(1);
+                    state.requested_force_seqs.insert(window_days, next_seq);
+                    state.pending.insert(
+                        window_days,
+                        PendingSpendRequest {
+                            is_force: true,
+                            force_seq: next_seq,
+                        },
+                    );
+                    next_seq
+                });
+                (force_seq, true)
             } else {
-                (state.generation.saturating_add(1), false)
+                if state.in_flight_window_days != window_days {
+                    state
+                        .pending
+                        .entry(window_days)
+                        .or_insert(PendingSpendRequest {
+                            is_force: false,
+                            force_seq: 0,
+                        });
+                }
+                let next_gen = state
+                    .generations
+                    .get(&window_days)
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_add(1);
+                (next_gen, false)
             };
             drop(state);
             return BeginSpend::Wait {
+                window_days,
                 target_seq,
                 require_force,
             };
         }
         state.in_flight = true;
-        state.pending_force = false;
+        state.in_flight_window_days = window_days;
+        state.pending.remove(&window_days);
         let force_seq = if is_force {
-            state.requested_force_seq = state.requested_force_seq.saturating_add(1);
-            state.requested_force_seq
+            let next_seq = state
+                .requested_force_seqs
+                .get(&window_days)
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(1);
+            state.requested_force_seqs.insert(window_days, next_seq);
+            next_seq
         } else {
             0
         };
         drop(state);
         BeginSpend::Acquired(SpendGuard {
             coordinator: self,
+            window_days,
             is_force,
             force_seq,
             completed: false,
@@ -1499,6 +2324,7 @@ impl SpendCoordinator {
 
     fn wait_for_target(
         &self,
+        window_days: u16,
         target_seq: u64,
         require_force: bool,
         timeout: Duration,
@@ -1507,9 +2333,13 @@ impl SpendCoordinator {
         let mut state = self.lock_state();
         let reached = |s: &SpendCoordinatorState| {
             if require_force {
-                s.completed_force_seq >= target_seq
+                s.completed_force_seqs
+                    .get(&window_days)
+                    .copied()
+                    .unwrap_or(0)
+                    >= target_seq
             } else {
-                s.generation >= target_seq
+                s.generations.get(&window_days).copied().unwrap_or(0) >= target_seq
             }
         };
         while state.in_flight && !reached(&state) {
@@ -1527,22 +2357,32 @@ impl SpendCoordinator {
             }
         }
         let res = reached(&state)
-            .then(|| state.last_snapshot.as_ref().map(|(_, s)| s.clone()))
+            .then(|| state.snapshots.get(&window_days).map(|(_, s)| s.clone()))
             .flatten();
         drop(state);
         res
     }
 
     /// Atomically rechecks completion after a wait timeout or dropped guard, acquiring a fresh
-    /// guard ONLY if idle — never enqueueing an extra `pending_force` scan when still in flight.
-    fn recover_after_wait(&self, target_seq: u64, require_force: bool) -> WaitRecovery<'_> {
+    /// guard ONLY if idle — never enqueueing an extra pending scan when still in flight.
+    fn recover_after_wait(
+        &self,
+        window_days: u16,
+        target_seq: u64,
+        require_force: bool,
+    ) -> WaitRecovery<'_> {
         let mut state = self.lock_state();
         let reached = if require_force {
-            state.completed_force_seq >= target_seq
+            state
+                .completed_force_seqs
+                .get(&window_days)
+                .copied()
+                .unwrap_or(0)
+                >= target_seq
         } else {
-            state.generation >= target_seq
+            state.generations.get(&window_days).copied().unwrap_or(0) >= target_seq
         };
-        if reached && let Some((_, snap)) = state.last_snapshot.as_ref() {
+        if reached && let Some((_, snap)) = state.snapshots.get(&window_days) {
             let out = Box::new(snap.clone());
             drop(state);
             return WaitRecovery::Completed(out);
@@ -1552,16 +2392,24 @@ impl SpendCoordinator {
             return WaitRecovery::StillRunning;
         }
         state.in_flight = true;
-        state.pending_force = false;
+        state.in_flight_window_days = window_days;
+        state.pending.remove(&window_days);
         let force_seq = if require_force {
-            state.requested_force_seq = state.requested_force_seq.saturating_add(1);
-            state.requested_force_seq
+            let next_seq = state
+                .requested_force_seqs
+                .get(&window_days)
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(1);
+            state.requested_force_seqs.insert(window_days, next_seq);
+            next_seq
         } else {
             0
         };
         drop(state);
         WaitRecovery::Acquired(SpendGuard {
             coordinator: self,
+            window_days,
             is_force: require_force,
             force_seq,
             completed: false,
@@ -1570,14 +2418,24 @@ impl SpendCoordinator {
 }
 
 fn run_guarded_spend_probe(app: &tauri::AppHandle, mut guard: SpendGuard<'_>) -> SpendSnapshot {
+    let requested_window = guard.window_days;
+    let mut requested_snapshot: Option<SpendSnapshot> = None;
     loop {
-        let snapshot =
-            pace_providers::probe_local_spend_cached(DEFAULT_SPEND_WINDOW_DAYS, guard.is_force);
-        let follow_up = guard.commit_and_check_followup(&snapshot, |committed| {
-            let _ = app.emit("pace://spend", committed);
+        let current_window = guard.window_days;
+        let snapshot = pace_providers::probe_local_spend_cached(current_window, guard.is_force);
+        if current_window == requested_window {
+            requested_snapshot = Some(snapshot.clone());
+        }
+        let follow_up = guard.commit_and_check_followup(&snapshot, |committed, flags| {
+            if flags.emit_spend {
+                let _ = app.emit("pace://spend", committed);
+            }
+            if flags.sync_tray && app.state::<ui_prefs::UiPrefsManager>().show_tray_tokens() {
+                sync_tray_widgets(app);
+            }
         });
         if !follow_up {
-            return snapshot;
+            return requested_snapshot.unwrap_or(snapshot);
         }
     }
 }
@@ -1585,9 +2443,9 @@ fn run_guarded_spend_probe(app: &tauri::AppHandle, mut guard: SpendGuard<'_>) ->
 fn refresh_spend_if_idle_async(app: &tauri::AppHandle) {
     let handle = app.clone();
     drop(thread::spawn(move || {
-        if let BeginSpend::Acquired(guard) =
-            handle.state::<SpendCoordinator>().begin_or_queue(false)
-        {
+        let coord = handle.state::<SpendCoordinator>();
+        let target_days = coord.active_window_days();
+        if let BeginSpend::Acquired(guard) = coord.begin_or_queue(target_days, false) {
             let _ = run_guarded_spend_probe(&handle, guard);
         }
     }));
@@ -1597,9 +2455,9 @@ fn spawn_spend_poller(app: tauri::AppHandle) {
     drop(thread::spawn(move || {
         thread::sleep(SPEND_POLL_INITIAL_DELAY);
         loop {
-            if let BeginSpend::Acquired(guard) =
-                app.state::<SpendCoordinator>().begin_or_queue(false)
-            {
+            let coord = app.state::<SpendCoordinator>();
+            let target_days = coord.active_window_days();
+            if let BeginSpend::Acquired(guard) = coord.begin_or_queue(target_days, false) {
                 let _ = run_guarded_spend_probe(&app, guard);
             }
             thread::sleep(SPEND_POLL_INTERVAL);
@@ -1612,49 +2470,83 @@ async fn get_spend_snapshot(
     app: tauri::AppHandle,
     force: Option<bool>,
     wait_for_fresh: Option<bool>,
+    window_days: Option<u16>,
 ) -> Result<SpendSnapshot, String> {
     let force = force.unwrap_or(false);
     let wait_for_fresh = wait_for_fresh.unwrap_or(false);
-    if !force {
-        let coordinator = app.state::<SpendCoordinator>();
-        if let Some(fresh) = coordinator.cached_if_fresh() {
-            return Ok(fresh);
+    let plan = app
+        .state::<SpendCoordinator>()
+        .prepare_request(window_days, force, wait_for_fresh);
+    let target_days = plan.target_days;
+    let require_fresh = plan.require_fresh;
+    match plan.cached {
+        CachedSpendHit::Fresh(fresh) => {
+            let coordinator = app.state::<SpendCoordinator>();
+            coordinator.publish_if_active(target_days, &fresh, |committed| {
+                let _ = app.emit("pace://spend", committed);
+            });
+            return Ok(*fresh);
         }
-        if !wait_for_fresh && let Some(existing) = coordinator.latest() {
+        CachedSpendHit::StaleToday(existing) => {
+            let coordinator = app.state::<SpendCoordinator>();
+            coordinator.publish_if_active(target_days, &existing, |committed| {
+                let _ = app.emit("pace://spend", committed);
+            });
             refresh_spend_if_idle_async(&app);
-            return Ok(existing);
+            return Ok(*existing);
         }
+        CachedSpendHit::MustScan => {}
     }
 
     tauri::async_runtime::spawn_blocking(move || {
         let coordinator = app.state::<SpendCoordinator>();
-        if !force && let Some(fresh) = coordinator.cached_if_fresh() {
+        if !force && let Some(fresh) = coordinator.cached_if_fresh(target_days) {
+            coordinator.publish_if_active(target_days, &fresh, |committed| {
+                let _ = app.emit("pace://spend", committed);
+            });
             return Ok(fresh);
         }
-        match coordinator.begin_or_queue(force) {
+        match coordinator.begin_or_queue(target_days, force) {
             BeginSpend::Acquired(guard) => Ok(run_guarded_spend_probe(&app, guard)),
             BeginSpend::Wait {
+                window_days: wait_window,
                 target_seq,
                 require_force,
             } => {
-                if let Some(waited) =
-                    coordinator.wait_for_target(target_seq, require_force, COLD_START_WAIT_TIMEOUT)
-                {
+                if let Some(waited) = coordinator.wait_for_target(
+                    wait_window,
+                    target_seq,
+                    require_force,
+                    COLD_START_WAIT_TIMEOUT,
+                ) {
+                    coordinator.publish_if_active(wait_window, &waited, |committed| {
+                        let _ = app.emit("pace://spend", committed);
+                    });
                     return Ok(waited);
                 }
-                match coordinator.recover_after_wait(target_seq, require_force) {
-                    WaitRecovery::Completed(snap) => return Ok(*snap),
+                match coordinator.recover_after_wait(wait_window, target_seq, require_force) {
+                    WaitRecovery::Completed(snap) => {
+                        coordinator.publish_if_active(wait_window, &snap, |committed| {
+                            let _ = app.emit("pace://spend", committed);
+                        });
+                        return Ok(*snap);
+                    }
                     WaitRecovery::Acquired(guard) => {
                         return Ok(run_guarded_spend_probe(&app, guard));
                     }
                     WaitRecovery::StillRunning => {}
                 }
-                if force {
+                if require_fresh {
                     return Err("Spend refresh timed out while scan is still running".to_owned());
                 }
-                coordinator
-                    .latest()
-                    .ok_or_else(|| "Spend scanner is still initializing".to_owned())
+                let today = current_local_today_date();
+                let fallback = coordinator
+                    .cached_if_today_at(wait_window, &today)
+                    .ok_or_else(|| "Spend scanner is still initializing".to_owned())?;
+                coordinator.publish_if_active(wait_window, &fallback, |committed| {
+                    let _ = app.emit("pace://spend", committed);
+                });
+                Ok(fallback)
             }
         }
     })
@@ -2569,6 +3461,11 @@ async fn update_ui_preferences(
     .map_err(|err| format!("failed to join ui-prefs save task: {err}"))??;
     if patch.affects_tray() {
         sync_tray_widgets(&app);
+        if patch.show_tray_tokens == Some(true)
+            && app.state::<SpendCoordinator>().latest_for_tray().is_none()
+        {
+            refresh_spend_if_idle_async(&app);
+        }
     }
     if patch.affects_window_material() {
         Ok(sync_window_material_on_main_thread(&app, persisted).await)
@@ -4105,42 +5002,67 @@ mod tests {
 
         // Verify SpendCoordinator force-queue semantics, Drop guard recovery, and serialized publish.
         let spend_coord = super::SpendCoordinator::new();
-        assert!(spend_coord.latest().is_none());
+        assert!(spend_coord.latest(30).is_none());
         {
-            let guard = spend_coord.begin_or_queue(false);
+            let guard = spend_coord.begin_or_queue(30, false);
             assert!(matches!(guard, super::BeginSpend::Acquired(_)));
             assert!(matches!(
-                spend_coord.begin_or_queue(true),
+                spend_coord.begin_or_queue(30, true),
                 super::BeginSpend::Wait {
+                    window_days: 30,
                     target_seq: 1,
                     require_force: true
                 }
             ));
-            // Drop guard without finishing simulates unwind -> clears in_flight and pending_force.
+            // Drop guard without finishing simulates unwind -> clears in_flight and pending queue.
         }
-        let guard2 = spend_coord.begin_or_queue(false);
+        let guard2 = spend_coord.begin_or_queue(30, false);
         assert!(matches!(guard2, super::BeginSpend::Acquired(_)));
         if let super::BeginSpend::Acquired(mut g) = guard2 {
             // Queue a forced refresh while the background scan is in flight.
             assert!(matches!(
-                spend_coord.begin_or_queue(true),
+                spend_coord.begin_or_queue(30, true),
                 super::BeginSpend::Wait {
+                    window_days: 30,
                     target_seq: 2,
                     require_force: true
                 }
             ));
             let bg_snap = pace_core::build_spend_snapshot(1_765_000_000, 0, 30, &[]);
             let mut published = 0_u32;
-            let follow_up = g.commit_and_check_followup(&bg_snap, |_| published += 1);
+            let follow_up = g.commit_and_check_followup(&bg_snap, |_, flags| {
+                if flags.emit_spend {
+                    published += 1;
+                }
+            });
             assert!(follow_up);
             assert_eq!(published, 1);
 
             let forced_snap = pace_core::build_spend_snapshot(1_765_000_010, 0, 30, &[]);
-            let follow_up2 = g.commit_and_check_followup(&forced_snap, |_| published += 1);
+            let follow_up2 = g.commit_and_check_followup(&forced_snap, |_, flags| {
+                if flags.emit_spend {
+                    published += 1;
+                }
+            });
             assert!(!follow_up2);
             assert_eq!(published, 2);
         }
-        assert!(spend_coord.cached_if_fresh().is_some());
+        let now_instant = std::time::Instant::now();
+        assert!(
+            spend_coord
+                .cached_if_fresh_at(30, now_instant, "2025-12-06")
+                .is_some()
+        );
+        assert!(
+            spend_coord
+                .cached_if_fresh_at(30, now_instant, "2025-12-07")
+                .is_none()
+        );
+        assert!(
+            spend_coord
+                .cached_if_fresh_at(90, now_instant, "2025-12-06")
+                .is_none()
+        );
 
         let settings_state = SettingsWindowState::new();
         assert_eq!(settings_state.take_pending_tab(), None);
@@ -6497,30 +7419,34 @@ mod tests {
         let coord = std::sync::Arc::new(super::SpendCoordinator::new());
 
         // First forced scan acquires the single in-flight slot (seq = 1).
-        let super::BeginSpend::Acquired(mut guard) = coord.begin_or_queue(true) else {
+        let super::BeginSpend::Acquired(mut guard) = coord.begin_or_queue(30, true) else {
             return Err("expected first force to acquire guard".into());
         };
         assert_eq!(guard.force_seq, 1);
 
         // Second forced scan arrives while force #1 is running -> queues follow-up seq = 2.
         let super::BeginSpend::Wait {
+            window_days: wait_win,
             target_seq,
             require_force,
-        } = coord.begin_or_queue(true)
+        } = coord.begin_or_queue(30, true)
         else {
             return Err("expected second force to wait for queued follow-up".into());
         };
+        assert_eq!(wait_win, 30);
         assert!(require_force);
         assert_eq!(target_seq, 2);
 
         // A third forced scan arriving before the queued follow-up starts shares seq = 2.
         let super::BeginSpend::Wait {
+            window_days: coalesced_win,
             target_seq: coalesced_seq,
             require_force: coalesced_force,
-        } = coord.begin_or_queue(true)
+        } = coord.begin_or_queue(30, true)
         else {
             return Err("expected third force to coalesce onto queued follow-up".into());
         };
+        assert_eq!(coalesced_win, 30);
         assert!(coalesced_force);
         assert_eq!(coalesced_seq, 2);
 
@@ -6528,8 +7454,12 @@ mod tests {
         let waiter_coord = std::sync::Arc::clone(&coord);
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let waiter = std::thread::spawn(move || {
-            let res =
-                waiter_coord.wait_for_target(target_seq, require_force, Duration::from_secs(2));
+            let res = waiter_coord.wait_for_target(
+                wait_win,
+                target_seq,
+                require_force,
+                Duration::from_secs(2),
+            );
             let _ = done_tx.send(res);
         });
 
@@ -6538,8 +7468,10 @@ mod tests {
 
         // Committing scan #1 must request follow-up AND must NOT satisfy waiter for seq = 2!
         let mut published = Vec::new();
-        let follow_up = guard.commit_and_check_followup(&snap1, |s| {
-            published.push(s.captured_at_unix_secs);
+        let follow_up = guard.commit_and_check_followup(&snap1, |s, flags| {
+            if flags.emit_spend {
+                published.push(s.captured_at_unix_secs);
+            }
         });
         assert!(follow_up);
         assert_eq!(guard.force_seq, 2);
@@ -6551,20 +7483,22 @@ mod tests {
         // A timed-out caller calling `recover_after_wait` while follow-up scan #2 is running
         // must see StillRunning and MUST NOT enqueue an unnecessary 3rd scan!
         assert!(matches!(
-            coord.recover_after_wait(target_seq, true),
+            coord.recover_after_wait(30, target_seq, true),
             super::WaitRecovery::StillRunning
         ));
 
         // Committing follow-up scan #2 releases the waiter with scan #2's snapshot (and NO 3rd scan!).
-        let follow_up_2 = guard.commit_and_check_followup(&snap2, |s| {
-            published.push(s.captured_at_unix_secs);
+        let follow_up_2 = guard.commit_and_check_followup(&snap2, |s, flags| {
+            if flags.emit_spend {
+                published.push(s.captured_at_unix_secs);
+            }
         });
         assert!(!follow_up_2);
         assert_eq!(published, vec![1_797_768_001, 1_797_768_002]);
 
         // Rechecking `recover_after_wait` after completion returns Completed without re-scanning.
         assert!(matches!(
-            coord.recover_after_wait(target_seq, true),
+            coord.recover_after_wait(30, target_seq, true),
             super::WaitRecovery::Completed(s) if s.captured_at_unix_secs == 1_797_768_002
         ));
 
@@ -6573,6 +7507,677 @@ mod tests {
             .ok_or("waiter timed out after follow-up commit")?;
         assert_eq!(received.captured_at_unix_secs, 1_797_768_002);
         waiter.join().map_err(|_| "waiter thread panicked")?;
+        Ok(())
+    }
+
+    #[test]
+    fn spend_coordinator_queues_distinct_window_days() -> Result<(), Box<dyn std::error::Error>> {
+        let coord = super::SpendCoordinator::new();
+        let super::BeginSpend::Acquired(mut g30) = coord.begin_or_queue(30, false) else {
+            return Err("expected 30d acquire".into());
+        };
+        let super::BeginSpend::Wait {
+            window_days,
+            target_seq,
+            require_force,
+        } = coord.begin_or_queue(90, false)
+        else {
+            return Err("expected 90d queued behind 30d".into());
+        };
+        assert_eq!(window_days, 90);
+        assert_eq!(target_seq, 1);
+        assert!(!require_force);
+
+        let s30 = pace_core::build_spend_snapshot(1_797_768_000, 0, 30, &[]);
+        assert!(g30.commit_and_check_followup(&s30, |_, _| {}));
+        assert_eq!(g30.window_days, 90);
+
+        let s90 = pace_core::build_spend_snapshot(1_797_768_005, 0, 90, &[]);
+        assert!(!g30.commit_and_check_followup(&s90, |_, _| {}));
+        assert_eq!(coord.latest(30).map(|s| s.window_days), Some(30));
+        assert_eq!(coord.latest(90).map(|s| s.window_days), Some(90));
+        assert_eq!(coord.latest_any().map(|s| s.window_days), Some(90));
+        Ok(())
+    }
+
+    #[test]
+    fn spend_coordinator_suppresses_late_superseded_scan_and_syncs_active_period()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let coord = super::SpendCoordinator::new();
+        let mut emitted = Vec::<u16>::new();
+
+        // 1. Initial 30d scan commits and publishes.
+        assert_eq!(coord.resolve_target_window_days(None), 30);
+        let super::BeginSpend::Acquired(mut g30) = coord.begin_or_queue(30, false) else {
+            return Err("expected 30d guard".into());
+        };
+        let s30 = pace_core::build_spend_snapshot(1_797_768_000, 0, 30, &[]);
+        assert!(!g30.commit_and_check_followup(&s30, |snap, flags| {
+            if flags.emit_spend {
+                emitted.push(snap.window_days);
+            }
+        }));
+        assert_eq!(emitted, vec![30]);
+
+        // 2. Switch 30d -> 90d (starts in-flight scan) -> 30d (served from cache before 90d ends).
+        assert_eq!(coord.resolve_target_window_days(Some(90)), 90);
+        // Omitted window_days while 90d is active inherits 90d (reopened Settings / Popover).
+        assert_eq!(coord.resolve_target_window_days(None), 90);
+        let super::BeginSpend::Acquired(mut g90) = coord.begin_or_queue(90, false) else {
+            return Err("expected 90d guard".into());
+        };
+
+        assert_eq!(coord.resolve_target_window_days(Some(30)), 30);
+        coord.publish_if_active(30, &s30, |snap| emitted.push(snap.window_days));
+        // Already published s30, so no duplicate emit.
+        assert_eq!(emitted, vec![30]);
+
+        // Late 90d scan finishes after active period returned to 30d: caches 90d, NEVER emits 90d!
+        let s90 = pace_core::build_spend_snapshot(1_797_768_010, 0, 90, &[]);
+        let mut late_sync_tray = false;
+        assert!(!g90.commit_and_check_followup(&s90, |snap, flags| {
+            late_sync_tray = flags.sync_tray;
+            if flags.emit_spend {
+                emitted.push(snap.window_days);
+            }
+        }));
+        assert!(late_sync_tray);
+        assert_eq!(emitted, vec![30]);
+        assert_eq!(coord.latest(90).map(|s| s.window_days), Some(90));
+        assert_eq!(coord.active_window_days(), 30);
+
+        // 3. Switching back to cached 90d, then cached 30d, publishes each active switch to Popover.
+        assert_eq!(coord.resolve_target_window_days(Some(90)), 90);
+        coord.publish_if_active(90, &s90, |snap| emitted.push(snap.window_days));
+        assert_eq!(emitted, vec![30, 90]);
+        // Reopening Settings without window_days inherits 90d rather than resetting to 30d.
+        assert_eq!(coord.resolve_target_window_days(None), 90);
+
+        assert_eq!(coord.resolve_target_window_days(Some(30)), 30);
+        coord.publish_if_active(30, &s30, |snap| emitted.push(snap.window_days));
+        coord.publish_if_active(30, &s30, |snap| emitted.push(snap.window_days));
+        assert_eq!(emitted, vec![30, 90, 30]);
+        Ok(())
+    }
+
+    #[test]
+    fn spend_coordinator_prioritizes_active_window_in_pending_queue()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let coord = super::SpendCoordinator::new();
+        let super::BeginSpend::Acquired(mut g30) = coord.begin_or_queue(30, false) else {
+            return Err("expected 30d guard".into());
+        };
+        let _ = coord.begin_or_queue(7, false);
+        assert_eq!(coord.resolve_target_window_days(Some(90)), 90);
+        let _ = coord.begin_or_queue(90, false);
+
+        let s30 = pace_core::build_spend_snapshot(1_797_768_000, 0, 30, &[]);
+        assert!(g30.commit_and_check_followup(&s30, |_, _| {}));
+        assert_eq!(g30.window_days, 90);
+        let s90 = pace_core::build_spend_snapshot(1_797_768_005, 0, 90, &[]);
+        assert!(g30.commit_and_check_followup(&s90, |_, _| {}));
+        assert_eq!(g30.window_days, 7);
+        let s7 = pace_core::build_spend_snapshot(1_797_768_006, 0, 7, &[]);
+        assert!(!g30.commit_and_check_followup(&s7, |_, _| {}));
+        Ok(())
+    }
+
+    fn make_tray_spend_entry(
+        provider: pace_core::ProviderId,
+        model: &str,
+        input: u64,
+        output: u64,
+        cache_read: u64,
+    ) -> Result<pace_core::SpendRollupEntry, Box<dyn std::error::Error>> {
+        Ok(pace_core::SpendRollupEntry {
+            date: "2026-12-20".to_owned(),
+            provider,
+            model: pace_core::NonEmptyLabel::new(model)?,
+            project: pace_core::NonEmptyLabel::new("pace")?,
+            tokens: pace_core::TokenCounts {
+                input,
+                output,
+                cache_read,
+                cache_write: 0,
+                reasoning: 0,
+            },
+            cache_write_1h_tokens: 0,
+            reported_cost_microusd: None,
+            reported_cost_exact: None,
+            estimated_date: false,
+        })
+    }
+
+    #[test]
+    fn tray_tokens_opt_in_formats_modes_pins_and_tooltip() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let win = pace_core::make_quota_window(
+            pace_core::WindowKind::Rolling5h,
+            None,
+            pace_core::Ratio::new(0.72)?,
+            Some(pace_core::Ratio::new(0.40)?),
+            pace_core::WindowDuration::ROLLING_5H,
+            Some(1_797_768_000),
+            None,
+            None,
+        );
+        let dash = pace_core::build_dashboard(
+            1_797_768_000,
+            vec![pace_core::ProviderSnapshot {
+                id: pace_core::ProviderId::ClaudePro,
+                display_name: pace_core::NonEmptyLabel::new("Claude Pro")?,
+                short_code: pace_core::NonEmptyLabel::new("Claude")?,
+                account_label: None,
+                source_health: pace_core::SourceHealth::LiveLocal,
+                detected_path: None,
+                state: pace_core::ProviderState::Active {
+                    plan_label: pace_core::NonEmptyLabel::new("Claude Pro")?,
+                    windows: vec![win],
+                    sparkline: Vec::new(),
+                    top_attribution: None,
+                },
+                last_attempt: None,
+            }],
+        );
+        let spend_entries = [
+            make_tray_spend_entry(
+                pace_core::ProviderId::ClaudePro,
+                "claude-sonnet-4-6",
+                1_000_000,
+                200_000,
+                9_400_000,
+            )?,
+            make_tray_spend_entry(
+                pace_core::ProviderId::ChatGptPlus,
+                "gpt-5.4",
+                2_000_000,
+                400_000,
+                5_430_000,
+            )?,
+        ];
+        let spend = pace_core::build_spend_snapshot(1_797_768_000, 0, 30, &spend_entries)
+            .with_recent_tokens_per_min(Some(14_200));
+
+        let title = |d, f, show, sp| super::format_tray_title_with_spend(&dash, d, f, show, sp);
+        assert_eq!(
+            title(
+                MenuBarDisplay::IconOnly,
+                TrayFocus::Auto,
+                false,
+                Some(&spend)
+            ),
+            ""
+        );
+        assert_eq!(
+            title(
+                MenuBarDisplay::Percent,
+                TrayFocus::Auto,
+                false,
+                Some(&spend)
+            ),
+            "72% !"
+        );
+        assert_eq!(
+            title(
+                MenuBarDisplay::IconOnly,
+                TrayFocus::Auto,
+                true,
+                Some(&spend)
+            ),
+            "18.4M tok"
+        );
+        assert_eq!(
+            title(MenuBarDisplay::Percent, TrayFocus::Auto, true, Some(&spend)),
+            "72% ! · 18.4M tok"
+        );
+        assert_eq!(
+            title(
+                MenuBarDisplay::Full,
+                TrayFocus::ClaudePro,
+                true,
+                Some(&spend)
+            ),
+            "Claude 72% · 3h00m ! · 10.6M tok"
+        );
+        assert_eq!(
+            title(MenuBarDisplay::Percent, TrayFocus::Auto, true, None),
+            "72% !"
+        );
+
+        let tip = super::format_tray_tooltip_for_focus(&dash, TrayFocus::Auto, Some(&spend), None);
+        assert!(tip.contains("Claude 5h: 72% (3h00m)"), "{tip}");
+        assert!(tip.contains("Today: 18.4M tok · 14.2K tok/min"), "{tip}");
+        Ok(())
+    }
+
+    #[test]
+    fn spend_coordinator_requires_fresh_scan_when_switching_to_expired_or_prior_day_period()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let coord = super::SpendCoordinator::new();
+        let t0 = std::time::Instant::now();
+
+        // 1. Seed 30d with an earlier Today reading and active burn rate on 2026-12-20.
+        let s30_old = pace_core::build_spend_snapshot(1_797_768_000, 0, 30, &[])
+            .with_recent_tokens_per_min(Some(14_200));
+        let super::BeginSpend::Acquired(mut g30) = coord.begin_or_queue(30, false) else {
+            return Err("expected 30d guard".into());
+        };
+        assert!(!g30.commit_and_check_followup(&s30_old, |_, _| {}));
+
+        // 2. Switch to 90d and commit a newer snapshot on 2026-12-20 (idle burn rate).
+        let plan_90 = coord.prepare_request_at(
+            Some(90),
+            false,
+            true,
+            t0 + Duration::from_secs(1),
+            "2026-12-20",
+        );
+        assert_eq!(plan_90.target_days, 90);
+        assert!(plan_90.require_fresh);
+        assert_eq!(plan_90.cached, super::CachedSpendHit::MustScan);
+        let s90_cur = pace_core::build_spend_snapshot(1_797_768_060, 0, 90, &[]);
+        let super::BeginSpend::Acquired(mut g90) = coord.begin_or_queue(90, false) else {
+            return Err("expected 90d guard".into());
+        };
+        assert!(!g90.commit_and_check_followup(&s90_cur, |_, _| {}));
+
+        // 3. Switching back within TTL on the same local date still serves the fresh 30d entry.
+        let plan_30_fresh = coord.prepare_request_at(
+            Some(30),
+            false,
+            true,
+            t0 + Duration::from_secs(5),
+            "2026-12-20",
+        );
+        assert_eq!(
+            plan_30_fresh.cached,
+            super::CachedSpendHit::Fresh(Box::new(s30_old.clone()))
+        );
+
+        // Return to 90d while fresh, then advance past SPEND_FRESH_COALESCE TTL.
+        let _ = coord.prepare_request_at(
+            Some(90),
+            false,
+            true,
+            t0 + Duration::from_secs(6),
+            "2026-12-20",
+        );
+        let expired_now = t0 + super::SPEND_FRESH_COALESCE + Duration::from_secs(5);
+
+        // 4. Switching back to expired inactive 30d (even with wait_for_fresh=false) MUST require a
+        // fresh scan and evict the stale 30d snapshot so neither this caller nor any concurrent
+        // caller can publish stale Today / burn rate while scanning.
+        let plan_30_expired =
+            coord.prepare_request_at(Some(30), false, false, expired_now, "2026-12-20");
+        assert_eq!(plan_30_expired.target_days, 30);
+        assert!(plan_30_expired.require_fresh);
+        assert_eq!(plan_30_expired.cached, super::CachedSpendHit::MustScan);
+        assert!(coord.latest(30).is_none());
+        let concurrent_popover =
+            coord.prepare_request_at(None, false, false, expired_now, "2026-12-20");
+        assert_eq!(concurrent_popover.target_days, 30);
+        assert_eq!(concurrent_popover.cached, super::CachedSpendHit::MustScan);
+        // Tray latest_any remains populated with the latest committed 90d scan until 30d finishes.
+        assert_eq!(coord.latest_any().map(|s| s.window_days), Some(90));
+
+        // 5. Staying on the already-active 90d period past TTL on the SAME local date still allows
+        // StaleToday fast return + background refresh when wait_for_fresh=false.
+        let _ = coord.prepare_request_at(
+            Some(90),
+            false,
+            false,
+            t0 + Duration::from_secs(7),
+            "2026-12-20",
+        );
+        let active_same_day =
+            coord.prepare_request_at(None, false, false, expired_now, "2026-12-20");
+        assert_eq!(active_same_day.target_days, 90);
+        assert!(!active_same_day.require_fresh);
+        assert_eq!(
+            active_same_day.cached,
+            super::CachedSpendHit::StaleToday(Box::new(s90_cur))
+        );
+
+        // 6. Crossing local midnight invalidates cached snapshots even within the 15s TTL — both
+        // when switching back to an inactive period and when polling the active period.
+        let super::BeginSpend::Acquired(mut g30_b) = coord.begin_or_queue(30, false) else {
+            return Err("expected second 30d guard".into());
+        };
+        assert!(!g30_b.commit_and_check_followup(&s30_old, |_, _| {}));
+        let rollover_now = t0 + Duration::from_secs(2);
+        let plan_rollover_switch =
+            coord.prepare_request_at(Some(30), false, false, rollover_now, "2026-12-21");
+        assert_eq!(plan_rollover_switch.cached, super::CachedSpendHit::MustScan);
+        assert!(coord.latest(30).is_none());
+
+        let plan_rollover_active =
+            coord.prepare_request_at(None, false, false, rollover_now, "2026-12-21");
+        assert_eq!(plan_rollover_active.cached, super::CachedSpendHit::MustScan);
+        Ok(())
+    }
+
+    fn make_active_tray_provider(
+        id: pace_core::ProviderId,
+        display_name: &str,
+        short_code: &str,
+        now: u64,
+        specs: &[(pace_core::WindowKind, f64, f64, pace_core::WindowDuration)],
+    ) -> Result<pace_core::ProviderSnapshot, Box<dyn std::error::Error>> {
+        let mut windows = Vec::with_capacity(specs.len());
+        for &(kind, used, elapsed, dur) in specs {
+            windows.push(pace_core::make_quota_window(
+                kind,
+                None,
+                pace_core::Ratio::new(used)?,
+                Some(pace_core::Ratio::new(elapsed)?),
+                dur,
+                Some(now),
+                None,
+                None,
+            ));
+        }
+        Ok(pace_core::ProviderSnapshot {
+            id,
+            display_name: pace_core::NonEmptyLabel::new(display_name)?,
+            short_code: pace_core::NonEmptyLabel::new(short_code)?,
+            account_label: None,
+            source_health: pace_core::SourceHealth::LiveLocal,
+            detected_path: None,
+            state: pace_core::ProviderState::Active {
+                plan_label: pace_core::NonEmptyLabel::new(display_name)?,
+                windows,
+                sparkline: Vec::new(),
+                top_attribution: None,
+            },
+            last_attempt: None,
+        })
+    }
+
+    fn make_tray_test_spend(
+        now: u64,
+    ) -> Result<pace_core::SpendSnapshot, Box<dyn std::error::Error>> {
+        let spend_entries = [
+            make_tray_spend_entry(
+                pace_core::ProviderId::ClaudePro,
+                "claude-sonnet-4-6",
+                1_000_000,
+                200_000,
+                9_400_000,
+            )?,
+            make_tray_spend_entry(
+                pace_core::ProviderId::ChatGptPlus,
+                "gpt-5.4",
+                2_000_000,
+                400_000,
+                5_430_000,
+            )?,
+        ];
+        Ok(pace_core::build_spend_snapshot(now, 0, 30, &spend_entries)
+            .with_recent_tokens_per_min(Some(14_200)))
+    }
+
+    #[test]
+    fn tray_tooltip_prioritizes_exhausted_bottleneck_and_anomalies_within_windows_128_utf16_budget()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_797_768_000;
+        let spend = make_tray_test_spend(now)?;
+        let r5h = pace_core::WindowDuration::ROLLING_5H;
+        let w7d = pace_core::WindowDuration::WEEKLY_7D;
+        let claude = make_active_tray_provider(
+            pace_core::ProviderId::ClaudePro,
+            "Claude Pro",
+            "Claude",
+            now,
+            &[
+                (pace_core::WindowKind::Rolling5h, 0.20, 0.50, r5h),
+                (pace_core::WindowKind::Weekly7d, 0.30, 0.50, w7d),
+            ],
+        )?;
+        let codex = make_active_tray_provider(
+            pace_core::ProviderId::ChatGptPlus,
+            "ChatGPT Plus",
+            "Codex",
+            now,
+            &[
+                (pace_core::WindowKind::Rolling5h, 0.25, 0.50, r5h),
+                (pace_core::WindowKind::Weekly7d, 0.40, 0.50, w7d),
+            ],
+        )?;
+        let grok_exhausted = make_active_tray_provider(
+            pace_core::ProviderId::GrokUltra,
+            "Grok Ultra",
+            "Grok",
+            now,
+            &[(pace_core::WindowKind::Rolling5h, 1.0, 0.60, r5h)],
+        )?;
+
+        // Four healthy Claude/Codex lines precede an exhausted Grok line with show_tray_tokens=true:
+        // Windows 127 UTF-16 unit cap must prioritize Grok (exhausted) first and keep the opted-in
+        // token summary completely intact.
+        let dash = pace_core::build_dashboard(
+            now,
+            vec![claude.clone(), codex.clone(), grok_exhausted.clone()],
+        );
+        let win_exhausted = super::format_tray_tooltip_for_focus(
+            &dash,
+            TrayFocus::Auto,
+            Some(&spend),
+            Some(super::WINDOWS_TRAY_TOOLTIP_MAX_UTF16),
+        );
+        assert!(
+            win_exhausted.encode_utf16().count() <= super::WINDOWS_TRAY_TOOLTIP_MAX_UTF16,
+            "Windows tooltip exceeded 127 UTF-16 units: len={} tip={win_exhausted:?}",
+            win_exhausted.encode_utf16().count()
+        );
+        assert!(
+            win_exhausted.starts_with("Grok 5h: 100% (2h00m)\n"),
+            "exhausted Grok bottleneck must appear first: {win_exhausted:?}"
+        );
+        assert!(
+            win_exhausted.ends_with("\nToday: 18.4M tok · 14.2K tok/min"),
+            "opted-in token summary must survive intact: {win_exhausted:?}"
+        );
+
+        // When a verbose degraded anomaly also competes within 127 UTF-16 units, BOTH the
+        // exhausted bottleneck and degraded summary survive ahead of supplementary lines.
+        let opencode_degraded = pace_core::ProviderSnapshot {
+            id: pace_core::ProviderId::OpenCodeGo,
+            display_name: pace_core::NonEmptyLabel::new("OpenCode Go")?,
+            short_code: pace_core::NonEmptyLabel::new("OpenCode")?,
+            account_label: None,
+            source_health: pace_core::SourceHealth::ParseError,
+            detected_path: None,
+            state: pace_core::ProviderState::Degraded {
+                reason: pace_core::NonEmptyLabel::new(
+                    "Web telemetry expired — sign in again from Settings",
+                )?,
+            },
+            last_attempt: None,
+        };
+        let dash_with_degraded =
+            pace_core::build_dashboard(now, vec![claude, codex, opencode_degraded, grok_exhausted]);
+        let win_with_degraded = super::format_tray_tooltip_for_focus(
+            &dash_with_degraded,
+            TrayFocus::Auto,
+            Some(&spend),
+            Some(super::WINDOWS_TRAY_TOOLTIP_MAX_UTF16),
+        );
+        assert!(
+            win_with_degraded.encode_utf16().count() <= super::WINDOWS_TRAY_TOOLTIP_MAX_UTF16,
+            "Windows tooltip with degraded anomaly exceeded 127 UTF-16 units: {win_with_degraded:?}"
+        );
+        assert!(
+            win_with_degraded.starts_with("Grok 5h: 100% (2h00m)\n! 1 deg (OpenCode)\n"),
+            "bottleneck and degraded summary must precede supplementary lines: {win_with_degraded:?}"
+        );
+        assert!(
+            win_with_degraded.ends_with("\nToday: 18.4M tok · 14.2K tok/min"),
+            "opted-in token summary must survive intact with degraded anomaly: {win_with_degraded:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tray_tooltip_truncates_single_long_emoji_degraded_line_within_windows_budget()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_797_768_000;
+        let spend = make_tray_test_spend(now)?;
+        let long_reason = format!("{}🚀{}", "x".repeat(88), "y".repeat(60));
+        let dash_long_single = pace_core::build_dashboard(
+            now,
+            vec![pace_core::ProviderSnapshot {
+                id: pace_core::ProviderId::ClaudePro,
+                display_name: pace_core::NonEmptyLabel::new("Claude Pro")?,
+                short_code: pace_core::NonEmptyLabel::new("Claude")?,
+                account_label: None,
+                source_health: pace_core::SourceHealth::ParseError,
+                detected_path: None,
+                state: pace_core::ProviderState::Degraded {
+                    reason: pace_core::NonEmptyLabel::new(long_reason)?,
+                },
+                last_attempt: None,
+            }],
+        );
+        let win_single = super::format_tray_tooltip_for_focus(
+            &dash_long_single,
+            TrayFocus::ClaudePro,
+            Some(&spend),
+            Some(super::WINDOWS_TRAY_TOOLTIP_MAX_UTF16),
+        );
+        assert!(
+            win_single.encode_utf16().count() <= super::WINDOWS_TRAY_TOOLTIP_MAX_UTF16,
+            "single-line Windows tooltip exceeded 127 UTF-16 units: {win_single:?}"
+        );
+        assert!(
+            win_single.starts_with("! Claude degraded: "),
+            "single degraded line prefix should survive truncation: {win_single:?}"
+        );
+        assert!(
+            win_single.ends_with("…\nToday: 10.6M tok"),
+            "pinned token summary must survive single-line truncation: {win_single:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tray_spend_drops_prior_day_and_clears_stale_recent_rate()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let coord = super::SpendCoordinator::new();
+        let captured_unix = 1_797_768_000;
+        let spend = make_tray_test_spend(captured_unix)?;
+        assert_eq!(spend.today_date, "2026-12-20");
+        assert_eq!(spend.recent_tokens_per_min, Some(14_200));
+
+        let t_before = std::time::Instant::now();
+        let super::BeginSpend::Acquired(mut guard) = coord.begin_or_queue(30, false) else {
+            return Err("expected spend guard".into());
+        };
+        assert!(!guard.commit_and_check_followup(&spend, |_, _| {}));
+        let t_after = std::time::Instant::now();
+
+        let claude = make_active_tray_provider(
+            pace_core::ProviderId::ClaudePro,
+            "Claude Pro",
+            "Claude",
+            captured_unix,
+            &[(
+                pace_core::WindowKind::Rolling5h,
+                0.72,
+                0.40,
+                pace_core::WindowDuration::ROLLING_5H,
+            )],
+        )?;
+        let dash = pace_core::build_dashboard(captured_unix, vec![claude]);
+
+        // Within the 5-minute window (including the exact 300s wall-clock boundary) on the same
+        // date, both today's token total and active rate remain intact.
+        let at_boundary = coord
+            .latest_for_tray_at(
+                t_before + Duration::from_secs(pace_core::RECENT_RATE_WINDOW_SECS),
+                captured_unix + pace_core::RECENT_RATE_WINDOW_SECS,
+                "2026-12-20",
+            )
+            .ok_or("expected same-day spend at 5m boundary")?;
+        assert_eq!(at_boundary.recent_tokens_per_min, Some(14_200));
+
+        // Small backward NTP skew (-5s) does not spuriously clear recent_tokens_per_min.
+        let ntp_back = coord
+            .latest_for_tray_at(
+                t_before + Duration::from_secs(5),
+                captured_unix - 5,
+                "2026-12-20",
+            )
+            .ok_or("expected same-day spend on small NTP skew")?;
+        assert_eq!(ntp_back.recent_tokens_per_min, Some(14_200));
+
+        // Waking from sleep on the same date (wall clock jumped > 5m while monotonic barely moved):
+        // keep today's token total in title & tooltip, but clear pre-sleep tok/min.
+        let after_sleep = coord
+            .latest_for_tray_at(
+                t_before + Duration::from_secs(2),
+                captured_unix + pace_core::RECENT_RATE_WINDOW_SECS + 1,
+                "2026-12-20",
+            )
+            .ok_or("expected same-day spend after sleep")?;
+        assert_eq!(after_sleep.recent_tokens_per_min, None);
+        let sleep_title = super::format_tray_title_with_spend(
+            &dash,
+            MenuBarDisplay::Percent,
+            TrayFocus::Auto,
+            true,
+            Some(&after_sleep),
+        );
+        assert_eq!(sleep_title, "72% ! · 18.4M tok");
+        let sleep_tip =
+            super::format_tray_tooltip_for_focus(&dash, TrayFocus::Auto, Some(&after_sleep), None);
+        assert!(sleep_tip.contains("Today: 18.4M tok"), "{sleep_tip}");
+        assert!(!sleep_tip.contains("tok/min"), "{sleep_tip}");
+
+        // Awake monotonic staleness (> 5m) also clears recent_tokens_per_min even if wall clock
+        // barely moved.
+        let mono_stale = coord
+            .latest_for_tray_at(
+                t_after + Duration::from_secs(pace_core::RECENT_RATE_WINDOW_SECS + 1),
+                captured_unix + 10,
+                "2026-12-20",
+            )
+            .ok_or("expected same-day spend on monotonic staleness")?;
+        assert_eq!(mono_stale.recent_tokens_per_min, None);
+
+        // Large backward wall-clock jump (> 5m) clears recent_tokens_per_min.
+        let wall_back = coord
+            .latest_for_tray_at(
+                t_before + Duration::from_secs(5),
+                captured_unix - pace_core::RECENT_RATE_WINDOW_SECS - 1,
+                "2026-12-20",
+            )
+            .ok_or("expected same-day spend on large backward clock jump")?;
+        assert_eq!(wall_back.recent_tokens_per_min, None);
+
+        // Local midnight rollover drops yesterday's snapshot completely so tray omits stale Today
+        // tokens and rate until the next scan commits the new calendar day.
+        let after_midnight = coord.latest_for_tray_at(
+            t_before + Duration::from_secs(5),
+            captured_unix + 5,
+            "2026-12-21",
+        );
+        assert!(after_midnight.is_none());
+        let midnight_title = super::format_tray_title_with_spend(
+            &dash,
+            MenuBarDisplay::Percent,
+            TrayFocus::Auto,
+            true,
+            after_midnight.as_ref(),
+        );
+        assert_eq!(midnight_title, "72% !");
+        let midnight_tip = super::format_tray_tooltip_for_focus(
+            &dash,
+            TrayFocus::Auto,
+            after_midnight.as_ref(),
+            None,
+        );
+        assert!(!midnight_tip.contains("Today:"), "{midnight_tip}");
+        assert!(!midnight_tip.contains("tok/min"), "{midnight_tip}");
         Ok(())
     }
 }

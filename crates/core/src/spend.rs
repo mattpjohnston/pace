@@ -12,6 +12,9 @@ pub const DEFAULT_SPEND_WINDOW_DAYS: u16 = 30;
 /// Maximum lookback horizon accepted by [`build_spend_snapshot`].
 pub const MAX_SPEND_WINDOW_DAYS: u16 = 90;
 
+/// Trailing window in seconds used to compute active token burn rate (`5` minutes).
+pub const RECENT_RATE_WINDOW_SECS: u64 = 300;
+
 /// Maximum positive microdollar magnitude parsed from `OpenCode` reported cost JSON.
 pub const MAX_OPENCODE_MICROUSD: u64 = 9_000_000_000_000_000;
 
@@ -1059,6 +1062,69 @@ pub struct ProviderDaySpend {
     pub has_unpriced: bool,
 }
 
+/// Formats a token count into compact human-readable form (`850`, `18.4K`, `420K`, `12.6M`, `1.4B`).
+#[must_use]
+pub fn format_tokens_compact(tokens: u64) -> String {
+    if tokens < 1_000 {
+        return tokens.to_string();
+    }
+    if tokens < 99_950 {
+        let tenths = (tokens + 50) / 100;
+        return format!("{}.{}K", tenths / 10, tenths % 10);
+    }
+    if tokens < 999_500 {
+        let k = (tokens + 500) / 1_000;
+        return format!("{k}K");
+    }
+    if tokens < 99_950_000 {
+        let tenths = (tokens + 50_000) / 100_000;
+        return format!("{}.{}M", tenths / 10, tenths % 10);
+    }
+    if tokens < 999_500_000 {
+        let m = (tokens + 500_000) / 1_000_000;
+        return format!("{m}M");
+    }
+    let tenths = tokens.saturating_add(50_000_000) / 100_000_000;
+    format!("{}.{}B", tenths / 10, tenths % 10)
+}
+
+/// Formats a [`TokenCounts`] split (`in / out / cache read / cache write` + `reasoning` when `> 0`).
+#[must_use]
+pub fn format_token_split(tokens: TokenCounts) -> String {
+    let base = format!(
+        "in {} · out {} · cache read {} · cache write {}",
+        format_tokens_compact(tokens.input),
+        format_tokens_compact(tokens.output),
+        format_tokens_compact(tokens.cache_read),
+        format_tokens_compact(tokens.cache_write),
+    );
+    if tokens.reasoning > 0 {
+        format!(
+            "{base} · reasoning {}",
+            format_tokens_compact(tokens.reasoning)
+        )
+    } else {
+        base
+    }
+}
+
+/// Formats an integer active token burn rate (`12.4K tok/min`).
+#[must_use]
+pub fn format_tokens_per_min(rate: u64) -> String {
+    format!("{} tok/min", format_tokens_compact(rate))
+}
+
+/// Converts total tokens observed within [`RECENT_RATE_WINDOW_SECS`] into an integer
+/// tokens/minute rate (`None` when idle or rounding to `0`).
+#[must_use]
+pub const fn tokens_per_min_over_recent_window(recent_tokens: u64) -> Option<u64> {
+    const WINDOW_MINS: u64 = RECENT_RATE_WINDOW_SECS / 60;
+    let q = recent_tokens / WINDOW_MINS;
+    let r = recent_tokens % WINDOW_MINS;
+    let rounded = q.saturating_add(if r * 2 >= WINDOW_MINS { 1 } else { 0 });
+    if rounded == 0 { None } else { Some(rounded) }
+}
+
 /// One calendar day in the contiguous daily spend series.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct DailySpendBucket {
@@ -1066,7 +1132,10 @@ pub struct DailySpendBucket {
     pub date: String,
     /// Total API-equivalent USD spend across all providers on this day.
     pub cost_usd: f64,
-    /// Total tokens across all providers on this day.
+    /// Breakdown by token category across all providers on this day.
+    #[serde(default)]
+    pub tokens: TokenCounts,
+    /// Total tokens across all providers on this day (`tokens.total()`).
     pub total_tokens: u64,
     /// Non-zero per-provider slices sorted by cost descending.
     pub by_provider: Vec<ProviderDaySpend>,
@@ -1190,8 +1259,23 @@ pub struct SpendSnapshot {
     /// True if any historical daily bucket was reconstructed from multi-day aggregates.
     #[serde(default)]
     pub has_estimated_daily: bool,
+    /// Active token burn rate in tokens/minute over the trailing 5-minute window (`None` when idle or `0`).
+    #[serde(default)]
+    pub recent_tokens_per_min: Option<u64>,
     /// Concise provenance note rendered in Layer 2 surfaces.
     pub pricing_note: String,
+}
+
+impl SpendSnapshot {
+    /// Returns this snapshot with `recent_tokens_per_min` set (`Some(0)` normalized to `None`).
+    #[must_use]
+    pub const fn with_recent_tokens_per_min(mut self, rate: Option<u64>) -> Self {
+        self.recent_tokens_per_min = match rate {
+            Some(0) | None => None,
+            Some(v) => Some(v),
+        };
+        self
+    }
 }
 
 #[allow(
@@ -1260,7 +1344,7 @@ struct ProjectAcc {
 #[derive(Default)]
 struct DayAcc {
     cost: ExactMicroDelta,
-    total_tokens: u64,
+    tokens: TokenCounts,
     by_provider: BTreeMap<ProviderId, (ExactMicroDelta, u64, bool)>,
     has_unpriced: bool,
     has_estimated_allocation: bool,
@@ -1366,7 +1450,7 @@ impl RollupAccumulator {
 
         if let Some(day) = self.days_map.get_mut(&day_num) {
             day.cost.add_assign(&cost);
-            day.total_tokens = day.total_tokens.saturating_add(tok_total);
+            day.tokens = day.tokens.saturating_add(entry.tokens);
             if !priced && tok_total > 0 {
                 day.has_unpriced = true;
             }
@@ -1448,7 +1532,8 @@ fn finalize_daily(days_map: BTreeMap<i64, DayAcc>) -> Vec<DailySpendBucket> {
             DailySpendBucket {
                 date: days_since_epoch_to_ymd(day_num),
                 cost_usd: microusd_to_usd(acc.cost.to_microusd()),
-                total_tokens: acc.total_tokens,
+                tokens: acc.tokens,
+                total_tokens: acc.tokens.total(),
                 by_provider: slices
                     .into_iter()
                     .map(
@@ -1621,6 +1706,7 @@ pub fn build_spend_snapshot_with_coverage(
         has_partial_coverage,
         partial_providers: partial_set.into_iter().collect(),
         has_estimated_daily: acc.has_estimated_daily,
+        recent_tokens_per_min: None,
         pricing_note,
     }
 }
@@ -1969,5 +2055,46 @@ mod tests {
         assert!(short_unpriced.has_unpriced_models);
         assert!(short_unpriced.pricing_note.contains("unrecognized models"));
         Ok(())
+    }
+
+    #[test]
+    fn recent_rate_and_token_split_helpers_respect_boundaries() {
+        assert_eq!(super::tokens_per_min_over_recent_window(0), None);
+        assert_eq!(super::tokens_per_min_over_recent_window(2), None);
+        assert_eq!(super::tokens_per_min_over_recent_window(3), Some(1));
+        assert_eq!(super::tokens_per_min_over_recent_window(500), Some(100));
+        assert_eq!(super::tokens_per_min_over_recent_window(502), Some(100));
+        assert_eq!(super::tokens_per_min_over_recent_window(503), Some(101));
+        assert_eq!(
+            super::tokens_per_min_over_recent_window(u64::MAX),
+            Some(u64::MAX / 5)
+        );
+
+        let snap =
+            build_spend_snapshot(1_797_770_000, 0, 7, &[]).with_recent_tokens_per_min(Some(0));
+        assert_eq!(snap.recent_tokens_per_min, None);
+        let active = snap.with_recent_tokens_per_min(Some(14_200));
+        assert_eq!(active.recent_tokens_per_min, Some(14_200));
+
+        let no_reason = TokenCounts {
+            input: 1_420_000,
+            output: 310_000,
+            cache_read: 16_200_000,
+            cache_write: 420_000,
+            reasoning: 0,
+        };
+        assert_eq!(
+            super::format_token_split(no_reason),
+            "in 1.4M · out 310K · cache read 16.2M · cache write 420K"
+        );
+        let with_reason = TokenCounts {
+            reasoning: 80_000,
+            ..no_reason
+        };
+        assert_eq!(
+            super::format_token_split(with_reason),
+            "in 1.4M · out 310K · cache read 16.2M · cache write 420K · reasoning 80.0K"
+        );
+        assert_eq!(super::format_tokens_per_min(14_200), "14.2K tok/min");
     }
 }
