@@ -1,4 +1,4 @@
-import { batch, createEffect, createMemo, createSignal, For, on, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
 import type {
   BottleneckSummary,
   DashboardSnapshot,
@@ -300,8 +300,8 @@ function SegmentedRadioGroup<T extends string>(props: {
             <button
               type="button"
               role="radio"
-              aria-checked={checked()}
-              tabIndex={rovingTabIndex()}
+              aria-checked={checked() ? "true" : "false"}
+              tabindex={rovingTabIndex()}
               onClick={() => props.onChange(optValue)}
               onKeyDown={(event) =>
                 handleRadioGroupKeyDown(event, optionValues(), index(), props.onChange)
@@ -749,11 +749,13 @@ function formatDemoActivityReadout(samples: readonly number[], index: number | n
 
 export function SettingsWindow(props: SettingsWindowProps) {
   const [searchQuery, setSearchQuery] = createSignal("");
+  let currentSearchQuery = "";
   const [aboutOpen, setAboutOpen] = createSignal(false);
   const [replayNonce, setReplayNonce] = createSignal(0);
   const [demoIndex, setDemoIndex] = createSignal<number | null>(null);
   const [localInstalling, setLocalInstalling] = createSignal(false);
   const [localStatus, setLocalStatus] = createSignal<string | null>(null);
+  let localInstallingRef = false;
   let mainRef: HTMLElement | undefined;
 
   const isMacosNativeOverlay = () =>
@@ -770,38 +772,35 @@ export function SettingsWindow(props: SettingsWindowProps) {
   // If external navigation (e.g. `pace://settings-tab`) targets a category hidden by an active
   // search query — including the already-active category — clear the search to reveal it.
   createEffect(
-    on(
-      () => [props.activeTab, props.externalNavNonce ?? 0] as const,
-      ([tab]) => {
-        const q = searchQuery().trim().toLowerCase();
-        if (q.length > 0) {
-          const matches = NAV_ITEMS.some(
-            (item) =>
-              item.id === tab &&
-              (item.label.toLowerCase().includes(q) || item.keywords.includes(q)),
-          );
-          if (!matches) {
-            setSearchQuery("");
-          }
+    () => [props.activeTab, props.externalNavNonce ?? 0] as const,
+    ([tab]) => {
+      const q = currentSearchQuery.trim().toLowerCase();
+      if (q.length > 0) {
+        const matches = NAV_ITEMS.some(
+          (item) =>
+            item.id === tab && (item.label.toLowerCase().includes(q) || item.keywords.includes(q)),
+        );
+        if (!matches) {
+          currentSearchQuery = "";
+          setSearchQuery("");
         }
-      },
-      { defer: true },
-    ),
+      }
+    },
+    { defer: true },
   );
 
   const handleSearchInput = (raw: string) => {
-    batch(() => {
-      setSearchQuery(raw);
-      const q = raw.trim().toLowerCase();
-      if (!q) return;
-      const matches = NAV_ITEMS.filter(
-        (item) => item.label.toLowerCase().includes(q) || item.keywords.includes(q),
-      );
-      const first = matches[0];
-      if (first && !matches.some((m) => m.id === props.activeTab)) {
-        props.onChangeTab(first.id);
-      }
-    });
+    currentSearchQuery = raw;
+    setSearchQuery(raw);
+    const q = raw.trim().toLowerCase();
+    if (!q) return;
+    const matches = NAV_ITEMS.filter(
+      (item) => item.label.toLowerCase().includes(q) || item.keywords.includes(q),
+    );
+    const first = matches[0];
+    if (first && !matches.some((m) => m.id === props.activeTab)) {
+      props.onChangeTab(first.id);
+    }
   };
 
   const activeProviders = createMemo(() =>
@@ -875,36 +874,39 @@ export function SettingsWindow(props: SettingsWindowProps) {
     };
   });
 
-  createEffect(() => {
-    void demoTraceSource().samples.join(",");
-    setDemoIndex(null);
-  });
+  createEffect(
+    () => demoTraceSource().samples.length,
+    (len) => {
+      setDemoIndex((cur) => {
+        if (cur === null || len === 0) {
+          return null;
+        }
+        return Math.max(0, Math.min(len - 1, cur));
+      });
+    },
+  );
 
   // Reset scrubbed preview bucket and scroll position whenever switching Settings categories.
   createEffect(
-    on(
-      () => props.activeTab,
-      (tab) => {
-        if (tab !== "motion") {
-          setDemoIndex(null);
-        }
-        if (mainRef) {
-          mainRef.scrollTop = 0;
-        }
-      },
-    ),
+    () => props.activeTab,
+    (tab) => {
+      if (tab !== "motion") {
+        setDemoIndex(null);
+      }
+      if (mainRef) {
+        mainRef.scrollTop = 0;
+      }
+    },
   );
 
   // Scroll the settings pane to the top when a new status or preference-error banner appears so it is never offscreen.
   createEffect(
-    on(
-      () => [props.setupMessage, props.prefErrorMessage] as const,
-      ([setupMsg, prefErr]) => {
-        if ((setupMsg || prefErr) && mainRef) {
-          mainRef.scrollTop = 0;
-        }
-      },
-    ),
+    () => [props.setupMessage, props.prefErrorMessage] as const,
+    ([setupMsg, prefErr]) => {
+      if ((setupMsg || prefErr) && mainRef) {
+        mainRef.scrollTop = 0;
+      }
+    },
   );
 
   const demoReadout = () => formatDemoActivityReadout(demoTraceSource().samples, demoIndex());
@@ -923,26 +925,32 @@ export function SettingsWindow(props: SettingsWindowProps) {
     return localStatus() ?? props.updateInstallState?.message ?? null;
   };
 
-  createEffect(() => {
-    if (props.updateInstallState) {
-      setLocalStatus(null);
-    }
-  });
+  createEffect(
+    () => props.updateInstallState,
+    (state) => {
+      if (state) {
+        setLocalStatus(null);
+      }
+    },
+  );
 
-  const noticeResetKey = () => {
+  const noticeResetKey = createMemo(() => {
     const notice = props.updateNotice;
     return notice
       ? `${notice.latest_version}|${String(notice.restart_required)}|${String(notice.in_app_update_ready)}`
       : "";
-  };
-
-  createEffect(() => {
-    noticeResetKey();
-    setLocalStatus(null);
   });
 
+  createEffect(
+    () => noticeResetKey(),
+    () => {
+      setLocalStatus(null);
+    },
+  );
+
   const handleInstallUpdate = async (): Promise<void> => {
-    if (isInstalling()) return;
+    if (localInstallingRef || (props.updateInstallState?.installing ?? false)) return;
+    localInstallingRef = true;
     setLocalInstalling(true);
     setLocalStatus(null);
     try {
@@ -955,6 +963,7 @@ export function SettingsWindow(props: SettingsWindowProps) {
       const raw = error instanceof Error ? error.message : String(error);
       setLocalStatus(raw.trim() || "Failed to install update");
     } finally {
+      localInstallingRef = false;
       setLocalInstalling(false);
     }
   };
@@ -1104,9 +1113,9 @@ export function SettingsWindow(props: SettingsWindowProps) {
                 type="button"
                 role="tab"
                 id={`settings-tab-${item.id}`}
-                aria-selected={props.activeTab === item.id}
+                aria-selected={props.activeTab === item.id ? "true" : "false"}
                 aria-controls={`settings-panel-${item.id}`}
-                tabIndex={props.activeTab === item.id ? 0 : -1}
+                tabindex={props.activeTab === item.id ? 0 : -1}
                 onClick={() => {
                   props.onChangeTab(item.id);
                   if (item.id === "motion") {
@@ -1246,8 +1255,8 @@ export function SettingsWindow(props: SettingsWindowProps) {
                       <button
                         type="button"
                         role="radio"
-                        aria-checked={checked()}
-                        tabIndex={rovingTabIndex()}
+                        aria-checked={checked() ? "true" : "false"}
+                        tabindex={rovingTabIndex()}
                         onClick={() => void props.onUpdatePreferences({ color_scheme: opt.value })}
                         onKeyDown={(e) =>
                           handleRadioGroupKeyDown(
@@ -1438,7 +1447,7 @@ export function SettingsWindow(props: SettingsWindowProps) {
                   type="button"
                   role="switch"
                   aria-label="Cursor trail"
-                  aria-checked={props.uiAppearance.cursor_trail}
+                  aria-checked={props.uiAppearance.cursor_trail ? "true" : "false"}
                   onClick={() => {
                     const next = !props.uiAppearance.cursor_trail;
                     void props.onUpdatePreferences({ cursor_trail: next }).then((applied) => {
@@ -1876,7 +1885,7 @@ export function SettingsWindow(props: SettingsWindowProps) {
                     type="button"
                     role="switch"
                     aria-label="Launch at login"
-                    aria-checked={props.setupStatus?.launch_at_login ?? false}
+                    aria-checked={props.setupStatus?.launch_at_login ? "true" : "false"}
                     disabled={props.setupBusy || !props.onToggleLaunchAtLogin}
                     onClick={() => props.onToggleLaunchAtLogin?.()}
                     class="pace-switch shrink-0 cursor-pointer disabled:cursor-default disabled:opacity-60"
@@ -2015,8 +2024,8 @@ export function SettingsWindow(props: SettingsWindowProps) {
                       <button
                         type="button"
                         role="radio"
-                        aria-checked={checked()}
-                        tabIndex={rovingTabIndex()}
+                        aria-checked={checked() ? "true" : "false"}
+                        tabindex={rovingTabIndex()}
                         onClick={() => void props.onUpdatePreferences({ app_icon: opt.value })}
                         onKeyDown={(e) =>
                           handleRadioGroupKeyDown(

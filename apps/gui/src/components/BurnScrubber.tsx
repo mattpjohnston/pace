@@ -186,13 +186,21 @@ export function BurnScrubber(props: BurnScrubberProps) {
     return [single, single];
   });
 
-  const [activeIndex, setActiveIndex] = createSignal(Math.max(0, props.samples.length - 1));
-  let followingLatest = true;
+  const [scrubbedIndex, setScrubbedIndex] = createSignal<number | null>(null);
+  const activeIndex = createMemo(() => {
+    const latest = Math.max(0, normalizedSamples().length - 1);
+    const manual = scrubbedIndex();
+    if (manual === null) {
+      return latest;
+    }
+    return Math.max(0, Math.min(latest, manual));
+  });
+  let lastCommittedIndex: number | null = null;
   let graphRef: HTMLDivElement | undefined;
   let dotRef: HTMLElement | undefined;
   let replayTimer: number | undefined;
   let replayRaf: number | undefined;
-  let lastSeenReplayNonce = props.replayNonce ?? 0;
+  let lastSeenReplayNonce: number | undefined;
 
   const stopReplay = () => {
     if (replayTimer !== undefined) {
@@ -207,104 +215,138 @@ export function BurnScrubber(props: BurnScrubberProps) {
 
   onCleanup(stopReplay);
 
+  const replayDisabled = createMemo(
+    () => !props.cursorTrail || resolveMotionDurationMs(props.motionSpeed) <= 0,
+  );
+
   // Stop any active replay immediately if motion or trails are disabled mid-flight.
-  createEffect(() => {
-    if (!props.cursorTrail || resolveMotionDurationMs(props.motionSpeed) <= 0) {
-      stopReplay();
-    }
-  });
+  createEffect(
+    () => replayDisabled(),
+    (disabled) => {
+      if (disabled) {
+        stopReplay();
+      }
+    },
+  );
 
   // Follow the latest sample on refresh only if the user hasn't scrubbed earlier history.
-  createEffect(() => {
-    const pts = normalizedSamples();
-    const signature = pts.join(",");
-    void signature;
-    const latest = Math.max(0, pts.length - 1);
-    const prev = activeIndex();
-    if (followingLatest) {
-      setActiveIndex(latest);
-      if (prev !== latest) {
-        props.onIndexChange?.(latest, pts[latest] ?? 0);
+  createEffect(
+    () => {
+      const pts = normalizedSamples();
+      const idx = activeIndex();
+      return {
+        sig: pts.join(","),
+        idx,
+        val: pts[idx] ?? 0,
+      };
+    },
+    ({ idx, val }, prev) => {
+      if (prev === undefined) {
+        lastCommittedIndex = idx;
+        return;
       }
-    } else {
-      const clamped = Math.max(0, Math.min(latest, prev));
-      setActiveIndex(clamped);
-      if (prev !== clamped) {
-        props.onIndexChange?.(clamped, pts[clamped] ?? 0);
+      if (idx !== lastCommittedIndex) {
+        lastCommittedIndex = idx;
+        setScrubbedIndex((cur) => (cur === null ? null : Math.min(cur, idx)));
+        props.onIndexChange?.(idx, val);
       }
-    }
-  });
+    },
+  );
 
-  const commitIndex = (nextRaw: number, animate: boolean) => {
-    const pts = normalizedSamples();
+  const commitIndex = (
+    nextRaw: number,
+    animate: boolean,
+    snapshotOpts?: {
+      pts: readonly number[];
+      cursorTrail: boolean;
+      motionSpeed: MotionSpeed;
+      cursorEffect: CursorEffect;
+    },
+  ) => {
+    const pts = snapshotOpts?.pts ?? normalizedSamples();
     const latest = Math.max(0, pts.length - 1);
     const clamped = Math.max(0, Math.min(latest, Math.round(nextRaw)));
-    followingLatest = clamped >= latest;
-    const prev = activeIndex();
-    setActiveIndex(clamped);
+    const prev = lastCommittedIndex ?? (snapshotOpts ? latest : activeIndex());
+    lastCommittedIndex = clamped;
+    setScrubbedIndex(clamped >= latest ? null : clamped);
     props.onIndexChange?.(clamped, pts[clamped] ?? 0);
-    if (animate && props.cursorTrail && graphRef) {
-      const durationMs = resolveMotionDurationMs(props.motionSpeed);
-      emitScrubberEffect(graphRef, dotRef, pts, clamped, prev, props.cursorEffect, durationMs);
+    const trail = snapshotOpts?.cursorTrail ?? props.cursorTrail;
+    if (animate && trail && graphRef) {
+      const speed = snapshotOpts?.motionSpeed ?? props.motionSpeed;
+      const effect = snapshotOpts?.cursorEffect ?? props.cursorEffect;
+      const durationMs = resolveMotionDurationMs(speed);
+      emitScrubberEffect(graphRef, dotRef, pts, clamped, prev, effect, durationMs);
     }
   };
 
-  createEffect(() => {
-    const nonce = props.replayNonce ?? 0;
-    if (nonce === 0 || nonce === lastSeenReplayNonce) {
-      return;
-    }
-    lastSeenReplayNonce = nonce;
-    stopReplay();
+  createEffect(
+    () => ({
+      nonce: props.replayNonce ?? 0,
+      motionSpeed: props.motionSpeed,
+      cursorTrail: props.cursorTrail,
+      cursorEffect: props.cursorEffect,
+      pts: normalizedSamples(),
+    }),
+    ({ nonce, motionSpeed, cursorTrail, cursorEffect, pts }) => {
+      if (nonce === 0 || nonce === lastSeenReplayNonce) {
+        return;
+      }
+      lastSeenReplayNonce = nonce;
+      stopReplay();
 
-    const durationMs = resolveMotionDurationMs(props.motionSpeed);
-    const pts = normalizedSamples();
-    if (durationMs <= 0 || !props.cursorTrail || pts.length < 3) {
-      return;
-    }
+      const durationMs = resolveMotionDurationMs(motionSpeed);
+      if (durationMs <= 0 || !cursorTrail || pts.length < 3) {
+        return;
+      }
 
-    const lastIdx = pts.length - 1;
-    const mid = Math.floor(lastIdx / 2);
-    const from = activeIndex() > mid ? 1 : lastIdx;
-    const to = activeIndex() > mid ? lastIdx : 1;
+      const lastIdx = pts.length - 1;
+      const mid = Math.floor(lastIdx / 2);
+      const curIdx = lastCommittedIndex ?? lastIdx;
+      const from = curIdx > mid ? 1 : lastIdx;
+      const to = curIdx > mid ? lastIdx : 1;
 
-    if (props.cursorEffect === "warp") {
-      const stops = [
-        from,
-        Math.round(from + (to - from) * 0.33),
-        Math.round(from + (to - from) * 0.66),
-        to,
-      ];
-      let stepIdx = 0;
-      const hop = () => {
-        const stop = stops[stepIdx];
-        if (stop !== undefined) {
-          commitIndex(stop, stepIdx > 0);
+      if (cursorEffect === "warp") {
+        const stops = [
+          from,
+          Math.round(from + (to - from) * 0.33),
+          Math.round(from + (to - from) * 0.66),
+          to,
+        ];
+        let stepIdx = 0;
+        const hop = () => {
+          const stop = stops[stepIdx];
+          if (stop !== undefined) {
+            commitIndex(
+              stop,
+              stepIdx > 0,
+              stepIdx === 0 ? { pts, cursorTrail, motionSpeed, cursorEffect } : undefined,
+            );
+          }
+          stepIdx += 1;
+          if (stepIdx < stops.length) {
+            replayTimer = window.setTimeout(hop, Math.max(130, durationMs));
+          }
+        };
+        hop();
+        return;
+      }
+
+      const startedAt = performance.now();
+      const totalMs = durationMs + 320;
+      const tick = (now: number) => {
+        const t = Math.min(1, (now - startedAt) / totalMs);
+        const eased = t * t * (3 - 2 * t);
+        const nextIdx = Math.round(from + (to - from) * eased);
+        if (nextIdx !== (lastCommittedIndex ?? activeIndex())) {
+          commitIndex(nextIdx, true);
         }
-        stepIdx += 1;
-        if (stepIdx < stops.length) {
-          replayTimer = window.setTimeout(hop, Math.max(130, durationMs));
+        if (t < 1) {
+          replayRaf = window.requestAnimationFrame(tick);
         }
       };
-      hop();
-      return;
-    }
-
-    const startedAt = performance.now();
-    const totalMs = durationMs + 320;
-    const tick = (now: number) => {
-      const t = Math.min(1, (now - startedAt) / totalMs);
-      const eased = t * t * (3 - 2 * t);
-      const nextIdx = Math.round(from + (to - from) * eased);
-      if (nextIdx !== activeIndex()) {
-        commitIndex(nextIdx, true);
-      }
-      if (t < 1) {
-        replayRaf = window.requestAnimationFrame(tick);
-      }
-    };
-    replayRaf = window.requestAnimationFrame(tick);
-  });
+      replayRaf = window.requestAnimationFrame(tick);
+    },
+  );
 
   const strokeColor = () => {
     if (props.severity === "crit") return "var(--crit-fill)";

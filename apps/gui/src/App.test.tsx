@@ -1,4 +1,5 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@solidjs/testing-library";
+import { flush } from "solid-js";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import App from "./App";
 import { PopoverView } from "./components/PopoverView";
@@ -147,6 +148,7 @@ describe("App progressive disclosure & native settings", () => {
       expect(slider.getAttribute("aria-valuetext")).toBe("Bucket 4 of 12, 22% of peak");
     });
     fireEvent.click(screen.getByRole("button", { name: "Hide Claude Pro trace" }));
+    flush();
     fireEvent.click(screen.getByRole("button", { name: "Show Claude Pro trace" }));
     await waitFor(() => {
       expect(screen.getByText("Latest · 72% of peak")).toBeTruthy();
@@ -247,14 +249,17 @@ describe("App progressive disclosure & native settings", () => {
     expect(screen.queryByText("ChatGPT Plus")).toBeNull();
     expect(screen.getByRole("button", { name: "Hide Claude Pro trace" })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Hide Claude Pro trace" }));
+    flush();
     expect(screen.queryByText("ChatGPT Plus")).toBeNull();
     expect(screen.getByRole("button", { name: "Show Claude Pro trace" })).toBeTruthy();
     // Clicking provider name re-expands trace in-place while staying on Claude's tab.
     fireEvent.click(screen.getByRole("button", { name: "Claude Pro" }));
+    flush();
     expect(screen.queryByText("ChatGPT Plus")).toBeNull();
     expect(screen.getByRole("button", { name: "Hide Claude Pro trace" })).toBeTruthy();
     // Clicking All restores the continuous list.
     fireEvent.click(screen.getByRole("button", { name: "All" }));
+    flush();
     expect(screen.getByText("ChatGPT Plus")).toBeTruthy();
     // Unknown pace never fabricates "all on pace".
     expect(screen.getByText("2 active")).toBeTruthy();
@@ -675,6 +680,11 @@ describe("App progressive disclosure & native settings", () => {
     fireEvent.click(screen.getByRole("button", { name: "Sync OpenCode Go" }));
     await waitFor(() => {
       expect(refreshSpy).toHaveBeenCalledWith("open_code_go");
+      expect(screen.getByText("Syncing OpenCode Go…")).toBeTruthy();
+      expect(
+        (screen.getByRole("button", { name: "Disconnect OpenCode Go" }) as HTMLButtonElement)
+          .disabled,
+      ).toBe(false);
     });
 
     fireEvent.click(screen.getByRole("button", { name: "Disconnect OpenCode Go" }));
@@ -865,6 +875,7 @@ describe("App progressive disclosure & native settings", () => {
     });
 
     fireEvent.click(refreshBtn);
+    flush();
     expect(spinner()?.getAttribute("class") ?? "").toContain("animate-spin");
     fireEvent.focus(window);
     await Promise.resolve();
@@ -877,8 +888,10 @@ describe("App progressive disclosure & native settings", () => {
     });
 
     pushProbing?.({ probing: true, seq: 1 });
+    flush();
     expect(spinner()?.getAttribute("class") ?? "").toContain("animate-spin");
     pushProbing?.({ probing: false, seq: 2 });
+    flush();
     expect(spinner()?.getAttribute("class") ?? "").not.toContain("animate-spin");
   });
 
@@ -904,9 +917,11 @@ describe("App progressive disclosure & native settings", () => {
 
     await waitFor(() => {
       expect(pushProbing).toBeDefined();
+      expect(spinner()?.getAttribute("class") ?? "").not.toContain("animate-spin");
     });
 
     pushProbing?.({ probing: false, seq: 2 });
+    flush();
     expect(spinner()?.getAttribute("class") ?? "").not.toContain("animate-spin");
 
     resolveInitialProbe({ probing: true, seq: 1 });
@@ -1319,6 +1334,7 @@ describe("App progressive disclosure & native settings", () => {
 
     // Leaving Motion after scrubbing an earlier bucket with motion off resets readout back to Latest.
     fireEvent.click(screen.getByRole("tab", { name: "Motion & Shaders" }));
+    flush();
     const speedGroup = screen.getByRole("radiogroup", { name: "Transition style" });
     fireEvent.click(within(speedGroup).getByRole("radio", { name: "Off" }));
     const demoSlider = await screen.findByRole("slider", { name: "Motion preview trace" });
@@ -1327,6 +1343,7 @@ describe("App progressive disclosure & native settings", () => {
       expect(screen.getByText("Bucket 3/12 · 16% of peak")).toBeTruthy();
     });
     fireEvent.click(screen.getByRole("tab", { name: "Appearance" }));
+    flush();
     fireEvent.click(screen.getByRole("tab", { name: "Motion & Shaders" }));
     await waitFor(() => {
       expect(screen.getByText("Latest · 72% of peak")).toBeTruthy();
@@ -1340,6 +1357,7 @@ describe("App progressive disclosure & native settings", () => {
       expect(screen.queryByRole("tab", { name: "General" })).toBeNull();
     });
     fireEvent.input(searchInput, { target: { value: "" } });
+    flush();
 
     // General tab update check updates persistent mounted live region across category switch.
     fireEvent.click(screen.getByRole("tab", { name: "General" }));
@@ -1558,6 +1576,7 @@ describe("App progressive disclosure & native settings", () => {
       ),
     });
     fireEvent.click(screen.getByRole("tab", { name: "Appearance" }));
+    flush();
     fireEvent.click(
       within(screen.getByRole("radiogroup", { name: "Palette" })).getByRole("radio", {
         name: "Slate",
@@ -1597,6 +1616,7 @@ describe("App progressive disclosure & native settings", () => {
       "in-flight save error",
     );
     fireEvent.click(screen.getByRole("button", { name: "Dismiss preference error" }));
+    flush();
     expect(screen.queryByRole("alert", { name: "Preference save error" })).toBeNull();
 
     // Rapidly saving two different preferences must NOT let the second key's success
@@ -3003,35 +3023,35 @@ describe("App progressive disclosure & native settings", () => {
       configurable: true,
     });
     const origRect = HTMLElement.prototype.getBoundingClientRect;
-    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
-      function (this: HTMLElement) {
-        if (this.tagName === "HEADER") {
-          return {
-            ...origRect.call(this),
-            top: 0,
-            bottom: 40,
-            height: 40,
-          };
-        }
-        if (this.parentElement?.classList.contains("overflow-y-auto")) {
-          return {
-            ...origRect.call(this),
-            top: 40,
-            bottom: 420,
-            height: 380,
-          };
-        }
-        if (this.parentElement?.tagName === "MAIN") {
-          return {
-            ...origRect.call(this),
-            top: 40,
-            bottom: 160,
-            height: 120,
-          };
-        }
-        return origRect.call(this);
-      },
-    );
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      if (this.tagName === "HEADER") {
+        return {
+          ...origRect.call(this),
+          top: 0,
+          bottom: 40,
+          height: 40,
+        };
+      }
+      if (this.parentElement?.classList.contains("overflow-y-auto")) {
+        return {
+          ...origRect.call(this),
+          top: 40,
+          bottom: 420,
+          height: 380,
+        };
+      }
+      if (this.parentElement?.tagName === "MAIN") {
+        return {
+          ...origRect.call(this),
+          top: 40,
+          bottom: 160,
+          height: 120,
+        };
+      }
+      return origRect.call(this);
+    });
     // Simulate a native clamped resize where window.innerHeight updates before the IPC
     // promise settles, while the browser dispatches the corresponding `resize` event afterward.
     const resizeSpy = vi.spyOn(bridge, "resizePopoverWindow").mockImplementation(async (height) => {
@@ -3056,5 +3076,264 @@ describe("App progressive disclosure & native settings", () => {
       expect(resizeSpy).toHaveBeenCalledTimes(2);
     });
     expect(resizeSpy.mock.calls[1]?.[0]).toBeGreaterThanOrEqual(360);
+  });
+
+  test("pending tray warning before first snapshot takes precedence over initial single-tab layout", async () => {
+    let resolveInitialSnapshot!: (snap: typeof bridge.PREVIEW_SNAPSHOT) => void;
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveInitialSnapshot = resolve;
+      }),
+    );
+    vi.spyOn(bridge, "fetchUiAppearance").mockResolvedValue(
+      makeAppearance({ default_layout: "single" }),
+    );
+    let pushFocusWarning: ((target: bridge.FocusWarningTarget) => void) | undefined;
+    vi.spyOn(bridge, "subscribeFocusWarning").mockImplementation(async (handler) => {
+      pushFocusWarning = handler;
+      return () => {};
+    });
+
+    render(() => <App />);
+    await waitFor(() => {
+      expect(pushFocusWarning).toBeDefined();
+    });
+
+    pushFocusWarning?.({
+      provider_id: "google_ultra",
+      account_label: null,
+      window_kind: "rolling_5h",
+      pool_label: "Gemini",
+      observation_id: "obs-google-1",
+      used_percent: 34,
+      used_ppm: 340_000,
+      window_secs: 18_000,
+      observed_at_unix_secs: 1_765_000_000,
+      resets_at_unix_secs: null,
+      resets_in_secs: 7_200,
+      pace_kind: "on_pace",
+    });
+
+    resolveInitialSnapshot(bridge.PREVIEW_SNAPSHOT);
+    await waitFor(() => {
+      expect(screen.getByText("Google AI Ultra")).toBeTruthy();
+      expect(screen.queryByText("Claude Pro")).toBeNull();
+      expect(screen.getByRole("button", { name: "Hide Google Ultra trace" })).toBeTruthy();
+    });
+    const disclosure = document.querySelector<HTMLButtonElement>(
+      '[data-provider-disclosure="google_ultra"]',
+    );
+    expect(document.activeElement).toBe(disclosure);
+  });
+
+  test("delayed single-tab appearance load preserves already-focused tray warning and keyboard focus", async () => {
+    let resolveAppearance!: (appearance: bridge.UiAppearance) => void;
+    vi.spyOn(bridge, "fetchUiAppearance").mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveAppearance = resolve;
+      }),
+    );
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(bridge.PREVIEW_SNAPSHOT);
+    let pushFocusWarning: ((target: bridge.FocusWarningTarget) => void) | undefined;
+    vi.spyOn(bridge, "subscribeFocusWarning").mockImplementation(async (handler) => {
+      pushFocusWarning = handler;
+      return () => {};
+    });
+
+    render(() => <App />);
+    await waitFor(() => {
+      expect(screen.getByText("Google AI Ultra")).toBeTruthy();
+      expect(pushFocusWarning).toBeDefined();
+    });
+
+    pushFocusWarning?.({
+      provider_id: "google_ultra",
+      account_label: null,
+      window_kind: "rolling_5h",
+      pool_label: "Gemini",
+      observation_id: "obs-google-late-pref",
+      used_percent: 34,
+      used_ppm: 340_000,
+      window_secs: 18_000,
+      observed_at_unix_secs: 1_765_000_000,
+      resets_at_unix_secs: null,
+      resets_in_secs: 7_200,
+      pace_kind: "on_pace",
+    });
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Hide Google Ultra trace" })).toBeTruthy();
+    });
+    const disclosureBefore = document.querySelector<HTMLButtonElement>(
+      '[data-provider-disclosure="google_ultra"]',
+    );
+    expect(document.activeElement).toBe(disclosureBefore);
+
+    resolveAppearance(makeAppearance({ default_layout: "single", revision: 2 }));
+    await waitFor(() => {
+      expect(screen.queryByText("Claude Pro")).toBeNull();
+    });
+    expect(screen.getByText("Google AI Ultra")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Hide Google Ultra trace" })).toBeTruthy();
+    expect(document.activeElement).toBe(disclosureBefore);
+  });
+
+  test("queued setup-updated refresh with identical post-action connector state preserves setupMessage", async () => {
+    const emptySnapshot = {
+      ...bridge.PREVIEW_SNAPSHOT,
+      active_count: 0,
+      degraded_count: 0,
+      bottleneck: null,
+      providers: bridge.PREVIEW_SNAPSHOT.providers.map((p) => ({
+        ...p,
+        source_health: "missing" as const,
+        detected_path: null,
+        state: { status: "unconfigured" as const, hint: "Not configured" },
+      })),
+    };
+    const initialSetup: bridge.SetupStatus = { ...bridge.PREVIEW_SETUP_STATUS };
+    const connectedSetup: bridge.SetupStatus = {
+      ...initialSetup,
+      web_connectors: initialSetup.web_connectors.map((c) =>
+        c.provider === "open_code_go"
+          ? {
+              ...c,
+              state: { kind: "connected" as const, last_sync_unix: 1_765_000_000, note: null },
+            }
+          : c,
+      ),
+    };
+
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(emptySnapshot);
+    let resolveQueuedSetup!: (status: bridge.SetupStatus) => void;
+    const fetchSetupSpy = vi
+      .spyOn(bridge, "fetchSetupStatus")
+      .mockResolvedValueOnce(initialSetup)
+      .mockImplementationOnce(
+        () =>
+          new Promise<bridge.SetupStatus>((resolve) => {
+            resolveQueuedSetup = resolve;
+          }),
+      );
+    let pushSetupUpdated: (() => void) | undefined;
+    vi.spyOn(bridge, "subscribeSetupUpdated").mockImplementation(async (handler) => {
+      pushSetupUpdated = handler;
+      return () => {};
+    });
+
+    let resolveConnect!: (res: bridge.SetupActionResult) => void;
+    vi.spyOn(bridge, "connectWebProvider").mockReturnValueOnce(
+      new Promise<bridge.SetupActionResult>((resolve) => {
+        resolveConnect = resolve;
+      }),
+    );
+
+    render(() => <App />);
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Sign in to OpenCode Go" })).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Sign in to OpenCode Go" }));
+    pushSetupUpdated?.();
+    resolveConnect({
+      ok: true,
+      message: "Connected OpenCode Go",
+      status: connectedSetup,
+    });
+
+    await waitFor(() => {
+      expect(fetchSetupSpy).toHaveBeenCalledTimes(2);
+    });
+    resolveQueuedSetup(connectedSetup);
+    await Promise.resolve();
+    await Promise.resolve();
+    flush();
+    expect(screen.getByText("Connected OpenCode Go")).toBeTruthy();
+  });
+
+  test("opening Motion tab runs initial replay once and subsequent live refreshes preserve scrubbed demo bucket", async () => {
+    vi.useFakeTimers();
+    try {
+      let pushSnapshot: ((snap: typeof bridge.PREVIEW_SNAPSHOT) => void) | undefined;
+      vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(bridge.PREVIEW_SNAPSHOT);
+      vi.spyOn(bridge, "subscribeSnapshotUpdates").mockImplementation(async (handler) => {
+        pushSnapshot = handler;
+        return () => {};
+      });
+      vi.spyOn(bridge, "fetchUiAppearance").mockResolvedValue(
+        makeAppearance({ motion_speed: "snappy", cursor_trail: true, cursor_effect: "warp" }),
+      );
+
+      window.history.replaceState({}, "", "/?window=settings&tab=appearance");
+      render(() => <App />);
+      await vi.waitFor(() => {
+        expect(screen.getByRole("heading", { name: "Appearance", level: 1 })).toBeTruthy();
+        expect(pushSnapshot).toBeDefined();
+      });
+
+      // Clicking Motion & Shaders triggers the initial entrance replay immediately on mount.
+      fireEvent.click(screen.getByRole("tab", { name: "Motion & Shaders" }));
+      flush();
+      const slider = screen.getByRole("slider", {
+        name: "Motion preview trace",
+      }) as HTMLInputElement;
+      expect(slider.value).toBe("1");
+
+      // Advance replay to completion, then manually scrub to bucket 4/12 (index 3).
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(slider.value).toBe("11");
+
+      fireEvent.input(slider, { target: { value: "3" } });
+      flush();
+      expect(slider.value).toBe("3");
+      expect(screen.getByText("Bucket 4/12 · 22% of peak")).toBeTruthy();
+      expect(slider.getAttribute("aria-valuetext")).toBe("Bucket 4 of 12, 22% of peak");
+
+      // Live snapshot refresh updating samples must NOT re-fire the entrance replay or desync readout.
+      const updated = structuredClone(bridge.PREVIEW_SNAPSHOT);
+      updated.captured_at_unix_secs += 5;
+      const claude = updated.providers[0];
+      if (claude && claude.state.status === "active") {
+        claude.state.sparkline[11] = 75;
+      }
+      pushSnapshot?.(updated);
+      flush();
+      await vi.advanceTimersByTimeAsync(500);
+
+      expect(slider.value).toBe("3");
+      expect(screen.getByText("Bucket 4/12 · 22% of peak")).toBeTruthy();
+      expect(slider.getAttribute("aria-valuetext")).toBe("Bucket 4 of 12, 22% of peak");
+
+      // Scrubbing to index 7, shrinking the trace to length 4, then growing to length 10
+      // must persist the clamped bucket 3 instead of jumping back to 7.
+      fireEvent.input(slider, { target: { value: "7" } });
+      flush();
+      expect(slider.value).toBe("7");
+
+      const shrunk = structuredClone(updated);
+      shrunk.captured_at_unix_secs += 5;
+      if (shrunk.providers[0]?.state.status === "active") {
+        shrunk.providers[0].state.sparkline = shrunk.providers[0].state.sparkline.slice(0, 4);
+      }
+      pushSnapshot?.(shrunk);
+      flush();
+      expect(slider.value).toBe("3");
+
+      const regrown = structuredClone(shrunk);
+      regrown.captured_at_unix_secs += 5;
+      if (regrown.providers[0]?.state.status === "active") {
+        regrown.providers[0].state.sparkline =
+          bridge.PREVIEW_SNAPSHOT.providers[0]?.state.status === "active"
+            ? bridge.PREVIEW_SNAPSHOT.providers[0].state.sparkline.slice(0, 10)
+            : [8, 12, 16, 22, 29, 35, 42, 48, 54, 61];
+      }
+      pushSnapshot?.(regrown);
+      flush();
+      expect(slider.value).toBe("3");
+      expect(screen.getByText("Bucket 4/10 · 22% of peak")).toBeTruthy();
+      expect(slider.getAttribute("aria-valuetext")).toBe("Bucket 4 of 10, 22% of peak");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
