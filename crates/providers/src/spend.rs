@@ -12145,6 +12145,10 @@ mod tests {
         }
     }
 
+    fn normalize_test_path(path: &str) -> String {
+        path.replace('\\', "/")
+    }
+
     struct CountingFs {
         inner: RealFileSystem,
         visits: std::sync::Mutex<BTreeMap<String, usize>>,
@@ -12156,7 +12160,7 @@ mod tests {
             }
         }
         fn visits_for(&self, path: &Path) -> usize {
-            let key = path.to_string_lossy().into_owned();
+            let key = normalize_test_path(&path.to_string_lossy());
             self.visits
                 .lock()
                 .ok()
@@ -12235,7 +12239,7 @@ mod tests {
             visit: &mut dyn FnMut(&str),
         ) -> Result<(), FsError> {
             if let Ok(mut g) = self.visits.lock() {
-                *g.entry(path.to_owned()).or_insert(0) += 1;
+                *g.entry(normalize_test_path(path)).or_insert(0) += 1;
             }
             self.inner.visit_lines_matching(path, needles, visit)
         }
@@ -13525,7 +13529,7 @@ mod tests {
             needles: &[&str],
             visit: &mut dyn FnMut(&str),
         ) -> Result<(), FsError> {
-            if path == self.fail_path {
+            if normalize_test_path(path) == normalize_test_path(&self.fail_path) {
                 return Err(FsError::ReadFailed {
                     path: path.to_owned(),
                     reason: "permission denied".to_owned(),
@@ -13994,7 +13998,7 @@ mod tests {
             self.check_real_dir(path).unwrap_or(false)
         }
         fn check_real_dir(&self, path: &str) -> Result<bool, FsError> {
-            if path == self.blocked_dir {
+            if normalize_test_path(path) == normalize_test_path(&self.blocked_dir) {
                 return Err(FsError::ReadFailed {
                     path: path.to_owned(),
                     reason: "permission denied".to_owned(),
