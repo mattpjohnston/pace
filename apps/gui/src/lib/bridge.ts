@@ -1696,11 +1696,11 @@ export async function subscribeSetupUpdated(onSetupUpdated: () => void): Promise
 export function detectBrowserPlatform(): EffectivePlatformTheme {
   if (typeof navigator !== "undefined") {
     const ua = navigator.userAgent.toLowerCase();
+    if (ua.includes("mac") || ua.includes("darwin")) {
+      return "macos";
+    }
     if (ua.includes("win")) {
       return "windows";
-    }
-    if (ua.includes("mac")) {
-      return "macos";
     }
   }
   return "linux";

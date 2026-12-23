@@ -5210,7 +5210,42 @@ describe("App progressive disclosure & native settings", () => {
     );
     expect(noSpendOn.text).toBe("72% !");
 
-    // Settings Menu Bar switch toggles show_tray_tokens and updates live preview.
+    const uaSpy = vi.spyOn(window.navigator, "userAgent", "get");
+    try {
+      const uaCases: Array<[string, bridge.EffectivePlatformTheme]> = [
+        ["Mozilla/5.0 (darwin) AppleWebKit/537.36 (KHTML, like Gecko) jsdom/25.0.0", "macos"],
+        ["Mozilla/5.0 (Macintosh; Intel Mac OS X 14_5) AppleWebKit/537.36", "macos"],
+        ["Mozilla/5.0 (win32) AppleWebKit/537.36 (KHTML, like Gecko) jsdom/25.0.0", "windows"],
+        ["Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36", "windows"],
+        ["Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36", "linux"],
+      ];
+      for (const [ua, expected] of uaCases) {
+        uaSpy.mockReturnValue(ua);
+        expect(bridge.detectBrowserPlatform()).toBe(expected);
+      }
+    } finally {
+      uaSpy.mockRestore();
+    }
+
+    // Isolate Settings Menu Bar preview from the runner OS (macOS supports menu bar titles).
+    let macPref = makeAppearance({
+      host_platform: "macos",
+      effective_theme: "macos",
+      tray_title_supported: true,
+      menu_bar_display: "icon_only",
+      show_tray_tokens: false,
+    });
+    const fetchAppearanceSpy = vi
+      .spyOn(bridge, "fetchUiAppearance")
+      .mockImplementation(async () => ({ ...macPref }));
+    const updatePrefSpy = vi
+      .spyOn(bridge, "updateUiPreferences")
+      .mockImplementation(async (patch) => {
+        macPref = { ...macPref, ...patch, revision: macPref.revision + 1 };
+        return { ...macPref };
+      });
+    vi.spyOn(bridge, "subscribeUiAppearance").mockResolvedValue(() => {});
+
     window.history.replaceState({}, "", "/?window=settings&tab=menubar");
     render(() => <App />);
     const toggle = await screen.findByRole("switch", {
@@ -5223,7 +5258,40 @@ describe("App progressive disclosure & native settings", () => {
       expect(toggle.getAttribute("aria-checked")).toBe("true");
       expect(screen.getByText("18.4M tok")).toBeTruthy();
     });
-    await bridge.updateUiPreferences({ show_tray_tokens: false });
+    expect(updatePrefSpy).toHaveBeenCalledWith({ show_tray_tokens: true });
+
+    // Windows keeps menu bar preview icon-only and uses tooltip copy.
+    cleanup();
+    let winPref = makeAppearance({
+      host_platform: "windows",
+      effective_theme: "windows",
+      tray_title_supported: false,
+      menu_bar_display: "icon_only",
+      show_tray_tokens: false,
+    });
+    fetchAppearanceSpy.mockImplementation(async () => ({ ...winPref }));
+    updatePrefSpy.mockClear().mockImplementation(async (patch) => {
+      winPref = { ...winPref, ...patch, revision: winPref.revision + 1 };
+      return { ...winPref };
+    });
+
+    window.history.replaceState({}, "", "/?window=settings&tab=menubar");
+    render(() => <App />);
+    const winToggle = await screen.findByRole("switch", {
+      name: "Show today's tokens in menu bar",
+    });
+    expect(
+      screen.getByText("Include today's compact token count in the tray tooltip (off by default)"),
+    ).toBeTruthy();
+    expect(winToggle.getAttribute("aria-checked")).toBe("false");
+    fireEvent.click(winToggle);
+    flush();
+    await waitFor(() => {
+      expect(winToggle.getAttribute("aria-checked")).toBe("true");
+      expect(updatePrefSpy).toHaveBeenCalledWith({ show_tray_tokens: true });
+      expect(screen.getByText("(icon only)")).toBeTruthy();
+    });
+    expect(screen.queryByText("18.4M tok")).toBeNull();
   });
 
   test("reopened dedicated Settings restores coordinator active 90d period, accepts live 90d pushes, and syncs explicit 30d switch", async () => {
