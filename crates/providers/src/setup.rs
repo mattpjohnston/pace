@@ -70,6 +70,10 @@ pub enum WebConnectorState {
     NeedsAttention {
         /// Sanitized diagnostic message shown to the user.
         reason: String,
+        /// Typed attention classification so cleanup errors never prompt Reconnect.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        attention_kind: Option<crate::web_telemetry::WebAttentionKind>,
     },
 }
 

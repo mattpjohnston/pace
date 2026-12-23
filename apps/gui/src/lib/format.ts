@@ -2,6 +2,8 @@ import type {
   BottleneckSummary,
   DashboardSnapshot,
   PaceStatus,
+  ProviderSnapshot,
+  RefreshAttempt,
   SourceHealth,
   WindowKind,
 } from "../generated";
@@ -258,7 +260,7 @@ export function formatSpendDateShort(ymd: string): string {
   return `${month} ${day}`;
 }
 
-export const STALE_OBSERVATION_SECS = 300;
+export const STALE_OBSERVATION_SECS = 600;
 
 export function formatObservedAge(
   observedAtUnix: number | null,
@@ -280,6 +282,136 @@ export function isStaleObservation(
   }
   const ts = observedAtUnix ?? capturedAtUnix;
   return Math.max(0, nowUnix - ts) >= STALE_OBSERVATION_SECS;
+}
+
+export function providerOldestObservedAt(
+  provider: ProviderSnapshot,
+  capturedAtUnix: number,
+): number | null {
+  if (provider.state.status !== "active") {
+    return null;
+  }
+  let oldest: number | null = null;
+  for (const win of provider.state.windows) {
+    const ts = win.observed_at_unix_secs ?? capturedAtUnix;
+    if (oldest === null || ts < oldest) {
+      oldest = ts;
+    }
+  }
+  return oldest;
+}
+
+export function isProviderStaleOrFailing(
+  provider: ProviderSnapshot,
+  capturedAtUnix: number,
+  nowUnix: number,
+): boolean {
+  if (provider.last_attempt && provider.last_attempt.kind !== "ok") {
+    return true;
+  }
+  if (provider.state.status !== "active") {
+    return false;
+  }
+  if (provider.source_health === "snapshot_cache") {
+    return true;
+  }
+  const oldest = providerOldestObservedAt(provider, capturedAtUnix);
+  return oldest !== null && Math.max(0, nowUnix - oldest) >= STALE_OBSERVATION_SECS;
+}
+
+/** Mirrors `pace_core::provider_freshness_tag` for Layer 0 tray parity. */
+export function providerFreshnessTag(
+  provider: ProviderSnapshot,
+  capturedAtUnix: number,
+  refNow: number,
+): string | null {
+  if (provider.last_attempt && provider.last_attempt.kind !== "ok") {
+    return provider.last_attempt.kind.replaceAll("_", "-");
+  }
+  if (provider.state.status === "active") {
+    if (provider.source_health === "snapshot_cache") {
+      return "stale";
+    }
+    const oldest = providerOldestObservedAt(provider, capturedAtUnix);
+    if (oldest !== null && Math.max(0, refNow - oldest) >= STALE_OBSERVATION_SECS) {
+      return "stale";
+    }
+  }
+  return null;
+}
+
+export interface TrayFreshnessSummary {
+  bottleneckTag: string | null;
+  attentionCount: number;
+  otherAttentionCount: number;
+  hasNonStaleFailure: boolean;
+}
+
+/** Mirrors `pace_core::summarize_snapshot_freshness` without double-counting degraded providers. */
+export function summarizeTrayFreshness(
+  snapshot: DashboardSnapshot,
+  nowUnix?: number,
+): TrayFreshnessSummary {
+  const refNow = nowUnix ?? snapshot.evaluated_at_unix_secs ?? snapshot.captured_at_unix_secs;
+  let attentionCount = 0;
+  let hasNonStaleFailure = false;
+  let bottleneckTag: string | null = null;
+
+  for (const p of snapshot.providers) {
+    if (p.state.status === "degraded") {
+      continue;
+    }
+    const tag = providerFreshnessTag(p, snapshot.captured_at_unix_secs, refNow);
+    if (tag !== null) {
+      attentionCount += 1;
+      if (p.last_attempt && p.last_attempt.kind !== "ok" && p.last_attempt.kind !== "stale") {
+        hasNonStaleFailure = true;
+      }
+    }
+    if (snapshot.bottleneck && snapshot.bottleneck.provider_id === p.id) {
+      bottleneckTag = tag;
+    }
+  }
+
+  if (bottleneckTag === null && snapshot.bottleneck) {
+    const bObs = snapshot.bottleneck.observed_at_unix_secs ?? snapshot.captured_at_unix_secs;
+    if (
+      snapshot.bottleneck.source_health === "snapshot_cache" ||
+      Math.max(0, refNow - bObs) >= STALE_OBSERVATION_SECS
+    ) {
+      bottleneckTag = "stale";
+    }
+  }
+
+  const otherAttentionCount =
+    bottleneckTag !== null ? Math.max(0, attentionCount - 1) : attentionCount;
+  return {
+    bottleneckTag,
+    attentionCount,
+    otherAttentionCount,
+    hasNonStaleFailure,
+  };
+}
+
+export function formatRefreshAttemptShort(attempt: RefreshAttempt): string {
+  switch (attempt.kind) {
+    case "needs_attention":
+      return "Session expired";
+    case "auth_expired":
+      return "Auth expired";
+    case "keychain_denied":
+      return "Keychain blocked";
+    case "rate_limited":
+      return "Rate limited";
+    case "transient_error":
+      return "Refresh failed";
+    case "stale":
+      return "Stale";
+    case "disconnect_incomplete":
+      return "Disconnect incomplete";
+    case "ok":
+      return "Updated";
+  }
 }
 
 export type SnapshotHealthKind = "exhausted" | "warning" | "healthy" | "neutral";
@@ -304,6 +436,7 @@ export interface SnapshotHealthSummary {
  */
 export function summarizeSnapshotHealth(
   snapshot: DashboardSnapshot | null | undefined,
+  nowUnix?: number,
 ): SnapshotHealthSummary {
   if (!snapshot) {
     return {
@@ -318,8 +451,30 @@ export function summarizeSnapshotHealth(
     };
   }
 
+  const effectiveNow = nowUnix ?? snapshot.evaluated_at_unix_secs ?? snapshot.captured_at_unix_secs;
   const active = snapshot.providers.filter((p) => p.state.status === "active");
   const degraded = snapshot.providers.filter((p) => p.state.status === "degraded");
+  const hasNonStaleFailure = (p: ProviderSnapshot): boolean =>
+    Boolean(p.last_attempt && p.last_attempt.kind !== "ok" && p.last_attempt.kind !== "stale");
+  const failedActive = active.filter(hasNonStaleFailure);
+  const staleActive = active.filter(
+    (p) =>
+      !hasNonStaleFailure(p) &&
+      isProviderStaleOrFailing(p, snapshot.captured_at_unix_secs, effectiveNow),
+  );
+  const failedUnconfigured = snapshot.providers.filter(
+    (p) => p.state.status === "unconfigured" && hasNonStaleFailure(p),
+  );
+  const staleUnconfigured = snapshot.providers.filter(
+    (p) => p.state.status === "unconfigured" && p.last_attempt?.kind === "stale",
+  );
+  const staleProviders = [...staleActive, ...staleUnconfigured];
+  const failedProviders = [...failedActive, ...failedUnconfigured];
+  const staleCount = staleProviders.length;
+  const failedCount = failedProviders.length;
+  const stalePart = staleCount > 0 ? `${staleCount} stale` : null;
+  const failedPart = failedCount > 0 ? `${failedCount} needs attention` : null;
+  const attentionProviders = [...staleProviders, ...failedProviders];
   const rawBottleneck = snapshot.bottleneck;
   const bottleneck = (() => {
     if (!rawBottleneck) {
@@ -364,8 +519,21 @@ export function summarizeSnapshotHealth(
           ? `${snapshot.degraded_count} degraded`
           : null;
   const footerDetailSuffix = degraded.length >= 2 ? `(${degradedDisplayNames})` : null;
-  const buildFooterTitle = (summary: string): string | null =>
-    footerDetailSuffix ? `${summary} ${footerDetailSuffix}` : null;
+  const staleNames = staleProviders.map((p) => p.display_name).join(", ");
+  const failedNames = failedProviders.map((p) => p.display_name).join(", ");
+  const buildFooterTitle = (summary: string): string | null => {
+    const parts: string[] = [];
+    if (degraded.length >= 2) {
+      parts.push(degradedDisplayNames);
+    }
+    if (stalePart) {
+      parts.push(`${stalePart}: ${staleNames}`);
+    }
+    if (failedPart) {
+      parts.push(`${failedPart}: ${failedNames}`);
+    }
+    return parts.length > 0 ? `${summary} (${parts.join("; ")})` : null;
+  };
 
   if (hasExhaustedWindow) {
     const footerSummary = degradedPart
@@ -415,12 +583,38 @@ export function summarizeSnapshotHealth(
 
   const allKnownOnPace =
     active.length > 0 &&
+    attentionProviders.length === 0 &&
     active.every(
       (p) =>
         p.state.status === "active" &&
         p.state.windows.length > 0 &&
         p.state.windows.every((w) => w.pace.kind === "on_pace"),
     );
+
+  if (attentionProviders.length > 0) {
+    const allNames = attentionProviders.map((p) => p.display_name).join(", ");
+    const parts: string[] = [];
+    if (active.length > 0) {
+      parts.push(`${active.length} active`);
+    }
+    if (stalePart) {
+      parts.push(stalePart);
+    }
+    if (failedPart) {
+      parts.push(stalePart ? `${failedCount} attention` : failedPart);
+    }
+    const footerSummary = parts.join(" · ");
+    return {
+      kind: "warning",
+      label: "Telemetry stale or refresh needs attention",
+      allKnownOnPace: false,
+      hasDegraded: false,
+      footerSummary,
+      footerTitle: `${footerSummary} (${allNames})`,
+      footerDetailSuffix: `(${allNames})`,
+      bottleneck,
+    };
+  }
 
   if (allKnownOnPace) {
     return {

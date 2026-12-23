@@ -458,19 +458,18 @@ fn serde_snake_case_usage_keys_and_expired_codex_resets_work_accurately()
         Some(ProviderState::Active { .. })
     ));
 
-    // Expired Codex rollout resets_at (1764990000 < 1765000000) zeroes old 91% and reports PaceStatus::Unknown!
+    // Expired Codex rollout resets_at (1764990000 < 1765000000) after observed_at must NOT fabricate 0% idle.
     let codex = snapshot
         .providers
         .iter()
         .find(|p| p.id == ProviderId::ChatGptPlus)
         .ok_or("missing ChatGptPlus")?;
-    assert_eq!(codex.source_health, SourceHealth::SnapshotCache);
-    let ProviderState::Active { windows, .. } = &codex.state else {
-        return Err("expected Active ChatGptPlus".into());
-    };
-    assert_eq!(windows[0].used.percent_rounded(), 0);
-    assert_eq!(windows[0].pace, PaceStatus::Unknown);
-    assert!(windows[0].elapsed.is_none());
+    assert_eq!(codex.source_health, SourceHealth::DetectedNoApi);
+    assert!(matches!(codex.state, ProviderState::Unconfigured { .. }));
+    assert_eq!(
+        codex.last_attempt.as_ref().map(|a| a.kind),
+        Some(pace_core::RefreshAttemptKind::Stale)
+    );
     Ok(())
 }
 

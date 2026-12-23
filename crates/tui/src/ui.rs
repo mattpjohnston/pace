@@ -251,6 +251,7 @@ pub fn render_dashboard_with_spend_at(
             snapshot,
             state.scroll_offset,
             state.refreshing,
+            now_unix,
         ),
         UiMode::Inspector => render_inspector(
             frame,
@@ -286,40 +287,62 @@ fn render_header(
         UiMode::Spend => "SPEND",
     };
 
-    let bottleneck_span = snapshot.bottleneck.as_ref().map_or_else(
-        || Span::styled("idle", Style::default().fg(Color::Gray)),
-        |b| {
-            let pool = b
-                .pool_label
-                .as_ref()
-                .map_or_else(String::new, |p| format!("·{p}"));
-            let reset_part = b.resets_in_secs.map_or_else(String::new, |secs| {
-                format!(" · {}", format_duration_compact(secs))
-            });
-            let txt = format!(
-                "{} {}{} {}%{reset_part}",
-                b.provider_short,
-                b.window_kind.duration_label(b.window_secs),
-                pool,
-                b.used_percent,
-            );
-            Span::styled(txt, pace_style(&b.pace))
-        },
-    );
-
+    let fresh = pace_core::summarize_snapshot_freshness(snapshot);
+    let has_anomaly = snapshot.degraded_count > 0 || fresh.attention_count > 0;
     let mut spans = vec![
         Span::styled(
             " PACE ",
             Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD),
         ),
         Span::raw("  "),
-        bottleneck_span,
     ];
 
+    if let Some(b) = snapshot.bottleneck.as_ref() {
+        let pool = b
+            .pool_label
+            .as_ref()
+            .map_or_else(String::new, |p| format!("·{p}"));
+        let reset_part = b.resets_in_secs.map_or_else(String::new, |secs| {
+            format!(" · {}", format_duration_compact(secs))
+        });
+        let txt = format!(
+            "{} {}{} {}%{reset_part}",
+            b.provider_short,
+            b.window_kind.duration_label(b.window_secs),
+            pool,
+            b.used_percent,
+        );
+        spans.push(Span::styled(txt, pace_style(&b.pace)));
+    } else if !has_anomaly {
+        spans.push(Span::styled("idle", Style::default().fg(Color::Gray)));
+    }
+
+    let mut need_sep = snapshot.bottleneck.is_some() || !has_anomaly;
     if snapshot.degraded_count > 0 {
-        spans.push(Span::raw("   "));
+        if need_sep {
+            spans.push(Span::raw("   "));
+        }
         spans.push(Span::styled(
             format!("! {} degraded", snapshot.degraded_count),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ));
+        need_sep = true;
+    }
+    if fresh.attention_count > 0 {
+        if need_sep {
+            spans.push(Span::raw("   "));
+        }
+        let label = if snapshot.bottleneck.is_some() && fresh.has_non_stale_failure {
+            "attn"
+        } else if fresh.has_non_stale_failure {
+            "needs attention"
+        } else {
+            "stale"
+        };
+        spans.push(Span::styled(
+            format!("! {} {label}", fresh.attention_count),
             Style::default()
                 .fg(Color::Yellow)
                 .add_modifier(Modifier::BOLD),
@@ -474,57 +497,146 @@ fn render_rows_scrolled(
     start
 }
 
+fn format_age_short(observed_at: u64, now_unix: u64) -> String {
+    let age_secs = now_unix.saturating_sub(observed_at);
+    if age_secs < 15 {
+        "now".to_owned()
+    } else {
+        format!("{} ago", format_duration_compact(age_secs))
+    }
+}
+
+fn provider_stale_note(
+    provider: &ProviderSnapshot,
+    windows: &[QuotaWindow],
+    captured_at: u64,
+    now_unix: u64,
+) -> Option<String> {
+    let obs_ts = windows
+        .iter()
+        .filter_map(|w| w.observed_at_unix_secs)
+        .min()
+        .unwrap_or(captured_at);
+    let age_secs = now_unix.saturating_sub(obs_ts);
+    if let Some(att) = provider.last_attempt.as_ref().filter(|a| a.is_failure()) {
+        return Some(format!(
+            "obs {} · {}",
+            format_age_short(obs_ts, now_unix),
+            att.kind.slug()
+        ));
+    }
+    if provider.source_health == SourceHealth::SnapshotCache
+        || age_secs >= pace_core::STALE_OBSERVATION_SECS
+    {
+        return Some(format!(
+            "obs {} · stale",
+            format_age_short(obs_ts, now_unix)
+        ));
+    }
+    None
+}
+
+fn push_compact_hud_provider_rows<'a>(
+    rows: &mut Vec<HudRow<'a>>,
+    provider: &'a ProviderSnapshot,
+    captured_at: u64,
+    now_unix: u64,
+) {
+    match &provider.state {
+        ProviderState::Active {
+            plan_label,
+            windows,
+            ..
+        } => {
+            let stale_note = provider_stale_note(provider, windows, captured_at, now_unix);
+            let primary_reset = windows
+                .first()
+                .and_then(|w| w.resets_in_secs)
+                .map_or_else(String::new, |secs| {
+                    format!("resets {}", format_duration_compact(secs))
+                });
+            let (title_left, title_right, warn) = stale_note.as_ref().map_or_else(
+                || (plan_label.to_string(), primary_reset, false),
+                |note| (format!("! {plan_label}"), note.clone(), true),
+            );
+            rows.push(HudRow::Title {
+                left: title_left,
+                right: title_right,
+                selected: false,
+                warn,
+            });
+            for w in windows {
+                rows.push(HudRow::Window {
+                    window: w,
+                    focused: false,
+                });
+            }
+            if let Some(att) = provider.last_attempt.as_ref().filter(|a| a.is_failure())
+                && let Some(detail) = &att.detail
+            {
+                rows.push(HudRow::Text {
+                    text: format!("    {detail}"),
+                    warn: true,
+                });
+            }
+            rows.push(HudRow::Blank);
+        }
+        ProviderState::Degraded { reason } => {
+            let (right, text) = provider
+                .last_attempt
+                .as_ref()
+                .filter(|a| a.kind == pace_core::RefreshAttemptKind::DisconnectIncomplete)
+                .map_or_else(
+                    || ("degraded".to_owned(), format!("    {reason}")),
+                    |att| {
+                        let detail = att.detail.as_ref().map_or(reason.as_str(), |d| d.as_str());
+                        (att.kind.slug().to_owned(), format!("    {detail}"))
+                    },
+                );
+            rows.push(HudRow::Title {
+                left: format!("! {}", provider.display_name),
+                right,
+                selected: false,
+                warn: true,
+            });
+            rows.push(HudRow::Text { text, warn: true });
+            rows.push(HudRow::Blank);
+        }
+        ProviderState::Unconfigured { hint } => {
+            if let Some(att) = provider.last_attempt.as_ref().filter(|a| a.is_failure()) {
+                let detail = att.detail.as_ref().map_or(hint.as_str(), |d| d.as_str());
+                rows.push(HudRow::Title {
+                    left: format!("! {}", provider.display_name),
+                    right: att.kind.slug().to_owned(),
+                    selected: false,
+                    warn: true,
+                });
+                rows.push(HudRow::Text {
+                    text: format!("    {detail}"),
+                    warn: true,
+                });
+                rows.push(HudRow::Blank);
+            }
+        }
+    }
+}
+
 fn render_compact_hud(
     frame: &mut Frame<'_>,
     area: Rect,
     snapshot: &DashboardSnapshot,
     scroll_offset: usize,
     refreshing: bool,
+    now_unix: u64,
 ) -> usize {
     let mut rows: Vec<HudRow<'_>> = Vec::new();
-
     for provider in &snapshot.providers {
-        match &provider.state {
-            ProviderState::Active {
-                plan_label,
-                windows,
-                ..
-            } => {
-                let primary_reset = windows
-                    .first()
-                    .and_then(|w| w.resets_in_secs)
-                    .map_or_else(String::new, |secs| {
-                        format!("resets {}", format_duration_compact(secs))
-                    });
-                rows.push(HudRow::Title {
-                    left: plan_label.to_string(),
-                    right: primary_reset,
-                    selected: false,
-                    warn: false,
-                });
-                for w in windows {
-                    rows.push(HudRow::Window {
-                        window: w,
-                        focused: false,
-                    });
-                }
-                rows.push(HudRow::Blank);
-            }
-            ProviderState::Degraded { reason } => {
-                rows.push(HudRow::Title {
-                    left: format!("! {}", provider.display_name),
-                    right: "degraded".to_owned(),
-                    selected: false,
-                    warn: true,
-                });
-                rows.push(HudRow::Text {
-                    text: format!("    {reason}"),
-                    warn: true,
-                });
-                rows.push(HudRow::Blank);
-            }
-            ProviderState::Unconfigured { .. } => {}
-        }
+        push_compact_hud_provider_rows(
+            &mut rows,
+            provider,
+            snapshot.captured_at_unix_secs,
+            now_unix,
+        );
     }
 
     if rows.is_empty() {
@@ -669,6 +781,153 @@ fn find_focused_window_idx(
         .map(|(idx, _)| idx)
 }
 
+fn push_inspector_attempt_row(rows: &mut Vec<HudRow<'_>>, provider: &ProviderSnapshot) {
+    if let Some(att) = provider.last_attempt.as_ref().filter(|a| a.is_failure()) {
+        let detail = att
+            .detail
+            .as_ref()
+            .map_or_else(String::new, |d| format!(": {d}"));
+        rows.push(HudRow::Text {
+            text: format!("    attempt — {}{detail}", att.kind.slug()),
+            warn: true,
+        });
+    }
+}
+
+fn push_inspector_fallback_rows<'a>(
+    rows: &mut Vec<HudRow<'a>>,
+    provider: &'a ProviderSnapshot,
+    fallback_prefix: &str,
+    fallback_text: &'a str,
+    fallback_warn: bool,
+) {
+    if let Some(att) = provider
+        .last_attempt
+        .as_ref()
+        .filter(|a| a.kind == pace_core::RefreshAttemptKind::DisconnectIncomplete)
+    {
+        let detail = att.detail.as_ref().map_or(fallback_text, |d| d.as_str());
+        rows.push(HudRow::Text {
+            text: format!("    {} — {detail}", att.kind.slug()),
+            warn: true,
+        });
+    } else {
+        rows.push(HudRow::Text {
+            text: format!("    {fallback_prefix} — {fallback_text}"),
+            warn: fallback_warn,
+        });
+        push_inspector_attempt_row(rows, provider);
+    }
+}
+
+fn push_inspector_degraded_rows<'a>(
+    rows: &mut Vec<HudRow<'a>>,
+    provider: &'a ProviderSnapshot,
+    reason: &'a str,
+    path_note: String,
+    is_selected: bool,
+) {
+    rows.push(HudRow::Title {
+        left: format!("! {}", provider.display_name),
+        right: path_note,
+        selected: is_selected,
+        warn: true,
+    });
+    push_inspector_fallback_rows(rows, provider, "degraded", reason, true);
+}
+
+fn push_inspector_provider_rows<'a>(
+    rows: &mut Vec<HudRow<'a>>,
+    provider: &'a ProviderSnapshot,
+    is_selected: bool,
+    focused_warning: Option<&ObservedWarning>,
+    captured_at: u64,
+    now_unix: u64,
+) {
+    let path_note = provider
+        .detected_path
+        .as_deref()
+        .unwrap_or("not detected")
+        .to_owned();
+
+    match &provider.state {
+        ProviderState::Active {
+            windows,
+            sparkline,
+            top_attribution,
+            ..
+        } => {
+            let stale_note = provider_stale_note(provider, windows, captured_at, now_unix);
+            rows.push(HudRow::Title {
+                left: if stale_note.is_some() {
+                    format!("! {}", provider.display_name)
+                } else {
+                    provider.display_name.to_string()
+                },
+                right: path_note,
+                selected: is_selected,
+                warn: stale_note.is_some(),
+            });
+            let focused_idx =
+                find_focused_window_idx(provider, windows, focused_warning, captured_at);
+            let mut evidence_line: Option<String> = None;
+            for (win_idx, w) in windows.iter().enumerate() {
+                let is_focused = focused_idx == Some(win_idx);
+                if is_focused && let Some(fw) = focused_warning {
+                    evidence_line = Some(format_inspector_evidence_line(fw, now_unix));
+                }
+                rows.push(HudRow::Window {
+                    window: w,
+                    focused: is_focused,
+                });
+            }
+            push_inspector_attempt_row(rows, provider);
+            if let Some(ev_text) = evidence_line {
+                rows.push(HudRow::Text {
+                    text: ev_text,
+                    warn: false,
+                });
+            }
+            let has_trend = sparkline.windows(2).any(|pair| pair[0] != pair[1]);
+            let attr_text = top_attribution.as_ref().map(|a| {
+                let cache_note = a.cache_hit_ratio.map_or_else(String::new, |r| {
+                    format!(" · {}% cache", r.percent_rounded())
+                });
+                format!("  {} · {}{}", a.top_project, a.top_model, cache_note)
+            });
+            if has_trend {
+                let spark_data: Vec<u64> = sparkline.iter().map(|&v| u64::from(v)).collect();
+                rows.push(HudRow::Sparkline {
+                    data: spark_data,
+                    note: attr_text.unwrap_or_default(),
+                });
+            } else if let Some(text) = attr_text {
+                rows.push(HudRow::Text { text, warn: false });
+            }
+        }
+        ProviderState::Unconfigured { hint } => {
+            let has_fail = provider
+                .last_attempt
+                .as_ref()
+                .is_some_and(pace_core::RefreshAttempt::is_failure);
+            rows.push(HudRow::Title {
+                left: if has_fail {
+                    format!("! {}", provider.display_name)
+                } else {
+                    provider.display_name.to_string()
+                },
+                right: path_note,
+                selected: is_selected,
+                warn: has_fail,
+            });
+            push_inspector_fallback_rows(rows, provider, "unconfigured", hint.as_str(), false);
+        }
+        ProviderState::Degraded { reason } => {
+            push_inspector_degraded_rows(rows, provider, reason.as_str(), path_note, is_selected);
+        }
+    }
+}
+
 fn render_inspector(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -684,90 +943,14 @@ fn render_inspector(
     for (idx, provider) in snapshot.providers.iter().enumerate() {
         let start_row = rows.len();
         let is_selected = idx == selected;
-        let path_note = provider
-            .detected_path
-            .as_deref()
-            .unwrap_or("not detected")
-            .to_owned();
-
-        match &provider.state {
-            ProviderState::Active {
-                windows,
-                sparkline,
-                top_attribution,
-                ..
-            } => {
-                rows.push(HudRow::Title {
-                    left: provider.display_name.to_string(),
-                    right: path_note,
-                    selected: is_selected,
-                    warn: false,
-                });
-                let focused_idx = find_focused_window_idx(
-                    provider,
-                    windows,
-                    focused_warning,
-                    snapshot.captured_at_unix_secs,
-                );
-                let mut evidence_line: Option<String> = None;
-                for (win_idx, w) in windows.iter().enumerate() {
-                    let is_focused = focused_idx == Some(win_idx);
-                    if is_focused && let Some(fw) = focused_warning {
-                        evidence_line = Some(format_inspector_evidence_line(fw, now_unix));
-                    }
-                    rows.push(HudRow::Window {
-                        window: w,
-                        focused: is_focused,
-                    });
-                }
-                if let Some(ev_text) = evidence_line {
-                    rows.push(HudRow::Text {
-                        text: ev_text,
-                        warn: false,
-                    });
-                }
-                let has_trend = sparkline.windows(2).any(|pair| pair[0] != pair[1]);
-                let attr_text = top_attribution.as_ref().map(|a| {
-                    let cache_note = a.cache_hit_ratio.map_or_else(String::new, |r| {
-                        format!(" · {}% cache", r.percent_rounded())
-                    });
-                    format!("  {} · {}{}", a.top_project, a.top_model, cache_note)
-                });
-                if has_trend {
-                    let spark_data: Vec<u64> = sparkline.iter().map(|&v| u64::from(v)).collect();
-                    rows.push(HudRow::Sparkline {
-                        data: spark_data,
-                        note: attr_text.unwrap_or_default(),
-                    });
-                } else if let Some(text) = attr_text {
-                    rows.push(HudRow::Text { text, warn: false });
-                }
-            }
-            ProviderState::Unconfigured { hint } => {
-                rows.push(HudRow::Title {
-                    left: provider.display_name.to_string(),
-                    right: path_note,
-                    selected: is_selected,
-                    warn: false,
-                });
-                rows.push(HudRow::Text {
-                    text: format!("    unconfigured — {hint}"),
-                    warn: false,
-                });
-            }
-            ProviderState::Degraded { reason } => {
-                rows.push(HudRow::Title {
-                    left: format!("! {}", provider.display_name),
-                    right: path_note,
-                    selected: is_selected,
-                    warn: true,
-                });
-                rows.push(HudRow::Text {
-                    text: format!("    degraded — {reason}"),
-                    warn: true,
-                });
-            }
-        }
+        push_inspector_provider_rows(
+            &mut rows,
+            provider,
+            is_selected,
+            focused_warning,
+            snapshot.captured_at_unix_secs,
+            now_unix,
+        );
         let end_row = rows.len();
         if is_selected {
             focus_range = Some((start_row, end_row));
@@ -1432,9 +1615,13 @@ fn render_provider_title_row(
     selected: bool,
     warn: bool,
 ) {
+    let max_right = area.width.saturating_sub(18).max(28);
+    let right_width = u16::try_from(right.chars().count())
+        .unwrap_or(u16::MAX)
+        .clamp(28, max_right);
     let cols = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Min(18), Constraint::Length(28)])
+        .constraints([Constraint::Min(18), Constraint::Length(right_width)])
         .split(area);
 
     let marker = if selected { "▸ " } else { "  " };
@@ -1529,10 +1716,20 @@ fn render_footer(
 ) {
     let sep = "─".repeat(usize::from(area.width));
     let mut idle_names: Vec<&str> = Vec::new();
+    let mut attention_names: Vec<&str> = Vec::new();
     let mut degraded_names: Vec<&str> = Vec::new();
     for p in &snapshot.providers {
         match p.state {
-            ProviderState::Unconfigured { .. } => idle_names.push(p.short_code.as_str()),
+            ProviderState::Unconfigured { .. } => {
+                if p.last_attempt
+                    .as_ref()
+                    .is_some_and(pace_core::RefreshAttempt::is_failure)
+                {
+                    attention_names.push(p.short_code.as_str());
+                } else {
+                    idle_names.push(p.short_code.as_str());
+                }
+            }
             ProviderState::Degraded { .. } => degraded_names.push(p.short_code.as_str()),
             ProviderState::Active { .. } => {}
         }
@@ -1541,6 +1738,9 @@ fn render_footer(
     let mut status_parts = Vec::new();
     if !degraded_names.is_empty() {
         status_parts.push(format!("degraded: {}", degraded_names.join(", ")));
+    }
+    if !attention_names.is_empty() {
+        status_parts.push(format!("attention: {}", attention_names.join(", ")));
     }
     if !idle_names.is_empty() {
         status_parts.push(format!("idle: {}", idle_names.join(", ")));
@@ -1567,7 +1767,7 @@ fn render_footer(
         ""
     };
 
-    let left_color = if degraded_names.is_empty() {
+    let left_color = if degraded_names.is_empty() && attention_names.is_empty() {
         Color::Gray
     } else {
         Color::Yellow

@@ -570,6 +570,69 @@ pub enum ProviderState {
     },
 }
 
+/// Outcome classification for the most recent refresh attempt of a provider,
+/// kept separate from any retained [`ProviderState`] observation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum RefreshAttemptKind {
+    /// Latest refresh succeeded.
+    Ok,
+    /// Local OAuth token expired or credentials were rejected.
+    AuthExpired,
+    /// Web session requires interactive re-authentication or challenge completion.
+    NeedsAttention,
+    /// OS keychain access was denied or locked.
+    KeychainDenied,
+    /// Upstream provider rate-limited usage requests.
+    RateLimited,
+    /// Network, CLI, or parse failure prevented refreshing.
+    TransientError,
+    /// Observation age or expired reset window leaves telemetry stale.
+    Stale,
+    /// Disconnecting a web session failed to finish cleanup and needs retry.
+    DisconnectIncomplete,
+}
+
+impl RefreshAttemptKind {
+    /// Compact machine-readable slug matching serde `snake_case` naming with hyphens.
+    #[must_use]
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::AuthExpired => "auth-expired",
+            Self::NeedsAttention => "needs-attention",
+            Self::KeychainDenied => "keychain-denied",
+            Self::RateLimited => "rate-limited",
+            Self::TransientError => "transient-error",
+            Self::Stale => "stale",
+            Self::DisconnectIncomplete => "disconnect-incomplete",
+        }
+    }
+}
+
+/// Typed outcome metadata for a provider's latest refresh attempt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct RefreshAttempt {
+    /// Classification of the refresh outcome.
+    pub kind: RefreshAttemptKind,
+    /// UNIX timestamp when this attempt occurred.
+    pub attempted_at_unix_secs: u64,
+    /// Optional secret-free human explanation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<NonEmptyLabel>,
+    /// Optional UNIX timestamp after which retry backoff lifts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_unix_secs: Option<u64>,
+}
+
+impl RefreshAttempt {
+    /// Returns `true` when the latest refresh attempt did not succeed.
+    #[must_use]
+    pub const fn is_failure(&self) -> bool {
+        !matches!(self.kind, RefreshAttemptKind::Ok)
+    }
+}
+
 /// Complete status snapshot for one Tier-1 provider.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct ProviderSnapshot {
@@ -588,6 +651,18 @@ pub struct ProviderSnapshot {
     pub detected_path: Option<String>,
     /// Current state (`Active`, `Unconfigured`, or `Degraded`).
     pub state: ProviderState,
+    /// Outcome of the most recent refresh attempt when distinct from or explaining `state`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_attempt: Option<RefreshAttempt>,
+}
+
+impl ProviderSnapshot {
+    /// Attaches typed refresh-attempt metadata without altering the retained observation state.
+    #[must_use]
+    pub fn with_last_attempt(mut self, last_attempt: Option<RefreshAttempt>) -> Self {
+        self.last_attempt = last_attempt;
+        self
+    }
 }
 
 /// Single highest-pressure bottleneck surfaced in Layer 0 statusbar / tray icon.
@@ -665,6 +740,9 @@ pub struct ObservedWarning {
     /// Short codes of providers that were degraded at the time of capture (no paths or secrets).
     #[serde(default)]
     pub degraded_providers: Vec<NonEmptyLabel>,
+    /// Typed outcome of the provider's latest refresh attempt when recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_attempt: Option<RefreshAttempt>,
 }
 
 /// Top-level immutable snapshot shared across CLI, TUI, and GUI IPC.

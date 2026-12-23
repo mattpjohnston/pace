@@ -4,6 +4,7 @@ pub mod update_cmd;
 use clap::ValueEnum;
 use pace_core::{
     DashboardSnapshot, ObservedWarning, PaceStatus, ProviderState, SourceHealth, SpendSnapshot,
+    provider_freshness_tag, snapshot_ref_now, summarize_snapshot_freshness,
 };
 use pace_tui::{format_duration_opt, format_tokens_compact, format_usd_compact};
 use serde::Serialize;
@@ -42,13 +43,19 @@ struct WaybarPayload {
     percentage: u8,
 }
 
-const fn pace_css_class(pace: &PaceStatus, degraded_count: u8) -> &'static str {
+const fn pace_css_class(
+    pace: &PaceStatus,
+    degraded_count: u8,
+    has_stale_or_failing: bool,
+) -> &'static str {
     match pace {
         PaceStatus::BurningHot { .. } => "burning-hot",
         PaceStatus::Exhausted => "exhausted",
         PaceStatus::OnPace { .. } => {
             if degraded_count > 0 {
                 "degraded"
+            } else if has_stale_or_failing {
+                "stale"
             } else {
                 "on-pace"
             }
@@ -56,6 +63,8 @@ const fn pace_css_class(pace: &PaceStatus, degraded_count: u8) -> &'static str {
         PaceStatus::Unknown => {
             if degraded_count > 0 {
                 "degraded"
+            } else if has_stale_or_failing {
+                "stale"
             } else {
                 "idle"
             }
@@ -64,10 +73,14 @@ const fn pace_css_class(pace: &PaceStatus, degraded_count: u8) -> &'static str {
 }
 
 fn build_tooltip_lines(snapshot: &DashboardSnapshot) -> String {
+    let ref_now = snapshot_ref_now(snapshot);
     let mut lines = Vec::new();
     for p in &snapshot.providers {
         match &p.state {
             ProviderState::Active { windows, .. } => {
+                let stale_suffix =
+                    provider_freshness_tag(p, snapshot.captured_at_unix_secs, ref_now)
+                        .map_or_else(String::new, |tag| format!(" [{tag}]"));
                 for w in windows {
                     let pool = w
                         .pool_label
@@ -80,20 +93,43 @@ fn build_tooltip_lines(snapshot: &DashboardSnapshot) -> String {
                         PaceStatus::OnPace { .. } | PaceStatus::Unknown => "",
                     };
                     lines.push(format!(
-                        "{} {}{}: {}% (resets {}){}",
+                        "{} {}{}: {}% (resets {}){}{}",
                         p.short_code,
                         w.kind.duration_label(Some(w.window_secs.as_secs())),
                         pool,
                         w.used.percent_rounded(),
                         reset,
-                        marker
+                        marker,
+                        stale_suffix
                     ));
                 }
             }
             ProviderState::Degraded { reason } => {
-                lines.push(format!("! {} degraded: {reason}", p.short_code));
+                let text = p
+                    .last_attempt
+                    .as_ref()
+                    .filter(|a| a.kind == pace_core::RefreshAttemptKind::DisconnectIncomplete)
+                    .map_or_else(
+                        || format!("! {} degraded: {reason}", p.short_code),
+                        |att| {
+                            let detail = att
+                                .detail
+                                .as_ref()
+                                .map_or_else(String::new, |d| format!(": {d}"));
+                            format!("! {}: {}{detail}", p.short_code, att.kind.slug())
+                        },
+                    );
+                lines.push(text);
             }
-            ProviderState::Unconfigured { .. } => {}
+            ProviderState::Unconfigured { .. } => {
+                if let Some(att) = p.last_attempt.as_ref().filter(|a| a.is_failure()) {
+                    let detail = att
+                        .detail
+                        .as_ref()
+                        .map_or_else(String::new, |d| format!(": {d}"));
+                    lines.push(format!("! {}: {}{detail}", p.short_code, att.kind.slug()));
+                }
+            }
         }
     }
     if lines.is_empty() {
@@ -117,10 +153,28 @@ fn format_bottleneck_label(b: &pace_core::BottleneckSummary) -> String {
 }
 
 fn render_text(snapshot: &DashboardSnapshot) -> String {
+    let fresh = summarize_snapshot_freshness(snapshot);
     snapshot.bottleneck.as_ref().map_or_else(
         || {
             if snapshot.degraded_count > 0 {
-                format!("pace: ! {} degraded", snapshot.degraded_count)
+                let extra_label = if fresh.has_non_stale_failure {
+                    "attention"
+                } else {
+                    "stale"
+                };
+                let extra_note = if fresh.attention_count > 0 {
+                    format!(" (+{} {extra_label})", fresh.attention_count)
+                } else {
+                    String::new()
+                };
+                format!("pace: ! {} degraded{extra_note}", snapshot.degraded_count)
+            } else if fresh.attention_count > 0 {
+                let label = if fresh.has_non_stale_failure {
+                    "needs attention"
+                } else {
+                    "stale"
+                };
+                format!("pace: ! {} {label}", fresh.attention_count)
             } else {
                 format!(
                     "pace: idle ({}/{} active)",
@@ -136,38 +190,75 @@ fn render_text(snapshot: &DashboardSnapshot) -> String {
                 PaceStatus::OnPace { .. } => "",
                 PaceStatus::Unknown => " [?]",
             };
+            let tag_note = fresh
+                .bottleneck_tag
+                .map_or_else(String::new, |tag| format!(" [{}]", tag.to_uppercase()));
             let degraded_note = if snapshot.degraded_count > 0 {
                 format!(" (+{} degraded)", snapshot.degraded_count)
             } else {
                 String::new()
             };
+            let other_has_non_stale = snapshot.providers.iter().any(|p| {
+                !matches!(p.state, ProviderState::Degraded { .. })
+                    && p.id != b.provider_id
+                    && p.last_attempt.as_ref().is_some_and(|a| {
+                        a.is_failure() && a.kind != pace_core::RefreshAttemptKind::Stale
+                    })
+            });
+            let other_label = if other_has_non_stale {
+                "attention"
+            } else {
+                "stale"
+            };
+            let stale_note = if fresh.other_attention_count > 0 {
+                format!(" (+{} {other_label})", fresh.other_attention_count)
+            } else {
+                String::new()
+            };
             format!(
-                "{} {}% · resets {}{}{}",
+                "{} {}% · resets {}{}{}{}{}",
                 format_bottleneck_label(b),
                 b.used_percent,
                 reset,
                 flag,
-                degraded_note
+                tag_note,
+                degraded_note,
+                stale_note
             )
         },
     )
 }
 
 fn render_waybar(snapshot: &DashboardSnapshot) -> Result<String, serde_json::Error> {
+    let fresh = summarize_snapshot_freshness(snapshot);
     let payload = snapshot.bottleneck.as_ref().map_or_else(
-        || WaybarPayload {
-            text: if snapshot.degraded_count > 0 {
-                format!("! {} degraded", snapshot.degraded_count)
+        || {
+            let (text, class) = if snapshot.degraded_count > 0 {
+                let stale_note = if fresh.attention_count > 0 {
+                    format!(" +{}~", fresh.attention_count)
+                } else {
+                    String::new()
+                };
+                (
+                    format!("! {} degraded{stale_note}", snapshot.degraded_count),
+                    "degraded",
+                )
+            } else if fresh.attention_count > 0 {
+                let label = if fresh.has_non_stale_failure {
+                    "attn"
+                } else {
+                    "stale"
+                };
+                (format!("! {} {label}", fresh.attention_count), "stale")
             } else {
-                "AI idle".to_owned()
-            },
-            tooltip: build_tooltip_lines(snapshot),
-            class: if snapshot.degraded_count > 0 {
-                "degraded"
-            } else {
-                "idle"
-            },
-            percentage: 0,
+                ("AI idle".to_owned(), "idle")
+            };
+            WaybarPayload {
+                text,
+                tooltip: build_tooltip_lines(snapshot),
+                class,
+                percentage: 0,
+            }
         },
         |b| {
             let reset = format_duration_opt(b.resets_in_secs);
@@ -177,18 +268,38 @@ fn render_waybar(snapshot: &DashboardSnapshot) -> Result<String, serde_json::Err
                 PaceStatus::OnPace { .. } => "",
                 PaceStatus::Unknown => " ?",
             };
+            let stale_marker = if fresh.bottleneck_tag.is_some() {
+                " ~"
+            } else {
+                ""
+            };
             let degraded = if snapshot.degraded_count > 0 {
                 format!(" +{}!", snapshot.degraded_count)
             } else {
                 String::new()
             };
+            let stale_other = if fresh.other_attention_count > 0 {
+                format!(" +{}~", fresh.other_attention_count)
+            } else {
+                String::new()
+            };
             WaybarPayload {
                 text: format!(
-                    "{} {}% · {}{}{}",
-                    b.provider_short, b.used_percent, reset, marker, degraded
+                    "{} {}% · {}{}{}{}{}",
+                    b.provider_short,
+                    b.used_percent,
+                    reset,
+                    marker,
+                    stale_marker,
+                    degraded,
+                    stale_other
                 ),
                 tooltip: build_tooltip_lines(snapshot),
-                class: pace_css_class(&b.pace, snapshot.degraded_count),
+                class: pace_css_class(
+                    &b.pace,
+                    snapshot.degraded_count,
+                    fresh.attention_count > 0 || fresh.bottleneck_tag.is_some(),
+                ),
                 percentage: b.used_percent,
             }
         },
@@ -197,12 +308,28 @@ fn render_waybar(snapshot: &DashboardSnapshot) -> Result<String, serde_json::Err
 }
 
 fn render_tmux(snapshot: &DashboardSnapshot) -> String {
+    let fresh = summarize_snapshot_freshness(snapshot);
     snapshot.bottleneck.as_ref().map_or_else(
         || {
             if snapshot.degraded_count > 0 {
+                let stale_note = if fresh.attention_count > 0 {
+                    format!(" +{}~", fresh.attention_count)
+                } else {
+                    String::new()
+                };
                 format!(
-                    "#[fg=colour214,bold]! {} degraded#[default]",
+                    "#[fg=colour214,bold]! {} degraded{stale_note}#[default]",
                     snapshot.degraded_count
+                )
+            } else if fresh.attention_count > 0 {
+                let label = if fresh.has_non_stale_failure {
+                    "attn"
+                } else {
+                    "stale"
+                };
+                format!(
+                    "#[fg=colour214,bold]! {} {label}#[default]",
+                    fresh.attention_count
                 )
             } else {
                 "#[fg=colour244]AI idle#[default]".to_owned()
@@ -210,39 +337,52 @@ fn render_tmux(snapshot: &DashboardSnapshot) -> String {
         },
         |b| {
             let reset = format_duration_opt(b.resets_in_secs);
+            let stale_marker = if fresh.bottleneck_tag.is_some() {
+                " ~"
+            } else {
+                ""
+            };
             let degraded = if snapshot.degraded_count > 0 {
                 format!(" +{}!", snapshot.degraded_count)
             } else {
                 String::new()
             };
+            let stale_other = if fresh.other_attention_count > 0 {
+                format!(" +{}~", fresh.other_attention_count)
+            } else {
+                String::new()
+            };
+            let has_warn = snapshot.degraded_count > 0
+                || fresh.attention_count > 0
+                || fresh.bottleneck_tag.is_some();
             match b.pace {
                 PaceStatus::BurningHot { .. } => format!(
-                    "#[fg=colour214,bold]{} {}% · {} !{degraded}#[default]",
+                    "#[fg=colour214,bold]{} {}% · {} !{stale_marker}{degraded}{stale_other}#[default]",
                     b.provider_short, b.used_percent, reset
                 ),
                 PaceStatus::Exhausted => format!(
-                    "#[fg=colour196,bold]{} {}% · {} x{degraded}#[default]",
+                    "#[fg=colour196,bold]{} {}% · {} x{stale_marker}{degraded}{stale_other}#[default]",
                     b.provider_short, b.used_percent, reset
                 ),
                 PaceStatus::OnPace { .. } => {
-                    let style = if snapshot.degraded_count > 0 {
+                    let style = if has_warn {
                         "#[fg=colour214,bold]"
                     } else {
                         "#[fg=colour249]"
                     };
                     format!(
-                        "{style}{} {}% · {reset}{degraded}#[default]",
+                        "{style}{} {}% · {reset}{stale_marker}{degraded}{stale_other}#[default]",
                         b.provider_short, b.used_percent
                     )
                 }
                 PaceStatus::Unknown => {
-                    let style = if snapshot.degraded_count > 0 {
+                    let style = if has_warn {
                         "#[fg=colour214,bold]"
                     } else {
                         "#[fg=colour249]"
                     };
                     format!(
-                        "{style}{} {}% · {reset} ?{degraded}#[default]",
+                        "{style}{} {}% · {reset} ?{stale_marker}{degraded}{stale_other}#[default]",
                         b.provider_short, b.used_percent
                     )
                 }
@@ -252,10 +392,18 @@ fn render_tmux(snapshot: &DashboardSnapshot) -> String {
 }
 
 fn render_starship(snapshot: &DashboardSnapshot) -> String {
+    let fresh = summarize_snapshot_freshness(snapshot);
     snapshot.bottleneck.as_ref().map_or_else(
         || {
             if snapshot.degraded_count > 0 {
-                format!("ai:!{}", snapshot.degraded_count)
+                let stale_note = if fresh.attention_count > 0 {
+                    format!("+{}~", fresh.attention_count)
+                } else {
+                    String::new()
+                };
+                format!("ai:!{}{stale_note}", snapshot.degraded_count)
+            } else if fresh.attention_count > 0 {
+                format!("ai:~{}", fresh.attention_count)
             } else {
                 "ai:idle".to_owned()
             }
@@ -268,13 +416,23 @@ fn render_starship(snapshot: &DashboardSnapshot) -> String {
                 PaceStatus::OnPace { .. } => "",
                 PaceStatus::Unknown => "?",
             };
+            let stale_marker = if fresh.bottleneck_tag.is_some() {
+                "~"
+            } else {
+                ""
+            };
             let degraded = if snapshot.degraded_count > 0 {
                 format!("+{}!", snapshot.degraded_count)
             } else {
                 String::new()
             };
+            let stale_other = if fresh.other_attention_count > 0 {
+                format!("+{}~", fresh.other_attention_count)
+            } else {
+                String::new()
+            };
             format!(
-                "{} {}% {reset}{badge}{degraded}",
+                "{} {}% {reset}{badge}{stale_marker}{degraded}{stale_other}",
                 b.provider_short, b.used_percent
             )
         },
@@ -400,7 +558,9 @@ pub fn render_inspect(
     };
     let window_timing = format_inspect_timing(warning, evaluated_at, basis, now_unix_secs);
     let age_secs = now_unix_secs.saturating_sub(observed_at);
-    let stale_note = if warning.source_health == SourceHealth::SnapshotCache || age_secs >= 300 {
+    let stale_note = if warning.source_health == SourceHealth::SnapshotCache
+        || age_secs >= pace_core::STALE_OBSERVATION_SECS
+    {
         " [stale]"
     } else {
         ""
@@ -431,6 +591,15 @@ pub fn render_inspect(
             format_duration_opt(Some(age_secs))
         ),
     ];
+    if let Some(att) = &warning.last_attempt
+        && att.is_failure()
+    {
+        let detail = att
+            .detail
+            .as_ref()
+            .map_or_else(String::new, |d| format!(" — {d}"));
+        lines.push(format!("  Attempt:  {}{detail}", att.kind.slug()));
+    }
     if let Some(attr) = &warning.top_attribution {
         let cache = attr.cache_hit_ratio.map_or_else(String::new, |r| {
             format!(" · {}% cache", r.percent_rounded())
@@ -461,21 +630,69 @@ pub fn render_doctor(snapshot: &DashboardSnapshot) -> String {
         snapshot.total_providers,
         snapshot.degraded_count
     )];
+    let ref_now = snapshot
+        .evaluated_at_unix_secs
+        .unwrap_or(snapshot.captured_at_unix_secs);
 
     for p in &snapshot.providers {
         let health = source_health_slug(p.source_health);
         let path = p.detected_path.as_deref().unwrap_or("-");
+        let disconnect_detail = p
+            .last_attempt
+            .as_ref()
+            .filter(|a| a.kind == pace_core::RefreshAttemptKind::DisconnectIncomplete)
+            .map(|att| {
+                att.detail
+                    .as_ref()
+                    .map_or_else(|| att.kind.slug().to_owned(), ToString::to_string)
+            });
         let detail = match &p.state {
             ProviderState::Active {
                 plan_label,
                 windows,
                 ..
-            } => format!("{plan_label} ({} windows)", windows.len()),
-            ProviderState::Unconfigured { hint } => hint.to_string(),
-            ProviderState::Degraded { reason } => reason.to_string(),
+            } => {
+                let obs_ts = windows
+                    .iter()
+                    .filter_map(|w| w.observed_at_unix_secs)
+                    .min()
+                    .unwrap_or(snapshot.captured_at_unix_secs);
+                let age_secs = ref_now.saturating_sub(obs_ts);
+                let age_note = if age_secs >= 15 {
+                    format!(", observed {} ago", format_duration_opt(Some(age_secs)))
+                } else {
+                    String::new()
+                };
+                format!("{plan_label} ({} windows{age_note})", windows.len())
+            }
+            ProviderState::Unconfigured { hint } => {
+                disconnect_detail.unwrap_or_else(|| hint.to_string())
+            }
+            ProviderState::Degraded { reason } => {
+                disconnect_detail.unwrap_or_else(|| reason.to_string())
+            }
         };
+        let attempt_note = p
+            .last_attempt
+            .as_ref()
+            .filter(|att| att.is_failure())
+            .map_or_else(String::new, |att| {
+                let already_shown = matches!(
+                    p.state,
+                    ProviderState::Degraded { .. } | ProviderState::Unconfigured { .. }
+                ) && att.kind
+                    == pace_core::RefreshAttemptKind::DisconnectIncomplete;
+                let msg = if already_shown {
+                    String::new()
+                } else {
+                    att.detail
+                        .as_ref()
+                        .map_or_else(String::new, |d| format!(" ({d})"))
+                };
+                format!(" attempt={}{msg}", att.kind.slug())
+            });
         lines.push(format!(
-            "  {:<12} [{:<17}] path={} — {}",
+            "  {:<12} [{:<17}] path={} — {}{attempt_note}",
             p.id.cli_slug(),
             health,
             path,
@@ -821,6 +1038,7 @@ mod tests {
             window,
             top_attribution: None,
             degraded_providers: Vec::new(),
+            last_attempt: None,
         };
 
         let mid = render_inspect(&warning, captured_at + 300, false)?;
@@ -900,6 +1118,7 @@ mod tests {
             window: one_hour_win.clone(),
             top_attribution: None,
             degraded_providers: Vec::new(),
+            last_attempt: None,
         };
         let inspect_1h = render_inspect(&one_hour_warning, captured_at, false)?;
         assert!(
@@ -921,12 +1140,447 @@ mod tests {
                     sparkline: Vec::new(),
                     top_attribution: None,
                 },
+                last_attempt: None,
             }],
         );
         let status_text = super::render_status(&dash_1h, super::OutputFormat::Text)?;
         assert!(status_text.contains("Claude 1h 70%"), "{status_text}");
         let status_waybar = super::render_status(&dash_1h, super::OutputFormat::Waybar)?;
         assert!(status_waybar.contains("Claude 1h: 70%"), "{status_waybar}");
+        Ok(())
+    }
+
+    #[test]
+    fn render_doctor_and_inspect_surface_last_attempt_and_age()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_765_003_600;
+        let obs_ts = now - 7_200;
+        let win = make_quota_window(
+            WindowKind::Weekly7d,
+            None,
+            Ratio::new(0.12)?,
+            Some(Ratio::new(0.84)?),
+            WindowDuration::WEEKLY_7D,
+            Some(obs_ts),
+            None,
+            None,
+        )
+        .with_resets_at(Some(now + 90_000));
+        let attn = pace_core::RefreshAttempt {
+            kind: pace_core::RefreshAttemptKind::NeedsAttention,
+            attempted_at_unix_secs: now - 300,
+            detail: Some(NonEmptyLabel::new("Session expired — click Reconnect")?),
+            retry_after_unix_secs: None,
+        };
+        let auth = pace_core::RefreshAttempt {
+            kind: pace_core::RefreshAttemptKind::AuthExpired,
+            attempted_at_unix_secs: now - 60,
+            detail: Some(NonEmptyLabel::new("Claude OAuth token expired")?),
+            retry_after_unix_secs: None,
+        };
+        let err = pace_core::RefreshAttempt {
+            kind: pace_core::RefreshAttemptKind::TransientError,
+            attempted_at_unix_secs: now - 30,
+            detail: Some(NonEmptyLabel::new("CLI timed out")?),
+            retry_after_unix_secs: None,
+        };
+        let mut dash = pace_core::build_dashboard(
+            now,
+            vec![
+                pace_core::ProviderSnapshot {
+                    id: ProviderId::ClaudePro,
+                    display_name: NonEmptyLabel::new("Claude Pro")?,
+                    short_code: NonEmptyLabel::new("Claude")?,
+                    account_label: None,
+                    source_health: SourceHealth::WebSession,
+                    detected_path: Some("/h/.claude".to_owned()),
+                    state: pace_core::ProviderState::Active {
+                        plan_label: NonEmptyLabel::new("Claude Pro")?,
+                        windows: vec![win],
+                        sparkline: Vec::new(),
+                        top_attribution: None,
+                    },
+                    last_attempt: Some(attn),
+                },
+                pace_core::ProviderSnapshot {
+                    id: ProviderId::ChatGptPlus,
+                    display_name: NonEmptyLabel::new("ChatGPT Plus")?,
+                    short_code: NonEmptyLabel::new("Codex")?,
+                    account_label: None,
+                    source_health: SourceHealth::DetectedNoApi,
+                    detected_path: Some("/h/.codex".to_owned()),
+                    state: pace_core::ProviderState::Unconfigured {
+                        hint: NonEmptyLabel::new("Run codex login")?,
+                    },
+                    last_attempt: Some(auth),
+                },
+                pace_core::ProviderSnapshot {
+                    id: ProviderId::GrokUltra,
+                    display_name: NonEmptyLabel::new("Grok Ultra")?,
+                    short_code: NonEmptyLabel::new("Grok")?,
+                    account_label: None,
+                    source_health: SourceHealth::ParseError,
+                    detected_path: None,
+                    state: pace_core::ProviderState::Degraded {
+                        reason: NonEmptyLabel::new("CLI timed out")?,
+                    },
+                    last_attempt: Some(err),
+                },
+            ],
+        );
+        dash.evaluated_at_unix_secs = Some(now);
+        let doctor = super::render_doctor(&dash);
+        assert!(doctor.contains("observed 2h 00m ago"), "{doctor}");
+        assert!(
+            doctor.contains("attempt=needs-attention (Session expired — click Reconnect)"),
+            "{doctor}"
+        );
+        assert!(
+            doctor.contains("attempt=auth-expired (Claude OAuth token expired)"),
+            "{doctor}"
+        );
+        assert!(
+            doctor.contains("attempt=transient-error (CLI timed out)"),
+            "{doctor}"
+        );
+
+        let waybar = super::render_status(&dash, super::OutputFormat::Waybar)?;
+        assert!(waybar.contains("[needs-attention]"), "{waybar}");
+        Ok(())
+    }
+
+    #[test]
+    fn render_inspect_surfaces_last_attempt() -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_765_003_600;
+        let obs_ts = now - 7_200;
+        let win = make_quota_window(
+            WindowKind::Weekly7d,
+            None,
+            Ratio::new(0.12)?,
+            Some(Ratio::new(0.84)?),
+            WindowDuration::WEEKLY_7D,
+            Some(obs_ts),
+            None,
+            None,
+        )
+        .with_resets_at(Some(now + 90_000));
+        let attn = pace_core::RefreshAttempt {
+            kind: pace_core::RefreshAttemptKind::NeedsAttention,
+            attempted_at_unix_secs: now - 300,
+            detail: Some(NonEmptyLabel::new("Session expired — click Reconnect")?),
+            retry_after_unix_secs: None,
+        };
+        let warning = ObservedWarning {
+            observation_id: NonEmptyLabel::new("obs-0123456789ef")?,
+            captured_at_unix_secs: now,
+            evaluated_at_unix_secs: None,
+            provider_id: ProviderId::ClaudePro,
+            display_name: NonEmptyLabel::new("Claude Pro")?,
+            short_code: NonEmptyLabel::new("Claude")?,
+            plan_label: NonEmptyLabel::new("Claude Pro")?,
+            account_label: None,
+            source_health: SourceHealth::WebSession,
+            window: win,
+            top_attribution: None,
+            degraded_providers: Vec::new(),
+            last_attempt: Some(attn),
+        };
+        let inspect = render_inspect(&warning, now, false)?;
+        assert!(
+            inspect.contains("Attempt:  needs-attention — Session expired — click Reconnect"),
+            "{inspect}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn layer0_surfaces_flag_stale_web_needs_attention_and_auth_expired()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::{OutputFormat, render_status};
+        use pace_core::{ProviderSnapshot, ProviderState, build_dashboard};
+
+        let now = 1_765_003_600;
+        let stale_win = make_quota_window(
+            WindowKind::Weekly7d,
+            None,
+            Ratio::new(0.12)?,
+            Some(Ratio::new(0.84)?),
+            WindowDuration::WEEKLY_7D,
+            Some(now - 7_200),
+            None,
+            None,
+        )
+        .with_resets_at(Some(now + 90_000));
+        let mut stale_dash = build_dashboard(
+            now,
+            vec![ProviderSnapshot {
+                id: ProviderId::ClaudePro,
+                display_name: NonEmptyLabel::new("Claude Pro")?,
+                short_code: NonEmptyLabel::new("Claude")?,
+                account_label: None,
+                source_health: SourceHealth::WebSession,
+                detected_path: Some("/h/.claude".to_owned()),
+                state: ProviderState::Active {
+                    plan_label: NonEmptyLabel::new("Claude Pro")?,
+                    windows: vec![stale_win.clone()],
+                    sparkline: Vec::new(),
+                    top_attribution: None,
+                },
+                last_attempt: None,
+            }],
+        );
+        stale_dash.evaluated_at_unix_secs = Some(now);
+        let waybar_stale = render_status(&stale_dash, OutputFormat::Waybar)?;
+        assert!(
+            waybar_stale.contains(r#""class":"stale""#),
+            "{waybar_stale}"
+        );
+        assert!(waybar_stale.contains("[stale]"), "{waybar_stale}");
+        assert!(render_status(&stale_dash, OutputFormat::Text)?.contains("[STALE]"));
+        let tmux_stale = render_status(&stale_dash, OutputFormat::Tmux)?;
+        assert!(tmux_stale.contains("colour214") && tmux_stale.contains(" ~"));
+        assert!(render_status(&stale_dash, OutputFormat::Starship)?.contains('~'));
+
+        let attn_dash = build_dashboard(
+            now,
+            vec![ProviderSnapshot {
+                id: ProviderId::ClaudePro,
+                display_name: NonEmptyLabel::new("Claude Pro")?,
+                short_code: NonEmptyLabel::new("Claude")?,
+                account_label: None,
+                source_health: SourceHealth::WebSession,
+                detected_path: Some("/h/.claude".to_owned()),
+                state: ProviderState::Active {
+                    plan_label: NonEmptyLabel::new("Claude Pro")?,
+                    windows: vec![stale_win],
+                    sparkline: Vec::new(),
+                    top_attribution: None,
+                },
+                last_attempt: Some(pace_core::RefreshAttempt {
+                    kind: pace_core::RefreshAttemptKind::NeedsAttention,
+                    attempted_at_unix_secs: now - 60,
+                    detail: Some(NonEmptyLabel::new("Session expired")?),
+                    retry_after_unix_secs: None,
+                }),
+            }],
+        );
+        let waybar_attn = render_status(&attn_dash, OutputFormat::Waybar)?;
+        assert!(
+            !waybar_attn.contains(r#""class":"on-pace""#),
+            "{waybar_attn}"
+        );
+        assert!(waybar_attn.contains(r#""class":"stale""#), "{waybar_attn}");
+        Ok(())
+    }
+
+    #[test]
+    fn layer0_surfaces_flag_unconfigured_auth_expired() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::{OutputFormat, render_status};
+        use pace_core::{ProviderSnapshot, ProviderState, build_dashboard};
+
+        let now = 1_765_003_600;
+        let auth_dash = build_dashboard(
+            now,
+            vec![ProviderSnapshot {
+                id: ProviderId::ClaudePro,
+                display_name: NonEmptyLabel::new("Claude Pro")?,
+                short_code: NonEmptyLabel::new("Claude")?,
+                account_label: None,
+                source_health: SourceHealth::DetectedNoApi,
+                detected_path: Some("/h/.claude".to_owned()),
+                state: ProviderState::Unconfigured {
+                    hint: NonEmptyLabel::new("token expired")?,
+                },
+                last_attempt: Some(pace_core::RefreshAttempt {
+                    kind: pace_core::RefreshAttemptKind::AuthExpired,
+                    attempted_at_unix_secs: now - 60,
+                    detail: Some(NonEmptyLabel::new("OAuth token expired")?),
+                    retry_after_unix_secs: None,
+                }),
+            }],
+        );
+        let waybar_auth = render_status(&auth_dash, OutputFormat::Waybar)?;
+        assert!(!waybar_auth.contains("AI idle"), "{waybar_auth}");
+        assert!(waybar_auth.contains(r#""class":"stale""#), "{waybar_auth}");
+        assert!(
+            waybar_auth.contains("! Claude: auth-expired"),
+            "{waybar_auth}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn render_text_distinguishes_attention_from_stale() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::{OutputFormat, render_status};
+        use pace_core::{ProviderSnapshot, ProviderState, build_dashboard};
+
+        let now = 1_765_003_600;
+        let codex_win = make_quota_window(
+            WindowKind::Rolling5h,
+            None,
+            Ratio::new(0.25)?,
+            Some(Ratio::new(0.40)?),
+            WindowDuration::ROLLING_5H,
+            Some(now - 30),
+            None,
+            None,
+        )
+        .with_resets_at(Some(now + 9_000));
+        let auth_claude = ProviderSnapshot {
+            id: ProviderId::ClaudePro,
+            display_name: NonEmptyLabel::new("Claude Pro")?,
+            short_code: NonEmptyLabel::new("Claude")?,
+            account_label: None,
+            source_health: SourceHealth::DetectedNoApi,
+            detected_path: Some("/h/.claude".to_owned()),
+            state: ProviderState::Unconfigured {
+                hint: NonEmptyLabel::new("token expired")?,
+            },
+            last_attempt: Some(pace_core::RefreshAttempt {
+                kind: pace_core::RefreshAttemptKind::AuthExpired,
+                attempted_at_unix_secs: now - 60,
+                detail: Some(NonEmptyLabel::new("OAuth token expired")?),
+                retry_after_unix_secs: None,
+            }),
+        };
+        let active_plus_auth = build_dashboard(
+            now,
+            vec![
+                ProviderSnapshot {
+                    id: ProviderId::ChatGptPlus,
+                    display_name: NonEmptyLabel::new("ChatGPT Plus")?,
+                    short_code: NonEmptyLabel::new("Codex")?,
+                    account_label: None,
+                    source_health: SourceHealth::LiveLocal,
+                    detected_path: Some("/h/.codex".to_owned()),
+                    state: ProviderState::Active {
+                        plan_label: NonEmptyLabel::new("ChatGPT Plus")?,
+                        windows: vec![codex_win],
+                        sparkline: Vec::new(),
+                        top_attribution: None,
+                    },
+                    last_attempt: None,
+                },
+                auth_claude.clone(),
+            ],
+        );
+        let active_text = render_status(&active_plus_auth, OutputFormat::Text)?;
+        assert!(active_text.contains("(+1 attention)"), "{active_text}");
+        assert!(!active_text.contains("(+1 stale)"), "{active_text}");
+
+        let degraded_plus_auth = build_dashboard(
+            now,
+            vec![
+                ProviderSnapshot {
+                    id: ProviderId::GrokUltra,
+                    display_name: NonEmptyLabel::new("Grok Ultra")?,
+                    short_code: NonEmptyLabel::new("Grok")?,
+                    account_label: None,
+                    source_health: SourceHealth::LiveLocal,
+                    detected_path: Some("/h/.grok".to_owned()),
+                    state: ProviderState::Degraded {
+                        reason: NonEmptyLabel::new("probe failed")?,
+                    },
+                    last_attempt: None,
+                },
+                auth_claude,
+            ],
+        );
+        let degraded_text = render_status(&degraded_plus_auth, OutputFormat::Text)?;
+        assert!(degraded_text.contains("(+1 attention)"), "{degraded_text}");
+        assert!(!degraded_text.contains("(+1 stale)"), "{degraded_text}");
+        Ok(())
+    }
+
+    #[test]
+    fn waybar_tooltip_prioritizes_disconnect_incomplete_over_degraded_reason()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::{OutputFormat, render_status};
+        use pace_core::{ProviderSnapshot, ProviderState, build_dashboard};
+
+        let now = 1_765_003_600;
+        let degraded_disconnect = build_dashboard(
+            now,
+            vec![ProviderSnapshot {
+                id: ProviderId::ClaudePro,
+                display_name: NonEmptyLabel::new("Claude Pro")?,
+                short_code: NonEmptyLabel::new("Claude")?,
+                account_label: None,
+                source_health: SourceHealth::WebSession,
+                detected_path: Some("/h/.claude".to_owned()),
+                state: ProviderState::Degraded {
+                    reason: NonEmptyLabel::new("Web telemetry is stale (>24h) — sign in again")?,
+                },
+                last_attempt: Some(pace_core::RefreshAttempt {
+                    kind: pace_core::RefreshAttemptKind::DisconnectIncomplete,
+                    attempted_at_unix_secs: now - 60,
+                    detail: Some(NonEmptyLabel::new(
+                        "Session cleanup incomplete — click Disconnect to retry",
+                    )?),
+                    retry_after_unix_secs: None,
+                }),
+            }],
+        );
+        let waybar_disconnect = render_status(&degraded_disconnect, OutputFormat::Waybar)?;
+        assert!(
+            waybar_disconnect.contains(
+                "! Claude: disconnect-incomplete: Session cleanup incomplete — click Disconnect to retry"
+            ),
+            "{waybar_disconnect}"
+        );
+        assert!(
+            !waybar_disconnect.contains("sign in again"),
+            "{waybar_disconnect}"
+        );
+
+        let doctor_disconnect = crate::render_doctor(&degraded_disconnect);
+        assert!(
+            doctor_disconnect.contains("Session cleanup incomplete — click Disconnect to retry"),
+            "{doctor_disconnect}"
+        );
+        assert!(
+            doctor_disconnect.contains("attempt=disconnect-incomplete"),
+            "{doctor_disconnect}"
+        );
+        assert!(
+            !doctor_disconnect.contains("sign in again"),
+            "{doctor_disconnect}"
+        );
+
+        let unconfigured_disconnect = build_dashboard(
+            now,
+            vec![ProviderSnapshot {
+                id: ProviderId::ClaudePro,
+                display_name: NonEmptyLabel::new("Claude Pro")?,
+                short_code: NonEmptyLabel::new("Claude")?,
+                account_label: None,
+                source_health: SourceHealth::DetectedNoApi,
+                detected_path: Some("/h/.claude".to_owned()),
+                state: ProviderState::Unconfigured {
+                    hint: NonEmptyLabel::new(
+                        "Claude Code detected (~/.claude); sign in via `claude` CLI or Settings",
+                    )?,
+                },
+                last_attempt: Some(pace_core::RefreshAttempt {
+                    kind: pace_core::RefreshAttemptKind::DisconnectIncomplete,
+                    attempted_at_unix_secs: now - 60,
+                    detail: Some(NonEmptyLabel::new(
+                        "Session cleanup incomplete — click Disconnect to retry",
+                    )?),
+                    retry_after_unix_secs: None,
+                }),
+            }],
+        );
+        let doctor_unconf = crate::render_doctor(&unconfigured_disconnect);
+        assert!(
+            doctor_unconf.contains("Session cleanup incomplete — click Disconnect to retry"),
+            "{doctor_unconf}"
+        );
+        assert!(
+            doctor_unconf.contains("attempt=disconnect-incomplete"),
+            "{doctor_unconf}"
+        );
+        assert!(!doctor_unconf.contains("sign in via"), "{doctor_unconf}");
         Ok(())
     }
 

@@ -6,7 +6,8 @@ use pace_providers::web_parsers::{
     MAX_WEB_PAYLOAD_BYTES, ParsedWebPayload, parse_web_provider_payload,
 };
 use pace_providers::web_telemetry::{
-    WEB_CONNECTOR_PROVIDERS, remove_web_telemetry, write_web_telemetry_atomic,
+    WEB_CONNECTOR_PROVIDERS, WebAttentionKind, WebConnectorAttention, remove_web_telemetry,
+    write_web_connector_attention_atomic, write_web_telemetry_atomic,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -16,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::webview::{NewWindowResponse, PageLoadEvent, WebviewWindowBuilder};
 use tauri::{Emitter, Manager, Url, WebviewUrl, WindowEvent};
 use tempfile::NamedTempFile;
@@ -471,8 +472,29 @@ struct DiskProviderState {
     last_note: Option<String>,
     #[serde(default)]
     needs_attention: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    needs_attention_kind: Option<WebAttentionKind>,
+    #[serde(default)]
+    needs_attention_at_unix: Option<u64>,
     #[serde(default)]
     session_generation: u64,
+}
+
+impl DiskProviderState {
+    fn resolved_attention_kind(&self) -> WebAttentionKind {
+        self.needs_attention_kind.unwrap_or_else(|| {
+            if !self.connected
+                || self
+                    .needs_attention
+                    .as_deref()
+                    .is_some_and(|r| r.to_ascii_lowercase().contains("cleanup incomplete"))
+            {
+                WebAttentionKind::DisconnectIncomplete
+            } else {
+                WebAttentionKind::SessionExpired
+            }
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -603,11 +625,15 @@ impl WebConnectorManager {
         let mut io_locks = BTreeMap::new();
         let loaded_disk = read_disk_state(&state_path);
         for provider in WEB_CONNECTOR_PROVIDERS {
-            let disk = loaded_disk
+            let mut disk = loaded_disk
                 .providers
                 .get(provider.cli_slug())
                 .cloned()
                 .unwrap_or_default();
+            disk.needs_attention_kind = disk
+                .needs_attention
+                .is_some()
+                .then(|| disk.resolved_attention_kind());
             map.insert(
                 provider,
                 ProviderRuntime {
@@ -623,7 +649,7 @@ impl WebConnectorManager {
             io_locks.insert(provider, Arc::new(Mutex::new(())));
         }
 
-        Self {
+        let mgr = Self {
             state_path,
             session_root,
             cache_root,
@@ -631,7 +657,163 @@ impl WebConnectorManager {
             disk_io_lock: Mutex::new(()),
             provider_io_locks: io_locks,
             window_seq: AtomicU64::new(1),
+        };
+        mgr.reconcile_startup_attention();
+        mgr
+    }
+
+    fn read_attention_mirror(root: &Path, provider: ProviderId) -> Option<WebConnectorAttention> {
+        let attn_path = pace_providers::web_telemetry::web_connector_attention_path(root, provider);
+        let raw = fs::read_to_string(attn_path).ok()?;
+        let val = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
+        let schema_ok = val
+            .get("schema_version")
+            .and_then(serde_json::Value::as_u64)
+            == Some(u64::from(
+                pace_providers::web_telemetry::WEB_TELEMETRY_SCHEMA_VERSION,
+            ));
+        let provider_ok = val
+            .get("provider")
+            .and_then(|v| serde_json::from_value::<ProviderId>(v.clone()).ok())
+            == Some(provider);
+        if !schema_ok || !provider_ok {
+            return None;
         }
+        let kind = val
+            .get("kind")
+            .and_then(|v| serde_json::from_value::<WebAttentionKind>(v.clone()).ok())
+            .unwrap_or_default();
+        let reason = val
+            .get("reason")
+            .and_then(serde_json::Value::as_str)?
+            .to_owned();
+        let updated_at_unix_secs = val
+            .get("updated_at_unix_secs")
+            .and_then(serde_json::Value::as_u64)?;
+        Some(WebConnectorAttention {
+            kind,
+            reason,
+            updated_at_unix_secs,
+        })
+    }
+
+    fn reconcile_provider_attention(
+        root: &Path,
+        provider: ProviderId,
+        rt: &mut ProviderRuntime,
+    ) -> bool {
+        let mirror = Self::read_attention_mirror(root, provider);
+        if let Some(ref m) = mirror
+            && m.kind == WebAttentionKind::DisconnectIncomplete
+        {
+            // Always let an incomplete-disconnect mirror beat a missing or stale primary SessionExpired entry.
+            let primary_is_disconnect = rt.disk.needs_attention.is_some()
+                && rt.disk.resolved_attention_kind() == WebAttentionKind::DisconnectIncomplete;
+            if !primary_is_disconnect {
+                rt.disk.connected = false;
+                rt.disk.needs_attention = Some(m.reason.clone());
+                rt.disk.needs_attention_kind = Some(WebAttentionKind::DisconnectIncomplete);
+                rt.disk.needs_attention_at_unix = Some(m.updated_at_unix_secs);
+            }
+            return !primary_is_disconnect;
+        }
+        let Some(reason) = rt.disk.needs_attention.clone() else {
+            if let Err(err) = write_web_connector_attention_atomic(root, provider, None) {
+                eprintln!(
+                    "pace-desktop: failed to clear {} connector attention: {err}",
+                    provider.cli_slug()
+                );
+            }
+            return false;
+        };
+
+        let attn_kind = rt.disk.resolved_attention_kind();
+        let normalized_reason = reason.split_whitespace().collect::<Vec<_>>().join(" ");
+        let existing_ts = mirror
+            .filter(|m| m.kind == attn_kind && m.reason == normalized_reason)
+            .map(|m| m.updated_at_unix_secs);
+        let attn_ts = rt
+            .disk
+            .needs_attention_at_unix
+            .or(existing_ts)
+            .unwrap_or_else(|| rt.disk.last_sync_unix.unwrap_or(0));
+        let disk_sync_newer = rt.disk.last_sync_unix.is_some_and(|ts| attn_ts < ts);
+        let telemetry_file = fs::read_to_string(pace_providers::web_telemetry::web_telemetry_path(
+            root, provider,
+        ))
+        .ok()
+        .and_then(|raw| {
+            serde_json::from_str::<pace_providers::web_telemetry::WebTelemetryFile>(&raw).ok()
+        });
+        let telemetry_newer = telemetry_file
+            .as_ref()
+            .is_some_and(|file| file.captured_at_unix_secs > attn_ts);
+        let webview_file = telemetry_file.filter(|file| {
+            rt.disk.connected
+                && file.source == pace_providers::web_telemetry::WebTelemetrySource::Webview
+                && file.captured_at_unix_secs > attn_ts
+        });
+        let webview_recovered = webview_file.is_some();
+
+        if attn_kind == WebAttentionKind::SessionExpired && (disk_sync_newer || webview_recovered) {
+            rt.disk.needs_attention = None;
+            rt.disk.needs_attention_kind = None;
+            rt.disk.needs_attention_at_unix = None;
+            if let Some(file) = webview_file {
+                rt.disk.last_sync_unix = Some(
+                    file.captured_at_unix_secs
+                        .max(rt.disk.last_sync_unix.unwrap_or(0)),
+                );
+                rt.disk.last_note = file.error_note.or(file.unsupported_note);
+            }
+            if let Err(err) = write_web_connector_attention_atomic(root, provider, None) {
+                eprintln!(
+                    "pace-desktop: failed to reconcile {} connector attention: {err}",
+                    provider.cli_slug()
+                );
+            }
+            return true;
+        }
+
+        let res = if attn_kind == WebAttentionKind::SessionExpired && telemetry_newer {
+            write_web_connector_attention_atomic(root, provider, None)
+        } else {
+            let attn = WebConnectorAttention {
+                kind: attn_kind,
+                reason,
+                updated_at_unix_secs: attn_ts,
+            };
+            write_web_connector_attention_atomic(root, provider, Some(&attn))
+        };
+        if let Err(err) = res {
+            eprintln!(
+                "pace-desktop: failed to reconcile {} connector attention: {err}",
+                provider.cli_slug()
+            );
+        }
+        false
+    }
+
+    fn reconcile_startup_attention(&self) {
+        let Some(root) = &self.cache_root else {
+            return;
+        };
+        let disk_guard = self.lock_disk_io();
+        let mut guard = self.lock_runtime();
+        let mut dirty = false;
+        for (provider, rt) in &mut *guard {
+            if Self::reconcile_provider_attention(root, *provider, rt) {
+                dirty = true;
+            }
+        }
+        let snapshot = dirty.then(|| build_disk_snapshot(&guard));
+        drop(guard);
+        if let Some(disk) = snapshot
+            && let Err(err) = self.persist_disk_from_snapshot(&disk)
+        {
+            eprintln!("pace-desktop: failed to persist reconciled web-connectors.json: {err}");
+        }
+        drop(disk_guard);
     }
 
     fn lock_runtime(&self) -> std::sync::MutexGuard<'_, BTreeMap<ProviderId, ProviderRuntime>> {
@@ -668,6 +850,7 @@ impl WebConnectorManager {
                 } else if let Some(reason) = &rt.disk.needs_attention {
                     WebConnectorState::NeedsAttention {
                         reason: reason.clone(),
+                        attention_kind: Some(rt.disk.resolved_attention_kind()),
                     }
                 } else if rt.disk.connected {
                     WebConnectorState::Connected {
@@ -731,6 +914,14 @@ impl WebConnectorManager {
         if rt.disconnecting {
             return ClaimOutcome::Rejected(
                 "Disconnect is in progress for this provider".to_owned(),
+            );
+        }
+        if rt.disk.needs_attention.is_some()
+            && rt.disk.resolved_attention_kind() == WebAttentionKind::DisconnectIncomplete
+        {
+            return ClaimOutcome::Rejected(
+                "Session cleanup is incomplete — click Disconnect to retry before signing in again"
+                    .to_owned(),
             );
         }
         if !visible {
@@ -930,6 +1121,8 @@ impl WebConnectorManager {
             rt.disk.last_sync_unix = Some(captured_at);
             rt.disk.last_note = note;
             rt.disk.needs_attention = None;
+            rt.disk.needs_attention_kind = None;
+            rt.disk.needs_attention_at_unix = None;
             Some(build_disk_snapshot(&guard))
         } else {
             None
@@ -942,6 +1135,14 @@ impl WebConnectorManager {
         if let Some(snapshot) = snapshot_to_write {
             if let Err(err) = self.persist_disk_from_snapshot(&snapshot) {
                 eprintln!("pace-desktop: failed to persist web-connectors.json: {err}");
+            }
+            if let Some(root) = &self.cache_root
+                && let Err(err) = write_web_connector_attention_atomic(root, provider, None)
+            {
+                eprintln!(
+                    "pace-desktop: failed to clear {} connector attention: {err}",
+                    provider.cli_slug()
+                );
             }
             drop(disk_guard);
             CommitTelemetryOutcome::Committed(TitleMessageEffect::CloseWindowAndRefresh {
@@ -966,6 +1167,8 @@ impl WebConnectorManager {
     ) -> TitleMessageEffect {
         let disk_guard = self.lock_disk_io();
         let mut guard = self.lock_runtime();
+        let attn_reason = reason.clone();
+        let attn_ts = SystemClock.now_unix_secs();
         let snapshot_to_write = if let Some(rt) = guard.get_mut(&provider)
             && !rt.disconnecting
             && rt.window_mode != ActiveWindowMode::SigningIn
@@ -979,6 +1182,8 @@ impl WebConnectorManager {
             rt.active_nonce = None;
             rt.active_window_label = None;
             rt.disk.needs_attention = Some(reason);
+            rt.disk.needs_attention_kind = Some(WebAttentionKind::SessionExpired);
+            rt.disk.needs_attention_at_unix = Some(attn_ts);
             Some(build_disk_snapshot(&guard))
         } else {
             None
@@ -987,6 +1192,20 @@ impl WebConnectorManager {
         if let Some(snapshot) = snapshot_to_write {
             if let Err(err) = self.persist_disk_from_snapshot(&snapshot) {
                 eprintln!("pace-desktop: failed to persist web-connectors.json: {err}");
+            }
+            if let Some(root) = &self.cache_root {
+                let attn = WebConnectorAttention {
+                    kind: WebAttentionKind::SessionExpired,
+                    reason: attn_reason,
+                    updated_at_unix_secs: attn_ts,
+                };
+                if let Err(err) = write_web_connector_attention_atomic(root, provider, Some(&attn))
+                {
+                    eprintln!(
+                        "pace-desktop: failed to persist {} connector attention: {err}",
+                        provider.cli_slug()
+                    );
+                }
             }
             drop(disk_guard);
             TitleMessageEffect::AbortHiddenSyncWithAttention
@@ -1184,20 +1403,38 @@ impl WebConnectorManager {
     fn mark_disconnect_incomplete(&self, provider: ProviderId, reason: String) {
         let disk_guard = self.lock_disk_io();
         let mut guard = self.lock_runtime();
+        let attn_reason = reason.clone();
+        let attn_ts = SystemClock.now_unix_secs();
         let snapshot_to_write = if let Some(rt) = guard.get_mut(&provider)
             && !rt.disk.connected
             && rt.window_mode == ActiveWindowMode::Idle
         {
             rt.disk.needs_attention = Some(reason);
+            rt.disk.needs_attention_kind = Some(WebAttentionKind::DisconnectIncomplete);
+            rt.disk.needs_attention_at_unix = Some(attn_ts);
             Some(build_disk_snapshot(&guard))
         } else {
             None
         };
         drop(guard);
-        if let Some(snapshot) = snapshot_to_write
-            && let Err(err) = self.persist_disk_from_snapshot(&snapshot)
-        {
-            eprintln!("pace-desktop: failed to persist incomplete disconnect state: {err}");
+        if let Some(snapshot) = snapshot_to_write {
+            if let Err(err) = self.persist_disk_from_snapshot(&snapshot) {
+                eprintln!("pace-desktop: failed to persist incomplete disconnect state: {err}");
+            }
+            if let Some(root) = &self.cache_root {
+                let attn = WebConnectorAttention {
+                    kind: WebAttentionKind::DisconnectIncomplete,
+                    reason: attn_reason,
+                    updated_at_unix_secs: attn_ts,
+                };
+                if let Err(err) = write_web_connector_attention_atomic(root, provider, Some(&attn))
+                {
+                    eprintln!(
+                        "pace-desktop: failed to persist {} connector attention: {err}",
+                        provider.cli_slug()
+                    );
+                }
+            }
         }
         drop(disk_guard);
     }
@@ -1206,6 +1443,7 @@ impl WebConnectorManager {
         &self,
         provider: ProviderId,
         old_session_dir: &Path,
+        prior_cleanup_failed: bool,
     ) -> ClearFilesReport {
         let Some(io_lock) = self.provider_io_lock(provider) else {
             return ClearFilesReport::default();
@@ -1239,6 +1477,20 @@ impl WebConnectorManager {
                     }
                 }
             }
+        }
+
+        // Remove the attention mirror last so an interrupted retry keeps the cleanup warning.
+        if !prior_cleanup_failed
+            && report.telemetry_error.is_none()
+            && report.storage_errors.is_empty()
+            && let Some(cache_root) = &self.cache_root
+            && let Err(err) = write_web_connector_attention_atomic(cache_root, provider, None)
+        {
+            eprintln!(
+                "pace-desktop: failed to clear {} connector attention: {err}",
+                provider.cli_slug()
+            );
+            report.telemetry_error = Some(err);
         }
 
         report
@@ -2073,6 +2325,7 @@ fn dispatch_title_effect(app: &tauri::AppHandle, window_label: &str, effect: Tit
                     let _ = win.destroy();
                 }
                 let _ = app_handle.emit("pace://setup-updated", ());
+                crate::refresh_async(&app_handle);
             }));
         }
     }
@@ -2311,10 +2564,11 @@ pub(super) async fn disconnect_provider(
 
     let app_for_files = app.clone();
     let old_dir_for_files = plan.old_session_dir.clone();
+    let prior_cleanup_failed = !storage_errors.is_empty();
     let report = tauri::async_runtime::spawn_blocking(move || {
         app_for_files
             .state::<WebConnectorManager>()
-            .clear_provider_files(provider, &old_dir_for_files)
+            .clear_provider_files(provider, &old_dir_for_files, prior_cleanup_failed)
     })
     .await
     .map_err(|err| format!("disconnect cleanup task failed: {err}"))?;
@@ -2335,24 +2589,34 @@ pub(super) async fn disconnect_provider(
     format_disconnect_cleanup_result(telemetry_error, &storage_errors)
 }
 
+const fn web_connector_cycle_remaining(cycle_elapsed: Duration) -> Duration {
+    BACKGROUND_SYNC_INTERVAL.saturating_sub(cycle_elapsed)
+}
+
 /// Spawns gentle staggered hidden background syncs for already-connected web providers.
 pub(super) fn spawn_web_connector_poller(app: tauri::AppHandle) {
     thread::spawn(move || {
         thread::sleep(CONNECT_INITIAL_DELAY);
         loop {
+            let cycle_start = Instant::now();
             let providers = app
                 .state::<WebConnectorManager>()
                 .connected_providers_for_poll();
-            for provider in providers {
+            for (idx, provider) in providers.into_iter().enumerate() {
+                if idx > 0 {
+                    thread::sleep(BACKGROUND_PROVIDER_SPACING);
+                }
                 if let Err(err) = open_connector_window(&app, provider, false, true) {
                     eprintln!(
                         "pace-desktop: skipped {} background web sync: {err}",
                         provider.cli_slug()
                     );
                 }
-                thread::sleep(BACKGROUND_PROVIDER_SPACING);
             }
-            thread::sleep(BACKGROUND_SYNC_INTERVAL);
+            let remaining = web_connector_cycle_remaining(cycle_start.elapsed());
+            if !remaining.is_zero() {
+                thread::sleep(remaining);
+            }
         }
     });
 }
@@ -2558,10 +2822,11 @@ mod tests {
     fn atomic_slot_claiming_prevents_toctou_and_cancel_reconnect_preserves_attention()
     -> Result<(), Box<dyn std::error::Error>> {
         let tmp = TempDir::new()?;
+        let cache_root = tmp.path().join(".cache");
         let mgr = WebConnectorManager::for_paths(
             tmp.path().join("web-connectors.json"),
             tmp.path().join("web-sessions"),
-            Some(tmp.path().join("cache")),
+            Some(cache_root.clone()),
         );
 
         let bg_nonce = "11111111111111111111111111111111";
@@ -2638,6 +2903,20 @@ mod tests {
             mgr.status_list()[0].state,
             WebConnectorState::NeedsAttention { .. }
         ));
+        let rfs = pace_providers::RealFileSystem::with_home(tmp.path().to_string_lossy().as_ref());
+        // Mirror file is written into cache_root/pace/web-telemetry/<provider>.attention.json.
+        assert!(
+            pace_providers::web_telemetry::web_connector_attention_path(
+                &cache_root,
+                ProviderId::ClaudePro
+            )
+            .exists()
+        );
+        let mirrored = pace_providers::web_telemetry::load_web_connector_attention(
+            &rfs,
+            ProviderId::ClaudePro,
+        );
+        assert!(mirrored.is_some());
         Ok(())
     }
 
@@ -2704,9 +2983,16 @@ mod tests {
         ));
         // Late title message from bg_label during/after disconnect must not resurrect telemetry!
         fs::create_dir_all(session_root.join("claude-pro-g2"))?;
-        let report = mgr.clear_provider_files(ProviderId::ClaudePro, &plan.old_session_dir);
+        let report = mgr.clear_provider_files(ProviderId::ClaudePro, &plan.old_session_dir, false);
         assert_eq!(report.telemetry_error, None);
         assert_eq!(report.storage_errors, Vec::<String>::new());
+        assert!(
+            !pace_providers::web_telemetry::web_connector_attention_path(
+                &cache_root,
+                ProviderId::ClaudePro
+            )
+            .exists()
+        );
         assert_eq!(
             mgr.handle_title_message(
                 ProviderId::ClaudePro,
@@ -3012,6 +3298,16 @@ mod tests {
         );
         drop(plan);
 
+        let attn_path = pace_providers::web_telemetry::web_connector_attention_path(
+            &cache_root,
+            ProviderId::ClaudePro,
+        );
+        let mirrored: serde_json::Value = serde_json::from_str(&fs::read_to_string(&attn_path)?)?;
+        assert_eq!(
+            mirrored.get("kind").and_then(serde_json::Value::as_str),
+            Some("disconnect_incomplete")
+        );
+
         // Reloading from disk preserves NeedsAttention so Disconnect remains available.
         let reloaded = WebConnectorManager::for_paths(
             state_path.clone(),
@@ -3022,11 +3318,23 @@ mod tests {
             reloaded.status_list()[0].state,
             WebConnectorState::NeedsAttention {
                 reason: "Session cleanup incomplete — click Disconnect to retry".to_owned(),
+                attention_kind: Some(super::WebAttentionKind::DisconnectIncomplete),
             }
         );
+        assert!(matches!(
+            reloaded.claim_attempt_slot(ProviderId::ClaudePro, true, false, label, nonce),
+            ClaimOutcome::Rejected(_)
+        ));
 
-        // A clean retry disconnect clears NeedsAttention while keeping the new generation.
+        // A clean retry disconnect clears both files and NeedsAttention while keeping the new generation.
         let retry_plan = reloaded.begin_disconnect(ProviderId::ClaudePro)?;
+        let retry_report = reloaded.clear_provider_files(
+            ProviderId::ClaudePro,
+            &retry_plan.old_session_dir,
+            false,
+        );
+        assert!(retry_report.telemetry_error.is_none());
+        assert_eq!(retry_report.storage_errors, Vec::<String>::new());
         drop(retry_plan);
         let after_retry =
             WebConnectorManager::for_paths(state_path, session_root, Some(cache_root));
@@ -3038,6 +3346,504 @@ mod tests {
             after_retry.session_dir(ProviderId::ClaudePro),
             after_retry.session_root.join("claude-pro-g2")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn startup_reconcile_preserves_original_attention_timestamp_and_clears_when_capture_newer()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::{DiskProviderState, WebConnectorsDiskState, write_web_telemetry_atomic};
+        use std::collections::BTreeMap;
+
+        let tmp = TempDir::new()?;
+        let state_path = tmp.path().join("web-connectors.json");
+        let session_root = tmp.path().join("web-sessions");
+        let cache_root = tmp.path().join("cache");
+        let orig_ts = 1_765_000_500_u64;
+        let mut providers = BTreeMap::new();
+        providers.insert(
+            ProviderId::ClaudePro.cli_slug().to_owned(),
+            DiskProviderState {
+                connected: true,
+                last_sync_unix: Some(1_765_000_100),
+                last_note: None,
+                needs_attention: Some("Session expired".to_owned()),
+                needs_attention_kind: Some(super::WebAttentionKind::SessionExpired),
+                needs_attention_at_unix: Some(orig_ts),
+                session_generation: 1,
+            },
+        );
+        fs::write(
+            &state_path,
+            serde_json::to_string(&WebConnectorsDiskState {
+                schema_version: 1,
+                providers,
+            })?,
+        )?;
+        // Missing attention mirror must restore `orig_ts`, never current wall clock.
+        let _mgr = WebConnectorManager::for_paths(
+            state_path.clone(),
+            session_root.clone(),
+            Some(cache_root.clone()),
+        );
+        let attn_path = pace_providers::web_telemetry::web_connector_attention_path(
+            &cache_root,
+            ProviderId::ClaudePro,
+        );
+        let restored: serde_json::Value = serde_json::from_str(&fs::read_to_string(&attn_path)?)?;
+        assert_eq!(
+            restored
+                .get("updated_at_unix_secs")
+                .and_then(serde_json::Value::as_u64),
+            Some(orig_ts)
+        );
+
+        // Newer browser-extension capture clears the older attention mirror on startup.
+        write_web_telemetry_atomic(
+            &cache_root,
+            &pace_providers::web_telemetry::WebTelemetryFile {
+                schema_version: pace_providers::web_telemetry::WEB_TELEMETRY_SCHEMA_VERSION,
+                provider: ProviderId::ClaudePro,
+                source: pace_providers::web_telemetry::WebTelemetrySource::Extension,
+                plan_label: "Claude Pro".to_owned(),
+                account_label: None,
+                captured_at_unix_secs: orig_ts + 300,
+                windows: vec![pace_providers::web_telemetry::WebTelemetryWindow {
+                    kind: pace_core::WindowKind::Rolling5h,
+                    pool_label: None,
+                    used_ratio: 0.25,
+                    elapsed_ratio: None,
+                    window_secs: Some(pace_core::WindowDuration::ROLLING_5H.as_secs()),
+                    resets_at_unix: Some(orig_ts + 10_000),
+                    resets_at_iso: None,
+                    cost_usd: None,
+                    budget_usd: None,
+                }],
+                error_note: None,
+                unsupported_note: None,
+            },
+        )?;
+        let _mgr2 = WebConnectorManager::for_paths(state_path, session_root, Some(cache_root));
+        assert!(!attn_path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn startup_reconcile_preserves_disconnect_incomplete_despite_newer_capture()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::{DiskProviderState, WebConnectorsDiskState, write_web_telemetry_atomic};
+        use std::collections::BTreeMap;
+
+        let tmp = TempDir::new()?;
+        let state_path = tmp.path().join("web-connectors.json");
+        let session_root = tmp.path().join("web-sessions");
+        let cache_root = tmp.path().join("cache");
+        let orig_ts = 1_765_000_500_u64;
+        let attn_path = pace_providers::web_telemetry::web_connector_attention_path(
+            &cache_root,
+            ProviderId::ClaudePro,
+        );
+        write_web_telemetry_atomic(
+            &cache_root,
+            &pace_providers::web_telemetry::WebTelemetryFile {
+                schema_version: pace_providers::web_telemetry::WEB_TELEMETRY_SCHEMA_VERSION,
+                provider: ProviderId::ClaudePro,
+                source: pace_providers::web_telemetry::WebTelemetrySource::Extension,
+                plan_label: "Claude Pro".to_owned(),
+                account_label: None,
+                captured_at_unix_secs: orig_ts + 300,
+                windows: vec![pace_providers::web_telemetry::WebTelemetryWindow {
+                    kind: pace_core::WindowKind::Rolling5h,
+                    pool_label: None,
+                    used_ratio: 0.25,
+                    elapsed_ratio: None,
+                    window_secs: Some(pace_core::WindowDuration::ROLLING_5H.as_secs()),
+                    resets_at_unix: Some(orig_ts + 10_000),
+                    resets_at_iso: None,
+                    cost_usd: None,
+                    budget_usd: None,
+                }],
+                error_note: None,
+                unsupported_note: None,
+            },
+        )?;
+        let mut inc_providers = BTreeMap::new();
+        inc_providers.insert(
+            ProviderId::ClaudePro.cli_slug().to_owned(),
+            DiskProviderState {
+                connected: true,
+                last_sync_unix: Some(orig_ts + 400),
+                last_note: None,
+                needs_attention: Some(
+                    "Session cleanup incomplete — click Disconnect to retry".to_owned(),
+                ),
+                needs_attention_kind: Some(super::WebAttentionKind::DisconnectIncomplete),
+                needs_attention_at_unix: Some(orig_ts),
+                session_generation: 1,
+            },
+        );
+        fs::write(
+            &state_path,
+            serde_json::to_string(&WebConnectorsDiskState {
+                schema_version: 1,
+                providers: inc_providers,
+            })?,
+        )?;
+        let _mgr = WebConnectorManager::for_paths(state_path, session_root, Some(cache_root));
+        let preserved: serde_json::Value = serde_json::from_str(&fs::read_to_string(&attn_path)?)?;
+        assert_eq!(
+            preserved.get("kind").and_then(serde_json::Value::as_str),
+            Some("disconnect_incomplete")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_disk_state_without_attention_kind_preserves_disconnect_incomplete()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::write_web_telemetry_atomic;
+
+        let tmp = TempDir::new()?;
+        let state_path = tmp.path().join("web-connectors.json");
+        let session_root = tmp.path().join("web-sessions");
+        let cache_root = tmp.path().join("cache");
+        let orig_ts = 1_765_000_500_u64;
+        let attn_path = pace_providers::web_telemetry::web_connector_attention_path(
+            &cache_root,
+            ProviderId::ClaudePro,
+        );
+        write_web_telemetry_atomic(
+            &cache_root,
+            &pace_providers::web_telemetry::WebTelemetryFile {
+                schema_version: pace_providers::web_telemetry::WEB_TELEMETRY_SCHEMA_VERSION,
+                provider: ProviderId::ClaudePro,
+                source: pace_providers::web_telemetry::WebTelemetrySource::Extension,
+                plan_label: "Claude Pro".to_owned(),
+                account_label: None,
+                captured_at_unix_secs: orig_ts + 300,
+                windows: vec![pace_providers::web_telemetry::WebTelemetryWindow {
+                    kind: pace_core::WindowKind::Rolling5h,
+                    pool_label: None,
+                    used_ratio: 0.25,
+                    elapsed_ratio: None,
+                    window_secs: Some(pace_core::WindowDuration::ROLLING_5H.as_secs()),
+                    resets_at_unix: Some(orig_ts + 10_000),
+                    resets_at_iso: None,
+                    cost_usd: None,
+                    budget_usd: None,
+                }],
+                error_note: None,
+                unsupported_note: None,
+            },
+        )?;
+        fs::write(
+            &state_path,
+            r#"{"schema_version":1,"providers":{"claude-pro":{"connected":false,"last_sync_unix":1765000100,"needs_attention":"Session cleanup incomplete — click Disconnect to retry","session_generation":1}}}"#,
+        )?;
+        let mgr = WebConnectorManager::for_paths(state_path, session_root, Some(cache_root));
+        assert_eq!(
+            mgr.status_list()[0].state,
+            WebConnectorState::NeedsAttention {
+                reason: "Session cleanup incomplete — click Disconnect to retry".to_owned(),
+                attention_kind: Some(super::WebAttentionKind::DisconnectIncomplete),
+            }
+        );
+        let preserved: serde_json::Value = serde_json::from_str(&fs::read_to_string(&attn_path)?)?;
+        assert_eq!(
+            preserved.get("kind").and_then(serde_json::Value::as_str),
+            Some("disconnect_incomplete")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn clear_provider_files_reports_attention_mirror_removal_failure()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let state_path = tmp.path().join("web-connectors.json");
+        let session_root = tmp.path().join("web-sessions");
+        let cache_root = tmp.path().join("cache");
+        let attn_path = pace_providers::web_telemetry::web_connector_attention_path(
+            &cache_root,
+            ProviderId::ClaudePro,
+        );
+        // A directory at the attention file path makes remove_file fail on all platforms.
+        fs::create_dir_all(&attn_path)?;
+        let mgr =
+            WebConnectorManager::for_paths(state_path, session_root.clone(), Some(cache_root));
+        let report =
+            mgr.clear_provider_files(ProviderId::ClaudePro, &session_root.join("claude"), false);
+        assert!(
+            report.telemetry_error.is_some(),
+            "attention mirror removal failure must surface in ClearFilesReport"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn clear_provider_files_keeps_attention_mirror_when_prior_cleanup_failed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let state_path = tmp.path().join("web-connectors.json");
+        let session_root = tmp.path().join("web-sessions");
+        let cache_root = tmp.path().join("cache");
+        let attn_path = pace_providers::web_telemetry::web_connector_attention_path(
+            &cache_root,
+            ProviderId::ClaudePro,
+        );
+        super::write_web_connector_attention_atomic(
+            &cache_root,
+            ProviderId::ClaudePro,
+            Some(&super::WebConnectorAttention {
+                kind: super::WebAttentionKind::DisconnectIncomplete,
+                reason: "Session cleanup incomplete — click Disconnect to retry".to_owned(),
+                updated_at_unix_secs: 1_765_000_500,
+            }),
+        )?;
+        let mgr =
+            WebConnectorManager::for_paths(state_path, session_root.clone(), Some(cache_root));
+        let report =
+            mgr.clear_provider_files(ProviderId::ClaudePro, &session_root.join("claude"), true);
+        assert!(report.telemetry_error.is_none());
+        assert_eq!(report.storage_errors, Vec::<String>::new());
+        assert!(
+            attn_path.exists(),
+            "attention mirror must stay until all prior cleanup steps succeed"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn startup_reconcile_recovers_connected_state_from_newer_webview_capture()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::{DiskProviderState, WebConnectorsDiskState, write_web_telemetry_atomic};
+        use std::collections::BTreeMap;
+
+        let tmp = TempDir::new()?;
+        let state_path = tmp.path().join("web-connectors.json");
+        let session_root = tmp.path().join("web-sessions");
+        let cache_root = tmp.path().join("cache");
+        let orig_ts = 1_765_000_500_u64;
+        let recovered_ts = orig_ts + 300;
+        let attn_path = pace_providers::web_telemetry::web_connector_attention_path(
+            &cache_root,
+            ProviderId::ClaudePro,
+        );
+        let mut providers = BTreeMap::new();
+        providers.insert(
+            ProviderId::ClaudePro.cli_slug().to_owned(),
+            DiskProviderState {
+                connected: true,
+                last_sync_unix: Some(1_765_000_100),
+                last_note: None,
+                needs_attention: Some("Session expired — click Reconnect".to_owned()),
+                needs_attention_kind: Some(super::WebAttentionKind::SessionExpired),
+                needs_attention_at_unix: Some(orig_ts),
+                session_generation: 1,
+            },
+        );
+        fs::write(
+            &state_path,
+            serde_json::to_string(&WebConnectorsDiskState {
+                schema_version: 1,
+                providers,
+            })?,
+        )?;
+        write_web_telemetry_atomic(
+            &cache_root,
+            &pace_providers::web_telemetry::WebTelemetryFile {
+                schema_version: pace_providers::web_telemetry::WEB_TELEMETRY_SCHEMA_VERSION,
+                provider: ProviderId::ClaudePro,
+                source: pace_providers::web_telemetry::WebTelemetrySource::Webview,
+                plan_label: "Claude Pro".to_owned(),
+                account_label: None,
+                captured_at_unix_secs: recovered_ts,
+                windows: vec![pace_providers::web_telemetry::WebTelemetryWindow {
+                    kind: pace_core::WindowKind::Rolling5h,
+                    pool_label: None,
+                    used_ratio: 0.25,
+                    elapsed_ratio: None,
+                    window_secs: Some(pace_core::WindowDuration::ROLLING_5H.as_secs()),
+                    resets_at_unix: Some(orig_ts + 10_000),
+                    resets_at_iso: None,
+                    cost_usd: None,
+                    budget_usd: None,
+                }],
+                error_note: None,
+                unsupported_note: None,
+            },
+        )?;
+
+        let mgr =
+            WebConnectorManager::for_paths(state_path.clone(), session_root, Some(cache_root));
+        assert!(!attn_path.exists());
+        assert_eq!(
+            mgr.status_list()[0].state,
+            WebConnectorState::Connected {
+                last_sync_unix: Some(recovered_ts),
+                note: None,
+            }
+        );
+        assert!(
+            mgr.connected_providers_for_poll()
+                .contains(&ProviderId::ClaudePro)
+        );
+        let persisted: serde_json::Value = serde_json::from_str(&fs::read_to_string(&state_path)?)?;
+        let claude = persisted
+            .get("providers")
+            .and_then(|p| p.get("claude-pro"))
+            .ok_or("missing persisted claude-pro entry")?;
+        assert!(claude.get("needs_attention").is_none() || claude["needs_attention"].is_null());
+        assert_eq!(
+            claude
+                .get("last_sync_unix")
+                .and_then(serde_json::Value::as_u64),
+            Some(recovered_ts)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn startup_reconcile_hydrates_orphaned_disconnect_incomplete_mirror()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let state_path = tmp.path().join("web-connectors.json");
+        let session_root = tmp.path().join("web-sessions");
+        let cache_root = tmp.path().join("cache");
+        let claude_attn = pace_providers::web_telemetry::web_connector_attention_path(
+            &cache_root,
+            ProviderId::ClaudePro,
+        );
+        let codex_attn = pace_providers::web_telemetry::web_connector_attention_path(
+            &cache_root,
+            ProviderId::ChatGptPlus,
+        );
+        super::write_web_connector_attention_atomic(
+            &cache_root,
+            ProviderId::ClaudePro,
+            Some(&super::WebConnectorAttention {
+                kind: super::WebAttentionKind::DisconnectIncomplete,
+                reason: "Session cleanup incomplete — click Disconnect to retry".to_owned(),
+                updated_at_unix_secs: 1_765_000_500,
+            }),
+        )?;
+        super::write_web_connector_attention_atomic(
+            &cache_root,
+            ProviderId::ChatGptPlus,
+            Some(&super::WebConnectorAttention {
+                kind: super::WebAttentionKind::SessionExpired,
+                reason: "Session expired".to_owned(),
+                updated_at_unix_secs: 1_765_000_500,
+            }),
+        )?;
+
+        let mgr =
+            WebConnectorManager::for_paths(state_path.clone(), session_root, Some(cache_root));
+        assert!(claude_attn.exists());
+        assert!(!codex_attn.exists());
+        let persisted: serde_json::Value = serde_json::from_str(&fs::read_to_string(&state_path)?)?;
+        assert_eq!(
+            persisted
+                .pointer("/providers/claude-pro/needs_attention_kind")
+                .and_then(serde_json::Value::as_str),
+            Some("disconnect_incomplete")
+        );
+        assert_eq!(
+            mgr.status_list()[0].state,
+            WebConnectorState::NeedsAttention {
+                reason: "Session cleanup incomplete — click Disconnect to retry".to_owned(),
+                attention_kind: Some(super::WebAttentionKind::DisconnectIncomplete),
+            }
+        );
+        assert!(matches!(
+            mgr.claim_attempt_slot(
+                ProviderId::ClaudePro,
+                true,
+                false,
+                "web-connect-claude-pro-1",
+                "0123456789abcdef0123456789abcdef",
+            ),
+            ClaimOutcome::Rejected(_)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn startup_reconcile_disconnect_incomplete_mirror_beats_stale_session_expired_primary()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::{DiskProviderState, WebConnectorsDiskState};
+        use std::collections::BTreeMap;
+
+        let tmp = TempDir::new()?;
+        let state_path = tmp.path().join("web-connectors.json");
+        let session_root = tmp.path().join("web-sessions");
+        let cache_root = tmp.path().join("cache");
+        let claude_attn = pace_providers::web_telemetry::web_connector_attention_path(
+            &cache_root,
+            ProviderId::ClaudePro,
+        );
+        let mut providers = BTreeMap::new();
+        providers.insert(
+            ProviderId::ClaudePro.cli_slug().to_owned(),
+            DiskProviderState {
+                connected: true,
+                last_sync_unix: Some(1_765_000_100),
+                last_note: None,
+                needs_attention: Some("Session expired — click Reconnect".to_owned()),
+                needs_attention_kind: Some(super::WebAttentionKind::SessionExpired),
+                needs_attention_at_unix: Some(1_765_000_400),
+                session_generation: 1,
+            },
+        );
+        fs::write(
+            &state_path,
+            serde_json::to_string(&WebConnectorsDiskState {
+                schema_version: 1,
+                providers,
+            })?,
+        )?;
+        super::write_web_connector_attention_atomic(
+            &cache_root,
+            ProviderId::ClaudePro,
+            Some(&super::WebConnectorAttention {
+                kind: super::WebAttentionKind::DisconnectIncomplete,
+                reason: "Session cleanup incomplete — click Disconnect to retry".to_owned(),
+                updated_at_unix_secs: 1_765_000_500,
+            }),
+        )?;
+
+        let mgr =
+            WebConnectorManager::for_paths(state_path.clone(), session_root, Some(cache_root));
+        let preserved: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&claude_attn)?)?;
+        assert_eq!(
+            preserved.get("kind").and_then(serde_json::Value::as_str),
+            Some("disconnect_incomplete")
+        );
+        let persisted: serde_json::Value = serde_json::from_str(&fs::read_to_string(&state_path)?)?;
+        assert_eq!(
+            persisted
+                .pointer("/providers/claude-pro/needs_attention_kind")
+                .and_then(serde_json::Value::as_str),
+            Some("disconnect_incomplete")
+        );
+        assert_eq!(
+            mgr.status_list()[0].state,
+            WebConnectorState::NeedsAttention {
+                reason: "Session cleanup incomplete — click Disconnect to retry".to_owned(),
+                attention_kind: Some(super::WebAttentionKind::DisconnectIncomplete),
+            }
+        );
+        assert!(matches!(
+            mgr.claim_attempt_slot(
+                ProviderId::ClaudePro,
+                true,
+                false,
+                "web-connect-claude-pro-1",
+                "0123456789abcdef0123456789abcdef",
+            ),
+            ClaimOutcome::Rejected(_)
+        ));
         Ok(())
     }
 
@@ -3111,5 +3917,30 @@ mod tests {
         assert!(macos_version_supports_isolated_profiles(14));
         assert!(macos_version_supports_isolated_profiles(15));
         assert!(!macos_version_supports_isolated_profiles(13));
+    }
+
+    #[test]
+    fn background_web_sync_cycle_fits_within_stale_observation_threshold() {
+        use std::time::Duration;
+
+        let stagger_count =
+            u32::try_from(WEB_CONNECTOR_PROVIDERS.len().saturating_sub(1)).unwrap_or(u32::MAX);
+        let max_stagger = super::BACKGROUND_PROVIDER_SPACING.saturating_mul(stagger_count);
+        assert!(max_stagger < super::BACKGROUND_SYNC_INTERVAL);
+        assert_eq!(
+            super::web_connector_cycle_remaining(max_stagger),
+            super::BACKGROUND_SYNC_INTERVAL.saturating_sub(max_stagger)
+        );
+        assert_eq!(
+            super::web_connector_cycle_remaining(
+                super::BACKGROUND_SYNC_INTERVAL.saturating_add(Duration::from_secs(10))
+            ),
+            Duration::ZERO
+        );
+        let worst_case_healthy_age = super::BACKGROUND_SYNC_INTERVAL
+            .saturating_add(max_stagger)
+            .saturating_add(super::BACKGROUND_WATCHDOG_TIMEOUT)
+            .saturating_add(crate::POLL_INTERVAL);
+        assert!(worst_case_healthy_age.as_secs() < pace_core::STALE_OBSERVATION_SECS);
     }
 }

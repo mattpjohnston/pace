@@ -354,6 +354,7 @@ pub fn extract_observed_warning_for_bottleneck(
         window: window.clone(),
         top_attribution: top_attribution.clone(),
         degraded_providers,
+        last_attempt: provider.last_attempt.clone(),
     })
 }
 
@@ -403,5 +404,109 @@ pub fn build_dashboard(
         total_providers,
         bottleneck,
         providers,
+    }
+}
+
+/// Age threshold in seconds after which an active observation is treated as stale.
+pub const STALE_OBSERVATION_SECS: u64 = 600;
+
+/// Returns the reference UNIX timestamp used to evaluate observation freshness.
+#[must_use]
+pub fn snapshot_ref_now(snapshot: &DashboardSnapshot) -> u64 {
+    snapshot
+        .evaluated_at_unix_secs
+        .unwrap_or(snapshot.captured_at_unix_secs)
+}
+
+/// Returns a short machine-readable freshness or failure slug for `p`, if attention is needed.
+#[must_use]
+pub fn provider_freshness_tag(
+    p: &ProviderSnapshot,
+    captured_at: u64,
+    ref_now: u64,
+) -> Option<&'static str> {
+    if let Some(att) = p.last_attempt.as_ref().filter(|a| a.is_failure()) {
+        return Some(att.kind.slug());
+    }
+    if let ProviderState::Active { windows, .. } = &p.state {
+        if p.source_health == crate::domain::SourceHealth::SnapshotCache {
+            return Some("stale");
+        }
+        let oldest = windows
+            .iter()
+            .filter_map(|w| w.observed_at_unix_secs)
+            .min()
+            .unwrap_or(captured_at);
+        if ref_now.saturating_sub(oldest) >= STALE_OBSERVATION_SECS {
+            return Some("stale");
+        }
+    }
+    None
+}
+
+/// Aggregate freshness summary shared by CLI Layer 0, TUI, and desktop tray surfaces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnapshotFreshnessSummary {
+    /// Freshness/failure slug for `snapshot.bottleneck`, if stale or failing.
+    pub bottleneck_tag: Option<&'static str>,
+    /// Non-degraded providers that are stale or have a failed `last_attempt`.
+    pub attention_count: u8,
+    /// `attention_count` excluding the bottleneck provider when it is already counted.
+    pub other_attention_count: u8,
+    /// `true` when at least one attention provider has a failure kind other than `Stale`.
+    pub has_non_stale_failure: bool,
+}
+
+/// Computes aggregate stale/failure metadata for `snapshot` without double-counting `Degraded` providers.
+#[must_use]
+pub fn summarize_snapshot_freshness(snapshot: &DashboardSnapshot) -> SnapshotFreshnessSummary {
+    let ref_now = snapshot_ref_now(snapshot);
+    let mut attention_count = 0_u8;
+    let mut has_non_stale_failure = false;
+    let mut bottleneck_tag = None;
+
+    for p in &snapshot.providers {
+        if matches!(p.state, ProviderState::Degraded { .. }) {
+            continue;
+        }
+        let tag = provider_freshness_tag(p, snapshot.captured_at_unix_secs, ref_now);
+        if tag.is_some() {
+            attention_count = attention_count.saturating_add(1);
+            if p.last_attempt.as_ref().is_some_and(|a| {
+                a.is_failure() && a.kind != crate::domain::RefreshAttemptKind::Stale
+            }) {
+                has_non_stale_failure = true;
+            }
+        }
+        if snapshot
+            .bottleneck
+            .as_ref()
+            .is_some_and(|b| b.provider_id == p.id)
+        {
+            bottleneck_tag = tag;
+        }
+    }
+    if bottleneck_tag.is_none()
+        && let Some(b) = &snapshot.bottleneck
+    {
+        let b_obs = b
+            .observed_at_unix_secs
+            .unwrap_or(snapshot.captured_at_unix_secs);
+        if b.source_health == Some(crate::domain::SourceHealth::SnapshotCache)
+            || ref_now.saturating_sub(b_obs) >= STALE_OBSERVATION_SECS
+        {
+            bottleneck_tag = Some("stale");
+        }
+    }
+    let other_attention_count = if bottleneck_tag.is_some() {
+        attention_count.saturating_sub(1)
+    } else {
+        attention_count
+    };
+    SnapshotFreshnessSummary {
+        bottleneck_tag,
+        attention_count,
+        other_attention_count,
+        has_non_stale_failure,
     }
 }

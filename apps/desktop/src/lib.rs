@@ -785,38 +785,81 @@ const fn pace_marker(pace: &PaceStatus) -> &'static str {
     }
 }
 
-fn format_provider_tooltip_lines(p: &pace_core::ProviderSnapshot) -> Vec<String> {
+fn format_provider_tooltip_lines(
+    p: &pace_core::ProviderSnapshot,
+    captured_at: u64,
+    ref_now: u64,
+) -> Vec<String> {
     match &p.state {
-        ProviderState::Active { windows, .. } => windows
-            .iter()
-            .map(|w| {
-                let pool = w
-                    .pool_label
-                    .as_ref()
-                    .map_or_else(String::new, |lbl| format!("·{lbl}"));
-                let reset_part = w.resets_in_secs.map_or_else(String::new, |secs| {
-                    format!(" ({})", format_compact_secs(secs))
-                });
-                format!(
-                    "{} {}{}: {}%{reset_part}",
-                    p.short_code,
-                    w.kind.duration_label(Some(w.window_secs.as_secs())),
-                    pool,
-                    w.used.percent_rounded(),
-                )
-            })
-            .collect(),
-        ProviderState::Degraded { reason } => {
-            vec![format!("! {} degraded: {reason}", p.short_code)]
+        ProviderState::Active { windows, .. } => {
+            let stale_suffix = pace_core::provider_freshness_tag(p, captured_at, ref_now)
+                .map_or_else(String::new, |tag| format!(" [{tag}]"));
+            windows
+                .iter()
+                .map(|w| {
+                    let pool = w
+                        .pool_label
+                        .as_ref()
+                        .map_or_else(String::new, |lbl| format!("·{lbl}"));
+                    let reset_part = w.resets_in_secs.map_or_else(String::new, |secs| {
+                        format!(" ({})", format_compact_secs(secs))
+                    });
+                    format!(
+                        "{} {}{}: {}%{reset_part}{stale_suffix}",
+                        p.short_code,
+                        w.kind.duration_label(Some(w.window_secs.as_secs())),
+                        pool,
+                        w.used.percent_rounded(),
+                    )
+                })
+                .collect()
         }
-        ProviderState::Unconfigured { .. } => Vec::new(),
+        ProviderState::Degraded { reason } => {
+            let text = p
+                .last_attempt
+                .as_ref()
+                .filter(|a| a.kind == pace_core::RefreshAttemptKind::DisconnectIncomplete)
+                .map_or_else(
+                    || format!("! {} degraded: {reason}", p.short_code),
+                    |att| {
+                        let detail = att
+                            .detail
+                            .as_ref()
+                            .map_or_else(String::new, |d| format!(": {d}"));
+                        format!("! {}: {}{detail}", p.short_code, att.kind.slug())
+                    },
+                );
+            vec![text]
+        }
+        ProviderState::Unconfigured { .. } => p
+            .last_attempt
+            .as_ref()
+            .filter(|a| a.is_failure())
+            .map_or_else(Vec::new, |att| {
+                let detail = att
+                    .detail
+                    .as_ref()
+                    .map_or_else(String::new, |d| format!(": {d}"));
+                vec![format!("! {}: {}{detail}", p.short_code, att.kind.slug())]
+            }),
     }
 }
 
-fn format_bottleneck_title(b: &pace_core::BottleneckSummary, degraded_count: u8) -> String {
+fn format_bottleneck_title(
+    b: &pace_core::BottleneckSummary,
+    degraded_count: u8,
+    bottleneck_stale: bool,
+    other_attention: u8,
+) -> String {
     let marker = pace_marker(&b.pace);
+    let stale = if bottleneck_stale { " ~" } else { "" };
     let degraded = if degraded_count > 0 {
         format!(" !{degraded_count}")
+    } else {
+        String::new()
+    };
+    let other = if other_attention > 0 {
+        format!(" ~{other_attention}")
     } else {
         String::new()
     };
@@ -824,27 +867,48 @@ fn format_bottleneck_title(b: &pace_core::BottleneckSummary, degraded_count: u8)
         format!(" · {}", format_compact_secs(secs))
     });
     format!(
-        "{} {}%{reset_suffix}{marker}{degraded}",
+        "{} {}%{reset_suffix}{marker}{stale}{degraded}{other}",
         b.provider_short, b.used_percent,
     )
 }
 
 fn format_tray_text(snapshot: &DashboardSnapshot) -> (String, String) {
+    let ref_now = pace_core::snapshot_ref_now(snapshot);
+    let fresh = pace_core::summarize_snapshot_freshness(snapshot);
     let title = snapshot.bottleneck.as_ref().map_or_else(
         || {
             if snapshot.degraded_count > 0 {
-                format!("! {} deg", snapshot.degraded_count)
+                let extra = if fresh.attention_count > 0 {
+                    format!(" ~{}", fresh.attention_count)
+                } else {
+                    String::new()
+                };
+                format!("! {} deg{extra}", snapshot.degraded_count)
+            } else if fresh.attention_count > 0 {
+                let label = if fresh.has_non_stale_failure {
+                    "attn"
+                } else {
+                    "stale"
+                };
+                format!("! {} {label}", fresh.attention_count)
             } else {
                 "pace".to_owned()
             }
         },
-        |b| format_bottleneck_title(b, snapshot.degraded_count),
+        |b| {
+            format_bottleneck_title(
+                b,
+                snapshot.degraded_count,
+                fresh.bottleneck_tag.is_some(),
+                fresh.other_attention_count,
+            )
+        },
     );
 
     let lines: Vec<String> = snapshot
         .providers
         .iter()
-        .flat_map(format_provider_tooltip_lines)
+        .flat_map(|p| format_provider_tooltip_lines(p, snapshot.captured_at_unix_secs, ref_now))
         .collect();
     let tooltip = if lines.is_empty() {
         "pace — no active AI providers configured".to_owned()
@@ -868,6 +932,10 @@ fn format_tray_text_for_focus(
             format!("{} — unconfigured", pinned_id.display_name()),
         );
     };
+    let ref_now = pace_core::snapshot_ref_now(snapshot);
+    let pinned_stale =
+        pace_core::provider_freshness_tag(provider, snapshot.captured_at_unix_secs, ref_now)
+            .is_some();
     match &provider.state {
         ProviderState::Active { .. } => {
             let title = pace_core::select_bottleneck_at(
@@ -875,10 +943,17 @@ fn format_tray_text_for_focus(
                 std::slice::from_ref(provider),
             )
             .map_or_else(
-                || provider.short_code.to_string(),
-                |b| format_bottleneck_title(&b, 0),
+                || {
+                    if pinned_stale {
+                        format!("{} ~", provider.short_code)
+                    } else {
+                        provider.short_code.to_string()
+                    }
+                },
+                |b| format_bottleneck_title(&b, 0, pinned_stale, 0),
             );
-            let lines = format_provider_tooltip_lines(provider);
+            let lines =
+                format_provider_tooltip_lines(provider, snapshot.captured_at_unix_secs, ref_now);
             let tooltip = if lines.is_empty() {
                 format!("{} — idle", provider.display_name)
             } else {
@@ -886,25 +961,72 @@ fn format_tray_text_for_focus(
             };
             (title, tooltip)
         }
-        ProviderState::Degraded { reason } => (
-            format!("{} !", provider.short_code),
-            format!("! {} degraded: {reason}", provider.short_code),
-        ),
-        ProviderState::Unconfigured { hint } => (
-            provider.short_code.to_string(),
-            format!("{} — {hint}", provider.display_name),
-        ),
+        ProviderState::Degraded { reason } => provider
+            .last_attempt
+            .as_ref()
+            .filter(|a| a.kind == pace_core::RefreshAttemptKind::DisconnectIncomplete)
+            .map_or_else(
+                || {
+                    (
+                        format!("{} !", provider.short_code),
+                        format!("! {} degraded: {reason}", provider.short_code),
+                    )
+                },
+                |att| {
+                    let detail = att
+                        .detail
+                        .as_ref()
+                        .map_or_else(String::new, |d| format!(": {d}"));
+                    (
+                        format!("{} !", provider.short_code),
+                        format!("! {}: {}{detail}", provider.short_code, att.kind.slug()),
+                    )
+                },
+            ),
+        ProviderState::Unconfigured { hint } => provider
+            .last_attempt
+            .as_ref()
+            .filter(|a| a.is_failure())
+            .map_or_else(
+                || {
+                    (
+                        provider.short_code.to_string(),
+                        format!("{} — {hint}", provider.display_name),
+                    )
+                },
+                |att| {
+                    let detail = att
+                        .detail
+                        .as_ref()
+                        .map_or_else(String::new, |d| format!(": {d}"));
+                    (
+                        format!("{} ~", provider.short_code),
+                        format!("! {}: {}{detail}", provider.short_code, att.kind.slug()),
+                    )
+                },
+            ),
     }
 }
 
-fn format_percent_title(b: &pace_core::BottleneckSummary, degraded_count: u8) -> String {
+fn format_percent_title(
+    b: &pace_core::BottleneckSummary,
+    degraded_count: u8,
+    bottleneck_stale: bool,
+    other_attention: u8,
+) -> String {
     let marker = pace_marker(&b.pace);
+    let stale = if bottleneck_stale { " ~" } else { "" };
     let degraded = if degraded_count > 0 {
         format!(" !{degraded_count}")
     } else {
         String::new()
     };
-    format!("{}%{marker}{degraded}", b.used_percent)
+    let other = if other_attention > 0 {
+        format!(" ~{other_attention}")
+    } else {
+        String::new()
+    };
+    format!("{}%{marker}{stale}{degraded}{other}", b.used_percent)
 }
 
 fn format_tray_title(
@@ -915,25 +1037,61 @@ fn format_tray_title(
     match display {
         ui_prefs::MenuBarDisplay::IconOnly => String::new(),
         ui_prefs::MenuBarDisplay::Percent => {
+            let ref_now = pace_core::snapshot_ref_now(snapshot);
             if let Some(pinned_id) = focus.pinned_provider() {
                 return snapshot
                     .providers
                     .iter()
                     .find(|p| p.id == pinned_id)
-                    .map_or_else(String::new, |p| match &p.state {
-                        ProviderState::Active { .. } => pace_core::select_bottleneck_at(
+                    .map_or_else(String::new, |p| {
+                        let pinned_stale = pace_core::provider_freshness_tag(
+                            p,
                             snapshot.captured_at_unix_secs,
-                            std::slice::from_ref(p),
+                            ref_now,
                         )
-                        .map_or_else(String::new, |b| format_percent_title(&b, 0)),
-                        ProviderState::Degraded { .. } => "!1".to_owned(),
-                        ProviderState::Unconfigured { .. } => String::new(),
+                        .is_some();
+                        match &p.state {
+                            ProviderState::Active { .. } => pace_core::select_bottleneck_at(
+                                snapshot.captured_at_unix_secs,
+                                std::slice::from_ref(p),
+                            )
+                            .map_or_else(
+                                || {
+                                    if pinned_stale {
+                                        "~1".to_owned()
+                                    } else {
+                                        String::new()
+                                    }
+                                },
+                                |b| format_percent_title(&b, 0, pinned_stale, 0),
+                            ),
+                            ProviderState::Degraded { .. } => "!1".to_owned(),
+                            ProviderState::Unconfigured { .. } => {
+                                if pinned_stale {
+                                    "~1".to_owned()
+                                } else {
+                                    String::new()
+                                }
+                            }
+                        }
                     });
             }
-            match (snapshot.bottleneck.as_ref(), snapshot.degraded_count) {
-                (Some(b), count) => format_percent_title(b, count),
-                (None, 0) => String::new(),
-                (None, count) => format!("!{count}"),
+            let fresh = pace_core::summarize_snapshot_freshness(snapshot);
+            match (
+                snapshot.bottleneck.as_ref(),
+                snapshot.degraded_count,
+                fresh.attention_count,
+            ) {
+                (Some(b), count, _) => format_percent_title(
+                    b,
+                    count,
+                    fresh.bottleneck_tag.is_some(),
+                    fresh.other_attention_count,
+                ),
+                (None, 0, 0) => String::new(),
+                (None, 0, attn) => format!("~{attn}"),
+                (None, count, 0) => format!("!{count}"),
+                (None, count, attn) => format!("!{count} ~{attn}"),
             }
         }
         ui_prefs::MenuBarDisplay::Full => format_tray_text_for_focus(snapshot, focus).0,
@@ -4047,6 +4205,7 @@ mod tests {
                         sparkline: vec![20],
                         top_attribution: None,
                     },
+                    last_attempt: None,
                 },
                 ProviderSnapshot {
                     id: ProviderId::GrokUltra,
@@ -4060,6 +4219,7 @@ mod tests {
                         reason: NonEmptyLabel::new("timeout")
                             .unwrap_or_else(|_| NonEmptyLabel::fallback()),
                     },
+                    last_attempt: None,
                 },
             ],
         );
@@ -4069,20 +4229,13 @@ mod tests {
         assert_eq!(tooltip, "Claude 5h: 20% (2h30m)\n! Grok degraded: timeout");
     }
 
-    #[test]
-    fn tray_text_formats_known_resets_and_burning_hot_marker() {
-        let now = 1_765_000_000;
-        let win = make_quota_window(
-            WindowKind::Rolling5h,
-            None,
-            Ratio::new(0.72).unwrap_or(Ratio::ZERO),
-            Some(Ratio::new(0.40).unwrap_or(Ratio::ZERO)),
-            WindowDuration::ROLLING_5H,
-            Some(now + 10_800),
-            None,
-            None,
-        );
-        let claude = ProviderSnapshot {
+    fn test_claude_5h_provider(
+        now: u64,
+        used: f64,
+        elapsed: f64,
+        reset_offset: u64,
+    ) -> ProviderSnapshot {
+        ProviderSnapshot {
             id: ProviderId::ClaudePro,
             display_name: NonEmptyLabel::fallback(),
             short_code: NonEmptyLabel::new("Claude").unwrap_or_else(|_| NonEmptyLabel::fallback()),
@@ -4091,12 +4244,27 @@ mod tests {
             detected_path: None,
             state: ProviderState::Active {
                 plan_label: NonEmptyLabel::fallback(),
-                windows: vec![win],
-                sparkline: vec![72],
+                windows: vec![make_quota_window(
+                    WindowKind::Rolling5h,
+                    None,
+                    Ratio::new(used).unwrap_or(Ratio::ZERO),
+                    Some(Ratio::new(elapsed).unwrap_or(Ratio::ZERO)),
+                    WindowDuration::ROLLING_5H,
+                    Some(now + reset_offset),
+                    None,
+                    None,
+                )],
+                sparkline: vec![],
                 top_attribution: None,
             },
-        };
-        let snapshot = build_dashboard(now, vec![claude]);
+            last_attempt: None,
+        }
+    }
+
+    #[test]
+    fn tray_text_formats_known_resets_and_burning_hot_marker() {
+        let now = 1_765_000_000;
+        let snapshot = build_dashboard(now, vec![test_claude_5h_provider(now, 0.72, 0.40, 10_800)]);
         let (title, tooltip) = format_tray_text(&snapshot);
         assert_eq!(title, "Claude 72% · 3h00m !");
         assert_eq!(tooltip, "Claude 5h: 72% (3h00m)");
@@ -4141,37 +4309,69 @@ mod tests {
             "!2"
         );
 
-        // Healthy on-pace percent title stays clean without warning markers.
-        let healthy = build_dashboard(
-            now,
-            vec![ProviderSnapshot {
-                id: ProviderId::ClaudePro,
-                display_name: NonEmptyLabel::fallback(),
-                short_code: NonEmptyLabel::new("Claude")
-                    .unwrap_or_else(|_| NonEmptyLabel::fallback()),
-                account_label: None,
-                source_health: SourceHealth::LiveLocal,
-                detected_path: None,
-                state: ProviderState::Active {
-                    plan_label: NonEmptyLabel::fallback(),
-                    windows: vec![make_quota_window(
-                        WindowKind::Rolling5h,
-                        None,
-                        Ratio::new(0.25).unwrap_or(Ratio::ZERO),
-                        Some(Ratio::new(0.50).unwrap_or(Ratio::ZERO)),
-                        WindowDuration::ROLLING_5H,
-                        Some(now + 9_000),
-                        None,
-                        None,
-                    )],
-                    sparkline: vec![25],
-                    top_attribution: None,
-                },
-            }],
-        );
+        let healthy = build_dashboard(now, vec![test_claude_5h_provider(now, 0.25, 0.50, 9_000)]);
         assert_eq!(
             format_tray_title(&healthy, MenuBarDisplay::Percent, TrayFocus::Auto),
             "25%"
+        );
+    }
+
+    #[test]
+    fn tray_surfaces_stale_needs_attention_and_auth_expired_in_auto_and_pinned() {
+        let now = 1_765_000_000;
+        let mut stale_claude = test_claude_5h_provider(now, 0.20, 0.50, 9_000);
+        stale_claude.source_health = SourceHealth::WebSession;
+        stale_claude.last_attempt = Some(pace_core::RefreshAttempt {
+            kind: pace_core::RefreshAttemptKind::NeedsAttention,
+            attempted_at_unix_secs: now - 60,
+            detail: NonEmptyLabel::new("Session expired").ok(),
+            retry_after_unix_secs: None,
+        });
+        let snap = build_dashboard(now, vec![stale_claude]);
+        let (title, tooltip) = format_tray_text(&snap);
+        assert!(title.contains('~'), "{title}");
+        assert!(tooltip.contains("[needs-attention]"), "{tooltip}");
+        assert!(
+            format_tray_title(&snap, MenuBarDisplay::Percent, TrayFocus::ClaudePro).contains('~')
+        );
+
+        let auth_failed = build_dashboard(
+            now,
+            vec![ProviderSnapshot {
+                id: ProviderId::ClaudePro,
+                display_name: NonEmptyLabel::new("Claude Pro")
+                    .unwrap_or_else(|_| NonEmptyLabel::fallback()),
+                short_code: NonEmptyLabel::new("Claude")
+                    .unwrap_or_else(|_| NonEmptyLabel::fallback()),
+                account_label: None,
+                source_health: SourceHealth::DetectedNoApi,
+                detected_path: Some("/h/.claude".to_owned()),
+                state: ProviderState::Unconfigured {
+                    hint: NonEmptyLabel::new("token expired")
+                        .unwrap_or_else(|_| NonEmptyLabel::fallback()),
+                },
+                last_attempt: Some(pace_core::RefreshAttempt {
+                    kind: pace_core::RefreshAttemptKind::AuthExpired,
+                    attempted_at_unix_secs: now - 60,
+                    detail: NonEmptyLabel::new("OAuth token expired").ok(),
+                    retry_after_unix_secs: None,
+                }),
+            }],
+        );
+        let (auto_title, auto_tip) = format_tray_text(&auth_failed);
+        assert_eq!(auto_title, "! 1 attn");
+        assert!(auto_tip.contains("! Claude: auth-expired"), "{auto_tip}");
+        assert_eq!(
+            format_tray_title(&auth_failed, MenuBarDisplay::Percent, TrayFocus::Auto),
+            "~1"
+        );
+        assert_eq!(
+            format_tray_title(&auth_failed, MenuBarDisplay::Full, TrayFocus::ClaudePro),
+            "Claude ~"
+        );
+        assert_eq!(
+            format_tray_title(&auth_failed, MenuBarDisplay::Percent, TrayFocus::ClaudePro),
+            "~1"
         );
     }
 
@@ -4211,6 +4411,7 @@ mod tests {
                 sparkline: vec![80, 60],
                 top_attribution: None,
             },
+            last_attempt: None,
         };
         let snapshot = build_dashboard(now, vec![claude]);
         assert_eq!(
@@ -4252,6 +4453,7 @@ mod tests {
                 sparkline: vec![0, 0, 0],
                 top_attribution: None,
             },
+            last_attempt: None,
         };
         let snapshot = build_dashboard(1_765_000_000, vec![codex]);
         let (title, tooltip) = format_tray_text(&snapshot);
@@ -4286,6 +4488,7 @@ mod tests {
                 sparkline: vec![100],
                 top_attribution: None,
             },
+            last_attempt: None,
         };
         let exhausted_snap = build_dashboard(1_765_000_000, vec![codex_exhausted]);
         assert_eq!(format_tray_text(&exhausted_snap).0, "Codex 100% x");
@@ -4313,6 +4516,7 @@ mod tests {
                 sparkline: vec![0],
                 top_attribution: None,
             },
+            last_attempt: None,
         };
         let grok_degraded = ProviderSnapshot {
             id: ProviderId::GrokUltra,
@@ -4324,6 +4528,7 @@ mod tests {
             state: ProviderState::Degraded {
                 reason: NonEmptyLabel::new("expired").unwrap_or_else(|_| unreachable!()),
             },
+            last_attempt: None,
         };
         let degraded_snap = build_dashboard(1_765_000_000, vec![codex_idle, grok_degraded]);
         assert_eq!(format_tray_text(&degraded_snap).0, "Codex 0% !1");
@@ -6037,6 +6242,7 @@ mod tests {
                     sparkline: Vec::new(),
                     top_attribution: None,
                 },
+                last_attempt: None,
             }
         };
         let make_snap = |used: f64, elapsed: Option<f64>| {
@@ -6092,6 +6298,41 @@ mod tests {
         assert!(focus_warning_for_snapshot(&empty, TrayFocus::Auto).is_none());
     }
 
+    fn test_active_provider(
+        id: ProviderId,
+        name: &str,
+        short: &str,
+        now: u64,
+        used: f64,
+        elapsed: f64,
+    ) -> ProviderSnapshot {
+        let win = make_quota_window(
+            WindowKind::Rolling5h,
+            None,
+            Ratio::new(used).unwrap_or(Ratio::ZERO),
+            Ratio::new(elapsed).ok(),
+            WindowDuration::ROLLING_5H,
+            Some(now),
+            None,
+            None,
+        );
+        ProviderSnapshot {
+            id,
+            display_name: NonEmptyLabel::new(name).unwrap_or_else(|_| NonEmptyLabel::fallback()),
+            short_code: NonEmptyLabel::new(short).unwrap_or_else(|_| NonEmptyLabel::fallback()),
+            account_label: NonEmptyLabel::new("Personal").ok(),
+            source_health: SourceHealth::LiveLocal,
+            detected_path: None,
+            state: ProviderState::Active {
+                plan_label: NonEmptyLabel::new(name).unwrap_or_else(|_| NonEmptyLabel::fallback()),
+                windows: vec![win],
+                sparkline: Vec::new(),
+                top_attribution: None,
+            },
+            last_attempt: None,
+        }
+    }
+
     #[test]
     fn pinned_tray_focus_resolves_and_retains_pinned_provider()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -6099,41 +6340,25 @@ mod tests {
         use crate::ui_prefs::TrayFocus;
 
         let now = 1_765_000_000;
-        let make_provider = |id: ProviderId, name: &str, short: &str, used: f64, elapsed: f64| {
-            let win = make_quota_window(
-                WindowKind::Rolling5h,
-                None,
-                Ratio::new(used).unwrap_or(Ratio::ZERO),
-                Ratio::new(elapsed).ok(),
-                WindowDuration::ROLLING_5H,
-                Some(now),
-                None,
-                None,
-            );
-            ProviderSnapshot {
-                id,
-                display_name: NonEmptyLabel::new(name)
-                    .unwrap_or_else(|_| NonEmptyLabel::fallback()),
-                short_code: NonEmptyLabel::new(short).unwrap_or_else(|_| NonEmptyLabel::fallback()),
-                account_label: NonEmptyLabel::new("Personal").ok(),
-                source_health: SourceHealth::LiveLocal,
-                detected_path: None,
-                state: ProviderState::Active {
-                    plan_label: NonEmptyLabel::new(name)
-                        .unwrap_or_else(|_| NonEmptyLabel::fallback()),
-                    windows: vec![win],
-                    sparkline: Vec::new(),
-                    top_attribution: None,
-                },
-            }
-        };
-
-        // Pinned TrayFocus resolves and retains the pinned provider instead of global Codex bottleneck.
         let mixed = build_dashboard(
             now,
             vec![
-                make_provider(ProviderId::ClaudePro, "Claude Pro", "Claude", 0.82, 0.45),
-                make_provider(ProviderId::ChatGptPlus, "ChatGPT Plus", "Codex", 1.0, 0.50),
+                test_active_provider(
+                    ProviderId::ClaudePro,
+                    "Claude Pro",
+                    "Claude",
+                    now,
+                    0.82,
+                    0.45,
+                ),
+                test_active_provider(
+                    ProviderId::ChatGptPlus,
+                    "ChatGPT Plus",
+                    "Codex",
+                    now,
+                    1.0,
+                    0.50,
+                ),
             ],
         );
         let (pinned_payload, pinned_warning) =
@@ -6143,8 +6368,7 @@ mod tests {
         assert_eq!(pinned_payload.used_percent, 82);
         assert_eq!(pinned_warning.provider_id, ProviderId::ClaudePro);
         let tmp = tempfile::TempDir::new()?;
-        let cache_root = tmp.path().join(".cache");
-        pace_providers::record_warning_in_cache(&cache_root, pinned_warning);
+        pace_providers::record_warning_in_cache(&tmp.path().join(".cache"), pinned_warning);
         let fs = pace_providers::RealFileSystem::with_home(tmp.path().to_string_lossy().as_ref());
         let retained_id = pinned_payload
             .observation_id
@@ -6168,12 +6392,34 @@ mod tests {
                 .provider_id,
             ProviderId::ChatGptPlus
         );
+        Ok(())
+    }
 
+    #[test]
+    fn pinned_tray_focus_returns_none_when_healthy_or_degraded() {
+        use super::focus_warning_for_snapshot;
+        use crate::ui_prefs::TrayFocus;
+
+        let now = 1_765_000_000;
         let claude_healthy = build_dashboard(
             now,
             vec![
-                make_provider(ProviderId::ClaudePro, "Claude Pro", "Claude", 0.20, 0.50),
-                make_provider(ProviderId::ChatGptPlus, "ChatGPT Plus", "Codex", 1.0, 0.50),
+                test_active_provider(
+                    ProviderId::ClaudePro,
+                    "Claude Pro",
+                    "Claude",
+                    now,
+                    0.20,
+                    0.50,
+                ),
+                test_active_provider(
+                    ProviderId::ChatGptPlus,
+                    "ChatGPT Plus",
+                    "Codex",
+                    now,
+                    1.0,
+                    0.50,
+                ),
             ],
         );
         assert!(focus_warning_for_snapshot(&claude_healthy, TrayFocus::ClaudePro).is_none());
@@ -6194,12 +6440,55 @@ mod tests {
                         reason: NonEmptyLabel::new("offline")
                             .unwrap_or_else(|_| NonEmptyLabel::fallback()),
                     },
+                    last_attempt: None,
                 },
-                make_provider(ProviderId::ChatGptPlus, "ChatGPT Plus", "Codex", 1.0, 0.50),
+                test_active_provider(
+                    ProviderId::ChatGptPlus,
+                    "ChatGPT Plus",
+                    "Codex",
+                    now,
+                    1.0,
+                    0.50,
+                ),
             ],
         );
         assert!(focus_warning_for_snapshot(&claude_degraded, TrayFocus::ClaudePro).is_none());
-        Ok(())
+
+        let disconnect_degraded = build_dashboard(
+            now,
+            vec![ProviderSnapshot {
+                id: ProviderId::ClaudePro,
+                display_name: NonEmptyLabel::new("Claude Pro")
+                    .unwrap_or_else(|_| NonEmptyLabel::fallback()),
+                short_code: NonEmptyLabel::new("Claude")
+                    .unwrap_or_else(|_| NonEmptyLabel::fallback()),
+                account_label: None,
+                source_health: SourceHealth::WebSession,
+                detected_path: None,
+                state: ProviderState::Degraded {
+                    reason: NonEmptyLabel::new("Web telemetry expired — sign in again")
+                        .unwrap_or_else(|_| NonEmptyLabel::fallback()),
+                },
+                last_attempt: Some(pace_core::RefreshAttempt {
+                    kind: pace_core::RefreshAttemptKind::DisconnectIncomplete,
+                    attempted_at_unix_secs: now - 60,
+                    detail: Some(
+                        NonEmptyLabel::new(
+                            "Session cleanup incomplete — click Disconnect to retry",
+                        )
+                        .unwrap_or_else(|_| NonEmptyLabel::fallback()),
+                    ),
+                    retry_after_unix_secs: None,
+                }),
+            }],
+        );
+        let (_, auto_tip) = format_tray_text(&disconnect_degraded);
+        let (_, pinned_tip) =
+            super::format_tray_text_for_focus(&disconnect_degraded, TrayFocus::ClaudePro);
+        assert!(auto_tip.contains("disconnect-incomplete"), "{auto_tip}");
+        assert!(!auto_tip.contains("sign in again"), "{auto_tip}");
+        assert!(pinned_tip.contains("disconnect-incomplete"), "{pinned_tip}");
+        assert!(!pinned_tip.contains("sign in again"), "{pinned_tip}");
     }
 
     #[test]

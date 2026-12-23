@@ -1,10 +1,11 @@
 use crate::cache::{
-    CacheLoad, join_path, make_degraded, make_unconfigured, parse_rfc3339_unix,
-    resolve_cache_fallback, resolve_used_and_elapsed, static_label,
+    CacheLoad, join_path, make_attempt_failure, make_degraded, make_unconfigured,
+    parse_rfc3339_unix, resolve_cache_fallback, resolve_used_and_elapsed, static_label,
 };
 use pace_core::{
     Clock, CommandError, CommandRunner, FileSystem, NonEmptyLabel, ProviderId, ProviderSnapshot,
-    ProviderState, Ratio, SourceHealth, WindowDuration, WindowKind, pacing::make_quota_window,
+    ProviderState, Ratio, RefreshAttemptKind, SourceHealth, WindowDuration, WindowKind,
+    pacing::make_quota_window,
 };
 use serde::Deserialize;
 
@@ -107,6 +108,7 @@ fn parse_grok_usage(
             sparkline: Vec::new(),
             top_attribution: None,
         },
+        last_attempt: None,
     })
 }
 
@@ -132,62 +134,81 @@ pub fn probe_with_cache(
     let detected_path = exists.then_some(grok_dir);
 
     let mut cli_hint: Option<String> = None;
-    let mut cli_err: Option<String> = None;
+    let mut cli_err: Option<(RefreshAttemptKind, String)> = None;
     match cmd.run("grok", &["usage", "--json"], GROK_TIMEOUT_MS) {
         Ok(out) if out.exit_code == 0 => {
             let now_secs = clock.now_unix_secs();
             match parse_grok_usage(&out.stdout, detected_path.clone(), now_secs) {
                 Ok(snapshot) => return snapshot,
                 Err(reason) => {
-                    tracing::warn!(provider = "grok-ultra", %reason, "live grok usage parse failed");
-                    cli_err = Some(reason);
+                    let safe_reason = crate::cache::sanitize_cli_diagnostic(&reason);
+                    tracing::warn!(provider = "grok-ultra", reason = %safe_reason, "live grok usage parse failed");
+                    cli_err = Some((RefreshAttemptKind::TransientError, safe_reason));
                 }
             }
         }
         Ok(out) => {
-            let msg = out.stderr.trim();
-            if msg.contains("Not signed in") || out.stdout.contains("Not signed in") {
+            if out.stderr.contains("Not signed in") || out.stdout.contains("Not signed in") {
                 cli_hint = Some(
                     "Grok CLI detected; run `grok login` or add grok_ultra to usage.json"
                         .to_owned(),
                 );
             } else {
-                let reason = if msg.is_empty() {
-                    format!("`grok usage --json` exited with status {}", out.exit_code)
-                } else {
-                    format!("`grok usage --json` failed: {msg}")
-                };
+                let (kind, reason) = crate::cache::classify_cli_exit_failure(
+                    "grok usage --json",
+                    out.exit_code,
+                    &out.stdout,
+                    &out.stderr,
+                );
                 tracing::warn!(provider = "grok-ultra", %reason, "live grok usage exited non-zero");
-                cli_err = Some(reason);
+                cli_err = Some((kind, reason));
             }
         }
         Err(CommandError::NotFound(_)) => {}
         Err(err) => {
-            tracing::warn!(provider = "grok-ultra", error = %err, "live grok invocation failed");
-            cli_err = Some(err.to_string());
+            let safe_err = crate::cache::sanitize_cli_diagnostic(&err.to_string());
+            tracing::warn!(provider = "grok-ultra", error = %safe_err, "live grok invocation failed");
+            cli_err = Some((RefreshAttemptKind::TransientError, safe_err));
         }
     }
 
-    if let Some(cached) = resolve_cache_fallback(
+    if let Some(mut cached) = resolve_cache_fallback(
         ProviderId::GrokUltra,
         cache,
         detected_path.as_deref(),
         clock,
     ) {
+        if let Some((kind, reason)) = &cli_err {
+            cached.last_attempt = Some(make_attempt_failure(*kind, clock.now_unix_secs(), reason));
+        } else if let Some(hint) = &cli_hint {
+            cached.last_attempt = Some(make_attempt_failure(
+                RefreshAttemptKind::AuthExpired,
+                clock.now_unix_secs(),
+                hint,
+            ));
+        }
         return cached;
     }
 
-    if let Some(reason) = cli_err {
-        return make_degraded(ProviderId::GrokUltra, detected_path, &reason);
+    if let Some((kind, reason)) = cli_err {
+        return make_degraded(ProviderId::GrokUltra, detected_path, &reason).with_last_attempt(
+            Some(make_attempt_failure(kind, clock.now_unix_secs(), &reason)),
+        );
     }
 
     if let Some(hint) = cli_hint {
+        let now_secs = clock.now_unix_secs();
         return make_unconfigured(
             ProviderId::GrokUltra,
             SourceHealth::DetectedNoApi,
             detected_path,
             &hint,
-        );
+        )
+        .with_last_attempt(Some(make_attempt_failure(
+            RefreshAttemptKind::AuthExpired,
+            now_secs,
+            &hint,
+        )));
     }
 
     if detected_path.is_some() {
@@ -257,6 +278,194 @@ mod tests {
             1_797_298_537,
         );
         assert!(err.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn grok_failure_with_usage_cache_preserves_transient_error()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::RealFileSystem;
+        use crate::cache::{CacheLoad, UsageCacheFile};
+        use pace_core::{
+            CommandError, CommandOutput, CommandRunner, RefreshAttemptKind, VirtualClock,
+        };
+        use tempfile::TempDir;
+
+        struct FailingCmd;
+        impl CommandRunner for FailingCmd {
+            fn run(
+                &self,
+                _program: &str,
+                _args: &[&str],
+                _timeout_ms: u64,
+            ) -> Result<CommandOutput, CommandError> {
+                Err(CommandError::TimedOut {
+                    program: "grok".to_owned(),
+                    timeout_ms: 15_000,
+                })
+            }
+        }
+
+        let now = 1_797_298_537;
+        let tmp = TempDir::new()?;
+        let cache_json = format!(
+            r#"{{"providers":{{"grok-ultra":{{"plan_label":"Grok Ultra","observed_at_unix":{now},"windows":[{{"kind":"weekly_7d","used_ratio":0.25,"resets_at_unix":{}}}]}}}}}}"#,
+            now + 200_000
+        );
+        let parsed: UsageCacheFile = serde_json::from_str(&cache_json)?;
+        let snap = super::probe_with_cache(
+            &RealFileSystem::with_home(tmp.path().to_string_lossy().into_owned()),
+            &FailingCmd,
+            &VirtualClock::new(now),
+            &CacheLoad::Loaded(parsed),
+        );
+        assert!(matches!(snap.state, ProviderState::Active { .. }));
+        assert_eq!(
+            snap.last_attempt.as_ref().map(|a| a.kind),
+            Some(RefreshAttemptKind::TransientError)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn grok_redacts_secrets_in_degraded_and_transient_error()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::RealFileSystem;
+        use crate::cache::CacheLoad;
+        use pace_core::{
+            CommandError, CommandOutput, CommandRunner, RefreshAttemptKind, VirtualClock,
+        };
+        use tempfile::TempDir;
+
+        struct SecretErrCmd;
+        impl CommandRunner for SecretErrCmd {
+            fn run(
+                &self,
+                _program: &str,
+                _args: &[&str],
+                _timeout_ms: u64,
+            ) -> Result<CommandOutput, CommandError> {
+                Ok(CommandOutput {
+                    exit_code: 1,
+                    stdout: String::new(),
+                    stderr: "xai-TestSecretKey1234567890 x-xai-api-key: xai-HeaderSecret1234567890 ya29.a0AfB_test_oauth_token_1234".to_owned(),
+                })
+            }
+        }
+
+        let now = 1_797_298_537;
+        let tmp = TempDir::new()?;
+        let snap = super::probe_with_cache(
+            &RealFileSystem::with_home(tmp.path().to_string_lossy().into_owned()),
+            &SecretErrCmd,
+            &VirtualClock::new(now),
+            &CacheLoad::Missing,
+        );
+        let ProviderState::Degraded { reason } = &snap.state else {
+            return Err("expected Degraded".into());
+        };
+        assert!(
+            !reason.as_str().contains("xai-TestSecretKey1234567890"),
+            "{reason}"
+        );
+        assert!(
+            !reason.as_str().contains("xai-HeaderSecret1234567890"),
+            "{reason}"
+        );
+        assert!(
+            !reason.as_str().contains("ya29.a0AfB_test_oauth_token_1234"),
+            "{reason}"
+        );
+        assert_eq!(reason.as_str(), "`grok usage --json` exited with status 1");
+        let att = snap.last_attempt.ok_or("expected TransientError")?;
+        assert_eq!(att.kind, RefreshAttemptKind::TransientError);
+        let detail = att.detail.ok_or("expected detail")?.to_string();
+        assert_eq!(detail, "`grok usage --json` exited with status 1");
+        Ok(())
+    }
+
+    #[test]
+    fn grok_preserves_auth_expired_and_rate_limited_attempt_kinds()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::RealFileSystem;
+        use crate::cache::{CacheLoad, UsageCacheFile};
+        use pace_core::{
+            CommandError, CommandOutput, CommandRunner, RefreshAttemptKind, VirtualClock,
+        };
+        use tempfile::TempDir;
+
+        struct ErrCmd(&'static str);
+        impl CommandRunner for ErrCmd {
+            fn run(
+                &self,
+                _program: &str,
+                _args: &[&str],
+                _timeout_ms: u64,
+            ) -> Result<CommandOutput, CommandError> {
+                Ok(CommandOutput {
+                    exit_code: 1,
+                    stdout: String::new(),
+                    stderr: self.0.to_owned(),
+                })
+            }
+        }
+
+        let now = 1_797_298_537;
+        let tmp = TempDir::new()?;
+        let cache_json = format!(
+            r#"{{"providers":{{"grok-ultra":{{"plan_label":"Grok Ultra","observed_at_unix":{now},"windows":[{{"kind":"weekly_7d","used_ratio":0.25,"resets_at_unix":{}}}]}}}}}}"#,
+            now + 200_000
+        );
+        let parsed: UsageCacheFile = serde_json::from_str(&cache_json)?;
+        let fs_handle = RealFileSystem::with_home(tmp.path().to_string_lossy().into_owned());
+        let auth_snap = super::probe_with_cache(
+            &fs_handle,
+            &ErrCmd("HTTP 401 unauthorized"),
+            &VirtualClock::new(now),
+            &CacheLoad::Loaded(parsed.clone()),
+        );
+        assert_eq!(
+            auth_snap.last_attempt.as_ref().map(|a| a.kind),
+            Some(RefreshAttemptKind::AuthExpired)
+        );
+        let rate_snap = super::probe_with_cache(
+            &fs_handle,
+            &ErrCmd("HTTP 429 too many requests"),
+            &VirtualClock::new(now),
+            &CacheLoad::Loaded(parsed.clone()),
+        );
+        assert_eq!(
+            rate_snap.last_attempt.as_ref().map(|a| a.kind),
+            Some(RefreshAttemptKind::RateLimited)
+        );
+        let not_signed_in_cached = super::probe_with_cache(
+            &fs_handle,
+            &ErrCmd("Not signed in"),
+            &VirtualClock::new(now),
+            &CacheLoad::Loaded(parsed),
+        );
+        assert!(matches!(
+            not_signed_in_cached.state,
+            ProviderState::Active { .. }
+        ));
+        assert_eq!(
+            not_signed_in_cached.last_attempt.as_ref().map(|a| a.kind),
+            Some(RefreshAttemptKind::AuthExpired)
+        );
+        let not_signed_in_unconf = super::probe_with_cache(
+            &fs_handle,
+            &ErrCmd("Not signed in"),
+            &VirtualClock::new(now),
+            &CacheLoad::Missing,
+        );
+        assert!(matches!(
+            not_signed_in_unconf.state,
+            ProviderState::Unconfigured { .. }
+        ));
+        assert_eq!(
+            not_signed_in_unconf.last_attempt.as_ref().map(|a| a.kind),
+            Some(RefreshAttemptKind::AuthExpired)
+        );
         Ok(())
     }
 }

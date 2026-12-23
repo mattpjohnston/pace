@@ -116,7 +116,10 @@ function webConnectorStateChanged(
       );
     }
     if (item.state.kind === "needs_attention" && before.state.kind === "needs_attention") {
-      return before.state.reason !== item.state.reason;
+      return (
+        before.state.reason !== item.state.reason ||
+        before.state.attention_kind !== item.state.attention_kind
+      );
     }
     return false;
   });
@@ -172,7 +175,7 @@ export function App() {
   };
   const refreshing = () => activeRequests() > 0 || backendProbing();
   const showingSettings = () => isDedicatedSettingsWindow || inlineSettingsOpen();
-  const snapshotHealth = createMemo(() => summarizeSnapshotHealth(store.snapshot));
+  const snapshotHealth = createMemo(() => summarizeSnapshotHealth(store.snapshot, nowUnix()));
   const headerDotColor = () => {
     switch (snapshotHealth().kind) {
       case "exhausted":
