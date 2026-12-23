@@ -45,9 +45,10 @@ The uncommitted `#4` work remains paused in the separate local `main` checkout w
 - Fix duplicate `7d` CLI output and rename mislabeled `last_30d` fields.
 - Keep durable daemon storage and cross-machine peer sync out of `#4`.
 
-### macOS signing and distribution hygiene (Issue `#1`)
+### Signing and distribution hygiene (Issue `#1`)
 
-- Configure Apple Developer ID signing and notarization so macOS installs do not require `xattr -cr`.
+- Configure Apple Developer ID signing and notarization so macOS installs do not require `xattr -cr` (`#1`).
+- Configure Microsoft Trusted Signing for Windows installers and publish a WinGet manifest alongside the existing `ubuntu-24.04` Linux release build target.
 - Complete `packaging/homebrew/pace.rb` `zap` paths and keep installer ownership aligned with each release artifact.
 
 ## Later
