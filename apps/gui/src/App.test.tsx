@@ -1,9 +1,11 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@solidjs/testing-library";
-import { flush } from "solid-js";
+import { createSignal, flush } from "solid-js";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import App from "./App";
 import { PopoverView } from "./components/PopoverView";
+import { SpendPanel } from "./components/SpendPanel";
 import * as bridge from "./lib/bridge";
+import { formatUsdCompact } from "./lib/format";
 
 function makeAppearance(overrides: Partial<bridge.UiAppearance> = {}): bridge.UiAppearance {
   const host = overrides.host_platform ?? "macos";
@@ -3335,5 +3337,900 @@ describe("App progressive disclosure & native settings", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  test("popover Today usage strip is opt-in off by default, token-first when enabled, and links to Usage & Spend", async () => {
+    render(() => <App />);
+
+    // Compact popover usage strip is opt-in and OFF by default.
+    await waitFor(() => {
+      expect(screen.getByText("Claude Pro")).toBeTruthy();
+    });
+    expect(screen.queryByTestId("popover-spend-strip")).toBeNull();
+
+    // Expanding Claude Pro drawer surfaces local all-account usage clearly separate from account evidence.
+    fireEvent.click(screen.getByRole("button", { name: "Show Claude Pro trace" }));
+    flush();
+    await waitFor(() => {
+      const drawer = document.getElementById("provider-drawer-claude_pro");
+      expect(drawer?.textContent).toContain("Local usage (all accounts)");
+      expect(drawer?.textContent).toContain("Today 10.6M tok");
+      expect(drawer?.textContent).toContain("30d 156M · est. $118.60");
+    });
+
+    // Clicking drawer `Usage ›` opens Settings directly on the Usage & Spend tab (token-first, no counterfactual cache-savings $).
+    fireEvent.click(screen.getByRole("button", { name: "Usage ›" }));
+    flush();
+    await waitFor(() => {
+      expect(screen.getByRole("heading", { name: "Usage & Spend", level: 1 })).toBeTruthy();
+      const kpis = screen.getByTestId("spend-kpi-grid").textContent ?? "";
+      expect(kpis).toContain("306M tok");
+      expect(kpis).toContain("est. $218.40");
+      expect(kpis).toContain("90%");
+      expect(kpis).toContain("268M cached");
+      expect(kpis).not.toContain("Cache saved");
+      expect(kpis).not.toContain("$684.50");
+    });
+
+    // Keyboard scrubbing updates the daily chart readout cleanly.
+    const chart = screen.getByTestId("spend-daily-chart");
+    fireEvent.focus(chart);
+    flush();
+    await waitFor(() => {
+      expect(screen.getByTestId("spend-chart-readout").textContent).toContain("Dec 6");
+      expect(screen.getByTestId("spend-chart-readout").textContent).toContain("18.4M tok");
+      expect(screen.getByTestId("spend-chart-readout").textContent).toContain("est. $14.20");
+    });
+    fireEvent.keyDown(chart, { key: "ArrowLeft" });
+    flush();
+    await waitFor(() => {
+      expect(screen.getByTestId("spend-chart-readout").textContent).toContain("Dec 5");
+      expect(screen.getByTestId("spend-chart-readout").textContent).toContain("est. $9.40");
+    });
+
+    // Breakdown radio group switches between Providers, Models, and Projects.
+    const breakdownGroup = screen.getByRole("radiogroup", { name: "Spend breakdown grouping" });
+    fireEvent.click(within(breakdownGroup).getByRole("radio", { name: "Models" }));
+    flush();
+    await waitFor(() => {
+      expect(screen.getByTestId("spend-breakdown-list").textContent).toContain("claude-sonnet-4-6");
+      expect(screen.getByTestId("spend-breakdown-list").textContent).toContain("gemini-4-neon");
+    });
+    fireEvent.click(within(breakdownGroup).getByRole("radio", { name: "Projects" }));
+    flush();
+    await waitFor(() => {
+      expect(screen.getByTestId("spend-breakdown-list").textContent).toContain("dotfiles");
+    });
+
+    // Opting into "Show today's spend in popover" reveals the token-first strip on Popover.
+    const toggle = screen.getByRole("switch", { name: "Show today's spend in popover" });
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+    fireEvent.click(toggle);
+    await waitFor(() => {
+      expect(toggle.getAttribute("aria-checked")).toBe("true");
+    });
+    fireEvent.click(screen.getByRole("button", { name: "← Back to Popover" }));
+    flush();
+    await waitFor(() => {
+      const strip = screen.getByTestId("popover-spend-strip");
+      expect(strip.textContent).toContain("Today 18.4M tok");
+      expect(strip.textContent).toContain("est. $14.20");
+      expect(strip.textContent).toContain("30d 306M");
+    });
+    // Restore default-off preview appearance state so subsequent tests remain order-independent.
+    await bridge.updateUiPreferences({ show_popover_spend: false });
+  });
+
+  test("Usage & Spend panel handles empty logs, unpriced models, and mixed priced+unpriced models honestly", async () => {
+    vi.spyOn(bridge, "fetchSpendSnapshot").mockResolvedValue({
+      ...bridge.PREVIEW_SPEND_SNAPSHOT,
+      today: {
+        tokens: { input: 0, output: 0, cache_read: 0, cache_write: 0, reasoning: 0 },
+        total_tokens: 0,
+        cost_usd: 0,
+        cache_savings_usd: 0,
+        cache_hit_ratio: null,
+      },
+      last_7d: {
+        tokens: { input: 1000, output: 500, cache_read: 0, cache_write: 0, reasoning: 0 },
+        total_tokens: 1500,
+        cost_usd: 0,
+        cache_savings_usd: 0,
+        cache_hit_ratio: 0,
+      },
+      period: {
+        tokens: { input: 1000, output: 500, cache_read: 0, cache_write: 0, reasoning: 0 },
+        total_tokens: 1500,
+        cost_usd: 0,
+        cache_savings_usd: 0,
+        cache_hit_ratio: 0,
+      },
+      daily: [
+        {
+          date: "2026-12-19",
+          cost_usd: 0,
+          total_tokens: 1500,
+          has_unpriced: true,
+          has_estimated_allocation: false,
+          by_provider: [
+            {
+              provider_id: "open_code_go",
+              cost_usd: 0,
+              total_tokens: 1500,
+              has_unpriced: true,
+            },
+          ],
+        },
+        {
+          date: "2026-12-20",
+          cost_usd: 0,
+          total_tokens: 0,
+          has_unpriced: false,
+          has_estimated_allocation: false,
+          by_provider: [],
+        },
+      ],
+      by_provider: [
+        {
+          provider_id: "open_code_go",
+          display_name: "OpenCode Go",
+          short_code: "OpenCode",
+          today_cost_usd: 0,
+          today_tokens: 0,
+          period_cost_usd: 0,
+          period_tokens: 1500,
+          tokens: { input: 1000, output: 500, cache_read: 0, cache_write: 0, reasoning: 0 },
+          cache_savings_usd: 0,
+          cache_hit_ratio: 0,
+          top_model: "local-custom-7b",
+          top_project: "sandbox",
+          has_unpriced: true,
+          today_has_unpriced: false,
+          has_partial_coverage: false,
+        },
+      ],
+      by_model: [
+        {
+          provider_id: "open_code_go",
+          model: "local-custom-7b",
+          tokens: { input: 1000, output: 500, cache_read: 0, cache_write: 0, reasoning: 0 },
+          total_tokens: 1500,
+          cost_usd: 0,
+          cache_hit_ratio: 0,
+          priced: false,
+          has_unpriced: true,
+        },
+        {
+          provider_id: "open_code_go",
+          model: "mixed-local-7b",
+          tokens: { input: 2_000_000, output: 0, cache_read: 0, cache_write: 0, reasoning: 0 },
+          total_tokens: 2_000_000,
+          cost_usd: 2.5,
+          cache_hit_ratio: 0,
+          priced: true,
+          has_unpriced: true,
+        },
+      ],
+      by_project: [],
+      has_unpriced_models: true,
+      has_partial_coverage: false,
+      partial_providers: [],
+    });
+
+    window.history.replaceState({}, "", "/?window=settings&tab=spend");
+    render(() => <App />);
+    await waitFor(() => {
+      expect(screen.getByRole("heading", { name: "Usage & Spend", level: 1 })).toBeTruthy();
+      expect(screen.getByText(/Models without known API pricing/)).toBeTruthy();
+    });
+    fireEvent.click(screen.getByRole("radio", { name: "Models" }));
+    flush();
+    await waitFor(() => {
+      const list = screen.getByTestId("spend-breakdown-list");
+      expect(list.textContent).toContain("Unpriced");
+      expect(list.textContent).toContain("local-custom-7b");
+      expect(list.textContent).toContain("mixed-local-7b");
+      expect(list.textContent).toContain("est. $2.50+");
+      expect(list.textContent).toContain("(excludes unpriced models)");
+      expect(screen.getByTestId("spend-kpi-grid").textContent).toContain("Unpriced");
+    });
+  });
+
+  test("Usage & Spend error state shows retry alert instead of stuck loading, and chart Escape stays local", async () => {
+    const fetchSpy = vi
+      .spyOn(bridge, "fetchSpendSnapshot")
+      .mockRejectedValueOnce(new Error("Ledger disk busy"))
+      .mockResolvedValueOnce(bridge.PREVIEW_SPEND_SNAPSHOT);
+
+    window.history.replaceState({}, "", "/?window=settings&tab=spend");
+    render(() => <App />);
+    await waitFor(() => {
+      expect(screen.getByText(/Unable to load spend telemetry: Ledger disk busy/)).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => {
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+      expect(screen.getByTestId("spend-kpi-grid")).toBeTruthy();
+    });
+
+    // Escape inside focused chart clears selection without closing inline/dedicated Settings.
+    const chart = screen.getByTestId("spend-daily-chart");
+    fireEvent.focus(chart);
+    flush();
+    await waitFor(() => {
+      expect(screen.getByTestId("spend-chart-readout").textContent).toContain("Dec 6");
+    });
+    fireEvent.keyDown(chart, { key: "Escape" });
+    flush();
+    await waitFor(() => {
+      expect(screen.getByTestId("spend-chart-readout").textContent).toContain("Last 30 days");
+      expect(screen.getByRole("heading", { name: "Usage & Spend", level: 1 })).toBeTruthy();
+    });
+  });
+
+  test("Spend chart keyboard navigation steps from hovered day and preview fixture conserves totals", async () => {
+    // Verify mathematical conservation across daily, 7d, 30d, provider, model, and project totals.
+    const snap = bridge.PREVIEW_SPEND_SNAPSHOT;
+    expect(snap.daily).toHaveLength(30);
+    const sumCost = (xs: ReadonlyArray<{ cost_usd: number }>) =>
+      Number(xs.reduce((acc, x) => acc + x.cost_usd, 0).toFixed(2));
+    const sumTok = (xs: ReadonlyArray<{ total_tokens: number }>) =>
+      xs.reduce((acc, x) => acc + x.total_tokens, 0);
+
+    const lastDay = snap.daily.at(-1);
+    expect(lastDay?.cost_usd).toBe(snap.today.cost_usd);
+    expect(lastDay?.total_tokens).toBe(snap.today.total_tokens);
+    expect(sumCost(snap.daily.slice(-7))).toBe(snap.last_7d.cost_usd);
+    expect(sumTok(snap.daily.slice(-7))).toBe(snap.last_7d.total_tokens);
+    expect(sumCost(snap.daily)).toBe(snap.period.cost_usd);
+    expect(sumTok(snap.daily)).toBe(snap.period.total_tokens);
+    expect(sumCost(snap.by_model)).toBe(snap.period.cost_usd);
+    expect(sumTok(snap.by_model)).toBe(snap.period.total_tokens);
+    expect(sumCost(snap.by_project)).toBe(snap.period.cost_usd);
+    expect(sumTok(snap.by_project)).toBe(snap.period.total_tokens);
+
+    for (const day of snap.daily) {
+      expect(sumCost(day.by_provider)).toBe(Number(day.cost_usd.toFixed(2)));
+      expect(sumTok(day.by_provider)).toBe(day.total_tokens);
+    }
+    for (const prov of snap.by_provider) {
+      const dailyEntries = snap.daily.flatMap((d) =>
+        d.by_provider.filter((p) => p.provider_id === prov.provider_id),
+      );
+      expect(sumCost(dailyEntries)).toBe(Number(prov.period_cost_usd.toFixed(2)));
+      expect(sumTok(dailyEntries)).toBe(prov.period_tokens);
+    }
+
+    // Focusing today, hovering an earlier day (Nov 20 = index 13), then pressing ArrowLeft
+    // must move to Nov 19 (index 12) instead of jumping back to Dec 5.
+    window.history.replaceState({}, "", "/?window=settings&tab=spend");
+    render(() => <App />);
+    await waitFor(() => {
+      expect(screen.getByTestId("spend-daily-chart")).toBeTruthy();
+    });
+    const chart = screen.getByTestId("spend-daily-chart");
+    vi.spyOn(chart, "getBoundingClientRect").mockReturnValue({
+      left: 0,
+      top: 0,
+      right: 300,
+      bottom: 100,
+      width: 300,
+      height: 100,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+    fireEvent.focus(chart);
+    flush();
+    await waitFor(() => {
+      expect(screen.getByTestId("spend-chart-readout").textContent).toContain("Dec 6");
+    });
+    fireEvent.pointerMove(chart, { clientX: 135 }); // floor((135/300)*30) = index 13 = 2025-11-20
+    flush();
+    await waitFor(() => {
+      expect(screen.getByTestId("spend-chart-readout").textContent).toContain("Nov 20");
+    });
+    fireEvent.keyDown(chart, { key: "ArrowLeft" });
+    flush();
+    await waitFor(() => {
+      expect(screen.getByTestId("spend-chart-readout").textContent).toContain("Nov 19");
+    });
+  });
+
+  test("failed initial pace://spend subscription refreshes spend on focus and retries subscribing", async () => {
+    const snapA: bridge.SpendSnapshot = {
+      ...bridge.PREVIEW_SPEND_SNAPSHOT,
+      today: { ...bridge.PREVIEW_SPEND_SNAPSHOT.today, cost_usd: 1.25 },
+    };
+    const snapB: bridge.SpendSnapshot = {
+      ...bridge.PREVIEW_SPEND_SNAPSHOT,
+      today: { ...bridge.PREVIEW_SPEND_SNAPSHOT.today, cost_usd: 9.75 },
+    };
+    vi.spyOn(bridge, "isTauriRuntime").mockReturnValue(true);
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(bridge.PREVIEW_SNAPSHOT);
+    vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue(bridge.PREVIEW_SETUP_STATUS);
+    vi.spyOn(bridge, "fetchUiAppearance").mockResolvedValue(
+      makeAppearance({ show_popover_spend: true, revision: 1 }),
+    );
+    vi.spyOn(bridge, "subscribeSnapshotUpdates").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribeUpdateNotice").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribeUpdateInstallState").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribeSetupUpdated").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribeUiAppearance").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribeProbeState").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribeFocusWarning").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribePopoverAutoHeight").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribePopoverManualResize").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "fetchUpdateNotice").mockResolvedValue(null);
+    vi.spyOn(bridge, "fetchUpdateInstallState").mockResolvedValue({
+      installing: false,
+      message: null,
+    });
+    vi.spyOn(bridge, "fetchProbeInFlight").mockResolvedValue({ probing: false, seq: 0 });
+    vi.spyOn(bridge, "resizePopoverWindow").mockResolvedValue(null);
+
+    const subSpendSpy = vi
+      .spyOn(bridge, "subscribeSpendUpdates")
+      .mockRejectedValueOnce(new Error("listener unavailable"))
+      .mockResolvedValueOnce(() => {});
+    const fetchSpendSpy = vi
+      .spyOn(bridge, "fetchSpendSnapshot")
+      .mockResolvedValueOnce(snapA)
+      .mockResolvedValue(snapB);
+
+    window.history.replaceState({}, "", "/");
+    render(() => <App />);
+    await waitFor(() => {
+      expect(screen.getByTestId("popover-spend-strip").textContent).toContain("$1.25");
+    });
+    window.dispatchEvent(new Event("focus"));
+    await waitFor(() => {
+      expect(subSpendSpy).toHaveBeenCalledTimes(2);
+      expect(fetchSpendSpy.mock.calls.length).toBeGreaterThanOrEqual(2);
+      expect(fetchSpendSpy).toHaveBeenCalledWith(false, true);
+      expect(screen.getByTestId("popover-spend-strip").textContent).toContain("$9.75");
+    });
+  });
+
+  test("SpendPanel distinguishes priced rounded-zero days from unpriced days", () => {
+    const snap: bridge.SpendSnapshot = {
+      ...bridge.PREVIEW_SPEND_SNAPSHOT,
+      today_date: "2026-12-20",
+      window_days: 3,
+      daily: [
+        {
+          date: "2026-12-18",
+          cost_usd: 5,
+          total_tokens: 1_000,
+          by_provider: [],
+          has_unpriced: false,
+          has_estimated_allocation: false,
+        },
+        {
+          date: "2026-12-19",
+          cost_usd: 0,
+          total_tokens: 1,
+          by_provider: [],
+          has_unpriced: false,
+          has_estimated_allocation: false,
+        },
+        {
+          date: "2026-12-20",
+          cost_usd: 0,
+          total_tokens: 1_000,
+          by_provider: [],
+          has_unpriced: true,
+          has_estimated_allocation: false,
+        },
+      ],
+    };
+    render(() => (
+      <SpendPanel
+        spendSnapshot={snap}
+        showPopoverSpend={false}
+        onToggleShowPopoverSpend={() => {}}
+      />
+    ));
+    const bars = Array.from(
+      screen.getByTestId("spend-daily-chart").querySelectorAll(".pace-spend-bar-col"),
+    );
+    expect(bars[1]?.getAttribute("data-unpriced")).toBe("false");
+    expect((bars[1]?.querySelector(".pace-spend-bar-fill") as HTMLElement)?.style.height).toBe(
+      "4%",
+    );
+    expect(bars[2]?.getAttribute("data-unpriced")).toBe("true");
+    expect((bars[2]?.querySelector(".pace-spend-bar-fill") as HTMLElement)?.style.height).toBe(
+      "100%",
+    );
+  });
+
+  test("App passes waitForFresh=true on focus while spend subscription keeps failing", async () => {
+    const snapA: bridge.SpendSnapshot = {
+      ...bridge.PREVIEW_SPEND_SNAPSHOT,
+      today: { ...bridge.PREVIEW_SPEND_SNAPSHOT.today, cost_usd: 1.5, total_tokens: 100 },
+    };
+    const snapB: bridge.SpendSnapshot = {
+      ...bridge.PREVIEW_SPEND_SNAPSHOT,
+      today: { ...bridge.PREVIEW_SPEND_SNAPSHOT.today, cost_usd: 8.25, total_tokens: 200 },
+    };
+    vi.spyOn(bridge, "isTauriRuntime").mockReturnValue(true);
+    vi.spyOn(bridge, "fetchUiAppearance").mockResolvedValue(
+      makeAppearance({ show_popover_spend: true, revision: 1 }),
+    );
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(bridge.PREVIEW_SNAPSHOT);
+    vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue(bridge.PREVIEW_SETUP_STATUS);
+    vi.spyOn(bridge, "subscribeSnapshotUpdates").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribeUpdateNotice").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribeUpdateInstallState").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribeSetupUpdated").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribeSettingsTab").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribeUiAppearance").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribeProbeState").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribeFocusWarning").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribePopoverAutoHeight").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribePopoverManualResize").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "fetchUpdateNotice").mockResolvedValue(null);
+    vi.spyOn(bridge, "fetchUpdateInstallState").mockResolvedValue({
+      installing: false,
+      message: null,
+    });
+    vi.spyOn(bridge, "fetchProbeInFlight").mockResolvedValue({ probing: false, seq: 0 });
+    vi.spyOn(bridge, "resizePopoverWindow").mockResolvedValue(null);
+    vi.spyOn(bridge, "subscribeSpendUpdates").mockRejectedValue(new Error("unavailable"));
+    const fetchSpendSpy = vi
+      .spyOn(bridge, "fetchSpendSnapshot")
+      .mockResolvedValueOnce(snapA)
+      .mockResolvedValue(snapB);
+
+    window.history.replaceState({}, "", "/");
+    render(() => <App />);
+    await waitFor(() => {
+      expect(screen.getByTestId("popover-spend-strip").textContent).toContain("$1.50");
+    });
+    window.dispatchEvent(new Event("focus"));
+    await waitFor(() => {
+      expect(fetchSpendSpy).toHaveBeenLastCalledWith(false, true);
+      expect(screen.getByTestId("popover-spend-strip").textContent).toContain("$8.25");
+    });
+  });
+
+  test("SpendPanel keeps selected date across midnight window rollover and clears when aged out", async () => {
+    const makeWindow = (endDayIso: string): bridge.SpendSnapshot => {
+      const endMs = Date.parse(`${endDayIso}T00:00:00Z`);
+      const daily = Array.from({ length: 30 }, (_, idx) => {
+        const dt = new Date(endMs - (29 - idx) * 86_400_000);
+        const date = dt.toISOString().slice(0, 10);
+        return {
+          date,
+          cost_usd: 1,
+          total_tokens: 1_000,
+          by_provider: [],
+          has_unpriced: false,
+          has_estimated_allocation: false,
+        };
+      });
+      return {
+        ...bridge.PREVIEW_SPEND_SNAPSHOT,
+        today_date: endDayIso,
+        window_days: 30,
+        daily,
+      };
+    };
+
+    const [snap, setSnap] = createSignal<bridge.SpendSnapshot>(makeWindow("2026-12-20"));
+    render(() => (
+      <SpendPanel
+        spendSnapshot={snap()}
+        showPopoverSpend={false}
+        onToggleShowPopoverSpend={() => {}}
+      />
+    ));
+
+    const chart = screen.getByTestId("spend-daily-chart");
+    fireEvent.focus(chart);
+    flush();
+    for (let i = 0; i < 5; i += 1) {
+      fireEvent.keyDown(chart, { key: "ArrowLeft" });
+      flush();
+    }
+    await waitFor(() => {
+      expect(screen.getByTestId("spend-chart-readout").textContent).toContain("Dec 15");
+    });
+
+    setSnap(makeWindow("2026-12-21"));
+    flush();
+    await waitFor(() => {
+      expect(screen.getByTestId("spend-chart-readout").textContent).toContain("Dec 15");
+    });
+
+    setSnap(makeWindow("2027-01-20"));
+    flush();
+    await waitFor(() => {
+      expect(screen.getByTestId("spend-chart-readout").textContent).toContain("Last 30 days");
+    });
+  });
+
+  test("formatUsdCompact matches CLI/TUI half-up rounding boundaries", () => {
+    expect(formatUsdCompact(0)).toBe("$0.00");
+    expect(formatUsdCompact(0.004999)).toBe("<$0.01");
+    expect(formatUsdCompact(0.005)).toBe("$0.01");
+    expect(formatUsdCompact(0.015)).toBe("$0.02");
+    expect(formatUsdCompact(0.125)).toBe("$0.13");
+    expect(formatUsdCompact(0.135)).toBe("$0.14");
+    expect(formatUsdCompact(999.994)).toBe("$999.99");
+    expect(formatUsdCompact(999.995)).toBe("$1,000");
+    expect(formatUsdCompact(1240.5)).toBe("$1,241");
+  });
+
+  test("SpendPanel first pointer click on unfocused chart selects clicked day and ArrowUp/ArrowDown scrub", async () => {
+    render(() => (
+      <SpendPanel
+        spendSnapshot={bridge.PREVIEW_SPEND_SNAPSHOT}
+        showPopoverSpend={true}
+        onToggleShowPopoverSpend={() => {}}
+      />
+    ));
+
+    const chart = screen.getByTestId("spend-daily-chart");
+    vi.spyOn(chart, "getBoundingClientRect").mockReturnValue({
+      left: 0,
+      top: 0,
+      right: 300,
+      bottom: 100,
+      width: 300,
+      height: 100,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+
+    // Click index 5 (2025-11-12) while chart is unfocused: onFocus must NOT clobber with Dec 6.
+    fireEvent.pointerDown(chart, { clientX: 55 });
+    flush();
+    await waitFor(() => {
+      expect(screen.getByTestId("spend-chart-readout").textContent).toContain("Nov 12");
+      expect(screen.getByTestId("spend-chart-readout").textContent).not.toContain("Dec 6");
+    });
+
+    fireEvent.keyDown(chart, { key: "ArrowDown" });
+    flush();
+    await waitFor(() => {
+      expect(screen.getByTestId("spend-chart-readout").textContent).toContain("Nov 11");
+    });
+
+    fireEvent.keyDown(chart, { key: "ArrowUp" });
+    flush();
+    await waitFor(() => {
+      expect(screen.getByTestId("spend-chart-readout").textContent).toContain("Nov 12");
+    });
+  });
+
+  test("Popover spend strip, drawers, and SpendPanel scope partial coverage per provider and format unpriced usage honestly", async () => {
+    const unpricedOnly: bridge.SpendSnapshot = {
+      ...bridge.PREVIEW_SPEND_SNAPSHOT,
+      today_date: "2026-12-20",
+      window_days: 7,
+      today: {
+        tokens: { input: 1000, output: 500, cache_read: 0, cache_write: 0, reasoning: 0 },
+        total_tokens: 1500,
+        cost_usd: 0,
+        cache_savings_usd: 0,
+        cache_hit_ratio: 0,
+      },
+      last_7d: {
+        tokens: { input: 3000, output: 1000, cache_read: 0, cache_write: 0, reasoning: 0 },
+        total_tokens: 4000,
+        cost_usd: 0,
+        cache_savings_usd: 0,
+        cache_hit_ratio: 0,
+      },
+      period: {
+        tokens: { input: 3000, output: 1000, cache_read: 0, cache_write: 0, reasoning: 0 },
+        total_tokens: 4000,
+        cost_usd: 0,
+        cache_savings_usd: 0,
+        cache_hit_ratio: 0,
+      },
+      daily: [
+        {
+          date: "2026-12-19",
+          cost_usd: 0,
+          total_tokens: 2500,
+          by_provider: [
+            { provider_id: "open_code_go", cost_usd: 0, total_tokens: 2500, has_unpriced: true },
+          ],
+          has_unpriced: true,
+          has_estimated_allocation: true,
+        },
+        {
+          date: "2026-12-20",
+          cost_usd: 0,
+          total_tokens: 1500,
+          by_provider: [
+            { provider_id: "open_code_go", cost_usd: 0, total_tokens: 1500, has_unpriced: true },
+          ],
+          has_unpriced: true,
+          has_estimated_allocation: false,
+        },
+      ],
+      by_provider: [
+        {
+          provider_id: "claude_pro",
+          display_name: "Claude Pro",
+          short_code: "Claude",
+          today_cost_usd: 0,
+          today_tokens: 0,
+          period_cost_usd: 10,
+          period_tokens: 1_000_000,
+          tokens: { input: 1_000_000, output: 0, cache_read: 0, cache_write: 0, reasoning: 0 },
+          cache_savings_usd: 0,
+          cache_hit_ratio: 0,
+          top_model: "claude-sonnet-4-6",
+          top_project: "pace",
+          has_unpriced: false,
+          today_has_unpriced: false,
+          has_partial_coverage: false,
+        },
+        {
+          provider_id: "open_code_go",
+          display_name: "OpenCode Go",
+          short_code: "OpenCode",
+          today_cost_usd: 0,
+          today_tokens: 1500,
+          period_cost_usd: 0,
+          period_tokens: 4000,
+          tokens: { input: 3000, output: 1000, cache_read: 0, cache_write: 0, reasoning: 0 },
+          cache_savings_usd: 0,
+          cache_hit_ratio: 0,
+          top_model: "local-custom-7b",
+          top_project: "sandbox",
+          has_unpriced: true,
+          today_has_unpriced: true,
+          has_partial_coverage: true,
+        },
+      ],
+      by_model: [
+        {
+          provider_id: "open_code_go",
+          model: "local-custom-7b",
+          tokens: { input: 3000, output: 1000, cache_read: 0, cache_write: 0, reasoning: 0 },
+          total_tokens: 4000,
+          cost_usd: 0,
+          cache_hit_ratio: 0,
+          priced: false,
+          has_unpriced: true,
+        },
+      ],
+      by_project: [],
+      has_unpriced_models: true,
+      has_partial_coverage: true,
+      partial_providers: ["open_code_go"],
+      has_estimated_daily: true,
+      pricing_note:
+        "API-equivalent estimate from local session logs (some unrecognized models counted at $0; incomplete provider coverage due to failed spend probe; historical OpenCode daily split is step-weighted)",
+    };
+
+    vi.spyOn(bridge, "fetchUiAppearance").mockResolvedValue(
+      makeAppearance({ show_popover_spend: true }),
+    );
+    const fetchSpy = vi.spyOn(bridge, "fetchSpendSnapshot").mockResolvedValue(unpricedOnly);
+    const { unmount } = render(() => <App />);
+    await waitFor(() => {
+      const strip = screen.getByTestId("popover-spend-strip");
+      expect(strip.textContent).toContain("Today 1.5K tok");
+      expect(strip.textContent).toContain("unpriced");
+      expect(strip.textContent).toContain("7d 4.0K (partial)");
+      expect(strip.textContent).not.toContain("$0.00");
+      expect(strip.getAttribute("aria-label")).toContain("Today 1.5K tokens, unpriced");
+      expect(strip.getAttribute("aria-label")).toContain("incomplete provider coverage");
+    });
+
+    // Global OpenCode partial coverage must NOT leak `(partial)` into unrelated Claude drawer.
+    fireEvent.click(screen.getByRole("button", { name: "Show Claude Pro trace" }));
+    fireEvent.click(screen.getByRole("button", { name: "Show OpenCode Go trace" }));
+    flush();
+    await waitFor(() => {
+      const claudeDrawer = document.getElementById("provider-drawer-claude_pro");
+      const openCodeDrawer = document.getElementById("provider-drawer-open_code_go");
+      expect(claudeDrawer?.textContent).not.toContain("(partial)");
+      expect(openCodeDrawer?.textContent).toContain("(partial)");
+    });
+
+    fireEvent.click(screen.getByTestId("popover-spend-strip"));
+    flush();
+    await waitFor(() => {
+      expect(screen.getByTestId("spend-partial-notice").textContent).toContain(
+        "Incomplete spend coverage",
+      );
+      expect(screen.getByTestId("spend-estimated-note")).toBeTruthy();
+      expect(screen.getByTestId("spend-kpi-grid").textContent).toContain("Unpriced");
+    });
+    const chart = screen.getByTestId("spend-daily-chart");
+    fireEvent.focus(chart);
+    flush();
+    fireEvent.keyDown(chart, { key: "ArrowLeft" });
+    flush();
+    await waitFor(() => {
+      expect(screen.getByTestId("spend-chart-readout").textContent).toContain("Dec 19");
+      expect(screen.getByTestId("spend-chart-readout").textContent).toContain("unpriced");
+      expect(screen.getByTestId("spend-chart-readout").textContent).toContain("est.");
+      expect(chart.getAttribute("aria-valuetext")).toContain("estimated daily split");
+    });
+    unmount();
+
+    // Mixed priced + unpriced qualifies USD sums with `+` and accessible partial wording.
+    const mixed: bridge.SpendSnapshot = {
+      ...bridge.PREVIEW_SPEND_SNAPSHOT,
+      has_unpriced_models: true,
+      daily: bridge.PREVIEW_SPEND_SNAPSHOT.daily.map((d) =>
+        d.date === bridge.PREVIEW_SPEND_SNAPSHOT.today_date ? { ...d, has_unpriced: true } : d,
+      ),
+    };
+    fetchSpy.mockResolvedValue(mixed);
+    const { unmount: unmountMixed } = render(() => <App />);
+    await waitFor(() => {
+      const strip = screen.getByTestId("popover-spend-strip");
+      expect(strip.textContent).toContain("Today 18.4M tok");
+      expect(strip.textContent).toContain("est. $14.20+");
+      expect(strip.getAttribute("aria-label")).toContain(
+        "API-equivalent estimate $14.20 plus unpriced models",
+      );
+    });
+    unmountMixed();
+
+    // Short 3d window with priced recent days and an unpriced model 5d ago qualifies 7d with `+`
+    // while keeping the 3d period KPI and popover 3d strip free of spurious `+`.
+    const shortScoped: bridge.SpendSnapshot = {
+      ...bridge.PREVIEW_SPEND_SNAPSHOT,
+      window_days: 3,
+      today_date: "2026-12-20",
+      today: {
+        tokens: { input: 0, output: 0, cache_read: 0, cache_write: 0, reasoning: 0 },
+        total_tokens: 0,
+        cost_usd: 0,
+        cache_savings_usd: 0,
+        cache_hit_ratio: null,
+      },
+      last_7d: {
+        tokens: { input: 1_500_000, output: 0, cache_read: 0, cache_write: 0, reasoning: 0 },
+        total_tokens: 1_500_000,
+        cost_usd: 1.25,
+        cache_savings_usd: 0,
+        cache_hit_ratio: 0,
+      },
+      period: {
+        tokens: { input: 1_000_000, output: 0, cache_read: 0, cache_write: 0, reasoning: 0 },
+        total_tokens: 1_000_000,
+        cost_usd: 1.25,
+        cache_savings_usd: 0,
+        cache_hit_ratio: 0,
+      },
+      daily: [
+        {
+          date: "2026-12-18",
+          cost_usd: 1.25,
+          total_tokens: 1_000_000,
+          has_unpriced: false,
+          has_estimated_allocation: false,
+          by_provider: [
+            {
+              provider_id: "chat_gpt_plus",
+              cost_usd: 1.25,
+              total_tokens: 1_000_000,
+              has_unpriced: false,
+            },
+          ],
+        },
+        {
+          date: "2026-12-19",
+          cost_usd: 0,
+          total_tokens: 0,
+          has_unpriced: false,
+          has_estimated_allocation: false,
+          by_provider: [],
+        },
+        {
+          date: "2026-12-20",
+          cost_usd: 0,
+          total_tokens: 0,
+          has_unpriced: false,
+          has_estimated_allocation: false,
+          by_provider: [],
+        },
+      ],
+      by_provider: [
+        {
+          provider_id: "chat_gpt_plus",
+          display_name: "ChatGPT Plus",
+          short_code: "Codex",
+          today_cost_usd: 0,
+          today_tokens: 0,
+          period_cost_usd: 1.25,
+          period_tokens: 1_000_000,
+          tokens: { input: 1_000_000, output: 0, cache_read: 0, cache_write: 0, reasoning: 0 },
+          cache_savings_usd: 0,
+          cache_hit_ratio: 0,
+          top_model: "gpt-5",
+          top_project: "pace",
+          has_unpriced: false,
+          today_has_unpriced: false,
+          has_partial_coverage: false,
+        },
+      ],
+      by_model: [
+        {
+          provider_id: "chat_gpt_plus",
+          model: "gpt-5",
+          tokens: { input: 1_000_000, output: 0, cache_read: 0, cache_write: 0, reasoning: 0 },
+          total_tokens: 1_000_000,
+          cost_usd: 1.25,
+          cache_hit_ratio: 0,
+          priced: true,
+          has_unpriced: false,
+        },
+      ],
+      by_project: [],
+      has_unpriced_models: true,
+      has_partial_coverage: false,
+      partial_providers: [],
+      has_estimated_daily: false,
+    };
+    fetchSpy.mockResolvedValue(shortScoped);
+    render(() => <App />);
+    await waitFor(() => {
+      const strip = screen.getByTestId("popover-spend-strip");
+      expect(strip.textContent).toContain("3d 1.0M tok");
+      expect(strip.textContent).toContain("est. $1.25");
+      expect(strip.textContent).not.toContain("est. $1.25+");
+    });
+    fireEvent.click(screen.getByTestId("popover-spend-strip"));
+    flush();
+    await waitFor(() => {
+      const kpis = screen.getByTestId("spend-kpi-grid").textContent ?? "";
+      expect(kpis).toContain("7 days1.5M tokest. $1.25+");
+      expect(kpis).toContain("3 days1.0M tokest. $1.25");
+      expect(kpis).not.toContain("3 days1.0M tokest. $1.25+");
+    });
+  });
+
+  test("unmounting App before subscribeSpendUpdates rejects does not trigger post-unmount spend fetch", async () => {
+    let rejectSub!: (err: Error) => void;
+    vi.spyOn(bridge, "isTauriRuntime").mockReturnValue(true);
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(bridge.PREVIEW_SNAPSHOT);
+    vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue(bridge.PREVIEW_SETUP_STATUS);
+    vi.spyOn(bridge, "fetchUiAppearance").mockResolvedValue(makeAppearance({ revision: 1 }));
+    vi.spyOn(bridge, "subscribeSnapshotUpdates").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribeUpdateNotice").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribeUpdateInstallState").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribeSetupUpdated").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribeUiAppearance").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribeProbeState").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribeFocusWarning").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribePopoverAutoHeight").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribePopoverManualResize").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "fetchUpdateNotice").mockResolvedValue(null);
+    vi.spyOn(bridge, "fetchUpdateInstallState").mockResolvedValue({
+      installing: false,
+      message: null,
+    });
+    vi.spyOn(bridge, "fetchProbeInFlight").mockResolvedValue({ probing: false, seq: 0 });
+    vi.spyOn(bridge, "resizePopoverWindow").mockResolvedValue(null);
+    vi.spyOn(bridge, "subscribeSpendUpdates").mockImplementation(
+      () =>
+        new Promise((_, reject) => {
+          rejectSub = reject;
+        }),
+    );
+    const fetchSpendSpy = vi
+      .spyOn(bridge, "fetchSpendSnapshot")
+      .mockResolvedValue(bridge.PREVIEW_SPEND_SNAPSHOT);
+
+    const { unmount } = render(() => <App />);
+    unmount();
+    rejectSub(new Error("disposed before listener ready"));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(fetchSpendSpy).not.toHaveBeenCalled();
   });
 });

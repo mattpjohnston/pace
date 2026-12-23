@@ -69,12 +69,44 @@ pub trait FileSystem: Send + Sync {
     fn data_dir(&self) -> Option<String>;
     /// Returns true when `path` is an existing directory.
     fn is_dir(&self, path: &str) -> bool;
+    /// Returns true when `path` is a real directory and not a symbolic link.
+    fn is_real_dir(&self, path: &str) -> bool {
+        self.is_dir(path)
+    }
+    /// Checks whether `path` is a real (non-symlink) directory while preserving permission/IO errors.
+    ///
+    /// Returns `Ok(false)` when `path` is missing or is not a real directory (such as a symlink
+    /// or regular file), and `Err(FsError)` when metadata inspection fails due to read errors.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FsError`] if directory metadata cannot be inspected due to permission or IO errors.
+    fn check_real_dir(&self, path: &str) -> Result<bool, FsError> {
+        Ok(self.is_real_dir(path))
+    }
     /// Returns file modification time in whole UNIX seconds.
     ///
     /// # Errors
     ///
     /// Returns [`FsError`] if metadata cannot be read.
     fn mtime_unix_secs(&self, path: &str) -> Result<u64, FsError>;
+    /// Returns file modification time in UNIX nanoseconds (used for fine-grained cache invalidation).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FsError`] if metadata cannot be read.
+    fn file_mtime_nanos(&self, path: &str) -> Result<u128, FsError> {
+        Ok(u128::from(self.mtime_unix_secs(path)?).saturating_mul(1_000_000_000))
+    }
+    /// Returns file size in bytes (used for incremental session-log caching).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FsError`] if metadata cannot be read.
+    fn file_size_bytes(&self, path: &str) -> Result<u64, FsError> {
+        let _ = path;
+        Ok(0)
+    }
     /// Reads a UTF-8 file at `path`.
     ///
     /// # Errors
@@ -93,6 +125,19 @@ pub trait FileSystem: Send + Sync {
     ///
     /// Returns [`FsError`] if the path is missing or unreadable.
     fn read_bytes_bounded(&self, path: &str, max_bytes: usize) -> Result<(Vec<u8>, bool), FsError>;
+    /// Reads at most `max_bytes` raw bytes from a regular file without following symlinks or
+    /// blocking on FIFOs/devices.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FsError`] if the path is missing, not a regular file, or unreadable.
+    fn read_regular_bytes_bounded(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<(Vec<u8>, bool), FsError> {
+        self.read_bytes_bounded(path, max_bytes)
+    }
     /// Reads up to `max_bytes` from the end of `path`, discarding any partial leading line.
     ///
     /// # Errors
@@ -111,6 +156,28 @@ pub trait FileSystem: Send + Sync {
         needle: &str,
         max_out_bytes: usize,
     ) -> Result<Vec<String>, FsError>;
+    /// Streams a regular file line-by-line without total-file truncation, invoking `visit` on
+    /// each trimmed non-empty line matching `needles`. Records exceeding the reader’s
+    /// size limit after compaction are skipped without discarding the rest of the file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FsError`] if the path is missing, not a regular file, or fails during reading.
+    fn visit_lines_matching(
+        &self,
+        path: &str,
+        needles: &[&str],
+        visit: &mut dyn FnMut(&str),
+    ) -> Result<(), FsError> {
+        let raw = self.read_to_string(path)?;
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() && needles.iter().any(|n| trimmed.contains(n)) {
+                visit(trimmed);
+            }
+        }
+        Ok(())
+    }
     /// Lists child entry names (filenames only) under `dir_path`.
     ///
     /// # Errors

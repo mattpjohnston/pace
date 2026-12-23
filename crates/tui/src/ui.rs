@@ -1,8 +1,10 @@
 use crate::bullet_graph::BulletGraph;
-use crate::format::{format_duration_compact, format_pace_verdict};
+use crate::format::{
+    format_duration_compact, format_pace_verdict, format_tokens_compact, format_usd_compact,
+};
 use pace_core::{
     DashboardSnapshot, ObservedWarning, PaceStatus, ProviderId, ProviderSnapshot, ProviderState,
-    QuotaWindow, SourceHealth, compute_observation_id, extract_observed_warning,
+    QuotaWindow, SourceHealth, SpendSnapshot, compute_observation_id, extract_observed_warning,
 };
 use ratatui::{
     Frame,
@@ -20,6 +22,8 @@ pub enum UiMode {
     CompactHud,
     /// Layer 2: full inspector with sparklines, attribution, and setup diagnostics.
     Inspector,
+    /// Layer 2: local-first daily token usage and API-equivalent spend telemetry.
+    Spend,
 }
 
 /// Interactive TUI navigation and view state.
@@ -35,8 +39,10 @@ pub struct TuiState {
     pub focused_warning: Option<ObservedWarning>,
     /// Vertical line scroll offset for narrow/short terminals.
     pub scroll_offset: usize,
-    /// Whether a background telemetry refresh is currently in flight.
+    /// Whether a background quota telemetry refresh is currently in flight.
     pub refreshing: bool,
+    /// Whether a background local spend scan is currently in flight.
+    pub spend_refreshing: bool,
 }
 
 impl TuiState {
@@ -44,7 +50,16 @@ impl TuiState {
     pub const fn toggle_mode(&mut self) {
         self.mode = match self.mode {
             UiMode::CompactHud => UiMode::Inspector,
-            UiMode::Inspector => UiMode::CompactHud,
+            UiMode::Inspector | UiMode::Spend => UiMode::CompactHud,
+        };
+        self.scroll_offset = 0;
+    }
+
+    /// Toggles the Spend telemetry view (`Spend` <-> `CompactHud`).
+    pub const fn toggle_spend(&mut self) {
+        self.mode = match self.mode {
+            UiMode::Spend => UiMode::CompactHud,
+            UiMode::CompactHud | UiMode::Inspector => UiMode::Spend,
         };
         self.scroll_offset = 0;
     }
@@ -116,10 +131,10 @@ impl TuiState {
         }
     }
 
-    /// Moves selection (in Inspector) or scroll offset (in Compact HUD) up cleanly.
+    /// Moves selection (in Inspector) or scroll offset (in Compact HUD / Spend) up cleanly.
     pub const fn select_prev(&mut self, len: usize) {
         match self.mode {
-            UiMode::CompactHud => {
+            UiMode::CompactHud | UiMode::Spend => {
                 self.scroll_offset = self.scroll_offset.saturating_sub(1);
             }
             UiMode::Inspector => {
@@ -134,10 +149,10 @@ impl TuiState {
         }
     }
 
-    /// Moves selection (in Inspector) or scroll offset (in Compact HUD) down cleanly.
+    /// Moves selection (in Inspector) or scroll offset (in Compact HUD / Spend) down cleanly.
     pub const fn select_next(&mut self, len: usize) {
         match self.mode {
-            UiMode::CompactHud => {
+            UiMode::CompactHud | UiMode::Spend => {
                 self.scroll_offset = self.scroll_offset.saturating_add(1);
             }
             UiMode::Inspector => {
@@ -163,13 +178,40 @@ const fn pace_style(pace: &PaceStatus) -> Style {
 
 /// Renders the entire `pace` terminal dashboard into `frame`, clamping scroll state to valid bounds.
 pub fn render_dashboard(frame: &mut Frame<'_>, snapshot: &DashboardSnapshot, state: &mut TuiState) {
-    render_dashboard_at(frame, snapshot, state, snapshot.captured_at_unix_secs);
+    render_dashboard_with_spend_at(frame, snapshot, None, state, snapshot.captured_at_unix_secs);
 }
 
 /// Renders the dashboard using an explicit wall-clock `now_unix` for observation age labels.
 pub fn render_dashboard_at(
     frame: &mut Frame<'_>,
     snapshot: &DashboardSnapshot,
+    state: &mut TuiState,
+    now_unix: u64,
+) {
+    render_dashboard_with_spend_at(frame, snapshot, None, state, now_unix);
+}
+
+/// Renders the `pace` terminal dashboard with optional local token & spend telemetry.
+pub fn render_dashboard_with_spend(
+    frame: &mut Frame<'_>,
+    snapshot: &DashboardSnapshot,
+    spend: Option<&SpendSnapshot>,
+    state: &mut TuiState,
+) {
+    render_dashboard_with_spend_at(
+        frame,
+        snapshot,
+        spend,
+        state,
+        snapshot.captured_at_unix_secs,
+    );
+}
+
+/// Renders the dashboard with optional spend telemetry and explicit wall-clock `now_unix`.
+pub fn render_dashboard_with_spend_at(
+    frame: &mut Frame<'_>,
+    snapshot: &DashboardSnapshot,
+    spend: Option<&SpendSnapshot>,
     state: &mut TuiState,
     now_unix: u64,
 ) {
@@ -195,7 +237,12 @@ pub fn render_dashboard_at(
         ])
         .split(layout_area);
 
-    render_header(frame, chunks[0], snapshot, state.mode, state.refreshing);
+    let header_syncing = if state.mode == UiMode::Spend {
+        state.spend_refreshing
+    } else {
+        state.refreshing
+    };
+    render_header(frame, chunks[0], snapshot, state.mode, header_syncing);
 
     state.scroll_offset = match state.mode {
         UiMode::CompactHud => render_compact_hud(
@@ -214,9 +261,16 @@ pub fn render_dashboard_at(
             state.scroll_offset,
             now_unix,
         ),
+        UiMode::Spend => render_spend_view(
+            frame,
+            chunks[1],
+            spend,
+            state.scroll_offset,
+            state.spend_refreshing,
+        ),
     };
 
-    render_footer(frame, chunks[2], snapshot, state.mode);
+    render_footer(frame, chunks[2], snapshot, state.mode, spend.is_some());
 }
 
 fn render_header(
@@ -229,6 +283,7 @@ fn render_header(
     let mode_tag = match mode {
         UiMode::CompactHud => "HUD",
         UiMode::Inspector => "INSPECTOR",
+        UiMode::Spend => "SPEND",
     };
 
     let bottleneck_span = snapshot.bottleneck.as_ref().map_or_else(
@@ -723,6 +778,652 @@ fn render_inspector(
     render_rows_scrolled(frame, area, &rows, scroll_offset, focus_range)
 }
 
+fn render_ratio_bar(fraction: f64, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    let clamped = fraction.clamp(0.0, 1.0);
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss,
+        reason = "small terminal bar width (<= 40) scaled by clamped unit fraction"
+    )]
+    let filled = (clamped * width as f64).round().min(width as f64) as usize;
+    let filled = if clamped > 0.0 && filled == 0 {
+        1
+    } else {
+        filled
+    };
+    format!(
+        "{}{}",
+        "█".repeat(filled),
+        "░".repeat(width.saturating_sub(filled))
+    )
+}
+
+fn daily_blocks(values: &[f64]) -> String {
+    const BLOCKS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    let max_val = values.iter().copied().fold(0.0_f64, f64::max);
+    values
+        .iter()
+        .map(|&v| {
+            if max_val <= 0.0 || v <= 0.0 {
+                '·'
+            } else {
+                #[allow(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "clamped normalized index in 0..=7 for 8-level Unicode block"
+                )]
+                let idx = ((v / max_val).clamp(0.0, 1.0) * 7.0).round() as usize;
+                BLOCKS[idx.min(7)]
+            }
+        })
+        .collect()
+}
+
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "proportional terminal bar scaling uses relative token counts"
+)]
+const fn tokens_as_f64(tokens: u64) -> f64 {
+    tokens as f64
+}
+
+fn push_pair_or_split(rows: &mut Vec<HudRow<'_>>, left: &str, right: &str, width: usize) {
+    let pair = format!("  {left} · {right}");
+    if display_width(&pair) <= width {
+        rows.push(HudRow::Text {
+            text: pair,
+            warn: false,
+        });
+    } else {
+        rows.push(HudRow::Text {
+            text: format!(
+                "  {}",
+                truncate_display_width_ellipsis(left, width.saturating_sub(2))
+            ),
+            warn: false,
+        });
+        rows.push(HudRow::Text {
+            text: format!(
+                "  {}",
+                truncate_display_width_ellipsis(right, width.saturating_sub(2))
+            ),
+            warn: false,
+        });
+    }
+}
+
+fn format_est_usd_tui(cost_usd: f64, total_tokens: u64, has_unpriced: bool) -> String {
+    if !has_unpriced {
+        return format!("est. {}", format_usd_compact(cost_usd));
+    }
+    if cost_usd <= 0.0 && total_tokens > 0 {
+        return "unpriced".to_owned();
+    }
+    if cost_usd > 0.0 {
+        return format!("est. {}+", format_usd_compact(cost_usd));
+    }
+    format!("est. {}", format_usd_compact(0.0))
+}
+
+fn push_spend_kpi_rows(rows: &mut Vec<HudRow<'_>>, snap: &SpendSnapshot, width: u16) {
+    let today_has_unpriced = snap
+        .daily
+        .iter()
+        .find(|d| d.date == snap.today_date)
+        .is_some_and(|d| d.has_unpriced);
+    let period_has_unpriced = snap.daily.iter().any(|d| d.has_unpriced)
+        || snap.by_provider.iter().any(|p| p.has_unpriced);
+    let week_has_unpriced = snap.daily.iter().rev().take(7).any(|d| d.has_unpriced)
+        || (snap.window_days < 7 && snap.has_unpriced_models);
+    let today_seg = format!(
+        "Today {} ({})",
+        format_tokens_compact(snap.today.total_tokens),
+        format_est_usd_tui(
+            snap.today.cost_usd,
+            snap.today.total_tokens,
+            today_has_unpriced,
+        ),
+    );
+    let week_seg = format!(
+        "7d {} ({})",
+        format_tokens_compact(snap.last_7d.total_tokens),
+        format_est_usd_tui(
+            snap.last_7d.cost_usd,
+            snap.last_7d.total_tokens,
+            week_has_unpriced,
+        ),
+    );
+    let period_seg = format!(
+        "{}d {} ({}){}",
+        snap.window_days,
+        format_tokens_compact(snap.period.total_tokens),
+        format_est_usd_tui(
+            snap.period.cost_usd,
+            snap.period.total_tokens,
+            period_has_unpriced,
+        ),
+        if snap.has_partial_coverage {
+            " [partial]"
+        } else {
+            ""
+        },
+    );
+    let cache_seg = snap.period.cache_hit_ratio.map_or_else(
+        || "cache —".to_owned(),
+        |r| format!("cache {}% hit", r.percent_rounded()),
+    );
+    let mut left_parts = vec![today_seg.as_str()];
+    if snap.window_days != 7 {
+        left_parts.push(week_seg.as_str());
+    }
+    if snap.window_days != 1 {
+        left_parts.push(period_seg.as_str());
+    } else if snap.has_partial_coverage {
+        left_parts.push("[partial]");
+    }
+    let left = left_parts.join("  ·  ");
+    let avail_left = usize::from(width).saturating_sub(28);
+    let w = usize::from(width);
+    if width < 76
+        || left.chars().count().saturating_add(3) > avail_left
+        || cache_seg.chars().count() > 28
+    {
+        if snap.window_days == 7 {
+            push_pair_or_split(rows, &today_seg, &period_seg, w);
+            rows.push(HudRow::Text {
+                text: format!("  {cache_seg}"),
+                warn: false,
+            });
+        } else if snap.window_days == 1 {
+            push_pair_or_split(rows, &today_seg, &week_seg, w);
+            let second_left = if snap.has_partial_coverage {
+                "[partial]"
+            } else {
+                ""
+            };
+            if second_left.is_empty() {
+                rows.push(HudRow::Text {
+                    text: format!("  {cache_seg}"),
+                    warn: false,
+                });
+            } else {
+                push_pair_or_split(rows, second_left, &cache_seg, w);
+            }
+        } else {
+            push_pair_or_split(rows, &today_seg, &week_seg, w);
+            push_pair_or_split(rows, &period_seg, &cache_seg, w);
+        }
+    } else {
+        rows.push(HudRow::Title {
+            left,
+            right: cache_seg,
+            selected: false,
+            warn: false,
+        });
+    }
+}
+
+fn build_spend_rows(snap: &SpendSnapshot, width: u16) -> Vec<HudRow<'_>> {
+    let mut rows: Vec<HudRow<'_>> = Vec::new();
+    push_spend_kpi_rows(&mut rows, snap, width);
+
+    let series: Vec<f64> = snap
+        .daily
+        .iter()
+        .map(|d| tokens_as_f64(d.total_tokens))
+        .collect();
+    let first_day = snap.daily.first().map_or("", |d| d.date.as_str());
+    let last_day = snap.daily.last().map_or("", |d| d.date.as_str());
+    let full_daily = format!(
+        "  daily  {}   ({first_day} .. {last_day})",
+        daily_blocks(&series)
+    );
+    let daily_line = if full_daily.chars().count() <= usize::from(width) {
+        full_daily
+    } else {
+        // Retain the newest days so today's activity is never clipped in narrow terminals.
+        let max_blocks = usize::from(width).saturating_sub(2).max(1);
+        let tail = &series[series.len().saturating_sub(max_blocks)..];
+        format!("  {}", daily_blocks(tail))
+    };
+    rows.push(HudRow::Text {
+        text: daily_line,
+        warn: false,
+    });
+    rows.push(HudRow::Blank);
+
+    push_spend_breakdown_rows(&mut rows, snap, width);
+    rows.push(HudRow::Blank);
+    push_wrapped_text_rows(&mut rows, &snap.pricing_note, width);
+    rows
+}
+
+fn display_width(raw: &str) -> usize {
+    Span::raw(raw).width()
+}
+
+fn truncate_display_width_ellipsis(raw: &str, max_cols: usize) -> String {
+    if max_cols == 0 {
+        return String::new();
+    }
+    if display_width(raw) <= max_cols {
+        return raw.to_owned();
+    }
+    if max_cols == 1 {
+        return "…".to_owned();
+    }
+    let budget = max_cols - 1;
+    let mut out = String::new();
+    let mut used = 0_usize;
+    let span = Span::raw(raw);
+    for g in span.styled_graphemes(Style::default()) {
+        let gw = display_width(g.symbol);
+        if used.saturating_add(gw) > budget {
+            break;
+        }
+        out.push_str(g.symbol);
+        used = used.saturating_add(gw);
+    }
+    out.push('…');
+    out
+}
+
+fn pad_right_display_width(raw: &str, target_cols: usize) -> String {
+    let mut out = truncate_display_width_ellipsis(raw, target_cols);
+    let pad = target_cols.saturating_sub(display_width(&out));
+    for _ in 0..pad {
+        out.push(' ');
+    }
+    out
+}
+
+fn push_wrapped_text_rows(rows: &mut Vec<HudRow<'_>>, text: &str, width: u16) {
+    let max_cols = usize::from(width).saturating_sub(2).max(1);
+    let mut line = String::new();
+    let mut line_len = 0_usize;
+    for word in text.split_whitespace() {
+        let wlen = display_width(word);
+        if line.is_empty() {
+            if wlen <= max_cols {
+                line.push_str(word);
+                line_len = wlen;
+            } else {
+                rows.push(HudRow::Text {
+                    text: format!("  {}", truncate_display_width_ellipsis(word, max_cols)),
+                    warn: false,
+                });
+            }
+        } else if line_len.saturating_add(1).saturating_add(wlen) <= max_cols {
+            line.push(' ');
+            line.push_str(word);
+            line_len = line_len.saturating_add(1).saturating_add(wlen);
+        } else {
+            rows.push(HudRow::Text {
+                text: format!("  {line}"),
+                warn: false,
+            });
+            line.clear();
+            line.push_str(word);
+            line_len = wlen;
+        }
+    }
+    if !line.is_empty() {
+        rows.push(HudRow::Text {
+            text: format!("  {}", truncate_display_width_ellipsis(&line, max_cols)),
+            warn: false,
+        });
+    }
+}
+
+fn push_labeled_reading_rows(
+    rows: &mut Vec<HudRow<'_>>,
+    label: &str,
+    reading: &str,
+    width: u16,
+    warn: bool,
+) {
+    let w = usize::from(width);
+    // Reserve display cells for `  {label} · {reading}` (prefix 2 + sep 3).
+    let overhead = 5_usize.saturating_add(display_width(reading));
+    if w >= overhead.saturating_add(5) {
+        let max_label = w - overhead;
+        let clipped = truncate_display_width_ellipsis(label, max_label);
+        rows.push(HudRow::Text {
+            text: format!("  {clipped} · {reading}"),
+            warn,
+        });
+    } else {
+        rows.push(HudRow::Text {
+            text: format!(
+                "  {}",
+                truncate_display_width_ellipsis(label, w.saturating_sub(2))
+            ),
+            warn,
+        });
+        rows.push(HudRow::Text {
+            text: format!(
+                "    {}",
+                truncate_display_width_ellipsis(reading, w.saturating_sub(4))
+            ),
+            warn,
+        });
+    }
+}
+
+struct ProviderRowLayout {
+    tok: String,
+    est: String,
+    partial: &'static str,
+    cache: String,
+    max_bar: usize,
+}
+
+fn plan_provider_row(
+    p: &pace_core::ProviderSpendSummary,
+    width: u16,
+    desired_bar_w: usize,
+) -> ProviderRowLayout {
+    let w = usize::from(width);
+    let tok = format_tokens_compact(p.period_tokens);
+    let est = format_est_usd_tui(p.period_cost_usd, p.period_tokens, p.has_unpriced);
+    let partial = if p.has_partial_coverage {
+        " [partial]"
+    } else {
+        ""
+    };
+    let cache_full = if width >= 76 {
+        p.cache_hit_ratio.map_or_else(String::new, |r| {
+            format!(" · {}% cache", r.percent_rounded())
+        })
+    } else {
+        String::new()
+    };
+    // Reserve non-negotiable space for the provider label, token count, cost estimate,
+    // and `[partial]` marker BEFORE allocating the bar and optional cache suffix.
+    let name_w = p.display_name.as_str().chars().count().max(14);
+    let tok_w = tok.chars().count().max(7);
+    let est_w = est.chars().count().max(13);
+    let fixed_no_cache = 2 + name_w + 1 + 2 + tok_w + 6 + est_w + partial.chars().count();
+    let cache_w = cache_full.chars().count();
+    let (cache, max_bar) = if desired_bar_w == 0 {
+        (String::new(), 0)
+    } else if !cache_full.is_empty() && w >= fixed_no_cache + cache_w + 8 {
+        (
+            cache_full,
+            (w - fixed_no_cache - cache_w).min(desired_bar_w),
+        )
+    } else if w >= fixed_no_cache + 6 {
+        (String::new(), (w - fixed_no_cache).min(desired_bar_w))
+    } else {
+        (String::new(), 0)
+    };
+    ProviderRowLayout {
+        tok,
+        est,
+        partial,
+        cache,
+        max_bar,
+    }
+}
+
+fn push_spend_breakdown_rows(rows: &mut Vec<HudRow<'_>>, snap: &SpendSnapshot, width: u16) {
+    if snap.by_provider.is_empty() {
+        rows.push(HudRow::Text {
+            text: format!("  No usage in the last {}d window.", snap.window_days),
+            warn: false,
+        });
+        push_spend_model_project_rows(rows, snap, width);
+        return;
+    }
+    rows.push(HudRow::Title {
+        left: "By Provider".to_owned(),
+        right: format!("{} tok", format_tokens_compact(snap.period.total_tokens)),
+        selected: false,
+        warn: false,
+    });
+    let max_provider = snap
+        .by_provider
+        .iter()
+        .map(|p| tokens_as_f64(p.period_tokens))
+        .fold(0.0_f64, f64::max);
+    let desired_bar_w: usize = if width < 56 {
+        0
+    } else if width < 76 {
+        8
+    } else {
+        18
+    };
+    let w = usize::from(width);
+    let row_specs: Vec<ProviderRowLayout> = snap
+        .by_provider
+        .iter()
+        .map(|p| plan_provider_row(p, width, desired_bar_w))
+        .collect();
+    let shared_bar_w = row_specs
+        .iter()
+        .filter(|spec| spec.max_bar > 0)
+        .map(|spec| spec.max_bar)
+        .min()
+        .unwrap_or(0);
+    for (p, spec) in snap.by_provider.iter().zip(row_specs) {
+        let ratio = if max_provider > 0.0 {
+            tokens_as_f64(p.period_tokens) / max_provider
+        } else {
+            0.0
+        };
+        let reading = format!("{} tok · {}{}", spec.tok, spec.est, spec.partial);
+        if width < 44 {
+            push_labeled_reading_rows(
+                rows,
+                p.short_code.as_str(),
+                &reading,
+                width,
+                p.has_partial_coverage,
+            );
+            continue;
+        }
+        if spec.max_bar == 0 {
+            let compact = format!(
+                "  {:<10} {:>6} tok · {}{}",
+                p.short_code.as_str(),
+                spec.tok,
+                spec.est,
+                spec.partial,
+            );
+            if compact.chars().count() <= w {
+                rows.push(HudRow::Text {
+                    text: compact,
+                    warn: p.has_partial_coverage,
+                });
+            } else {
+                push_labeled_reading_rows(
+                    rows,
+                    p.short_code.as_str(),
+                    &reading,
+                    width,
+                    p.has_partial_coverage,
+                );
+            }
+            continue;
+        }
+        let bar_w = shared_bar_w.min(spec.max_bar);
+        let text = format!(
+            "  {:<14} {}  {:>7} tok  {:>13}{}{}",
+            p.display_name.as_str(),
+            render_ratio_bar(ratio, bar_w),
+            spec.tok,
+            spec.est,
+            spec.cache,
+            spec.partial,
+        );
+        rows.push(HudRow::Text {
+            text,
+            warn: p.has_partial_coverage,
+        });
+    }
+
+    push_spend_model_project_rows(rows, snap, width);
+}
+
+fn sanitize_tui_label(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_control() {
+            for esc in ch.escape_default() {
+                out.push(esc);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn push_spend_model_project_rows(rows: &mut Vec<HudRow<'_>>, snap: &SpendSnapshot, width: u16) {
+    if !snap.by_model.is_empty() {
+        rows.push(HudRow::Blank);
+        rows.push(HudRow::Title {
+            left: "Top Models".to_owned(),
+            right: format!("{} tracked", snap.by_model.len()),
+            selected: false,
+            warn: false,
+        });
+        for m in snap.by_model.iter().take(6) {
+            let est = format_est_usd_tui(m.cost_usd, m.total_tokens, m.has_unpriced || !m.priced);
+            let marker = if !m.priced {
+                " (unpriced)"
+            } else if m.has_unpriced {
+                " (partial)"
+            } else {
+                ""
+            };
+            let labeled = format!(
+                "{} ({})",
+                sanitize_tui_label(m.model.as_str()),
+                m.provider_id.short_code()
+            );
+            let reading = format!("{} · {est}{marker}", format_tokens_compact(m.total_tokens));
+            let wide_reading = format!(
+                "{:>7} tok  {:>13}{marker}",
+                format_tokens_compact(m.total_tokens),
+                est,
+            );
+            let min_wide = 35_usize.saturating_add(display_width(&wide_reading));
+            if usize::from(width) < min_wide {
+                push_labeled_reading_rows(
+                    rows,
+                    &labeled,
+                    &reading,
+                    width,
+                    !m.priced || m.has_unpriced,
+                );
+            } else {
+                rows.push(HudRow::Text {
+                    text: format!("  {} {wide_reading}", pad_right_display_width(&labeled, 32)),
+                    warn: !m.priced || m.has_unpriced,
+                });
+            }
+        }
+    }
+
+    if !snap.by_project.is_empty() {
+        rows.push(HudRow::Blank);
+        rows.push(HudRow::Title {
+            left: "Top Projects".to_owned(),
+            right: format!("{} tracked", snap.by_project.len()),
+            selected: false,
+            warn: false,
+        });
+        for proj in snap.by_project.iter().take(5) {
+            let project = sanitize_tui_label(proj.project.as_str());
+            let est = format_est_usd_tui(proj.cost_usd, proj.total_tokens, proj.has_unpriced);
+            let reading = format!("{} · {est}", format_tokens_compact(proj.total_tokens));
+            let wide_reading = format!(
+                "{:>7} tok  {:>13}",
+                format_tokens_compact(proj.total_tokens),
+                est,
+            );
+            let min_wide = 35_usize.saturating_add(display_width(&wide_reading));
+            if usize::from(width) < min_wide {
+                push_labeled_reading_rows(rows, &project, &reading, width, false);
+            } else {
+                rows.push(HudRow::Text {
+                    text: format!("  {} {wide_reading}", pad_right_display_width(&project, 32)),
+                    warn: false,
+                });
+            }
+        }
+    }
+}
+
+fn render_spend_view(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    spend: Option<&SpendSnapshot>,
+    scroll_offset: usize,
+    refreshing: bool,
+) -> usize {
+    let Some(snap) = spend else {
+        let msg = if refreshing {
+            "  Scanning local session logs for token usage & spend…"
+        } else {
+            "  No local token spend telemetry loaded yet."
+        };
+        frame.render_widget(
+            Paragraph::new(vec![
+                Line::raw(""),
+                Line::styled(msg, Style::default().fg(Color::Gray)),
+            ]),
+            area,
+        );
+        return 0;
+    };
+
+    if snap.today.total_tokens == 0
+        && snap.today.cost_usd <= 0.0
+        && snap.last_7d.total_tokens == 0
+        && snap.last_7d.cost_usd <= 0.0
+        && snap.period.total_tokens == 0
+        && snap.period.cost_usd <= 0.0
+        && snap.by_provider.is_empty()
+    {
+        let mut lines = vec![Line::raw("")];
+        if snap.has_partial_coverage {
+            lines.push(Line::styled(
+                "  ▲ Partial coverage: one or more provider spend probes failed.",
+                Style::default().fg(Color::Yellow),
+            ));
+        }
+        lines.push(Line::styled(
+            format!(
+                "  No local token logs found in the last {} days.",
+                snap.window_days
+            ),
+            Style::default().fg(Color::Gray),
+        ));
+        lines.push(Line::styled(
+            "  Session logs from Claude, Codex, Gemini, Grok, and OpenCode appear here automatically.",
+            Style::default().fg(Color::DarkGray),
+        ));
+        if snap.has_partial_coverage {
+            lines.push(Line::raw(""));
+            lines.push(Line::styled(
+                format!("  {}", snap.pricing_note),
+                Style::default().fg(Color::DarkGray),
+            ));
+        }
+        frame.render_widget(Paragraph::new(lines), area);
+        return 0;
+    }
+
+    let rows = build_spend_rows(snap, area.width);
+    render_rows_scrolled(frame, area, &rows, scroll_offset, None)
+}
+
 fn render_provider_title_row(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -819,7 +1520,13 @@ fn render_window_row(frame: &mut Frame<'_>, area: Rect, w: &QuotaWindow, focused
     );
 }
 
-fn render_footer(frame: &mut Frame<'_>, area: Rect, snapshot: &DashboardSnapshot, mode: UiMode) {
+fn render_footer(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    snapshot: &DashboardSnapshot,
+    mode: UiMode,
+    has_spend: bool,
+) {
     let sep = "─".repeat(usize::from(area.width));
     let mut idle_names: Vec<&str> = Vec::new();
     let mut degraded_names: Vec<&str> = Vec::new();
@@ -849,7 +1556,15 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, snapshot: &DashboardSnapshot
 
     let toggle_label = match mode {
         UiMode::CompactHud => "[Tab] Inspector",
-        UiMode::Inspector => "[Tab] Compact HUD",
+        UiMode::Inspector | UiMode::Spend => "[Tab] Compact HUD",
+    };
+    let spend_hint = if has_spend || mode == UiMode::Spend {
+        match mode {
+            UiMode::Spend => "   [s] Quotas",
+            UiMode::CompactHud | UiMode::Inspector => "   [s] Spend",
+        }
+    } else {
+        ""
     };
 
     let left_color = if degraded_names.is_empty() {
@@ -863,7 +1578,7 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, snapshot: &DashboardSnapshot
         Line::from(vec![
             Span::styled(format!("  {left_note}"), Style::default().fg(left_color)),
             Span::styled(
-                format!("   ·   {toggle_label}   [r] Refresh   [q] Quit"),
+                format!("   ·   {toggle_label}{spend_hint}   [r] Refresh   [q] Quit"),
                 Style::default().fg(Color::Gray),
             ),
         ]),

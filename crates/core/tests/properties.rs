@@ -1,8 +1,9 @@
 use pace_core::{
     Clock, DashboardSnapshot, DomainError, NonEmptyLabel, PaceStatus, ProviderId, ProviderSnapshot,
-    ProviderState, QuotaWindow, Ratio, SimConfig, SourceHealth, UsdAmount, VirtualClock,
-    WindowDuration, WindowKind, build_dashboard, evaluate_pace, remaining_secs, run_simulation,
-    select_bottleneck,
+    ProviderState, QuotaWindow, Ratio, SimConfig, SourceHealth, SpendRollupEntry, SpendSnapshot,
+    TokenCounts, UsdAmount, VirtualClock, WindowDuration, WindowKind, build_dashboard,
+    build_spend_snapshot, days_since_epoch_to_ymd, evaluate_pace, remaining_secs, run_simulation,
+    select_bottleneck, unix_secs_to_ymd, ymd_to_days_since_epoch,
 };
 use proptest::prelude::*;
 
@@ -769,6 +770,87 @@ proptest! {
         prop_assert!(decoded_res.is_ok());
         if let Ok(decoded) = decoded_res {
             prop_assert_eq!(decoded, snapshot);
+        }
+    }
+
+    #[test]
+    fn spend_snapshot_conserves_tokens_monotonic_windows_and_roundtrips(
+        days_ago in prop::collection::vec(0_u8..45, 0..24),
+        provider_idx in prop::collection::vec(0_usize..5, 24),
+        input_k in prop::collection::vec(0_u64..50_000, 24),
+        output_k in prop::collection::vec(0_u64..10_000, 24),
+        cache_k in prop::collection::vec(0_u64..200_000, 24),
+    ) {
+        let now_secs = 1_776_600_000_u64;
+        let today_ymd = unix_secs_to_ymd(now_secs, 0);
+        let today_days = ymd_to_days_since_epoch(&today_ymd).unwrap_or(20_560);
+        let providers = ProviderId::ALL;
+        let models = [
+            "claude-sonnet-4-6",
+            "gpt-5.4",
+            "gemini-4-neon",
+            "grok-4.7-build",
+            "kimi-k2.5",
+        ];
+
+        let mut entries = Vec::with_capacity(days_ago.len());
+        let mut expected_30d_tokens = 0_u64;
+        let mut expected_7d_tokens = 0_u64;
+        let mut expected_today_tokens = 0_u64;
+
+        for (i, &ago) in days_ago.iter().enumerate() {
+            let p_idx = provider_idx[i];
+            let date = days_since_epoch_to_ymd(today_days - i64::from(ago));
+            let tokens = TokenCounts {
+                input: input_k[i] * 100,
+                output: output_k[i] * 100,
+                cache_read: cache_k[i] * 100,
+                cache_write: 0,
+                reasoning: 0,
+            };
+            if ago < 30 {
+                expected_30d_tokens = expected_30d_tokens.saturating_add(tokens.total());
+            }
+            if ago < 7 {
+                expected_7d_tokens = expected_7d_tokens.saturating_add(tokens.total());
+            }
+            if ago == 0 {
+                expected_today_tokens = expected_today_tokens.saturating_add(tokens.total());
+            }
+            entries.push(SpendRollupEntry {
+                date,
+                provider: providers[p_idx],
+                model: label(models[p_idx]),
+                project: label("pace"),
+                tokens,
+                cache_write_1h_tokens: 0,
+                reported_cost_microusd: None,
+                reported_cost_exact: None,
+                estimated_date: false,
+            });
+        }
+
+        let snap = build_spend_snapshot(now_secs, 0, 30, &entries);
+        prop_assert_eq!(snap.daily.len(), 30);
+        prop_assert_eq!(snap.today.total_tokens, expected_today_tokens);
+        prop_assert_eq!(snap.last_7d.total_tokens, expected_7d_tokens);
+        prop_assert_eq!(snap.period.total_tokens, expected_30d_tokens);
+        prop_assert!(snap.today.total_tokens <= snap.last_7d.total_tokens);
+        prop_assert!(snap.last_7d.total_tokens <= snap.period.total_tokens);
+        prop_assert!(snap.today.cost_usd <= snap.last_7d.cost_usd + 1e-6);
+        prop_assert!(snap.last_7d.cost_usd <= snap.period.cost_usd + 1e-6);
+
+        let sum_daily_tokens: u64 = snap.daily.iter().map(|d| d.total_tokens).sum();
+        prop_assert_eq!(sum_daily_tokens, snap.period.total_tokens);
+
+        let sum_provider_tokens: u64 = snap.by_provider.iter().map(|p| p.tokens.total()).sum();
+        prop_assert_eq!(sum_provider_tokens, snap.period.total_tokens);
+
+        let encoded = serde_json::to_string(&snap).unwrap_or_default();
+        let decoded = serde_json::from_str::<SpendSnapshot>(&encoded);
+        prop_assert!(decoded.is_ok());
+        if let Ok(d) = decoded {
+            prop_assert_eq!(d, snap);
         }
     }
 }

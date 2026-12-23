@@ -93,7 +93,7 @@ def require_asset_sha(checksums: dict[str, str], name: str) -> str:
 
 
 def render_formula_ruby(version: str, tag: str, checksums: dict[str, str]) -> str:
-    clean = validate_version_tag(version, tag)
+    validate_version_tag(version, tag)
     mac_arm = f"pace-{tag}-aarch64-apple-darwin.tar.gz"
     mac_intel = f"pace-{tag}-x86_64-apple-darwin.tar.gz"
     linux_x64 = f"pace-{tag}-x86_64-unknown-linux-gnu.tar.gz"
@@ -105,7 +105,6 @@ def render_formula_ruby(version: str, tag: str, checksums: dict[str, str]) -> st
     return f'''class Pace < Formula
   desc "Lightweight AI quota pacing monitor CLI and TUI"
   homepage "{REPO_URL}"
-  version "{clean}"
   license "MIT"
 
   on_macos do
@@ -151,7 +150,7 @@ def render_cask_ruby(version: str, tag: str, checksums: dict[str, str]) -> str:
   arch arm: "aarch64", intel: "x64"
 
   version "{clean}"
-  sha256 arm: "{sha_arm}",
+  sha256 arm:   "{sha_arm}",
          intel: "{sha_x64}"
 
   url "{REPO_URL}/releases/download/v#{{version}}/pace_#{{version}}_#{{arch}}.dmg"
@@ -164,19 +163,19 @@ def render_cask_ruby(version: str, tag: str, checksums: dict[str, str]) -> str:
     strategy :github_latest
   end
 
+  depends_on :macos
+
   app "pace.app"
   binary "#{{appdir}}/pace.app/Contents/MacOS/pace"
 
   uninstall quit: "dev.mattpjohnston.pace"
 
+  zap trash: "~/.cache/pace"
+
   caveats <<~EOS
     macOS builds are currently unsigned. Before the first launch, clear Gatekeeper quarantine:
       xattr -cr #{{appdir}}/pace.app
   EOS
-
-  zap trash: [
-    "~/.cache/pace",
-  ]
 end
 '''
 

@@ -2,6 +2,7 @@ pub mod domain;
 pub mod pacing;
 pub mod ports;
 pub mod sim;
+pub mod spend;
 
 pub use domain::{
     AttributionSummary, BottleneckSummary, DashboardSnapshot, DomainError, NonEmptyLabel,
@@ -15,3 +16,11 @@ pub use pacing::{
 };
 pub use ports::{Clock, CommandError, CommandOutput, CommandRunner, FileSystem, FsError};
 pub use sim::{SimConfig, SimReport, SimViolation, VirtualClock, run_simulation};
+pub use spend::{
+    DEFAULT_SPEND_WINDOW_DAYS, DailySpendBucket, ExactMicroDecimal, ExactMicroDelta,
+    MAX_OPENCODE_MICROUSD, MAX_SPEND_WINDOW_DAYS, ModelPricing, ModelSpendSummary,
+    ProjectSpendSummary, ProviderDaySpend, ProviderSpendSummary, SPEND_SCHEMA_VERSION,
+    SpendRollupEntry, SpendSnapshot, SpendTotals, TokenCounts, UNATTRIBUTED_PROJECT,
+    build_spend_snapshot, build_spend_snapshot_with_coverage, days_since_epoch_to_ymd,
+    lookup_model_pricing, unix_secs_to_ymd, ymd_to_days_since_epoch,
+};

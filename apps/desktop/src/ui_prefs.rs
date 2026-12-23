@@ -142,6 +142,7 @@ pub(super) struct UiPreferences {
     pub(super) cursor_trail: bool,
     pub(super) cursor_effect: CursorEffect,
     pub(super) app_icon: AppIconVariant,
+    pub(super) show_popover_spend: bool,
 }
 
 impl Default for UiPreferences {
@@ -159,6 +160,7 @@ impl Default for UiPreferences {
             cursor_trail: true,
             cursor_effect: CursorEffect::default(),
             app_icon: AppIconVariant::default(),
+            show_popover_spend: false,
         }
     }
 }
@@ -178,6 +180,7 @@ pub(super) struct UiPreferencesPatch {
     pub(super) cursor_trail: Option<bool>,
     pub(super) cursor_effect: Option<CursorEffect>,
     pub(super) app_icon: Option<AppIconVariant>,
+    pub(super) show_popover_spend: Option<bool>,
 }
 
 impl UiPreferencesPatch {
@@ -228,6 +231,9 @@ impl UiPreferencesPatch {
         if let Some(v) = self.app_icon {
             target.app_icon = v;
         }
+        if let Some(v) = self.show_popover_spend {
+            target.show_popover_spend = v;
+        }
     }
 }
 
@@ -249,6 +255,10 @@ impl TrayColorMode {
     }
 }
 
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "2026-12-20: flat serialized IPC DTO carries independent UI capability and feature flags"
+)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub(super) struct UiAppearance {
     pub(super) app_version: &'static str,
@@ -269,6 +279,7 @@ pub(super) struct UiAppearance {
     pub(super) cursor_trail: bool,
     pub(super) cursor_effect: CursorEffect,
     pub(super) app_icon: AppIconVariant,
+    pub(super) show_popover_spend: bool,
     pub(super) revision: u64,
 }
 
@@ -338,6 +349,7 @@ fn build_appearance(state: UiPrefsState) -> UiAppearance {
         cursor_trail: state.prefs.cursor_trail,
         cursor_effect: state.prefs.cursor_effect,
         app_icon: state.prefs.app_icon,
+        show_popover_spend: state.prefs.show_popover_spend,
         revision: state.revision,
     }
 }
@@ -541,6 +553,7 @@ mod tests {
         assert!(initial.cursor_trail);
         assert_eq!(initial.cursor_effect, CursorEffect::Warp);
         assert_eq!(initial.app_icon, AppIconVariant::Bright);
+        assert!(!initial.show_popover_spend);
         assert_eq!(initial.tray_title_supported, tray_title_supported());
         assert_eq!(initial.tray_color_mode, TrayColorMode::host_default());
         assert_eq!(initial.revision, 0);
@@ -589,6 +602,7 @@ mod tests {
             cursor_effect: Some(CursorEffect::Ripple),
             app_icon: Some(AppIconVariant::Twilight),
             color_scheme: Some(ColorScheme::Dark),
+            show_popover_spend: Some(true),
             ..UiPreferencesPatch::default()
         })?;
         assert!(!classic.vibrancy);
@@ -601,6 +615,7 @@ mod tests {
         assert_eq!(classic.cursor_effect, CursorEffect::Ripple);
         assert_eq!(classic.app_icon, AppIconVariant::Twilight);
         assert_eq!(classic.color_scheme, ColorScheme::Dark);
+        assert!(classic.show_popover_spend);
 
         // Restoring Glass re-enables native vibrancy desire.
         let back_glass = mgr.apply_patch(UiPreferencesPatch {
@@ -623,6 +638,7 @@ mod tests {
         assert_eq!(snap.cursor_effect, CursorEffect::Ripple);
         assert_eq!(snap.app_icon, AppIconVariant::Twilight);
         assert_eq!(snap.color_scheme, ColorScheme::Dark);
+        assert!(snap.show_popover_spend);
         assert_eq!(snap.effective_theme, host_platform());
         Ok(())
     }
@@ -706,6 +722,7 @@ mod tests {
         assert_eq!(legacy.palette, UiPalette::Slate);
         assert!(legacy.cursor_trail);
         assert_eq!(legacy.cursor_effect, CursorEffect::Warp);
+        assert!(!legacy.show_popover_spend);
 
         // Corrupt JSON recovers safely to clean defaults without panicking or erroring.
         std::fs::write(tmp.path().join("ui-prefs.json"), "{not-valid-json")?;

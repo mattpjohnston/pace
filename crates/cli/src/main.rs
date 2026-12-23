@@ -4,10 +4,13 @@ use pace_cli::setup::{
     systemd_service_unit, tmux_snippet, waybar_snippet,
 };
 use pace_cli::update_cmd::run_update;
-use pace_cli::{OutputFormat, render_doctor, render_inspect, render_status};
+use pace_cli::{
+    OutputFormat, SpendGroupBy, render_doctor, render_inspect, render_spend, render_status,
+};
 use pace_core::Clock;
 use pace_core::{
-    DashboardSnapshot, FileSystem, SimConfig, extract_observed_warning, run_simulation,
+    DEFAULT_SPEND_WINDOW_DAYS, DashboardSnapshot, FileSystem, SimConfig, SpendSnapshot,
+    extract_observed_warning, run_simulation,
 };
 use pace_providers::setup::{
     CLAUDE_STATUSLINE_COMMAND, ClaudeHookInstallMode, ClaudeHookInstallResult,
@@ -16,7 +19,8 @@ use pace_providers::setup::{
 use pace_providers::update::{UPDATE_CHECK_TTL_SECS, check_latest_release_cached};
 use pace_providers::{
     RealFileSystem, SystemClock, load_local_retained_observation, load_retained_observation,
-    probe_fixture_dir, probe_local_instant, probe_local_system_cached, record_observation_in_cache,
+    probe_fixture_dir, probe_fixture_spend, probe_local_instant, probe_local_spend_cached,
+    probe_local_system_cached, record_observation_in_cache,
 };
 use std::fs;
 use std::io::{IsTerminal, Read, Write as _};
@@ -57,6 +61,27 @@ enum Command {
         #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
         format: OutputFormat,
         /// Force a live probe bypassing the 30s local snapshot cache.
+        #[arg(long)]
+        fresh: bool,
+        /// Optional synthetic home directory for deterministic testing.
+        #[arg(long)]
+        fixture_dir: Option<String>,
+        /// Deterministic UNIX timestamp used alongside `--fixture-dir`.
+        #[arg(long, default_value_t = 1_765_000_000)]
+        now: u64,
+    },
+    /// Summarize local-first daily token usage and API-equivalent spend across providers.
+    Spend {
+        /// Rolling lookback window in days (1..=90).
+        #[arg(long, default_value_t = DEFAULT_SPEND_WINDOW_DAYS, value_parser = clap::value_parser!(u16).range(1..=90))]
+        days: u16,
+        /// Emit the full structured `SpendSnapshot` JSON.
+        #[arg(long)]
+        json: bool,
+        /// Breakdown dimension for table output.
+        #[arg(long, value_enum, default_value_t = SpendGroupBy::Provider)]
+        by: SpendGroupBy,
+        /// Force a fresh external CLI stats probe (bypassing the 5-minute `OpenCode` cache).
         #[arg(long)]
         fresh: bool,
         /// Optional synthetic home directory for deterministic testing.
@@ -163,6 +188,18 @@ fn load_snapshot(fixture_dir: Option<&str>, now: u64, fresh: bool) -> DashboardS
     fixture_dir.map_or_else(
         || probe_local_system_cached(if fresh { 0 } else { 30 }),
         |dir| probe_fixture_dir(dir, now),
+    )
+}
+
+fn load_spend_snapshot(
+    fixture_dir: Option<&str>,
+    now: u64,
+    days: u16,
+    fresh: bool,
+) -> SpendSnapshot {
+    fixture_dir.map_or_else(
+        || probe_local_spend_cached(days, fresh),
+        |dir| probe_fixture_spend(dir, now, days),
     )
 }
 
@@ -948,6 +985,28 @@ fn run_status_command(
     }
 }
 
+fn run_spend_command(
+    days: u16,
+    json: bool,
+    by: SpendGroupBy,
+    fresh: bool,
+    fixture_dir: Option<&str>,
+    now: u64,
+) -> ExitCode {
+    tracing::info!(days, json, ?by, fresh, "running pace spend");
+    let snapshot = load_spend_snapshot(fixture_dir, now, days, fresh);
+    match render_spend(&snapshot, by, json) {
+        Ok(out) => {
+            println!("{out}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("pace spend error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn run_sim_command(seed: u64, ticks: u64, step_secs: u64) -> ExitCode {
     let cfg = SimConfig {
         seed,
@@ -1117,11 +1176,25 @@ fn init_tracing(verbose: bool) {
 
 fn run_tui_command(fixture_dir: Option<&str>, now: u64) -> ExitCode {
     let initial = fixture_dir.map_or_else(probe_local_instant, |dir| probe_fixture_dir(dir, now));
+    let initial_spend =
+        fixture_dir.map(|dir| probe_fixture_spend(dir, now, DEFAULT_SPEND_WINDOW_DAYS));
     let auto_refresh = fixture_dir.is_none();
     let fixture_owned = fixture_dir.map(str::to_owned);
-    let res = pace_tui::run_tui_with_initial(initial, auto_refresh, move || {
-        load_snapshot(fixture_owned.as_deref(), now, true)
-    });
+    let spend_fixture = fixture_owned.clone();
+    let res = pace_tui::run_tui_with_spend(
+        initial,
+        initial_spend,
+        auto_refresh,
+        move || load_snapshot(fixture_owned.as_deref(), now, true),
+        move |force| {
+            Some(load_spend_snapshot(
+                spend_fixture.as_deref(),
+                now,
+                DEFAULT_SPEND_WINDOW_DAYS,
+                force,
+            ))
+        },
+    );
     if let Err(err) = res {
         eprintln!("pace tui error: {err}");
         return ExitCode::FAILURE;
@@ -1133,30 +1206,23 @@ fn collect_setup_snippets(flags: [Option<SetupSnippetKind>; 4]) -> Vec<SetupSnip
     flags.into_iter().flatten().collect()
 }
 
-fn main() -> ExitCode {
-    let cli = Cli::parse();
-
-    let cmd = cli.command.unwrap_or_else(|| {
-        if std::io::stdout().is_terminal() && std::io::stdin().is_terminal() {
-            Command::Tui {
-                fixture_dir: None,
-                now: 1_765_000_000,
-            }
-        } else {
-            Command::Status {
-                format: OutputFormat::Text,
-                fresh: false,
-                fixture_dir: None,
-                now: 1_765_000_000,
-            }
+fn default_command() -> Command {
+    if std::io::stdout().is_terminal() && std::io::stdin().is_terminal() {
+        Command::Tui {
+            fixture_dir: None,
+            now: 1_765_000_000,
         }
-    });
-
-    // Never emit tracing logs to stderr while the alternate-screen TUI owns the terminal.
-    if !matches!(cmd, Command::Tui { .. }) {
-        init_tracing(cli.verbose);
+    } else {
+        Command::Status {
+            format: OutputFormat::Text,
+            fresh: false,
+            fixture_dir: None,
+            now: 1_765_000_000,
+        }
     }
+}
 
+fn dispatch_command(cmd: Command) -> ExitCode {
     match cmd {
         Command::Tui { fixture_dir, now } => run_tui_command(fixture_dir.as_deref(), now),
         Command::Status {
@@ -1165,6 +1231,14 @@ fn main() -> ExitCode {
             fixture_dir,
             now,
         } => run_status_command(format, fresh, fixture_dir.as_deref(), now),
+        Command::Spend {
+            days,
+            json,
+            by,
+            fresh,
+            fixture_dir,
+            now,
+        } => run_spend_command(days, json, by, fresh, fixture_dir.as_deref(), now),
         Command::Inspect {
             observation_id,
             json,
@@ -1232,6 +1306,18 @@ fn main() -> ExitCode {
             }
         },
     }
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let cmd = cli.command.unwrap_or_else(default_command);
+
+    // Never emit tracing logs to stderr while the alternate-screen TUI owns the terminal.
+    if !matches!(cmd, Command::Tui { .. }) {
+        init_tracing(cli.verbose);
+    }
+
+    dispatch_command(cmd)
 }
 
 #[cfg(test)]
