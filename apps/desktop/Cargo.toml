@@ -33,7 +33,7 @@ module_name_repetitions = "allow"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-getrandom = "0.2"
+getrandom = "0.4"
 pace-core = { path = "../../crates/core" }
 pace-providers = { path = "../../crates/providers" }
 serde = { version = "1.0", features = ["derive"] }
@@ -45,7 +45,7 @@ tauri-plugin-updater = "2"
 tempfile = "3"
 
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
-window-vibrancy = "0.8"
+window-vibrancy = "0.9"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 winreg = "0.56"

@@ -81,7 +81,7 @@ describe("BulletBar", () => {
     // transition stays synchronized with the fill bar once reset timing arrives.
     const clipLayer = document.querySelector<HTMLElement>(".pace-tick-layer-fill");
     expect(clipLayer).not.toBeNull();
-    expect(clipLayer?.style.clipPath).toBe("inset(0 80% 0 0)");
+    expect(clipLayer?.style.clipPath).toBe("inset(0px 80% 0px 0px)");
     expect(clipLayer?.querySelector(".pace-bullet-tick-fill")).toBeNull();
 
     const idleWin: QuotaWindow = { ...win, used: 0 };

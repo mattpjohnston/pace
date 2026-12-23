@@ -32,25 +32,28 @@ export function AboutDialog(props: AboutDialogProps) {
     }
   });
 
-  createEffect(() => {
-    const dlg = dialogRef;
-    if (!dlg) return;
-    if (props.open) {
-      if (!dlg.open) {
-        if (typeof dlg.showModal === "function") {
-          dlg.showModal();
+  createEffect(
+    () => props.open,
+    (isOpen) => {
+      const dlg = dialogRef;
+      if (!dlg) return;
+      if (isOpen) {
+        if (!dlg.open) {
+          if (typeof dlg.showModal === "function") {
+            dlg.showModal();
+          } else {
+            dlg.setAttribute("open", "");
+          }
+        }
+      } else if (dlg.open) {
+        if (typeof dlg.close === "function") {
+          dlg.close();
         } else {
-          dlg.setAttribute("open", "");
+          dlg.removeAttribute("open");
         }
       }
-    } else if (dlg.open) {
-      if (typeof dlg.close === "function") {
-        dlg.close();
-      } else {
-        dlg.removeAttribute("open");
-      }
-    }
-  });
+    },
+  );
 
   const handleCopy = async () => {
     const summary = `Pace ${props.version} (${platformLabel(props.hostPlatform)})`;

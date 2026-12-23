@@ -1326,7 +1326,7 @@ fn parse_title_envelope(title: &str) -> Option<(&str, &str)> {
 
 fn generate_hex_nonce() -> Result<String, String> {
     let mut bytes = [0_u8; 16];
-    getrandom::getrandom(&mut bytes).map_err(|err| format!("CSPRNG nonce failed: {err}"))?;
+    getrandom::fill(&mut bytes).map_err(|err| format!("CSPRNG nonce failed: {err}"))?;
     let mut out = String::with_capacity(32);
     for b in bytes {
         use std::fmt::Write as _;

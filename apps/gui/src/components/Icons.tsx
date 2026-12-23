@@ -37,188 +37,194 @@ export function PaceMark(props: { variant?: AppIconVariant; size?: "sm" | "md" |
 
 export function ProviderGlyph(props: { id: ProviderId | "all"; class?: string }) {
   const cls = () => props.class ?? "h-3.5 w-3.5 shrink-0";
-  switch (props.id) {
-    case "all":
-      return (
-        <svg
-          class={cls()}
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="1.9"
-          aria-hidden="true"
-        >
-          <rect x="3.5" y="3.5" width="7" height="7" rx="1.6" />
-          <rect x="13.5" y="3.5" width="7" height="7" rx="1.6" />
-          <rect x="3.5" y="13.5" width="7" height="7" rx="1.6" />
-          <rect x="13.5" y="13.5" width="7" height="7" rx="1.6" />
-        </svg>
-      );
-    case "claude_pro":
-      return (
-        <svg
-          class={cls()}
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="1.9"
-          stroke-linecap="round"
-          aria-hidden="true"
-        >
-          <path d="M12 3v18M4.5 7.5l15 9M19.5 7.5l-15 9" />
-        </svg>
-      );
-    case "google_ultra":
-      return (
-        <svg
-          class={cls()}
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="1.9"
-          stroke-linejoin="round"
-          aria-hidden="true"
-        >
-          <path d="M12 3c1.6 5.2 3.8 7.4 9 9-5.2 1.6-7.4 3.8-9 9-1.6-5.2-3.8-7.4-9-9 5.2-1.6 7.4-3.8 9-9z" />
-        </svg>
-      );
-    case "chat_gpt_plus":
-      return (
-        <svg
-          class={cls()}
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="1.9"
-          stroke-linecap="round"
-          stroke-linejoin="round"
-          aria-hidden="true"
-        >
-          <polyline points="8 7 3 12 8 17" />
-          <polyline points="16 7 21 12 16 17" />
-          <line x1="13.5" y1="5" x2="10.5" y2="19" />
-        </svg>
-      );
-    case "grok_ultra":
-      return (
-        <svg
-          class={cls()}
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="1.9"
-          stroke-linecap="round"
-          aria-hidden="true"
-        >
-          <circle cx="12" cy="12" r="8" />
-          <path d="M7 17L17 7" />
-        </svg>
-      );
-    case "open_code_go":
-      return (
-        <svg
-          class={cls()}
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="1.9"
-          stroke-linecap="round"
-          stroke-linejoin="round"
-          aria-hidden="true"
-        >
-          <rect x="4" y="4" width="16" height="16" rx="3" />
-          <path d="M9 10l2.5 2L9 14m4.5 0h2" />
-        </svg>
-      );
-  }
+  const renderIcon = () => {
+    switch (props.id) {
+      case "all":
+        return (
+          <svg
+            class={cls()}
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.9"
+            aria-hidden="true"
+          >
+            <rect x="3.5" y="3.5" width="7" height="7" rx="1.6" />
+            <rect x="13.5" y="3.5" width="7" height="7" rx="1.6" />
+            <rect x="3.5" y="13.5" width="7" height="7" rx="1.6" />
+            <rect x="13.5" y="13.5" width="7" height="7" rx="1.6" />
+          </svg>
+        );
+      case "claude_pro":
+        return (
+          <svg
+            class={cls()}
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.9"
+            stroke-linecap="round"
+            aria-hidden="true"
+          >
+            <path d="M12 3v18M4.5 7.5l15 9M19.5 7.5l-15 9" />
+          </svg>
+        );
+      case "google_ultra":
+        return (
+          <svg
+            class={cls()}
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.9"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M12 3c1.6 5.2 3.8 7.4 9 9-5.2 1.6-7.4 3.8-9 9-1.6-5.2-3.8-7.4-9-9 5.2-1.6 7.4-3.8 9-9z" />
+          </svg>
+        );
+      case "chat_gpt_plus":
+        return (
+          <svg
+            class={cls()}
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.9"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <polyline points="8 7 3 12 8 17" />
+            <polyline points="16 7 21 12 16 17" />
+            <line x1="13.5" y1="5" x2="10.5" y2="19" />
+          </svg>
+        );
+      case "grok_ultra":
+        return (
+          <svg
+            class={cls()}
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.9"
+            stroke-linecap="round"
+            aria-hidden="true"
+          >
+            <circle cx="12" cy="12" r="8" />
+            <path d="M7 17L17 7" />
+          </svg>
+        );
+      case "open_code_go":
+        return (
+          <svg
+            class={cls()}
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.9"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <rect x="4" y="4" width="16" height="16" rx="3" />
+            <path d="M9 10l2.5 2L9 14m4.5 0h2" />
+          </svg>
+        );
+    }
+  };
+  return <>{renderIcon()}</>;
 }
 
 export function SettingsCategoryIcon(props: { tab: SettingsTab }) {
-  switch (props.tab) {
-    case "appearance":
-      return (
-        <span class="pace-cat-icon" style={{ "--cat-hue": "#007aff" }} aria-hidden="true">
-          <svg
-            width="12.5"
-            height="12.5"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="2"
-          >
-            <rect x="3" y="4" width="18" height="16" rx="3" />
-            <path d="M9 4v16" />
-          </svg>
-        </span>
-      );
-    case "motion":
-      return (
-        <span class="pace-cat-icon" style={{ "--cat-hue": "#d97706" }} aria-hidden="true">
-          <svg
-            width="12.5"
-            height="12.5"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="2"
-            stroke-linecap="round"
-          >
-            <path d="M2 13h4l3-8 5 14 3-9 2 3h3" />
-          </svg>
-        </span>
-      );
-    case "menubar":
-      return (
-        <span class="pace-cat-icon" style={{ "--cat-hue": "#0d9488" }} aria-hidden="true">
-          <svg
-            width="12.5"
-            height="12.5"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="2"
-          >
-            <rect x="3" y="5" width="18" height="5" rx="2.5" />
-            <rect x="3" y="14" width="12" height="5" rx="2.5" />
-          </svg>
-        </span>
-      );
-    case "providers":
-      return (
-        <span class="pace-cat-icon" style={{ "--cat-hue": "#7c3aed" }} aria-hidden="true">
-          <svg
-            width="12.5"
-            height="12.5"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="2"
-            stroke-linecap="round"
-          >
-            <path d="M12 22v-5" />
-            <path d="M9 8V2" />
-            <path d="M15 8V2" />
-            <path d="M18 8v5a6 6 0 0 1-12 0V8z" />
-          </svg>
-        </span>
-      );
-    case "general":
-      return (
-        <span class="pace-cat-icon" style={{ "--cat-hue": "#64748b" }} aria-hidden="true">
-          <svg
-            width="12.5"
-            height="12.5"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="2"
-          >
-            <circle cx="12" cy="12" r="3" />
-            <path d="M12 2v3m0 14v3M4.93 4.93l2.12 2.12m9.9 9.9 2.12 2.12M2 12h3m14 0h3M4.93 19.07l2.12-2.12m9.9-9.9 2.12-2.12" />
-          </svg>
-        </span>
-      );
-  }
+  const renderIcon = () => {
+    switch (props.tab) {
+      case "appearance":
+        return (
+          <span class="pace-cat-icon" style={{ "--cat-hue": "#007aff" }} aria-hidden="true">
+            <svg
+              width="12.5"
+              height="12.5"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+            >
+              <rect x="3" y="4" width="18" height="16" rx="3" />
+              <path d="M9 4v16" />
+            </svg>
+          </span>
+        );
+      case "motion":
+        return (
+          <span class="pace-cat-icon" style={{ "--cat-hue": "#d97706" }} aria-hidden="true">
+            <svg
+              width="12.5"
+              height="12.5"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+            >
+              <path d="M2 13h4l3-8 5 14 3-9 2 3h3" />
+            </svg>
+          </span>
+        );
+      case "menubar":
+        return (
+          <span class="pace-cat-icon" style={{ "--cat-hue": "#0d9488" }} aria-hidden="true">
+            <svg
+              width="12.5"
+              height="12.5"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+            >
+              <rect x="3" y="5" width="18" height="5" rx="2.5" />
+              <rect x="3" y="14" width="12" height="5" rx="2.5" />
+            </svg>
+          </span>
+        );
+      case "providers":
+        return (
+          <span class="pace-cat-icon" style={{ "--cat-hue": "#7c3aed" }} aria-hidden="true">
+            <svg
+              width="12.5"
+              height="12.5"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+            >
+              <path d="M12 22v-5" />
+              <path d="M9 8V2" />
+              <path d="M15 8V2" />
+              <path d="M18 8v5a6 6 0 0 1-12 0V8z" />
+            </svg>
+          </span>
+        );
+      case "general":
+        return (
+          <span class="pace-cat-icon" style={{ "--cat-hue": "#64748b" }} aria-hidden="true">
+            <svg
+              width="12.5"
+              height="12.5"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+            >
+              <circle cx="12" cy="12" r="3" />
+              <path d="M12 2v3m0 14v3M4.93 4.93l2.12 2.12m9.9 9.9 2.12 2.12M2 12h3m14 0h3M4.93 19.07l2.12-2.12m9.9-9.9 2.12-2.12" />
+            </svg>
+          </span>
+        );
+    }
+  };
+  return <>{renderIcon()}</>;
 }
 
 export function RefreshIcon(props: { spinning?: boolean }) {

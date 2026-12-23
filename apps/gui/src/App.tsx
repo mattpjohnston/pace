@@ -1,5 +1,13 @@
-import { createEffect, createMemo, createSignal, onCleanup, onMount, Show } from "solid-js";
-import { createStore, reconcile, unwrap } from "solid-js/store";
+import {
+  createEffect,
+  createMemo,
+  createSignal,
+  createStore,
+  onSettled,
+  reconcile,
+  Show,
+  snapshot,
+} from "solid-js";
 import type {
   DashboardSnapshot,
   ProviderId,
@@ -173,6 +181,10 @@ export function App() {
   };
 
   let setupRequestSeq = 0;
+  let setupBusyRef = false;
+  let latestSetupStatus: SetupStatus | null = null;
+  let checkingUpdatesRef = false;
+  let lastAppliedCapturedAt: number | null = null;
   let pendingSetupRefresh = false;
   let livePushGeneration = 0;
   let updateNoticePushGen = 0;
@@ -545,64 +557,72 @@ export function App() {
     });
   };
 
-  createEffect(() => {
-    const appearance = uiAppearance();
-    const dark =
-      appearance.color_scheme === "dark" || (appearance.color_scheme === "auto" && systemDark());
-    const speedMs = resolveMotionSpeedMs(appearance.motion_speed, reducedMotion());
+  createEffect(
+    () => {
+      const appearance = uiAppearance();
+      const dark =
+        appearance.color_scheme === "dark" || (appearance.color_scheme === "auto" && systemDark());
+      const speedMs = resolveMotionSpeedMs(appearance.motion_speed, reducedMotion());
 
-    if (typeof document !== "undefined") {
-      const root = document.documentElement;
-      root.dataset.window = isDedicatedSettingsWindow ? "settings" : "popover";
-      root.dataset.theme = appearance.effective_theme;
-      root.dataset.vibrancy = appearance.vibrancy ? "true" : "false";
-      root.dataset.scheme = dark ? "dark" : "light";
-      root.dataset.material = appearance.surface_material;
-      root.dataset.palette = appearance.palette;
-      root.dataset.density = appearance.density;
-      root.style.setProperty("--speed", `${speedMs}ms`);
-    }
+      if (!isDedicatedSettingsWindow) {
+        void store.snapshot;
+        void store.snapshot?.captured_at_unix_secs;
+        void inlineSettingsOpen();
+        void settingsTab();
+        void setupStatus();
+        void setupMessage();
+        void errorMsg();
+        void settingsOpenError();
+        void updateNotice();
+        void updateInstallState();
+        void updateCheckMessage();
+        void refreshing();
+      }
 
-    if (!isDedicatedSettingsWindow) {
-      void store.snapshot;
-      void inlineSettingsOpen();
-      void settingsTab();
-      void setupStatus();
-      void setupMessage();
-      void errorMsg();
-      void settingsOpenError();
-      void updateNotice();
-      void updateInstallState();
-      void updateCheckMessage();
-      void refreshing();
-      scheduleResize();
-    }
-  });
+      return { appearance, dark, speedMs };
+    },
+    ({ appearance, dark, speedMs }) => {
+      if (typeof document !== "undefined") {
+        const root = document.documentElement;
+        root.dataset.window = isDedicatedSettingsWindow ? "settings" : "popover";
+        root.dataset.theme = appearance.effective_theme;
+        root.dataset.vibrancy = appearance.vibrancy ? "true" : "false";
+        root.dataset.scheme = dark ? "dark" : "light";
+        root.dataset.material = appearance.surface_material;
+        root.dataset.palette = appearance.palette;
+        root.dataset.density = appearance.density;
+        root.style.setProperty("--speed", `${speedMs}ms`);
+      }
+
+      if (!isDedicatedSettingsWindow) {
+        scheduleResize();
+      }
+    },
+  );
 
   const applySnapshot = (next: DashboardSnapshot, force = false) => {
-    if (
-      !force &&
-      store.snapshot &&
-      next.captured_at_unix_secs < store.snapshot.captured_at_unix_secs
-    ) {
+    const prevCapturedAt = lastAppliedCapturedAt ?? store.snapshot?.captured_at_unix_secs ?? null;
+    if (!force && prevCapturedAt !== null && next.captured_at_unix_secs < prevCapturedAt) {
       return;
     }
-    setStore("snapshot", reconcile(structuredClone(unwrap(next))));
+    lastAppliedCapturedAt = next.captured_at_unix_secs;
+    setStore(reconcile({ snapshot: structuredClone(snapshot(next)) }));
     setErrorMsg(null);
     setNowUnix(isTauriRuntime() ? Math.floor(Date.now() / 1000) : next.captured_at_unix_secs);
   };
 
   const refreshSetup = async (clearMessage = false) => {
-    if (setupBusy()) {
+    if (setupBusyRef) {
       return;
     }
     const seq = ++setupRequestSeq;
     try {
-      const prev = setupStatus();
+      const prev = latestSetupStatus;
       const next = await fetchSetupStatus();
-      if (seq !== setupRequestSeq || setupBusy()) {
+      if (seq !== setupRequestSeq || setupBusyRef) {
         return;
       }
+      latestSetupStatus = next;
       setSetupStatus(next);
       if (clearMessage || webConnectorStateChanged(prev?.web_connectors, next.web_connectors)) {
         setSetupMessage(null);
@@ -639,10 +659,11 @@ export function App() {
   };
 
   const runSetupAction = async (action: () => Promise<SetupActionResult>) => {
-    if (setupBusy()) {
+    if (setupBusyRef) {
       return;
     }
     const seq = ++setupRequestSeq;
+    setupBusyRef = true;
     setSetupBusy(true);
     setSetupMessage(null);
     try {
@@ -650,6 +671,7 @@ export function App() {
       if (seq !== setupRequestSeq) {
         return;
       }
+      latestSetupStatus = outcome.status;
       setSetupStatus(outcome.status);
       setSetupMessage(outcome.message);
       if (outcome.ok) {
@@ -661,6 +683,7 @@ export function App() {
         setSetupMessage(msg);
       }
     } finally {
+      setupBusyRef = false;
       setSetupBusy(false);
       if (pendingSetupRefresh) {
         pendingSetupRefresh = false;
@@ -678,9 +701,10 @@ export function App() {
   };
 
   const handleCheckUpdates = () => {
-    if (checkingUpdates()) {
+    if (checkingUpdatesRef) {
       return;
     }
+    checkingUpdatesRef = true;
     setCheckingUpdates(true);
     setUpdateCheckMessage(null);
     void checkForUpdatesNow()
@@ -703,6 +727,7 @@ export function App() {
         }
       })
       .finally(() => {
+        checkingUpdatesRef = false;
         if (!disposed) {
           setCheckingUpdates(false);
         }
@@ -811,7 +836,7 @@ export function App() {
     }
   };
 
-  onMount(() => {
+  onSettled(() => {
     disposed = false;
     maxAppearanceRevision = -1;
     updateNoticePushGen = 0;
@@ -968,7 +993,7 @@ export function App() {
 
     void subscribeSetupUpdated(() => {
       if (disposed) return;
-      if (setupBusy()) {
+      if (setupBusyRef) {
         pendingSetupRefresh = true;
         return;
       }
@@ -1188,7 +1213,7 @@ export function App() {
     window.addEventListener("resize", onWindowResize);
     window.addEventListener("keydown", onKeyDown);
 
-    onCleanup(() => {
+    return () => {
       disposed = true;
       dragCleanup?.();
       darkQuery?.removeEventListener?.("change", onDarkChange);
@@ -1212,7 +1237,7 @@ export function App() {
       unlistenUiAppearance?.();
       unlistenPopoverAutoHeight?.();
       unlistenPopoverManualResize?.();
-    });
+    };
   });
 
   return (

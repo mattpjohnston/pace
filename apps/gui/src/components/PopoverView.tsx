@@ -224,19 +224,21 @@ function ProviderTraceDrawer(props: {
   });
 
   // Preserve scrubbed bucket across live refreshes, clamping to length and resetting when trace disappears.
-  createEffect(() => {
-    if (!showTrace()) {
-      setScrubIndex(null);
-      return;
-    }
-    const len = props.samples.length;
-    setScrubIndex((cur) => {
-      if (cur === null || len === 0) {
-        return cur;
+  createEffect(
+    () => ({ show: showTrace(), len: props.samples.length }),
+    ({ show, len }) => {
+      if (!show) {
+        setScrubIndex(null);
+        return;
       }
-      return Math.max(0, Math.min(len - 1, cur));
-    });
-  });
+      setScrubIndex((cur) => {
+        if (cur === null || len === 0) {
+          return cur;
+        }
+        return Math.max(0, Math.min(len - 1, cur));
+      });
+    },
+  );
 
   const readout = () => formatActivityReadout(props.samples, scrubIndex());
   const observedReading = () => {
@@ -399,129 +401,176 @@ export function PopoverView(props: PopoverViewProps) {
   const effectiveNow = () => props.nowUnix ?? props.snapshot.captured_at_unix_secs;
 
   // Apply persisted default layout on first populated render and on preference changes.
-  createEffect(() => {
-    const connected = connectedProviders();
-    const layoutPref = props.uiAppearance.default_layout;
-    if (layoutPref !== lastAppliedDefaultLayout) {
-      if (layoutPref === "single") {
-        if (connected.length > 1) {
-          const first = connected[0];
-          if (first) {
-            setSelectedFilter(first.id);
-            setExpandedIds((prev) => {
-              const next = new Set(prev);
-              next.add(first.id);
-              return next;
-            });
+  createEffect(
+    () => {
+      const connected = connectedProviders();
+      const connectedIds = connected.map((p) => p.id);
+      const nonce = props.focusNonce ?? 0;
+      const target = props.focusTarget ?? null;
+      const pendingFocusId =
+        target !== null &&
+        nonce > 0 &&
+        nonce !== lastHandledFocusNonce &&
+        connected.some(
+          (p) =>
+            p.id === target.provider_id &&
+            (p.account_label ?? null) === (target.account_label ?? null) &&
+            p.state.status === "active",
+        )
+          ? target.provider_id
+          : null;
+      const hi = highlightedWindow();
+      const activeHighlightedId =
+        hi !== null && connectedIds.includes(hi.provider_id) ? hi.provider_id : null;
+      return {
+        connectedIds,
+        layoutPref: props.uiAppearance.default_layout,
+        current: selectedFilter(),
+        preferredFocusId: pendingFocusId ?? activeHighlightedId,
+      };
+    },
+    ({ connectedIds, layoutPref, current, preferredFocusId }) => {
+      if (layoutPref !== lastAppliedDefaultLayout) {
+        if (layoutPref === "single") {
+          if (connectedIds.length > 1) {
+            const targetId = preferredFocusId ?? connectedIds[0];
+            if (targetId) {
+              setSelectedFilter(targetId);
+              setExpandedIds((prev) => {
+                const next = new Set(prev);
+                next.add(targetId);
+                return next;
+              });
+            }
+            lastAppliedDefaultLayout = layoutPref;
+            return;
           }
-          lastAppliedDefaultLayout = layoutPref;
+          if (connectedIds.length === 1) {
+            setSelectedFilter("all");
+            lastAppliedDefaultLayout = layoutPref;
+            return;
+          }
+          // Wait for connected providers to populate before locking initial single-tab layout.
           return;
         }
-        if (connected.length === 1) {
-          setSelectedFilter("all");
-          lastAppliedDefaultLayout = layoutPref;
-          return;
-        }
-        // Wait for connected providers to populate before locking initial single-tab layout.
+        setSelectedFilter("all");
+        lastAppliedDefaultLayout = layoutPref;
         return;
       }
-      setSelectedFilter("all");
-      lastAppliedDefaultLayout = layoutPref;
-      return;
-    }
 
-    const current = selectedFilter();
-    if (connected.length <= 1) {
-      if (current !== "all") {
+      if (connectedIds.length <= 1) {
+        if (current !== "all") {
+          setSelectedFilter("all");
+        }
+        return;
+      }
+      if (current !== "all" && !connectedIds.includes(current)) {
         setSelectedFilter("all");
       }
-      return;
-    }
-    if (current !== "all" && !connected.some((p) => p.id === current)) {
-      setSelectedFilter("all");
-    }
-  });
+    },
+  );
 
   // Keep highlighted window valid across refreshes and jump when tray/header triggers focus.
-  createEffect(() => {
-    const connected = connectedProviders();
-    const hi = highlightedWindow();
-    if (hi) {
-      const stillPresent = connected.some(
-        (p) =>
-          p.id === hi.provider_id &&
-          (p.account_label ?? null) === hi.account_label &&
-          p.state.status === "active" &&
-          p.state.windows.some((w) =>
-            windowMatches(w, hi.window_kind, hi.pool_label, hi.anchored_window_secs),
-          ),
-      );
-      if (!stillPresent) {
+  createEffect(
+    () => {
+      const connected = connectedProviders();
+      const hi = highlightedWindow();
+      const hiStillPresent =
+        hi !== null &&
+        connected.some(
+          (p) =>
+            p.id === hi.provider_id &&
+            (p.account_label ?? null) === hi.account_label &&
+            p.state.status === "active" &&
+            p.state.windows.some((w) =>
+              windowMatches(w, hi.window_kind, hi.pool_label, hi.anchored_window_secs),
+            ),
+        );
+      const nonce = props.focusNonce ?? 0;
+      const target = props.focusTarget ?? null;
+      const targetActive =
+        target !== null &&
+        connected.some(
+          (p) =>
+            p.id === target.provider_id &&
+            (p.account_label ?? null) === (target.account_label ?? null) &&
+            p.state.status === "active",
+        );
+      return {
+        connectedCount: connected.length,
+        hasHi: hi !== null,
+        hiStillPresent,
+        nonce,
+        target: target ? { ...target } : null,
+        targetActive,
+        currentFilter: selectedFilter(),
+        defaultLayout: props.uiAppearance.default_layout,
+      };
+    },
+    ({
+      connectedCount,
+      hasHi,
+      hiStillPresent,
+      nonce,
+      target,
+      targetActive,
+      currentFilter,
+      defaultLayout,
+    }) => {
+      if (hasHi && !hiStillPresent) {
         setHighlightedWindow(null);
       }
-    }
 
-    const nonce = props.focusNonce ?? 0;
-    const target = props.focusTarget;
-    if (!target || nonce === 0 || nonce === lastHandledFocusNonce) {
-      return;
-    }
-    const targetProvider = connected.find(
-      (p) =>
-        p.id === target.provider_id && (p.account_label ?? null) === (target.account_label ?? null),
-    );
-    if (!targetProvider || targetProvider.state.status !== "active") {
-      return;
-    }
-    lastHandledFocusNonce = nonce;
-    const current = selectedFilter();
-    if (connected.length > 1 && current !== "all" && current !== target.provider_id) {
-      setSelectedFilter(
-        props.uiAppearance.default_layout === "single" ? target.provider_id : "all",
-      );
-    }
-    setExpandedIds((prev) => {
-      const next = new Set(prev);
-      next.add(target.provider_id);
-      return next;
-    });
-    setHighlightedWindow({
-      provider_id: target.provider_id,
-      account_label: target.account_label ?? null,
-      window_kind: target.window_kind,
-      pool_label: target.pool_label,
-      observation_id: target.observation_id,
-      anchored_used_percent: target.used_percent,
-      anchored_used_ppm: target.used_ppm ?? null,
-      anchored_window_secs: target.window_secs ?? null,
-      anchored_observed_at: target.observed_at_unix_secs ?? null,
-      anchored_resets_at: target.resets_at_unix_secs ?? null,
-      anchored_resets_in_secs: target.resets_in_secs ?? null,
-    });
-    if (typeof document !== "undefined") {
-      const prefersReduced =
-        typeof window !== "undefined" &&
-        typeof window.matchMedia === "function" &&
-        window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-      queueMicrotask(() => {
-        const el = document.querySelector<HTMLElement>(
-          `[data-provider-section="${target.provider_id}"]`,
-        );
-        if (el && typeof el.scrollIntoView === "function") {
-          el.scrollIntoView({
-            block: "nearest",
-            behavior: prefersReduced ? "auto" : "smooth",
-          });
-        }
-        const disclosure = el?.querySelector<HTMLButtonElement>(
-          `[data-provider-disclosure="${target.provider_id}"]`,
-        );
-        if (disclosure?.isConnected && typeof disclosure.focus === "function") {
-          disclosure.focus({ preventScroll: true });
-        }
+      if (!target || nonce === 0 || nonce === lastHandledFocusNonce || !targetActive) {
+        return;
+      }
+      lastHandledFocusNonce = nonce;
+      if (connectedCount > 1 && currentFilter !== "all" && currentFilter !== target.provider_id) {
+        setSelectedFilter(defaultLayout === "single" ? target.provider_id : "all");
+      }
+      setExpandedIds((prev) => {
+        const next = new Set(prev);
+        next.add(target.provider_id);
+        return next;
       });
-    }
-  });
+      setHighlightedWindow({
+        provider_id: target.provider_id,
+        account_label: target.account_label ?? null,
+        window_kind: target.window_kind,
+        pool_label: target.pool_label,
+        observation_id: target.observation_id,
+        anchored_used_percent: target.used_percent,
+        anchored_used_ppm: target.used_ppm ?? null,
+        anchored_window_secs: target.window_secs ?? null,
+        anchored_observed_at: target.observed_at_unix_secs ?? null,
+        anchored_resets_at: target.resets_at_unix_secs ?? null,
+        anchored_resets_in_secs: target.resets_in_secs ?? null,
+      });
+      if (typeof document !== "undefined") {
+        const prefersReduced =
+          typeof window !== "undefined" &&
+          typeof window.matchMedia === "function" &&
+          window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+        queueMicrotask(() => {
+          const el = document.querySelector<HTMLElement>(
+            `[data-provider-section="${target.provider_id}"]`,
+          );
+          if (el && typeof el.scrollIntoView === "function") {
+            el.scrollIntoView({
+              block: "nearest",
+              behavior: prefersReduced ? "auto" : "smooth",
+            });
+          }
+          const disclosure = el?.querySelector<HTMLButtonElement>(
+            `[data-provider-disclosure="${target.provider_id}"]`,
+          );
+          if (disclosure?.isConnected && typeof disclosure.focus === "function") {
+            disclosure.focus({ preventScroll: true });
+          }
+        });
+      }
+    },
+  );
 
   const visibleProviders = createMemo(() => {
     const connected = connectedProviders();
@@ -555,7 +604,7 @@ export function PopoverView(props: PopoverViewProps) {
             <button
               type="button"
               class="pace-f-pill cursor-pointer"
-              aria-pressed={selectedFilter() === "all"}
+              aria-pressed={selectedFilter() === "all" ? "true" : "false"}
               onClick={() => setSelectedFilter("all")}
             >
               <ProviderGlyph id="all" class="h-3 w-3 shrink-0" />
@@ -568,7 +617,7 @@ export function PopoverView(props: PopoverViewProps) {
                   <button
                     type="button"
                     class="pace-f-pill cursor-pointer"
-                    aria-pressed={selectedFilter() === provider.id}
+                    aria-pressed={selectedFilter() === provider.id ? "true" : "false"}
                     onClick={() => {
                       setSelectedFilter(provider.id);
                       setExpandedIds((prev) => {
@@ -776,7 +825,7 @@ export function PopoverView(props: PopoverViewProps) {
                         type="button"
                         role="switch"
                         aria-label="Launch at login"
-                        aria-checked={props.setupStatus?.launch_at_login ?? false}
+                        aria-checked={props.setupStatus?.launch_at_login ? "true" : "false"}
                         disabled={props.setupBusy || !props.onToggleLaunchAtLogin}
                         onClick={() => props.onToggleLaunchAtLogin?.()}
                         class="pace-switch shrink-0 cursor-pointer disabled:cursor-default disabled:opacity-60"
@@ -859,7 +908,7 @@ export function PopoverView(props: PopoverViewProps) {
                       return `${attr.top_project} · ${attr.top_model}${cache}`;
                     });
 
-                    const drawerId = `provider-drawer-${provider.id}`;
+                    const drawerId = () => `provider-drawer-${provider.id}`;
                     const bottleneckMatchesProvider = () => {
                       const b = snapshotHealth().bottleneck;
                       return b && b.provider_id === provider.id ? b : null;
@@ -969,8 +1018,8 @@ export function PopoverView(props: PopoverViewProps) {
                           <button
                             type="button"
                             data-provider-disclosure={provider.id}
-                            aria-expanded={isExpanded()}
-                            aria-controls={drawerId}
+                            aria-expanded={isExpanded() ? "true" : "false"}
+                            aria-controls={drawerId()}
                             onClick={() => toggleExpanded(provider.id)}
                             class="pace-prov-btn cursor-pointer"
                           >
@@ -986,8 +1035,8 @@ export function PopoverView(props: PopoverViewProps) {
                           </button>
                           <button
                             type="button"
-                            aria-expanded={isExpanded()}
-                            aria-controls={drawerId}
+                            aria-expanded={isExpanded() ? "true" : "false"}
+                            aria-controls={drawerId()}
                             onClick={() => toggleExpanded(provider.id)}
                             aria-label={
                               hasTrace()
@@ -1033,7 +1082,7 @@ export function PopoverView(props: PopoverViewProps) {
                           </For>
                         </div>
 
-                        <div id={drawerId} hidden={!isExpanded()}>
+                        <div id={drawerId()} hidden={!isExpanded()}>
                           <Show when={isExpanded()}>
                             <ProviderTraceDrawer
                               displayName={provider.display_name}
