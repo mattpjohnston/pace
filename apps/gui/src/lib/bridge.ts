@@ -337,11 +337,48 @@ export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
+function shiftPreviewSnapshotToNow(base: DashboardSnapshot): DashboardSnapshot {
+  const delta = Math.floor(Date.now() / 1000) - base.captured_at_unix_secs;
+  if (delta === 0) {
+    return base;
+  }
+  const shiftOpt = (ts: number | null | undefined): number | null =>
+    ts === null || ts === undefined ? null : ts + delta;
+  return {
+    ...base,
+    captured_at_unix_secs: base.captured_at_unix_secs + delta,
+    evaluated_at_unix_secs: shiftOpt(base.evaluated_at_unix_secs),
+    bottleneck: base.bottleneck
+      ? {
+          ...base.bottleneck,
+          observed_at_unix_secs: shiftOpt(base.bottleneck.observed_at_unix_secs),
+          resets_at_unix_secs: shiftOpt(base.bottleneck.resets_at_unix_secs),
+        }
+      : null,
+    providers: base.providers.map((p) => {
+      if (p.state.status !== "active") {
+        return p;
+      }
+      return {
+        ...p,
+        state: {
+          ...p.state,
+          windows: p.state.windows.map((w) => ({
+            ...w,
+            observed_at_unix_secs: shiftOpt(w.observed_at_unix_secs),
+            resets_at_unix_secs: shiftOpt(w.resets_at_unix_secs),
+          })),
+        },
+      };
+    }),
+  };
+}
+
 export async function fetchDashboardSnapshot(force = false): Promise<DashboardSnapshot> {
   if (isTauriRuntime()) {
     return invoke<DashboardSnapshot>("get_dashboard_snapshot", { force });
   }
-  return PREVIEW_SNAPSHOT;
+  return shiftPreviewSnapshotToNow(PREVIEW_SNAPSHOT);
 }
 
 export interface UpdateInstallState {

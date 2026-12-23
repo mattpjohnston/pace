@@ -32,9 +32,12 @@ import {
 } from "../lib/bridge";
 import {
   formatPaceVerdict,
+  formatRefreshAttemptShort,
   formatWindowLabel,
+  providerFreshnessTag,
   ratioToPercentRounded,
   ratioToPpm,
+  summarizeTrayFreshness,
 } from "../lib/format";
 import { AboutDialog } from "./AboutDialog";
 import { BurnScrubber, type BurnSeverity } from "./BurnScrubber";
@@ -492,18 +495,32 @@ function paceMarker(pace: PaceStatus): string {
   return "";
 }
 
-function formatBottleneckTitle(b: BottleneckSummary, degradedCount: number): string {
+function formatBottleneckTitle(
+  b: BottleneckSummary,
+  degradedCount: number,
+  bottleneckStale: boolean,
+  otherAttention: number,
+): string {
   const marker = paceMarker(b.pace);
+  const stale = bottleneckStale ? " ~" : "";
   const degraded = degradedCount > 0 ? ` !${degradedCount}` : "";
+  const other = otherAttention > 0 ? ` ~${otherAttention}` : "";
   const resetSuffix =
     b.resets_in_secs !== null ? ` · ${formatTrayCompactSecs(b.resets_in_secs)}` : "";
-  return `${b.provider_short} ${b.used_percent}%${resetSuffix}${marker}${degraded}`;
+  return `${b.provider_short} ${b.used_percent}%${resetSuffix}${marker}${stale}${degraded}${other}`;
 }
 
-function formatPercentTitle(b: BottleneckSummary, degradedCount: number): string {
+function formatPercentTitle(
+  b: BottleneckSummary,
+  degradedCount: number,
+  bottleneckStale: boolean,
+  otherAttention: number,
+): string {
   const marker = paceMarker(b.pace);
+  const stale = bottleneckStale ? " ~" : "";
   const degraded = degradedCount > 0 ? ` !${degradedCount}` : "";
-  return `${b.used_percent}%${marker}${degraded}`;
+  const other = otherAttention > 0 ? ` ~${otherAttention}` : "";
+  return `${b.used_percent}%${marker}${stale}${degraded}${other}`;
 }
 
 function showsOfflineSlash(top: PreviewPill, bottom: PreviewPill, degradedCount: number): boolean {
@@ -523,10 +540,38 @@ function providerIdToTrayFocus(id: ProviderId): TrayFocus {
   return id;
 }
 
-function computeTrayPreview(
+function formatFreshnessTagLabel(tag: string | null, provider?: ProviderSnapshot): string | null {
+  if (tag === null) {
+    return null;
+  }
+  if (provider?.last_attempt && provider.last_attempt.kind !== "ok") {
+    return formatRefreshAttemptShort(provider.last_attempt).toLowerCase();
+  }
+  switch (tag) {
+    case "stale":
+      return "stale";
+    case "needs-attention":
+      return "session expired";
+    case "auth-expired":
+      return "auth expired";
+    case "disconnect-incomplete":
+      return "disconnect incomplete";
+    case "keychain-denied":
+      return "keychain blocked";
+    case "rate-limited":
+      return "rate limited";
+    case "transient-error":
+      return "refresh failed";
+    default:
+      return tag.replaceAll("-", " ");
+  }
+}
+
+export function computeTrayPreview(
   snapshot: DashboardSnapshot,
   display: MenuBarDisplay,
   focus: TrayFocus,
+  nowUnix?: number,
 ): {
   top: PreviewPill;
   bottom: PreviewPill;
@@ -535,30 +580,38 @@ function computeTrayPreview(
   explain: string;
 } {
   const pinnedId = pinnedProviderId(focus);
+  const refNow = nowUnix ?? snapshot.evaluated_at_unix_secs ?? snapshot.captured_at_unix_secs;
+  const fresh = summarizeTrayFreshness(snapshot, refNow);
+  const extraAttn =
+    fresh.attentionCount > 0 ? fresh.attentionCount : fresh.bottleneckTag !== null ? 1 : 0;
 
   // 1. Meter pills matching apps/desktop/src/tray_icon.rs::extract_tray_meter_state.
   let top: PreviewPill = EMPTY_PILL;
   let bottom: PreviewPill = EMPTY_PILL;
-  let degradedCount = snapshot.degraded_count;
+  let degradedCount = snapshot.degraded_count + extraAttn;
 
   if (pinnedId !== null) {
     const provider = snapshot.providers.find((p) => p.id === pinnedId);
     if (!provider) {
       degradedCount = 0;
-    } else if (provider.state.status === "active") {
-      const { short, long } = bucketWindows(provider.state.windows);
-      if (short && long) {
-        top = short;
-        bottom = long;
-      } else if (short || long) {
-        top = short ?? long ?? EMPTY_PILL;
-        bottom = EMPTY_PILL;
-      }
-      degradedCount = 0;
-    } else if (provider.state.status === "degraded") {
-      degradedCount = 1;
     } else {
-      degradedCount = 0;
+      const pinnedAttn =
+        providerFreshnessTag(provider, snapshot.captured_at_unix_secs, refNow) !== null ? 1 : 0;
+      if (provider.state.status === "active") {
+        const { short, long } = bucketWindows(provider.state.windows);
+        if (short && long) {
+          top = short;
+          bottom = long;
+        } else if (short || long) {
+          top = short ?? long ?? EMPTY_PILL;
+          bottom = EMPTY_PILL;
+        }
+        degradedCount = pinnedAttn;
+      } else if (provider.state.status === "degraded") {
+        degradedCount = 1;
+      } else {
+        degradedCount = pinnedAttn;
+      }
     }
   } else if (focus === "overall") {
     let short: PreviewPill | null = null;
@@ -608,57 +661,107 @@ function computeTrayPreview(
   if (display === "icon_percent") {
     if (pinnedId !== null) {
       const p = snapshot.providers.find((x) => x.id === pinnedId);
+      const pinnedStale =
+        p !== undefined && providerFreshnessTag(p, snapshot.captured_at_unix_secs, refNow) !== null;
       if (p?.state.status === "active") {
         const pb = selectProviderBottleneck(p);
-        text = pb ? formatPercentTitle(pb, 0) : "";
+        text = pb ? formatPercentTitle(pb, 0, pinnedStale, 0) : pinnedStale ? "~1" : "";
       } else if (p?.state.status === "degraded") {
         text = "!1";
+      } else if (p?.state.status === "unconfigured" && pinnedStale) {
+        text = "~1";
       }
     } else if (snapshot.bottleneck) {
-      text = formatPercentTitle(snapshot.bottleneck, snapshot.degraded_count);
+      text = formatPercentTitle(
+        snapshot.bottleneck,
+        snapshot.degraded_count,
+        fresh.bottleneckTag !== null,
+        fresh.otherAttentionCount,
+      );
+    } else if (snapshot.degraded_count > 0 && fresh.attentionCount > 0) {
+      text = `!${snapshot.degraded_count} ~${fresh.attentionCount}`;
     } else if (snapshot.degraded_count > 0) {
       text = `!${snapshot.degraded_count}`;
+    } else if (fresh.attentionCount > 0) {
+      text = `~${fresh.attentionCount}`;
     }
   } else if (display === "icon_full") {
     if (pinnedId !== null) {
       const p = snapshot.providers.find((x) => x.id === pinnedId);
+      const pinnedStale =
+        p !== undefined && providerFreshnessTag(p, snapshot.captured_at_unix_secs, refNow) !== null;
       if (!p) {
         text = providerShortCode(pinnedId);
       } else if (p.state.status === "active") {
         const pb = selectProviderBottleneck(p);
-        text = pb ? formatBottleneckTitle(pb, 0) : p.short_code;
+        text = pb
+          ? formatBottleneckTitle(pb, 0, pinnedStale, 0)
+          : pinnedStale
+            ? `${p.short_code} ~`
+            : p.short_code;
       } else if (p.state.status === "degraded") {
         text = `${p.short_code} !`;
       } else {
-        text = p.short_code;
+        text = pinnedStale ? `${p.short_code} ~` : p.short_code;
       }
     } else if (snapshot.bottleneck) {
-      text = formatBottleneckTitle(snapshot.bottleneck, snapshot.degraded_count);
+      text = formatBottleneckTitle(
+        snapshot.bottleneck,
+        snapshot.degraded_count,
+        fresh.bottleneckTag !== null,
+        fresh.otherAttentionCount,
+      );
     } else if (snapshot.degraded_count > 0) {
-      text = `! ${snapshot.degraded_count} deg`;
+      const extra = fresh.attentionCount > 0 ? ` ~${fresh.attentionCount}` : "";
+      text = `! ${snapshot.degraded_count} deg${extra}`;
+    } else if (fresh.attentionCount > 0) {
+      text = `! ${fresh.attentionCount} ${fresh.hasNonStaleFailure ? "attn" : "stale"}`;
     } else {
       text = "pace";
     }
   }
 
   // 3. Human explanation.
+  const attnPhrase = fresh.hasNonStaleFailure ? "needing attention" : "stale";
   let explain: string;
   if (pinnedId !== null) {
     const p = snapshot.providers.find((x) => x.id === pinnedId);
-    if (!p || p.state.status === "unconfigured") {
+    if (!p) {
       explain = "Pinned provider is not currently connected.";
+    } else if (p.state.status === "unconfigured") {
+      if (p.last_attempt && p.last_attempt.kind !== "ok") {
+        const detail = p.last_attempt.detail ? ` (${p.last_attempt.detail})` : "";
+        explain = `Pinned to ${p.display_name}: ${formatRefreshAttemptShort(p.last_attempt).toLowerCase()}${detail}.`;
+      } else {
+        explain = "Pinned provider is not currently connected.";
+      }
     } else if (p.state.status === "degraded") {
-      explain = `Pinned to ${p.display_name}: currently degraded (${p.state.reason}).`;
+      if (p.last_attempt?.kind === "disconnect_incomplete") {
+        const detail = p.last_attempt.detail ? ` (${p.last_attempt.detail})` : "";
+        explain = `Pinned to ${p.display_name}: disconnect incomplete${detail}.`;
+      } else {
+        explain = `Pinned to ${p.display_name}: currently degraded (${p.state.reason}).`;
+      }
     } else {
+      const pinnedTag = providerFreshnessTag(p, snapshot.captured_at_unix_secs, refNow);
+      const pinnedLabel = formatFreshnessTagLabel(pinnedTag, p);
+      const staleNote = pinnedLabel ? ` · ${pinnedLabel}` : "";
       const pb = selectProviderBottleneck(p);
       explain = pb
-        ? `Pinned to ${p.display_name}: tracking ${p.short_code} ${formatWindowLabel(pb.window_kind, pb.pool_label, pb.window_secs)} (${pb.used_percent}%).`
-        : `Pinned to ${p.display_name}: waiting for quota windows.`;
+        ? `Pinned to ${p.display_name}: tracking ${p.short_code} ${formatWindowLabel(pb.window_kind, pb.pool_label, pb.window_secs)} (${pb.used_percent}%)${staleNote}.`
+        : `Pinned to ${p.display_name}: waiting for quota windows${staleNote}.`;
     }
   } else if (focus === "overall") {
+    const notes: string[] = [];
+    if (snapshot.degraded_count > 0) {
+      notes.push(`${snapshot.degraded_count} degraded`);
+    }
+    if (fresh.attentionCount > 0) {
+      notes.push(`${fresh.attentionCount} ${attnPhrase}`);
+    }
     explain =
-      snapshot.degraded_count > 0
-        ? `All aggregates tightest short window (top) and long window (bottom), plus ${snapshot.degraded_count} degraded.`
+      notes.length > 0
+        ? `All aggregates tightest short window (top) and long window (bottom), plus ${notes.join(", ")}.`
         : "All aggregates tightest short window on top pill and tightest long window on bottom pill.";
   } else if (snapshot.bottleneck) {
     const b = snapshot.bottleneck;
@@ -671,10 +774,29 @@ function computeTrayPreview(
           : b.pace.kind === "on_pace"
             ? `On pace (${b.provider_short} ${lbl}, ${b.used_percent}% used)`
             : `Reset unknown (${b.provider_short} ${lbl}, ${b.used_percent}% used)`;
+    const bottleneckProvider = snapshot.providers.find((p) => p.id === b.provider_id);
+    const bottleneckFreshLabel = formatFreshnessTagLabel(fresh.bottleneckTag, bottleneckProvider);
+    const staleNote = bottleneckFreshLabel ? ` · ${bottleneckFreshLabel}` : "";
     const degNote = snapshot.degraded_count > 0 ? ` · ${snapshot.degraded_count} degraded` : "";
-    explain = `Auto selected ${tier}${degNote}.`;
+    const otherHasNonStaleFailure = snapshot.providers.some(
+      (p) =>
+        p.state.status !== "degraded" &&
+        p.id !== b.provider_id &&
+        providerFreshnessTag(p, snapshot.captured_at_unix_secs, refNow) !== null &&
+        p.last_attempt !== null &&
+        p.last_attempt !== undefined &&
+        p.last_attempt.kind !== "ok" &&
+        p.last_attempt.kind !== "stale",
+    );
+    const otherAttnPhrase = otherHasNonStaleFailure ? "needing attention" : "stale";
+    const otherNote =
+      fresh.otherAttentionCount > 0 ? ` · ${fresh.otherAttentionCount} ${otherAttnPhrase}` : "";
+    explain = `Auto selected ${tier}${staleNote}${degNote}${otherNote}.`;
   } else if (snapshot.degraded_count > 0) {
-    explain = `${snapshot.degraded_count} provider(s) degraded; tray surfaces anomaly count.`;
+    const otherNote = fresh.attentionCount > 0 ? ` and ${fresh.attentionCount} ${attnPhrase}` : "";
+    explain = `${snapshot.degraded_count} provider(s) degraded${otherNote}; tray surfaces anomaly count.`;
+  } else if (fresh.attentionCount > 0) {
+    explain = `${fresh.attentionCount} provider(s) ${attnPhrase}; tray surfaces anomaly count.`;
   } else {
     explain = "Connect a provider or use a local CLI to populate live menu bar telemetry.";
   }
@@ -691,6 +813,9 @@ function unifiedProviderSubtitle(
   }
   if (connector?.state.kind === "needs_attention") {
     return { text: connector.state.reason, warn: true };
+  }
+  if (provider.last_attempt?.kind === "disconnect_incomplete") {
+    return { text: `▲ ${provider.last_attempt.detail ?? "Disconnect incomplete"}`, warn: true };
   }
   if (provider.state.status === "degraded") {
     return { text: `▲ ${provider.state.reason}`, warn: true };
@@ -851,6 +976,7 @@ export function SettingsWindow(props: SettingsWindowProps) {
       props.snapshot,
       props.uiAppearance.tray_title_supported ? props.uiAppearance.menu_bar_display : "icon_only",
       props.uiAppearance.tray_focus,
+      props.snapshot.evaluated_at_unix_secs ?? props.snapshot.captured_at_unix_secs,
     ),
   );
 
@@ -1720,26 +1846,51 @@ export function SettingsWindow(props: SettingsWindowProps) {
                         </Show>
 
                         <Show when={connKind() === "needs_attention"}>
-                          <button
-                            type="button"
-                            aria-label={`Reconnect ${provider.display_name}`}
-                            disabled={props.setupBusy || !props.onConnectWebProvider}
-                            onClick={() => props.onConnectWebProvider?.(provider.id)}
-                            class="pace-btn min-h-6 cursor-pointer px-2.5 py-0.5 text-[11.5px] font-medium disabled:cursor-default disabled:opacity-60"
-                            style={{ "border-color": "var(--warn)", color: "var(--warn)" }}
-                          >
-                            Reconnect
-                          </button>
-                          <button
-                            type="button"
-                            aria-label={`Disconnect ${provider.display_name}`}
-                            disabled={props.setupBusy || !props.onDisconnectWebProvider}
-                            onClick={() => props.onDisconnectWebProvider?.(provider.id)}
-                            class="pace-btn min-h-6 cursor-pointer px-2.5 py-0.5 text-[11.5px] font-medium disabled:cursor-default disabled:opacity-60"
-                            style={{ color: "var(--muted)" }}
-                          >
-                            Disconnect
-                          </button>
+                          {(() => {
+                            const isDisconnectIncomplete = () => {
+                              const state = connector()?.state;
+                              return (
+                                state?.kind === "needs_attention" &&
+                                state.attention_kind === "disconnect_incomplete"
+                              );
+                            };
+                            return (
+                              <>
+                                <Show when={!isDisconnectIncomplete()}>
+                                  <button
+                                    type="button"
+                                    aria-label={`Reconnect ${provider.display_name}`}
+                                    disabled={props.setupBusy || !props.onConnectWebProvider}
+                                    onClick={() => props.onConnectWebProvider?.(provider.id)}
+                                    class="pace-btn min-h-6 cursor-pointer px-2.5 py-0.5 text-[11.5px] font-medium disabled:cursor-default disabled:opacity-60"
+                                    style={{
+                                      "border-color": "var(--warn)",
+                                      color: "var(--warn)",
+                                    }}
+                                  >
+                                    Reconnect
+                                  </button>
+                                </Show>
+                                <button
+                                  type="button"
+                                  aria-label={`Disconnect ${provider.display_name}`}
+                                  disabled={props.setupBusy || !props.onDisconnectWebProvider}
+                                  onClick={() => props.onDisconnectWebProvider?.(provider.id)}
+                                  class="pace-btn min-h-6 cursor-pointer px-2.5 py-0.5 text-[11.5px] font-medium disabled:cursor-default disabled:opacity-60"
+                                  style={
+                                    isDisconnectIncomplete()
+                                      ? {
+                                          "border-color": "var(--warn)",
+                                          color: "var(--warn)",
+                                        }
+                                      : { color: "var(--muted)" }
+                                  }
+                                >
+                                  Disconnect
+                                </button>
+                              </>
+                            );
+                          })()}
                         </Show>
 
                         <Show when={connKind() === "connected"}>
@@ -1840,7 +1991,10 @@ export function SettingsWindow(props: SettingsWindowProps) {
                           <p class="m-0 text-[11px] leading-snug break-words [overflow-wrap:anywhere]">
                             <For
                               each={(provider.state.status === "unconfigured"
-                                ? provider.state.hint
+                                ? provider.last_attempt?.kind === "disconnect_incomplete"
+                                  ? (provider.last_attempt.detail ??
+                                    "Disconnect incomplete — click Disconnect to retry")
+                                  : provider.state.hint
                                 : ""
                               ).split(/(`[^`]+`)/g)}
                             >

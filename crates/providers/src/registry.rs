@@ -31,6 +31,8 @@ struct CachedSnapshotFile {
     snapshot: DashboardSnapshot,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     claude_auth: Option<claude_pro::ClaudeSnapshotAuth>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    web_state_fingerprint: Option<String>,
 }
 
 fn run_provider_probe(
@@ -206,6 +208,10 @@ fn load_cached_snapshot_at(
         && cached.snapshot.captured_at_unix_secs <= now
         && (now - cached.snapshot.captured_at_unix_secs) <= max_age_secs
     {
+        let current_web_fp = crate::web_telemetry::web_telemetry_state_fingerprint(fs);
+        if cached.web_state_fingerprint.as_deref() != Some(current_web_fp.as_str()) {
+            return None;
+        }
         let claude_is_active = cached.snapshot.providers.iter().any(|p| {
             p.id == ProviderId::ClaudePro && matches!(p.state, ProviderState::Active { .. })
         });
@@ -341,6 +347,35 @@ fn advance_window_clock(
     )
 }
 
+fn provider_age_cap_reason(
+    source_health: SourceHealth,
+    state: &ProviderState,
+    base_ts: u64,
+    now_secs: u64,
+) -> Option<&'static str> {
+    let ProviderState::Active { windows, .. } = state else {
+        return None;
+    };
+    let obs_ts = windows
+        .iter()
+        .filter_map(|w| w.observed_at_unix_secs)
+        .min()
+        .unwrap_or(base_ts);
+    match source_health {
+        SourceHealth::WebSession | SourceHealth::BrowserExtension
+            if crate::web_telemetry::is_web_telemetry_stale_or_future(obs_ts, now_secs) =>
+        {
+            Some("Web telemetry is stale (>24h) or ahead of clock — sync or sign in again")
+        }
+        SourceHealth::SnapshotCache
+            if crate::cache::is_telemetry_stale_or_future(obs_ts, now_secs) =>
+        {
+            Some("Cached telemetry is stale (>7d) or ahead of clock")
+        }
+        _ => None,
+    }
+}
+
 fn advance_provider_to_now(
     p: ProviderSnapshot,
     base_ts: u64,
@@ -348,14 +383,21 @@ fn advance_provider_to_now(
     demote_live: bool,
     expired_hint: &str,
 ) -> ProviderSnapshot {
+    let age_cap_reason = provider_age_cap_reason(p.source_health, &p.state, base_ts, now_secs);
     let has_expired_anchor = match &p.state {
         ProviderState::Active { windows, .. } => windows
             .iter()
             .any(|w| w.resets_at_unix_secs.is_some_and(|ra| ra <= now_secs)),
         _ => false,
     };
-    if now_secs <= base_ts && !has_expired_anchor {
+    if now_secs <= base_ts && !has_expired_anchor && age_cap_reason.is_none() {
         return p;
+    }
+    if let Some(msg) = age_cap_reason {
+        return crate::cache::make_degraded(p.id, p.detected_path, msg).with_last_attempt(
+            p.last_attempt
+                .or_else(|| Some(crate::cache::make_stale_attempt(now_secs, msg))),
+        );
     }
     match p.state {
         ProviderState::Active {
@@ -364,11 +406,13 @@ fn advance_provider_to_now(
             sparkline,
             top_attribution,
         } => {
-            let had_windows = !windows.is_empty();
+            let orig_len = windows.len();
+            let had_windows = orig_len > 0;
             let remaining: Vec<QuotaWindow> = windows
                 .into_iter()
                 .filter_map(|w| advance_window_clock(&w, base_ts, now_secs))
                 .collect();
+            let dropped_any = remaining.len() < orig_len;
             if had_windows && remaining.is_empty() {
                 make_unconfigured(
                     p.id,
@@ -376,8 +420,21 @@ fn advance_provider_to_now(
                     p.detected_path,
                     expired_hint,
                 )
+                .with_last_attempt(
+                    p.last_attempt
+                        .or_else(|| Some(crate::cache::make_stale_attempt(now_secs, expired_hint))),
+                )
             } else {
-                let source_health = if demote_live && p.source_health == SourceHealth::LiveLocal {
+                let obs_ts = remaining
+                    .iter()
+                    .filter_map(|w| w.observed_at_unix_secs)
+                    .min()
+                    .unwrap_or(base_ts);
+                let source_health = if demote_live
+                    && p.source_health == SourceHealth::LiveLocal
+                    && (dropped_any
+                        || now_secs.saturating_sub(obs_ts) >= pace_core::STALE_OBSERVATION_SECS)
+                {
                     SourceHealth::SnapshotCache
                 } else {
                     p.source_health
@@ -395,6 +452,14 @@ fn advance_provider_to_now(
                         sparkline,
                         top_attribution,
                     },
+                    last_attempt: p.last_attempt.or_else(|| {
+                        dropped_any.then(|| {
+                            crate::cache::make_stale_attempt(
+                                now_secs,
+                                "Shorter window reset since last cached observation",
+                            )
+                        })
+                    }),
                 }
             }
         }
@@ -406,6 +471,7 @@ fn advance_provider_to_now(
             source_health: p.source_health,
             detected_path: p.detected_path,
             state: other_state,
+            last_attempt: p.last_attempt,
         },
     }
 }
@@ -483,6 +549,27 @@ pub fn preserve_recent_live_on_timeout(
                 .collect();
             if !had_windows || !advanced_windows.is_empty() {
                 changed = true;
+                let timeout_reason = match &snap.state {
+                    ProviderState::Degraded { reason } => reason.clone(),
+                    _ => crate::cache::static_label("Refresh timed out"),
+                };
+                let last_attempt =
+                    if snap.last_attempt.as_ref().is_some_and(|a| {
+                        a.kind == pace_core::RefreshAttemptKind::DisconnectIncomplete
+                    }) {
+                        snap.last_attempt
+                    } else if prev_provider.last_attempt.as_ref().is_some_and(|a| {
+                        a.kind == pace_core::RefreshAttemptKind::DisconnectIncomplete
+                    }) {
+                        prev_provider.last_attempt.clone()
+                    } else {
+                        Some(pace_core::RefreshAttempt {
+                            kind: pace_core::RefreshAttemptKind::TransientError,
+                            attempted_at_unix_secs: now_secs,
+                            detail: Some(timeout_reason),
+                            retry_after_unix_secs: None,
+                        })
+                    };
                 // Explicitly demote carried-forward telemetry so repeated timeouts never masquerade as fresh live probes.
                 merged.push(ProviderSnapshot {
                     id: prev_provider.id,
@@ -497,6 +584,7 @@ pub fn preserve_recent_live_on_timeout(
                         sparkline: sparkline.clone(),
                         top_attribution: top_attribution.clone(),
                     },
+                    last_attempt,
                 });
                 continue;
             }
@@ -736,10 +824,12 @@ fn persist_cached_snapshot_file(
     cache_path: &str,
     snapshot: &DashboardSnapshot,
     claude_auth: claude_pro::ClaudeSnapshotAuth,
+    web_state_fingerprint: String,
 ) {
     let envelope = CachedSnapshotFile {
         snapshot: snapshot.clone(),
         claude_auth: Some(claude_auth),
+        web_state_fingerprint: Some(web_state_fingerprint),
     };
     if let Some(parent) = Path::new(cache_path).parent()
         && std::fs::create_dir_all(parent).is_ok()
@@ -790,8 +880,10 @@ fn probe_system_cached_with(
     }
 
     tracing::debug!(ttl_secs, "probing live local providers");
+    let pre_web_fp = crate::web_telemetry::web_telemetry_state_fingerprint(fs);
     let (raw_snapshot, fresh_claude_auth) =
         probe_all_internal(fs, cmd, clock, persist_cache_root, allow_macos_keychain);
+    let post_web_fp = crate::web_telemetry::web_telemetry_state_fingerprint(fs);
     let raw_claude_active = raw_snapshot
         .providers
         .iter()
@@ -812,7 +904,11 @@ fn probe_system_cached_with(
         _ => fresh_claude_auth,
     };
     if let Some(path) = &cache_path {
-        persist_cached_snapshot_file(path, &snapshot, persisted_auth);
+        if post_web_fp == pre_web_fp {
+            persist_cached_snapshot_file(path, &snapshot, persisted_auth, post_web_fp);
+        } else {
+            let _ = std::fs::remove_file(path);
+        }
     }
     if let Some(root) = persist_cache_root {
         record_observation_in_cache(root, &snapshot);
@@ -883,6 +979,7 @@ mod tests {
                 state: ProviderState::Degraded {
                     reason: label("command `grok` timed out after 15000ms"),
                 },
+                last_attempt: None,
             }],
         )
     }
@@ -920,6 +1017,7 @@ mod tests {
                     sparkline: vec![27],
                     top_attribution: None,
                 },
+                last_attempt: None,
             }],
         );
 
@@ -1011,6 +1109,7 @@ mod tests {
                     sparkline: vec![90],
                     top_attribution: None,
                 },
+                last_attempt: None,
             }],
         );
         let after_reset = preserve_recent_live_on_timeout(
@@ -1111,6 +1210,7 @@ mod tests {
                         sparkline: vec![30],
                         top_attribution: None,
                     },
+                    last_attempt: None,
                 },
                 ProviderSnapshot {
                     id: ProviderId::GrokUltra,
@@ -1125,6 +1225,7 @@ mod tests {
                         sparkline: vec![80],
                         top_attribution: None,
                     },
+                    last_attempt: None,
                 },
             ],
         );
@@ -1193,6 +1294,7 @@ mod tests {
                     sparkline: vec![100],
                     top_attribution: None,
                 },
+                last_attempt: None,
             }],
         );
         let advanced = advance_cached_snapshot(cached, captured + 300);
@@ -1242,6 +1344,7 @@ mod tests {
                     sparkline: vec![90, 40],
                     top_attribution: None,
                 },
+                last_attempt: None,
             }],
         );
 
@@ -1257,6 +1360,17 @@ mod tests {
         assert_eq!(
             retry.providers[0].source_health,
             SourceHealth::SnapshotCache
+        );
+        assert_eq!(
+            retry.providers[0].last_attempt.as_ref().map(|a| a.kind),
+            Some(pace_core::RefreshAttemptKind::TransientError)
+        );
+        assert!(
+            retry.providers[0]
+                .last_attempt
+                .as_ref()
+                .and_then(|a| a.detail.as_ref())
+                .is_some_and(|d| d.as_str().contains("timed out"))
         );
         let ProviderState::Active { windows, .. } = &retry.providers[0].state else {
             return Err("expected weekly window to survive 5h reset".into());
@@ -1540,6 +1654,7 @@ mod tests {
                     sparkline: vec![10, 72],
                     top_attribution: None,
                 },
+                last_attempt: None,
             }],
         );
         let obs_1 = bottleneck_obs_id(&snap_1)?;
@@ -1569,6 +1684,7 @@ mod tests {
                     sparkline: Vec::new(),
                     top_attribution: None,
                 },
+                last_attempt: None,
             }],
         );
         let obs_2 = bottleneck_obs_id(&snap_2)?;
@@ -1647,6 +1763,7 @@ mod tests {
                     sparkline: Vec::new(),
                     top_attribution: None,
                 },
+                last_attempt: None,
             }],
         );
         let promo_1 = advance_cached_snapshot(promoted_snap.clone(), t1 + 5);
@@ -1692,6 +1809,7 @@ mod tests {
                     sparkline: Vec::new(),
                     top_attribution: None,
                 },
+                last_attempt: None,
             }],
         );
         let monthly_adv = advance_cached_snapshot(monthly_snap.clone(), t1 + 4);
@@ -1740,6 +1858,7 @@ mod tests {
                         sparkline: Vec::new(),
                         top_attribution: None,
                     },
+                    last_attempt: None,
                 }],
             );
             let id = bottleneck_obs_id(&snap)?;
@@ -1800,6 +1919,7 @@ mod tests {
                         sparkline: Vec::new(),
                         top_attribution: None,
                     },
+                    last_attempt: None,
                 }],
             );
             last_id = bottleneck_obs_id(&snap)?;
@@ -1855,6 +1975,7 @@ mod tests {
                 sparkline: Vec::new(),
                 top_attribution: None,
             },
+            last_attempt: None,
         };
         let normalized = advance_provider_to_now(
             provider,
@@ -1867,6 +1988,243 @@ mod tests {
             normalized.state,
             ProviderState::Unconfigured { .. }
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn advance_cached_snapshot_degrades_web_observation_past_24h_cap()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let captured = 1_765_000_000;
+        let obs_ts = captured - 23 * 3_600;
+        let win = make_quota_window(
+            WindowKind::Weekly7d,
+            None,
+            Ratio::new(0.25)?,
+            Some(Ratio::new(0.40)?),
+            WindowDuration::WEEKLY_7D,
+            Some(obs_ts),
+            None,
+            None,
+        )
+        .with_resets_at(Some(captured + 4 * 86_400));
+        let cached = build_dashboard(
+            captured,
+            vec![ProviderSnapshot {
+                id: ProviderId::ClaudePro,
+                display_name: label("Claude Pro"),
+                short_code: label("Claude"),
+                account_label: None,
+                source_health: SourceHealth::WebSession,
+                detected_path: Some("~/.claude".to_owned()),
+                state: ProviderState::Active {
+                    plan_label: label("Claude Pro"),
+                    windows: vec![win],
+                    sparkline: Vec::new(),
+                    top_attribution: None,
+                },
+                last_attempt: None,
+            }],
+        );
+        let advanced = super::advance_cached_snapshot(cached, captured + 2 * 3_600);
+        assert_eq!(advanced.active_count, 0);
+        assert_eq!(advanced.degraded_count, 1);
+        assert!(advanced.bottleneck.is_none());
+        assert!(matches!(
+            advanced.providers[0].state,
+            ProviderState::Degraded { .. }
+        ));
+        assert_eq!(
+            advanced.providers[0].last_attempt.as_ref().map(|a| a.kind),
+            Some(pace_core::RefreshAttemptKind::Stale)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn advance_cached_snapshot_keeps_fresh_live_local_within_5m()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let captured = 1_765_000_000;
+        let win = make_quota_window(
+            WindowKind::Rolling5h,
+            None,
+            Ratio::new(0.25)?,
+            Some(Ratio::new(0.50)?),
+            WindowDuration::ROLLING_5H,
+            Some(captured),
+            None,
+            None,
+        )
+        .with_resets_at(Some(captured + 9_000));
+        let cached = build_dashboard(
+            captured,
+            vec![ProviderSnapshot {
+                id: ProviderId::ClaudePro,
+                display_name: label("Claude Pro"),
+                short_code: label("Claude"),
+                account_label: None,
+                source_health: SourceHealth::LiveLocal,
+                detected_path: Some("~/.claude".to_owned()),
+                state: ProviderState::Active {
+                    plan_label: label("Claude Pro"),
+                    windows: vec![win],
+                    sparkline: Vec::new(),
+                    top_attribution: None,
+                },
+                last_attempt: None,
+            }],
+        );
+        let reused = super::advance_cached_snapshot(cached, captured + 1);
+        assert_eq!(reused.providers[0].source_health, SourceHealth::LiveLocal);
+        assert_eq!(
+            pace_core::summarize_snapshot_freshness(&reused).attention_count,
+            0
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_attention_change_skips_persisting_stale_snapshot_cache()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::web_telemetry::{
+            WebAttentionKind, WebConnectorAttention, write_web_connector_attention_atomic,
+        };
+        use crate::{NullCommandRunner, RealFileSystem};
+        use pace_core::{
+            CommandError, CommandOutput, CommandRunner, RefreshAttemptKind, VirtualClock,
+        };
+        use std::path::PathBuf;
+
+        struct MutateAttentionOnGrok {
+            cache_root: PathBuf,
+            now: u64,
+        }
+        impl CommandRunner for MutateAttentionOnGrok {
+            fn run(
+                &self,
+                program: &str,
+                _args: &[&str],
+                _timeout_ms: u64,
+            ) -> Result<CommandOutput, CommandError> {
+                if program == "grok" {
+                    let _ = write_web_connector_attention_atomic(
+                        &self.cache_root,
+                        ProviderId::ClaudePro,
+                        Some(&WebConnectorAttention {
+                            kind: WebAttentionKind::SessionExpired,
+                            reason: "Session expired mid-probe".to_owned(),
+                            updated_at_unix_secs: self.now,
+                        }),
+                    );
+                }
+                Err(CommandError::NotFound(program.to_owned()))
+            }
+        }
+
+        let now = 1_765_000_000;
+        let tmp = tempfile::TempDir::new()?;
+        let cache_root = tmp.path().join(".cache");
+        let fs = RealFileSystem::with_home(tmp.path().to_string_lossy().as_ref());
+        let cmd = MutateAttentionOnGrok {
+            cache_root: cache_root.clone(),
+            now,
+        };
+        let clock = VirtualClock::new(now);
+
+        let _first =
+            super::probe_system_cached_with(&fs, &cmd, &clock, 300, Some(&cache_root), false);
+        // Because Claude's attention file changed while `grok` ran, stale cache must not be written.
+        assert!(
+            !cache_root.join("pace").join("last-snapshot.json").exists(),
+            "stale last-snapshot.json should not be published after mid-probe attention change"
+        );
+
+        let second = super::probe_system_cached_with(
+            &fs,
+            &NullCommandRunner,
+            &clock,
+            300,
+            Some(&cache_root),
+            false,
+        );
+        let claude = second
+            .providers
+            .iter()
+            .find(|p| p.id == ProviderId::ClaudePro)
+            .ok_or("missing ClaudePro")?;
+        assert_eq!(
+            claude.last_attempt.as_ref().map(|a| a.kind),
+            Some(RefreshAttemptKind::NeedsAttention)
+        );
+        assert!(cache_root.join("pace").join("last-snapshot.json").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn preserve_recent_live_on_timeout_retains_disconnect_incomplete()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use pace_core::RefreshAttemptKind;
+
+        let now = 1_765_000_000;
+        let win = make_quota_window(
+            WindowKind::Rolling5h,
+            None,
+            Ratio::new(0.40)?,
+            Some(Ratio::new(0.50)?),
+            WindowDuration::ROLLING_5H,
+            Some(now - 30),
+            None,
+            None,
+        )
+        .with_resets_at(Some(now + 9_000));
+        let prev = build_dashboard(
+            now - 30,
+            vec![ProviderSnapshot {
+                id: ProviderId::ClaudePro,
+                display_name: label("Claude Pro"),
+                short_code: label("Claude"),
+                account_label: None,
+                source_health: SourceHealth::LiveLocal,
+                detected_path: Some("~/.claude".to_owned()),
+                state: ProviderState::Active {
+                    plan_label: label("Claude Pro"),
+                    windows: vec![win],
+                    sparkline: Vec::new(),
+                    top_attribution: None,
+                },
+                last_attempt: None,
+            }],
+        );
+        let timed_out = build_dashboard(
+            now,
+            vec![ProviderSnapshot {
+                id: ProviderId::ClaudePro,
+                display_name: label("Claude Pro"),
+                short_code: label("Claude"),
+                account_label: None,
+                source_health: SourceHealth::DetectedNoApi,
+                detected_path: Some("~/.claude".to_owned()),
+                state: ProviderState::Degraded {
+                    reason: label("claude probe timed out"),
+                },
+                last_attempt: Some(pace_core::RefreshAttempt {
+                    kind: RefreshAttemptKind::DisconnectIncomplete,
+                    attempted_at_unix_secs: now - 10,
+                    detail: Some(label(
+                        "Session cleanup incomplete — click Disconnect to retry",
+                    )),
+                    retry_after_unix_secs: None,
+                }),
+            }],
+        );
+        let merged = super::preserve_recent_live_on_timeout(Some(&prev), timed_out, now, 600);
+        assert_eq!(
+            merged.providers[0].last_attempt.as_ref().map(|a| a.kind),
+            Some(RefreshAttemptKind::DisconnectIncomplete)
+        );
+        assert_eq!(
+            merged.providers[0].source_health,
+            SourceHealth::SnapshotCache
+        );
         Ok(())
     }
 }

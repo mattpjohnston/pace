@@ -134,12 +134,23 @@ pub(super) fn extract_tray_meter_state(
     snapshot: &DashboardSnapshot,
     focus: TrayFocus,
 ) -> TrayMeterState {
-    let degraded_count = u16::from(snapshot.degraded_count);
+    let ref_now = pace_core::snapshot_ref_now(snapshot);
+    let fresh = pace_core::summarize_snapshot_freshness(snapshot);
+    let extra_attn = if fresh.attention_count > 0 {
+        u16::from(fresh.attention_count)
+    } else {
+        u16::from(fresh.bottleneck_tag.is_some())
+    };
+    let degraded_count = u16::from(snapshot.degraded_count).saturating_add(extra_attn);
 
     if let Some(pinned_id) = focus.pinned_provider() {
         let Some(provider) = snapshot.providers.iter().find(|p| p.id == pinned_id) else {
             return TrayMeterState::IDLE;
         };
+        let pinned_attn = u16::from(
+            pace_core::provider_freshness_tag(provider, snapshot.captured_at_unix_secs, ref_now)
+                .is_some(),
+        );
         return match &provider.state {
             ProviderState::Active { windows, .. } => {
                 let (short, long) = bucket_windows(windows);
@@ -151,7 +162,7 @@ pub(super) fn extract_tray_meter_state(
                 TrayMeterState {
                     top,
                     bottom,
-                    degraded_count: 0,
+                    degraded_count: pinned_attn,
                 }
             }
             ProviderState::Degraded { .. } => TrayMeterState {
@@ -159,7 +170,11 @@ pub(super) fn extract_tray_meter_state(
                 bottom: PillMeter::EMPTY,
                 degraded_count: 1,
             },
-            ProviderState::Unconfigured { .. } => TrayMeterState::IDLE,
+            ProviderState::Unconfigured { .. } => TrayMeterState {
+                top: PillMeter::EMPTY,
+                bottom: PillMeter::EMPTY,
+                degraded_count: pinned_attn,
+            },
         };
     }
 
@@ -657,6 +672,7 @@ mod tests {
                 sparkline: vec![65],
                 top_attribution: None,
             },
+            last_attempt: None,
         };
         let dual = build_dashboard(1_765_000_000, vec![claude]);
         let dual_state = extract_tray_meter_state(&dual, TrayFocus::Auto);
@@ -708,6 +724,7 @@ mod tests {
                 sparkline: vec![u8::from(used_pct >= 50.0) * 100],
                 top_attribution: None,
             },
+            last_attempt: None,
         }
     }
 
@@ -771,6 +788,7 @@ mod tests {
             state: ProviderState::Degraded {
                 reason: label("timeout"),
             },
+            last_attempt: None,
         };
         let deg_dash = build_dashboard(1_765_000_000, vec![degraded_codex]);
         let pinned_deg = extract_tray_meter_state(&deg_dash, TrayFocus::ChatGptPlus);
@@ -959,5 +977,38 @@ mod tests {
         };
         let (slash_rgba, _, _) = render_dual_pill_rgba(offline, mode);
         assert_eq!(pixel_rgba(&slash_rgba, 22, 22), [244, 114, 108, 255]);
+    }
+
+    #[test]
+    fn extract_tray_meter_state_flags_stale_and_auth_expired_anomalies() {
+        let now = 1_765_000_000;
+        let auth_failed = build_dashboard(
+            now,
+            vec![ProviderSnapshot {
+                id: ProviderId::ClaudePro,
+                display_name: label("Claude Pro"),
+                short_code: label("Claude"),
+                account_label: None,
+                source_health: SourceHealth::DetectedNoApi,
+                detected_path: Some("/h/.claude".to_owned()),
+                state: ProviderState::Unconfigured {
+                    hint: label("token expired"),
+                },
+                last_attempt: Some(pace_core::RefreshAttempt {
+                    kind: pace_core::RefreshAttemptKind::AuthExpired,
+                    attempted_at_unix_secs: now - 60,
+                    detail: Some(label("OAuth token expired")),
+                    retry_after_unix_secs: None,
+                }),
+            }],
+        );
+        assert_eq!(
+            extract_tray_meter_state(&auth_failed, TrayFocus::Auto).degraded_count,
+            1
+        );
+        assert_eq!(
+            extract_tray_meter_state(&auth_failed, TrayFocus::ClaudePro).degraded_count,
+            1
+        );
     }
 }

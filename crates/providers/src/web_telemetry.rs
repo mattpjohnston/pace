@@ -1,12 +1,11 @@
 use crate::cache::{
-    default_duration_for_kind, is_telemetry_stale_or_future, join_path, make_degraded,
-    make_unconfigured, parse_rfc3339_unix, push_unique_path, resolve_window_with_anchor,
-    static_label,
+    default_duration_for_kind, join_path, make_degraded, make_stale_attempt, make_unconfigured,
+    parse_rfc3339_unix, push_unique_path, resolve_window_with_anchor, static_label,
 };
 use pace_core::{
     Clock, FileSystem, FsError, NonEmptyLabel, ProviderId, ProviderSnapshot, ProviderState,
-    QuotaWindow, Ratio, SourceHealth, UsdAmount, WindowDuration, WindowKind,
-    pacing::make_quota_window,
+    QuotaWindow, Ratio, RefreshAttempt, RefreshAttemptKind, SourceHealth, UsdAmount,
+    WindowDuration, WindowKind, pacing::make_quota_window,
 };
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -31,6 +30,10 @@ pub const WEB_CONNECTOR_PROVIDERS: [ProviderId; 5] = [
 pub const MAX_WEB_TELEMETRY_WINDOWS: usize = 16;
 /// Maximum byte length read from `<cache_dir>/pace/web-telemetry/<provider>.json`.
 pub const MAX_WEB_TELEMETRY_FILE_BYTES: usize = 32_768;
+/// Maximum age before a cached web-telemetry file degrades instead of staying active (`24h`).
+pub const WEB_TELEMETRY_MAX_AGE_SECS: u64 = 86_400;
+/// Age threshold after which web telemetry is treated as stale (`10m`).
+pub const WEB_TELEMETRY_STALE_WARN_SECS: u64 = pace_core::STALE_OBSERVATION_SECS;
 
 const MAX_PLAN_LABEL_CHARS: usize = 64;
 const MAX_POOL_LABEL_CHARS: usize = 32;
@@ -419,11 +422,239 @@ pub fn remove_web_telemetry(cache_root: &Path, id: ProviderId) -> Result<bool, S
     Ok(removed)
 }
 
+/// Typed reason a web connector needs user attention.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum WebAttentionKind {
+    /// Web session expired or hit a verification challenge; prompt Reconnect.
+    #[default]
+    SessionExpired,
+    /// Disconnecting the web session did not finish cleanup; route to Disconnect / Settings.
+    DisconnectIncomplete,
+}
+
+/// Non-secret connector attention state mirrored per provider so CLI and TUI see stopped web syncs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebConnectorAttention {
+    /// Typed attention classification so cleanup errors never prompt Reconnect.
+    #[serde(default)]
+    pub kind: WebAttentionKind,
+    /// Sanitized human-readable reason the web connector stopped syncing.
+    pub reason: String,
+    /// UNIX timestamp when attention state was recorded.
+    pub updated_at_unix_secs: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WebConnectorAttentionFile {
+    schema_version: u32,
+    provider: ProviderId,
+    #[serde(default)]
+    kind: WebAttentionKind,
+    reason: String,
+    updated_at_unix_secs: u64,
+}
+
+/// Returns the canonical path `<cache_root>/pace/web-telemetry/<provider>.attention.json`.
+#[must_use]
+pub fn web_connector_attention_path(cache_root: &Path, id: ProviderId) -> PathBuf {
+    cache_root
+        .join("pace")
+        .join("web-telemetry")
+        .join(format!("{}.attention.json", id.cli_slug()))
+}
+
+fn connector_attention_candidates(fs: &dyn FileSystem, id: ProviderId) -> Vec<String> {
+    let filename = format!("{}.attention.json", id.cli_slug());
+    let mut candidates = Vec::new();
+    if let Some(cache) = fs.cache_dir() {
+        push_unique_path(
+            &mut candidates,
+            join_path(&cache, &["pace", "web-telemetry", &filename]),
+        );
+    }
+    if let Some(home) = fs.home_dir() {
+        push_unique_path(
+            &mut candidates,
+            join_path(home, &[".cache", "pace", "web-telemetry", &filename]),
+        );
+    }
+    candidates
+}
+
+/// Loads mirrored non-secret web-connector attention state for `id`, if present and valid.
+#[must_use]
+pub fn load_web_connector_attention(
+    fs: &dyn FileSystem,
+    id: ProviderId,
+) -> Option<WebConnectorAttention> {
+    if !supports_web_connector(id) {
+        return None;
+    }
+    for path in connector_attention_candidates(fs, id) {
+        match fs.read_bytes_bounded(&path, MAX_WEB_TELEMETRY_FILE_BYTES) {
+            Ok((bytes, false)) => {
+                let raw = std::str::from_utf8(&bytes).ok()?;
+                let parsed = serde_json::from_str::<WebConnectorAttentionFile>(raw).ok()?;
+                if parsed.schema_version != WEB_TELEMETRY_SCHEMA_VERSION || parsed.provider != id {
+                    return None;
+                }
+                return Some(WebConnectorAttention {
+                    kind: parsed.kind,
+                    reason: parsed.reason,
+                    updated_at_unix_secs: parsed.updated_at_unix_secs,
+                });
+            }
+            Ok((_, true)) | Err(FsError::NotFound(_)) => {}
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+/// Atomically updates or removes `<cache_root>/pace/web-telemetry/<provider>.attention.json`.
+///
+/// Only invalidates `last-snapshot.json` when the stored attention file actually changes.
+///
+/// # Errors
+///
+/// Returns an error if validation or file persistence fails.
+pub fn write_web_connector_attention_atomic(
+    cache_root: &Path,
+    id: ProviderId,
+    attention: Option<&WebConnectorAttention>,
+) -> Result<(), String> {
+    if !supports_web_connector(id) {
+        return Err(format!(
+            "provider `{}` does not support web telemetry",
+            id.cli_slug()
+        ));
+    }
+    let target = web_connector_attention_path(cache_root, id);
+    let Some(attn) = attention else {
+        let removed = match fs::remove_file(&target) {
+            Ok(()) => true,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => return Err(format!("failed to remove {}: {err}", target.display())),
+        };
+        if removed {
+            let _ = fs::remove_file(cache_root.join("pace").join("last-snapshot.json"));
+        }
+        return Ok(());
+    };
+
+    let next = WebConnectorAttentionFile {
+        schema_version: WEB_TELEMETRY_SCHEMA_VERSION,
+        provider: id,
+        kind: attn.kind,
+        reason: sanitize_telemetry_text(&attn.reason, MAX_ERROR_NOTE_CHARS)
+            .unwrap_or_else(|| "Web session needs sign-in".to_owned()),
+        updated_at_unix_secs: attn.updated_at_unix_secs,
+    };
+    if let Ok(bytes) = fs::read(&target)
+        && bytes.len() <= MAX_WEB_TELEMETRY_FILE_BYTES
+        && let Ok(existing) = serde_json::from_slice::<WebConnectorAttentionFile>(&bytes)
+        && existing == next
+    {
+        return Ok(());
+    }
+
+    let Some(parent) = target.parent() else {
+        return Err("unable to resolve parent directory for connector attention".to_owned());
+    };
+    fs::create_dir_all(parent)
+        .map_err(|err| format!("failed to create {}: {err}", parent.display()))?;
+    set_unix_dir_owner_only(parent)?;
+    let encoded = serde_json::to_string_pretty(&next)
+        .map_err(|err| format!("failed to serialize connector attention: {err}"))?;
+    let mut tmp = NamedTempFile::new_in(parent)
+        .map_err(|err| format!("failed to create temp file in {}: {err}", parent.display()))?;
+    set_unix_file_owner_only(tmp.as_file())?;
+    tmp.write_all(encoded.as_bytes())
+        .map_err(|err| format!("failed to write connector attention: {err}"))?;
+    tmp.flush()
+        .map_err(|err| format!("failed to flush connector attention: {err}"))?;
+    tmp.as_file()
+        .sync_all()
+        .map_err(|err| format!("failed to sync connector attention: {err}"))?;
+    tmp.persist(&target)
+        .map_err(|err| format!("failed to persist {}: {}", target.display(), err.error))?;
+    let _ = fs::remove_file(cache_root.join("pace").join("last-snapshot.json"));
+    Ok(())
+}
+
+fn hash_candidate_file(hasher: &mut sha2::Sha256, fs: &dyn FileSystem, path: &str) {
+    use sha2::Digest as _;
+
+    hasher.update(path.as_bytes());
+    hasher.update(b"=");
+    match fs.read_bytes_bounded(path, MAX_WEB_TELEMETRY_FILE_BYTES) {
+        Ok((bytes, false)) => {
+            hasher.update(b"ok:");
+            let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+            hasher.update(len.to_le_bytes());
+            hasher.update(b":");
+            hasher.update(&bytes);
+        }
+        Ok((_, true)) => {
+            hasher.update(b"oversize");
+        }
+        Err(FsError::NotFound(_)) => {
+            hasher.update(b"missing");
+        }
+        Err(_) => {
+            hasher.update(b"err");
+        }
+    }
+    hasher.update(b";");
+}
+
+pub(crate) fn web_telemetry_state_fingerprint(fs: &dyn FileSystem) -> String {
+    use sha2::{Digest as _, Sha256};
+    use std::fmt::Write as _;
+
+    let mut hasher = Sha256::new();
+    for id in WEB_CONNECTOR_PROVIDERS {
+        hasher.update(id.cli_slug().as_bytes());
+        hasher.update(b":tel:");
+        for path in web_telemetry_candidates(fs, id) {
+            hash_candidate_file(&mut hasher, fs, &path);
+        }
+        hasher.update(b":attn:");
+        for path in connector_attention_candidates(fs, id) {
+            hash_candidate_file(&mut hasher, fs, &path);
+        }
+        hasher.update(b"\n");
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+fn attention_to_attempt(attn: &WebConnectorAttention) -> RefreshAttempt {
+    let kind = match attn.kind {
+        WebAttentionKind::SessionExpired => RefreshAttemptKind::NeedsAttention,
+        WebAttentionKind::DisconnectIncomplete => RefreshAttemptKind::DisconnectIncomplete,
+    };
+    RefreshAttempt {
+        kind,
+        attempted_at_unix_secs: attn.updated_at_unix_secs,
+        detail: sanitize_telemetry_text(&attn.reason, MAX_ERROR_NOTE_CHARS)
+            .and_then(|s| NonEmptyLabel::new(s).ok()),
+        retry_after_unix_secs: None,
+    }
+}
+
 fn build_web_quota_window(
     w: &WebTelemetryWindow,
     captured_at: u64,
     now: u64,
-) -> Result<QuotaWindow, &'static str> {
+) -> Result<Option<QuotaWindow>, &'static str> {
     let used = Ratio::clamped(w.used_ratio).map_err(|_| "Invalid used_ratio in web telemetry")?;
     let duration = match w.window_secs {
         Some(secs) => WindowDuration::new(secs).map_err(|_| "Zero window_secs in web telemetry")?,
@@ -460,19 +691,29 @@ fn build_web_quota_window(
         Some(captured_at),
         now,
     );
+    if resolved.unobserved_since_reset {
+        return Ok(None);
+    }
     let effective_cost = if resolved.expired { None } else { cost_usd };
 
-    Ok(make_quota_window(
-        w.kind,
-        pool_label,
-        resolved.used,
-        resolved.elapsed,
-        duration,
-        Some(captured_at),
-        effective_cost,
-        budget_usd,
-    )
-    .with_resets_at(resolved.anchored_reset))
+    Ok(Some(
+        make_quota_window(
+            w.kind,
+            pool_label,
+            resolved.used,
+            resolved.elapsed,
+            duration,
+            Some(captured_at),
+            effective_cost,
+            budget_usd,
+        )
+        .with_resets_at(resolved.anchored_reset),
+    ))
+}
+
+pub(crate) const fn is_web_telemetry_stale_or_future(captured_at: u64, now: u64) -> bool {
+    captured_at > now.saturating_add(300)
+        || now.saturating_sub(captured_at) > WEB_TELEMETRY_MAX_AGE_SECS
 }
 
 /// Converts a [`WebTelemetryFile`] into a validated [`ProviderSnapshot`].
@@ -500,13 +741,11 @@ pub fn snapshot_from_web_telemetry(
 
     let now = clock.now_unix_secs();
     if file.captured_at_unix_secs == 0
-        || is_telemetry_stale_or_future(file.captured_at_unix_secs, now)
+        || is_web_telemetry_stale_or_future(file.captured_at_unix_secs, now)
     {
-        return make_degraded(
-            expected_id,
-            detected_path,
-            "Web telemetry is stale (>7d) or ahead of clock — sync or sign in again",
-        );
+        let msg = "Web telemetry is stale (>24h) or ahead of clock — sync or sign in again";
+        return make_degraded(expected_id, detected_path, msg)
+            .with_last_attempt(Some(make_stale_attempt(now, msg)));
     }
 
     if file.windows.len() > MAX_WEB_TELEMETRY_WINDOWS {
@@ -539,11 +778,19 @@ pub fn snapshot_from_web_telemetry(
     }
 
     let mut windows = Vec::with_capacity(file.windows.len());
+    let mut dropped_expired = 0usize;
     for w in &file.windows {
         match build_web_quota_window(w, file.captured_at_unix_secs, now) {
-            Ok(win) => windows.push(win),
+            Ok(Some(win)) => windows.push(win),
+            Ok(None) => dropped_expired += 1,
             Err(reason) => return make_degraded(expected_id, detected_path, reason),
         }
+    }
+
+    if windows.is_empty() && dropped_expired > 0 {
+        let msg = "Quota windows reset since last web sync — sync or sign in again";
+        return make_degraded(expected_id, detected_path, msg)
+            .with_last_attempt(Some(make_stale_attempt(now, msg)));
     }
 
     let plan_label = sanitize_telemetry_text(&file.plan_label, MAX_PLAN_LABEL_CHARS)
@@ -558,6 +805,12 @@ pub fn snapshot_from_web_telemetry(
         WebTelemetrySource::Webview => SourceHealth::WebSession,
         WebTelemetrySource::Extension => SourceHealth::BrowserExtension,
     };
+    let last_attempt = (dropped_expired > 0).then(|| {
+        make_stale_attempt(
+            now,
+            "Shorter window reset since last web sync — refresh for live data",
+        )
+    });
 
     ProviderSnapshot {
         id: expected_id,
@@ -572,6 +825,7 @@ pub fn snapshot_from_web_telemetry(
             sparkline: Vec::new(),
             top_attribution: None,
         },
+        last_attempt,
     }
 }
 
@@ -613,6 +867,49 @@ fn enrich_web_snapshot_with_local(
     }
 }
 
+fn resolve_merged_web_attempt(
+    attention: Option<&WebConnectorAttention>,
+    captured_at: u64,
+    web_is_incomplete_or_stale: bool,
+    local_attempt: Option<&RefreshAttempt>,
+    web_attempt: Option<RefreshAttempt>,
+) -> Option<RefreshAttempt> {
+    if let Some(attn) = attention
+        && (attn.kind == WebAttentionKind::DisconnectIncomplete
+            || attn.updated_at_unix_secs >= captured_at)
+    {
+        return Some(attention_to_attempt(attn));
+    }
+    if web_is_incomplete_or_stale
+        && let Some(local_att) = local_attempt
+        && local_att.is_failure()
+    {
+        let prefer_local = web_attempt.is_none()
+            || matches!(
+                local_att.kind,
+                RefreshAttemptKind::AuthExpired
+                    | RefreshAttemptKind::KeychainDenied
+                    | RefreshAttemptKind::RateLimited
+            );
+        if prefer_local {
+            return Some(local_att.clone());
+        }
+    }
+    web_attempt
+}
+
+fn apply_disconnect_incomplete_attention(
+    mut snap: ProviderSnapshot,
+    attention: Option<&WebConnectorAttention>,
+) -> ProviderSnapshot {
+    if let Some(attn) = attention
+        && attn.kind == WebAttentionKind::DisconnectIncomplete
+    {
+        snap.last_attempt = Some(attention_to_attempt(attn));
+    }
+    snap
+}
+
 /// Merges a probed `local` snapshot with `<cache_dir>/pace/web-telemetry/<provider>.json`.
 ///
 /// The fresher non-stale source wins while preserving local `detected_path`, attribution, and
@@ -627,18 +924,50 @@ pub fn merge_with_web_telemetry(
         return local;
     }
 
+    let attention = load_web_connector_attention(fs, local.id);
+    let now = clock.now_unix_secs();
+
     match load_web_telemetry(fs, local.id) {
-        WebTelemetryLoad::Missing => local,
+        WebTelemetryLoad::Missing => {
+            if let Some(attn) = &attention
+                && (attn.kind == WebAttentionKind::DisconnectIncomplete
+                    || (matches!(local.state, ProviderState::Unconfigured { .. })
+                        && local.last_attempt.is_none()))
+            {
+                return local.with_last_attempt(Some(attention_to_attempt(attn)));
+            }
+            local
+        }
         WebTelemetryLoad::Corrupt(err) => {
             if matches!(local.state, ProviderState::Unconfigured { .. }) {
-                make_degraded(local.id, local.detected_path, &err)
+                let mut degraded = make_degraded(local.id, local.detected_path, &err);
+                degraded.last_attempt = attention
+                    .as_ref()
+                    .map(attention_to_attempt)
+                    .or(local.last_attempt);
+                degraded
             } else {
-                local
+                apply_disconnect_incomplete_attention(local, attention.as_ref())
             }
         }
         WebTelemetryLoad::Loaded(file) => {
             let mut web =
                 snapshot_from_web_telemetry(local.id, &file, local.detected_path.clone(), clock);
+            let web_is_incomplete_or_stale = !matches!(web.state, ProviderState::Active { .. })
+                || web
+                    .last_attempt
+                    .as_ref()
+                    .is_some_and(RefreshAttempt::is_failure)
+                || now.saturating_sub(file.captured_at_unix_secs) >= WEB_TELEMETRY_STALE_WARN_SECS;
+            let resolve_web_attempt = |web_attempt: Option<RefreshAttempt>| {
+                resolve_merged_web_attempt(
+                    attention.as_ref(),
+                    file.captured_at_unix_secs,
+                    web_is_incomplete_or_stale,
+                    local.last_attempt.as_ref(),
+                    web_attempt,
+                )
+            };
             match (&local.state, &web.state) {
                 (
                     ProviderState::Active {
@@ -659,22 +988,27 @@ pub fn merge_with_web_telemetry(
                             local_sparkline.clone(),
                             local_attr.clone(),
                         );
+                        web.last_attempt = resolve_web_attempt(web.last_attempt);
                         web
                     } else {
-                        local
+                        apply_disconnect_incomplete_attention(local, attention.as_ref())
                     }
                 }
                 (
                     ProviderState::Unconfigured { .. } | ProviderState::Degraded { .. },
                     ProviderState::Active { .. },
                 )
-                | (ProviderState::Unconfigured { .. }, ProviderState::Degraded { .. }) => web,
+                | (ProviderState::Unconfigured { .. }, ProviderState::Degraded { .. }) => {
+                    web.last_attempt = resolve_web_attempt(web.last_attempt);
+                    web
+                }
                 (ProviderState::Unconfigured { .. }, ProviderState::Unconfigured { .. })
                     if web.source_health == SourceHealth::DetectedNoApi =>
                 {
+                    web.last_attempt = resolve_web_attempt(web.last_attempt);
                     web
                 }
-                _ => local,
+                _ => apply_disconnect_incomplete_attention(local, attention.as_ref()),
             }
         }
     }
@@ -691,7 +1025,8 @@ mod tests {
     use crate::RealFileSystem;
     use pace_core::{
         AttributionSummary, NonEmptyLabel, ProviderId, ProviderSnapshot, ProviderState, Ratio,
-        SourceHealth, VirtualClock, WindowDuration, WindowKind, pacing::make_quota_window,
+        RefreshAttempt, RefreshAttemptKind, SourceHealth, VirtualClock, WindowDuration, WindowKind,
+        pacing::make_quota_window,
     };
     use std::fs;
     use tempfile::TempDir;
@@ -780,10 +1115,22 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let now = 1_765_000_000;
         let clock = VirtualClock::new(now);
-        let mut expired = sample_web_file(now - 60, WebTelemetrySource::Extension);
-        expired.windows[0].resets_at_unix = Some(now - 10);
 
-        let snap = snapshot_from_web_telemetry(ProviderId::ClaudePro, &expired, None, &clock);
+        // Pre-reset capture whose reset passed must degrade instead of fabricating 0% idle.
+        let mut pre_reset_expired = sample_web_file(now - 60, WebTelemetrySource::Extension);
+        pre_reset_expired.windows[0].resets_at_unix = Some(now - 10);
+        let pre_snap =
+            snapshot_from_web_telemetry(ProviderId::ClaudePro, &pre_reset_expired, None, &clock);
+        assert!(matches!(pre_snap.state, ProviderState::Degraded { .. }));
+        assert_eq!(
+            pre_snap.last_attempt.as_ref().map(|a| a.kind),
+            Some(RefreshAttemptKind::Stale)
+        );
+
+        // Post-reset capture (`captured_at >= resets_at`) resolves to 0% with no elapsed marker.
+        let mut post_reset = sample_web_file(now - 10, WebTelemetrySource::Extension);
+        post_reset.windows[0].resets_at_unix = Some(now - 60);
+        let snap = snapshot_from_web_telemetry(ProviderId::ClaudePro, &post_reset, None, &clock);
         assert_eq!(snap.source_health, SourceHealth::BrowserExtension);
         let ProviderState::Active { windows, .. } = &snap.state else {
             return Err("expected Active state".into());
@@ -791,14 +1138,18 @@ mod tests {
         assert_eq!(windows[0].used, Ratio::ZERO);
         assert_eq!(windows[0].elapsed, None);
 
-        let mut stale = expired.clone();
-        stale.captured_at_unix_secs = now - WindowDuration::WEEKLY_7D.as_secs() - 10;
-        assert!(matches!(
-            snapshot_from_web_telemetry(ProviderId::ClaudePro, &stale, None, &clock).state,
-            ProviderState::Degraded { .. }
-        ));
+        // Web telemetry older than 24h must degrade with a Stale attempt.
+        let mut stale_24h = post_reset.clone();
+        stale_24h.captured_at_unix_secs = now - super::WEB_TELEMETRY_MAX_AGE_SECS - 1;
+        let stale_snap =
+            snapshot_from_web_telemetry(ProviderId::ClaudePro, &stale_24h, None, &clock);
+        assert!(matches!(stale_snap.state, ProviderState::Degraded { .. }));
+        assert_eq!(
+            stale_snap.last_attempt.as_ref().map(|a| a.kind),
+            Some(RefreshAttemptKind::Stale)
+        );
 
-        let mut future = expired;
+        let mut future = post_reset;
         future.captured_at_unix_secs = now + 600;
         assert!(matches!(
             snapshot_from_web_telemetry(ProviderId::ClaudePro, &future, None, &clock).state,
@@ -849,6 +1200,7 @@ mod tests {
                     cache_hit_ratio: Some(Ratio::new(0.8)?),
                 }),
             },
+            last_attempt: None,
         };
 
         let merged = merge_with_web_telemetry(&rfs, &clock, local_older);
@@ -891,6 +1243,7 @@ mod tests {
                 sparkline: vec![55],
                 top_attribution: None,
             },
+            last_attempt: None,
         };
         let kept_local = merge_with_web_telemetry(&rfs, &clock, local_newer);
         assert_eq!(kept_local.source_health, SourceHealth::LiveLocal);
@@ -937,6 +1290,7 @@ mod tests {
                     cache_hit_ratio: Some(Ratio::new(0.8)?),
                 }),
             },
+            last_attempt: None,
         };
         let verified_merged = merge_with_web_telemetry(&rfs, &clock, verified_local);
         assert_eq!(verified_merged.source_health, SourceHealth::WebSession);
@@ -1013,6 +1367,7 @@ mod tests {
             state: ProviderState::Unconfigured {
                 hint: NonEmptyLabel::new("missing")?,
             },
+            last_attempt: None,
         };
         let merged = merge_with_web_telemetry(&rfs, &clock, local_missing);
         assert_eq!(merged.source_health, SourceHealth::DetectedNoApi);
@@ -1078,6 +1433,7 @@ mod tests {
             state: ProviderState::Degraded {
                 reason: NonEmptyLabel::new("local CLI timeout")?,
             },
+            last_attempt: None,
         };
         let rescued = merge_with_web_telemetry(&rfs, &clock, degraded_local);
         assert_eq!(rescued.source_health, SourceHealth::WebSession);
@@ -1110,6 +1466,7 @@ mod tests {
                 sparkline: vec![25],
                 top_attribution: None,
             },
+            last_attempt: None,
         };
         let preserved = merge_with_web_telemetry(&rfs, &clock, active_local);
         assert_eq!(preserved.source_health, SourceHealth::LiveLocal);
@@ -1157,6 +1514,7 @@ mod tests {
                     cache_hit_ratio: Some(Ratio::new(0.8)?),
                 }),
             },
+            last_attempt: None,
         };
 
         let merged = merge_with_web_telemetry(&rfs, &clock, local_personal);
@@ -1218,6 +1576,7 @@ mod tests {
                     cache_hit_ratio: Some(Ratio::new(0.8)?),
                 }),
             },
+            last_attempt: None,
         };
 
         let merged = merge_with_web_telemetry(&rfs, &clock, local_personal);
@@ -1335,6 +1694,7 @@ mod tests {
                     cache_hit_ratio: Some(Ratio::new(0.8)?),
                 }),
             },
+            last_attempt: None,
         };
 
         let merged = merge_with_web_telemetry(&rfs, &clock, local);
@@ -1393,6 +1753,7 @@ mod tests {
                     cache_hit_ratio: Some(Ratio::new(0.8)?),
                 }),
             },
+            last_attempt: None,
         };
 
         let merged = merge_with_web_telemetry(&rfs, &clock, local);
@@ -1418,12 +1779,13 @@ mod tests {
     fn snapshot_from_web_telemetry_clears_expired_spend() -> Result<(), Box<dyn std::error::Error>>
     {
         let now = 1_765_000_000;
-        let web_file = WebTelemetryFile {
+        // Pre-reset capture whose reset passed degrades instead of showing 0% spend/usage.
+        let pre_reset_file = WebTelemetryFile {
             schema_version: WEB_TELEMETRY_SCHEMA_VERSION,
             provider: ProviderId::OpenCodeGo,
             plan_label: "OpenCode Go".to_owned(),
             account_label: None,
-            captured_at_unix_secs: now - 86_400,
+            captured_at_unix_secs: now - 86_000,
             source: WebTelemetrySource::Webview,
             windows: vec![WebTelemetryWindow {
                 kind: WindowKind::Monthly,
@@ -1439,9 +1801,37 @@ mod tests {
             error_note: None,
             unsupported_note: None,
         };
+        let pre_snap = snapshot_from_web_telemetry(
+            ProviderId::OpenCodeGo,
+            &pre_reset_file,
+            None,
+            &VirtualClock::new(now),
+        );
+        assert!(matches!(pre_snap.state, ProviderState::Degraded { .. }));
+        assert_eq!(
+            pre_snap.last_attempt.as_ref().map(|a| a.kind),
+            Some(RefreshAttemptKind::Stale)
+        );
+
+        // Post-reset capture (`captured_at >= resets_at`) clears stale spend while keeping budget.
+        let post_reset_file = WebTelemetryFile {
+            captured_at_unix_secs: now - 60,
+            windows: vec![WebTelemetryWindow {
+                kind: WindowKind::Monthly,
+                pool_label: None,
+                used_ratio: 0.90,
+                elapsed_ratio: None,
+                window_secs: Some(WindowDuration::MONTHLY_30D.as_secs()),
+                resets_at_unix: Some(now - 120),
+                resets_at_iso: None,
+                cost_usd: Some(9.0),
+                budget_usd: Some(10.0),
+            }],
+            ..pre_reset_file
+        };
         let snap = snapshot_from_web_telemetry(
             ProviderId::OpenCodeGo,
-            &web_file,
+            &post_reset_file,
             None,
             &VirtualClock::new(now),
         );
@@ -1452,6 +1842,258 @@ mod tests {
         assert!(windows[0].elapsed.is_none());
         assert!(windows[0].cost_usd.is_none());
         assert!(windows[0].budget_usd.is_some());
+        Ok(())
+    }
+
+    fn sample_stale_web_with_5h_and_7d(now: u64) -> WebTelemetryFile {
+        WebTelemetryFile {
+            schema_version: WEB_TELEMETRY_SCHEMA_VERSION,
+            provider: ProviderId::ClaudePro,
+            plan_label: "Claude Pro".to_owned(),
+            account_label: None,
+            captured_at_unix_secs: now - 7_200,
+            source: WebTelemetrySource::Webview,
+            windows: vec![
+                WebTelemetryWindow {
+                    kind: WindowKind::Rolling5h,
+                    pool_label: None,
+                    used_ratio: 0.59,
+                    elapsed_ratio: None,
+                    window_secs: Some(WindowDuration::ROLLING_5H.as_secs()),
+                    resets_at_unix: Some(now - 3_600),
+                    resets_at_iso: None,
+                    cost_usd: None,
+                    budget_usd: None,
+                },
+                WebTelemetryWindow {
+                    kind: WindowKind::Weekly7d,
+                    pool_label: None,
+                    used_ratio: 0.12,
+                    elapsed_ratio: None,
+                    window_secs: Some(WindowDuration::WEEKLY_7D.as_secs()),
+                    resets_at_unix: Some(now + 90_000),
+                    resets_at_iso: None,
+                    cost_usd: None,
+                    budget_usd: None,
+                },
+            ],
+            error_note: None,
+            unsupported_note: None,
+        }
+    }
+
+    fn sample_unconfigured_claude(
+        now: u64,
+    ) -> Result<ProviderSnapshot, Box<dyn std::error::Error>> {
+        Ok(ProviderSnapshot {
+            id: ProviderId::ClaudePro,
+            display_name: NonEmptyLabel::new("Claude Pro")?,
+            short_code: NonEmptyLabel::new("Claude")?,
+            account_label: None,
+            source_health: SourceHealth::DetectedNoApi,
+            detected_path: Some("/h/.claude".to_owned()),
+            state: ProviderState::Unconfigured {
+                hint: NonEmptyLabel::new("token expired")?,
+            },
+            last_attempt: Some(RefreshAttempt {
+                kind: RefreshAttemptKind::AuthExpired,
+                attempted_at_unix_secs: now - 60,
+                detail: Some(NonEmptyLabel::new("OAuth token expired")?),
+                retry_after_unix_secs: None,
+            }),
+        })
+    }
+
+    #[test]
+    fn merge_overlays_attention_on_stale_web_and_drops_expired_window()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let cache_root = tmp.path().join(".cache");
+        let now = 1_765_000_000;
+        let clock = VirtualClock::new(now);
+        let rfs = RealFileSystem::with_home(tmp.path().to_string_lossy().as_ref());
+
+        write_web_telemetry_atomic(&cache_root, &sample_stale_web_with_5h_and_7d(now))?;
+        super::write_web_connector_attention_atomic(
+            &cache_root,
+            ProviderId::ClaudePro,
+            Some(&super::WebConnectorAttention {
+                kind: super::WebAttentionKind::SessionExpired,
+                reason: "Session expired — sign in again".to_owned(),
+                updated_at_unix_secs: now - 120,
+            }),
+        )?;
+
+        let merged = merge_with_web_telemetry(&rfs, &clock, sample_unconfigured_claude(now)?);
+        let ProviderState::Active { windows, .. } = &merged.state else {
+            return Err("expected Active merged web snapshot with surviving 7d window".into());
+        };
+        // Expired 5h window was dropped instead of fabricated as 0% idle.
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].kind, WindowKind::Weekly7d);
+        assert_eq!(
+            merged.last_attempt.as_ref().map(|a| a.kind),
+            Some(RefreshAttemptKind::NeedsAttention)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn merge_ignores_attention_older_than_web_capture() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let cache_root = tmp.path().join(".cache");
+        let now = 1_765_000_000;
+        let clock = VirtualClock::new(now);
+        let rfs = RealFileSystem::with_home(tmp.path().to_string_lossy().as_ref());
+
+        write_web_telemetry_atomic(&cache_root, &sample_stale_web_with_5h_and_7d(now))?;
+        // Attention predates the web capture (now - 7_200), so it must not override it.
+        super::write_web_connector_attention_atomic(
+            &cache_root,
+            ProviderId::ClaudePro,
+            Some(&super::WebConnectorAttention {
+                kind: super::WebAttentionKind::SessionExpired,
+                reason: "Old session expired".to_owned(),
+                updated_at_unix_secs: now - 10_000,
+            }),
+        )?;
+
+        let merged = merge_with_web_telemetry(&rfs, &clock, sample_unconfigured_claude(now)?);
+        assert_eq!(
+            merged.last_attempt.as_ref().map(|a| a.kind),
+            Some(RefreshAttemptKind::AuthExpired)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn merge_ignores_stale_web_attention_for_live_local() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let tmp = TempDir::new()?;
+        let cache_root = tmp.path().join(".cache");
+        let now = 1_765_000_000;
+        let clock = VirtualClock::new(now);
+        let rfs = RealFileSystem::with_home(tmp.path().to_string_lossy().as_ref());
+
+        write_web_telemetry_atomic(&cache_root, &sample_stale_web_with_5h_and_7d(now))?;
+        super::write_web_connector_attention_atomic(
+            &cache_root,
+            ProviderId::ClaudePro,
+            Some(&super::WebConnectorAttention {
+                kind: super::WebAttentionKind::SessionExpired,
+                reason: "Session expired — sign in again".to_owned(),
+                updated_at_unix_secs: now - 120,
+            }),
+        )?;
+
+        let local_live = ProviderSnapshot {
+            id: ProviderId::ClaudePro,
+            display_name: NonEmptyLabel::new("Claude Pro")?,
+            short_code: NonEmptyLabel::new("Claude")?,
+            account_label: None,
+            source_health: SourceHealth::LiveLocal,
+            detected_path: Some("/h/.claude".to_owned()),
+            state: ProviderState::Active {
+                plan_label: NonEmptyLabel::new("Claude Pro")?,
+                windows: vec![make_quota_window(
+                    WindowKind::Rolling5h,
+                    None,
+                    Ratio::new(0.60)?,
+                    Some(Ratio::new(0.75)?),
+                    WindowDuration::ROLLING_5H,
+                    Some(now),
+                    None,
+                    None,
+                )],
+                sparkline: Vec::new(),
+                top_attribution: None,
+            },
+            last_attempt: None,
+        };
+        let live_merged = merge_with_web_telemetry(&rfs, &clock, local_live);
+        assert_eq!(live_merged.source_health, SourceHealth::LiveLocal);
+        assert!(live_merged.last_attempt.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn fresh_unsupported_and_partial_expired_web_preserve_local_auth_expired()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let cache_root = tmp.path().join(".cache");
+        let now = 1_765_000_000;
+        let clock = VirtualClock::new(now);
+        let rfs = RealFileSystem::with_home(tmp.path().to_string_lossy().as_ref());
+
+        // Fresh unsupported web capture (no windows) must not erase local AuthExpired.
+        let unsupported = WebTelemetryFile {
+            schema_version: WEB_TELEMETRY_SCHEMA_VERSION,
+            provider: ProviderId::ClaudePro,
+            plan_label: "Claude Pro".to_owned(),
+            account_label: None,
+            captured_at_unix_secs: now - 30,
+            source: WebTelemetrySource::Extension,
+            windows: Vec::new(),
+            error_note: None,
+            unsupported_note: Some("Plan does not expose web meters".to_owned()),
+        };
+        write_web_telemetry_atomic(&cache_root, &unsupported)?;
+        let merged_unsup = merge_with_web_telemetry(&rfs, &clock, sample_unconfigured_claude(now)?);
+        assert_eq!(
+            merged_unsup.last_attempt.as_ref().map(|a| a.kind),
+            Some(RefreshAttemptKind::AuthExpired)
+        );
+
+        // Fresh (< 5m) partially expired web capture (5h dropped, 7d live) keeps local AuthExpired.
+        let mut partial = sample_stale_web_with_5h_and_7d(now);
+        partial.captured_at_unix_secs = now - 60;
+        partial.windows[0].resets_at_unix = Some(now - 10);
+        write_web_telemetry_atomic(&cache_root, &partial)?;
+        let merged_part = merge_with_web_telemetry(&rfs, &clock, sample_unconfigured_claude(now)?);
+        assert_eq!(
+            merged_part.last_attempt.as_ref().map(|a| a.kind),
+            Some(RefreshAttemptKind::AuthExpired)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn disconnect_incomplete_survives_newer_web_capture_and_local_failure()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let cache_root = tmp.path().join(".cache");
+        let now = 1_765_000_000;
+        let clock = VirtualClock::new(now);
+        let rfs = RealFileSystem::with_home(tmp.path().to_string_lossy().as_ref());
+
+        super::write_web_connector_attention_atomic(
+            &cache_root,
+            ProviderId::ClaudePro,
+            Some(&super::WebConnectorAttention {
+                kind: super::WebAttentionKind::DisconnectIncomplete,
+                reason: "Session cleanup incomplete — click Disconnect to retry".to_owned(),
+                updated_at_unix_secs: now - 300,
+            }),
+        )?;
+
+        // Missing web telemetry still overrides an existing local AuthExpired failure.
+        let missing_merged =
+            merge_with_web_telemetry(&rfs, &clock, sample_unconfigured_claude(now)?);
+        assert_eq!(
+            missing_merged.last_attempt.as_ref().map(|a| a.kind),
+            Some(RefreshAttemptKind::DisconnectIncomplete)
+        );
+
+        // Newer extension telemetry capture must not erase DisconnectIncomplete.
+        let mut newer = sample_stale_web_with_5h_and_7d(now);
+        newer.captured_at_unix_secs = now - 10;
+        newer.windows[0].resets_at_unix = Some(now + 9_000);
+        write_web_telemetry_atomic(&cache_root, &newer)?;
+        let merged = merge_with_web_telemetry(&rfs, &clock, sample_unconfigured_claude(now)?);
+        assert_eq!(
+            merged.last_attempt.as_ref().map(|a| a.kind),
+            Some(RefreshAttemptKind::DisconnectIncomplete)
+        );
         Ok(())
     }
 }

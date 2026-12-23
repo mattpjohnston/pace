@@ -1,11 +1,12 @@
 use crate::cache::{
-    CacheLoad, elapsed_from_reset, join_path, make_degraded, make_unconfigured, parse_rfc3339_unix,
+    CacheLoad, elapsed_from_reset, is_auth_failure_text, is_rate_limit_failure_text, join_path,
+    make_attempt_failure, make_degraded, make_stale_attempt, make_unconfigured, parse_rfc3339_unix,
     resolve_cache_fallback, static_label,
 };
 use pace_core::{
     AttributionSummary, Clock, CommandError, CommandRunner, FileSystem, FsError, NonEmptyLabel,
-    ProviderId, ProviderSnapshot, ProviderState, QuotaWindow, Ratio, SourceHealth, WindowDuration,
-    WindowKind, pacing::make_quota_window,
+    ProviderId, ProviderSnapshot, ProviderState, QuotaWindow, Ratio, RefreshAttemptKind,
+    SourceHealth, WindowDuration, WindowKind, pacing::make_quota_window,
 };
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -222,292 +223,7 @@ fn parse_rollout_tail(raw: &str, fallback_ts: u64) -> Option<ParsedRollout> {
     })
 }
 
-fn strip_ansi_and_controls(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut chars = raw.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\x1b' {
-            match chars.peek().copied() {
-                Some('[') => {
-                    chars.next();
-                    for c in chars.by_ref() {
-                        if ('@'..='~').contains(&c) {
-                            break;
-                        }
-                    }
-                }
-                Some(']') => {
-                    chars.next();
-                    while let Some(c) = chars.next() {
-                        if c == '\x07' {
-                            break;
-                        }
-                        if c == '\x1b' && chars.peek() == Some(&'\\') {
-                            chars.next();
-                            break;
-                        }
-                    }
-                }
-                Some(_) => {
-                    chars.next();
-                }
-                None => {}
-            }
-            continue;
-        }
-        if ch.is_control() {
-            out.push(' ');
-        } else {
-            out.push(ch);
-        }
-    }
-    out
-}
-
-fn is_boundary_before(s: &str, idx: usize) -> bool {
-    let Some(prefix) = s.get(..idx) else {
-        return true;
-    };
-    prefix
-        .chars()
-        .next_back()
-        .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
-}
-
-fn starts_with_ascii_ci(haystack: &str, needle: &str) -> bool {
-    haystack
-        .get(..needle.len())
-        .is_some_and(|head| head.eq_ignore_ascii_case(needle))
-}
-
-fn token_value_len(s: &str, stop_semicolon: bool) -> usize {
-    let mut len = 0;
-    for ch in s.chars() {
-        if ch.is_whitespace()
-            || matches!(ch, '"' | '\'' | ',' | '}' | ']' | ')' | '&')
-            || (stop_semicolon && ch == ';')
-        {
-            break;
-        }
-        len += ch.len_utf8();
-    }
-    len
-}
-
-fn redact_until_quote(inner: &str, quote: char, out: &mut String) -> usize {
-    out.push_str("[REDACTED]");
-    inner.find(quote).map_or(inner.len(), |end| {
-        out.push(quote);
-        end + 1
-    })
-}
-
-fn consume_auth_scheme(text: &str, out: &mut String) -> usize {
-    for scheme in ["bearer ", "basic "] {
-        if starts_with_ascii_ci(text, scheme)
-            && let Some(head) = text.get(..scheme.len())
-        {
-            out.push_str(head);
-            return scheme.len();
-        }
-    }
-    0
-}
-
-fn try_redact_header(rest: &str, out: &mut String) -> Option<usize> {
-    let headers = [
-        ("authorization", false),
-        ("proxy-authorization", false),
-        ("x-api-key", false),
-        ("set-cookie", true),
-        ("cookie", true),
-    ];
-    for (name, is_cookie) in headers {
-        if !starts_with_ascii_ci(rest, name) {
-            continue;
-        }
-        let after_name = rest.get(name.len()..)?;
-        if !after_name.starts_with(':') {
-            continue;
-        }
-        let mut advance = name.len() + 1;
-        out.push_str(rest.get(..advance)?);
-        let mut after_colon = rest.get(advance..)?;
-        if after_colon.starts_with(' ') {
-            out.push(' ');
-            advance += 1;
-            after_colon = rest.get(advance..)?;
-        }
-        let open_quote = after_colon
-            .chars()
-            .next()
-            .filter(|c| *c == '"' || *c == '\'');
-        if let Some(quote) = open_quote {
-            out.push(quote);
-            advance += 1;
-            if !is_cookie {
-                advance += consume_auth_scheme(rest.get(advance..)?, out);
-            }
-            let consumed = redact_until_quote(rest.get(advance..)?, quote, out);
-            return Some(advance + consumed);
-        }
-        if is_cookie {
-            let stop_len = after_colon
-                .find(['"', '}', ']'])
-                .unwrap_or(after_colon.len());
-            if stop_len > 0 {
-                out.push_str("[REDACTED]");
-                return Some(advance + stop_len);
-            }
-            return Some(advance);
-        }
-        advance += consume_auth_scheme(after_colon, out);
-        after_colon = rest.get(advance..)?;
-        let val_len = token_value_len(after_colon, true);
-        if val_len > 0 {
-            out.push_str("[REDACTED]");
-            return Some(advance + val_len);
-        }
-        return Some(advance);
-    }
-    None
-}
-
-fn is_sensitive_key_name(key: &str) -> bool {
-    let normalized = key.to_ascii_lowercase().replace('-', "_");
-    matches!(normalized.as_str(), "passwd" | "jwt")
-        || normalized.ends_with("token")
-        || normalized.ends_with("secret")
-        || normalized.ends_with("password")
-        || normalized.ends_with("api_key")
-        || normalized.ends_with("apikey")
-        || normalized.ends_with("cookie")
-        || normalized.ends_with("authorization")
-}
-
-fn strip_quoted_assign(after_key: &str) -> Option<(&'static str, char, &str)> {
-    for (sep, quote) in [
-        ("\":\"", '"'),
-        ("\": \"", '"'),
-        ("':'", '\''),
-        ("': '", '\''),
-    ] {
-        if let Some(rest) = after_key.strip_prefix(sep) {
-            return Some((sep, quote, rest));
-        }
-    }
-    None
-}
-
-fn try_redact_key_value(rest: &str, out: &mut String) -> Option<usize> {
-    let key_len = rest
-        .bytes()
-        .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-        .count();
-    if key_len == 0 {
-        return None;
-    }
-    let key = rest.get(..key_len)?;
-    if !is_sensitive_key_name(key) {
-        return None;
-    }
-    let after_key = rest.get(key_len..)?;
-    if let Some(after_eq) = after_key.strip_prefix('=') {
-        if let Some(quote) = after_eq.chars().next().filter(|c| *c == '"' || *c == '\'') {
-            out.push_str(key);
-            out.push('=');
-            out.push(quote);
-            let consumed = redact_until_quote(after_eq.get(1..).unwrap_or(""), quote, out);
-            return Some(key_len + 2 + consumed);
-        }
-        let val_len = token_value_len(after_eq, true);
-        if val_len > 0 {
-            out.push_str(key);
-            out.push_str("=[REDACTED]");
-            return Some(key_len + 1 + val_len);
-        }
-        return None;
-    }
-    if let Some((sep, quote, val_rest)) = strip_quoted_assign(after_key) {
-        out.push_str(key);
-        out.push_str(sep);
-        let consumed = redact_until_quote(val_rest, quote, out);
-        return Some(key_len + sep.len() + consumed);
-    }
-    None
-}
-
-fn try_redact_credential_prefix(rest: &str, out: &mut String) -> Option<usize> {
-    if starts_with_ascii_ci(rest, "bearer ") {
-        let val_rest = rest.get(7..)?;
-        let val_len = token_value_len(val_rest, true);
-        if val_len > 0 {
-            out.push_str(rest.get(..7)?);
-            out.push_str("[REDACTED]");
-            return Some(7 + val_len);
-        }
-    }
-    if rest.starts_with("sk-") {
-        let cred_len = rest
-            .bytes()
-            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
-            .count();
-        if cred_len >= 11 {
-            out.push_str("[REDACTED]");
-            return Some(cred_len);
-        }
-    }
-    if rest.starts_with("eyJ") {
-        let mut jwt_len = rest
-            .bytes()
-            .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-            .count();
-        while jwt_len > 0 && rest.as_bytes().get(jwt_len - 1) == Some(&b'.') {
-            jwt_len -= 1;
-        }
-        let slice = rest.get(..jwt_len)?;
-        if jwt_len >= 12 && (slice.contains('.') || jwt_len >= 19) {
-            out.push_str("[REDACTED]");
-            return Some(jwt_len);
-        }
-    }
-    None
-}
-
-fn redact_secrets(collapsed: &str) -> String {
-    let mut out = String::with_capacity(collapsed.len());
-    let mut idx = 0;
-    while idx < collapsed.len() {
-        let Some(rest) = collapsed.get(idx..) else {
-            break;
-        };
-        if is_boundary_before(collapsed, idx)
-            && let Some(consumed) = try_redact_header(rest, &mut out)
-                .or_else(|| try_redact_key_value(rest, &mut out))
-                .or_else(|| try_redact_credential_prefix(rest, &mut out))
-        {
-            idx += consumed;
-            continue;
-        }
-        let Some(ch) = rest.chars().next() else {
-            break;
-        };
-        out.push(ch);
-        idx += ch.len_utf8();
-    }
-    out
-}
-
-fn sanitize_single_line(raw: &str) -> String {
-    let stripped = strip_ansi_and_controls(raw);
-    let collapsed = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
-    let redacted = redact_secrets(&collapsed);
-    let mut clipped = String::new();
-    for ch in redacted.chars().take(160) {
-        clipped.push(ch);
-    }
-    clipped
-}
+use crate::cache::sanitize_cli_diagnostic as sanitize_single_line;
 
 fn is_rpc_id_2(id: Option<&serde_json::Value>) -> bool {
     id.is_some_and(|val| val.as_u64() == Some(2) || val.as_str() == Some("2"))
@@ -525,9 +241,10 @@ enum AppServerParseFailure {
 }
 
 impl AppServerParseFailure {
-    fn message(&self) -> &str {
+    fn external_rpc_message(&self) -> &str {
         match self {
-            Self::RpcError(msg) | Self::InvalidResponse(msg) | Self::NoResponse(msg) => msg,
+            Self::RpcError(msg) => msg,
+            Self::InvalidResponse(_) | Self::NoResponse(_) => "",
         }
     }
 }
@@ -608,7 +325,8 @@ fn build_codex_window(
     default_kind: WindowKind,
     observed_at: u64,
     now_secs: u64,
-) -> QuotaWindow {
+    is_cached_rollout: bool,
+) -> Option<QuotaWindow> {
     let default_mins = match default_kind {
         WindowKind::Weekly7d => 10_080,
         _ => 300,
@@ -634,7 +352,13 @@ fn build_codex_window(
     };
 
     let (used, elapsed) = match w.resets_at {
-        Some(resets_at) if resets_at <= now_secs => (Ratio::ZERO, None),
+        Some(resets_at) if resets_at <= now_secs => {
+            if is_cached_rollout && observed_at < resets_at {
+                // Unobserved post-reset cycle in cached rollout: drop instead of fabricating 0% idle.
+                return None;
+            }
+            (Ratio::ZERO, None)
+        }
         Some(resets_at) => (
             Ratio::clamped(w.used_percent / 100.0).unwrap_or(Ratio::ZERO),
             elapsed_from_reset(resets_at, duration, now_secs),
@@ -644,17 +368,19 @@ fn build_codex_window(
             None,
         ),
     };
-    make_quota_window(
-        kind,
-        None,
-        used,
-        elapsed,
-        duration,
-        Some(observed_at),
-        None,
-        None,
+    Some(
+        make_quota_window(
+            kind,
+            None,
+            used,
+            elapsed,
+            duration,
+            Some(observed_at),
+            None,
+            None,
+        )
+        .with_resets_at(w.resets_at.filter(|&ts| elapsed.is_some() && ts > now_secs)),
     )
-    .with_resets_at(w.resets_at.filter(|&ts| elapsed.is_some() && ts > now_secs))
 }
 
 fn cwd_basename(cwd: &str) -> Option<String> {
@@ -718,23 +444,33 @@ fn build_codex_snapshot(
     detected_path: Option<String>,
     observed_at: u64,
     now_secs: u64,
+    is_cached_rollout: bool,
 ) -> Option<ProviderSnapshot> {
     let mut windows = Vec::new();
+    let mut dropped_expired = 0usize;
     if let Some(primary) = &rate_limits.primary {
-        windows.push(build_codex_window(
+        match build_codex_window(
             primary,
             WindowKind::Rolling5h,
             observed_at,
             now_secs,
-        ));
+            is_cached_rollout,
+        ) {
+            Some(win) => windows.push(win),
+            None => dropped_expired += 1,
+        }
     }
     if let Some(secondary) = &rate_limits.secondary {
-        windows.push(build_codex_window(
+        match build_codex_window(
             secondary,
             WindowKind::Weekly7d,
             observed_at,
             now_secs,
-        ));
+            is_cached_rollout,
+        ) {
+            Some(win) => windows.push(win),
+            None => dropped_expired += 1,
+        }
     }
     if windows.is_empty() {
         return None;
@@ -772,6 +508,8 @@ fn build_codex_snapshot(
         _ => None,
     };
 
+    let last_attempt = (is_cached_rollout && dropped_expired > 0)
+        .then(|| make_stale_attempt(now_secs, "Shorter window reset since last Codex rollout"));
     Some(ProviderSnapshot {
         id: ProviderId::ChatGptPlus,
         display_name: static_label(ProviderId::ChatGptPlus.display_name()),
@@ -785,6 +523,7 @@ fn build_codex_snapshot(
             sparkline: Vec::new(),
             top_attribution,
         },
+        last_attempt,
     })
 }
 
@@ -804,14 +543,10 @@ fn has_live_rollout_window(limits: &CodexRateLimits, now_secs: u64) -> bool {
 fn classify_app_server_failure(
     failure: &AppServerParseFailure,
     stderr: &str,
-) -> (Option<String>, Option<String>) {
+) -> (Option<String>, Option<(RefreshAttemptKind, String)>) {
     let clean_stderr = sanitize_single_line(stderr);
-    let lower = format!("{} {clean_stderr}", failure.message()).to_ascii_lowercase();
-    if lower.contains("not logged in")
-        || lower.contains("codex login")
-        || lower.contains("unauthorized")
-        || lower.contains("unauthenticated")
-    {
+    let lower = format!("{} {clean_stderr}", failure.external_rpc_message()).to_ascii_lowercase();
+    if is_auth_failure_text(&lower) || lower.contains("codex login") {
         return (
             Some(
                 "Codex CLI detected; run `codex login` or add chat_gpt_plus to usage.json"
@@ -832,14 +567,19 @@ fn classify_app_server_failure(
             }
         }
     };
-    (None, Some(clean_err))
+    let kind = if is_rate_limit_failure_text(&lower) {
+        RefreshAttemptKind::RateLimited
+    } else {
+        RefreshAttemptKind::TransientError
+    };
+    (None, Some((kind, clean_err)))
 }
 
 enum LiveProbeOutcome {
-    Snapshot(ProviderSnapshot),
+    Snapshot(Box<ProviderSnapshot>),
     Failed {
         hint: Option<String>,
-        err: Option<String>,
+        err: Option<(RefreshAttemptKind, String)>,
     },
     NotFound,
 }
@@ -868,20 +608,22 @@ fn probe_app_server(
                     detected_path.map(str::to_owned),
                     now_secs,
                     now_secs,
+                    false,
                 )
                 .map_or_else(
                     || LiveProbeOutcome::Failed {
                         hint: None,
-                        err: Some(
+                        err: Some((
+                            RefreshAttemptKind::TransientError,
                             "`codex app-server` response had no active quota windows".to_owned(),
-                        ),
+                        )),
                     },
-                    LiveProbeOutcome::Snapshot,
+                    |snap| LiveProbeOutcome::Snapshot(Box::new(snap)),
                 )
             }
             Err(failure) => {
                 let (hint, err) = classify_app_server_failure(&failure, &out.stderr);
-                if let Some(err_msg) = &err {
+                if let Some((_, err_msg)) = &err {
                     tracing::warn!(
                         provider = "chatgpt-plus",
                         reason = %err_msg,
@@ -900,7 +642,7 @@ fn probe_app_server(
             );
             LiveProbeOutcome::Failed {
                 hint: None,
-                err: Some(err.to_string()),
+                err: Some((RefreshAttemptKind::TransientError, err.to_string())),
             }
         }
     }
@@ -944,13 +686,14 @@ pub fn probe_with_cache(
 
     let (cli_hint, mut cli_err) =
         match probe_app_server(cmd, clock, top_project, top_model, detected_path.as_deref()) {
-            LiveProbeOutcome::Snapshot(snapshot) => return snapshot,
+            LiveProbeOutcome::Snapshot(snapshot) => return *snapshot,
             LiveProbeOutcome::Failed { hint, err } => (hint, err),
             LiveProbeOutcome::NotFound => (None, None),
         };
 
     // Re-read wall clock after potentially slow app-server probing so windows that expired in flight are dropped.
     let fallback_now = clock.now_unix_secs();
+    let mut rollout_all_expired = false;
     match local_rollout {
         Ok(Some(parsed))
             if cli_hint.is_none()
@@ -964,30 +707,66 @@ pub fn probe_with_cache(
                 detected_path.clone(),
                 parsed.observed_at,
                 fallback_now,
+                true,
             ) {
-                if !has_live_rollout_window(&parsed.rate_limits, fallback_now) {
+                if let Some((kind, reason)) = &cli_err {
+                    snapshot.source_health = SourceHealth::SnapshotCache;
+                    snapshot.last_attempt = Some(make_attempt_failure(*kind, fallback_now, reason));
+                } else if !has_live_rollout_window(&parsed.rate_limits, fallback_now) {
                     snapshot.source_health = SourceHealth::SnapshotCache;
                 }
                 return snapshot;
             }
+            if parsed.rate_limits.primary.is_some() || parsed.rate_limits.secondary.is_some() {
+                rollout_all_expired = true;
+            }
         }
         Err(err) if cli_err.is_none() && cli_hint.is_none() => {
-            cli_err = Some(err.to_string());
+            cli_err = Some((RefreshAttemptKind::TransientError, err.to_string()));
         }
         Ok(_) | Err(_) => {}
     }
 
-    if let Some(cached) = resolve_cache_fallback(
+    if let Some(mut cached) = resolve_cache_fallback(
         ProviderId::ChatGptPlus,
         cache,
         detected_path.as_deref(),
         clock,
     ) {
+        if let Some((kind, reason)) = &cli_err {
+            cached.last_attempt = Some(make_attempt_failure(*kind, fallback_now, reason));
+        } else if let Some(hint) = &cli_hint {
+            cached.last_attempt = Some(make_attempt_failure(
+                RefreshAttemptKind::AuthExpired,
+                fallback_now,
+                hint,
+            ));
+        }
         return cached;
     }
 
-    if let Some(reason) = cli_err {
-        return make_degraded(ProviderId::ChatGptPlus, detected_path, &reason);
+    if let Some((kind, reason)) = cli_err {
+        return make_degraded(ProviderId::ChatGptPlus, detected_path, &reason)
+            .with_last_attempt(Some(make_attempt_failure(kind, fallback_now, &reason)));
+    }
+    finalize_unconfigured_codex(rollout_all_expired, cli_hint, detected_path, fallback_now)
+}
+
+fn finalize_unconfigured_codex(
+    rollout_all_expired: bool,
+    cli_hint: Option<String>,
+    detected_path: Option<String>,
+    fallback_now: u64,
+) -> ProviderSnapshot {
+    if rollout_all_expired && cli_hint.is_none() {
+        let msg = "Last Codex rollout window reset — run `codex` to refresh";
+        return make_unconfigured(
+            ProviderId::ChatGptPlus,
+            SourceHealth::DetectedNoApi,
+            detected_path,
+            msg,
+        )
+        .with_last_attempt(Some(make_stale_attempt(fallback_now, msg)));
     }
 
     if let Some(hint) = cli_hint {
@@ -996,7 +775,12 @@ pub fn probe_with_cache(
             SourceHealth::DetectedNoApi,
             detected_path,
             &hint,
-        );
+        )
+        .with_last_attempt(Some(make_attempt_failure(
+            RefreshAttemptKind::AuthExpired,
+            fallback_now,
+            &hint,
+        )));
     }
 
     if detected_path.is_some() {
@@ -1362,6 +1146,25 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn app_server_timeout_with_live_rollout_demotes_to_cache_and_records_transient_error() {
+        let now = 1_797_369_500;
+        let fs = base_fs_with_rollouts(now + 3_600, now + 400_000, 42.0);
+        let cmd = StubCmd {
+            res: Err(CommandError::TimedOut {
+                program: "codex".to_owned(),
+                timeout_ms: 5_000,
+            }),
+        };
+        let snap = probe_with_cache(&fs, &cmd, &VirtualClock::new(now), &CacheLoad::Missing);
+        assert_eq!(snap.source_health, SourceHealth::SnapshotCache);
+        assert_eq!(
+            snap.last_attempt.as_ref().map(|a| a.kind),
+            Some(pace_core::RefreshAttemptKind::TransientError)
+        );
+        assert!(matches!(snap.state, ProviderState::Active { .. }));
+    }
+
     struct UnreadableRolloutFs(StubFs);
 
     impl FileSystem for UnreadableRolloutFs {
@@ -1504,5 +1307,229 @@ mod tests {
         };
         assert!(hint.as_str().contains("codex login"));
         Ok(())
+    }
+
+    #[test]
+    fn app_server_preserves_auth_expired_and_rate_limited_attempt_kinds()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::cache::UsageCacheFile;
+
+        let now = 1_797_369_500;
+        let clock = VirtualClock::new(now);
+        let expired_fs = base_fs_with_rollouts(now - 300, now - 100, 42.0);
+        let live_rollout_fs = base_fs_with_rollouts(now + 3_600, now + 400_000, 42.0);
+        let cache_json = format!(
+            r#"{{"providers":{{"chat_gpt_plus":{{"plan_label":"ChatGPT Plus","observed_at_unix":{now},"windows":[{{"kind":"weekly_7d","used_ratio":0.25,"resets_at_unix":{}}}]}}}}}}"#,
+            now + 200_000
+        );
+        let cache = CacheLoad::Loaded(serde_json::from_str::<UsageCacheFile>(&cache_json)?);
+
+        let unauth_cmd = StubCmd {
+            res: Ok(CommandOutput {
+                exit_code: 0,
+                stdout: "{\"id\":2,\"error\":{\"message\":\"User not logged in\"}}\n".to_owned(),
+                stderr: String::new(),
+            }),
+        };
+        let unconf = probe_with_cache(&expired_fs, &unauth_cmd, &clock, &CacheLoad::Missing);
+        assert!(matches!(unconf.state, ProviderState::Unconfigured { .. }));
+        assert_eq!(
+            unconf.last_attempt.as_ref().map(|a| a.kind),
+            Some(pace_core::RefreshAttemptKind::AuthExpired)
+        );
+        let unauth_cached = probe_with_cache(&expired_fs, &unauth_cmd, &clock, &cache);
+        assert!(matches!(unauth_cached.state, ProviderState::Active { .. }));
+        assert_eq!(
+            unauth_cached.last_attempt.as_ref().map(|a| a.kind),
+            Some(pace_core::RefreshAttemptKind::AuthExpired)
+        );
+
+        let rate_cmd = StubCmd {
+            res: Ok(CommandOutput {
+                exit_code: 0,
+                stdout: "{\"id\":2,\"error\":{\"message\":\"HTTP 429 Too Many Requests\"}}\n"
+                    .to_owned(),
+                stderr: String::new(),
+            }),
+        };
+        let rate_rollout =
+            probe_with_cache(&live_rollout_fs, &rate_cmd, &clock, &CacheLoad::Missing);
+        assert!(matches!(rate_rollout.state, ProviderState::Active { .. }));
+        assert_eq!(
+            rate_rollout.last_attempt.as_ref().map(|a| a.kind),
+            Some(pace_core::RefreshAttemptKind::RateLimited)
+        );
+        let rate_cached = probe_with_cache(&expired_fs, &rate_cmd, &clock, &cache);
+        assert!(matches!(rate_cached.state, ProviderState::Active { .. }));
+        assert_eq!(
+            rate_cached.last_attempt.as_ref().map(|a| a.kind),
+            Some(pace_core::RefreshAttemptKind::RateLimited)
+        );
+        let rate_degraded = probe_with_cache(&expired_fs, &rate_cmd, &clock, &CacheLoad::Missing);
+        assert!(matches!(
+            rate_degraded.state,
+            ProviderState::Degraded { .. }
+        ));
+        assert_eq!(
+            rate_degraded.last_attempt.as_ref().map(|a| a.kind),
+            Some(pace_core::RefreshAttemptKind::RateLimited)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn app_server_missing_and_malformed_responses_stay_transient_error() {
+        // Real `run_stdin_until` returns whatever stdout arrived when the child exits early.
+        struct RawStubCmd {
+            stdout: &'static str,
+            stderr: &'static str,
+        }
+
+        impl CommandRunner for RawStubCmd {
+            fn run(
+                &self,
+                program: &str,
+                _args: &[&str],
+                _timeout_ms: u64,
+            ) -> Result<CommandOutput, CommandError> {
+                Err(CommandError::NotFound(program.to_owned()))
+            }
+
+            fn run_stdin_until(
+                &self,
+                _program: &str,
+                _args: &[&str],
+                _stdin_payload: &str,
+                _stop_predicate: &dyn Fn(&str) -> bool,
+                _timeout_ms: u64,
+            ) -> Result<CommandOutput, CommandError> {
+                Ok(CommandOutput {
+                    exit_code: 0,
+                    stdout: self.stdout.to_owned(),
+                    stderr: self.stderr.to_owned(),
+                })
+            }
+        }
+
+        let now = 1_797_369_500;
+        let clock = VirtualClock::new(now);
+        let expired_fs = base_fs_with_rollouts(now - 300, now - 100, 42.0);
+
+        for (label, stdout) in [
+            ("empty", ""),
+            ("missing_result", "{\"id\":2}\n"),
+            ("invalid_payload", "{\"id\":2,\"result\":\"bad\"}\n"),
+        ] {
+            let cmd = RawStubCmd { stdout, stderr: "" };
+            let snap = probe_with_cache(&expired_fs, &cmd, &clock, &CacheLoad::Missing);
+            assert!(
+                matches!(snap.state, ProviderState::Degraded { .. }),
+                "{label}: expected Degraded"
+            );
+            assert_eq!(
+                snap.last_attempt.as_ref().map(|a| a.kind),
+                Some(pace_core::RefreshAttemptKind::TransientError),
+                "{label}: expected TransientError"
+            );
+        }
+
+        let stderr_rate_cmd = RawStubCmd {
+            stdout: "",
+            stderr: "HTTP 429 Too Many Requests\n",
+        };
+        let stderr_rate =
+            probe_with_cache(&expired_fs, &stderr_rate_cmd, &clock, &CacheLoad::Missing);
+        assert!(matches!(stderr_rate.state, ProviderState::Degraded { .. }));
+        assert_eq!(
+            stderr_rate.last_attempt.as_ref().map(|a| a.kind),
+            Some(pace_core::RefreshAttemptKind::RateLimited)
+        );
+
+        let stderr_auth_cmd = RawStubCmd {
+            stdout: "",
+            stderr: "User not logged in\n",
+        };
+        let stderr_auth =
+            probe_with_cache(&expired_fs, &stderr_auth_cmd, &clock, &CacheLoad::Missing);
+        assert!(matches!(
+            stderr_auth.state,
+            ProviderState::Unconfigured { .. }
+        ));
+        assert_eq!(
+            stderr_auth.last_attempt.as_ref().map(|a| a.kind),
+            Some(pace_core::RefreshAttemptKind::AuthExpired)
+        );
+    }
+
+    #[test]
+    fn app_server_classifies_codex_auth_and_rate_limit_errors_accurately() {
+        let now = 1_797_369_500;
+        let clock = VirtualClock::new(now);
+        let expired_fs = base_fs_with_rollouts(now - 300, now - 100, 42.0);
+
+        for (label, message) in [
+            (
+                "chatgpt_auth_required",
+                "chatgpt authentication required to read rate limits",
+            ),
+            (
+                "codex_auth_required",
+                "codex account authentication required to read rate limits",
+            ),
+        ] {
+            let cmd = StubCmd {
+                res: Ok(CommandOutput {
+                    exit_code: 0,
+                    stdout: format!("{{\"id\":2,\"error\":{{\"message\":\"{message}\"}}}}\n"),
+                    stderr: String::new(),
+                }),
+            };
+            let snap = probe_with_cache(&expired_fs, &cmd, &clock, &CacheLoad::Missing);
+            assert!(
+                matches!(snap.state, ProviderState::Unconfigured { .. }),
+                "{label}: expected Unconfigured"
+            );
+            assert_eq!(
+                snap.last_attempt.as_ref().map(|a| a.kind),
+                Some(pace_core::RefreshAttemptKind::AuthExpired),
+                "{label}: expected AuthExpired"
+            );
+        }
+
+        for (label, message, expected_kind) in [
+            (
+                "no_snapshots",
+                "failed to fetch codex rate limits: no snapshots returned",
+                pace_core::RefreshAttemptKind::TransientError,
+            ),
+            (
+                "unexpected_429",
+                "failed to fetch codex rate limits: unexpected status 429 Too Many Requests",
+                pace_core::RefreshAttemptKind::RateLimited,
+            ),
+            (
+                "rate_limit_exceeded",
+                "failed to fetch codex rate limits: rate_limit_exceeded",
+                pace_core::RefreshAttemptKind::RateLimited,
+            ),
+        ] {
+            let cmd = StubCmd {
+                res: Ok(CommandOutput {
+                    exit_code: 0,
+                    stdout: format!("{{\"id\":2,\"error\":{{\"message\":\"{message}\"}}}}\n"),
+                    stderr: String::new(),
+                }),
+            };
+            let snap = probe_with_cache(&expired_fs, &cmd, &clock, &CacheLoad::Missing);
+            assert!(
+                matches!(snap.state, ProviderState::Degraded { .. }),
+                "{label}: expected Degraded"
+            );
+            assert_eq!(
+                snap.last_attempt.as_ref().map(|a| a.kind),
+                Some(expected_kind),
+                "{label}: unexpected attempt kind"
+            );
+        }
     }
 }

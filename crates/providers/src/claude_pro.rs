@@ -1,11 +1,11 @@
 use crate::cache::{
-    CacheLoad, elapsed_from_reset, join_path, make_degraded, make_unconfigured, parse_rfc3339_unix,
-    push_unique_path, resolve_cache_fallback, static_label,
+    CacheLoad, elapsed_from_reset, join_path, make_degraded, make_stale_attempt, make_unconfigured,
+    parse_rfc3339_unix, push_unique_path, resolve_cache_fallback, static_label,
 };
 use pace_core::{
     AttributionSummary, Clock, CommandError, CommandRunner, FileSystem, FsError, NonEmptyLabel,
-    ProviderId, ProviderSnapshot, ProviderState, QuotaWindow, Ratio, SourceHealth, WindowDuration,
-    WindowKind, pacing::make_quota_window,
+    ProviderId, ProviderSnapshot, ProviderState, QuotaWindow, Ratio, RefreshAttempt,
+    RefreshAttemptKind, SourceHealth, WindowDuration, WindowKind, pacing::make_quota_window,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -386,11 +386,15 @@ fn statusline_window(
     duration: WindowDuration,
     observed_at: u64,
     now_secs: u64,
-) -> QuotaWindow {
+) -> Option<QuotaWindow> {
     if let Some(resets_at) = metric.resets_at
         && resets_at <= now_secs
     {
-        return make_quota_window(
+        if observed_at < resets_at {
+            // Unobserved post-reset cycle: discard rather than fabricating 0% idle.
+            return None;
+        }
+        return Some(make_quota_window(
             kind,
             None,
             Ratio::ZERO,
@@ -399,27 +403,29 @@ fn statusline_window(
             Some(observed_at),
             None,
             None,
-        );
+        ));
     }
 
     let used = Ratio::clamped(metric.used_percentage / 100.0).unwrap_or(Ratio::ZERO);
     let elapsed = metric
         .resets_at
         .and_then(|ts| elapsed_from_reset(ts, duration, now_secs));
-    make_quota_window(
-        kind,
-        None,
-        used,
-        elapsed,
-        duration,
-        Some(observed_at),
-        None,
-        None,
-    )
-    .with_resets_at(
-        metric
-            .resets_at
-            .filter(|&ts| elapsed.is_some() && ts > now_secs),
+    Some(
+        make_quota_window(
+            kind,
+            None,
+            used,
+            elapsed,
+            duration,
+            Some(observed_at),
+            None,
+            None,
+        )
+        .with_resets_at(
+            metric
+                .resets_at
+                .filter(|&ts| elapsed.is_some() && ts > now_secs),
+        ),
     )
 }
 
@@ -1221,6 +1227,7 @@ fn build_oauth_snapshot(
     attribution: Option<AttributionSummary>,
 ) -> Option<ProviderSnapshot> {
     let mut windows = Vec::with_capacity(cached.windows.len());
+    let mut dropped_expired = 0usize;
     for w in &cached.windows {
         let duration = WindowDuration::new(w.window_secs).unwrap_or(match w.kind {
             WindowKind::Rolling5h => WindowDuration::ROLLING_5H,
@@ -1236,6 +1243,7 @@ fn build_oauth_snapshot(
             && resets_at <= now_secs
         {
             // Discard windows whose reset has already passed rather than fabricating 0% usage.
+            dropped_expired += 1;
             continue;
         }
         let used = Ratio::clamped(w.used_percentage / 100.0).unwrap_or(Ratio::ZERO);
@@ -1261,6 +1269,12 @@ fn build_oauth_snapshot(
     }
     let plan_label = NonEmptyLabel::new(&cached.plan_label)
         .unwrap_or_else(|_| static_label(ProviderId::ClaudePro.display_name()));
+    let last_attempt = (dropped_expired > 0).then(|| {
+        make_stale_attempt(
+            now_secs,
+            "Shorter window reset since last Claude OAuth sync",
+        )
+    });
     Some(ProviderSnapshot {
         id: ProviderId::ClaudePro,
         display_name: static_label(ProviderId::ClaudePro.display_name()),
@@ -1274,6 +1288,7 @@ fn build_oauth_snapshot(
             sparkline,
             top_attribution: attribution,
         },
+        last_attempt,
     })
 }
 
@@ -1287,27 +1302,40 @@ fn build_statusline_snapshot(
 ) -> Option<ProviderSnapshot> {
     let limits = sl.rate_limits.as_ref()?;
     let mut windows = Vec::new();
+    let mut dropped_expired = 0usize;
     if let Some(w5) = &limits.five_hour {
-        windows.push(statusline_window(
+        match statusline_window(
             w5,
             WindowKind::Rolling5h,
             WindowDuration::ROLLING_5H,
             sl.observed_at,
             now_secs,
-        ));
+        ) {
+            Some(win) => windows.push(win),
+            None => dropped_expired += 1,
+        }
     }
     if let Some(w7) = &limits.seven_day {
-        windows.push(statusline_window(
+        match statusline_window(
             w7,
             WindowKind::Weekly7d,
             WindowDuration::WEEKLY_7D,
             sl.observed_at,
             now_secs,
-        ));
+        ) {
+            Some(win) => windows.push(win),
+            None => dropped_expired += 1,
+        }
     }
     if windows.is_empty() {
         return None;
     }
+    let last_attempt = (dropped_expired > 0).then(|| {
+        make_stale_attempt(
+            now_secs,
+            "Shorter window reset since last Claude statusline update",
+        )
+    });
     Some(ProviderSnapshot {
         id: ProviderId::ClaudePro,
         display_name: static_label(ProviderId::ClaudePro.display_name()),
@@ -1321,6 +1349,7 @@ fn build_statusline_snapshot(
             sparkline,
             top_attribution: attribution,
         },
+        last_attempt,
     })
 }
 
@@ -1354,6 +1383,54 @@ struct ResolvedOauthEntry {
 struct OauthResolution {
     entry: Option<ResolvedOauthEntry>,
     missing_curl: bool,
+    attempt_failure: Option<RefreshAttempt>,
+}
+
+fn oauth_reason_to_attempt(
+    reason: &str,
+    attempted_at_unix_secs: u64,
+    retry_after_unix_secs: Option<u64>,
+) -> RefreshAttempt {
+    let (kind, detail) = match reason {
+        "token_expired" => (
+            RefreshAttemptKind::AuthExpired,
+            "Claude OAuth token expired — run `claude` locally or sign in",
+        ),
+        "unauthorized" => (
+            RefreshAttemptKind::AuthExpired,
+            "Claude OAuth credentials rejected — sign in via `claude` or Settings",
+        ),
+        "keychain_denied" => (
+            RefreshAttemptKind::KeychainDenied,
+            "macOS Keychain access denied for Claude Code credentials",
+        ),
+        "interaction_not_allowed" => (
+            RefreshAttemptKind::KeychainDenied,
+            "macOS Keychain is locked — unlock Keychain or run `claude`",
+        ),
+        "keychain_unavailable" => (
+            RefreshAttemptKind::KeychainDenied,
+            "macOS Keychain metadata unavailable for Claude Code credentials",
+        ),
+        "rate_limited" => (
+            RefreshAttemptKind::RateLimited,
+            "Anthropic usage API rate-limited — waiting for backoff",
+        ),
+        "curl_not_found" => (
+            RefreshAttemptKind::TransientError,
+            "`curl` is unavailable for Claude OAuth usage lookup",
+        ),
+        _ => (
+            RefreshAttemptKind::TransientError,
+            "Claude OAuth usage refresh failed transiently",
+        ),
+    };
+    RefreshAttempt {
+        kind,
+        attempted_at_unix_secs,
+        detail: NonEmptyLabel::new(detail).ok(),
+        retry_after_unix_secs,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1439,6 +1516,7 @@ enum LockedRefreshOutcome {
     FallBackToGrace {
         missing_curl: bool,
         cred_fingerprint: Option<String>,
+        attempt_failure: Option<RefreshAttempt>,
     },
 }
 
@@ -1497,14 +1575,16 @@ fn commit_locked_oauth_outcome(
                     source_health: SourceHealth::LiveLocal,
                 }),
                 missing_curl: false,
+                attempt_failure: None,
             })
         }
         OauthFetchOutcome::Backoff { secs, reason } => {
+            let retry_after = commit_now.saturating_add(secs);
             if let Some(root) = ctx.persist_cache_root
                 && (!is_credential_sensitive_backoff(reason) || same_concrete_gen)
             {
                 let backoff = ClaudeOauthBackoff {
-                    retry_after_unix: commit_now.saturating_add(secs),
+                    retry_after_unix: retry_after,
                     written_at_unix: commit_now,
                     cred_fingerprint: if same_concrete_gen {
                         cred_fingerprint.clone()
@@ -1522,6 +1602,11 @@ fn commit_locked_oauth_outcome(
                 } else {
                     None
                 },
+                attempt_failure: Some(oauth_reason_to_attempt(
+                    reason,
+                    commit_now,
+                    Some(retry_after),
+                )),
             }
         }
         OauthFetchOutcome::InteractionNotAllowed => LockedRefreshOutcome::FallBackToGrace {
@@ -1531,6 +1616,11 @@ fn commit_locked_oauth_outcome(
             } else {
                 None
             },
+            attempt_failure: Some(oauth_reason_to_attempt(
+                "interaction_not_allowed",
+                commit_now,
+                None,
+            )),
         },
         OauthFetchOutcome::NoCredentials => LockedRefreshOutcome::SignedOut,
     }
@@ -1551,6 +1641,7 @@ fn attempt_locked_oauth_refresh(
                 } => LockedRefreshOutcome::FallBackToGrace {
                     missing_curl: false,
                     cred_fingerprint,
+                    attempt_failure: None,
                 },
                 CredentialGeneration::Absent => LockedRefreshOutcome::SignedOut,
             };
@@ -1587,20 +1678,32 @@ fn attempt_locked_oauth_refresh(
                 source_health: SourceHealth::LiveLocal,
             }),
             missing_curl: false,
+            attempt_failure: None,
         });
     }
     if !can_live_fetch {
         return LockedRefreshOutcome::FallBackToGrace {
             missing_curl: false,
             cred_fingerprint,
+            attempt_failure: Some(oauth_reason_to_attempt(
+                "keychain_unavailable",
+                locked_now,
+                None,
+            )),
         };
     }
     if let Some(backoff) =
         load_active_oauth_backoff(fs, ctx.home, locked_now, cred_fingerprint.as_deref())
     {
+        let attempt_failure = Some(oauth_reason_to_attempt(
+            &backoff.reason,
+            backoff.written_at_unix,
+            Some(backoff.retry_after_unix),
+        ));
         return LockedRefreshOutcome::FallBackToGrace {
             missing_curl: backoff.reason == "curl_not_found",
             cred_fingerprint,
+            attempt_failure,
         };
     }
 
@@ -1638,6 +1741,7 @@ fn resolve_oauth_usage_entry(
         return OauthResolution {
             entry: None,
             missing_curl: false,
+            attempt_failure: None,
         };
     };
 
@@ -1655,26 +1759,40 @@ fn resolve_oauth_usage_entry(
                 source_health: SourceHealth::LiveLocal,
             }),
             missing_curl: false,
+            attempt_failure: None,
         };
     }
 
-    let (missing_curl, grace_fingerprint) = if !ctx.skip_live_fetch && can_live_fetch {
-        match attempt_locked_oauth_refresh(fs, cmd, ctx) {
-            LockedRefreshOutcome::Resolved(res) => return res,
-            LockedRefreshOutcome::SignedOut => {
-                return OauthResolution {
-                    entry: None,
-                    missing_curl: false,
-                };
+    let (missing_curl, grace_fingerprint, attempt_failure) =
+        if !ctx.skip_live_fetch && can_live_fetch {
+            match attempt_locked_oauth_refresh(fs, cmd, ctx) {
+                LockedRefreshOutcome::Resolved(res) => return res,
+                LockedRefreshOutcome::SignedOut => {
+                    return OauthResolution {
+                        entry: None,
+                        missing_curl: false,
+                        attempt_failure: None,
+                    };
+                }
+                LockedRefreshOutcome::FallBackToGrace {
+                    missing_curl,
+                    cred_fingerprint: locked_fp,
+                    attempt_failure,
+                } => (missing_curl, locked_fp, attempt_failure),
             }
-            LockedRefreshOutcome::FallBackToGrace {
-                missing_curl,
-                cred_fingerprint: locked_fp,
-            } => (missing_curl, locked_fp),
-        }
-    } else {
-        (false, cred_fingerprint)
-    };
+        } else if !can_live_fetch {
+            (
+                false,
+                cred_fingerprint,
+                Some(oauth_reason_to_attempt(
+                    "keychain_unavailable",
+                    ctx.clock.now_unix_secs(),
+                    None,
+                )),
+            )
+        } else {
+            (false, cred_fingerprint, None)
+        };
 
     let grace = load_oauth_usage_cache(
         fs,
@@ -1691,6 +1809,7 @@ fn resolve_oauth_usage_entry(
     OauthResolution {
         entry: grace,
         missing_curl,
+        attempt_failure,
     }
 }
 
@@ -1698,6 +1817,34 @@ fn statusline_has_limits(sl: &ClaudeStatuslineCache) -> bool {
     sl.rate_limits
         .as_ref()
         .is_some_and(|l| l.five_hour.is_some() || l.seven_day.is_some())
+}
+
+fn statusline_window_survives(m: &ClaudeWindowMetric, observed_at: u64, now_secs: u64) -> bool {
+    !m.resets_at
+        .is_some_and(|reset| reset <= now_secs && observed_at < reset)
+}
+
+fn statusline_all_limits_live(sl: &ClaudeStatuslineCache, now_secs: u64) -> bool {
+    sl.rate_limits.as_ref().is_some_and(|l| {
+        (l.five_hour.is_some() || l.seven_day.is_some())
+            && l.five_hour
+                .as_ref()
+                .is_none_or(|m| statusline_window_survives(m, sl.observed_at, now_secs))
+            && l.seven_day
+                .as_ref()
+                .is_none_or(|m| statusline_window_survives(m, sl.observed_at, now_secs))
+    })
+}
+
+fn statusline_has_any_live_limit(sl: &ClaudeStatuslineCache, now_secs: u64) -> bool {
+    sl.rate_limits.as_ref().is_some_and(|l| {
+        l.five_hour
+            .as_ref()
+            .is_some_and(|m| statusline_window_survives(m, sl.observed_at, now_secs))
+            || l.seven_day
+                .as_ref()
+                .is_some_and(|m| statusline_window_survives(m, sl.observed_at, now_secs))
+    })
 }
 
 fn select_live_claude_snapshot(
@@ -1834,7 +1981,7 @@ pub(crate) fn probe_with_auth_and_options(
         }
     };
     let fresh_statusline = statusline.as_ref().filter(|sl| {
-        statusline_has_limits(sl)
+        statusline_all_limits_live(sl, now_secs)
             && now_secs.saturating_sub(sl.observed_at) <= STATUSLINE_LIVE_PREFER_SECS
     });
     let oauth_res = resolve_oauth_usage_entry(
@@ -1853,15 +2000,20 @@ pub(crate) fn probe_with_auth_and_options(
     // Re-read wall clock after potentially slow OAuth fetch so countdowns match post-request time.
     let post_now_secs = clock.now_unix_secs();
 
-    let has_live_source =
-        oauth_res.entry.is_some() || statusline.as_ref().is_some_and(statusline_has_limits);
+    let has_live_source = oauth_res.entry.is_some()
+        || statusline
+            .as_ref()
+            .is_some_and(|sl| statusline_has_any_live_limit(sl, post_now_secs));
+    let statusline_all_expired = statusline.as_ref().is_some_and(|sl| {
+        statusline_has_limits(sl) && !statusline_has_any_live_limit(sl, post_now_secs)
+    });
     let (attribution, sparkline) = if claude_exists && has_live_source {
         parse_claude_attribution(fs, &claude_dir, post_now_secs)
     } else {
         (None, Vec::new())
     };
 
-    if let Some((snap, auth)) = select_live_claude_snapshot(
+    if let Some((mut snap, auth)) = select_live_claude_snapshot(
         fresh_statusline,
         oauth_res.entry.as_ref(),
         statusline.as_ref(),
@@ -1870,41 +2022,79 @@ pub(crate) fn probe_with_auth_and_options(
         sparkline,
         attribution,
     ) {
+        if snap.source_health == SourceHealth::SnapshotCache && oauth_res.attempt_failure.is_some()
+        {
+            snap.last_attempt = oauth_res.attempt_failure;
+        }
         return (snap, auth);
     }
-    if let Some(cached) = resolve_cache_fallback(
+    if let Some(mut cached) = resolve_cache_fallback(
         ProviderId::ClaudePro,
         cache,
         detected_path.as_deref(),
         clock,
     ) {
+        if oauth_res.attempt_failure.is_some() {
+            cached.last_attempt = oauth_res.attempt_failure;
+        }
         return (cached, ClaudeSnapshotAuth::NonOauth);
     }
 
+    (
+        unconfigured_claude_snapshot(
+            claude_exists,
+            oauth_res,
+            detected_path,
+            statusline_all_expired,
+            post_now_secs,
+        ),
+        ClaudeSnapshotAuth::NonOauth,
+    )
+}
+
+fn unconfigured_claude_snapshot(
+    claude_exists: bool,
+    oauth_res: OauthResolution,
+    detected_path: Option<String>,
+    statusline_all_expired: bool,
+    post_now_secs: u64,
+) -> ProviderSnapshot {
     if claude_exists {
-        let hint = if oauth_res.missing_curl {
-            "Claude Code detected (~/.claude); install `curl` for OAuth usage, connect statusLine hook, or sign in via Settings"
-        } else {
-            "Claude Code detected (~/.claude); sign in via `claude` CLI or Settings"
-        };
-        (
-            make_unconfigured(
-                ProviderId::ClaudePro,
-                SourceHealth::DetectedNoApi,
-                detected_path,
-                hint,
-            ),
-            ClaudeSnapshotAuth::NonOauth,
+        let attempt_failure = oauth_res.attempt_failure.or_else(|| {
+            statusline_all_expired.then(|| {
+                make_stale_attempt(
+                    post_now_secs,
+                    "Claude statusline windows reset since last update",
+                )
+            })
+        });
+        let hint = attempt_failure
+            .as_ref()
+            .and_then(|a| a.detail.as_ref())
+            .map_or_else(
+                || {
+                    if oauth_res.missing_curl {
+                        "Claude Code detected (~/.claude); install `curl` for OAuth usage, connect statusLine hook, or sign in via Settings"
+                    } else {
+                        "Claude Code detected (~/.claude); sign in via `claude` CLI or Settings"
+                    }
+                    .to_owned()
+                },
+                |d| d.as_str().to_owned(),
+            );
+        make_unconfigured(
+            ProviderId::ClaudePro,
+            SourceHealth::DetectedNoApi,
+            detected_path,
+            &hint,
         )
+        .with_last_attempt(attempt_failure)
     } else {
-        (
-            make_unconfigured(
-                ProviderId::ClaudePro,
-                SourceHealth::Missing,
-                None,
-                "Install Claude Code (`claude`) or sign in via Settings",
-            ),
-            ClaudeSnapshotAuth::NonOauth,
+        make_unconfigured(
+            ProviderId::ClaudePro,
+            SourceHealth::Missing,
+            None,
+            "Install Claude Code (`claude`) or sign in via Settings",
         )
     }
 }
@@ -3085,6 +3275,10 @@ attributes:
         );
         assert_eq!(cmd_429.call_count("curl"), 1);
         assert_eq!(grace.source_health, SourceHealth::SnapshotCache);
+        assert_eq!(
+            grace.last_attempt.as_ref().map(|a| a.kind),
+            Some(pace_core::RefreshAttemptKind::RateLimited)
+        );
         let ProviderState::Active { windows, .. } = grace.state else {
             return Err("expected live 7d window to remain active during 429 grace".into());
         };
@@ -3112,6 +3306,10 @@ attributes:
             all_expired.state,
             ProviderState::Unconfigured { .. }
         ));
+        assert_eq!(
+            all_expired.last_attempt.as_ref().map(|a| a.kind),
+            Some(pace_core::RefreshAttemptKind::RateLimited)
+        );
         Ok(())
     }
 
@@ -3192,6 +3390,196 @@ attributes:
         let rem = windows[0].resets_in_secs.ok_or("missing resets_in_secs")?;
         // 62s - 5s = 57s; Ratio::from_parts(17_943, 18_000) truncates to 996_833 ppm -> 58s (<1m), never pre-request 62s (1m).
         assert_eq!(rem, 58);
+        Ok(())
+    }
+
+    #[test]
+    fn expired_statusline_drops_unobserved_windows_and_token_expired_sets_auth_attempt()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_797_600_000;
+        let tmp = TempDir::new()?;
+        let claude_dir = tmp.path().join(".claude");
+        let cache_dir = tmp.path().join(".cache");
+        fs::create_dir_all(&claude_dir)?;
+        fs::create_dir_all(cache_dir.join("pace"))?;
+        fs::write(
+            claude_dir.join(".credentials.json"),
+            format!(
+                r#"{{"claudeAiOauth":{{"accessToken":"sk-ant-oat01-expired","expiresAt":{},"subscriptionType":"pro"}}}}"#,
+                (now - 60) * 1000
+            ),
+        )?;
+        // Statusline observed 2h ago: 5h reset 1h ago (unobserved), 7d still live.
+        fs::write(
+            cache_dir.join("pace/claude-statusline.json"),
+            format!(
+                r#"{{"observed_at":{},"rate_limits":{{"five_hour":{{"used_percentage":59.0,"resets_at":{}}},"seven_day":{{"used_percentage":12.0,"resets_at":{}}}}}}}"#,
+                now - 7_200,
+                now - 3_600,
+                now + 90_000
+            ),
+        )?;
+        let fs_handle = RealFileSystem::with_home(tmp.path().to_string_lossy().into_owned());
+        let cmd = FakeCmd::new(None, None);
+        let partial = probe_with_cache_and_options(
+            &fs_handle,
+            &cmd,
+            &VirtualClock::new(now),
+            &CacheLoad::Missing,
+            Some(&cache_dir),
+            false,
+        );
+        assert_eq!(partial.source_health, SourceHealth::SnapshotCache);
+        assert_eq!(
+            partial.last_attempt.as_ref().map(|a| a.kind),
+            Some(pace_core::RefreshAttemptKind::AuthExpired)
+        );
+        let ProviderState::Active { windows, .. } = partial.state else {
+            return Err("expected surviving 7d statusline window".into());
+        };
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].kind, WindowKind::Weekly7d);
+
+        // When all statusline windows reset after observed_at, do not fabricate 0% idle.
+        fs::write(
+            cache_dir.join("pace/claude-statusline.json"),
+            format!(
+                r#"{{"observed_at":{},"rate_limits":{{"five_hour":{{"used_percentage":59.0,"resets_at":{}}}}}}}"#,
+                now - 7_200,
+                now - 3_600
+            ),
+        )?;
+        let all_reset = probe_with_cache_and_options(
+            &fs_handle,
+            &cmd,
+            &VirtualClock::new(now),
+            &CacheLoad::Missing,
+            Some(&cache_dir),
+            false,
+        );
+        assert!(matches!(
+            all_reset.state,
+            ProviderState::Unconfigured { .. }
+        ));
+        assert_eq!(
+            all_reset.last_attempt.as_ref().map(|a| a.kind),
+            Some(pace_core::RefreshAttemptKind::AuthExpired)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn recently_reset_statusline_allows_oauth_recovery_and_marks_stale_without_creds()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_797_600_000;
+        let tmp = TempDir::new()?;
+        let claude_dir = tmp.path().join(".claude");
+        let cache_dir = tmp.path().join(".cache");
+        fs::create_dir_all(&claude_dir)?;
+        fs::create_dir_all(cache_dir.join("pace"))?;
+        // 2m-old statusline whose sole 5h window reset 1m ago must not suppress OAuth recovery.
+        fs::write(
+            cache_dir.join("pace/claude-statusline.json"),
+            format!(
+                r#"{{"observed_at":{},"rate_limits":{{"five_hour":{{"used_percentage":80.0,"resets_at":{}}}}}}}"#,
+                now - 120,
+                now - 60
+            ),
+        )?;
+        let fs_handle = RealFileSystem::with_home(tmp.path().to_string_lossy().into_owned());
+        let no_creds = probe_with_cache_and_options(
+            &fs_handle,
+            &FakeCmd::new(None, None),
+            &VirtualClock::new(now),
+            &CacheLoad::Missing,
+            Some(&cache_dir),
+            false,
+        );
+        assert!(matches!(no_creds.state, ProviderState::Unconfigured { .. }));
+        assert_eq!(
+            no_creds.last_attempt.as_ref().map(|a| a.kind),
+            Some(pace_core::RefreshAttemptKind::Stale)
+        );
+
+        fs::write(
+            claude_dir.join(".credentials.json"),
+            format!(
+                r#"{{"claudeAiOauth":{{"accessToken":"sk-ant-oat01-live","expiresAt":{},"subscriptionType":"pro"}}}}"#,
+                (now + 3_600) * 1000
+            ),
+        )?;
+        let reset_iso = jiff::Timestamp::from_second(i64::try_from(now + 10_000)?)?.to_string();
+        let curl_cmd = FakeCmd::new(
+            None,
+            Some(Ok(CommandOutput {
+                exit_code: 0,
+                stdout: format!(
+                    r#"{{"five_hour":{{"utilization":22.0,"resets_at":"{reset_iso}"}}}}
+{CLAUDE_OAUTH_HTTP_MARKER}200
+"#
+                ),
+                stderr: String::new(),
+            })),
+        );
+        let recovered = probe_with_cache_and_options(
+            &fs_handle,
+            &curl_cmd,
+            &VirtualClock::new(now),
+            &CacheLoad::Missing,
+            Some(&cache_dir),
+            false,
+        );
+        assert_eq!(recovered.source_health, SourceHealth::LiveLocal);
+        assert_eq!(curl_cmd.call_count("curl"), 1);
+        let ProviderState::Active { windows, .. } = recovered.state else {
+            return Err("expected recovered Active OAuth snapshot".into());
+        };
+        assert_eq!(windows[0].used.percent_rounded(), 22);
+        Ok(())
+    }
+
+    #[test]
+    fn oauth_rate_limit_overrides_stale_usage_json_attempt()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_797_600_000;
+        let tmp = TempDir::new()?;
+        let claude_dir = tmp.path().join(".claude");
+        let cache_dir = tmp.path().join(".cache");
+        fs::create_dir_all(&claude_dir)?;
+        fs::create_dir_all(cache_dir.join("pace"))?;
+        fs::write(
+            claude_dir.join(".credentials.json"),
+            format!(
+                r#"{{"claudeAiOauth":{{"accessToken":"sk-ant-oat01-live","expiresAt":{},"subscriptionType":"pro"}}}}"#,
+                (now + 3_600) * 1000
+            ),
+        )?;
+        let cache_json = format!(
+            r#"{{"providers":{{"claude-pro":{{"plan_label":"Claude Pro","observed_at_unix":{},"windows":[{{"kind":"rolling_5h","used_ratio":0.8,"resets_at_unix":{}}},{{"kind":"weekly_7d","used_ratio":0.2,"resets_at_unix":{}}}]}}}}}}"#,
+            now - 7_200,
+            now - 3_600,
+            now + 90_000
+        );
+        let parsed: crate::cache::UsageCacheFile = serde_json::from_str(&cache_json)?;
+        let cmd = FakeCmd::new(
+            None,
+            Some(Ok(CommandOutput {
+                exit_code: 0,
+                stdout: format!("\n{CLAUDE_OAUTH_HTTP_MARKER}429\n"),
+                stderr: String::new(),
+            })),
+        );
+        let snap = probe_with_cache_and_options(
+            &RealFileSystem::with_home(tmp.path().to_string_lossy().into_owned()),
+            &cmd,
+            &VirtualClock::new(now),
+            &CacheLoad::Loaded(parsed),
+            Some(&cache_dir),
+            false,
+        );
+        let att = snap.last_attempt.ok_or("expected RateLimited attempt")?;
+        assert_eq!(att.kind, pace_core::RefreshAttemptKind::RateLimited);
+        assert!(att.retry_after_unix_secs.is_some_and(|ts| ts > now));
         Ok(())
     }
 }

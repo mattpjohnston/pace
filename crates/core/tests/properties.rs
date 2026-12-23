@@ -304,6 +304,7 @@ fn bottleneck_prefers_exhausted_longest_lockout_and_smallest_eta()
                 sparkline: vec![10, 40, 85],
                 top_attribution: None,
             },
+            last_attempt: None,
         },
         ProviderSnapshot {
             id: ProviderId::ClaudePro,
@@ -318,6 +319,7 @@ fn bottleneck_prefers_exhausted_longest_lockout_and_smallest_eta()
                 sparkline: vec![20, 50, 70],
                 top_attribution: None,
             },
+            last_attempt: None,
         },
     ];
 
@@ -330,7 +332,11 @@ fn bottleneck_prefers_exhausted_longest_lockout_and_smallest_eta()
     let dash = build_dashboard(1_765_000_000, providers);
     assert_eq!(dash.active_count, 2);
     assert_eq!(dash.degraded_count, 0);
+    Ok(())
+}
 
+#[test]
+fn bottleneck_exhausted_prefers_longest_lockout() -> Result<(), Box<dyn std::error::Error>> {
     // Two Exhausted windows: prefer the one with longer reset lockout (7d > 5h).
     let rolling_exhausted = QuotaWindow {
         kind: WindowKind::Rolling5h,
@@ -371,6 +377,7 @@ fn bottleneck_prefers_exhausted_longest_lockout_and_smallest_eta()
             sparkline: vec![100],
             top_attribution: None,
         },
+        last_attempt: None,
     }]);
     assert_eq!(ex_pick.map(|b| b.window_kind), Some(WindowKind::Weekly7d));
     Ok(())
@@ -407,6 +414,7 @@ fn bottleneck_tie_break_preserves_first_provider() -> Result<(), Box<dyn std::er
                 sparkline: vec![100],
                 top_attribution: None,
             },
+            last_attempt: None,
         },
         ProviderSnapshot {
             id: ProviderId::ChatGptPlus,
@@ -421,6 +429,7 @@ fn bottleneck_tie_break_preserves_first_provider() -> Result<(), Box<dyn std::er
                 sparkline: vec![100],
                 top_attribution: None,
             },
+            last_attempt: None,
         },
     ];
     assert_eq!(
@@ -501,6 +510,7 @@ fn observation_id_and_extracted_warning_bind_account_and_window()
                     sparkline: vec![10, 72],
                     top_attribution: None,
                 },
+                last_attempt: None,
             },
             ProviderSnapshot {
                 id: ProviderId::GrokUltra,
@@ -512,6 +522,7 @@ fn observation_id_and_extracted_warning_bind_account_and_window()
                 state: ProviderState::Degraded {
                     reason: label("timed out"),
                 },
+                last_attempt: None,
             },
         ],
     );
@@ -573,6 +584,7 @@ fn extract_observed_warning_picks_exhausted_among_duplicate_windows()
                 sparkline: Vec::new(),
                 top_attribution: None,
             },
+            last_attempt: None,
         }],
     );
     let dup_warning =
@@ -638,6 +650,7 @@ fn extract_observed_warning_distinguishes_duplicate_exhausted_lockouts()
                 sparkline: Vec::new(),
                 top_attribution: None,
             },
+            last_attempt: None,
         }],
     );
     let lockout_warn =
@@ -762,6 +775,7 @@ proptest! {
                     sparkline: vec![10, 20, 30],
                     top_attribution: None,
                 },
+                last_attempt: None,
             }],
         );
         let encoded = serde_json::to_string(&snapshot).unwrap_or_default();
@@ -800,6 +814,7 @@ fn elapsed_only_window_anchors_to_observed_at_across_captures()
             sparkline: Vec::new(),
             top_attribution: None,
         },
+        last_attempt: None,
     };
     let s1 = build_dashboard(obs_ts, vec![provider()]);
     let s2 = build_dashboard(obs_ts + 60, vec![provider()]);

@@ -178,6 +178,7 @@ fn layer0_surfaces_include_degraded_count_alongside_bottleneck() -> Result<(), B
                     sparkline: vec![20],
                     top_attribution: None,
                 },
+                last_attempt: None,
             },
             ProviderSnapshot {
                 id: ProviderId::GrokUltra,
@@ -189,6 +190,7 @@ fn layer0_surfaces_include_degraded_count_alongside_bottleneck() -> Result<(), B
                 state: ProviderState::Degraded {
                     reason: NonEmptyLabel::new("cli failed")?,
                 },
+                last_attempt: None,
             },
         ],
     );

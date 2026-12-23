@@ -167,6 +167,7 @@ impl SimProviderState {
                 state: ProviderState::Degraded {
                     reason: NonEmptyLabel::new("Simulated transient rate-limit probe failure")?,
                 },
+                last_attempt: None,
             });
         }
 
@@ -225,6 +226,7 @@ impl SimProviderState {
                 sparkline,
                 top_attribution: None,
             },
+            last_attempt: None,
         })
     }
 }
@@ -617,6 +619,7 @@ mod tests {
                     source_health: SourceHealth::LiveLocal,
                     detected_path: None,
                     state,
+                    last_attempt: None,
                 });
             }
             Ok(build_dashboard(1_765_000_000, providers))

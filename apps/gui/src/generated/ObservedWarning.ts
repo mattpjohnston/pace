@@ -3,6 +3,7 @@ import type { AttributionSummary } from "./AttributionSummary";
 import type { NonEmptyLabel } from "./NonEmptyLabel";
 import type { ProviderId } from "./ProviderId";
 import type { QuotaWindow } from "./QuotaWindow";
+import type { RefreshAttempt } from "./RefreshAttempt";
 import type { SourceHealth } from "./SourceHealth";
 
 /**
@@ -57,4 +58,8 @@ top_attribution?: AttributionSummary | null,
 /**
  * Short codes of providers that were degraded at the time of capture (no paths or secrets).
  */
-degraded_providers: Array<NonEmptyLabel>, };
+degraded_providers: Array<NonEmptyLabel>,
+/**
+ * Typed outcome of the provider's latest refresh attempt when recorded.
+ */
+last_attempt?: RefreshAttempt | null, };

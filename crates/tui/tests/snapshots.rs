@@ -2,7 +2,7 @@ use pace_core::{
     AttributionSummary, NonEmptyLabel, ProviderId, ProviderSnapshot, ProviderState, Ratio,
     SourceHealth, UsdAmount, WindowDuration, WindowKind, build_dashboard, make_quota_window,
 };
-use pace_tui::{TuiState, UiMode, render_dashboard};
+use pace_tui::{TuiState, UiMode, render_dashboard, render_dashboard_at};
 use ratatui::{Terminal, backend::TestBackend};
 use std::error::Error;
 
@@ -29,6 +29,7 @@ fn sample_grok_unconfigured() -> ProviderSnapshot {
         state: ProviderState::Unconfigured {
             hint: label("Run `grok login` or add grok_ultra to usage.json"),
         },
+        last_attempt: None,
     }
 }
 
@@ -72,6 +73,7 @@ fn sample_snapshot() -> pace_core::DashboardSnapshot {
                     cache_hit_ratio: Some(ratio(0.89)),
                 }),
             },
+            last_attempt: None,
         },
         ProviderSnapshot {
             id: ProviderId::GoogleUltra,
@@ -99,6 +101,7 @@ fn sample_snapshot() -> pace_core::DashboardSnapshot {
                     cache_hit_ratio: None,
                 }),
             },
+            last_attempt: None,
         },
         ProviderSnapshot {
             id: ProviderId::OpenCodeGo,
@@ -122,6 +125,7 @@ fn sample_snapshot() -> pace_core::DashboardSnapshot {
                 sparkline: vec![15, 22, 30, 42],
                 top_attribution: None,
             },
+            last_attempt: None,
         },
         sample_grok_unconfigured(),
     ];
@@ -267,6 +271,7 @@ fn idle_windows_and_refreshing_header_omit_placeholder_noise() -> Result<(), Box
                 cache_hit_ratio: None,
             }),
         },
+        last_attempt: None,
     };
     let snap = build_dashboard(1_765_000_000, vec![codex]);
 
@@ -485,6 +490,7 @@ fn stale_cached_warning_reports_real_age_and_keeps_longer_lockout_focused()
                 sparkline: Vec::new(),
                 top_attribution: None,
             },
+            last_attempt: None,
         }],
     );
     if let Some(b) = snap.bottleneck.as_mut() {
@@ -565,6 +571,7 @@ fn nonstandard_duration_shows_1h_and_removal_clears_focus_without_binding_5h_sib
                 sparkline: Vec::new(),
                 top_attribution: None,
             },
+            last_attempt: None,
         }],
     );
 
@@ -604,6 +611,7 @@ fn nonstandard_duration_shows_1h_and_removal_clears_focus_without_binding_5h_sib
             sparkline: Vec::new(),
             top_attribution: None,
         },
+        last_attempt: None,
     }];
     state.sync_selection(&only_5h_providers);
     assert!(state.focused_warning.is_none());
@@ -617,6 +625,255 @@ fn nonstandard_duration_shows_1h_and_removal_clears_focus_without_binding_5h_sib
             && !rendered_after.contains("▸  1h")
             && !rendered_after.contains(&expected_obs),
         "expected window focus marker and old evidence cleared:\n{rendered_after}"
+    );
+    Ok(())
+}
+
+#[test]
+fn stale_and_needs_attention_render_in_compact_hud_and_inspector()
+-> Result<(), Box<dyn std::error::Error>> {
+    let now = 1_765_003_600;
+    let obs_ts = now - 7_200;
+    let win = make_quota_window(
+        WindowKind::Weekly7d,
+        None,
+        Ratio::new(0.12)?,
+        Some(Ratio::new(0.84)?),
+        WindowDuration::WEEKLY_7D,
+        Some(obs_ts),
+        None,
+        None,
+    )
+    .with_resets_at(Some(now + 90_000));
+    let snap = build_dashboard(
+        now,
+        vec![ProviderSnapshot {
+            id: ProviderId::ClaudePro,
+            display_name: label("Claude Pro"),
+            short_code: label("Claude"),
+            account_label: None,
+            source_health: SourceHealth::WebSession,
+            detected_path: Some("/h/.claude".to_owned()),
+            state: ProviderState::Active {
+                plan_label: label("Claude Pro"),
+                windows: vec![win],
+                sparkline: Vec::new(),
+                top_attribution: None,
+            },
+            last_attempt: Some(pace_core::RefreshAttempt {
+                kind: pace_core::RefreshAttemptKind::NeedsAttention,
+                attempted_at_unix_secs: now - 300,
+                detail: Some(label("Session expired — click Reconnect")),
+                retry_after_unix_secs: None,
+            }),
+        }],
+    );
+
+    let mut hud_state = TuiState::default();
+    let mut hud_term = Terminal::new(TestBackend::new(98, 14))?;
+    hud_term.draw(|frame| render_dashboard_at(frame, &snap, &mut hud_state, now))?;
+    let hud_rendered = buffer_to_string(&hud_term);
+    assert!(hud_rendered.contains("! Claude Pro"), "{hud_rendered}");
+    assert!(
+        hud_rendered.contains("obs 2h 00m ago · needs-attention"),
+        "{hud_rendered}"
+    );
+    assert!(
+        hud_rendered.contains("Session expired — click Reconnect"),
+        "{hud_rendered}"
+    );
+
+    let mut insp_state = TuiState::default();
+    insp_state.toggle_mode();
+    let mut insp_term = Terminal::new(TestBackend::new(98, 14))?;
+    insp_term.draw(|frame| render_dashboard_at(frame, &snap, &mut insp_state, now))?;
+    let insp_rendered = buffer_to_string(&insp_term);
+    assert!(
+        insp_rendered.contains("attempt — needs-attention: Session expired — click Reconnect"),
+        "{insp_rendered}"
+    );
+    Ok(())
+}
+
+#[test]
+fn auth_expired_unconfigured_header_and_footer_show_attention_not_idle()
+-> Result<(), Box<dyn std::error::Error>> {
+    let now = 1_765_003_600;
+    let snap = build_dashboard(
+        now,
+        vec![ProviderSnapshot {
+            id: ProviderId::ClaudePro,
+            display_name: label("Claude Pro"),
+            short_code: label("Claude"),
+            account_label: None,
+            source_health: SourceHealth::DetectedNoApi,
+            detected_path: Some("/h/.claude".to_owned()),
+            state: ProviderState::Unconfigured {
+                hint: label("OAuth token expired"),
+            },
+            last_attempt: Some(pace_core::RefreshAttempt {
+                kind: pace_core::RefreshAttemptKind::AuthExpired,
+                attempted_at_unix_secs: now - 60,
+                detail: Some(label("Claude OAuth token expired")),
+                retry_after_unix_secs: None,
+            }),
+        }],
+    );
+    let mut hud_state = TuiState::default();
+    let mut hud_term = Terminal::new(TestBackend::new(98, 12))?;
+    hud_term.draw(|frame| render_dashboard_at(frame, &snap, &mut hud_state, now))?;
+    let rendered = buffer_to_string(&hud_term);
+    assert!(rendered.contains("! 1 needs attention"), "{rendered}");
+    assert!(rendered.contains("! Claude Pro"), "{rendered}");
+    assert!(rendered.contains("attention: Claude"), "{rendered}");
+    assert!(!rendered.contains("idle: Claude"), "{rendered}");
+    Ok(())
+}
+
+#[test]
+fn mixed_auth_expired_and_degraded_header_omits_idle_and_shows_both() -> Result<(), Box<dyn Error>>
+{
+    let now = 1_765_003_600;
+    let snap = build_dashboard(
+        now,
+        vec![
+            ProviderSnapshot {
+                id: ProviderId::ClaudePro,
+                display_name: label("Claude Pro"),
+                short_code: label("Claude"),
+                account_label: None,
+                source_health: SourceHealth::DetectedNoApi,
+                detected_path: Some("/h/.claude".to_owned()),
+                state: ProviderState::Unconfigured {
+                    hint: label("OAuth token expired"),
+                },
+                last_attempt: Some(pace_core::RefreshAttempt {
+                    kind: pace_core::RefreshAttemptKind::AuthExpired,
+                    attempted_at_unix_secs: now - 60,
+                    detail: Some(label("Claude OAuth token expired")),
+                    retry_after_unix_secs: None,
+                }),
+            },
+            ProviderSnapshot {
+                id: ProviderId::GrokUltra,
+                display_name: label("Grok Ultra"),
+                short_code: label("Grok"),
+                account_label: None,
+                source_health: SourceHealth::LiveLocal,
+                detected_path: Some("/h/.grok".to_owned()),
+                state: ProviderState::Degraded {
+                    reason: label("`grok usage --json` exited with status 1"),
+                },
+                last_attempt: None,
+            },
+        ],
+    );
+    let mut hud_state = TuiState::default();
+    let mut hud_term = Terminal::new(TestBackend::new(98, 12))?;
+    hud_term.draw(|frame| render_dashboard_at(frame, &snap, &mut hud_state, now))?;
+    let rendered = buffer_to_string(&hud_term);
+    assert!(rendered.contains("! 1 degraded"), "{rendered}");
+    assert!(rendered.contains("! 1 needs attention"), "{rendered}");
+    assert!(!rendered.contains("idle"), "{rendered}");
+    assert!(
+        rendered.contains("degraded: Grok · attention: Claude"),
+        "{rendered}"
+    );
+    Ok(())
+}
+
+#[test]
+fn degraded_disconnect_incomplete_prioritizes_cleanup_warning_in_compact_hud()
+-> Result<(), Box<dyn Error>> {
+    let now = 1_765_003_600;
+    let snap = build_dashboard(
+        now,
+        vec![ProviderSnapshot {
+            id: ProviderId::ClaudePro,
+            display_name: label("Claude Pro"),
+            short_code: label("Claude"),
+            account_label: None,
+            source_health: SourceHealth::WebSession,
+            detected_path: Some("/h/.claude".to_owned()),
+            state: ProviderState::Degraded {
+                reason: label("Web telemetry is stale (>24h) — sign in again"),
+            },
+            last_attempt: Some(pace_core::RefreshAttempt {
+                kind: pace_core::RefreshAttemptKind::DisconnectIncomplete,
+                attempted_at_unix_secs: now - 60,
+                detail: Some(label(
+                    "Session cleanup incomplete — click Disconnect to retry",
+                )),
+                retry_after_unix_secs: None,
+            }),
+        }],
+    );
+    let mut hud_state = TuiState::default();
+    let mut hud_term = Terminal::new(TestBackend::new(98, 12))?;
+    hud_term.draw(|frame| render_dashboard_at(frame, &snap, &mut hud_state, now))?;
+    let rendered = buffer_to_string(&hud_term);
+    assert!(rendered.contains("disconnect-incomplete"), "{rendered}");
+    assert!(
+        rendered.contains("Session cleanup incomplete — click Disconnect to retry"),
+        "{rendered}"
+    );
+    assert!(!rendered.contains("sign in again"), "{rendered}");
+
+    let mut insp_state = TuiState::default();
+    insp_state.toggle_mode();
+    let mut insp_term = Terminal::new(TestBackend::new(98, 12))?;
+    insp_term.draw(|frame| render_dashboard_at(frame, &snap, &mut insp_state, now))?;
+    let insp_rendered = buffer_to_string(&insp_term);
+    assert!(
+        insp_rendered.contains("disconnect-incomplete"),
+        "{insp_rendered}"
+    );
+    assert!(
+        insp_rendered.contains("Session cleanup incomplete — click Disconnect to retry"),
+        "{insp_rendered}"
+    );
+    assert!(!insp_rendered.contains("sign in again"), "{insp_rendered}");
+
+    let unconf_snap = build_dashboard(
+        now,
+        vec![ProviderSnapshot {
+            id: ProviderId::ClaudePro,
+            display_name: label("Claude Pro"),
+            short_code: label("Claude"),
+            account_label: None,
+            source_health: SourceHealth::DetectedNoApi,
+            detected_path: Some("/h/.claude".to_owned()),
+            state: ProviderState::Unconfigured {
+                hint: label(
+                    "Claude Code detected (~/.claude); sign in via `claude` CLI or Settings",
+                ),
+            },
+            last_attempt: Some(pace_core::RefreshAttempt {
+                kind: pace_core::RefreshAttemptKind::DisconnectIncomplete,
+                attempted_at_unix_secs: now - 60,
+                detail: Some(label(
+                    "Session cleanup incomplete — click Disconnect to retry",
+                )),
+                retry_after_unix_secs: None,
+            }),
+        }],
+    );
+    let mut unconf_state = TuiState::default();
+    unconf_state.toggle_mode();
+    let mut unconf_term = Terminal::new(TestBackend::new(98, 12))?;
+    unconf_term.draw(|frame| render_dashboard_at(frame, &unconf_snap, &mut unconf_state, now))?;
+    let unconf_rendered = buffer_to_string(&unconf_term);
+    assert!(
+        unconf_rendered.contains("disconnect-incomplete"),
+        "{unconf_rendered}"
+    );
+    assert!(
+        unconf_rendered.contains("Session cleanup incomplete — click Disconnect to retry"),
+        "{unconf_rendered}"
+    );
+    assert!(
+        !unconf_rendered.contains("sign in via"),
+        "{unconf_rendered}"
     );
     Ok(())
 }

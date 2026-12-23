@@ -3,7 +3,10 @@ import { flush } from "solid-js";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import App from "./App";
 import { PopoverView } from "./components/PopoverView";
+import { computeTrayPreview } from "./components/SettingsWindow";
+import type { DashboardSnapshot } from "./generated";
 import * as bridge from "./lib/bridge";
+import { summarizeSnapshotHealth } from "./lib/format";
 
 function makeAppearance(overrides: Partial<bridge.UiAppearance> = {}): bridge.UiAppearance {
   const host = overrides.host_platform ?? "macos";
@@ -836,8 +839,9 @@ describe("App progressive disclosure & native settings", () => {
       ).toBeNull();
     });
     const statusDot = screen.getByTestId("popover-status-dot");
-    expect(statusDot.getAttribute("data-status")).toBe("healthy");
-    expect(statusDot.getAttribute("aria-label")).toBe("All active quotas on pace");
+    expect(statusDot.getAttribute("data-status")).toBe("warning");
+    expect(statusDot.getAttribute("aria-label")).toBe("Telemetry stale or refresh needs attention");
+    expect(screen.getByText("1 active · 1 stale")).toBeTruthy();
 
     // Settings -> Providers shows Cached local telemetry and Sign in button + diagnostics.
     fireEvent.click(screen.getByRole("button", { name: "Settings…" }));
@@ -1797,6 +1801,7 @@ describe("App progressive disclosure & native settings", () => {
                   used,
                   elapsed,
                   resets_in_secs: elapsed === null ? null : 3600,
+                  observed_at_unix_secs: capturedAt,
                   pace,
                 },
               ],
@@ -1817,9 +1822,10 @@ describe("App progressive disclosure & native settings", () => {
       }),
     });
 
+    const baseNow = Math.floor(Date.now() / 1000);
     // 1. Unknown active telemetry (nonzero usage, no elapsed) -> neutral dot, NOT green.
     const unknownSnap = makeSingleProviderSnap(
-      1_765_000_100,
+      baseNow - 20,
       0.25,
       null,
       { kind: "unknown" },
@@ -1847,7 +1853,7 @@ describe("App progressive disclosure & native settings", () => {
     });
 
     // 2. Idle (0% unknown) -> still neutral dot.
-    pushSnapshot?.(makeSingleProviderSnap(1_765_000_200, 0, null, { kind: "unknown" }, [0, 0, 0]));
+    pushSnapshot?.(makeSingleProviderSnap(baseNow - 15, 0, null, { kind: "unknown" }, [0, 0, 0]));
     await waitFor(() => {
       expect(screen.getByTestId("popover-status-dot").getAttribute("data-status")).toBe("neutral");
     });
@@ -1855,7 +1861,7 @@ describe("App progressive disclosure & native settings", () => {
     // 3. Confirmed on_pace with usable sparkline -> healthy green dot + drawer upgrades to Trace!
     pushSnapshot?.(
       makeSingleProviderSnap(
-        1_765_000_300,
+        baseNow - 10,
         0.3,
         0.5,
         { kind: "on_pace", headroom: 0.2 },
@@ -1876,7 +1882,7 @@ describe("App progressive disclosure & native settings", () => {
 
     // 4. Exhausted + degraded preserves exhausted priority in BOTH header dot AND footer, and flat sparkline downgrades cue back to Hide.
     pushSnapshot?.(
-      makeSingleProviderSnap(1_765_000_400, 1.0, 0.8, { kind: "exhausted" }, [0, 0, 0], true),
+      makeSingleProviderSnap(baseNow - 5, 1.0, 0.8, { kind: "exhausted" }, [0, 0, 0], true),
     );
     await waitFor(() => {
       const dot = screen.getByTestId("popover-status-dot");
@@ -1902,7 +1908,7 @@ describe("App progressive disclosure & native settings", () => {
     // 5. Stale exhausted bottleneck with exclusively on_pace windows must stay healthy (never false exhausted).
     pushSnapshot?.({
       ...makeSingleProviderSnap(
-        1_765_000_500,
+        baseNow - 2,
         0.3,
         0.5,
         { kind: "on_pace", headroom: 0.2 },
@@ -1919,7 +1925,7 @@ describe("App progressive disclosure & native settings", () => {
         plan_label: "Claude Pro",
         account_label: null,
         source_health: "live_local",
-        observed_at_unix_secs: 1_765_000_000,
+        observed_at_unix_secs: baseNow - 2,
         observation_id: null,
       },
     });
@@ -1933,7 +1939,7 @@ describe("App progressive disclosure & native settings", () => {
     // 6. Stale exhausted bottleneck with zero active providers stays neutral AND suppresses stale header bottleneck text.
     pushSnapshot?.({
       ...bridge.PREVIEW_SNAPSHOT,
-      captured_at_unix_secs: 1_765_000_600,
+      captured_at_unix_secs: baseNow - 1,
       active_count: 0,
       degraded_count: 0,
       bottleneck: {
@@ -1965,7 +1971,7 @@ describe("App progressive disclosure & native settings", () => {
     // 7. Empty providers array with degraded_count: 1 surfaces degraded status in BOTH header and footer.
     pushSnapshot?.({
       ...bridge.PREVIEW_SNAPSHOT,
-      captured_at_unix_secs: 1_765_000_700,
+      captured_at_unix_secs: baseNow,
       active_count: 0,
       degraded_count: 1,
       bottleneck: null,
@@ -1981,7 +1987,7 @@ describe("App progressive disclosure & native settings", () => {
     // 8. Burning-hot-only snapshot uses warning amber color on the footer summary (not muted).
     pushSnapshot?.(
       makeSingleProviderSnap(
-        1_765_000_800,
+        baseNow + 1,
         0.8,
         0.4,
         { kind: "burning_hot", overrun_ratio: 2.0, projected_exhaustion_secs: 1800 },
@@ -1996,7 +2002,7 @@ describe("App progressive disclosure & native settings", () => {
     // 9. Multi-degraded combined summaries stay compact (`4 degraded`) and expose full provider list in title and sr-only text.
     const hotPlusFourDegraded = {
       ...makeSingleProviderSnap(
-        1_765_000_900,
+        baseNow + 2,
         0.8,
         0.4,
         { kind: "burning_hot", overrun_ratio: 2.0, projected_exhaustion_secs: 1800 },
@@ -2015,6 +2021,7 @@ describe("App progressive disclosure & native settings", () => {
                   used: 0.8,
                   elapsed: 0.4,
                   resets_in_secs: 3600,
+                  observed_at_unix_secs: baseNow + 2,
                   pace: {
                     kind: "burning_hot" as const,
                     overrun_ratio: 2.0,
@@ -3335,5 +3342,828 @@ describe("App progressive disclosure & native settings", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  test("surfaces stale web NeedsAttention and AuthExpired actions without cluttering fresh live providers", async () => {
+    const nowSecs = Math.floor(Date.now() / 1000);
+    const staleObs = nowSecs - 7_200;
+    const baseClaude = bridge.PREVIEW_SNAPSHOT.providers[0];
+    const baseGemini = bridge.PREVIEW_SNAPSHOT.providers[1];
+    if (
+      !baseClaude ||
+      baseClaude.state.status !== "active" ||
+      !baseGemini ||
+      baseGemini.state.status !== "active"
+    ) {
+      throw new Error("Expected active preview providers");
+    }
+    const claudeWeekly = baseClaude.state.windows[1];
+    if (!claudeWeekly) {
+      throw new Error("Expected Claude weekly window");
+    }
+
+    const freshSnapshot: DashboardSnapshot = {
+      ...bridge.PREVIEW_SNAPSHOT,
+      captured_at_unix_secs: nowSecs,
+      active_count: 1,
+      degraded_count: 0,
+      bottleneck: null,
+      providers: [
+        {
+          ...baseGemini,
+          source_health: "live_local",
+          last_attempt: null,
+          state: {
+            ...baseGemini.state,
+            windows: baseGemini.state.windows.map((w) => ({
+              ...w,
+              observed_at_unix_secs: nowSecs - 10,
+            })),
+          },
+        },
+      ],
+    };
+
+    const connectSpy = vi.spyOn(bridge, "connectWebProvider").mockResolvedValue({
+      ok: true,
+      message: "Reconnecting Claude",
+      status: bridge.PREVIEW_SETUP_STATUS,
+    });
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(freshSnapshot);
+    vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue({
+      ...bridge.PREVIEW_SETUP_STATUS,
+      web_connectors: bridge.PREVIEW_SETUP_STATUS.web_connectors.map((c) =>
+        c.provider === "claude_pro"
+          ? {
+              ...c,
+              state: {
+                kind: "needs_attention",
+                reason: "Session expired — sign in again",
+              },
+            }
+          : c,
+      ),
+    });
+
+    const { unmount } = render(() => <App />);
+    await waitFor(() => {
+      expect(screen.getByText("Google AI Ultra")).toBeTruthy();
+    });
+    expect(screen.getByTestId("popover-status-dot").getAttribute("data-status")).toBe("healthy");
+    expect(document.querySelector('[data-provider-freshness-warn="google_ultra"]')).toBeNull();
+    unmount();
+
+    const staleAndAuthSnapshot: DashboardSnapshot = {
+      ...bridge.PREVIEW_SNAPSHOT,
+      captured_at_unix_secs: nowSecs,
+      active_count: 2,
+      degraded_count: 0,
+      bottleneck: null,
+      providers: [
+        {
+          ...baseClaude,
+          source_health: "web_session",
+          last_attempt: {
+            kind: "needs_attention",
+            attempted_at_unix_secs: nowSecs - 120,
+            detail: "Session expired — sign in again",
+            retry_after_unix_secs: null,
+          },
+          state: {
+            ...baseClaude.state,
+            windows: [
+              {
+                ...claudeWeekly,
+                observed_at_unix_secs: staleObs,
+              },
+            ],
+          },
+        },
+        {
+          ...baseGemini,
+          source_health: "snapshot_cache",
+          last_attempt: {
+            kind: "auth_expired",
+            attempted_at_unix_secs: nowSecs - 60,
+            detail: "OAuth token expired — sign in again",
+            retry_after_unix_secs: nowSecs + 300,
+          },
+          state: {
+            ...baseGemini.state,
+            windows: baseGemini.state.windows.map((w) => ({
+              ...w,
+              observed_at_unix_secs: nowSecs - 600,
+            })),
+          },
+        },
+      ],
+    };
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(staleAndAuthSnapshot);
+    vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue({
+      ...bridge.PREVIEW_SETUP_STATUS,
+      web_connectors: bridge.PREVIEW_SETUP_STATUS.web_connectors.map((c) => {
+        if (c.provider === "claude_pro") {
+          return {
+            ...c,
+            state: {
+              kind: "needs_attention",
+              reason: "Session expired — sign in again",
+            },
+          };
+        }
+        if (c.provider === "google_ultra") {
+          return {
+            ...c,
+            state: { kind: "disconnected" },
+          };
+        }
+        return c;
+      }),
+    });
+
+    render(() => <App />);
+    await waitFor(() => {
+      expect(document.querySelector('[data-provider-freshness-warn="claude_pro"]')).not.toBeNull();
+      expect(
+        document.querySelector('[data-provider-freshness-warn="google_ultra"]'),
+      ).not.toBeNull();
+    });
+    expect(screen.getByTestId("popover-status-dot").getAttribute("data-status")).toBe("warning");
+    expect(screen.getByText(/Observed 2h 00m ago · Session expired/)).toBeTruthy();
+    expect(screen.getByText(/Observed 10m ago · Auth expired/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Sign in to Google Ultra" })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Show Claude Pro trace" }));
+    await waitFor(() => {
+      expect(screen.getByText("Session expired — sign in again")).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Reconnect Claude Pro" }));
+    await waitFor(() => {
+      expect(connectSpy).toHaveBeenCalledWith("claude_pro");
+    });
+  });
+
+  test("ignores obsolete connector needs_attention on fresh LiveLocal and surfaces failed unconfigured provider in health", async () => {
+    const nowSecs = Math.floor(Date.now() / 1000);
+    const baseClaude = bridge.PREVIEW_SNAPSHOT.providers.find((p) => p.id === "claude_pro");
+    const baseGemini = bridge.PREVIEW_SNAPSHOT.providers.find((p) => p.id === "google_ultra");
+    if (
+      !baseClaude ||
+      baseClaude.state.status !== "active" ||
+      !baseGemini ||
+      baseGemini.state.status !== "active"
+    ) {
+      throw new Error("Expected active preview providers");
+    }
+
+    vi.spyOn(bridge, "isTauriRuntime").mockReturnValue(true);
+    vi.spyOn(bridge, "subscribeSnapshotUpdates").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribeUpdateNotice").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribeUpdateInstallState").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribeSetupUpdated").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribeUiAppearance").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribeProbeState").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribePopoverAutoHeight").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribePopoverManualResize").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "fetchUpdateNotice").mockResolvedValue(null);
+    vi.spyOn(bridge, "fetchUpdateInstallState").mockResolvedValue({
+      installing: false,
+      message: null,
+    });
+    vi.spyOn(bridge, "fetchProbeInFlight").mockResolvedValue({ probing: false, seq: 0 });
+    vi.spyOn(bridge, "resizePopoverWindow").mockResolvedValue(null);
+    vi.spyOn(bridge, "fetchUiAppearance").mockResolvedValue(makeAppearance({ revision: 1 }));
+
+    const liveClaudeWithStaleConnector: DashboardSnapshot = {
+      ...bridge.PREVIEW_SNAPSHOT,
+      captured_at_unix_secs: nowSecs,
+      active_count: 1,
+      degraded_count: 0,
+      bottleneck: null,
+      providers: [
+        {
+          ...baseClaude,
+          source_health: "live_local",
+          last_attempt: null,
+          state: {
+            ...baseClaude.state,
+            windows: [
+              {
+                ...baseClaude.state.windows[1]!,
+                observed_at_unix_secs: nowSecs - 10,
+              },
+            ],
+          },
+        },
+      ],
+    };
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(liveClaudeWithStaleConnector);
+    vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue({
+      ...bridge.PREVIEW_SETUP_STATUS,
+      web_connectors: bridge.PREVIEW_SETUP_STATUS.web_connectors.map((c) =>
+        c.provider === "claude_pro"
+          ? {
+              ...c,
+              state: { kind: "needs_attention", reason: "Old web session expired" },
+            }
+          : c,
+      ),
+    });
+    const { unmount } = render(() => <App />);
+    await waitFor(() => {
+      expect(screen.getByText("Claude Pro")).toBeTruthy();
+    });
+    expect(screen.getByTestId("popover-status-dot").getAttribute("data-status")).toBe("healthy");
+    expect(document.querySelector('[data-provider-freshness-warn="claude_pro"]')).toBeNull();
+    expect(screen.queryByRole("button", { name: "Reconnect Claude Pro" })).toBeNull();
+    unmount();
+
+    const healthyGeminiAndAuthExpiredClaude: DashboardSnapshot = {
+      ...bridge.PREVIEW_SNAPSHOT,
+      captured_at_unix_secs: nowSecs,
+      active_count: 1,
+      degraded_count: 0,
+      bottleneck: null,
+      providers: [
+        {
+          ...baseGemini,
+          source_health: "live_local",
+          last_attempt: null,
+          state: {
+            ...baseGemini.state,
+            windows: [
+              {
+                ...baseGemini.state.windows[0]!,
+                used: 0.2,
+                elapsed: 0.5,
+                pace: { kind: "on_pace", headroom: 0.3 },
+                observed_at_unix_secs: nowSecs - 10,
+              },
+            ],
+          },
+        },
+        {
+          ...baseClaude,
+          source_health: "detected_no_api",
+          state: { status: "unconfigured", hint: "Claude OAuth token expired" },
+          last_attempt: {
+            kind: "auth_expired",
+            attempted_at_unix_secs: nowSecs - 60,
+            detail: "Claude OAuth token expired",
+            retry_after_unix_secs: null,
+          },
+        },
+      ],
+    };
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(healthyGeminiAndAuthExpiredClaude);
+    vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue({
+      ...bridge.PREVIEW_SETUP_STATUS,
+      web_connectors: bridge.PREVIEW_SETUP_STATUS.web_connectors.map((c) =>
+        c.provider === "claude_pro" ? { ...c, state: { kind: "disconnected" } } : c,
+      ),
+    });
+    render(() => <App />);
+    await waitFor(() => {
+      expect(screen.getByText(/1 active · 1 needs attention/)).toBeTruthy();
+    });
+    expect(screen.getByTestId("popover-status-dot").getAttribute("data-status")).toBe("warning");
+    expect(screen.getByRole("button", { name: "Sign in to Claude Pro" })).toBeTruthy();
+  });
+
+  test("disconnect_incomplete routes to Settings without Reconnect and recovery failures show in shared status strip", async () => {
+    const nowSecs = Math.floor(Date.now() / 1000);
+    const baseClaude = bridge.PREVIEW_SNAPSHOT.providers.find((p) => p.id === "claude_pro");
+    if (!baseClaude || baseClaude.state.status !== "active") {
+      throw new Error("Expected active preview claude provider");
+    }
+
+    vi.spyOn(bridge, "isTauriRuntime").mockReturnValue(true);
+    vi.spyOn(bridge, "subscribeSnapshotUpdates").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribeUpdateNotice").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribeUpdateInstallState").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribeSetupUpdated").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribeUiAppearance").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribeProbeState").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribePopoverAutoHeight").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "subscribePopoverManualResize").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "fetchUpdateNotice").mockResolvedValue(null);
+    vi.spyOn(bridge, "fetchUpdateInstallState").mockResolvedValue({
+      installing: false,
+      message: null,
+    });
+    vi.spyOn(bridge, "fetchProbeInFlight").mockResolvedValue({ probing: false, seq: 0 });
+    vi.spyOn(bridge, "resizePopoverWindow").mockResolvedValue(null);
+    vi.spyOn(bridge, "fetchUiAppearance").mockResolvedValue(makeAppearance({ revision: 1 }));
+    const connectSpy = vi.spyOn(bridge, "connectWebProvider").mockResolvedValue({
+      ok: false,
+      message: "Sign-in window blocked",
+      status: bridge.PREVIEW_SETUP_STATUS,
+    });
+
+    const disconnectSnapshot: DashboardSnapshot = {
+      ...bridge.PREVIEW_SNAPSHOT,
+      captured_at_unix_secs: nowSecs,
+      active_count: 1,
+      degraded_count: 0,
+      bottleneck: null,
+      providers: [
+        {
+          ...baseClaude,
+          source_health: "web_session",
+          last_attempt: {
+            kind: "disconnect_incomplete",
+            attempted_at_unix_secs: nowSecs - 60,
+            detail: "Session cleanup incomplete — click Disconnect to retry",
+            retry_after_unix_secs: null,
+          },
+          state: {
+            ...baseClaude.state,
+            windows: [
+              {
+                ...baseClaude.state.windows[1]!,
+                observed_at_unix_secs: nowSecs - 600,
+              },
+            ],
+          },
+        },
+      ],
+    };
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(disconnectSnapshot);
+    vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue({
+      ...bridge.PREVIEW_SETUP_STATUS,
+      web_connectors: bridge.PREVIEW_SETUP_STATUS.web_connectors.map((c) =>
+        c.provider === "claude_pro"
+          ? {
+              ...c,
+              state: {
+                kind: "needs_attention",
+                reason: "Session cleanup incomplete — click Disconnect to retry",
+              },
+            }
+          : c,
+      ),
+    });
+
+    const { unmount } = render(() => <App />);
+    await waitFor(() => {
+      expect(screen.getByText(/Disconnect incomplete/)).toBeTruthy();
+    });
+    expect(screen.queryByRole("button", { name: "Reconnect Claude Pro" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Manage Claude Pro" })).toBeTruthy();
+    unmount();
+
+    const authExpiredSnapshot: DashboardSnapshot = {
+      ...bridge.PREVIEW_SNAPSHOT,
+      captured_at_unix_secs: nowSecs,
+      active_count: 1,
+      degraded_count: 0,
+      bottleneck: null,
+      providers: [
+        {
+          ...baseClaude,
+          source_health: "snapshot_cache",
+          last_attempt: {
+            kind: "auth_expired",
+            attempted_at_unix_secs: nowSecs - 60,
+            detail: "OAuth token expired",
+            retry_after_unix_secs: null,
+          },
+          state: {
+            ...baseClaude.state,
+            windows: [
+              {
+                ...baseClaude.state.windows[1]!,
+                observed_at_unix_secs: nowSecs - 600,
+              },
+            ],
+          },
+        },
+      ],
+    };
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(authExpiredSnapshot);
+    vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue({
+      ...bridge.PREVIEW_SETUP_STATUS,
+      web_connectors: bridge.PREVIEW_SETUP_STATUS.web_connectors.map((c) =>
+        c.provider === "claude_pro" ? { ...c, state: { kind: "disconnected" } } : c,
+      ),
+    });
+
+    render(() => <App />);
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Sign in to Claude Pro" })).toBeTruthy();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Sign in to Claude Pro" }));
+    await waitFor(() => {
+      expect(connectSpy).toHaveBeenCalledWith("claude_pro");
+      expect(
+        screen
+          .getAllByRole("status")
+          .some((el) => el.textContent?.includes("Sign-in window blocked")),
+      ).toBe(true);
+    });
+  });
+
+  test("Settings hides Reconnect and keeps Disconnect for disconnect_incomplete", async () => {
+    window.history.replaceState({}, "", "/?window=settings&tab=providers");
+    vi.spyOn(bridge, "isTauriRuntime").mockReturnValue(true);
+    const unconfDisconnectSnap: DashboardSnapshot = {
+      ...bridge.PREVIEW_SNAPSHOT,
+      active_count: 0,
+      degraded_count: 0,
+      bottleneck: null,
+      providers: [
+        {
+          ...bridge.PREVIEW_SNAPSHOT.providers[0]!,
+          id: "claude_pro",
+          display_name: "Claude Pro",
+          short_code: "Claude",
+          source_health: "detected_no_api",
+          state: {
+            status: "unconfigured",
+            hint: "Install Claude Code (`claude`) or sign in via Settings",
+          },
+          last_attempt: {
+            kind: "disconnect_incomplete",
+            attempted_at_unix_secs: 1_765_000_000,
+            detail: "Session cleanup incomplete — click Disconnect to retry",
+            retry_after_unix_secs: null,
+          },
+        },
+      ],
+    };
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(unconfDisconnectSnap);
+    vi.spyOn(bridge, "fetchUiAppearance").mockResolvedValue(makeAppearance());
+    vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue({
+      ...bridge.PREVIEW_SETUP_STATUS,
+      web_connectors: bridge.PREVIEW_SETUP_STATUS.web_connectors.map((c) =>
+        c.provider === "claude_pro"
+          ? {
+              ...c,
+              state: {
+                kind: "needs_attention",
+                reason: "Session cleanup incomplete — click Disconnect to retry",
+                attention_kind: "disconnect_incomplete",
+              },
+            }
+          : c,
+      ),
+    });
+
+    render(() => <App />);
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Disconnect Claude Pro" })).toBeTruthy();
+    });
+    expect(screen.queryByRole("button", { name: "Reconnect Claude Pro" })).toBeNull();
+    fireEvent.click(screen.getByText("CLI paths & diagnostics"));
+    await waitFor(() => {
+      expect(screen.queryByText(/sign in via Settings/)).toBeNull();
+      expect(
+        screen.getAllByText(/Session cleanup incomplete — click Disconnect to retry/).length,
+      ).toBeGreaterThanOrEqual(2);
+    });
+  });
+
+  test("computeTrayPreview matches native freshness rules for auto and pinned focus", () => {
+    const nowSecs = 1_765_001_000;
+    const baseClaude = bridge.PREVIEW_SNAPSHOT.providers.find((p) => p.id === "claude_pro");
+    if (!baseClaude || baseClaude.state.status !== "active") {
+      throw new Error("missing active claude_pro in PREVIEW_SNAPSHOT");
+    }
+    const staleClaude = {
+      ...baseClaude,
+      source_health: "snapshot_cache" as const,
+      state: {
+        ...baseClaude.state,
+        windows: [
+          {
+            ...baseClaude.state.windows[0]!,
+            observed_at_unix_secs: nowSecs - 600,
+          },
+        ],
+      },
+    };
+    const failedCodex = {
+      ...bridge.PREVIEW_SNAPSHOT.providers.find((p) => p.id === "chat_gpt_plus")!,
+      source_health: "detected_no_api" as const,
+      state: { status: "unconfigured" as const, hint: "OAuth expired" },
+      last_attempt: {
+        kind: "auth_expired" as const,
+        attempted_at_unix_secs: nowSecs - 60,
+        detail: "OAuth token expired",
+        retry_after_unix_secs: null,
+      },
+    };
+    const snapshot: DashboardSnapshot = {
+      ...bridge.PREVIEW_SNAPSHOT,
+      captured_at_unix_secs: nowSecs,
+      evaluated_at_unix_secs: nowSecs,
+      active_count: 1,
+      degraded_count: 0,
+      bottleneck: {
+        provider_id: "claude_pro",
+        provider_short: "Claude",
+        window_kind: staleClaude.state.windows[0]!.kind,
+        pool_label: staleClaude.state.windows[0]!.pool_label,
+        window_secs: staleClaude.state.windows[0]!.window_secs,
+        used_percent: 62,
+        resets_in_secs: 3_600,
+        resets_at_unix_secs: nowSecs + 3_600,
+        observed_at_unix_secs: nowSecs - 600,
+        source_health: "snapshot_cache",
+        pace: staleClaude.state.windows[0]!.pace,
+        observation_id: "obs-test-stale",
+      },
+      providers: [staleClaude, failedCodex],
+    };
+
+    const pinnedStale = computeTrayPreview(snapshot, "icon_full", "claude_pro", nowSecs);
+    expect(pinnedStale.degradedCount).toBe(1);
+    expect(pinnedStale.text).toContain(" ~");
+    expect(pinnedStale.explain).toContain("stale");
+
+    const pinnedFailed = computeTrayPreview(snapshot, "icon_full", "chat_gpt_plus", nowSecs);
+    expect(pinnedFailed.degradedCount).toBe(1);
+    expect(pinnedFailed.text).toBe("Codex ~");
+    expect(pinnedFailed.explain).toContain("auth expired");
+
+    const pinnedFailedPct = computeTrayPreview(snapshot, "icon_percent", "chat_gpt_plus", nowSecs);
+    expect(pinnedFailedPct.text).toBe("~1");
+
+    const autoPreview = computeTrayPreview(snapshot, "icon_full", "auto", nowSecs);
+    expect(autoPreview.degradedCount).toBe(2);
+    expect(autoPreview.text).toContain(" ~ ~1");
+    expect(autoPreview.explain).toContain("stale");
+    expect(autoPreview.explain).toContain("1 needing attention");
+
+    const idleAttnSnapshot: DashboardSnapshot = {
+      ...snapshot,
+      active_count: 0,
+      bottleneck: null,
+      providers: [failedCodex],
+    };
+    const autoIdleAttn = computeTrayPreview(idleAttnSnapshot, "icon_full", "auto", nowSecs);
+    expect(autoIdleAttn.degradedCount).toBe(1);
+    expect(autoIdleAttn.text).toBe("! 1 attn");
+    expect(autoIdleAttn.explain).toContain("needing attention");
+
+    // Fresh bottleneck with a typed non-stale failure reports its actual classification, not "stale".
+    const freshClaude = {
+      ...baseClaude,
+      source_health: "web_session" as const,
+      state: {
+        ...baseClaude.state,
+        windows: [
+          {
+            ...baseClaude.state.windows[0]!,
+            observed_at_unix_secs: nowSecs - 30,
+          },
+        ],
+      },
+    };
+    const cases: ReadonlyArray<{
+      kind: "needs_attention" | "auth_expired" | "disconnect_incomplete";
+      expected: string;
+    }> = [
+      { kind: "needs_attention", expected: "session expired" },
+      { kind: "auth_expired", expected: "auth expired" },
+      { kind: "disconnect_incomplete", expected: "disconnect incomplete" },
+    ];
+    for (const tc of cases) {
+      const freshFailSnap: DashboardSnapshot = {
+        ...snapshot,
+        bottleneck: {
+          ...snapshot.bottleneck!,
+          observed_at_unix_secs: nowSecs - 30,
+          source_health: "web_session",
+        },
+        providers: [
+          {
+            ...freshClaude,
+            last_attempt: {
+              kind: tc.kind,
+              attempted_at_unix_secs: nowSecs - 15,
+              detail: null,
+              retry_after_unix_secs: null,
+            },
+          },
+        ],
+      };
+      const preview = computeTrayPreview(freshFailSnap, "icon_full", "auto", nowSecs);
+      expect(preview.explain).toContain(tc.expected);
+      expect(preview.explain).not.toContain("· stale");
+    }
+
+    // Fresh needs_attention bottleneck paired with a stale sibling labels each accurately.
+    const mixedSiblingSnap: DashboardSnapshot = {
+      ...snapshot,
+      active_count: 2,
+      bottleneck: {
+        ...snapshot.bottleneck!,
+        observed_at_unix_secs: nowSecs - 30,
+        source_health: "web_session",
+      },
+      providers: [
+        {
+          ...freshClaude,
+          last_attempt: {
+            kind: "needs_attention",
+            attempted_at_unix_secs: nowSecs - 15,
+            detail: null,
+            retry_after_unix_secs: null,
+          },
+        },
+        {
+          ...baseClaude,
+          id: "chat_gpt_plus",
+          display_name: "ChatGPT Plus",
+          short_code: "Codex",
+          source_health: "snapshot_cache",
+          state: {
+            ...baseClaude.state,
+            windows: [
+              {
+                ...baseClaude.state.windows[0]!,
+                observed_at_unix_secs: nowSecs - 600,
+              },
+            ],
+          },
+        },
+      ],
+    };
+    const mixedPreview = computeTrayPreview(mixedSiblingSnap, "icon_full", "auto", nowSecs);
+    expect(mixedPreview.explain).toContain("· session expired");
+    expect(mixedPreview.explain).toContain("· 1 stale");
+    expect(mixedPreview.explain).not.toContain("needing attention");
+  });
+
+  test("summarizeSnapshotHealth counts fresh active disconnect_incomplete as attention, not stale", () => {
+    const nowSecs = 1_765_001_000;
+    const baseClaude = bridge.PREVIEW_SNAPSHOT.providers.find((p) => p.id === "claude_pro");
+    if (!baseClaude || baseClaude.state.status !== "active") {
+      throw new Error("missing active claude_pro in PREVIEW_SNAPSHOT");
+    }
+    const freshDisconnectSnap: DashboardSnapshot = {
+      ...bridge.PREVIEW_SNAPSHOT,
+      captured_at_unix_secs: nowSecs,
+      evaluated_at_unix_secs: nowSecs,
+      active_count: 1,
+      degraded_count: 0,
+      bottleneck: null,
+      providers: [
+        {
+          ...baseClaude,
+          source_health: "web_session",
+          last_attempt: {
+            kind: "disconnect_incomplete",
+            attempted_at_unix_secs: nowSecs - 15,
+            detail: "Session cleanup incomplete — click Disconnect to retry",
+            retry_after_unix_secs: null,
+          },
+          state: {
+            ...baseClaude.state,
+            windows: [
+              {
+                ...baseClaude.state.windows[0]!,
+                observed_at_unix_secs: nowSecs - 30,
+                pace: { kind: "on_pace", headroom: 0.3 },
+              },
+            ],
+          },
+        },
+      ],
+    };
+    const health = summarizeSnapshotHealth(freshDisconnectSnap, nowSecs);
+    expect(health.kind).toBe("warning");
+    expect(health.footerSummary).toBe("1 active · 1 needs attention");
+    expect(health.footerSummary).not.toContain("stale");
+
+    const staleUnconfiguredSnap: DashboardSnapshot = {
+      ...freshDisconnectSnap,
+      active_count: 0,
+      providers: [
+        {
+          ...baseClaude,
+          source_health: "detected_no_api",
+          state: { status: "unconfigured", hint: "Cached rollout reset" },
+          last_attempt: {
+            kind: "stale",
+            attempted_at_unix_secs: nowSecs - 60,
+            detail: "Quota window reset since last observation",
+            retry_after_unix_secs: null,
+          },
+        },
+      ],
+    };
+    const staleHealth = summarizeSnapshotHealth(staleUnconfiguredSnap, nowSecs);
+    expect(staleHealth.kind).toBe("warning");
+    expect(staleHealth.footerSummary).toBe("1 stale");
+    expect(staleHealth.footerSummary).not.toContain("needs attention");
+  });
+
+  test("PopoverView gives connector disconnect_incomplete precedence over stale dashboard needs_attention", () => {
+    const nowSecs = 1_765_001_000;
+    const baseClaude = bridge.PREVIEW_SNAPSHOT.providers.find((p) => p.id === "claude_pro");
+    if (!baseClaude || baseClaude.state.status !== "active") {
+      throw new Error("missing active claude_pro in PREVIEW_SNAPSHOT");
+    }
+    const onOpenSettings = vi.fn();
+    const setupStatus = {
+      ...bridge.PREVIEW_SETUP_STATUS,
+      web_connectors: bridge.PREVIEW_SETUP_STATUS.web_connectors.map((c) =>
+        c.provider === "claude_pro"
+          ? {
+              ...c,
+              state: {
+                kind: "needs_attention" as const,
+                reason: "Session cleanup incomplete — click Disconnect to retry",
+                attention_kind: "disconnect_incomplete" as const,
+              },
+            }
+          : c,
+      ),
+    };
+
+    const activeSnapshot: DashboardSnapshot = {
+      ...bridge.PREVIEW_SNAPSHOT,
+      captured_at_unix_secs: nowSecs,
+      evaluated_at_unix_secs: nowSecs,
+      active_count: 1,
+      degraded_count: 0,
+      bottleneck: null,
+      providers: [
+        {
+          ...baseClaude,
+          source_health: "web_session",
+          last_attempt: {
+            kind: "needs_attention",
+            attempted_at_unix_secs: nowSecs - 120,
+            detail: "Old session expired",
+            retry_after_unix_secs: null,
+          },
+          state: {
+            ...baseClaude.state,
+            windows: [
+              {
+                ...baseClaude.state.windows[0]!,
+                observed_at_unix_secs: nowSecs - 30,
+              },
+            ],
+          },
+        },
+      ],
+    };
+
+    const { unmount } = render(() => (
+      <PopoverView
+        snapshot={activeSnapshot}
+        uiAppearance={makeAppearance()}
+        nowUnix={nowSecs}
+        setupStatus={setupStatus}
+        onConnectWebProvider={vi.fn()}
+        onRefreshWebProvider={vi.fn()}
+        onOpenSettings={onOpenSettings}
+      />
+    ));
+    expect(screen.queryByRole("button", { name: "Reconnect Claude Pro" })).toBeNull();
+    expect(screen.getByText(/Disconnect incomplete/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Manage Claude Pro" }));
+    expect(onOpenSettings).toHaveBeenCalledWith("providers");
+    unmount();
+
+    onOpenSettings.mockClear();
+    const fallbackSnapshot: DashboardSnapshot = {
+      ...activeSnapshot,
+      active_count: 0,
+      providers: [
+        {
+          ...baseClaude,
+          source_health: "detected_no_api",
+          state: { status: "unconfigured", hint: "Session expired" },
+          last_attempt: {
+            kind: "needs_attention",
+            attempted_at_unix_secs: nowSecs - 120,
+            detail: "Old session expired",
+            retry_after_unix_secs: null,
+          },
+        },
+      ],
+    };
+
+    render(() => (
+      <PopoverView
+        snapshot={fallbackSnapshot}
+        uiAppearance={makeAppearance()}
+        nowUnix={nowSecs}
+        setupStatus={setupStatus}
+        onConnectWebProvider={vi.fn()}
+        onRefreshWebProvider={vi.fn()}
+        onOpenSettings={onOpenSettings}
+      />
+    ));
+    expect(screen.queryByRole("button", { name: "Reconnect Claude Pro" })).toBeNull();
+    expect(screen.getByText("Session cleanup incomplete — click Disconnect to retry")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Manage Claude Pro" }));
+    expect(onOpenSettings).toHaveBeenCalledWith("providers");
   });
 });

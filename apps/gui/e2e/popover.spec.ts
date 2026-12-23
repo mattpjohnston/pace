@@ -683,9 +683,10 @@ test("delayed native resize (>10 frames after resolve) preserves auto-sizing unt
     const callbacks = new Map<number, (event: unknown) => void>();
     const listeners = new Map<string, number[]>();
     let nextCbId = 0;
+    const now = Math.floor(Date.now() / 1000);
     const snapshot = {
       schema_version: 2,
-      captured_at_unix_secs: 1_765_000_000,
+      captured_at_unix_secs: now,
       active_count: 1,
       degraded_count: 0,
       total_providers: 5,
@@ -715,7 +716,7 @@ test("delayed native resize (>10 frames after resolve) preserves auto-sizing unt
                 window_secs: 18_000,
                 resets_in_secs: 9_000,
                 pace: { kind: "on_pace", headroom: 0.1 },
-                observed_at_unix_secs: 1_765_000_000,
+                observed_at_unix_secs: now,
                 cost_usd: null,
                 budget_usd: null,
               },
@@ -2080,7 +2081,7 @@ test("64-character account and 32-character pool truncate without hiding observa
     .getByRole("button", { name: `Follow Gemini 7d·${longPool} 100%, resets 6d 14h warning` })
     .click();
 
-  const staleEl = page.getByText("· Stale");
+  const staleEl = page.getByText("· Stale", { exact: true });
   const ageEl = page.getByText(/100% · observed/);
   const copyBtn = page.getByRole("button", { name: "Copy Google Ultra observation reference" });
   await expect(staleEl).toBeVisible();
