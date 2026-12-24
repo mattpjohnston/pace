@@ -4,9 +4,9 @@ use crate::format::{
     format_tokens_per_min, format_usd_compact,
 };
 use pace_core::{
-    DashboardSnapshot, ObservedWarning, PaceStatus, ProviderId, ProviderSnapshot, ProviderState,
-    QuotaWindow, ResetTokensSummary, SourceHealth, SpendSnapshot, compute_observation_id,
-    extract_observed_warning,
+    DashboardSnapshot, NonEmptyLabel, ObservedWarning, PaceStatus, ProviderId, ProviderSnapshot,
+    ProviderState, QuotaWindow, ResetTokensSummary, SourceHealth, SpendSnapshot,
+    compute_observation_id, extract_observed_warning,
 };
 use ratatui::{
     Frame,
@@ -79,8 +79,8 @@ pub struct TuiState {
     pub mode: UiMode,
     /// Selected provider index (used in Inspector mode).
     pub selected: usize,
-    /// Provider ID anchored across background refreshes so selection never drifts.
-    pub selected_provider: Option<ProviderId>,
+    /// Provider ID and optional account label anchored across background refreshes so selection never drifts.
+    pub selected_provider: Option<(ProviderId, Option<NonEmptyLabel>)>,
     /// Exact limiting warning observation anchored via `[w]` handoff.
     pub focused_warning: Option<ObservedWarning>,
     /// Vertical line scroll offset for narrow/short terminals.
@@ -127,13 +127,24 @@ impl TuiState {
         let Some(idx) = snapshot
             .providers
             .iter()
-            .position(|p| p.id == warning.provider_id)
+            .position(|p| (p.id, &p.account_label) == (warning.provider_id, &warning.account_label))
+            .or_else(|| {
+                warning.account_label.is_none().then(|| {
+                    snapshot
+                        .providers
+                        .iter()
+                        .position(|p| p.id == warning.provider_id)
+                })?
+            })
         else {
             return false;
         };
         self.mode = UiMode::Inspector;
         self.selected = idx;
-        self.selected_provider = Some(warning.provider_id);
+        self.selected_provider = snapshot
+            .providers
+            .get(idx)
+            .map(|p| (p.id, p.account_label.clone()));
         self.focused_warning = Some(warning);
         self.scroll_offset = 0;
         true
@@ -141,8 +152,15 @@ impl TuiState {
 
     /// Re-anchors `selected` to `selected_provider` after a background snapshot refresh.
     pub fn sync_selection(&mut self, providers: &[ProviderSnapshot]) {
-        if let Some(target_id) = self.selected_provider
-            && let Some(idx) = providers.iter().position(|p| p.id == target_id)
+        if let Some((target_id, ref target_account)) = self.selected_provider
+            && let Some(idx) = providers
+                .iter()
+                .position(|p| (p.id, &p.account_label) == (target_id, target_account))
+                .or_else(|| {
+                    target_account
+                        .is_none()
+                        .then(|| providers.iter().position(|p| p.id == target_id))?
+                })
         {
             self.selected = idx;
         } else if !providers.is_empty() && self.selected >= providers.len() {
@@ -174,7 +192,9 @@ impl TuiState {
     pub fn move_prev(&mut self, providers: &[ProviderSnapshot]) {
         self.select_prev(providers.len());
         if self.mode == UiMode::Inspector {
-            self.selected_provider = providers.get(self.selected).map(|p| p.id);
+            self.selected_provider = providers
+                .get(self.selected)
+                .map(|p| (p.id, p.account_label.clone()));
         }
     }
 
@@ -182,7 +202,9 @@ impl TuiState {
     pub fn move_next(&mut self, providers: &[ProviderSnapshot]) {
         self.select_next(providers.len());
         if self.mode == UiMode::Inspector {
-            self.selected_provider = providers.get(self.selected).map(|p| p.id);
+            self.selected_provider = providers
+                .get(self.selected)
+                .map(|p| (p.id, p.account_label.clone()));
         }
     }
 
@@ -622,9 +644,21 @@ fn format_reset_tokens_compact(rt: &ResetTokensSummary, now_unix: u64) -> String
     parts.join(" · ")
 }
 
+fn format_tui_provider_title(
+    provider: &ProviderSnapshot,
+    base: &str,
+    multi_account: bool,
+) -> String {
+    match provider.account_label.as_ref() {
+        Some(acct) if multi_account => format!("{base} ({acct})"),
+        _ => base.to_owned(),
+    }
+}
+
 fn push_compact_hud_provider_rows<'a>(
     rows: &mut Vec<HudRow<'a>>,
     provider: &'a ProviderSnapshot,
+    multi_account: bool,
     captured_at: u64,
     now_unix: u64,
 ) {
@@ -634,6 +668,7 @@ fn push_compact_hud_provider_rows<'a>(
             windows,
             ..
         } => {
+            let title = format_tui_provider_title(provider, plan_label.as_str(), multi_account);
             let stale_note = provider_stale_note(provider, windows, captured_at, now_unix);
             let primary_reset = windows
                 .first()
@@ -642,8 +677,8 @@ fn push_compact_hud_provider_rows<'a>(
                     format!("resets {}", format_duration_compact(secs))
                 });
             let (title_left, title_right, warn) = stale_note.as_ref().map_or_else(
-                || (plan_label.to_string(), primary_reset, false),
-                |note| (format!("! {plan_label}"), note.clone(), true),
+                || (title.clone(), primary_reset, false),
+                |note| (format!("! {title}"), note.clone(), true),
             );
             rows.push(HudRow::Title {
                 left: title_left,
@@ -689,8 +724,10 @@ fn push_compact_hud_provider_rows<'a>(
                         (att.kind.slug().to_owned(), format!("    {detail}"))
                     },
                 );
+            let title =
+                format_tui_provider_title(provider, provider.display_name.as_str(), multi_account);
             rows.push(HudRow::Title {
-                left: format!("! {}", provider.display_name),
+                left: format!("! {title}"),
                 right,
                 selected: false,
                 warn: true,
@@ -701,8 +738,13 @@ fn push_compact_hud_provider_rows<'a>(
         ProviderState::Unconfigured { hint } => {
             if let Some(att) = provider.last_attempt.as_ref().filter(|a| a.is_failure()) {
                 let detail = att.detail.as_ref().map_or(hint.as_str(), |d| d.as_str());
+                let title = format_tui_provider_title(
+                    provider,
+                    provider.display_name.as_str(),
+                    multi_account,
+                );
                 rows.push(HudRow::Title {
-                    left: format!("! {}", provider.display_name),
+                    left: format!("! {title}"),
                     right: att.kind.slug().to_owned(),
                     selected: false,
                     warn: true,
@@ -727,9 +769,16 @@ fn render_compact_hud(
 ) -> usize {
     let mut rows: Vec<HudRow<'_>> = Vec::new();
     for provider in &snapshot.providers {
+        let multi_account = snapshot
+            .providers
+            .iter()
+            .filter(|other| other.id == provider.id)
+            .count()
+            > 1;
         push_compact_hud_provider_rows(
             &mut rows,
             provider,
+            multi_account,
             snapshot.captured_at_unix_secs,
             now_unix,
         );
@@ -919,12 +968,14 @@ fn push_inspector_fallback_rows<'a>(
 fn push_inspector_degraded_rows<'a>(
     rows: &mut Vec<HudRow<'a>>,
     provider: &'a ProviderSnapshot,
+    multi_account: bool,
     reason: &'a str,
     path_note: String,
     is_selected: bool,
 ) {
+    let title = format_tui_provider_title(provider, provider.display_name.as_str(), multi_account);
     rows.push(HudRow::Title {
-        left: format!("! {}", provider.display_name),
+        left: format!("! {title}"),
         right: path_note,
         selected: is_selected,
         warn: true,
@@ -932,14 +983,64 @@ fn push_inspector_degraded_rows<'a>(
     push_inspector_fallback_rows(rows, provider, "degraded", reason, true);
 }
 
+fn push_inspector_attribution_rows<'a>(
+    rows: &mut Vec<HudRow<'a>>,
+    provider: &'a ProviderSnapshot,
+    sparkline: &[u8],
+    top_attribution: Option<&pace_core::AttributionSummary>,
+    evidence_line: Option<String>,
+    now_unix: u64,
+) {
+    if let Some(rt) = provider
+        .reset_tokens
+        .as_ref()
+        .filter(|rt| rt.is_active_at(now_unix))
+    {
+        rows.push(HudRow::Text {
+            text: format_reset_tokens_compact(rt, now_unix),
+            warn: false,
+        });
+        if let Some(hint) = &rt.redeem_hint {
+            rows.push(HudRow::Text {
+                text: format!("    {hint}"),
+                warn: false,
+            });
+        }
+    }
+    if let Some(ev_text) = evidence_line {
+        rows.push(HudRow::Text {
+            text: ev_text,
+            warn: false,
+        });
+    }
+    let has_trend = sparkline.windows(2).any(|pair| pair[0] != pair[1]);
+    let attr_text = top_attribution.map(|a| {
+        let cache_note = a.cache_hit_ratio.map_or_else(String::new, |r| {
+            format!(" · {}% cache", r.percent_rounded())
+        });
+        format!("  {} · {}{}", a.top_project, a.top_model, cache_note)
+    });
+    if has_trend {
+        let spark_data: Vec<u64> = sparkline.iter().map(|&v| u64::from(v)).collect();
+        rows.push(HudRow::Sparkline {
+            data: spark_data,
+            note: attr_text.unwrap_or_default(),
+        });
+    } else if let Some(text) = attr_text {
+        rows.push(HudRow::Text { text, warn: false });
+    }
+}
+
 fn push_inspector_provider_rows<'a>(
     rows: &mut Vec<HudRow<'a>>,
     provider: &'a ProviderSnapshot,
     is_selected: bool,
+    multi_account: bool,
     focused_warning: Option<&ObservedWarning>,
     captured_at: u64,
     now_unix: u64,
 ) {
+    let title = format_tui_provider_title(provider, provider.display_name.as_str(), multi_account);
     let path_note = provider
         .detected_path
         .as_deref()
@@ -956,9 +1057,9 @@ fn push_inspector_provider_rows<'a>(
             let stale_note = provider_stale_note(provider, windows, captured_at, now_unix);
             rows.push(HudRow::Title {
                 left: if stale_note.is_some() {
-                    format!("! {}", provider.display_name)
+                    format!("! {title}")
                 } else {
-                    provider.display_name.to_string()
+                    title
                 },
                 right: path_note,
                 selected: is_selected,
@@ -978,44 +1079,14 @@ fn push_inspector_provider_rows<'a>(
                 });
             }
             push_inspector_attempt_row(rows, provider);
-            if let Some(rt) = provider
-                .reset_tokens
-                .as_ref()
-                .filter(|rt| rt.is_active_at(now_unix))
-            {
-                rows.push(HudRow::Text {
-                    text: format_reset_tokens_compact(rt, now_unix),
-                    warn: false,
-                });
-                if let Some(hint) = &rt.redeem_hint {
-                    rows.push(HudRow::Text {
-                        text: format!("    {hint}"),
-                        warn: false,
-                    });
-                }
-            }
-            if let Some(ev_text) = evidence_line {
-                rows.push(HudRow::Text {
-                    text: ev_text,
-                    warn: false,
-                });
-            }
-            let has_trend = sparkline.windows(2).any(|pair| pair[0] != pair[1]);
-            let attr_text = top_attribution.as_ref().map(|a| {
-                let cache_note = a.cache_hit_ratio.map_or_else(String::new, |r| {
-                    format!(" · {}% cache", r.percent_rounded())
-                });
-                format!("  {} · {}{}", a.top_project, a.top_model, cache_note)
-            });
-            if has_trend {
-                let spark_data: Vec<u64> = sparkline.iter().map(|&v| u64::from(v)).collect();
-                rows.push(HudRow::Sparkline {
-                    data: spark_data,
-                    note: attr_text.unwrap_or_default(),
-                });
-            } else if let Some(text) = attr_text {
-                rows.push(HudRow::Text { text, warn: false });
-            }
+            push_inspector_attribution_rows(
+                rows,
+                provider,
+                sparkline,
+                top_attribution.as_ref(),
+                evidence_line,
+                now_unix,
+            );
         }
         ProviderState::Unconfigured { hint } => {
             let has_fail = provider
@@ -1024,9 +1095,9 @@ fn push_inspector_provider_rows<'a>(
                 .is_some_and(pace_core::RefreshAttempt::is_failure);
             rows.push(HudRow::Title {
                 left: if has_fail {
-                    format!("! {}", provider.display_name)
+                    format!("! {title}")
                 } else {
-                    provider.display_name.to_string()
+                    title
                 },
                 right: path_note,
                 selected: is_selected,
@@ -1035,7 +1106,14 @@ fn push_inspector_provider_rows<'a>(
             push_inspector_fallback_rows(rows, provider, "unconfigured", hint.as_str(), false);
         }
         ProviderState::Degraded { reason } => {
-            push_inspector_degraded_rows(rows, provider, reason.as_str(), path_note, is_selected);
+            push_inspector_degraded_rows(
+                rows,
+                provider,
+                multi_account,
+                reason.as_str(),
+                path_note,
+                is_selected,
+            );
         }
     }
 }
@@ -1055,10 +1133,17 @@ fn render_inspector(
     for (idx, provider) in snapshot.providers.iter().enumerate() {
         let start_row = rows.len();
         let is_selected = idx == selected;
+        let multi_account = snapshot
+            .providers
+            .iter()
+            .filter(|other| other.id == provider.id)
+            .count()
+            > 1;
         push_inspector_provider_rows(
             &mut rows,
             provider,
             is_selected,
+            multi_account,
             focused_warning,
             snapshot.captured_at_unix_secs,
             now_unix,

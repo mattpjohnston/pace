@@ -300,6 +300,7 @@ fn build_allowance_snapshot(
         display_name: static_label(ProviderId::OpenCodeGo.display_name()),
         short_code: static_label(ProviderId::OpenCodeGo.short_code()),
         account_label: None,
+        account_active: None,
         source_health: SourceHealth::SnapshotCache,
         detected_path,
         state: ProviderState::Active {

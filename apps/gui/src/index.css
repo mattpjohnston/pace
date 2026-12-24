@@ -441,6 +441,48 @@ html[data-scheme="dark"] .pace-f-pill[aria-pressed="true"] {
   background-color: var(--rule);
 }
 
+/* Multi-account fleet card group */
+.pace-fleet-accounts {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+}
+
+.pace-fleet-account {
+  position: relative;
+  padding: 6px 0 2px;
+}
+
+.pace-fleet-account + .pace-fleet-account {
+  margin-top: 6px;
+  padding-top: 8px;
+  border-top: 0.5px dashed var(--rule);
+}
+
+.pace-account-badge {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  border-radius: 4px;
+  padding: 1px 5px;
+  font-size: 9.5px;
+  font-weight: 550;
+  line-height: 1.3;
+  letter-spacing: 0.01em;
+}
+
+.pace-account-badge[data-account-state="active"] {
+  background-color: var(--surface-subtle);
+  color: var(--ink);
+  box-shadow: inset 0 0 0 0.5px var(--rule);
+}
+
+.pace-account-badge[data-account-state="readonly"] {
+  background-color: transparent;
+  color: var(--muted);
+  box-shadow: inset 0 0 0 0.5px var(--rule);
+}
+
 .pace-prov-btn {
   display: inline-flex;
   align-items: center;

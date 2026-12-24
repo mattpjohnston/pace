@@ -9,12 +9,13 @@ use std::error::Error;
 use std::path::PathBuf;
 use std::process::Command;
 
-const PROVIDER_COLUMNS: [&str; 8] = [
+const PROVIDER_COLUMNS: [&str; 9] = [
     "id",
     "status",
     "health",
     "plan",
     "account",
+    "account_active",
     "attempt",
     "resets_avail",
     "note",
@@ -438,6 +439,7 @@ fn build_active_edge_providers(now: u64) -> Result<Vec<ProviderSnapshot>, Box<dy
             display_name: NonEmptyLabel::new("Claude Pro")?,
             short_code: NonEmptyLabel::new("Claude")?,
             account_label: Some(NonEmptyLabel::new("null")?),
+            account_active: None,
             source_health: SourceHealth::SnapshotCache,
             detected_path: None,
             state: ProviderState::Active {
@@ -466,6 +468,7 @@ fn build_active_edge_providers(now: u64) -> Result<Vec<ProviderSnapshot>, Box<dy
             display_name: NonEmptyLabel::new("ChatGPT Plus")?,
             short_code: NonEmptyLabel::new("Codex")?,
             account_label: Some(NonEmptyLabel::new("team:ops")?),
+            account_active: None,
             source_health: SourceHealth::WebSession,
             detected_path: None,
             state: ProviderState::Active {
@@ -499,6 +502,7 @@ fn build_edge_case_snapshot(now: u64) -> Result<DashboardSnapshot, Box<dyn Error
         display_name: NonEmptyLabel::new("Grok Ultra")?,
         short_code: NonEmptyLabel::new("Grok")?,
         account_label: None,
+        account_active: None,
         source_health: SourceHealth::ParseError,
         detected_path: None,
         state: ProviderState::Degraded {
@@ -517,6 +521,7 @@ fn build_edge_case_snapshot(now: u64) -> Result<DashboardSnapshot, Box<dyn Error
         display_name: NonEmptyLabel::new("OpenCode Go")?,
         short_code: NonEmptyLabel::new("OpenCode")?,
         account_label: None,
+        account_active: None,
         source_health: SourceHealth::DetectedNoApi,
         detected_path: None,
         state: ProviderState::Unconfigured {
@@ -744,6 +749,7 @@ fn build_all_enum_variants_snapshot(now: u64) -> Result<DashboardSnapshot, Box<d
             display_name: NonEmptyLabel::new(id.display_name())?,
             short_code: NonEmptyLabel::new(id.short_code())?,
             account_label: None,
+            account_active: None,
             source_health: healths[idx],
             detected_path: None,
             state,
@@ -788,7 +794,8 @@ fn toon_enum_slugs_match_json_serialization() -> Result<(), Box<dyn Error>> {
         assert_eq!(row[0], ToonVal::Str(json_id.to_owned()));
         assert_eq!(row[1], ToonVal::Str(json_status.to_owned()));
         assert_eq!(row[2], ToonVal::Str(json_health.to_owned()));
-        assert_eq!(row[5], ToonVal::Str(json_attempt.to_owned()));
+        assert_eq!(row[5], ToonVal::Null);
+        assert_eq!(row[6], ToonVal::Str(json_attempt.to_owned()));
     }
 
     let win_table = parsed
@@ -848,6 +855,7 @@ fn toon_empty_windows_and_null_bottleneck_without_evaluated_at() -> Result<(), B
                 display_name: NonEmptyLabel::new("Grok Ultra")?,
                 short_code: NonEmptyLabel::new("Grok")?,
                 account_label: None,
+                account_active: None,
                 source_health: SourceHealth::ParseError,
                 detected_path: None,
                 state: ProviderState::Degraded {
@@ -861,6 +869,7 @@ fn toon_empty_windows_and_null_bottleneck_without_evaluated_at() -> Result<(), B
                 display_name: NonEmptyLabel::new("GitHub Copilot")?,
                 short_code: NonEmptyLabel::new("Copilot")?,
                 account_label: None,
+                account_active: None,
                 source_health: SourceHealth::Missing,
                 detected_path: None,
                 state: ProviderState::Unconfigured {
@@ -875,9 +884,9 @@ fn toon_empty_windows_and_null_bottleneck_without_evaluated_at() -> Result<(), B
     let toon = render_status(&empty_snap, OutputFormat::Toon)?;
     assert!(!toon.contains("evaluated_at:"));
     assert!(toon.contains("bottleneck: null"));
-    assert!(
-        toon.contains("providers[2]{id,status,health,plan,account,attempt,resets_avail,note}:")
-    );
+    assert!(toon.contains(
+        "providers[2]{id,status,health,plan,account,account_active,attempt,resets_avail,note}:"
+    ));
     assert!(toon.contains(
         "windows[0]{provider,account,kind,pool,window_secs,used_pct,resets_in,resets_at,pace,observed_at}:"
     ));
@@ -911,6 +920,7 @@ fn toon_empty_windows_and_null_bottleneck_without_evaluated_at() -> Result<(), B
             ToonVal::Null,
             ToonVal::Null,
             ToonVal::Null,
+            ToonVal::Null,
             ToonVal::Int(0),
             ToonVal::Str("malformed json".to_owned()),
         ]
@@ -921,6 +931,7 @@ fn toon_empty_windows_and_null_bottleneck_without_evaluated_at() -> Result<(), B
             ToonVal::Str("git_hub_copilot".to_owned()),
             ToonVal::Str("unconfigured".to_owned()),
             ToonVal::Str("missing".to_owned()),
+            ToonVal::Null,
             ToonVal::Null,
             ToonVal::Null,
             ToonVal::Null,
@@ -958,6 +969,7 @@ fn toon_populated_bottleneck_and_evaluated_at_header() -> Result<(), Box<dyn Err
             display_name: NonEmptyLabel::new("Google Ultra")?,
             short_code: NonEmptyLabel::new("Gemini")?,
             account_label: Some(NonEmptyLabel::new("Work")?),
+            account_active: None,
             source_health: SourceHealth::LiveLocal,
             detected_path: None,
             state: ProviderState::Active {
@@ -1027,6 +1039,7 @@ fn toon_provider_rows_attempts_reset_tokens_and_escaping() -> Result<(), Box<dyn
             ToonVal::Str("snapshot_cache".to_owned()),
             ToonVal::Str("Pro, Max".to_owned()),
             ToonVal::Str("null".to_owned()),
+            ToonVal::Null,
             ToonVal::Str("stale".to_owned()),
             ToonVal::Int(3),
             ToonVal::Str("cached: 45m, \"stale\"\nretry".to_owned()),
@@ -1040,6 +1053,7 @@ fn toon_provider_rows_attempts_reset_tokens_and_escaping() -> Result<(), Box<dyn
             ToonVal::Str("web_session".to_owned()),
             ToonVal::Str("Plus".to_owned()),
             ToonVal::Str("team:ops".to_owned()),
+            ToonVal::Null,
             ToonVal::Str("ok".to_owned()),
             ToonVal::Int(0),
             ToonVal::Null,
@@ -1053,6 +1067,7 @@ fn toon_provider_rows_attempts_reset_tokens_and_escaping() -> Result<(), Box<dyn
             ToonVal::Str("parse_error".to_owned()),
             ToonVal::Null,
             ToonVal::Null,
+            ToonVal::Null,
             ToonVal::Str("transient_error".to_owned()),
             ToonVal::Int(0),
             ToonVal::Str("err\\path\t[timeout]: -1".to_owned()),
@@ -1064,6 +1079,7 @@ fn toon_provider_rows_attempts_reset_tokens_and_escaping() -> Result<(), Box<dyn
             ToonVal::Str("open_code_go".to_owned()),
             ToonVal::Str("unconfigured".to_owned()),
             ToonVal::Str("detected_no_api".to_owned()),
+            ToonVal::Null,
             ToonVal::Null,
             ToonVal::Null,
             ToonVal::Str("disconnect_incomplete".to_owned()),
@@ -1086,6 +1102,7 @@ fn toon_degraded_disconnect_incomplete_prefers_attempt_detail_over_reason()
                 display_name: NonEmptyLabel::new("Claude Pro")?,
                 short_code: NonEmptyLabel::new("Claude")?,
                 account_label: None,
+                account_active: None,
                 source_health: SourceHealth::WebSession,
                 detected_path: None,
                 state: ProviderState::Degraded {
@@ -1104,6 +1121,7 @@ fn toon_degraded_disconnect_incomplete_prefers_attempt_detail_over_reason()
                 display_name: NonEmptyLabel::new("Grok Ultra")?,
                 short_code: NonEmptyLabel::new("Grok")?,
                 account_label: None,
+                account_active: None,
                 source_health: SourceHealth::WebSession,
                 detected_path: None,
                 state: ProviderState::Degraded {
@@ -1128,19 +1146,19 @@ fn toon_degraded_disconnect_incomplete_prefers_attempt_detail_over_reason()
         .ok_or("missing providers table")?;
     assert_eq!(prov.rows.len(), 2);
     assert_eq!(
-        prov.rows[0][5],
+        prov.rows[0][6],
         ToonVal::Str("disconnect_incomplete".to_owned())
     );
     assert_eq!(
-        prov.rows[0][7],
+        prov.rows[0][8],
         ToonVal::Str("retry disconnect to clear cookies".to_owned())
     );
     assert_eq!(
-        prov.rows[1][5],
+        prov.rows[1][6],
         ToonVal::Str("disconnect_incomplete".to_owned())
     );
     assert_eq!(
-        prov.rows[1][7],
+        prov.rows[1][8],
         ToonVal::Str("fallback degraded reason".to_owned())
     );
     Ok(())
@@ -1157,6 +1175,7 @@ fn toon_reset_tokens_expire_against_evaluated_at() -> Result<(), Box<dyn Error>>
                 display_name: NonEmptyLabel::new(id.display_name())?,
                 short_code: NonEmptyLabel::new(id.short_code())?,
                 account_label: None,
+                account_active: None,
                 source_health: SourceHealth::LiveLocal,
                 detected_path: None,
                 state: ProviderState::Active {
@@ -1194,9 +1213,9 @@ fn toon_reset_tokens_expire_against_evaluated_at() -> Result<(), Box<dyn Error>>
         .get("providers")
         .ok_or("missing providers table")?;
     assert_eq!(prov.rows.len(), 3);
-    assert_eq!(prov.rows[0][6], ToonVal::Int(0));
-    assert_eq!(prov.rows[1][6], ToonVal::Int(0));
-    assert_eq!(prov.rows[2][6], ToonVal::Int(1));
+    assert_eq!(prov.rows[0][7], ToonVal::Int(0));
+    assert_eq!(prov.rows[1][7], ToonVal::Int(0));
+    assert_eq!(prov.rows[2][7], ToonVal::Int(1));
     Ok(())
 }
 
@@ -1345,5 +1364,74 @@ fn cli_e2e_status_toon_and_byte_size_savings_vs_json() -> Result<(), Box<dyn Err
         toon_bytes * 100 <= json_bytes * 60,
         "expected TOON ({toon_bytes} B) to be at least 40% smaller than JSON ({json_bytes} B)"
     );
+    Ok(())
+}
+
+#[test]
+fn toon_multi_account_rows_expose_account_active_flag() -> Result<(), Box<dyn Error>> {
+    let now = 1_765_000_000_u64;
+    let active_primary = ProviderSnapshot {
+        id: ProviderId::ClaudePro,
+        display_name: NonEmptyLabel::new("Claude Pro")?,
+        short_code: NonEmptyLabel::new("Claude")?,
+        account_label: Some(NonEmptyLabel::new("Personal")?),
+        account_active: Some(true),
+        source_health: SourceHealth::SnapshotCache,
+        detected_path: None,
+        state: ProviderState::Active {
+            plan_label: NonEmptyLabel::new("Claude Max")?,
+            windows: vec![],
+            sparkline: vec![],
+            top_attribution: None,
+        },
+        last_attempt: None,
+        reset_tokens: None,
+    };
+    let readonly_sibling = ProviderSnapshot {
+        id: ProviderId::ClaudePro,
+        display_name: NonEmptyLabel::new("Claude Pro")?,
+        short_code: NonEmptyLabel::new("Claude")?,
+        account_label: Some(NonEmptyLabel::new("Work")?),
+        account_active: Some(false),
+        source_health: SourceHealth::SnapshotCache,
+        detected_path: None,
+        state: ProviderState::Active {
+            plan_label: NonEmptyLabel::new("Claude Team")?,
+            windows: vec![],
+            sparkline: vec![],
+            top_attribution: None,
+        },
+        last_attempt: None,
+        reset_tokens: None,
+    };
+    let single = ProviderSnapshot {
+        id: ProviderId::GrokUltra,
+        display_name: NonEmptyLabel::new("Grok Ultra")?,
+        short_code: NonEmptyLabel::new("Grok")?,
+        account_label: None,
+        account_active: None,
+        source_health: SourceHealth::Missing,
+        detected_path: None,
+        state: ProviderState::Unconfigured {
+            hint: NonEmptyLabel::new("install grok")?,
+        },
+        last_attempt: None,
+        reset_tokens: None,
+    };
+    let snap = build_dashboard(now, vec![active_primary, readonly_sibling, single]);
+    let toon = render_status(&snap, OutputFormat::Toon)?;
+    let parsed = parse_toon_doc(&toon)?;
+    let prov = parsed
+        .tables
+        .get("providers")
+        .ok_or("missing providers table")?;
+    assert_eq!(prov.columns, PROVIDER_COLUMNS);
+    assert_eq!(prov.rows.len(), 3);
+    assert_eq!(prov.rows[0][4], ToonVal::Str("Personal".to_owned()));
+    assert_eq!(prov.rows[0][5], ToonVal::Bool(true));
+    assert_eq!(prov.rows[1][4], ToonVal::Str("Work".to_owned()));
+    assert_eq!(prov.rows[1][5], ToonVal::Bool(false));
+    assert_eq!(prov.rows[2][4], ToonVal::Null);
+    assert_eq!(prov.rows[2][5], ToonVal::Null);
     Ok(())
 }

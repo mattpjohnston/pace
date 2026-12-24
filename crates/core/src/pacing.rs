@@ -259,16 +259,39 @@ pub fn select_bottleneck(providers: &[ProviderSnapshot]) -> Option<BottleneckSum
     select_bottleneck_at(0, providers)
 }
 
+/// Locates the index of the active provider snapshot matching `bottleneck`.
+///
+/// Matches `(provider_id, account_label)` first and falls back to `provider_id`
+/// only when `bottleneck.account_label` is `None`.
+#[must_use]
+pub fn find_bottleneck_provider_idx(
+    providers: &[ProviderSnapshot],
+    bottleneck: &BottleneckSummary,
+) -> Option<usize> {
+    providers
+        .iter()
+        .position(|p| {
+            matches!(p.state, ProviderState::Active { .. })
+                && (p.id, &p.account_label) == (bottleneck.provider_id, &bottleneck.account_label)
+        })
+        .or_else(|| {
+            bottleneck.account_label.is_none().then(|| {
+                providers.iter().position(|p| {
+                    matches!(p.state, ProviderState::Active { .. })
+                        && p.id == bottleneck.provider_id
+                })
+            })?
+        })
+}
+
 /// Resolves a specific `bottleneck` summary back to its exact active provider, account, and window observation.
 #[must_use]
 pub fn extract_observed_warning_for_bottleneck(
     snapshot: &DashboardSnapshot,
     bottleneck: &BottleneckSummary,
 ) -> Option<ObservedWarning> {
-    let provider = snapshot
-        .providers
-        .iter()
-        .find(|p| p.id == bottleneck.provider_id)?;
+    let provider_idx = find_bottleneck_provider_idx(&snapshot.providers, bottleneck)?;
+    let provider = snapshot.providers.get(provider_idx)?;
     let ProviderState::Active {
         plan_label,
         windows,
@@ -464,8 +487,12 @@ pub fn summarize_snapshot_freshness(snapshot: &DashboardSnapshot) -> SnapshotFre
     let mut attention_count = 0_u8;
     let mut has_non_stale_failure = false;
     let mut bottleneck_tag = None;
+    let bottleneck_idx = snapshot
+        .bottleneck
+        .as_ref()
+        .and_then(|b| find_bottleneck_provider_idx(&snapshot.providers, b));
 
-    for p in &snapshot.providers {
+    for (idx, p) in snapshot.providers.iter().enumerate() {
         if matches!(p.state, ProviderState::Degraded { .. }) {
             continue;
         }
@@ -478,11 +505,7 @@ pub fn summarize_snapshot_freshness(snapshot: &DashboardSnapshot) -> SnapshotFre
                 has_non_stale_failure = true;
             }
         }
-        if snapshot
-            .bottleneck
-            .as_ref()
-            .is_some_and(|b| b.provider_id == p.id)
-        {
+        if bottleneck_idx == Some(idx) {
             bottleneck_tag = tag;
         }
     }
@@ -508,5 +531,208 @@ pub fn summarize_snapshot_freshness(snapshot: &DashboardSnapshot) -> SnapshotFre
         attention_count,
         other_attention_count,
         has_non_stale_failure,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        build_dashboard, extract_observed_warning, extract_observed_warning_for_bottleneck,
+        make_quota_window, summarize_snapshot_freshness,
+    };
+    use crate::domain::{
+        NonEmptyLabel, ProviderId, ProviderSnapshot, ProviderState, Ratio, SourceHealth,
+        WindowDuration, WindowKind,
+    };
+
+    fn lbl(s: &str) -> NonEmptyLabel {
+        NonEmptyLabel::new(s).unwrap_or_else(|_| NonEmptyLabel::fallback())
+    }
+
+    #[test]
+    fn extract_observed_warning_matches_exact_sibling_account_and_freshness()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_765_000_000;
+        let personal = ProviderSnapshot {
+            id: ProviderId::ClaudePro,
+            display_name: lbl("Claude Pro"),
+            short_code: lbl("Claude"),
+            account_label: Some(lbl("Personal")),
+            account_active: Some(true),
+            source_health: SourceHealth::LiveLocal,
+            detected_path: Some("/h/.claude".to_owned()),
+            state: ProviderState::Active {
+                plan_label: lbl("Claude Pro"),
+                windows: vec![make_quota_window(
+                    WindowKind::Rolling5h,
+                    None,
+                    Ratio::new(0.20)?,
+                    Some(Ratio::new(0.50)?),
+                    WindowDuration::ROLLING_5H,
+                    Some(now),
+                    None,
+                    None,
+                )],
+                sparkline: vec![10, 20],
+                top_attribution: None,
+            },
+            last_attempt: None,
+            reset_tokens: None,
+        };
+        let work = ProviderSnapshot {
+            id: ProviderId::ClaudePro,
+            display_name: lbl("Claude Pro"),
+            short_code: lbl("Claude"),
+            account_label: Some(lbl("Work")),
+            account_active: Some(false),
+            source_health: SourceHealth::SnapshotCache,
+            detected_path: Some("/h/.claude".to_owned()),
+            state: ProviderState::Active {
+                plan_label: lbl("Claude Max"),
+                windows: vec![make_quota_window(
+                    WindowKind::Rolling5h,
+                    None,
+                    Ratio::new(0.92)?,
+                    Some(Ratio::new(0.30)?),
+                    WindowDuration::ROLLING_5H,
+                    Some(now),
+                    None,
+                    None,
+                )],
+                sparkline: vec![50, 92],
+                top_attribution: None,
+            },
+            last_attempt: None,
+            reset_tokens: None,
+        };
+
+        assert_eq!(personal.instance_key(), "claude-pro::Personal");
+        assert_eq!(work.instance_key(), "claude-pro::Work");
+
+        let snapshot = build_dashboard(now, vec![personal, work]);
+        let bottleneck = snapshot.bottleneck.as_ref().ok_or("missing bottleneck")?;
+        assert_eq!(
+            bottleneck.account_label.as_ref().map(NonEmptyLabel::as_str),
+            Some("Work")
+        );
+        assert_eq!(bottleneck.used_percent, 92);
+
+        let warning = extract_observed_warning(&snapshot).ok_or("missing warning")?;
+        assert_eq!(
+            warning.account_label.as_ref().map(NonEmptyLabel::as_str),
+            Some("Work")
+        );
+        assert_eq!(warning.plan_label.as_str(), "Claude Max");
+        assert_eq!(warning.source_health, SourceHealth::SnapshotCache);
+        assert_eq!(warning.window.used.percent_rounded(), 92);
+
+        // Bottleneck is SnapshotCache (stale), while Personal is LiveLocal (fresh).
+        let freshness = summarize_snapshot_freshness(&snapshot);
+        assert_eq!(freshness.bottleneck_tag, Some("stale"));
+        assert_eq!(freshness.attention_count, 1);
+        assert_eq!(freshness.other_attention_count, 0);
+
+        // Flip order so fresh account is bottleneck and stale account appears after it.
+        let mut flipped_providers = snapshot.providers;
+        if let ProviderState::Active { windows, .. } = &mut flipped_providers[0].state {
+            windows[0] = make_quota_window(
+                WindowKind::Rolling5h,
+                None,
+                Ratio::ONE,
+                Some(Ratio::new(0.30)?),
+                WindowDuration::ROLLING_5H,
+                Some(now),
+                None,
+                None,
+            );
+        }
+        let flipped = build_dashboard(now, flipped_providers);
+        let flipped_b = flipped.bottleneck.as_ref().ok_or("missing flipped b")?;
+        let flipped_w = extract_observed_warning_for_bottleneck(&flipped, flipped_b)
+            .ok_or("missing flipped warning")?;
+        assert_eq!(
+            flipped_w.account_label.as_ref().map(NonEmptyLabel::as_str),
+            Some("Personal")
+        );
+        let flipped_freshness = summarize_snapshot_freshness(&flipped);
+        assert_eq!(flipped_freshness.bottleneck_tag, None);
+        assert_eq!(flipped_freshness.attention_count, 1);
+        assert_eq!(flipped_freshness.other_attention_count, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn named_account_bottleneck_does_not_fall_back_to_different_sibling()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_765_000_000;
+        let personal = ProviderSnapshot {
+            id: ProviderId::ClaudePro,
+            display_name: lbl("Claude Pro"),
+            short_code: lbl("Claude"),
+            account_label: Some(lbl("Personal")),
+            account_active: Some(true),
+            source_health: SourceHealth::SnapshotCache,
+            detected_path: Some("/h/.claude".to_owned()),
+            state: ProviderState::Active {
+                plan_label: lbl("Claude Pro"),
+                windows: vec![make_quota_window(
+                    WindowKind::Rolling5h,
+                    None,
+                    Ratio::new(0.20)?,
+                    Some(Ratio::new(0.50)?),
+                    WindowDuration::ROLLING_5H,
+                    Some(now),
+                    None,
+                    None,
+                )],
+                sparkline: vec![10, 20],
+                top_attribution: None,
+            },
+            last_attempt: None,
+            reset_tokens: None,
+        };
+        let mut snapshot = build_dashboard(now, vec![personal]);
+        let work_bottleneck = crate::domain::BottleneckSummary {
+            provider_id: ProviderId::ClaudePro,
+            provider_short: lbl("Claude"),
+            pool_label: None,
+            window_kind: WindowKind::Rolling5h,
+            used_percent: 92,
+            resets_in_secs: Some(12_600),
+            pace: crate::domain::PaceStatus::BurningHot {
+                overrun_ratio: 3.0,
+                projected_exhaustion_secs: 600,
+            },
+            plan_label: Some(lbl("Claude Max")),
+            account_label: Some(lbl("Work")),
+            source_health: Some(SourceHealth::LiveLocal),
+            observed_at_unix_secs: Some(now),
+            observation_id: Some(lbl("obs-work00000001")),
+            resets_at_unix_secs: Some(now + 12_600),
+            used_ppm: Some(920_000),
+            window_secs: Some(WindowDuration::ROLLING_5H.as_secs()),
+        };
+
+        // Must return None instead of returning Personal stamped with Work's observation_id.
+        assert!(extract_observed_warning_for_bottleneck(&snapshot, &work_bottleneck).is_none());
+
+        // summarize_snapshot_freshness must also avoid binding Work's bottleneck to stale Personal.
+        snapshot.bottleneck = Some(work_bottleneck.clone());
+        let freshness = summarize_snapshot_freshness(&snapshot);
+        assert_eq!(freshness.bottleneck_tag, None);
+        assert_eq!(freshness.attention_count, 1);
+        assert_eq!(freshness.other_attention_count, 1);
+
+        // Unnamed bottleneck (account_label: None) still matches an Active provider by provider_id.
+        let mut unnamed = work_bottleneck;
+        unnamed.account_label = None;
+        unnamed.observation_id = None;
+        let resolved =
+            extract_observed_warning_for_bottleneck(&snapshot, &unnamed).ok_or("expected match")?;
+        assert_eq!(
+            resolved.account_label.as_ref().map(NonEmptyLabel::as_str),
+            Some("Personal")
+        );
+        Ok(())
     }
 }

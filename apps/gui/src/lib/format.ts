@@ -336,6 +336,12 @@ export function providerOldestObservedAt(
   return oldest;
 }
 
+export function providerInstanceKey(
+  provider: Pick<ProviderSnapshot, "id" | "account_label">,
+): string {
+  return `${provider.id}::${provider.account_label ?? ""}`;
+}
+
 export function isProviderStaleOrFailing(
   provider: ProviderSnapshot,
   capturedAtUnix: number,
@@ -382,6 +388,31 @@ export interface TrayFreshnessSummary {
   hasNonStaleFailure: boolean;
 }
 
+/**
+ * Locates the index of the active provider snapshot matching `bottleneck`.
+ * Matches `(provider_id, account_label)` first and falls back to `provider_id`
+ * only when `bottleneck.account_label` is absent.
+ */
+export function findBottleneckProviderIndex(
+  providers: readonly ProviderSnapshot[],
+  bottleneck: Pick<BottleneckSummary, "provider_id" | "account_label">,
+): number {
+  const targetAccount = bottleneck.account_label ?? null;
+  const exact = providers.findIndex(
+    (p) =>
+      p.state.status === "active" &&
+      p.id === bottleneck.provider_id &&
+      (p.account_label ?? null) === targetAccount,
+  );
+  if (exact >= 0) {
+    return exact;
+  }
+  if (targetAccount !== null) {
+    return -1;
+  }
+  return providers.findIndex((p) => p.state.status === "active" && p.id === bottleneck.provider_id);
+}
+
 /** Mirrors `pace_core::summarize_snapshot_freshness` without double-counting degraded providers. */
 export function summarizeTrayFreshness(
   snapshot: DashboardSnapshot,
@@ -391,9 +422,13 @@ export function summarizeTrayFreshness(
   let attentionCount = 0;
   let hasNonStaleFailure = false;
   let bottleneckTag: string | null = null;
+  const bottleneckIdx = snapshot.bottleneck
+    ? findBottleneckProviderIndex(snapshot.providers, snapshot.bottleneck)
+    : -1;
 
-  for (const p of snapshot.providers) {
-    if (p.state.status === "degraded") {
+  for (let idx = 0; idx < snapshot.providers.length; idx += 1) {
+    const p = snapshot.providers[idx];
+    if (!p || p.state.status === "degraded") {
       continue;
     }
     const tag = providerFreshnessTag(p, snapshot.captured_at_unix_secs, refNow);
@@ -403,7 +438,7 @@ export function summarizeTrayFreshness(
         hasNonStaleFailure = true;
       }
     }
-    if (snapshot.bottleneck && snapshot.bottleneck.provider_id === p.id) {
+    if (idx === bottleneckIdx) {
       bottleneckTag = tag;
     }
   }
@@ -515,7 +550,8 @@ export function summarizeSnapshotHealth(
     if (!rawBottleneck) {
       return null;
     }
-    const prov = active.find((p) => p.id === rawBottleneck.provider_id);
+    const provIdx = findBottleneckProviderIndex(active, rawBottleneck);
+    const prov = provIdx >= 0 ? active[provIdx] : undefined;
     if (!prov || prov.state.status !== "active") {
       return null;
     }

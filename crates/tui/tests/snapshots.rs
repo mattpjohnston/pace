@@ -27,10 +27,40 @@ fn sample_grok_unconfigured() -> ProviderSnapshot {
         display_name: label("Grok Ultra"),
         short_code: label("Grok"),
         account_label: None,
+        account_active: None,
         source_health: SourceHealth::DetectedNoApi,
         detected_path: Some("/home/demo/.grok".to_owned()),
         state: ProviderState::Unconfigured {
             hint: label("Run `grok login` or add grok_ultra to usage.json"),
+        },
+        last_attempt: None,
+        reset_tokens: None,
+    }
+}
+
+fn sample_opencode_active() -> ProviderSnapshot {
+    ProviderSnapshot {
+        id: ProviderId::OpenCodeGo,
+        display_name: label("OpenCode Go"),
+        short_code: label("OpenCode"),
+        account_label: None,
+        account_active: None,
+        source_health: SourceHealth::LiveLocal,
+        detected_path: Some("/home/demo/.config/opencode".to_owned()),
+        state: ProviderState::Active {
+            plan_label: label("OpenCode Go"),
+            windows: vec![make_quota_window(
+                WindowKind::Monthly,
+                None,
+                ratio(0.42),
+                Some(ratio(0.50)),
+                WindowDuration::MONTHLY_30D,
+                Some(1_765_000_000),
+                Some(usd(4.20)),
+                Some(usd(10.0)),
+            )],
+            sparkline: vec![15, 22, 30, 42],
+            top_attribution: None,
         },
         last_attempt: None,
         reset_tokens: None,
@@ -44,6 +74,7 @@ fn sample_snapshot() -> pace_core::DashboardSnapshot {
             display_name: label("Claude Pro"),
             short_code: label("Claude"),
             account_label: None,
+            account_active: None,
             source_health: SourceHealth::LiveLocal,
             detected_path: Some("/home/demo/.claude".to_owned()),
             state: ProviderState::Active {
@@ -85,6 +116,7 @@ fn sample_snapshot() -> pace_core::DashboardSnapshot {
             display_name: label("Google Ultra"),
             short_code: label("Gemini"),
             account_label: None,
+            account_active: None,
             source_health: SourceHealth::LiveLocal,
             detected_path: Some("/home/demo/.gemini".to_owned()),
             state: ProviderState::Active {
@@ -109,31 +141,7 @@ fn sample_snapshot() -> pace_core::DashboardSnapshot {
             last_attempt: None,
             reset_tokens: None,
         },
-        ProviderSnapshot {
-            id: ProviderId::OpenCodeGo,
-            display_name: label("OpenCode Go"),
-            short_code: label("OpenCode"),
-            account_label: None,
-            source_health: SourceHealth::LiveLocal,
-            detected_path: Some("/home/demo/.config/opencode".to_owned()),
-            state: ProviderState::Active {
-                plan_label: label("OpenCode Go"),
-                windows: vec![make_quota_window(
-                    WindowKind::Monthly,
-                    None,
-                    ratio(0.42),
-                    Some(ratio(0.50)),
-                    WindowDuration::MONTHLY_30D,
-                    Some(1_765_000_000),
-                    Some(usd(4.20)),
-                    Some(usd(10.0)),
-                )],
-                sparkline: vec![15, 22, 30, 42],
-                top_attribution: None,
-            },
-            last_attempt: None,
-            reset_tokens: None,
-        },
+        sample_opencode_active(),
         sample_grok_unconfigured(),
     ];
 
@@ -274,6 +282,7 @@ fn idle_windows_and_refreshing_header_omit_placeholder_noise() -> Result<(), Box
         display_name: label("ChatGPT Plus"),
         short_code: label("Codex"),
         account_label: None,
+        account_active: None,
         source_health: SourceHealth::LiveLocal,
         detected_path: Some("/home/demo/.codex".to_owned()),
         state: ProviderState::Active {
@@ -377,7 +386,10 @@ fn focus_warning_keeps_provider_and_evidence_anchored_under_refresh() -> Result<
     let mut state = TuiState::default();
     assert!(state.focus_warning(&snap_1));
     assert_eq!(state.mode, UiMode::Inspector);
-    assert_eq!(state.selected_provider, Some(ProviderId::ClaudePro));
+    assert_eq!(
+        state.selected_provider,
+        Some((ProviderId::ClaudePro, Some(label("Personal"))))
+    );
 
     let mut term = Terminal::new(TestBackend::new(98, 24))?;
     term.draw(|frame| render_dashboard(frame, &snap_1, &mut state))?;
@@ -431,7 +443,10 @@ fn focus_warning_keeps_provider_and_evidence_anchored_under_refresh() -> Result<
 
     state.sync_selection(&snap_2.providers);
     assert_eq!(state.selected, 1, "selection should follow ClaudePro");
-    assert_eq!(state.selected_provider, Some(ProviderId::ClaudePro));
+    assert_eq!(
+        state.selected_provider,
+        Some((ProviderId::ClaudePro, Some(label("Personal"))))
+    );
     assert_eq!(
         state
             .focused_warning
@@ -494,6 +509,7 @@ fn stale_cached_warning_reports_real_age_and_keeps_longer_lockout_focused()
             display_name: label("Claude Pro"),
             short_code: label("Claude"),
             account_label: Some(label("Personal")),
+            account_active: None,
             source_health: SourceHealth::SnapshotCache,
             detected_path: None,
             state: ProviderState::Active {
@@ -576,6 +592,7 @@ fn nonstandard_duration_shows_1h_and_removal_clears_focus_without_binding_5h_sib
             display_name: label("Claude Pro"),
             short_code: label("Claude"),
             account_label: Some(label("Personal")),
+            account_active: None,
             source_health: SourceHealth::LiveLocal,
             detected_path: None,
             state: ProviderState::Active {
@@ -617,6 +634,7 @@ fn nonstandard_duration_shows_1h_and_removal_clears_focus_without_binding_5h_sib
         display_name: label("Claude Pro"),
         short_code: label("Claude"),
         account_label: Some(label("Personal")),
+        account_active: None,
         source_health: SourceHealth::LiveLocal,
         detected_path: None,
         state: ProviderState::Active {
@@ -667,6 +685,7 @@ fn stale_and_needs_attention_render_in_compact_hud_and_inspector()
             display_name: label("Claude Pro"),
             short_code: label("Claude"),
             account_label: None,
+            account_active: None,
             source_health: SourceHealth::WebSession,
             detected_path: Some("/h/.claude".to_owned()),
             state: ProviderState::Active {
@@ -722,6 +741,7 @@ fn auth_expired_unconfigured_header_and_footer_show_attention_not_idle()
             display_name: label("Claude Pro"),
             short_code: label("Claude"),
             account_label: None,
+            account_active: None,
             source_health: SourceHealth::DetectedNoApi,
             detected_path: Some("/h/.claude".to_owned()),
             state: ProviderState::Unconfigured {
@@ -759,6 +779,7 @@ fn mixed_auth_expired_and_degraded_header_omits_idle_and_shows_both() -> Result<
                 display_name: label("Claude Pro"),
                 short_code: label("Claude"),
                 account_label: None,
+                account_active: None,
                 source_health: SourceHealth::DetectedNoApi,
                 detected_path: Some("/h/.claude".to_owned()),
                 state: ProviderState::Unconfigured {
@@ -777,6 +798,7 @@ fn mixed_auth_expired_and_degraded_header_omits_idle_and_shows_both() -> Result<
                 display_name: label("Grok Ultra"),
                 short_code: label("Grok"),
                 account_label: None,
+                account_active: None,
                 source_health: SourceHealth::LiveLocal,
                 detected_path: Some("/h/.grok".to_owned()),
                 state: ProviderState::Degraded {
@@ -812,6 +834,7 @@ fn degraded_disconnect_incomplete_prioritizes_cleanup_warning_in_compact_hud()
             display_name: label("Claude Pro"),
             short_code: label("Claude"),
             account_label: None,
+            account_active: None,
             source_health: SourceHealth::WebSession,
             detected_path: Some("/h/.claude".to_owned()),
             state: ProviderState::Degraded {
@@ -861,6 +884,7 @@ fn degraded_disconnect_incomplete_prioritizes_cleanup_warning_in_compact_hud()
             display_name: label("Claude Pro"),
             short_code: label("Claude"),
             account_label: None,
+            account_active: None,
             source_health: SourceHealth::DetectedNoApi,
             detected_path: Some("/h/.claude".to_owned()),
             state: ProviderState::Unconfigured {
@@ -1435,6 +1459,7 @@ fn tui_renders_github_copilot_quota_and_spend() -> Result<(), Box<dyn std::error
         display_name: label("GitHub Copilot"),
         short_code: label("Copilot"),
         account_label: None,
+        account_active: None,
         source_health: SourceHealth::LiveLocal,
         detected_path: Some("/home/demo/.copilot".to_owned()),
         state: ProviderState::Active {
@@ -1516,6 +1541,7 @@ fn tui_renders_reset_tokens_and_hides_expired() -> Result<(), Box<dyn std::error
         display_name: label("Claude Pro"),
         short_code: label("Claude"),
         account_label: None,
+        account_active: None,
         source_health: SourceHealth::LiveLocal,
         detected_path: Some("/home/demo/.claude".to_owned()),
         state: ProviderState::Active {
@@ -1548,6 +1574,7 @@ fn tui_renders_reset_tokens_and_hides_expired() -> Result<(), Box<dyn std::error
         display_name: label("ChatGPT Plus"),
         short_code: label("Codex"),
         account_label: None,
+        account_active: None,
         source_health: SourceHealth::LiveLocal,
         detected_path: Some("/home/demo/.codex".to_owned()),
         state: ProviderState::Active {
@@ -1704,6 +1731,122 @@ fn spend_mode_renders_token_split_reasoning_active_rate_and_period_hint()
     assert!(
         idle_text.contains("in 500K · out 100K · cache read 2.0M · cache write 50.0K"),
         "missing idle token split:\n{idle_text}"
+    );
+    Ok(())
+}
+
+fn make_claude_acct_fixture(
+    acct: &str,
+    plan: &str,
+    active: bool,
+    health: SourceHealth,
+    used: f64,
+    elapsed: f64,
+    sample: u8,
+) -> ProviderSnapshot {
+    ProviderSnapshot {
+        id: ProviderId::ClaudePro,
+        display_name: label("Claude Pro"),
+        short_code: label("Claude"),
+        account_label: Some(label(acct)),
+        account_active: Some(active),
+        source_health: health,
+        detected_path: active.then(|| "/home/demo/.claude".to_owned()),
+        state: ProviderState::Active {
+            plan_label: label(plan),
+            windows: vec![make_quota_window(
+                WindowKind::Rolling5h,
+                None,
+                ratio(used),
+                Some(ratio(elapsed)),
+                WindowDuration::ROLLING_5H,
+                Some(1_765_000_000),
+                None,
+                None,
+            )],
+            sparkline: vec![sample],
+            top_attribution: None,
+        },
+        last_attempt: None,
+        reset_tokens: None,
+    }
+}
+
+#[test]
+fn tui_multi_account_focus_warning_and_sync_selection_anchor_exact_sibling()
+-> Result<(), Box<dyn Error>> {
+    let now = 1_765_000_000_u64;
+    let personal = make_claude_acct_fixture(
+        "Personal",
+        "Claude Pro",
+        true,
+        SourceHealth::LiveLocal,
+        0.20,
+        0.50,
+        20,
+    );
+    let work = make_claude_acct_fixture(
+        "Work",
+        "Claude Team",
+        false,
+        SourceHealth::SnapshotCache,
+        0.95,
+        0.40,
+        95,
+    );
+    let snap = build_dashboard(now, vec![personal.clone(), work.clone()]);
+    let expected_obs = snap
+        .bottleneck
+        .as_ref()
+        .and_then(|b| b.observation_id.as_ref())
+        .ok_or("missing obs id")?
+        .as_str()
+        .to_owned();
+
+    let mut state = TuiState::default();
+    assert!(state.focus_warning(&snap));
+    assert_eq!(
+        state.selected, 1,
+        "expected secondary Work sibling selected"
+    );
+    assert_eq!(
+        state.selected_provider,
+        Some((ProviderId::ClaudePro, Some(label("Work"))))
+    );
+
+    let mut hud_state = TuiState::default();
+    let mut hud_term = Terminal::new(TestBackend::new(98, 24))?;
+    hud_term.draw(|frame| render_dashboard(frame, &snap, &mut hud_state))?;
+    let hud_rendered = buffer_to_string(&hud_term);
+    assert!(
+        hud_rendered.contains("Claude Pro (Personal)")
+            && hud_rendered.contains("Claude Team (Work)"),
+        "expected disambiguated multi-account Compact HUD titles:\n{hud_rendered}"
+    );
+
+    let mut term = Terminal::new(TestBackend::new(98, 24))?;
+    term.draw(|frame| render_dashboard(frame, &snap, &mut state))?;
+    let rendered = buffer_to_string(&term);
+    assert!(
+        rendered.contains("Claude Pro (Personal)") && rendered.contains("Claude Pro (Work)"),
+        "expected disambiguated multi-account Inspector titles:\n{rendered}"
+    );
+    assert!(
+        rendered.contains(&expected_obs) && rendered.contains("acct Work"),
+        "expected Work sibling observation highlighted:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("▸  5h"),
+        "expected focused window marker on Work sibling:\n{rendered}"
+    );
+
+    // Reordering siblings on background refresh keeps Work selected instead of snapping to Personal.
+    let reordered = vec![work, personal];
+    state.sync_selection(&reordered);
+    assert_eq!(state.selected, 0);
+    assert_eq!(
+        state.selected_provider,
+        Some((ProviderId::ClaudePro, Some(label("Work"))))
     );
     Ok(())
 }

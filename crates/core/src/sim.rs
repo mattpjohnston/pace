@@ -162,6 +162,7 @@ impl SimProviderState {
                 display_name,
                 short_code,
                 account_label: None,
+                account_active: None,
                 source_health: SourceHealth::ParseError,
                 detected_path: Some(format!("sim://{}", self.id.cli_slug())),
                 state: ProviderState::Degraded {
@@ -219,6 +220,7 @@ impl SimProviderState {
             display_name,
             short_code,
             account_label: None,
+            account_active: None,
             source_health: SourceHealth::LiveLocal,
             detected_path: Some(format!("sim://{}", self.id.cli_slug())),
             state: ProviderState::Active {
@@ -623,6 +625,7 @@ mod tests {
                     display_name: NonEmptyLabel::new(id.display_name())?,
                     short_code: NonEmptyLabel::new(id.short_code())?,
                     account_label: None,
+                    account_active: None,
                     source_health: SourceHealth::LiveLocal,
                     detected_path: None,
                     state,

@@ -164,6 +164,14 @@ fn format_opt_u64(value: Option<u64>) -> String {
     value.map_or_else(|| "null".to_owned(), |v| v.to_string())
 }
 
+const fn format_opt_bool(value: Option<bool>) -> &'static str {
+    match value {
+        Some(true) => "true",
+        Some(false) => "false",
+        None => "null",
+    }
+}
+
 fn push_bottleneck(lines: &mut Vec<String>, bottleneck: Option<&BottleneckSummary>) {
     let Some(b) = bottleneck else {
         lines.push("bottleneck: null".to_owned());
@@ -211,7 +219,7 @@ pub fn render_toon(snapshot: &DashboardSnapshot) -> String {
     push_bottleneck(&mut lines, snapshot.bottleneck.as_ref());
 
     lines.push(format!(
-        "providers[{}]{{id,status,health,plan,account,attempt,resets_avail,note}}:",
+        "providers[{}]{{id,status,health,plan,account,account_active,attempt,resets_avail,note}}:",
         snapshot.providers.len()
     ));
     let mut active_windows: Vec<(ProviderId, Option<&NonEmptyLabel>, &QuotaWindow)> = Vec::new();
@@ -254,12 +262,13 @@ pub fn render_toon(snapshot: &DashboardSnapshot) -> String {
                 .map(NonEmptyLabel::as_str),
         };
         lines.push(format!(
-            "  {},{},{},{},{},{},{},{}",
+            "  {},{},{},{},{},{},{},{},{}",
             provider_id_slug(p.id),
             provider_status_slug(&p.state),
             source_health_slug(p.source_health),
             format_opt_str(plan),
             format_opt_label(p.account_label.as_ref()),
+            format_opt_bool(p.account_active),
             format_opt_str(attempt),
             resets_avail,
             format_opt_str(note),

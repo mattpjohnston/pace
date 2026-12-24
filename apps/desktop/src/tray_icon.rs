@@ -129,6 +129,69 @@ fn extract_overall_meter_state(
     }
 }
 
+fn extract_pinned_meter_state(
+    snapshot: &DashboardSnapshot,
+    pinned_id: pace_core::ProviderId,
+    ref_now: u64,
+) -> TrayMeterState {
+    let mut found = false;
+    let mut short: Option<PillMeter> = None;
+    let mut long: Option<PillMeter> = None;
+    let mut pinned_degraded: u16 = 0;
+
+    for provider in snapshot.providers.iter().filter(|p| p.id == pinned_id) {
+        found = true;
+        match &provider.state {
+            ProviderState::Active { windows, .. } => {
+                let (p_short, p_long) = bucket_windows(windows);
+                if let Some(s) = p_short {
+                    short = Some(tighter_meter(short, s));
+                }
+                if let Some(l) = p_long {
+                    long = Some(tighter_meter(long, l));
+                }
+                if pace_core::provider_freshness_tag(
+                    provider,
+                    snapshot.captured_at_unix_secs,
+                    ref_now,
+                )
+                .is_some()
+                {
+                    pinned_degraded = pinned_degraded.saturating_add(1);
+                }
+            }
+            ProviderState::Degraded { .. } => {
+                pinned_degraded = pinned_degraded.saturating_add(1);
+            }
+            ProviderState::Unconfigured { .. } => {
+                if pace_core::provider_freshness_tag(
+                    provider,
+                    snapshot.captured_at_unix_secs,
+                    ref_now,
+                )
+                .is_some()
+                {
+                    pinned_degraded = pinned_degraded.saturating_add(1);
+                }
+            }
+        }
+    }
+
+    if !found {
+        return TrayMeterState::IDLE;
+    }
+    let (top, bottom) = match (short, long) {
+        (Some(s), Some(l)) => (s, l),
+        (Some(only), None) | (None, Some(only)) => (only, PillMeter::EMPTY),
+        (None, None) => (PillMeter::EMPTY, PillMeter::EMPTY),
+    };
+    TrayMeterState {
+        top,
+        bottom,
+        degraded_count: pinned_degraded,
+    }
+}
+
 #[must_use]
 pub(super) fn extract_tray_meter_state(
     snapshot: &DashboardSnapshot,
@@ -144,38 +207,7 @@ pub(super) fn extract_tray_meter_state(
     let degraded_count = u16::from(snapshot.degraded_count).saturating_add(extra_attn);
 
     if let Some(pinned_id) = focus.pinned_provider() {
-        let Some(provider) = snapshot.providers.iter().find(|p| p.id == pinned_id) else {
-            return TrayMeterState::IDLE;
-        };
-        let pinned_attn = u16::from(
-            pace_core::provider_freshness_tag(provider, snapshot.captured_at_unix_secs, ref_now)
-                .is_some(),
-        );
-        return match &provider.state {
-            ProviderState::Active { windows, .. } => {
-                let (short, long) = bucket_windows(windows);
-                let (top, bottom) = match (short, long) {
-                    (Some(s), Some(l)) => (s, l),
-                    (Some(only), None) | (None, Some(only)) => (only, PillMeter::EMPTY),
-                    (None, None) => (PillMeter::EMPTY, PillMeter::EMPTY),
-                };
-                TrayMeterState {
-                    top,
-                    bottom,
-                    degraded_count: pinned_attn,
-                }
-            }
-            ProviderState::Degraded { .. } => TrayMeterState {
-                top: PillMeter::EMPTY,
-                bottom: PillMeter::EMPTY,
-                degraded_count: 1,
-            },
-            ProviderState::Unconfigured { .. } => TrayMeterState {
-                top: PillMeter::EMPTY,
-                bottom: PillMeter::EMPTY,
-                degraded_count: pinned_attn,
-            },
-        };
+        return extract_pinned_meter_state(snapshot, pinned_id, ref_now);
     }
 
     if focus == TrayFocus::Overall {
@@ -190,15 +222,17 @@ pub(super) fn extract_tray_meter_state(
         };
     };
 
+    let bottleneck_idx = pace_core::find_bottleneck_provider_idx(&snapshot.providers, bottleneck);
+
     let mut short: Option<PillMeter> = None;
     let mut long: Option<PillMeter> = None;
     let mut other: Option<PillMeter> = None;
 
-    for provider in &snapshot.providers {
+    for (idx, provider) in snapshot.providers.iter().enumerate() {
         let ProviderState::Active { windows, .. } = &provider.state else {
             continue;
         };
-        if provider.id == bottleneck.provider_id {
+        if bottleneck_idx == Some(idx) {
             let (b_short, b_long) = bucket_windows(windows);
             short = b_short;
             long = b_long;
@@ -643,6 +677,7 @@ mod tests {
             display_name: label("Claude Pro"),
             short_code: label("Claude"),
             account_label: None,
+            account_active: None,
             source_health: SourceHealth::LiveLocal,
             detected_path: None,
             state: ProviderState::Active {
@@ -708,6 +743,7 @@ mod tests {
             display_name: label(display_name),
             short_code: label(short_code),
             account_label: None,
+            account_active: None,
             source_health: SourceHealth::LiveLocal,
             detected_path: None,
             state: ProviderState::Active {
@@ -804,6 +840,7 @@ mod tests {
             display_name: label("ChatGPT Plus"),
             short_code: label("Codex"),
             account_label: None,
+            account_active: None,
             source_health: SourceHealth::ParseError,
             detected_path: None,
             state: ProviderState::Degraded {
@@ -1011,6 +1048,7 @@ mod tests {
                 display_name: label("Claude Pro"),
                 short_code: label("Claude"),
                 account_label: None,
+                account_active: None,
                 source_health: SourceHealth::DetectedNoApi,
                 detected_path: Some("/h/.claude".to_owned()),
                 state: ProviderState::Unconfigured {
@@ -1033,5 +1071,56 @@ mod tests {
             extract_tray_meter_state(&auth_failed, TrayFocus::ClaudePro).degraded_count,
             1
         );
+    }
+
+    #[test]
+    fn extract_tray_meter_state_aggregates_sibling_accounts_for_pinned_and_auto_focus() {
+        let now = 1_765_000_000;
+        let mut personal = single_window_provider(
+            ProviderId::ClaudePro,
+            "Claude Pro",
+            "Claude",
+            WindowKind::Rolling5h,
+            20.0,
+            50.0,
+        );
+        personal.account_label = Some(label("Personal"));
+        personal.account_active = Some(true);
+
+        let mut work = single_window_provider(
+            ProviderId::ClaudePro,
+            "Claude Pro",
+            "Claude",
+            WindowKind::Rolling5h,
+            90.0,
+            30.0,
+        );
+        work.account_label = Some(label("Work"));
+        work.account_active = Some(false);
+        work.source_health = SourceHealth::SnapshotCache;
+
+        let dash = build_dashboard(now, vec![personal, work]);
+
+        // Pinned Claude aggregates across both accounts -> picks Work's 90% BurningHot (10% rem) + 1 stale count.
+        let pinned = extract_tray_meter_state(&dash, TrayFocus::ClaudePro);
+        assert!(
+            pinned
+                .top
+                .remaining
+                .is_some_and(|v| (v - 0.10).abs() < 0.02)
+        );
+        assert_eq!(pinned.top.severity, PillSeverity::BurningHot);
+        assert_eq!(pinned.degraded_count, 1);
+
+        // Auto picks exact Work bottleneck for top and Personal sibling (80% rem) for bottom.
+        let auto = extract_tray_meter_state(&dash, TrayFocus::Auto);
+        assert!(auto.top.remaining.is_some_and(|v| (v - 0.10).abs() < 0.02));
+        assert_eq!(auto.top.severity, PillSeverity::BurningHot);
+        assert!(
+            auto.bottom
+                .remaining
+                .is_some_and(|v| (v - 0.80).abs() < 0.02)
+        );
+        assert_eq!(auto.bottom.severity, PillSeverity::Normal);
     }
 }

@@ -278,6 +278,7 @@ fn build_live_claude(ts: u64) -> Result<ProviderSnapshot, Box<dyn Error>> {
         display_name: NonEmptyLabel::new("Claude Pro")?,
         short_code: NonEmptyLabel::new("Claude")?,
         account_label: None,
+        account_active: None,
         source_health: SourceHealth::LiveLocal,
         detected_path: Some("/home/tester/.claude".to_owned()),
         state: ProviderState::Active {
@@ -309,6 +310,7 @@ fn build_live_google(ts: u64) -> Result<ProviderSnapshot, Box<dyn Error>> {
         display_name: NonEmptyLabel::new("Google Ultra")?,
         short_code: NonEmptyLabel::new("Gemini")?,
         account_label: None,
+        account_active: None,
         source_health: SourceHealth::LiveLocal,
         detected_path: Some("/home/tester/.gemini".to_owned()),
         state: ProviderState::Active {
@@ -340,6 +342,7 @@ fn build_timed_out_google(ts: u64) -> Result<ProviderSnapshot, Box<dyn Error>> {
         display_name: NonEmptyLabel::new("Google Ultra")?,
         short_code: NonEmptyLabel::new("Gemini")?,
         account_label: None,
+        account_active: None,
         source_health: SourceHealth::ParseError,
         detected_path: Some("/home/tester/.gemini".to_owned()),
         state: ProviderState::Degraded {
@@ -361,6 +364,7 @@ fn build_unconfigured_grok() -> Result<ProviderSnapshot, Box<dyn Error>> {
         display_name: NonEmptyLabel::new("Grok Ultra")?,
         short_code: NonEmptyLabel::new("Grok")?,
         account_label: None,
+        account_active: None,
         source_health: SourceHealth::Missing,
         detected_path: None,
         state: ProviderState::Unconfigured {
@@ -637,5 +641,107 @@ fn cli_status_json_fresh_and_cached_fast_path_share_versioned_contract()
         Some(advanced_resets_in)
     );
 
+    Ok(())
+}
+
+#[test]
+fn cli_status_json_multi_account_contract_and_timeout_retention() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let home = tmp.path();
+    fs::create_dir_all(home.join(".claude"))?;
+    fs::create_dir_all(home.join(".cache/pace"))?;
+    let statusline = format!(
+        r#"{{"observed_at":{FIXTURE_NOW},"rate_limits":{{"five_hour":{{"used_percentage":35.0,"resets_at":{}}}}}}}"#,
+        FIXTURE_NOW + 10_800
+    );
+    fs::write(home.join(".cache/pace/claude-statusline.json"), statusline)?;
+    let usage_json = format!(
+        r#"{{
+            "providers": {{
+                "claude-pro": {{
+                    "plan_label": "Claude Pro",
+                    "observed_at_unix": {FIXTURE_NOW},
+                    "windows": [{{"kind": "rolling_5h", "used_ratio": 0.35, "resets_at_unix": {}}}],
+                    "accounts": [
+                        {{
+                            "plan_label": "Claude Team",
+                            "account_label": "Work",
+                            "observed_at_unix": {FIXTURE_NOW},
+                            "windows": [{{"kind": "weekly_7d", "used_ratio": 0.80, "resets_at_unix": {}}}]
+                        }}
+                    ]
+                }}
+            }}
+        }}"#,
+        FIXTURE_NOW + 10_800,
+        FIXTURE_NOW + 300_000
+    );
+    fs::write(home.join(".cache/pace/usage.json"), usage_json)?;
+
+    let raw = run_pace_status_json(&home.to_string_lossy(), FIXTURE_NOW)?;
+    let root: Value = serde_json::from_str(&raw)?;
+    assert_eq!(root["total_providers"].as_u64(), Some(7));
+    let claudes: Vec<&Value> = root["providers"]
+        .as_array()
+        .ok_or("expected providers array")?
+        .iter()
+        .filter(|p| p["id"].as_str() == Some("claude_pro"))
+        .collect();
+    assert_eq!(claudes.len(), 2);
+    assert!(claudes[0].get("account_label").is_none());
+    assert_eq!(claudes[0]["account_active"].as_bool(), Some(true));
+    assert_eq!(claudes[1]["account_label"].as_str(), Some("Work"));
+    assert_eq!(claudes[1]["account_active"].as_bool(), Some(false));
+
+    let grok = provider_json(&root, "grok_ultra")?;
+    assert!(grok.get("account_active").is_none());
+
+    // Timeout retention matches strictly by (id, account_label) across multi-account siblings.
+    let prior: DashboardSnapshot = serde_json::from_str(&raw)?;
+    let mut fresh = prior.clone();
+    fresh.captured_at_unix_secs = FIXTURE_NOW + 60;
+    let timed_out_primary = fresh
+        .providers
+        .iter_mut()
+        .find(|p| p.id == ProviderId::ClaudePro && p.account_label.is_none())
+        .ok_or("missing primary claude_pro")?;
+    timed_out_primary.source_health = SourceHealth::ParseError;
+    timed_out_primary.state = ProviderState::Degraded {
+        reason: NonEmptyLabel::new("probe timed out after 10000ms")?,
+    };
+    let retained = preserve_recent_live_on_timeout(
+        Some(&prior),
+        fresh,
+        FIXTURE_NOW + 60,
+        RECENT_LIVE_GRACE_SECS,
+    );
+    let retained_claudes: Vec<&ProviderSnapshot> = retained
+        .providers
+        .iter()
+        .filter(|p| p.id == ProviderId::ClaudePro)
+        .collect();
+    assert_eq!(retained_claudes.len(), 2);
+    assert_eq!(retained_claudes[0].account_active, Some(true));
+    assert_eq!(
+        retained_claudes[0].source_health,
+        SourceHealth::SnapshotCache
+    );
+    assert!(matches!(
+        retained_claudes[0].state,
+        ProviderState::Active { .. }
+    ));
+    assert_eq!(
+        retained_claudes[0].last_attempt.as_ref().map(|a| a.kind),
+        Some(RefreshAttemptKind::TransientError)
+    );
+    assert_eq!(retained_claudes[1].account_active, Some(false));
+    assert_eq!(
+        retained_claudes[1]
+            .account_label
+            .as_ref()
+            .map(NonEmptyLabel::as_str),
+        Some("Work")
+    );
+    assert!(retained_claudes[1].last_attempt.is_none());
     Ok(())
 }

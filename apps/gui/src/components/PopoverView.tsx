@@ -22,6 +22,7 @@ import {
   formatWindowLabel,
   isProviderStaleOrFailing,
   isStaleObservation,
+  providerInstanceKey,
   providerOldestObservedAt,
   ratioToPercentRounded,
   ratioToPpm,
@@ -558,9 +559,79 @@ function ProviderTraceDrawer(props: {
   );
 }
 
+function severityRank(sev: BurnSeverity): number {
+  if (sev === "crit") return 2;
+  if (sev === "warn") return 1;
+  return 0;
+}
+
+interface ConnectedProviderGroup {
+  id: ProviderId;
+  displayName: string;
+  shortCode: string;
+  accounts: ProviderSnapshot[];
+}
+
+function groupWorstSeverity(
+  accounts: readonly ProviderSnapshot[],
+  capturedAtUnix: number,
+  nowUnix: number,
+): BurnSeverity {
+  let worst: BurnSeverity = "ok";
+  for (const acct of accounts) {
+    const sev = providerSeverity(acct, capturedAtUnix, nowUnix);
+    if (severityRank(sev) > severityRank(worst)) {
+      worst = sev;
+    }
+  }
+  return worst;
+}
+
+function defaultAccountKeyForGroup(group: ConnectedProviderGroup): string | null {
+  if (group.accounts.length <= 1) {
+    return group.id;
+  }
+  const preferred = group.accounts.find((p) => p.account_active === true) ?? group.accounts[0];
+  return preferred ? providerInstanceKey(preferred) : null;
+}
+
+function expansionKeyForAccount(
+  provider: Pick<ProviderSnapshot, "id" | "account_label">,
+  accountCountForProvider: number,
+): string {
+  return accountCountForProvider >= 2 ? providerInstanceKey(provider) : provider.id;
+}
+
+function resolveFocusAccount(
+  connected: readonly ProviderSnapshot[],
+  target: FocusWarningTarget,
+): ProviderSnapshot | null {
+  const targetAccount = target.account_label ?? null;
+  const exact = connected.find(
+    (p) =>
+      p.id === target.provider_id &&
+      (p.account_label ?? null) === targetAccount &&
+      p.state.status === "active",
+  );
+  if (exact) {
+    return exact;
+  }
+  if (targetAccount === null) {
+    return (
+      connected.find(
+        (p) =>
+          p.id === target.provider_id && p.account_active === true && p.state.status === "active",
+      ) ??
+      connected.find((p) => p.id === target.provider_id && p.state.status === "active") ??
+      null
+    );
+  }
+  return null;
+}
+
 export function PopoverView(props: PopoverViewProps) {
   const [selectedFilter, setSelectedFilter] = createSignal<"all" | ProviderId>("all");
-  const [expandedIds, setExpandedIds] = createSignal<ReadonlySet<ProviderId>>(new Set());
+  const [expandedIds, setExpandedIds] = createSignal<ReadonlySet<string>>(new Set());
   const [highlightedWindow, setHighlightedWindow] = createSignal<{
     provider_id: ProviderId;
     account_label: string | null;
@@ -578,6 +649,36 @@ export function PopoverView(props: PopoverViewProps) {
   let lastHandledFocusNonce = 0;
 
   const connectedProviders = createMemo(() => props.snapshot.providers.filter(isConnectedProvider));
+  const connectedGroups = createMemo((): ReadonlyArray<ConnectedProviderGroup> => {
+    const byId = new Map<ProviderId, ConnectedProviderGroup>();
+    const order: ConnectedProviderGroup[] = [];
+    for (const provider of connectedProviders()) {
+      const existing = byId.get(provider.id);
+      if (existing) {
+        existing.accounts.push(provider);
+      } else {
+        const group: ConnectedProviderGroup = {
+          id: provider.id,
+          displayName: provider.display_name,
+          shortCode: provider.short_code,
+          accounts: [provider],
+        };
+        byId.set(provider.id, group);
+        order.push(group);
+      }
+    }
+    return order;
+  });
+  const connectedGroupById = createMemo(() => {
+    const map = new Map<ProviderId, ConnectedProviderGroup>();
+    for (const g of connectedGroups()) {
+      map.set(g.id, g);
+    }
+    return map;
+  });
+  const connectedGroupIds = createMemo<ReadonlyArray<ProviderId>>(() =>
+    connectedGroups().map((g) => g.id),
+  );
   const spendByProvider = createMemo(() => {
     const map = new Map<ProviderId, ProviderSpendSummary>();
     for (const item of props.spendSnapshot?.by_provider ?? []) {
@@ -606,43 +707,54 @@ export function PopoverView(props: PopoverViewProps) {
   createEffect(
     () => {
       const connected = connectedProviders();
-      const connectedIds = connected.map((p) => p.id);
+      const groups = connectedGroups();
+      const connectedIds = groups.map((g) => g.id);
       const nonce = props.focusNonce ?? 0;
       const target = props.focusTarget ?? null;
-      const pendingFocusId =
-        target !== null &&
-        nonce > 0 &&
-        nonce !== lastHandledFocusNonce &&
-        connected.some(
-          (p) =>
-            p.id === target.provider_id &&
-            (p.account_label ?? null) === (target.account_label ?? null) &&
-            p.state.status === "active",
-        )
-          ? target.provider_id
+      const pendingFocusAccount =
+        target !== null && nonce > 0 && nonce !== lastHandledFocusNonce
+          ? resolveFocusAccount(connected, target)
           : null;
       const hi = highlightedWindow();
-      const activeHighlightedId =
-        hi !== null && connectedIds.includes(hi.provider_id) ? hi.provider_id : null;
+      const activeHighlightedAccount =
+        hi !== null
+          ? (connected.find(
+              (p) =>
+                p.id === hi.provider_id && (p.account_label ?? null) === (hi.account_label ?? null),
+            ) ?? null)
+          : null;
+      const preferredAccount = pendingFocusAccount ?? activeHighlightedAccount;
+      const fallbackGroup = groups[0];
+      const preferredAccountGroupCount = preferredAccount
+        ? (groups.find((g) => g.id === preferredAccount.id)?.accounts.length ?? 1)
+        : 1;
       return {
         connectedIds,
         layoutPref: props.uiAppearance.default_layout,
         current: selectedFilter(),
-        preferredFocusId: pendingFocusId ?? activeHighlightedId,
+        preferredFocusId: preferredAccount?.id ?? null,
+        preferredExpandKey:
+          preferredAccount !== null
+            ? expansionKeyForAccount(preferredAccount, preferredAccountGroupCount)
+            : fallbackGroup
+              ? defaultAccountKeyForGroup(fallbackGroup)
+              : null,
       };
     },
-    ({ connectedIds, layoutPref, current, preferredFocusId }) => {
+    ({ connectedIds, layoutPref, current, preferredFocusId, preferredExpandKey }) => {
       if (layoutPref !== lastAppliedDefaultLayout) {
         if (layoutPref === "single") {
           if (connectedIds.length > 1) {
             const targetId = preferredFocusId ?? connectedIds[0];
             if (targetId) {
               setSelectedFilter(targetId);
-              setExpandedIds((prev) => {
-                const next = new Set(prev);
-                next.add(targetId);
-                return next;
-              });
+              if (preferredExpandKey) {
+                setExpandedIds((prev) => {
+                  const next = new Set(prev);
+                  next.add(preferredExpandKey);
+                  return next;
+                });
+              }
             }
             lastAppliedDefaultLayout = layoutPref;
             return;
@@ -676,6 +788,7 @@ export function PopoverView(props: PopoverViewProps) {
   createEffect(
     () => {
       const connected = connectedProviders();
+      const groupCount = connectedGroups().length;
       const hi = highlightedWindow();
       const hiStillPresent =
         hi !== null &&
@@ -690,32 +803,38 @@ export function PopoverView(props: PopoverViewProps) {
         );
       const nonce = props.focusNonce ?? 0;
       const target = props.focusTarget ?? null;
-      const targetActive =
-        target !== null &&
-        connected.some(
-          (p) =>
-            p.id === target.provider_id &&
-            (p.account_label ?? null) === (target.account_label ?? null) &&
-            p.state.status === "active",
-        );
+      const resolvedTargetAccount = target !== null ? resolveFocusAccount(connected, target) : null;
+      const targetGroupCount = resolvedTargetAccount
+        ? (connectedGroups().find((g) => g.id === resolvedTargetAccount.id)?.accounts.length ?? 1)
+        : 1;
       return {
-        connectedCount: connected.length,
+        groupCount,
         hasHi: hi !== null,
         hiStillPresent,
         nonce,
         target: target ? { ...target } : null,
-        targetActive,
+        resolvedAccountLabel: resolvedTargetAccount
+          ? (resolvedTargetAccount.account_label ?? null)
+          : null,
+        resolvedInstanceKey: resolvedTargetAccount
+          ? providerInstanceKey(resolvedTargetAccount)
+          : null,
+        resolvedExpandKey: resolvedTargetAccount
+          ? expansionKeyForAccount(resolvedTargetAccount, targetGroupCount)
+          : null,
         currentFilter: selectedFilter(),
         defaultLayout: props.uiAppearance.default_layout,
       };
     },
     ({
-      connectedCount,
+      groupCount,
       hasHi,
       hiStillPresent,
       nonce,
       target,
-      targetActive,
+      resolvedAccountLabel,
+      resolvedInstanceKey,
+      resolvedExpandKey,
       currentFilter,
       defaultLayout,
     }) => {
@@ -723,21 +842,27 @@ export function PopoverView(props: PopoverViewProps) {
         setHighlightedWindow(null);
       }
 
-      if (!target || nonce === 0 || nonce === lastHandledFocusNonce || !targetActive) {
+      if (
+        !target ||
+        nonce === 0 ||
+        nonce === lastHandledFocusNonce ||
+        !resolvedInstanceKey ||
+        !resolvedExpandKey
+      ) {
         return;
       }
       lastHandledFocusNonce = nonce;
-      if (connectedCount > 1 && currentFilter !== "all" && currentFilter !== target.provider_id) {
+      if (groupCount > 1 && currentFilter !== "all" && currentFilter !== target.provider_id) {
         setSelectedFilter(defaultLayout === "single" ? target.provider_id : "all");
       }
       setExpandedIds((prev) => {
         const next = new Set(prev);
-        next.add(target.provider_id);
+        next.add(resolvedExpandKey);
         return next;
       });
       setHighlightedWindow({
         provider_id: target.provider_id,
-        account_label: target.account_label ?? null,
+        account_label: resolvedAccountLabel,
         window_kind: target.window_kind,
         pool_label: target.pool_label,
         observation_id: target.observation_id,
@@ -754,18 +879,25 @@ export function PopoverView(props: PopoverViewProps) {
           typeof window.matchMedia === "function" &&
           window.matchMedia("(prefers-reduced-motion: reduce)").matches;
         queueMicrotask(() => {
-          const el = document.querySelector<HTMLElement>(
-            `[data-provider-section="${target.provider_id}"]`,
+          const accountSections = Array.from(
+            document.querySelectorAll<HTMLElement>("[data-provider-account-section]"),
           );
+          const el =
+            accountSections.find(
+              (node) => node.dataset.providerAccountSection === resolvedInstanceKey,
+            ) ??
+            document.querySelector<HTMLElement>(`[data-provider-section="${target.provider_id}"]`);
           if (el && typeof el.scrollIntoView === "function") {
             el.scrollIntoView({
               block: "nearest",
               behavior: prefersReduced ? "auto" : "smooth",
             });
           }
-          const disclosure = el?.querySelector<HTMLButtonElement>(
-            `[data-provider-disclosure="${target.provider_id}"]`,
-          );
+          const disclosure =
+            el?.querySelector<HTMLButtonElement>("[data-provider-account-disclosure]") ??
+            el?.querySelector<HTMLButtonElement>(
+              `[data-provider-disclosure="${target.provider_id}"]`,
+            );
           if (disclosure?.isConnected && typeof disclosure.focus === "function") {
             disclosure.focus({ preventScroll: true });
           }
@@ -774,22 +906,22 @@ export function PopoverView(props: PopoverViewProps) {
     },
   );
 
-  const visibleProviders = createMemo(() => {
-    const connected = connectedProviders();
+  const visibleGroupIds = createMemo<ReadonlyArray<ProviderId>>(() => {
+    const ids = connectedGroupIds();
     const filter = selectedFilter();
-    if (filter === "all" || connected.length <= 1) {
-      return connected;
+    if (filter === "all" || ids.length <= 1) {
+      return ids;
     }
-    return connected.filter((p) => p.id === filter);
+    return ids.filter((id) => id === filter);
   });
 
-  const toggleExpanded = (id: ProviderId) => {
+  const toggleExpanded = (instanceKey: string) => {
     setExpandedIds((prev) => {
       const next = new Set(prev);
-      if (next.has(id)) {
-        next.delete(id);
+      if (next.has(instanceKey)) {
+        next.delete(instanceKey);
       } else {
-        next.add(id);
+        next.add(instanceKey);
       }
       return next;
     });
@@ -798,9 +930,551 @@ export function PopoverView(props: PopoverViewProps) {
   const cliLink = () => props.setupStatus?.cli_link;
   const webConnectors = () => props.setupStatus?.web_connectors ?? [];
 
+  const renderAccountSection = (
+    getProvider: () => ProviderSnapshot,
+    inFleetGroup: boolean,
+    accountIndex: () => number,
+  ) => {
+    const instanceKey = () => providerInstanceKey(getProvider());
+    const expansionKey = () => (inFleetGroup ? instanceKey() : getProvider().id);
+    const isExpanded = () => expandedIds().has(expansionKey());
+    const connector = () => connectorForProvider(getProvider().id);
+    const sev = () =>
+      providerSeverity(getProvider(), props.snapshot.captured_at_unix_secs, effectiveNow());
+    const accountTitle = () => getProvider().account_label ?? "Account";
+    const accessibleScope = () =>
+      inFleetGroup ? `${getProvider().display_name} ${accountTitle()}` : getProvider().display_name;
+    const isReadOnlyFleetSibling = () => inFleetGroup && getProvider().account_active === false;
+    const isDisconnectIncomplete = () => {
+      if (getProvider().last_attempt?.kind === "disconnect_incomplete") {
+        return true;
+      }
+      if (isReadOnlyFleetSibling()) {
+        return false;
+      }
+      const connState = connector()?.state;
+      return (
+        connState?.kind === "needs_attention" &&
+        connState.attention_kind === "disconnect_incomplete"
+      );
+    };
+    const disconnectIncompleteReason = () => {
+      if (isReadOnlyFleetSibling()) {
+        return null;
+      }
+      const connState = connector()?.state;
+      if (
+        connState?.kind === "needs_attention" &&
+        connState.attention_kind === "disconnect_incomplete"
+      ) {
+        return connState.reason;
+      }
+      return null;
+    };
+    const canReconnect = () => {
+      if (isReadOnlyFleetSibling()) return false;
+      if (isDisconnectIncomplete() || !props.onConnectWebProvider) return false;
+      const conn = connector();
+      if (!conn) return false;
+      const p = getProvider();
+      return (
+        p.last_attempt?.kind === "needs_attention" ||
+        (p.state.status === "degraded" && conn.state.kind === "connected")
+      );
+    };
+    const canSyncWeb = () =>
+      !isReadOnlyFleetSibling() &&
+      !isDisconnectIncomplete() &&
+      Boolean(props.onRefreshWebProvider) &&
+      getProvider().source_health === "web_session" &&
+      connector()?.state.kind === "connected";
+    const canSignInWeb = () =>
+      !isReadOnlyFleetSibling() &&
+      !isDisconnectIncomplete() &&
+      Boolean(props.onConnectWebProvider) &&
+      !canReconnect() &&
+      !canSyncWeb() &&
+      getProvider().last_attempt?.kind === "auth_expired" &&
+      connector()?.state.kind === "disconnected";
+
+    const renderAccountBadge = () => (
+      <Show
+        when={
+          inFleetGroup &&
+          getProvider().account_active !== null &&
+          getProvider().account_active !== undefined
+        }
+      >
+        <span
+          class="pace-account-badge"
+          data-account-state={getProvider().account_active ? "active" : "readonly"}
+        >
+          {getProvider().account_active ? "Active" : "Read-only"}
+        </span>
+      </Show>
+    );
+
+    const fallbackMessage = () => {
+      const p = getProvider();
+      return (
+        (isDisconnectIncomplete()
+          ? (disconnectIncompleteReason() ?? p.last_attempt?.detail ?? null)
+          : null) ??
+        (p.state.status === "degraded"
+          ? p.state.reason
+          : p.state.status === "unconfigured"
+            ? (p.last_attempt?.detail ?? p.state.hint)
+            : "")
+      );
+    };
+
+    return (
+      <Show
+        when={(() => {
+          const st = getProvider().state;
+          return st.status === "active" ? st : null;
+        })()}
+        fallback={
+          <section
+            aria-label={
+              getProvider().state.status === "degraded"
+                ? `${accessibleScope()} degraded`
+                : `${accessibleScope()} needs attention`
+            }
+            data-provider-account-section={instanceKey()}
+            class={
+              inFleetGroup
+                ? "pace-fleet-account flex min-w-0 flex-col gap-1 text-xs"
+                : "pace-prov-section flex min-w-0 flex-col gap-1 text-xs"
+            }
+          >
+            <div class="flex min-w-0 items-center justify-between gap-2">
+              <span
+                class="inline-flex min-w-0 items-center gap-1.5 font-semibold"
+                style={{ color: "var(--warn)" }}
+              >
+                <Show when={!inFleetGroup}>
+                  <ProviderGlyph id={getProvider().id} class="h-3.5 w-3.5 shrink-0" />
+                </Show>
+                <span class="truncate">
+                  ▲ {inFleetGroup ? accountTitle() : getProvider().display_name}
+                </span>
+                {renderAccountBadge()}
+              </span>
+              <div class="flex shrink-0 items-center gap-2">
+                <Show when={canReconnect()}>
+                  <button
+                    type="button"
+                    aria-label={`Reconnect ${getProvider().display_name}`}
+                    disabled={props.setupBusy}
+                    onClick={() => props.onConnectWebProvider?.(getProvider().id)}
+                    class="pace-expand-cue shrink-0 cursor-pointer font-medium disabled:cursor-default disabled:opacity-60"
+                    style={{ color: "var(--warn)" }}
+                  >
+                    Reconnect
+                  </button>
+                </Show>
+                <Show when={canSignInWeb()}>
+                  <button
+                    type="button"
+                    aria-label={`Sign in to ${getProvider().display_name}`}
+                    disabled={props.setupBusy}
+                    onClick={() => props.onConnectWebProvider?.(getProvider().id)}
+                    class="pace-expand-cue shrink-0 cursor-pointer font-medium disabled:cursor-default disabled:opacity-60"
+                    style={{ color: "var(--warn)" }}
+                  >
+                    Sign in
+                  </button>
+                </Show>
+                <button
+                  type="button"
+                  aria-label={
+                    isDisconnectIncomplete() ? `Manage ${getProvider().display_name}` : undefined
+                  }
+                  onClick={() => props.onOpenSettings("providers")}
+                  class="pace-expand-cue shrink-0 cursor-pointer"
+                  style={isDisconnectIncomplete() ? { color: "var(--warn)" } : undefined}
+                >
+                  {isDisconnectIncomplete() ? "Manage" : "Fix"}
+                </button>
+              </div>
+            </div>
+            <p
+              title={fallbackMessage()}
+              class="text-[11px] leading-snug break-words [overflow-wrap:anywhere]"
+              style={{ color: "var(--muted)" }}
+            >
+              {fallbackMessage()}
+            </p>
+          </section>
+        }
+      >
+        {(active) => {
+          const hasTrace = createMemo(() => hasUsableTrace(active().sparkline));
+          const attributionText = createMemo(() => {
+            const attr = active().top_attribution;
+            if (!attr) return null;
+            const cache =
+              attr.cache_hit_ratio !== null
+                ? ` · ${Math.round(attr.cache_hit_ratio * 100)}% cache`
+                : "";
+            return `${attr.top_project} · ${attr.top_model}${cache}`;
+          });
+
+          const drawerId = () =>
+            inFleetGroup
+              ? `provider-drawer-${getProvider().id}-${accountIndex()}`
+              : `provider-drawer-${getProvider().id}`;
+          const bottleneckMatchesProvider = () => {
+            const p = getProvider();
+            const b = snapshotHealth().bottleneck;
+            return b &&
+              b.provider_id === p.id &&
+              (b.account_label ?? null) === (p.account_label ?? null)
+              ? b
+              : null;
+          };
+          const focusedWinForProvider = () => {
+            const p = getProvider();
+            const capturedAt = props.snapshot.captured_at_unix_secs;
+            const hi = highlightedWindow();
+            if (hi && hi.provider_id === p.id && (p.account_label ?? null) === hi.account_label) {
+              const hit = pickAnchoredOrUrgentWindow(
+                active().windows,
+                hi.window_kind,
+                hi.pool_label,
+                capturedAt,
+                {
+                  used_percent: hi.anchored_used_percent,
+                  used_ppm: hi.anchored_used_ppm,
+                  window_secs: hi.anchored_window_secs,
+                  observed_at_unix_secs: hi.anchored_observed_at,
+                  resets_at_unix_secs: hi.anchored_resets_at,
+                  resets_in_secs: hi.anchored_resets_in_secs,
+                },
+              );
+              if (hit) {
+                return hit;
+              }
+            }
+            const b = bottleneckMatchesProvider();
+            if (b) {
+              const hit = pickAnchoredOrUrgentWindow(
+                active().windows,
+                b.window_kind,
+                b.pool_label,
+                capturedAt,
+                {
+                  used_percent: b.used_percent,
+                  used_ppm: b.used_ppm ?? null,
+                  window_secs: b.window_secs ?? null,
+                  observed_at_unix_secs: b.observed_at_unix_secs ?? null,
+                  resets_at_unix_secs: b.resets_at_unix_secs ?? null,
+                  resets_in_secs: b.resets_in_secs,
+                },
+              );
+              if (hit) {
+                return hit;
+              }
+            }
+            return active().windows[0] ?? null;
+          };
+          const drawerObservationId = () => {
+            const p = getProvider();
+            const hi = highlightedWindow();
+            const win = focusedWinForProvider();
+            const capturedAt = props.snapshot.captured_at_unix_secs;
+            const b = bottleneckMatchesProvider();
+            if (
+              b &&
+              win &&
+              b.observation_id &&
+              windowMatches(win, b.window_kind, b.pool_label, b.window_secs ?? null) &&
+              windowMatchesAnchor(win, capturedAt, {
+                used_percent: b.used_percent,
+                used_ppm: b.used_ppm ?? null,
+                window_secs: b.window_secs ?? null,
+                observed_at_unix_secs: b.observed_at_unix_secs ?? null,
+                resets_at_unix_secs: b.resets_at_unix_secs ?? null,
+                resets_in_secs: b.resets_in_secs,
+              })
+            ) {
+              return b.observation_id;
+            }
+            if (
+              hi &&
+              win &&
+              hi.provider_id === p.id &&
+              (p.account_label ?? null) === hi.account_label &&
+              hi.observation_id &&
+              windowMatches(win, hi.window_kind, hi.pool_label, hi.anchored_window_secs) &&
+              windowMatchesAnchor(win, capturedAt, {
+                used_percent: hi.anchored_used_percent,
+                used_ppm: hi.anchored_used_ppm,
+                window_secs: hi.anchored_window_secs,
+                observed_at_unix_secs: hi.anchored_observed_at,
+                resets_at_unix_secs: hi.anchored_resets_at,
+                resets_in_secs: hi.anchored_resets_in_secs,
+              })
+            ) {
+              return hi.observation_id;
+            }
+            return null;
+          };
+          return (
+            <section
+              aria-label={accessibleScope()}
+              data-provider-section={inFleetGroup ? undefined : getProvider().id}
+              data-provider-account-section={instanceKey()}
+              class={
+                inFleetGroup
+                  ? "pace-fleet-account flex min-w-0 flex-col"
+                  : "pace-prov-section flex min-w-0 flex-col"
+              }
+            >
+              <div class="mb-1 flex min-w-0 items-center justify-between gap-2">
+                <button
+                  type="button"
+                  data-provider-disclosure={inFleetGroup ? undefined : getProvider().id}
+                  data-provider-account-disclosure={instanceKey()}
+                  aria-expanded={isExpanded() ? "true" : "false"}
+                  aria-controls={drawerId()}
+                  onClick={() => toggleExpanded(expansionKey())}
+                  class="pace-prov-btn cursor-pointer"
+                >
+                  <Show
+                    when={!inFleetGroup}
+                    fallback={
+                      <>
+                        <span
+                          title={accountTitle()}
+                          class="pace-prov-name min-w-0 truncate text-[12px] font-medium"
+                        >
+                          {accountTitle()}
+                        </span>
+                        {renderAccountBadge()}
+                      </>
+                    }
+                  >
+                    <span style={{ color: "var(--muted)" }}>
+                      <ProviderGlyph id={getProvider().id} class="h-3.5 w-3.5" />
+                    </span>
+                    <h2
+                      title={active().plan_label}
+                      class="pace-prov-name min-w-0 truncate text-[12.5px] font-semibold tracking-tight"
+                    >
+                      {active().plan_label}
+                    </h2>
+                  </Show>
+                </button>
+                <button
+                  type="button"
+                  aria-expanded={isExpanded() ? "true" : "false"}
+                  aria-controls={drawerId()}
+                  onClick={() => toggleExpanded(expansionKey())}
+                  aria-label={
+                    hasTrace()
+                      ? isExpanded()
+                        ? `Hide ${accessibleScope()} trace`
+                        : `Show ${accessibleScope()} trace`
+                      : isExpanded()
+                        ? `Hide ${accessibleScope()} details`
+                        : `Show ${accessibleScope()} details`
+                  }
+                  class="pace-expand-cue shrink-0 cursor-pointer"
+                >
+                  {hasTrace()
+                    ? isExpanded()
+                      ? "Hide trace"
+                      : "Trace"
+                    : isExpanded()
+                      ? "Hide"
+                      : "Details"}
+                </button>
+              </div>
+
+              <div class="flex flex-col gap-1">
+                <For each={active().windows}>
+                  {(win) => {
+                    const isHighlighted = () => {
+                      const p = getProvider();
+                      const hi = highlightedWindow();
+                      return (
+                        hi !== null &&
+                        hi.provider_id === p.id &&
+                        (p.account_label ?? null) === hi.account_label &&
+                        focusedWinForProvider() === win
+                      );
+                    };
+                    return (
+                      <BulletBar
+                        providerName={accessibleScope()}
+                        window={win}
+                        highlighted={isHighlighted()}
+                      />
+                    );
+                  }}
+                </For>
+              </div>
+
+              <Show when={activeResetTokens(getProvider().reset_tokens, effectiveNow())}>
+                {(rt) => (
+                  <div
+                    data-provider-reset-tokens={inFleetGroup ? instanceKey() : getProvider().id}
+                    class="tabular-nums mt-0.5 flex min-w-0 items-baseline justify-between gap-2 text-[10.5px]"
+                    style={{ color: "var(--muted)" }}
+                  >
+                    <span title={rt().redeem_hint ?? undefined} class="min-w-0 flex-1 truncate">
+                      <span style={{ color: "var(--ink)" }} class="font-medium">
+                        ↻ {formatResetTokensHeadline(rt())}
+                      </span>
+                      {rt().scope_label ? ` · ${rt().scope_label}` : ""}
+                    </span>
+                    <span class="shrink-0 whitespace-nowrap">
+                      {formatResetTokensRightStatus(rt(), effectiveNow())}
+                    </span>
+                  </div>
+                )}
+              </Show>
+
+              <Show
+                when={
+                  isProviderStaleOrFailing(
+                    getProvider(),
+                    props.snapshot.captured_at_unix_secs,
+                    effectiveNow(),
+                  ) || isDisconnectIncomplete()
+                }
+              >
+                {(() => {
+                  const oldest = () =>
+                    providerOldestObservedAt(getProvider(), props.snapshot.captured_at_unix_secs);
+                  const ageText = () =>
+                    formatObservedAge(
+                      oldest(),
+                      props.snapshot.captured_at_unix_secs,
+                      effectiveNow(),
+                    );
+                  const reasonShort = () => {
+                    if (isDisconnectIncomplete()) {
+                      return "Disconnect incomplete";
+                    }
+                    const att = getProvider().last_attempt;
+                    if (att && att.kind !== "ok") {
+                      return formatRefreshAttemptShort(att);
+                    }
+                    return "Stale";
+                  };
+                  const fullTooltip = () =>
+                    (isDisconnectIncomplete() ? disconnectIncompleteReason() : null) ??
+                    getProvider().last_attempt?.detail ??
+                    reasonShort();
+                  return (
+                    <div
+                      data-provider-freshness-warn={inFleetGroup ? instanceKey() : getProvider().id}
+                      class="tabular-nums mt-0.5 flex min-w-0 items-center justify-between gap-2 text-[10.5px]"
+                      style={{ color: "var(--warn)" }}
+                    >
+                      <span title={fullTooltip()} class="min-w-0 flex-1 truncate font-medium">
+                        ▲ Observed {ageText()} · {reasonShort()}
+                      </span>
+                      <Show
+                        when={isDisconnectIncomplete()}
+                        fallback={
+                          <Show
+                            when={canReconnect()}
+                            fallback={
+                              <Show
+                                when={canSyncWeb()}
+                                fallback={
+                                  <Show when={canSignInWeb()}>
+                                    <button
+                                      type="button"
+                                      aria-label={`Sign in to ${getProvider().display_name}`}
+                                      disabled={props.setupBusy}
+                                      onClick={() => props.onConnectWebProvider?.(getProvider().id)}
+                                      class="pace-expand-cue shrink-0 cursor-pointer font-medium disabled:cursor-default disabled:opacity-60"
+                                      style={{ color: "var(--warn)" }}
+                                    >
+                                      Sign in
+                                    </button>
+                                  </Show>
+                                }
+                              >
+                                <button
+                                  type="button"
+                                  aria-label={`Sync ${getProvider().display_name}`}
+                                  disabled={props.setupBusy || connector()?.syncing}
+                                  onClick={() => props.onRefreshWebProvider?.(getProvider().id)}
+                                  class="pace-expand-cue shrink-0 cursor-pointer font-medium disabled:cursor-default disabled:opacity-60"
+                                  style={{ color: "var(--warn)" }}
+                                >
+                                  {connector()?.syncing ? "Syncing…" : "Sync"}
+                                </button>
+                              </Show>
+                            }
+                          >
+                            <button
+                              type="button"
+                              aria-label={`Reconnect ${getProvider().display_name}`}
+                              disabled={props.setupBusy}
+                              onClick={() => props.onConnectWebProvider?.(getProvider().id)}
+                              class="pace-expand-cue shrink-0 cursor-pointer font-medium disabled:cursor-default disabled:opacity-60"
+                              style={{ color: "var(--warn)" }}
+                            >
+                              Reconnect
+                            </button>
+                          </Show>
+                        }
+                      >
+                        <button
+                          type="button"
+                          aria-label={`Manage ${getProvider().display_name}`}
+                          onClick={() => props.onOpenSettings("providers")}
+                          class="pace-expand-cue shrink-0 cursor-pointer font-medium"
+                          style={{ color: "var(--warn)" }}
+                        >
+                          Manage
+                        </button>
+                      </Show>
+                    </div>
+                  );
+                })()}
+              </Show>
+
+              <div id={drawerId()} hidden={!isExpanded()}>
+                <Show when={isExpanded()}>
+                  <ProviderTraceDrawer
+                    displayName={accessibleScope()}
+                    accountLabel={getProvider().account_label ?? null}
+                    samples={active().sparkline}
+                    severity={sev()}
+                    attribution={attributionText()}
+                    providerSpend={spendByProvider().get(getProvider().id) ?? null}
+                    windowDays={props.spendSnapshot?.window_days ?? 30}
+                    detectedPath={getProvider().detected_path}
+                    sourceHealth={getProvider().source_health}
+                    lastAttempt={getProvider().last_attempt ?? null}
+                    resetTokens={activeResetTokens(getProvider().reset_tokens, effectiveNow())}
+                    observedWindow={focusedWinForProvider()}
+                    capturedAtUnix={props.snapshot.captured_at_unix_secs}
+                    nowUnix={effectiveNow()}
+                    observationId={drawerObservationId()}
+                    uiAppearance={props.uiAppearance}
+                    onOpenSpend={() => props.onOpenSettings("spend")}
+                  />
+                </Show>
+              </div>
+            </section>
+          );
+        }}
+      </Show>
+    );
+  };
+
   return (
     <div class="flex min-h-0 flex-1 flex-col">
-      <Show when={connectedProviders().length > 1}>
+      <Show when={connectedGroupIds().length > 1}>
         <div class="pace-filter-wrap">
           <nav aria-label="Filter providers" class="pace-filter-strip">
             <button
@@ -812,30 +1486,46 @@ export function PopoverView(props: PopoverViewProps) {
               <ProviderGlyph id="all" class="h-3.5 w-3.5 shrink-0" />
               <span class="max-w-full truncate">All</span>
             </button>
-            <For each={connectedProviders()}>
-              {(provider) => {
-                const sev = () =>
-                  providerSeverity(provider, props.snapshot.captured_at_unix_secs, effectiveNow());
+            <For each={connectedGroupIds()}>
+              {(groupId) => {
+                const group = createMemo(() => connectedGroupById().get(groupId));
+                const sev = () => {
+                  const g = group();
+                  return g
+                    ? groupWorstSeverity(
+                        g.accounts,
+                        props.snapshot.captured_at_unix_secs,
+                        effectiveNow(),
+                      )
+                    : "ok";
+                };
                 return (
-                  <button
-                    type="button"
-                    class="pace-f-pill cursor-pointer"
-                    aria-pressed={selectedFilter() === provider.id ? "true" : "false"}
-                    onClick={() => {
-                      setSelectedFilter(provider.id);
-                      setExpandedIds((prev) => {
-                        const next = new Set(prev);
-                        next.add(provider.id);
-                        return next;
-                      });
-                    }}
-                  >
-                    <ProviderGlyph id={provider.id} class="h-3.5 w-3.5 shrink-0" />
-                    <span class="max-w-full truncate">{provider.short_code}</span>
-                    <Show when={sev() !== "ok"}>
-                      <i aria-hidden="true" class="pace-f-dot" data-severity={sev()} />
-                    </Show>
-                  </button>
+                  <Show when={group()}>
+                    {(g) => (
+                      <button
+                        type="button"
+                        class="pace-f-pill cursor-pointer"
+                        aria-pressed={selectedFilter() === groupId ? "true" : "false"}
+                        onClick={() => {
+                          setSelectedFilter(groupId);
+                          const defaultKey = defaultAccountKeyForGroup(g());
+                          if (defaultKey) {
+                            setExpandedIds((prev) => {
+                              const next = new Set(prev);
+                              next.add(defaultKey);
+                              return next;
+                            });
+                          }
+                        }}
+                      >
+                        <ProviderGlyph id={groupId} class="h-3.5 w-3.5 shrink-0" />
+                        <span class="max-w-full truncate">{g().shortCode}</span>
+                        <Show when={sev() !== "ok"}>
+                          <i aria-hidden="true" class="pace-f-dot" data-severity={sev()} />
+                        </Show>
+                      </button>
+                    )}
+                  </Show>
                 );
               }}
             </For>
@@ -1069,492 +1759,55 @@ export function PopoverView(props: PopoverViewProps) {
             </div>
           }
         >
-          <For each={visibleProviders()}>
-            {(provider) => {
-              const isExpanded = () => expandedIds().has(provider.id);
-              const connector = () => connectorForProvider(provider.id);
-              const sev = () =>
-                providerSeverity(provider, props.snapshot.captured_at_unix_secs, effectiveNow());
-              const isDisconnectIncomplete = () => {
-                if (provider.last_attempt?.kind === "disconnect_incomplete") {
-                  return true;
-                }
-                const connState = connector()?.state;
-                return (
-                  connState?.kind === "needs_attention" &&
-                  connState.attention_kind === "disconnect_incomplete"
-                );
-              };
-              const disconnectIncompleteReason = () => {
-                const connState = connector()?.state;
-                if (
-                  connState?.kind === "needs_attention" &&
-                  connState.attention_kind === "disconnect_incomplete"
-                ) {
-                  return connState.reason;
-                }
-                return null;
-              };
-              const canReconnect = () => {
-                if (isDisconnectIncomplete() || !props.onConnectWebProvider) return false;
-                const conn = connector();
-                if (!conn) return false;
-                return (
-                  provider.last_attempt?.kind === "needs_attention" ||
-                  (provider.state.status === "degraded" && conn.state.kind === "connected")
-                );
-              };
-              const canSyncWeb = () =>
-                !isDisconnectIncomplete() &&
-                Boolean(props.onRefreshWebProvider) &&
-                provider.source_health === "web_session" &&
-                connector()?.state.kind === "connected";
-              const canSignInWeb = () =>
-                !isDisconnectIncomplete() &&
-                Boolean(props.onConnectWebProvider) &&
-                !canReconnect() &&
-                !canSyncWeb() &&
-                provider.last_attempt?.kind === "auth_expired" &&
-                connector()?.state.kind === "disconnected";
-
+          <For each={visibleGroupIds()}>
+            {(groupId) => {
+              const group = createMemo(() => connectedGroupById().get(groupId));
+              const accounts = createMemo(() => group()?.accounts ?? []);
+              const singleAccount = createMemo(() => accounts()[0]);
               return (
-                <Show
-                  when={provider.state.status === "active" ? provider.state : null}
-                  fallback={
-                    <section
-                      aria-label={
-                        provider.state.status === "degraded"
-                          ? `${provider.display_name} degraded`
-                          : `${provider.display_name} needs attention`
+                <Show when={group()}>
+                  {(g) => (
+                    <Show
+                      when={accounts().length >= 2}
+                      fallback={
+                        <Show when={singleAccount()}>
+                          {(single) => renderAccountSection(single, false, () => 0)}
+                        </Show>
                       }
-                      class="pace-prov-section flex min-w-0 flex-col gap-1 text-xs"
                     >
-                      <div class="flex min-w-0 items-center justify-between gap-2">
-                        <span
-                          class="inline-flex min-w-0 items-center gap-1.5 font-semibold"
-                          style={{ color: "var(--warn)" }}
-                        >
-                          <ProviderGlyph id={provider.id} class="h-3.5 w-3.5 shrink-0" />
-                          <span class="truncate">▲ {provider.display_name}</span>
-                        </span>
-                        <div class="flex shrink-0 items-center gap-2">
-                          <Show when={canReconnect()}>
-                            <button
-                              type="button"
-                              aria-label={`Reconnect ${provider.display_name}`}
-                              disabled={props.setupBusy}
-                              onClick={() => props.onConnectWebProvider?.(provider.id)}
-                              class="pace-expand-cue shrink-0 cursor-pointer font-medium disabled:cursor-default disabled:opacity-60"
-                              style={{ color: "var(--warn)" }}
-                            >
-                              Reconnect
-                            </button>
-                          </Show>
-                          <Show when={canSignInWeb()}>
-                            <button
-                              type="button"
-                              aria-label={`Sign in to ${provider.display_name}`}
-                              disabled={props.setupBusy}
-                              onClick={() => props.onConnectWebProvider?.(provider.id)}
-                              class="pace-expand-cue shrink-0 cursor-pointer font-medium disabled:cursor-default disabled:opacity-60"
-                              style={{ color: "var(--warn)" }}
-                            >
-                              Sign in
-                            </button>
-                          </Show>
-                          <button
-                            type="button"
-                            aria-label={
-                              isDisconnectIncomplete()
-                                ? `Manage ${provider.display_name}`
-                                : undefined
-                            }
-                            onClick={() => props.onOpenSettings("providers")}
-                            class="pace-expand-cue shrink-0 cursor-pointer"
-                            style={isDisconnectIncomplete() ? { color: "var(--warn)" } : undefined}
-                          >
-                            {isDisconnectIncomplete() ? "Manage" : "Fix"}
-                          </button>
-                        </div>
-                      </div>
-                      <p
-                        title={
-                          (isDisconnectIncomplete()
-                            ? (disconnectIncompleteReason() ??
-                              provider.last_attempt?.detail ??
-                              null)
-                            : null) ??
-                          (provider.state.status === "degraded"
-                            ? provider.state.reason
-                            : provider.state.status === "unconfigured"
-                              ? (provider.last_attempt?.detail ?? provider.state.hint)
-                              : "")
-                        }
-                        class="text-[11px] leading-snug break-words [overflow-wrap:anywhere]"
-                        style={{ color: "var(--muted)" }}
-                      >
-                        {(isDisconnectIncomplete()
-                          ? (disconnectIncompleteReason() ?? provider.last_attempt?.detail ?? null)
-                          : null) ??
-                          (provider.state.status === "degraded"
-                            ? provider.state.reason
-                            : provider.state.status === "unconfigured"
-                              ? (provider.last_attempt?.detail ?? provider.state.hint)
-                              : "")}
-                      </p>
-                    </section>
-                  }
-                >
-                  {(active) => {
-                    const hasTrace = createMemo(() => hasUsableTrace(active().sparkline));
-                    const attributionText = createMemo(() => {
-                      const attr = active().top_attribution;
-                      if (!attr) return null;
-                      const cache =
-                        attr.cache_hit_ratio !== null
-                          ? ` · ${Math.round(attr.cache_hit_ratio * 100)}% cache`
-                          : "";
-                      return `${attr.top_project} · ${attr.top_model}${cache}`;
-                    });
-
-                    const drawerId = () => `provider-drawer-${provider.id}`;
-                    const bottleneckMatchesProvider = () => {
-                      const b = snapshotHealth().bottleneck;
-                      return b && b.provider_id === provider.id ? b : null;
-                    };
-                    const focusedWinForProvider = () => {
-                      const capturedAt = props.snapshot.captured_at_unix_secs;
-                      const hi = highlightedWindow();
-                      if (
-                        hi &&
-                        hi.provider_id === provider.id &&
-                        (provider.account_label ?? null) === hi.account_label
-                      ) {
-                        const hit = pickAnchoredOrUrgentWindow(
-                          active().windows,
-                          hi.window_kind,
-                          hi.pool_label,
-                          capturedAt,
-                          {
-                            used_percent: hi.anchored_used_percent,
-                            used_ppm: hi.anchored_used_ppm,
-                            window_secs: hi.anchored_window_secs,
-                            observed_at_unix_secs: hi.anchored_observed_at,
-                            resets_at_unix_secs: hi.anchored_resets_at,
-                            resets_in_secs: hi.anchored_resets_in_secs,
-                          },
-                        );
-                        if (hit) {
-                          return hit;
-                        }
-                      }
-                      const b = bottleneckMatchesProvider();
-                      if (b && (b.account_label ?? null) === (provider.account_label ?? null)) {
-                        const hit = pickAnchoredOrUrgentWindow(
-                          active().windows,
-                          b.window_kind,
-                          b.pool_label,
-                          capturedAt,
-                          {
-                            used_percent: b.used_percent,
-                            used_ppm: b.used_ppm ?? null,
-                            window_secs: b.window_secs ?? null,
-                            observed_at_unix_secs: b.observed_at_unix_secs ?? null,
-                            resets_at_unix_secs: b.resets_at_unix_secs ?? null,
-                            resets_in_secs: b.resets_in_secs,
-                          },
-                        );
-                        if (hit) {
-                          return hit;
-                        }
-                      }
-                      return active().windows[0] ?? null;
-                    };
-                    const drawerObservationId = () => {
-                      const hi = highlightedWindow();
-                      const win = focusedWinForProvider();
-                      const capturedAt = props.snapshot.captured_at_unix_secs;
-                      const b = bottleneckMatchesProvider();
-                      if (
-                        b &&
-                        win &&
-                        (b.account_label ?? null) === (provider.account_label ?? null) &&
-                        b.observation_id &&
-                        windowMatches(win, b.window_kind, b.pool_label, b.window_secs ?? null) &&
-                        windowMatchesAnchor(win, capturedAt, {
-                          used_percent: b.used_percent,
-                          used_ppm: b.used_ppm ?? null,
-                          window_secs: b.window_secs ?? null,
-                          observed_at_unix_secs: b.observed_at_unix_secs ?? null,
-                          resets_at_unix_secs: b.resets_at_unix_secs ?? null,
-                          resets_in_secs: b.resets_in_secs,
-                        })
-                      ) {
-                        return b.observation_id;
-                      }
-                      if (
-                        hi &&
-                        win &&
-                        hi.provider_id === provider.id &&
-                        (provider.account_label ?? null) === hi.account_label &&
-                        hi.observation_id &&
-                        windowMatches(
-                          win,
-                          hi.window_kind,
-                          hi.pool_label,
-                          hi.anchored_window_secs,
-                        ) &&
-                        windowMatchesAnchor(win, capturedAt, {
-                          used_percent: hi.anchored_used_percent,
-                          used_ppm: hi.anchored_used_ppm,
-                          window_secs: hi.anchored_window_secs,
-                          observed_at_unix_secs: hi.anchored_observed_at,
-                          resets_at_unix_secs: hi.anchored_resets_at,
-                          resets_in_secs: hi.anchored_resets_in_secs,
-                        })
-                      ) {
-                        return hi.observation_id;
-                      }
-                      return null;
-                    };
-                    return (
                       <section
-                        aria-label={provider.display_name}
-                        data-provider-section={provider.id}
-                        class="pace-prov-section flex min-w-0 flex-col"
+                        aria-label={`${g().displayName} accounts`}
+                        data-provider-fleet={groupId}
+                        data-provider-section={groupId}
+                        class="pace-prov-section pace-fleet-group flex min-w-0 flex-col"
                       >
                         <div class="mb-1 flex min-w-0 items-center justify-between gap-2">
-                          <button
-                            type="button"
-                            data-provider-disclosure={provider.id}
-                            aria-expanded={isExpanded() ? "true" : "false"}
-                            aria-controls={drawerId()}
-                            onClick={() => toggleExpanded(provider.id)}
-                            class="pace-prov-btn cursor-pointer"
-                          >
+                          <div class="inline-flex min-w-0 items-center gap-1.5">
                             <span style={{ color: "var(--muted)" }}>
-                              <ProviderGlyph id={provider.id} class="h-3.5 w-3.5" />
+                              <ProviderGlyph id={groupId} class="h-3.5 w-3.5 shrink-0" />
                             </span>
                             <h2
-                              title={active().plan_label}
-                              class="pace-prov-name min-w-0 truncate text-[12.5px] font-semibold tracking-tight"
+                              title={g().displayName}
+                              class="min-w-0 truncate text-[12.5px] font-semibold tracking-tight"
                             >
-                              {active().plan_label}
+                              {g().displayName}
                             </h2>
-                          </button>
-                          <button
-                            type="button"
-                            aria-expanded={isExpanded() ? "true" : "false"}
-                            aria-controls={drawerId()}
-                            onClick={() => toggleExpanded(provider.id)}
-                            aria-label={
-                              hasTrace()
-                                ? isExpanded()
-                                  ? `Hide ${provider.display_name} trace`
-                                  : `Show ${provider.display_name} trace`
-                                : isExpanded()
-                                  ? `Hide ${provider.display_name} details`
-                                  : `Show ${provider.display_name} details`
-                            }
-                            class="pace-expand-cue shrink-0 cursor-pointer"
+                          </div>
+                          <span
+                            class="tabular-nums shrink-0 text-[10.5px]"
+                            style={{ color: "var(--muted)" }}
                           >
-                            {hasTrace()
-                              ? isExpanded()
-                                ? "Hide trace"
-                                : "Trace"
-                              : isExpanded()
-                                ? "Hide"
-                                : "Details"}
-                          </button>
+                            {accounts().length} accounts
+                          </span>
                         </div>
-
-                        <div class="flex flex-col gap-1">
-                          <For each={active().windows}>
-                            {(win) => {
-                              const isHighlighted = () => {
-                                const hi = highlightedWindow();
-                                return (
-                                  hi !== null &&
-                                  hi.provider_id === provider.id &&
-                                  (provider.account_label ?? null) === hi.account_label &&
-                                  focusedWinForProvider() === win
-                                );
-                              };
-                              return (
-                                <BulletBar
-                                  providerName={provider.display_name}
-                                  window={win}
-                                  highlighted={isHighlighted()}
-                                />
-                              );
-                            }}
+                        <div class="pace-fleet-accounts">
+                          <For each={accounts()} keyed={providerInstanceKey}>
+                            {(account, idx) => renderAccountSection(account, true, idx)}
                           </For>
                         </div>
-
-                        <Show when={activeResetTokens(provider.reset_tokens, effectiveNow())}>
-                          {(rt) => (
-                            <div
-                              data-provider-reset-tokens={provider.id}
-                              class="tabular-nums mt-0.5 flex min-w-0 items-baseline justify-between gap-2 text-[10.5px]"
-                              style={{ color: "var(--muted)" }}
-                            >
-                              <span
-                                title={rt().redeem_hint ?? undefined}
-                                class="min-w-0 flex-1 truncate"
-                              >
-                                <span style={{ color: "var(--ink)" }} class="font-medium">
-                                  ↻ {formatResetTokensHeadline(rt())}
-                                </span>
-                                {rt().scope_label ? ` · ${rt().scope_label}` : ""}
-                              </span>
-                              <span class="shrink-0 whitespace-nowrap">
-                                {formatResetTokensRightStatus(rt(), effectiveNow())}
-                              </span>
-                            </div>
-                          )}
-                        </Show>
-
-                        <Show
-                          when={
-                            isProviderStaleOrFailing(
-                              provider,
-                              props.snapshot.captured_at_unix_secs,
-                              effectiveNow(),
-                            ) || isDisconnectIncomplete()
-                          }
-                        >
-                          {(() => {
-                            const oldest = () =>
-                              providerOldestObservedAt(
-                                provider,
-                                props.snapshot.captured_at_unix_secs,
-                              );
-                            const ageText = () =>
-                              formatObservedAge(
-                                oldest(),
-                                props.snapshot.captured_at_unix_secs,
-                                effectiveNow(),
-                              );
-                            const reasonShort = () => {
-                              if (isDisconnectIncomplete()) {
-                                return "Disconnect incomplete";
-                              }
-                              const att = provider.last_attempt;
-                              if (att && att.kind !== "ok") {
-                                return formatRefreshAttemptShort(att);
-                              }
-                              return "Stale";
-                            };
-                            const fullTooltip = () =>
-                              (isDisconnectIncomplete() ? disconnectIncompleteReason() : null) ??
-                              provider.last_attempt?.detail ??
-                              reasonShort();
-                            return (
-                              <div
-                                data-provider-freshness-warn={provider.id}
-                                class="tabular-nums mt-0.5 flex min-w-0 items-center justify-between gap-2 text-[10.5px]"
-                                style={{ color: "var(--warn)" }}
-                              >
-                                <span
-                                  title={fullTooltip()}
-                                  class="min-w-0 flex-1 truncate font-medium"
-                                >
-                                  ▲ Observed {ageText()} · {reasonShort()}
-                                </span>
-                                <Show
-                                  when={isDisconnectIncomplete()}
-                                  fallback={
-                                    <Show
-                                      when={canReconnect()}
-                                      fallback={
-                                        <Show
-                                          when={canSyncWeb()}
-                                          fallback={
-                                            <Show when={canSignInWeb()}>
-                                              <button
-                                                type="button"
-                                                aria-label={`Sign in to ${provider.display_name}`}
-                                                disabled={props.setupBusy}
-                                                onClick={() =>
-                                                  props.onConnectWebProvider?.(provider.id)
-                                                }
-                                                class="pace-expand-cue shrink-0 cursor-pointer font-medium disabled:cursor-default disabled:opacity-60"
-                                                style={{ color: "var(--warn)" }}
-                                              >
-                                                Sign in
-                                              </button>
-                                            </Show>
-                                          }
-                                        >
-                                          <button
-                                            type="button"
-                                            aria-label={`Sync ${provider.display_name}`}
-                                            disabled={props.setupBusy || connector()?.syncing}
-                                            onClick={() =>
-                                              props.onRefreshWebProvider?.(provider.id)
-                                            }
-                                            class="pace-expand-cue shrink-0 cursor-pointer font-medium disabled:cursor-default disabled:opacity-60"
-                                            style={{ color: "var(--warn)" }}
-                                          >
-                                            {connector()?.syncing ? "Syncing…" : "Sync"}
-                                          </button>
-                                        </Show>
-                                      }
-                                    >
-                                      <button
-                                        type="button"
-                                        aria-label={`Reconnect ${provider.display_name}`}
-                                        disabled={props.setupBusy}
-                                        onClick={() => props.onConnectWebProvider?.(provider.id)}
-                                        class="pace-expand-cue shrink-0 cursor-pointer font-medium disabled:cursor-default disabled:opacity-60"
-                                        style={{ color: "var(--warn)" }}
-                                      >
-                                        Reconnect
-                                      </button>
-                                    </Show>
-                                  }
-                                >
-                                  <button
-                                    type="button"
-                                    aria-label={`Manage ${provider.display_name}`}
-                                    onClick={() => props.onOpenSettings("providers")}
-                                    class="pace-expand-cue shrink-0 cursor-pointer font-medium"
-                                    style={{ color: "var(--warn)" }}
-                                  >
-                                    Manage
-                                  </button>
-                                </Show>
-                              </div>
-                            );
-                          })()}
-                        </Show>
-
-                        <div id={drawerId()} hidden={!isExpanded()}>
-                          <Show when={isExpanded()}>
-                            <ProviderTraceDrawer
-                              displayName={provider.display_name}
-                              accountLabel={provider.account_label ?? null}
-                              samples={active().sparkline}
-                              severity={sev()}
-                              attribution={attributionText()}
-                              providerSpend={spendByProvider().get(provider.id) ?? null}
-                              windowDays={props.spendSnapshot?.window_days ?? 30}
-                              detectedPath={provider.detected_path}
-                              sourceHealth={provider.source_health}
-                              lastAttempt={provider.last_attempt ?? null}
-                              resetTokens={activeResetTokens(provider.reset_tokens, effectiveNow())}
-                              observedWindow={focusedWinForProvider()}
-                              capturedAtUnix={props.snapshot.captured_at_unix_secs}
-                              nowUnix={effectiveNow()}
-                              observationId={drawerObservationId()}
-                              uiAppearance={props.uiAppearance}
-                              onOpenSpend={() => props.onOpenSettings("spend")}
-                            />
-                          </Show>
-                        </div>
                       </section>
-                    );
-                  }}
+                    </Show>
+                  )}
                 </Show>
               );
             }}
