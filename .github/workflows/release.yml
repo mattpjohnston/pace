@@ -99,6 +99,7 @@ jobs:
         with:
           name: cli-${{ matrix.target }}
           path: dist-assets/*
+          retention-days: 1
 
   desktop-release:
     name: Desktop Bundle (${{ matrix.target }})
@@ -305,6 +306,7 @@ jobs:
         with:
           name: desktop-${{ matrix.target }}
           path: dist-assets/*
+          retention-days: 1
 
   publish:
     name: Publish GitHub Release
