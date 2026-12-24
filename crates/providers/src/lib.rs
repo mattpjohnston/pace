@@ -18,10 +18,10 @@ pub use fs_adapter::{
     resolve_program_path,
 };
 pub use registry::{
-    load_cached_snapshot, load_local_retained_observation, load_retained_observation,
-    preserve_recent_live_on_timeout, probe_all, probe_fixture_dir, probe_fixture_with_cmd,
-    probe_local_instant, probe_local_presence, probe_local_system, probe_local_system_cached,
-    probe_local_system_fresh, record_local_observation, record_local_warning,
-    record_observation_in_cache, record_warning_in_cache,
+    RECENT_LIVE_GRACE_SECS, load_cached_snapshot, load_local_retained_observation,
+    load_retained_observation, preserve_recent_live_on_timeout, probe_all, probe_fixture_dir,
+    probe_fixture_with_cmd, probe_local_instant, probe_local_presence, probe_local_system,
+    probe_local_system_cached, probe_local_system_fresh, record_local_observation,
+    record_local_warning, record_observation_in_cache, record_warning_in_cache,
 };
 pub use spend::{local_tz_offset_secs, probe_fixture_spend, probe_local_spend_cached, probe_spend};

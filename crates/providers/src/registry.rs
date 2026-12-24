@@ -13,7 +13,8 @@ use std::thread;
 use tempfile::NamedTempFile;
 
 const SNAPSHOT_INSTANT_MAX_AGE_SECS: u64 = 86_400;
-const RECENT_LIVE_GRACE_SECS: u64 = 600;
+/// Grace window in seconds for retaining recent active telemetry across transient CLI timeouts.
+pub const RECENT_LIVE_GRACE_SECS: u64 = 600;
 const MAX_RETAINED_OBSERVATIONS: usize = 32;
 const MAX_OBSERVATIONS_FILE_BYTES: usize = 256 * 1024;
 const OBSERVATIONS_SCHEMA_VERSION: u32 = 1;

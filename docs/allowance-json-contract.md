@@ -1,0 +1,305 @@
+# Allowance JSON contract
+
+`pace status --format json` prints a `DashboardSnapshot` JSON object with `schema_version` equal to `2`. This reference documents the command modes, schema fields, freshness rules, three caller states, and scope boundary.
+
+Source of truth files are `crates/core/src/domain.rs`, `crates/core/src/pacing.rs`, and `crates/providers/src/registry.rs`.
+
+## Command modes
+
+`pace` provides two JSON status paths that share the same `DashboardSnapshot` schema.
+
+- `pace status --format json` uses the 30 second cached fast path (`probe_local_system_cached(30)`). When `~/.cache/pace/last-snapshot.json` was captured within 30 seconds and its cache validation checks match, `pace` passes it through `advance_cached_snapshot` without spawning provider CLIs. When `now_secs > eval_base` (where `eval_base` is `evaluated_at_unix_secs ?? captured_at_unix_secs`), `advance_cached_snapshot` advances cached window countdowns and pace verdicts to `now_secs` and sets `evaluated_at_unix_secs`. If called within the same UNIX second as capture (`now_secs <= eval_base`), `advance_cached_snapshot` returns the cached snapshot unchanged with `evaluated_at_unix_secs` omitted. When the cache is older than 30 seconds, fails validation, or is absent, `pace` probes live, applies `preserve_recent_live_on_timeout` against any valid `last-snapshot.json` up to `600` seconds old, and writes `last-snapshot.json` atomically.
+- `pace status --format json --fresh` forces a live probe (`probe_local_system_fresh()`). It bypasses the 30 second cached fast-path return and per-provider fresh caches, while still reading any valid `last-snapshot.json` up to `600` seconds old as `previous`. It probes all six providers in parallel, applies `preserve_recent_live_on_timeout`, writes `last-snapshot.json` atomically, and prints the snapshot.
+
+## Scope boundary
+
+`pace` reports allowances only. Model choice, routing, work dispatch, and allowance reservations live outside `pace`.
+
+## Top-level `DashboardSnapshot` fields
+
+Fields marked "omitted when absent" use `#[serde(default, skip_serializing_if = "Option::is_none")]` and do not appear as JSON keys when `None`. Fields marked "nullable" always appear in JSON with a value or `null`.
+
+| Field | Type | Presence | Description |
+| --- | --- | --- | --- |
+| `schema_version` | integer (`u32`) | required | Contract version. Current value is `2` (`SNAPSHOT_SCHEMA_VERSION`). |
+| `captured_at_unix_secs` | integer (`u64`) | required | UNIX timestamp in seconds when the snapshot was captured. |
+| `evaluated_at_unix_secs` | integer (`u64`) | omitted when absent | UNIX timestamp in seconds when cached window countdowns and pace verdicts were evaluated. Defaults to `captured_at_unix_secs` when omitted. |
+| `active_count` | integer (`u8`) | required | Count of providers whose `state.status` is `"active"`. |
+| `degraded_count` | integer (`u8`) | required | Count of providers whose `state.status` is `"degraded"`. |
+| `total_providers` | integer (`u8`) | required | Total Tier-1 providers evaluated (`6`). |
+| `bottleneck` | `BottleneckSummary` or `null` | nullable | Single highest-pressure active window across all providers, or `null` when no provider is active. |
+| `providers` | array of `ProviderSnapshot` | required | Ordered provider snapshots in canonical provider order. |
+
+### `BottleneckSummary` fields
+
+When `bottleneck` is non-null, it carries these fields.
+
+| Field | Type | Presence | Description |
+| --- | --- | --- | --- |
+| `provider_id` | `ProviderId` string | required | Limiting provider identifier. |
+| `provider_short` | string | required | Compact provider label (for example `"Claude"`). |
+| `pool_label` | string or `null` | nullable | Sub-pool label when applicable (for example `"Gemini"`, `"Claude & GPT"`). |
+| `window_kind` | `WindowKind` string | required | Limiting window cadence. |
+| `used_percent` | integer (`u8`) | required | Rounded consumed percentage in `0..=100` (values below `1.0` cap at `99`). |
+| `resets_in_secs` | integer (`u64`) or `null` | nullable | Remaining seconds until window reset when known. |
+| `pace` | `PaceStatus` object | required | Pacing verdict for the limiting window. |
+| `plan_label` | string | omitted when absent | Active subscription or plan label. |
+| `account_label` | string | omitted when absent | Non-secret account or workspace scope label when known. |
+| `source_health` | `SourceHealth` string | omitted when absent | Telemetry source health of the limiting provider. |
+| `observed_at_unix_secs` | integer (`u64`) | omitted when absent | Observation timestamp of the limiting window when known. |
+| `observation_id` | string | omitted when absent | Deterministic opaque local reference (`obs-<12 hex>`) free of secrets, paths, and emails. |
+| `resets_at_unix_secs` | integer (`u64`) | omitted when absent | Immutable UNIX timestamp when the limiting window resets when known. |
+| `used_ppm` | integer (`u32`) | omitted when absent | Exact consumed quota in parts per million (`0..=1_000_000`). |
+| `window_secs` | integer (`u64`) | omitted when absent | Total duration of the limiting window in seconds. |
+
+## `providers[]` (`ProviderSnapshot`) fields
+
+Each element of `providers` describes one Tier-1 provider.
+
+| Field | Type | Presence | Description |
+| --- | --- | --- | --- |
+| `id` | `ProviderId` string | required | Closed provider identifier. |
+| `display_name` | string | required | Human-readable provider name. |
+| `short_code` | string | required | Compact name used in status bars (`"Claude"`, `"Gemini"`, `"Codex"`, `"OpenCode"`, `"Grok"`, `"Copilot"`). |
+| `account_label` | string | omitted when absent | Non-secret account or workspace scope label when known. |
+| `source_health` | `SourceHealth` string | required | Underlying data source reliability. |
+| `detected_path` | string or `null` | nullable | Local configuration directory detected on disk. Never points to secret files. |
+| `state` | `ProviderState` object | required | Operational state tagged by `status`. |
+| `last_attempt` | `RefreshAttempt` object | omitted when absent | Outcome metadata for the most recent refresh attempt when recorded. |
+| `reset_tokens` | `ResetTokensSummary` object | omitted when absent | Non-secret summary of redeemable quota-reset tokens when `available_count >= 1`. |
+
+### `ProviderId` values
+
+`ProviderId` uses serde `snake_case` serialization. Three identifiers contain extra underscores compared with CLI slugs.
+
+| JSON `id` | CLI slug | `display_name` | `short_code` |
+| --- | --- | --- | --- |
+| `"claude_pro"` | `claude-pro` | `"Claude Pro"` | `"Claude"` |
+| `"google_ultra"` | `google-ultra` | `"Google Ultra"` | `"Gemini"` |
+| `"chat_gpt_plus"` | `chatgpt-plus` | `"ChatGPT Plus"` | `"Codex"` |
+| `"open_code_go"` | `opencode-go` | `"OpenCode Go"` | `"OpenCode"` |
+| `"grok_ultra"` | `grok-ultra` | `"Grok Ultra"` | `"Grok"` |
+| `"git_hub_copilot"` | `github-copilot` | `"GitHub Copilot"` | `"Copilot"` |
+
+### `SourceHealth` values
+
+- `"live_local"` means parsed directly from a live provider CLI, status-line hook, or session telemetry.
+- `"web_session"` means captured from `pace`'s isolated in-app web session telemetry sink.
+- `"browser_extension"` means captured from the optional companion browser extension sink.
+- `"snapshot_cache"` means loaded from a non-secret local cache file or retained across a transient timeout.
+- `"detected_no_api"` means a local install or configuration directory exists, but no live quota snapshot is available yet.
+- `"missing"` means no provider directory or CLI was detected locally.
+- `"parse_error"` means local files or a CLI probe failed, timed out without a retained reading, or returned malformed output.
+
+### `ProviderState` variants
+
+`state` is a tagged object keyed on `status`.
+
+- `status == "active"` includes `plan_label` (non-empty string), `windows` (array of `QuotaWindow`), `sparkline` (array of integers in `0..=100`), and `top_attribution` (`AttributionSummary` with `top_project`, `top_model`, and nullable `cache_hit_ratio`, or `null`).
+- `status == "unconfigured"` includes `hint` (short non-empty setup hint). No `windows` field exists.
+- `status == "degraded"` includes `reason` (sanitized non-empty explanation free of secrets). No `windows` field exists.
+
+### `RefreshAttempt` fields (`last_attempt`)
+
+When present, `last_attempt` separates the latest refresh attempt outcome from any retained `state`.
+
+| Field | Type | Presence | Description |
+| --- | --- | --- | --- |
+| `kind` | `RefreshAttemptKind` string | required | One of `"ok"`, `"auth_expired"`, `"needs_attention"`, `"keychain_denied"`, `"rate_limited"`, `"transient_error"`, `"stale"`, `"disconnect_incomplete"`. |
+| `attempted_at_unix_secs` | integer (`u64`) | required | UNIX timestamp in seconds when the attempt occurred. |
+| `detail` | string | omitted when absent | Sanitized secret-free explanation. |
+| `retry_after_unix_secs` | integer (`u64`) | omitted when absent | UNIX timestamp in seconds when retry backoff lifts. |
+
+### `ResetTokensSummary` fields (`reset_tokens`)
+
+When present, `reset_tokens` reports redeemable usage-limit reset tokens on the provider account.
+
+| Field | Type | Presence | Description |
+| --- | --- | --- | --- |
+| `available_count` | integer (`u16`) | required | Active, non-expired token count (`>= 1`). |
+| `usable_now` | boolean | required | Whether at least one token can be redeemed immediately. |
+| `requires_limit` | boolean | required | Whether redemption requires reaching a quota limit first. |
+| `earliest_expires_at_unix_secs` | integer (`u64`) | omitted when absent | Earliest expiration UNIX timestamp among active tokens. |
+| `scope_label` | string | omitted when absent | Concise scope or grant label (for example `"5h & 7d"`). |
+| `redeem_hint` | string | omitted when absent | Secret-free instruction describing where to redeem the token. |
+
+## `QuotaWindow` fields
+
+Each item in `state.windows` represents one quota meter.
+
+| Field | Type | Presence | Description |
+| --- | --- | --- | --- |
+| `kind` | `WindowKind` string | required | One of `"rolling_5h"`, `"weekly_7d"`, `"monthly"`, `"daily_api"`. |
+| `pool_label` | string or `null` | nullable | Optional sub-pool label (for example `"Gemini"`, `"Claude & GPT"`, `"Premium"`). |
+| `used` | number (`f64`) | required | Fraction of quota consumed in `0.0..=1.0`, quantized internally to integer parts per million (`0..=1_000_000`). |
+| `elapsed` | number (`f64`) or `null` | nullable | Fraction of window time elapsed in `0.0..=1.0` when reset timing is known, or `null` when unknown. |
+| `window_secs` | integer (`u64`) | required | Strictly positive window duration in seconds (`18000` for `rolling_5h`, `604800` for `weekly_7d`, `86400` for `daily_api`, `2592000` for `monthly`, or a provider-supplied duration). |
+| `resets_in_secs` | integer (`u64`) or `null` | nullable | Remaining seconds until reset when known. |
+| `resets_at_unix_secs` | integer (`u64`) | omitted when absent | Immutable UNIX timestamp in seconds when this window resets when known. |
+| `observed_at_unix_secs` | integer (`u64`) or `null` | nullable | UNIX timestamp in seconds when this window sample was observed. |
+| `pace` | `PaceStatus` object | required | Actionable pacing verdict tagged by `kind`. |
+| `cost_usd` | number (`f64`) or `null` | nullable | Optional estimated spend in USD for this window, quantized to `$0.0001`. |
+| `budget_usd` | number (`f64`) or `null` | nullable | Optional USD budget cap for pooled plans, quantized to `$0.0001`. |
+
+### `PaceStatus` variants
+
+`pace` is a tagged object keyed on `kind`.
+
+- `kind == "on_pace"` includes `headroom` (number in `0.0..=1.0` equal to `elapsed - used`).
+- `kind == "burning_hot"` includes `overrun_ratio` (number in `(1.0, 99.99]`) and `projected_exhaustion_secs` (integer seconds until 100% exhaustion at the current rate).
+- `kind == "exhausted"` has no extra fields. `pace` returns `"exhausted"` when `used` reaches `1.0`, even when `elapsed` is `null`.
+- `kind == "unknown"` has no extra fields. `pace` returns `"unknown"` when reset timing is unavailable and `used < 1.0`.
+
+## Observation age formula and freshness thresholds
+
+Compute the reference time and observation age for any `QuotaWindow` with these formulas from `crates/core/src/pacing.rs`.
+
+```text
+ref_now = evaluated_at_unix_secs ?? captured_at_unix_secs
+age_secs = max(0, ref_now - (window.observed_at_unix_secs ?? captured_at_unix_secs))
+```
+
+For an active provider with multiple windows, `provider_freshness_tag` computes provider age from the oldest (`min`) non-null `observed_at_unix_secs` across `state.windows`, falling back to `captured_at_unix_secs`.
+
+Two 600 second constants govern freshness and timeout retention in the codebase.
+
+- `STALE_OBSERVATION_SECS = 600` (`crates/core/src/pacing.rs` and `apps/gui/src/lib/format.ts`). `provider_freshness_tag` evaluates in three steps. First, any failing `last_attempt` (`kind != "ok"`) takes precedence over `"stale"` and returns that failure slug. Second, any active provider with `source_health == "snapshot_cache"` is classified as `"stale"` regardless of age. Third, any other active provider whose oldest window has `age_secs >= 600` is classified as `"stale"`.
+- `RECENT_LIVE_GRACE_SECS = 600` (`crates/providers/src/registry.rs`). `preserve_recent_live_on_timeout` runs on both `--fresh` (which still reads `last-snapshot.json` up to `600` seconds old for `previous`) and live probes triggered when the 30 second cached fast path misses cache. When a provider times out during a live probe and a prior active reading from `"live_local"` or `"snapshot_cache"` is at most `600` seconds old, `advance_window_clock` retains windows whose reset time is still in the future as well as windows with unknown reset timing (`resets_at_unix_secs` omitted, `resets_in_secs == null`, and `elapsed == null`), while dropping windows whose known reset timestamp has passed. Each retained provider keeps its original `observed_at_unix_secs`, advances `resets_in_secs`, `elapsed`, and `pace` to the probe timestamp for windows with known reset timing, demotes `source_health` to `"snapshot_cache"`, and records `last_attempt.kind == "transient_error"`. Past `600` seconds, or once every retained window drops because its known reset timestamp passed, the provider degrades with zero windows.
+
+## Three caller states
+
+Callers reading `providers[]` must partition every entry into three mutually exclusive states aligned with `provider_freshness_tag` before acting on quota numbers.
+
+| State | JSON conditions | Caller interpretation |
+| --- | --- | --- |
+| 1. Current reading | `state.status == "active"`, `source_health` is `"live_local"`, `"web_session"`, or `"browser_extension"` (never `"snapshot_cache"`), `age_secs < 600` using the oldest (`min`) non-null `observed_at_unix_secs` across `state.windows` (falling back to `captured_at_unix_secs`), and `last_attempt` is omitted or has `kind == "ok"`. Matches `provider_freshness_tag == None`. | Use `state.windows` directly as current allowance data. |
+| 2. Retained, older, or degraded-attempt active reading | `state.status == "active"`, and at least one of these holds. First, `source_health == "snapshot_cache"` regardless of age (including timeout retention with `last_attempt.kind == "transient_error"` within the `600` second grace window, where original `observed_at_unix_secs` is kept and `resets_in_secs`, `elapsed`, and `pace` advance to the probe time). Second, `age_secs >= 600` on the oldest window even when `last_attempt` is omitted or has `kind == "ok"`. Third, `last_attempt` is present with any failing `kind` (`"transient_error"`, `"rate_limited"`, `"auth_expired"`, `"keychain_denied"`, `"needs_attention"`, `"stale"`, or `"disconnect_incomplete"`), which takes precedence over `"stale"` in `provider_freshness_tag`. | Never treat `used` as a fresh live reading. Treat it as an older or lower-confidence reading anchored at `observed_at_unix_secs`, inspect `source_health` and `age_secs`, and surface `last_attempt.kind` and `last_attempt.detail` in diagnostics when present. |
+| 3. No reading | `state.status == "degraded"` or `state.status == "unconfigured"`. No `windows` field is present. | Allowance is unknown. Callers must never treat missing windows as `0%` used. |
+
+## Example payload excerpt
+
+This truncated `DashboardSnapshot` shows all three states side by side.
+
+```json
+{
+	"schema_version": 2,
+	"captured_at_unix_secs": 1765000180,
+	"active_count": 2,
+	"degraded_count": 1,
+	"total_providers": 6,
+	"bottleneck": {
+		"provider_id": "claude_pro",
+		"provider_short": "Claude",
+		"pool_label": null,
+		"window_kind": "rolling_5h",
+		"used_percent": 42,
+		"resets_in_secs": 10620,
+		"pace": {
+			"kind": "burning_hot",
+			"overrun_ratio": 1.0244,
+			"projected_exhaustion_secs": 10191
+		},
+		"plan_label": "Claude Pro",
+		"source_health": "live_local",
+		"observed_at_unix_secs": 1765000180,
+		"observation_id": "obs-0123456789ab",
+		"resets_at_unix_secs": 1765010800,
+		"used_ppm": 420000,
+		"window_secs": 18000
+	},
+	"providers": [
+		{
+			"id": "claude_pro",
+			"display_name": "Claude Pro",
+			"short_code": "Claude",
+			"source_health": "live_local",
+			"detected_path": "/home/user/.claude",
+			"state": {
+				"status": "active",
+				"plan_label": "Claude Pro",
+				"windows": [
+					{
+						"kind": "rolling_5h",
+						"pool_label": null,
+						"used": 0.42,
+						"elapsed": 0.41,
+						"window_secs": 18000,
+						"resets_in_secs": 10620,
+						"pace": {
+							"kind": "burning_hot",
+							"overrun_ratio": 1.0244,
+							"projected_exhaustion_secs": 10191
+						},
+						"observed_at_unix_secs": 1765000180,
+						"cost_usd": null,
+						"budget_usd": null,
+						"resets_at_unix_secs": 1765010800
+					}
+				],
+				"sparkline": [],
+				"top_attribution": null
+			}
+		},
+		{
+			"id": "google_ultra",
+			"display_name": "Google Ultra",
+			"short_code": "Gemini",
+			"source_health": "snapshot_cache",
+			"detected_path": "/home/user/.gemini",
+			"state": {
+				"status": "active",
+				"plan_label": "Google AI Ultra",
+				"windows": [
+					{
+						"kind": "rolling_5h",
+						"pool_label": "Gemini",
+						"used": 0.26,
+						"elapsed": 0.61,
+						"window_secs": 18000,
+						"resets_in_secs": 7020,
+						"pace": {
+							"kind": "on_pace",
+							"headroom": 0.35
+						},
+						"observed_at_unix_secs": 1765000000,
+						"cost_usd": null,
+						"budget_usd": null,
+						"resets_at_unix_secs": 1765007200
+					}
+				],
+				"sparkline": [],
+				"top_attribution": null
+			},
+			"last_attempt": {
+				"kind": "transient_error",
+				"attempted_at_unix_secs": 1765000180,
+				"detail": "command `agy` timed out after 10000ms"
+			}
+		},
+		{
+			"id": "grok_ultra",
+			"display_name": "Grok Ultra",
+			"short_code": "Grok",
+			"source_health": "parse_error",
+			"detected_path": "/home/user/.grok",
+			"state": {
+				"status": "degraded",
+				"reason": "command `grok` timed out after 15000ms"
+			},
+			"last_attempt": {
+				"kind": "transient_error",
+				"attempted_at_unix_secs": 1765000180,
+				"detail": "command `grok` timed out after 15000ms"
+			}
+		}
+	]
+}
+```
+
+## Verified live v1.6.0 Antigravity timeout result
+
+Measured on `2026-12-24` at `v1.6.0` commit `8a4a1a0` during an upstream `agy` CLI stall.
+
+- `pace status --format json --fresh` timed out `agy` at `10000ms` and emitted `google_ultra` with `state.status` equal to `"degraded"`, `source_health` equal to `"parse_error"`, `last_attempt.kind` equal to `"transient_error"`, and zero fabricated windows.
+- In the same run, `claude_pro` and `git_hub_copilot` completed and returned `"live_local"`, proving one timed-out CLI does not block or poison sibling providers.
+- Direct `agy usage --json` timed out past `25s` during the stall compared with under `8s` when healthy.

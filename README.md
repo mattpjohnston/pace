@@ -80,6 +80,8 @@ pace gui
 
 Pass `--verbose` or set `PACE_LOG` when you want warning or debug logs. Default CLI runs keep stderr quiet unless an error occurs.
 
+For scripts and external callers consuming structured output, see the [allowance JSON contract](docs/allowance-json-contract.md) for the versioned `pace status --format json` schema.
+
 ## Bar, prompt, and systemd integrations
 
 Print copy-paste snippets with `pace setup`.
