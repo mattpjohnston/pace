@@ -10,6 +10,7 @@ pub mod registry;
 pub mod setup;
 pub mod spend;
 pub mod update;
+pub mod watchdog;
 pub mod web_parsers;
 pub mod web_telemetry;
 
