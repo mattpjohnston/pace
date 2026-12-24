@@ -5970,4 +5970,46 @@ describe("App progressive disclosure & native settings", () => {
       expect(previewSpan?.getAttribute("title")).toBeNull();
     });
   });
+
+  test("notify_on_reset switch defaults checked and toggles notify_on_reset preference", async () => {
+    let pref = makeAppearance({
+      host_platform: "macos",
+      effective_theme: "macos",
+      tray_title_supported: true,
+      notify_on_reset: true,
+    });
+    vi.spyOn(bridge, "fetchUiAppearance").mockImplementation(async () => ({ ...pref }));
+    const updatePrefSpy = vi
+      .spyOn(bridge, "updateUiPreferences")
+      .mockImplementation(async (patch) => {
+        pref = { ...pref, ...patch, revision: pref.revision + 1 };
+        return { ...pref };
+      });
+    vi.spyOn(bridge, "subscribeUiAppearance").mockResolvedValue(() => {});
+
+    expect(bridge.defaultPreviewUiAppearance().notify_on_reset).toBe(true);
+    expect(bridge.normalizeUiAppearance({}).notify_on_reset).toBe(true);
+    expect(bridge.normalizeUiAppearance({ notify_on_reset: false }).notify_on_reset).toBe(false);
+
+    window.history.replaceState({}, "", "/?window=settings&tab=menubar");
+    render(() => <App />);
+    const toggle = await screen.findByRole("switch", {
+      name: "Notify when limits reset",
+    });
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
+
+    fireEvent.click(toggle);
+    flush();
+    await waitFor(() => {
+      expect(updatePrefSpy).toHaveBeenCalledWith({ notify_on_reset: false });
+      expect(toggle.getAttribute("aria-checked")).toBe("false");
+    });
+
+    fireEvent.click(toggle);
+    flush();
+    await waitFor(() => {
+      expect(updatePrefSpy).toHaveBeenCalledWith({ notify_on_reset: true });
+      expect(toggle.getAttribute("aria-checked")).toBe("true");
+    });
+  });
 });

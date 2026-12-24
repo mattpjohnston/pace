@@ -1411,6 +1411,7 @@ export interface UiAppearance {
   app_icon: AppIconVariant;
   show_popover_spend: boolean;
   show_tray_tokens: boolean;
+  notify_on_reset: boolean;
   revision: number;
 }
 
@@ -1430,6 +1431,7 @@ export interface UiPreferencesPatch {
   app_icon?: AppIconVariant;
   show_popover_spend?: boolean;
   show_tray_tokens?: boolean;
+  notify_on_reset?: boolean;
 }
 
 export function sanitizeSettingsTab(raw: string | null | undefined): SettingsTab {
@@ -1849,6 +1851,7 @@ export function defaultPreviewUiAppearance(): UiAppearance {
     app_icon: "bright",
     show_popover_spend: false,
     show_tray_tokens: false,
+    notify_on_reset: true,
     revision: 0,
   };
 }
@@ -1872,6 +1875,8 @@ export function normalizeUiAppearance(raw: Partial<UiAppearance>): UiAppearance 
         : base.show_popover_spend,
     show_tray_tokens:
       typeof raw.show_tray_tokens === "boolean" ? raw.show_tray_tokens : base.show_tray_tokens,
+    notify_on_reset:
+      typeof raw.notify_on_reset === "boolean" ? raw.notify_on_reset : base.notify_on_reset,
   };
 }
 
