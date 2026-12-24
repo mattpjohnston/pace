@@ -1728,7 +1728,7 @@ function sanitizeTrayColorMode(raw: unknown, fallback: TrayColorMode): TrayColor
 export function defaultPreviewUiAppearance(): UiAppearance {
   const host = detectBrowserPlatform();
   return {
-    app_version: "1.5.0",
+    app_version: "1.6.0",
     host_platform: host,
     effective_theme: host,
     vibrancy: false,
