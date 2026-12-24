@@ -5813,4 +5813,161 @@ describe("App progressive disclosure & native settings", () => {
       );
     });
   });
+
+  test("custom menu bar rules composer adds, edits, removes rules and matches Rust preview parity", async () => {
+    const customRules: bridge.MenuBarLayoutRule[] = [
+      { token: "pace", when: { kind: "when_pace_at_least", min_severity: "burning_hot" } },
+      { token: "resetCountdown", when: { kind: "when_reset_within_secs", max_secs: 14_400 } },
+      { token: "resetAbsolute", when: { kind: "always" } },
+      { token: "tokensSparkline", when: { kind: "always" } },
+    ];
+    // PREVIEW_SNAPSHOT captured_at = 1_765_000_000 (2025-12-06 05:46:40 UTC), resets_in_secs = 10_800 (3h 00m) -> 08:46 UTC;
+    // at UTC-5 (-18_000s) -> 03:46. Without spend, Claude sparkline [8,12,16,22,29,35,42,48,54,61,67,72] tail 8 = [29,35,42,48,54,61,67,72].
+    const previewNoSpend = computeTrayPreview(
+      bridge.PREVIEW_SNAPSHOT,
+      "custom",
+      "auto",
+      bridge.PREVIEW_SNAPSHOT.captured_at_unix_secs,
+      false,
+      null,
+      customRules,
+      -18_000,
+    );
+    expect(previewNoSpend.text).toBe("72% ▲ · 3h 00m · 03:46 · ▄▄▅▆▆▇██");
+
+    // When no rule matches and no anomalies exist, custom text is empty.
+    const quietPreview = computeTrayPreview(
+      bridge.PREVIEW_SNAPSHOT,
+      "custom",
+      "auto",
+      bridge.PREVIEW_SNAPSHOT.captured_at_unix_secs,
+      false,
+      null,
+      [{ token: "pace", when: { kind: "when_used_at_least", min_used_percent: 90 } }],
+      0,
+    );
+    expect(quietPreview.text).toBe("");
+
+    // Sanitizer clamps min_used_percent to 0..=100 and caps rule count at MAX_MENU_BAR_RULES.
+    const sanitized = bridge.sanitizeMenuBarRules(
+      Array.from({ length: 10 }, () => ({
+        token: "pace",
+        when: { kind: "when_used_at_least", min_used_percent: 180 },
+      })),
+    );
+    expect(sanitized).toHaveLength(bridge.MAX_MENU_BAR_RULES);
+    expect(sanitized[0]?.when).toEqual({ kind: "when_used_at_least", min_used_percent: 100 });
+
+    // Interactive composer test in Settings -> Menu Bar.
+    let pref = makeAppearance({
+      host_platform: "macos",
+      effective_theme: "macos",
+      tray_title_supported: true,
+      menu_bar_display: "icon_only",
+      menu_bar_rules: bridge.defaultMenuBarRules(),
+    });
+    vi.spyOn(bridge, "fetchUiAppearance").mockImplementation(async () => ({ ...pref }));
+    const updatePrefSpy = vi
+      .spyOn(bridge, "updateUiPreferences")
+      .mockImplementation(async (patch) => {
+        pref = {
+          ...pref,
+          ...patch,
+          menu_bar_rules:
+            patch.menu_bar_rules !== undefined
+              ? bridge.sanitizeMenuBarRules(patch.menu_bar_rules)
+              : pref.menu_bar_rules,
+          revision: pref.revision + 1,
+        };
+        return { ...pref };
+      });
+    vi.spyOn(bridge, "subscribeUiAppearance").mockResolvedValue(() => {});
+
+    window.history.replaceState({}, "", "/?window=settings&tab=menubar");
+    render(() => <App />);
+
+    const displayGroup = await screen.findByRole("radiogroup", { name: "Menu bar display" });
+    fireEvent.click(within(displayGroup).getByRole("radio", { name: "Custom" }));
+    flush();
+
+    const composer = await screen.findByTestId("menubar-rules-composer");
+    expect(updatePrefSpy).toHaveBeenCalledWith({ menu_bar_display: "custom" });
+    // Default rule 1 (Pace >= 70%) matches Claude at 72% burning_hot -> "72% ▲".
+    await waitFor(() => {
+      expect(document.querySelector(".pace-menubar-preview")?.textContent).toContain("72% ▲");
+    });
+
+    // Add a 3rd rule (defaults to unused token resetAbsolute with Always).
+    fireEvent.click(within(composer).getByRole("button", { name: "Add rule" }));
+    flush();
+    await waitFor(() => {
+      expect(screen.getByTestId("menubar-rule-2")).toBeTruthy();
+    });
+
+    // Switch rule 3 token to tokensSparkline and confirm sparkline appears in live preview.
+    const rule3Token = screen.getByLabelText("Rule 3 token") as HTMLSelectElement;
+    fireEvent.change(rule3Token, { target: { value: "tokensSparkline" } });
+    flush();
+    await waitFor(() => {
+      const previewSpan = document.querySelector<HTMLElement>(".pace-menubar-preview .truncate");
+      const text = previewSpan?.textContent ?? "";
+      expect(text).toContain("72% ▲ · ");
+      expect(/[▁▂▃▄▅▆▇█]{3,8}/.test(text)).toBe(true);
+      expect(previewSpan?.getAttribute("title")).toBe(text);
+    });
+
+    // Raise rule 1 threshold above 72% so Pace drops out of live preview.
+    const rule1Pct = screen.getByLabelText("Rule 1 minimum percent") as HTMLInputElement;
+    fireEvent.change(rule1Pct, { target: { value: "100" } });
+    flush();
+    await waitFor(() => {
+      expect(document.querySelector(".pace-menubar-preview")?.textContent).not.toContain("72% ▲");
+    });
+
+    // Out-of-range input that clamps to the already-stored value (100) still syncs visual input.
+    fireEvent.change(rule1Pct, { target: { value: "180" } });
+    flush();
+    expect(rule1Pct.value).toBe("100");
+
+    // Cleared reset-minutes input that clamps to the already-stored default (60) syncs visual input.
+    const rule2Mins = screen.getByLabelText("Rule 2 reset minutes") as HTMLInputElement;
+    expect(rule2Mins.value).toBe("60");
+    fireEvent.change(rule2Mins, { target: { value: "" } });
+    flush();
+    expect(rule2Mins.value).toBe("60");
+
+    // Removing the last rule (rule 3) restores focus to the previous rule's Remove button (rule 2).
+    const removeRule3 = screen.getByRole("button", { name: "Remove rule 3" });
+    removeRule3.focus();
+    fireEvent.click(removeRule3);
+    flush();
+    await waitFor(() => {
+      expect(screen.queryByTestId("menubar-rule-2")).toBeNull();
+      expect(document.activeElement).toBe(screen.getByRole("button", { name: "Remove rule 2" }));
+    });
+
+    // Remove remaining rules down to empty and verify focus lands on Add rule with no preview title.
+    const removeRule2 = screen.getByRole("button", { name: "Remove rule 2" });
+    removeRule2.focus();
+    fireEvent.click(removeRule2);
+    flush();
+    await waitFor(() => {
+      expect(screen.queryByTestId("menubar-rule-1")).toBeNull();
+      expect(document.activeElement).toBe(screen.getByRole("button", { name: "Remove rule 1" }));
+    });
+
+    const removeRule1 = screen.getByRole("button", { name: "Remove rule 1" });
+    removeRule1.focus();
+    fireEvent.click(removeRule1);
+    flush();
+    await waitFor(() => {
+      expect(screen.queryByTestId("menubar-rule-0")).toBeNull();
+      expect(document.activeElement).toBe(
+        within(composer).getByRole("button", { name: "Add rule" }),
+      );
+      const previewSpan = document.querySelector<HTMLElement>(".pace-menubar-preview .truncate");
+      expect(previewSpan?.textContent).toBe("(icon only)");
+      expect(previewSpan?.getAttribute("title")).toBeNull();
+    });
+  });
 });

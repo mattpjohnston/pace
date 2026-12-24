@@ -28,6 +28,14 @@ impl Clock for SystemClock {
     }
 }
 
+/// Returns the host system's current local UTC offset in seconds.
+#[must_use]
+pub fn local_utc_offset_secs() -> i32 {
+    jiff::tz::TimeZone::system()
+        .to_offset(jiff::Timestamp::now())
+        .seconds()
+}
+
 /// Opens an existing regular file without following symlinks or blocking on FIFOs/devices.
 ///
 /// Checks `symlink_metadata` before `open()` so special files such as FIFOs are rejected

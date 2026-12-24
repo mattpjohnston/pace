@@ -2,6 +2,10 @@ import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
 import type {
   BottleneckSummary,
   DashboardSnapshot,
+  MenuBarLayoutRule,
+  MenuBarPredicate,
+  MenuBarSeverity,
+  MenuBarToken,
   PaceStatus,
   ProviderId,
   ProviderSnapshot,
@@ -15,9 +19,11 @@ import {
   type AppIconVariant,
   type ColorScheme,
   type CursorEffect,
+  defaultMenuBarRules,
   type EffectivePlatformTheme,
   installInAppUpdate,
   isTauriRuntime,
+  MAX_MENU_BAR_RULES,
   type MenuBarDisplay,
   type MotionSpeed,
   type PlatformTheme,
@@ -40,6 +46,7 @@ import {
   providerFreshnessTag,
   ratioToPercentRounded,
   ratioToPpm,
+  renderMenuBarRules,
   summarizeTrayFreshness,
 } from "../lib/format";
 import { AboutDialog } from "./AboutDialog";
@@ -99,7 +106,8 @@ const NAV_ITEMS: ReadonlyArray<NavItem> = [
   {
     id: "menubar",
     label: "Menu Bar",
-    keywords: "tray taskbar icon percent full focus auto bottleneck pinned allowance tokens spend",
+    keywords:
+      "tray taskbar icon percent full custom rules conditional sparkline countdown reset focus auto bottleneck pinned allowance tokens spend",
   },
   {
     id: "providers",
@@ -229,7 +237,50 @@ const MENU_BAR_OPTIONS: ReadonlyArray<{ value: MenuBarDisplay; label: string }> 
   { value: "icon_only", label: "Icon" },
   { value: "icon_percent", label: "%" },
   { value: "icon_full", label: "Full" },
+  { value: "custom", label: "Custom" },
 ];
+
+const MENU_BAR_TOKEN_OPTIONS: ReadonlyArray<{ value: MenuBarToken; label: string }> = [
+  { value: "pace", label: "Pace (%)" },
+  { value: "resetCountdown", label: "Reset countdown" },
+  { value: "resetAbsolute", label: "Reset time" },
+  { value: "tokensSparkline", label: "Token sparkline" },
+];
+
+const MENU_BAR_PREDICATE_OPTIONS: ReadonlyArray<{
+  value: MenuBarPredicate["kind"];
+  label: string;
+}> = [
+  { value: "always", label: "Always" },
+  { value: "when_used_at_least", label: "Used >=" },
+  { value: "when_pace_at_least", label: "Pace >=" },
+  { value: "when_reset_within_secs", label: "Reset within" },
+];
+
+const MENU_BAR_SEVERITY_OPTIONS: ReadonlyArray<{ value: MenuBarSeverity; label: string }> = [
+  { value: "burning_hot", label: "Burning hot" },
+  { value: "exhausted", label: "Exhausted" },
+];
+
+function defaultPredicateForKind(kind: MenuBarPredicate["kind"]): MenuBarPredicate {
+  switch (kind) {
+    case "always":
+      return { kind: "always" };
+    case "when_pace_at_least":
+      return { kind: "when_pace_at_least", min_severity: "burning_hot" };
+    case "when_used_at_least":
+      return { kind: "when_used_at_least", min_used_percent: 70 };
+    case "when_reset_within_secs":
+      return { kind: "when_reset_within_secs", max_secs: 3_600 };
+  }
+}
+
+function nextDefaultRule(existing: readonly MenuBarLayoutRule[]): MenuBarLayoutRule {
+  const usedTokens = new Set(existing.map((r) => r.token));
+  const candidate =
+    MENU_BAR_TOKEN_OPTIONS.find((opt) => !usedTokens.has(opt.value))?.value ?? "pace";
+  return { token: candidate, when: { kind: "always" } };
+}
 
 const APP_ICON_OPTIONS: ReadonlyArray<{ value: AppIconVariant; label: string }> = [
   { value: "bright", label: "Bright" },
@@ -593,6 +644,36 @@ function trayTodayTokens(spend: SpendSnapshot, focus: TrayFocus): number {
   return spend.today.total_tokens;
 }
 
+function extractCustomSparklineSamples(
+  snapshot: DashboardSnapshot,
+  focus: TrayFocus,
+  providerId: ProviderId | null,
+  spendSnapshot: SpendSnapshot | null | undefined,
+): number[] {
+  if (spendSnapshot && spendSnapshot.daily.length > 0) {
+    if (focus === "overall") {
+      return spendSnapshot.daily.map((d) => d.total_tokens);
+    }
+    if (providerId !== null) {
+      const hasProviderSpend = spendSnapshot.daily.some((d) =>
+        d.by_provider.some((p) => p.provider_id === providerId),
+      );
+      if (hasProviderSpend) {
+        return spendSnapshot.daily.map(
+          (d) => d.by_provider.find((p) => p.provider_id === providerId)?.total_tokens ?? 0,
+        );
+      }
+    }
+  }
+  if (providerId !== null) {
+    const prov = snapshot.providers.find((p) => p.id === providerId);
+    if (prov?.state.status === "active") {
+      return [...prov.state.sparkline];
+    }
+  }
+  return [];
+}
+
 export function computeTrayPreview(
   snapshot: DashboardSnapshot,
   display: MenuBarDisplay,
@@ -600,6 +681,8 @@ export function computeTrayPreview(
   nowUnix?: number,
   showTrayTokens = false,
   spendSnapshot?: SpendSnapshot | null,
+  menuBarRules?: readonly MenuBarLayoutRule[],
+  utcOffsetSecs?: number,
 ): {
   top: PreviewPill;
   bottom: PreviewPill;
@@ -746,6 +829,65 @@ export function computeTrayPreview(
       text = `! ${fresh.attentionCount} ${fresh.hasNonStaleFailure ? "attn" : "stale"}`;
     } else {
       text = "pace";
+    }
+  } else if (display === "custom") {
+    const activeRules = menuBarRules ?? defaultMenuBarRules();
+    const effectiveOffset = utcOffsetSecs ?? -new Date().getTimezoneOffset() * 60;
+    if (pinnedId !== null) {
+      const p = snapshot.providers.find((x) => x.id === pinnedId);
+      const pinnedStale =
+        p !== undefined && providerFreshnessTag(p, snapshot.captured_at_unix_secs, refNow) !== null;
+      if (p?.state.status === "active") {
+        const pb = selectProviderBottleneck(p);
+        if (pb) {
+          const samples = extractCustomSparklineSamples(snapshot, focus, pinnedId, spendSnapshot);
+          text = renderMenuBarRules(
+            {
+              used_percent: pb.used_percent,
+              pace: pb.pace,
+              resets_in_secs: pb.resets_in_secs,
+              resets_at_unix_secs: pb.resets_at_unix_secs ?? null,
+              ref_now_unix_secs: refNow,
+              utc_offset_secs: effectiveOffset,
+              sparkline_samples: samples,
+              degraded_count: 0,
+              bottleneck_stale: pinnedStale,
+              other_attention: 0,
+            },
+            activeRules,
+          );
+        } else {
+          text = pinnedStale ? "~1" : "";
+        }
+      } else if (p?.state.status === "degraded") {
+        text = "!1";
+      } else if (p?.state.status === "unconfigured" && pinnedStale) {
+        text = "~1";
+      }
+    } else if (snapshot.bottleneck) {
+      const b = snapshot.bottleneck;
+      const samples = extractCustomSparklineSamples(snapshot, focus, b.provider_id, spendSnapshot);
+      text = renderMenuBarRules(
+        {
+          used_percent: b.used_percent,
+          pace: b.pace,
+          resets_in_secs: b.resets_in_secs,
+          resets_at_unix_secs: b.resets_at_unix_secs ?? null,
+          ref_now_unix_secs: refNow,
+          utc_offset_secs: effectiveOffset,
+          sparkline_samples: samples,
+          degraded_count: snapshot.degraded_count,
+          bottleneck_stale: fresh.bottleneckTag !== null,
+          other_attention: fresh.otherAttentionCount,
+        },
+        activeRules,
+      );
+    } else if (snapshot.degraded_count > 0 && fresh.attentionCount > 0) {
+      text = `!${snapshot.degraded_count} ~${fresh.attentionCount}`;
+    } else if (snapshot.degraded_count > 0) {
+      text = `!${snapshot.degraded_count}`;
+    } else if (fresh.attentionCount > 0) {
+      text = `~${fresh.attentionCount}`;
     }
   }
 
@@ -923,6 +1065,7 @@ export function SettingsWindow(props: SettingsWindowProps) {
   const [localStatus, setLocalStatus] = createSignal<string | null>(null);
   let localInstallingRef = false;
   let mainRef: HTMLElement | undefined;
+  let addRuleBtnRef: HTMLButtonElement | undefined;
 
   const isMacosNativeOverlay = () =>
     isTauriRuntime() && props.uiAppearance.host_platform === "macos";
@@ -1020,8 +1163,54 @@ export function SettingsWindow(props: SettingsWindowProps) {
       props.snapshot.evaluated_at_unix_secs ?? props.snapshot.captured_at_unix_secs,
       props.uiAppearance.tray_title_supported && props.uiAppearance.show_tray_tokens,
       props.spendSnapshot ?? null,
+      props.uiAppearance.menu_bar_rules,
     ),
   );
+
+  const customRuleIndices = createMemo(() =>
+    Array.from({ length: props.uiAppearance.menu_bar_rules.length }, (_, idx) => idx),
+  );
+
+  const updateMenuBarRule = (index: number, nextRule: MenuBarLayoutRule) => {
+    const next = props.uiAppearance.menu_bar_rules.map((r, i) => (i === index ? nextRule : r));
+    void props.onUpdatePreferences({ menu_bar_rules: next });
+  };
+
+  const addMenuBarRule = () => {
+    const current = props.uiAppearance.menu_bar_rules;
+    if (current.length >= MAX_MENU_BAR_RULES) {
+      return;
+    }
+    void props.onUpdatePreferences({
+      menu_bar_rules: [...current, nextDefaultRule(current)],
+    });
+  };
+
+  const removeMenuBarRule = (index: number) => {
+    const next = props.uiAppearance.menu_bar_rules.filter((_, i) => i !== index);
+    const removedLast = index >= next.length;
+    void props.onUpdatePreferences({ menu_bar_rules: next }).then((applied) => {
+      if (!applied || !removedLast || typeof document === "undefined") {
+        return;
+      }
+      queueMicrotask(() => {
+        const remaining = props.uiAppearance.menu_bar_rules.length;
+        const target =
+          remaining > 0
+            ? document.querySelector<HTMLButtonElement>(
+                `[data-testid="menubar-rule-${remaining - 1}"] button[aria-label="Remove rule ${remaining}"]`,
+              )
+            : addRuleBtnRef;
+        if (target?.isConnected && typeof target.focus === "function") {
+          target.focus({ preventScroll: true });
+        }
+      });
+    });
+  };
+
+  const resetMenuBarRules = () => {
+    void props.onUpdatePreferences({ menu_bar_rules: defaultMenuBarRules() });
+  };
 
   const demoTraceSource = createMemo(() => {
     const live = activeProviders().find((p) => p.state.sparkline.length >= 4);
@@ -1735,10 +1924,10 @@ export function SettingsWindow(props: SettingsWindowProps) {
                   color: trayPreviewPalette().textColor,
                 }}
               >
-                <span class="opacity-55">Pace</span>
-                <span class="inline-flex items-center gap-1.5 font-medium">
+                <span class="shrink-0 opacity-55">Pace</span>
+                <span class="inline-flex min-w-0 items-center gap-1.5 font-medium">
                   <span
-                    class="relative inline-flex w-[18px] flex-col gap-[3.5px] py-[2px]"
+                    class="relative inline-flex w-[18px] shrink-0 flex-col gap-[3.5px] py-[2px]"
                     aria-hidden="true"
                   >
                     <span
@@ -1807,7 +1996,9 @@ export function SettingsWindow(props: SettingsWindowProps) {
                       </svg>
                     </Show>
                   </span>
-                  <span class="tabular-nums">{menuBarPreview().text || "(icon only)"}</span>
+                  <span class="truncate tabular-nums" title={menuBarPreview().text || undefined}>
+                    {menuBarPreview().text || "(icon only)"}
+                  </span>
                 </span>
               </div>
               <p class="mt-2 mb-0 text-[11px]" style={{ color: "var(--muted)" }}>
@@ -1829,6 +2020,231 @@ export function SettingsWindow(props: SettingsWindowProps) {
                     }
                   />
                 </div>
+
+                <Show when={props.uiAppearance.menu_bar_display === "custom"}>
+                  <div class="pace-s-row-stacked" data-testid="menubar-rules-composer">
+                    <div class="flex items-center justify-between gap-2">
+                      <div>
+                        Conditional rules
+                        <span class="pace-s-sub">
+                          Evaluate up to {MAX_MENU_BAR_RULES} rules in order; matching tokens join
+                          with ·
+                        </span>
+                      </div>
+                      <div class="flex shrink-0 items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={resetMenuBarRules}
+                          class="pace-btn-subtle cursor-pointer px-2 py-1 text-[11px]"
+                        >
+                          Defaults
+                        </button>
+                        <button
+                          ref={(el) => {
+                            addRuleBtnRef = el;
+                          }}
+                          type="button"
+                          onClick={addMenuBarRule}
+                          disabled={props.uiAppearance.menu_bar_rules.length >= MAX_MENU_BAR_RULES}
+                          class="pace-btn cursor-pointer px-2.5 py-1 text-[11px] font-medium disabled:cursor-not-allowed disabled:opacity-45"
+                        >
+                          Add rule
+                        </button>
+                      </div>
+                    </div>
+
+                    <Show
+                      when={props.uiAppearance.menu_bar_rules.length > 0}
+                      fallback={
+                        <div class="text-[11px]" style={{ color: "var(--muted)" }}>
+                          No conditional rules configured. Menu bar shows icon only until a rule is
+                          added.
+                        </div>
+                      }
+                    >
+                      <div class="flex flex-col gap-1.5">
+                        <For each={customRuleIndices()}>
+                          {(ruleIdx) => {
+                            const rule = () => props.uiAppearance.menu_bar_rules[ruleIdx];
+                            return (
+                              <Show when={rule()}>
+                                {(currentRule) => (
+                                  <div
+                                    class="pace-rule-row"
+                                    data-testid={`menubar-rule-${ruleIdx}`}
+                                  >
+                                    <select
+                                      aria-label={`Rule ${ruleIdx + 1} token`}
+                                      class="pace-s-select flex-1"
+                                      value={currentRule().token}
+                                      onChange={(event) => {
+                                        const token = event.currentTarget.value as MenuBarToken;
+                                        updateMenuBarRule(ruleIdx, {
+                                          ...currentRule(),
+                                          token,
+                                        });
+                                      }}
+                                    >
+                                      <For each={MENU_BAR_TOKEN_OPTIONS}>
+                                        {(opt) => <option value={opt.value}>{opt.label}</option>}
+                                      </For>
+                                    </select>
+
+                                    <select
+                                      aria-label={`Rule ${ruleIdx + 1} condition`}
+                                      class="pace-s-select flex-1"
+                                      value={currentRule().when.kind}
+                                      onChange={(event) => {
+                                        const kind = event.currentTarget
+                                          .value as MenuBarPredicate["kind"];
+                                        updateMenuBarRule(ruleIdx, {
+                                          ...currentRule(),
+                                          when: defaultPredicateForKind(kind),
+                                        });
+                                      }}
+                                    >
+                                      <For each={MENU_BAR_PREDICATE_OPTIONS}>
+                                        {(opt) => <option value={opt.value}>{opt.label}</option>}
+                                      </For>
+                                    </select>
+
+                                    <Show when={currentRule().when.kind === "when_used_at_least"}>
+                                      <label class="inline-flex items-center gap-1 text-[11px]">
+                                        <input
+                                          type="number"
+                                          min={0}
+                                          max={100}
+                                          aria-label={`Rule ${ruleIdx + 1} minimum percent`}
+                                          class="pace-s-num-input"
+                                          value={
+                                            currentRule().when.kind === "when_used_at_least"
+                                              ? (
+                                                  currentRule().when as Extract<
+                                                    MenuBarPredicate,
+                                                    { kind: "when_used_at_least" }
+                                                  >
+                                                ).min_used_percent
+                                              : 70
+                                          }
+                                          onChange={(event) => {
+                                            const parsed = Number.parseInt(
+                                              event.currentTarget.value,
+                                              10,
+                                            );
+                                            const clamped = Number.isFinite(parsed)
+                                              ? Math.max(0, Math.min(100, parsed))
+                                              : 0;
+                                            event.currentTarget.value = String(clamped);
+                                            updateMenuBarRule(ruleIdx, {
+                                              ...currentRule(),
+                                              when: {
+                                                kind: "when_used_at_least",
+                                                min_used_percent: clamped,
+                                              },
+                                            });
+                                          }}
+                                        />
+                                        <span style={{ color: "var(--muted)" }}>%</span>
+                                      </label>
+                                    </Show>
+
+                                    <Show when={currentRule().when.kind === "when_pace_at_least"}>
+                                      <select
+                                        aria-label={`Rule ${ruleIdx + 1} minimum severity`}
+                                        class="pace-s-select"
+                                        value={
+                                          currentRule().when.kind === "when_pace_at_least"
+                                            ? (
+                                                currentRule().when as Extract<
+                                                  MenuBarPredicate,
+                                                  { kind: "when_pace_at_least" }
+                                                >
+                                              ).min_severity
+                                            : "burning_hot"
+                                        }
+                                        onChange={(event) => {
+                                          const min_severity = event.currentTarget
+                                            .value as MenuBarSeverity;
+                                          updateMenuBarRule(ruleIdx, {
+                                            ...currentRule(),
+                                            when: {
+                                              kind: "when_pace_at_least",
+                                              min_severity,
+                                            },
+                                          });
+                                        }}
+                                      >
+                                        <For each={MENU_BAR_SEVERITY_OPTIONS}>
+                                          {(opt) => <option value={opt.value}>{opt.label}</option>}
+                                        </For>
+                                      </select>
+                                    </Show>
+
+                                    <Show
+                                      when={currentRule().when.kind === "when_reset_within_secs"}
+                                    >
+                                      <label class="inline-flex items-center gap-1 text-[11px]">
+                                        <input
+                                          type="number"
+                                          min={1}
+                                          max={10080}
+                                          aria-label={`Rule ${ruleIdx + 1} reset minutes`}
+                                          class="pace-s-num-input"
+                                          value={
+                                            currentRule().when.kind === "when_reset_within_secs"
+                                              ? Math.max(
+                                                  1,
+                                                  Math.round(
+                                                    (
+                                                      currentRule().when as Extract<
+                                                        MenuBarPredicate,
+                                                        { kind: "when_reset_within_secs" }
+                                                      >
+                                                    ).max_secs / 60,
+                                                  ),
+                                                )
+                                              : 60
+                                          }
+                                          onChange={(event) => {
+                                            const parsed = Number.parseInt(
+                                              event.currentTarget.value,
+                                              10,
+                                            );
+                                            const mins = Number.isFinite(parsed)
+                                              ? Math.max(1, Math.min(10_080, parsed))
+                                              : 60;
+                                            event.currentTarget.value = String(mins);
+                                            updateMenuBarRule(ruleIdx, {
+                                              ...currentRule(),
+                                              when: {
+                                                kind: "when_reset_within_secs",
+                                                max_secs: mins * 60,
+                                              },
+                                            });
+                                          }}
+                                        />
+                                        <span style={{ color: "var(--muted)" }}>min</span>
+                                      </label>
+                                    </Show>
+
+                                    <button
+                                      type="button"
+                                      aria-label={`Remove rule ${ruleIdx + 1}`}
+                                      onClick={() => removeMenuBarRule(ruleIdx)}
+                                      class="pace-btn-subtle shrink-0 cursor-pointer px-2 py-1 text-[11px]"
+                                    >
+                                      ×
+                                    </button>
+                                  </div>
+                                )}
+                              </Show>
+                            );
+                          }}
+                        </For>
+                      </div>
+                    </Show>
+                  </div>
+                </Show>
               </Show>
 
               <div class="pace-s-row">
