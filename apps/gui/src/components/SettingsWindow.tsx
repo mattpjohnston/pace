@@ -107,7 +107,7 @@ const NAV_ITEMS: ReadonlyArray<NavItem> = [
     id: "menubar",
     label: "Menu Bar",
     keywords:
-      "tray taskbar icon percent full custom rules conditional sparkline countdown reset focus auto bottleneck pinned allowance tokens spend",
+      "tray taskbar icon percent full custom rules conditional sparkline countdown reset notify notifications alerts focus auto bottleneck pinned allowance tokens spend",
   },
   {
     id: "providers",
@@ -2264,6 +2264,29 @@ export function SettingsWindow(props: SettingsWindowProps) {
                   onClick={() =>
                     void props.onUpdatePreferences({
                       show_tray_tokens: !props.uiAppearance.show_tray_tokens,
+                    })
+                  }
+                  class="pace-switch shrink-0 cursor-pointer"
+                >
+                  <span class="pace-switch-thumb" aria-hidden="true" />
+                </button>
+              </div>
+
+              <div class="pace-s-row">
+                <div>
+                  Notify when limits reset
+                  <span class="pace-s-sub">
+                    Send a desktop notification when a constrained quota window resets
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-label="Notify when limits reset"
+                  aria-checked={props.uiAppearance.notify_on_reset ? "true" : "false"}
+                  onClick={() =>
+                    void props.onUpdatePreferences({
+                      notify_on_reset: !props.uiAppearance.notify_on_reset,
                     })
                   }
                   class="pace-switch shrink-0 cursor-pointer"

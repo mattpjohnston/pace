@@ -1,3 +1,4 @@
+pub mod notifications;
 #[allow(
     clippy::redundant_pub_crate,
     reason = "2026-12-15: crate enforces unreachable_pub so internal module items use pub(super)"
@@ -2032,7 +2033,9 @@ fn finish_tray_probe(
     snapshot: &DashboardSnapshot,
 ) -> Option<InFlightGuard> {
     pace_providers::record_local_observation(snapshot);
-    let focus = app.state::<ui_prefs::UiPrefsManager>().tray_focus();
+    let prefs_mgr = app.state::<ui_prefs::UiPrefsManager>();
+    let focus = prefs_mgr.tray_focus();
+    let notify_on_reset = prefs_mgr.notify_on_reset();
     if focus.pinned_provider().is_some()
         && let Some((_, warning)) = focus_warning_for_snapshot(snapshot, focus)
     {
@@ -2042,6 +2045,22 @@ fn finish_tray_probe(
     guard.publish_snapshot(snapshot.clone());
     sync_tray_widgets(app);
     let _ = app.emit("pace://snapshot", snapshot);
+    if let Some(notifier) = app.try_state::<notifications::ResetNotificationManager>() {
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(snapshot.captured_at_unix_secs, |dur| dur.as_secs());
+        let events = notifier.evaluate_and_persist(snapshot, now_secs, notify_on_reset);
+        if notify_on_reset && !events.is_empty() {
+            let notify_app = app.clone();
+            drop(thread::spawn(move || {
+                if let Some(mgr) = notify_app.try_state::<notifications::ResetNotificationManager>()
+                {
+                    let _ =
+                        mgr.dispatch_and_finalize(events, &notifications::OsNotificationDispatcher);
+                }
+            }));
+        }
+    }
     let next_guard = guard.finish_published_and_take_pending();
     maybe_auto_open_after_probe(app, snapshot);
     next_guard
@@ -5215,6 +5234,9 @@ pub fn run() {
                 .app_data_dir()
                 .unwrap_or_else(|_| fallback_app_data_dir());
             app.manage(ui_prefs::UiPrefsManager::load_or_default(&app_data_dir));
+            app.manage(notifications::ResetNotificationManager::load_or_default(
+                &app_data_dir,
+            ));
             app.manage(web_connectors::WebConnectorManager::load_or_default(
                 &app_data_dir,
             ));

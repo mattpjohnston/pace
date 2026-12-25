@@ -1,5 +1,6 @@
 pub mod domain;
 pub mod menubar;
+pub mod notifications;
 pub mod pacing;
 pub mod ports;
 pub mod sim;
@@ -14,6 +15,12 @@ pub use domain::{
 pub use menubar::{
     MAX_MENU_BAR_RULES, MenuBarEvalInput, MenuBarLayoutRule, MenuBarPredicate, MenuBarSeverity,
     MenuBarToken, default_menu_bar_rules, render_menu_bar_rules, sanitize_menu_bar_rules,
+};
+pub use notifications::{
+    LimitResetNotificationReceipt, MAX_RESET_RECEIPTS, RESET_BOUNDARY_JITTER_SECS,
+    RESET_NOTIFICATIONS_SCHEMA_VERSION, RESET_NOTIFY_MIN_USED_PERCENT, ResetNotificationEvent,
+    ResetNotificationState, TrackedResetWindow, WindowIdentityKey, evaluate_reset_notifications,
+    has_receipt, record_receipt,
 };
 pub use pacing::{
     STALE_OBSERVATION_SECS, SnapshotFreshnessSummary, build_dashboard, compute_observation_id,

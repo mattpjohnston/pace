@@ -130,6 +130,13 @@ const fn default_true() -> bool {
     true
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct DisplayToggles {
+    show_popover_spend: bool,
+    show_tray_tokens: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct UiPreferences {
@@ -148,8 +155,10 @@ pub(super) struct UiPreferences {
     pub(super) cursor_trail: bool,
     pub(super) cursor_effect: CursorEffect,
     pub(super) app_icon: AppIconVariant,
-    pub(super) show_popover_spend: bool,
-    pub(super) show_tray_tokens: bool,
+    #[serde(flatten)]
+    display_toggles: DisplayToggles,
+    #[serde(default = "default_true")]
+    pub(super) notify_on_reset: bool,
 }
 
 impl Default for UiPreferences {
@@ -168,8 +177,8 @@ impl Default for UiPreferences {
             cursor_trail: true,
             cursor_effect: CursorEffect::default(),
             app_icon: AppIconVariant::default(),
-            show_popover_spend: false,
-            show_tray_tokens: false,
+            display_toggles: DisplayToggles::default(),
+            notify_on_reset: true,
         }
     }
 }
@@ -192,6 +201,7 @@ pub(super) struct UiPreferencesPatch {
     pub(super) app_icon: Option<AppIconVariant>,
     pub(super) show_popover_spend: Option<bool>,
     pub(super) show_tray_tokens: Option<bool>,
+    pub(super) notify_on_reset: Option<bool>,
 }
 
 impl UiPreferencesPatch {
@@ -249,10 +259,13 @@ impl UiPreferencesPatch {
             target.app_icon = v;
         }
         if let Some(v) = self.show_popover_spend {
-            target.show_popover_spend = v;
+            target.display_toggles.show_popover_spend = v;
         }
         if let Some(v) = self.show_tray_tokens {
-            target.show_tray_tokens = v;
+            target.display_toggles.show_tray_tokens = v;
+        }
+        if let Some(v) = self.notify_on_reset {
+            target.notify_on_reset = v;
         }
     }
 }
@@ -302,6 +315,7 @@ pub(super) struct UiAppearance {
     pub(super) app_icon: AppIconVariant,
     pub(super) show_popover_spend: bool,
     pub(super) show_tray_tokens: bool,
+    pub(super) notify_on_reset: bool,
     pub(super) revision: u64,
 }
 
@@ -372,8 +386,9 @@ fn build_appearance(state: &UiPrefsState) -> UiAppearance {
         cursor_trail: state.prefs.cursor_trail,
         cursor_effect: state.prefs.cursor_effect,
         app_icon: state.prefs.app_icon,
-        show_popover_spend: state.prefs.show_popover_spend,
-        show_tray_tokens: state.prefs.show_tray_tokens,
+        show_popover_spend: state.prefs.display_toggles.show_popover_spend,
+        show_tray_tokens: state.prefs.display_toggles.show_tray_tokens,
+        notify_on_reset: state.prefs.notify_on_reset,
         revision: state.revision,
     }
 }
@@ -499,7 +514,16 @@ impl UiPrefsManager {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .prefs
+            .display_toggles
             .show_tray_tokens
+    }
+
+    pub(super) fn notify_on_reset(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .prefs
+            .notify_on_reset
     }
 
     pub(super) fn needs_tray_spend(&self) -> bool {
@@ -507,7 +531,7 @@ impl UiPrefsManager {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.prefs.show_tray_tokens
+        guard.prefs.display_toggles.show_tray_tokens
             || (guard.prefs.menu_bar_display == MenuBarDisplay::Custom
                 && guard
                     .prefs
@@ -915,6 +939,44 @@ mod tests {
                 min_used_percent: 100,
             }
         );
+        Ok(())
+    }
+
+    #[test]
+    fn ui_prefs_notify_on_reset_defaults_true_on_legacy_json_and_persists_false()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::TempDir::new()?;
+        std::fs::write(
+            tmp.path().join("ui-prefs.json"),
+            r#"{"menu_bar_display":"icon_percent","show_popover_spend":true}"#,
+        )?;
+        let legacy_mgr = UiPrefsManager::load_or_default(tmp.path());
+        assert!(legacy_mgr.notify_on_reset());
+        assert!(legacy_mgr.appearance().notify_on_reset);
+        assert!(legacy_mgr.appearance().show_popover_spend);
+
+        let patch = UiPreferencesPatch {
+            notify_on_reset: Some(false),
+            ..UiPreferencesPatch::default()
+        };
+        assert!(!patch.affects_tray());
+        let updated = legacy_mgr.apply_patch(patch)?;
+        assert!(!updated.notify_on_reset);
+        assert!(!legacy_mgr.notify_on_reset());
+
+        // Verify persisted JSON remains flat (no nested display_toggles wrapper).
+        let raw_json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(tmp.path().join("ui-prefs.json"))?)?;
+        assert_eq!(raw_json["notify_on_reset"], serde_json::Value::Bool(false));
+        assert_eq!(
+            raw_json["show_popover_spend"],
+            serde_json::Value::Bool(true)
+        );
+        assert!(raw_json.get("display_toggles").is_none());
+
+        let reloaded = UiPrefsManager::load_or_default(tmp.path());
+        assert!(!reloaded.notify_on_reset());
+        assert!(!reloaded.appearance().notify_on_reset);
         Ok(())
     }
 }
