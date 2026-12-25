@@ -487,6 +487,64 @@ fn normalize_cached_reset_tokens(
     summary.is_active_at(now).then_some(summary)
 }
 
+/// Maps Claude tier hints (`subscriptionType`, `rateLimitTier`, or web `plan_hint`) to a label.
+///
+/// Uses word-token matching so substrings like `"profile"` or `"production"` never match `"pro"`.
+#[must_use]
+pub(crate) fn map_claude_plan_label(hint_a: Option<&str>, hint_b: Option<&str>) -> &'static str {
+    let mut has_enterprise = false;
+    let mut has_team = false;
+    let mut has_max = false;
+    let mut has_pro = false;
+    let mut has_free = false;
+    for hint in [hint_a, hint_b].into_iter().flatten() {
+        for token in hint
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|t| !t.is_empty())
+        {
+            match token.to_ascii_lowercase().as_str() {
+                "enterprise" => has_enterprise = true,
+                "team" => has_team = true,
+                "max" => has_max = true,
+                "pro" | "claudepro" => has_pro = true,
+                "free" => has_free = true,
+                _ => {}
+            }
+        }
+    }
+    if has_enterprise {
+        "Claude Enterprise"
+    } else if has_team {
+        "Claude Team"
+    } else if has_max {
+        "Claude Max"
+    } else if has_pro {
+        "Claude Pro"
+    } else if has_free {
+        "Claude Free"
+    } else {
+        ProviderId::ClaudePro.display_name()
+    }
+}
+
+/// Maps `ChatGPT` / Codex `planType` values to a user-facing label, falling back to `"ChatGPT"`.
+#[must_use]
+pub(crate) fn map_chatgpt_plan_label(plan_type: Option<&str>) -> &'static str {
+    let normalized = plan_type.map(|s| s.trim().to_ascii_lowercase());
+    match normalized.as_deref() {
+        Some("prolite" | "pro_lite" | "pro-lite") => "ChatGPT Pro Lite",
+        Some("pro") => "ChatGPT Pro",
+        Some("plus") => "ChatGPT Plus",
+        Some("team") => "ChatGPT Team",
+        Some("enterprise") => "ChatGPT Enterprise",
+        Some("business") => "ChatGPT Business",
+        Some("edu") => "ChatGPT Edu",
+        Some("go") => "ChatGPT Go",
+        Some("free") => "ChatGPT Free",
+        _ => ProviderId::ChatGptPlus.display_name(),
+    }
+}
+
 /// Converts a [`CachedProviderEntry`] into a validated [`ProviderSnapshot`].
 #[must_use]
 pub fn snapshot_from_cache(
@@ -2734,5 +2792,46 @@ mod tests {
         assert!(parse_grok_reset_tokens_value(&serde_json::json!(0), now).is_none());
         assert!(parse_grok_reset_tokens_value(&serde_json::json!({"bad": true}), now).is_none());
         Ok(())
+    }
+
+    #[test]
+    fn maps_claude_and_chatgpt_plan_labels_with_word_guards_and_neutral_fallbacks() {
+        use super::{map_chatgpt_plan_label, map_claude_plan_label};
+
+        assert_eq!(map_claude_plan_label(None, None), "Claude");
+        assert_eq!(
+            map_claude_plan_label(Some("user_profile"), Some("default_production")),
+            "Claude"
+        );
+        assert_eq!(map_claude_plan_label(Some("free"), None), "Claude Free");
+        assert_eq!(map_claude_plan_label(Some("pro"), None), "Claude Pro");
+        assert_eq!(map_claude_plan_label(Some("claudepro"), None), "Claude Pro");
+        assert_eq!(
+            map_claude_plan_label(Some("pro"), Some("max_20x")),
+            "Claude Max"
+        );
+        assert_eq!(
+            map_claude_plan_label(Some("team"), Some("max_20x")),
+            "Claude Team"
+        );
+        assert_eq!(
+            map_claude_plan_label(Some("enterprise"), Some("team")),
+            "Claude Enterprise"
+        );
+
+        assert_eq!(map_chatgpt_plan_label(None), "ChatGPT");
+        assert_eq!(map_chatgpt_plan_label(Some("custom_unknown")), "ChatGPT");
+        assert_eq!(map_chatgpt_plan_label(Some("prolite")), "ChatGPT Pro Lite");
+        assert_eq!(map_chatgpt_plan_label(Some("pro")), "ChatGPT Pro");
+        assert_eq!(map_chatgpt_plan_label(Some("plus")), "ChatGPT Plus");
+        assert_eq!(map_chatgpt_plan_label(Some("team")), "ChatGPT Team");
+        assert_eq!(
+            map_chatgpt_plan_label(Some("enterprise")),
+            "ChatGPT Enterprise"
+        );
+        assert_eq!(map_chatgpt_plan_label(Some("business")), "ChatGPT Business");
+        assert_eq!(map_chatgpt_plan_label(Some("edu")), "ChatGPT Edu");
+        assert_eq!(map_chatgpt_plan_label(Some("go")), "ChatGPT Go");
+        assert_eq!(map_chatgpt_plan_label(Some("free")), "ChatGPT Free");
     }
 }

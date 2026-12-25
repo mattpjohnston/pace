@@ -11,7 +11,7 @@ export type WebConnectorStatus = {
  */
 provider: ProviderId,
 /**
- * Human-readable provider label (e.g. `"Claude Pro"`).
+ * Human-readable provider label (e.g. `"Claude"`).
  */
 display_name: string,
 /**

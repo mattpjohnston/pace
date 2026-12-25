@@ -111,12 +111,37 @@ fn domain_accessors_and_virtual_clock_match_canonical_names()
     let lbl = NonEmptyLabel::new("  Claude Pro  ")?;
     assert_eq!(lbl.as_str(), "Claude Pro");
 
-    assert_eq!(ProviderId::GoogleUltra.display_name(), "Google Ultra");
-    assert_eq!(ProviderId::ChatGptPlus.display_name(), "ChatGPT Plus");
-    assert_eq!(ProviderId::ClaudePro.display_name(), "Claude Pro");
-    assert_eq!(ProviderId::OpenCodeGo.display_name(), "OpenCode Go");
-    assert_eq!(ProviderId::GrokUltra.display_name(), "Grok Ultra");
+    assert_eq!(ProviderId::GoogleUltra.display_name(), "Google AI");
+    assert_eq!(ProviderId::ChatGptPlus.display_name(), "ChatGPT");
+    assert_eq!(ProviderId::ClaudePro.display_name(), "Claude");
+    assert_eq!(ProviderId::OpenCodeGo.display_name(), "OpenCode");
+    assert_eq!(ProviderId::GrokUltra.display_name(), "Grok");
     assert_eq!(ProviderId::GitHubCopilot.display_name(), "GitHub Copilot");
+
+    assert_eq!(
+        serde_json::to_string(&ProviderId::ClaudePro)?,
+        "\"claude_pro\""
+    );
+    assert_eq!(
+        serde_json::to_string(&ProviderId::GoogleUltra)?,
+        "\"google_ultra\""
+    );
+    assert_eq!(
+        serde_json::to_string(&ProviderId::ChatGptPlus)?,
+        "\"chat_gpt_plus\""
+    );
+    assert_eq!(
+        serde_json::to_string(&ProviderId::OpenCodeGo)?,
+        "\"open_code_go\""
+    );
+    assert_eq!(
+        serde_json::to_string(&ProviderId::GrokUltra)?,
+        "\"grok_ultra\""
+    );
+    assert_eq!(
+        serde_json::to_string(&ProviderId::GitHubCopilot)?,
+        "\"git_hub_copilot\""
+    );
 
     assert_eq!(ProviderId::GoogleUltra.short_code(), "Gemini");
     assert_eq!(ProviderId::ChatGptPlus.short_code(), "Codex");

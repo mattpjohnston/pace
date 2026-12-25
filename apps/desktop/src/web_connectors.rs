@@ -1717,12 +1717,15 @@ const fn claude_extractor_body() -> &'static str {
     if(!Array.isArray(orgs)||orgs.length===0){emit({status:'auth_required',note:'Sign in to Claude'});return;}
     var org=orgs.find(function(o){return Array.isArray(o.capabilities)&&o.capabilities.indexOf('chat')!==-1;})||orgs[0];
     if(!org||!org.uuid)return;
-    var hint='pro';
-    var caps=Array.isArray(org.capabilities)?org.capabilities.join(' ').toLowerCase():'';
-    var tier=(typeof org.rate_limit_tier==='string'?org.rate_limit_tier:'').toLowerCase();
-    if(caps.indexOf('enterprise')!==-1||tier.indexOf('enterprise')!==-1)hint='enterprise';
-    else if(caps.indexOf('team')!==-1||tier.indexOf('team')!==-1)hint='team';
-    else if(caps.indexOf('max')!==-1||tier.indexOf('max')!==-1)hint='max';
+    var hint=null;
+    var caps=Array.isArray(org.capabilities)?org.capabilities.join(' '):'';
+    var tier=typeof org.rate_limit_tier==='string'?org.rate_limit_tier:'';
+    var claudeTokens=(caps+' '+tier).toLowerCase().split(/[^a-z0-9]+/);
+    if(claudeTokens.indexOf('enterprise')!==-1)hint='enterprise';
+    else if(claudeTokens.indexOf('team')!==-1)hint='team';
+    else if(claudeTokens.indexOf('max')!==-1)hint='max';
+    else if(claudeTokens.indexOf('pro')!==-1||claudeTokens.indexOf('claudepro')!==-1)hint='pro';
+    else if(claudeTokens.indexOf('free')!==-1)hint='free';
     var uRes=await fetch('/api/organizations/'+encodeURIComponent(org.uuid)+'/usage?cedar_ember=1',{credentials:'include',headers:{Accept:'application/json'}});
     if(uRes.status===400){
       uRes=await fetch('/api/organizations/'+encodeURIComponent(org.uuid)+'/usage',{credentials:'include',headers:{Accept:'application/json'}});
@@ -1816,7 +1819,7 @@ const fn chatgpt_extractor_body() -> &'static str {
     }
     if(ur.status===429||ur.status>=500)return;
     if(ur.status===404){
-      var fallbackPlan=(sess.account&&typeof sess.account.planType==='string')?sess.account.planType:'free';
+      var fallbackPlan=(sess.account&&typeof sess.account.planType==='string')?sess.account.planType:null;
       emit({status:'unsupported',plan_type:fallbackPlan,note:'ChatGPT web did not expose quota meters for this plan'});
       return;
     }
@@ -1861,7 +1864,7 @@ const fn chatgpt_extractor_body() -> &'static str {
     }
     emit({
       status:'ok',
-      plan_type:(u&&u.plan_type)||(sess.account&&sess.account.planType)||'plus',
+      plan_type:(u&&u.plan_type)||(sess.account&&sess.account.planType)||null,
       primary_window:pickCg(rl.primary_window),
       secondary_window:pickCg(rl.secondary_window),
       rate_limit_reset_credits:pickResetCredits(rawCredits)
@@ -1935,7 +1938,7 @@ const fn grok_extractor_body() -> &'static str {
     if(loginBtn){emit({status:'auth_required',note:'Sign in to Grok'});return;}
     var signedInDom=document.querySelector('[data-testid="user-menu"],[data-testid="profile-button"],button[aria-label*="Account"],a[href*="/settings"]');
     if(!signedInDom)return;
-    emit({status:'unsupported',plan_label:'Grok Ultra',note:'Grok web does not expose numeric quota meters yet — click Sync or use Grok CLI'});
+    emit({status:'unsupported',plan_label:'Grok',note:'Grok web does not expose numeric quota meters yet — click Sync or use Grok CLI'});
     "#
 }
 
@@ -1946,7 +1949,7 @@ const fn gemini_extractor_body() -> &'static str {
     var hasAcct=!!document.querySelector('a[href*="accounts.google.com/SignOutOptions"],a[href*="myaccount.google.com"],img.gb_O,img.gb_P,img[src*="googleusercontent.com/ogw/"],img[src*="googleusercontent.com/a/"],a[aria-label*="Google Account"],button[aria-label*="Google Account"]');
     if(hasSignIn&&!hasAcct){emit({status:'auth_required',note:'Sign in to Gemini'});return;}
     if(!hasAcct){return;}
-    emit({status:'unsupported',plan_label:'Google AI Ultra',note:'Gemini web does not expose numeric quota meters yet — use agy CLI for live Google Ultra quotas'});
+    emit({status:'unsupported',plan_label:'Google AI',note:'Gemini web does not expose numeric quota meters yet — use agy CLI for live Google AI quotas'});
     "#
 }
 

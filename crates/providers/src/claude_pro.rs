@@ -637,21 +637,7 @@ fn map_claude_oauth_plan_label(
     subscription_type: Option<&str>,
     rate_limit_tier: Option<&str>,
 ) -> String {
-    let combined = format!(
-        "{} {}",
-        subscription_type.unwrap_or(""),
-        rate_limit_tier.unwrap_or("")
-    )
-    .to_ascii_lowercase();
-    if combined.contains("enterprise") {
-        "Claude Enterprise".to_owned()
-    } else if combined.contains("team") {
-        "Claude Team".to_owned()
-    } else if combined.contains("max") {
-        "Claude Max".to_owned()
-    } else {
-        "Claude Pro".to_owned()
-    }
+    crate::cache::map_claude_plan_label(subscription_type, rate_limit_tier).to_owned()
 }
 
 fn build_curl_oauth_config(token: &str) -> Option<String> {
@@ -1362,7 +1348,7 @@ fn build_statusline_snapshot(
         source_health,
         detected_path,
         state: ProviderState::Active {
-            plan_label: static_label("Claude Pro"),
+            plan_label: static_label(ProviderId::ClaudePro.display_name()),
             windows,
             sparkline,
             top_attribution: attribution,
@@ -1372,7 +1358,7 @@ fn build_statusline_snapshot(
     })
 }
 
-/// Probes Claude Pro / Claude Code via local statusline cache, read-only Claude Code OAuth usage,
+/// Probes Claude / Claude Code via local statusline cache, read-only Claude Code OAuth usage,
 /// or `usage.json`, enriched with deduped recent JSONL attribution.
 #[must_use]
 pub fn probe_with_cache(
@@ -1889,18 +1875,34 @@ fn statusline_has_any_live_limit(sl: &ClaudeStatuslineCache, now_secs: u64) -> b
     })
 }
 
-fn enrich_statusline_with_oauth_reset_tokens(
-    snap: ProviderSnapshot,
+fn enrich_statusline_with_oauth_metadata(
+    mut snap: ProviderSnapshot,
     oauth_entry: Option<&ResolvedOauthEntry>,
     now_secs: u64,
 ) -> (ProviderSnapshot, ClaudeSnapshotAuth) {
-    if let Some(oauth) = oauth_entry
-        && let Some(rt) = oauth
-            .cache
-            .reset_tokens
-            .clone()
-            .filter(|tokens| tokens.is_active_at(now_secs))
+    let Some(oauth) = oauth_entry else {
+        return (snap, ClaudeSnapshotAuth::NonOauth);
+    };
+    let active_rt = oauth
+        .cache
+        .reset_tokens
+        .clone()
+        .filter(|tokens| tokens.is_active_at(now_secs));
+    let mut used_oauth = active_rt.is_some();
+    if let Some(rt) = active_rt {
+        snap = snap.with_reset_tokens(Some(rt));
+    }
+    let neutral = ProviderId::ClaudePro.display_name();
+    if let ProviderState::Active {
+        ref mut plan_label, ..
+    } = snap.state
+        && let Ok(oauth_plan) = NonEmptyLabel::new(&oauth.cache.plan_label)
+        && oauth_plan.as_str() != neutral
     {
+        *plan_label = oauth_plan;
+        used_oauth = true;
+    }
+    if used_oauth {
         let auth =
             oauth
                 .cache
@@ -1911,7 +1913,7 @@ fn enrich_statusline_with_oauth_reset_tokens(
                         fingerprint: fp.clone(),
                     }
                 });
-        return (snap.with_reset_tokens(Some(rt)), auth);
+        return (snap, auth);
     }
     (snap, ClaudeSnapshotAuth::NonOauth)
 }
@@ -1935,7 +1937,7 @@ fn select_live_claude_snapshot(
             attribution.clone(),
         )
     {
-        return Some(enrich_statusline_with_oauth_reset_tokens(
+        return Some(enrich_statusline_with_oauth_metadata(
             snap,
             oauth_entry,
             now_secs,
@@ -1960,7 +1962,7 @@ fn select_live_claude_snapshot(
             attribution.clone(),
         )
     {
-        return Some(enrich_statusline_with_oauth_reset_tokens(
+        return Some(enrich_statusline_with_oauth_metadata(
             snap,
             oauth_entry,
             now_secs,
@@ -1999,10 +2001,10 @@ fn select_live_claude_snapshot(
                 attribution,
             )
         })
-        .map(|snap| enrich_statusline_with_oauth_reset_tokens(snap, oauth_entry, now_secs))
+        .map(|snap| enrich_statusline_with_oauth_metadata(snap, oauth_entry, now_secs))
 }
 
-/// Probes Claude Pro with optional real-disk OAuth cache persistence and macOS Keychain lookup.
+/// Probes Claude with optional real-disk OAuth cache persistence and macOS Keychain lookup.
 #[must_use]
 pub fn probe_with_cache_and_options(
     fs: &dyn FileSystem,
@@ -3953,6 +3955,106 @@ attributes:
         assert_eq!(snap.source_health, SourceHealth::LiveLocal);
         assert_eq!(snap.reset_tokens.map(|rt| rt.available_count), Some(1));
         assert_eq!(auth, ClaudeSnapshotAuth::OauthKeyed { fingerprint: fp });
+        Ok(())
+    }
+
+    #[test]
+    fn statusline_plan_label_defaults_neutral_inherits_oauth_tier_and_resets_on_signout()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::{
+            ClaudeOauthCachedWindow, ClaudeOauthUsageCache, ClaudeSnapshotAuth,
+            hash_cred_generation, probe_with_auth_and_options,
+        };
+        use pace_core::WindowDuration;
+
+        let now = 1_797_650_000_u64;
+        let tmp = tempfile::TempDir::new()?;
+        let claude_dir = tmp.path().join(".claude");
+        let cache_dir = tmp.path().join(".cache");
+        let pace_cache = cache_dir.join("pace");
+        fs::create_dir_all(&claude_dir)?;
+        fs::create_dir_all(&pace_cache)?;
+        fs::write(
+            pace_cache.join("claude-statusline.json"),
+            format!(
+                r#"{{"observed_at":{now},"rate_limits":{{"five_hour":{{"used_percentage":15.0,"resets_at":{}}}}}}}"#,
+                now + 7_200
+            ),
+        )?;
+        let fs_handle = RealFileSystem::with_home(tmp.path().to_string_lossy().into_owned());
+        let no_cmd = crate::NullCommandRunner;
+
+        // 1. Without OAuth credentials, statusline uses neutral "Claude" and NonOauth auth.
+        let (no_oauth_snap, no_oauth_auth) = probe_with_auth_and_options(
+            &fs_handle,
+            &no_cmd,
+            &VirtualClock::new(now),
+            &CacheLoad::Missing,
+            Some(&cache_dir),
+            false,
+        );
+        assert_eq!(no_oauth_auth, ClaudeSnapshotAuth::NonOauth);
+        let ProviderState::Active { plan_label, .. } = no_oauth_snap.state else {
+            return Err("expected Active statusline snapshot".into());
+        };
+        assert_eq!(plan_label.as_str(), "Claude");
+
+        // 2. Matching OAuth cache upgrades statusline plan_label to "Claude Max" with OauthKeyed auth.
+        let cred_a = format!(
+            r#"{{"claudeAiOauth":{{"accessToken":"sk-ant-oat01-max","expiresAt":{},"subscriptionType":"max"}}}}"#,
+            (now + 3_600) * 1000
+        );
+        fs::write(claude_dir.join(".credentials.json"), cred_a.as_bytes())?;
+        let fp_a = hash_cred_generation("file", cred_a.as_bytes());
+        let oauth_entry = ClaudeOauthUsageCache {
+            observed_at: now - 30,
+            cred_fingerprint: Some(fp_a.clone()),
+            plan_label: "Claude Max".to_owned(),
+            windows: vec![ClaudeOauthCachedWindow {
+                kind: WindowKind::Rolling5h,
+                pool_label: None,
+                used_percentage: 20.0,
+                resets_at: Some(now + 7_200),
+                window_secs: WindowDuration::ROLLING_5H.as_secs(),
+            }],
+            reset_tokens: None,
+        };
+        fs::write(
+            pace_cache.join("claude-oauth-usage.json"),
+            serde_json::to_string(&oauth_entry)?,
+        )?;
+        let (max_snap, max_auth) = probe_with_auth_and_options(
+            &fs_handle,
+            &no_cmd,
+            &VirtualClock::new(now),
+            &CacheLoad::Missing,
+            Some(&cache_dir),
+            false,
+        );
+        assert_eq!(
+            max_auth,
+            ClaudeSnapshotAuth::OauthKeyed { fingerprint: fp_a }
+        );
+        let ProviderState::Active { plan_label, .. } = max_snap.state else {
+            return Err("expected Active OAuth-enriched statusline snapshot".into());
+        };
+        assert_eq!(plan_label.as_str(), "Claude Max");
+
+        // 3. Removing credentials reverts plan_label back to neutral "Claude" and NonOauth auth.
+        fs::remove_file(claude_dir.join(".credentials.json"))?;
+        let (signed_out_snap, signed_out_auth) = probe_with_auth_and_options(
+            &fs_handle,
+            &no_cmd,
+            &VirtualClock::new(now),
+            &CacheLoad::Missing,
+            Some(&cache_dir),
+            false,
+        );
+        assert_eq!(signed_out_auth, ClaudeSnapshotAuth::NonOauth);
+        let ProviderState::Active { plan_label, .. } = signed_out_snap.state else {
+            return Err("expected Active snapshot after signout".into());
+        };
+        assert_eq!(plan_label.as_str(), "Claude");
         Ok(())
     }
 }

@@ -287,7 +287,7 @@ fn build_allowance_snapshot(
     let plan_label = parsed
         .plan
         .and_then(|s| NonEmptyLabel::new(s).ok())
-        .unwrap_or_else(|| static_label("OpenCode Go"));
+        .unwrap_or_else(|| static_label(ProviderId::OpenCodeGo.display_name()));
     let last_attempt = (dropped_expired > 0).then(|| {
         make_stale_attempt(
             now_secs,
@@ -490,6 +490,36 @@ mod tests {
             snap.last_attempt.as_ref().map(|a| a.kind),
             Some(pace_core::RefreshAttemptKind::Stale)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn allowance_json_falls_back_to_neutral_opencode_when_plan_omitted()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_797_650_000_u64;
+        let make = |plan: Option<&str>| OpenCodeAllowanceFile {
+            plan: plan.map(str::to_owned),
+            monthly_budget_usd: Some(20.0),
+            monthly_used_usd: Some(5.0),
+            five_hour_used_ratio: None,
+            weekly_used_ratio: None,
+            five_hour_elapsed_ratio: None,
+            weekly_elapsed_ratio: None,
+            monthly_elapsed_ratio: Some(0.5),
+            observed_at_unix: Some(now),
+        };
+        let neutral = build_allowance_snapshot(None, make(None), None, Some(now), now);
+        let ProviderState::Active { plan_label, .. } = neutral.state else {
+            return Err("expected Active neutral opencode snapshot".into());
+        };
+        assert_eq!(plan_label.as_str(), "OpenCode");
+
+        let explicit =
+            build_allowance_snapshot(None, make(Some("OpenCode Go")), None, Some(now), now);
+        let ProviderState::Active { plan_label, .. } = explicit.state else {
+            return Err("expected Active explicit opencode snapshot".into());
+        };
+        assert_eq!(plan_label.as_str(), "OpenCode Go");
         Ok(())
     }
 }

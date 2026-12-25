@@ -246,15 +246,8 @@ fn resolve_raw_reset(raw: Option<&RawResetTime>) -> (Option<u64>, Option<String>
 }
 
 fn map_claude_plan_hint(hint: Option<&str>) -> String {
-    let lower = hint
-        .and_then(|s| sanitize_telemetry_text(s, 48))
-        .map(|s| s.to_ascii_lowercase());
-    match lower.as_deref() {
-        Some(h) if h.contains("enterprise") => "Claude Enterprise".to_owned(),
-        Some(h) if h.contains("team") => "Claude Team".to_owned(),
-        Some(h) if h.contains("max") => "Claude Max".to_owned(),
-        _ => "Claude Pro".to_owned(),
-    }
+    let sanitized = hint.and_then(|s| sanitize_telemetry_text(s, 48));
+    crate::cache::map_claude_plan_label(sanitized.as_deref(), None).to_owned()
 }
 
 fn push_claude_window(
@@ -415,19 +408,8 @@ struct OpenCodeRawPayload {
 }
 
 fn map_chatgpt_plan_type(plan_type: Option<&str>) -> String {
-    let lower = plan_type
-        .and_then(|s| sanitize_telemetry_text(s, 32))
-        .map(|s| s.to_ascii_lowercase());
-    match lower.as_deref() {
-        Some("prolite" | "pro_lite" | "pro-lite") => "ChatGPT Pro Lite".to_owned(),
-        Some("pro") => "ChatGPT Pro".to_owned(),
-        Some("team") => "ChatGPT Team".to_owned(),
-        Some("enterprise") => "ChatGPT Enterprise".to_owned(),
-        Some("edu") => "ChatGPT Edu".to_owned(),
-        Some("go") => "ChatGPT Go".to_owned(),
-        Some("free") => "ChatGPT Free".to_owned(),
-        _ => "ChatGPT Plus".to_owned(),
-    }
+    let sanitized = plan_type.and_then(|s| sanitize_telemetry_text(s, 32));
+    crate::cache::map_chatgpt_plan_label(sanitized.as_deref()).to_owned()
 }
 
 fn map_chatgpt_window(
@@ -654,7 +636,7 @@ fn parse_gemini_payload(
         .plan_label
         .as_deref()
         .and_then(|s| sanitize_telemetry_text(s, 48))
-        .unwrap_or_else(|| "Google AI Ultra".to_owned());
+        .unwrap_or_else(|| ProviderId::GoogleUltra.display_name().to_owned());
 
     let mut windows = Vec::new();
     if !unsupported {
@@ -701,7 +683,7 @@ fn parse_gemini_payload(
             None,
             Some(clean_note(
                 raw.note.as_deref(),
-                "Gemini web does not expose numeric quota meters yet — use agy CLI for live Google Ultra quotas",
+                "Gemini web does not expose numeric quota meters yet — use agy CLI for live Google AI quotas",
             )),
         )
     } else if windows.is_empty() {
@@ -818,7 +800,7 @@ fn parse_opencode_payload(
         .plan_label
         .as_deref()
         .and_then(|s| sanitize_telemetry_text(s, 64))
-        .unwrap_or_else(|| "OpenCode Go".to_owned());
+        .unwrap_or_else(|| ProviderId::OpenCodeGo.display_name().to_owned());
 
     let mut windows = Vec::new();
     if !unsupported {
@@ -1451,6 +1433,42 @@ mod tests {
         };
         assert_eq!(bad_gem_file.windows.len(), 1);
         assert!(bad_gem_file.reset_tokens.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn web_parsers_use_neutral_fallbacks_when_tier_missing()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_765_000_000_u64;
+        let check = |provider: ProviderId, raw: &str, expected: &str| -> Result<(), String> {
+            let ParsedWebPayload::Telemetry(file) = parse_web_provider_payload(provider, raw, now)?
+            else {
+                return Err(format!("expected Telemetry for {provider:?}"));
+            };
+            assert_eq!(file.plan_label, expected);
+            Ok(())
+        };
+        check(
+            ProviderId::ClaudePro,
+            r#"{"status":"ok","plan_hint":"user_profile","usage":{"five_hour":{"utilization":20.0}}}"#,
+            "Claude",
+        )?;
+        check(
+            ProviderId::ChatGptPlus,
+            r#"{"status":"ok","plan_type":"unknown","primary_window":{"used_percent":20.0}}"#,
+            "ChatGPT",
+        )?;
+        check(
+            ProviderId::GoogleUltra,
+            r#"{"status":"unsupported"}"#,
+            "Google AI",
+        )?;
+        check(
+            ProviderId::OpenCodeGo,
+            r#"{"status":"ok","monthly":{"percent":25.0}}"#,
+            "OpenCode",
+        )?;
+        check(ProviderId::GrokUltra, r#"{"status":"unsupported"}"#, "Grok")?;
         Ok(())
     }
 }

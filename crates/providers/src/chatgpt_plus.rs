@@ -489,21 +489,9 @@ fn build_codex_snapshot(
         return None;
     }
 
-    let plan_label = match rate_limits
-        .plan_type
-        .as_deref()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("prolite" | "pro_lite" | "pro-lite") => static_label("ChatGPT Pro Lite"),
-        Some("pro") => static_label("ChatGPT Pro"),
-        Some("team") => static_label("ChatGPT Team"),
-        Some("enterprise") => static_label("ChatGPT Enterprise"),
-        Some("edu") => static_label("ChatGPT Edu"),
-        Some("go") => static_label("ChatGPT Go"),
-        Some("free") => static_label("ChatGPT Free"),
-        _ => static_label("ChatGPT Plus"),
-    };
+    let plan_label = static_label(crate::cache::map_chatgpt_plan_label(
+        rate_limits.plan_type.as_deref(),
+    ));
     let top_attribution = match (
         top_project.and_then(|s| NonEmptyLabel::new(s).ok()),
         top_model.and_then(|s| NonEmptyLabel::new(s).ok()),

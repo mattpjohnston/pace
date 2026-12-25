@@ -1001,8 +1001,8 @@ fn spend_mode_renders_kpis_daily_bars_and_breakdowns() -> Result<(), Box<dyn Err
         "missing provider breakdown:\n{rendered}"
     );
     assert!(
-        rendered.contains("Claude Pro"),
-        "missing Claude Pro row:\n{rendered}"
+        rendered.contains("Claude"),
+        "missing Claude row:\n{rendered}"
     );
     assert!(
         rendered.contains("claude-sonnet-4-6 (Claude)"),
@@ -1434,19 +1434,19 @@ fn spend_mode_preserves_provider_partial_marker_at_76_and_80_cols() -> Result<()
         let rendered = buffer_to_string(&term);
         let oc_line = rendered
             .lines()
-            .find(|l| l.contains("OpenCode Go"))
-            .ok_or_else(|| format!("missing OpenCode Go row at {width} cols:\n{rendered}"))?;
+            .find(|l| l.contains("OpenCode"))
+            .ok_or_else(|| format!("missing OpenCode row at {width} cols:\n{rendered}"))?;
         assert!(
             oc_line.contains("[partial]"),
-            "OpenCode Go [partial] clipped at {width} cols:\n{oc_line}"
+            "OpenCode [partial] clipped at {width} cols:\n{oc_line}"
         );
         let google_line = rendered
             .lines()
-            .find(|l| l.contains("Google Ultra"))
-            .ok_or_else(|| format!("missing Google Ultra row at {width} cols:\n{rendered}"))?;
+            .find(|l| l.contains("Google AI"))
+            .ok_or_else(|| format!("missing Google AI row at {width} cols:\n{rendered}"))?;
         assert!(
             google_line.contains("[partial]"),
-            "Google Ultra [partial] clipped at {width} cols:\n{google_line}"
+            "Google AI [partial] clipped at {width} cols:\n{google_line}"
         );
     }
     Ok(())
