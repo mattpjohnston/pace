@@ -202,6 +202,9 @@ pub fn probe_local_system() -> DashboardSnapshot {
     let cmd = RealCommandRunner;
     let clock = SystemClock;
     let persist_cache = fs.cache_dir().map(std::path::PathBuf::from);
+    if let Some(ref cache_dir) = persist_cache {
+        crate::watchdog::maybe_sweep_once_for_cache_root(cache_dir);
+    }
     probe_all_internal(
         &fs,
         &cmd,
@@ -984,6 +987,9 @@ pub fn probe_local_system_cached(ttl_secs: u64) -> DashboardSnapshot {
     let cmd = RealCommandRunner;
     let clock = SystemClock;
     let persist_cache = fs.cache_dir().map(std::path::PathBuf::from);
+    if let Some(ref cache_dir) = persist_cache {
+        crate::watchdog::maybe_sweep_once_for_cache_root(cache_dir);
+    }
     probe_system_cached_with(
         &fs,
         &cmd,
@@ -1005,6 +1011,9 @@ pub fn probe_local_system_fresh() -> DashboardSnapshot {
     let cmd = RealCommandRunner;
     let clock = SystemClock;
     let persist_cache = fs.cache_dir().map(std::path::PathBuf::from);
+    if let Some(ref cache_dir) = persist_cache {
+        crate::watchdog::maybe_sweep_once_for_cache_root(cache_dir);
+    }
     probe_system_cached_with(
         &fs,
         &cmd,

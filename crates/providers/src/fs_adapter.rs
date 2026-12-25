@@ -14,7 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const MAX_CMD_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
 const PIPE_CHUNK_BYTES: usize = 8 * 1024;
 const PIPE_DRAIN_GRACE: Duration = Duration::from_millis(250);
-const CLEANUP_HELPER_TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) const CLEANUP_HELPER_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Wall-clock boundary backed by `std::time::SystemTime`.
 #[derive(Debug, Default, Clone, Copy)]
@@ -629,7 +629,7 @@ impl FileSystem for RealFileSystem {
     }
 }
 
-fn wait_for_cleanup_helper(mut child: Child, timeout: Duration) {
+pub(crate) fn wait_for_cleanup_helper(mut child: Child, timeout: Duration) {
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
@@ -654,36 +654,41 @@ fn wait_for_cleanup_helper(mut child: Child, timeout: Duration) {
     }
 }
 
-fn terminate_child(mut child: Child) {
+pub(crate) fn terminate_child(mut child: Child) {
+    let pid = child.id();
     #[cfg(unix)]
     {
-        let pgid = format!("-{}", child.id());
-        let kill_bin = if Path::new("/bin/kill").exists() {
-            "/bin/kill"
-        } else {
-            "kill"
-        };
-        if let Ok(helper) = Command::new(kill_bin)
-            .args(["-s", "KILL", "--", &pgid])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            wait_for_cleanup_helper(helper, CLEANUP_HELPER_TIMEOUT);
+        if crate::watchdog::is_safe_kill_target(pid, pid) && pid != std::process::id() {
+            let target_group = format!("-{pid}");
+            let kill_bin = if Path::new("/bin/kill").exists() {
+                "/bin/kill"
+            } else {
+                "kill"
+            };
+            if let Ok(helper) = Command::new(kill_bin)
+                .args(["-s", "KILL", "--", &target_group])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                wait_for_cleanup_helper(helper, CLEANUP_HELPER_TIMEOUT);
+            }
         }
     }
     #[cfg(windows)]
     {
-        let pid = child.id().to_string();
-        if let Ok(helper) = Command::new("taskkill")
-            .args(["/PID", &pid, "/T", "/F"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            wait_for_cleanup_helper(helper, CLEANUP_HELPER_TIMEOUT);
+        if crate::watchdog::is_safe_kill_target(pid, pid) && pid != std::process::id() {
+            let pid_str = pid.to_string();
+            if let Ok(helper) = Command::new("taskkill")
+                .args(["/PID", &pid_str, "/T", "/F"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                wait_for_cleanup_helper(helper, CLEANUP_HELPER_TIMEOUT);
+            }
         }
     }
     let _ = child.kill();
@@ -999,11 +1004,95 @@ fn spawn_first_working_candidate(
     )
 }
 
+struct CommandEnv<'a> {
+    path_var: Option<&'a OsStr>,
+    home: Option<&'a str>,
+    registry_root: Option<&'a Path>,
+}
+
+fn default_registry_root_for(fs: &RealFileSystem, path_var: Option<&OsStr>) -> Option<PathBuf> {
+    if path_var.is_some_and(OsStr::is_empty) {
+        return None;
+    }
+    fs.cache_dir().map(PathBuf::from)
+}
+
+fn default_registry_root(path_var: Option<&OsStr>) -> Option<PathBuf> {
+    default_registry_root_for(&RealFileSystem::from_env(), path_var)
+}
+
 /// Real OS subprocess runner enforcing a strict wall-clock deadline per CLI call.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct RealCommandRunner;
 
 impl RealCommandRunner {
+    /// Runs `program` with watchdog lease tracking rooted at `registry_root`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CommandError`] if the binary is missing, fails to execute, or exceeds `timeout_ms`.
+    pub fn run_with_registry(
+        &self,
+        program: &str,
+        args: &[&str],
+        timeout_ms: u64,
+        registry_root: Option<&Path>,
+    ) -> Result<CommandOutput, CommandError> {
+        let path_var = env::var_os("PATH");
+        let home = env_home();
+        let env_cfg = CommandEnv {
+            path_var: path_var.as_deref(),
+            home: home.as_deref(),
+            registry_root,
+        };
+        Self::run_with_env_and_registry(program, args, None, timeout_ms, &env_cfg)
+    }
+
+    #[cfg(all(test, unix))]
+    fn run_with_stdin_and_registry(
+        program: &str,
+        args: &[&str],
+        stdin_payload: &str,
+        timeout_ms: u64,
+        registry_root: Option<&Path>,
+    ) -> Result<CommandOutput, CommandError> {
+        let path_var = env::var_os("PATH");
+        let home = env_home();
+        let env_cfg = CommandEnv {
+            path_var: path_var.as_deref(),
+            home: home.as_deref(),
+            registry_root,
+        };
+        Self::run_with_env_and_registry(program, args, Some(stdin_payload), timeout_ms, &env_cfg)
+    }
+
+    #[cfg(all(test, unix))]
+    fn run_stdin_until_with_registry(
+        program: &str,
+        args: &[&str],
+        stdin_payload: &str,
+        stop_predicate: &dyn Fn(&str) -> bool,
+        timeout_ms: u64,
+        registry_root: Option<&Path>,
+    ) -> Result<CommandOutput, CommandError> {
+        let path_var = env::var_os("PATH");
+        let home = env_home();
+        let env_cfg = CommandEnv {
+            path_var: path_var.as_deref(),
+            home: home.as_deref(),
+            registry_root,
+        };
+        Self::run_stdin_until_with_env_and_registry(
+            program,
+            args,
+            stdin_payload,
+            stop_predicate,
+            timeout_ms,
+            &env_cfg,
+        )
+    }
+
+    #[cfg(all(test, unix))]
     fn run_with_env(
         program: &str,
         args: &[&str],
@@ -1012,9 +1101,25 @@ impl RealCommandRunner {
         path_var: Option<&OsStr>,
         home: Option<&str>,
     ) -> Result<CommandOutput, CommandError> {
-        let search_path = augmented_search_path(path_var, home, env::consts::OS);
-        let candidates = resolve_program_candidates(program, path_var, home, env::consts::OS);
-        let mut child = spawn_first_working_candidate(
+        let env_cfg = CommandEnv {
+            path_var,
+            home,
+            registry_root: None,
+        };
+        Self::run_with_env_and_registry(program, args, stdin_payload, timeout_ms, &env_cfg)
+    }
+
+    fn run_with_env_and_registry(
+        program: &str,
+        args: &[&str],
+        stdin_payload: Option<&str>,
+        timeout_ms: u64,
+        env_cfg: &CommandEnv<'_>,
+    ) -> Result<CommandOutput, CommandError> {
+        let search_path = augmented_search_path(env_cfg.path_var, env_cfg.home, env::consts::OS);
+        let candidates =
+            resolve_program_candidates(program, env_cfg.path_var, env_cfg.home, env::consts::OS);
+        let child = spawn_first_working_candidate(
             program,
             args,
             &candidates,
@@ -1022,52 +1127,36 @@ impl RealCommandRunner {
             stdin_payload.is_some(),
         )?;
 
-        let out_rx = spawn_pipe_reader(child.stdout.take());
-        let err_rx = spawn_pipe_reader(child.stderr.take());
+        let registry = env_cfg
+            .registry_root
+            .map(|root| crate::watchdog::ProbeRegistry::for_cache_root(root.to_path_buf()));
+        let now_secs = SystemClock.now_unix_secs();
+        let mut guarded = crate::watchdog::GuardedChild::new(
+            child,
+            program,
+            timeout_ms,
+            registry.as_ref(),
+            now_secs,
+        );
+        let (stdout_pipe, stderr_pipe, stdin_pipe) =
+            guarded.child_mut().map_or((None, None, None), |c| {
+                (c.stdout.take(), c.stderr.take(), c.stdin.take())
+            });
+        let out_rx = spawn_pipe_reader(stdout_pipe);
+        let err_rx = spawn_pipe_reader(stderr_pipe);
         let stdin_done_rx =
-            stdin_payload.map(|payload| spawn_eof_stdin_writer(child.stdin.take(), payload));
+            stdin_payload.map(|payload| spawn_eof_stdin_writer(stdin_pipe, payload));
         let mut stdin_result: Option<Result<(), ErrorKind>> = None;
 
-        let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(50));
-        let exit_status = loop {
-            if let Some(ref rx) = stdin_done_rx
-                && stdin_result.is_none()
-                && let Ok(res) = rx.try_recv()
-            {
-                if let Err(kind) = res
-                    && kind != ErrorKind::BrokenPipe
-                {
-                    terminate_child(child);
-                    break Err(CommandError::ExecutionFailed {
-                        program: program.to_owned(),
-                        reason: kind.to_string(),
-                    });
-                }
-                stdin_result = Some(res);
-            }
-            match child.try_wait() {
-                Ok(Some(status)) => break Ok(status),
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        terminate_child(child);
-                        break Err(CommandError::TimedOut {
-                            program: program.to_owned(),
-                            timeout_ms,
-                        });
-                    }
-                    thread::sleep(Duration::from_millis(15));
-                }
-                Err(err) => {
-                    terminate_child(child);
-                    break Err(CommandError::ExecutionFailed {
-                        program: program.to_owned(),
-                        reason: err.kind().to_string(),
-                    });
-                }
-            }
-        };
-
-        let status = exit_status?;
+        let tracker = crate::watchdog::DeadlineTracker::new(timeout_ms.max(50));
+        let status = wait_for_guarded_exit(
+            program,
+            &mut guarded,
+            stdin_done_rx.as_ref(),
+            &mut stdin_result,
+            timeout_ms,
+            &tracker,
+        )?;
         let drain_deadline = Instant::now() + PIPE_DRAIN_GRACE;
         if let Some(ref rx) = stdin_done_rx
             && stdin_result.is_none()
@@ -1095,32 +1184,46 @@ impl RealCommandRunner {
         })
     }
 
-    fn run_stdin_until_with_env(
+    fn run_stdin_until_with_env_and_registry(
         program: &str,
         args: &[&str],
         stdin_payload: &str,
         stop_predicate: &dyn Fn(&str) -> bool,
         timeout_ms: u64,
-        path_var: Option<&OsStr>,
-        home: Option<&str>,
+        env_cfg: &CommandEnv<'_>,
     ) -> Result<CommandOutput, CommandError> {
-        let search_path = augmented_search_path(path_var, home, env::consts::OS);
-        let candidates = resolve_program_candidates(program, path_var, home, env::consts::OS);
-        let mut child =
-            spawn_first_working_candidate(program, args, &candidates, &search_path, true)?;
+        let search_path = augmented_search_path(env_cfg.path_var, env_cfg.home, env::consts::OS);
+        let candidates =
+            resolve_program_candidates(program, env_cfg.path_var, env_cfg.home, env::consts::OS);
+        let child = spawn_first_working_candidate(program, args, &candidates, &search_path, true)?;
 
-        let out_rx = spawn_line_reader(child.stdout.take());
-        let err_rx = spawn_pipe_reader(child.stderr.take());
-        let mut stdin_writer = spawn_stdin_writer(child.stdin.take(), stdin_payload);
-        let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(50));
+        let registry = env_cfg
+            .registry_root
+            .map(|root| crate::watchdog::ProbeRegistry::for_cache_root(root.to_path_buf()));
+        let now_secs = SystemClock.now_unix_secs();
+        let mut guarded = crate::watchdog::GuardedChild::new(
+            child,
+            program,
+            timeout_ms,
+            registry.as_ref(),
+            now_secs,
+        );
+        let (stdout_pipe, stderr_pipe, stdin_pipe) =
+            guarded.child_mut().map_or((None, None, None), |c| {
+                (c.stdout.take(), c.stderr.take(), c.stdin.take())
+            });
+        let out_rx = spawn_line_reader(stdout_pipe);
+        let err_rx = spawn_pipe_reader(stderr_pipe);
+        let mut stdin_writer = spawn_stdin_writer(stdin_pipe, stdin_payload);
+        let tracker = crate::watchdog::DeadlineTracker::new(timeout_ms.max(50));
         let (exit_status, mut matched, mut stdout, stdout_eof) = wait_for_matching_line(
             program,
-            child,
+            &mut guarded,
             &mut stdin_writer,
             &out_rx,
             stop_predicate,
             timeout_ms,
-            deadline,
+            &tracker,
         )?;
         stdin_writer.close();
 
@@ -1218,14 +1321,70 @@ fn spawn_stdin_writer(stdin: Option<std::process::ChildStdin>, payload: &str) ->
     }
 }
 
+fn wait_for_guarded_exit(
+    program: &str,
+    guarded: &mut crate::watchdog::GuardedChild<'_>,
+    stdin_done_rx: Option<&mpsc::Receiver<Result<(), ErrorKind>>>,
+    stdin_result: &mut Option<Result<(), ErrorKind>>,
+    timeout_ms: u64,
+    tracker: &crate::watchdog::DeadlineTracker,
+) -> Result<std::process::ExitStatus, CommandError> {
+    loop {
+        if let Some(rx) = stdin_done_rx
+            && stdin_result.is_none()
+            && let Ok(res) = rx.try_recv()
+        {
+            if let Err(kind) = res
+                && kind != ErrorKind::BrokenPipe
+            {
+                guarded.terminate_now();
+                return Err(CommandError::ExecutionFailed {
+                    program: program.to_owned(),
+                    reason: kind.to_string(),
+                });
+            }
+            *stdin_result = Some(res);
+        }
+        let Some(child_handle) = guarded.child_mut() else {
+            return Err(CommandError::ExecutionFailed {
+                program: program.to_owned(),
+                reason: "child handle unavailable".to_owned(),
+            });
+        };
+        match child_handle.try_wait() {
+            Ok(Some(status)) => {
+                guarded.disarm_exited();
+                return Ok(status);
+            }
+            Ok(None) => {
+                if tracker.check().is_some() {
+                    guarded.terminate_now();
+                    return Err(CommandError::TimedOut {
+                        program: program.to_owned(),
+                        timeout_ms,
+                    });
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            Err(err) => {
+                guarded.terminate_now();
+                return Err(CommandError::ExecutionFailed {
+                    program: program.to_owned(),
+                    reason: err.kind().to_string(),
+                });
+            }
+        }
+    }
+}
+
 fn wait_for_matching_line(
     program: &str,
-    mut child: Child,
+    guarded: &mut crate::watchdog::GuardedChild<'_>,
     stdin_writer: &mut StdinWriter,
     out_rx: &mpsc::Receiver<String>,
     stop_predicate: &dyn Fn(&str) -> bool,
     timeout_ms: u64,
-    deadline: Instant,
+    tracker: &crate::watchdog::DeadlineTracker,
 ) -> Result<(Option<std::process::ExitStatus>, bool, String, bool), CommandError> {
     let mut stdout = String::new();
     let mut stdout_eof = false;
@@ -1233,17 +1392,16 @@ fn wait_for_matching_line(
     loop {
         if let Some(kind) = stdin_writer.take_error() {
             stdin_writer.close();
-            terminate_child(child);
+            guarded.terminate_now();
             return Err(CommandError::ExecutionFailed {
                 program: program.to_owned(),
                 reason: kind.to_string(),
             });
         }
 
-        let now = Instant::now();
-        if now >= deadline {
+        if tracker.check().is_some() {
             stdin_writer.close();
-            terminate_child(child);
+            guarded.terminate_now();
             return Err(CommandError::TimedOut {
                 program: program.to_owned(),
                 timeout_ms,
@@ -1251,14 +1409,12 @@ fn wait_for_matching_line(
         }
 
         if !stdout_eof {
-            let step = deadline
-                .saturating_duration_since(now)
-                .min(Duration::from_millis(50));
+            let step = tracker.remaining().min(Duration::from_millis(50));
             match out_rx.recv_timeout(step) {
                 Ok(line) => {
                     if push_line_with_match(&line, &mut stdout, stop_predicate) {
                         stdin_writer.close();
-                        terminate_child(child);
+                        guarded.terminate_now();
                         return Ok((None, true, stdout, stdout_eof));
                     }
                     continue;
@@ -1271,13 +1427,23 @@ fn wait_for_matching_line(
             }
         }
 
-        match child.try_wait() {
-            Ok(Some(status)) => return Ok((Some(status), false, stdout, stdout_eof)),
+        let Some(child_handle) = guarded.child_mut() else {
+            stdin_writer.close();
+            return Err(CommandError::ExecutionFailed {
+                program: program.to_owned(),
+                reason: "child handle unavailable".to_owned(),
+            });
+        };
+        match child_handle.try_wait() {
+            Ok(Some(status)) => {
+                guarded.disarm_exited();
+                return Ok((Some(status), false, stdout, stdout_eof));
+            }
             Ok(None) if stdout_eof => thread::sleep(Duration::from_millis(15)),
             Ok(None) => {}
             Err(err) => {
                 stdin_writer.close();
-                terminate_child(child);
+                guarded.terminate_now();
                 return Err(CommandError::ExecutionFailed {
                     program: program.to_owned(),
                     reason: err.kind().to_string(),
@@ -1303,14 +1469,13 @@ impl CommandRunner for RealCommandRunner {
     ) -> Result<CommandOutput, CommandError> {
         let path_var = env::var_os("PATH");
         let home = env_home();
-        Self::run_with_env(
-            program,
-            args,
-            None,
-            timeout_ms,
-            path_var.as_deref(),
-            home.as_deref(),
-        )
+        let registry_root = default_registry_root(path_var.as_deref());
+        let env_cfg = CommandEnv {
+            path_var: path_var.as_deref(),
+            home: home.as_deref(),
+            registry_root: registry_root.as_deref(),
+        };
+        Self::run_with_env_and_registry(program, args, None, timeout_ms, &env_cfg)
     }
 
     fn run_with_stdin(
@@ -1322,14 +1487,13 @@ impl CommandRunner for RealCommandRunner {
     ) -> Result<CommandOutput, CommandError> {
         let path_var = env::var_os("PATH");
         let home = env_home();
-        Self::run_with_env(
-            program,
-            args,
-            Some(stdin_payload),
-            timeout_ms,
-            path_var.as_deref(),
-            home.as_deref(),
-        )
+        let registry_root = default_registry_root(path_var.as_deref());
+        let env_cfg = CommandEnv {
+            path_var: path_var.as_deref(),
+            home: home.as_deref(),
+            registry_root: registry_root.as_deref(),
+        };
+        Self::run_with_env_and_registry(program, args, Some(stdin_payload), timeout_ms, &env_cfg)
     }
 
     fn run_stdin_until(
@@ -1342,14 +1506,19 @@ impl CommandRunner for RealCommandRunner {
     ) -> Result<CommandOutput, CommandError> {
         let path_var = env::var_os("PATH");
         let home = env_home();
-        Self::run_stdin_until_with_env(
+        let registry_root = default_registry_root(path_var.as_deref());
+        let env_cfg = CommandEnv {
+            path_var: path_var.as_deref(),
+            home: home.as_deref(),
+            registry_root: registry_root.as_deref(),
+        };
+        Self::run_stdin_until_with_env_and_registry(
             program,
             args,
             stdin_payload,
             stop_predicate,
             timeout_ms,
-            path_var.as_deref(),
-            home.as_deref(),
+            &env_cfg,
         )
     }
 }
@@ -1371,15 +1540,46 @@ impl CommandRunner for NullCommandRunner {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::RealCommandRunner;
-    use pace_core::CommandRunner;
+    use super::{RealCommandRunner, RealFileSystem, default_registry_root_for};
+    use std::ffi::OsStr;
+    use std::path::PathBuf;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn default_registry_root_uses_xdg_cache_without_home_and_skips_empty_path() {
+        let xdg_only_fs = RealFileSystem {
+            home: None,
+            xdg_cache: Some("/tmp/pace-xdg-cache".to_owned()),
+            xdg_config: None,
+            xdg_data: None,
+        };
+        assert_eq!(
+            default_registry_root_for(&xdg_only_fs, Some(OsStr::new("/usr/bin:/bin"))),
+            Some(PathBuf::from("/tmp/pace-xdg-cache"))
+        );
+        assert_eq!(
+            default_registry_root_for(&xdg_only_fs, Some(OsStr::new(""))),
+            None
+        );
+
+        let home_only_fs = RealFileSystem {
+            home: Some("/tmp/pace-home".to_owned()),
+            xdg_cache: None,
+            xdg_config: None,
+            xdg_data: None,
+        };
+        assert_eq!(
+            default_registry_root_for(&home_only_fs, None),
+            Some(PathBuf::from("/tmp/pace-home/.cache"))
+        );
+    }
 
     #[test]
     fn command_runner_does_not_hang_when_grandchild_keeps_stdout_open()
     -> Result<(), Box<dyn std::error::Error>> {
         let start = Instant::now();
-        let res = RealCommandRunner.run("sh", &["-c", "printf ok; sleep 3 &"], 2_000);
+        let res =
+            RealCommandRunner.run_with_registry("sh", &["-c", "printf ok; sleep 3 &"], 2_000, None);
         let elapsed = start.elapsed();
         assert!(elapsed < Duration::from_millis(1_500), "took {elapsed:?}");
         let Ok(out) = res else {
@@ -1403,10 +1603,11 @@ mod tests {
         let pid_str = pid_path.to_str().ok_or("non-utf8 temp dir path")?;
 
         let start = Instant::now();
-        let res = RealCommandRunner.run(
+        let res = RealCommandRunner.run_with_registry(
             "sh",
             &["-c", "sleep 30 & echo \"$!\" > \"$1\"; wait", "_", pid_str],
             400,
+            None,
         );
         let elapsed = start.elapsed();
         assert!(elapsed < Duration::from_millis(2_000), "took {elapsed:?}");
@@ -1652,7 +1853,7 @@ mod tests {
     fn run_stdin_until_stops_promptly_on_matching_line_and_times_out_when_unmatched()
     -> Result<(), Box<dyn std::error::Error>> {
         let start = Instant::now();
-        let out = RealCommandRunner.run_stdin_until(
+        let out = RealCommandRunner::run_stdin_until_with_registry(
             "sh",
             &[
                 "-c",
@@ -1661,17 +1862,19 @@ mod tests {
             "{\"id\":1}\n{\"id\":2}\n",
             &|line| line.contains("\"id\":2"),
             3_000,
+            None,
         )?;
         assert!(start.elapsed() < Duration::from_secs(2));
         assert_eq!(out.exit_code, 0);
         assert!(out.stdout.contains("\"id\":2"));
 
-        let Err(err) = RealCommandRunner.run_stdin_until(
+        let Err(err) = RealCommandRunner::run_stdin_until_with_registry(
             "sh",
             &["-c", "echo '{\"id\":1}'; cat >/dev/null"],
             "{\"id\":1}\n",
             &|line| line.contains("\"id\":2"),
             180,
+            None,
         ) else {
             return Err("expected timeout when stop predicate never matches".into());
         };
@@ -1683,12 +1886,13 @@ mod tests {
     fn run_stdin_until_closes_stdin_on_stdout_eof_so_child_exits_promptly()
     -> Result<(), Box<dyn std::error::Error>> {
         let start = Instant::now();
-        let out = RealCommandRunner.run_stdin_until(
+        let out = RealCommandRunner::run_stdin_until_with_registry(
             "sh",
             &["-c", "printf 'ignored\\n'; exec 1>&-; cat >/dev/null"],
             "{\"id\":1}\n",
             &|line| line.contains("\"id\":2"),
             3_000,
+            None,
         )?;
         assert!(
             start.elapsed() < Duration::from_secs(1),
@@ -1715,7 +1919,7 @@ mod tests {
         assert!(stdout.ends_with(matched_line));
 
         // 2. End-to-end piped stream with invalid UTF-8 expansion filling near the cap first.
-        let out = RealCommandRunner.run_stdin_until(
+        let out = RealCommandRunner::run_stdin_until_with_registry(
             "sh",
             &[
                 "-c",
@@ -1724,6 +1928,7 @@ mod tests {
             "{\"id\":1}\n",
             &|line| line.contains("\"id\":2"),
             5_000,
+            None,
         )?;
         assert_eq!(out.exit_code, 0);
         assert!(out.stdout.len() <= MAX_CMD_OUTPUT_BYTES);
@@ -1736,11 +1941,12 @@ mod tests {
     fn run_with_stdin_closes_stdin_handles_large_payloads_early_close_and_timeout()
     -> Result<(), Box<dyn std::error::Error>> {
         let start = Instant::now();
-        let out = RealCommandRunner.run_with_stdin(
+        let out = RealCommandRunner::run_with_stdin_and_registry(
             "sh",
             &["-c", "cat"],
             "header = \"Authorization: Bearer demo\"\n",
             3_000,
+            None,
         )?;
         assert!(start.elapsed() < Duration::from_secs(2));
         assert_eq!(out.exit_code, 0);
@@ -1748,17 +1954,23 @@ mod tests {
 
         // Large payload (> 128 KiB, exceeding typical OS pipe buffer) completes without deadlock.
         let large_payload = "a".repeat(200_000);
-        let large_out =
-            RealCommandRunner.run_with_stdin("sh", &["-c", "wc -c"], &large_payload, 5_000)?;
+        let large_out = RealCommandRunner::run_with_stdin_and_registry(
+            "sh",
+            &["-c", "wc -c"],
+            &large_payload,
+            5_000,
+            None,
+        )?;
         assert_eq!(large_out.exit_code, 0);
         assert_eq!(large_out.stdout.trim(), "200000");
 
         // Early stdin closure on a child exiting 0 reports incomplete delivery as ExecutionFailed.
-        let early_err = RealCommandRunner.run_with_stdin(
+        let early_err = RealCommandRunner::run_with_stdin_and_registry(
             "sh",
             &["-c", "exec 0<&-; exit 0"],
             &large_payload,
             3_000,
+            None,
         );
         assert!(matches!(
             early_err,
@@ -1766,11 +1978,12 @@ mod tests {
         ));
 
         // Timeout terminates a stalled stdin-consuming child cleanly.
-        let timeout_err = RealCommandRunner.run_with_stdin(
+        let timeout_err = RealCommandRunner::run_with_stdin_and_registry(
             "sh",
             &["-c", "cat >/dev/null; sleep 5"],
             "small\n",
             150,
+            None,
         );
         assert!(matches!(
             timeout_err,
