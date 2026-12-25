@@ -2451,3 +2451,252 @@ test("Menu Bar Custom conditional rules composer updates live preview cleanly", 
     await ctx.close();
   }
 });
+
+test("multi-account fleet card fits 376px in light & dark with deduplicated rail, independent drawers, and exact-account focus", async ({
+  browser,
+}) => {
+  for (const scheme of ["light", "dark"] as const) {
+    const ctx = await browser.newContext({ viewport: { width: 376, height: 540 } });
+    const consoleErrors: string[] = [];
+    try {
+      const page = await ctx.newPage();
+      page.on("console", (msg) => {
+        if (msg.type() === "error") {
+          consoleErrors.push(msg.text());
+        }
+      });
+      page.on("pageerror", (err) => consoleErrors.push(String(err)));
+
+      await page.addInitScript((colorScheme) => {
+        const now = 1_765_000_000;
+        const snapshot = {
+          schema_version: 2,
+          captured_at_unix_secs: now,
+          evaluated_at_unix_secs: null,
+          active_count: 3,
+          degraded_count: 0,
+          total_providers: 3,
+          bottleneck: {
+            provider_id: "claude_pro",
+            provider_short: "Claude",
+            pool_label: null,
+            window_kind: "rolling_5h",
+            used_percent: 100,
+            resets_in_secs: 10_800,
+            pace: { kind: "exhausted" },
+            plan_label: "Claude Max",
+            account_label: "Work",
+            source_health: "snapshot_cache",
+            observed_at_unix_secs: now,
+            observation_id: "obs-worke2efocus",
+            resets_at_unix_secs: now + 10_800,
+            used_ppm: 1_000_000,
+            window_secs: 18_000,
+          },
+          providers: [
+            {
+              id: "claude_pro",
+              display_name: "Claude Pro",
+              short_code: "Claude",
+              account_label: "Personal",
+              account_active: true,
+              source_health: "live_local",
+              detected_path: "/home/dev/.claude",
+              state: {
+                status: "active",
+                plan_label: "Claude Pro",
+                windows: [
+                  {
+                    kind: "rolling_5h",
+                    pool_label: null,
+                    used: 0.25,
+                    elapsed: 0.5,
+                    window_secs: 18_000,
+                    resets_in_secs: 9_000,
+                    resets_at_unix_secs: now + 9_000,
+                    pace: { kind: "on_pace", headroom: 0.25 },
+                    observed_at_unix_secs: now,
+                    cost_usd: null,
+                    budget_usd: null,
+                  },
+                ],
+                sparkline: [5, 10, 15, 25],
+                top_attribution: {
+                  top_project: "personal-repo",
+                  top_model: "claude-sonnet-4-6",
+                  cache_hit_ratio: 0.6,
+                },
+              },
+              last_attempt: null,
+              reset_tokens: null,
+            },
+            {
+              id: "claude_pro",
+              display_name: "Claude Pro",
+              short_code: "Claude",
+              account_label: "Work",
+              account_active: false,
+              source_health: "snapshot_cache",
+              detected_path: "/home/dev/.claude",
+              state: {
+                status: "active",
+                plan_label: "Claude Max",
+                windows: [
+                  {
+                    kind: "rolling_5h",
+                    pool_label: null,
+                    used: 1.0,
+                    elapsed: 0.4,
+                    window_secs: 18_000,
+                    resets_in_secs: 10_800,
+                    resets_at_unix_secs: now + 10_800,
+                    pace: { kind: "exhausted" },
+                    observed_at_unix_secs: now,
+                    cost_usd: null,
+                    budget_usd: null,
+                  },
+                ],
+                sparkline: [25, 60, 85, 100],
+                top_attribution: {
+                  top_project: "work-repo",
+                  top_model: "claude-opus-4-6",
+                  cache_hit_ratio: 0.72,
+                },
+              },
+              last_attempt: null,
+              reset_tokens: null,
+            },
+            {
+              id: "google_ultra",
+              display_name: "Google Ultra",
+              short_code: "Gemini",
+              account_label: null,
+              account_active: null,
+              source_health: "live_local",
+              detected_path: "/home/dev/.gemini",
+              state: {
+                status: "active",
+                plan_label: "Google AI Ultra",
+                windows: [
+                  {
+                    kind: "rolling_5h",
+                    pool_label: "Gemini",
+                    used: 0.15,
+                    elapsed: 0.4,
+                    window_secs: 18_000,
+                    resets_in_secs: 10_800,
+                    resets_at_unix_secs: now + 10_800,
+                    pace: { kind: "on_pace", headroom: 0.25 },
+                    observed_at_unix_secs: now,
+                    cost_usd: null,
+                    budget_usd: null,
+                  },
+                ],
+                sparkline: [],
+                top_attribution: null,
+              },
+              last_attempt: null,
+              reset_tokens: null,
+            },
+          ],
+        };
+        (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {
+          invoke: async (cmd: string) => {
+            if (cmd === "get_dashboard_snapshot") return snapshot;
+            if (cmd === "get_probe_in_flight") return { probing: false, seq: 0 };
+            if (cmd === "get_setup_status") {
+              return {
+                launch_at_login_supported: false,
+                launch_at_login: false,
+                cli_link: { kind: "not_applicable" },
+                web_connectors: [],
+              };
+            }
+            if (cmd === "get_ui_appearance") {
+              return {
+                revision: 1,
+                app_version: "1.6.0",
+                host_platform: "linux",
+                theme_override: "auto",
+                effective_theme: "linux",
+                vibrancy_supported: false,
+                tray_title_supported: false,
+                tray_color_mode: "light_bar",
+                menu_bar_display: "icon_only",
+                menu_bar_rules: [],
+                show_tray_tokens: false,
+                notify_on_reset: true,
+                show_popover_spend: false,
+                tray_focus: "auto",
+                color_scheme: colorScheme,
+                surface_material: "classic",
+                palette: "slate",
+                density: "comfortable",
+                default_layout: "all",
+                motion_speed: "snappy",
+                cursor_trail: false,
+                cursor_effect: "wake",
+                app_icon: "bright",
+              };
+            }
+            return null;
+          },
+          transformCallback: () => 1,
+          unregisterCallback: () => {},
+          convertFileSrc: (p: string) => p,
+          metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main" } },
+        };
+      }, scheme);
+
+      await page.clock.install({ time: 1_765_000_000_000 });
+      await page.goto("/");
+
+      // Deduplicated filter rail shows 3 pills: All, Claude (crit dot), Gemini.
+      const pills = page.getByRole("navigation", { name: "Filter providers" }).getByRole("button");
+      await expect(pills).toHaveCount(3);
+      await expect(pills.nth(1).locator(".pace-f-dot")).toHaveAttribute("data-severity", "crit");
+
+      // Multi-account fleet card shows Active vs Read-only badges and count.
+      const fleet = page.locator('[data-provider-fleet="claude_pro"]');
+      await expect(fleet).toBeVisible();
+      await expect(fleet).toContainText("2 accounts");
+      await expect(fleet.locator('[data-account-state="active"]')).toHaveText("Active");
+      await expect(fleet.locator('[data-account-state="readonly"]')).toHaveText("Read-only");
+
+      // Independent drawers: opening Personal keeps Work collapsed.
+      const personalBtn = page.locator('[data-provider-account-disclosure="claude_pro::Personal"]');
+      const workBtn = page.locator('[data-provider-account-disclosure="claude_pro::Work"]');
+      await personalBtn.click();
+      await expect(personalBtn).toHaveAttribute("aria-expanded", "true");
+      await expect(workBtn).toHaveAttribute("aria-expanded", "false");
+      await personalBtn.click();
+      await expect(personalBtn).toHaveAttribute("aria-expanded", "false");
+
+      // Clicking header warning jumps to exact Work account and highlights only Work.
+      await page.locator(".pace-header-warning-btn").click();
+      await expect(workBtn).toHaveAttribute("aria-expanded", "true");
+      await expect(personalBtn).toHaveAttribute("aria-expanded", "false");
+      await expect(
+        page.locator(
+          '[data-provider-account-section="claude_pro::Work"] [data-highlighted="true"]',
+        ),
+      ).toHaveCount(1);
+      await expect(
+        page.locator(
+          '[data-provider-account-section="claude_pro::Personal"] [data-highlighted="true"]',
+        ),
+      ).toHaveCount(0);
+
+      // Zero horizontal overflow at 376px and zero console errors.
+      const overflow = await page.evaluate(() => ({
+        scrollWidth: document.documentElement.scrollWidth,
+        clientWidth: document.documentElement.clientWidth,
+      }));
+      expect(overflow.scrollWidth).toBeLessThanOrEqual(376);
+      expect(overflow.scrollWidth).toBeLessThanOrEqual(overflow.clientWidth);
+      expect(consoleErrors).toEqual([]);
+    } finally {
+      await ctx.close();
+    }
+  }
+});

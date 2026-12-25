@@ -27,6 +27,11 @@ short_code: NonEmptyLabel,
  */
 account_label?: NonEmptyLabel | null,
 /**
+ * Whether this snapshot represents the active local account when multiple accounts exist
+ * for the same provider (`Some(true)` active, `Some(false)` read-only sibling, `None` single-account).
+ */
+account_active?: boolean | null,
+/**
  * Telemetry source health.
  */
 source_health: SourceHealth,

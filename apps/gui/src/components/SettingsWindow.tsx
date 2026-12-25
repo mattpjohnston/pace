@@ -39,6 +39,7 @@ import {
   type UpdateInstallState,
 } from "../lib/bridge";
 import {
+  findBottleneckProviderIndex,
   formatPaceVerdict,
   formatRefreshAttemptShort,
   formatTokensCompact,
@@ -458,38 +459,108 @@ function compareSortKeys(
   return a[2] - b[2];
 }
 
-function selectProviderBottleneck(provider: ProviderSnapshot): BottleneckSummary | null {
-  if (provider.state.status !== "active") {
-    return null;
-  }
+function selectProvidersBottleneck(
+  providers: readonly ProviderSnapshot[],
+): { bottleneck: BottleneckSummary; provider: ProviderSnapshot } | null {
   let bestKey: readonly [number, number, number] | null = null;
+  let bestProvider: ProviderSnapshot | null = null;
   let bestWin: QuotaWindow | null = null;
-  for (const w of provider.state.windows) {
-    const key = bottleneckSortKey(w);
-    if (!bestKey || compareSortKeys(key, bestKey) > 0) {
-      bestKey = key;
-      bestWin = w;
+  for (const provider of providers) {
+    if (provider.state.status !== "active") {
+      continue;
+    }
+    for (const w of provider.state.windows) {
+      const key = bottleneckSortKey(w);
+      if (!bestKey || compareSortKeys(key, bestKey) > 0) {
+        bestKey = key;
+        bestProvider = provider;
+        bestWin = w;
+      }
     }
   }
-  if (!bestWin) {
+  if (!bestWin || !bestProvider || bestProvider.state.status !== "active") {
     return null;
   }
   return {
-    provider_id: provider.id,
-    provider_short: provider.short_code,
-    pool_label: bestWin.pool_label,
-    window_kind: bestWin.kind,
-    used_percent: usedPercentRounded(bestWin.used),
-    resets_in_secs: bestWin.resets_in_secs,
-    pace: bestWin.pace,
-    plan_label: provider.state.plan_label,
-    account_label: provider.account_label ?? null,
-    source_health: provider.source_health,
-    observed_at_unix_secs: bestWin.observed_at_unix_secs,
-    observation_id: null,
-    resets_at_unix_secs: bestWin.resets_at_unix_secs ?? null,
-    used_ppm: ratioToPpm(bestWin.used),
-    window_secs: bestWin.window_secs,
+    provider: bestProvider,
+    bottleneck: {
+      provider_id: bestProvider.id,
+      provider_short: bestProvider.short_code,
+      pool_label: bestWin.pool_label,
+      window_kind: bestWin.kind,
+      used_percent: usedPercentRounded(bestWin.used),
+      resets_in_secs: bestWin.resets_in_secs,
+      pace: bestWin.pace,
+      plan_label: bestProvider.state.plan_label,
+      account_label: bestProvider.account_label ?? null,
+      source_health: bestProvider.source_health,
+      observed_at_unix_secs: bestWin.observed_at_unix_secs,
+      observation_id: null,
+      resets_at_unix_secs: bestWin.resets_at_unix_secs ?? null,
+      used_ppm: ratioToPpm(bestWin.used),
+      window_secs: bestWin.window_secs,
+    },
+  };
+}
+
+function aggregatePinnedPreview(
+  snapshot: DashboardSnapshot,
+  pinnedId: ProviderId,
+  refNow: number,
+): {
+  matching: ProviderSnapshot[];
+  bottleneck: BottleneckSummary | null;
+  bottleneckProvider: ProviderSnapshot | null;
+  bottleneckStale: boolean;
+  degradedCount: number;
+  attentionCount: number;
+  otherAttention: number;
+  representative: ProviderSnapshot;
+} | null {
+  const matching = snapshot.providers.filter((p) => p.id === pinnedId);
+  if (matching.length === 0) {
+    return null;
+  }
+  const picked = selectProvidersBottleneck(matching);
+  const bottleneck = picked?.bottleneck ?? null;
+  const bottleneckProvider = picked?.provider ?? null;
+  let degradedCount = 0;
+  let attentionCount = 0;
+  let bottleneckStale = false;
+  for (const p of matching) {
+    if (p.state.status === "degraded") {
+      degradedCount += 1;
+      continue;
+    }
+    const hasTag = providerFreshnessTag(p, snapshot.captured_at_unix_secs, refNow) !== null;
+    if (hasTag) {
+      attentionCount += 1;
+    }
+    if (p === bottleneckProvider) {
+      bottleneckStale = hasTag;
+    }
+  }
+  const otherAttention = bottleneckStale ? Math.max(0, attentionCount - 1) : attentionCount;
+  const pickPreferred = (pred: (p: ProviderSnapshot) => boolean): ProviderSnapshot | undefined =>
+    matching.find((p) => p.account_active === true && pred(p)) ?? matching.find(pred);
+  const representative =
+    bottleneckProvider ??
+    pickPreferred((p) => p.state.status === "active") ??
+    pickPreferred((p) => p.state.status === "degraded") ??
+    pickPreferred(() => true) ??
+    matching[0];
+  if (!representative) {
+    return null;
+  }
+  return {
+    matching,
+    bottleneck,
+    bottleneckProvider,
+    bottleneckStale,
+    degradedCount,
+    attentionCount,
+    otherAttention,
+    representative,
   };
 }
 
@@ -648,6 +719,7 @@ function extractCustomSparklineSamples(
   snapshot: DashboardSnapshot,
   focus: TrayFocus,
   providerId: ProviderId | null,
+  accountLabel: string | null,
   spendSnapshot: SpendSnapshot | null | undefined,
 ): number[] {
   if (spendSnapshot && spendSnapshot.daily.length > 0) {
@@ -666,7 +738,17 @@ function extractCustomSparklineSamples(
     }
   }
   if (providerId !== null) {
-    const prov = snapshot.providers.find((p) => p.id === providerId);
+    const prov =
+      snapshot.providers.find(
+        (p) =>
+          p.id === providerId &&
+          (p.account_label ?? null) === accountLabel &&
+          p.state.status === "active",
+      ) ??
+      snapshot.providers.find(
+        (p) => p.id === providerId && p.account_active === true && p.state.status === "active",
+      ) ??
+      snapshot.providers.find((p) => p.id === providerId && p.state.status === "active");
     if (prov?.state.status === "active") {
       return [...prov.state.sparkline];
     }
@@ -695,6 +777,7 @@ export function computeTrayPreview(
   const fresh = summarizeTrayFreshness(snapshot, refNow);
   const extraAttn =
     fresh.attentionCount > 0 ? fresh.attentionCount : fresh.bottleneckTag !== null ? 1 : 0;
+  const pinnedAgg = pinnedId !== null ? aggregatePinnedPreview(snapshot, pinnedId, refNow) : null;
 
   // 1. Meter pills matching apps/desktop/src/tray_icon.rs::extract_tray_meter_state.
   let top: PreviewPill = EMPTY_PILL;
@@ -702,27 +785,25 @@ export function computeTrayPreview(
   let degradedCount = snapshot.degraded_count + extraAttn;
 
   if (pinnedId !== null) {
-    const provider = snapshot.providers.find((p) => p.id === pinnedId);
-    if (!provider) {
+    if (!pinnedAgg) {
       degradedCount = 0;
     } else {
-      const pinnedAttn =
-        providerFreshnessTag(provider, snapshot.captured_at_unix_secs, refNow) !== null ? 1 : 0;
-      if (provider.state.status === "active") {
-        const { short, long } = bucketWindows(provider.state.windows);
-        if (short && long) {
-          top = short;
-          bottom = long;
-        } else if (short || long) {
-          top = short ?? long ?? EMPTY_PILL;
-          bottom = EMPTY_PILL;
-        }
-        degradedCount = pinnedAttn;
-      } else if (provider.state.status === "degraded") {
-        degradedCount = 1;
-      } else {
-        degradedCount = pinnedAttn;
+      let short: PreviewPill | null = null;
+      let long: PreviewPill | null = null;
+      for (const provider of pinnedAgg.matching) {
+        if (provider.state.status !== "active") continue;
+        const b = bucketWindows(provider.state.windows);
+        if (b.short) short = tighterPill(short, b.short);
+        if (b.long) long = tighterPill(long, b.long);
       }
+      if (short && long) {
+        top = short;
+        bottom = long;
+      } else if (short || long) {
+        top = short ?? long ?? EMPTY_PILL;
+        bottom = EMPTY_PILL;
+      }
+      degradedCount = pinnedAgg.degradedCount + pinnedAgg.attentionCount;
     }
   } else if (focus === "overall") {
     let short: PreviewPill | null = null;
@@ -737,12 +818,14 @@ export function computeTrayPreview(
     bottom = long ?? EMPTY_PILL;
   } else if (snapshot.bottleneck) {
     const b = snapshot.bottleneck;
+    const bottleneckIdx = findBottleneckProviderIndex(snapshot.providers, b);
     let short: PreviewPill | null = null;
     let long: PreviewPill | null = null;
     let other: PreviewPill | null = null;
-    for (const p of snapshot.providers) {
-      if (p.state.status !== "active") continue;
-      if (p.id === b.provider_id) {
+    for (let idx = 0; idx < snapshot.providers.length; idx += 1) {
+      const p = snapshot.providers[idx];
+      if (!p || p.state.status !== "active") continue;
+      if (idx === bottleneckIdx) {
         const bw = bucketWindows(p.state.windows);
         short = bw.short;
         long = bw.long;
@@ -771,16 +854,19 @@ export function computeTrayPreview(
   let text = "";
   if (display === "icon_percent") {
     if (pinnedId !== null) {
-      const p = snapshot.providers.find((x) => x.id === pinnedId);
-      const pinnedStale =
-        p !== undefined && providerFreshnessTag(p, snapshot.captured_at_unix_secs, refNow) !== null;
-      if (p?.state.status === "active") {
-        const pb = selectProviderBottleneck(p);
-        text = pb ? formatPercentTitle(pb, 0, pinnedStale, 0) : pinnedStale ? "~1" : "";
-      } else if (p?.state.status === "degraded") {
-        text = "!1";
-      } else if (p?.state.status === "unconfigured" && pinnedStale) {
-        text = "~1";
+      if (pinnedAgg?.bottleneck) {
+        text = formatPercentTitle(
+          pinnedAgg.bottleneck,
+          pinnedAgg.degradedCount,
+          pinnedAgg.bottleneckStale,
+          pinnedAgg.otherAttention,
+        );
+      } else if (pinnedAgg && pinnedAgg.degradedCount > 0 && pinnedAgg.attentionCount > 0) {
+        text = `!${pinnedAgg.degradedCount} ~${pinnedAgg.attentionCount}`;
+      } else if (pinnedAgg && pinnedAgg.degradedCount > 0) {
+        text = `!${pinnedAgg.degradedCount}`;
+      } else if (pinnedAgg && pinnedAgg.attentionCount > 0) {
+        text = `~${pinnedAgg.attentionCount}`;
       }
     } else if (snapshot.bottleneck) {
       text = formatPercentTitle(
@@ -798,22 +884,21 @@ export function computeTrayPreview(
     }
   } else if (display === "icon_full") {
     if (pinnedId !== null) {
-      const p = snapshot.providers.find((x) => x.id === pinnedId);
-      const pinnedStale =
-        p !== undefined && providerFreshnessTag(p, snapshot.captured_at_unix_secs, refNow) !== null;
-      if (!p) {
+      if (!pinnedAgg) {
         text = providerShortCode(pinnedId);
-      } else if (p.state.status === "active") {
-        const pb = selectProviderBottleneck(p);
-        text = pb
-          ? formatBottleneckTitle(pb, 0, pinnedStale, 0)
-          : pinnedStale
-            ? `${p.short_code} ~`
-            : p.short_code;
-      } else if (p.state.status === "degraded") {
-        text = `${p.short_code} !`;
+      } else if (pinnedAgg.bottleneck) {
+        text = formatBottleneckTitle(
+          pinnedAgg.bottleneck,
+          pinnedAgg.degradedCount,
+          pinnedAgg.bottleneckStale,
+          pinnedAgg.otherAttention,
+        );
+      } else if (pinnedAgg.degradedCount > 0) {
+        text = `${pinnedAgg.representative.short_code} !`;
+      } else if (pinnedAgg.attentionCount > 0) {
+        text = `${pinnedAgg.representative.short_code} ~`;
       } else {
-        text = pinnedStale ? `${p.short_code} ~` : p.short_code;
+        text = pinnedAgg.representative.short_code;
       }
     } else if (snapshot.bottleneck) {
       text = formatBottleneckTitle(
@@ -834,39 +919,46 @@ export function computeTrayPreview(
     const activeRules = menuBarRules ?? defaultMenuBarRules();
     const effectiveOffset = utcOffsetSecs ?? -new Date().getTimezoneOffset() * 60;
     if (pinnedId !== null) {
-      const p = snapshot.providers.find((x) => x.id === pinnedId);
-      const pinnedStale =
-        p !== undefined && providerFreshnessTag(p, snapshot.captured_at_unix_secs, refNow) !== null;
-      if (p?.state.status === "active") {
-        const pb = selectProviderBottleneck(p);
-        if (pb) {
-          const samples = extractCustomSparklineSamples(snapshot, focus, pinnedId, spendSnapshot);
-          text = renderMenuBarRules(
-            {
-              used_percent: pb.used_percent,
-              pace: pb.pace,
-              resets_in_secs: pb.resets_in_secs,
-              resets_at_unix_secs: pb.resets_at_unix_secs ?? null,
-              ref_now_unix_secs: refNow,
-              utc_offset_secs: effectiveOffset,
-              sparkline_samples: samples,
-              degraded_count: 0,
-              bottleneck_stale: pinnedStale,
-              other_attention: 0,
-            },
-            activeRules,
-          );
-        } else {
-          text = pinnedStale ? "~1" : "";
-        }
-      } else if (p?.state.status === "degraded") {
-        text = "!1";
-      } else if (p?.state.status === "unconfigured" && pinnedStale) {
-        text = "~1";
+      if (pinnedAgg?.bottleneck) {
+        const pb = pinnedAgg.bottleneck;
+        const samples = extractCustomSparklineSamples(
+          snapshot,
+          focus,
+          pinnedId,
+          pb.account_label ?? null,
+          spendSnapshot,
+        );
+        text = renderMenuBarRules(
+          {
+            used_percent: pb.used_percent,
+            pace: pb.pace,
+            resets_in_secs: pb.resets_in_secs,
+            resets_at_unix_secs: pb.resets_at_unix_secs ?? null,
+            ref_now_unix_secs: refNow,
+            utc_offset_secs: effectiveOffset,
+            sparkline_samples: samples,
+            degraded_count: pinnedAgg.degradedCount,
+            bottleneck_stale: pinnedAgg.bottleneckStale,
+            other_attention: pinnedAgg.otherAttention,
+          },
+          activeRules,
+        );
+      } else if (pinnedAgg && pinnedAgg.degradedCount > 0 && pinnedAgg.attentionCount > 0) {
+        text = `!${pinnedAgg.degradedCount} ~${pinnedAgg.attentionCount}`;
+      } else if (pinnedAgg && pinnedAgg.degradedCount > 0) {
+        text = `!${pinnedAgg.degradedCount}`;
+      } else if (pinnedAgg && pinnedAgg.attentionCount > 0) {
+        text = `~${pinnedAgg.attentionCount}`;
       }
     } else if (snapshot.bottleneck) {
       const b = snapshot.bottleneck;
-      const samples = extractCustomSparklineSamples(snapshot, focus, b.provider_id, spendSnapshot);
+      const samples = extractCustomSparklineSamples(
+        snapshot,
+        focus,
+        b.provider_id,
+        b.account_label ?? null,
+        spendSnapshot,
+      );
       text = renderMenuBarRules(
         {
           used_percent: b.used_percent,
@@ -901,8 +993,8 @@ export function computeTrayPreview(
   const attnPhrase = fresh.hasNonStaleFailure ? "needing attention" : "stale";
   let explain: string;
   if (pinnedId !== null) {
-    const p = snapshot.providers.find((x) => x.id === pinnedId);
-    if (!p) {
+    const p = pinnedAgg?.representative;
+    if (!p || !pinnedAgg) {
       explain = "Pinned provider is not currently connected.";
     } else if (p.state.status === "unconfigured") {
       if (p.last_attempt && p.last_attempt.kind !== "ok") {
@@ -922,7 +1014,7 @@ export function computeTrayPreview(
       const pinnedTag = providerFreshnessTag(p, snapshot.captured_at_unix_secs, refNow);
       const pinnedLabel = formatFreshnessTagLabel(pinnedTag, p);
       const staleNote = pinnedLabel ? ` · ${pinnedLabel}` : "";
-      const pb = selectProviderBottleneck(p);
+      const pb = pinnedAgg.bottleneck;
       explain = pb
         ? `Pinned to ${p.display_name}: tracking ${p.short_code} ${formatWindowLabel(pb.window_kind, pb.pool_label, pb.window_secs)} (${pb.used_percent}%)${staleNote}.`
         : `Pinned to ${p.display_name}: waiting for quota windows${staleNote}.`;
@@ -950,14 +1042,15 @@ export function computeTrayPreview(
           : b.pace.kind === "on_pace"
             ? `On pace (${b.provider_short} ${lbl}, ${b.used_percent}% used)`
             : `Reset unknown (${b.provider_short} ${lbl}, ${b.used_percent}% used)`;
-    const bottleneckProvider = snapshot.providers.find((p) => p.id === b.provider_id);
+    const bottleneckIdx = findBottleneckProviderIndex(snapshot.providers, b);
+    const bottleneckProvider = bottleneckIdx >= 0 ? snapshot.providers[bottleneckIdx] : undefined;
     const bottleneckFreshLabel = formatFreshnessTagLabel(fresh.bottleneckTag, bottleneckProvider);
     const staleNote = bottleneckFreshLabel ? ` · ${bottleneckFreshLabel}` : "";
     const degNote = snapshot.degraded_count > 0 ? ` · ${snapshot.degraded_count} degraded` : "";
     const otherHasNonStaleFailure = snapshot.providers.some(
-      (p) =>
+      (p, idx) =>
+        idx !== bottleneckIdx &&
         p.state.status !== "degraded" &&
-        p.id !== b.provider_id &&
         providerFreshnessTag(p, snapshot.captured_at_unix_secs, refNow) !== null &&
         p.last_attempt !== null &&
         p.last_attempt !== undefined &&
@@ -1118,6 +1211,54 @@ export function SettingsWindow(props: SettingsWindowProps) {
     ),
   );
 
+  const providerGroups = createMemo(() => {
+    const groups = new Map<
+      ProviderId,
+      { id: ProviderId; primary: ProviderSnapshot; accounts: ProviderSnapshot[] }
+    >();
+    const order: Array<{
+      id: ProviderId;
+      primary: ProviderSnapshot;
+      accounts: ProviderSnapshot[];
+    }> = [];
+    for (const provider of props.snapshot.providers) {
+      const existing = groups.get(provider.id);
+      if (existing) {
+        existing.accounts.push(provider);
+      } else {
+        const entry = { id: provider.id, primary: provider, accounts: [provider] };
+        groups.set(provider.id, entry);
+        order.push(entry);
+      }
+    }
+    for (const entry of order) {
+      const preferred =
+        entry.accounts.find((p) => p.account_active === true && p.state.status === "active") ??
+        entry.accounts.find((p) => p.state.status === "active") ??
+        entry.accounts.find((p) => p.account_active === true && p.state.status === "degraded") ??
+        entry.accounts.find((p) => p.state.status === "degraded") ??
+        entry.accounts.find((p) => p.account_active === true) ??
+        entry.accounts[0];
+      if (preferred) {
+        entry.primary = preferred;
+      }
+    }
+    return order;
+  });
+  const providerGroupById = createMemo(() => {
+    const map = new Map<
+      ProviderId,
+      { id: ProviderId; primary: ProviderSnapshot; accounts: ProviderSnapshot[] }
+    >();
+    for (const g of providerGroups()) {
+      map.set(g.id, g);
+    }
+    return map;
+  });
+  const providerGroupIds = createMemo<ReadonlyArray<ProviderId>>(() =>
+    providerGroups().map((g) => g.id),
+  );
+
   const webConnectors = () => props.setupStatus?.web_connectors ?? [];
   const connectorByProvider = createMemo(() => {
     const map = new Map<ProviderId, WebConnectorStatus>();
@@ -1128,18 +1269,23 @@ export function SettingsWindow(props: SettingsWindowProps) {
   });
 
   const diagnosticProviders = createMemo(() =>
-    props.snapshot.providers.filter(
-      (p) => p.detected_path !== null || p.state.status === "unconfigured",
-    ),
+    providerGroups()
+      .map((g) => g.primary)
+      .filter((p) => p.detected_path !== null || p.state.status === "unconfigured"),
   );
 
-  // Connected-only Allowance Focus options (plus current pinned value if offline so it stays visible).
+  // Connected-only Allowance Focus options (deduplicated by ProviderId; plus current pinned value if offline).
   const trayFocusOptions = createMemo((): ReadonlyArray<{ value: TrayFocus; label: string }> => {
     const opts: Array<{ value: TrayFocus; label: string }> = [
       { value: "auto", label: "Auto" },
       { value: "overall", label: "All" },
     ];
+    const seen = new Set<ProviderId>();
     for (const p of activeProviders()) {
+      if (seen.has(p.id)) {
+        continue;
+      }
+      seen.add(p.id);
       opts.push({ value: providerIdToTrayFocus(p.id), label: p.short_code });
     }
     const current = props.uiAppearance.tray_focus;
@@ -2325,158 +2471,186 @@ export function SettingsWindow(props: SettingsWindowProps) {
 
             <div class="pace-s-group-label">Connected &amp; available</div>
             <section aria-label="Providers" class="pace-s-group">
-              <For each={props.snapshot.providers}>
-                {(provider) => {
-                  const connector = () => connectorByProvider().get(provider.id);
-                  const subtitle = () => unifiedProviderSubtitle(provider, connector());
-                  const connKind = () => connector()?.state.kind ?? "disconnected";
-                  const isActiveLocalCli = () =>
-                    provider.state.status === "active" && provider.source_health === "live_local";
+              <For each={providerGroupIds()}>
+                {(providerId) => {
+                  const group = createMemo(() => providerGroupById().get(providerId));
                   return (
-                    <div class="pace-s-row">
-                      <div class="flex min-w-0 items-center gap-2.5">
-                        <span style={{ color: "var(--muted)" }}>
-                          <ProviderGlyph id={provider.id} class="h-4 w-4" />
-                        </span>
-                        <div class="min-w-0">
-                          <div class="truncate font-medium" style={{ color: "var(--ink)" }}>
-                            {provider.display_name}
-                          </div>
-                          <span
-                            title={subtitle().text}
-                            class="pace-s-sub truncate"
-                            style={{ color: subtitle().warn ? "var(--warn)" : "var(--muted)" }}
-                          >
-                            {subtitle().text}
-                          </span>
-                        </div>
-                      </div>
-
-                      <div class="flex shrink-0 items-center gap-1.5">
-                        <Show when={connKind() === "signing_in"}>
-                          <button
-                            type="button"
-                            aria-label={`Focus ${provider.display_name} sign-in`}
-                            disabled={props.setupBusy || !props.onConnectWebProvider}
-                            onClick={() => props.onConnectWebProvider?.(provider.id)}
-                            class="pace-btn min-h-6 cursor-pointer px-2.5 py-0.5 text-[11.5px] font-medium disabled:cursor-default disabled:opacity-60"
-                          >
-                            Focus
-                          </button>
-                          <button
-                            type="button"
-                            aria-label={`Cancel ${provider.display_name} sign-in`}
-                            disabled={props.setupBusy || !props.onDisconnectWebProvider}
-                            onClick={() => props.onDisconnectWebProvider?.(provider.id)}
-                            class="pace-btn min-h-6 cursor-pointer px-2.5 py-0.5 text-[11.5px] font-medium disabled:cursor-default disabled:opacity-60"
-                            style={{ color: "var(--muted)" }}
-                          >
-                            Cancel
-                          </button>
-                        </Show>
-
-                        <Show when={connKind() === "needs_attention"}>
-                          {(() => {
-                            const isDisconnectIncomplete = () => {
-                              const state = connector()?.state;
-                              return (
-                                state?.kind === "needs_attention" &&
-                                state.attention_kind === "disconnect_incomplete"
-                              );
+                    <Show when={group()}>
+                      {(g) => {
+                        const provider = () => g().primary;
+                        const connector = () => connectorByProvider().get(providerId);
+                        const subtitle = () => {
+                          const p = provider();
+                          const base = unifiedProviderSubtitle(p, connector());
+                          const accounts = g().accounts;
+                          if (accounts.length >= 2) {
+                            const degradedSiblings = accounts.filter(
+                              (a) => a !== p && a.state.status === "degraded",
+                            ).length;
+                            const degSuffix =
+                              degradedSiblings > 0 ? ` · ${degradedSiblings} degraded` : "";
+                            return {
+                              text: `${accounts.length} accounts · ${base.text}${degSuffix}`,
+                              warn: base.warn || degradedSiblings > 0,
                             };
-                            return (
-                              <>
-                                <Show when={!isDisconnectIncomplete()}>
-                                  <button
-                                    type="button"
-                                    aria-label={`Reconnect ${provider.display_name}`}
-                                    disabled={props.setupBusy || !props.onConnectWebProvider}
-                                    onClick={() => props.onConnectWebProvider?.(provider.id)}
-                                    class="pace-btn min-h-6 cursor-pointer px-2.5 py-0.5 text-[11.5px] font-medium disabled:cursor-default disabled:opacity-60"
-                                    style={{
-                                      "border-color": "var(--warn)",
-                                      color: "var(--warn)",
-                                    }}
-                                  >
-                                    Reconnect
-                                  </button>
-                                </Show>
+                          }
+                          return base;
+                        };
+                        const connKind = () => connector()?.state.kind ?? "disconnected";
+                        const isActiveLocalCli = () => {
+                          const p = provider();
+                          return p.state.status === "active" && p.source_health === "live_local";
+                        };
+                        return (
+                          <div class="pace-s-row" data-settings-provider-row={providerId}>
+                            <div class="flex min-w-0 items-center gap-2.5">
+                              <span style={{ color: "var(--muted)" }}>
+                                <ProviderGlyph id={providerId} class="h-4 w-4" />
+                              </span>
+                              <div class="min-w-0">
+                                <div class="truncate font-medium" style={{ color: "var(--ink)" }}>
+                                  {provider().display_name}
+                                </div>
+                                <span
+                                  title={subtitle().text}
+                                  class="pace-s-sub truncate"
+                                  style={{
+                                    color: subtitle().warn ? "var(--warn)" : "var(--muted)",
+                                  }}
+                                >
+                                  {subtitle().text}
+                                </span>
+                              </div>
+                            </div>
+
+                            <div class="flex shrink-0 items-center gap-1.5">
+                              <Show when={connKind() === "signing_in"}>
                                 <button
                                   type="button"
-                                  aria-label={`Disconnect ${provider.display_name}`}
-                                  disabled={props.setupBusy || !props.onDisconnectWebProvider}
-                                  onClick={() => props.onDisconnectWebProvider?.(provider.id)}
+                                  aria-label={`Focus ${provider().display_name} sign-in`}
+                                  disabled={props.setupBusy || !props.onConnectWebProvider}
+                                  onClick={() => props.onConnectWebProvider?.(providerId)}
                                   class="pace-btn min-h-6 cursor-pointer px-2.5 py-0.5 text-[11.5px] font-medium disabled:cursor-default disabled:opacity-60"
-                                  style={
-                                    isDisconnectIncomplete()
-                                      ? {
-                                          "border-color": "var(--warn)",
-                                          color: "var(--warn)",
+                                >
+                                  Focus
+                                </button>
+                                <button
+                                  type="button"
+                                  aria-label={`Cancel ${provider().display_name} sign-in`}
+                                  disabled={props.setupBusy || !props.onDisconnectWebProvider}
+                                  onClick={() => props.onDisconnectWebProvider?.(providerId)}
+                                  class="pace-btn min-h-6 cursor-pointer px-2.5 py-0.5 text-[11.5px] font-medium disabled:cursor-default disabled:opacity-60"
+                                  style={{ color: "var(--muted)" }}
+                                >
+                                  Cancel
+                                </button>
+                              </Show>
+
+                              <Show when={connKind() === "needs_attention"}>
+                                {(() => {
+                                  const isDisconnectIncomplete = () => {
+                                    const state = connector()?.state;
+                                    return (
+                                      state?.kind === "needs_attention" &&
+                                      state.attention_kind === "disconnect_incomplete"
+                                    );
+                                  };
+                                  return (
+                                    <>
+                                      <Show when={!isDisconnectIncomplete()}>
+                                        <button
+                                          type="button"
+                                          aria-label={`Reconnect ${provider().display_name}`}
+                                          disabled={props.setupBusy || !props.onConnectWebProvider}
+                                          onClick={() => props.onConnectWebProvider?.(providerId)}
+                                          class="pace-btn min-h-6 cursor-pointer px-2.5 py-0.5 text-[11.5px] font-medium disabled:cursor-default disabled:opacity-60"
+                                          style={{
+                                            "border-color": "var(--warn)",
+                                            color: "var(--warn)",
+                                          }}
+                                        >
+                                          Reconnect
+                                        </button>
+                                      </Show>
+                                      <button
+                                        type="button"
+                                        aria-label={`Disconnect ${provider().display_name}`}
+                                        disabled={props.setupBusy || !props.onDisconnectWebProvider}
+                                        onClick={() => props.onDisconnectWebProvider?.(providerId)}
+                                        class="pace-btn min-h-6 cursor-pointer px-2.5 py-0.5 text-[11.5px] font-medium disabled:cursor-default disabled:opacity-60"
+                                        style={
+                                          isDisconnectIncomplete()
+                                            ? {
+                                                "border-color": "var(--warn)",
+                                                color: "var(--warn)",
+                                              }
+                                            : { color: "var(--muted)" }
                                         }
-                                      : { color: "var(--muted)" }
+                                      >
+                                        Disconnect
+                                      </button>
+                                    </>
+                                  );
+                                })()}
+                              </Show>
+
+                              <Show when={connKind() === "connected"}>
+                                <button
+                                  type="button"
+                                  aria-label={`Sync ${provider().display_name}`}
+                                  disabled={
+                                    props.setupBusy ||
+                                    Boolean(connector()?.syncing) ||
+                                    !props.onRefreshWebProvider
                                   }
+                                  onClick={() => props.onRefreshWebProvider?.(providerId)}
+                                  class="pace-btn min-h-6 cursor-pointer px-2.5 py-0.5 text-[11.5px] font-medium disabled:cursor-default disabled:opacity-60"
+                                >
+                                  {connector()?.syncing ? "Syncing…" : "Sync"}
+                                </button>
+                                <button
+                                  type="button"
+                                  aria-label={`Disconnect ${provider().display_name}`}
+                                  disabled={props.setupBusy || !props.onDisconnectWebProvider}
+                                  onClick={() => props.onDisconnectWebProvider?.(providerId)}
+                                  class="pace-btn min-h-6 cursor-pointer px-2.5 py-0.5 text-[11.5px] font-medium disabled:cursor-default disabled:opacity-60"
+                                  style={{ color: "var(--muted)" }}
                                 >
                                   Disconnect
                                 </button>
-                              </>
-                            );
-                          })()}
-                        </Show>
-
-                        <Show when={connKind() === "connected"}>
-                          <button
-                            type="button"
-                            aria-label={`Sync ${provider.display_name}`}
-                            disabled={
-                              props.setupBusy ||
-                              Boolean(connector()?.syncing) ||
-                              !props.onRefreshWebProvider
-                            }
-                            onClick={() => props.onRefreshWebProvider?.(provider.id)}
-                            class="pace-btn min-h-6 cursor-pointer px-2.5 py-0.5 text-[11.5px] font-medium disabled:cursor-default disabled:opacity-60"
-                          >
-                            {connector()?.syncing ? "Syncing…" : "Sync"}
-                          </button>
-                          <button
-                            type="button"
-                            aria-label={`Disconnect ${provider.display_name}`}
-                            disabled={props.setupBusy || !props.onDisconnectWebProvider}
-                            onClick={() => props.onDisconnectWebProvider?.(provider.id)}
-                            class="pace-btn min-h-6 cursor-pointer px-2.5 py-0.5 text-[11.5px] font-medium disabled:cursor-default disabled:opacity-60"
-                            style={{ color: "var(--muted)" }}
-                          >
-                            Disconnect
-                          </button>
-                        </Show>
-
-                        <Show when={connKind() === "disconnected"}>
-                          <Show
-                            when={!isActiveLocalCli() && Boolean(connector())}
-                            fallback={
-                              <Show when={provider.state.status === "active"}>
-                                <span
-                                  class="inline-flex items-center gap-1.5 text-[11.5px] font-medium"
-                                  style={{ color: "var(--muted)" }}
-                                >
-                                  <i aria-hidden="true" class="pace-status-dot" />
-                                  Connected
-                                </span>
                               </Show>
-                            }
-                          >
-                            <button
-                              type="button"
-                              aria-label={`Sign in to ${provider.display_name}`}
-                              disabled={props.setupBusy || !props.onConnectWebProvider}
-                              onClick={() => props.onConnectWebProvider?.(provider.id)}
-                              class="pace-btn min-h-6 cursor-pointer px-2.5 py-0.5 text-[11.5px] font-medium disabled:cursor-default disabled:opacity-60"
-                            >
-                              Sign in
-                            </button>
-                          </Show>
-                        </Show>
-                      </div>
-                    </div>
+
+                              <Show when={connKind() === "disconnected"}>
+                                <Show
+                                  when={!isActiveLocalCli() && Boolean(connector())}
+                                  fallback={
+                                    <Show when={provider().state.status === "active"}>
+                                      <span
+                                        class="inline-flex items-center gap-1.5 text-[11.5px] font-medium"
+                                        style={{ color: "var(--muted)" }}
+                                      >
+                                        <i aria-hidden="true" class="pace-status-dot" />
+                                        Connected
+                                      </span>
+                                    </Show>
+                                  }
+                                >
+                                  <button
+                                    type="button"
+                                    aria-label={`Sign in to ${provider().display_name}`}
+                                    disabled={props.setupBusy || !props.onConnectWebProvider}
+                                    onClick={() => props.onConnectWebProvider?.(providerId)}
+                                    class="pace-btn min-h-6 cursor-pointer px-2.5 py-0.5 text-[11.5px] font-medium disabled:cursor-default disabled:opacity-60"
+                                  >
+                                    Sign in
+                                  </button>
+                                </Show>
+                              </Show>
+                            </div>
+                          </div>
+                        );
+                      }}
+                    </Show>
                   );
                 }}
               </For>

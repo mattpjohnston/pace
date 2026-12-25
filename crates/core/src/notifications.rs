@@ -412,6 +412,7 @@ mod tests {
             display_name: label(id.display_name()),
             short_code: label(id.short_code()),
             account_label: account.map(label),
+            account_active: None,
             source_health: SourceHealth::LiveLocal,
             detected_path: None,
             state: ProviderState::Active {
@@ -431,6 +432,7 @@ mod tests {
             display_name: label(id.display_name()),
             short_code: label(id.short_code()),
             account_label: account.map(label),
+            account_active: None,
             source_health: SourceHealth::ParseError,
             detected_path: None,
             state: ProviderState::Degraded {

@@ -84,6 +84,16 @@ fn build_tooltip_lines(snapshot: &DashboardSnapshot) -> String {
     let ref_now = snapshot_ref_now(snapshot);
     let mut lines = Vec::new();
     for p in &snapshot.providers {
+        let multi_account = snapshot
+            .providers
+            .iter()
+            .filter(|other| other.id == p.id)
+            .count()
+            > 1;
+        let label = match p.account_label.as_ref() {
+            Some(acct) if multi_account => format!("{} ({acct})", p.short_code),
+            _ => p.short_code.to_string(),
+        };
         match &p.state {
             ProviderState::Active { windows, .. } => {
                 let stale_suffix =
@@ -101,10 +111,8 @@ fn build_tooltip_lines(snapshot: &DashboardSnapshot) -> String {
                         PaceStatus::OnPace { .. } | PaceStatus::Unknown => "",
                     };
                     lines.push(format!(
-                        "{} {}{}: {}% (resets {}){}{}",
-                        p.short_code,
+                        "{label} {}{pool}: {}% (resets {}){}{}",
                         w.kind.duration_label(Some(w.window_secs.as_secs())),
-                        pool,
                         w.used.percent_rounded(),
                         reset,
                         marker,
@@ -118,13 +126,13 @@ fn build_tooltip_lines(snapshot: &DashboardSnapshot) -> String {
                     .as_ref()
                     .filter(|a| a.kind == pace_core::RefreshAttemptKind::DisconnectIncomplete)
                     .map_or_else(
-                        || format!("! {} degraded: {reason}", p.short_code),
+                        || format!("! {label} degraded: {reason}"),
                         |att| {
                             let detail = att
                                 .detail
                                 .as_ref()
                                 .map_or_else(String::new, |d| format!(": {d}"));
-                            format!("! {}: {}{detail}", p.short_code, att.kind.slug())
+                            format!("! {label}: {}{detail}", att.kind.slug())
                         },
                     );
                 lines.push(text);
@@ -135,7 +143,7 @@ fn build_tooltip_lines(snapshot: &DashboardSnapshot) -> String {
                         .detail
                         .as_ref()
                         .map_or_else(String::new, |d| format!(": {d}"));
-                    lines.push(format!("! {}: {}{detail}", p.short_code, att.kind.slug()));
+                    lines.push(format!("! {label}: {}{detail}", att.kind.slug()));
                 }
             }
         }
@@ -206,9 +214,10 @@ fn render_text(snapshot: &DashboardSnapshot) -> String {
             } else {
                 String::new()
             };
-            let other_has_non_stale = snapshot.providers.iter().any(|p| {
+            let bottleneck_idx = pace_core::find_bottleneck_provider_idx(&snapshot.providers, b);
+            let other_has_non_stale = snapshot.providers.iter().enumerate().any(|(idx, p)| {
                 !matches!(p.state, ProviderState::Degraded { .. })
-                    && p.id != b.provider_id
+                    && Some(idx) != bottleneck_idx
                     && p.last_attempt.as_ref().is_some_and(|a| {
                         a.is_failure() && a.kind != pace_core::RefreshAttemptKind::Stale
                     })
@@ -731,12 +740,18 @@ pub fn render_doctor(snapshot: &DashboardSnapshot) -> String {
                 };
                 format!(" attempt={}{msg}", att.kind.slug())
             });
+        let multi_account = snapshot
+            .providers
+            .iter()
+            .filter(|other| other.id == p.id)
+            .count()
+            > 1;
+        let slug = match p.account_label.as_ref() {
+            Some(acct) if multi_account => format!("{} ({acct})", p.id.cli_slug()),
+            _ => p.id.cli_slug().to_owned(),
+        };
         lines.push(format!(
-            "  {:<12} [{:<17}] path={} — {}{attempt_note}",
-            p.id.cli_slug(),
-            health,
-            path,
-            detail
+            "  {slug:<12} [{health:<17}] path={path} — {detail}{attempt_note}"
         ));
     }
 
@@ -1181,6 +1196,7 @@ mod tests {
                 display_name: NonEmptyLabel::new("Claude Pro")?,
                 short_code: NonEmptyLabel::new("Claude")?,
                 account_label: Some(NonEmptyLabel::new("Personal")?),
+                account_active: None,
                 source_health: SourceHealth::LiveLocal,
                 detected_path: None,
                 state: pace_core::ProviderState::Active {
@@ -1242,6 +1258,7 @@ mod tests {
                     display_name: NonEmptyLabel::new("Claude Pro")?,
                     short_code: NonEmptyLabel::new("Claude")?,
                     account_label: None,
+                    account_active: None,
                     source_health: SourceHealth::WebSession,
                     detected_path: Some("/h/.claude".to_owned()),
                     state: pace_core::ProviderState::Active {
@@ -1258,6 +1275,7 @@ mod tests {
                     display_name: NonEmptyLabel::new("ChatGPT Plus")?,
                     short_code: NonEmptyLabel::new("Codex")?,
                     account_label: None,
+                    account_active: None,
                     source_health: SourceHealth::DetectedNoApi,
                     detected_path: Some("/h/.codex".to_owned()),
                     state: pace_core::ProviderState::Unconfigured {
@@ -1271,6 +1289,7 @@ mod tests {
                     display_name: NonEmptyLabel::new("Grok Ultra")?,
                     short_code: NonEmptyLabel::new("Grok")?,
                     account_label: None,
+                    account_active: None,
                     source_health: SourceHealth::ParseError,
                     detected_path: None,
                     state: pace_core::ProviderState::Degraded {
@@ -1371,6 +1390,7 @@ mod tests {
                 display_name: NonEmptyLabel::new("Claude Pro")?,
                 short_code: NonEmptyLabel::new("Claude")?,
                 account_label: None,
+                account_active: None,
                 source_health: SourceHealth::WebSession,
                 detected_path: Some("/h/.claude".to_owned()),
                 state: ProviderState::Active {
@@ -1402,6 +1422,7 @@ mod tests {
                 display_name: NonEmptyLabel::new("Claude Pro")?,
                 short_code: NonEmptyLabel::new("Claude")?,
                 account_label: None,
+                account_active: None,
                 source_health: SourceHealth::WebSession,
                 detected_path: Some("/h/.claude".to_owned()),
                 state: ProviderState::Active {
@@ -1441,6 +1462,7 @@ mod tests {
                 display_name: NonEmptyLabel::new("Claude Pro")?,
                 short_code: NonEmptyLabel::new("Claude")?,
                 account_label: None,
+                account_active: None,
                 source_health: SourceHealth::DetectedNoApi,
                 detected_path: Some("/h/.claude".to_owned()),
                 state: ProviderState::Unconfigured {
@@ -1487,6 +1509,7 @@ mod tests {
             display_name: NonEmptyLabel::new("Claude Pro")?,
             short_code: NonEmptyLabel::new("Claude")?,
             account_label: None,
+            account_active: None,
             source_health: SourceHealth::DetectedNoApi,
             detected_path: Some("/h/.claude".to_owned()),
             state: ProviderState::Unconfigured {
@@ -1508,6 +1531,7 @@ mod tests {
                     display_name: NonEmptyLabel::new("ChatGPT Plus")?,
                     short_code: NonEmptyLabel::new("Codex")?,
                     account_label: None,
+                    account_active: None,
                     source_health: SourceHealth::LiveLocal,
                     detected_path: Some("/h/.codex".to_owned()),
                     state: ProviderState::Active {
@@ -1534,6 +1558,7 @@ mod tests {
                     display_name: NonEmptyLabel::new("Grok Ultra")?,
                     short_code: NonEmptyLabel::new("Grok")?,
                     account_label: None,
+                    account_active: None,
                     source_health: SourceHealth::LiveLocal,
                     detected_path: Some("/h/.grok".to_owned()),
                     state: ProviderState::Degraded {
@@ -1565,6 +1590,7 @@ mod tests {
                 display_name: NonEmptyLabel::new("Claude Pro")?,
                 short_code: NonEmptyLabel::new("Claude")?,
                 account_label: None,
+                account_active: None,
                 source_health: SourceHealth::WebSession,
                 detected_path: Some("/h/.claude".to_owned()),
                 state: ProviderState::Degraded {
@@ -1614,6 +1640,7 @@ mod tests {
                 display_name: NonEmptyLabel::new("Claude Pro")?,
                 short_code: NonEmptyLabel::new("Claude")?,
                 account_label: None,
+                account_active: None,
                 source_health: SourceHealth::DetectedNoApi,
                 detected_path: Some("/h/.claude".to_owned()),
                 state: ProviderState::Unconfigured {
@@ -1750,6 +1777,7 @@ mod tests {
             display_name: NonEmptyLabel::new("Claude Pro")?,
             short_code: NonEmptyLabel::new("Claude")?,
             account_label: None,
+            account_active: None,
             source_health: SourceHealth::LiveLocal,
             detected_path: Some("/home/demo/.claude".to_owned()),
             state: ProviderState::Active {
@@ -1782,6 +1810,7 @@ mod tests {
             display_name: NonEmptyLabel::new("ChatGPT Plus")?,
             short_code: NonEmptyLabel::new("Codex")?,
             account_label: None,
+            account_active: None,
             source_health: SourceHealth::LiveLocal,
             detected_path: Some("/home/demo/.codex".to_owned()),
             state: ProviderState::Active {
@@ -1842,6 +1871,7 @@ mod tests {
             display_name: NonEmptyLabel::new("Google Ultra")?,
             short_code: NonEmptyLabel::new("Gemini")?,
             account_label: None,
+            account_active: None,
             source_health: SourceHealth::LiveLocal,
             detected_path: None,
             state: ProviderState::Active {
@@ -1867,6 +1897,7 @@ mod tests {
             display_name: NonEmptyLabel::new("Grok Ultra")?,
             short_code: NonEmptyLabel::new("Grok")?,
             account_label: None,
+            account_active: None,
             source_health: SourceHealth::ParseError,
             detected_path: None,
             state: ProviderState::Degraded {
@@ -1885,6 +1916,141 @@ mod tests {
             tooltip.contains("status &lt;500&gt; &amp; retry"),
             "{tooltip}"
         );
+        Ok(())
+    }
+
+    fn make_multi_account_fixture(
+        now: u64,
+    ) -> Result<Vec<pace_core::ProviderSnapshot>, Box<dyn std::error::Error>> {
+        use pace_core::{ProviderSnapshot, ProviderState, RefreshAttempt};
+        let personal = ProviderSnapshot {
+            id: ProviderId::ClaudePro,
+            display_name: NonEmptyLabel::new("Claude Pro")?,
+            short_code: NonEmptyLabel::new("Claude")?,
+            account_label: Some(NonEmptyLabel::new("Personal")?),
+            account_active: Some(true),
+            source_health: SourceHealth::LiveLocal,
+            detected_path: Some("/h/.claude".to_owned()),
+            state: ProviderState::Active {
+                plan_label: NonEmptyLabel::new("Claude Max")?,
+                windows: vec![pace_core::pacing::make_quota_window(
+                    WindowKind::Rolling5h,
+                    None,
+                    pace_core::Ratio::new(0.80)?,
+                    Some(pace_core::Ratio::new(0.30)?),
+                    WindowDuration::ROLLING_5H,
+                    Some(now),
+                    None,
+                    None,
+                )],
+                sparkline: Vec::new(),
+                top_attribution: None,
+            },
+            last_attempt: None,
+            reset_tokens: None,
+        };
+        let work = ProviderSnapshot {
+            id: ProviderId::ClaudePro,
+            display_name: NonEmptyLabel::new("Claude Pro")?,
+            short_code: NonEmptyLabel::new("Claude")?,
+            account_label: Some(NonEmptyLabel::new("Work")?),
+            account_active: Some(false),
+            source_health: SourceHealth::SnapshotCache,
+            detected_path: None,
+            state: ProviderState::Active {
+                plan_label: NonEmptyLabel::new("Claude Team")?,
+                windows: vec![pace_core::pacing::make_quota_window(
+                    WindowKind::Weekly7d,
+                    None,
+                    pace_core::Ratio::new(0.20)?,
+                    Some(pace_core::Ratio::new(0.50)?),
+                    WindowDuration::WEEKLY_7D,
+                    Some(now),
+                    None,
+                    None,
+                )],
+                sparkline: Vec::new(),
+                top_attribution: None,
+            },
+            last_attempt: Some(RefreshAttempt {
+                kind: pace_core::RefreshAttemptKind::AuthExpired,
+                attempted_at_unix_secs: now,
+                detail: Some(NonEmptyLabel::new("token expired")?),
+                retry_after_unix_secs: None,
+            }),
+            reset_tokens: None,
+        };
+        let grok_degraded_a = ProviderSnapshot {
+            id: ProviderId::GrokUltra,
+            display_name: NonEmptyLabel::new("Grok Ultra")?,
+            short_code: NonEmptyLabel::new("Grok")?,
+            account_label: Some(NonEmptyLabel::new("Alpha")?),
+            account_active: Some(true),
+            source_health: SourceHealth::ParseError,
+            detected_path: None,
+            state: ProviderState::Degraded {
+                reason: NonEmptyLabel::new("timeout")?,
+            },
+            last_attempt: None,
+            reset_tokens: None,
+        };
+        let grok_unconf_b = ProviderSnapshot {
+            id: ProviderId::GrokUltra,
+            display_name: NonEmptyLabel::new("Grok Ultra")?,
+            short_code: NonEmptyLabel::new("Grok")?,
+            account_label: Some(NonEmptyLabel::new("Beta")?),
+            account_active: Some(false),
+            source_health: SourceHealth::DetectedNoApi,
+            detected_path: None,
+            state: ProviderState::Unconfigured {
+                hint: NonEmptyLabel::new("sign in")?,
+            },
+            last_attempt: Some(RefreshAttempt {
+                kind: pace_core::RefreshAttemptKind::NeedsAttention,
+                attempted_at_unix_secs: now,
+                detail: Some(NonEmptyLabel::new("login required")?),
+                retry_after_unix_secs: None,
+            }),
+            reset_tokens: None,
+        };
+        Ok(vec![personal, work, grok_degraded_a, grok_unconf_b])
+    }
+
+    #[test]
+    fn multi_account_render_text_waybar_tooltip_and_doctor_distinguish_siblings()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::{OutputFormat, render_doctor, render_status};
+        use pace_core::build_dashboard;
+        let now = 1_765_000_000_u64;
+        let snap = build_dashboard(now, make_multi_account_fixture(now)?);
+        let text = render_status(&snap, OutputFormat::Text)?;
+        assert!(
+            text.contains("(+2 attention)"),
+            "expected non-stale sibling failure to count as attention, got: {text}"
+        );
+
+        let waybar: serde_json::Value =
+            serde_json::from_str(&render_status(&snap, OutputFormat::Waybar)?)?;
+        let tooltip = waybar["tooltip"].as_str().ok_or("missing tooltip")?;
+        assert!(tooltip.contains("Claude (Personal) 5h: 80%"), "{tooltip}");
+        assert!(
+            tooltip.contains("Claude (Work) 7d: 20% (resets 3d 12h) [auth-expired]"),
+            "{tooltip}"
+        );
+        assert!(
+            tooltip.contains("! Grok (Alpha) degraded: timeout"),
+            "{tooltip}"
+        );
+        assert!(
+            tooltip.contains("! Grok (Beta): needs-attention: login required"),
+            "{tooltip}"
+        );
+
+        let doctor = render_doctor(&snap);
+        assert!(doctor.contains("claude-pro (Personal)"), "{doctor}");
+        assert!(doctor.contains("claude-pro (Work)"), "{doctor}");
+        assert!(doctor.contains("grok-ultra (Alpha)"), "{doctor}");
+        assert!(doctor.contains("grok-ultra (Beta)"), "{doctor}");
         Ok(())
     }
 }

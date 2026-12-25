@@ -684,6 +684,10 @@ pub struct ProviderSnapshot {
     /// Optional non-secret account or workspace scope label when known (`None` when unknown).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_label: Option<NonEmptyLabel>,
+    /// Whether this snapshot represents the active local account when multiple accounts exist
+    /// for the same provider (`Some(true)` active, `Some(false)` read-only sibling, `None` single-account).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_active: Option<bool>,
     /// Telemetry source health.
     pub source_health: SourceHealth,
     /// Safe directory path detected locally (never points to raw secrets).
@@ -699,6 +703,25 @@ pub struct ProviderSnapshot {
 }
 
 impl ProviderSnapshot {
+    /// Marks whether this snapshot is the active or read-only account in a multi-account group.
+    #[must_use]
+    pub const fn with_account_active(mut self, active: Option<bool>) -> Self {
+        self.account_active = active;
+        self
+    }
+
+    /// Returns a stable composite key identifying `(provider_id, account_label)`.
+    #[must_use]
+    pub fn instance_key(&self) -> String {
+        format!(
+            "{}::{}",
+            self.id.cli_slug(),
+            self.account_label
+                .as_ref()
+                .map_or("", NonEmptyLabel::as_str)
+        )
+    }
+
     /// Attaches typed refresh-attempt metadata without altering the retained observation state.
     #[must_use]
     pub fn with_last_attempt(mut self, last_attempt: Option<RefreshAttempt>) -> Self {

@@ -102,6 +102,7 @@ fn parse_grok_usage(
         display_name: static_label(ProviderId::GrokUltra.display_name()),
         short_code: static_label(ProviderId::GrokUltra.short_code()),
         account_label: None,
+        account_active: None,
         source_health: SourceHealth::LiveLocal,
         detected_path,
         state: ProviderState::Active {

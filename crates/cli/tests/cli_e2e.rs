@@ -171,6 +171,7 @@ fn layer0_surfaces_include_degraded_count_alongside_bottleneck() -> Result<(), B
                 display_name: NonEmptyLabel::new("Claude Pro")?,
                 short_code: NonEmptyLabel::new("Claude")?,
                 account_label: None,
+                account_active: None,
                 source_health: SourceHealth::LiveLocal,
                 detected_path: None,
                 state: ProviderState::Active {
@@ -187,6 +188,7 @@ fn layer0_surfaces_include_degraded_count_alongside_bottleneck() -> Result<(), B
                 display_name: NonEmptyLabel::new("Grok Ultra")?,
                 short_code: NonEmptyLabel::new("Grok")?,
                 account_label: None,
+                account_active: None,
                 source_health: SourceHealth::ParseError,
                 detected_path: None,
                 state: ProviderState::Degraded {

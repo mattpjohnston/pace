@@ -5,7 +5,7 @@ import App from "./App";
 import { PopoverView } from "./components/PopoverView";
 import { computeTrayPreview } from "./components/SettingsWindow";
 import { SpendPanel } from "./components/SpendPanel";
-import type { DashboardSnapshot } from "./generated";
+import type { DashboardSnapshot, ProviderSnapshot } from "./generated";
 import * as bridge from "./lib/bridge";
 import { formatUsdCompact, summarizeSnapshotHealth } from "./lib/format";
 
@@ -6010,6 +6010,709 @@ describe("App progressive disclosure & native settings", () => {
     await waitFor(() => {
       expect(updatePrefSpy).toHaveBeenCalledWith({ notify_on_reset: true });
       expect(toggle.getAttribute("aria-checked")).toBe("true");
+    });
+  });
+
+  test("multi-account fleet cards render Active vs Read-only, deduplicate filter rail with worst severity, isolate trace drawers, hand off exact-account warning, and deduplicate Settings Providers", async () => {
+    const now = 1_765_000_000;
+    const claudePersonal: ProviderSnapshot = {
+      id: "claude_pro",
+      display_name: "Claude Pro",
+      short_code: "Claude",
+      account_label: "Personal",
+      account_active: true,
+      source_health: "live_local",
+      detected_path: "/home/dev/.claude",
+      state: {
+        status: "active",
+        plan_label: "Claude Pro",
+        windows: [
+          {
+            kind: "rolling_5h",
+            pool_label: null,
+            used: 0.25,
+            elapsed: 0.5,
+            window_secs: 18_000,
+            resets_in_secs: 9_000,
+            resets_at_unix_secs: now + 9_000,
+            pace: { kind: "on_pace", headroom: 0.25 },
+            observed_at_unix_secs: now,
+            cost_usd: null,
+            budget_usd: null,
+          },
+        ],
+        sparkline: [5, 10, 15, 25],
+        top_attribution: {
+          top_project: "personal-app",
+          top_model: "claude-sonnet-4-6",
+          cache_hit_ratio: 0.6,
+        },
+      },
+      last_attempt: null,
+      reset_tokens: null,
+    };
+    const claudeWork: ProviderSnapshot = {
+      id: "claude_pro",
+      display_name: "Claude Pro",
+      short_code: "Claude",
+      account_label: "Work",
+      account_active: false,
+      source_health: "snapshot_cache",
+      detected_path: "/home/dev/.claude",
+      state: {
+        status: "active",
+        plan_label: "Claude Max",
+        windows: [
+          {
+            kind: "rolling_5h",
+            pool_label: null,
+            used: 1.0,
+            elapsed: 0.4,
+            window_secs: 18_000,
+            resets_in_secs: 10_800,
+            resets_at_unix_secs: now + 10_800,
+            pace: { kind: "exhausted" },
+            observed_at_unix_secs: now,
+            cost_usd: null,
+            budget_usd: null,
+          },
+        ],
+        sparkline: [20, 50, 80, 100],
+        top_attribution: {
+          top_project: "work-monorepo",
+          top_model: "claude-opus-4-6",
+          cache_hit_ratio: 0.72,
+        },
+      },
+      last_attempt: null,
+      reset_tokens: null,
+    };
+    const googleSingle = bridge.PREVIEW_SNAPSHOT.providers.find((p) => p.id === "google_ultra")!;
+    const multiSnap: DashboardSnapshot = {
+      schema_version: 2,
+      captured_at_unix_secs: now,
+      evaluated_at_unix_secs: null,
+      active_count: 3,
+      degraded_count: 0,
+      total_providers: 3,
+      bottleneck: {
+        provider_id: "claude_pro",
+        provider_short: "Claude",
+        pool_label: null,
+        window_kind: "rolling_5h",
+        used_percent: 100,
+        resets_in_secs: 10_800,
+        pace: { kind: "exhausted" },
+        plan_label: "Claude Max",
+        account_label: "Work",
+        source_health: "snapshot_cache",
+        observed_at_unix_secs: now,
+        observation_id: "obs-workdeadbeef",
+        resets_at_unix_secs: now + 10_800,
+        used_ppm: 1_000_000,
+        window_secs: 18_000,
+      },
+      providers: [claudePersonal, claudeWork, googleSingle],
+    };
+
+    let focusCb: ((target: bridge.FocusWarningTarget) => void) | null = null;
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(multiSnap);
+    vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue(bridge.PREVIEW_SETUP_STATUS);
+    vi.spyOn(bridge, "fetchUpdateNotice").mockResolvedValue(null);
+    vi.spyOn(bridge, "fetchUpdateInstallState").mockResolvedValue({
+      installing: false,
+      message: null,
+    });
+    vi.spyOn(bridge, "fetchProbeInFlight").mockResolvedValue({ probing: false, seq: 0 });
+    vi.spyOn(bridge, "resizePopoverWindow").mockResolvedValue(null);
+    vi.spyOn(bridge, "fetchUiAppearance").mockResolvedValue(makeAppearance({ revision: 1 }));
+    vi.spyOn(bridge, "subscribeFocusWarning").mockImplementation(async (cb) => {
+      focusCb = cb;
+      return () => {};
+    });
+
+    const { unmount } = render(() => <App />);
+
+    // Deduplicated filter rail has All, Claude (with worst severity crit dot), Gemini.
+    await waitFor(() => {
+      const filterNav = screen.getByRole("navigation", { name: "Filter providers" });
+      const pills = within(filterNav).getAllByRole("button");
+      expect(pills.map((btn) => btn.textContent?.trim())).toEqual(["All", "Claude", "Gemini"]);
+      const claudeDot = pills[1]?.querySelector(".pace-f-dot");
+      expect(claudeDot?.getAttribute("data-severity")).toBe("crit");
+    });
+
+    // Fleet card group shows header count, Active vs Read-only badges, and zero rotation buttons.
+    const fleet = document.querySelector('[data-provider-fleet="claude_pro"]');
+    expect(fleet).not.toBeNull();
+    expect(fleet?.textContent).toContain("2 accounts");
+    expect(fleet?.textContent).toContain("Personal");
+    expect(fleet?.textContent).toContain("Work");
+    expect(fleet?.querySelector('[data-account-state="active"]')?.textContent).toBe("Active");
+    expect(fleet?.querySelector('[data-account-state="readonly"]')?.textContent).toBe("Read-only");
+    expect(fleet?.textContent?.toLowerCase()).not.toContain("switch account");
+    expect(fleet?.textContent?.toLowerCase()).not.toContain("rotate");
+
+    // Single-account Google Ultra keeps its exact existing single-account layout & DOM attributes.
+    expect(document.querySelector('[data-provider-fleet="google_ultra"]')).toBeNull();
+    expect(document.querySelector('[data-provider-section="google_ultra"]')).not.toBeNull();
+    expect(document.querySelector('[data-provider-disclosure="google_ultra"]')).not.toBeNull();
+
+    // Independent trace drawers: expanding Personal does NOT expand Work.
+    const personalBtn = document.querySelector(
+      '[data-provider-account-disclosure="claude_pro::Personal"]',
+    ) as HTMLButtonElement;
+    const workBtn = document.querySelector(
+      '[data-provider-account-disclosure="claude_pro::Work"]',
+    ) as HTMLButtonElement;
+    expect(personalBtn).not.toBeNull();
+    expect(workBtn).not.toBeNull();
+    fireEvent.click(personalBtn);
+    await waitFor(() => {
+      expect(personalBtn.getAttribute("aria-expanded")).toBe("true");
+      expect(workBtn.getAttribute("aria-expanded")).toBe("false");
+    });
+
+    // Collapse Personal, then trigger exact-account focus handoff for Work.
+    fireEvent.click(personalBtn);
+    await waitFor(() => {
+      expect(personalBtn.getAttribute("aria-expanded")).toBe("false");
+    });
+    expect(focusCb).not.toBeNull();
+    focusCb!({
+      provider_id: "claude_pro",
+      account_label: "Work",
+      window_kind: "rolling_5h",
+      pool_label: null,
+      observation_id: "obs-workdeadbeef",
+      used_percent: 100,
+      used_ppm: 1_000_000,
+      window_secs: 18_000,
+      observed_at_unix_secs: now,
+      resets_at_unix_secs: now + 10_800,
+      resets_in_secs: 10_800,
+      pace_kind: "exhausted",
+    });
+    await waitFor(() => {
+      expect(workBtn.getAttribute("aria-expanded")).toBe("true");
+      expect(personalBtn.getAttribute("aria-expanded")).toBe("false");
+      const workSection = document.querySelector(
+        '[data-provider-account-section="claude_pro::Work"]',
+      );
+      expect(workSection?.querySelector('[data-highlighted="true"]')).not.toBeNull();
+      const personalSection = document.querySelector(
+        '[data-provider-account-section="claude_pro::Personal"]',
+      );
+      expect(personalSection?.querySelector('[data-highlighted="true"]')).toBeNull();
+    });
+
+    // Live Settings tray preview pinned to Claude aggregates across sibling accounts (Work 100% exhausted).
+    const pinnedPreview = computeTrayPreview(multiSnap, "icon_percent", "claude_pro", now);
+    expect(pinnedPreview.text).toBe("100% x ~");
+    expect(pinnedPreview.top.severity).toBe("crit");
+
+    unmount();
+
+    // Settings -> Providers deduplicates Claude Pro into a single row showing "2 accounts".
+    window.history.replaceState({}, "", "/?window=settings&tab=providers");
+    render(() => <App />);
+    await waitFor(() => {
+      const claudeRows = document.querySelectorAll('[data-settings-provider-row="claude_pro"]');
+      expect(claudeRows).toHaveLength(1);
+      expect(claudeRows[0]?.textContent).toContain("2 accounts");
+    });
+  });
+
+  test("open fleet trace drawer scrubIndex and focus survive background refresh when an unrelated provider connects, and Settings Providers row preserves focus", async () => {
+    const now = 1_765_000_000;
+    const claudePersonal: ProviderSnapshot = {
+      id: "claude_pro",
+      display_name: "Claude Pro",
+      short_code: "Claude",
+      account_label: "Personal",
+      account_active: true,
+      source_health: "live_local",
+      detected_path: "/home/dev/.claude",
+      state: {
+        status: "active",
+        plan_label: "Claude Pro",
+        windows: [
+          {
+            kind: "rolling_5h",
+            pool_label: null,
+            used: 0.25,
+            elapsed: 0.5,
+            window_secs: 18_000,
+            resets_in_secs: 9_000,
+            resets_at_unix_secs: now + 9_000,
+            pace: { kind: "on_pace", headroom: 0.25 },
+            observed_at_unix_secs: now,
+            cost_usd: null,
+            budget_usd: null,
+          },
+        ],
+        sparkline: [5, 10, 15, 25],
+        top_attribution: null,
+      },
+      last_attempt: null,
+      reset_tokens: null,
+    };
+    const claudeWork: ProviderSnapshot = {
+      ...claudePersonal,
+      account_label: "Work",
+      account_active: false,
+      source_health: "snapshot_cache",
+      state: {
+        status: "active",
+        plan_label: "Claude Max",
+        windows: [
+          {
+            kind: "rolling_5h",
+            pool_label: null,
+            used: 0.65,
+            elapsed: 0.5,
+            window_secs: 18_000,
+            resets_in_secs: 9_000,
+            resets_at_unix_secs: now + 9_000,
+            pace: { kind: "burning_hot", overrun_ratio: 1.3, projected_exhaustion_secs: 4_800 },
+            observed_at_unix_secs: now,
+            cost_usd: null,
+            budget_usd: null,
+          },
+        ],
+        sparkline: [20, 40, 60, 65],
+        top_attribution: null,
+      },
+    };
+    const grokUnconfigured: ProviderSnapshot = {
+      id: "grok_ultra",
+      display_name: "Grok Ultra",
+      short_code: "Grok",
+      account_label: null,
+      account_active: null,
+      source_health: "missing",
+      detected_path: null,
+      state: { status: "unconfigured", hint: "Not configured" },
+      last_attempt: null,
+      reset_tokens: null,
+    };
+    const grokActive: ProviderSnapshot = {
+      ...grokUnconfigured,
+      source_health: "live_local",
+      state: {
+        status: "active",
+        plan_label: "Grok Ultra",
+        windows: [
+          {
+            kind: "weekly_7d",
+            pool_label: null,
+            used: 0.15,
+            elapsed: 0.4,
+            window_secs: 604_800,
+            resets_in_secs: 362_880,
+            resets_at_unix_secs: now + 362_880,
+            pace: { kind: "on_pace", headroom: 0.25 },
+            observed_at_unix_secs: now + 30,
+            cost_usd: null,
+            budget_usd: null,
+          },
+        ],
+        sparkline: [5, 15],
+        top_attribution: null,
+      },
+    };
+    const initialSnap: DashboardSnapshot = {
+      schema_version: 2,
+      captured_at_unix_secs: now,
+      evaluated_at_unix_secs: null,
+      active_count: 2,
+      degraded_count: 0,
+      total_providers: 3,
+      bottleneck: null,
+      providers: [claudePersonal, claudeWork, grokUnconfigured],
+    };
+    const claudePersonalRefreshed = structuredClone(claudePersonal);
+    if (claudePersonalRefreshed.state.status === "active") {
+      const win = claudePersonalRefreshed.state.windows[0];
+      if (win) {
+        win.used = 0.28;
+        win.observed_at_unix_secs = now + 30;
+      }
+    }
+    const claudeWorkRefreshed = structuredClone(claudeWork);
+    if (claudeWorkRefreshed.state.status === "active") {
+      const win = claudeWorkRefreshed.state.windows[0];
+      if (win) {
+        win.used = 0.68;
+        win.observed_at_unix_secs = now + 30;
+      }
+    }
+    const refreshedSnap: DashboardSnapshot = {
+      ...initialSnap,
+      captured_at_unix_secs: now + 30,
+      active_count: 3,
+      providers: [claudePersonalRefreshed, claudeWorkRefreshed, grokActive],
+    };
+
+    let pushSnapshot: ((next: DashboardSnapshot) => void) | null = null;
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(initialSnap);
+    vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue({
+      ...bridge.PREVIEW_SETUP_STATUS,
+      web_connectors: [
+        {
+          provider: "claude_pro",
+          display_name: "Claude Pro",
+          site_label: "claude.ai",
+          syncing: false,
+          state: { kind: "connected", last_sync_unix: now, note: null },
+        },
+      ],
+    });
+    vi.spyOn(bridge, "fetchUpdateNotice").mockResolvedValue(null);
+    vi.spyOn(bridge, "fetchUpdateInstallState").mockResolvedValue({
+      installing: false,
+      message: null,
+    });
+    vi.spyOn(bridge, "fetchProbeInFlight").mockResolvedValue({ probing: false, seq: 0 });
+    vi.spyOn(bridge, "resizePopoverWindow").mockResolvedValue(null);
+    vi.spyOn(bridge, "fetchUiAppearance").mockResolvedValue(makeAppearance({ revision: 1 }));
+    vi.spyOn(bridge, "subscribeSnapshotUpdates").mockImplementation(async (cb) => {
+      pushSnapshot = cb;
+      return () => {};
+    });
+
+    const { unmount } = render(() => <App />);
+
+    const personalBtn = await waitFor(() => {
+      const btn = document.querySelector<HTMLButtonElement>(
+        '[data-provider-account-disclosure="claude_pro::Personal"]',
+      );
+      expect(btn).not.toBeNull();
+      return btn!;
+    });
+    fireEvent.click(personalBtn);
+
+    const sliderBefore = await screen.findByRole("slider", {
+      name: "Scrub Claude Pro Personal activity history",
+    });
+    fireEvent.input(sliderBefore, { target: { value: "1" } });
+    sliderBefore.focus();
+    await waitFor(() => {
+      expect(screen.getByText("Bucket 2/4 · 10% of peak")).toBeTruthy();
+      expect(document.activeElement).toBe(sliderBefore);
+    });
+
+    expect(pushSnapshot).not.toBeNull();
+    pushSnapshot!(refreshedSnap);
+
+    await waitFor(() => {
+      expect(document.querySelector('[data-provider-section="grok_ultra"]')).not.toBeNull();
+      const personalSection = document.querySelector(
+        '[data-provider-account-section="claude_pro::Personal"]',
+      );
+      expect(personalSection?.textContent).toContain("28%");
+    });
+    const personalBtnAfter = document.querySelector<HTMLButtonElement>(
+      '[data-provider-account-disclosure="claude_pro::Personal"]',
+    );
+    const sliderAfter = screen.getByRole("slider", {
+      name: "Scrub Claude Pro Personal activity history",
+    });
+    expect(personalBtnAfter).toBe(personalBtn);
+    expect(sliderAfter).toBe(sliderBefore);
+    expect(screen.getByText("Bucket 2/4 · 10% of peak")).toBeTruthy();
+    expect(document.activeElement).toBe(sliderBefore);
+
+    unmount();
+
+    // Settings -> Providers row button must also keep identity & focus across background refresh.
+    window.history.replaceState({}, "", "/?window=settings&tab=providers");
+    pushSnapshot = null;
+    render(() => <App />);
+    const syncBtnBefore = await screen.findByRole("button", { name: "Sync Claude Pro" });
+    syncBtnBefore.focus();
+    expect(document.activeElement).toBe(syncBtnBefore);
+
+    expect(pushSnapshot).not.toBeNull();
+    pushSnapshot!(refreshedSnap);
+
+    await waitFor(() => {
+      const grokRow = document.querySelector('[data-settings-provider-row="grok_ultra"]');
+      expect(grokRow?.textContent).toContain("Live via local CLI");
+    });
+    const syncBtnAfter = screen.getByRole("button", { name: "Sync Claude Pro" });
+    expect(syncBtnAfter).toBe(syncBtnBefore);
+    expect(document.activeElement).toBe(syncBtnBefore);
+
+    // Direct PopoverView check without store reconciliation: freshly cloned ProviderSnapshot
+    // objects must still preserve exact account <button>/<input> DOM identity, scrubIndex, and focus.
+    cleanup();
+    const [directSnap, setDirectSnap] = createSignal<DashboardSnapshot>(
+      structuredClone(initialSnap),
+    );
+    render(() => (
+      <PopoverView
+        snapshot={directSnap()}
+        uiAppearance={makeAppearance({ revision: 1 })}
+        nowUnix={now}
+        onOpenSettings={() => {}}
+      />
+    ));
+    const directPersonalBtn = document.querySelector<HTMLButtonElement>(
+      '[data-provider-account-disclosure="claude_pro::Personal"]',
+    );
+    expect(directPersonalBtn).not.toBeNull();
+    fireEvent.click(directPersonalBtn!);
+    flush();
+    const directSliderBefore = screen.getByRole("slider", {
+      name: "Scrub Claude Pro Personal activity history",
+    });
+    fireEvent.input(directSliderBefore, { target: { value: "1" } });
+    flush();
+    directSliderBefore.focus();
+    expect(screen.getByText("Bucket 2/4 · 10% of peak")).toBeTruthy();
+    expect(document.activeElement).toBe(directSliderBefore);
+
+    setDirectSnap(structuredClone(refreshedSnap));
+    flush();
+
+    const directPersonalSection = document.querySelector(
+      '[data-provider-account-section="claude_pro::Personal"]',
+    );
+    expect(directPersonalSection?.textContent).toContain("28%");
+    const directPersonalBtnAfter = document.querySelector<HTMLButtonElement>(
+      '[data-provider-account-disclosure="claude_pro::Personal"]',
+    );
+    const directSliderAfter = screen.getByRole("slider", {
+      name: "Scrub Claude Pro Personal activity history",
+    });
+    expect(directPersonalBtnAfter).toBe(directPersonalBtn);
+    expect(directSliderAfter).toBe(directSliderBefore);
+    expect(screen.getByText("Bucket 2/4 · 10% of peak")).toBeTruthy();
+    expect(document.activeElement).toBe(directSliderBefore);
+  });
+
+  test("computeTrayPreview Auto explanation distinguishes sibling non-stale failure from same-provider bottleneck", () => {
+    const now = 1_765_000_000;
+    const claudePersonalFailed: ProviderSnapshot = {
+      id: "claude_pro",
+      display_name: "Claude Pro",
+      short_code: "Claude",
+      account_label: "Personal",
+      account_active: true,
+      source_health: "live_local",
+      detected_path: "/home/dev/.claude",
+      state: {
+        status: "active",
+        plan_label: "Claude Pro",
+        windows: [
+          {
+            kind: "rolling_5h",
+            pool_label: null,
+            used: 0.2,
+            elapsed: 0.5,
+            window_secs: 18_000,
+            resets_in_secs: 9_000,
+            resets_at_unix_secs: now + 9_000,
+            pace: { kind: "on_pace", headroom: 0.3 },
+            observed_at_unix_secs: now,
+            cost_usd: null,
+            budget_usd: null,
+          },
+        ],
+        sparkline: [10, 20],
+        top_attribution: null,
+      },
+      last_attempt: {
+        kind: "auth_expired",
+        attempted_at_unix_secs: now,
+        detail: "OAuth token expired",
+        retry_after_unix_secs: null,
+      },
+      reset_tokens: null,
+    };
+    const claudeWorkBottleneck: ProviderSnapshot = {
+      id: "claude_pro",
+      display_name: "Claude Pro",
+      short_code: "Claude",
+      account_label: "Work",
+      account_active: false,
+      source_health: "live_local",
+      detected_path: "/home/dev/.claude",
+      state: {
+        status: "active",
+        plan_label: "Claude Max",
+        windows: [
+          {
+            kind: "rolling_5h",
+            pool_label: null,
+            used: 0.92,
+            elapsed: 0.3,
+            window_secs: 18_000,
+            resets_in_secs: 12_600,
+            resets_at_unix_secs: now + 12_600,
+            pace: { kind: "burning_hot", overrun_ratio: 3.0, projected_exhaustion_secs: 600 },
+            observed_at_unix_secs: now,
+            cost_usd: null,
+            budget_usd: null,
+          },
+        ],
+        sparkline: [50, 92],
+        top_attribution: null,
+      },
+      last_attempt: null,
+      reset_tokens: null,
+    };
+    const snap: DashboardSnapshot = {
+      schema_version: 2,
+      captured_at_unix_secs: now,
+      evaluated_at_unix_secs: null,
+      active_count: 2,
+      degraded_count: 0,
+      total_providers: 2,
+      bottleneck: {
+        provider_id: "claude_pro",
+        provider_short: "Claude",
+        pool_label: null,
+        window_kind: "rolling_5h",
+        used_percent: 92,
+        resets_in_secs: 12_600,
+        pace: { kind: "burning_hot", overrun_ratio: 3.0, projected_exhaustion_secs: 600 },
+        plan_label: "Claude Max",
+        account_label: "Work",
+        source_health: "live_local",
+        observed_at_unix_secs: now,
+        observation_id: "obs-work92000001",
+        resets_at_unix_secs: now + 12_600,
+        used_ppm: 920_000,
+        window_secs: 18_000,
+      },
+      providers: [claudePersonalFailed, claudeWorkBottleneck],
+    };
+
+    const preview = computeTrayPreview(snap, "icon_full", "auto", now);
+    expect(preview.explain).toContain("1 needing attention");
+    expect(preview.explain).not.toContain("1 stale");
+  });
+
+  test("PopoverView isolates parent web-connector disconnect_incomplete to active account row, not read-only siblings", async () => {
+    const now = 1_765_000_000;
+    const claudePersonal: ProviderSnapshot = {
+      id: "claude_pro",
+      display_name: "Claude Pro",
+      short_code: "Claude",
+      account_label: "Personal",
+      account_active: true,
+      source_health: "web_session",
+      detected_path: null,
+      state: {
+        status: "active",
+        plan_label: "Claude Pro",
+        windows: [
+          {
+            kind: "rolling_5h",
+            pool_label: null,
+            used: 0.3,
+            elapsed: 0.5,
+            window_secs: 18_000,
+            resets_in_secs: 9_000,
+            resets_at_unix_secs: now + 9_000,
+            pace: { kind: "on_pace", headroom: 0.2 },
+            observed_at_unix_secs: now,
+            cost_usd: null,
+            budget_usd: null,
+          },
+        ],
+        sparkline: [10, 30],
+        top_attribution: null,
+      },
+      last_attempt: null,
+      reset_tokens: null,
+    };
+    const claudeWorkReadOnly: ProviderSnapshot = {
+      ...claudePersonal,
+      account_label: "Work",
+      account_active: false,
+      source_health: "snapshot_cache",
+      state: {
+        status: "active",
+        plan_label: "Claude Max",
+        windows: [
+          {
+            kind: "rolling_5h",
+            pool_label: null,
+            used: 0.45,
+            elapsed: 0.5,
+            window_secs: 18_000,
+            resets_in_secs: 9_000,
+            resets_at_unix_secs: now + 9_000,
+            pace: { kind: "on_pace", headroom: 0.05 },
+            observed_at_unix_secs: now,
+            cost_usd: null,
+            budget_usd: null,
+          },
+        ],
+        sparkline: [20, 45],
+        top_attribution: null,
+      },
+    };
+    const snap: DashboardSnapshot = {
+      schema_version: 2,
+      captured_at_unix_secs: now,
+      evaluated_at_unix_secs: null,
+      active_count: 2,
+      degraded_count: 0,
+      total_providers: 2,
+      bottleneck: null,
+      providers: [claudePersonal, claudeWorkReadOnly],
+    };
+
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(snap);
+    vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue({
+      ...bridge.PREVIEW_SETUP_STATUS,
+      web_connectors: [
+        {
+          provider: "claude_pro",
+          display_name: "Claude Pro",
+          site_label: "claude.ai",
+          syncing: false,
+          state: {
+            kind: "needs_attention",
+            attention_kind: "disconnect_incomplete",
+            reason: "Failed to clear browser session cookies",
+          },
+        },
+      ],
+    });
+    vi.spyOn(bridge, "fetchUpdateNotice").mockResolvedValue(null);
+    vi.spyOn(bridge, "fetchUpdateInstallState").mockResolvedValue({
+      installing: false,
+      message: null,
+    });
+    vi.spyOn(bridge, "fetchProbeInFlight").mockResolvedValue({ probing: false, seq: 0 });
+    vi.spyOn(bridge, "resizePopoverWindow").mockResolvedValue(null);
+    vi.spyOn(bridge, "fetchUiAppearance").mockResolvedValue(makeAppearance({ revision: 1 }));
+
+    render(() => <App />);
+
+    await waitFor(() => {
+      const personalSection = document.querySelector(
+        '[data-provider-account-section="claude_pro::Personal"]',
+      );
+      const workSection = document.querySelector(
+        '[data-provider-account-section="claude_pro::Work"]',
+      );
+      expect(personalSection).not.toBeNull();
+      expect(workSection).not.toBeNull();
+      expect(personalSection?.textContent).toContain("Disconnect incomplete");
+      expect(
+        within(personalSection as HTMLElement).getByRole("button", { name: "Manage Claude Pro" }),
+      ).toBeTruthy();
+      expect(workSection?.textContent).not.toContain("Disconnect incomplete");
+      expect(
+        within(workSection as HTMLElement).queryByRole("button", { name: "Manage Claude Pro" }),
+      ).toBeNull();
+      expect(workSection?.textContent).toContain("Stale");
     });
   });
 });

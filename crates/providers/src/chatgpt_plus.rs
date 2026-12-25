@@ -528,6 +528,7 @@ fn build_codex_snapshot(
         display_name: static_label(ProviderId::ChatGptPlus.display_name()),
         short_code: static_label(ProviderId::ChatGptPlus.short_code()),
         account_label: None,
+        account_active: None,
         source_health: SourceHealth::LiveLocal,
         detected_path,
         state: ProviderState::Active {

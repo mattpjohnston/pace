@@ -300,6 +300,7 @@ fn bottleneck_prefers_exhausted_longest_lockout_and_smallest_eta()
             display_name: label("ChatGPT Plus"),
             short_code: label("Codex"),
             account_label: None,
+            account_active: None,
             source_health: SourceHealth::LiveLocal,
             detected_path: None,
             state: ProviderState::Active {
@@ -316,6 +317,7 @@ fn bottleneck_prefers_exhausted_longest_lockout_and_smallest_eta()
             display_name: label("Claude Pro"),
             short_code: label("Claude"),
             account_label: Some(label("Personal")),
+            account_active: None,
             source_health: SourceHealth::LiveLocal,
             detected_path: None,
             state: ProviderState::Active {
@@ -375,6 +377,7 @@ fn bottleneck_exhausted_prefers_longest_lockout() -> Result<(), Box<dyn std::err
         display_name: label("Google Ultra"),
         short_code: label("Gemini"),
         account_label: None,
+        account_active: None,
         source_health: SourceHealth::LiveLocal,
         detected_path: None,
         state: ProviderState::Active {
@@ -413,6 +416,7 @@ fn bottleneck_tie_break_preserves_first_provider() -> Result<(), Box<dyn std::er
             display_name: label("Claude Pro"),
             short_code: label("Claude"),
             account_label: None,
+            account_active: None,
             source_health: SourceHealth::LiveLocal,
             detected_path: None,
             state: ProviderState::Active {
@@ -429,6 +433,7 @@ fn bottleneck_tie_break_preserves_first_provider() -> Result<(), Box<dyn std::er
             display_name: label("ChatGPT Plus"),
             short_code: label("Codex"),
             account_label: None,
+            account_active: None,
             source_health: SourceHealth::LiveLocal,
             detected_path: None,
             state: ProviderState::Active {
@@ -446,6 +451,23 @@ fn bottleneck_tie_break_preserves_first_provider() -> Result<(), Box<dyn std::er
         Some(ProviderId::ClaudePro)
     );
     Ok(())
+}
+
+fn sample_grok_degraded_for_obs() -> ProviderSnapshot {
+    ProviderSnapshot {
+        id: ProviderId::GrokUltra,
+        display_name: label("Grok Ultra"),
+        short_code: label("Grok"),
+        account_label: None,
+        account_active: None,
+        source_health: SourceHealth::ParseError,
+        detected_path: Some("/secret/grok".to_owned()),
+        state: ProviderState::Degraded {
+            reason: label("timed out"),
+        },
+        last_attempt: None,
+        reset_tokens: None,
+    }
 }
 
 #[test]
@@ -472,15 +494,16 @@ fn observation_id_and_extracted_warning_bind_account_and_window()
         None,
         None,
     );
+    let personal = label("Personal");
     let id_personal = pace_core::compute_observation_id(
         ProviderId::ClaudePro,
-        Some(&label("Personal")),
+        Some(&personal),
         &rolling_window,
         now,
     );
     let id_personal_again = pace_core::compute_observation_id(
         ProviderId::ClaudePro,
-        Some(&label("Personal")),
+        Some(&personal),
         &rolling_window,
         now,
     );
@@ -497,9 +520,10 @@ fn observation_id_and_extracted_warning_bind_account_and_window()
         id_personal
             .as_str()
             .strip_prefix("obs-")
-            .is_some_and(|hex| hex
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
+            .is_some_and(|hex| {
+                hex.bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            })
     );
     let snap = build_dashboard(
         now,
@@ -508,7 +532,8 @@ fn observation_id_and_extracted_warning_bind_account_and_window()
                 id: ProviderId::ClaudePro,
                 display_name: label("Claude Pro"),
                 short_code: label("Claude"),
-                account_label: Some(label("Personal")),
+                account_label: Some(personal),
+                account_active: None,
                 source_health: SourceHealth::LiveLocal,
                 detected_path: Some("/secret/local/path".to_owned()),
                 state: ProviderState::Active {
@@ -520,24 +545,18 @@ fn observation_id_and_extracted_warning_bind_account_and_window()
                 last_attempt: None,
                 reset_tokens: None,
             },
-            ProviderSnapshot {
-                id: ProviderId::GrokUltra,
-                display_name: label("Grok Ultra"),
-                short_code: label("Grok"),
-                account_label: None,
-                source_health: SourceHealth::ParseError,
-                detected_path: Some("/secret/grok".to_owned()),
-                state: ProviderState::Degraded {
-                    reason: label("timed out"),
-                },
-                last_attempt: None,
-                reset_tokens: None,
-            },
+            sample_grok_degraded_for_obs(),
         ],
     );
     let warning = pace_core::extract_observed_warning(&snap).ok_or("missing warning")?;
-    assert_eq!(warning.observation_id, id_personal);
-    assert_eq!(warning.provider_id, ProviderId::ClaudePro);
+    assert_eq!(
+        (
+            warning.observation_id.clone(),
+            warning.provider_id,
+            warning.source_health
+        ),
+        (id_personal, ProviderId::ClaudePro, SourceHealth::LiveLocal)
+    );
     assert_eq!(
         warning.account_label.as_ref().map(NonEmptyLabel::as_str),
         Some("Personal")
@@ -547,7 +566,6 @@ fn observation_id_and_extracted_warning_bind_account_and_window()
         warning.window,
         rolling_window.with_resets_at(expected_reset)
     );
-    assert_eq!(warning.source_health, SourceHealth::LiveLocal);
     assert_eq!(warning.degraded_providers, vec![label("Grok")]);
     assert!(!serde_json::to_string(&warning)?.contains("/secret/"));
     Ok(())
@@ -584,6 +602,7 @@ fn extract_observed_warning_picks_exhausted_among_duplicate_windows()
             display_name: label("Claude Pro"),
             short_code: label("Claude"),
             account_label: Some(label("Personal")),
+            account_active: None,
             source_health: SourceHealth::LiveLocal,
             detected_path: None,
             state: ProviderState::Active {
@@ -651,6 +670,7 @@ fn extract_observed_warning_distinguishes_duplicate_exhausted_lockouts()
             display_name: label("Claude Pro"),
             short_code: label("Claude"),
             account_label: Some(label("Personal")),
+            account_active: None,
             source_health: SourceHealth::LiveLocal,
             detected_path: None,
             state: ProviderState::Active {
@@ -777,6 +797,7 @@ proptest! {
                 display_name: label("Claude Pro"),
                 short_code: label("Claude"),
                 account_label: None,
+                account_active: None,
                 source_health: SourceHealth::LiveLocal,
                 detected_path: Some("/tmp/claude".to_owned()),
                 state: ProviderState::Active {
@@ -909,6 +930,7 @@ fn elapsed_only_window_anchors_to_observed_at_across_captures()
         display_name: label("Claude Pro"),
         short_code: label("Claude"),
         account_label: Some(label("Personal")),
+        account_active: None,
         source_health: SourceHealth::SnapshotCache,
         detected_path: Some("~/.claude".to_owned()),
         state: ProviderState::Active {

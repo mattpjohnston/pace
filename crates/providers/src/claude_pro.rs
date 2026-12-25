@@ -1292,6 +1292,7 @@ fn build_oauth_snapshot(
         display_name: static_label(ProviderId::ClaudePro.display_name()),
         short_code: static_label(ProviderId::ClaudePro.short_code()),
         account_label: None,
+        account_active: None,
         source_health,
         detected_path,
         state: ProviderState::Active {
@@ -1357,6 +1358,7 @@ fn build_statusline_snapshot(
         display_name: static_label(ProviderId::ClaudePro.display_name()),
         short_code: static_label(ProviderId::ClaudePro.short_code()),
         account_label: None,
+        account_active: None,
         source_health,
         detected_path,
         state: ProviderState::Active {

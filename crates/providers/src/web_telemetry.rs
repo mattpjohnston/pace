@@ -886,6 +886,7 @@ pub fn snapshot_from_web_telemetry(
         display_name: static_label(expected_id.display_name()),
         short_code: static_label(expected_id.short_code()),
         account_label,
+        account_active: None,
         source_health,
         detected_path,
         state: ProviderState::Active {
@@ -1259,6 +1260,7 @@ mod tests {
             display_name: NonEmptyLabel::new("Claude Pro")?,
             short_code: NonEmptyLabel::new("Claude")?,
             account_label: None,
+            account_active: None,
             source_health: SourceHealth::LiveLocal,
             detected_path: Some("~/.claude".to_owned()),
             state: ProviderState::Active {
@@ -1307,6 +1309,7 @@ mod tests {
             display_name: NonEmptyLabel::new("Claude Pro")?,
             short_code: NonEmptyLabel::new("Claude")?,
             account_label: None,
+            account_active: None,
             source_health: SourceHealth::LiveLocal,
             detected_path: Some("~/.claude".to_owned()),
             state: ProviderState::Active {
@@ -1351,6 +1354,7 @@ mod tests {
             display_name: NonEmptyLabel::new("Claude Pro")?,
             short_code: NonEmptyLabel::new("Claude")?,
             account_label: Some(NonEmptyLabel::new("Personal")?),
+            account_active: None,
             source_health: SourceHealth::LiveLocal,
             detected_path: Some("~/.claude".to_owned()),
             state: ProviderState::Active {
@@ -1437,6 +1441,7 @@ mod tests {
             display_name: NonEmptyLabel::new("Google Ultra")?,
             short_code: NonEmptyLabel::new("Gemini")?,
             account_label: None,
+            account_active: None,
             source_health: SourceHealth::Missing,
             detected_path: None,
             state: ProviderState::Unconfigured {
@@ -1504,6 +1509,7 @@ mod tests {
             display_name: NonEmptyLabel::new("Claude Pro")?,
             short_code: NonEmptyLabel::new("Claude")?,
             account_label: None,
+            account_active: None,
             source_health: SourceHealth::ParseError,
             detected_path: Some("~/.claude".to_owned()),
             state: ProviderState::Degraded {
@@ -1535,6 +1541,7 @@ mod tests {
             display_name: NonEmptyLabel::new("ChatGPT Plus")?,
             short_code: NonEmptyLabel::new("ChatGPT")?,
             account_label: None,
+            account_active: None,
             source_health: SourceHealth::LiveLocal,
             detected_path: Some("~/.codex".to_owned()),
             state: ProviderState::Active {
@@ -1580,6 +1587,7 @@ mod tests {
             display_name: NonEmptyLabel::new("Claude Pro")?,
             short_code: NonEmptyLabel::new("Claude")?,
             account_label: Some(NonEmptyLabel::new("Personal")?),
+            account_active: None,
             source_health: SourceHealth::LiveLocal,
             detected_path: Some("~/.claude".to_owned()),
             state: ProviderState::Active {
@@ -1643,6 +1651,7 @@ mod tests {
             display_name: NonEmptyLabel::new("Claude Pro")?,
             short_code: NonEmptyLabel::new("Claude")?,
             account_label: Some(NonEmptyLabel::new("Personal")?),
+            account_active: None,
             source_health: SourceHealth::LiveLocal,
             detected_path: Some("~/.claude".to_owned()),
             state: ProviderState::Active {
@@ -1763,6 +1772,7 @@ mod tests {
             display_name: NonEmptyLabel::new("Claude Pro")?,
             short_code: NonEmptyLabel::new("Claude")?,
             account_label: Some(NonEmptyLabel::new(local_label)?),
+            account_active: None,
             source_health: SourceHealth::LiveLocal,
             detected_path: Some("~/.claude".to_owned()),
             state: ProviderState::Active {
@@ -1823,6 +1833,7 @@ mod tests {
             display_name: NonEmptyLabel::new("Claude Pro")?,
             short_code: NonEmptyLabel::new("Claude")?,
             account_label: Some(NonEmptyLabel::new("TeamA")?),
+            account_active: None,
             source_health: SourceHealth::LiveLocal,
             detected_path: Some("~/.claude".to_owned()),
             state: ProviderState::Active {
@@ -1975,6 +1986,7 @@ mod tests {
             display_name: NonEmptyLabel::new("Claude Pro")?,
             short_code: NonEmptyLabel::new("Claude")?,
             account_label: None,
+            account_active: None,
             source_health: SourceHealth::DetectedNoApi,
             detected_path: Some("/h/.claude".to_owned()),
             state: ProviderState::Unconfigured {
@@ -2077,6 +2089,7 @@ mod tests {
             display_name: NonEmptyLabel::new("Claude Pro")?,
             short_code: NonEmptyLabel::new("Claude")?,
             account_label: None,
+            account_active: None,
             source_health: SourceHealth::LiveLocal,
             detected_path: Some("/h/.claude".to_owned()),
             state: ProviderState::Active {

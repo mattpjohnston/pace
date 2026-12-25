@@ -938,6 +938,7 @@ fn format_window_tooltip_line(
 }
 
 fn format_degraded_tooltip_line(
+    prefix: &str,
     p: &pace_core::ProviderSnapshot,
     reason: &pace_core::NonEmptyLabel,
 ) -> String {
@@ -945,26 +946,23 @@ fn format_degraded_tooltip_line(
         .as_ref()
         .filter(|a| a.kind == pace_core::RefreshAttemptKind::DisconnectIncomplete)
         .map_or_else(
-            || format!("! {} degraded: {reason}", p.short_code),
+            || format!("! {prefix} degraded: {reason}"),
             |att| {
                 let detail = att
                     .detail
                     .as_ref()
                     .map_or_else(String::new, |d| format!(": {d}"));
-                format!("! {}: {}{detail}", p.short_code, att.kind.slug())
+                format!("! {prefix}: {}{detail}", att.kind.slug())
             },
         )
 }
 
-fn format_failure_attempt_tooltip_line(
-    p: &pace_core::ProviderSnapshot,
-    att: &pace_core::RefreshAttempt,
-) -> String {
+fn format_failure_attempt_tooltip_line(prefix: &str, att: &pace_core::RefreshAttempt) -> String {
     let detail = att
         .detail
         .as_ref()
         .map_or_else(String::new, |d| format!(": {d}"));
-    format!("! {}: {}{detail}", p.short_code, att.kind.slug())
+    format!("! {prefix}: {}{detail}", att.kind.slug())
 }
 
 fn format_bottleneck_fallback_line(
@@ -1061,11 +1059,162 @@ fn find_provider_limiting_window_idx(
     windows.iter().position(|w| w == &obs.window)
 }
 
+struct PinnedProviderAggregate<'a> {
+    bottleneck: Option<pace_core::BottleneckSummary>,
+    bottleneck_stale: bool,
+    degraded_count: u8,
+    attention_count: u8,
+    other_attention: u8,
+    representative: &'a pace_core::ProviderSnapshot,
+}
+
+fn pick_preferred_account<'a>(
+    accounts: &[&'a pace_core::ProviderSnapshot],
+    predicate: impl Fn(&pace_core::ProviderSnapshot) -> bool,
+) -> Option<&'a pace_core::ProviderSnapshot> {
+    accounts
+        .iter()
+        .copied()
+        .find(|p| p.account_active == Some(true) && predicate(p))
+        .or_else(|| accounts.iter().copied().find(|p| predicate(p)))
+}
+
+fn aggregate_pinned_provider<'a>(
+    snapshot: &'a DashboardSnapshot,
+    pinned_id: ProviderId,
+    ref_now: u64,
+) -> Option<PinnedProviderAggregate<'a>> {
+    let matching: Vec<&'a pace_core::ProviderSnapshot> = snapshot
+        .providers
+        .iter()
+        .filter(|p| p.id == pinned_id)
+        .collect();
+    if matching.is_empty() {
+        return None;
+    }
+
+    let owned_matching: Vec<pace_core::ProviderSnapshot> =
+        matching.iter().map(|&p| p.clone()).collect();
+    let bottleneck =
+        pace_core::select_bottleneck_at(snapshot.captured_at_unix_secs, &owned_matching);
+    let bottleneck_idx = bottleneck.as_ref().and_then(|b| {
+        matching
+            .iter()
+            .position(|p| {
+                matches!(p.state, ProviderState::Active { .. })
+                    && p.account_label == b.account_label
+            })
+            .or_else(|| {
+                b.account_label.is_none().then(|| {
+                    matching
+                        .iter()
+                        .position(|p| matches!(p.state, ProviderState::Active { .. }))
+                })?
+            })
+    });
+
+    let mut degraded_count = 0_u8;
+    let mut attention_count = 0_u8;
+    let mut bottleneck_stale = false;
+
+    for (idx, provider) in matching.iter().enumerate() {
+        if matches!(provider.state, ProviderState::Degraded { .. }) {
+            degraded_count = degraded_count.saturating_add(1);
+            continue;
+        }
+        let has_tag =
+            pace_core::provider_freshness_tag(provider, snapshot.captured_at_unix_secs, ref_now)
+                .is_some();
+        if has_tag {
+            attention_count = attention_count.saturating_add(1);
+        }
+        if bottleneck_idx == Some(idx) {
+            bottleneck_stale = has_tag;
+        }
+    }
+
+    let other_attention = if bottleneck_stale {
+        attention_count.saturating_sub(1)
+    } else {
+        attention_count
+    };
+
+    let representative = bottleneck_idx
+        .and_then(|idx| matching.get(idx).copied())
+        .or_else(|| {
+            pick_preferred_account(&matching, |p| {
+                matches!(p.state, ProviderState::Active { .. })
+            })
+        })
+        .or_else(|| {
+            pick_preferred_account(&matching, |p| {
+                matches!(p.state, ProviderState::Degraded { .. })
+            })
+        })
+        .or_else(|| pick_preferred_account(&matching, |_| true))?;
+
+    Some(PinnedProviderAggregate {
+        bottleneck,
+        bottleneck_stale,
+        degraded_count,
+        attention_count,
+        other_attention,
+        representative,
+    })
+}
+
+fn tooltip_provider_prefix(
+    provider: &pace_core::ProviderSnapshot,
+    multi_account: bool,
+) -> std::borrow::Cow<'_, str> {
+    if multi_account && let Some(acct) = provider.account_label.as_ref() {
+        return std::borrow::Cow::Owned(format!("{} ({})", provider.short_code, acct));
+    }
+    std::borrow::Cow::Borrowed(provider.short_code.as_str())
+}
+
+fn resolve_pinned_bottleneck_tooltip(
+    snapshot: &DashboardSnapshot,
+    matching: &[&pace_core::ProviderSnapshot],
+    bottleneck: Option<&pace_core::BottleneckSummary>,
+    captured_at: u64,
+    ref_now: u64,
+    multi_account: bool,
+) -> (Option<(usize, usize)>, Option<String>) {
+    let Some(obs) =
+        bottleneck.and_then(|b| pace_core::extract_observed_warning_for_bottleneck(snapshot, b))
+    else {
+        return (None, None);
+    };
+    for (p_idx, p) in matching.iter().enumerate() {
+        if p.account_label != obs.account_label {
+            continue;
+        }
+        if let ProviderState::Active { windows, .. } = &p.state
+            && let Some(w_idx) = windows.iter().position(|w| w == &obs.window)
+        {
+            let stale_suffix = pace_core::provider_freshness_tag(p, captured_at, ref_now)
+                .map_or_else(String::new, |tag| format!(" [{tag}]"));
+            let prefix = tooltip_provider_prefix(p, multi_account);
+            let line = format_window_tooltip_line(prefix.as_ref(), &windows[w_idx], &stale_suffix);
+            return (Some((p_idx, w_idx)), Some(line));
+        }
+    }
+    (None, None)
+}
+
 fn build_pinned_tooltip_sections(
     snapshot: &DashboardSnapshot,
     pinned_id: ProviderId,
 ) -> TrayTooltipSections {
-    let Some(provider) = snapshot.providers.iter().find(|p| p.id == pinned_id) else {
+    let captured_at = snapshot.captured_at_unix_secs;
+    let ref_now = pace_core::snapshot_ref_now(snapshot);
+    let matching: Vec<&pace_core::ProviderSnapshot> = snapshot
+        .providers
+        .iter()
+        .filter(|p| p.id == pinned_id)
+        .collect();
+    let Some(agg) = aggregate_pinned_provider(snapshot, pinned_id, ref_now) else {
         return TrayTooltipSections {
             bottleneck: None,
             anomalies: Vec::new(),
@@ -1074,115 +1223,16 @@ fn build_pinned_tooltip_sections(
             fallback: format!("{} — unconfigured", pinned_id.display_name()),
         };
     };
-    let captured_at = snapshot.captured_at_unix_secs;
-    let ref_now = pace_core::snapshot_ref_now(snapshot);
-    match &provider.state {
-        ProviderState::Active { windows, .. } => {
-            if windows.is_empty() {
-                return TrayTooltipSections {
-                    bottleneck: None,
-                    anomalies: Vec::new(),
-                    anomaly_summary: None,
-                    supplementary: Vec::new(),
-                    fallback: format!("{} — idle", provider.display_name),
-                };
-            }
-            let stale_suffix = pace_core::provider_freshness_tag(provider, captured_at, ref_now)
-                .map_or_else(String::new, |tag| format!(" [{tag}]"));
-            let limiting_idx =
-                find_provider_limiting_window_idx(snapshot, provider, windows).unwrap_or(0);
-            let mut bottleneck = None;
-            let mut supplementary = Vec::new();
-            for (idx, w) in windows.iter().enumerate() {
-                let line =
-                    format_window_tooltip_line(provider.short_code.as_str(), w, &stale_suffix);
-                if idx == limiting_idx {
-                    bottleneck = Some(line);
-                } else {
-                    supplementary.push(line);
-                }
-            }
-            TrayTooltipSections {
-                bottleneck,
-                anomalies: Vec::new(),
-                anomaly_summary: None,
-                supplementary,
-                fallback: format!("{} — idle", provider.display_name),
-            }
-        }
-        ProviderState::Degraded { reason } => {
-            let short = provider.short_code.as_str();
-            TrayTooltipSections {
-                bottleneck: None,
-                anomalies: vec![format_degraded_tooltip_line(provider, reason)],
-                anomaly_summary: format_anomaly_summary(&[short], &[], false),
-                supplementary: Vec::new(),
-                fallback: format!("{} — degraded", provider.display_name),
-            }
-        }
-        ProviderState::Unconfigured { hint } => provider
-            .last_attempt
-            .as_ref()
-            .filter(|a| a.is_failure())
-            .map_or_else(
-                || TrayTooltipSections {
-                    bottleneck: None,
-                    anomalies: Vec::new(),
-                    anomaly_summary: None,
-                    supplementary: Vec::new(),
-                    fallback: format!("{} — {hint}", provider.display_name),
-                },
-                |att| {
-                    let short = provider.short_code.as_str();
-                    let non_stale = att.kind != pace_core::RefreshAttemptKind::Stale;
-                    TrayTooltipSections {
-                        bottleneck: None,
-                        anomalies: vec![format_failure_attempt_tooltip_line(provider, att)],
-                        anomaly_summary: format_anomaly_summary(&[], &[short], non_stale),
-                        supplementary: Vec::new(),
-                        fallback: format!("{} — {hint}", provider.display_name),
-                    }
-                },
-            ),
-    }
-}
 
-fn build_auto_tooltip_sections(snapshot: &DashboardSnapshot) -> TrayTooltipSections {
-    let captured_at = snapshot.captured_at_unix_secs;
-    let ref_now = pace_core::snapshot_ref_now(snapshot);
-    let fresh = pace_core::summarize_snapshot_freshness(snapshot);
-
-    let limiting_obs = snapshot
-        .bottleneck
-        .as_ref()
-        .and_then(|b| pace_core::extract_observed_warning_for_bottleneck(snapshot, b));
-    let mut bottleneck_target: Option<(ProviderId, usize)> = None;
-    let mut bottleneck_line: Option<String> = None;
-    if let Some(obs) = &limiting_obs {
-        for p in &snapshot.providers {
-            if p.id != obs.provider_id {
-                continue;
-            }
-            if let ProviderState::Active { windows, .. } = &p.state
-                && let Some(idx) = windows.iter().position(|w| w == &obs.window)
-            {
-                let stale_suffix = pace_core::provider_freshness_tag(p, captured_at, ref_now)
-                    .map_or_else(String::new, |tag| format!(" [{tag}]"));
-                bottleneck_line = Some(format_window_tooltip_line(
-                    p.short_code.as_str(),
-                    &windows[idx],
-                    &stale_suffix,
-                ));
-                bottleneck_target = Some((p.id, idx));
-                break;
-            }
-        }
-    }
-    if bottleneck_line.is_none()
-        && let Some(b) = &snapshot.bottleneck
-    {
-        bottleneck_line = Some(format_bottleneck_fallback_line(b, fresh.bottleneck_tag));
-    }
+    let multi_account = matching.len() > 1;
+    let (bottleneck_target, bottleneck_line) = resolve_pinned_bottleneck_tooltip(
+        snapshot,
+        &matching,
+        agg.bottleneck.as_ref(),
+        captured_at,
+        ref_now,
+        multi_account,
+    );
 
     let mut degraded_lines = Vec::new();
     let mut degraded_names: Vec<&str> = Vec::new();
@@ -1191,15 +1241,16 @@ fn build_auto_tooltip_sections(snapshot: &DashboardSnapshot) -> TrayTooltipSecti
     let mut has_non_stale_attention = false;
     let mut supplementary = Vec::new();
 
-    for p in &snapshot.providers {
+    for (p_idx, p) in matching.iter().enumerate() {
+        let prefix = tooltip_provider_prefix(p, multi_account);
         match &p.state {
             ProviderState::Degraded { reason } => {
-                degraded_lines.push(format_degraded_tooltip_line(p, reason));
+                degraded_lines.push(format_degraded_tooltip_line(prefix.as_ref(), p, reason));
                 degraded_names.push(p.short_code.as_str());
             }
             ProviderState::Unconfigured { .. } => {
                 if let Some(att) = p.last_attempt.as_ref().filter(|a| a.is_failure()) {
-                    attention_lines.push(format_failure_attempt_tooltip_line(p, att));
+                    attention_lines.push(format_failure_attempt_tooltip_line(prefix.as_ref(), att));
                     attention_names.push(p.short_code.as_str());
                     if att.kind != pace_core::RefreshAttemptKind::Stale {
                         has_non_stale_attention = true;
@@ -1209,7 +1260,145 @@ fn build_auto_tooltip_sections(snapshot: &DashboardSnapshot) -> TrayTooltipSecti
             ProviderState::Active { windows, .. } => {
                 let tag = pace_core::provider_freshness_tag(p, captured_at, ref_now);
                 let stale_suffix = tag.map_or_else(String::new, |t| format!(" [{t}]"));
-                let is_bottleneck_provider = bottleneck_target.is_some_and(|(bid, _)| bid == p.id);
+                let is_bottleneck_provider = bottleneck_target.is_some_and(|(bp, _)| bp == p_idx);
+                let attention_idx =
+                    if tag.is_some() && !is_bottleneck_provider && !windows.is_empty() {
+                        attention_names.push(p.short_code.as_str());
+                        if p.last_attempt.as_ref().is_some_and(|a| {
+                            a.is_failure() && a.kind != pace_core::RefreshAttemptKind::Stale
+                        }) {
+                            has_non_stale_attention = true;
+                        }
+                        Some(find_provider_limiting_window_idx(snapshot, p, windows).unwrap_or(0))
+                    } else {
+                        None
+                    };
+                for (w_idx, w) in windows.iter().enumerate() {
+                    if bottleneck_target == Some((p_idx, w_idx)) {
+                        continue;
+                    }
+                    let line = format_window_tooltip_line(prefix.as_ref(), w, &stale_suffix);
+                    if attention_idx == Some(w_idx) {
+                        attention_lines.push(line);
+                    } else {
+                        supplementary.push(line);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut anomalies = degraded_lines;
+    anomalies.extend(attention_lines);
+    let anomaly_summary =
+        format_anomaly_summary(&degraded_names, &attention_names, has_non_stale_attention);
+    let fallback = match &agg.representative.state {
+        ProviderState::Active { .. } => format!("{} — idle", agg.representative.display_name),
+        ProviderState::Degraded { .. } => format!("{} — degraded", agg.representative.display_name),
+        ProviderState::Unconfigured { hint } => {
+            format!("{} — {hint}", agg.representative.display_name)
+        }
+    };
+
+    TrayTooltipSections {
+        bottleneck: bottleneck_line,
+        anomalies,
+        anomaly_summary,
+        supplementary,
+        fallback,
+    }
+}
+
+fn resolve_auto_bottleneck_tooltip(
+    snapshot: &DashboardSnapshot,
+    captured_at: u64,
+    ref_now: u64,
+    bottleneck_tag: Option<&'static str>,
+) -> (Option<(usize, usize)>, Option<String>) {
+    let limiting_obs = snapshot
+        .bottleneck
+        .as_ref()
+        .and_then(|b| pace_core::extract_observed_warning_for_bottleneck(snapshot, b));
+    if let Some(obs) = &limiting_obs {
+        let exact_idx = snapshot
+            .providers
+            .iter()
+            .position(|p| {
+                matches!(p.state, ProviderState::Active { .. })
+                    && (p.id, &p.account_label) == (obs.provider_id, &obs.account_label)
+            })
+            .or_else(|| {
+                obs.account_label.is_none().then(|| {
+                    snapshot.providers.iter().position(|p| {
+                        matches!(p.state, ProviderState::Active { .. }) && p.id == obs.provider_id
+                    })
+                })?
+            });
+        if let Some(p_idx) = exact_idx
+            && let Some(p) = snapshot.providers.get(p_idx)
+            && let ProviderState::Active { windows, .. } = &p.state
+            && let Some(w_idx) = windows.iter().position(|w| w == &obs.window)
+        {
+            let multi_account = snapshot
+                .providers
+                .iter()
+                .filter(|other| other.id == p.id)
+                .count()
+                > 1;
+            let stale_suffix = pace_core::provider_freshness_tag(p, captured_at, ref_now)
+                .map_or_else(String::new, |tag| format!(" [{tag}]"));
+            let prefix = tooltip_provider_prefix(p, multi_account);
+            let line = format_window_tooltip_line(prefix.as_ref(), &windows[w_idx], &stale_suffix);
+            return (Some((p_idx, w_idx)), Some(line));
+        }
+    }
+    let fallback_line = snapshot
+        .bottleneck
+        .as_ref()
+        .map(|b| format_bottleneck_fallback_line(b, bottleneck_tag));
+    (None, fallback_line)
+}
+
+fn build_auto_tooltip_sections(snapshot: &DashboardSnapshot) -> TrayTooltipSections {
+    let captured_at = snapshot.captured_at_unix_secs;
+    let ref_now = pace_core::snapshot_ref_now(snapshot);
+    let fresh = pace_core::summarize_snapshot_freshness(snapshot);
+    let (bottleneck_target, bottleneck_line) =
+        resolve_auto_bottleneck_tooltip(snapshot, captured_at, ref_now, fresh.bottleneck_tag);
+
+    let mut degraded_lines = Vec::new();
+    let mut degraded_names: Vec<&str> = Vec::new();
+    let mut attention_lines = Vec::new();
+    let mut attention_names: Vec<&str> = Vec::new();
+    let mut has_non_stale_attention = false;
+    let mut supplementary = Vec::new();
+
+    for (p_idx, p) in snapshot.providers.iter().enumerate() {
+        let multi_account = snapshot
+            .providers
+            .iter()
+            .filter(|other| other.id == p.id)
+            .count()
+            > 1;
+        let prefix = tooltip_provider_prefix(p, multi_account);
+        match &p.state {
+            ProviderState::Degraded { reason } => {
+                degraded_lines.push(format_degraded_tooltip_line(prefix.as_ref(), p, reason));
+                degraded_names.push(p.short_code.as_str());
+            }
+            ProviderState::Unconfigured { .. } => {
+                if let Some(att) = p.last_attempt.as_ref().filter(|a| a.is_failure()) {
+                    attention_lines.push(format_failure_attempt_tooltip_line(prefix.as_ref(), att));
+                    attention_names.push(p.short_code.as_str());
+                    if att.kind != pace_core::RefreshAttemptKind::Stale {
+                        has_non_stale_attention = true;
+                    }
+                }
+            }
+            ProviderState::Active { windows, .. } => {
+                let tag = pace_core::provider_freshness_tag(p, captured_at, ref_now);
+                let stale_suffix = tag.map_or_else(String::new, |t| format!(" [{t}]"));
+                let is_bottleneck_provider = bottleneck_target.is_some_and(|(bp, _)| bp == p_idx);
                 let attention_idx =
                     if tag.is_some() && !is_bottleneck_provider && !windows.is_empty() {
                         attention_names.push(p.short_code.as_str());
@@ -1224,10 +1413,10 @@ fn build_auto_tooltip_sections(snapshot: &DashboardSnapshot) -> TrayTooltipSecti
                     };
 
                 for (idx, w) in windows.iter().enumerate() {
-                    if bottleneck_target == Some((p.id, idx)) {
+                    if bottleneck_target == Some((p_idx, idx)) {
                         continue;
                     }
-                    let line = format_window_tooltip_line(p.short_code.as_str(), w, &stale_suffix);
+                    let line = format_window_tooltip_line(prefix.as_ref(), w, &stale_suffix);
                     if attention_idx == Some(idx) {
                         attention_lines.push(line);
                     } else {
@@ -1333,41 +1522,30 @@ fn format_tray_text_for_focus(
         return format_tray_text(snapshot);
     };
     let tooltip = build_pinned_tooltip_sections(snapshot, pinned_id).render_full();
-    let Some(provider) = snapshot.providers.iter().find(|p| p.id == pinned_id) else {
+    let ref_now = pace_core::snapshot_ref_now(snapshot);
+    let Some(agg) = aggregate_pinned_provider(snapshot, pinned_id, ref_now) else {
         return (pinned_id.short_code().to_owned(), tooltip);
     };
-    let ref_now = pace_core::snapshot_ref_now(snapshot);
-    let pinned_stale =
-        pace_core::provider_freshness_tag(provider, snapshot.captured_at_unix_secs, ref_now)
-            .is_some();
-    let title = match &provider.state {
-        ProviderState::Active { .. } => pace_core::select_bottleneck_at(
-            snapshot.captured_at_unix_secs,
-            std::slice::from_ref(provider),
-        )
-        .map_or_else(
-            || {
-                if pinned_stale {
-                    format!("{} ~", provider.short_code)
-                } else {
-                    provider.short_code.to_string()
-                }
-            },
-            |b| format_bottleneck_title(&b, 0, pinned_stale, 0),
-        ),
-        ProviderState::Degraded { .. } => format!("{} !", provider.short_code),
-        ProviderState::Unconfigured { .. } => {
-            if provider
-                .last_attempt
-                .as_ref()
-                .is_some_and(pace_core::RefreshAttempt::is_failure)
-            {
-                format!("{} ~", provider.short_code)
+    let short = agg.representative.short_code.as_str();
+    let title = agg.bottleneck.as_ref().map_or_else(
+        || {
+            if agg.degraded_count > 0 {
+                format!("{short} !")
+            } else if agg.attention_count > 0 {
+                format!("{short} ~")
             } else {
-                provider.short_code.to_string()
+                short.to_owned()
             }
-        }
-    };
+        },
+        |b| {
+            format_bottleneck_title(
+                b,
+                agg.degraded_count,
+                agg.bottleneck_stale,
+                agg.other_attention,
+            )
+        },
+    );
     (title, tooltip)
 }
 
@@ -1402,42 +1580,25 @@ fn format_tray_title(
         ui_prefs::MenuBarDisplay::Percent => {
             let ref_now = pace_core::snapshot_ref_now(snapshot);
             if let Some(pinned_id) = focus.pinned_provider() {
-                return snapshot
-                    .providers
-                    .iter()
-                    .find(|p| p.id == pinned_id)
-                    .map_or_else(String::new, |p| {
-                        let pinned_stale = pace_core::provider_freshness_tag(
-                            p,
-                            snapshot.captured_at_unix_secs,
-                            ref_now,
-                        )
-                        .is_some();
-                        match &p.state {
-                            ProviderState::Active { .. } => pace_core::select_bottleneck_at(
-                                snapshot.captured_at_unix_secs,
-                                std::slice::from_ref(p),
-                            )
-                            .map_or_else(
-                                || {
-                                    if pinned_stale {
-                                        "~1".to_owned()
-                                    } else {
-                                        String::new()
-                                    }
-                                },
-                                |b| format_percent_title(&b, 0, pinned_stale, 0),
-                            ),
-                            ProviderState::Degraded { .. } => "!1".to_owned(),
-                            ProviderState::Unconfigured { .. } => {
-                                if pinned_stale {
-                                    "~1".to_owned()
-                                } else {
-                                    String::new()
-                                }
-                            }
-                        }
-                    });
+                return aggregate_pinned_provider(snapshot, pinned_id, ref_now).map_or_else(
+                    String::new,
+                    |agg| match (
+                        agg.bottleneck.as_ref(),
+                        agg.degraded_count,
+                        agg.attention_count,
+                    ) {
+                        (Some(b), count, _) => format_percent_title(
+                            b,
+                            count,
+                            agg.bottleneck_stale,
+                            agg.other_attention,
+                        ),
+                        (None, 0, 0) => String::new(),
+                        (None, 0, attn) => format!("~{attn}"),
+                        (None, count, 0) => format!("!{count}"),
+                        (None, count, attn) => format!("!{count} ~{attn}"),
+                    },
+                );
             }
             let fresh = pace_core::summarize_snapshot_freshness(snapshot);
             match (
@@ -1472,6 +1633,7 @@ fn extract_custom_sparkline_samples(
     snapshot: &DashboardSnapshot,
     focus: ui_prefs::TrayFocus,
     provider_id: Option<ProviderId>,
+    account_label: Option<&pace_core::NonEmptyLabel>,
     spend: Option<&SpendSnapshot>,
 ) -> Vec<u64> {
     if let Some(spend) = spend
@@ -1500,7 +1662,27 @@ fn extract_custom_sparkline_samples(
         }
     }
     if let Some(pid) = provider_id
-        && let Some(provider) = snapshot.providers.iter().find(|p| p.id == pid)
+        && let Some(provider) = snapshot
+            .providers
+            .iter()
+            .find(|p| {
+                p.id == pid
+                    && p.account_label.as_ref() == account_label
+                    && matches!(p.state, ProviderState::Active { .. })
+            })
+            .or_else(|| {
+                snapshot.providers.iter().find(|p| {
+                    p.id == pid
+                        && p.account_active == Some(true)
+                        && matches!(p.state, ProviderState::Active { .. })
+                })
+            })
+            .or_else(|| {
+                snapshot
+                    .providers
+                    .iter()
+                    .find(|p| p.id == pid && matches!(p.state, ProviderState::Active { .. }))
+            })
         && let ProviderState::Active { sparkline, .. } = &provider.state
     {
         return sparkline.iter().map(|&v| u64::from(v)).collect();
@@ -1517,59 +1699,41 @@ fn format_custom_tray_title(
 ) -> String {
     let ref_now = pace_core::snapshot_ref_now(snapshot);
     if let Some(pinned_id) = focus.pinned_provider() {
-        return snapshot
-            .providers
-            .iter()
-            .find(|p| p.id == pinned_id)
-            .map_or_else(String::new, |p| {
-                let pinned_stale =
-                    pace_core::provider_freshness_tag(p, snapshot.captured_at_unix_secs, ref_now)
-                        .is_some();
-                match &p.state {
-                    ProviderState::Active { .. } => pace_core::select_bottleneck_at(
-                        snapshot.captured_at_unix_secs,
-                        std::slice::from_ref(p),
-                    )
-                    .map_or_else(
-                        || {
-                            if pinned_stale {
-                                "~1".to_owned()
-                            } else {
-                                String::new()
-                            }
-                        },
-                        |b| {
-                            let samples = extract_custom_sparkline_samples(
-                                snapshot,
-                                focus,
-                                Some(pinned_id),
-                                spend,
-                            );
-                            let input = pace_core::MenuBarEvalInput {
-                                used_percent: b.used_percent,
-                                pace: &b.pace,
-                                resets_in_secs: b.resets_in_secs,
-                                resets_at_unix_secs: b.resets_at_unix_secs,
-                                ref_now_unix_secs: ref_now,
-                                utc_offset_secs,
-                                sparkline_samples: &samples,
-                                degraded_count: 0,
-                                bottleneck_stale: pinned_stale,
-                                other_attention: 0,
-                            };
-                            pace_core::render_menu_bar_rules(&input, rules)
-                        },
-                    ),
-                    ProviderState::Degraded { .. } => "!1".to_owned(),
-                    ProviderState::Unconfigured { .. } => {
-                        if pinned_stale {
-                            "~1".to_owned()
-                        } else {
-                            String::new()
-                        }
-                    }
+        return aggregate_pinned_provider(snapshot, pinned_id, ref_now).map_or_else(
+            String::new,
+            |agg| match (
+                agg.bottleneck.as_ref(),
+                agg.degraded_count,
+                agg.attention_count,
+            ) {
+                (Some(b), count, _) => {
+                    let samples = extract_custom_sparkline_samples(
+                        snapshot,
+                        focus,
+                        Some(pinned_id),
+                        b.account_label.as_ref(),
+                        spend,
+                    );
+                    let input = pace_core::MenuBarEvalInput {
+                        used_percent: b.used_percent,
+                        pace: &b.pace,
+                        resets_in_secs: b.resets_in_secs,
+                        resets_at_unix_secs: b.resets_at_unix_secs,
+                        ref_now_unix_secs: ref_now,
+                        utc_offset_secs,
+                        sparkline_samples: &samples,
+                        degraded_count: count,
+                        bottleneck_stale: agg.bottleneck_stale,
+                        other_attention: agg.other_attention,
+                    };
+                    pace_core::render_menu_bar_rules(&input, rules)
                 }
-            });
+                (None, 0, 0) => String::new(),
+                (None, 0, attn) => format!("~{attn}"),
+                (None, count, 0) => format!("!{count}"),
+                (None, count, attn) => format!("!{count} ~{attn}"),
+            },
+        );
     }
 
     let fresh = pace_core::summarize_snapshot_freshness(snapshot);
@@ -1579,8 +1743,13 @@ fn format_custom_tray_title(
         fresh.attention_count,
     ) {
         (Some(b), count, _) => {
-            let samples =
-                extract_custom_sparkline_samples(snapshot, focus, Some(b.provider_id), spend);
+            let samples = extract_custom_sparkline_samples(
+                snapshot,
+                focus,
+                Some(b.provider_id),
+                b.account_label.as_ref(),
+                spend,
+            );
             let input = pace_core::MenuBarEvalInput {
                 used_percent: b.used_percent,
                 pace: &b.pace,
@@ -4789,14 +4958,13 @@ fn tray_bottleneck_for_focus(
     let Some(pinned_id) = focus.pinned_provider() else {
         return snapshot.bottleneck.clone();
     };
-    let provider = snapshot.providers.iter().find(|p| p.id == pinned_id)?;
-    if !matches!(provider.state, ProviderState::Active { .. }) {
-        return None;
-    }
-    pace_core::select_bottleneck_at(
-        snapshot.captured_at_unix_secs,
-        std::slice::from_ref(provider),
-    )
+    let matching: Vec<pace_core::ProviderSnapshot> = snapshot
+        .providers
+        .iter()
+        .filter(|p| p.id == pinned_id && matches!(p.state, ProviderState::Active { .. }))
+        .cloned()
+        .collect();
+    pace_core::select_bottleneck_at(snapshot.captured_at_unix_secs, &matching)
 }
 
 fn focus_warning_for_snapshot(
@@ -5459,6 +5627,7 @@ mod tests {
                     short_code: NonEmptyLabel::new("Claude")
                         .unwrap_or_else(|_| NonEmptyLabel::fallback()),
                     account_label: None,
+                    account_active: None,
                     source_health: SourceHealth::LiveLocal,
                     detected_path: None,
                     state: ProviderState::Active {
@@ -5476,6 +5645,7 @@ mod tests {
                     short_code: NonEmptyLabel::new("Grok")
                         .unwrap_or_else(|_| NonEmptyLabel::fallback()),
                     account_label: None,
+                    account_active: None,
                     source_health: SourceHealth::ParseError,
                     detected_path: None,
                     state: ProviderState::Degraded {
@@ -5504,6 +5674,7 @@ mod tests {
             display_name: NonEmptyLabel::fallback(),
             short_code: NonEmptyLabel::new("Claude").unwrap_or_else(|_| NonEmptyLabel::fallback()),
             account_label: None,
+            account_active: None,
             source_health: SourceHealth::LiveLocal,
             detected_path: None,
             state: ProviderState::Active {
@@ -5609,6 +5780,7 @@ mod tests {
                 short_code: NonEmptyLabel::new("Claude")
                     .unwrap_or_else(|_| NonEmptyLabel::fallback()),
                 account_label: None,
+                account_active: None,
                 source_health: SourceHealth::DetectedNoApi,
                 detected_path: Some("/h/.claude".to_owned()),
                 state: ProviderState::Unconfigured {
@@ -5669,6 +5841,7 @@ mod tests {
             display_name: NonEmptyLabel::fallback(),
             short_code: NonEmptyLabel::new("Claude").unwrap_or_else(|_| NonEmptyLabel::fallback()),
             account_label: None,
+            account_active: None,
             source_health: SourceHealth::LiveLocal,
             detected_path: None,
             state: ProviderState::Active {
@@ -5712,6 +5885,7 @@ mod tests {
             display_name: NonEmptyLabel::new("ChatGPT Plus").unwrap_or_else(|_| unreachable!()),
             short_code: NonEmptyLabel::new("Codex").unwrap_or_else(|_| unreachable!()),
             account_label: None,
+            account_active: None,
             source_health: SourceHealth::LiveLocal,
             detected_path: Some("/Users/matt/.codex".to_owned()),
             state: ProviderState::Active {
@@ -5748,6 +5922,7 @@ mod tests {
             display_name: NonEmptyLabel::new("ChatGPT Plus").unwrap_or_else(|_| unreachable!()),
             short_code: NonEmptyLabel::new("Codex").unwrap_or_else(|_| unreachable!()),
             account_label: None,
+            account_active: None,
             source_health: SourceHealth::LiveLocal,
             detected_path: None,
             state: ProviderState::Active {
@@ -5777,6 +5952,7 @@ mod tests {
             display_name: NonEmptyLabel::new("ChatGPT Plus").unwrap_or_else(|_| unreachable!()),
             short_code: NonEmptyLabel::new("Codex").unwrap_or_else(|_| unreachable!()),
             account_label: None,
+            account_active: None,
             source_health: SourceHealth::LiveLocal,
             detected_path: None,
             state: ProviderState::Active {
@@ -5793,6 +5969,7 @@ mod tests {
             display_name: NonEmptyLabel::new("Grok Ultra").unwrap_or_else(|_| unreachable!()),
             short_code: NonEmptyLabel::new("Grok").unwrap_or_else(|_| unreachable!()),
             account_label: None,
+            account_active: None,
             source_health: SourceHealth::ParseError,
             detected_path: None,
             state: ProviderState::Degraded {
@@ -7581,6 +7758,7 @@ mod tests {
                     .unwrap_or_else(|_| NonEmptyLabel::fallback()),
                 short_code: NonEmptyLabel::new(short).unwrap_or_else(|_| NonEmptyLabel::fallback()),
                 account_label: NonEmptyLabel::new("Personal").ok(),
+                account_active: None,
                 source_health: SourceHealth::LiveLocal,
                 detected_path: None,
                 state: ProviderState::Active {
@@ -7670,6 +7848,7 @@ mod tests {
             display_name: NonEmptyLabel::new(name).unwrap_or_else(|_| NonEmptyLabel::fallback()),
             short_code: NonEmptyLabel::new(short).unwrap_or_else(|_| NonEmptyLabel::fallback()),
             account_label: NonEmptyLabel::new("Personal").ok(),
+            account_active: None,
             source_health: SourceHealth::LiveLocal,
             detected_path: None,
             state: ProviderState::Active {
@@ -7784,6 +7963,7 @@ mod tests {
                     short_code: NonEmptyLabel::new("Claude")
                         .unwrap_or_else(|_| NonEmptyLabel::fallback()),
                     account_label: None,
+                    account_active: None,
                     source_health: SourceHealth::ParseError,
                     detected_path: None,
                     state: ProviderState::Degraded {
@@ -7814,6 +7994,7 @@ mod tests {
                 short_code: NonEmptyLabel::new("Claude")
                     .unwrap_or_else(|_| NonEmptyLabel::fallback()),
                 account_label: None,
+                account_active: None,
                 source_health: SourceHealth::WebSession,
                 detected_path: None,
                 state: ProviderState::Degraded {
@@ -8098,6 +8279,7 @@ mod tests {
                 display_name: pace_core::NonEmptyLabel::new("Claude Pro")?,
                 short_code: pace_core::NonEmptyLabel::new("Claude")?,
                 account_label: None,
+                account_active: None,
                 source_health: pace_core::SourceHealth::LiveLocal,
                 detected_path: None,
                 state: pace_core::ProviderState::Active {
@@ -8315,6 +8497,7 @@ mod tests {
             display_name: pace_core::NonEmptyLabel::new(display_name)?,
             short_code: pace_core::NonEmptyLabel::new(short_code)?,
             account_label: None,
+            account_active: None,
             source_health: pace_core::SourceHealth::LiveLocal,
             detected_path: None,
             state: pace_core::ProviderState::Active {
@@ -8420,6 +8603,7 @@ mod tests {
             display_name: pace_core::NonEmptyLabel::new("OpenCode Go")?,
             short_code: pace_core::NonEmptyLabel::new("OpenCode")?,
             account_label: None,
+            account_active: None,
             source_health: pace_core::SourceHealth::ParseError,
             detected_path: None,
             state: pace_core::ProviderState::Degraded {
@@ -8466,6 +8650,7 @@ mod tests {
                 display_name: pace_core::NonEmptyLabel::new("Claude Pro")?,
                 short_code: pace_core::NonEmptyLabel::new("Claude")?,
                 account_label: None,
+                account_active: None,
                 source_health: pace_core::SourceHealth::ParseError,
                 detected_path: None,
                 state: pace_core::ProviderState::Degraded {
@@ -8626,6 +8811,7 @@ mod tests {
             display_name: pace_core::NonEmptyLabel::new("Claude Pro")?,
             short_code: pace_core::NonEmptyLabel::new("Claude")?,
             account_label: None,
+            account_active: None,
             source_health: pace_core::SourceHealth::LiveLocal,
             detected_path: Some("~/.claude".to_owned()),
             state: pace_core::ProviderState::Active {
@@ -8721,6 +8907,322 @@ mod tests {
             0,
         );
         assert_eq!(quiet, "");
+        Ok(())
+    }
+
+    fn make_claude_sibling_snap(
+        display: &str,
+        account: &str,
+        plan: &str,
+        active: bool,
+        health: pace_core::SourceHealth,
+        windows: Vec<pace_core::QuotaWindow>,
+        sparkline: Vec<u8>,
+    ) -> Result<pace_core::ProviderSnapshot, Box<dyn std::error::Error>> {
+        Ok(pace_core::ProviderSnapshot {
+            id: pace_core::ProviderId::ClaudePro,
+            display_name: pace_core::NonEmptyLabel::new(display)?,
+            short_code: pace_core::NonEmptyLabel::new("Claude")?,
+            account_label: Some(pace_core::NonEmptyLabel::new(account)?),
+            account_active: Some(active),
+            source_health: health,
+            detected_path: Some("/h/.claude".to_owned()),
+            state: pace_core::ProviderState::Active {
+                plan_label: pace_core::NonEmptyLabel::new(plan)?,
+                windows,
+                sparkline,
+                top_attribution: None,
+            },
+            last_attempt: None,
+            reset_tokens: None,
+        })
+    }
+
+    #[test]
+    fn pinned_tray_focus_aggregates_sibling_accounts_and_targets_exact_warning()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::{
+            focus_warning_for_snapshot, format_tray_text_for_focus, format_tray_title,
+            format_tray_title_with_spend_and_offset,
+        };
+        use crate::ui_prefs::{MenuBarDisplay, TrayFocus};
+        use pace_core::{
+            MenuBarLayoutRule, MenuBarPredicate, MenuBarToken, NonEmptyLabel, Ratio, SourceHealth,
+            WindowDuration, WindowKind, build_dashboard, make_quota_window,
+        };
+
+        let now = 1_765_000_000_u64;
+        let personal = make_claude_sibling_snap(
+            "Claude Pro",
+            "Personal",
+            "Claude Pro",
+            true,
+            SourceHealth::LiveLocal,
+            vec![make_quota_window(
+                WindowKind::Rolling5h,
+                None,
+                Ratio::new(0.20)?,
+                Some(Ratio::new(0.50)?),
+                WindowDuration::ROLLING_5H,
+                Some(now),
+                None,
+                None,
+            )],
+            vec![10, 20],
+        )?;
+        let work = make_claude_sibling_snap(
+            "Claude Pro",
+            "Work",
+            "Claude Max",
+            false,
+            SourceHealth::SnapshotCache,
+            vec![make_quota_window(
+                WindowKind::Rolling5h,
+                None,
+                Ratio::new(0.92)?,
+                Some(Ratio::new(0.30)?),
+                WindowDuration::ROLLING_5H,
+                Some(now),
+                None,
+                None,
+            )],
+            vec![40, 92],
+        )?;
+        let dash = build_dashboard(now, vec![personal, work]);
+
+        let pct_title = format_tray_title(&dash, MenuBarDisplay::Percent, TrayFocus::ClaudePro);
+        assert!(pct_title.starts_with("92% ! ~"), "got: {pct_title}");
+        let (full_title, tooltip) = format_tray_text_for_focus(&dash, TrayFocus::ClaudePro);
+        assert!(full_title.starts_with("Claude 92%"), "got: {full_title}");
+        assert!(tooltip.contains("Claude (Work) 5h: 92%"), "got: {tooltip}");
+        assert!(
+            tooltip.contains("Claude (Personal) 5h: 20%"),
+            "got: {tooltip}"
+        );
+
+        let rules = [MenuBarLayoutRule {
+            token: MenuBarToken::Pace,
+            when: MenuBarPredicate::Always,
+        }];
+        let custom_title = format_tray_title_with_spend_and_offset(
+            &dash,
+            MenuBarDisplay::Custom,
+            TrayFocus::ClaudePro,
+            &rules,
+            false,
+            None,
+            0,
+        );
+        assert!(custom_title.starts_with("92% ▲ ~"), "got: {custom_title}");
+
+        let (payload, warning) =
+            focus_warning_for_snapshot(&dash, TrayFocus::ClaudePro).ok_or("missing warning")?;
+        assert_eq!(payload.account_label.as_deref(), Some("Work"));
+        assert_eq!(payload.used_percent, 92);
+        assert_eq!(
+            warning.account_label.as_ref().map(NonEmptyLabel::as_str),
+            Some("Work")
+        );
+        assert_eq!(warning.plan_label.as_str(), "Claude Max");
+        Ok(())
+    }
+
+    #[test]
+    fn pinned_tray_focus_prefers_active_account_when_idle() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use super::build_pinned_tooltip_sections;
+        use pace_core::{ProviderId, SourceHealth, build_dashboard};
+
+        let now = 1_765_000_000_u64;
+        let idle_dash = build_dashboard(
+            now,
+            vec![
+                make_claude_sibling_snap(
+                    "Claude Secondary",
+                    "Work",
+                    "Claude Max",
+                    false,
+                    SourceHealth::SnapshotCache,
+                    vec![],
+                    vec![],
+                )?,
+                make_claude_sibling_snap(
+                    "Claude Primary",
+                    "Personal",
+                    "Claude Pro",
+                    true,
+                    SourceHealth::LiveLocal,
+                    vec![],
+                    vec![],
+                )?,
+            ],
+        );
+        let idle_sections = build_pinned_tooltip_sections(&idle_dash, ProviderId::ClaudePro);
+        assert_eq!(idle_sections.fallback, "Claude Primary — idle");
+        Ok(())
+    }
+
+    #[test]
+    fn pinned_tooltip_surfaces_stale_and_failing_non_bottleneck_sibling_within_windows_budget()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::{
+            WINDOWS_TRAY_TOOLTIP_MAX_UTF16, build_pinned_tooltip_sections,
+            format_tray_tooltip_for_focus, utf16_len,
+        };
+        use crate::ui_prefs::TrayFocus;
+        use pace_core::{
+            NonEmptyLabel, ProviderId, Ratio, RefreshAttempt, RefreshAttemptKind, SourceHealth,
+            WindowDuration, WindowKind, build_dashboard, make_quota_window,
+        };
+
+        let now = 1_765_000_000_u64;
+        // Personal is the fresh bottleneck with extra long-labelled supplementary windows that push
+        // the total tooltip past Windows' 127 UTF-16 code unit cap.
+        let personal = make_claude_sibling_snap(
+            "Claude Pro",
+            "Personal Workspace Primary Account",
+            "Claude Pro",
+            true,
+            SourceHealth::LiveLocal,
+            vec![
+                make_quota_window(
+                    WindowKind::Rolling5h,
+                    Some(NonEmptyLabel::new("Primary Compute Pool")?),
+                    Ratio::ONE,
+                    Some(Ratio::new(0.40)?),
+                    WindowDuration::ROLLING_5H,
+                    Some(now),
+                    None,
+                    None,
+                ),
+                make_quota_window(
+                    WindowKind::Weekly7d,
+                    Some(NonEmptyLabel::new("Extended Weekly Pool")?),
+                    Ratio::new(0.45)?,
+                    Some(Ratio::new(0.50)?),
+                    WindowDuration::WEEKLY_7D,
+                    Some(now),
+                    None,
+                    None,
+                ),
+            ],
+            vec![50, 100],
+        )?;
+        // Work is a non-bottleneck Active sibling with a non-stale refresh failure.
+        let mut work = make_claude_sibling_snap(
+            "Claude Pro",
+            "Work Enterprise Secondary Account",
+            "Claude Max",
+            false,
+            SourceHealth::SnapshotCache,
+            vec![make_quota_window(
+                WindowKind::Rolling5h,
+                Some(NonEmptyLabel::new("Enterprise Pool")?),
+                Ratio::new(0.20)?,
+                Some(Ratio::new(0.50)?),
+                WindowDuration::ROLLING_5H,
+                Some(now),
+                None,
+                None,
+            )],
+            vec![10, 20],
+        )?;
+        work.last_attempt = Some(RefreshAttempt {
+            kind: RefreshAttemptKind::AuthExpired,
+            attempted_at_unix_secs: now,
+            detail: Some(NonEmptyLabel::new("OAuth token expired")?),
+            retry_after_unix_secs: None,
+        });
+
+        let dash = build_dashboard(now, vec![personal, work]);
+        let sections = build_pinned_tooltip_sections(&dash, ProviderId::ClaudePro);
+        assert!(
+            sections
+                .anomalies
+                .iter()
+                .any(|line| line.contains("Work Enterprise Secondary Account")
+                    && line.contains("[auth-expired]")),
+            "expected Work sibling in anomalies, got: {:?}",
+            sections.anomalies
+        );
+        assert_eq!(
+            sections.anomaly_summary.as_deref(),
+            Some("! 1 attn (Claude)")
+        );
+
+        let win_tip = format_tray_tooltip_for_focus(
+            &dash,
+            TrayFocus::ClaudePro,
+            None,
+            Some(WINDOWS_TRAY_TOOLTIP_MAX_UTF16),
+        );
+        assert!(
+            utf16_len(&win_tip) <= WINDOWS_TRAY_TOOLTIP_MAX_UTF16,
+            "exceeded 127 UTF-16 units: len={} tip={win_tip:?}",
+            utf16_len(&win_tip)
+        );
+        assert!(
+            win_tip.contains("[auth-expired]") || win_tip.contains("! 1 attn (Claude)"),
+            "expected sibling failure or compact anomaly summary within Windows 127 UTF-16 budget, got: {win_tip:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn multi_account_degraded_sibling_includes_account_label_in_pinned_and_auto_tooltips()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::{build_auto_tooltip_sections, build_pinned_tooltip_sections};
+        let now = 1_765_000_000_u64;
+        let personal = make_claude_sibling_snap(
+            "Claude Pro",
+            "Personal",
+            "Claude Pro",
+            true,
+            SourceHealth::LiveLocal,
+            vec![make_quota_window(
+                WindowKind::Rolling5h,
+                None,
+                Ratio::new(0.25)?,
+                Some(Ratio::new(0.40)?),
+                WindowDuration::ROLLING_5H,
+                Some(now),
+                None,
+                None,
+            )],
+            vec![25],
+        )?;
+        let degraded_work = pace_core::ProviderSnapshot {
+            id: ProviderId::ClaudePro,
+            display_name: NonEmptyLabel::new("Claude Pro")?,
+            short_code: NonEmptyLabel::new("Claude")?,
+            account_label: Some(NonEmptyLabel::new("Work")?),
+            account_active: Some(false),
+            source_health: SourceHealth::ParseError,
+            detected_path: None,
+            state: ProviderState::Degraded {
+                reason: NonEmptyLabel::new("expired cache")?,
+            },
+            last_attempt: None,
+            reset_tokens: None,
+        };
+        let dash = build_dashboard(now, vec![personal, degraded_work]);
+        let pinned = build_pinned_tooltip_sections(&dash, ProviderId::ClaudePro);
+        let auto = build_auto_tooltip_sections(&dash);
+        assert!(
+            pinned
+                .anomalies
+                .iter()
+                .any(|l| l == "! Claude (Work) degraded: expired cache"),
+            "pinned anomalies: {:?}",
+            pinned.anomalies
+        );
+        assert!(
+            auto.anomalies
+                .iter()
+                .any(|l| l == "! Claude (Work) degraded: expired cache"),
+            "auto anomalies: {:?}",
+            auto.anomalies
+        );
         Ok(())
     }
 }

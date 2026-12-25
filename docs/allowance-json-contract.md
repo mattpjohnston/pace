@@ -24,11 +24,11 @@ Fields marked "omitted when absent" use `#[serde(default, skip_serializing_if = 
 | `schema_version` | integer (`u32`) | required | Contract version. Current value is `2` (`SNAPSHOT_SCHEMA_VERSION`). |
 | `captured_at_unix_secs` | integer (`u64`) | required | UNIX timestamp in seconds when the snapshot was captured. |
 | `evaluated_at_unix_secs` | integer (`u64`) | omitted when absent | UNIX timestamp in seconds when cached window countdowns and pace verdicts were evaluated. Defaults to `captured_at_unix_secs` when omitted. |
-| `active_count` | integer (`u8`) | required | Count of providers whose `state.status` is `"active"`. |
-| `degraded_count` | integer (`u8`) | required | Count of providers whose `state.status` is `"degraded"`. |
-| `total_providers` | integer (`u8`) | required | Total Tier-1 providers evaluated (`6`). |
+| `active_count` | integer (`u8`) | required | Count of provider account entries in `providers[]` whose `state.status` is `"active"`. |
+| `degraded_count` | integer (`u8`) | required | Count of provider account entries in `providers[]` whose `state.status` is `"degraded"`. |
+| `total_providers` | integer (`u8`) | required | Total provider account entries in `providers[]`. Equals `6` for single-account setups and exceeds `6` when read-only sibling accounts are configured. |
 | `bottleneck` | `BottleneckSummary` or `null` | nullable | Single highest-pressure active window across all providers, or `null` when no provider is active. |
-| `providers` | array of `ProviderSnapshot` | required | Ordered provider snapshots in canonical provider order. |
+| `providers` | array of `ProviderSnapshot` | required | Ordered provider account entries in canonical provider order. Within a multi-account provider, entries are keyed uniquely by `(id, account_label)`. |
 
 ### `BottleneckSummary` fields
 
@@ -54,7 +54,7 @@ When `bottleneck` is non-null, it carries these fields.
 
 ## `providers[]` (`ProviderSnapshot`) fields
 
-Each element of `providers` describes one Tier-1 provider.
+Each element of `providers` describes one provider account entry, keyed uniquely by `(id, account_label)`. Single-account providers omit `account_active`. Multi-account providers place the active local account (`account_active: true`) alongside read-only cached siblings (`account_active: false`) in canonical provider order.
 
 | Field | Type | Presence | Description |
 | --- | --- | --- | --- |
@@ -62,6 +62,7 @@ Each element of `providers` describes one Tier-1 provider.
 | `display_name` | string | required | Human-readable provider name. |
 | `short_code` | string | required | Compact name used in status bars (`"Claude"`, `"Gemini"`, `"Codex"`, `"OpenCode"`, `"Grok"`, `"Copilot"`). |
 | `account_label` | string | omitted when absent | Non-secret account or workspace scope label when known. |
+| `account_active` | boolean | omitted when absent | Whether this entry is the active local account (`true`) or a read-only sibling (`false`) in a multi-account fleet. Omitted for single-account providers. |
 | `source_health` | `SourceHealth` string | required | Underlying data source reliability. |
 | `detected_path` | string or `null` | nullable | Local configuration directory detected on disk. Never points to secret files. |
 | `state` | `ProviderState` object | required | Operational state tagged by `status`. |
@@ -164,7 +165,7 @@ For an active provider with multiple windows, `provider_freshness_tag` computes 
 Two 600 second constants govern freshness and timeout retention in the codebase.
 
 - `STALE_OBSERVATION_SECS = 600` (`crates/core/src/pacing.rs` and `apps/gui/src/lib/format.ts`). `provider_freshness_tag` evaluates in three steps. First, any failing `last_attempt` (`kind != "ok"`) takes precedence over `"stale"` and returns that failure slug. Second, any active provider with `source_health == "snapshot_cache"` is classified as `"stale"` regardless of age. Third, any other active provider whose oldest window has `age_secs >= 600` is classified as `"stale"`.
-- `RECENT_LIVE_GRACE_SECS = 600` (`crates/providers/src/registry.rs`). `preserve_recent_live_on_timeout` runs on both `--fresh` (which still reads `last-snapshot.json` up to `600` seconds old for `previous`) and live probes triggered when the 30 second cached fast path misses cache. When a provider times out during a live probe and a prior active reading from `"live_local"` or `"snapshot_cache"` is at most `600` seconds old, `advance_window_clock` retains windows whose reset time is still in the future as well as windows with unknown reset timing (`resets_at_unix_secs` omitted, `resets_in_secs == null`, and `elapsed == null`), while dropping windows whose known reset timestamp has passed. Each retained provider keeps its original `observed_at_unix_secs`, advances `resets_in_secs`, `elapsed`, and `pace` to the probe timestamp for windows with known reset timing, demotes `source_health` to `"snapshot_cache"`, and records `last_attempt.kind == "transient_error"`. Past `600` seconds, or once every retained window drops because its known reset timestamp passed, the provider degrades with zero windows.
+- `RECENT_LIVE_GRACE_SECS = 600` (`crates/providers/src/registry.rs`). `preserve_recent_live_on_timeout` runs on both `--fresh` (which still reads `last-snapshot.json` up to `600` seconds old for `previous`) and live probes triggered when the 30 second cached fast path misses cache. For multi-account providers, timeout retention matches prior entries strictly by `(id, account_label)`. Only when the fresh timed-out entry is unlabeled does it fall back to a unique non-read-only prior entry (`account_active != false`) whose `account_label` is not claimed by any fresh sibling. When a provider times out during a live probe and a matching prior active reading from `"live_local"` or `"snapshot_cache"` is at most `600` seconds old, `advance_window_clock` retains windows whose reset time is still in the future as well as windows with unknown reset timing (`resets_at_unix_secs` omitted, `resets_in_secs == null`, and `elapsed == null`), while dropping windows whose known reset timestamp has passed. Each retained provider keeps its original `observed_at_unix_secs`, advances `resets_in_secs`, `elapsed`, and `pace` to the probe timestamp for windows with known reset timing, demotes `source_health` to `"snapshot_cache"`, and records `last_attempt.kind == "transient_error"`. Past `600` seconds, or once every retained window drops because its known reset timestamp passed, the provider degrades with zero windows.
 
 ## Three caller states
 

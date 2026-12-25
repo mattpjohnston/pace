@@ -382,6 +382,7 @@ mod tests {
                 display_name: label("Claude Pro"),
                 short_code: label("Claude"),
                 account_label: Some(label("Personal")),
+                account_active: None,
                 source_health: SourceHealth::LiveLocal,
                 detected_path: None,
                 state: ProviderState::Active {

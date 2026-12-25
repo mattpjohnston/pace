@@ -59,15 +59,19 @@ pub struct CachedResetTokens {
     pub redeem_hint: Option<String>,
 }
 
-/// Cached non-secret usage snapshot for a single provider.
+/// Cached non-secret read-only usage snapshot for a named account inside `usage.json`.
 #[derive(Debug, Clone, Deserialize)]
-pub struct CachedProviderEntry {
-    /// Subscription label (e.g. `"Claude Pro"`, `"Google AI Ultra"`).
-    pub plan_label: String,
-    /// Optional non-secret account or workspace scope label (e.g. `"Personal"`, `"Work"`).
+pub struct CachedAccountEntry {
+    /// Non-secret account or workspace scope label (e.g. `"Personal"`, `"Work"`).
+    pub account_label: String,
+    /// Optional subscription tier label override (defaults to parent provider's `plan_label`).
     #[serde(default)]
-    pub account_label: Option<String>,
-    /// Active quota windows for this provider.
+    pub plan_label: Option<String>,
+    /// Optional marker indicating whether this account is active in `usage.json`.
+    #[serde(default)]
+    pub active: bool,
+    /// Active quota windows for this account.
+    #[serde(default)]
     pub windows: Vec<CachedWindow>,
     /// Optional 0..=100 recent activity samples for Layer 2 sparklines.
     #[serde(default)]
@@ -81,6 +85,35 @@ pub struct CachedProviderEntry {
     /// Optional non-secret summary of redeemable quota-reset tokens.
     #[serde(default)]
     pub reset_tokens: Option<CachedResetTokens>,
+}
+
+/// Cached non-secret usage snapshot for a single provider.
+#[derive(Debug, Clone, Deserialize)]
+pub struct CachedProviderEntry {
+    /// Subscription label (e.g. `"Claude Pro"`, `"Google AI Ultra"`).
+    #[serde(default)]
+    pub plan_label: String,
+    /// Optional non-secret account or workspace scope label (e.g. `"Personal"`, `"Work"`).
+    #[serde(default)]
+    pub account_label: Option<String>,
+    /// Active quota windows for this provider.
+    #[serde(default)]
+    pub windows: Vec<CachedWindow>,
+    /// Optional 0..=100 recent activity samples for Layer 2 sparklines.
+    #[serde(default)]
+    pub sparkline: Vec<u8>,
+    /// Optional top repo/model attribution.
+    #[serde(default)]
+    pub top_attribution: Option<CachedAttribution>,
+    /// Optional UNIX observation timestamp for cache freshness.
+    #[serde(default)]
+    pub observed_at_unix: Option<u64>,
+    /// Optional non-secret summary of redeemable quota-reset tokens.
+    #[serde(default)]
+    pub reset_tokens: Option<CachedResetTokens>,
+    /// Optional additional read-only named accounts for multi-account display.
+    #[serde(default)]
+    pub accounts: Vec<CachedAccountEntry>,
 }
 
 /// Single cached quota window.
@@ -352,15 +385,17 @@ pub fn resolve_cache_fallback(
     clock: &dyn Clock,
 ) -> Option<ProviderSnapshot> {
     match cache {
-        CacheLoad::Loaded(file) => find_cached_entry(file, id).map(|entry| {
-            snapshot_from_cache(
-                id,
-                entry,
-                file.file_mtime_unix,
-                detected_path.map(str::to_owned),
-                clock,
-            )
-        }),
+        CacheLoad::Loaded(file) => find_cached_entry(file, id)
+            .filter(|entry| !entry.windows.is_empty() || entry.accounts.is_empty())
+            .map(|entry| {
+                snapshot_from_cache(
+                    id,
+                    entry,
+                    file.file_mtime_unix,
+                    detected_path.map(str::to_owned),
+                    clock,
+                )
+            }),
         CacheLoad::Corrupt(err) => Some(make_degraded(id, detected_path.map(str::to_owned), err)),
         CacheLoad::Missing => None,
     }
@@ -525,6 +560,7 @@ pub fn snapshot_from_cache(
         display_name: static_label(id.display_name()),
         short_code: static_label(id.short_code()),
         account_label,
+        account_active: None,
         source_health: SourceHealth::SnapshotCache,
         detected_path,
         state: ProviderState::Active {
@@ -536,6 +572,111 @@ pub fn snapshot_from_cache(
         last_attempt,
         reset_tokens,
     }
+}
+
+/// Converts a secondary read-only [`CachedAccountEntry`] into a validated [`ProviderSnapshot`].
+///
+/// Returns `None` when `account.account_label` is blank or invalid after sanitization.
+#[must_use]
+pub fn snapshot_from_cached_account(
+    id: ProviderId,
+    parent_entry: &CachedProviderEntry,
+    account: &CachedAccountEntry,
+    file_mtime_unix: Option<u64>,
+    detected_path: Option<String>,
+    now_secs: u64,
+) -> Option<ProviderSnapshot> {
+    let account_label = crate::web_telemetry::sanitize_account_label(&account.account_label)?;
+    let make_account_degraded = |reason: &str| {
+        let mut snap = make_degraded(id, detected_path.clone(), reason);
+        snap.account_label = Some(account_label.clone());
+        snap.account_active = Some(false);
+        snap
+    };
+
+    if account.windows.is_empty() {
+        return Some(make_account_degraded(
+            "Cached account entry has zero windows",
+        ));
+    }
+
+    let observed_at = account
+        .observed_at_unix
+        .or(parent_entry.observed_at_unix)
+        .or(file_mtime_unix);
+    if observed_at.is_some_and(|ts| is_telemetry_stale_or_future(ts, now_secs)) {
+        return Some(
+            make_account_degraded(
+                "Cached telemetry in usage.json is stale (>7d) or ahead of clock",
+            )
+            .with_last_attempt(Some(make_stale_attempt(
+                now_secs,
+                "Cached telemetry is older than 7d or ahead of clock",
+            ))),
+        );
+    }
+
+    let mut windows = Vec::with_capacity(account.windows.len());
+    let mut dropped_expired = 0usize;
+    for cw in &account.windows {
+        match build_cached_window(cw, observed_at, now_secs) {
+            Ok(Some(win)) => windows.push(win),
+            Ok(None) => dropped_expired += 1,
+            Err(reason) => return Some(make_account_degraded(reason)),
+        }
+    }
+
+    if windows.is_empty() && dropped_expired > 0 {
+        let msg = "Cached quota windows reset since last observation — refresh telemetry";
+        return Some(
+            make_account_degraded(msg).with_last_attempt(Some(make_stale_attempt(now_secs, msg))),
+        );
+    }
+
+    let plan_label = account
+        .plan_label
+        .as_deref()
+        .and_then(|s| NonEmptyLabel::new(s).ok())
+        .or_else(|| NonEmptyLabel::new(&parent_entry.plan_label).ok())
+        .unwrap_or_else(|| static_label(id.display_name()));
+
+    let top_attribution = account.top_attribution.as_ref().and_then(|attr| {
+        let project = NonEmptyLabel::new(&attr.top_project).ok()?;
+        let model = NonEmptyLabel::new(&attr.top_model).ok()?;
+        let cache_hit_ratio = attr.cache_hit_ratio.and_then(|r| Ratio::clamped(r).ok());
+        Some(AttributionSummary {
+            top_project: project,
+            top_model: model,
+            cache_hit_ratio,
+        })
+    });
+
+    let sparkline: Vec<u8> = account.sparkline.iter().map(|&v| v.min(100)).collect();
+    let last_attempt = (dropped_expired > 0).then(|| {
+        make_stale_attempt(
+            now_secs,
+            "Shorter window reset since last cached observation",
+        )
+    });
+    let reset_tokens = normalize_cached_reset_tokens(account.reset_tokens.as_ref(), now_secs);
+
+    Some(ProviderSnapshot {
+        id,
+        display_name: static_label(id.display_name()),
+        short_code: static_label(id.short_code()),
+        account_label: Some(account_label),
+        account_active: Some(false),
+        source_health: SourceHealth::SnapshotCache,
+        detected_path,
+        state: ProviderState::Active {
+            plan_label,
+            windows,
+            sparkline,
+            top_attribution,
+        },
+        last_attempt,
+        reset_tokens,
+    })
 }
 
 /// Builds a standardized `Unconfigured` snapshot.
@@ -551,6 +692,7 @@ pub fn make_unconfigured(
         display_name: static_label(id.display_name()),
         short_code: static_label(id.short_code()),
         account_label: None,
+        account_active: None,
         source_health,
         detected_path,
         state: ProviderState::Unconfigured {
@@ -574,6 +716,7 @@ pub fn make_degraded(
         display_name: static_label(id.display_name()),
         short_code: static_label(id.short_code()),
         account_label: None,
+        account_active: None,
         source_health: SourceHealth::ParseError,
         detected_path,
         state: ProviderState::Degraded {
@@ -1789,6 +1932,7 @@ mod tests {
             sparkline: Vec::new(),
             top_attribution: None,
             reset_tokens: None,
+            accounts: Vec::new(),
         };
 
         let s1 = build_dashboard(
@@ -1841,6 +1985,7 @@ mod tests {
             sparkline: Vec::new(),
             top_attribution: None,
             reset_tokens: None,
+            accounts: Vec::new(),
         };
         let snap_empty = snapshot_from_cache(
             ProviderId::ClaudePro,
@@ -1922,6 +2067,7 @@ mod tests {
             sparkline: Vec::new(),
             top_attribution: None,
             reset_tokens: None,
+            accounts: Vec::new(),
         };
         let pre_snap = snapshot_from_cache(
             ProviderId::OpenCodeGo,
@@ -1992,6 +2138,7 @@ mod tests {
             sparkline: Vec::new(),
             top_attribution: None,
             reset_tokens: None,
+            accounts: Vec::new(),
         };
 
         let s1 = build_dashboard(

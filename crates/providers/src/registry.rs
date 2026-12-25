@@ -1,4 +1,7 @@
-use crate::cache::{CacheLoad, join_path, load_usage_cache, make_degraded, make_unconfigured};
+use crate::cache::{
+    CacheLoad, find_cached_entry, join_path, load_usage_cache, make_degraded, make_unconfigured,
+    snapshot_from_cached_account,
+};
 use crate::fs_adapter::{NullCommandRunner, RealCommandRunner, RealFileSystem, SystemClock};
 use crate::{chatgpt_plus, claude_pro, github_copilot, google_ultra, grok_ultra, opencode_go};
 use pace_core::{
@@ -87,6 +90,91 @@ fn probe_non_claude_provider(
     })
 }
 
+struct CollectedSecondary {
+    snapshot: ProviderSnapshot,
+    active: bool,
+}
+
+fn collect_secondary_accounts(
+    primary: &ProviderSnapshot,
+    cache: &CacheLoad,
+    dashboard_now: u64,
+) -> Vec<CollectedSecondary> {
+    let mut secondary_accounts = Vec::new();
+    let CacheLoad::Loaded(cache_file) = cache else {
+        return secondary_accounts;
+    };
+    let Some(entry) = find_cached_entry(cache_file, primary.id) else {
+        return secondary_accounts;
+    };
+    if entry.accounts.is_empty() {
+        return secondary_accounts;
+    }
+    let mut seen_labels: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    if let Some(primary_label) = primary.account_label.as_ref() {
+        seen_labels.insert(primary_label.as_str().to_owned());
+    }
+    for acct in &entry.accounts {
+        let Some(secondary) = snapshot_from_cached_account(
+            primary.id,
+            entry,
+            acct,
+            cache_file.file_mtime_unix,
+            primary.detected_path.clone(),
+            dashboard_now,
+        ) else {
+            continue;
+        };
+        let Some(label_key) = secondary
+            .account_label
+            .as_ref()
+            .map(|l| l.as_str().to_owned())
+        else {
+            continue;
+        };
+        if seen_labels.insert(label_key) {
+            secondary_accounts.push(CollectedSecondary {
+                snapshot: secondary,
+                active: acct.active,
+            });
+        }
+    }
+    secondary_accounts
+}
+
+fn push_provider_with_cached_accounts(
+    normalized: &mut Vec<ProviderSnapshot>,
+    mut primary: ProviderSnapshot,
+    cache: &CacheLoad,
+    dashboard_now: u64,
+) {
+    let secondary_accounts = collect_secondary_accounts(&primary, cache, dashboard_now);
+    if matches!(primary.state, ProviderState::Unconfigured { .. })
+        && primary.last_attempt.is_none()
+        && !secondary_accounts.is_empty()
+    {
+        if secondary_accounts.len() == 1 {
+            if let Some(only) = secondary_accounts.into_iter().next() {
+                normalized.push(only.snapshot.with_account_active(None));
+            }
+        } else {
+            let active_idx = secondary_accounts
+                .iter()
+                .position(|item| item.active)
+                .unwrap_or(0);
+            for (idx, item) in secondary_accounts.into_iter().enumerate() {
+                normalized.push(item.snapshot.with_account_active(Some(idx == active_idx)));
+            }
+        }
+        return;
+    }
+    if !secondary_accounts.is_empty() {
+        primary = primary.with_account_active(Some(true));
+    }
+    normalized.push(primary);
+    normalized.extend(secondary_accounts.into_iter().map(|item| item.snapshot));
+}
+
 fn probe_all_internal(
     fs: &dyn FileSystem,
     cmd: &dyn CommandRunner,
@@ -163,18 +251,17 @@ fn probe_all_internal(
     });
 
     let dashboard_now = clock.now_unix_secs();
-    let normalized: Vec<ProviderSnapshot> = snapshots
-        .into_iter()
-        .map(|(snap, provider_now)| {
-            advance_provider_to_now(
-                snap,
-                provider_now,
-                dashboard_now,
-                false,
-                "Quota window just reset; refreshing…",
-            )
-        })
-        .collect();
+    let mut normalized: Vec<ProviderSnapshot> = Vec::with_capacity(snapshots.len());
+    for (snap, provider_now) in snapshots {
+        let primary = advance_provider_to_now(
+            snap,
+            provider_now,
+            dashboard_now,
+            false,
+            "Quota window just reset; refreshing…",
+        );
+        push_provider_with_cached_accounts(&mut normalized, primary, &cache, dashboard_now);
+    }
     if !normalized
         .iter()
         .any(|p| p.id == ProviderId::ClaudePro && matches!(p.state, ProviderState::Active { .. }))
@@ -440,10 +527,14 @@ fn advance_provider_to_now(
     }
     let reset_tokens = active_reset_tokens_at(p.reset_tokens, now_secs);
     if let Some(msg) = age_cap_reason {
-        return crate::cache::make_degraded(p.id, p.detected_path, msg).with_last_attempt(
-            p.last_attempt
-                .or_else(|| Some(crate::cache::make_stale_attempt(now_secs, msg))),
-        );
+        let mut degraded = crate::cache::make_degraded(p.id, p.detected_path, msg)
+            .with_account_active(p.account_active)
+            .with_last_attempt(
+                p.last_attempt
+                    .or_else(|| Some(crate::cache::make_stale_attempt(now_secs, msg))),
+            );
+        degraded.account_label = p.account_label;
+        return degraded;
     }
     let ProviderState::Active {
         plan_label,
@@ -465,16 +556,19 @@ fn advance_provider_to_now(
         .collect();
     let dropped_any = remaining.len() < orig_len;
     if had_windows && remaining.is_empty() {
-        return make_unconfigured(
+        let mut unconf = make_unconfigured(
             p.id,
             SourceHealth::DetectedNoApi,
             p.detected_path,
             expired_hint,
         )
+        .with_account_active(p.account_active)
         .with_last_attempt(
             p.last_attempt
                 .or_else(|| Some(crate::cache::make_stale_attempt(now_secs, expired_hint))),
         );
+        unconf.account_label = p.account_label;
+        return unconf;
     }
     let obs_ts = remaining
         .iter()
@@ -494,6 +588,7 @@ fn advance_provider_to_now(
         display_name: p.display_name,
         short_code: p.short_code,
         account_label: p.account_label,
+        account_active: p.account_active,
         source_health,
         detected_path: p.detected_path,
         state: ProviderState::Active {
@@ -540,6 +635,56 @@ fn advance_cached_snapshot(cached: DashboardSnapshot, now_secs: u64) -> Dashboar
     advanced
 }
 
+fn find_matching_prev_for_timeout<'a>(
+    prev: &'a DashboardSnapshot,
+    snap: &ProviderSnapshot,
+    fresh_claimed_labels: &std::collections::BTreeSet<(ProviderId, String)>,
+) -> Option<&'a ProviderSnapshot> {
+    prev.providers
+        .iter()
+        .find(|p| p.id == snap.id && p.account_label == snap.account_label)
+        .or_else(|| {
+            if snap.account_label.is_some() {
+                return None;
+            }
+            let mut candidates = prev.providers.iter().filter(|p| {
+                p.id == snap.id
+                    && p.account_active != Some(false)
+                    && p.account_label.as_ref().is_none_or(|l| {
+                        !fresh_claimed_labels.contains(&(p.id, l.as_str().to_owned()))
+                    })
+            });
+            let first = candidates.next()?;
+            candidates.next().is_none().then_some(first)
+        })
+}
+
+fn carry_forward_timeout_attempt(
+    snap: &ProviderSnapshot,
+    prev_provider: &ProviderSnapshot,
+    now_secs: u64,
+) -> Option<pace_core::RefreshAttempt> {
+    let is_disc = |att: &pace_core::RefreshAttempt| {
+        att.kind == pace_core::RefreshAttemptKind::DisconnectIncomplete
+    };
+    if snap.last_attempt.as_ref().is_some_and(is_disc) {
+        return snap.last_attempt.clone();
+    }
+    if prev_provider.last_attempt.as_ref().is_some_and(is_disc) {
+        return prev_provider.last_attempt.clone();
+    }
+    let timeout_reason = match &snap.state {
+        ProviderState::Degraded { reason } => reason.clone(),
+        _ => crate::cache::static_label("Refresh timed out"),
+    };
+    Some(pace_core::RefreshAttempt {
+        kind: pace_core::RefreshAttemptKind::TransientError,
+        attempted_at_unix_secs: now_secs,
+        detail: Some(timeout_reason),
+        retry_after_unix_secs: None,
+    })
+}
+
 /// Preserves recently-observed active telemetry as `SnapshotCache` across transient CLI timeouts.
 #[must_use]
 pub fn preserve_recent_live_on_timeout(
@@ -548,23 +693,45 @@ pub fn preserve_recent_live_on_timeout(
     now_secs: u64,
     grace_secs: u64,
 ) -> DashboardSnapshot {
+    preserve_recent_live_on_timeout_inner(previous, fresh, now_secs, grace_secs).0
+}
+
+fn preserve_recent_live_on_timeout_inner(
+    previous: Option<&DashboardSnapshot>,
+    fresh: DashboardSnapshot,
+    now_secs: u64,
+    grace_secs: u64,
+) -> (DashboardSnapshot, bool) {
     let Some(prev) = previous else {
-        return fresh;
+        return (fresh, false);
     };
     if prev.captured_at_unix_secs > now_secs {
-        return fresh;
+        return (fresh, false);
     }
 
     let captured_at = now_secs;
     let mut changed = false;
+    let mut claude_restored = false;
+    let fresh_claimed_labels: std::collections::BTreeSet<(ProviderId, String)> = fresh
+        .providers
+        .iter()
+        .filter_map(|p| {
+            p.account_label
+                .as_ref()
+                .map(|l| (p.id, l.as_str().to_owned()))
+        })
+        .collect();
     let mut merged = Vec::with_capacity(fresh.providers.len());
     for snap in fresh.providers {
         let is_timeout = matches!(
             &snap.state,
             ProviderState::Degraded { reason } if reason.as_str().contains("timed out")
         );
+        let matched_prev = is_timeout
+            .then(|| find_matching_prev_for_timeout(prev, &snap, &fresh_claimed_labels))
+            .flatten();
         if is_timeout
-            && let Some(prev_provider) = prev.providers.iter().find(|p| p.id == snap.id)
+            && let Some(prev_provider) = matched_prev
             && matches!(
                 prev_provider.source_health,
                 SourceHealth::LiveLocal | SourceHealth::SnapshotCache
@@ -587,33 +754,17 @@ pub fn preserve_recent_live_on_timeout(
                 .collect();
             if !had_windows || !advanced_windows.is_empty() {
                 changed = true;
-                let timeout_reason = match &snap.state {
-                    ProviderState::Degraded { reason } => reason.clone(),
-                    _ => crate::cache::static_label("Refresh timed out"),
-                };
-                let last_attempt =
-                    if snap.last_attempt.as_ref().is_some_and(|a| {
-                        a.kind == pace_core::RefreshAttemptKind::DisconnectIncomplete
-                    }) {
-                        snap.last_attempt
-                    } else if prev_provider.last_attempt.as_ref().is_some_and(|a| {
-                        a.kind == pace_core::RefreshAttemptKind::DisconnectIncomplete
-                    }) {
-                        prev_provider.last_attempt.clone()
-                    } else {
-                        Some(pace_core::RefreshAttempt {
-                            kind: pace_core::RefreshAttemptKind::TransientError,
-                            attempted_at_unix_secs: now_secs,
-                            detail: Some(timeout_reason),
-                            retry_after_unix_secs: None,
-                        })
-                    };
+                if prev_provider.id == ProviderId::ClaudePro {
+                    claude_restored = true;
+                }
+                let last_attempt = carry_forward_timeout_attempt(&snap, prev_provider, now_secs);
                 // Explicitly demote carried-forward telemetry so repeated timeouts never masquerade as fresh live probes.
                 merged.push(ProviderSnapshot {
                     id: prev_provider.id,
                     display_name: prev_provider.display_name.clone(),
                     short_code: prev_provider.short_code.clone(),
                     account_label: prev_provider.account_label.clone(),
+                    account_active: snap.account_active.or(prev_provider.account_active),
                     source_health: SourceHealth::SnapshotCache,
                     detected_path: prev_provider.detected_path.clone(),
                     state: ProviderState::Active {
@@ -635,12 +786,15 @@ pub fn preserve_recent_live_on_timeout(
     }
 
     if !changed {
-        return DashboardSnapshot {
-            providers: merged,
-            ..fresh
-        };
+        return (
+            DashboardSnapshot {
+                providers: merged,
+                ..fresh
+            },
+            false,
+        );
     }
-    build_dashboard(captured_at, merged)
+    (build_dashboard(captured_at, merged), claude_restored)
 }
 
 #[cfg(target_os = "macos")]
@@ -948,11 +1102,7 @@ fn probe_system_cached_with(
         opts.force_live,
     );
     let post_web_fp = crate::web_telemetry::web_telemetry_state_fingerprint(fs);
-    let raw_claude_active = raw_snapshot
-        .providers
-        .iter()
-        .any(|p| p.id == ProviderId::ClaudePro && matches!(p.state, ProviderState::Active { .. }));
-    let snapshot = preserve_recent_live_on_timeout(
+    let (snapshot, claude_restored) = preserve_recent_live_on_timeout_inner(
         previous.as_ref().map(|(_, s, _)| s),
         raw_snapshot,
         clock.now_unix_secs(),
@@ -962,9 +1112,9 @@ fn probe_system_cached_with(
         .providers
         .iter()
         .any(|p| p.id == ProviderId::ClaudePro && matches!(p.state, ProviderState::Active { .. }));
-    let persisted_auth = match (raw_claude_active, final_claude_active, previous) {
-        (false, true, Some((_, _, prev_auth))) => prev_auth,
+    let persisted_auth = match (claude_restored, final_claude_active, previous) {
         (_, false, _) => claude_pro::ClaudeSnapshotAuth::NonOauth,
+        (true, true, Some((_, _, prev_auth))) => prev_auth,
         _ => fresh_claude_auth,
     };
     if let Some(path) = &cache_path {
@@ -1068,6 +1218,7 @@ mod tests {
                 display_name: label("Grok Ultra"),
                 short_code: label("Grok"),
                 account_label: None,
+                account_active: None,
                 source_health: SourceHealth::DetectedNoApi,
                 detected_path: Some("/Users/matt/.grok".to_owned()),
                 state: ProviderState::Degraded {
@@ -1104,6 +1255,7 @@ mod tests {
                 display_name: label("Grok Ultra"),
                 short_code: label("Grok"),
                 account_label: None,
+                account_active: None,
                 source_health: SourceHealth::LiveLocal,
                 detected_path: Some("/Users/matt/.grok".to_owned()),
                 state: ProviderState::Active {
@@ -1197,6 +1349,7 @@ mod tests {
                 display_name: label("Grok Ultra"),
                 short_code: label("Grok"),
                 account_label: None,
+                account_active: None,
                 source_health: SourceHealth::LiveLocal,
                 detected_path: None,
                 state: ProviderState::Active {
@@ -1292,6 +1445,7 @@ mod tests {
                     display_name: label("ChatGPT Plus"),
                     short_code: label("Codex"),
                     account_label: None,
+                    account_active: None,
                     source_health: SourceHealth::LiveLocal,
                     detected_path: Some("/Users/matt/.codex".to_owned()),
                     state: ProviderState::Active {
@@ -1308,6 +1462,7 @@ mod tests {
                     display_name: label("Grok Ultra"),
                     short_code: label("Grok"),
                     account_label: None,
+                    account_active: None,
                     source_health: SourceHealth::LiveLocal,
                     detected_path: Some("/Users/matt/.grok".to_owned()),
                     state: ProviderState::Active {
@@ -1378,6 +1533,7 @@ mod tests {
                 display_name: label("Grok Ultra"),
                 short_code: label("Grok"),
                 account_label: None,
+                account_active: None,
                 source_health: SourceHealth::LiveLocal,
                 detected_path: Some("/Users/matt/.grok".to_owned()),
                 state: ProviderState::Active {
@@ -1429,6 +1585,7 @@ mod tests {
                 display_name: label("Grok Ultra"),
                 short_code: label("Grok"),
                 account_label: None,
+                account_active: None,
                 source_health: SourceHealth::LiveLocal,
                 detected_path: Some("/Users/matt/.grok".to_owned()),
                 state: ProviderState::Active {
@@ -1740,6 +1897,7 @@ mod tests {
                 display_name: label("Claude Pro"),
                 short_code: label("Claude"),
                 account_label: Some(label("Personal")),
+                account_active: None,
                 source_health: SourceHealth::LiveLocal,
                 detected_path: Some("/secret/claude".to_owned()),
                 state: ProviderState::Active {
@@ -1771,6 +1929,7 @@ mod tests {
                 display_name: label("ChatGPT Plus"),
                 short_code: label("Codex"),
                 account_label: Some(label("Work")),
+                account_active: None,
                 source_health: SourceHealth::SnapshotCache,
                 detected_path: Some("/secret/codex".to_owned()),
                 state: ProviderState::Active {
@@ -1819,6 +1978,40 @@ mod tests {
         Ok(())
     }
 
+    fn sample_opencode_monthly_snapshot(
+        t1: u64,
+    ) -> Result<pace_core::DashboardSnapshot, Box<dyn std::error::Error>> {
+        Ok(build_dashboard(
+            t1,
+            vec![ProviderSnapshot {
+                id: ProviderId::OpenCodeGo,
+                display_name: label("OpenCode Go"),
+                short_code: label("OpenCode"),
+                account_label: Some(label("Personal")),
+                account_active: None,
+                source_health: SourceHealth::LiveLocal,
+                detected_path: None,
+                state: ProviderState::Active {
+                    plan_label: label("OpenCode Go"),
+                    windows: vec![make_quota_window(
+                        WindowKind::Monthly,
+                        None,
+                        Ratio::new(0.65)?,
+                        Some(Ratio::new(0.50)?),
+                        WindowDuration::MONTHLY_30D,
+                        Some(t1),
+                        None,
+                        None,
+                    )],
+                    sparkline: Vec::new(),
+                    top_attribution: None,
+                },
+                last_attempt: None,
+                reset_tokens: None,
+            }],
+        ))
+    }
+
     #[test]
     fn promoted_cached_bottleneck_keeps_stable_observation_id()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -1839,6 +2032,7 @@ mod tests {
                 display_name: label("Claude Pro"),
                 short_code: label("Claude"),
                 account_label: Some(label("Personal")),
+                account_active: None,
                 source_health: SourceHealth::LiveLocal,
                 detected_path: None,
                 state: ProviderState::Active {
@@ -1878,47 +2072,29 @@ mod tests {
             promo_1.bottleneck.as_ref().map(|b| b.window_kind),
             Some(WindowKind::Weekly7d)
         );
-        assert_eq!(promo_1.captured_at_unix_secs, t1);
-        assert_eq!(promo_1.evaluated_at_unix_secs, Some(t1 + 5));
-        assert_eq!(promo_2.evaluated_at_unix_secs, Some(t1 + 8));
+        assert_eq!(
+            (
+                promo_1.captured_at_unix_secs,
+                promo_1.evaluated_at_unix_secs,
+                promo_2.evaluated_at_unix_secs
+            ),
+            (t1, Some(t1 + 5), Some(t1 + 8))
+        );
         let promo_id = bottleneck_obs_id(&promo_1)?;
         assert_eq!(promo_id, bottleneck_obs_id(&promo_2)?);
         record_observation_in_cache(&cache_root, &promo_1);
         record_observation_in_cache(&cache_root, &promo_2);
         let retained = load_retained_observation(&fs, &promo_id).ok_or("missing promo warning")?;
-        assert_eq!(retained.captured_at_unix_secs, t1);
-        assert_eq!(retained.evaluated_at_unix_secs, Some(t1 + 5));
-        assert_eq!(retained.window.observed_at_unix_secs, Some(t1));
-
-        // Monthly 30-day window at 50% elapsed keeps the exact observation_id across integer-ppm rounding.
-        let monthly_snap = build_dashboard(
-            t1,
-            vec![ProviderSnapshot {
-                id: ProviderId::OpenCodeGo,
-                display_name: label("OpenCode Go"),
-                short_code: label("OpenCode"),
-                account_label: Some(label("Personal")),
-                source_health: SourceHealth::LiveLocal,
-                detected_path: None,
-                state: ProviderState::Active {
-                    plan_label: label("OpenCode Go"),
-                    windows: vec![make_quota_window(
-                        WindowKind::Monthly,
-                        None,
-                        Ratio::new(0.65)?,
-                        Some(Ratio::new(0.50)?),
-                        WindowDuration::MONTHLY_30D,
-                        Some(t1),
-                        None,
-                        None,
-                    )],
-                    sparkline: Vec::new(),
-                    top_attribution: None,
-                },
-                last_attempt: None,
-                reset_tokens: None,
-            }],
+        assert_eq!(
+            (
+                retained.captured_at_unix_secs,
+                retained.evaluated_at_unix_secs,
+                retained.window.observed_at_unix_secs
+            ),
+            (t1, Some(t1 + 5), Some(t1))
         );
+
+        let monthly_snap = sample_opencode_monthly_snapshot(t1)?;
         let monthly_adv = advance_cached_snapshot(monthly_snap.clone(), t1 + 4);
         assert_eq!(
             bottleneck_obs_id(&monthly_snap)?,
@@ -1948,6 +2124,7 @@ mod tests {
                     display_name: label("Google Ultra"),
                     short_code: label("Gemini"),
                     account_label: Some(label(&format!("Acct{idx}"))),
+                    account_active: None,
                     source_health: SourceHealth::LiveLocal,
                     detected_path: None,
                     state: ProviderState::Active {
@@ -2010,6 +2187,7 @@ mod tests {
                     display_name: label("Claude Pro"),
                     short_code: label("Claude"),
                     account_label: Some(label(&format!("Acct{idx}"))),
+                    account_active: None,
                     source_health: SourceHealth::LiveLocal,
                     detected_path: None,
                     state: ProviderState::Active {
@@ -2076,6 +2254,7 @@ mod tests {
             display_name: label("ChatGPT Plus"),
             short_code: label("Codex"),
             account_label: None,
+            account_active: None,
             source_health: SourceHealth::LiveLocal,
             detected_path: Some("~/.codex".to_owned()),
             state: ProviderState::Active {
@@ -2124,6 +2303,7 @@ mod tests {
                 display_name: label("Claude Pro"),
                 short_code: label("Claude"),
                 account_label: None,
+                account_active: None,
                 source_health: SourceHealth::WebSession,
                 detected_path: Some("~/.claude".to_owned()),
                 state: ProviderState::Active {
@@ -2173,6 +2353,7 @@ mod tests {
                 display_name: label("Claude Pro"),
                 short_code: label("Claude"),
                 account_label: None,
+                account_active: None,
                 source_health: SourceHealth::LiveLocal,
                 detected_path: Some("~/.claude".to_owned()),
                 state: ProviderState::Active {
@@ -2307,6 +2488,7 @@ mod tests {
                 display_name: label("Claude Pro"),
                 short_code: label("Claude"),
                 account_label: None,
+                account_active: None,
                 source_health: SourceHealth::LiveLocal,
                 detected_path: Some("~/.claude".to_owned()),
                 state: ProviderState::Active {
@@ -2326,6 +2508,7 @@ mod tests {
                 display_name: label("Claude Pro"),
                 short_code: label("Claude"),
                 account_label: None,
+                account_active: None,
                 source_health: SourceHealth::DetectedNoApi,
                 detected_path: Some("~/.claude".to_owned()),
                 state: ProviderState::Degraded {
@@ -2476,6 +2659,7 @@ mod tests {
             display_name: pace_core::NonEmptyLabel::new("Claude Pro")?,
             short_code: pace_core::NonEmptyLabel::new("Claude")?,
             account_label: None,
+            account_active: None,
             source_health: SourceHealth::LiveLocal,
             detected_path: Some("/home/demo/.claude".to_owned()),
             state: ProviderState::Active {
@@ -2539,6 +2723,476 @@ mod tests {
         let dropped_same_ts =
             super::advance_provider_to_now(already_expired, base_ts, base_ts, false, "expired");
         assert!(dropped_same_ts.reset_tokens.is_none());
+        Ok(())
+    }
+
+    fn sample_multi_account_usage_json(now: u64) -> String {
+        let r1 = now + 10_000;
+        let r2 = now + 12_000;
+        let exp_live = now + 3_600;
+        let exp_past = now - 10;
+        let r_grok = now + 100_000;
+        format!(
+            r#"{{
+              "providers": {{
+                "claude-pro": {{
+                  "plan_label": "Claude Pro",
+                  "account_label": "Personal",
+                  "observed_at_unix": {now},
+                  "windows": [{{ "kind": "rolling_5h", "used_ratio": 0.25, "resets_at_unix": {r1} }}],
+                  "accounts": [
+                    {{ "account_label": "   ", "windows": [{{ "kind": "rolling_5h", "used_ratio": 0.5, "resets_at_unix": {r1} }}] }},
+                    {{ "account_label": "Personal", "windows": [{{ "kind": "rolling_5h", "used_ratio": 0.99, "resets_at_unix": {r1} }}] }},
+                    {{
+                      "account_label": "Work",
+                      "plan_label": "Claude Max",
+                      "active": true,
+                      "observed_at_unix": {now},
+                      "windows": [{{ "kind": "rolling_5h", "used_ratio": 0.85, "resets_at_unix": {r2} }}],
+                      "reset_tokens": {{ "available_count": 2, "usable_now": true, "earliest_expires_at_unix": {exp_live} }}
+                    }},
+                    {{ "account_label": "Work", "windows": [{{ "kind": "rolling_5h", "used_ratio": 0.10, "resets_at_unix": {r2} }}] }},
+                    {{
+                      "account_label": "ExpiredToken",
+                      "observed_at_unix": {now},
+                      "windows": [{{ "kind": "rolling_5h", "used_ratio": 0.40, "resets_at_unix": {r2} }}],
+                      "reset_tokens": {{ "available_count": 1, "usable_now": true, "earliest_expires_at_unix": {exp_past} }}
+                    }}
+                  ]
+                }},
+                "grok-ultra": {{
+                  "plan_label": "Grok Ultra",
+                  "observed_at_unix": {now},
+                  "windows": [{{ "kind": "weekly_7d", "used_ratio": 0.15, "resets_at_unix": {r_grok} }}]
+                }}
+              }}
+            }}"#
+        )
+    }
+
+    #[test]
+    fn usage_cache_accounts_append_read_only_siblings_and_tag_primary_active()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let home = tmp.path().join("home");
+        let cache_dir = home.join(".cache");
+        std::fs::create_dir_all(cache_dir.join("pace"))?;
+        let now = 1_765_000_000_u64;
+        std::fs::write(
+            cache_dir.join("pace/usage.json"),
+            sample_multi_account_usage_json(now),
+        )?;
+
+        let fs = super::RealFileSystem::with_home(home.to_string_lossy().into_owned());
+        let snap = super::probe_all(
+            &fs,
+            &super::NullCommandRunner,
+            &pace_core::VirtualClock::new(now),
+        );
+
+        let claudes: Vec<&ProviderSnapshot> = snap
+            .providers
+            .iter()
+            .filter(|p| p.id == ProviderId::ClaudePro)
+            .collect();
+        assert_eq!(claudes.len(), 3);
+        assert_eq!(
+            claudes[0]
+                .account_label
+                .as_ref()
+                .map(pace_core::NonEmptyLabel::as_str),
+            Some("Personal")
+        );
+        assert_eq!(claudes[0].account_active, Some(true));
+        assert_eq!(
+            claudes[1]
+                .account_label
+                .as_ref()
+                .map(pace_core::NonEmptyLabel::as_str),
+            Some("Work")
+        );
+        assert_eq!(claudes[1].account_active, Some(false));
+        assert_eq!(claudes[1].source_health, SourceHealth::SnapshotCache);
+        assert_eq!(
+            claudes[1]
+                .reset_tokens
+                .as_ref()
+                .map(|rt| rt.available_count),
+            Some(2)
+        );
+        let ProviderState::Active { plan_label, .. } = &claudes[1].state else {
+            return Err("expected Active Work account".into());
+        };
+        assert_eq!(plan_label.as_str(), "Claude Max");
+        assert_eq!(
+            claudes[2]
+                .account_label
+                .as_ref()
+                .map(pace_core::NonEmptyLabel::as_str),
+            Some("ExpiredToken")
+        );
+        assert_eq!(claudes[2].account_active, Some(false));
+        assert!(claudes[2].reset_tokens.is_none());
+
+        let grok = snap
+            .providers
+            .iter()
+            .find(|p| p.id == ProviderId::GrokUltra)
+            .ok_or("missing GrokUltra")?;
+        assert_eq!(grok.account_active, None);
+
+        let advanced =
+            super::advance_provider_to_now(claudes[1].clone(), now, now + 60, false, "expired");
+        assert_eq!(advanced.account_active, Some(false));
+        assert_eq!(
+            advanced
+                .account_label
+                .as_ref()
+                .map(pace_core::NonEmptyLabel::as_str),
+            Some("Work")
+        );
+        Ok(())
+    }
+
+    fn make_claude_account_snap(
+        account: &str,
+        plan: &str,
+        active: bool,
+        health: SourceHealth,
+        used: f64,
+        obs: u64,
+    ) -> Result<ProviderSnapshot, Box<dyn std::error::Error>> {
+        Ok(ProviderSnapshot {
+            id: ProviderId::ClaudePro,
+            display_name: pace_core::NonEmptyLabel::new("Claude Pro")?,
+            short_code: pace_core::NonEmptyLabel::new("Claude")?,
+            account_label: Some(pace_core::NonEmptyLabel::new(account)?),
+            account_active: Some(active),
+            source_health: health,
+            detected_path: Some("/h/.claude".to_owned()),
+            state: ProviderState::Active {
+                plan_label: pace_core::NonEmptyLabel::new(plan)?,
+                windows: vec![make_quota_window(
+                    WindowKind::Rolling5h,
+                    None,
+                    Ratio::new(used)?,
+                    Some(Ratio::new(0.40)?),
+                    WindowDuration::ROLLING_5H,
+                    Some(obs),
+                    None,
+                    None,
+                )],
+                sparkline: vec![50],
+                top_attribution: None,
+            },
+            last_attempt: None,
+            reset_tokens: None,
+        })
+    }
+
+    fn make_claude_timeout_snap(
+        account: &str,
+    ) -> Result<ProviderSnapshot, Box<dyn std::error::Error>> {
+        Ok(ProviderSnapshot {
+            id: ProviderId::ClaudePro,
+            display_name: pace_core::NonEmptyLabel::new("Claude Pro")?,
+            short_code: pace_core::NonEmptyLabel::new("Claude")?,
+            account_label: Some(pace_core::NonEmptyLabel::new(account)?),
+            account_active: Some(false),
+            source_health: SourceHealth::ParseError,
+            detected_path: Some("/h/.claude".to_owned()),
+            state: ProviderState::Degraded {
+                reason: pace_core::NonEmptyLabel::new("CLI timed out")?,
+            },
+            last_attempt: None,
+            reset_tokens: None,
+        })
+    }
+
+    #[test]
+    fn preserve_recent_live_on_timeout_matches_sibling_accounts_by_id_and_label()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let t0 = 1_765_000_000_u64;
+        let t1 = t0 + 120;
+        let prev = build_dashboard(
+            t0,
+            vec![
+                make_claude_account_snap(
+                    "Personal",
+                    "Claude Pro",
+                    true,
+                    SourceHealth::LiveLocal,
+                    0.25,
+                    t0,
+                )?,
+                make_claude_account_snap(
+                    "Work",
+                    "Claude Max",
+                    false,
+                    SourceHealth::SnapshotCache,
+                    0.88,
+                    t0,
+                )?,
+            ],
+        );
+        let fresh = build_dashboard(
+            t1,
+            vec![
+                make_claude_timeout_snap("Work")?,
+                make_claude_timeout_snap("Staging")?,
+            ],
+        );
+        let merged = preserve_recent_live_on_timeout(Some(&prev), fresh, t1, 600);
+
+        let work_after = merged
+            .providers
+            .iter()
+            .find(|p| {
+                p.account_label
+                    .as_ref()
+                    .map(pace_core::NonEmptyLabel::as_str)
+                    == Some("Work")
+            })
+            .ok_or("missing Work")?;
+        assert_eq!(work_after.account_active, Some(false));
+        let ProviderState::Active {
+            plan_label,
+            windows,
+            ..
+        } = &work_after.state
+        else {
+            return Err("expected Work to preserve its own prior quota".into());
+        };
+        assert_eq!(plan_label.as_str(), "Claude Max");
+        assert_eq!(windows[0].used.percent_rounded(), 88);
+
+        let staging_after = merged
+            .providers
+            .iter()
+            .find(|p| {
+                p.account_label
+                    .as_ref()
+                    .map(pace_core::NonEmptyLabel::as_str)
+                    == Some("Staging")
+            })
+            .ok_or("missing Staging")?;
+        assert!(matches!(
+            staging_after.state,
+            ProviderState::Degraded { .. }
+        ));
+        Ok(())
+    }
+
+    fn probe_usage_json_at(
+        usage_json: &str,
+        now: u64,
+    ) -> Result<pace_core::DashboardSnapshot, Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let home = tmp.path().join("home");
+        let cache = home.join(".cache/pace");
+        std::fs::create_dir_all(&cache)?;
+        std::fs::write(cache.join("usage.json"), usage_json)?;
+        let fs = super::RealFileSystem::with_home(home.to_string_lossy().into_owned());
+        Ok(super::probe_all(
+            &fs,
+            &super::NullCommandRunner,
+            &pace_core::VirtualClock::new(now),
+        ))
+    }
+
+    #[test]
+    fn accounts_only_usage_cache_drops_unconfigured_placeholder_and_promotes_accounts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_765_000_000_u64;
+        let reset = now + 10_000;
+
+        let snap_single = probe_usage_json_at(
+            &format!(
+                r#"{{
+                  "providers": {{
+                    "claude-pro": {{
+                      "plan_label": "Claude Pro",
+                      "observed_at_unix": {now},
+                      "accounts": [{{
+                        "account_label": "Solo",
+                        "active": true,
+                        "windows": [{{ "kind": "rolling_5h", "used_ratio": 0.35, "resets_at_unix": {reset} }}]
+                      }}]
+                    }}
+                  }}
+                }}"#
+            ),
+            now,
+        )?;
+        let claudes_single: Vec<&ProviderSnapshot> = snap_single
+            .providers
+            .iter()
+            .filter(|p| p.id == ProviderId::ClaudePro)
+            .collect();
+        assert_eq!(claudes_single.len(), 1);
+        assert!(matches!(
+            claudes_single[0].state,
+            ProviderState::Active { .. }
+        ));
+        assert_eq!(
+            claudes_single[0]
+                .account_label
+                .as_ref()
+                .map(pace_core::NonEmptyLabel::as_str),
+            Some("Solo")
+        );
+        assert_eq!(claudes_single[0].account_active, None);
+        assert_eq!(
+            usize::from(snap_single.total_providers),
+            ProviderId::ALL.len()
+        );
+
+        let snap_pair = probe_usage_json_at(
+            &format!(
+                r#"{{
+                  "providers": {{
+                    "claude-pro": {{
+                      "plan_label": "Claude Pro",
+                      "observed_at_unix": {now},
+                      "accounts": [
+                        {{ "account_label": "Personal", "windows": [{{ "kind": "rolling_5h", "used_ratio": 0.20, "resets_at_unix": {reset} }}] }},
+                        {{ "account_label": "Work", "plan_label": "Claude Max", "active": true, "windows": [{{ "kind": "rolling_5h", "used_ratio": 0.80, "resets_at_unix": {reset} }}] }}
+                      ]
+                    }}
+                  }}
+                }}"#
+            ),
+            now,
+        )?;
+        let claudes_pair: Vec<&ProviderSnapshot> = snap_pair
+            .providers
+            .iter()
+            .filter(|p| p.id == ProviderId::ClaudePro)
+            .collect();
+        assert_eq!(claudes_pair.len(), 2);
+        assert!(
+            claudes_pair
+                .iter()
+                .all(|p| matches!(p.state, ProviderState::Active { .. }))
+        );
+        assert_eq!(
+            claudes_pair[0]
+                .account_label
+                .as_ref()
+                .map(pace_core::NonEmptyLabel::as_str),
+            Some("Personal")
+        );
+        assert_eq!(claudes_pair[0].account_active, Some(false));
+        assert_eq!(
+            claudes_pair[1]
+                .account_label
+                .as_ref()
+                .map(pace_core::NonEmptyLabel::as_str),
+            Some("Work")
+        );
+        assert_eq!(claudes_pair[1].account_active, Some(true));
+        assert_eq!(
+            usize::from(snap_pair.total_providers),
+            ProviderId::ALL.len() + 1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn preserve_recent_live_on_timeout_reports_claude_restored_with_active_sibling()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_797_600_000_u64;
+        let personal = ProviderSnapshot {
+            id: ProviderId::ClaudePro,
+            display_name: NonEmptyLabel::new("Claude Pro")?,
+            short_code: NonEmptyLabel::new("Claude")?,
+            account_label: Some(NonEmptyLabel::new("Personal")?),
+            account_active: Some(true),
+            source_health: SourceHealth::LiveLocal,
+            detected_path: Some("/h/.claude".to_owned()),
+            state: ProviderState::Active {
+                plan_label: NonEmptyLabel::new("Claude Max")?,
+                windows: vec![pace_core::pacing::make_quota_window(
+                    WindowKind::Rolling5h,
+                    None,
+                    Ratio::new(0.45)?,
+                    Some(Ratio::new(0.50)?),
+                    WindowDuration::ROLLING_5H,
+                    Some(now - 30),
+                    None,
+                    None,
+                )],
+                sparkline: vec![45],
+                top_attribution: None,
+            },
+            last_attempt: None,
+            reset_tokens: None,
+        };
+        let work_active = ProviderSnapshot {
+            id: ProviderId::ClaudePro,
+            display_name: NonEmptyLabel::new("Claude Pro")?,
+            short_code: NonEmptyLabel::new("Claude")?,
+            account_label: Some(NonEmptyLabel::new("Work")?),
+            account_active: Some(false),
+            source_health: SourceHealth::SnapshotCache,
+            detected_path: None,
+            state: ProviderState::Active {
+                plan_label: NonEmptyLabel::new("Claude Team")?,
+                windows: vec![pace_core::pacing::make_quota_window(
+                    WindowKind::Weekly7d,
+                    None,
+                    Ratio::new(0.20)?,
+                    Some(Ratio::new(0.50)?),
+                    WindowDuration::WEEKLY_7D,
+                    Some(now - 30),
+                    None,
+                    None,
+                )],
+                sparkline: Vec::new(),
+                top_attribution: None,
+            },
+            last_attempt: None,
+            reset_tokens: None,
+        };
+        let prev = build_dashboard(now - 30, vec![personal, work_active.clone()]);
+        let timed_out_personal = ProviderSnapshot {
+            id: ProviderId::ClaudePro,
+            display_name: NonEmptyLabel::new("Claude Pro")?,
+            short_code: NonEmptyLabel::new("Claude")?,
+            account_label: Some(NonEmptyLabel::new("Personal")?),
+            account_active: Some(true),
+            source_health: SourceHealth::ParseError,
+            detected_path: Some("/h/.claude".to_owned()),
+            state: ProviderState::Degraded {
+                reason: NonEmptyLabel::new("statusline read timed out")?,
+            },
+            last_attempt: None,
+            reset_tokens: None,
+        };
+        let fresh = build_dashboard(now, vec![timed_out_personal, work_active]);
+        let (merged, claude_restored) = super::preserve_recent_live_on_timeout_inner(
+            Some(&prev),
+            fresh,
+            now,
+            super::RECENT_LIVE_GRACE_SECS,
+        );
+        assert!(
+            claude_restored,
+            "expected claude_restored even while sibling stayed active"
+        );
+        let restored_personal = merged
+            .providers
+            .iter()
+            .find(|p| {
+                p.id == ProviderId::ClaudePro
+                    && p.account_label.as_ref().map(NonEmptyLabel::as_str) == Some("Personal")
+            })
+            .ok_or("missing Personal")?;
+        assert!(matches!(
+            restored_personal.state,
+            ProviderState::Active { .. }
+        ));
+        assert_eq!(restored_personal.source_health, SourceHealth::SnapshotCache);
         Ok(())
     }
 }
