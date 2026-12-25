@@ -4,6 +4,10 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import type {
   DailySpendBucket,
   DashboardSnapshot,
+  MenuBarLayoutRule,
+  MenuBarPredicate,
+  MenuBarSeverity,
+  MenuBarToken,
   ModelSpendSummary,
   ProjectSpendSummary,
   ProviderId,
@@ -19,6 +23,10 @@ import type {
 } from "../generated";
 export type {
   DailySpendBucket,
+  MenuBarLayoutRule,
+  MenuBarPredicate,
+  MenuBarSeverity,
+  MenuBarToken,
   ModelSpendSummary,
   ProjectSpendSummary,
   ProviderId,
@@ -1275,7 +1283,90 @@ export function buildPreviewSpendSnapshot(windowDays: number): SpendSnapshot {
   };
 }
 
-export type MenuBarDisplay = "icon_only" | "icon_percent" | "icon_full";
+export type MenuBarDisplay = "icon_only" | "icon_percent" | "icon_full" | "custom";
+export const MAX_MENU_BAR_RULES = 8;
+
+export function defaultMenuBarRules(): MenuBarLayoutRule[] {
+  return [
+    { token: "pace", when: { kind: "when_used_at_least", min_used_percent: 70 } },
+    { token: "resetCountdown", when: { kind: "when_reset_within_secs", max_secs: 3_600 } },
+  ];
+}
+
+function isMenuBarToken(value: unknown): value is MenuBarToken {
+  return (
+    value === "pace" ||
+    value === "resetCountdown" ||
+    value === "resetAbsolute" ||
+    value === "tokensSparkline"
+  );
+}
+
+function isMenuBarSeverity(value: unknown): value is MenuBarSeverity {
+  return value === "burning_hot" || value === "exhausted";
+}
+
+function sanitizeMenuBarPredicate(raw: unknown): MenuBarPredicate | null {
+  if (typeof raw !== "object" || raw === null) {
+    return null;
+  }
+  const obj = raw as Record<string, unknown>;
+  switch (obj.kind) {
+    case "always":
+      return { kind: "always" };
+    case "when_pace_at_least":
+      return isMenuBarSeverity(obj.min_severity)
+        ? { kind: "when_pace_at_least", min_severity: obj.min_severity }
+        : null;
+    case "when_used_at_least": {
+      const n = typeof obj.min_used_percent === "number" ? obj.min_used_percent : Number.NaN;
+      if (!Number.isFinite(n)) {
+        return null;
+      }
+      return {
+        kind: "when_used_at_least",
+        min_used_percent: Math.max(0, Math.min(100, Math.round(n))),
+      };
+    }
+    case "when_reset_within_secs": {
+      const n = typeof obj.max_secs === "number" ? obj.max_secs : Number.NaN;
+      if (!Number.isFinite(n)) {
+        return null;
+      }
+      return {
+        kind: "when_reset_within_secs",
+        max_secs: Math.max(0, Math.floor(n)),
+      };
+    }
+    default:
+      return null;
+  }
+}
+
+export function sanitizeMenuBarRules(raw: unknown): MenuBarLayoutRule[] {
+  if (!Array.isArray(raw)) {
+    return defaultMenuBarRules();
+  }
+  const out: MenuBarLayoutRule[] = [];
+  for (const item of raw) {
+    if (out.length >= MAX_MENU_BAR_RULES) {
+      break;
+    }
+    if (typeof item !== "object" || item === null) {
+      continue;
+    }
+    const rec = item as Record<string, unknown>;
+    if (!isMenuBarToken(rec.token)) {
+      continue;
+    }
+    const when = sanitizeMenuBarPredicate(rec.when);
+    if (!when) {
+      continue;
+    }
+    out.push({ token: rec.token, when });
+  }
+  return out;
+}
 export type TrayColorMode = "template" | "dark_bar" | "light_bar";
 export type PlatformTheme = "auto" | "macos" | "windows" | "linux";
 export type EffectivePlatformTheme = "macos" | "windows" | "linux";
@@ -1306,6 +1397,7 @@ export interface UiAppearance {
   tray_title_supported: boolean;
   tray_color_mode: TrayColorMode;
   menu_bar_display: MenuBarDisplay;
+  menu_bar_rules: MenuBarLayoutRule[];
   theme_override: PlatformTheme;
   tray_focus: TrayFocus;
   color_scheme: ColorScheme;
@@ -1324,6 +1416,7 @@ export interface UiAppearance {
 
 export interface UiPreferencesPatch {
   menu_bar_display?: MenuBarDisplay;
+  menu_bar_rules?: MenuBarLayoutRule[];
   theme_override?: PlatformTheme;
   tray_focus?: TrayFocus;
   color_scheme?: ColorScheme;
@@ -1725,6 +1818,13 @@ function sanitizeTrayColorMode(raw: unknown, fallback: TrayColorMode): TrayColor
   return fallback;
 }
 
+function sanitizeMenuBarDisplay(raw: unknown, fallback: MenuBarDisplay): MenuBarDisplay {
+  if (raw === "icon_only" || raw === "icon_percent" || raw === "icon_full" || raw === "custom") {
+    return raw;
+  }
+  return fallback;
+}
+
 export function defaultPreviewUiAppearance(): UiAppearance {
   const host = detectBrowserPlatform();
   return {
@@ -1735,6 +1835,7 @@ export function defaultPreviewUiAppearance(): UiAppearance {
     tray_title_supported: host !== "windows",
     tray_color_mode: defaultPreviewTrayColorMode(host),
     menu_bar_display: "icon_only",
+    menu_bar_rules: defaultMenuBarRules(),
     theme_override: "auto",
     tray_focus: "auto",
     color_scheme: "auto",
@@ -1760,6 +1861,10 @@ export function normalizeUiAppearance(raw: Partial<UiAppearance>): UiAppearance 
     ...base,
     ...raw,
     tray_color_mode: sanitizeTrayColorMode(raw.tray_color_mode, fallbackTrayMode),
+    menu_bar_display: sanitizeMenuBarDisplay(raw.menu_bar_display, base.menu_bar_display),
+    menu_bar_rules: Array.isArray(raw.menu_bar_rules)
+      ? sanitizeMenuBarRules(raw.menu_bar_rules)
+      : base.menu_bar_rules,
     cursor_trail: typeof raw.cursor_trail === "boolean" ? raw.cursor_trail : base.cursor_trail,
     show_popover_spend:
       typeof raw.show_popover_spend === "boolean"
@@ -1801,9 +1906,14 @@ export async function updateUiPreferences(patch: UiPreferencesPatch): Promise<Ui
   const nextEffectiveTheme =
     nextThemeOverride === "auto" ? current.host_platform : nextThemeOverride;
   const nextMaterial = patch.surface_material ?? current.surface_material;
+  const nextRules =
+    patch.menu_bar_rules !== undefined
+      ? sanitizeMenuBarRules(patch.menu_bar_rules)
+      : current.menu_bar_rules;
   previewAppearanceState = {
     ...current,
     ...patch,
+    menu_bar_rules: nextRules,
     tray_color_mode: defaultPreviewTrayColorMode(current.host_platform),
     theme_override: nextThemeOverride,
     effective_theme: nextEffectiveTheme,

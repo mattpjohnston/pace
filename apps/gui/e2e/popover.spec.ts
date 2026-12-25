@@ -2401,3 +2401,53 @@ test("popover displays active reset tokens without horizontal overflow at 376px"
     await ctx.close();
   }
 });
+
+test("Menu Bar Custom conditional rules composer updates live preview cleanly", async ({
+  browser,
+}) => {
+  const ctx = await browser.newContext({ viewport: { width: 720, height: 560 } });
+  const consoleErrors: string[] = [];
+  try {
+    const page = await ctx.newPage();
+    page.on("console", (msg) => {
+      if (msg.type() === "error") {
+        consoleErrors.push(msg.text());
+      }
+    });
+    page.on("pageerror", (err) => consoleErrors.push(String(err)));
+
+    await page.goto("/?window=settings&tab=menubar");
+    await expect(page.getByText("Live menu bar preview")).toBeVisible();
+
+    const displayGroup = page.getByRole("radiogroup", { name: "Menu bar display" });
+    await displayGroup.getByRole("radio", { name: "Custom" }).click();
+
+    const composer = page.getByTestId("menubar-rules-composer");
+    await expect(composer).toBeVisible();
+    await expect(page.locator(".pace-menubar-preview")).toContainText("72% ▲");
+
+    // Add a 3rd rule and switch it to Token sparkline.
+    await composer.getByRole("button", { name: "Add rule" }).click();
+    await expect(page.getByTestId("menubar-rule-2")).toBeVisible();
+    await page.getByLabel("Rule 3 token").selectOption("tokensSparkline");
+    await expect(page.locator(".pace-menubar-preview")).toContainText("72% ▲ · ");
+    const previewText = (await page.locator(".pace-menubar-preview").textContent()) ?? "";
+    expect(/[▁▂▃▄▅▆▇█]{3,8}/.test(previewText)).toBe(true);
+
+    // Adjust rule 2 reset window from 60 min to 240 min so 3h 00m countdown joins the preview.
+    await page.getByLabel("Rule 2 reset minutes").fill("240");
+    await page.getByLabel("Rule 2 reset minutes").press("Enter");
+    await page.getByLabel("Rule 2 reset minutes").blur();
+    await expect(page.locator(".pace-menubar-preview")).toContainText("3h 00m");
+
+    // Zero horizontal overflow and zero console errors.
+    const overflow = await page.evaluate(() => ({
+      scrollWidth: document.documentElement.scrollWidth,
+      clientWidth: document.documentElement.clientWidth,
+    }));
+    expect(overflow.scrollWidth).toBeLessThanOrEqual(overflow.clientWidth);
+    expect(consoleErrors).toEqual([]);
+  } finally {
+    await ctx.close();
+  }
+});

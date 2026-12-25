@@ -890,6 +890,35 @@ html[data-theme="windows"] .pace-seg-btn[aria-pressed="true"] {
   color: var(--muted-soft);
 }
 
+.pace-s-select,
+.pace-s-num-input {
+  height: 26px;
+  padding: 0 7px;
+  border-radius: var(--radius-control);
+  border: 0.5px solid var(--rule);
+  background-color: var(--surface);
+  color: var(--ink);
+  font-size: 11.5px;
+  min-width: 0;
+}
+
+.pace-s-num-input {
+  width: 56px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.pace-rule-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: var(--radius-control);
+  background-color: var(--surface-subtle);
+  border: 0.5px solid var(--rule);
+}
+
 .pace-s-nav-btn {
   width: 100%;
   display: flex;
@@ -1012,6 +1041,8 @@ html[data-theme="windows"] .pace-seg-btn[aria-pressed="true"] {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
+  overflow: hidden;
   font-size: 11.5px;
 }
 
@@ -1276,6 +1307,7 @@ html[data-theme="windows"] .pace-seg-btn[aria-pressed="true"] {
 
 button:focus-visible,
 input:focus-visible,
+select:focus-visible,
 summary:focus-visible,
 [tabindex]:focus-visible {
   outline: 2px solid var(--focus);

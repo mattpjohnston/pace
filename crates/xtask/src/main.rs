@@ -1,5 +1,5 @@
 use cargo_metadata::MetadataCommand;
-use pace_core::{DashboardSnapshot, ObservedWarning, SpendSnapshot};
+use pace_core::{DashboardSnapshot, MenuBarLayoutRule, ObservedWarning, SpendSnapshot};
 use pace_providers::setup::{SetupActionResult, SetupStatus};
 use pace_providers::update::UpdateNotice;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -30,6 +30,7 @@ fn export_bindings_to(dir: &Path) -> Result<BTreeMap<String, String>, Box<dyn Er
     DashboardSnapshot::export_all(&cfg)?;
     ObservedWarning::export_all(&cfg)?;
     SpendSnapshot::export_all(&cfg)?;
+    MenuBarLayoutRule::export_all(&cfg)?;
     UpdateNotice::export_all(&cfg)?;
     SetupStatus::export_all(&cfg)?;
     SetupActionResult::export_all(&cfg)?;

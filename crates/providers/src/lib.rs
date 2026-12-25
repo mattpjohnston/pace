@@ -16,7 +16,7 @@ pub mod web_telemetry;
 
 pub use fs_adapter::{
     NullCommandRunner, RealCommandRunner, RealFileSystem, SystemClock, augmented_search_path,
-    resolve_program_path,
+    local_utc_offset_secs, resolve_program_path,
 };
 pub use registry::{
     RECENT_LIVE_GRACE_SECS, load_cached_snapshot, load_local_retained_observation,

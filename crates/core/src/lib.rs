@@ -1,4 +1,5 @@
 pub mod domain;
+pub mod menubar;
 pub mod pacing;
 pub mod ports;
 pub mod sim;
@@ -9,6 +10,10 @@ pub use domain::{
     ObservedWarning, PaceStatus, ProviderId, ProviderSnapshot, ProviderState, QuotaWindow, Ratio,
     RefreshAttempt, RefreshAttemptKind, ResetTokensSummary, SourceHealth, UsdAmount,
     WindowDuration, WindowKind,
+};
+pub use menubar::{
+    MAX_MENU_BAR_RULES, MenuBarEvalInput, MenuBarLayoutRule, MenuBarPredicate, MenuBarSeverity,
+    MenuBarToken, default_menu_bar_rules, render_menu_bar_rules, sanitize_menu_bar_rules,
 };
 pub use pacing::{
     STALE_OBSERVATION_SECS, SnapshotFreshnessSummary, build_dashboard, compute_observation_id,

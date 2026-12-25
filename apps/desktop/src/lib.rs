@@ -1457,6 +1457,147 @@ fn format_tray_title(
             }
         }
         ui_prefs::MenuBarDisplay::Full => format_tray_text_for_focus(snapshot, focus).0,
+        ui_prefs::MenuBarDisplay::Custom => format_custom_tray_title(
+            snapshot,
+            focus,
+            &pace_core::default_menu_bar_rules(),
+            None,
+            0,
+        ),
+    }
+}
+
+fn extract_custom_sparkline_samples(
+    snapshot: &DashboardSnapshot,
+    focus: ui_prefs::TrayFocus,
+    provider_id: Option<ProviderId>,
+    spend: Option<&SpendSnapshot>,
+) -> Vec<u64> {
+    if let Some(spend) = spend
+        && !spend.daily.is_empty()
+    {
+        if focus == ui_prefs::TrayFocus::Overall {
+            return spend.daily.iter().map(|d| d.total_tokens).collect();
+        }
+        if let Some(pid) = provider_id {
+            let has_provider_spend = spend
+                .daily
+                .iter()
+                .any(|d| d.by_provider.iter().any(|p| p.provider_id == pid));
+            if has_provider_spend {
+                return spend
+                    .daily
+                    .iter()
+                    .map(|d| {
+                        d.by_provider
+                            .iter()
+                            .find(|p| p.provider_id == pid)
+                            .map_or(0, |p| p.total_tokens)
+                    })
+                    .collect();
+            }
+        }
+    }
+    if let Some(pid) = provider_id
+        && let Some(provider) = snapshot.providers.iter().find(|p| p.id == pid)
+        && let ProviderState::Active { sparkline, .. } = &provider.state
+    {
+        return sparkline.iter().map(|&v| u64::from(v)).collect();
+    }
+    Vec::new()
+}
+
+fn format_custom_tray_title(
+    snapshot: &DashboardSnapshot,
+    focus: ui_prefs::TrayFocus,
+    rules: &[pace_core::MenuBarLayoutRule],
+    spend: Option<&SpendSnapshot>,
+    utc_offset_secs: i32,
+) -> String {
+    let ref_now = pace_core::snapshot_ref_now(snapshot);
+    if let Some(pinned_id) = focus.pinned_provider() {
+        return snapshot
+            .providers
+            .iter()
+            .find(|p| p.id == pinned_id)
+            .map_or_else(String::new, |p| {
+                let pinned_stale =
+                    pace_core::provider_freshness_tag(p, snapshot.captured_at_unix_secs, ref_now)
+                        .is_some();
+                match &p.state {
+                    ProviderState::Active { .. } => pace_core::select_bottleneck_at(
+                        snapshot.captured_at_unix_secs,
+                        std::slice::from_ref(p),
+                    )
+                    .map_or_else(
+                        || {
+                            if pinned_stale {
+                                "~1".to_owned()
+                            } else {
+                                String::new()
+                            }
+                        },
+                        |b| {
+                            let samples = extract_custom_sparkline_samples(
+                                snapshot,
+                                focus,
+                                Some(pinned_id),
+                                spend,
+                            );
+                            let input = pace_core::MenuBarEvalInput {
+                                used_percent: b.used_percent,
+                                pace: &b.pace,
+                                resets_in_secs: b.resets_in_secs,
+                                resets_at_unix_secs: b.resets_at_unix_secs,
+                                ref_now_unix_secs: ref_now,
+                                utc_offset_secs,
+                                sparkline_samples: &samples,
+                                degraded_count: 0,
+                                bottleneck_stale: pinned_stale,
+                                other_attention: 0,
+                            };
+                            pace_core::render_menu_bar_rules(&input, rules)
+                        },
+                    ),
+                    ProviderState::Degraded { .. } => "!1".to_owned(),
+                    ProviderState::Unconfigured { .. } => {
+                        if pinned_stale {
+                            "~1".to_owned()
+                        } else {
+                            String::new()
+                        }
+                    }
+                }
+            });
+    }
+
+    let fresh = pace_core::summarize_snapshot_freshness(snapshot);
+    match (
+        snapshot.bottleneck.as_ref(),
+        snapshot.degraded_count,
+        fresh.attention_count,
+    ) {
+        (Some(b), count, _) => {
+            let samples =
+                extract_custom_sparkline_samples(snapshot, focus, Some(b.provider_id), spend);
+            let input = pace_core::MenuBarEvalInput {
+                used_percent: b.used_percent,
+                pace: &b.pace,
+                resets_in_secs: b.resets_in_secs,
+                resets_at_unix_secs: b.resets_at_unix_secs,
+                ref_now_unix_secs: ref_now,
+                utc_offset_secs,
+                sparkline_samples: &samples,
+                degraded_count: count,
+                bottleneck_stale: fresh.bottleneck_tag.is_some(),
+                other_attention: fresh.other_attention_count,
+            };
+            pace_core::render_menu_bar_rules(&input, rules)
+        }
+        (None, 0, 0) => String::new(),
+        (None, 0, attn) => format!("~{attn}"),
+        (None, count, 0) => format!("!{count}"),
+        (None, count, attn) => format!("!{count} ~{attn}"),
     }
 }
 
@@ -1472,14 +1613,21 @@ fn tray_today_tokens(spend: &SpendSnapshot, focus: ui_prefs::TrayFocus) -> u64 {
         })
 }
 
-fn format_tray_title_with_spend(
+fn format_tray_title_with_spend_and_offset(
     snapshot: &DashboardSnapshot,
     display: ui_prefs::MenuBarDisplay,
     focus: ui_prefs::TrayFocus,
+    rules: &[pace_core::MenuBarLayoutRule],
     show_tray_tokens: bool,
     spend: Option<&SpendSnapshot>,
+    utc_offset_secs: i32,
 ) -> String {
-    let base = format_tray_title(snapshot, display, focus);
+    let base = match display {
+        ui_prefs::MenuBarDisplay::Custom => {
+            format_custom_tray_title(snapshot, focus, rules, spend, utc_offset_secs)
+        }
+        other => format_tray_title(snapshot, other, focus),
+    };
     if !show_tray_tokens {
         return base;
     }
@@ -1495,6 +1643,30 @@ fn format_tray_title_with_spend(
     } else {
         format!("{base} · {tok_chunk}")
     }
+}
+
+fn format_tray_title_with_spend(
+    snapshot: &DashboardSnapshot,
+    display: ui_prefs::MenuBarDisplay,
+    focus: ui_prefs::TrayFocus,
+    rules: &[pace_core::MenuBarLayoutRule],
+    show_tray_tokens: bool,
+    spend: Option<&SpendSnapshot>,
+) -> String {
+    let utc_offset_secs = if display == ui_prefs::MenuBarDisplay::Custom {
+        pace_providers::local_utc_offset_secs()
+    } else {
+        0
+    };
+    format_tray_title_with_spend_and_offset(
+        snapshot,
+        display,
+        focus,
+        rules,
+        show_tray_tokens,
+        spend,
+        utc_offset_secs,
+    )
 }
 
 /// Windows `NOTIFYICONDATAW.szTip` holds 128 UTF-16 code units including the trailing NUL
@@ -1776,9 +1948,10 @@ fn apply_tray_widgets_on_main_thread(app: &tauri::AppHandle) {
     let latest = app.state::<ProbeCoordinator>().latest();
     let prefs_mgr = app.state::<ui_prefs::UiPrefsManager>();
     let display = prefs_mgr.menu_bar_display();
+    let rules = prefs_mgr.menu_bar_rules();
     let focus = prefs_mgr.tray_focus();
     let show_tray_tokens = prefs_mgr.show_tray_tokens();
-    let latest_spend = if show_tray_tokens {
+    let latest_spend = if prefs_mgr.needs_tray_spend() {
         app.state::<SpendCoordinator>().latest_for_tray()
     } else {
         None
@@ -1801,7 +1974,7 @@ fn apply_tray_widgets_on_main_thread(app: &tauri::AppHandle) {
             let tip = format_tray_tooltip_for_focus(
                 snapshot,
                 focus,
-                latest_spend.as_ref(),
+                show_tray_tokens.then_some(latest_spend.as_ref()).flatten(),
                 cfg!(target_os = "windows").then_some(WINDOWS_TRAY_TOOLTIP_MAX_UTF16),
             );
             let title = if ui_prefs::tray_title_supported() {
@@ -1809,6 +1982,7 @@ fn apply_tray_widgets_on_main_thread(app: &tauri::AppHandle) {
                     snapshot,
                     display,
                     focus,
+                    &rules,
                     show_tray_tokens,
                     latest_spend.as_ref(),
                 )
@@ -2571,7 +2745,7 @@ fn run_guarded_spend_probe(app: &tauri::AppHandle, mut guard: SpendGuard<'_>) ->
             if flags.emit_spend {
                 let _ = app.emit("pace://spend", committed);
             }
-            if flags.sync_tray && app.state::<ui_prefs::UiPrefsManager>().show_tray_tokens() {
+            if flags.sync_tray && app.state::<ui_prefs::UiPrefsManager>().needs_tray_spend() {
                 sync_tray_widgets(app);
             }
         });
@@ -3546,6 +3720,7 @@ async fn sync_window_material_on_main_thread(
     fallback: ui_prefs::UiAppearance,
 ) -> ui_prefs::UiAppearance {
     let handle = app.clone();
+    let task_fallback = fallback.clone();
     let latest = tauri::async_runtime::spawn_blocking(move || {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let main_handle = handle.clone();
@@ -3577,13 +3752,13 @@ async fn sync_window_material_on_main_thread(
             })
             .is_err()
         {
-            return fallback;
+            return task_fallback;
         }
-        rx.recv().unwrap_or(fallback)
+        rx.recv().unwrap_or(task_fallback)
     })
     .await
     .unwrap_or(fallback);
-    let _ = app.emit("pace://ui-appearance", latest);
+    let _ = app.emit("pace://ui-appearance", latest.clone());
     latest
 }
 
@@ -3592,6 +3767,8 @@ async fn update_ui_preferences(
     app: tauri::AppHandle,
     patch: ui_prefs::UiPreferencesPatch,
 ) -> Result<ui_prefs::UiAppearance, String> {
+    let affects_tray = patch.affects_tray();
+    let affects_window_material = patch.affects_window_material();
     let persist_app = app.clone();
     let persisted = tauri::async_runtime::spawn_blocking(move || {
         persist_app
@@ -3600,18 +3777,18 @@ async fn update_ui_preferences(
     })
     .await
     .map_err(|err| format!("failed to join ui-prefs save task: {err}"))??;
-    if patch.affects_tray() {
+    if affects_tray {
         sync_tray_widgets(&app);
-        if patch.show_tray_tokens == Some(true)
+        if app.state::<ui_prefs::UiPrefsManager>().needs_tray_spend()
             && app.state::<SpendCoordinator>().latest_for_tray().is_none()
         {
             refresh_spend_if_idle_async(&app);
         }
     }
-    if patch.affects_window_material() {
+    if affects_window_material {
         Ok(sync_window_material_on_main_thread(&app, persisted).await)
     } else {
-        let _ = app.emit("pace://ui-appearance", persisted);
+        let _ = app.emit("pace://ui-appearance", persisted.clone());
         Ok(persisted)
     }
 }
@@ -7930,7 +8107,10 @@ mod tests {
         let spend = pace_core::build_spend_snapshot(1_797_768_000, 0, 30, &spend_entries)
             .with_recent_tokens_per_min(Some(14_200));
 
-        let title = |d, f, show, sp| super::format_tray_title_with_spend(&dash, d, f, show, sp);
+        let default_rules = pace_core::default_menu_bar_rules();
+        let title = |d, f, show, sp| {
+            super::format_tray_title_with_spend(&dash, d, f, &default_rules, show, sp)
+        };
         assert_eq!(
             title(
                 MenuBarDisplay::IconOnly,
@@ -8359,6 +8539,7 @@ mod tests {
             &dash,
             MenuBarDisplay::Percent,
             TrayFocus::Auto,
+            &[],
             true,
             Some(&after_sleep),
         );
@@ -8401,18 +8582,123 @@ mod tests {
             &dash,
             MenuBarDisplay::Percent,
             TrayFocus::Auto,
+            &[],
             true,
             after_midnight.as_ref(),
         );
         assert_eq!(midnight_title, "72% !");
-        let midnight_tip = super::format_tray_tooltip_for_focus(
-            &dash,
-            TrayFocus::Auto,
-            after_midnight.as_ref(),
-            None,
-        );
+        let midnight_tip = super::format_tray_tooltip_for_focus(&dash, TrayFocus::Auto, None, None);
         assert!(!midnight_tip.contains("Today:"), "{midnight_tip}");
         assert!(!midnight_tip.contains("tok/min"), "{midnight_tip}");
+        Ok(())
+    }
+
+    #[test]
+    fn custom_menu_bar_rules_format_deterministically_with_fixed_offset_and_sparkline()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use pace_core::{MenuBarLayoutRule, MenuBarPredicate, MenuBarSeverity, MenuBarToken};
+
+        let now = 1_797_768_000_u64; // 2026-12-20 12:00:00 UTC
+        let claude = pace_core::ProviderSnapshot {
+            id: pace_core::ProviderId::ClaudePro,
+            display_name: pace_core::NonEmptyLabel::new("Claude Pro")?,
+            short_code: pace_core::NonEmptyLabel::new("Claude")?,
+            account_label: None,
+            source_health: pace_core::SourceHealth::LiveLocal,
+            detected_path: Some("~/.claude".to_owned()),
+            state: pace_core::ProviderState::Active {
+                plan_label: pace_core::NonEmptyLabel::new("Claude Pro")?,
+                windows: vec![pace_core::make_quota_window(
+                    pace_core::WindowKind::Rolling5h,
+                    None,
+                    pace_core::Ratio::new(0.72)?,
+                    Some(pace_core::Ratio::new(0.40)?),
+                    pace_core::WindowDuration::new(18_000)?,
+                    Some(now),
+                    None,
+                    None,
+                )],
+                sparkline: vec![10, 25, 50, 75, 100],
+                top_attribution: None,
+            },
+            last_attempt: None,
+            reset_tokens: None,
+        };
+        let dash = pace_core::build_dashboard(now, vec![claude]);
+
+        let rules = [
+            MenuBarLayoutRule {
+                token: MenuBarToken::Pace,
+                when: MenuBarPredicate::WhenPaceAtLeast {
+                    min_severity: MenuBarSeverity::BurningHot,
+                },
+            },
+            MenuBarLayoutRule {
+                token: MenuBarToken::ResetCountdown,
+                when: MenuBarPredicate::WhenResetWithinSecs { max_secs: 14_400 },
+            },
+            MenuBarLayoutRule {
+                token: MenuBarToken::ResetAbsolute,
+                when: MenuBarPredicate::Always,
+            },
+            MenuBarLayoutRule {
+                token: MenuBarToken::TokensSparkline,
+                when: MenuBarPredicate::Always,
+            },
+        ];
+
+        // Without spend, TokensSparkline falls back to provider sparkline [10, 25, 50, 75, 100].
+        // Reset is now + 10_800 = 15:00 UTC; at UTC-5 (-18_000s) -> 10:00.
+        let without_spend = super::format_tray_title_with_spend_and_offset(
+            &dash,
+            MenuBarDisplay::Custom,
+            TrayFocus::Auto,
+            &rules,
+            false,
+            None,
+            -18_000,
+        );
+        assert_eq!(without_spend, "72% ▲ · 3h 00m · 10:00 · ▂▃▅▆█");
+
+        // With spend containing Claude daily buckets, TokensSparkline uses spend daily tokens and
+        // show_tray_tokens appends today's token total.
+        let spend_entries = [make_tray_spend_entry(
+            pace_core::ProviderId::ClaudePro,
+            "claude-sonnet-4-6",
+            1_000_000,
+            200_000,
+            9_400_000,
+        )?];
+        let spend = pace_core::build_spend_snapshot(now, 0, 7, &spend_entries);
+        let with_spend = super::format_tray_title_with_spend_and_offset(
+            &dash,
+            MenuBarDisplay::Custom,
+            TrayFocus::ClaudePro,
+            &rules,
+            true,
+            Some(&spend),
+            3_600, // UTC+1 -> 16:00
+        );
+        // 7-day window has 6 zero days followed by 10.6M today -> ▁▁▁▁▁▁█
+        assert_eq!(with_spend, "72% ▲ · 3h 00m · 16:00 · ▁▁▁▁▁▁█ · 10.6M tok");
+
+        // When no rules match and no anomalies exist, custom mode produces empty title cleanly.
+        let strict_rules = [MenuBarLayoutRule {
+            token: MenuBarToken::Pace,
+            when: MenuBarPredicate::WhenUsedAtLeast {
+                min_used_percent: 90,
+            },
+        }];
+        let quiet = super::format_tray_title_with_spend_and_offset(
+            &dash,
+            MenuBarDisplay::Custom,
+            TrayFocus::Auto,
+            &strict_rules,
+            false,
+            None,
+            0,
+        );
+        assert_eq!(quiet, "");
         Ok(())
     }
 }

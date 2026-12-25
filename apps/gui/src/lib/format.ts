@@ -1,6 +1,9 @@
 import type {
   BottleneckSummary,
   DashboardSnapshot,
+  MenuBarLayoutRule,
+  MenuBarPredicate,
+  MenuBarToken,
   PaceStatus,
   ProviderSnapshot,
   RefreshAttempt,
@@ -671,4 +674,152 @@ export function summarizeSnapshotHealth(
     footerDetailSuffix: null,
     bottleneck,
   };
+}
+
+export interface MenuBarEvalInput {
+  used_percent: number;
+  pace: PaceStatus;
+  resets_in_secs: number | null;
+  resets_at_unix_secs: number | null;
+  ref_now_unix_secs: number;
+  utc_offset_secs: number;
+  sparkline_samples: readonly number[];
+  degraded_count: number;
+  bottleneck_stale: boolean;
+  other_attention: number;
+}
+
+const MENU_BAR_MAX_RULES = 8;
+const MENU_BAR_WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
+const MENU_BAR_SPARK_CHARS = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"] as const;
+
+function evaluateMenuBarPredicate(input: MenuBarEvalInput, predicate: MenuBarPredicate): boolean {
+  switch (predicate.kind) {
+    case "always":
+      return true;
+    case "when_pace_at_least":
+      if (input.pace.kind === "exhausted") {
+        return true;
+      }
+      if (input.pace.kind === "burning_hot") {
+        return predicate.min_severity === "burning_hot";
+      }
+      return false;
+    case "when_used_at_least": {
+      const threshold = Math.max(0, Math.min(100, Math.round(predicate.min_used_percent)));
+      return input.used_percent >= threshold;
+    }
+    case "when_reset_within_secs":
+      return input.resets_in_secs !== null && input.resets_in_secs <= predicate.max_secs;
+  }
+}
+
+function renderMenuBarPaceMarker(pace: PaceStatus): string {
+  switch (pace.kind) {
+    case "burning_hot":
+      return " ▲";
+    case "exhausted":
+      return " ×";
+    case "unknown":
+      return " ?";
+    case "on_pace":
+      return "";
+  }
+}
+
+function renderMenuBarResetAbsolute(input: MenuBarEvalInput): string | null {
+  const resetTs =
+    input.resets_at_unix_secs ??
+    (input.resets_in_secs !== null ? input.ref_now_unix_secs + input.resets_in_secs : null);
+  if (resetTs === null) {
+    return null;
+  }
+  const awaySecs = Math.max(0, resetTs - input.ref_now_unix_secs);
+  const shifted = resetTs + input.utc_offset_secs;
+  const days = Math.floor(shifted / 86_400);
+  const secOfDay = ((shifted % 86_400) + 86_400) % 86_400;
+  const hour = Math.floor(secOfDay / 3_600);
+  const minute = Math.floor((secOfDay % 3_600) / 60);
+  const hhmm = `${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}`;
+  if (awaySecs > 86_400) {
+    const wdIdx = (((days + 4) % 7) + 7) % 7;
+    const wd = MENU_BAR_WEEKDAYS[wdIdx] ?? "Sun";
+    return `${wd} ${hhmm}`;
+  }
+  return hhmm;
+}
+
+function renderMenuBarSparkline(samples: readonly number[]): string | null {
+  if (samples.length === 0) {
+    return null;
+  }
+  const tail = samples.slice(-8).map((v) => (Number.isFinite(v) && v > 0 ? Math.floor(v) : 0));
+  let maxVal = 0;
+  for (const v of tail) {
+    if (v > maxVal) {
+      maxVal = v;
+    }
+  }
+  if (maxVal === 0) {
+    return (MENU_BAR_SPARK_CHARS[0] ?? "▁").repeat(tail.length);
+  }
+  const half = Math.floor(maxVal / 2);
+  let out = "";
+  for (const v of tail) {
+    const idx = Math.min(7, Math.floor((v * 7 + half) / maxVal));
+    out += MENU_BAR_SPARK_CHARS[idx] ?? "█";
+  }
+  return out;
+}
+
+function renderMenuBarToken(input: MenuBarEvalInput, token: MenuBarToken): string | null {
+  switch (token) {
+    case "pace":
+      return `${input.used_percent}%${renderMenuBarPaceMarker(input.pace)}`;
+    case "resetCountdown":
+      return input.resets_in_secs !== null ? formatDurationCompact(input.resets_in_secs) : null;
+    case "resetAbsolute":
+      return renderMenuBarResetAbsolute(input);
+    case "tokensSparkline":
+      return renderMenuBarSparkline(input.sparkline_samples);
+  }
+}
+
+/** Mirrors `pace_core::render_menu_bar_rules` for live Settings preview parity. */
+export function renderMenuBarRules(
+  input: MenuBarEvalInput,
+  rules: readonly MenuBarLayoutRule[],
+): string {
+  const seen = new Set<MenuBarToken>();
+  const segments: string[] = [];
+
+  for (const rule of rules.slice(0, MENU_BAR_MAX_RULES)) {
+    if (seen.has(rule.token)) {
+      continue;
+    }
+    if (!evaluateMenuBarPredicate(input, rule.when)) {
+      continue;
+    }
+    const rendered = renderMenuBarToken(input, rule.token);
+    if (rendered && rendered.length > 0) {
+      seen.add(rule.token);
+      segments.push(rendered);
+    }
+  }
+
+  let out = segments.join(" · ");
+  const anomalies: string[] = [];
+  if (input.bottleneck_stale) {
+    anomalies.push("~");
+  }
+  if (input.degraded_count > 0) {
+    anomalies.push(`!${input.degraded_count}`);
+  }
+  if (input.other_attention > 0) {
+    anomalies.push(`~${input.other_attention}`);
+  }
+  if (anomalies.length > 0) {
+    out = out ? `${out} ${anomalies.join(" ")}` : anomalies.join(" ");
+  }
+  return out;
 }

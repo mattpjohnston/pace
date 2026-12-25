@@ -1,4 +1,4 @@
-use pace_core::ProviderId;
+use pace_core::{MenuBarLayoutRule, MenuBarToken, ProviderId};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
@@ -15,6 +15,8 @@ pub(super) enum MenuBarDisplay {
     Percent,
     #[serde(rename = "icon_full")]
     Full,
+    #[serde(rename = "custom")]
+    Custom,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -128,10 +130,12 @@ const fn default_true() -> bool {
     true
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct UiPreferences {
     pub(super) menu_bar_display: MenuBarDisplay,
+    #[serde(default = "pace_core::default_menu_bar_rules")]
+    pub(super) menu_bar_rules: Vec<MenuBarLayoutRule>,
     pub(super) theme_override: PlatformTheme,
     pub(super) tray_focus: TrayFocus,
     pub(super) color_scheme: ColorScheme,
@@ -152,6 +156,7 @@ impl Default for UiPreferences {
     fn default() -> Self {
         Self {
             menu_bar_display: MenuBarDisplay::default(),
+            menu_bar_rules: pace_core::default_menu_bar_rules(),
             theme_override: PlatformTheme::default(),
             tray_focus: TrayFocus::default(),
             color_scheme: ColorScheme::default(),
@@ -169,10 +174,11 @@ impl Default for UiPreferences {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub(super) struct UiPreferencesPatch {
     pub(super) menu_bar_display: Option<MenuBarDisplay>,
+    pub(super) menu_bar_rules: Option<Vec<MenuBarLayoutRule>>,
     pub(super) theme_override: Option<PlatformTheme>,
     pub(super) tray_focus: Option<TrayFocus>,
     pub(super) color_scheme: Option<ColorScheme>,
@@ -189,21 +195,25 @@ pub(super) struct UiPreferencesPatch {
 }
 
 impl UiPreferencesPatch {
-    pub(super) const fn affects_tray(self) -> bool {
+    pub(super) const fn affects_tray(&self) -> bool {
         self.menu_bar_display.is_some()
+            || self.menu_bar_rules.is_some()
             || self.tray_focus.is_some()
             || self.show_tray_tokens.is_some()
     }
 
-    pub(super) const fn affects_window_material(self) -> bool {
+    pub(super) const fn affects_window_material(&self) -> bool {
         self.theme_override.is_some()
             || self.surface_material.is_some()
             || self.color_scheme.is_some()
     }
 
-    const fn apply(self, target: &mut UiPreferences) {
+    fn apply(self, target: &mut UiPreferences) {
         if let Some(v) = self.menu_bar_display {
             target.menu_bar_display = v;
+        }
+        if let Some(v) = self.menu_bar_rules {
+            target.menu_bar_rules = pace_core::sanitize_menu_bar_rules(v);
         }
         if let Some(v) = self.theme_override {
             target.theme_override = v;
@@ -269,7 +279,7 @@ impl TrayColorMode {
     clippy::struct_excessive_bools,
     reason = "2026-12-20: flat serialized IPC DTO carries independent UI capability and feature flags"
 )]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(super) struct UiAppearance {
     pub(super) app_version: &'static str,
     pub(super) host_platform: &'static str,
@@ -278,6 +288,7 @@ pub(super) struct UiAppearance {
     pub(super) tray_title_supported: bool,
     pub(super) tray_color_mode: TrayColorMode,
     pub(super) menu_bar_display: MenuBarDisplay,
+    pub(super) menu_bar_rules: Vec<MenuBarLayoutRule>,
     pub(super) theme_override: PlatformTheme,
     pub(super) tray_focus: TrayFocus,
     pub(super) color_scheme: ColorScheme,
@@ -323,7 +334,7 @@ pub(super) const fn resolve_effective_theme(
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct UiPrefsState {
     prefs: UiPreferences,
     hardware_vibrancy: bool,
@@ -336,7 +347,7 @@ pub(super) struct UiPrefsManager {
     state: Mutex<UiPrefsState>,
 }
 
-fn build_appearance(state: UiPrefsState) -> UiAppearance {
+fn build_appearance(state: &UiPrefsState) -> UiAppearance {
     let host = host_platform();
     let effective_theme = resolve_effective_theme(host, state.prefs.theme_override);
     UiAppearance {
@@ -349,6 +360,7 @@ fn build_appearance(state: UiPrefsState) -> UiAppearance {
         tray_title_supported: tray_title_supported(),
         tray_color_mode: state.tray_color_mode,
         menu_bar_display: state.prefs.menu_bar_display,
+        menu_bar_rules: state.prefs.menu_bar_rules.clone(),
         theme_override: state.prefs.theme_override,
         tray_focus: state.prefs.tray_focus,
         color_scheme: state.prefs.color_scheme,
@@ -370,6 +382,10 @@ fn read_prefs_from_disk(path: &Path) -> Option<UiPreferences> {
     fs::read_to_string(path)
         .ok()
         .and_then(|raw| serde_json::from_str::<UiPreferences>(&raw).ok())
+        .map(|mut prefs| {
+            prefs.menu_bar_rules = pace_core::sanitize_menu_bar_rules(prefs.menu_bar_rules);
+            prefs
+        })
 }
 
 impl UiPrefsManager {
@@ -401,7 +417,9 @@ impl UiPrefsManager {
             guard.tray_color_mode = tray_color_mode;
             guard.revision = guard.revision.saturating_add(1);
         }
-        build_appearance(*guard)
+        let appearance = build_appearance(&guard);
+        drop(guard);
+        appearance
     }
 
     pub(super) fn set_tray_color_mode(&self, mode: TrayColorMode) -> Option<UiAppearance> {
@@ -414,7 +432,9 @@ impl UiPrefsManager {
         }
         guard.tray_color_mode = mode;
         guard.revision = guard.revision.saturating_add(1);
-        Some(build_appearance(*guard))
+        let appearance = build_appearance(&guard);
+        drop(guard);
+        Some(appearance)
     }
 
     #[cfg(test)]
@@ -427,7 +447,9 @@ impl UiPrefsManager {
             guard.hardware_vibrancy = active;
             guard.revision = guard.revision.saturating_add(1);
         }
-        build_appearance(*guard)
+        let appearance = build_appearance(&guard);
+        drop(guard);
+        appearance
     }
 
     pub(super) fn wants_native_vibrancy(&self) -> bool {
@@ -455,6 +477,15 @@ impl UiPrefsManager {
             .menu_bar_display
     }
 
+    pub(super) fn menu_bar_rules(&self) -> Vec<MenuBarLayoutRule> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .prefs
+            .menu_bar_rules
+            .clone()
+    }
+
     pub(super) fn tray_focus(&self) -> TrayFocus {
         self.state
             .lock()
@@ -471,12 +502,28 @@ impl UiPrefsManager {
             .show_tray_tokens
     }
 
+    pub(super) fn needs_tray_spend(&self) -> bool {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.prefs.show_tray_tokens
+            || (guard.prefs.menu_bar_display == MenuBarDisplay::Custom
+                && guard
+                    .prefs
+                    .menu_bar_rules
+                    .iter()
+                    .any(|r| r.token == MenuBarToken::TokensSparkline))
+    }
+
     pub(super) fn appearance(&self) -> UiAppearance {
         let guard = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        build_appearance(*guard)
+        let appearance = build_appearance(&guard);
+        drop(guard);
+        appearance
     }
 
     pub(super) fn apply_patch(&self, patch: UiPreferencesPatch) -> Result<UiAppearance, String> {
@@ -511,18 +558,20 @@ impl UiPrefsManager {
             .lock()
             .map_err(|err| format!("failed to lock ui-prefs file: {err}"))?;
 
-        let mut next = read_prefs_from_disk(&self.path).unwrap_or(guard.prefs);
+        let mut next = read_prefs_from_disk(&self.path).unwrap_or_else(|| guard.prefs.clone());
         mutate(&mut next);
-        persist_atomic(&self.path, parent, next)?;
+        persist_atomic(&self.path, parent, &next)?;
         drop(lock_file);
 
         guard.prefs = next;
         guard.revision = guard.revision.saturating_add(1);
-        Ok(build_appearance(*guard))
+        let appearance = build_appearance(&guard);
+        drop(guard);
+        Ok(appearance)
     }
 }
 
-fn persist_atomic(path: &Path, parent: &Path, prefs: UiPreferences) -> Result<(), String> {
+fn persist_atomic(path: &Path, parent: &Path, prefs: &UiPreferences) -> Result<(), String> {
     let json = serde_json::to_string_pretty(&prefs)
         .map_err(|err| format!("failed to serialize ui preferences: {err}"))?;
     let mut tmp = NamedTempFile::new_in(parent)
@@ -784,6 +833,88 @@ mod tests {
         let reloaded = UiPrefsManager::load_or_default(tmp.path());
         assert!(reloaded.show_tray_tokens());
         assert!(reloaded.appearance().show_tray_tokens);
+        Ok(())
+    }
+
+    #[test]
+    fn ui_prefs_menu_bar_rules_default_on_legacy_json_and_sanitize_on_patch_and_load()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use pace_core::{
+            MAX_MENU_BAR_RULES, MenuBarLayoutRule, MenuBarPredicate, MenuBarSeverity, MenuBarToken,
+            default_menu_bar_rules,
+        };
+
+        let tmp = tempfile::TempDir::new()?;
+        // Legacy JSON missing menu_bar_rules loads defaults cleanly.
+        std::fs::write(
+            tmp.path().join("ui-prefs.json"),
+            r#"{"menu_bar_display":"icon_only"}"#,
+        )?;
+        let legacy_mgr = UiPrefsManager::load_or_default(tmp.path());
+        assert_eq!(legacy_mgr.menu_bar_rules(), default_menu_bar_rules());
+        assert_eq!(
+            legacy_mgr.appearance().menu_bar_rules,
+            default_menu_bar_rules()
+        );
+
+        // Patching with > MAX_MENU_BAR_RULES and out-of-range percentage clamps and caps.
+        let mut oversized = vec![
+            MenuBarLayoutRule {
+                token: MenuBarToken::Pace,
+                when: MenuBarPredicate::WhenUsedAtLeast {
+                    min_used_percent: 180,
+                },
+            };
+            MAX_MENU_BAR_RULES + 3
+        ];
+        oversized[1] = MenuBarLayoutRule {
+            token: MenuBarToken::TokensSparkline,
+            when: MenuBarPredicate::WhenPaceAtLeast {
+                min_severity: MenuBarSeverity::BurningHot,
+            },
+        };
+        let patch = UiPreferencesPatch {
+            menu_bar_display: Some(MenuBarDisplay::Custom),
+            menu_bar_rules: Some(oversized),
+            ..UiPreferencesPatch::default()
+        };
+        assert!(patch.affects_tray());
+        let updated = legacy_mgr.apply_patch(patch)?;
+        assert_eq!(updated.menu_bar_display, MenuBarDisplay::Custom);
+        assert_eq!(updated.menu_bar_rules.len(), MAX_MENU_BAR_RULES);
+        assert_eq!(
+            updated.menu_bar_rules[0].when,
+            MenuBarPredicate::WhenUsedAtLeast {
+                min_used_percent: 100,
+            }
+        );
+        assert!(legacy_mgr.needs_tray_spend());
+
+        // Reloading from disk preserves sanitized rules.
+        let reloaded = UiPrefsManager::load_or_default(tmp.path());
+        assert_eq!(reloaded.menu_bar_display(), MenuBarDisplay::Custom);
+        assert_eq!(reloaded.menu_bar_rules(), updated.menu_bar_rules);
+
+        // Manually editing disk JSON with > 100% and > 8 rules sanitizes on load.
+        let raw_disk = serde_json::json!({
+            "menu_bar_display": "custom",
+            "menu_bar_rules": (0..10).map(|_| serde_json::json!({
+                "token": "pace",
+                "when": { "kind": "when_used_at_least", "min_used_percent": 250 }
+            })).collect::<Vec<_>>()
+        });
+        std::fs::write(
+            tmp.path().join("ui-prefs.json"),
+            serde_json::to_string(&raw_disk)?,
+        )?;
+        let sanitized_load = UiPrefsManager::load_or_default(tmp.path());
+        assert_eq!(sanitized_load.menu_bar_rules().len(), MAX_MENU_BAR_RULES);
+        assert_eq!(
+            sanitized_load.menu_bar_rules()[0].when,
+            MenuBarPredicate::WhenUsedAtLeast {
+                min_used_percent: 100,
+            }
+        );
         Ok(())
     }
 }
