@@ -93,7 +93,7 @@ pace setup --starship   # ~/.config/starship.toml ([custom.pace])
 pace setup --systemd    # ~/.config/systemd/user/pace.service
 ```
 
-Supported `pace status --format <FMT>` outputs are `text`, `waybar`, `tmux`, `starship`, and `json`.
+Supported `pace status --format <FMT>` outputs are `text`, `waybar`, `tmux`, `starship`, `json`, and `toon`.
 
 ## Updating
 

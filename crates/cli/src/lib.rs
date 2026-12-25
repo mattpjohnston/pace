@@ -1,5 +1,8 @@
 pub mod setup;
+mod toon;
 pub mod update_cmd;
+
+pub use toon::{encode_toon_scalar, render_toon};
 
 use clap::ValueEnum;
 use pace_core::{
@@ -30,6 +33,8 @@ pub enum OutputFormat {
     Text,
     /// Full structured `DashboardSnapshot` JSON.
     Json,
+    /// Token-Oriented Object Notation (`TOON`) compact structured snapshot.
+    Toon,
     /// Waybar custom module JSON (`text`, `tooltip`, `class`, `percentage`).
     Waybar,
     /// tmux status-right formatted string.
@@ -457,7 +462,7 @@ fn render_starship(snapshot: &DashboardSnapshot) -> String {
     )
 }
 
-/// Renders a [`DashboardSnapshot`] for Layer 0 ambient surfaces (`waybar`, `tmux`, `starship`, `text`, `json`).
+/// Renders a [`DashboardSnapshot`] for Layer 0 ambient surfaces (`waybar`, `tmux`, `starship`, `text`, `json`, `toon`).
 ///
 /// # Errors
 ///
@@ -468,6 +473,7 @@ pub fn render_status(
 ) -> Result<String, serde_json::Error> {
     match format {
         OutputFormat::Json => serde_json::to_string_pretty(snapshot),
+        OutputFormat::Toon => Ok(toon::render_toon(snapshot)),
         OutputFormat::Text => Ok(render_text(snapshot)),
         OutputFormat::Waybar => render_waybar(snapshot),
         OutputFormat::Tmux => Ok(render_tmux(snapshot)),
