@@ -28,6 +28,8 @@ struct AgyCommand {
 
 #[derive(Debug, Deserialize)]
 struct AgyUsageData {
+    #[serde(default, alias = "plan_label", alias = "planLabel", alias = "tier")]
+    plan: Option<String>,
     #[serde(default)]
     groups: Vec<AgyGroup>,
     #[serde(
@@ -160,6 +162,22 @@ fn parse_agy_usage_json(
         return Ok(None);
     }
 
+    let plan_label = data
+        .plan
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| {
+            let lower = s.to_ascii_lowercase();
+            let normalized = if lower.contains("google") || lower.contains("gemini") {
+                s.to_owned()
+            } else {
+                format!("Google AI {s}")
+            };
+            NonEmptyLabel::new(normalized).ok()
+        })
+        .unwrap_or_else(|| static_label(ProviderId::GoogleUltra.display_name()));
+
     Ok(Some(ProviderSnapshot {
         id: ProviderId::GoogleUltra,
         display_name: static_label(ProviderId::GoogleUltra.display_name()),
@@ -169,7 +187,7 @@ fn parse_agy_usage_json(
         source_health: SourceHealth::LiveLocal,
         detected_path,
         state: ProviderState::Active {
-            plan_label: static_label("Google AI Ultra"),
+            plan_label,
             windows,
             sparkline: Vec::new(),
             top_attribution: None,
@@ -196,7 +214,7 @@ fn gemini_cache_attribution(
     let plan_label = parsed
         .plan_label
         .and_then(|s| NonEmptyLabel::new(s).ok())
-        .unwrap_or_else(|| static_label("Google AI Ultra"));
+        .unwrap_or_else(|| static_label(ProviderId::GoogleUltra.display_name()));
     (plan_label, top_attribution)
 }
 
@@ -311,7 +329,7 @@ fn build_gemini_cache_snapshot(
     }
 }
 
-/// Probes Google AI Ultra via `agy usage --json`, falling back to usage cache.
+/// Probes Google AI via `agy usage --json`, falling back to usage cache.
 #[must_use]
 pub fn probe_with_cache(
     fs: &dyn FileSystem,
@@ -773,6 +791,41 @@ mod tests {
         assert_eq!(crt.available_count, 1);
         assert!(!crt.usable_now);
         assert!(crt.requires_limit);
+        Ok(())
+    }
+
+    #[test]
+    fn agy_usage_and_cache_use_neutral_google_ai_fallback_and_preserve_reported_tier()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_797_650_000_u64;
+        let payload = |plan_field: &str| {
+            format!(
+                r#"{{"status":"SUCCESS","command":{{"data":{{{plan_field}"groups":[{{"name":"Gemini Models","buckets":[{{"window":"5h","remaining_fraction":0.75,"reset_time":"2026-12-20T00:00:00Z"}}]}}]}}}}}}"#
+            )
+        };
+        let extract_plan = |snap: pace_core::ProviderSnapshot| match snap.state {
+            ProviderState::Active { plan_label, .. } => Ok(plan_label.as_str().to_owned()),
+            other => Err(format!("expected Active state, got {other:?}")),
+        };
+        let neutral = super::parse_agy_usage_json(&payload(""), None, now)?
+            .ok_or("expected neutral snapshot")?;
+        assert_eq!(extract_plan(neutral)?, "Google AI");
+
+        let pro = super::parse_agy_usage_json(&payload(r#""plan":"Pro","#), None, now)?
+            .ok_or("expected pro snapshot")?;
+        assert_eq!(extract_plan(pro)?, "Google AI Pro");
+
+        let ultra =
+            super::parse_agy_usage_json(&payload(r#""plan_label":"Google AI Ultra","#), None, now)?
+                .ok_or("expected ultra snapshot")?;
+        assert_eq!(extract_plan(ultra)?, "Google AI Ultra");
+
+        let cache_entry: super::GeminiUsageCache = serde_json::from_value(serde_json::json!({
+            "five_hour_used_pct": 10.0,
+            "five_hour_elapsed_ratio": 0.4
+        }))?;
+        let cache_snap = super::build_gemini_cache_snapshot(None, cache_entry, Some(now), now);
+        assert_eq!(extract_plan(cache_snap)?, "Google AI");
         Ok(())
     }
 }

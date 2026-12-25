@@ -90,7 +90,7 @@ fn parse_grok_usage(
             };
             NonEmptyLabel::new(normalized).ok()
         })
-        .unwrap_or_else(|| static_label("Grok Ultra"));
+        .unwrap_or_else(|| static_label(ProviderId::GrokUltra.display_name()));
 
     let reset_tokens = parsed
         .reset_tokens
@@ -128,7 +128,7 @@ fn parse_grok_usage(
     })
 }
 
-/// Probes Grok Ultra via `grok usage --json`, falling back to `usage.json`.
+/// Probes Grok via `grok usage --json`, falling back to `usage.json`.
 #[must_use]
 pub fn probe_with_cache(
     fs: &dyn FileSystem,
@@ -520,6 +520,29 @@ mod tests {
         let bad_snap = super::parse_grok_usage(&bad_payload, None, now)?;
         assert!(matches!(bad_snap.state, ProviderState::Active { .. }));
         assert!(bad_snap.reset_tokens.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn grok_usage_falls_back_to_neutral_grok_and_preserves_reported_plan() -> Result<(), String> {
+        let now = 1_797_650_000_u64;
+        let check = |plan_json: &str, expected: &str| -> Result<(), String> {
+            let raw = format!(
+                r#"{{"status":"ok",{plan_json}"period":"weekly","usedPercent":25.0,"resetsAtUnix":{}}}"#,
+                now + 86_400
+            );
+            let snap = parse_grok_usage(&raw, None, now)?;
+            match snap.state {
+                ProviderState::Active { plan_label, .. } => {
+                    assert_eq!(plan_label.as_str(), expected);
+                    Ok(())
+                }
+                other => Err(format!("expected Active state, got {other:?}")),
+            }
+        };
+        check("", "Grok")?;
+        check(r#""plan":"Pro","#, "Grok Pro")?;
+        check(r#""plan":"SuperGrok","#, "SuperGrok")?;
         Ok(())
     }
 }

@@ -227,7 +227,7 @@ fn cli_status_json_documents_current_degraded_and_unconfigured_states() -> Resul
 
     // Current live reading for claude_pro.
     let claude = provider_json(&root, "claude_pro")?;
-    assert_eq!(claude["display_name"].as_str(), Some("Claude Pro"));
+    assert_eq!(claude["display_name"].as_str(), Some("Claude"));
     assert_eq!(claude["short_code"].as_str(), Some("Claude"));
     assert_eq!(claude["source_health"].as_str(), Some("live_local"));
     assert!(claude["detected_path"].is_string());

@@ -8,7 +8,7 @@ import type { QuotaWindow } from "./QuotaWindow";
  */
 export type ProviderState = { "status": "active",
 /**
- * Subscription tier or runtime label (e.g. `Claude Pro`, `Google AI Ultra`).
+ * Detected subscription tier label, or neutral provider name when tier is unavailable (e.g. `Claude Max`, `Google AI`).
  */
 plan_label: NonEmptyLabel,
 /**

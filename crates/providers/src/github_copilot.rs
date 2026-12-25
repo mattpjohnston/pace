@@ -193,35 +193,47 @@ fn map_copilot_plan_label(access_type_sku: Option<&str>, copilot_plan: Option<&s
         .map(str::to_ascii_lowercase);
 
     for raw in [sku.as_deref(), plan.as_deref()].into_iter().flatten() {
-        match raw {
-            "free_educational_quota" => return "Copilot Student".to_owned(),
-            "free_limited_copilot" => return "Copilot Free".to_owned(),
-            "enterprise" => return "Copilot Enterprise".to_owned(),
-            "business" => return "Copilot Business".to_owned(),
-            "individual" | "individual_pro" => return "Copilot Pro".to_owned(),
-            _ => {}
+        let tokens: Vec<&str> = raw
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '+')
+            .filter(|t| !t.is_empty())
+            .collect();
+        if matches!(
+            raw,
+            "individual_pro_plus" | "pro_plus" | "pro-plus" | "pro+"
+        ) || tokens.contains(&"pro+")
+            || tokens.windows(2).any(|w| w[0] == "pro" && w[1] == "plus")
+        {
+            return "Copilot Pro+".to_owned();
+        }
+        if raw == "free_educational_quota"
+            || tokens
+                .iter()
+                .any(|t| matches!(*t, "educational" | "student"))
+        {
+            return "Copilot Student".to_owned();
+        }
+        if raw == "enterprise" || tokens.contains(&"enterprise") {
+            return "Copilot Enterprise".to_owned();
+        }
+        if raw == "business" || tokens.contains(&"business") {
+            return "Copilot Business".to_owned();
+        }
+        if raw == "free_limited_copilot" || tokens.contains(&"free") {
+            return "Copilot Free".to_owned();
         }
     }
 
     for raw in [sku.as_deref(), plan.as_deref()].into_iter().flatten() {
-        if raw.contains("educational") || raw.contains("student") {
-            return "Copilot Student".to_owned();
-        }
-        if raw.contains("enterprise") {
-            return "Copilot Enterprise".to_owned();
-        }
-        if raw.contains("business") {
-            return "Copilot Business".to_owned();
-        }
-        if raw.contains("free") {
-            return "Copilot Free".to_owned();
-        }
-        if raw.contains("individual") || raw.contains("pro") {
+        if matches!(raw, "individual" | "individual_pro" | "pro")
+            || raw
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '+')
+                .any(|t| matches!(t, "individual" | "pro"))
+        {
             return "Copilot Pro".to_owned();
         }
     }
 
-    "GitHub Copilot".to_owned()
+    ProviderId::GitHubCopilot.display_name().to_owned()
 }
 
 fn parse_ymd_utc_midnight(ymd: &str) -> Option<Timestamp> {
@@ -1727,6 +1739,26 @@ mod tests {
         assert_eq!(
             map_copilot_plan_label(Some("free_limited_copilot"), Some("individual")),
             "Copilot Free"
+        );
+        assert_eq!(
+            map_copilot_plan_label(Some("individual_pro_plus"), None),
+            "Copilot Pro+"
+        );
+        assert_eq!(map_copilot_plan_label(None, Some("pro+")), "Copilot Pro+");
+        assert_eq!(
+            map_copilot_plan_label(None, Some("copilot pro plus")),
+            "Copilot Pro+"
+        );
+        assert_eq!(
+            map_copilot_plan_label(
+                Some("monthly_subscriber_quota_pro_plus"),
+                Some("individual")
+            ),
+            "Copilot Pro+"
+        );
+        assert_eq!(
+            map_copilot_plan_label(Some("default_production_quota"), Some("user_profile")),
+            "GitHub Copilot"
         );
 
         let free_raw = r#"{

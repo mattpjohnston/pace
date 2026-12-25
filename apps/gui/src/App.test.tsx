@@ -137,7 +137,7 @@ describe("App progressive disclosure & native settings", () => {
 
     // Unconfigured Grok never clutters the popover list, filter bar, or footer.
     expect(screen.queryByText(/Not connected/i)).toBeNull();
-    expect(screen.queryByText("Grok Ultra")).toBeNull();
+    expect(screen.queryByText("Grok")).toBeNull();
     const filterNav = screen.getByRole("navigation", { name: "Filter providers" });
     expect(
       within(filterNav).getByRole("button", { name: "All" }).getAttribute("aria-pressed"),
@@ -146,26 +146,24 @@ describe("App progressive disclosure & native settings", () => {
     expect(screen.getByText("4 active · 1 over pace")).toBeTruthy();
 
     // Expanding a provider reveals inline activity trend scrubber + local attribution.
-    fireEvent.click(screen.getByRole("button", { name: "Show Claude Pro trace" }));
+    fireEvent.click(screen.getByRole("button", { name: "Show Claude trace" }));
     await waitFor(() => {
       expect(screen.getByText("Activity trend")).toBeTruthy();
-      expect(
-        screen.getByRole("slider", { name: "Scrub Claude Pro activity history" }),
-      ).toBeTruthy();
+      expect(screen.getByRole("slider", { name: "Scrub Claude activity history" })).toBeTruthy();
       expect(screen.getByText("pace · claude-sonnet-4-6 · 89% cache")).toBeTruthy();
     });
 
     // Scrubbing updates exact peak-relative readout & aria-valuetext; closing and reopening resets to Latest.
-    const slider = screen.getByRole("slider", { name: "Scrub Claude Pro activity history" });
+    const slider = screen.getByRole("slider", { name: "Scrub Claude activity history" });
     expect(slider.getAttribute("aria-valuetext")).toBe("Latest, 72% of peak");
     fireEvent.input(slider, { target: { value: "3" } });
     await waitFor(() => {
       expect(screen.getByText("Bucket 4/12 · 22% of peak")).toBeTruthy();
       expect(slider.getAttribute("aria-valuetext")).toBe("Bucket 4 of 12, 22% of peak");
     });
-    fireEvent.click(screen.getByRole("button", { name: "Hide Claude Pro trace" }));
+    fireEvent.click(screen.getByRole("button", { name: "Hide Claude trace" }));
     flush();
-    fireEvent.click(screen.getByRole("button", { name: "Show Claude Pro trace" }));
+    fireEvent.click(screen.getByRole("button", { name: "Show Claude trace" }));
     await waitFor(() => {
       expect(screen.getByText("Latest · 72% of peak")).toBeTruthy();
     });
@@ -263,16 +261,16 @@ describe("App progressive disclosure & native settings", () => {
     // and clicking Hide trace or the provider name collapses trace in-place without leaving the tab.
     expect(screen.getByText("Claude Pro")).toBeTruthy();
     expect(screen.queryByText("ChatGPT Plus")).toBeNull();
-    expect(screen.getByRole("button", { name: "Hide Claude Pro trace" })).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Hide Claude Pro trace" }));
+    expect(screen.getByRole("button", { name: "Hide Claude trace" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Hide Claude trace" }));
     flush();
     expect(screen.queryByText("ChatGPT Plus")).toBeNull();
-    expect(screen.getByRole("button", { name: "Show Claude Pro trace" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Show Claude trace" })).toBeTruthy();
     // Clicking provider name re-expands trace in-place while staying on Claude's tab.
     fireEvent.click(screen.getByRole("button", { name: "Claude Pro" }));
     flush();
     expect(screen.queryByText("ChatGPT Plus")).toBeNull();
-    expect(screen.getByRole("button", { name: "Hide Claude Pro trace" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Hide Claude trace" })).toBeTruthy();
     // Clicking All restores the continuous list.
     fireEvent.click(screen.getByRole("button", { name: "All" }));
     flush();
@@ -305,7 +303,7 @@ describe("App progressive disclosure & native settings", () => {
         onOpenSettings={onOpenSettings}
       />
     ));
-    expect(screen.getByText("▲ Grok Ultra")).toBeTruthy();
+    expect(screen.getByText("▲ Grok")).toBeTruthy();
     expect(screen.getByText("4 active · 1 over pace · Degraded: Grok")).toBeTruthy();
     expect(screen.queryByText(/Not connected/i)).toBeNull();
 
@@ -681,29 +679,28 @@ describe("App progressive disclosure & native settings", () => {
     window.history.replaceState({}, "", "/?window=settings&tab=providers");
     render(() => <App />);
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: "Focus ChatGPT Plus sign-in" })).toBeTruthy();
-      expect(screen.getByRole("button", { name: "Cancel ChatGPT Plus sign-in" })).toBeTruthy();
-      expect(screen.getByRole("button", { name: "Reconnect Grok Ultra" })).toBeTruthy();
-      expect(screen.getByRole("button", { name: "Sign in to OpenCode Go" })).toBeTruthy();
+      expect(screen.getByRole("button", { name: "Focus ChatGPT sign-in" })).toBeTruthy();
+      expect(screen.getByRole("button", { name: "Cancel ChatGPT sign-in" })).toBeTruthy();
+      expect(screen.getByRole("button", { name: "Reconnect Grok" })).toBeTruthy();
+      expect(screen.getByRole("button", { name: "Sign in to OpenCode" })).toBeTruthy();
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "Sign in to OpenCode Go" }));
+    fireEvent.click(screen.getByRole("button", { name: "Sign in to OpenCode" }));
     await waitFor(() => {
       expect(connectSpy).toHaveBeenCalledWith("open_code_go");
-      expect(screen.getByRole("button", { name: "Sync OpenCode Go" })).toBeTruthy();
+      expect(screen.getByRole("button", { name: "Sync OpenCode" })).toBeTruthy();
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "Sync OpenCode Go" }));
+    fireEvent.click(screen.getByRole("button", { name: "Sync OpenCode" }));
     await waitFor(() => {
       expect(refreshSpy).toHaveBeenCalledWith("open_code_go");
       expect(screen.getByText("Syncing OpenCode Go…")).toBeTruthy();
       expect(
-        (screen.getByRole("button", { name: "Disconnect OpenCode Go" }) as HTMLButtonElement)
-          .disabled,
+        (screen.getByRole("button", { name: "Disconnect OpenCode" }) as HTMLButtonElement).disabled,
       ).toBe(false);
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "Disconnect OpenCode Go" }));
+    fireEvent.click(screen.getByRole("button", { name: "Disconnect OpenCode" }));
     await waitFor(() => {
       expect(disconnectSpy).toHaveBeenCalledWith("open_code_go");
     });
@@ -756,10 +753,10 @@ describe("App progressive disclosure & native settings", () => {
 
     render(() => <App />);
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: "Sign in to OpenCode Go" })).toBeTruthy();
+      expect(screen.getByRole("button", { name: "Sign in to OpenCode" })).toBeTruthy();
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "Sign in to OpenCode Go" }));
+    fireEvent.click(screen.getByRole("button", { name: "Sign in to OpenCode" }));
     expect(fetchSetupSpy).toHaveBeenCalledTimes(1);
     pushSetupUpdated?.();
     expect(fetchSetupSpy).toHaveBeenCalledTimes(1);
@@ -774,7 +771,7 @@ describe("App progressive disclosure & native settings", () => {
       expect(screen.queryByText("Opened OpenCode Go sign-in window…")).toBeNull();
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "Sign in to Grok Ultra" }));
+    fireEvent.click(screen.getByRole("button", { name: "Sign in to Grok" }));
     await waitFor(() => {
       expect(screen.getByText("WebView window failed")).toBeTruthy();
     });
@@ -823,13 +820,13 @@ describe("App progressive disclosure & native settings", () => {
 
     render(() => <App />);
     await waitFor(() => {
-      expect(screen.getByText("Google AI Ultra")).toBeTruthy();
+      expect(screen.getByText("Google AI")).toBeTruthy();
     });
 
     // Flat sparkline uses honest Details/Hide labeling and both controls expose aria-expanded +
     // valid aria-controls pointing at the persistent drawer wrapper even while collapsed.
-    const detailsBtn = screen.getByRole("button", { name: "Show Google Ultra details" });
-    const nameBtn = screen.getByRole("button", { name: "Google AI Ultra" });
+    const detailsBtn = screen.getByRole("button", { name: "Show Google AI details" });
+    const nameBtn = screen.getByRole("button", { name: "Google AI" });
     expect(detailsBtn.textContent).toBe("Details");
     expect(detailsBtn.getAttribute("aria-expanded")).toBe("false");
     expect(nameBtn.getAttribute("aria-expanded")).toBe("false");
@@ -840,16 +837,14 @@ describe("App progressive disclosure & native settings", () => {
     expect(drawerHost?.hidden).toBe(true);
     fireEvent.click(detailsBtn);
     await waitFor(() => {
-      const hideBtn = screen.getByRole("button", { name: "Hide Google Ultra details" });
+      const hideBtn = screen.getByRole("button", { name: "Hide Google AI details" });
       expect(hideBtn.textContent).toBe("Hide");
       expect(hideBtn.getAttribute("aria-expanded")).toBe("true");
       expect(nameBtn.getAttribute("aria-expanded")).toBe("true");
       expect(document.getElementById("provider-drawer-google_ultra")?.hidden).toBe(false);
       expect(screen.getByText("pace · gemini-4-neon")).toBeTruthy();
       expect(screen.getByText("Cached local telemetry")).toBeTruthy();
-      expect(
-        screen.queryByRole("slider", { name: "Scrub Google Ultra activity history" }),
-      ).toBeNull();
+      expect(screen.queryByRole("slider", { name: "Scrub Google AI activity history" })).toBeNull();
     });
     const statusDot = screen.getByTestId("popover-status-dot");
     expect(statusDot.getAttribute("data-status")).toBe("warning");
@@ -861,7 +856,7 @@ describe("App progressive disclosure & native settings", () => {
     fireEvent.click(await screen.findByRole("tab", { name: "Providers" }));
     await waitFor(() => {
       expect(screen.getByText("Cached local telemetry")).toBeTruthy();
-      expect(screen.getByRole("button", { name: "Sign in to Google Ultra" })).toBeTruthy();
+      expect(screen.getByRole("button", { name: "Sign in to Google AI" })).toBeTruthy();
       expect(screen.getByText("CLI paths & diagnostics")).toBeTruthy();
     });
   });
@@ -1859,9 +1854,9 @@ describe("App progressive disclosure & native settings", () => {
     });
 
     // Expand via cue while flat, then transition flat -> usable -> flat live while keeping aria-expanded=true.
-    fireEvent.click(screen.getByRole("button", { name: "Show Google Ultra details" }));
+    fireEvent.click(screen.getByRole("button", { name: "Show Google AI details" }));
     await waitFor(() => {
-      const cue = screen.getByRole("button", { name: "Hide Google Ultra details" });
+      const cue = screen.getByRole("button", { name: "Hide Google AI details" });
       expect(cue.getAttribute("aria-expanded")).toBe("true");
     });
 
@@ -1885,12 +1880,10 @@ describe("App progressive disclosure & native settings", () => {
       const dot = screen.getByTestId("popover-status-dot");
       expect(dot.getAttribute("data-status")).toBe("healthy");
       expect(dot.getAttribute("aria-label")).toBe("All active quotas on pace");
-      const cue = screen.getByRole("button", { name: "Hide Google Ultra trace" });
+      const cue = screen.getByRole("button", { name: "Hide Google AI trace" });
       expect(cue.textContent).toBe("Hide trace");
       expect(cue.getAttribute("aria-expanded")).toBe("true");
-      expect(
-        screen.getByRole("slider", { name: "Scrub Google Ultra activity history" }),
-      ).toBeTruthy();
+      expect(screen.getByRole("slider", { name: "Scrub Google AI activity history" })).toBeTruthy();
     });
 
     // 4. Exhausted + degraded preserves exhausted priority in BOTH header dot AND footer, and flat sparkline downgrades cue back to Hide.
@@ -1902,17 +1895,17 @@ describe("App progressive disclosure & native settings", () => {
       expect(dot.getAttribute("data-status")).toBe("exhausted");
       expect(dot.getAttribute("aria-label")).toBe("Quota exhausted and provider degraded");
       expect(screen.getByText("1 exhausted · Degraded: Claude")).toBeTruthy();
-      const cue = screen.getByRole("button", { name: "Hide Google Ultra details" });
+      const cue = screen.getByRole("button", { name: "Hide Google AI details" });
       expect(cue.textContent).toBe("Hide");
       expect(cue.getAttribute("aria-expanded")).toBe("true");
     });
 
     // Toggle closed from provider-name button syncs cue aria-expanded back to false and hides drawer host.
-    fireEvent.click(screen.getByRole("button", { name: "Google AI Ultra" }));
+    fireEvent.click(screen.getByRole("button", { name: "Google AI" }));
     await waitFor(() => {
       expect(
         screen
-          .getByRole("button", { name: "Show Google Ultra details" })
+          .getByRole("button", { name: "Show Google AI details" })
           .getAttribute("aria-expanded"),
       ).toBe("false");
       expect(document.getElementById("provider-drawer-google_ultra")?.hidden).toBe(true);
@@ -2058,13 +2051,13 @@ describe("App progressive disclosure & native settings", () => {
       expect(footerSpan.style.color).toBe("var(--warn)");
       expect(footerSpan.getAttribute("aria-label")).toBeNull();
       expect(footerSpan.getAttribute("title")).toBe(
-        "1 active · 1 over pace · 4 degraded (Claude Pro, ChatGPT Plus, OpenCode Go, Grok Ultra)",
+        "1 active · 1 over pace · 4 degraded (Claude, ChatGPT, OpenCode, Grok)",
       );
       expect(footerSpan.textContent).toBe(
-        "1 active · 1 over pace · 4 degraded (Claude Pro, ChatGPT Plus, OpenCode Go, Grok Ultra)",
+        "1 active · 1 over pace · 4 degraded (Claude, ChatGPT, OpenCode, Grok)",
       );
       expect(footerSpan.querySelector(".sr-only")?.textContent).toBe(
-        " (Claude Pro, ChatGPT Plus, OpenCode Go, Grok Ultra)",
+        " (Claude, ChatGPT, OpenCode, Grok)",
       );
     });
   });
@@ -2143,12 +2136,12 @@ describe("App progressive disclosure & native settings", () => {
       expect(screen.getByText("Personal")).toBeTruthy();
       expect(screen.getByText(/72% · observed/)).toBeTruthy();
       expect(
-        screen.getByRole("button", { name: "Copy Claude Pro observation reference" }),
+        screen.getByRole("button", { name: "Copy Claude observation reference" }),
       ).toBeTruthy();
     });
 
     // Scrub earlier bucket in Claude's activity trend.
-    const slider = screen.getByRole("slider", { name: "Scrub Claude Pro activity history" });
+    const slider = screen.getByRole("slider", { name: "Scrub Claude activity history" });
     fireEvent.input(slider, { target: { value: "3" } });
     await waitFor(() => {
       expect(screen.getByText("Bucket 4/12 · 22% of peak")).toBeTruthy();
@@ -2224,10 +2217,10 @@ describe("App progressive disclosure & native settings", () => {
         "5h",
       );
       expect(
-        screen.getByRole("button", { name: "Copy Claude Pro observation reference" }),
+        screen.getByRole("button", { name: "Copy Claude observation reference" }),
       ).toBeTruthy();
     });
-    fireEvent.click(screen.getByRole("button", { name: "Copy Claude Pro observation reference" }));
+    fireEvent.click(screen.getByRole("button", { name: "Copy Claude observation reference" }));
     await waitFor(() => {
       expect(writeText).toHaveBeenCalledWith("obs-claude5h0001");
     });
@@ -3136,9 +3129,9 @@ describe("App progressive disclosure & native settings", () => {
 
     resolveInitialSnapshot(bridge.PREVIEW_SNAPSHOT);
     await waitFor(() => {
-      expect(screen.getByText("Google AI Ultra")).toBeTruthy();
+      expect(screen.getByText("Google AI")).toBeTruthy();
       expect(screen.queryByText("Claude Pro")).toBeNull();
-      expect(screen.getByRole("button", { name: "Hide Google Ultra trace" })).toBeTruthy();
+      expect(screen.getByRole("button", { name: "Hide Google AI trace" })).toBeTruthy();
     });
     const disclosure = document.querySelector<HTMLButtonElement>(
       '[data-provider-disclosure="google_ultra"]',
@@ -3162,7 +3155,7 @@ describe("App progressive disclosure & native settings", () => {
 
     render(() => <App />);
     await waitFor(() => {
-      expect(screen.getByText("Google AI Ultra")).toBeTruthy();
+      expect(screen.getByText("Google AI")).toBeTruthy();
       expect(pushFocusWarning).toBeDefined();
     });
 
@@ -3182,7 +3175,7 @@ describe("App progressive disclosure & native settings", () => {
     });
 
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: "Hide Google Ultra trace" })).toBeTruthy();
+      expect(screen.getByRole("button", { name: "Hide Google AI trace" })).toBeTruthy();
     });
     const disclosureBefore = document.querySelector<HTMLButtonElement>(
       '[data-provider-disclosure="google_ultra"]',
@@ -3193,8 +3186,8 @@ describe("App progressive disclosure & native settings", () => {
     await waitFor(() => {
       expect(screen.queryByText("Claude Pro")).toBeNull();
     });
-    expect(screen.getByText("Google AI Ultra")).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Hide Google Ultra trace" })).toBeTruthy();
+    expect(screen.getByText("Google AI")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Hide Google AI trace" })).toBeTruthy();
     expect(document.activeElement).toBe(disclosureBefore);
   });
 
@@ -3250,10 +3243,10 @@ describe("App progressive disclosure & native settings", () => {
 
     render(() => <App />);
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: "Sign in to OpenCode Go" })).toBeTruthy();
+      expect(screen.getByRole("button", { name: "Sign in to OpenCode" })).toBeTruthy();
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "Sign in to OpenCode Go" }));
+    fireEvent.click(screen.getByRole("button", { name: "Sign in to OpenCode" }));
     pushSetupUpdated?.();
     resolveConnect({
       ok: true,
@@ -3423,7 +3416,7 @@ describe("App progressive disclosure & native settings", () => {
 
     const { unmount } = render(() => <App />);
     await waitFor(() => {
-      expect(screen.getByText("Google AI Ultra")).toBeTruthy();
+      expect(screen.getByText("Google AI")).toBeTruthy();
     });
     expect(screen.getByTestId("popover-status-dot").getAttribute("data-status")).toBe("healthy");
     expect(document.querySelector('[data-provider-freshness-warn="google_ultra"]')).toBeNull();
@@ -3507,14 +3500,14 @@ describe("App progressive disclosure & native settings", () => {
     expect(screen.getByTestId("popover-status-dot").getAttribute("data-status")).toBe("warning");
     expect(screen.getByText(/Observed 2h 00m ago · Session expired/)).toBeTruthy();
     expect(screen.getByText(/Observed 10m ago · Auth expired/)).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Sign in to Google Ultra" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Sign in to Google AI" })).toBeTruthy();
 
-    fireEvent.click(screen.getByRole("button", { name: "Show Claude Pro trace" }));
+    fireEvent.click(screen.getByRole("button", { name: "Show Claude trace" }));
     await waitFor(() => {
       expect(screen.getByText("Session expired — sign in again")).toBeTruthy();
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "Reconnect Claude Pro" }));
+    fireEvent.click(screen.getByRole("button", { name: "Reconnect Claude" }));
     await waitFor(() => {
       expect(connectSpy).toHaveBeenCalledWith("claude_pro");
     });
@@ -3644,7 +3637,7 @@ describe("App progressive disclosure & native settings", () => {
       expect(screen.getByText(/1 active · 1 needs attention/)).toBeTruthy();
     });
     expect(screen.getByTestId("popover-status-dot").getAttribute("data-status")).toBe("warning");
-    expect(screen.getByRole("button", { name: "Sign in to Claude Pro" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Sign in to Claude" })).toBeTruthy();
   });
 
   test("disconnect_incomplete routes to Settings without Reconnect and recovery failures show in shared status strip", async () => {
@@ -3726,8 +3719,8 @@ describe("App progressive disclosure & native settings", () => {
     await waitFor(() => {
       expect(screen.getByText(/Disconnect incomplete/)).toBeTruthy();
     });
-    expect(screen.queryByRole("button", { name: "Reconnect Claude Pro" })).toBeNull();
-    expect(screen.getByRole("button", { name: "Manage Claude Pro" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Reconnect Claude" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Manage Claude" })).toBeTruthy();
     unmount();
 
     const authExpiredSnapshot: DashboardSnapshot = {
@@ -3768,9 +3761,9 @@ describe("App progressive disclosure & native settings", () => {
 
     render(() => <App />);
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: "Sign in to Claude Pro" })).toBeTruthy();
+      expect(screen.getByRole("button", { name: "Sign in to Claude" })).toBeTruthy();
     });
-    fireEvent.click(screen.getByRole("button", { name: "Sign in to Claude Pro" }));
+    fireEvent.click(screen.getByRole("button", { name: "Sign in to Claude" }));
     await waitFor(() => {
       expect(connectSpy).toHaveBeenCalledWith("claude_pro");
       expect(
@@ -4142,9 +4135,9 @@ describe("App progressive disclosure & native settings", () => {
         onOpenSettings={onOpenSettings}
       />
     ));
-    expect(screen.queryByRole("button", { name: "Reconnect Claude Pro" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Reconnect Claude" })).toBeNull();
     expect(screen.getByText(/Disconnect incomplete/)).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Manage Claude Pro" }));
+    fireEvent.click(screen.getByRole("button", { name: "Manage Claude" }));
     expect(onOpenSettings).toHaveBeenCalledWith("providers");
     unmount();
 
@@ -4178,9 +4171,9 @@ describe("App progressive disclosure & native settings", () => {
         onOpenSettings={onOpenSettings}
       />
     ));
-    expect(screen.queryByRole("button", { name: "Reconnect Claude Pro" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Reconnect Claude" })).toBeNull();
     expect(screen.getByText("Session cleanup incomplete — click Disconnect to retry")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Manage Claude Pro" }));
+    fireEvent.click(screen.getByRole("button", { name: "Manage Claude" }));
     expect(onOpenSettings).toHaveBeenCalledWith("providers");
   });
 
@@ -4201,8 +4194,8 @@ describe("App progressive disclosure & native settings", () => {
     });
     expect(screen.queryByTestId("popover-spend-strip")).toBeNull();
 
-    // Expanding Claude Pro drawer surfaces local all-account usage clearly separate from account evidence.
-    fireEvent.click(screen.getByRole("button", { name: "Show Claude Pro trace" }));
+    // Expanding Claude drawer surfaces local all-account usage clearly separate from account evidence.
+    fireEvent.click(screen.getByRole("button", { name: "Show Claude trace" }));
     flush();
     await waitFor(() => {
       const drawer = document.getElementById("provider-drawer-claude_pro");
@@ -4902,8 +4895,8 @@ describe("App progressive disclosure & native settings", () => {
     });
 
     // Global OpenCode partial coverage must NOT leak `(partial)` into unrelated Claude drawer.
-    fireEvent.click(screen.getByRole("button", { name: "Show Claude Pro trace" }));
-    fireEvent.click(screen.getByRole("button", { name: "Show OpenCode Go trace" }));
+    fireEvent.click(screen.getByRole("button", { name: "Show Claude trace" }));
+    fireEvent.click(screen.getByRole("button", { name: "Show OpenCode trace" }));
     flush();
     await waitFor(() => {
       const claudeDrawer = document.getElementById("provider-drawer-claude_pro");

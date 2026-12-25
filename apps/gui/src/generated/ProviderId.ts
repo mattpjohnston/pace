@@ -2,5 +2,8 @@
 
 /**
  * Closed set of Tier-1 AI providers tracked by `pace`.
+ *
+ * Variant names and serde `snake_case` values are stable `schema_version: 2` wire identifiers
+ * covering all subscription tiers for each provider.
  */
 export type ProviderId = "google_ultra" | "chat_gpt_plus" | "claude_pro" | "open_code_go" | "grok_ultra" | "git_hub_copilot";

@@ -71,7 +71,7 @@ export const PREVIEW_SNAPSHOT: DashboardSnapshot = {
   providers: [
     {
       id: "claude_pro",
-      display_name: "Claude Pro",
+      display_name: "Claude",
       short_code: "Claude",
       account_label: "Personal",
       source_health: "live_local",
@@ -122,14 +122,14 @@ export const PREVIEW_SNAPSHOT: DashboardSnapshot = {
     },
     {
       id: "google_ultra",
-      display_name: "Google Ultra",
+      display_name: "Google AI",
       short_code: "Gemini",
       account_label: null,
       source_health: "live_local",
       detected_path: "~/.gemini",
       state: {
         status: "active",
-        plan_label: "Google AI Ultra",
+        plan_label: "Google AI",
         windows: [
           {
             kind: "rolling_5h",
@@ -157,7 +157,7 @@ export const PREVIEW_SNAPSHOT: DashboardSnapshot = {
     },
     {
       id: "chat_gpt_plus",
-      display_name: "ChatGPT Plus",
+      display_name: "ChatGPT",
       short_code: "Codex",
       account_label: null,
       source_health: "live_local",
@@ -192,7 +192,7 @@ export const PREVIEW_SNAPSHOT: DashboardSnapshot = {
     },
     {
       id: "open_code_go",
-      display_name: "OpenCode Go",
+      display_name: "OpenCode",
       short_code: "OpenCode",
       account_label: null,
       source_health: "live_local",
@@ -223,7 +223,7 @@ export const PREVIEW_SNAPSHOT: DashboardSnapshot = {
     },
     {
       id: "grok_ultra",
-      display_name: "Grok Ultra",
+      display_name: "Grok",
       short_code: "Grok",
       account_label: null,
       source_health: "detected_no_api",
@@ -245,35 +245,35 @@ export const PREVIEW_SETUP_STATUS: SetupStatus = {
   web_connectors: [
     {
       provider: "claude_pro",
-      display_name: "Claude Pro",
+      display_name: "Claude",
       site_label: "claude.ai",
       syncing: false,
       state: { kind: "disconnected" },
     },
     {
       provider: "chat_gpt_plus",
-      display_name: "ChatGPT Plus",
+      display_name: "ChatGPT",
       site_label: "chatgpt.com",
       syncing: false,
       state: { kind: "disconnected" },
     },
     {
       provider: "open_code_go",
-      display_name: "OpenCode Go",
+      display_name: "OpenCode",
       site_label: "opencode.ai",
       syncing: false,
       state: { kind: "disconnected" },
     },
     {
       provider: "grok_ultra",
-      display_name: "Grok Ultra",
+      display_name: "Grok",
       site_label: "grok.com",
       syncing: false,
       state: { kind: "disconnected" },
     },
     {
       provider: "google_ultra",
-      display_name: "Google Ultra",
+      display_name: "Google AI",
       site_label: "gemini.google.com",
       syncing: false,
       state: { kind: "disconnected" },
@@ -957,7 +957,7 @@ export const PREVIEW_SPEND_SNAPSHOT: SpendSnapshot = {
   by_provider: [
     {
       provider_id: "claude_pro",
-      display_name: "Claude Pro",
+      display_name: "Claude",
       short_code: "Claude",
       today_cost_usd: 8.4,
       today_tokens: 10_600_000,
@@ -980,7 +980,7 @@ export const PREVIEW_SPEND_SNAPSHOT: SpendSnapshot = {
     },
     {
       provider_id: "google_ultra",
-      display_name: "Google Ultra",
+      display_name: "Google AI",
       short_code: "Gemini",
       today_cost_usd: 4.2,
       today_tokens: 5_630_000,
@@ -1003,7 +1003,7 @@ export const PREVIEW_SPEND_SNAPSHOT: SpendSnapshot = {
     },
     {
       provider_id: "chat_gpt_plus",
-      display_name: "ChatGPT Plus",
+      display_name: "ChatGPT",
       short_code: "Codex",
       today_cost_usd: 1.6,
       today_tokens: 2_200_000,
@@ -1026,7 +1026,7 @@ export const PREVIEW_SPEND_SNAPSHOT: SpendSnapshot = {
     },
     {
       provider_id: "open_code_go",
-      display_name: "OpenCode Go",
+      display_name: "OpenCode",
       short_code: "OpenCode",
       today_cost_usd: 0,
       today_tokens: 0,

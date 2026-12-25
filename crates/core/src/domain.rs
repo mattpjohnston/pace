@@ -284,18 +284,21 @@ impl fmt::Display for NonEmptyLabel {
 }
 
 /// Closed set of Tier-1 AI providers tracked by `pace`.
+///
+/// Variant names and serde `snake_case` values are stable `schema_version: 2` wire identifiers
+/// covering all subscription tiers for each provider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderId {
-    /// Google AI Ultra / Antigravity / Gemini CLI.
+    /// Google AI (Antigravity / Gemini CLI); wire ID covers all Google AI tiers.
     GoogleUltra,
-    /// `OpenAI` `ChatGPT` Plus / Codex CLI.
+    /// `OpenAI` `ChatGPT` / Codex CLI; wire ID covers all `ChatGPT` tiers.
     ChatGptPlus,
-    /// Anthropic Claude Pro / Claude Code.
+    /// Anthropic Claude / Claude Code; wire ID covers all Claude tiers.
     ClaudePro,
-    /// `OpenCode` Go subscription pool.
+    /// `OpenCode` CLI and subscription pools; wire ID covers all `OpenCode` tiers.
     OpenCodeGo,
-    /// xAI Grok Ultra / Grok Build weekly pool.
+    /// xAI Grok / Grok Build; wire ID covers all Grok tiers.
     GrokUltra,
     /// GitHub Copilot monthly premium requests and local CLI/app telemetry.
     GitHubCopilot,
@@ -312,15 +315,15 @@ impl ProviderId {
         Self::GitHubCopilot,
     ];
 
-    /// Human-readable provider name.
+    /// Human-readable tier-neutral provider name.
     #[must_use]
     pub const fn display_name(self) -> &'static str {
         match self {
-            Self::GoogleUltra => "Google Ultra",
-            Self::ChatGptPlus => "ChatGPT Plus",
-            Self::ClaudePro => "Claude Pro",
-            Self::OpenCodeGo => "OpenCode Go",
-            Self::GrokUltra => "Grok Ultra",
+            Self::GoogleUltra => "Google AI",
+            Self::ChatGptPlus => "ChatGPT",
+            Self::ClaudePro => "Claude",
+            Self::OpenCodeGo => "OpenCode",
+            Self::GrokUltra => "Grok",
             Self::GitHubCopilot => "GitHub Copilot",
         }
     }
@@ -555,7 +558,7 @@ pub enum SourceHealth {
 pub enum ProviderState {
     /// Provider is active and reporting one or more quota windows.
     Active {
-        /// Subscription tier or runtime label (e.g. `Claude Pro`, `Google AI Ultra`).
+        /// Detected subscription tier label, or neutral provider name when tier is unavailable (e.g. `Claude Max`, `Google AI`).
         plan_label: NonEmptyLabel,
         /// Ordered quota windows.
         windows: Vec<QuotaWindow>,
@@ -754,7 +757,7 @@ pub struct BottleneckSummary {
     pub resets_in_secs: Option<u64>,
     /// Pacing verdict for exception-only color encoding.
     pub pace: PaceStatus,
-    /// Plan label of the limiting provider when active (e.g. `Claude Pro`).
+    /// Detected plan label of the limiting provider when active (e.g. `Claude Max`, `ChatGPT`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_label: Option<NonEmptyLabel>,
     /// Optional non-secret account scope label when known.

@@ -920,8 +920,8 @@ fn cli_spend_renders_text_groupings_and_json_deterministically() -> Result<(), B
         "1765026000",
     ])?;
     assert!(by_provider.contains("pace spend — last 14d"));
-    assert!(by_provider.contains("Claude Pro"));
-    assert!(by_provider.contains("Grok Ultra"));
+    assert!(by_provider.contains("Claude"));
+    assert!(by_provider.contains("Grok"));
 
     let by_model = run_pace(&[
         "spend",

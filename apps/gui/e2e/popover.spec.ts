@@ -24,7 +24,7 @@ test("popover renders connected-only continuous sheet, inline scrubber, and open
   await page.goto("/");
 
   await expect(page.getByRole("heading", { name: "pace", level: 1 })).toBeVisible();
-  await expect(page.getByRole("meter", { name: "Claude Pro 5h quota" })).toHaveAttribute(
+  await expect(page.getByRole("meter", { name: "Claude 5h quota" })).toHaveAttribute(
     "aria-valuenow",
     "72",
   );
@@ -50,18 +50,18 @@ test("popover renders connected-only continuous sheet, inline scrubber, and open
   }
 
   // Expand inline activity trend scrubber and verify scrubbing updates readout + resets on reopen.
-  await page.getByRole("button", { name: "Show Claude Pro trace" }).click();
+  await page.getByRole("button", { name: "Show Claude trace" }).click();
   await expect(page.getByText("Activity trend")).toBeVisible();
   await expect(page.getByText("pace · claude-sonnet-4-6 · 89% cache")).toBeVisible();
-  const slider = page.getByRole("slider", { name: "Scrub Claude Pro activity history" });
+  const slider = page.getByRole("slider", { name: "Scrub Claude activity history" });
   await expect(slider).toBeVisible();
   await slider.fill("3");
   await expect(page.getByText("Bucket 4/12 · 22% of peak")).toBeVisible();
-  await page.getByRole("button", { name: "Hide Claude Pro trace" }).click();
+  await page.getByRole("button", { name: "Hide Claude trace" }).click();
   await expect(page.getByText("Activity trend")).toHaveCount(0);
-  await page.getByRole("button", { name: "Show Claude Pro trace" }).click();
+  await page.getByRole("button", { name: "Show Claude trace" }).click();
   await expect(page.getByText("Latest · 72% of peak")).toBeVisible();
-  await page.getByRole("button", { name: "Hide Claude Pro trace" }).click();
+  await page.getByRole("button", { name: "Hide Claude trace" }).click();
 
   // Zero horizontal overflow inside 376px sheet.
   const popoverOverflow = await page.evaluate(() => {
@@ -171,7 +171,7 @@ test("dedicated native Settings window renders all 5 tabs, live previews, search
 
   // Providers shows connected status, sign-in for Grok, diagnostics, and zero Claude hook UI.
   await page.getByRole("tab", { name: "Providers" }).click();
-  await expect(page.getByRole("button", { name: "Sign in to Grok Ultra" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Sign in to Grok" })).toBeVisible();
   await expect(page.getByText(/Claude Code hook/i)).toHaveCount(0);
   const diagnostics = page.locator("details", { hasText: "CLI paths & diagnostics" });
   await expect(diagnostics).toBeVisible();
@@ -2134,8 +2134,8 @@ test("Usage & Spend tab, popover Today spend strip, chart scrubbing, Paper Mono 
     await expect(page.getByText("Claude Pro")).toBeVisible();
     await expect(page.getByTestId("popover-spend-strip")).toHaveCount(0);
 
-    // Expanding Claude Pro drawer clearly labels local all-account usage separately from account evidence.
-    await page.getByRole("button", { name: "Show Claude Pro trace" }).click();
+    // Expanding Claude drawer clearly labels local all-account usage separately from account evidence.
+    await page.getByRole("button", { name: "Show Claude trace" }).click();
     await expect(page.getByText("Local usage (all accounts)")).toBeVisible();
     await expect(page.getByText("Today 10.6M tok")).toBeVisible();
 

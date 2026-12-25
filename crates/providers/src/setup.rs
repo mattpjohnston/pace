@@ -82,7 +82,7 @@ pub enum WebConnectorState {
 pub struct WebConnectorStatus {
     /// Target Tier-1 provider identifier.
     pub provider: ProviderId,
-    /// Human-readable provider label (e.g. `"Claude Pro"`).
+    /// Human-readable provider label (e.g. `"Claude"`).
     pub display_name: String,
     /// Target site origin shown in settings (e.g. `"claude.ai"`).
     pub site_label: String,

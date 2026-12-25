@@ -38,7 +38,7 @@ resets_in_secs: number | null,
  */
 pace: PaceStatus,
 /**
- * Plan label of the limiting provider when active (e.g. `Claude Pro`).
+ * Detected plan label of the limiting provider when active (e.g. `Claude Max`, `ChatGPT`).
  */
 plan_label?: NonEmptyLabel | null,
 /**

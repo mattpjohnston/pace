@@ -71,15 +71,15 @@ Each element of `providers` describes one provider account entry, keyed uniquely
 
 ### `ProviderId` values
 
-`ProviderId` uses serde `snake_case` serialization. Three identifiers contain extra underscores compared with CLI slugs.
+`ProviderId` uses serde `snake_case` serialization. Three identifiers contain extra underscores compared with CLI slugs. Display names are tier-neutral across all plans. JSON `id` values and CLI slugs remain unchanged for `schema_version: 2` compatibility.
 
 | JSON `id` | CLI slug | `display_name` | `short_code` |
 | --- | --- | --- | --- |
-| `"claude_pro"` | `claude-pro` | `"Claude Pro"` | `"Claude"` |
-| `"google_ultra"` | `google-ultra` | `"Google Ultra"` | `"Gemini"` |
-| `"chat_gpt_plus"` | `chatgpt-plus` | `"ChatGPT Plus"` | `"Codex"` |
-| `"open_code_go"` | `opencode-go` | `"OpenCode Go"` | `"OpenCode"` |
-| `"grok_ultra"` | `grok-ultra` | `"Grok Ultra"` | `"Grok"` |
+| `"claude_pro"` | `claude-pro` | `"Claude"` | `"Claude"` |
+| `"google_ultra"` | `google-ultra` | `"Google AI"` | `"Gemini"` |
+| `"chat_gpt_plus"` | `chatgpt-plus` | `"ChatGPT"` | `"Codex"` |
+| `"open_code_go"` | `opencode-go` | `"OpenCode"` | `"OpenCode"` |
+| `"grok_ultra"` | `grok-ultra` | `"Grok"` | `"Grok"` |
 | `"git_hub_copilot"` | `github-copilot` | `"GitHub Copilot"` | `"Copilot"` |
 
 ### `SourceHealth` values
@@ -211,7 +211,7 @@ This truncated `DashboardSnapshot` shows all three states side by side.
 	"providers": [
 		{
 			"id": "claude_pro",
-			"display_name": "Claude Pro",
+			"display_name": "Claude",
 			"short_code": "Claude",
 			"source_health": "live_local",
 			"detected_path": "/home/user/.claude",
@@ -243,7 +243,7 @@ This truncated `DashboardSnapshot` shows all three states side by side.
 		},
 		{
 			"id": "google_ultra",
-			"display_name": "Google Ultra",
+			"display_name": "Google AI",
 			"short_code": "Gemini",
 			"source_health": "snapshot_cache",
 			"detected_path": "/home/user/.gemini",
@@ -279,7 +279,7 @@ This truncated `DashboardSnapshot` shows all three states side by side.
 		},
 		{
 			"id": "grok_ultra",
-			"display_name": "Grok Ultra",
+			"display_name": "Grok",
 			"short_code": "Grok",
 			"source_health": "parse_error",
 			"detected_path": "/home/user/.grok",
