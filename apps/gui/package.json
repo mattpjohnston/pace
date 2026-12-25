@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite --port 1420 --strictPort",
     "build": "vite build",
+    "knip": "knip --exclude types",
     "lint": "oxlint .",
     "fmt": "oxfmt .",
     "fmt:check": "oxfmt --check .",
@@ -25,6 +26,7 @@
     "@solidjs/vite-plugin": "^3.0.1",
     "@tailwindcss/vite": "^4.3.5",
     "jsdom": "^31.3.0",
+    "knip": "^6.58.0",
     "oxfmt": "^0.84.0",
     "oxlint": "^1.99.0",
     "tailwindcss": "^4.3.5",

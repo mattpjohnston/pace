@@ -1,0 +1,19 @@
+title = "Pace gitleaks config"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Synthetic test minisign public keys and mock provider redaction test fixtures (not real credentials)"
+regexes = [
+  '''dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDAxMjM0NTY3ODlBQkNERUY[A-Za-z0-9+/=]+''',
+  '''dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEZFREMwOTg3NjU0MzIxMA[A-Za-z0-9+/=]+''',
+  '''0123456789ABCDEF''',
+  '''FEDC09876543210''',
+  '''AIzaSyTestKey1234567890abcdef''',
+  '''AIzaSyQueryKey1234567890''',
+  '''xai-TestHeaderKey1234567890''',
+  '''xai-TestSecretKey1234567890''',
+  '''xai-HeaderSecret1234567890''',
+  '''ya29\.a0AfB_test_oauth_token_1234''',
+]

@@ -198,13 +198,6 @@ export function buildTokenSplitSegments(tokens: TokenCounts): ReadonlyArray<Toke
   return segments;
 }
 
-/** Mirrors `pace_core::format_token_split`. */
-export function formatTokenSplit(tokens: TokenCounts): string {
-  return buildTokenSplitSegments(tokens)
-    .map((seg) => `${seg.label} ${seg.value}`)
-    .join(" · ");
-}
-
 /** Mirrors `pace_tui::format_usd_compact` (`$0.00`, `<$0.01`, `$14.20`, `$1,240`). */
 export function formatUsdCompact(usd: number): string {
   if (!Number.isFinite(usd) || usd <= 0) {
@@ -295,7 +288,7 @@ export function formatSpendDateShort(ymd: string): string {
   return `${month} ${day}`;
 }
 
-export const STALE_OBSERVATION_SECS = 600;
+const STALE_OBSERVATION_SECS = 600;
 
 export function formatObservedAge(
   observedAtUnix: number | null,

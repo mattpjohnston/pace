@@ -1160,7 +1160,6 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "tempfile",
- "thiserror 2.0.21",
  "tracing",
  "ts-rs",
 ]
@@ -2635,7 +2634,6 @@ dependencies = [
  "cargo_metadata",
  "pace-core",
  "pace-providers",
- "serde_json",
  "tempfile",
  "ts-rs",
 ]
