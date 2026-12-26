@@ -745,3 +745,425 @@ fn cli_status_json_multi_account_contract_and_timeout_retention() -> Result<(), 
     assert!(retained_claudes[1].last_attempt.is_none());
     Ok(())
 }
+
+#[cfg(unix)]
+fn write_executable_script(path: &Path, contents: &str) -> Result<(), Box<dyn Error>> {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    let mut child = Command::new("sh")
+        .arg("-c")
+        .arg("cat > \"$1\" && chmod 0755 \"$1\"")
+        .arg("pace-test-write-exec")
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(contents.as_bytes())?;
+    }
+    let status = child.wait()?;
+    assert!(status.success());
+    Ok(())
+}
+
+#[cfg(unix)]
+fn backdate_all_providers_in_snapshot(
+    snapshot_path: &Path,
+    shift_secs: u64,
+) -> Result<u64, Box<dyn Error>> {
+    let mut cached_file: Value = serde_json::from_str(&fs::read_to_string(snapshot_path)?)?;
+    let orig_captured = cached_file["captured_at_unix_secs"]
+        .as_u64()
+        .ok_or("missing captured_at_unix_secs")?;
+    let shifted = orig_captured.saturating_sub(shift_secs);
+    cached_file["captured_at_unix_secs"] = json!(shifted);
+    if let Some(obj) = cached_file.as_object_mut() {
+        obj.remove("evaluated_at_unix_secs");
+    }
+    if let Some(obs) = cached_file["bottleneck"]["observed_at_unix_secs"].as_u64() {
+        cached_file["bottleneck"]["observed_at_unix_secs"] = json!(obs.saturating_sub(shift_secs));
+    }
+    if let Some(providers) = cached_file["providers"].as_array_mut() {
+        for p in providers {
+            if let Some(att) = p["last_attempt"]["attempted_at_unix_secs"].as_u64() {
+                p["last_attempt"]["attempted_at_unix_secs"] = json!(att.saturating_sub(shift_secs));
+            }
+            if let Some(windows) = p["state"]["windows"].as_array_mut() {
+                for w in windows {
+                    if let Some(obs) = w["observed_at_unix_secs"].as_u64() {
+                        w["observed_at_unix_secs"] = json!(obs.saturating_sub(shift_secs));
+                    }
+                }
+            }
+        }
+    }
+    fs::write(snapshot_path, serde_json::to_string(&cached_file)?)?;
+    Ok(shifted)
+}
+
+#[cfg(unix)]
+struct RemoveFileOnDrop(std::path::PathBuf);
+
+#[cfg(unix)]
+impl Drop for RemoveFileOnDrop {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+#[cfg(unix)]
+struct AmbientGrokFixture {
+    _tmp: TempDir,
+    home: std::path::PathBuf,
+    cache_dir: std::path::PathBuf,
+    fake_bin: std::path::PathBuf,
+    probe_log: std::path::PathBuf,
+    pct_file: std::path::PathBuf,
+    hold_file: std::path::PathBuf,
+    snapshot_path: std::path::PathBuf,
+}
+
+#[cfg(unix)]
+impl AmbientGrokFixture {
+    fn new(initial_pct: &str) -> Result<Self, Box<dyn Error>> {
+        let tmp = TempDir::new()?;
+        let home = tmp.path().to_path_buf();
+        let cache_dir = home.join(".cache");
+        let fake_bin = home.join("fake-bin");
+        fs::create_dir_all(home.join(".grok"))?;
+        fs::create_dir_all(cache_dir.join("pace"))?;
+        fs::create_dir_all(&fake_bin)?;
+
+        let probe_log = home.join("grok-calls.log");
+        let pct_file = home.join("grok-pct.txt");
+        let hold_file = home.join("grok-hold.flag");
+        let snapshot_path = cache_dir.join("pace/last-snapshot.json");
+        let reset_ts = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() + 86_400;
+        fs::write(&pct_file, format!("{initial_pct}\n"))?;
+
+        // Shadow any host CLIs in /usr/local/bin or Homebrew so tests stay fast and hermetic.
+        for other in ["agy", "codex", "opencode", "gh", "curl"] {
+            write_executable_script(&fake_bin.join(other), "#!/bin/sh\nexit 127\n")?;
+        }
+
+        let grok_script = format!(
+            "#!/bin/sh\nprintf 'hit\\n' >> \"{}\"\nif [ -x /bin/sleep ]; then SLEEP=/bin/sleep; else SLEEP=/usr/bin/sleep; fi\nif [ -f \"{}\" ]; then\n  i=0\n  while [ -f \"{}\" ] && [ \"$i\" -lt 200 ]; do\n    \"$SLEEP\" 0.05\n    i=$((i + 1))\n  done\nfi\nIFS= read -r pct < \"{}\"\nprintf '{{\"plan\":\"Grok Ultra\",\"used_percent\":%s,\"resets_at_unix\":{reset_ts}}}\\n' \"$pct\"\n",
+            probe_log.display(),
+            hold_file.display(),
+            hold_file.display(),
+            pct_file.display()
+        );
+        write_executable_script(&fake_bin.join("grok"), &grok_script)?;
+
+        Ok(Self {
+            _tmp: tmp,
+            home,
+            cache_dir,
+            fake_bin,
+            probe_log,
+            pct_file,
+            hold_file,
+            snapshot_path,
+        })
+    }
+
+    fn run_pace(&self, args: &[&str], no_bg: bool) -> Result<std::process::Output, Box<dyn Error>> {
+        let bin = env!("CARGO_BIN_EXE_pace");
+        let mut cmd = Command::new(bin);
+        cmd.args(args)
+            .env("HOME", &self.home)
+            .env("XDG_CACHE_HOME", &self.cache_dir)
+            .env("XDG_CONFIG_HOME", self.home.join(".config"))
+            .env("XDG_DATA_HOME", self.home.join(".local/share"))
+            .env("PATH", &self.fake_bin);
+        if no_bg {
+            cmd.env("PACE_NO_BACKGROUND_REFRESH", "1");
+        } else {
+            cmd.env_remove("PACE_NO_BACKGROUND_REFRESH");
+        }
+        Ok(cmd.output()?)
+    }
+
+    fn probe_call_count(&self) -> Result<usize, Box<dyn Error>> {
+        Ok(fs::read_to_string(&self.probe_log)?.lines().count())
+    }
+
+    fn clear_degraded_providers_in_snapshot(&self) -> Result<(), Box<dyn Error>> {
+        let mut cached_file: Value =
+            serde_json::from_str(&fs::read_to_string(&self.snapshot_path)?)?;
+        if let Some(providers) = cached_file["providers"].as_array_mut() {
+            for p in providers {
+                if p["state"]["status"].as_str() == Some("degraded") {
+                    p["source_health"] = json!("missing");
+                    p["state"] = json!({"status": "unconfigured", "hint": "Not configured"});
+                    if let Some(obj) = p.as_object_mut() {
+                        obj.remove("last_attempt");
+                    }
+                }
+            }
+        }
+        cached_file["degraded_count"] = json!(0);
+        fs::write(&self.snapshot_path, serde_json::to_string(&cached_file)?)?;
+        Ok(())
+    }
+
+    fn assert_layer0_freshness(&self, expect_stale: bool) -> Result<(), Box<dyn Error>> {
+        let tmux = self.run_pace(&["status", "--format", "tmux"], true)?;
+        assert!(tmux.status.success());
+        let tmux_text = String::from_utf8(tmux.stdout)?;
+        let waybar = self.run_pace(&["status", "--format", "waybar"], true)?;
+        assert!(waybar.status.success());
+        let waybar_json: Value = serde_json::from_slice(&waybar.stdout)?;
+        if expect_stale {
+            assert!(
+                tmux_text.contains("#[fg=colour214,bold]") && tmux_text.contains('~'),
+                "expected stale amber marker in tmux output, got: {tmux_text}"
+            );
+            assert_eq!(waybar_json["class"].as_str(), Some("stale"));
+        } else {
+            assert!(
+                tmux_text.contains("#[fg=colour249]Grok 24%") && !tmux_text.contains('~'),
+                "expected monochrome non-stale tmux output, got: {tmux_text}"
+            );
+            assert_eq!(waybar_json["class"].as_str(), Some("on-pace"));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_ambient_warm_and_stale_cache_return_immediately_and_honor_fresh()
+-> Result<(), Box<dyn Error>> {
+    use std::time::{Duration, Instant};
+
+    let fx = AmbientGrokFixture::new("24.0")?;
+
+    // 1. Seed cache via --fresh (1 live grok call).
+    let seed = fx.run_pace(&["status", "--format", "json", "--fresh"], true)?;
+    assert!(
+        seed.status.success(),
+        "seed failed: {}",
+        String::from_utf8_lossy(&seed.stderr)
+    );
+    assert_eq!(fx.probe_call_count()?, 1);
+
+    // 2. Warm hit (<= 30s) invokes zero probes even after fake grok value changes.
+    fs::write(&fx.pct_file, "61.0\n")?;
+    let warm = fx.run_pace(&["status", "--format", "json"], true)?;
+    assert!(warm.status.success());
+    let warm_json: Value = serde_json::from_slice(&warm.stdout)?;
+    assert_eq!(
+        provider_json(&warm_json, "grok_ultra")?["source_health"].as_str(),
+        Some("live_local")
+    );
+    assert_eq!(fx.probe_call_count()?, 1);
+
+    // 3. Routine 45s cache hit (> 30s, < 600s) with PACE_NO_BACKGROUND_REFRESH=1 stays monochrome
+    //    on tmux and "on-pace" on Waybar while advancing evaluated_at_unix_secs.
+    let shifted_routine = backdate_all_providers_in_snapshot(&fx.snapshot_path, 45)?;
+    let started = Instant::now();
+    let routine_json_out = fx.run_pace(&["status", "--format", "json"], true)?;
+    assert!(routine_json_out.status.success());
+    assert!(started.elapsed() < Duration::from_secs(2));
+    let routine_json: Value = serde_json::from_slice(&routine_json_out.stdout)?;
+    assert_eq!(
+        routine_json["captured_at_unix_secs"].as_u64(),
+        Some(shifted_routine)
+    );
+    assert!(
+        routine_json["evaluated_at_unix_secs"]
+            .as_u64()
+            .is_some_and(|ev| ev >= shifted_routine + 45)
+    );
+    let grok_routine = provider_json(&routine_json, "grok_ultra")?;
+    assert_eq!(grok_routine["source_health"].as_str(), Some("live_local"));
+    assert!(grok_routine.get("last_attempt").is_none());
+    assert_eq!(fx.probe_call_count()?, 1);
+    assert!(!fx.cache_dir.join("pace/ambient-refresh.lock").exists());
+
+    // Simulate routine 30s/60s tmux and Waybar snippet polling with zero degraded providers
+    // (no amber flash or `~` marker).
+    fx.clear_degraded_providers_in_snapshot()?;
+    fx.assert_layer0_freshness(false)?;
+
+    // 4. Aged cache hit (>= 600s, <= 24h) demotes to snapshot_cache, attaches stale, and flags Layer 0.
+    let shifted_captured = backdate_all_providers_in_snapshot(&fx.snapshot_path, 700)?;
+    let started_stale = Instant::now();
+    let stale_no_bg = fx.run_pace(&["status", "--format", "json"], true)?;
+    assert!(stale_no_bg.status.success());
+    assert!(started_stale.elapsed() < Duration::from_secs(2));
+    let stale_json: Value = serde_json::from_slice(&stale_no_bg.stdout)?;
+    assert_eq!(
+        stale_json["captured_at_unix_secs"].as_u64(),
+        Some(shifted_captured)
+    );
+    assert!(
+        stale_json["evaluated_at_unix_secs"]
+            .as_u64()
+            .is_some_and(|ev| ev >= shifted_captured + 700)
+    );
+    let grok_stale = provider_json(&stale_json, "grok_ultra")?;
+    assert_eq!(grok_stale["source_health"].as_str(), Some("snapshot_cache"));
+    assert_eq!(grok_stale["last_attempt"]["kind"].as_str(), Some("stale"));
+    assert_eq!(fx.probe_call_count()?, 1);
+    assert!(!fx.cache_dir.join("pace/ambient-refresh.lock").exists());
+
+    fx.assert_layer0_freshness(true)?;
+
+    // Non-TTY default `pace` (no subcommand) uses the same ambient fast path and surfaces `[STALE]`.
+    let non_tty = fx.run_pace(&[], true)?;
+    assert!(non_tty.status.success());
+    let non_tty_text = String::from_utf8(non_tty.stdout)?;
+    assert!(
+        non_tty_text.contains("Grok") && non_tty_text.contains("[STALE]"),
+        "expected stale ambient non-TTY status, got: {non_tty_text}"
+    );
+    assert_eq!(fx.probe_call_count()?, 1);
+
+    // 5. `--fresh` still bypasses cache and blocks for a live probe.
+    fs::write(&fx.pct_file, "78.0\n")?;
+    let forced = fx.run_pace(&["status", "--format", "json", "--fresh"], true)?;
+    assert!(forced.status.success());
+    let forced_json: Value = serde_json::from_slice(&forced.stdout)?;
+    assert!(forced_json.get("evaluated_at_unix_secs").is_none());
+    let forced_grok = provider_json(&forced_json, "grok_ultra")?;
+    assert_eq!(forced_grok["source_health"].as_str(), Some("live_local"));
+    let forced_used = forced_grok["state"]["windows"][0]["used"]
+        .as_f64()
+        .ok_or("missing forced used ratio")?;
+    assert!((forced_used - 0.78).abs() < 1e-3);
+    assert_eq!(fx.probe_call_count()?, 2);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_ambient_stale_cache_deduplicates_detached_background_refresh() -> Result<(), Box<dyn Error>>
+{
+    use std::time::{Duration, Instant};
+
+    let fx = AmbientGrokFixture::new("24.0")?;
+    let seed = fx.run_pace(&["status", "--format", "json", "--fresh"], true)?;
+    assert!(seed.status.success());
+    assert_eq!(fx.probe_call_count()?, 1);
+
+    fs::write(&fx.pct_file, "61.0\n")?;
+    let _ = backdate_all_providers_in_snapshot(&fx.snapshot_path, 700)?;
+
+    // Hold fake grok open to prove rapid ambient polls return without waiting on stdio EOF or CLI latency.
+    fs::write(&fx.hold_file, "hold")?;
+    let hold_guard = RemoveFileOnDrop(fx.hold_file.clone());
+    let bg_started = Instant::now();
+    let poll_1 = fx.run_pace(&["status", "--format", "json"], false)?;
+    assert!(poll_1.status.success());
+    let poll_2 = fx.run_pace(&["status", "--format", "json"], false)?;
+    assert!(poll_2.status.success());
+    assert!(
+        bg_started.elapsed() < Duration::from_secs(3),
+        "ambient stale polls blocked on detached background probe ({:?})",
+        bg_started.elapsed()
+    );
+    let poll_1_json: Value = serde_json::from_slice(&poll_1.stdout)?;
+    assert_eq!(
+        provider_json(&poll_1_json, "grok_ultra")?["source_health"].as_str(),
+        Some("snapshot_cache")
+    );
+    let poll_2_json: Value = serde_json::from_slice(&poll_2.stdout)?;
+    assert_eq!(
+        provider_json(&poll_2_json, "grok_ultra")?["source_health"].as_str(),
+        Some("snapshot_cache")
+    );
+    drop(hold_guard);
+
+    // Wait for observable background refresh completion (`last-snapshot.json` reflects 61% used).
+    let wait_deadline = Instant::now() + Duration::from_secs(5);
+    let mut refreshed = false;
+    while Instant::now() < wait_deadline {
+        if let Ok(raw) = fs::read_to_string(&fx.snapshot_path)
+            && let Ok(val) = serde_json::from_str::<Value>(&raw)
+            && let Ok(grok) = provider_json(&val, "grok_ultra")
+            && grok["state"]["windows"][0]["used"]
+                .as_f64()
+                .is_some_and(|u| (u - 0.61).abs() < 1e-3)
+        {
+            refreshed = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        refreshed,
+        "expected detached background refresh to update last-snapshot.json to 61%"
+    );
+    assert_eq!(fx.probe_call_count()?, 2);
+
+    // Subsequent ambient poll hits warm cache (<= 30s) with fresh 61% data and zero additional probes.
+    let post_bg = fx.run_pace(&["status", "--format", "json"], false)?;
+    assert!(post_bg.status.success());
+    let post_bg_json: Value = serde_json::from_slice(&post_bg.stdout)?;
+    let post_grok = provider_json(&post_bg_json, "grok_ultra")?;
+    assert_eq!(post_grok["source_health"].as_str(), Some("live_local"));
+    assert_eq!(fx.probe_call_count()?, 2);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_ambient_stale_cache_does_not_serve_invalidated_web_fingerprint() -> Result<(), Box<dyn Error>>
+{
+    let tmp = TempDir::new()?;
+    let home = tmp.path();
+    let cache_dir = home.join(".cache");
+    let web_dir = cache_dir.join("pace/web-telemetry");
+    fs::create_dir_all(home.join(".claude"))?;
+    fs::create_dir_all(&web_dir)?;
+
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let bin = env!("CARGO_BIN_EXE_pace");
+
+    // Seed initial snapshot with no web telemetry.
+    let seed = Command::new(bin)
+        .args(["status", "--format", "json", "--fresh"])
+        .env("HOME", home)
+        .env("XDG_CACHE_HOME", &cache_dir)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("PATH", "")
+        .env("PACE_NO_BACKGROUND_REFRESH", "1")
+        .output()?;
+    assert!(seed.status.success());
+
+    // Backdate snapshot to 120s (stale range) and mutate web-telemetry to invalidate fingerprint.
+    let snapshot_path = cache_dir.join("pace/last-snapshot.json");
+    let _ = backdate_all_providers_in_snapshot(&snapshot_path, 120)?;
+    fs::write(
+        web_dir.join("claude-pro.json"),
+        format!(
+            r#"{{"schema_version":1,"provider":"claude_pro","source":"webview","plan_label":"Claude Pro","captured_at_unix_secs":{},"windows":[{{"kind":"rolling_5h","used_ratio":0.52,"resets_at_unix":{}}}]}}"#,
+            now,
+            now + 10_000
+        ),
+    )?;
+
+    // Ambient read must NOT serve mismatched stale cache; it must probe live and reflect web_session.
+    let after = Command::new(bin)
+        .args(["status", "--format", "json"])
+        .env("HOME", home)
+        .env("XDG_CACHE_HOME", &cache_dir)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("PATH", "")
+        .env("PACE_NO_BACKGROUND_REFRESH", "1")
+        .output()?;
+    assert!(after.status.success());
+    let after_json: Value = serde_json::from_slice(&after.stdout)?;
+    let claude = provider_json(&after_json, "claude_pro")?;
+    assert_eq!(claude["source_health"].as_str(), Some("web_session"));
+    assert!(claude.get("last_attempt").is_none());
+    let used = claude["state"]["windows"][0]["used"]
+        .as_f64()
+        .ok_or("missing claude used ratio")?;
+    assert!((used - 0.52).abs() < 1e-3);
+    Ok(())
+}

@@ -21,7 +21,8 @@ use pace_providers::update::{UPDATE_CHECK_TTL_SECS, check_latest_release_cached}
 use pace_providers::{
     RealFileSystem, SystemClock, load_local_retained_observation, load_retained_observation,
     probe_fixture_dir, probe_fixture_spend, probe_local_instant, probe_local_spend_cached,
-    probe_local_system_cached, probe_local_system_fresh, record_observation_in_cache,
+    probe_local_system_ambient_with_refresh, probe_local_system_cached, probe_local_system_fresh,
+    record_observation_in_cache, run_locked_background_refresh, spawn_detached_refresh_executable,
 };
 use std::fs;
 use std::io::{IsTerminal, Read, Write as _};
@@ -61,7 +62,7 @@ enum Command {
         /// Output format.
         #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
         format: OutputFormat,
-        /// Force a live probe bypassing the 30s local snapshot cache.
+        /// Force a blocking live probe bypassing the local snapshot cache.
         #[arg(long)]
         fresh: bool,
         /// Optional synthetic home directory for deterministic testing.
@@ -171,6 +172,9 @@ enum Command {
         #[arg(long)]
         version: Option<String>,
     },
+    /// Internal detached background snapshot refresh for ambient CLI reads.
+    #[command(name = "__refresh", hide = true)]
+    Refresh,
 }
 
 #[derive(Debug, Subcommand)]
@@ -186,13 +190,17 @@ enum HookCommand {
     },
 }
 
+fn spawn_current_pace_refresh() -> bool {
+    std::env::current_exe().is_ok_and(|exe| spawn_detached_refresh_executable(&exe))
+}
+
 fn load_snapshot(fixture_dir: Option<&str>, now: u64, fresh: bool) -> DashboardSnapshot {
     fixture_dir.map_or_else(
         || {
             if fresh {
                 probe_local_system_fresh()
             } else {
-                probe_local_system_cached(30)
+                probe_local_system_ambient_with_refresh(spawn_current_pace_refresh).snapshot
             }
         },
         |dir| probe_fixture_dir(dir, now),
@@ -1329,6 +1337,10 @@ fn dispatch_command(cmd: Command, color_mode: ColorMode) -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Command::Refresh => {
+            let _ = run_locked_background_refresh();
+            ExitCode::SUCCESS
+        }
     }
 }
 
