@@ -672,36 +672,69 @@ test("delayed native resize (>10 frames after resolve) preserves auto-sizing unt
 }) => {
   const resizeLog: number[] = [];
   let pendingDelayedApply: Promise<void> = Promise.resolve();
+  let delayedApplyError: unknown = null;
+  let disposed = false;
+
+  const waitDelayedResizes = async (checkError = true): Promise<void> => {
+    while (true) {
+      const current = pendingDelayedApply;
+      await current;
+      if (current === pendingDelayedApply) {
+        break;
+      }
+    }
+    if (checkError && delayedApplyError !== null) {
+      throw delayedApplyError;
+    }
+  };
+
   await page.exposeFunction("__paceTestDelayedResize", (height: number) => {
     const clamped = Math.max(220, Math.min(540, Math.round(height)));
     resizeLog.push(clamped);
-    pendingDelayedApply = pendingDelayedApply.then(async () => {
-      if (page.isClosed()) {
-        return;
-      }
-      try {
-        await page.evaluate(
-          () =>
-            new Promise<void>((resolve) => {
-              let frames = 0;
-              const tick = () => {
-                frames += 1;
-                if (frames >= 11) {
-                  resolve();
-                } else {
-                  requestAnimationFrame(tick);
-                }
-              };
-              requestAnimationFrame(tick);
-            }),
-        );
-      } catch {
-        return;
-      }
-      if (!page.isClosed()) {
-        await page.setViewportSize({ width: 376, height: clamped });
-      }
-    });
+    pendingDelayedApply = pendingDelayedApply
+      .catch(() => {})
+      .then(async () => {
+        if (disposed || page.isClosed()) {
+          return;
+        }
+        try {
+          await page.evaluate(
+            () =>
+              new Promise<void>((resolve) => {
+                let frames = 0;
+                const tick = () => {
+                  frames += 1;
+                  if (frames >= 11) {
+                    resolve();
+                  } else {
+                    requestAnimationFrame(tick);
+                  }
+                };
+                requestAnimationFrame(tick);
+              }),
+          );
+          if (disposed || page.isClosed()) {
+            return;
+          }
+          await page.setViewportSize({ width: 376, height: clamped });
+          if (disposed || page.isClosed()) {
+            return;
+          }
+          // Let Chromium dispatch the native `resize` event and run observers for this viewport
+          // change before the delayed apply is considered settled.
+          await page.evaluate(
+            () =>
+              new Promise<void>((resolve) => {
+                requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+              }),
+          );
+        } catch (err) {
+          if (!disposed && !page.isClosed()) {
+            delayedApplyError = err;
+          }
+          return;
+        }
+      });
     return clamped;
   });
 
@@ -834,47 +867,71 @@ test("delayed native resize (>10 frames after resolve) preserves auto-sizing unt
 
   const fastPoll = { intervals: [25, 50, 100] };
 
-  await page.goto("/");
-  await expect(page.getByText("Claude Pro")).toBeVisible();
-  await page.evaluate(() => document.fonts.ready);
-  await expect.poll(() => resizeLog.length, fastPoll).toBeGreaterThan(0);
-  const initialTarget = resizeLog[resizeLog.length - 1] ?? 0;
-  await expect.poll(() => page.viewportSize()?.height ?? 0, fastPoll).toBe(initialTarget);
-  expect(initialTarget).toBeLessThan(360);
+  const waitForSettledAutoResize = async (): Promise<number> => {
+    await expect.poll(() => resizeLog.length, fastPoll).toBeGreaterThan(0);
+    while (true) {
+      const beforeLen = resizeLog.length;
+      await waitDelayedResizes();
+      await page.evaluate(
+        () =>
+          new Promise<void>((resolve) => {
+            requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+          }),
+      );
+      if (resizeLog.length === beforeLen) {
+        break;
+      }
+    }
+    return resizeLog[resizeLog.length - 1] ?? 0;
+  };
 
-  // Expanding the inline burn trace drawer must STILL auto-resize taller after delayed native resize.
-  await page.getByRole("button", { name: "Show Claude Pro trace" }).click();
-  await page.evaluate(() => window.dispatchEvent(new Event("resize")));
-  await expect
-    .poll(() => resizeLog[resizeLog.length - 1] ?? 0, fastPoll)
-    .toBeGreaterThan(initialTarget + 50);
-  const expandedTarget = resizeLog[resizeLog.length - 1] ?? 0;
-  await expect.poll(() => page.viewportSize()?.height ?? 0, fastPoll).toBe(expandedTarget);
-  await pendingDelayedApply;
+  try {
+    await page.goto("/");
+    await expect(page.getByText("Claude Pro")).toBeVisible();
+    await page.evaluate(() => document.fonts.ready);
+    const initialTarget = await waitForSettledAutoResize();
+    expect(page.viewportSize()?.height).toBe(initialTarget);
+    expect(await page.evaluate(() => Math.round(window.innerHeight))).toBe(initialTarget);
+    expect(initialTarget).toBeLessThan(360);
 
-  // Duplicate native resize at already-settled height must NOT disable auto-sizing.
-  await page.evaluate(() => window.dispatchEvent(new Event("resize")));
-  const resizesBeforeCollapse = resizeLog.length;
-  await page.getByRole("button", { name: "Hide Claude Pro trace" }).click();
-  await expect.poll(() => resizeLog.length, fastPoll).toBeGreaterThan(resizesBeforeCollapse);
-  const collapsedTarget = resizeLog[resizeLog.length - 1] ?? 0;
-  await expect.poll(() => page.viewportSize()?.height ?? 0, fastPoll).toBe(collapsedTarget);
-  await pendingDelayedApply;
+    // Expanding the inline burn trace drawer must STILL auto-resize taller after delayed native resize.
+    const resizesBeforeExpand = resizeLog.length;
+    await page.getByRole("button", { name: "Show Claude Pro trace" }).click();
+    await page.evaluate(() => window.dispatchEvent(new Event("resize")));
+    await expect.poll(() => resizeLog.length, fastPoll).toBeGreaterThan(resizesBeforeExpand);
+    const expandedTarget = await waitForSettledAutoResize();
+    expect(expandedTarget).toBeGreaterThan(initialTarget + 50);
+    expect(page.viewportSize()?.height).toBe(expandedTarget);
+    expect(await page.evaluate(() => Math.round(window.innerHeight))).toBe(expandedTarget);
 
-  // Authoritative backend `pace://popover-manual-resize` locks manual height cleanly.
-  await page.evaluate(() => {
-    const emit = (window as unknown as { __PACE_EMIT__?: (e: string, p: unknown) => void })
-      .__PACE_EMIT__;
-    emit?.("pace://popover-manual-resize", 680);
-  });
-  await page.setViewportSize({ width: 376, height: 680 });
-  const resizesBeforeManual = resizeLog.length;
-  await page.getByRole("button", { name: "Show Claude Pro trace" }).click();
-  await page.evaluate(
-    () => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r()))),
-  );
-  expect(page.viewportSize()?.height).toBe(680);
-  expect(resizeLog.length).toBe(resizesBeforeManual);
+    // Duplicate native resize at already-settled height must NOT disable auto-sizing.
+    await page.evaluate(() => window.dispatchEvent(new Event("resize")));
+    const resizesBeforeCollapse = resizeLog.length;
+    await page.getByRole("button", { name: "Hide Claude Pro trace" }).click();
+    await expect.poll(() => resizeLog.length, fastPoll).toBeGreaterThan(resizesBeforeCollapse);
+    const collapsedTarget = await waitForSettledAutoResize();
+    expect(collapsedTarget).toBeLessThan(expandedTarget - 50);
+    expect(page.viewportSize()?.height).toBe(collapsedTarget);
+    expect(await page.evaluate(() => Math.round(window.innerHeight))).toBe(collapsedTarget);
+
+    // Authoritative backend `pace://popover-manual-resize` locks manual height cleanly.
+    await page.evaluate(() => {
+      const emit = (window as unknown as { __PACE_EMIT__?: (e: string, p: unknown) => void })
+        .__PACE_EMIT__;
+      emit?.("pace://popover-manual-resize", 680);
+    });
+    await page.setViewportSize({ width: 376, height: 680 });
+    const resizesBeforeManual = resizeLog.length;
+    await page.getByRole("button", { name: "Show Claude Pro trace" }).click();
+    await page.evaluate(
+      () => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r()))),
+    );
+    expect(page.viewportSize()?.height).toBe(680);
+    expect(resizeLog.length).toBe(resizesBeforeManual);
+  } finally {
+    disposed = true;
+    await waitDelayedResizes(false);
+  }
 });
 
 test("macOS native Settings overlay drag bar never obscures scrolled controls", async ({
@@ -2391,13 +2448,15 @@ test("popover displays active reset tokens without horizontal overflow at 376px"
         metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main" } },
       };
     });
-    await page.clock.install({ time: 1_765_000_000_000 });
+    // Anchor Date.now() to the exact snapshot timestamp while keeping timers live so
+    // page-load latency never pushes the exact 3-day expiry boundary down to `exp 2d 23h`.
+    await page.clock.setFixedTime(1_765_000_000_000);
     await page.goto("/");
     const row = page.locator('[data-provider-reset-tokens="claude_pro"]');
     await expect(row).toBeVisible();
     await expect(row).toContainText("1 reset available");
     await expect(row).toContainText("5h & 7d");
-    await expect(row).toContainText("exp 3d");
+    await expect(row).toContainText("exp 3d 0h");
     const overflow = await page.evaluate(() => ({
       scrollWidth: document.documentElement.scrollWidth,
       clientWidth: document.documentElement.clientWidth,

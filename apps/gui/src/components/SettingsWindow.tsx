@@ -1338,7 +1338,14 @@ export function SettingsWindow(props: SettingsWindowProps) {
 
   const appearancePreviewSource = createMemo(() => {
     const active = activeProviders();
+    const bottleneckIdx = props.snapshot.bottleneck
+      ? findBottleneckProviderIndex(active, props.snapshot.bottleneck)
+      : -1;
+    const bottleneckProvider = bottleneckIdx >= 0 ? active[bottleneckIdx] : undefined;
     const live =
+      (bottleneckProvider && bottleneckProvider.state.windows.length > 0
+        ? bottleneckProvider
+        : undefined) ??
       active.find((p) => p.state.windows.length > 0 && p.state.sparkline.length >= 4) ??
       active.find((p) => p.state.windows.length > 0);
     if (live) {
