@@ -13,7 +13,11 @@ This roadmap carries no release dates. Items move forward once their checks pass
 - Added deduplicated `LimitResetNotificationReceipt` tracking with atomic `0o600` receipt persistence, zero-interpolation OS notification dispatch, and a Settings `notify_on_reset` toggle so window resets emit at most one notification across sleep and wake cycles (`#32`).
 - Added read-only multi-account fleet cards in the popover with active-account visibility (`account_active`, `instance_key`), exact `(provider_id, account_label)` continuity, and deduplicated filter/Settings rows without auto-rotating accounts (`#33`).
 - Switched provider display names to tier-neutral labels and added neutral fallback plan labels when live local CLI output does not report the user's tier (`#34`).
-- Completed macOS Homebrew cask `zap trash:` paths and synced `packaging/homebrew/pace.rb` with `packaging/homebrew/render-tap.py`.
+- Completed macOS Homebrew cask `zap trash:` paths and synced `packaging/homebrew/pace.rb` with `packaging/homebrew/render-tap.py` (`#43`).
+- Honored `NO_COLOR=1` across CLI outputs and TUI rendering (`#44`).
+- Added a cache-first ambient CLI fast path with deduplicated background refresh, keeping `--fresh` for blocking live probes (`#45`).
+- Simplified Settings by retiring `Motion & Shaders` and OS-style override preferences, keeping reading surfaces opaque, and adding a live scrubbable Appearance preview (`#46`).
+- Added a bounded local timestamped allowance history ring recording reset boundaries and offline gaps, scoped per account, source class, window, and pool with Disconnect cleanup (`#47`).
 
 ## Shipped in v1.6.0
 
@@ -29,14 +33,12 @@ This roadmap carries no release dates. Items move forward once their checks pass
 
 ### Daily-driver ergonomics and agent output (Issue `#26`)
 
-- Verify and keep macOS `pace.app` under 30 MB on a macOS release build (remains open until measured on a macOS release build; `--format toon` `#29`, orphan-probe watchdog `#30`, conditional menu-bar layout rules `#31`, deduplicated reset notification receipts `#32`, and read-only multi-account fleet cards `#33` have shipped on `main`).
+- Verify and keep macOS `pace.app` under 30 MB on a macOS release build (remains open until measured on native macOS).
 
-### Observation history and Settings polish
+### Post-polish hardening and UX audit (Issue `#48`)
 
-- Bound ambient CLI reads with a cache-first fast path and keep `--fresh` for blocking live probes.
-- Replace relative token sparklines with a bounded local timestamped allowance history ring that records reset boundaries and offline gaps.
-- Simplify Settings by retiring ornamental `Motion & Shaders` and OS-style override preferences, keeping reading surfaces opaque, and adding a live scrubbable preview inside Appearance.
-- Honor `NO_COLOR=1` in both the CLI and TUI.
+- Close non-blocking follow-ups from PRs `#43` through `#47` covering packaging checks, CLI/TUI `NO_COLOR` docs and PTY coverage, provider history edge cases, and flaky Playwright tests.
+- Run live-app UX audits and layout fuzzing across the popover, Settings, CLI, and TUI against `docs/PRODUCT.md` and `docs/DESIGN.md`.
 
 ### Signing and distribution hygiene (Issues `#1` and `#22`)
 
