@@ -6045,9 +6045,18 @@ describe("App progressive disclosure & native settings", () => {
 
     window.history.replaceState({}, "", "/?window=settings&tab=menubar");
     render(() => <App />);
+    await screen.findByRole("heading", { name: "Menu Bar", level: 1 });
+    expect(screen.queryByRole("switch", { name: "Notify when limits reset" })).toBeNull();
+
+    // Searching for notifications lands on General, where the switch lives.
+    fireEvent.input(screen.getByRole("searchbox", { name: "Search Settings" }), {
+      target: { value: "reset notifications" },
+    });
     const toggle = await screen.findByRole("switch", {
       name: "Notify when limits reset",
     });
+    expect(screen.getByRole("heading", { name: "General", level: 1 })).toBeTruthy();
+    expect(screen.getByText("Notifications")).toBeTruthy();
     expect(toggle.getAttribute("aria-checked")).toBe("true");
 
     fireEvent.click(toggle);
@@ -7539,5 +7548,226 @@ describe("App progressive disclosure & native settings", () => {
       expect(slider.getAttribute("aria-valuetext")).toContain(`${ts98}, 98% used`);
       expect(screen.getByText(`Latest · ${ts98} · 98%`)).toBeTruthy();
     });
+  });
+
+  test("Allowance focus uses the wrapping full-width group and keeps all eight labels", async () => {
+    const claude = bridge.PREVIEW_SNAPSHOT.providers.find((p) => p.id === "claude_pro");
+    if (!claude) throw new Error("missing claude_pro in PREVIEW_SNAPSHOT");
+    const accounts: ReadonlyArray<[ProviderSnapshot["id"], string]> = [
+      ["claude_pro", "Claude"],
+      ["chat_gpt_plus", "Codex"],
+      ["google_ultra", "Gemini"],
+      ["open_code_go", "OpenCode"],
+      ["grok_ultra", "Grok"],
+      ["git_hub_copilot", "Copilot"],
+    ];
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue({
+      ...bridge.PREVIEW_SNAPSHOT,
+      providers: accounts.map(([id, short_code]) => ({ ...claude, id, short_code })),
+    });
+    vi.spyOn(bridge, "fetchUiAppearance").mockResolvedValue(makeAppearance());
+
+    window.history.replaceState({}, "", "/?window=settings&tab=menubar");
+    render(() => <App />);
+    const group = await screen.findByRole("radiogroup", { name: "Tray icon focus" });
+    await waitFor(() => {
+      expect(
+        within(group)
+          .getAllByRole("radio")
+          .map((r) => r.textContent),
+      ).toEqual(["Auto", "All", "Claude", "Codex", "Gemini", "OpenCode", "Grok", "Copilot"]);
+    });
+    expect(group.classList.contains("pace-segmented-full")).toBe(true);
+    // An inline column template would pin every option to one row again.
+    expect(group.style.gridTemplateColumns).toBe("");
+  });
+
+  test("custom rules reorder with focus following, and thresholds commit while typing", async () => {
+    let pref = makeAppearance({
+      menu_bar_display: "custom",
+      menu_bar_rules: [
+        { token: "pace", when: { kind: "when_used_at_least", min_used_percent: 70 } },
+        { token: "resetCountdown", when: { kind: "when_reset_within_secs", max_secs: 3_600 } },
+        { token: "tokensSparkline", when: { kind: "always" } },
+      ],
+    });
+    const release: Array<() => void> = [];
+    let holdSaves = false;
+    vi.spyOn(bridge, "fetchUiAppearance").mockImplementation(async () => ({ ...pref }));
+    vi.spyOn(bridge, "subscribeUiAppearance").mockResolvedValue(() => {});
+    const updateSpy = vi.spyOn(bridge, "updateUiPreferences").mockImplementation(async (patch) => {
+      if (holdSaves) await new Promise<void>((resolve) => release.push(resolve));
+      pref = { ...pref, ...patch, revision: pref.revision + 1 };
+      return { ...pref };
+    });
+
+    window.history.replaceState({}, "", "/?window=settings&tab=menubar");
+    render(() => <App />);
+    await screen.findByTestId("menubar-rule-2");
+    const button = (name: string) => screen.getByRole<HTMLButtonElement>("button", { name });
+    const tokens = () =>
+      [1, 2, 3].map((n) => screen.getByLabelText<HTMLSelectElement>(`Rule ${n} token`).value);
+
+    expect(button("Move rule 1 up").disabled).toBe(true);
+    expect(button("Move rule 3 down").disabled).toBe(true);
+
+    fireEvent.click(button("Move rule 3 up"));
+    await waitFor(() => {
+      expect(tokens()).toEqual(["pace", "tokensSparkline", "resetCountdown"]);
+      expect(document.activeElement).toBe(button("Move rule 2 up"));
+    });
+    // At the top "up" is disabled, so focus falls to the button that still works.
+    fireEvent.click(button("Move rule 2 up"));
+    await waitFor(() => {
+      expect(tokens()).toEqual(["tokensSparkline", "pace", "resetCountdown"]);
+      expect(document.activeElement).toBe(button("Move rule 1 down"));
+    });
+
+    const preview = () => document.querySelector(".pace-menubar-preview")?.textContent ?? "";
+    expect(preview()).toContain("72% ▲");
+    const percent = screen.getByLabelText<HTMLInputElement>("Rule 2 minimum percent");
+    percent.focus();
+    fireEvent.input(percent, { target: { value: "90" } });
+    await waitFor(() => {
+      expect(preview()).not.toContain("72% ▲");
+    });
+
+    // Empty and out-of-range drafts wait for blur or Enter instead of saving.
+    updateSpy.mockClear();
+    fireEvent.input(percent, { target: { value: "" } });
+    fireEvent.input(percent, { target: { value: "900" } });
+    expect(updateSpy).not.toHaveBeenCalled();
+    expect(percent.value).toBe("900");
+
+    // A slow save neither overwrites newer keystrokes nor overlaps the next save.
+    holdSaves = true;
+    fireEvent.input(percent, { target: { value: "1" } });
+    fireEvent.input(percent, { target: { value: "10" } });
+    fireEvent.input(percent, { target: { value: "100" } });
+    expect(updateSpy).toHaveBeenCalledTimes(1);
+    release.shift()?.();
+    await waitFor(() => {
+      expect(updateSpy).toHaveBeenCalledTimes(2);
+    });
+    expect(percent.value).toBe("100");
+    release.shift()?.();
+    await waitFor(() => {
+      expect(pref.menu_bar_rules[1]?.when).toEqual({
+        kind: "when_used_at_least",
+        min_used_percent: 100,
+      });
+    });
+    holdSaves = false;
+
+    // After blur the field follows saved state again.
+    percent.blur();
+    fireEvent.click(button("Defaults"));
+    await waitFor(() => {
+      expect(screen.getByLabelText<HTMLInputElement>("Rule 1 minimum percent").value).toBe("70");
+      expect(screen.queryByTestId("menubar-rule-2")).toBeNull();
+    });
+  });
+
+  test("Search Settings finds Copilot, shows an empty state, and Escape clears before closing", async () => {
+    const closeSpy = vi.spyOn(bridge, "closeSettingsWindow").mockResolvedValue();
+    vi.spyOn(bridge, "fetchUiAppearance").mockResolvedValue(makeAppearance());
+    window.history.replaceState({}, "", "/?window=settings&tab=appearance");
+    render(() => <App />);
+    const search = await screen.findByRole<HTMLInputElement>("searchbox", {
+      name: "Search Settings",
+    });
+
+    for (const query of ["copilot", "GitHub Copilot"]) {
+      fireEvent.input(search, { target: { value: query } });
+      await waitFor(() => {
+        expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual(["Providers"]);
+        expect(screen.getByRole("heading", { name: "Providers", level: 1 })).toBeTruthy();
+      });
+    }
+
+    fireEvent.input(search, { target: { value: "zzzz" } });
+    await waitFor(() => {
+      expect(screen.getByText("No settings match “zzzz”")).toBeTruthy();
+    });
+    expect(screen.queryByRole("tabpanel")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Clear search" }));
+    await waitFor(() => {
+      expect(screen.getAllByRole("tab")).toHaveLength(5);
+      expect(screen.getByRole("heading", { name: "Providers", level: 1 })).toBeTruthy();
+    });
+    expect(document.activeElement).toBe(search);
+
+    fireEvent.input(search, { target: { value: "zzzz" } });
+    flush();
+    fireEvent.keyDown(search, { key: "Escape" });
+    await waitFor(() => {
+      expect(search.value).toBe("");
+      expect(screen.getAllByRole("tab")).toHaveLength(5);
+    });
+    expect(closeSpy).not.toHaveBeenCalled();
+    fireEvent.keyDown(search, { key: "Escape" });
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+  });
+
+  test("Settings Providers flags degraded accounts and lists every sibling in diagnostics", async () => {
+    const claude = bridge.PREVIEW_SNAPSHOT.providers.find((p) => p.id === "claude_pro");
+    if (!claude) throw new Error("missing claude_pro in PREVIEW_SNAPSHOT");
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue({
+      ...bridge.PREVIEW_SNAPSHOT,
+      providers: [
+        {
+          ...claude,
+          account_label: "Personal",
+          account_active: true,
+          source_health: "live_local",
+          detected_path: "/home/u/.claude",
+        },
+        {
+          ...claude,
+          account_label: "Work",
+          account_active: false,
+          detected_path: "/home/u/.claude-work",
+          state: { status: "degraded", reason: "Token expired; run `claude login`" },
+        },
+        {
+          ...claude,
+          id: "git_hub_copilot",
+          display_name: "GitHub Copilot",
+          short_code: "Copilot",
+          account_label: null,
+          account_active: null,
+          detected_path: null,
+          state: { status: "degraded", reason: "Quota query failed; run `gh auth login`" },
+        },
+      ],
+    });
+    vi.spyOn(bridge, "fetchUiAppearance").mockResolvedValue(makeAppearance());
+    window.history.replaceState({}, "", "/?window=settings&tab=providers");
+    render(() => <App />);
+
+    const row = (id: string) =>
+      document.querySelector<HTMLElement>(`[data-settings-provider-row="${id}"]`);
+    await waitFor(() => {
+      expect(row("git_hub_copilot")).toBeTruthy();
+    });
+    const copilotRow = row("git_hub_copilot")!;
+    expect(within(copilotRow).getByText("▲ Degraded")).toBeTruthy();
+    expect(within(copilotRow).getByText("gh auth login").tagName).toBe("CODE");
+    expect(copilotRow.textContent).not.toContain("`");
+
+    const claudeRow = row("claude_pro")!;
+    expect(within(claudeRow).getByText("▲ Degraded")).toBeTruthy();
+    expect(claudeRow.textContent).toContain("2 accounts");
+    expect(claudeRow.textContent).toContain("1 degraded");
+
+    const diagnostics = screen.getByText("CLI paths & diagnostics").closest("details")!;
+    const text = diagnostics.textContent ?? "";
+    expect(text).toContain("Claude · Personal");
+    expect(text).toContain("/home/u/.claude-work");
+    expect(text).toContain("Claude · Work");
+    expect(text).toContain("▲ Degraded: Token expired; run claude login");
+    expect(text).toContain("▲ Degraded: Quota query failed; run gh auth login");
+    expect(within(diagnostics).getByText("claude login").tagName).toBe("CODE");
+    expect(screen.getByText(/Local CLIs \(.*OpenCode\)/)).toBeTruthy();
   });
 });

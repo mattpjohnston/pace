@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js";
 import type {
   BottleneckSummary,
   DashboardSnapshot,
@@ -100,13 +100,13 @@ const NAV_ITEMS: ReadonlyArray<NavItem> = [
     id: "menubar",
     label: "Menu Bar",
     keywords:
-      "tray taskbar icon percent full custom rules conditional sparkline countdown reset notify notifications alerts focus auto bottleneck pinned allowance tokens spend",
+      "tray taskbar icon percent full custom rules conditional sparkline countdown reset focus auto bottleneck pinned allowance tokens spend",
   },
   {
     id: "providers",
     label: "Providers",
     keywords:
-      "claude codex chatgpt gemini google grok opencode sign in connect sync disconnect cli path diagnostics extension",
+      "claude codex chatgpt gemini google grok opencode copilot github sign in connect sync disconnect cli path diagnostics extension",
   },
   {
     id: "spend",
@@ -117,9 +117,18 @@ const NAV_ITEMS: ReadonlyArray<NavItem> = [
   {
     id: "general",
     label: "General",
-    keywords: "launch login startup cli updates check version icon bright twilight mono about",
+    keywords:
+      "launch login startup cli updates check version reset notifications notify alerts icon bright twilight mono about",
   },
 ];
+
+function navItemsMatching(rawQuery: string): ReadonlyArray<NavItem> {
+  const terms = rawQuery.toLowerCase().split(/\s+/).filter(Boolean);
+  return NAV_ITEMS.filter((item) => {
+    const haystack = `${item.label.toLowerCase()} ${item.keywords}`;
+    return terms.every((term) => haystack.includes(term));
+  });
+}
 
 const SCHEME_OPTIONS: ReadonlyArray<{ value: ColorScheme; label: string }> = [
   { value: "auto", label: "Auto" },
@@ -225,6 +234,13 @@ const MENU_BAR_SEVERITY_OPTIONS: ReadonlyArray<{ value: MenuBarSeverity; label: 
   { value: "exhausted", label: "Exhausted" },
 ];
 
+const usedPercentPredicate = (when: MenuBarPredicate) =>
+  when.kind === "when_used_at_least" ? when : undefined;
+const pacePredicate = (when: MenuBarPredicate) =>
+  when.kind === "when_pace_at_least" ? when : undefined;
+const resetPredicate = (when: MenuBarPredicate) =>
+  when.kind === "when_reset_within_secs" ? when : undefined;
+
 function defaultPredicateForKind(kind: MenuBarPredicate["kind"]): MenuBarPredicate {
   switch (kind) {
     case "always":
@@ -328,14 +344,7 @@ function SegmentedRadioGroup<T extends string>(props: {
     <div
       role="radiogroup"
       aria-label={props.ariaLabel}
-      class={props.fullWidth ? "pace-segmented grid w-full" : "pace-segmented"}
-      style={
-        props.fullWidth
-          ? {
-              "grid-template-columns": `repeat(${Math.max(1, optionValues().length)}, minmax(0, 1fr))`,
-            }
-          : undefined
-      }
+      class={props.fullWidth ? "pace-segmented pace-segmented-full" : "pace-segmented"}
     >
       <For each={optionValues()}>
         {(optValue, index) => {
@@ -364,6 +373,109 @@ function SegmentedRadioGroup<T extends string>(props: {
         }}
       </For>
     </div>
+  );
+}
+
+/**
+ * Commits in-range edits while typing so the live preview follows, and clamps on change.
+ * The draft keeps slow saves from overwriting newer keystrokes, and saves run one at a time
+ * because the native side may apply overlapping patches out of order.
+ */
+function RuleNumberInput(props: {
+  label: string;
+  unit: string;
+  value: number;
+  min: number;
+  max: number;
+  fallback: number;
+  onCommit: (next: number) => Promise<boolean>;
+}) {
+  const [draft, setDraft] = createSignal<string | null>(null);
+  let inputRef: HTMLInputElement | undefined;
+  let pending: number | null = null;
+  let saving = false;
+
+  const releaseDraft = () => {
+    if (!saving && document.activeElement !== inputRef) {
+      setDraft(null);
+    }
+  };
+
+  const commit = async (next: number) => {
+    pending = next;
+    if (saving) return;
+    saving = true;
+    while (pending !== null) {
+      const value: number = pending;
+      pending = null;
+      await props.onCommit(value);
+    }
+    saving = false;
+    releaseDraft();
+  };
+
+  onCleanup(() => {
+    pending = null;
+  });
+
+  return (
+    <label class="inline-flex items-center gap-1 text-[11px]">
+      <input
+        ref={(el) => {
+          inputRef = el;
+        }}
+        type="number"
+        min={props.min}
+        max={props.max}
+        aria-label={props.label}
+        class="pace-s-num-input"
+        value={draft() ?? String(props.value)}
+        onInput={(event) => {
+          const raw = event.currentTarget.value;
+          setDraft(raw);
+          const parsed = Number(raw);
+          if (
+            raw.trim() !== "" &&
+            Number.isInteger(parsed) &&
+            parsed >= props.min &&
+            parsed <= props.max
+          ) {
+            void commit(parsed);
+          }
+        }}
+        onChange={(event) => {
+          const parsed = Number.parseInt(event.currentTarget.value, 10);
+          const clamped = Number.isFinite(parsed)
+            ? Math.max(props.min, Math.min(props.max, parsed))
+            : props.fallback;
+          event.currentTarget.value = String(clamped);
+          setDraft(String(clamped));
+          void commit(clamped);
+        }}
+        onBlur={releaseDraft}
+      />
+      <span style={{ color: "var(--muted)" }}>{props.unit}</span>
+    </label>
+  );
+}
+
+/** Renders `command` spans from provider hints and errors as code instead of literal backticks. */
+function InlineCodeText(props: { text: string }) {
+  return (
+    <For each={props.text.split(/(`[^`]+`)/g)}>
+      {(part) =>
+        part.startsWith("`") && part.endsWith("`") && part.length > 2 ? (
+          <code
+            class="rounded px-1 py-0.5 font-mono text-[10px]"
+            style={{ "background-color": "var(--surface)", color: "var(--ink)" }}
+          >
+            {part.slice(1, -1)}
+          </code>
+        ) : (
+          part
+        )
+      }
+    </For>
   );
 }
 
@@ -1070,10 +1182,10 @@ function unifiedProviderSubtitle(
     return { text: connector.state.reason, warn: true };
   }
   if (provider.last_attempt?.kind === "disconnect_incomplete") {
-    return { text: `▲ ${provider.last_attempt.detail ?? "Disconnect incomplete"}`, warn: true };
+    return { text: provider.last_attempt.detail ?? "Disconnect incomplete", warn: true };
   }
   if (provider.state.status === "degraded") {
-    return { text: `▲ ${provider.state.reason}`, warn: true };
+    return { text: provider.state.reason, warn: true };
   }
   if (connector?.state.kind === "connected") {
     if (connector.syncing) {
@@ -1103,6 +1215,17 @@ function unifiedProviderSubtitle(
     text: connector ? `Not connected · ${connector.site_label}` : "Not connected",
     warn: false,
   };
+}
+
+/** Why an account is not reporting, or `null` when it is active. */
+function accountProblem(provider: ProviderSnapshot): string | null {
+  if (provider.state.status === "active") {
+    return null;
+  }
+  if (provider.last_attempt?.kind === "disconnect_incomplete") {
+    return provider.last_attempt.detail ?? "Disconnect incomplete — click Disconnect to retry";
+  }
+  return provider.state.status === "degraded" ? provider.state.reason : provider.state.hint;
 }
 
 function pathOrOriginLabel(provider: ProviderSnapshot): string {
@@ -1136,34 +1259,24 @@ export function SettingsWindow(props: SettingsWindowProps) {
   const [localStatus, setLocalStatus] = createSignal<string | null>(null);
   let localInstallingRef = false;
   let mainRef: HTMLElement | undefined;
+  let tablistRef: HTMLElement | undefined;
+  let searchRef: HTMLInputElement | undefined;
   let addRuleBtnRef: HTMLButtonElement | undefined;
 
   const isMacosNativeOverlay = () =>
     isTauriRuntime() && props.uiAppearance.host_platform === "macos";
 
-  const filteredNavItems = createMemo(() => {
-    const q = searchQuery().trim().toLowerCase();
-    if (!q) return NAV_ITEMS;
-    return NAV_ITEMS.filter(
-      (item) => item.label.toLowerCase().includes(q) || item.keywords.includes(q),
-    );
-  });
+  const filteredNavItems = createMemo(() => navItemsMatching(searchQuery()));
+  const visibleTab = () => (filteredNavItems().length > 0 ? props.activeTab : null);
 
   // If external navigation (e.g. `pace://settings-tab`) targets a category hidden by an active
   // search query — including the already-active category — clear the search to reveal it.
   createEffect(
     () => [props.activeTab, props.externalNavNonce ?? 0] as const,
     ([tab]) => {
-      const q = currentSearchQuery.trim().toLowerCase();
-      if (q.length > 0) {
-        const matches = NAV_ITEMS.some(
-          (item) =>
-            item.id === tab && (item.label.toLowerCase().includes(q) || item.keywords.includes(q)),
-        );
-        if (!matches) {
-          currentSearchQuery = "";
-          setSearchQuery("");
-        }
+      if (!navItemsMatching(currentSearchQuery).some((item) => item.id === tab)) {
+        currentSearchQuery = "";
+        setSearchQuery("");
       }
     },
     { defer: true },
@@ -1172,11 +1285,7 @@ export function SettingsWindow(props: SettingsWindowProps) {
   const handleSearchInput = (raw: string) => {
     currentSearchQuery = raw;
     setSearchQuery(raw);
-    const q = raw.trim().toLowerCase();
-    if (!q) return;
-    const matches = NAV_ITEMS.filter(
-      (item) => item.label.toLowerCase().includes(q) || item.keywords.includes(q),
-    );
+    const matches = navItemsMatching(raw);
     const first = matches[0];
     if (first && !matches.some((m) => m.id === props.activeTab)) {
       props.onChangeTab(first.id);
@@ -1246,11 +1355,17 @@ export function SettingsWindow(props: SettingsWindowProps) {
     return map;
   });
 
-  const diagnosticProviders = createMemo(() =>
-    providerGroups()
-      .map((g) => g.primary)
-      .filter((p) => p.detected_path !== null || p.state.status === "unconfigured"),
+  const diagnosticAccounts = createMemo(() =>
+    providerGroups().flatMap((g) =>
+      g.accounts.filter(
+        (p) => g.accounts.length > 1 || p.detected_path !== null || p.state.status !== "active",
+      ),
+    ),
   );
+  const diagnosticName = (provider: ProviderSnapshot) =>
+    (providerGroupById().get(provider.id)?.accounts.length ?? 0) > 1
+      ? `${provider.display_name} · ${provider.account_label ?? "Account"}`
+      : provider.display_name;
 
   // Connected-only Allowance Focus options (deduplicated by ProviderId; plus current pinned value if offline).
   const trayFocusOptions = createMemo((): ReadonlyArray<{ value: TrayFocus; label: string }> => {
@@ -1297,7 +1412,28 @@ export function SettingsWindow(props: SettingsWindowProps) {
 
   const updateMenuBarRule = (index: number, nextRule: MenuBarLayoutRule) => {
     const next = props.uiAppearance.menu_bar_rules.map((r, i) => (i === index ? nextRule : r));
-    void props.onUpdatePreferences({ menu_bar_rules: next });
+    return props.onUpdatePreferences({ menu_bar_rules: next });
+  };
+
+  const moveMenuBarRule = (index: number, direction: "up" | "down") => {
+    const target = direction === "up" ? index - 1 : index + 1;
+    const next = [...props.uiAppearance.menu_bar_rules];
+    const moved = next[index];
+    const displaced = next[target];
+    if (!moved || !displaced) return;
+    next[target] = moved;
+    next[index] = displaced;
+    void props.onUpdatePreferences({ menu_bar_rules: next }).then((applied) => {
+      if (!applied) return;
+      // Rows are keyed by position, so focus has to follow the rule to its new row.
+      queueMicrotask(() => {
+        const row = document.querySelector(`[data-testid="menubar-rule-${target}"]`);
+        const button =
+          row?.querySelector<HTMLButtonElement>(`button[data-move="${direction}"]:enabled`) ??
+          row?.querySelector<HTMLButtonElement>("button[data-move]:enabled");
+        button?.focus({ preventScroll: true });
+      });
+    });
   };
 
   const addMenuBarRule = () => {
@@ -1404,6 +1540,10 @@ export function SettingsWindow(props: SettingsWindowProps) {
       if (mainRef) {
         mainRef.scrollTop = 0;
       }
+      // In the narrow layout the categories are a horizontal strip, so keep the active one in view.
+      tablistRef
+        ?.querySelector<HTMLElement>(`#settings-tab-${tab}`)
+        ?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
     },
   );
 
@@ -1585,7 +1725,7 @@ export function SettingsWindow(props: SettingsWindowProps) {
       </Show>
 
       <aside class="pace-s-sidebar" aria-label="Settings navigation">
-        <div class="mb-2 flex items-center gap-2 px-1">
+        <div class="pace-s-brand mb-2 flex items-center gap-2 px-1">
           <PaceMark variant={props.uiAppearance.app_icon} size="sm" />
           <span class="text-[13px] font-semibold tracking-tight">pace</span>
         </div>
@@ -1594,22 +1734,35 @@ export function SettingsWindow(props: SettingsWindowProps) {
           <button
             type="button"
             onClick={() => props.onBack?.()}
-            class="pace-foot-link mb-1.5 self-start cursor-pointer text-left"
+            class="pace-foot-link pace-s-back mb-1.5 self-start cursor-pointer text-left"
           >
             ← Back to Popover
           </button>
         </Show>
 
         <input
+          ref={(el) => {
+            searchRef = el;
+          }}
           type="search"
           value={searchQuery()}
           onInput={(e) => handleSearchInput(e.currentTarget.value)}
+          onKeyDown={(e) => {
+            // First Escape clears the query; with nothing to clear it reaches App and closes Settings.
+            if (e.key !== "Escape" || e.currentTarget.value === "") return;
+            e.preventDefault();
+            e.stopPropagation();
+            handleSearchInput("");
+          }}
           placeholder="Search Settings"
           aria-label="Search Settings"
           class="pace-s-search"
         />
 
         <div
+          ref={(el) => {
+            tablistRef = el;
+          }}
           role="tablist"
           aria-orientation="vertical"
           aria-label="Settings categories"
@@ -1656,15 +1809,10 @@ export function SettingsWindow(props: SettingsWindowProps) {
               </button>
             )}
           </For>
-          <Show when={filteredNavItems().length === 0}>
-            <p class="px-2 py-2 text-xs" style={{ color: "var(--muted)" }}>
-              No matching settings.
-            </p>
-          </Show>
         </div>
 
         <div
-          class="mt-auto flex items-center justify-between border-t px-1.5 pt-2 text-[11px]"
+          class="pace-s-foot mt-auto flex items-center justify-between border-t px-1.5 pt-2 text-[11px]"
           style={{ "border-color": "var(--rule)", color: "var(--muted)" }}
         >
           <span>Pace {props.uiAppearance.app_version}</span>
@@ -1731,8 +1879,35 @@ export function SettingsWindow(props: SettingsWindowProps) {
           )}
         </Show>
 
+        <Show when={visibleTab() === null}>
+          <div
+            data-testid="settings-search-empty"
+            class="flex flex-col items-center gap-1.5 px-4 py-14 text-center text-xs"
+            style={{ color: "var(--muted)" }}
+          >
+            <p
+              role="status"
+              class="max-w-full text-[13px] font-medium break-words [overflow-wrap:anywhere]"
+              style={{ color: "var(--ink)" }}
+            >
+              No settings match “{searchQuery().trim()}”
+            </p>
+            <p>Try a provider name, “theme” or “notifications”.</p>
+            <button
+              type="button"
+              onClick={() => {
+                handleSearchInput("");
+                searchRef?.focus();
+              }}
+              class="pace-btn mt-1.5 min-h-6 cursor-pointer px-2.5 py-0.5 text-[11.5px] font-medium"
+            >
+              Clear search
+            </button>
+          </div>
+        </Show>
+
         {/* APPEARANCE */}
-        <Show when={props.activeTab === "appearance"}>
+        <Show when={visibleTab() === "appearance"}>
           <div
             id="settings-panel-appearance"
             role="tabpanel"
@@ -1951,7 +2126,7 @@ export function SettingsWindow(props: SettingsWindowProps) {
         </Show>
 
         {/* MENU BAR */}
-        <Show when={props.activeTab === "menubar"}>
+        <Show when={visibleTab() === "menubar"}>
           <div id="settings-panel-menubar" role="tabpanel" aria-labelledby="settings-tab-menubar">
             <h1 class="mb-3.5 text-[15px] font-semibold tracking-tight">Menu Bar</h1>
 
@@ -1967,7 +2142,7 @@ export function SettingsWindow(props: SettingsWindowProps) {
                   color: trayPreviewPalette().textColor,
                 }}
               >
-                <span class="shrink-0 opacity-55">Pace</span>
+                <span class="shrink-0 opacity-75">Pace</span>
                 <span class="inline-flex min-w-0 items-center gap-1.5 font-medium">
                   <span
                     class="relative inline-flex w-[18px] shrink-0 flex-col gap-[3.5px] py-[2px]"
@@ -2044,7 +2219,10 @@ export function SettingsWindow(props: SettingsWindowProps) {
                   </span>
                 </span>
               </div>
-              <p class="mt-2 mb-0 text-[11px]" style={{ color: "var(--muted)" }}>
+              <p
+                class="mt-2 mb-0 text-[11px] break-words [overflow-wrap:anywhere]"
+                style={{ color: "var(--muted)" }}
+              >
                 {menuBarPreview().explain}
               </p>
             </div>
@@ -2122,7 +2300,7 @@ export function SettingsWindow(props: SettingsWindowProps) {
                                       value={currentRule().token}
                                       onChange={(event) => {
                                         const token = event.currentTarget.value as MenuBarToken;
-                                        updateMenuBarRule(ruleIdx, {
+                                        void updateMenuBarRule(ruleIdx, {
                                           ...currentRule(),
                                           token,
                                         });
@@ -2140,7 +2318,7 @@ export function SettingsWindow(props: SettingsWindowProps) {
                                       onChange={(event) => {
                                         const kind = event.currentTarget
                                           .value as MenuBarPredicate["kind"];
-                                        updateMenuBarRule(ruleIdx, {
+                                        void updateMenuBarRule(ruleIdx, {
                                           ...currentRule(),
                                           when: defaultPredicateForKind(kind),
                                         });
@@ -2151,133 +2329,106 @@ export function SettingsWindow(props: SettingsWindowProps) {
                                       </For>
                                     </select>
 
-                                    <Show when={currentRule().when.kind === "when_used_at_least"}>
-                                      <label class="inline-flex items-center gap-1 text-[11px]">
-                                        <input
-                                          type="number"
-                                          min={0}
-                                          max={100}
-                                          aria-label={`Rule ${ruleIdx + 1} minimum percent`}
-                                          class="pace-s-num-input"
-                                          value={
-                                            currentRule().when.kind === "when_used_at_least"
-                                              ? (
-                                                  currentRule().when as Extract<
-                                                    MenuBarPredicate,
-                                                    { kind: "when_used_at_least" }
-                                                  >
-                                                ).min_used_percent
-                                              : 70
-                                          }
-                                          onChange={(event) => {
-                                            const parsed = Number.parseInt(
-                                              event.currentTarget.value,
-                                              10,
-                                            );
-                                            const clamped = Number.isFinite(parsed)
-                                              ? Math.max(0, Math.min(100, parsed))
-                                              : 0;
-                                            event.currentTarget.value = String(clamped);
-                                            updateMenuBarRule(ruleIdx, {
-                                              ...currentRule(),
-                                              when: {
-                                                kind: "when_used_at_least",
-                                                min_used_percent: clamped,
-                                              },
-                                            });
-                                          }}
-                                        />
-                                        <span style={{ color: "var(--muted)" }}>%</span>
-                                      </label>
-                                    </Show>
+                                    <div class="ml-auto flex items-center gap-1.5">
+                                      <Show when={usedPercentPredicate(currentRule().when)}>
+                                        {(when) => (
+                                          <RuleNumberInput
+                                            label={`Rule ${ruleIdx + 1} minimum percent`}
+                                            unit="%"
+                                            value={when().min_used_percent}
+                                            min={0}
+                                            max={100}
+                                            fallback={0}
+                                            onCommit={(min_used_percent) =>
+                                              updateMenuBarRule(ruleIdx, {
+                                                ...currentRule(),
+                                                when: {
+                                                  kind: "when_used_at_least",
+                                                  min_used_percent,
+                                                },
+                                              })
+                                            }
+                                          />
+                                        )}
+                                      </Show>
 
-                                    <Show when={currentRule().when.kind === "when_pace_at_least"}>
-                                      <select
-                                        aria-label={`Rule ${ruleIdx + 1} minimum severity`}
-                                        class="pace-s-select"
-                                        value={
-                                          currentRule().when.kind === "when_pace_at_least"
-                                            ? (
-                                                currentRule().when as Extract<
-                                                  MenuBarPredicate,
-                                                  { kind: "when_pace_at_least" }
-                                                >
-                                              ).min_severity
-                                            : "burning_hot"
-                                        }
-                                        onChange={(event) => {
-                                          const min_severity = event.currentTarget
-                                            .value as MenuBarSeverity;
-                                          updateMenuBarRule(ruleIdx, {
-                                            ...currentRule(),
-                                            when: {
-                                              kind: "when_pace_at_least",
-                                              min_severity,
-                                            },
-                                          });
-                                        }}
+                                      <Show when={pacePredicate(currentRule().when)}>
+                                        {(when) => (
+                                          <select
+                                            aria-label={`Rule ${ruleIdx + 1} minimum severity`}
+                                            class="pace-s-select"
+                                            value={when().min_severity}
+                                            onChange={(event) => {
+                                              const min_severity = event.currentTarget
+                                                .value as MenuBarSeverity;
+                                              void updateMenuBarRule(ruleIdx, {
+                                                ...currentRule(),
+                                                when: { kind: "when_pace_at_least", min_severity },
+                                              });
+                                            }}
+                                          >
+                                            <For each={MENU_BAR_SEVERITY_OPTIONS}>
+                                              {(opt) => (
+                                                <option value={opt.value}>{opt.label}</option>
+                                              )}
+                                            </For>
+                                          </select>
+                                        )}
+                                      </Show>
+
+                                      <Show when={resetPredicate(currentRule().when)}>
+                                        {(when) => (
+                                          <RuleNumberInput
+                                            label={`Rule ${ruleIdx + 1} reset minutes`}
+                                            unit="min"
+                                            value={Math.max(1, Math.round(when().max_secs / 60))}
+                                            min={1}
+                                            max={10_080}
+                                            fallback={60}
+                                            onCommit={(mins) =>
+                                              updateMenuBarRule(ruleIdx, {
+                                                ...currentRule(),
+                                                when: {
+                                                  kind: "when_reset_within_secs",
+                                                  max_secs: mins * 60,
+                                                },
+                                              })
+                                            }
+                                          />
+                                        )}
+                                      </Show>
+
+                                      <button
+                                        type="button"
+                                        data-move="up"
+                                        aria-label={`Move rule ${ruleIdx + 1} up`}
+                                        disabled={ruleIdx === 0}
+                                        onClick={() => moveMenuBarRule(ruleIdx, "up")}
+                                        class="pace-btn-subtle shrink-0 cursor-pointer px-2 py-1 text-[11px] disabled:cursor-not-allowed disabled:opacity-45"
                                       >
-                                        <For each={MENU_BAR_SEVERITY_OPTIONS}>
-                                          {(opt) => <option value={opt.value}>{opt.label}</option>}
-                                        </For>
-                                      </select>
-                                    </Show>
-
-                                    <Show
-                                      when={currentRule().when.kind === "when_reset_within_secs"}
-                                    >
-                                      <label class="inline-flex items-center gap-1 text-[11px]">
-                                        <input
-                                          type="number"
-                                          min={1}
-                                          max={10080}
-                                          aria-label={`Rule ${ruleIdx + 1} reset minutes`}
-                                          class="pace-s-num-input"
-                                          value={
-                                            currentRule().when.kind === "when_reset_within_secs"
-                                              ? Math.max(
-                                                  1,
-                                                  Math.round(
-                                                    (
-                                                      currentRule().when as Extract<
-                                                        MenuBarPredicate,
-                                                        { kind: "when_reset_within_secs" }
-                                                      >
-                                                    ).max_secs / 60,
-                                                  ),
-                                                )
-                                              : 60
-                                          }
-                                          onChange={(event) => {
-                                            const parsed = Number.parseInt(
-                                              event.currentTarget.value,
-                                              10,
-                                            );
-                                            const mins = Number.isFinite(parsed)
-                                              ? Math.max(1, Math.min(10_080, parsed))
-                                              : 60;
-                                            event.currentTarget.value = String(mins);
-                                            updateMenuBarRule(ruleIdx, {
-                                              ...currentRule(),
-                                              when: {
-                                                kind: "when_reset_within_secs",
-                                                max_secs: mins * 60,
-                                              },
-                                            });
-                                          }}
-                                        />
-                                        <span style={{ color: "var(--muted)" }}>min</span>
-                                      </label>
-                                    </Show>
-
-                                    <button
-                                      type="button"
-                                      aria-label={`Remove rule ${ruleIdx + 1}`}
-                                      onClick={() => removeMenuBarRule(ruleIdx)}
-                                      class="pace-btn-subtle shrink-0 cursor-pointer px-2 py-1 text-[11px]"
-                                    >
-                                      ×
-                                    </button>
+                                        ↑
+                                      </button>
+                                      <button
+                                        type="button"
+                                        data-move="down"
+                                        aria-label={`Move rule ${ruleIdx + 1} down`}
+                                        disabled={
+                                          ruleIdx >= props.uiAppearance.menu_bar_rules.length - 1
+                                        }
+                                        onClick={() => moveMenuBarRule(ruleIdx, "down")}
+                                        class="pace-btn-subtle shrink-0 cursor-pointer px-2 py-1 text-[11px] disabled:cursor-not-allowed disabled:opacity-45"
+                                      >
+                                        ↓
+                                      </button>
+                                      <button
+                                        type="button"
+                                        aria-label={`Remove rule ${ruleIdx + 1}`}
+                                        onClick={() => removeMenuBarRule(ruleIdx)}
+                                        class="pace-btn-subtle shrink-0 cursor-pointer px-2 py-1 text-[11px]"
+                                      >
+                                        ×
+                                      </button>
+                                    </div>
                                   </div>
                                 )}
                               </Show>
@@ -2315,29 +2466,6 @@ export function SettingsWindow(props: SettingsWindowProps) {
                 </button>
               </div>
 
-              <div class="pace-s-row">
-                <div>
-                  Notify when limits reset
-                  <span class="pace-s-sub">
-                    Send a desktop notification when a constrained quota window resets
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  role="switch"
-                  aria-label="Notify when limits reset"
-                  aria-checked={props.uiAppearance.notify_on_reset ? "true" : "false"}
-                  onClick={() =>
-                    void props.onUpdatePreferences({
-                      notify_on_reset: !props.uiAppearance.notify_on_reset,
-                    })
-                  }
-                  class="pace-switch shrink-0 cursor-pointer"
-                >
-                  <span class="pace-switch-thumb" aria-hidden="true" />
-                </button>
-              </div>
-
               <div class="pace-s-row-stacked">
                 <div>
                   Allowance focus
@@ -2358,7 +2486,7 @@ export function SettingsWindow(props: SettingsWindowProps) {
         </Show>
 
         {/* PROVIDERS */}
-        <Show when={props.activeTab === "providers"}>
+        <Show when={visibleTab() === "providers"}>
           <div
             id="settings-panel-providers"
             role="tabpanel"
@@ -2405,17 +2533,30 @@ export function SettingsWindow(props: SettingsWindowProps) {
                                 <ProviderGlyph id={providerId} class="h-4 w-4" />
                               </span>
                               <div class="min-w-0">
-                                <div class="truncate font-medium" style={{ color: "var(--ink)" }}>
-                                  {provider().display_name}
+                                <div class="flex min-w-0 items-center gap-1.5">
+                                  <span
+                                    class="truncate font-medium"
+                                    style={{ color: "var(--ink)" }}
+                                  >
+                                    {provider().display_name}
+                                  </span>
+                                  <Show when={subtitle().warn}>
+                                    <span
+                                      class="shrink-0 text-[10.5px] font-medium whitespace-nowrap"
+                                      style={{ color: "var(--warn)" }}
+                                    >
+                                      ▲ Degraded
+                                    </span>
+                                  </Show>
                                 </div>
                                 <span
-                                  title={subtitle().text}
-                                  class="pace-s-sub truncate"
+                                  title={subtitle().text.replaceAll("`", "")}
+                                  class="pace-s-sub line-clamp-2 break-words [overflow-wrap:anywhere]"
                                   style={{
                                     color: subtitle().warn ? "var(--warn)" : "var(--muted)",
                                   }}
                                 >
-                                  {subtitle().text}
+                                  <InlineCodeText text={subtitle().text} />
                                 </span>
                               </div>
                             </div>
@@ -2554,11 +2695,12 @@ export function SettingsWindow(props: SettingsWindowProps) {
             </section>
 
             <p class="pace-s-note">
-              Local CLIs (Claude Code, Codex, Gemini, GitHub Copilot, Grok) sync automatically with
-              zero setup. Only connected providers appear in your popover and menu bar selector.
+              Local CLIs (Claude Code, Codex, Gemini, GitHub Copilot, Grok, OpenCode) sync
+              automatically with zero setup. Only connected providers appear in your popover and
+              menu bar selector.
             </p>
 
-            <Show when={diagnosticProviders().length > 0}>
+            <Show when={diagnosticAccounts().length > 0}>
               <details
                 open={activeProviders().length === 0}
                 class="rounded-xl px-3 py-2.5 text-xs"
@@ -2574,48 +2716,32 @@ export function SettingsWindow(props: SettingsWindowProps) {
                   CLI paths &amp; diagnostics
                 </summary>
                 <div class="mt-2.5 flex flex-col gap-2">
-                  <For each={diagnosticProviders()}>
+                  <For each={diagnosticAccounts()}>
                     {(provider) => (
                       <div class="flex flex-col gap-0.5">
                         <div class="flex items-baseline justify-between gap-2">
-                          <span class="font-medium" style={{ color: "var(--ink)" }}>
-                            {provider.display_name}
+                          <span
+                            class="min-w-0 font-medium break-words [overflow-wrap:anywhere]"
+                            style={{ color: "var(--ink)" }}
+                          >
+                            {diagnosticName(provider)}
                           </span>
                           <span
                             title={pathOrOriginLabel(provider)}
-                            class="max-w-[240px] truncate font-mono text-[10.5px]"
+                            class="max-w-[240px] shrink-0 truncate font-mono text-[10.5px]"
                           >
                             {pathOrOriginLabel(provider)}
                           </span>
                         </div>
-                        <Show when={provider.state.status === "unconfigured"}>
-                          <p class="m-0 text-[11px] leading-snug break-words [overflow-wrap:anywhere]">
-                            <For
-                              each={(provider.state.status === "unconfigured"
-                                ? provider.last_attempt?.kind === "disconnect_incomplete"
-                                  ? (provider.last_attempt.detail ??
-                                    "Disconnect incomplete — click Disconnect to retry")
-                                  : provider.state.hint
-                                : ""
-                              ).split(/(`[^`]+`)/g)}
-                            >
-                              {(part) =>
-                                part.startsWith("`") && part.endsWith("`") && part.length > 2 ? (
-                                  <code
-                                    class="rounded px-1 py-0.5 font-mono text-[10px]"
-                                    style={{
-                                      "background-color": "var(--surface)",
-                                      color: "var(--ink)",
-                                    }}
-                                  >
-                                    {part.slice(1, -1)}
-                                  </code>
-                                ) : (
-                                  part
-                                )
-                              }
-                            </For>
-                          </p>
+                        <Show when={accountProblem(provider)}>
+                          {(problem) => (
+                            <p class="m-0 text-[11px] leading-snug break-words [overflow-wrap:anywhere]">
+                              <Show when={provider.state.status === "degraded"}>
+                                <span style={{ color: "var(--warn)" }}>▲ Degraded: </span>
+                              </Show>
+                              <InlineCodeText text={problem()} />
+                            </p>
+                          )}
                         </Show>
                       </div>
                     )}
@@ -2627,7 +2753,7 @@ export function SettingsWindow(props: SettingsWindowProps) {
         </Show>
 
         {/* USAGE & SPEND */}
-        <Show when={props.activeTab === "spend"}>
+        <Show when={visibleTab() === "spend"}>
           <SpendPanel
             spendSnapshot={props.spendSnapshot ?? null}
             windowDays={props.spendWindowDays}
@@ -2643,7 +2769,7 @@ export function SettingsWindow(props: SettingsWindowProps) {
         </Show>
 
         {/* GENERAL */}
-        <Show when={props.activeTab === "general"}>
+        <Show when={visibleTab() === "general"}>
           <div id="settings-panel-general" role="tabpanel" aria-labelledby="settings-tab-general">
             <h1 class="mb-3.5 text-[15px] font-semibold tracking-tight">General</h1>
 
@@ -2773,6 +2899,32 @@ export function SettingsWindow(props: SettingsWindowProps) {
                   </Show>
                 </div>
               </Show>
+            </div>
+
+            <div class="pace-s-group-label">Notifications</div>
+            <div class="pace-s-group">
+              <div class="pace-s-row">
+                <div>
+                  Notify when limits reset
+                  <span class="pace-s-sub">
+                    Send a desktop notification when a constrained quota window resets
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-label="Notify when limits reset"
+                  aria-checked={props.uiAppearance.notify_on_reset ? "true" : "false"}
+                  onClick={() =>
+                    void props.onUpdatePreferences({
+                      notify_on_reset: !props.uiAppearance.notify_on_reset,
+                    })
+                  }
+                  class="pace-switch shrink-0 cursor-pointer"
+                >
+                  <span class="pace-switch-thumb" aria-hidden="true" />
+                </button>
+              </div>
             </div>
 
             <div class="pace-s-group-label">App Icon</div>
