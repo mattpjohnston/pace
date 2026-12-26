@@ -11,6 +11,7 @@ import {
 import type {
   DashboardSnapshot,
   ProviderId,
+  ProviderSnapshot,
   SetupActionResult,
   SetupStatus,
   SpendSnapshot,
@@ -65,6 +66,7 @@ import {
   formatDurationOpt,
   formatFreshness,
   formatWindowLabel,
+  providerInstanceKey,
   summarizeSnapshotHealth,
 } from "./lib/format";
 import { GearIcon, RefreshIcon } from "./components/Icons";
@@ -120,13 +122,89 @@ function webConnectorStateChanged(
   });
 }
 
+type ProviderRow = ProviderSnapshot & { rowKey: string };
+type DashboardRows = Omit<DashboardSnapshot, "providers"> & { providers: ProviderRow[] };
+
+function assignProviderRowKeys(
+  previous: ReadonlyArray<ProviderRow>,
+  nextProviders: ReadonlyArray<ProviderSnapshot>,
+  rememberedRowKeys: Map<string, string>,
+  allocId: () => number,
+): ProviderRow[] {
+  const usedKeys = new Set<string>();
+  const usedPrevIndices = new Set<number>();
+  const assigned: Array<string | undefined> = Array.from({ length: nextProviders.length });
+
+  // Pass 1: preserve exact live matches first so returning siblings never steal an active row key.
+  for (let i = 0; i < nextProviders.length; i += 1) {
+    const provider = nextProviders[i];
+    if (!provider) continue;
+    const prevIdx = previous.findIndex(
+      (p, idx) =>
+        !usedPrevIndices.has(idx) &&
+        p.id === provider.id &&
+        (p.account_label ?? null) === (provider.account_label ?? null),
+    );
+    if (prevIdx >= 0) {
+      const exactPrev = previous[prevIdx];
+      if (exactPrev && !usedKeys.has(exactPrev.rowKey)) {
+        usedPrevIndices.add(prevIdx);
+        usedKeys.add(exactPrev.rowKey);
+        assigned[i] = exactPrev.rowKey;
+        rememberedRowKeys.set(providerInstanceKey(provider), exactPrev.rowKey);
+      }
+    }
+  }
+
+  // Pass 2: reuse remembered keys for returning siblings and lone-account null <-> label aliases
+  // while guaranteeing distinct live keys across every row in the snapshot.
+  for (let i = 0; i < nextProviders.length; i += 1) {
+    if (assigned[i] !== undefined) continue;
+    const provider = nextProviders[i];
+    if (!provider) continue;
+    const instKey = providerInstanceKey(provider);
+    const remembered = rememberedRowKeys.get(instKey);
+    const before = previous.filter((p) => p.id === provider.id);
+    const after = nextProviders.filter((p) => p.id === provider.id);
+    const lonePrev = before.length === 1 && after.length === 1 ? before[0] : undefined;
+    const loneAlias =
+      lonePrev && (lonePrev.account_label == null || provider.account_label == null)
+        ? lonePrev.rowKey
+        : undefined;
+
+    let key: string;
+    if (provider.account_label != null && remembered && !usedKeys.has(remembered)) {
+      key = remembered;
+    } else if (loneAlias && !usedKeys.has(loneAlias)) {
+      key = loneAlias;
+    } else if (remembered && !usedKeys.has(remembered)) {
+      key = remembered;
+    } else if (!usedKeys.has(instKey)) {
+      key = instKey;
+    } else {
+      key = `${instKey}#${allocId()}`;
+    }
+
+    usedKeys.add(key);
+    assigned[i] = key;
+    rememberedRowKeys.set(instKey, key);
+  }
+
+  return nextProviders.map((provider, i) => ({
+    ...provider,
+    rowKey: assigned[i] ?? `${providerInstanceKey(provider)}#${allocId()}`,
+  }));
+}
+
 function App() {
   const initialRoute = readInitialWindowRoute();
   const isDedicatedSettingsWindow = initialRoute.isSettingsWindow;
   const [inlineSettingsOpen, setInlineSettingsOpen] = createSignal(false);
   const [settingsTab, setSettingsTab] = createSignal<SettingsTab>(initialRoute.initialTab);
   const [externalSettingsNavNonce, setExternalSettingsNavNonce] = createSignal(0);
-  const [store, setStore] = createStore<{ snapshot: DashboardSnapshot | null }>({
+  let nextRowId = 0;
+  const rememberedRowKeys = new Map<string, string>();
+  const [store, setStore] = createStore<{ snapshot: DashboardRows | null }>({
     snapshot: null,
   });
   const [errorMsg, setErrorMsg] = createSignal<string | null>(null);
@@ -622,7 +700,15 @@ function App() {
       return;
     }
     lastAppliedCapturedAt = next.captured_at_unix_secs;
-    setStore(reconcile({ snapshot: structuredClone(snapshot(next)) }));
+    const previous = store.snapshot?.providers ?? [];
+    const dashboard = structuredClone(snapshot(next));
+    const providers = assignProviderRowKeys(
+      previous,
+      dashboard.providers,
+      rememberedRowKeys,
+      () => ++nextRowId,
+    );
+    setStore(reconcile({ snapshot: { ...dashboard, providers } }, "rowKey"));
     setErrorMsg(null);
     setNowUnix(isTauriRuntime() ? Math.floor(Date.now() / 1000) : next.captured_at_unix_secs);
   };
@@ -1513,6 +1599,12 @@ function App() {
                       }}
                     >
                       <span class="truncate">
+                        <Show when={bottleneck().pace.kind === "burning_hot"}>
+                          <span aria-hidden="true">▲ </span>
+                        </Show>
+                        <Show when={bottleneck().pace.kind === "exhausted"}>
+                          <span aria-hidden="true">× </span>
+                        </Show>
                         {bottleneck().provider_short} {bottleneck().used_percent}%
                         {bottleneck().resets_in_secs !== null
                           ? ` · ${formatDurationOpt(bottleneck().resets_in_secs)}`

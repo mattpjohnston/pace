@@ -38,6 +38,9 @@ export function formatDurationCompact(totalSecs: number): string {
     return "<1m";
   }
   const days = Math.floor(totalSecs / 86_400);
+  if (days >= 100) {
+    return `${days}d`;
+  }
   const hours = Math.floor((totalSecs % 86_400) / 3_600);
   const mins = Math.floor((totalSecs % 3_600) / 60);
 
