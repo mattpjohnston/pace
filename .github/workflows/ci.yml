@@ -50,18 +50,27 @@ jobs:
           cache-dependency-path: apps/gui/pnpm-lock.yaml
 
       - name: Cache Playwright headless Chromium
+        id: pw-cache
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/.cache/ms-playwright
           key: playwright-shell-${{ runner.os }}-${{ hashFiles('apps/gui/pnpm-lock.yaml') }}
 
-      - name: Install GUI dependencies & Chromium
-        run: |
-          pnpm --dir apps/gui install --frozen-lockfile
-          pnpm --dir apps/gui exec playwright install --with-deps --only-shell chromium
+      - name: Install GUI dependencies
+        run: pnpm --dir apps/gui install --frozen-lockfile
+
+      - name: Install Playwright headless Chromium shell
+        if: steps.pw-cache.outputs.cache-hit != 'true'
+        run: pnpm --dir apps/gui exec playwright install --only-shell chromium
 
       - name: Run full workspace gate
         run: cargo xtask check
+
+      - name: Dead code and GUI bundle size budget
+        run: |
+          set -euo pipefail
+          pnpm --dir apps/gui run knip
+          ./scripts/check-bundle-size
 
       - name: Run Playwright GUI E2E
         env:
@@ -71,7 +80,7 @@ jobs:
   changes:
     name: Detect PR Scopes
     if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     outputs:
       cross_os: ${{ steps.filter.outputs.cross_os }}
       cross_os_rust: ${{ steps.filter.outputs.cross_os_rust }}
@@ -122,7 +131,7 @@ jobs:
             printf '  %s\n' "$file"
             case "$file" in
               # Safe non-cross-OS / non-desktop exclusions (still fully checked by `verify`):
-              README.md|ROADMAP.md|AGENTS.md|LICENSE|.editorconfig|.gitignore|rustfmt.toml|mutants.toml|.githooks/*|formal/*|packaging/systemd/*|packaging/homebrew/pace.rb|packaging/homebrew/Formula/*|packaging/homebrew/test_render_tap.py)
+              README.md|ROADMAP.md|AGENTS.md|CLAUDE.md|docs/*|LICENSE|.editorconfig|.gitignore|rustfmt.toml|mutants.toml|.githooks/*|formal/*|packaging/systemd/*|packaging/homebrew/pace.rb|packaging/homebrew/Formula/*|packaging/homebrew/test_render_tap.py)
                 ;;
               # Root & shared desktop-dependency manifests/lockfiles:
               Cargo.toml|Cargo.lock|crates/core/Cargo.toml|crates/providers/Cargo.toml)
@@ -383,10 +392,15 @@ jobs:
         with:
           tool: cargo-deny
 
+      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2
+        with:
+          tool: cargo-machete
+
       - name: Audit root and desktop Cargo lockfiles
         run: |
           cargo deny --log-level warn --manifest-path ./Cargo.toml --all-features check
           cargo deny --log-level warn --manifest-path apps/desktop/Cargo.toml --all-features check
+          cargo machete . apps/desktop
 
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
@@ -394,6 +408,40 @@ jobs:
 
       - name: Audit SolidJS frontend dependencies
         run: pnpm --dir apps/gui audit --audit-level=high
+
+  hygiene:
+    name: Secret Scan
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install pinned gitleaks
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL -o "$tmp/gitleaks.tar.gz" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz"
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $tmp/gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf "$tmp/gitleaks.tar.gz" -C "$tmp" gitleaks
+          install -m 0755 "$tmp/gitleaks" "$RUNNER_TEMP/gitleaks"
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      - name: Secret scan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            gitleaks git --no-banner --redact --log-opts="${BASE_SHA}..${HEAD_SHA}" .
+          else
+            gitleaks dir --no-banner --redact .
+          fi
 
   mutants:
     name: Mutation Testing (pace-core)

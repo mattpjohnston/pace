@@ -1,5 +1,7 @@
 # Agent judgment rules for `pace`
 
+Read [docs/PRODUCT.md](docs/PRODUCT.md), [docs/DESIGN.md](docs/DESIGN.md), and [docs/SECURITY.md](docs/SECURITY.md) for product scope, UI/UX bar, and threat model.
+
 Mechanical gates run through `cargo xtask check` and `.githooks/*`. Never bypass or weaken them.
 
 Only human judgment rules that static tools cannot enforce belong here.

@@ -130,7 +130,7 @@ function webConnectorStateChanged(
   });
 }
 
-export function App() {
+function App() {
   const initialRoute = readInitialWindowRoute();
   const isDedicatedSettingsWindow = initialRoute.isSettingsWindow;
   const [inlineSettingsOpen, setInlineSettingsOpen] = createSignal(false);
