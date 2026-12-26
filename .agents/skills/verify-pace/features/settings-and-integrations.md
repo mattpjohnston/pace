@@ -4,7 +4,7 @@ Settings lets users configure appearance, motion effects, live menu bar layouts,
 
 ## Sub-features
 
-- `settings-appearance-and-tabs` switches Color scheme, Palette, and Surface material live (`data-scheme`, `data-palette`, `data-material`), navigates Settings tabs, filters via `Search Settings`, and opens/closes `About Pace`.
+- `settings-appearance-and-tabs` switches Color scheme and Palette live (`data-scheme`, `data-palette`), navigates Settings tabs, filters via `Search Settings`, and opens/closes `About Pace`.
 - `settings-menubar-preview` updates `Menu bar display` (`Icon`, `%`, `Full`, `Custom`) and custom conditional layout rules in the live menu bar preview.
 - `setup-claude-hook` writes `pace hook claude-statusline` to isolated `~/.claude/settings.json`, preserves idempotency and conflict guards, and caches piped `rate_limits` JSON in `~/.cache/pace/claude-statusline.json` while invalidating `last-snapshot.json`.
 - `setup-snippets` prints Waybar, tmux, Starship, and systemd integration snippets via `pace setup`.
@@ -21,7 +21,7 @@ Preconditions:
 
 - Isolated instance launched with GUI enabled and verified with `verify-pace doctor --run-dir "$RUN_DIR"`.
 
-- **Settings tabs, live appearance, menu bar preview, search, and About.** Open `/?window=settings&tab=appearance` at `720x540`, switch to `Dark` + `Stone` + `Glass`, test `Menu Bar` (`Full` and `Custom`), filter via `Search Settings`, and open/close `About Pace`. Run:
+- **Settings tabs, live appearance, menu bar preview, search, and About.** Open `/?window=settings&tab=appearance` at `720x540`, switch to `Dark` + `Stone`, test `Menu Bar` (`Full` and `Custom`), filter via `Search Settings`, and open/close `About Pace`. Run:
   ```sh
   .agents/skills/verify-pace/scripts/verify-pace browser \
     --run-dir "$RUN_DIR" \
@@ -32,14 +32,12 @@ Preconditions:
     --expect-no-overflow \
     --actions-json '[
       {"op":"assert_visible","role":"heading","name":"Appearance","level":1},
-      {"op":"assert_dataset","key":"material","value":"classic"},
+      {"op":"assert_visible","testId":"appearance-live-preview"},
       {"op":"screenshot","name":"settings-appearance-before"},
       {"op":"click","within":{"role":"radiogroup","name":"Color scheme"},"role":"radio","name":"Dark"},
       {"op":"click","within":{"role":"radiogroup","name":"Palette"},"role":"radio","name":"Stone"},
-      {"op":"click","within":{"role":"radiogroup","name":"Surface material"},"role":"radio","name":"Glass"},
       {"op":"assert_dataset","key":"scheme","value":"dark"},
       {"op":"assert_dataset","key":"palette","value":"stone"},
-      {"op":"assert_dataset","key":"material","value":"glass"},
       {"op":"click","role":"tab","name":"Menu Bar"},
       {"op":"assert_visible","text":"Live menu bar preview"},
       {"op":"click","within":{"role":"radiogroup","name":"Menu bar display"},"role":"radio","name":"Full"},
