@@ -114,9 +114,9 @@ Runs `pace tui --fixture-dir <copy> --now <now>` inside a dedicated PTY, sends e
     {"op":"assert_attr","role":"meter","name":"Claude 5h quota","attr":"aria-valuenow","value":"72"},
     {"op":"screenshot","name":"popover-before-trace"},
     {"op":"click","role":"button","name":"Show Claude trace"},
-    {"op":"assert_visible","text":"Activity trend"},
-    {"op":"fill","role":"slider","name":"Scrub Claude activity history","value":"3"},
-    {"op":"assert_visible","text":"Bucket 4/12 · 22% of peak"}
+    {"op":"assert_visible","text":"Allowance history"},
+    {"op":"fill","role":"slider","name":"Scrub Claude allowance history","value":"4"},
+    {"op":"assert_visible","text":"6% · Reset"}
   ]'
 ```
 
