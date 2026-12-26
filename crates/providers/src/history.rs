@@ -4,7 +4,7 @@ use pace_core::{
     QuotaWindow, SourceHealth,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
 use std::path::Path;
 use tempfile::NamedTempFile;
@@ -20,6 +20,29 @@ struct AllowanceHistoryFile {
     schema_version: u32,
     #[serde(default)]
     entries: BTreeMap<String, AllowanceHistoryRing>,
+}
+
+#[derive(Deserialize)]
+struct RawAllowanceHistoryFile {
+    schema_version: u32,
+    #[serde(default)]
+    entries: BTreeMap<String, Box<serde_json::value::RawValue>>,
+}
+
+#[derive(Deserialize)]
+struct LenientAllowanceHistoryRing {
+    #[serde(default)]
+    points: Vec<Box<serde_json::value::RawValue>>,
+    #[serde(default)]
+    last_resets_at_unix_secs: Option<u64>,
+    #[serde(default)]
+    last_pool_label: Option<String>,
+}
+
+struct ParsedHistoryFile {
+    entries: BTreeMap<String, AllowanceHistoryRing>,
+    raw_keys: BTreeSet<String>,
+    dropped_malformed: bool,
 }
 
 const fn history_source_class(source_health: SourceHealth) -> Option<&'static str> {
@@ -40,6 +63,18 @@ const fn window_kind_slug(kind: pace_core::WindowKind) -> &'static str {
     }
 }
 
+const fn history_window_duration_key(window_kind: pace_core::WindowKind, window_secs: u64) -> u64 {
+    match window_kind {
+        // Calendar monthly windows vary across 28/29/30/31-day months (for example GitHub Copilot);
+        // normalize them to one canonical duration key so monthly history stays continuous across
+        // month rollovers while distinct Rolling5h/Weekly7d/DailyApi durations remain isolated.
+        pace_core::WindowKind::Monthly => pace_core::WindowDuration::MONTHLY_30D.as_secs(),
+        pace_core::WindowKind::Rolling5h
+        | pace_core::WindowKind::Weekly7d
+        | pace_core::WindowKind::DailyApi => window_secs,
+    }
+}
+
 fn history_scope_key(
     id: pace_core::ProviderId,
     account_label: Option<&str>,
@@ -48,10 +83,11 @@ fn history_scope_key(
     window_secs: u64,
     pool_label: Option<&str>,
 ) -> String {
+    let duration_key = history_window_duration_key(window_kind, window_secs);
     let tail = serde_json::to_string(&(account_label.unwrap_or(""), pool_label.unwrap_or("")))
         .unwrap_or_else(|_| "[\"\",\"\"]".to_owned());
     format!(
-        "{}|{source_class}|{}|{window_secs}|{tail}",
+        "{}|{source_class}|{}|{duration_key}|{tail}",
         id.cli_slug(),
         window_kind_slug(window_kind)
     )
@@ -71,7 +107,7 @@ pub(crate) fn primary_history_window_identity(
     let win = select_primary_history_window(windows)?;
     Some((
         win.kind,
-        win.window_secs.as_secs(),
+        history_window_duration_key(win.kind, win.window_secs.as_secs()),
         win.pool_label.as_ref().map(|l| l.as_str().to_owned()),
     ))
 }
@@ -101,6 +137,53 @@ fn observation_from_window(
     })
 }
 
+fn parse_ring_resilient(raw_json: &str) -> (Option<AllowanceHistoryRing>, bool) {
+    if let Ok(ring) = serde_json::from_str::<AllowanceHistoryRing>(raw_json) {
+        return (Some(ring), false);
+    }
+    let Ok(lenient) = serde_json::from_str::<LenientAllowanceHistoryRing>(raw_json) else {
+        return (None, true);
+    };
+    let valid_points: Vec<pace_core::AllowanceHistoryPoint> = lenient
+        .points
+        .into_iter()
+        .filter_map(|raw_pt| serde_json::from_str(raw_pt.get()).ok())
+        .collect();
+    let ring = AllowanceHistoryRing::from_sanitized(
+        valid_points,
+        lenient.last_resets_at_unix_secs,
+        lenient.last_pool_label,
+    );
+    if ring.is_empty() {
+        (None, true)
+    } else {
+        (Some(ring), true)
+    }
+}
+
+fn parse_history_file_resilient(raw: &[u8]) -> Option<ParsedHistoryFile> {
+    let parsed: RawAllowanceHistoryFile = serde_json::from_slice(raw).ok()?;
+    if parsed.schema_version != ALLOWANCE_HISTORY_SCHEMA_VERSION {
+        return None;
+    }
+    let mut entries = BTreeMap::new();
+    let mut raw_keys = BTreeSet::new();
+    let mut dropped_malformed = false;
+    for (key, raw_ring) in parsed.entries {
+        raw_keys.insert(key.clone());
+        let (ring_opt, dropped) = parse_ring_resilient(raw_ring.get());
+        dropped_malformed |= dropped;
+        if let Some(ring) = ring_opt {
+            entries.insert(key, ring);
+        }
+    }
+    Some(ParsedHistoryFile {
+        entries,
+        raw_keys,
+        dropped_malformed,
+    })
+}
+
 fn read_history_file_nofollow(path: &Path) -> Option<BTreeMap<String, AllowanceHistoryRing>> {
     let (file, _) = open_regular_file_nofollow(path, false)?;
     let mut raw = Vec::new();
@@ -112,8 +195,7 @@ fn read_history_file_nofollow(path: &Path) -> Option<BTreeMap<String, AllowanceH
     if raw.len() > MAX_ALLOWANCE_HISTORY_FILE_BYTES {
         return None;
     }
-    let parsed: AllowanceHistoryFile = serde_json::from_slice(&raw).ok()?;
-    (parsed.schema_version == ALLOWANCE_HISTORY_SCHEMA_VERSION).then_some(parsed.entries)
+    parse_history_file_resilient(&raw).map(|parsed| parsed.entries)
 }
 
 fn acquire_history_lock(dir: &Path) -> Option<std::fs::File> {
@@ -196,6 +278,8 @@ fn attach_entries_to_snapshot_with_origin(
     snapshot: &mut DashboardSnapshot,
     origin_sources: Option<&BTreeMap<String, SourceHealth>>,
 ) {
+    let ref_now = pace_core::snapshot_ref_now(snapshot);
+    let max_allowed = ref_now.saturating_add(pace_core::ALLOWANCE_HISTORY_FUTURE_SKEW_SECS);
     for provider in &mut snapshot.providers {
         let instance_key = provider.instance_key();
         let effective_source = if provider.source_health == SourceHealth::SnapshotCache {
@@ -235,10 +319,14 @@ fn attach_entries_to_snapshot_with_origin(
                         .as_ref()
                         .map(pace_core::NonEmptyLabel::as_str),
                 );
-                if let Some(ring) = entries.get(&key)
-                    && !ring.is_empty()
-                {
-                    *allowance_history = ring.points().to_vec();
+                if let Some(ring) = entries.get(&key) {
+                    let valid: Vec<pace_core::AllowanceHistoryPoint> = ring
+                        .points()
+                        .iter()
+                        .copied()
+                        .filter(|pt| pt.observed_at_unix_secs <= max_allowed)
+                        .collect();
+                    *allowance_history = valid;
                 } else {
                     allowance_history.clear();
                 }
@@ -249,28 +337,37 @@ fn attach_entries_to_snapshot_with_origin(
     }
 }
 
-/// Records observed active windows into `<cache_root>/pace/allowance-history.json` and attaches
-/// the ring matching each active provider's primary (shortest) window.
+/// Records observed active windows into `<cache_root>/pace/allowance-history.json` while rechecking
+/// `web_state_matches` under `allowance-history.lock` before persisting any web/extension history
+/// rings, preventing an interleaved Disconnect from having web history written back.
 ///
-/// Entries are scoped by `(ProviderId, account_label, source_class, window_kind, window_secs, pool_label)`.
-pub fn record_and_attach_allowance_history(cache_root: &Path, snapshot: &mut DashboardSnapshot) {
+/// Returns the `web_state_matches` outcome observed under the lock (or prior to early exit).
+pub(crate) fn record_and_attach_allowance_history_if_web_unchanged<F>(
+    cache_root: &Path,
+    snapshot: &mut DashboardSnapshot,
+    web_state_matches: F,
+) -> bool
+where
+    F: FnOnce() -> bool,
+{
     let dir = cache_root.join("pace");
     if let Ok(meta) = std::fs::symlink_metadata(&dir)
         && !meta.file_type().is_dir()
     {
-        return;
+        return web_state_matches();
     }
     if std::fs::create_dir_all(&dir).is_err() {
-        return;
+        return web_state_matches();
     }
     let Some(_lock) = acquire_history_lock(&dir) else {
-        return;
+        return web_state_matches();
     };
+    let web_unchanged = web_state_matches();
     let path = dir.join(HISTORY_FILE_NAME);
     if let Ok(meta) = std::fs::symlink_metadata(&path)
         && !meta.file_type().is_file()
     {
-        return;
+        return web_unchanged;
     }
 
     let mut entries = read_history_file_nofollow(&path).unwrap_or_default();
@@ -279,6 +376,9 @@ pub fn record_and_attach_allowance_history(cache_root: &Path, snapshot: &mut Das
         let Some(source_class) = history_source_class(provider.source_health) else {
             continue;
         };
+        if !web_unchanged && matches!(source_class, "web" | "ext") {
+            continue;
+        }
         let ProviderState::Active { windows, .. } = &provider.state else {
             continue;
         };
@@ -302,7 +402,10 @@ pub fn record_and_attach_allowance_history(cache_root: &Path, snapshot: &mut Das
                     .map(pace_core::NonEmptyLabel::as_str),
             );
             let ring = entries.entry(key).or_default();
-            if ring.record(obs).unwrap_or(false) {
+            if ring
+                .record_at(obs, snapshot.captured_at_unix_secs)
+                .unwrap_or(false)
+            {
                 dirty = true;
             }
         }
@@ -313,6 +416,16 @@ pub fn record_and_attach_allowance_history(cache_root: &Path, snapshot: &mut Das
     }
 
     attach_entries_to_snapshot_with_origin(&entries, snapshot, None);
+    web_unchanged
+}
+
+/// Records observed active windows into `<cache_root>/pace/allowance-history.json` and attaches
+/// the ring matching each active provider's primary (shortest) window.
+///
+/// Entries are scoped by `(ProviderId, account_label, source_class, window_kind, duration_key, pool_label)`
+/// where `WindowKind::Monthly` normalizes across 28/29/30/31-day calendar months.
+pub fn record_and_attach_allowance_history(cache_root: &Path, snapshot: &mut DashboardSnapshot) {
+    let _ = record_and_attach_allowance_history_if_web_unchanged(cache_root, snapshot, || true);
 }
 
 /// Attaches persisted allowance history rings without writing or fabricating samples.
@@ -438,23 +551,21 @@ pub fn remove_web_allowance_history(
     if raw.len() > MAX_ALLOWANCE_HISTORY_FILE_BYTES {
         return remove_corrupt_history_file(&path);
     }
-    let Ok(mut parsed) = serde_json::from_slice::<AllowanceHistoryFile>(&raw) else {
+    let Some(mut parsed) = parse_history_file_resilient(&raw) else {
         return remove_corrupt_history_file(&path);
     };
-    if parsed.schema_version != ALLOWANCE_HISTORY_SCHEMA_VERSION {
-        return remove_corrupt_history_file(&path);
-    }
     let prefix = web_history_key_prefix(id);
-    let before = parsed.entries.len();
+    let had_matching_key = parsed.raw_keys.iter().any(|key| key.starts_with(&prefix));
     parsed.entries.retain(|key, _| !key.starts_with(&prefix));
-    if parsed.entries.len() == before {
+    if !had_matching_key && !parsed.dropped_malformed {
         return Ok(false);
     }
     if parsed.entries.is_empty() {
-        return remove_corrupt_history_file(&path);
+        let removed_file = remove_corrupt_history_file(&path)?;
+        return Ok(had_matching_key && removed_file);
     }
     write_history_file_atomic_checked(&dir, &path, &mut parsed.entries)?;
-    Ok(true)
+    Ok(had_matching_key)
 }
 
 #[cfg(test)]
@@ -866,6 +977,395 @@ mod tests {
         assert_eq!(fresh7.len(), 1);
         assert_eq!(fresh7[0].window_kind, Some(WindowKind::Weekly7d));
         assert_eq!(fresh7[0].used_percent, 100);
+        Ok(())
+    }
+
+    fn single_window_dash(
+        id: ProviderId,
+        kind: WindowKind,
+        pool: Option<&str>,
+        duration: WindowDuration,
+        used: f64,
+        ts: u64,
+        reset: u64,
+    ) -> pace_core::DashboardSnapshot {
+        build_dashboard(
+            ts,
+            vec![active_with_source_and_windows(
+                id,
+                None,
+                SourceHealth::LiveLocal,
+                vec![win_with(kind, pool, duration, used, ts, Some(reset))],
+            )],
+        )
+    }
+
+    #[test]
+    fn monthly_ring_stays_continuous_across_calendar_months_while_non_monthly_durations_stay_distinct()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let feb_dur = WindowDuration::new(28 * 86_400)?;
+        let mar_dur = WindowDuration::new(31 * 86_400)?;
+        let feb_reset = 1_772_323_200_u64; // 2026-03-01T00:00:00Z
+        let mar_reset = 1_775_001_600_u64; // 2026-04-01T00:00:00Z
+        let t_feb = feb_reset - 3_600;
+        let t_mar = feb_reset + 3_600;
+
+        let mut feb_snap = single_window_dash(
+            ProviderId::GitHubCopilot,
+            WindowKind::Monthly,
+            Some("Premium"),
+            feb_dur,
+            0.82,
+            t_feb,
+            feb_reset,
+        );
+        record_and_attach_allowance_history(tmp.path(), &mut feb_snap);
+
+        let mut mar_snap = single_window_dash(
+            ProviderId::GitHubCopilot,
+            WindowKind::Monthly,
+            Some("Premium"),
+            mar_dur,
+            0.04,
+            t_mar,
+            mar_reset,
+        );
+        record_and_attach_allowance_history(tmp.path(), &mut mar_snap);
+        let hist = first_history(&mar_snap)?;
+        assert_eq!(hist.len(), 2);
+        assert_eq!(hist[0].used_percent, 82);
+        assert_eq!(hist[1].used_percent, 4);
+        assert!(hist[1].reset_boundary);
+
+        // Distinct Rolling5h (1h vs 5h) and DailyApi (12h vs 24h) durations remain isolated.
+        let t0 = 1_765_000_000_u64;
+        let mut r1h = single_window_dash(
+            ProviderId::ClaudePro,
+            WindowKind::Rolling5h,
+            None,
+            WindowDuration::new(3_600)?,
+            0.65,
+            t0,
+            t0 + 3_600,
+        );
+        record_and_attach_allowance_history(tmp.path(), &mut r1h);
+        let mut r5h = single_window_dash(
+            ProviderId::ClaudePro,
+            WindowKind::Rolling5h,
+            None,
+            WindowDuration::ROLLING_5H,
+            0.15,
+            t0 + 300,
+            t0 + 18_000,
+        );
+        record_and_attach_allowance_history(tmp.path(), &mut r5h);
+        assert_eq!(first_history(&r5h)?.len(), 1);
+        assert_eq!(first_history(&r5h)?[0].used_percent, 15);
+
+        let mut d12 = single_window_dash(
+            ProviderId::OpenCodeGo,
+            WindowKind::DailyApi,
+            None,
+            WindowDuration::new(43_200)?,
+            0.70,
+            t0,
+            t0 + 43_200,
+        );
+        record_and_attach_allowance_history(tmp.path(), &mut d12);
+        let mut d24 = single_window_dash(
+            ProviderId::OpenCodeGo,
+            WindowKind::DailyApi,
+            None,
+            WindowDuration::DAILY_24H,
+            0.22,
+            t0 + 300,
+            t0 + 86_400,
+        );
+        record_and_attach_allowance_history(tmp.path(), &mut d24);
+        assert_eq!(first_history(&d24)?.len(), 1);
+        assert_eq!(first_history(&d24)?[0].used_percent, 22);
+        Ok(())
+    }
+
+    #[test]
+    fn resilient_history_loader_preserves_valid_scopes_and_points_when_one_entry_is_malformed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let pace_dir = tmp.path().join("pace");
+        fs::create_dir_all(&pace_dir)?;
+        let path = pace_dir.join(HISTORY_FILE_NAME);
+        let t0 = 1_765_000_000_u64;
+
+        let claude_key = super::history_scope_key(
+            ProviderId::ClaudePro,
+            None,
+            "local",
+            WindowKind::Rolling5h,
+            WindowDuration::ROLLING_5H.as_secs(),
+            None,
+        );
+        let codex_key = super::history_scope_key(
+            ProviderId::ChatGptPlus,
+            None,
+            "local",
+            WindowKind::Rolling5h,
+            WindowDuration::ROLLING_5H.as_secs(),
+            None,
+        );
+        let broken_scope_key = super::history_scope_key(
+            ProviderId::GrokUltra,
+            None,
+            "local",
+            WindowKind::Rolling5h,
+            WindowDuration::ROLLING_5H.as_secs(),
+            None,
+        );
+
+        let payload = serde_json::json!({
+            "schema_version": ALLOWANCE_HISTORY_SCHEMA_VERSION,
+            "entries": {
+                claude_key: {
+                    "points": [
+                        { "observed_at_unix_secs": t0, "used_percent": 30, "window_kind": "rolling_5h" },
+                        { "observed_at_unix_secs": t0 + 300, "used_percent": 150, "window_kind": "rolling_5h" },
+                        { "observed_at_unix_secs": t0 + 600, "used_percent": 45, "window_kind": "rolling_5h" }
+                    ]
+                },
+                codex_key: {
+                    "points": [
+                        { "observed_at_unix_secs": t0, "used_percent": 18, "window_kind": "rolling_5h" }
+                    ]
+                },
+                broken_scope_key: "not-a-ring-object"
+            }
+        });
+        fs::write(&path, serde_json::to_string(&payload)?)?;
+
+        let mut snap = build_dashboard(
+            t0 + 900,
+            vec![
+                active_provider(ProviderId::ClaudePro, None, 0.50, t0 + 900, None),
+                active_provider(ProviderId::ChatGptPlus, None, 0.20, t0 + 900, None),
+            ],
+        );
+        attach_allowance_history(tmp.path(), &mut snap);
+
+        let ProviderState::Active {
+            allowance_history: claude_hist,
+            ..
+        } = &snap.providers[0].state
+        else {
+            return Err("expected active claude".into());
+        };
+        assert_eq!(
+            claude_hist
+                .iter()
+                .map(|pt| pt.used_percent)
+                .collect::<Vec<_>>(),
+            vec![30, 45]
+        );
+
+        let ProviderState::Active {
+            allowance_history: codex_hist,
+            ..
+        } = &snap.providers[1].state
+        else {
+            return Err("expected active codex".into());
+        };
+        assert_eq!(
+            codex_hist
+                .iter()
+                .map(|pt| pt.used_percent)
+                .collect::<Vec<_>>(),
+            vec![18]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn forward_clock_skew_in_persisted_history_prunes_and_resumes_recording()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let t0 = 1_765_000_000_u64;
+        let t_future = t0 + 7_200;
+
+        let mut s1 = build_dashboard(
+            t0,
+            vec![active_provider(ProviderId::ClaudePro, None, 0.25, t0, None)],
+        );
+        record_and_attach_allowance_history(tmp.path(), &mut s1);
+
+        // Simulate a temporary forward system clock jump writing a future point.
+        let mut s_future = build_dashboard(
+            t_future,
+            vec![active_provider(
+                ProviderId::ClaudePro,
+                None,
+                0.88,
+                t_future,
+                None,
+            )],
+        );
+        record_and_attach_allowance_history(tmp.path(), &mut s_future);
+        assert_eq!(first_history(&s_future)?.len(), 2);
+
+        // Read-only attach after clock returns hides the bogus future point.
+        let mut read_back = build_dashboard(
+            t0 + 180,
+            vec![active_provider(
+                ProviderId::ClaudePro,
+                None,
+                0.35,
+                t0 + 180,
+                None,
+            )],
+        );
+        attach_allowance_history(tmp.path(), &mut read_back);
+        assert_eq!(
+            first_history(&read_back)?
+                .iter()
+                .map(|pt| pt.used_percent)
+                .collect::<Vec<_>>(),
+            vec![25]
+        );
+
+        // Recording after clock returns prunes the future point and appends cleanly.
+        record_and_attach_allowance_history(tmp.path(), &mut read_back);
+        let hist = first_history(&read_back)?;
+        assert_eq!(
+            hist.iter()
+                .map(|pt| (pt.observed_at_unix_secs, pt.used_percent))
+                .collect::<Vec<_>>(),
+            vec![(t0, 25), (t0 + 180, 35)]
+        );
+        Ok(())
+    }
+
+    fn seed_claude_web_telemetry(
+        cache_root: &std::path::Path,
+        t0: u64,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use crate::web_telemetry::{
+            WEB_TELEMETRY_SCHEMA_VERSION, WebTelemetryFile, WebTelemetrySource, WebTelemetryWindow,
+            write_web_telemetry_atomic,
+        };
+        write_web_telemetry_atomic(
+            cache_root,
+            &WebTelemetryFile {
+                schema_version: WEB_TELEMETRY_SCHEMA_VERSION,
+                provider: ProviderId::ClaudePro,
+                source: WebTelemetrySource::Webview,
+                plan_label: "Claude Pro".to_owned(),
+                account_label: None,
+                captured_at_unix_secs: t0,
+                windows: vec![WebTelemetryWindow {
+                    kind: WindowKind::Rolling5h,
+                    pool_label: None,
+                    used_ratio: 0.60,
+                    elapsed_ratio: None,
+                    window_secs: Some(WindowDuration::ROLLING_5H.as_secs()),
+                    resets_at_unix: Some(t0 + 10_000),
+                    resets_at_iso: None,
+                    cost_usd: None,
+                    budget_usd: None,
+                }],
+                error_note: None,
+                unsupported_note: None,
+                reset_tokens: None,
+            },
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn disconnect_under_history_lock_prevents_inflight_writer_from_recreating_web_ring()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::fs_adapter::RealFileSystem;
+        use crate::web_telemetry::{remove_web_telemetry, web_telemetry_state_fingerprint};
+        use std::sync::mpsc;
+
+        let tmp = TempDir::new()?;
+        let cache_root = tmp.path().join(".cache");
+        let pace_dir = cache_root.join("pace");
+        fs::create_dir_all(&pace_dir)?;
+        let t0 = 1_765_000_000_u64;
+        seed_claude_web_telemetry(&cache_root, t0)?;
+
+        let fs_handle = RealFileSystem::with_home(tmp.path().to_string_lossy().as_ref());
+        let expected_fp = web_telemetry_state_fingerprint(&fs_handle);
+
+        // Hold `allowance-history.lock` to simulate an interleaved Disconnect running right before
+        // the in-flight writer acquires the history lock.
+        let held_lock = super::acquire_history_lock(&pace_dir).ok_or("failed to acquire lock")?;
+        let (started_tx, started_rx) = mpsc::channel();
+        let cache_for_writer = cache_root.clone();
+        let home_for_writer = tmp.path().to_string_lossy().into_owned();
+        let writer = std::thread::spawn(move || {
+            let writer_fs = RealFileSystem::with_home(home_for_writer);
+            let mut snap = build_dashboard(
+                t0 + 60,
+                vec![
+                    active_with_source_and_windows(
+                        ProviderId::ClaudePro,
+                        None,
+                        SourceHealth::WebSession,
+                        vec![win_with(
+                            WindowKind::Rolling5h,
+                            None,
+                            WindowDuration::ROLLING_5H,
+                            0.60,
+                            t0,
+                            Some(t0 + 10_000),
+                        )],
+                    ),
+                    active_with_source_and_windows(
+                        ProviderId::ChatGptPlus,
+                        None,
+                        SourceHealth::LiveLocal,
+                        vec![win_with(
+                            WindowKind::Rolling5h,
+                            None,
+                            WindowDuration::ROLLING_5H,
+                            0.25,
+                            t0 + 60,
+                            Some(t0 + 18_000),
+                        )],
+                    ),
+                ],
+            );
+            let _ = started_tx.send(());
+            super::record_and_attach_allowance_history_if_web_unchanged(
+                &cache_for_writer,
+                &mut snap,
+                || web_telemetry_state_fingerprint(&writer_fs) == expected_fp,
+            )
+        });
+
+        started_rx.recv()?;
+        fs::remove_file(crate::web_telemetry::web_telemetry_path(
+            &cache_root,
+            ProviderId::ClaudePro,
+        ))?;
+        drop(held_lock);
+
+        let web_unchanged = writer.join().map_err(|_| "writer thread panicked")?;
+        assert!(
+            !web_unchanged,
+            "writer must observe changed web telemetry fingerprint under allowance-history.lock"
+        );
+        let _ = remove_web_telemetry(&cache_root, ProviderId::ClaudePro)?;
+
+        let entries = super::read_history_file_nofollow(&pace_dir.join(HISTORY_FILE_NAME))
+            .unwrap_or_default();
+        assert!(
+            !entries.keys().any(|k| k.starts_with("claude-pro|web|")),
+            "disconnected web ring must not be written back: {entries:?}"
+        );
+        assert!(
+            entries.keys().any(|k| k.starts_with("chatgpt-plus|local|")),
+            "unrelated local CLI ring should still persist cleanly: {entries:?}"
+        );
         Ok(())
     }
 }

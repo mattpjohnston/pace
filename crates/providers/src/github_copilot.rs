@@ -2334,4 +2334,69 @@ mod tests {
         drop(held_lock);
         Ok(())
     }
+
+    #[test]
+    fn monthly_allowance_history_stays_continuous_across_28_day_to_31_day_month_rollover()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let cache_root = tmp.path().join(".cache");
+        let home_str = tmp.path().to_string_lossy().into_owned();
+        let fs_handle = RealFileSystem::with_home(home_str);
+
+        // Feb 2026 (28 days = 2_419_200s) -> Mar 2026 (31 days = 2_678_400s).
+        let feb_now = 1_772_319_600_u64; // 2026-02-28T23:00:00Z
+        let feb_payload = r#"{"copilot_plan":"individual","access_type_sku":"individual_pro","quota_reset_date_utc":"2026-03-01T00:00:00.000Z","quota_snapshots":{"premium_interactions":{"unlimited":false,"has_quota":true,"percent_remaining":18.0,"entitlement":300,"remaining":54}}}"#;
+        let feb_provider = probe_with_cache_and_options(
+            &fs_handle,
+            &StaticGhCmd::ok(feb_payload),
+            &VirtualClock::new(feb_now),
+            &CacheLoad::Missing,
+            Some(&cache_root),
+            true,
+        );
+        let ProviderState::Active {
+            windows: ref feb_wins,
+            ..
+        } = feb_provider.state
+        else {
+            return Err("expected active feb copilot".into());
+        };
+        assert_eq!(feb_wins[0].window_secs.as_secs(), 28 * 86_400);
+        let mut feb_dash = pace_core::build_dashboard(feb_now, vec![feb_provider]);
+        crate::history::record_and_attach_allowance_history(&cache_root, &mut feb_dash);
+
+        let mar_now = 1_772_326_800_u64; // 2026-03-01T01:00:00Z
+        let mar_payload = r#"{"copilot_plan":"individual","access_type_sku":"individual_pro","quota_reset_date_utc":"2026-04-01T00:00:00.000Z","quota_snapshots":{"premium_interactions":{"unlimited":false,"has_quota":true,"percent_remaining":95.0,"entitlement":300,"remaining":285}}}"#;
+        let mar_provider = probe_with_cache_and_options(
+            &fs_handle,
+            &StaticGhCmd::ok(mar_payload),
+            &VirtualClock::new(mar_now),
+            &CacheLoad::Missing,
+            Some(&cache_root),
+            true,
+        );
+        let ProviderState::Active {
+            windows: ref mar_wins,
+            ..
+        } = mar_provider.state
+        else {
+            return Err("expected active mar copilot".into());
+        };
+        assert_eq!(mar_wins[0].window_secs.as_secs(), 31 * 86_400);
+        let mut mar_dash = pace_core::build_dashboard(mar_now, vec![mar_provider]);
+        crate::history::record_and_attach_allowance_history(&cache_root, &mut mar_dash);
+
+        let ProviderState::Active {
+            allowance_history, ..
+        } = &mar_dash.providers[0].state
+        else {
+            return Err("expected active mar dashboard copilot".into());
+        };
+        assert_eq!(allowance_history.len(), 2);
+        assert_eq!(allowance_history[0].used_percent, 82);
+        assert!(!allowance_history[0].reset_boundary);
+        assert_eq!(allowance_history[1].used_percent, 5);
+        assert!(allowance_history[1].reset_boundary);
+        Ok(())
+    }
 }

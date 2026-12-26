@@ -1726,12 +1726,37 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn write_executable_script(
+        path: &std::path::Path,
+        contents: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+
+        // Write via an ephemeral child process into a unique sibling temp file, chmod, and
+        // atomically rename so no sibling test thread's concurrent fork() in this test binary can
+        // inherit a writable FD on the script inode and hit Linux ETXTBSY on exec.
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg("tmp=\"$1.tmp.$$\" && cat > \"$tmp\" && chmod 0755 \"$tmp\" && mv -f \"$tmp\" \"$1\"")
+            .arg("pace-test-write-exec")
+            .arg(path)
+            .stdin(Stdio::piped())
+            .spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(contents.as_bytes())?;
+        }
+        let status = child.wait()?;
+        assert!(status.success(), "write_executable_script failed: {status}");
+        Ok(())
+    }
+
+    #[cfg(unix)]
     #[test]
     fn real_command_runner_isolates_home_binary_with_trailing_space()
     -> Result<(), Box<dyn std::error::Error>> {
         use super::RealCommandRunner;
         use std::ffi::OsStr;
-        use std::os::unix::fs::PermissionsExt as _;
 
         let tmp = tempfile::TempDir::new()?;
         let home_plain = tmp.path().join("b");
@@ -1740,8 +1765,7 @@ mod tests {
             let bin_dir = home.join(".opencode/bin");
             std::fs::create_dir_all(&bin_dir)?;
             let exe = bin_dir.join("pace-test-home-space-cli");
-            std::fs::write(&exe, format!("#!/bin/sh\necho {label}\n"))?;
-            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755))?;
+            write_executable_script(&exe, &format!("#!/bin/sh\necho {label}\n"))?;
         }
         let plain_str = home_plain.to_str().ok_or("non-utf8 plain home")?;
         let space_str = home_space.to_str().ok_or("non-utf8 spaced home")?;

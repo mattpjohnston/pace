@@ -483,6 +483,10 @@ fn render_starship(snapshot: &DashboardSnapshot) -> String {
 
 /// Renders a [`DashboardSnapshot`] for Layer 0 ambient surfaces (`waybar`, `tmux`, `starship`, `text`, `json`, `toon`).
 ///
+/// Honors `NO_COLOR` automatically via [`ColorMode::from_env`], matching
+/// [`pace_tui::run_tui_with_spend`]. Call [`render_status_with_color`] to pass an explicit
+/// [`ColorMode`].
+///
 /// # Errors
 ///
 /// Returns [`serde_json::Error`] if JSON serialization fails.
@@ -490,7 +494,7 @@ pub fn render_status(
     snapshot: &DashboardSnapshot,
     format: OutputFormat,
 ) -> Result<String, serde_json::Error> {
-    render_status_with_color(snapshot, format, ColorMode::Color)
+    render_status_with_color(snapshot, format, ColorMode::from_env())
 }
 
 /// Renders a [`DashboardSnapshot`] for Layer 0 ambient surfaces honoring [`ColorMode`].
@@ -1441,7 +1445,11 @@ mod tests {
         );
         assert!(waybar_stale.contains("[stale]"), "{waybar_stale}");
         assert!(render_status(&stale_dash, OutputFormat::Text)?.contains("[STALE]"));
-        let tmux_stale = render_status(&stale_dash, OutputFormat::Tmux)?;
+        let tmux_stale = crate::render_status_with_color(
+            &stale_dash,
+            OutputFormat::Tmux,
+            crate::ColorMode::Color,
+        )?;
         assert!(tmux_stale.contains("colour214") && tmux_stale.contains(" ~"));
         assert!(render_status(&stale_dash, OutputFormat::Starship)?.contains('~'));
 

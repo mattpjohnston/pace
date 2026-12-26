@@ -877,7 +877,8 @@ impl AmbientGrokFixture {
             .env("XDG_CACHE_HOME", &self.cache_dir)
             .env("XDG_CONFIG_HOME", self.home.join(".config"))
             .env("XDG_DATA_HOME", self.home.join(".local/share"))
-            .env("PATH", &self.fake_bin);
+            .env("PATH", &self.fake_bin)
+            .env_remove("NO_COLOR");
         if no_bg {
             cmd.env("PACE_NO_BACKGROUND_REFRESH", "1");
         } else {

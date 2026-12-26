@@ -95,6 +95,13 @@ pace setup --systemd    # ~/.config/systemd/user/pace.service
 
 Supported `pace status --format <FMT>` outputs are `text`, `waybar`, `tmux`, `starship`, `json`, and `toon`.
 
+### Environment variables
+
+- **`NO_COLOR=1`** — Follows [no-color.org](https://no-color.org/): any non-empty value disables ANSI colors in `pace tui`, CLI help and errors, verbose/`PACE_LOG` stderr logs, and tmux `#[fg=...]` directives in `pace status --format tmux` while keeping all text and warning markers (`!`, `x`, `~`, `?`). An unset or empty `NO_COLOR=""` preserves color. Because `tmux` evaluates `#(pace status --format tmux)` in the tmux server environment rather than your shell's environment, set `NO_COLOR` on the tmux server (`tmux set-environment -g NO_COLOR 1` or `set-environment -g NO_COLOR 1` in `~/.tmux.conf`) or inline in `status-right` (`#(NO_COLOR=1 pace status --format tmux)`).
+- **`PACE_NO_BACKGROUND_REFRESH=1`** — Disables detached background refreshes (`pace __refresh`) triggered on stale ambient `pace status` cache hits (useful in ephemeral scripts, CI, or restricted shells).
+- **`PACE_LOG`** — Controls stderr diagnostic log filtering (for example `PACE_LOG=info`); `--verbose` enables `info` logs without modifying the environment.
+- **`PACE_NO_UPDATE_CHECK=1`** — Disables cached GitHub Release update checks in `pace doctor`, the tray menu, and **Settings**.
+
 ## Updating
 
 Each install method has one update owner so the CLI and desktop binaries stay aligned.

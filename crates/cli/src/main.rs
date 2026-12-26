@@ -250,7 +250,9 @@ fn cache_claude_statusline_rate_limits(stdin_buf: &str) -> Result<(), String> {
     tmp.write_all(encoded.as_bytes())
         .map_err(|err| err.to_string())?;
     tmp.persist(&target).map_err(|err| err.error.to_string())?;
-    // Invalidate any stale 30s status snapshot so immediate CLI reads reflect new rate_limits.
+    // Intentionally invalidate `last-snapshot.json` whenever Claude Code pushes fresh `rate_limits`:
+    // ambient cache validation checks OAuth and web telemetry fingerprints, not `claude-statusline.json`,
+    // so leaving the cached snapshot behind would let warm/stale ambient reads serve pre-hook quota values.
     let _ = fs::remove_file(out_dir.join("last-snapshot.json"));
     tracing::info!(target = %target.display(), "wrote claude-statusline rate_limits cache");
     Ok(())

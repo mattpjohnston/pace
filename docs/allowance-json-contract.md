@@ -106,14 +106,14 @@ Each element of `providers` describes one provider account entry, keyed uniquely
 
 ### `AllowanceHistoryPoint` fields (`state.allowance_history[]`)
 
-When present on an active provider (`status == "active"`), `allowance_history` carries the provider's bounded local timestamped allowance history ring persisted at `~/.cache/pace/allowance-history.json`, scoped by `(id, account_label, source_class, window_kind, window_secs, pool_label)`. Each active window records into its own ring, and snapshots attach the ring matching the provider's shortest active quota window so different windows, pools, and unlabelled local/web sources never mix. Disconnecting a web connector removes its persisted web allowance history entries alongside web telemetry. Empty rings are omitted on the wire for `schema_version: 2` compatibility. Points are ordered oldest-first with strictly increasing `observed_at_unix_secs` and capped at `96` points per scope.
+When present on an active provider (`status == "active"`), `allowance_history` carries the provider's bounded local timestamped allowance history ring persisted at `~/.cache/pace/allowance-history.json`, scoped by `(id, account_label, source_class, window_kind, normalized window_secs, pool_label)`, where monthly windows normalize their duration key to 30 days (`2_592_000` seconds) so rings stay continuous across 28-, 29-, 30-, and 31-day calendar months while non-monthly durations remain distinct. Each active window records into its own ring, and snapshots attach the ring matching the provider's shortest active quota window so different windows, pools, and unlabelled local/web sources never mix. Disconnecting a web connector removes its persisted web allowance history entries alongside web telemetry. Empty rings are omitted on the wire for `schema_version: 2` compatibility. Points are ordered oldest-first with strictly increasing `observed_at_unix_secs` and capped at `96` points per scope.
 
 | Field | Type | Presence | Description |
 | --- | --- | --- | --- |
 | `observed_at_unix_secs` | integer (`u64`) | required | UNIX timestamp in seconds when the allowance reading was observed. |
 | `used_percent` | integer (`u8`) | required | Rounded consumed quota percentage in `0..=100`. |
 | `window_kind` | `WindowKind` string | omitted when absent | Window cadence tracked by this reading when known. |
-| `reset_boundary` | boolean | required (defaults to `false`) | `true` when the tracked window reset between the previous sample and this sample (`resets_at_unix_secs` passed/advanced past `60s` jitter, or `used_percent` dropped by `>= 15` percentage points on the same window). |
+| `reset_boundary` | boolean | required (defaults to `false`) | `true` when the tracked window reset between the previous sample and this sample (`resets_at_unix_secs` passed except on an idle `0%` to `0%` transition, `resets_at_unix_secs` advanced past `60s` jitter when the previous reading was `> 0%`, or `used_percent` dropped by `>= 15` percentage points on the same window). |
 | `offline_gap` | boolean | required (defaults to `false`) | `true` when consecutive observations were separated by an unobserved offline gap (`> 1800` seconds / 30 minutes). |
 
 ### `RefreshAttempt` fields (`last_attempt`)
