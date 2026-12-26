@@ -1,13 +1,18 @@
-import { createEffect, createMemo, createSignal } from "solid-js";
+import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
+import type { AllowanceHistoryPoint } from "../generated";
+import { formatHistoryValueText, resolveHistoryIndexForTimestamp } from "../lib/format";
 
 export type BurnSeverity = "ok" | "warn" | "crit";
 
 export interface BurnScrubberProps {
   samples: readonly number[];
+  historyPoints?: readonly AllowanceHistoryPoint[] | undefined;
+  referenceNowUnix?: number | undefined;
   severity: BurnSeverity;
   label: string;
   heightPx?: number;
   onIndexChange?: (index: number, value: number) => void;
+  onHistoryTimestampChange?: (observedAtUnix: number | null) => void;
   valueText?: (index: number, value: number, total: number) => string;
 }
 
@@ -29,7 +34,15 @@ function pointToCoords(samples: readonly number[], idx: number): { xPct: number;
 }
 
 export function BurnScrubber(props: BurnScrubberProps) {
+  const activeHistory = createMemo<readonly AllowanceHistoryPoint[] | null>(() =>
+    props.historyPoints && props.historyPoints.length >= 2 ? props.historyPoints : null,
+  );
+
   const normalizedSamples = createMemo(() => {
+    const history = activeHistory();
+    if (history) {
+      return history.map((pt) => clampPct(pt.used_percent));
+    }
     if (props.samples.length >= 2) {
       return props.samples.map(clampPct);
     }
@@ -38,7 +51,14 @@ export function BurnScrubber(props: BurnScrubberProps) {
   });
 
   const [scrubbedIndex, setScrubbedIndex] = createSignal<number | null>(null);
+  const [scrubbedTimestamp, setScrubbedTimestamp] = createSignal<number | null>(null);
   const activeIndex = createMemo(() => {
+    const history = activeHistory();
+    if (history) {
+      const latest = Math.max(0, history.length - 1);
+      const resolved = resolveHistoryIndexForTimestamp(history, scrubbedTimestamp());
+      return resolved === null ? latest : resolved;
+    }
     const latest = Math.max(0, normalizedSamples().length - 1);
     const manual = scrubbedIndex();
     if (manual === null) {
@@ -50,35 +70,71 @@ export function BurnScrubber(props: BurnScrubberProps) {
   let graphRef: HTMLDivElement | undefined;
 
   // Follow the latest sample on refresh only if the user hasn't scrubbed earlier history.
+  // In history mode, anchor the scrubbed point to its observation timestamp so full-ring
+  // evictions keep the readout pinned to the exact sample the user inspected.
   createEffect(
     () => {
+      const history = activeHistory();
       const pts = normalizedSamples();
       const idx = activeIndex();
+      const pinnedTs = scrubbedTimestamp();
       return {
+        hasHistory: history !== null,
+        firstTs: history?.[0]?.observed_at_unix_secs ?? null,
+        lastTs: history?.[history.length - 1]?.observed_at_unix_secs ?? null,
+        pinnedTs,
+        hasExactPinned:
+          history !== null &&
+          pinnedTs !== null &&
+          history.some((pt) => pt.observed_at_unix_secs === pinnedTs),
         sig: pts.join(","),
         idx,
         val: pts[idx] ?? 0,
       };
     },
-    ({ idx, val }, prev) => {
+    (state, prev) => {
       if (prev === undefined) {
-        lastCommittedIndex = idx;
+        lastCommittedIndex = state.idx;
         return;
       }
-      if (idx !== lastCommittedIndex) {
-        lastCommittedIndex = idx;
-        setScrubbedIndex((cur) => (cur === null ? null : Math.min(cur, idx)));
-        props.onIndexChange?.(idx, val);
+      if (!state.hasHistory && state.pinnedTs !== null) {
+        setScrubbedTimestamp(null);
+        props.onHistoryTimestampChange?.(null);
+      } else if (state.hasHistory && !prev.hasHistory) {
+        setScrubbedIndex(null);
+      } else if (state.hasHistory && state.pinnedTs !== null && !state.hasExactPinned) {
+        if (state.firstTs !== null && state.pinnedTs < state.firstTs) {
+          setScrubbedTimestamp(state.firstTs);
+          props.onHistoryTimestampChange?.(state.firstTs);
+        } else if (state.lastTs !== null && state.pinnedTs > state.lastTs) {
+          setScrubbedTimestamp(null);
+          props.onHistoryTimestampChange?.(null);
+        }
+      }
+      if (state.idx !== lastCommittedIndex) {
+        lastCommittedIndex = state.idx;
+        if (!state.hasHistory) {
+          setScrubbedIndex((cur) => (cur === null ? null : Math.min(cur, state.idx)));
+        }
+        props.onIndexChange?.(state.idx, state.val);
       }
     },
   );
 
   const commitIndex = (nextRaw: number) => {
+    const history = activeHistory();
     const pts = normalizedSamples();
     const latest = Math.max(0, pts.length - 1);
     const clamped = Math.max(0, Math.min(latest, Math.round(nextRaw)));
     lastCommittedIndex = clamped;
-    setScrubbedIndex(clamped >= latest ? null : clamped);
+    if (history) {
+      const nextTs = clamped >= latest ? null : (history[clamped]?.observed_at_unix_secs ?? null);
+      setScrubbedTimestamp(nextTs);
+      setScrubbedIndex(null);
+      props.onHistoryTimestampChange?.(nextTs);
+    } else {
+      setScrubbedIndex(clamped >= latest ? null : clamped);
+    }
     props.onIndexChange?.(clamped, pts[clamped] ?? 0);
   };
 
@@ -100,6 +156,63 @@ export function BurnScrubber(props: BurnScrubberProps) {
       .join(" ");
   });
 
+  const historyGeometry = createMemo(() => {
+    const history = activeHistory();
+    if (!history) {
+      return null;
+    }
+    const denom = Math.max(1, history.length - 1);
+    const coords = history.map((pt, idx) => ({
+      idx,
+      x: (idx / denom) * SVG_W,
+      y: BASE_Y - (clampPct(pt.used_percent) / 100) * PLOT_H,
+      reset: pt.reset_boundary,
+      gap: pt.offline_gap,
+    }));
+
+    type Coord = (typeof coords)[number];
+    const segments: Array<{
+      id: number;
+      coords: Coord[];
+      poly: string;
+      area: string;
+    }> = [];
+    const gaps: Array<{ idx: number; x1: number; x2: number }> = [];
+    const resets: Array<{ idx: number; x: number }> = [];
+
+    let current: Coord[] = [];
+    const flushSegment = () => {
+      if (current.length === 0) return;
+      const first = current[0];
+      const last = current[current.length - 1];
+      if (!first || !last) return;
+      const poly = current.map((c) => `${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(" ");
+      const area = `${first.x.toFixed(1)},${BASE_Y} ${poly} ${last.x.toFixed(1)},${BASE_Y}`;
+      segments.push({ id: segments.length, coords: current, poly, area });
+      current = [];
+    };
+
+    for (let i = 0; i < coords.length; i += 1) {
+      const cur = coords[i];
+      if (!cur) continue;
+      const prev = i > 0 ? coords[i - 1] : undefined;
+      if (prev && (cur.gap || cur.reset)) {
+        flushSegment();
+        if (cur.gap) {
+          gaps.push({ idx: cur.idx, x1: prev.x, x2: cur.x });
+        }
+        if (cur.reset) {
+          const resetX = cur.gap ? cur.x : (prev.x + cur.x) / 2;
+          resets.push({ idx: cur.idx, x: resetX });
+        }
+      }
+      current.push(cur);
+    }
+    flushSegment();
+
+    return { segments, gaps, resets };
+  });
+
   const activeCoords = createMemo(() => pointToCoords(normalizedSamples(), activeIndex()));
 
   const activeValueText = createMemo(() => {
@@ -108,6 +221,12 @@ export function BurnScrubber(props: BurnScrubberProps) {
     const val = Math.round(pts[idx] ?? 0);
     if (props.valueText) {
       return props.valueText(idx, val, pts.length);
+    }
+    const history = activeHistory();
+    if (history) {
+      const refNow =
+        props.referenceNowUnix ?? history[history.length - 1]?.observed_at_unix_secs ?? 0;
+      return formatHistoryValueText(history, idx, refNow);
     }
     const stamp = idx >= pts.length - 1 ? "Latest" : `Bucket ${idx + 1} of ${pts.length}`;
     return `${stamp}, ${val}% of peak`;
@@ -130,6 +249,7 @@ export function BurnScrubber(props: BurnScrubberProps) {
         graphRef = el;
       }}
       class="pace-scrub-graph"
+      data-history-mode={activeHistory() ? "true" : "false"}
       style={{ height: `${props.heightPx ?? 54}px` }}
       onPointerDown={(e) => {
         if (e.button !== 0) return;
@@ -158,20 +278,141 @@ export function BurnScrubber(props: BurnScrubberProps) {
         aria-hidden="true"
       >
         <line x1="0" y1={BASE_Y} x2={SVG_W} y2={BASE_Y} stroke="var(--rule)" stroke-width="1" />
-        <polygon
-          points={`0,${BASE_Y} ${polyPoints()} ${SVG_W},${BASE_Y}`}
-          fill={strokeColor()}
-          opacity="0.085"
-        />
-        <polyline
-          points={polyPoints()}
-          fill="none"
-          stroke={strokeColor()}
-          stroke-width="1.5"
-          stroke-linejoin="round"
-          stroke-linecap="round"
-          vector-effect="non-scaling-stroke"
-        />
+        <Show
+          when={historyGeometry()}
+          fallback={
+            <>
+              <polygon
+                points={`0,${BASE_Y} ${polyPoints()} ${SVG_W},${BASE_Y}`}
+                fill={strokeColor()}
+                opacity="0.085"
+              />
+              <polyline
+                points={polyPoints()}
+                fill="none"
+                stroke={strokeColor()}
+                stroke-width="1.5"
+                stroke-linejoin="round"
+                stroke-linecap="round"
+                vector-effect="non-scaling-stroke"
+              />
+            </>
+          }
+        >
+          {(geom) => (
+            <>
+              <For each={geom().gaps}>
+                {(gap) => (
+                  <g data-offline-gap-marker={gap.idx} class="pace-history-gap">
+                    <rect
+                      x={gap.x1.toFixed(1)}
+                      y="4"
+                      width={Math.max(2, gap.x2 - gap.x1).toFixed(1)}
+                      height={BASE_Y - 4}
+                      fill="var(--bar-track)"
+                      fill-opacity="0.65"
+                    />
+                    <line
+                      x1={gap.x1.toFixed(1)}
+                      y1="4"
+                      x2={gap.x1.toFixed(1)}
+                      y2={BASE_Y}
+                      stroke="var(--muted-soft)"
+                      stroke-opacity="0.65"
+                      stroke-width="1"
+                      stroke-dasharray="2 2"
+                      vector-effect="non-scaling-stroke"
+                    />
+                    <line
+                      x1={gap.x2.toFixed(1)}
+                      y1="4"
+                      x2={gap.x2.toFixed(1)}
+                      y2={BASE_Y}
+                      stroke="var(--muted-soft)"
+                      stroke-opacity="0.65"
+                      stroke-width="1"
+                      stroke-dasharray="2 2"
+                      vector-effect="non-scaling-stroke"
+                    />
+                    <line
+                      x1={gap.x1.toFixed(1)}
+                      y1={(BASE_Y - PLOT_H / 2).toFixed(1)}
+                      x2={gap.x2.toFixed(1)}
+                      y2={(BASE_Y - PLOT_H / 2).toFixed(1)}
+                      stroke="var(--muted-soft)"
+                      stroke-opacity="0.85"
+                      stroke-width="1.2"
+                      stroke-dasharray="2 3"
+                      vector-effect="non-scaling-stroke"
+                    />
+                  </g>
+                )}
+              </For>
+              <For each={geom().segments}>
+                {(seg) => (
+                  <g data-history-segment={seg.id}>
+                    <Show
+                      when={seg.coords.length >= 2}
+                      fallback={
+                        <Show when={seg.coords[0]}>
+                          {(pt) => (
+                            <>
+                              <line
+                                x1={pt().x.toFixed(1)}
+                                y1={pt().y.toFixed(1)}
+                                x2={pt().x.toFixed(1)}
+                                y2={BASE_Y}
+                                stroke={strokeColor()}
+                                stroke-opacity="0.3"
+                                stroke-width="1.2"
+                                vector-effect="non-scaling-stroke"
+                              />
+                              <circle
+                                cx={pt().x.toFixed(1)}
+                                cy={pt().y.toFixed(1)}
+                                r="2.2"
+                                fill={strokeColor()}
+                              />
+                            </>
+                          )}
+                        </Show>
+                      }
+                    >
+                      <polygon points={seg.area} fill={strokeColor()} opacity="0.085" />
+                      <polyline
+                        points={seg.poly}
+                        fill="none"
+                        stroke={strokeColor()}
+                        stroke-width="1.5"
+                        stroke-linejoin="round"
+                        stroke-linecap="round"
+                        vector-effect="non-scaling-stroke"
+                      />
+                    </Show>
+                  </g>
+                )}
+              </For>
+              <For each={geom().resets}>
+                {(reset) => (
+                  <g data-reset-boundary-marker={reset.idx} class="pace-history-reset">
+                    <line
+                      x1={reset.x.toFixed(1)}
+                      y1="4"
+                      x2={reset.x.toFixed(1)}
+                      y2={BASE_Y}
+                      stroke="var(--ink)"
+                      stroke-opacity="0.6"
+                      stroke-width="1.25"
+                      stroke-dasharray="3 2"
+                      vector-effect="non-scaling-stroke"
+                    />
+                    <circle cx={reset.x.toFixed(1)} cy="5" r="2.2" fill="var(--ink)" />
+                  </g>
+                )}
+              </For>
+            </>
+          )}
+        </Show>
       </svg>
 
       <i aria-hidden="true" class="pace-scrub-cursor" style={{ left: `${activeCoords().xPct}%` }} />

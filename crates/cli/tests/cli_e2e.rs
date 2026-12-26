@@ -181,6 +181,7 @@ fn layer0_surfaces_include_degraded_count_alongside_bottleneck() -> Result<(), B
                     plan_label: NonEmptyLabel::new("Pro")?,
                     windows: vec![ok_win],
                     sparkline: vec![20],
+                    allowance_history: Vec::new(),
                     top_attribution: None,
                 },
                 last_attempt: None,

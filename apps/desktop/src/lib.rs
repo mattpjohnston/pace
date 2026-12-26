@@ -5549,6 +5549,7 @@ mod tests {
                         plan_label: NonEmptyLabel::fallback(),
                         windows: vec![win],
                         sparkline: vec![20],
+                        allowance_history: Vec::new(),
                         top_attribution: None,
                     },
                     last_attempt: None,
@@ -5605,6 +5606,7 @@ mod tests {
                     None,
                 )],
                 sparkline: vec![],
+                allowance_history: Vec::new(),
                 top_attribution: None,
             },
             last_attempt: None,
@@ -5763,6 +5765,7 @@ mod tests {
                 plan_label: NonEmptyLabel::fallback(),
                 windows: vec![weekly, rolling],
                 sparkline: vec![80, 60],
+                allowance_history: Vec::new(),
                 top_attribution: None,
             },
             last_attempt: None,
@@ -5807,6 +5810,7 @@ mod tests {
                 plan_label: NonEmptyLabel::new("CLI").unwrap_or_else(|_| unreachable!()),
                 windows: vec![win],
                 sparkline: vec![0, 0, 0],
+                allowance_history: Vec::new(),
                 top_attribution: None,
             },
             last_attempt: None,
@@ -5844,6 +5848,7 @@ mod tests {
                 plan_label: NonEmptyLabel::new("CLI").unwrap_or_else(|_| unreachable!()),
                 windows: vec![exhausted_win],
                 sparkline: vec![100],
+                allowance_history: Vec::new(),
                 top_attribution: None,
             },
             last_attempt: None,
@@ -5874,6 +5879,7 @@ mod tests {
                 plan_label: NonEmptyLabel::new("CLI").unwrap_or_else(|_| unreachable!()),
                 windows: vec![idle_win],
                 sparkline: vec![0],
+                allowance_history: Vec::new(),
                 top_attribution: None,
             },
             last_attempt: None,
@@ -7681,6 +7687,7 @@ mod tests {
                         .unwrap_or_else(|_| NonEmptyLabel::fallback()),
                     windows: vec![win],
                     sparkline: Vec::new(),
+                    allowance_history: Vec::new(),
                     top_attribution: None,
                 },
                 last_attempt: None,
@@ -7770,6 +7777,7 @@ mod tests {
                 plan_label: NonEmptyLabel::new(name).unwrap_or_else(|_| NonEmptyLabel::fallback()),
                 windows: vec![win],
                 sparkline: Vec::new(),
+                allowance_history: Vec::new(),
                 top_attribution: None,
             },
             last_attempt: None,
@@ -8201,6 +8209,7 @@ mod tests {
                     plan_label: pace_core::NonEmptyLabel::new("Claude Pro")?,
                     windows: vec![win],
                     sparkline: Vec::new(),
+                    allowance_history: Vec::new(),
                     top_attribution: None,
                 },
                 last_attempt: None,
@@ -8230,50 +8239,26 @@ mod tests {
         let title = |d, f, show, sp| {
             super::format_tray_title_with_spend(&dash, d, f, &default_rules, show, sp)
         };
-        assert_eq!(
-            title(
-                MenuBarDisplay::IconOnly,
-                TrayFocus::Auto,
-                false,
-                Some(&spend)
-            ),
-            ""
+        let (icon, pct, full) = (
+            MenuBarDisplay::IconOnly,
+            MenuBarDisplay::Percent,
+            MenuBarDisplay::Full,
         );
+        assert_eq!(title(icon, TrayFocus::Auto, false, Some(&spend)), "");
+        assert_eq!(title(pct, TrayFocus::Auto, false, Some(&spend)), "72% !");
         assert_eq!(
-            title(
-                MenuBarDisplay::Percent,
-                TrayFocus::Auto,
-                false,
-                Some(&spend)
-            ),
-            "72% !"
-        );
-        assert_eq!(
-            title(
-                MenuBarDisplay::IconOnly,
-                TrayFocus::Auto,
-                true,
-                Some(&spend)
-            ),
+            title(icon, TrayFocus::Auto, true, Some(&spend)),
             "18.4M tok"
         );
         assert_eq!(
-            title(MenuBarDisplay::Percent, TrayFocus::Auto, true, Some(&spend)),
+            title(pct, TrayFocus::Auto, true, Some(&spend)),
             "72% ! · 18.4M tok"
         );
         assert_eq!(
-            title(
-                MenuBarDisplay::Full,
-                TrayFocus::ClaudePro,
-                true,
-                Some(&spend)
-            ),
+            title(full, TrayFocus::ClaudePro, true, Some(&spend)),
             "Claude 72% · 3h00m ! · 10.6M tok"
         );
-        assert_eq!(
-            title(MenuBarDisplay::Percent, TrayFocus::Auto, true, None),
-            "72% !"
-        );
+        assert_eq!(title(pct, TrayFocus::Auto, true, None), "72% !");
 
         let tip = super::format_tray_tooltip_for_focus(&dash, TrayFocus::Auto, Some(&spend), None);
         assert!(tip.contains("Claude 5h: 72% (3h00m)"), "{tip}");
@@ -8419,6 +8404,7 @@ mod tests {
                 plan_label: pace_core::NonEmptyLabel::new(display_name)?,
                 windows,
                 sparkline: Vec::new(),
+                allowance_history: Vec::new(),
                 top_attribution: None,
             },
             last_attempt: None,
@@ -8742,6 +8728,7 @@ mod tests {
                     None,
                 )],
                 sparkline: vec![10, 25, 50, 75, 100],
+                allowance_history: Vec::new(),
                 top_attribution: None,
             },
             last_attempt: None,
@@ -8846,6 +8833,7 @@ mod tests {
                 plan_label: pace_core::NonEmptyLabel::new(plan)?,
                 windows,
                 sparkline,
+                allowance_history: Vec::new(),
                 top_attribution: None,
             },
             last_attempt: None,

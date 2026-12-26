@@ -523,6 +523,7 @@ fn build_codex_snapshot(
             plan_label,
             windows,
             sparkline: Vec::new(),
+            allowance_history: Vec::new(),
             top_attribution,
         },
         last_attempt,

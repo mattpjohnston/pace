@@ -100,9 +100,21 @@ Each element of `providers` describes one provider account entry, keyed uniquely
 
 `state` is a tagged object keyed on `status`.
 
-- `status == "active"` includes `plan_label` (non-empty string), `windows` (array of `QuotaWindow`), `sparkline` (array of integers in `0..=100`), and `top_attribution` (`AttributionSummary` with `top_project`, `top_model`, and nullable `cache_hit_ratio`, or `null`).
+- `status == "active"` includes `plan_label` (non-empty string), `windows` (array of `QuotaWindow`), `sparkline` (array of integers in `0..=100`), optional `allowance_history` (array of `AllowanceHistoryPoint`, omitted when empty), and `top_attribution` (`AttributionSummary` with `top_project`, `top_model`, and nullable `cache_hit_ratio`, or `null`).
 - `status == "unconfigured"` includes `hint` (short non-empty setup hint). No `windows` field exists.
 - `status == "degraded"` includes `reason` (sanitized non-empty explanation free of secrets). No `windows` field exists.
+
+### `AllowanceHistoryPoint` fields (`state.allowance_history[]`)
+
+When present on an active provider (`status == "active"`), `allowance_history` carries the provider's bounded local timestamped allowance history ring persisted at `~/.cache/pace/allowance-history.json`, scoped by `(id, account_label, source_class, window_kind, window_secs, pool_label)`. Each active window records into its own ring, and snapshots attach the ring matching the provider's shortest active quota window so different windows, pools, and unlabelled local/web sources never mix. Disconnecting a web connector removes its persisted web allowance history entries alongside web telemetry. Empty rings are omitted on the wire for `schema_version: 2` compatibility. Points are ordered oldest-first with strictly increasing `observed_at_unix_secs` and capped at `96` points per scope.
+
+| Field | Type | Presence | Description |
+| --- | --- | --- | --- |
+| `observed_at_unix_secs` | integer (`u64`) | required | UNIX timestamp in seconds when the allowance reading was observed. |
+| `used_percent` | integer (`u8`) | required | Rounded consumed quota percentage in `0..=100`. |
+| `window_kind` | `WindowKind` string | omitted when absent | Window cadence tracked by this reading when known. |
+| `reset_boundary` | boolean | required (defaults to `false`) | `true` when the tracked window reset between the previous sample and this sample (`resets_at_unix_secs` passed/advanced past `60s` jitter, or `used_percent` dropped by `>= 15` percentage points on the same window). |
+| `offline_gap` | boolean | required (defaults to `false`) | `true` when consecutive observations were separated by an unobserved offline gap (`> 1800` seconds / 30 minutes). |
 
 ### `RefreshAttempt` fields (`last_attempt`)
 

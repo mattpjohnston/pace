@@ -5,9 +5,9 @@ use crate::format::{
     format_tokens_per_min, format_usd_compact,
 };
 use pace_core::{
-    DashboardSnapshot, NonEmptyLabel, ObservedWarning, PaceStatus, ProviderId, ProviderSnapshot,
-    ProviderState, QuotaWindow, ResetTokensSummary, SourceHealth, SpendSnapshot,
-    compute_observation_id, extract_observed_warning,
+    AllowanceHistoryPoint, DashboardSnapshot, NonEmptyLabel, ObservedWarning, PaceStatus,
+    ProviderId, ProviderSnapshot, ProviderState, QuotaWindow, ResetTokensSummary, SourceHealth,
+    SpendSnapshot, compute_observation_id, extract_observed_warning,
 };
 use ratatui::{
     Frame,
@@ -491,7 +491,13 @@ fn render_header(
     frame.render_widget(header, area);
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
+enum HistorySpanKind {
+    Gap,
+    Reset,
+    Sample,
+}
+
 enum HudRow<'a> {
     Title {
         left: String,
@@ -507,11 +513,58 @@ enum HudRow<'a> {
         data: Vec<u64>,
         note: String,
     },
+    AllowanceHistory {
+        trace: Vec<(String, HistorySpanKind)>,
+        note: String,
+    },
     Text {
         text: String,
         warn: bool,
     },
     Blank,
+}
+
+fn render_allowance_history_row(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    y: u16,
+    trace: &[(String, HistorySpanKind)],
+    note: &str,
+    color_mode: ColorMode,
+) {
+    let sec = secondary_style(color_mode);
+    let warn = warn_style(color_mode);
+    let reset = Style::default()
+        .fg(Color::Reset)
+        .add_modifier(Modifier::BOLD);
+    let styled_spans: Vec<Span<'_>> = trace
+        .iter()
+        .map(|(text, kind)| {
+            let style = match kind {
+                HistorySpanKind::Gap => warn,
+                HistorySpanKind::Reset => reset,
+                HistorySpanKind::Sample => sec,
+            };
+            Span::styled(text.as_str(), style)
+        })
+        .collect();
+    let trace_w = styled_spans
+        .iter()
+        .map(Span::width)
+        .sum::<usize>()
+        .clamp(8, 26);
+    let trace_col = u16::try_from(trace_w + 2).unwrap_or(28);
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Length(10),
+            Constraint::Length(trace_col),
+            Constraint::Min(10),
+        ])
+        .split(Rect::new(area.x + 2, y, area.width.saturating_sub(2), 1));
+    frame.render_widget(Paragraph::new(Span::styled("history", sec)), cols[0]);
+    frame.render_widget(Paragraph::new(Line::from(styled_spans)), cols[1]);
+    frame.render_widget(Paragraph::new(Span::styled(note, sec)), cols[2]);
 }
 
 fn render_rows_scrolled(
@@ -582,6 +635,9 @@ fn render_rows_scrolled(
                 frame.render_widget(Paragraph::new(Span::styled("trend", sec)), cols[0]);
                 frame.render_widget(Sparkline::default().data(data).max(100).style(sec), cols[1]);
                 frame.render_widget(Paragraph::new(Span::styled(note.as_str(), sec)), cols[2]);
+            }
+            HudRow::AllowanceHistory { trace, note } => {
+                render_allowance_history_row(frame, area, y, trace, note, color_mode);
             }
             HudRow::Text { text, warn } => {
                 let style = if *warn {
@@ -1028,10 +1084,93 @@ fn push_inspector_degraded_rows<'a>(
     push_inspector_fallback_rows(rows, provider, "degraded", reason, true);
 }
 
+fn has_usable_allowance_history(history: &[AllowanceHistoryPoint]) -> bool {
+    history.len() >= 2
+        && history.windows(2).any(|pair| {
+            pair[0].used_percent != pair[1].used_percent
+                || pair[1].reset_boundary
+                || pair[1].offline_gap
+        })
+}
+
+fn history_block_char(used_percent: u8) -> char {
+    const BLOCKS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    let idx = (usize::from(used_percent.min(100)) * 7 + 50) / 100;
+    BLOCKS[idx.min(7)]
+}
+
+fn build_allowance_history_row(
+    history: &[AllowanceHistoryPoint],
+) -> (Vec<(String, HistorySpanKind)>, String) {
+    const MAX_TRACE_COLS: usize = 24;
+    let mut start_idx = history.len();
+    let mut used_cols = 0_usize;
+    for (idx, pt) in history.iter().enumerate().rev() {
+        let marker_cols = if idx > 0 {
+            usize::from(pt.offline_gap) + usize::from(pt.reset_boundary)
+        } else {
+            0
+        };
+        let point_cols = 1 + marker_cols;
+        if start_idx < history.len() && used_cols + point_cols > MAX_TRACE_COLS {
+            break;
+        }
+        start_idx = idx;
+        used_cols = used_cols.saturating_add(point_cols);
+    }
+
+    let visible = &history[start_idx..];
+    let mut spans: Vec<(String, HistorySpanKind)> = Vec::with_capacity(visible.len() * 2);
+    for (pos, pt) in visible.iter().enumerate() {
+        if pos > 0 && pt.offline_gap {
+            spans.push(("⋯".to_owned(), HistorySpanKind::Gap));
+        }
+        if pos > 0 && pt.reset_boundary {
+            spans.push(("│".to_owned(), HistorySpanKind::Reset));
+        }
+        spans.push((
+            history_block_char(pt.used_percent).to_string(),
+            HistorySpanKind::Sample,
+        ));
+    }
+
+    let first_pct = history.first().map_or(0, |pt| pt.used_percent);
+    let last_pct = history.last().map_or(0, |pt| pt.used_percent);
+    let window_prefix = history
+        .last()
+        .and_then(|pt| pt.window_kind)
+        .map_or_else(String::new, |kind| format!("{} ", kind.short_label()));
+    let mut parts = vec![format!("{window_prefix}{first_pct}%→{last_pct}%")];
+    if let (Some(first), Some(last)) = (history.first(), history.last()) {
+        let span_secs = last
+            .observed_at_unix_secs
+            .saturating_sub(first.observed_at_unix_secs);
+        if span_secs >= 60 {
+            parts.push(format_duration_compact(span_secs));
+        }
+    }
+    let reset_count = history
+        .iter()
+        .skip(1)
+        .filter(|pt| pt.reset_boundary)
+        .count();
+    if reset_count > 0 {
+        let noun = if reset_count == 1 { "reset" } else { "resets" };
+        parts.push(format!("↻{reset_count} {noun}"));
+    }
+    let gap_count = history.iter().skip(1).filter(|pt| pt.offline_gap).count();
+    if gap_count > 0 {
+        let noun = if gap_count == 1 { "gap" } else { "gaps" };
+        parts.push(format!("⋯{gap_count} {noun}"));
+    }
+    (spans, parts.join(" · "))
+}
+
 fn push_inspector_attribution_rows<'a>(
     rows: &mut Vec<HudRow<'a>>,
     provider: &'a ProviderSnapshot,
     sparkline: &[u8],
+    allowance_history: &[AllowanceHistoryPoint],
     top_attribution: Option<&pace_core::AttributionSummary>,
     evidence_line: Option<String>,
     now_unix: u64,
@@ -1058,13 +1197,21 @@ fn push_inspector_attribution_rows<'a>(
             warn: false,
         });
     }
-    let has_trend = sparkline.windows(2).any(|pair| pair[0] != pair[1]);
     let attr_text = top_attribution.map(|a| {
         let cache_note = a.cache_hit_ratio.map_or_else(String::new, |r| {
             format!(" · {}% cache", r.percent_rounded())
         });
         format!("  {} · {}{}", a.top_project, a.top_model, cache_note)
     });
+    if has_usable_allowance_history(allowance_history) {
+        let (trace, note) = build_allowance_history_row(allowance_history);
+        rows.push(HudRow::AllowanceHistory { trace, note });
+        if let Some(text) = attr_text {
+            rows.push(HudRow::Text { text, warn: false });
+        }
+        return;
+    }
+    let has_trend = sparkline.windows(2).any(|pair| pair[0] != pair[1]);
     if has_trend {
         let spark_data: Vec<u64> = sparkline.iter().map(|&v| u64::from(v)).collect();
         rows.push(HudRow::Sparkline {
@@ -1096,6 +1243,7 @@ fn push_inspector_provider_rows<'a>(
         ProviderState::Active {
             windows,
             sparkline,
+            allowance_history,
             top_attribution,
             ..
         } => {
@@ -1128,6 +1276,7 @@ fn push_inspector_provider_rows<'a>(
                 rows,
                 provider,
                 sparkline,
+                allowance_history,
                 top_attribution.as_ref(),
                 evidence_line,
                 now_unix,

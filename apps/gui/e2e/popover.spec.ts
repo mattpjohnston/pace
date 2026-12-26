@@ -49,18 +49,24 @@ test("popover renders connected-only continuous sheet, inline scrubber, and open
     expect(box?.width ?? 0).toBeGreaterThanOrEqual(200);
   }
 
-  // Expand inline activity trend scrubber and verify scrubbing updates readout + resets on reopen.
+  // Expand inline allowance history scrubber and verify markers, scrubbing readout, and reset on reopen.
   await page.getByRole("button", { name: "Show Claude trace" }).click();
-  await expect(page.getByText("Activity trend")).toBeVisible();
+  await expect(page.getByText("Allowance history")).toBeVisible();
   await expect(page.getByText("pace · claude-sonnet-4-6 · 89% cache")).toBeVisible();
-  const slider = page.getByRole("slider", { name: "Scrub Claude activity history" });
+  await expect(page.getByText("↻ 1 reset")).toBeVisible();
+  await expect(page.getByText("⋯ 1 gap")).toBeVisible();
+  await expect(page.locator('[data-reset-boundary-marker="4"]')).toHaveCount(1);
+  await expect(page.locator('[data-offline-gap-marker="7"]')).toHaveCount(1);
+  const slider = page.getByRole("slider", { name: "Scrub Claude allowance history" });
   await expect(slider).toBeVisible();
-  await slider.fill("3");
-  await expect(page.getByText("Bucket 4/12 · 22% of peak")).toBeVisible();
+  await slider.fill("4");
+  await expect(page.getByText(/6% · Reset/)).toBeVisible();
+  await slider.fill("7");
+  await expect(page.getByText(/41% · Offline gap/)).toBeVisible();
   await page.getByRole("button", { name: "Hide Claude trace" }).click();
-  await expect(page.getByText("Activity trend")).toHaveCount(0);
+  await expect(page.getByText("Allowance history")).toHaveCount(0);
   await page.getByRole("button", { name: "Show Claude trace" }).click();
-  await expect(page.getByText("Latest · 72% of peak")).toBeVisible();
+  await expect(page.getByText(/Latest · .* · 72%/)).toBeVisible();
   await page.getByRole("button", { name: "Hide Claude trace" }).click();
 
   // Zero horizontal overflow inside 376px sheet.

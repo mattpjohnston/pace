@@ -549,62 +549,64 @@ mod tests {
         NonEmptyLabel::new(s).unwrap_or_else(|_| NonEmptyLabel::fallback())
     }
 
+    fn make_claude_sibling(
+        account: &str,
+        plan: &str,
+        health: SourceHealth,
+        used: f64,
+        elapsed: f64,
+        now: u64,
+    ) -> Result<ProviderSnapshot, Box<dyn std::error::Error>> {
+        let active = health == SourceHealth::LiveLocal;
+        Ok(ProviderSnapshot {
+            id: ProviderId::ClaudePro,
+            display_name: lbl("Claude Pro"),
+            short_code: lbl("Claude"),
+            account_label: Some(lbl(account)),
+            account_active: Some(active),
+            source_health: health,
+            detected_path: Some("/h/.claude".to_owned()),
+            state: ProviderState::Active {
+                plan_label: lbl(plan),
+                windows: vec![make_quota_window(
+                    WindowKind::Rolling5h,
+                    None,
+                    Ratio::new(used)?,
+                    Some(Ratio::new(elapsed)?),
+                    WindowDuration::ROLLING_5H,
+                    Some(now),
+                    None,
+                    None,
+                )],
+                sparkline: Vec::new(),
+                allowance_history: Vec::new(),
+                top_attribution: None,
+            },
+            last_attempt: None,
+            reset_tokens: None,
+        })
+    }
+
     #[test]
     fn extract_observed_warning_matches_exact_sibling_account_and_freshness()
     -> Result<(), Box<dyn std::error::Error>> {
         let now = 1_765_000_000;
-        let personal = ProviderSnapshot {
-            id: ProviderId::ClaudePro,
-            display_name: lbl("Claude Pro"),
-            short_code: lbl("Claude"),
-            account_label: Some(lbl("Personal")),
-            account_active: Some(true),
-            source_health: SourceHealth::LiveLocal,
-            detected_path: Some("/h/.claude".to_owned()),
-            state: ProviderState::Active {
-                plan_label: lbl("Claude Pro"),
-                windows: vec![make_quota_window(
-                    WindowKind::Rolling5h,
-                    None,
-                    Ratio::new(0.20)?,
-                    Some(Ratio::new(0.50)?),
-                    WindowDuration::ROLLING_5H,
-                    Some(now),
-                    None,
-                    None,
-                )],
-                sparkline: vec![10, 20],
-                top_attribution: None,
-            },
-            last_attempt: None,
-            reset_tokens: None,
-        };
-        let work = ProviderSnapshot {
-            id: ProviderId::ClaudePro,
-            display_name: lbl("Claude Pro"),
-            short_code: lbl("Claude"),
-            account_label: Some(lbl("Work")),
-            account_active: Some(false),
-            source_health: SourceHealth::SnapshotCache,
-            detected_path: Some("/h/.claude".to_owned()),
-            state: ProviderState::Active {
-                plan_label: lbl("Claude Max"),
-                windows: vec![make_quota_window(
-                    WindowKind::Rolling5h,
-                    None,
-                    Ratio::new(0.92)?,
-                    Some(Ratio::new(0.30)?),
-                    WindowDuration::ROLLING_5H,
-                    Some(now),
-                    None,
-                    None,
-                )],
-                sparkline: vec![50, 92],
-                top_attribution: None,
-            },
-            last_attempt: None,
-            reset_tokens: None,
-        };
+        let personal = make_claude_sibling(
+            "Personal",
+            "Claude Pro",
+            SourceHealth::LiveLocal,
+            0.20,
+            0.50,
+            now,
+        )?;
+        let work = make_claude_sibling(
+            "Work",
+            "Claude Max",
+            SourceHealth::SnapshotCache,
+            0.92,
+            0.30,
+            now,
+        )?;
 
         assert_eq!(personal.instance_key(), "claude-pro::Personal");
         assert_eq!(work.instance_key(), "claude-pro::Work");
@@ -686,6 +688,7 @@ mod tests {
                     None,
                 )],
                 sparkline: vec![10, 20],
+                allowance_history: Vec::new(),
                 top_attribution: None,
             },
             last_attempt: None,

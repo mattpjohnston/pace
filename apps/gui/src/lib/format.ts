@@ -1,4 +1,5 @@
 import type {
+  AllowanceHistoryPoint,
   BottleneckSummary,
   DashboardSnapshot,
   MenuBarLayoutRule,
@@ -297,6 +298,155 @@ export function formatObservedAge(
 ): string {
   const ts = observedAtUnix ?? capturedAtUnix;
   return formatFreshness(ts, nowUnix);
+}
+
+const HISTORY_WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
+
+function resolveLocalUtcOffsetSecs(unixSecs: number, utcOffsetSecs?: number): number {
+  if (utcOffsetSecs !== undefined && Number.isFinite(utcOffsetSecs)) {
+    return utcOffsetSecs;
+  }
+  return -new Date(unixSecs * 1_000).getTimezoneOffset() * 60;
+}
+
+/** Formats a history sample timestamp as `HH:MM` (or `Day HH:MM` when on a prior local calendar day). */
+export function formatHistoryTimestamp(
+  observedAtUnix: number,
+  referenceNowUnix: number,
+  utcOffsetSecs?: number,
+): string {
+  const offset = resolveLocalUtcOffsetSecs(observedAtUnix, utcOffsetSecs);
+  const shifted = observedAtUnix + offset;
+  const refShifted = referenceNowUnix + resolveLocalUtcOffsetSecs(referenceNowUnix, utcOffsetSecs);
+  const obsDay = Math.floor(shifted / 86_400);
+  const refDay = Math.floor(refShifted / 86_400);
+  const secOfDay = ((shifted % 86_400) + 86_400) % 86_400;
+  const hour = Math.floor(secOfDay / 3_600);
+  const minute = Math.floor((secOfDay % 3_600) / 60);
+  const hhmm = `${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}`;
+  if (obsDay !== refDay) {
+    const wdIdx = (((obsDay + 4) % 7) + 7) % 7;
+    return `${HISTORY_WEEKDAYS[wdIdx] ?? "Sun"} ${hhmm}`;
+  }
+  return hhmm;
+}
+
+/** Returns true when a timestamped allowance history ring has >= 2 points with change, reset, or gap markers. */
+export function hasUsableAllowanceHistory(
+  points: readonly AllowanceHistoryPoint[] | null | undefined,
+): boolean {
+  if (!points || points.length < 2) {
+    return false;
+  }
+  return points.some(
+    (pt, idx) =>
+      idx > 0 &&
+      (pt.used_percent !== points[idx - 1]?.used_percent || pt.reset_boundary || pt.offline_gap),
+  );
+}
+
+/** Formats the concise visible scrub readout for a timestamped allowance history sample. */
+export function formatHistoryReadout(
+  points: readonly AllowanceHistoryPoint[],
+  index: number | null,
+  referenceNowUnix: number,
+  utcOffsetSecs?: number,
+): string {
+  const total = points.length;
+  if (total === 0) {
+    return "No samples";
+  }
+  const resolvedIdx = index === null ? total - 1 : Math.max(0, Math.min(total - 1, index));
+  const pt = points[resolvedIdx];
+  if (!pt) {
+    return "No samples";
+  }
+  const ts = formatHistoryTimestamp(pt.observed_at_unix_secs, referenceNowUnix, utcOffsetSecs);
+  const pct = Math.min(100, Math.max(0, Math.round(pt.used_percent)));
+  const prefix = resolvedIdx >= total - 1 ? "Latest · " : "";
+  const marker =
+    pt.reset_boundary && pt.offline_gap
+      ? " · Reset · Gap"
+      : pt.reset_boundary
+        ? " · Reset"
+        : pt.offline_gap
+          ? " · Offline gap"
+          : "";
+  return `${prefix}${ts} · ${pct}%${marker}`;
+}
+
+/** Formats screen-reader `aria-valuetext` for a timestamped allowance history sample. */
+export function formatHistoryValueText(
+  points: readonly AllowanceHistoryPoint[],
+  index: number,
+  referenceNowUnix: number,
+  utcOffsetSecs?: number,
+): string {
+  const total = points.length;
+  const resolvedIdx = Math.max(0, Math.min(total - 1, index));
+  const pt = points[resolvedIdx];
+  if (!pt) {
+    return "No samples";
+  }
+  const ts = formatHistoryTimestamp(pt.observed_at_unix_secs, referenceNowUnix, utcOffsetSecs);
+  const pct = Math.min(100, Math.max(0, Math.round(pt.used_percent)));
+  const parts = [resolvedIdx >= total - 1 ? `Latest, ${ts}` : ts, `${pct}% used`];
+  if (pt.reset_boundary) {
+    parts.push("reset boundary");
+  }
+  if (pt.offline_gap) {
+    parts.push("after offline gap");
+  }
+  return parts.join(", ");
+}
+
+/** Resolves the index matching a pinned observation timestamp, clamping safely when evicted. */
+export function resolveHistoryIndexForTimestamp(
+  points: readonly AllowanceHistoryPoint[],
+  pinnedTimestamp: number | null,
+): number | null {
+  if (pinnedTimestamp === null || points.length === 0) {
+    return null;
+  }
+  const exact = points.findIndex((pt) => pt.observed_at_unix_secs === pinnedTimestamp);
+  if (exact >= 0) {
+    return exact;
+  }
+  const firstTs = points[0]?.observed_at_unix_secs ?? 0;
+  if (pinnedTimestamp < firstTs) {
+    return 0;
+  }
+  const lastTs = points[points.length - 1]?.observed_at_unix_secs ?? 0;
+  if (pinnedTimestamp > lastTs) {
+    return null;
+  }
+  for (let i = points.length - 1; i >= 0; i -= 1) {
+    if ((points[i]?.observed_at_unix_secs ?? 0) <= pinnedTimestamp) {
+      return i;
+    }
+  }
+  return 0;
+}
+
+/** Counts reset boundaries and offline gaps across a timestamped history ring. */
+export function summarizeHistoryEvents(points: readonly AllowanceHistoryPoint[]): {
+  resetCount: number;
+  gapCount: number;
+  windowKind: WindowKind | null;
+} {
+  let resetCount = 0;
+  let gapCount = 0;
+  for (let i = 1; i < points.length; i += 1) {
+    const pt = points[i];
+    if (pt?.reset_boundary) {
+      resetCount += 1;
+    }
+    if (pt?.offline_gap) {
+      gapCount += 1;
+    }
+  }
+  const windowKind = points[points.length - 1]?.window_kind ?? null;
+  return { resetCount, gapCount, windowKind };
 }
 
 export function isStaleObservation(

@@ -1,7 +1,7 @@
 use pace_core::{
-    AttributionSummary, NonEmptyLabel, ProviderId, ProviderSnapshot, ProviderState, Ratio,
-    SourceHealth, SpendRollupEntry, TokenCounts, UsdAmount, WindowDuration, WindowKind,
-    build_dashboard, build_spend_snapshot, make_quota_window,
+    AllowanceHistoryPoint, AttributionSummary, NonEmptyLabel, ProviderId, ProviderSnapshot,
+    ProviderState, Ratio, SourceHealth, SpendRollupEntry, TokenCounts, UsdAmount, WindowDuration,
+    WindowKind, build_dashboard, build_spend_snapshot, make_quota_window,
 };
 use pace_tui::{
     ColorMode, TuiState, UiMode, render_dashboard, render_dashboard_at, render_dashboard_with_spend,
@@ -64,6 +64,7 @@ fn sample_opencode_active() -> ProviderSnapshot {
                 Some(usd(10.0)),
             )],
             sparkline: vec![15, 22, 30, 42],
+            allowance_history: Vec::new(),
             top_attribution: None,
         },
         last_attempt: None,
@@ -106,6 +107,7 @@ fn sample_snapshot() -> pace_core::DashboardSnapshot {
                     ),
                 ],
                 sparkline: vec![14, 22, 35, 48, 61, 72],
+                allowance_history: Vec::new(),
                 top_attribution: Some(AttributionSummary {
                     top_project: label("pace"),
                     top_model: label("claude-sonnet-4-6"),
@@ -136,6 +138,7 @@ fn sample_snapshot() -> pace_core::DashboardSnapshot {
                     None,
                 )],
                 sparkline: vec![12, 18, 28, 34],
+                allowance_history: Vec::new(),
                 top_attribution: Some(AttributionSummary {
                     top_project: label("pace"),
                     top_model: label("gemini-4-neon"),
@@ -293,6 +296,7 @@ fn idle_windows_and_refreshing_header_omit_placeholder_noise() -> Result<(), Box
             plan_label: label("ChatGPT Plus"),
             windows: vec![idle_win],
             sparkline: vec![0, 0, 0],
+            allowance_history: Vec::new(),
             top_attribution: Some(AttributionSummary {
                 top_project: label("pace"),
                 top_model: label("gpt-5"),
@@ -520,6 +524,7 @@ fn stale_cached_warning_reports_real_age_and_keeps_longer_lockout_focused()
                 plan_label: label("Claude Pro"),
                 windows: vec![ticked_short, ticked_long],
                 sparkline: Vec::new(),
+                allowance_history: Vec::new(),
                 top_attribution: None,
             },
             last_attempt: None,
@@ -603,6 +608,7 @@ fn nonstandard_duration_shows_1h_and_removal_clears_focus_without_binding_5h_sib
                 plan_label: label("Claude Pro"),
                 windows: vec![long_5h.clone(), short_1h],
                 sparkline: Vec::new(),
+                allowance_history: Vec::new(),
                 top_attribution: None,
             },
             last_attempt: None,
@@ -645,6 +651,7 @@ fn nonstandard_duration_shows_1h_and_removal_clears_focus_without_binding_5h_sib
             plan_label: label("Claude Pro"),
             windows: vec![long_5h],
             sparkline: Vec::new(),
+            allowance_history: Vec::new(),
             top_attribution: None,
         },
         last_attempt: None,
@@ -696,6 +703,7 @@ fn stale_and_needs_attention_render_in_compact_hud_and_inspector()
                 plan_label: label("Claude Pro"),
                 windows: vec![win],
                 sparkline: Vec::new(),
+                allowance_history: Vec::new(),
                 top_attribution: None,
             },
             last_attempt: Some(pace_core::RefreshAttempt {
@@ -1479,6 +1487,7 @@ fn tui_renders_github_copilot_quota_and_spend() -> Result<(), Box<dyn std::error
                 None,
             )],
             sparkline: Vec::new(),
+            allowance_history: Vec::new(),
             top_attribution: None,
         },
         last_attempt: None,
@@ -1561,6 +1570,7 @@ fn tui_renders_reset_tokens_and_hides_expired() -> Result<(), Box<dyn std::error
                 None,
             )],
             sparkline: Vec::new(),
+            allowance_history: Vec::new(),
             top_attribution: None,
         },
         last_attempt: None,
@@ -1594,6 +1604,7 @@ fn tui_renders_reset_tokens_and_hides_expired() -> Result<(), Box<dyn std::error
                 None,
             )],
             sparkline: Vec::new(),
+            allowance_history: Vec::new(),
             top_attribution: None,
         },
         last_attempt: None,
@@ -1769,6 +1780,7 @@ fn make_claude_acct_fixture(
                 None,
             )],
             sparkline: vec![sample],
+            allowance_history: Vec::new(),
             top_attribution: None,
         },
         last_attempt: None,
@@ -1914,6 +1926,7 @@ fn rich_anomaly_snapshot(now: u64) -> pace_core::DashboardSnapshot {
                     ),
                 ],
                 sparkline: vec![12, 28, 45, 70, 92, 100],
+                allowance_history: Vec::new(),
                 top_attribution: Some(AttributionSummary {
                     top_project: label("pace"),
                     top_model: label("claude-sonnet-4-6"),
@@ -1944,6 +1957,7 @@ fn rich_anomaly_snapshot(now: u64) -> pace_core::DashboardSnapshot {
                     None,
                 )],
                 sparkline: vec![10, 20, 30],
+                allowance_history: Vec::new(),
                 top_attribution: None,
             },
             last_attempt: Some(pace_core::RefreshAttempt {
@@ -2140,6 +2154,114 @@ fn no_color_mode_emits_zero_terminal_colors_in_spend_and_empty_views() -> Result
         empty_hud_term.draw(|frame| render_dashboard(frame, &empty_snap, &mut empty_hud_state))?;
         assert_all_cells_color_reset(&empty_hud_term, "empty_hud_no_color");
     }
+    Ok(())
+}
 
+#[test]
+fn inspector_renders_allowance_history_with_reset_and_offline_gap_markers()
+-> Result<(), Box<dyn Error>> {
+    let t0 = 1_764_990_000_u64;
+    let history = vec![
+        AllowanceHistoryPoint::new(t0, 42, Some(WindowKind::Rolling5h), false, false)?,
+        AllowanceHistoryPoint::new(t0 + 900, 78, Some(WindowKind::Rolling5h), false, false)?,
+        AllowanceHistoryPoint::new(t0 + 1_800, 6, Some(WindowKind::Rolling5h), true, false)?,
+        AllowanceHistoryPoint::new(t0 + 4_500, 34, Some(WindowKind::Rolling5h), false, true)?,
+        AllowanceHistoryPoint::new(t0 + 5_400, 72, Some(WindowKind::Rolling5h), false, false)?,
+    ];
+
+    let mut snap = sample_snapshot();
+    if let ProviderState::Active {
+        allowance_history, ..
+    } = &mut snap.providers[0].state
+    {
+        *allowance_history = history;
+    }
+
+    let mut state = TuiState {
+        mode: UiMode::Inspector,
+        ..TuiState::default()
+    };
+    let mut term = Terminal::new(TestBackend::new(98, 24))?;
+    term.draw(|frame| render_dashboard(frame, &snap, &mut state))?;
+    let rendered = buffer_to_string(&term);
+
+    assert!(
+        rendered.contains("history"),
+        "expected history row label in Inspector:\n{rendered}"
+    );
+    assert!(
+        rendered.contains('│') && rendered.contains("↻1 reset"),
+        "expected reset boundary glyph and summary in Inspector:\n{rendered}"
+    );
+    assert!(
+        rendered.contains('⋯') && rendered.contains("⋯1 gap"),
+        "expected offline gap glyph and summary in Inspector:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("5h 42%→72%"),
+        "expected window cadence and percent span in Inspector:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("pace · claude-sonnet-4-6 · 89% cache"),
+        "expected attribution retained alongside history row:\n{rendered}"
+    );
+
+    // Narrow width renders without panicking.
+    let mut narrow = Terminal::new(TestBackend::new(62, 18))?;
+    narrow.draw(|frame| render_dashboard(frame, &snap, &mut state))?;
+
+    // Flat history without reset or gap markers does not render history row.
+    if let ProviderState::Active {
+        allowance_history,
+        sparkline,
+        ..
+    } = &mut snap.providers[0].state
+    {
+        *allowance_history = vec![
+            AllowanceHistoryPoint::new(t0, 42, Some(WindowKind::Rolling5h), false, false)?,
+            AllowanceHistoryPoint::new(t0 + 300, 42, Some(WindowKind::Rolling5h), false, false)?,
+        ];
+        sparkline.clear();
+    }
+    let mut flat_term = Terminal::new(TestBackend::new(98, 24))?;
+    flat_term.draw(|frame| render_dashboard(frame, &snap, &mut state))?;
+    let flat_rendered = buffer_to_string(&flat_term);
+    assert!(
+        !flat_rendered.contains("history"),
+        "flat history without resets/gaps should be omitted:\n{flat_rendered}"
+    );
+    Ok(())
+}
+
+#[test]
+fn no_color_inspector_with_allowance_history_emits_zero_terminal_colors()
+-> Result<(), Box<dyn Error>> {
+    let t0 = 1_764_990_000_u64;
+    let history = vec![
+        AllowanceHistoryPoint::new(t0, 42, Some(WindowKind::Rolling5h), false, false)?,
+        AllowanceHistoryPoint::new(t0 + 900, 78, Some(WindowKind::Rolling5h), false, false)?,
+        AllowanceHistoryPoint::new(t0 + 1_800, 6, Some(WindowKind::Rolling5h), true, false)?,
+        AllowanceHistoryPoint::new(t0 + 4_500, 34, Some(WindowKind::Rolling5h), false, true)?,
+    ];
+    let mut snap = sample_snapshot();
+    if let ProviderState::Active {
+        allowance_history, ..
+    } = &mut snap.providers[0].state
+    {
+        *allowance_history = history;
+    }
+    let mut state = TuiState {
+        mode: UiMode::Inspector,
+        color_mode: ColorMode::NoColor,
+        ..TuiState::default()
+    };
+    let mut term = Terminal::new(TestBackend::new(98, 24))?;
+    term.draw(|frame| render_dashboard(frame, &snap, &mut state))?;
+    assert_all_cells_color_reset(&term, "inspector_allowance_history_no_color");
+    let rendered = buffer_to_string(&term);
+    assert!(
+        rendered.contains("history") && rendered.contains("⋯") && rendered.contains('│'),
+        "expected history markers in no-color inspector:\n{rendered}"
+    );
     Ok(())
 }
