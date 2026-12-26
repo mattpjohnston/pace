@@ -1,3 +1,4 @@
+use crate::ColorMode;
 use crate::ui::{TuiState, UiMode, render_dashboard_with_spend_at};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use pace_core::{DashboardSnapshot, SpendSnapshot};
@@ -44,6 +45,8 @@ where
 
 /// Launches the interactive TUI with both quota and local spend telemetry refreshed asynchronously.
 ///
+/// Honors `NO_COLOR` automatically via [`ColorMode::from_env`].
+///
 /// # Errors
 ///
 /// Returns any terminal I/O error encountered while reading events or drawing frames.
@@ -58,6 +61,33 @@ where
     F: FnMut(bool) -> DashboardSnapshot + Send + 'static,
     S: FnMut(u16, bool) -> Option<SpendSnapshot> + Send + 'static,
 {
+    run_tui_with_spend_and_color(
+        initial,
+        initial_spend,
+        auto_refresh,
+        ColorMode::from_env(),
+        load_snapshot,
+        load_spend,
+    )
+}
+
+/// Launches the interactive TUI with explicit [`ColorMode`] policy.
+///
+/// # Errors
+///
+/// Returns any terminal I/O error encountered while reading events or drawing frames.
+pub fn run_tui_with_spend_and_color<F, S>(
+    initial: DashboardSnapshot,
+    initial_spend: Option<SpendSnapshot>,
+    auto_refresh: bool,
+    color_mode: ColorMode,
+    load_snapshot: F,
+    load_spend: S,
+) -> io::Result<()>
+where
+    F: FnMut(bool) -> DashboardSnapshot + Send + 'static,
+    S: FnMut(u16, bool) -> Option<SpendSnapshot> + Send + 'static,
+{
     let mut terminal = ratatui::init();
     let _ = terminal.clear();
     let result = run_loop(
@@ -65,6 +95,7 @@ where
         initial,
         initial_spend,
         auto_refresh,
+        color_mode,
         load_snapshot,
         load_spend,
     );
@@ -200,6 +231,7 @@ fn run_loop<F, S>(
     initial: DashboardSnapshot,
     initial_spend: Option<SpendSnapshot>,
     auto_refresh: bool,
+    color_mode: ColorMode,
     load_snapshot: F,
     load_spend: S,
 ) -> io::Result<()>
@@ -213,7 +245,10 @@ where
     let mut spend_tracker = RefreshTracker::default();
     let (req_tx, snap_rx, spend_req_tx, spend_rx) = spawn_tui_workers(load_snapshot, load_spend);
 
-    let mut state = TuiState::default();
+    let mut state = TuiState {
+        color_mode,
+        ..TuiState::default()
+    };
     if auto_refresh {
         let req_id = tracker.begin_request();
         let spend_req_id = spend_tracker.begin_request();

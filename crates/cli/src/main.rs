@@ -1,11 +1,12 @@
-use clap::{Parser, Subcommand};
+use clap::{ColorChoice, CommandFactory as _, FromArgMatches as _, Parser, Subcommand};
 use pace_cli::setup::{
     DesktopLaunchTarget, has_linux_graphical_session, resolve_desktop_launcher, starship_snippet,
     systemd_service_unit, tmux_snippet, waybar_snippet,
 };
 use pace_cli::update_cmd::run_update;
 use pace_cli::{
-    OutputFormat, SpendGroupBy, render_doctor, render_inspect, render_spend, render_status,
+    ColorMode, OutputFormat, SpendGroupBy, render_doctor, render_inspect, render_spend,
+    render_status_with_color,
 };
 use pace_core::Clock;
 use pace_core::{
@@ -971,6 +972,7 @@ fn run_status_command(
     fresh: bool,
     fixture_dir: Option<&str>,
     now: u64,
+    color_mode: ColorMode,
 ) -> ExitCode {
     tracing::info!(?format, fresh, "running pace status");
     let snapshot = load_snapshot(fixture_dir, now, fresh);
@@ -980,7 +982,7 @@ fn run_status_command(
         total = snapshot.total_providers,
         "snapshot ready"
     );
-    match render_status(&snapshot, format) {
+    match render_status_with_color(&snapshot, format, color_mode) {
         Ok(out) => {
             println!("{out}");
             ExitCode::SUCCESS
@@ -1169,7 +1171,7 @@ fn run_setup_command(
     ExitCode::SUCCESS
 }
 
-fn init_tracing(verbose: bool) {
+fn init_tracing(verbose: bool, color_mode: ColorMode) {
     let filter = if verbose {
         EnvFilter::new("info")
     } else {
@@ -1177,21 +1179,23 @@ fn init_tracing(verbose: bool) {
     };
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
+        .with_ansi(!color_mode.is_no_color())
         .with_writer(std::io::stderr)
         .try_init();
 }
 
-fn run_tui_command(fixture_dir: Option<&str>, now: u64) -> ExitCode {
+fn run_tui_command(fixture_dir: Option<&str>, now: u64, color_mode: ColorMode) -> ExitCode {
     let initial = fixture_dir.map_or_else(probe_local_instant, |dir| probe_fixture_dir(dir, now));
     let initial_spend =
         fixture_dir.map(|dir| probe_fixture_spend(dir, now, DEFAULT_SPEND_WINDOW_DAYS));
     let auto_refresh = fixture_dir.is_none();
     let fixture_owned = fixture_dir.map(str::to_owned);
     let spend_fixture = fixture_owned.clone();
-    let res = pace_tui::run_tui_with_spend(
+    let res = pace_tui::run_tui_with_spend_and_color(
         initial,
         initial_spend,
         auto_refresh,
+        color_mode,
         move |force| {
             fixture_owned.as_deref().map_or_else(
                 || {
@@ -1240,15 +1244,17 @@ fn default_command() -> Command {
     }
 }
 
-fn dispatch_command(cmd: Command) -> ExitCode {
+fn dispatch_command(cmd: Command, color_mode: ColorMode) -> ExitCode {
     match cmd {
-        Command::Tui { fixture_dir, now } => run_tui_command(fixture_dir.as_deref(), now),
+        Command::Tui { fixture_dir, now } => {
+            run_tui_command(fixture_dir.as_deref(), now, color_mode)
+        }
         Command::Status {
             format,
             fresh,
             fixture_dir,
             now,
-        } => run_status_command(format, fresh, fixture_dir.as_deref(), now),
+        } => run_status_command(format, fresh, fixture_dir.as_deref(), now, color_mode),
         Command::Spend {
             days,
             json,
@@ -1326,16 +1332,35 @@ fn dispatch_command(cmd: Command) -> ExitCode {
     }
 }
 
+fn cli_command(color_mode: ColorMode) -> clap::Command {
+    let choice = if color_mode.is_no_color() {
+        ColorChoice::Never
+    } else {
+        ColorChoice::Auto
+    };
+    Cli::command().color(choice)
+}
+
+fn parse_cli(color_mode: ColorMode) -> Cli {
+    let mut cmd = cli_command(color_mode);
+    let mut matches = cmd.get_matches_mut();
+    match Cli::from_arg_matches_mut(&mut matches) {
+        Ok(cli) => cli,
+        Err(err) => err.format(&mut cmd).exit(),
+    }
+}
+
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let color_mode = ColorMode::from_env();
+    let cli = parse_cli(color_mode);
     let cmd = cli.command.unwrap_or_else(default_command);
 
     // Never emit tracing logs to stderr while the alternate-screen TUI owns the terminal.
     if !matches!(cmd, Command::Tui { .. }) {
-        init_tracing(cli.verbose);
+        init_tracing(cli.verbose, color_mode);
     }
 
-    dispatch_command(cmd)
+    dispatch_command(cmd, color_mode)
 }
 
 #[cfg(test)]
@@ -1433,6 +1458,15 @@ mod tests {
             format_cmd_c_raw_arg(r#""C:\Program Files\Tool\bar.exe" --flag"#),
             r#"""C:\Program Files\Tool\bar.exe" --flag""#
         );
+    }
+
+    #[test]
+    fn cli_command_sets_clap_color_choice_from_color_mode() {
+        let no_color_cmd = cli_command(ColorMode::NoColor);
+        assert_eq!(no_color_cmd.get_color(), ColorChoice::Never);
+
+        let default_cmd = cli_command(ColorMode::Color);
+        assert_eq!(default_cmd.get_color(), ColorChoice::Auto);
     }
 
     #[cfg(unix)]

@@ -1,3 +1,4 @@
+use crate::ColorMode;
 use pace_core::{PaceStatus, Ratio};
 use ratatui::{
     buffer::Buffer,
@@ -9,23 +10,33 @@ use ratatui::{
 /// Stephen Few Bullet Graph rendered directly to terminal cells.
 ///
 /// Displays `used` progress overlaid with a perpendicular vertical `elapsed` pace marker (`│`)
-/// when elapsed time is known. Color is reserved strictly for exceptions (`BurningHot` / `Exhausted`).
+/// when elapsed time is known. Color is reserved strictly for exceptions (`BurningHot` / `Exhausted`),
+/// and omitted altogether when [`ColorMode::NoColor`] is active.
 #[derive(Debug, Clone, Copy)]
 pub struct BulletGraph {
     used: Ratio,
     elapsed: Option<Ratio>,
     pace: PaceStatus,
+    color_mode: ColorMode,
 }
 
 impl BulletGraph {
-    /// Constructs a new bullet graph widget.
+    /// Constructs a new bullet graph widget with default color rendering.
     #[must_use]
     pub const fn new(used: Ratio, elapsed: Option<Ratio>, pace: PaceStatus) -> Self {
         Self {
             used,
             elapsed,
             pace,
+            color_mode: ColorMode::Color,
         }
+    }
+
+    /// Configures the terminal color policy (`Color` vs `NoColor`).
+    #[must_use]
+    pub const fn with_color_mode(mut self, color_mode: ColorMode) -> Self {
+        self.color_mode = color_mode;
+        self
     }
 
     const fn fill_color(self) -> Color {
@@ -33,6 +44,52 @@ impl BulletGraph {
             PaceStatus::OnPace { .. } | PaceStatus::Unknown => Color::Gray,
             PaceStatus::BurningHot { .. } => Color::Yellow,
             PaceStatus::Exhausted => Color::Red,
+        }
+    }
+
+    const fn tick_style(self, inside_fill: bool) -> Style {
+        if self.color_mode.is_no_color() {
+            let base = Style::new()
+                .fg(Color::Reset)
+                .bg(Color::Reset)
+                .add_modifier(Modifier::BOLD);
+            if inside_fill {
+                base.add_modifier(Modifier::REVERSED)
+            } else {
+                base
+            }
+        } else if inside_fill {
+            Style::new()
+                .fg(Color::Black)
+                .bg(self.fill_color())
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::new().fg(Color::Reset).add_modifier(Modifier::BOLD)
+        }
+    }
+
+    const fn fill_style(self) -> Style {
+        if self.color_mode.is_no_color() {
+            let base = Style::new().fg(Color::Reset).bg(Color::Reset);
+            match self.pace {
+                PaceStatus::BurningHot { .. } | PaceStatus::Exhausted => {
+                    base.add_modifier(Modifier::BOLD)
+                }
+                PaceStatus::OnPace { .. } | PaceStatus::Unknown => base,
+            }
+        } else {
+            Style::new().fg(self.fill_color())
+        }
+    }
+
+    const fn empty_style(self) -> Style {
+        if self.color_mode.is_no_color() {
+            Style::new()
+                .fg(Color::Reset)
+                .bg(Color::Reset)
+                .add_modifier(Modifier::DIM)
+        } else {
+            Style::new().fg(Color::DarkGray).add_modifier(Modifier::DIM)
         }
     }
 }
@@ -55,7 +112,6 @@ impl Widget for BulletGraph {
         }
 
         let y = area.y;
-        let active_color = self.fill_color();
         let tick_col = self.elapsed.map(|e| ratio_to_col(e, area.width));
 
         // Unify fill and tick scales using exact integer ppm so `used <= elapsed` never draws past `│`.
@@ -77,26 +133,13 @@ impl Widget for BulletGraph {
             if let Some(cell) = buf.cell_mut((x, y)) {
                 if tick_col == Some(offset) {
                     cell.set_symbol("│");
-                    let tick_style = if offset < fill_cols {
-                        Style::default()
-                            .fg(Color::Black)
-                            .bg(active_color)
-                            .add_modifier(Modifier::BOLD)
-                    } else {
-                        Style::default()
-                            .fg(Color::Reset)
-                            .add_modifier(Modifier::BOLD)
-                    };
-                    cell.set_style(tick_style);
+                    cell.set_style(self.tick_style(offset < fill_cols));
                 } else if offset < fill_cols {
                     cell.set_symbol("█");
-                    cell.set_style(Style::default().fg(active_color));
+                    cell.set_style(self.fill_style());
                 } else {
                     cell.set_symbol("░");
-                    let empty_style = Style::default()
-                        .fg(Color::DarkGray)
-                        .add_modifier(Modifier::DIM);
-                    cell.set_style(empty_style);
+                    cell.set_style(self.empty_style());
                 }
             }
         }
@@ -106,8 +149,14 @@ impl Widget for BulletGraph {
 #[cfg(test)]
 mod tests {
     use super::BulletGraph;
+    use crate::ColorMode;
     use pace_core::{PaceStatus, Ratio};
-    use ratatui::{buffer::Buffer, layout::Rect, widgets::Widget};
+    use ratatui::{
+        buffer::Buffer,
+        layout::Rect,
+        style::{Color, Modifier},
+        widgets::Widget,
+    };
 
     fn render_bar(used: f64, elapsed: f64, width: u16) -> Vec<String> {
         let used_r = Ratio::clamped(used).unwrap_or(Ratio::ZERO);
@@ -146,5 +195,74 @@ mod tests {
         let on_tick = on_pace.iter().position(|s| s == "│");
         let on_last_fill = on_pace.iter().rposition(|s| s == "█");
         assert!(on_last_fill < on_tick, "unexpected █ past │ in {on_pace:?}");
+    }
+
+    #[test]
+    fn no_color_emits_reset_colors_and_preserves_modifiers() {
+        let area = Rect::new(0, 0, 24, 1);
+        let cases = [
+            (
+                0.72,
+                Some(0.40),
+                PaceStatus::BurningHot {
+                    overrun_ratio: 1.8,
+                    projected_exhaustion_secs: 1800,
+                },
+            ),
+            (1.0, Some(0.50), PaceStatus::Exhausted),
+            (
+                0.30,
+                Some(0.60),
+                PaceStatus::OnPace {
+                    headroom: Ratio::clamped(0.30).unwrap_or(Ratio::ZERO),
+                },
+            ),
+            (0.45, None, PaceStatus::Unknown),
+        ];
+
+        for (used, elapsed, pace) in cases {
+            let mut buf = Buffer::empty(area);
+            BulletGraph::new(
+                Ratio::clamped(used).unwrap_or(Ratio::ZERO),
+                elapsed.map(|e| Ratio::clamped(e).unwrap_or(Ratio::ZERO)),
+                pace,
+            )
+            .with_color_mode(ColorMode::NoColor)
+            .render(area, &mut buf);
+
+            for x in 0..area.width {
+                let Some(cell) = buf.cell((x, 0)) else {
+                    continue;
+                };
+                assert_eq!(cell.fg, Color::Reset, "unexpected fg at x={x} for {pace:?}");
+                assert_eq!(cell.bg, Color::Reset, "unexpected bg at x={x} for {pace:?}");
+                if cell.symbol() == "░" {
+                    assert!(cell.modifier.contains(Modifier::DIM));
+                }
+                if cell.symbol() == "│" {
+                    assert!(cell.modifier.contains(Modifier::BOLD));
+                }
+            }
+        }
+
+        // When tick sits inside fill (BurningHot), it uses REVERSED | BOLD with zero color.
+        let mut hot_buf = Buffer::empty(area);
+        BulletGraph::new(
+            Ratio::clamped(0.75).unwrap_or(Ratio::ZERO),
+            Some(Ratio::clamped(0.40).unwrap_or(Ratio::ZERO)),
+            PaceStatus::BurningHot {
+                overrun_ratio: 1.8,
+                projected_exhaustion_secs: 1800,
+            },
+        )
+        .with_color_mode(ColorMode::NoColor)
+        .render(area, &mut hot_buf);
+        let tick = (0..area.width)
+            .filter_map(|x| hot_buf.cell((x, 0)))
+            .find(|c| c.symbol() == "│");
+        assert!(
+            tick.is_some_and(|c| c.modifier.contains(Modifier::REVERSED | Modifier::BOLD)),
+            "expected tick inside fill to use REVERSED | BOLD in no-color mode"
+        );
     }
 }

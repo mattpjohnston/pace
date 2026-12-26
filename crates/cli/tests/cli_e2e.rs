@@ -14,7 +14,10 @@ fn full_active_fixture_dir() -> String {
 
 fn run_pace(args: &[&str]) -> Result<String, Box<dyn Error>> {
     let bin = env!("CARGO_BIN_EXE_pace");
-    let output = Command::new(bin).args(args).output()?;
+    let output = Command::new(bin)
+        .args(args)
+        .env_remove("NO_COLOR")
+        .output()?;
     assert!(
         output.status.success(),
         "pace {:?} failed: {}",
@@ -1369,5 +1372,174 @@ fn cli_usage_alias_matches_spend_and_renders_token_split_and_active_rate()
         "1765026600",
     ])?;
     assert!(!idle_text.contains("tok/min"), "{idle_text}");
+    Ok(())
+}
+
+#[test]
+fn cli_honors_no_color_spec_for_tmux_and_structured_status() -> Result<(), Box<dyn Error>> {
+    let bin = env!("CARGO_BIN_EXE_pace");
+    let fixture = full_active_fixture_dir();
+    let status_tmux_args = [
+        "status",
+        "--format",
+        "tmux",
+        "--fixture-dir",
+        &fixture,
+        "--now",
+        "1765000000",
+    ];
+
+    // NO_COLOR=1, NO_COLOR=0, NO_COLOR=true (any non-empty value) strip tmux directives while keeping markers.
+    for val in ["1", "0", "true"] {
+        let out = Command::new(bin)
+            .args(status_tmux_args)
+            .env("NO_COLOR", val)
+            .output()?;
+        assert!(out.status.success());
+        let stdout = String::from_utf8(out.stdout)?;
+        assert_eq!(stdout.trim(), "Claude 72% · 3h 00m ! +4~");
+        assert!(
+            !stdout.contains("#[fg=") && !stdout.contains("#[default]"),
+            "NO_COLOR={val} leaked tmux color directive: {stdout:?}"
+        );
+    }
+
+    // Empty NO_COLOR="" preserves default tmux color directives per https://no-color.org/.
+    let empty_tmux = Command::new(bin)
+        .args(status_tmux_args)
+        .env("NO_COLOR", "")
+        .output()?;
+    assert!(empty_tmux.status.success());
+    let empty_tmux_stdout = String::from_utf8(empty_tmux.stdout)?;
+    assert_eq!(
+        empty_tmux_stdout.trim(),
+        "#[fg=colour214,bold]Claude 72% · 3h 00m ! +4~#[default]"
+    );
+
+    // Structured & plain formats remain valid and ANSI-free under NO_COLOR=1.
+    for fmt in ["json", "toon", "waybar", "text", "starship"] {
+        let out = Command::new(bin)
+            .args([
+                "status",
+                "--format",
+                fmt,
+                "--fixture-dir",
+                &fixture,
+                "--now",
+                "1765000000",
+            ])
+            .env("NO_COLOR", "1")
+            .output()?;
+        assert!(out.status.success());
+        let stdout = String::from_utf8(out.stdout)?;
+        assert!(
+            !stdout.contains('\u{1b}'),
+            "NO_COLOR=1 leaked ANSI escape in format {fmt}: {stdout:?}"
+        );
+        if fmt == "json" || fmt == "waybar" {
+            let _: serde_json::Value = serde_json::from_str(&stdout)?;
+        }
+    }
+
+    Ok(())
+}
+
+#[test]
+fn cli_honors_no_color_spec_for_clap_help_and_verbose_logs() -> Result<(), Box<dyn Error>> {
+    let bin = env!("CARGO_BIN_EXE_pace");
+    let fixture = full_active_fixture_dir();
+
+    // clap --help, subcommand --help, and parse errors strip ANSI under NO_COLOR=1 even with CLICOLOR_FORCE=1,
+    // while NO_COLOR="" preserves default colored clap output when forced.
+    for help_args in [&["--help"][..], &["status", "--help"][..]] {
+        let no_color_help = Command::new(bin)
+            .args(help_args)
+            .env("NO_COLOR", "1")
+            .env("CLICOLOR_FORCE", "1")
+            .output()?;
+        assert!(no_color_help.status.success());
+        let stdout = String::from_utf8(no_color_help.stdout)?;
+        assert!(
+            !stdout.contains('\u{1b}'),
+            "NO_COLOR=1 leaked ANSI escape in `pace {help_args:?}`: {stdout:?}"
+        );
+
+        let empty_color_help = Command::new(bin)
+            .args(help_args)
+            .env("NO_COLOR", "")
+            .env("CLICOLOR_FORCE", "1")
+            .output()?;
+        assert!(empty_color_help.status.success());
+        let empty_stdout = String::from_utf8(empty_color_help.stdout)?;
+        assert!(
+            empty_stdout.contains('\u{1b}'),
+            "expected NO_COLOR=\"\" with CLICOLOR_FORCE=1 to preserve clap ANSI styling in `pace {help_args:?}`"
+        );
+    }
+
+    let no_color_err = Command::new(bin)
+        .arg("--definitely-invalid-flag")
+        .env("NO_COLOR", "1")
+        .env("CLICOLOR_FORCE", "1")
+        .output()?;
+    assert!(!no_color_err.status.success());
+    let err_stderr = String::from_utf8(no_color_err.stderr)?;
+    assert!(
+        !err_stderr.contains('\u{1b}'),
+        "NO_COLOR=1 leaked ANSI escape in clap error: {err_stderr:?}"
+    );
+
+    // --verbose and PACE_LOG stderr logs omit ANSI escapes under NO_COLOR=1 and keep them under NO_COLOR="".
+    let status_args = [
+        "status",
+        "--format",
+        "text",
+        "--fixture-dir",
+        &fixture,
+        "--now",
+        "1765000000",
+    ];
+    let verbose_no_color = Command::new(bin)
+        .arg("--verbose")
+        .args(status_args)
+        .env("NO_COLOR", "1")
+        .output()?;
+    assert!(verbose_no_color.status.success());
+    let verbose_nc_stderr = String::from_utf8(verbose_no_color.stderr)?;
+    assert!(
+        verbose_nc_stderr.contains("running pace status"),
+        "expected verbose log line, got: {verbose_nc_stderr:?}"
+    );
+    assert!(
+        !verbose_nc_stderr.contains('\u{1b}'),
+        "NO_COLOR=1 leaked ANSI escape in --verbose stderr: {verbose_nc_stderr:?}"
+    );
+
+    let env_log_no_color = Command::new(bin)
+        .args(status_args)
+        .env("PACE_LOG", "info")
+        .env("NO_COLOR", "1")
+        .output()?;
+    assert!(env_log_no_color.status.success());
+    let env_log_stderr = String::from_utf8(env_log_no_color.stderr)?;
+    assert!(env_log_stderr.contains("running pace status"));
+    assert!(
+        !env_log_stderr.contains('\u{1b}'),
+        "NO_COLOR=1 leaked ANSI escape in PACE_LOG stderr: {env_log_stderr:?}"
+    );
+
+    let verbose_empty_no_color = Command::new(bin)
+        .arg("--verbose")
+        .args(status_args)
+        .env("NO_COLOR", "")
+        .output()?;
+    assert!(verbose_empty_no_color.status.success());
+    let verbose_empty_stderr = String::from_utf8(verbose_empty_no_color.stderr)?;
+    assert!(verbose_empty_stderr.contains("running pace status"));
+    assert!(
+        verbose_empty_stderr.contains('\u{1b}'),
+        "expected NO_COLOR=\"\" to preserve default tracing ANSI escapes: {verbose_empty_stderr:?}"
+    );
+
     Ok(())
 }
