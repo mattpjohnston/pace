@@ -629,6 +629,7 @@ class TerminalScreen:
     """Minimal VT100/ANSI screen buffer for rendering Ratatui PTY frames cleanly."""
 
     CSI_RE = re.compile(r"^\[([0-9;?]*?)([A-Za-z])")
+    PARTIAL_RE = re.compile(r"\x1b(\[[0-9;?]*|\][^\x07\x1b]*\x1b?)?\Z")
 
     def __init__(self, rows: int, cols: int) -> None:
         self.rows = rows
@@ -636,8 +637,13 @@ class TerminalScreen:
         self.grid = [[" "] * cols for _ in range(rows)]
         self.r = 0
         self.c = 0
+        self.pending = ""
 
     def feed(self, text: str) -> None:
+        # A read can end inside an escape sequence, so hold the unfinished tail for the next one.
+        text, self.pending = self.pending + text, ""
+        if cut := self.PARTIAL_RE.search(text):
+            text, self.pending = text[: cut.start()], cut.group()
         i = 0
         n = len(text)
         while i < n:
@@ -1461,6 +1467,8 @@ def cmd_suite(args: argparse.Namespace, repo_root: Path) -> None:
                     exit_code=1,
                 )
             env["PACE_E2E_PREVIEW"] = "1"
+            # Inherited, this would skip the build and test an old dist/.
+            env.pop("PACE_E2E_PREBUILT", None)
             base_cmd = ["pnpm", "--dir", "apps/gui", "e2e"]
             if args.filter:
                 base_cmd.extend(["-g", args.filter])
