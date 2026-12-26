@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
 import type {
   BottleneckSummary,
   DashboardSnapshot,
@@ -378,8 +378,7 @@ function SegmentedRadioGroup<T extends string>(props: {
 
 /**
  * Commits in-range edits while typing so the live preview follows, and clamps on change.
- * The draft keeps slow saves from overwriting newer keystrokes, and saves run one at a time
- * because the native side may apply overlapping patches out of order.
+ * The draft only holds text that is not a valid value yet; everything else shows `value`.
  */
 function RuleNumberInput(props: {
   label: string;
@@ -388,42 +387,13 @@ function RuleNumberInput(props: {
   min: number;
   max: number;
   fallback: number;
-  onCommit: (next: number) => Promise<boolean>;
+  onCommit: (next: number) => void;
 }) {
   const [draft, setDraft] = createSignal<string | null>(null);
-  let inputRef: HTMLInputElement | undefined;
-  let pending: number | null = null;
-  let saving = false;
-
-  const releaseDraft = () => {
-    if (!saving && document.activeElement !== inputRef) {
-      setDraft(null);
-    }
-  };
-
-  const commit = async (next: number) => {
-    pending = next;
-    if (saving) return;
-    saving = true;
-    while (pending !== null) {
-      const value: number = pending;
-      pending = null;
-      await props.onCommit(value);
-    }
-    saving = false;
-    releaseDraft();
-  };
-
-  onCleanup(() => {
-    pending = null;
-  });
 
   return (
     <label class="inline-flex items-center gap-1 text-[11px]">
       <input
-        ref={(el) => {
-          inputRef = el;
-        }}
         type="number"
         min={props.min}
         max={props.max}
@@ -432,16 +402,14 @@ function RuleNumberInput(props: {
         value={draft() ?? String(props.value)}
         onInput={(event) => {
           const raw = event.currentTarget.value;
-          setDraft(raw);
           const parsed = Number(raw);
-          if (
+          const valid =
             raw.trim() !== "" &&
             Number.isInteger(parsed) &&
             parsed >= props.min &&
-            parsed <= props.max
-          ) {
-            void commit(parsed);
-          }
+            parsed <= props.max;
+          setDraft(valid ? null : raw);
+          if (valid) props.onCommit(parsed);
         }}
         onChange={(event) => {
           const parsed = Number.parseInt(event.currentTarget.value, 10);
@@ -449,10 +417,10 @@ function RuleNumberInput(props: {
             ? Math.max(props.min, Math.min(props.max, parsed))
             : props.fallback;
           event.currentTarget.value = String(clamped);
-          setDraft(String(clamped));
-          void commit(clamped);
+          setDraft(null);
+          props.onCommit(clamped);
         }}
-        onBlur={releaseDraft}
+        onBlur={() => setDraft(null)}
       />
       <span style={{ color: "var(--muted)" }}>{props.unit}</span>
     </label>
@@ -1394,6 +1362,33 @@ export function SettingsWindow(props: SettingsWindowProps) {
     return opts;
   });
 
+  // Every rule edit goes through this one queue. The native side replaces the whole list on each
+  // save and may apply overlapping saves out of order, so saves run one at a time, each edit builds
+  // on the newest list, and the queue outlives the inputs and tab that fed it.
+  const [unsavedRules, setUnsavedRules] = createSignal<readonly MenuBarLayoutRule[] | null>(null);
+  const menuBarRules = () => unsavedRules() ?? props.uiAppearance.menu_bar_rules;
+  let queuedRules: readonly MenuBarLayoutRule[] | null = null;
+  let savingRules = false;
+
+  const editMenuBarRules = async (
+    edit: (rules: readonly MenuBarLayoutRule[]) => readonly MenuBarLayoutRule[],
+  ) => {
+    // Signal writes are batched, so back-to-back edits read `queuedRules` rather than the signal.
+    queuedRules = edit(queuedRules ?? props.uiAppearance.menu_bar_rules);
+    setUnsavedRules(queuedRules);
+    if (savingRules) return;
+    savingRules = true;
+    let sent: readonly MenuBarLayoutRule[];
+    do {
+      sent = queuedRules;
+      await props.onUpdatePreferences({ menu_bar_rules: [...sent] });
+    } while (queuedRules !== sent);
+    savingRules = false;
+    // Saved, or failed with the error banner up: either way the stored rules are the truth again.
+    queuedRules = null;
+    setUnsavedRules(null);
+  };
+
   const menuBarPreview = createMemo(() =>
     computeTrayPreview(
       props.snapshot,
@@ -1402,74 +1397,66 @@ export function SettingsWindow(props: SettingsWindowProps) {
       props.snapshot.evaluated_at_unix_secs ?? props.snapshot.captured_at_unix_secs,
       props.uiAppearance.tray_title_supported && props.uiAppearance.show_tray_tokens,
       props.spendSnapshot ?? null,
-      props.uiAppearance.menu_bar_rules,
+      menuBarRules(),
     ),
   );
 
   const customRuleIndices = createMemo(() =>
-    Array.from({ length: props.uiAppearance.menu_bar_rules.length }, (_, idx) => idx),
+    Array.from({ length: menuBarRules().length }, (_, idx) => idx),
   );
 
-  const updateMenuBarRule = (index: number, nextRule: MenuBarLayoutRule) => {
-    const next = props.uiAppearance.menu_bar_rules.map((r, i) => (i === index ? nextRule : r));
-    return props.onUpdatePreferences({ menu_bar_rules: next });
+  const updateMenuBarRule = (index: number, change: Partial<MenuBarLayoutRule>) => {
+    void editMenuBarRules((rules) =>
+      rules.map((rule, i) => (i === index ? { ...rule, ...change } : rule)),
+    );
   };
 
   const moveMenuBarRule = (index: number, direction: "up" | "down") => {
     const target = direction === "up" ? index - 1 : index + 1;
-    const next = [...props.uiAppearance.menu_bar_rules];
-    const moved = next[index];
-    const displaced = next[target];
-    if (!moved || !displaced) return;
-    next[target] = moved;
-    next[index] = displaced;
-    void props.onUpdatePreferences({ menu_bar_rules: next }).then((applied) => {
-      if (!applied) return;
-      // Rows are keyed by position, so focus has to follow the rule to its new row.
-      queueMicrotask(() => {
-        const row = document.querySelector(`[data-testid="menubar-rule-${target}"]`);
-        const button =
-          row?.querySelector<HTMLButtonElement>(`button[data-move="${direction}"]:enabled`) ??
-          row?.querySelector<HTMLButtonElement>("button[data-move]:enabled");
-        button?.focus({ preventScroll: true });
-      });
+    void editMenuBarRules((rules) => {
+      const next = [...rules];
+      const moved = next[index];
+      const displaced = next[target];
+      if (!moved || !displaced) return rules;
+      next[target] = moved;
+      next[index] = displaced;
+      return next;
+    });
+    // Rows are keyed by position, so focus has to follow the rule to its new row.
+    queueMicrotask(() => {
+      const row = document.querySelector(`[data-testid="menubar-rule-${target}"]`);
+      const button =
+        row?.querySelector<HTMLButtonElement>(`button[data-move="${direction}"]:enabled`) ??
+        row?.querySelector<HTMLButtonElement>("button[data-move]:enabled");
+      button?.focus({ preventScroll: true });
     });
   };
 
   const addMenuBarRule = () => {
-    const current = props.uiAppearance.menu_bar_rules;
-    if (current.length >= MAX_MENU_BAR_RULES) {
-      return;
-    }
-    void props.onUpdatePreferences({
-      menu_bar_rules: [...current, nextDefaultRule(current)],
-    });
+    void editMenuBarRules((rules) =>
+      rules.length >= MAX_MENU_BAR_RULES ? rules : [...rules, nextDefaultRule(rules)],
+    );
   };
 
   const removeMenuBarRule = (index: number) => {
-    const next = props.uiAppearance.menu_bar_rules.filter((_, i) => i !== index);
-    const removedLast = index >= next.length;
-    void props.onUpdatePreferences({ menu_bar_rules: next }).then((applied) => {
-      if (!applied || !removedLast || typeof document === "undefined") {
-        return;
+    void editMenuBarRules((rules) => rules.filter((_, i) => i !== index));
+    queueMicrotask(() => {
+      const remaining = menuBarRules().length;
+      if (index < remaining) return;
+      const target =
+        remaining > 0
+          ? document.querySelector<HTMLButtonElement>(
+              `[data-testid="menubar-rule-${remaining - 1}"] button[aria-label="Remove rule ${remaining}"]`,
+            )
+          : addRuleBtnRef;
+      if (target?.isConnected) {
+        target.focus({ preventScroll: true });
       }
-      queueMicrotask(() => {
-        const remaining = props.uiAppearance.menu_bar_rules.length;
-        const target =
-          remaining > 0
-            ? document.querySelector<HTMLButtonElement>(
-                `[data-testid="menubar-rule-${remaining - 1}"] button[aria-label="Remove rule ${remaining}"]`,
-              )
-            : addRuleBtnRef;
-        if (target?.isConnected && typeof target.focus === "function") {
-          target.focus({ preventScroll: true });
-        }
-      });
     });
   };
 
   const resetMenuBarRules = () => {
-    void props.onUpdatePreferences({ menu_bar_rules: defaultMenuBarRules() });
+    void editMenuBarRules(defaultMenuBarRules);
   };
 
   const appearancePreviewSource = createMemo(() => {
@@ -2266,7 +2253,7 @@ export function SettingsWindow(props: SettingsWindowProps) {
                           }}
                           type="button"
                           onClick={addMenuBarRule}
-                          disabled={props.uiAppearance.menu_bar_rules.length >= MAX_MENU_BAR_RULES}
+                          disabled={menuBarRules().length >= MAX_MENU_BAR_RULES}
                           class="pace-btn cursor-pointer px-2.5 py-1 text-[11px] font-medium disabled:cursor-not-allowed disabled:opacity-45"
                         >
                           Add rule
@@ -2275,7 +2262,7 @@ export function SettingsWindow(props: SettingsWindowProps) {
                     </div>
 
                     <Show
-                      when={props.uiAppearance.menu_bar_rules.length > 0}
+                      when={menuBarRules().length > 0}
                       fallback={
                         <div class="text-[11px]" style={{ color: "var(--muted)" }}>
                           No conditional rules configured. Menu bar shows icon only until a rule is
@@ -2286,7 +2273,7 @@ export function SettingsWindow(props: SettingsWindowProps) {
                       <div class="flex flex-col gap-1.5">
                         <For each={customRuleIndices()}>
                           {(ruleIdx) => {
-                            const rule = () => props.uiAppearance.menu_bar_rules[ruleIdx];
+                            const rule = () => menuBarRules()[ruleIdx];
                             return (
                               <Show when={rule()}>
                                 {(currentRule) => (
@@ -2300,8 +2287,7 @@ export function SettingsWindow(props: SettingsWindowProps) {
                                       value={currentRule().token}
                                       onChange={(event) => {
                                         const token = event.currentTarget.value as MenuBarToken;
-                                        void updateMenuBarRule(ruleIdx, {
-                                          ...currentRule(),
+                                        updateMenuBarRule(ruleIdx, {
                                           token,
                                         });
                                       }}
@@ -2318,8 +2304,7 @@ export function SettingsWindow(props: SettingsWindowProps) {
                                       onChange={(event) => {
                                         const kind = event.currentTarget
                                           .value as MenuBarPredicate["kind"];
-                                        void updateMenuBarRule(ruleIdx, {
-                                          ...currentRule(),
+                                        updateMenuBarRule(ruleIdx, {
                                           when: defaultPredicateForKind(kind),
                                         });
                                       }}
@@ -2341,7 +2326,6 @@ export function SettingsWindow(props: SettingsWindowProps) {
                                             fallback={0}
                                             onCommit={(min_used_percent) =>
                                               updateMenuBarRule(ruleIdx, {
-                                                ...currentRule(),
                                                 when: {
                                                   kind: "when_used_at_least",
                                                   min_used_percent,
@@ -2361,8 +2345,7 @@ export function SettingsWindow(props: SettingsWindowProps) {
                                             onChange={(event) => {
                                               const min_severity = event.currentTarget
                                                 .value as MenuBarSeverity;
-                                              void updateMenuBarRule(ruleIdx, {
-                                                ...currentRule(),
+                                              updateMenuBarRule(ruleIdx, {
                                                 when: { kind: "when_pace_at_least", min_severity },
                                               });
                                             }}
@@ -2387,7 +2370,6 @@ export function SettingsWindow(props: SettingsWindowProps) {
                                             fallback={60}
                                             onCommit={(mins) =>
                                               updateMenuBarRule(ruleIdx, {
-                                                ...currentRule(),
                                                 when: {
                                                   kind: "when_reset_within_secs",
                                                   max_secs: mins * 60,
@@ -2412,9 +2394,7 @@ export function SettingsWindow(props: SettingsWindowProps) {
                                         type="button"
                                         data-move="down"
                                         aria-label={`Move rule ${ruleIdx + 1} down`}
-                                        disabled={
-                                          ruleIdx >= props.uiAppearance.menu_bar_rules.length - 1
-                                        }
+                                        disabled={ruleIdx >= menuBarRules().length - 1}
                                         onClick={() => moveMenuBarRule(ruleIdx, "down")}
                                         class="pace-btn-subtle shrink-0 cursor-pointer px-2 py-1 text-[11px] disabled:cursor-not-allowed disabled:opacity-45"
                                       >
@@ -2695,9 +2675,10 @@ export function SettingsWindow(props: SettingsWindowProps) {
             </section>
 
             <p class="pace-s-note">
-              Local CLIs (Claude Code, Codex, Gemini, GitHub Copilot, Grok, OpenCode) sync
-              automatically with zero setup. Only connected providers appear in your popover and
-              menu bar selector.
+              Claude Code, Codex, Gemini, GitHub Copilot, and Grok sync automatically once their
+              CLIs are signed in (Copilot through GitHub CLI). OpenCode’s CLI reports usage but not
+              limits, so it needs web sign-in or an allowance file. Only connected providers appear
+              in your popover and menu bar selector.
             </p>
 
             <Show when={diagnosticAccounts().length > 0}>

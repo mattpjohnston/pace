@@ -914,8 +914,9 @@ html[data-theme="windows"] .pace-seg-btn[aria-pressed="true"] {
   min-width: 0;
 }
 
+/* Never narrower than the widest option, so a rule row wraps before it clips a label. */
 .pace-s-select {
-  min-width: 120px;
+  min-width: max-content;
 }
 
 .pace-s-num-input {

@@ -7630,7 +7630,9 @@ describe("App progressive disclosure & native settings", () => {
     fireEvent.input(percent, { target: { value: "90" } });
     await waitFor(() => {
       expect(preview()).not.toContain("72% ▲");
+      expect(pref.menu_bar_rules[1]?.when).toMatchObject({ min_used_percent: 90 });
     });
+    await new Promise((resolve) => setTimeout(resolve, 0));
 
     // Empty and out-of-range drafts wait for blur or Enter instead of saving.
     updateSpy.mockClear();
@@ -7666,6 +7668,104 @@ describe("App progressive disclosure & native settings", () => {
       expect(screen.getByLabelText<HTMLInputElement>("Rule 1 minimum percent").value).toBe("70");
       expect(screen.queryByTestId("menubar-rule-2")).toBeNull();
     });
+  });
+
+  /** Opens Settings > Menu Bar with a backend whose saves land only when released. */
+  const renderDelayedRuleSettings = async () => {
+    let pref = makeAppearance({
+      menu_bar_display: "custom",
+      menu_bar_rules: [
+        { token: "pace", when: { kind: "when_used_at_least", min_used_percent: 70 } },
+        { token: "resetCountdown", when: { kind: "when_reset_within_secs", max_secs: 3_600 } },
+      ],
+    });
+    const held: Array<{ apply: () => void; fail: () => void }> = [];
+    vi.spyOn(bridge, "fetchUiAppearance").mockImplementation(async () => ({ ...pref }));
+    vi.spyOn(bridge, "subscribeUiAppearance").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "updateUiPreferences").mockImplementation(
+      (patch) =>
+        new Promise((resolve, reject) => {
+          held.push({
+            apply: () => {
+              pref = { ...pref, ...patch, revision: pref.revision + 1 };
+              resolve({ ...pref });
+            },
+            fail: () => reject(new Error("disk full")),
+          });
+        }),
+    );
+    window.history.replaceState({}, "", "/?window=settings&tab=menubar");
+    render(() => <App />);
+    await screen.findByTestId("menubar-rule-1");
+    return {
+      held,
+      savedRules: () => pref.menu_bar_rules,
+      /** Releases saves newest first, the worst order overlapping native writes could land in. */
+      drain: async () => {
+        while (held.length > 0) {
+          held.pop()?.apply();
+          await new Promise((resolve) => setTimeout(resolve, 0));
+        }
+      },
+    };
+  };
+  const percentInput = (rule: number) =>
+    screen.getByLabelText<HTMLInputElement>(`Rule ${rule} minimum percent`);
+
+  test("a threshold typed during a slow save survives leaving the Menu Bar tab", async () => {
+    const { held, savedRules, drain } = await renderDelayedRuleSettings();
+    fireEvent.input(percentInput(1), { target: { value: "9" } });
+    fireEvent.input(percentInput(1), { target: { value: "95" } });
+    expect(held).toHaveLength(1);
+
+    fireEvent.click(screen.getByRole("tab", { name: "General" }));
+    await waitFor(() => {
+      expect(screen.queryByTestId("menubar-rule-0")).toBeNull();
+    });
+    await drain();
+    expect(savedRules()[0]?.when).toEqual({ kind: "when_used_at_least", min_used_percent: 95 });
+
+    fireEvent.click(screen.getByRole("tab", { name: "Menu Bar" }));
+    await waitFor(() => {
+      expect(percentInput(1).value).toBe("95");
+    });
+  });
+
+  test("rule edits made during a slow save keep both the threshold and the new order", async () => {
+    const { held, savedRules, drain } = await renderDelayedRuleSettings();
+    fireEvent.input(percentInput(1), { target: { value: "9" } });
+    fireEvent.input(percentInput(1), { target: { value: "95" } });
+    fireEvent.click(screen.getByRole("button", { name: "Move rule 1 down" }));
+    // The new order shows at once and only one write is ever in flight.
+    await waitFor(() => {
+      expect(percentInput(2).value).toBe("95");
+    });
+    expect(held).toHaveLength(1);
+
+    fireEvent.click(screen.getByRole("button", { name: "Add rule" }));
+    fireEvent.change(screen.getByLabelText("Rule 1 token"), { target: { value: "resetAbsolute" } });
+    expect(held).toHaveLength(1);
+    await drain();
+    const expected = [
+      { token: "resetAbsolute", when: { kind: "when_reset_within_secs", max_secs: 3_600 } },
+      { token: "pace", when: { kind: "when_used_at_least", min_used_percent: 95 } },
+      { token: "resetAbsolute", when: { kind: "always" } },
+    ];
+    expect(savedRules()).toEqual(expected);
+
+    // A failed save falls back to the stored rules, and the queue still accepts the next edit.
+    fireEvent.click(screen.getByRole("button", { name: "Remove rule 3" }));
+    await waitFor(() => {
+      expect(screen.queryByTestId("menubar-rule-2")).toBeNull();
+    });
+    held.pop()?.fail();
+    await waitFor(() => {
+      expect(screen.getByTestId("menubar-rule-2")).toBeTruthy();
+      expect(screen.getByText(/disk full/)).toBeTruthy();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Defaults" }));
+    await drain();
+    expect(savedRules()).toEqual(bridge.defaultMenuBarRules());
   });
 
   test("Search Settings finds Copilot, shows an empty state, and Escape clears before closing", async () => {
@@ -7768,6 +7868,9 @@ describe("App progressive disclosure & native settings", () => {
     expect(text).toContain("▲ Degraded: Token expired; run claude login");
     expect(text).toContain("▲ Degraded: Quota query failed; run gh auth login");
     expect(within(diagnostics).getByText("claude login").tagName).toBe("CODE");
-    expect(screen.getByText(/Local CLIs \(.*OpenCode\)/)).toBeTruthy();
+    // `opencode stats` alone never yields limits, so OpenCode must not be promised auto-sync.
+    const note = screen.getByText(/sync automatically once/).textContent ?? "";
+    expect(note).toMatch(/OpenCode.*needs web sign-in or an allowance file/);
+    expect(note.split("sync automatically")[0]).not.toContain("OpenCode");
   });
 });
