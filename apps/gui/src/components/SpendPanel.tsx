@@ -452,8 +452,8 @@ export function SpendPanel(props: SpendPanelProps) {
                       No local token logs found in the last {snap().window_days} days.
                     </p>
                     <p class="mt-1 leading-relaxed">
-                      Session logs from Claude Code, Codex, Gemini (Antigravity), Grok, and OpenCode
-                      appear here automatically as you work.
+                      Session logs from Claude Code, Codex, Gemini (Antigravity), GitHub Copilot,
+                      Grok, and OpenCode appear here automatically as you work.
                     </p>
                   </div>
                 }

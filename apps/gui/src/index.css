@@ -808,6 +808,17 @@ html[data-scheme="dark"] .pace-segmented {
     0 0 0 0.5px rgba(0, 0, 0, 0.06);
 }
 
+/* Unlayered so it beats the inline-flex above; layered utilities such as `grid` cannot. */
+.pace-segmented-full {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(72px, 1fr));
+  width: 100%;
+}
+
+.pace-segmented-full .pace-seg-btn {
+  padding: 3.5px 6px;
+}
+
 html[data-theme="windows"] .pace-seg-btn[aria-checked="true"],
 html[data-theme="windows"] .pace-seg-btn[aria-selected="true"],
 html[data-theme="windows"] .pace-seg-btn[aria-pressed="true"] {
@@ -844,7 +855,7 @@ html[data-theme="windows"] .pace-seg-btn[aria-pressed="true"] {
 
 @media (max-width: 560px) {
   .pace-settings-win {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
     grid-template-rows: auto minmax(0, 1fr);
   }
 
@@ -903,6 +914,11 @@ html[data-theme="windows"] .pace-seg-btn[aria-pressed="true"] {
   min-width: 0;
 }
 
+/* Never narrower than the widest option, so a rule row wraps before it clips a label. */
+.pace-s-select {
+  min-width: max-content;
+}
+
 .pace-s-num-input {
   width: 56px;
   text-align: right;
@@ -943,6 +959,61 @@ html[data-theme="windows"] .pace-seg-btn[aria-pressed="true"] {
   font-weight: 580;
 }
 
+/* Inline Settings in the popover: Back and About share the first row, categories scroll sideways. */
+@media (max-width: 560px) {
+  .pace-s-sidebar {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 6px 8px;
+    padding-bottom: 8px;
+    border-right: 0;
+    border-bottom: 0.5px solid var(--rule);
+  }
+
+  .pace-s-brand,
+  .pace-s-sidebar .pace-cat-icon {
+    display: none;
+  }
+
+  .pace-s-back {
+    grid-area: 1 / 1;
+    justify-self: start;
+    margin: 0;
+  }
+
+  .pace-s-foot {
+    grid-area: 1 / 2;
+    gap: 6px;
+    margin: 0;
+    padding: 0;
+    border: 0;
+  }
+
+  .pace-s-search {
+    grid-area: 2 / 1 / auto / span 2;
+    margin: 0;
+  }
+
+  .pace-s-sidebar [role="tablist"] {
+    grid-area: 3 / 1 / auto / span 2;
+    flex-direction: row;
+    min-width: 0;
+    /* Room for the focus ring, which overflow clipping would otherwise cut off. */
+    margin: -4px;
+    padding: 4px;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .pace-s-nav-btn {
+    width: auto;
+    flex-shrink: 0;
+    padding: 6px 5px;
+    font-size: 11.5px;
+  }
+}
+
 .pace-cat-icon {
   width: 21px;
   height: 21px;
@@ -956,6 +1027,7 @@ html[data-theme="windows"] .pace-seg-btn[aria-pressed="true"] {
 }
 
 .pace-s-body {
+  container-type: inline-size;
   min-height: 0;
   overflow-y: auto;
   padding: 18px 22px 26px;
@@ -1016,6 +1088,11 @@ html[data-theme="windows"] .pace-seg-btn[aria-pressed="true"] {
   font-size: 11px;
   color: var(--muted);
   margin-top: 1px;
+}
+
+/* Line clamping needs this display, which the unlayered `block` above would override. */
+.pace-s-sub.line-clamp-2 {
+  display: -webkit-box;
 }
 
 .pace-s-note {
@@ -1186,7 +1263,7 @@ html[data-theme="windows"] .pace-seg-btn[aria-pressed="true"] {
   grid-template-columns: repeat(3, minmax(0, 1fr));
 }
 
-@media (max-width: 560px) {
+@container (max-width: 469.98px) {
   .pace-spend-kpi-grid,
   .pace-spend-kpi-grid[data-cols="3"] {
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1213,6 +1290,7 @@ html[data-theme="windows"] .pace-seg-btn[aria-pressed="true"] {
   font-weight: 500;
   line-height: 1.2;
   letter-spacing: -0.015em;
+  white-space: nowrap;
   color: var(--ink);
 }
 

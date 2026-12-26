@@ -1775,6 +1775,21 @@ export async function subscribeSettingsTab(onTab: (tab: SettingsTab) => void): P
   });
 }
 
+/**
+ * Subscribing makes Tauri hold the native close until `closeSettingsWindow` destroys the window.
+ * `onCloseRequested` from the window API would need the `allow-destroy` capability instead.
+ */
+export async function subscribeSettingsCloseRequested(
+  onCloseRequested: () => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  return getCurrentWindow().listen("tauri://close-requested", () => {
+    onCloseRequested();
+  });
+}
+
 export async function hidePopoverWindow(): Promise<void> {
   if (isTauriRuntime()) {
     await invoke("hide_popover");

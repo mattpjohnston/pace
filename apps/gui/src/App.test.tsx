@@ -6045,9 +6045,18 @@ describe("App progressive disclosure & native settings", () => {
 
     window.history.replaceState({}, "", "/?window=settings&tab=menubar");
     render(() => <App />);
+    await screen.findByRole("heading", { name: "Menu Bar", level: 1 });
+    expect(screen.queryByRole("switch", { name: "Notify when limits reset" })).toBeNull();
+
+    // Searching for notifications lands on General, where the switch lives.
+    fireEvent.input(screen.getByRole("searchbox", { name: "Search Settings" }), {
+      target: { value: "reset notifications" },
+    });
     const toggle = await screen.findByRole("switch", {
       name: "Notify when limits reset",
     });
+    expect(screen.getByRole("heading", { name: "General", level: 1 })).toBeTruthy();
+    expect(screen.getByText("Notifications")).toBeTruthy();
     expect(toggle.getAttribute("aria-checked")).toBe("true");
 
     fireEvent.click(toggle);
@@ -7539,5 +7548,453 @@ describe("App progressive disclosure & native settings", () => {
       expect(slider.getAttribute("aria-valuetext")).toContain(`${ts98}, 98% used`);
       expect(screen.getByText(`Latest · ${ts98} · 98%`)).toBeTruthy();
     });
+  });
+
+  test("Allowance focus uses the wrapping full-width group and keeps all eight labels", async () => {
+    const claude = bridge.PREVIEW_SNAPSHOT.providers.find((p) => p.id === "claude_pro");
+    if (!claude) throw new Error("missing claude_pro in PREVIEW_SNAPSHOT");
+    const accounts: ReadonlyArray<[ProviderSnapshot["id"], string]> = [
+      ["claude_pro", "Claude"],
+      ["chat_gpt_plus", "Codex"],
+      ["google_ultra", "Gemini"],
+      ["open_code_go", "OpenCode"],
+      ["grok_ultra", "Grok"],
+      ["git_hub_copilot", "Copilot"],
+    ];
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue({
+      ...bridge.PREVIEW_SNAPSHOT,
+      providers: accounts.map(([id, short_code]) => ({ ...claude, id, short_code })),
+    });
+    vi.spyOn(bridge, "fetchUiAppearance").mockResolvedValue(makeAppearance());
+
+    window.history.replaceState({}, "", "/?window=settings&tab=menubar");
+    render(() => <App />);
+    const group = await screen.findByRole("radiogroup", { name: "Tray icon focus" });
+    await waitFor(() => {
+      expect(
+        within(group)
+          .getAllByRole("radio")
+          .map((r) => r.textContent),
+      ).toEqual(["Auto", "All", "Claude", "Codex", "Gemini", "OpenCode", "Grok", "Copilot"]);
+    });
+    expect(group.classList.contains("pace-segmented-full")).toBe(true);
+    // An inline column template would pin every option to one row again.
+    expect(group.style.gridTemplateColumns).toBe("");
+  });
+
+  test("custom rules reorder with focus following, and thresholds commit while typing", async () => {
+    let pref = makeAppearance({
+      menu_bar_display: "custom",
+      menu_bar_rules: [
+        { token: "pace", when: { kind: "when_used_at_least", min_used_percent: 70 } },
+        { token: "resetCountdown", when: { kind: "when_reset_within_secs", max_secs: 3_600 } },
+        { token: "tokensSparkline", when: { kind: "always" } },
+      ],
+    });
+    const release: Array<() => void> = [];
+    let holdSaves = false;
+    vi.spyOn(bridge, "fetchUiAppearance").mockImplementation(async () => ({ ...pref }));
+    vi.spyOn(bridge, "subscribeUiAppearance").mockResolvedValue(() => {});
+    const updateSpy = vi.spyOn(bridge, "updateUiPreferences").mockImplementation(async (patch) => {
+      if (holdSaves) await new Promise<void>((resolve) => release.push(resolve));
+      pref = { ...pref, ...patch, revision: pref.revision + 1 };
+      return { ...pref };
+    });
+
+    window.history.replaceState({}, "", "/?window=settings&tab=menubar");
+    render(() => <App />);
+    await screen.findByTestId("menubar-rule-2");
+    const button = (name: string) => screen.getByRole<HTMLButtonElement>("button", { name });
+    const tokens = () =>
+      [1, 2, 3].map((n) => screen.getByLabelText<HTMLSelectElement>(`Rule ${n} token`).value);
+
+    expect(button("Move rule 1 up").disabled).toBe(true);
+    expect(button("Move rule 3 down").disabled).toBe(true);
+
+    fireEvent.click(button("Move rule 3 up"));
+    await waitFor(() => {
+      expect(tokens()).toEqual(["pace", "tokensSparkline", "resetCountdown"]);
+      expect(document.activeElement).toBe(button("Move rule 2 up"));
+    });
+    // At the top "up" is disabled, so focus falls to the button that still works.
+    fireEvent.click(button("Move rule 2 up"));
+    await waitFor(() => {
+      expect(tokens()).toEqual(["tokensSparkline", "pace", "resetCountdown"]);
+      expect(document.activeElement).toBe(button("Move rule 1 down"));
+    });
+
+    const preview = () => document.querySelector(".pace-menubar-preview")?.textContent ?? "";
+    expect(preview()).toContain("72% ▲");
+    const percent = screen.getByLabelText<HTMLInputElement>("Rule 2 minimum percent");
+    percent.focus();
+    fireEvent.input(percent, { target: { value: "90" } });
+    await waitFor(() => {
+      expect(preview()).not.toContain("72% ▲");
+      expect(pref.menu_bar_rules[1]?.when).toMatchObject({ min_used_percent: 90 });
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    // Empty and out-of-range drafts wait for blur or Enter instead of saving.
+    updateSpy.mockClear();
+    fireEvent.input(percent, { target: { value: "" } });
+    fireEvent.input(percent, { target: { value: "900" } });
+    expect(updateSpy).not.toHaveBeenCalled();
+    expect(percent.value).toBe("900");
+
+    // A slow save neither overwrites newer keystrokes nor overlaps the next save.
+    holdSaves = true;
+    fireEvent.input(percent, { target: { value: "1" } });
+    fireEvent.input(percent, { target: { value: "10" } });
+    fireEvent.input(percent, { target: { value: "100" } });
+    expect(updateSpy).toHaveBeenCalledTimes(1);
+    release.shift()?.();
+    await waitFor(() => {
+      expect(updateSpy).toHaveBeenCalledTimes(2);
+    });
+    expect(percent.value).toBe("100");
+    release.shift()?.();
+    await waitFor(() => {
+      expect(pref.menu_bar_rules[1]?.when).toEqual({
+        kind: "when_used_at_least",
+        min_used_percent: 100,
+      });
+    });
+    holdSaves = false;
+
+    // After blur the field follows saved state again.
+    percent.blur();
+    fireEvent.click(button("Defaults"));
+    await waitFor(() => {
+      expect(screen.getByLabelText<HTMLInputElement>("Rule 1 minimum percent").value).toBe("70");
+      expect(screen.queryByTestId("menubar-rule-2")).toBeNull();
+    });
+  });
+
+  /** Opens Settings > Menu Bar with a backend whose saves land only when released. */
+  const renderDelayedRuleSettings = async (view: "dedicated" | "inline" = "dedicated") => {
+    let pref = makeAppearance({
+      menu_bar_display: "custom",
+      menu_bar_rules: [
+        { token: "pace", when: { kind: "when_used_at_least", min_used_percent: 70 } },
+        { token: "resetCountdown", when: { kind: "when_reset_within_secs", max_secs: 3_600 } },
+      ],
+    });
+    const held: Array<{ apply: () => void; fail: () => void }> = [];
+    vi.spyOn(bridge, "fetchUiAppearance").mockImplementation(async () => ({ ...pref }));
+    vi.spyOn(bridge, "subscribeUiAppearance").mockResolvedValue(() => {});
+    vi.spyOn(bridge, "updateUiPreferences").mockImplementation(
+      (patch) =>
+        new Promise((resolve, reject) => {
+          held.push({
+            apply: () => {
+              pref = { ...pref, ...patch, revision: pref.revision + 1 };
+              resolve({ ...pref });
+            },
+            fail: () => reject(new Error("disk full")),
+          });
+        }),
+    );
+    if (view === "dedicated") {
+      window.history.replaceState({}, "", "/?window=settings&tab=menubar");
+    }
+    render(() => <App />);
+    if (view === "inline") {
+      await openInlineMenuBarSettings();
+    }
+    await screen.findByTestId("menubar-rule-1");
+    return {
+      held,
+      savedRules: () => pref.menu_bar_rules,
+      /** Releases saves newest first, the worst order overlapping native writes could land in. */
+      drain: async () => {
+        while (held.length > 0) {
+          held.pop()?.apply();
+          await new Promise((resolve) => setTimeout(resolve, 0));
+        }
+      },
+    };
+  };
+  const openInlineMenuBarSettings = async () => {
+    fireEvent.click(await screen.findByRole("button", { name: "Open Pace Settings" }));
+    fireEvent.click(await screen.findByRole("tab", { name: "Menu Bar" }));
+  };
+  /** Leaves a two-rule save in flight with a third rule queued behind it. */
+  const queueThirdRule = async (held: readonly unknown[]) => {
+    fireEvent.input(percentInput(1), { target: { value: "95" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add rule" }));
+    await screen.findByTestId("menubar-rule-2");
+    expect(held).toHaveLength(1);
+  };
+  const percentInput = (rule: number) =>
+    screen.getByLabelText<HTMLInputElement>(`Rule ${rule} minimum percent`);
+
+  test("a threshold typed during a slow save survives leaving the Menu Bar tab", async () => {
+    const { held, savedRules, drain } = await renderDelayedRuleSettings();
+    fireEvent.input(percentInput(1), { target: { value: "9" } });
+    fireEvent.input(percentInput(1), { target: { value: "95" } });
+    expect(held).toHaveLength(1);
+
+    fireEvent.click(screen.getByRole("tab", { name: "General" }));
+    await waitFor(() => {
+      expect(screen.queryByTestId("menubar-rule-0")).toBeNull();
+    });
+    await drain();
+    expect(savedRules()[0]?.when).toEqual({ kind: "when_used_at_least", min_used_percent: 95 });
+
+    fireEvent.click(screen.getByRole("tab", { name: "Menu Bar" }));
+    await waitFor(() => {
+      expect(percentInput(1).value).toBe("95");
+    });
+  });
+
+  test("rule edits made during a slow save keep both the threshold and the new order", async () => {
+    const { held, savedRules, drain } = await renderDelayedRuleSettings();
+    fireEvent.input(percentInput(1), { target: { value: "9" } });
+    fireEvent.input(percentInput(1), { target: { value: "95" } });
+    fireEvent.click(screen.getByRole("button", { name: "Move rule 1 down" }));
+    // The new order shows at once and only one write is ever in flight.
+    await waitFor(() => {
+      expect(percentInput(2).value).toBe("95");
+    });
+    expect(held).toHaveLength(1);
+
+    fireEvent.click(screen.getByRole("button", { name: "Add rule" }));
+    fireEvent.change(screen.getByLabelText("Rule 1 token"), { target: { value: "resetAbsolute" } });
+    expect(held).toHaveLength(1);
+    await drain();
+    const expected = [
+      { token: "resetAbsolute", when: { kind: "when_reset_within_secs", max_secs: 3_600 } },
+      { token: "pace", when: { kind: "when_used_at_least", min_used_percent: 95 } },
+      { token: "resetAbsolute", when: { kind: "always" } },
+    ];
+    expect(savedRules()).toEqual(expected);
+
+    // A failed save falls back to the stored rules, and the queue still accepts the next edit.
+    fireEvent.click(screen.getByRole("button", { name: "Remove rule 3" }));
+    await waitFor(() => {
+      expect(screen.queryByTestId("menubar-rule-2")).toBeNull();
+    });
+    held.pop()?.fail();
+    await waitFor(() => {
+      expect(screen.getByTestId("menubar-rule-2")).toBeTruthy();
+      expect(screen.getByText(/disk full/)).toBeTruthy();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Defaults" }));
+    await drain();
+    expect(savedRules()).toEqual(bridge.defaultMenuBarRules());
+  });
+
+  test.each(["Escape", "Cmd+W", "native close"])(
+    "closing Settings with %s waits for queued rule edits to save",
+    async (trigger) => {
+      let requestNativeClose: (() => void) | undefined;
+      vi.spyOn(bridge, "subscribeSettingsCloseRequested").mockImplementation(async (handler) => {
+        requestNativeClose = handler;
+        return () => {};
+      });
+      const { held, savedRules } = await renderDelayedRuleSettings();
+      const rulesSavedAtClose: number[] = [];
+      vi.spyOn(bridge, "closeSettingsWindow").mockImplementation(async () => {
+        rulesSavedAtClose.push(savedRules().length);
+      });
+      const close = () => {
+        if (trigger === "Escape") fireEvent.keyDown(window, { key: "Escape" });
+        else if (trigger === "Cmd+W") fireEvent.keyDown(window, { key: "w", metaKey: true });
+        else requestNativeClose?.();
+      };
+      await queueThirdRule(held);
+
+      close();
+      close();
+      held.shift()?.apply();
+      await waitFor(() => {
+        expect(held).toHaveLength(1);
+      });
+      expect(savedRules()).toHaveLength(2);
+      expect(rulesSavedAtClose).toEqual([]);
+
+      held.shift()?.apply();
+      await waitFor(() => {
+        expect(rulesSavedAtClose).toEqual([3]);
+      });
+      expect(savedRules()[0]?.when).toEqual({ kind: "when_used_at_least", min_used_percent: 95 });
+
+      // With nothing queued, closing is immediate again.
+      close();
+      expect(rulesSavedAtClose).toEqual([3, 3]);
+    },
+  );
+
+  test("the native close subscription targets this window so Tauri holds the close", async () => {
+    const invoke = vi.fn(async (_command: string, _args: unknown) => 1);
+    Object.defineProperty(window, "__TAURI_INTERNALS__", {
+      configurable: true,
+      value: {
+        metadata: { currentWindow: { label: "settings" }, currentWebview: { label: "settings" } },
+        invoke,
+        transformCallback: () => 1,
+      },
+    });
+    try {
+      await bridge.subscribeSettingsCloseRequested(() => {});
+    } finally {
+      Reflect.deleteProperty(window, "__TAURI_INTERNALS__");
+    }
+    // A plain `listen` targets "Any", which Tauri ignores when deciding to hold a close.
+    expect(invoke.mock.calls[0]?.slice(0, 2)).toEqual([
+      "plugin:event|listen",
+      expect.objectContaining({
+        event: "tauri://close-requested",
+        target: { kind: "Window", label: "settings" },
+      }),
+    ]);
+  });
+
+  test("a failed save keeps Settings open with the error until closed again", async () => {
+    const closeSpy = vi.spyOn(bridge, "closeSettingsWindow").mockResolvedValue();
+    const { held } = await renderDelayedRuleSettings();
+    await queueThirdRule(held);
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    held.shift()?.apply();
+    await waitFor(() => {
+      expect(held).toHaveLength(1);
+    });
+    held.shift()?.fail();
+    await waitFor(() => {
+      expect(screen.getByText(/disk full/)).toBeTruthy();
+      expect(screen.queryByTestId("menubar-rule-2")).toBeNull();
+    });
+    expect(percentInput(1).value).toBe("95");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(closeSpy).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+  });
+
+  test("leaving inline Settings keeps queued rule edits visible on return and saves them", async () => {
+    const { held, savedRules, drain } = await renderDelayedRuleSettings("inline");
+    await queueThirdRule(held);
+
+    fireEvent.click(screen.getByRole("button", { name: "← Back to Popover" }));
+    await openInlineMenuBarSettings();
+    await screen.findByTestId("menubar-rule-2");
+    expect(percentInput(1).value).toBe("95");
+    expect(held).toHaveLength(1);
+
+    // An edit after reopening joins the same queue instead of overlapping the held save.
+    fireEvent.input(percentInput(1), { target: { value: "96" } });
+    expect(held).toHaveLength(1);
+    fireEvent.click(screen.getByRole("button", { name: "← Back to Popover" }));
+    await drain();
+    expect(savedRules()).toHaveLength(3);
+    expect(savedRules()[0]?.when).toEqual({ kind: "when_used_at_least", min_used_percent: 96 });
+  });
+
+  test("Search Settings finds Copilot, shows an empty state, and Escape clears before closing", async () => {
+    const closeSpy = vi.spyOn(bridge, "closeSettingsWindow").mockResolvedValue();
+    vi.spyOn(bridge, "fetchUiAppearance").mockResolvedValue(makeAppearance());
+    window.history.replaceState({}, "", "/?window=settings&tab=appearance");
+    render(() => <App />);
+    const search = await screen.findByRole<HTMLInputElement>("searchbox", {
+      name: "Search Settings",
+    });
+
+    for (const query of ["copilot", "GitHub Copilot"]) {
+      fireEvent.input(search, { target: { value: query } });
+      await waitFor(() => {
+        expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual(["Providers"]);
+        expect(screen.getByRole("heading", { name: "Providers", level: 1 })).toBeTruthy();
+      });
+    }
+
+    fireEvent.input(search, { target: { value: "zzzz" } });
+    await waitFor(() => {
+      expect(screen.getByText("No settings match “zzzz”")).toBeTruthy();
+    });
+    expect(screen.queryByRole("tabpanel")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Clear search" }));
+    await waitFor(() => {
+      expect(screen.getAllByRole("tab")).toHaveLength(5);
+      expect(screen.getByRole("heading", { name: "Providers", level: 1 })).toBeTruthy();
+    });
+    expect(document.activeElement).toBe(search);
+
+    fireEvent.input(search, { target: { value: "zzzz" } });
+    flush();
+    fireEvent.keyDown(search, { key: "Escape" });
+    await waitFor(() => {
+      expect(search.value).toBe("");
+      expect(screen.getAllByRole("tab")).toHaveLength(5);
+    });
+    expect(closeSpy).not.toHaveBeenCalled();
+    fireEvent.keyDown(search, { key: "Escape" });
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+  });
+
+  test("Settings Providers flags degraded accounts and lists every sibling in diagnostics", async () => {
+    const claude = bridge.PREVIEW_SNAPSHOT.providers.find((p) => p.id === "claude_pro");
+    if (!claude) throw new Error("missing claude_pro in PREVIEW_SNAPSHOT");
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue({
+      ...bridge.PREVIEW_SNAPSHOT,
+      providers: [
+        {
+          ...claude,
+          account_label: "Personal",
+          account_active: true,
+          source_health: "live_local",
+          detected_path: "/home/u/.claude",
+        },
+        {
+          ...claude,
+          account_label: "Work",
+          account_active: false,
+          detected_path: "/home/u/.claude-work",
+          state: { status: "degraded", reason: "Token expired; run `claude login`" },
+        },
+        {
+          ...claude,
+          id: "git_hub_copilot",
+          display_name: "GitHub Copilot",
+          short_code: "Copilot",
+          account_label: null,
+          account_active: null,
+          detected_path: null,
+          state: { status: "degraded", reason: "Quota query failed; run `gh auth login`" },
+        },
+      ],
+    });
+    vi.spyOn(bridge, "fetchUiAppearance").mockResolvedValue(makeAppearance());
+    window.history.replaceState({}, "", "/?window=settings&tab=providers");
+    render(() => <App />);
+
+    const row = (id: string) =>
+      document.querySelector<HTMLElement>(`[data-settings-provider-row="${id}"]`);
+    await waitFor(() => {
+      expect(row("git_hub_copilot")).toBeTruthy();
+    });
+    const copilotRow = row("git_hub_copilot")!;
+    expect(within(copilotRow).getByText("▲ Degraded")).toBeTruthy();
+    expect(within(copilotRow).getByText("gh auth login").tagName).toBe("CODE");
+    expect(copilotRow.textContent).not.toContain("`");
+
+    const claudeRow = row("claude_pro")!;
+    expect(within(claudeRow).getByText("▲ Degraded")).toBeTruthy();
+    expect(claudeRow.textContent).toContain("2 accounts");
+    expect(claudeRow.textContent).toContain("1 degraded");
+
+    const diagnostics = screen.getByText("CLI paths & diagnostics").closest("details")!;
+    const text = diagnostics.textContent ?? "";
+    expect(text).toContain("Claude · Personal");
+    expect(text).toContain("/home/u/.claude-work");
+    expect(text).toContain("Claude · Work");
+    expect(text).toContain("▲ Degraded: Token expired; run claude login");
+    expect(text).toContain("▲ Degraded: Quota query failed; run gh auth login");
+    expect(within(diagnostics).getByText("claude login").tagName).toBe("CODE");
+    // `opencode stats` alone never yields limits, so OpenCode must not be promised auto-sync.
+    const note = screen.getByText(/sync automatically once/).textContent ?? "";
+    expect(note).toMatch(/OpenCode.*needs web sign-in or an allowance file/);
+    expect(note.split("sync automatically")[0]).not.toContain("OpenCode");
   });
 });

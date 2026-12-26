@@ -10,6 +10,7 @@ import {
 } from "solid-js";
 import type {
   DashboardSnapshot,
+  MenuBarLayoutRule,
   ProviderId,
   ProviderSnapshot,
   SetupActionResult,
@@ -52,6 +53,7 @@ import {
   subscribePopoverAutoHeight,
   subscribePopoverManualResize,
   subscribeProbeState,
+  subscribeSettingsCloseRequested,
   subscribeSettingsTab,
   subscribeSetupUpdated,
   subscribeSnapshotUpdates,
@@ -969,6 +971,72 @@ function App() {
       });
   };
 
+  // Every menu bar rule edit goes through this one queue. The native side replaces the whole list
+  // on each save and may apply overlapping saves out of order, so saves run one at a time and each
+  // edit builds on the newest list. It lives here so it outlasts the Settings view that fed it.
+  const [unsavedMenuBarRules, setUnsavedMenuBarRules] = createSignal<
+    readonly MenuBarLayoutRule[] | null
+  >(null);
+  const effectiveUiAppearance = createMemo((): UiAppearance => {
+    const unsaved = unsavedMenuBarRules();
+    return unsaved ? { ...uiAppearance(), menu_bar_rules: [...unsaved] } : uiAppearance();
+  });
+  let queuedMenuBarRules: readonly MenuBarLayoutRule[] | null = null;
+  let menuBarRulesDrainPromise: Promise<boolean> | null = null;
+  let settingsClosePending = false;
+
+  /** Resolves to whether the newest list was saved. */
+  const drainMenuBarRules = async (): Promise<boolean> => {
+    let lastOk = true;
+    let sent: readonly MenuBarLayoutRule[] | null = null;
+    try {
+      while (queuedMenuBarRules !== null && queuedMenuBarRules !== sent) {
+        sent = queuedMenuBarRules;
+        lastOk = await handleUpdatePreferences({ menu_bar_rules: [...sent] });
+      }
+    } finally {
+      // Saved, or failed with the error banner up: either way the stored rules are the truth again.
+      menuBarRulesDrainPromise = null;
+      queuedMenuBarRules = null;
+      setUnsavedMenuBarRules(null);
+    }
+    return lastOk;
+  };
+
+  const handleEditMenuBarRules = (
+    edit: (rules: readonly MenuBarLayoutRule[]) => readonly MenuBarLayoutRule[],
+  ) => {
+    // Signal writes are batched, so back-to-back edits read the queue rather than the signal.
+    queuedMenuBarRules = edit(queuedMenuBarRules ?? uiAppearance().menu_bar_rules);
+    setUnsavedMenuBarRules(queuedMenuBarRules);
+    menuBarRulesDrainPromise ??= drainMenuBarRules();
+  };
+
+  const closeSettingsAfterDrain = async () => {
+    settingsClosePending = true;
+    let lastOk = true;
+    try {
+      while (menuBarRulesDrainPromise !== null) {
+        lastOk = await menuBarRulesDrainPromise;
+      }
+    } finally {
+      settingsClosePending = false;
+    }
+    // After a failed save the window stays open so the error is seen; closing again then works.
+    if (!disposed && lastOk) {
+      await closeSettingsWindow();
+    }
+  };
+
+  /** Closing destroys the window and anything still queued in it, so queued rule edits go first. */
+  const requestCloseSettingsWindow = () => {
+    if (menuBarRulesDrainPromise === null) {
+      void closeSettingsWindow();
+    } else if (!settingsClosePending) {
+      void closeSettingsAfterDrain();
+    }
+  };
+
   let settingsTabGen = 0;
 
   const selectSettingsTab = (tab: SettingsTab) => {
@@ -1028,6 +1096,7 @@ function App() {
     let unlistenUpdate: (() => void) | undefined;
     let unlistenInstallState: (() => void) | undefined;
     let unlistenSettingsTab: (() => void) | undefined;
+    let unlistenSettingsClose: (() => void) | undefined;
     let unlistenSetupUpdated: (() => void) | undefined;
     let unlistenProbeState: (() => void) | undefined;
     let unlistenFocusWarning: (() => void) | undefined;
@@ -1205,6 +1274,20 @@ function App() {
           }
         })
         .catch(() => {});
+
+      void subscribeSettingsCloseRequested(() => {
+        if (!disposed) {
+          requestCloseSettingsWindow();
+        }
+      })
+        .then((fn) => {
+          if (disposed) {
+            fn();
+          } else {
+            unlistenSettingsClose = fn;
+          }
+        })
+        .catch(() => {});
     }
 
     void subscribeSetupUpdated(() => {
@@ -1372,7 +1455,7 @@ function App() {
         }
         if (isDedicatedSettingsWindow) {
           event.preventDefault();
-          void closeSettingsWindow();
+          requestCloseSettingsWindow();
         } else if (inlineSettingsOpen()) {
           event.preventDefault();
           setInlineSettingsOpen(false);
@@ -1384,7 +1467,7 @@ function App() {
       if (isDedicatedSettingsWindow) {
         if (event.key.toLowerCase() === "w" && (event.metaKey || event.ctrlKey)) {
           event.preventDefault();
-          void closeSettingsWindow();
+          requestCloseSettingsWindow();
         }
         return;
       }
@@ -1451,6 +1534,7 @@ function App() {
       unlistenUpdate?.();
       unlistenInstallState?.();
       unlistenSettingsTab?.();
+      unlistenSettingsClose?.();
       unlistenSetupUpdated?.();
       unlistenProbeState?.();
       unlistenFocusWarning?.();
@@ -1510,7 +1594,7 @@ function App() {
                 activeTab={settingsTab()}
                 externalNavNonce={externalSettingsNavNonce()}
                 onChangeTab={selectSettingsTab}
-                uiAppearance={uiAppearance()}
+                uiAppearance={effectiveUiAppearance()}
                 updateNotice={updateNotice()}
                 updateInstallState={updateInstallState()}
                 checkingUpdates={checkingUpdates()}
@@ -1527,6 +1611,7 @@ function App() {
                 onRefreshWebProvider={handleRefreshWebProvider}
                 onDisconnectWebProvider={handleDisconnectWebProvider}
                 onUpdatePreferences={handleUpdatePreferences}
+                onEditMenuBarRules={handleEditMenuBarRules}
                 {...(!isDedicatedSettingsWindow
                   ? { onBack: () => setInlineSettingsOpen(false) }
                   : {})}
@@ -1730,7 +1815,7 @@ function App() {
                 <PopoverView
                   snapshot={data()}
                   spendSnapshot={spendSnapshot()}
-                  uiAppearance={uiAppearance()}
+                  uiAppearance={effectiveUiAppearance()}
                   refreshing={refreshing()}
                   nowUnix={nowUnix()}
                   focusTarget={focusTarget()}

@@ -3889,7 +3889,9 @@ async fn open_settings_window(app: tauri::AppHandle, tab: Option<String>) -> Res
 fn close_settings_window(app: tauri::AppHandle) {
     app.state::<SettingsWindowState>().clear_pending_tab();
     if let Some(win) = app.get_webview_window("settings") {
-        let _ = win.close();
+        // The Settings WebView listens for `tauri://close-requested` so it can save queued edits
+        // first. `close()` would emit that event again and be prevented, so it would never close.
+        let _ = win.destroy();
     }
 }
 
