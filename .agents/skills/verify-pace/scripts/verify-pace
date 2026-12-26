@@ -1,0 +1,1613 @@
+#!/usr/bin/env python3
+"""Project-local verification helper for `pace` (CLI, TUI, and GUI).
+
+Runs only against copied local fixtures and temporary directories. Never reads
+real user credentials, production accounts, or live external provider CLIs.
+"""
+
+from __future__ import annotations
+
+import argparse
+import codecs
+import errno
+import fcntl
+import json
+import os
+import pty
+import re
+import select
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+import urllib.error
+import urllib.request
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+DEFAULT_NOW_UNIX = 1_765_000_000
+VALID_FIXTURES = ("full_active", "corrupt_home", "empty_home")
+STATE_FILENAME = "state.json"
+MANAGED_MARKER = "verify-pace"
+
+KEY_MAP: dict[str, bytes] = {
+    "tab": b"\t",
+    "esc": b"\x1b",
+    "escape": b"\x1b",
+    "enter": b"\r",
+    "return": b"\r",
+    "space": b" ",
+    "up": b"\x1b[A",
+    "down": b"\x1b[B",
+    "right": b"\x1b[C",
+    "left": b"\x1b[D",
+    "ctrl-c": b"\x03",
+}
+
+NODE_BROWSER_DRIVER = r"""
+const fs = require("node:fs");
+const path = require("node:path");
+const { createRequire } = require("node:module");
+
+async function main() {
+  const payloadRaw = fs.readFileSync(0, "utf8");
+  const cfg = JSON.parse(payloadRaw);
+  const req = createRequire(path.join(cfg.repo_root, "apps/gui/package.json"));
+  const { chromium, expect } = req("@playwright/test");
+
+  const consoleErrors = [];
+  const pageErrors = [];
+  const artifacts = [];
+  const actionLog = [];
+
+  function resolveScope(page, spec) {
+    if (!spec || !spec.within) return page;
+    return resolveLocator(page, spec.within);
+  }
+
+  function resolveLocator(page, spec) {
+    const scope = resolveScope(page, spec);
+    if (spec.testId) return scope.getByTestId(spec.testId);
+    if (spec.role) {
+      const opts = {};
+      if (spec.name !== undefined) opts.name = spec.name;
+      if (spec.exact !== undefined) opts.exact = Boolean(spec.exact);
+      if (spec.level !== undefined) opts.level = Number(spec.level);
+      return scope.getByRole(spec.role, opts);
+    }
+    if (spec.label !== undefined) {
+      return scope.getByLabel(spec.label, { exact: Boolean(spec.exact) });
+    }
+    if (spec.text !== undefined) {
+      return scope.getByText(spec.text, { exact: Boolean(spec.exact) });
+    }
+    if (spec.selector) {
+      return scope.locator(spec.selector);
+    }
+    throw new Error(`Invalid locator spec: ${JSON.stringify(spec)}`);
+  }
+
+  async function waitAppReady(page, timeout) {
+    await page.waitForFunction(
+      () => {
+        const root = document.getElementById("root");
+        return Boolean(root && root.textContent && root.textContent.trim().length > 0);
+      },
+      null,
+      { timeout },
+    );
+  }
+
+  async function checkNoOverflow(page, maxWidth) {
+    const result = await page.evaluate(() => {
+      const panels = Array.from(
+        document.querySelectorAll(".overflow-y-auto, header, footer, nav"),
+      );
+      const overflowing = panels
+        .filter((el) => el.scrollWidth > el.clientWidth)
+        .map((el) => `${el.tagName.toLowerCase()}.${el.className || ""}`);
+      return {
+        scrollWidth: document.documentElement.scrollWidth,
+        clientWidth: document.documentElement.clientWidth,
+        overflowing,
+      };
+    });
+    const limit = maxWidth || result.clientWidth;
+    if (result.scrollWidth > limit || result.overflowing.length > 0) {
+      throw new Error(
+        `Horizontal overflow detected: scrollWidth=${result.scrollWidth} limit=${limit} panels=${JSON.stringify(result.overflowing)}`,
+      );
+    }
+    return result;
+  }
+
+  const browser = await chromium.launch({ headless: true });
+  const context = await browser.newContext({
+    viewport: { width: cfg.viewport.width, height: cfg.viewport.height },
+  });
+  try {
+    const page = await context.newPage();
+    page.on("pageerror", (err) => pageErrors.push(err.message || String(err)));
+    page.on("console", (msg) => {
+      if (msg.type() === "error") {
+        consoleErrors.push(msg.text());
+      }
+    });
+
+    const timeout = cfg.timeout_ms || 30000;
+    const startUrl = new URL(cfg.route || "/", cfg.base_url).toString();
+    await page.goto(startUrl, { waitUntil: "domcontentloaded", timeout });
+    await waitAppReady(page, timeout);
+
+    for (const [idx, action] of (cfg.actions || []).entries()) {
+      const op = action.op;
+      if (op === "goto") {
+        const nextUrl = new URL(action.route, cfg.base_url).toString();
+        await page.goto(nextUrl, { waitUntil: "domcontentloaded", timeout });
+        await waitAppReady(page, timeout);
+      } else if (op === "resize") {
+        await page.setViewportSize({
+          width: Number(action.width),
+          height: Number(action.height),
+        });
+      } else if (op === "click") {
+        await resolveLocator(page, action).click({ timeout });
+      } else if (op === "fill") {
+        await resolveLocator(page, action).fill(String(action.value), { timeout });
+      } else if (op === "select") {
+        await resolveLocator(page, action).selectOption(String(action.value), { timeout });
+      } else if (op === "focus") {
+        await resolveLocator(page, action).focus({ timeout });
+      } else if (op === "press") {
+        if (action.role || action.testId || action.label || action.selector) {
+          await resolveLocator(page, action).press(String(action.key), { timeout });
+        } else {
+          await page.keyboard.press(String(action.key));
+        }
+      } else if (op === "assert_visible") {
+        await expect(resolveLocator(page, action)).toBeVisible({ timeout });
+      } else if (op === "assert_hidden") {
+        await expect(resolveLocator(page, action)).toBeHidden({ timeout });
+      } else if (op === "assert_count") {
+        await expect(resolveLocator(page, action)).toHaveCount(Number(action.count), { timeout });
+      } else if (op === "assert_text") {
+        await expect(resolveLocator(page, action)).toContainText(String(action.value), { timeout });
+      } else if (op === "assert_attr") {
+        await expect(resolveLocator(page, action)).toHaveAttribute(
+          String(action.attr),
+          String(action.value),
+          { timeout },
+        );
+      } else if (op === "assert_dataset") {
+        const key = String(action.key);
+        const expected = String(action.value);
+        await expect
+          .poll(() => page.evaluate((k) => document.documentElement.dataset[k] ?? null, key), {
+            timeout,
+          })
+          .toBe(expected);
+      } else if (op === "assert_no_overflow") {
+        await checkNoOverflow(page, action.maxWidth ? Number(action.maxWidth) : undefined);
+      } else if (op === "screenshot") {
+        const outPath = path.join(cfg.evidence_dir, `${action.name || `step-${idx}`}.png`);
+        await page.screenshot({ path: outPath, fullPage: Boolean(action.fullPage) });
+        artifacts.push(outPath);
+      } else if (op === "aria") {
+        const outPath = path.join(cfg.evidence_dir, `${action.name || `step-${idx}`}.aria.txt`);
+        const snap = await page.locator("body").ariaSnapshot();
+        fs.writeFileSync(outPath, `${snap}\n`, "utf8");
+        artifacts.push(outPath);
+      } else {
+        throw new Error(`Unknown browser action op: ${op}`);
+      }
+      actionLog.push({ index: idx, op, ok: true });
+    }
+
+    const visibleText = await page.locator("body").innerText();
+    const ariaSnapshot = await page.locator("body").ariaSnapshot();
+    const combined = `${visibleText}\n${ariaSnapshot}`;
+    const failures = [];
+
+    for (const needle of cfg.expect_contains || []) {
+      if (!combined.includes(needle)) {
+        failures.push(`expected page text or ARIA snapshot to contain ${JSON.stringify(needle)}`);
+      }
+    }
+    for (const needle of cfg.expect_absent || []) {
+      if (visibleText.includes(needle)) {
+        failures.push(`expected page text NOT to contain ${JSON.stringify(needle)}`);
+      }
+    }
+    if (cfg.expect_no_overflow) {
+      try {
+        await checkNoOverflow(page, page.viewportSize()?.width);
+      } catch (err) {
+        failures.push(err.message || String(err));
+      }
+    }
+    if (consoleErrors.length > 0) {
+      failures.push(`console errors: ${consoleErrors.join(" | ")}`);
+    }
+    if (pageErrors.length > 0) {
+      failures.push(`page errors: ${pageErrors.join(" | ")}`);
+    }
+
+    let screenshotPath = null;
+    let ariaPath = null;
+    if (cfg.evidence_name && cfg.capture_screenshot) {
+      screenshotPath = path.join(cfg.evidence_dir, `${cfg.evidence_name}.png`);
+      await page.screenshot({ path: screenshotPath });
+      artifacts.push(screenshotPath);
+    }
+    if (cfg.evidence_name && cfg.capture_aria) {
+      ariaPath = path.join(cfg.evidence_dir, `${cfg.evidence_name}.aria.txt`);
+      fs.writeFileSync(ariaPath, `${ariaSnapshot}\n`, "utf8");
+      artifacts.push(ariaPath);
+    }
+
+    const result = {
+      ok: failures.length === 0,
+      url: page.url(),
+      title: await page.title(),
+      viewport: page.viewportSize(),
+      actions_run: actionLog.length,
+      console_errors: consoleErrors,
+      page_errors: pageErrors,
+      failures,
+      screenshot: screenshotPath,
+      aria: ariaPath,
+      artifacts,
+    };
+    process.stdout.write(`${JSON.stringify(result)}\n`);
+    if (!result.ok) {
+      process.exitCode = 1;
+    }
+  } finally {
+    await context.close();
+    await browser.close();
+  }
+}
+
+main().catch((err) => {
+  process.stdout.write(
+    `${JSON.stringify({ ok: false, error: err && err.message ? err.message : String(err) })}\n`,
+  );
+  process.exit(1);
+});
+"""
+
+
+def find_repo_root() -> Path:
+    resolved = Path(__file__).resolve()
+    candidate = resolved.parents[4]
+    if (candidate / "Cargo.toml").is_file() and (candidate / "apps/gui/package.json").is_file():
+        return candidate
+    proc = subprocess.run(
+        ["git", "rev-parse", "--show-toplevel"],
+        cwd=resolved.parent,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode == 0:
+        root = Path(proc.stdout.strip())
+        if (root / "Cargo.toml").is_file():
+            return root
+    raise RuntimeError("Could not locate pace repository root from helper path")
+
+
+def emit(payload: dict[str, Any], exit_code: int = 0) -> None:
+    print(json.dumps(payload, indent=2))
+    if exit_code != 0:
+        msg = payload.get("error") or "; ".join(payload.get("failures", [])) or "verification failed"
+        print(f"verify-pace error: {msg}", file=sys.stderr)
+    sys.exit(exit_code)
+
+
+def fail(message: str, details: dict[str, Any] | None = None, exit_code: int = 1) -> None:
+    payload: dict[str, Any] = {"ok": False, "error": message}
+    if details:
+        payload.update(details)
+    emit(payload, exit_code=exit_code)
+
+
+def git_head_rev(repo_root: Path) -> str:
+    proc = subprocess.run(
+        ["git", "rev-parse", "--short=12", "HEAD"],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return proc.stdout.strip() if proc.returncode == 0 else "unknown"
+
+
+def proc_start_ticks(pid: int) -> str | None:
+    stat_path = Path(f"/proc/{pid}/stat")
+    if not stat_path.is_file():
+        return None
+    try:
+        raw = stat_path.read_text(encoding="utf-8")
+        rparen = raw.rfind(")")
+        if rparen < 0:
+            return None
+        fields = raw[rparen + 2 :].split()
+        return fields[19] if len(fields) > 19 else None
+    except OSError:
+        return None
+
+
+def pid_alive(pid: int, expected_start_ticks: str | None = None) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    if expected_start_ticks is not None:
+        current = proc_start_ticks(pid)
+        if current is None or current != expected_start_ticks:
+            return False
+    return True
+
+
+def kill_process_group(pid: int, pgid: int, expected_start_ticks: str | None = None) -> bool:
+    if not pid_alive(pid, expected_start_ticks):
+        return False
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except ProcessLookupError:
+        return False
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        if not pid_alive(pid, expected_start_ticks):
+            return True
+        time.sleep(0.05)
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    time.sleep(0.1)
+    return True
+
+
+def pick_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def is_port_open(host: str, port: int, timeout: float = 0.3) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.settimeout(timeout)
+        return sock.connect_ex((host, port)) == 0
+
+
+def is_subpath(child: Path, parent: Path) -> bool:
+    try:
+        child.resolve().relative_to(parent.resolve())
+        return True
+    except ValueError:
+        return False
+
+
+def validate_safe_run_dir(run_dir: Path, repo_root: Path, *, allow_nonempty: bool = False) -> None:
+    resolved = run_dir.resolve()
+    forbidden_roots = (Path("/"), Path.home().resolve(), repo_root.resolve())
+    for root in forbidden_roots:
+        if resolved == root or is_subpath(root, resolved):
+            fail(
+                f"Refusing unsafe --run-dir {resolved} (overlaps protected path {root})",
+                exit_code=2,
+            )
+    if resolved.exists():
+        if not resolved.is_dir():
+            fail(f"--run-dir exists and is not a directory: {resolved}", exit_code=2)
+        if not allow_nonempty and any(resolved.iterdir()):
+            fail(
+                f"--run-dir must be missing or empty so cleanup never deletes unrelated files: {resolved}",
+                exit_code=2,
+            )
+
+
+def newest_rust_source(repo_root: Path) -> tuple[float, str]:
+    newest_mtime = 0.0
+    newest_path = ""
+    candidates: list[Path] = [repo_root / "Cargo.toml", repo_root / "Cargo.lock"]
+    for crate_name in ("core", "providers", "tui", "cli"):
+        crate_dir = repo_root / "crates" / crate_name
+        if not crate_dir.is_dir():
+            continue
+        toml = crate_dir / "Cargo.toml"
+        if toml.is_file():
+            candidates.append(toml)
+        src_dir = crate_dir / "src"
+        if src_dir.is_dir():
+            for path in src_dir.rglob("*.rs"):
+                candidates.append(path)
+    for path in candidates:
+        if path.is_file():
+            mtime = path.stat().st_mtime
+            if mtime > newest_mtime:
+                newest_mtime = mtime
+                newest_path = str(path.relative_to(repo_root))
+    return newest_mtime, newest_path
+
+
+def newest_gui_source(repo_root: Path) -> tuple[float, str]:
+    gui_dir = repo_root / "apps/gui"
+    newest_mtime = 0.0
+    newest_path = ""
+    candidates: list[Path] = [
+        gui_dir / "index.html",
+        gui_dir / "package.json",
+        gui_dir / "pnpm-lock.yaml",
+        gui_dir / "vite.config.ts",
+    ]
+    for sub in ("src", "public"):
+        sub_dir = gui_dir / sub
+        if sub_dir.is_dir():
+            for path in sub_dir.rglob("*"):
+                if path.is_file():
+                    candidates.append(path)
+    for path in candidates:
+        if path.is_file():
+            mtime = path.stat().st_mtime
+            if mtime > newest_mtime:
+                newest_mtime = mtime
+                newest_path = str(path.relative_to(repo_root))
+    return newest_mtime, newest_path
+
+
+def check_artifact_fresh(artifact: Path, newest_src_mtime: float, newest_src_rel: str) -> tuple[bool, str]:
+    if not artifact.is_file():
+        return False, f"missing artifact {artifact}"
+    art_mtime = artifact.stat().st_mtime
+    if newest_src_mtime > art_mtime:
+        return False, f"stale artifact {artifact} (older than {newest_src_rel})"
+    return True, "fresh"
+
+
+def wrap_bg_compute(cmd: list[str]) -> list[str]:
+    bg = shutil.which("bg-compute")
+    if bg:
+        return [bg, *cmd]
+    return cmd
+
+
+def check_gui_http(url: str, timeout: float = 3.0) -> tuple[bool, int, str]:
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
+            status = int(resp.status)
+            body = resp.read().decode("utf-8", errors="replace")
+            ok = status == 200 and "<title>pace</title>" in body and 'id="root"' in body
+            return ok, status, "" if ok else "unexpected HTML response (missing pace title or #root)"
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        return False, 0, str(exc)
+
+
+def isolated_env(state: dict[str, Any], path_mode: str = "empty", extra: dict[str, str] | None = None) -> dict[str, str]:
+    home = Path(state["isolated_home"])
+    env = {
+        "HOME": str(home),
+        "USERPROFILE": str(home),
+        "XDG_CACHE_HOME": str(home / ".cache"),
+        "XDG_CONFIG_HOME": str(home / ".config"),
+        "XDG_DATA_HOME": str(home / ".local/share"),
+        "TZ": "UTC",
+        "PACE_NO_UPDATE_CHECK": "1",
+        "LC_ALL": "C.UTF-8",
+        "LANG": "C.UTF-8",
+    }
+    if path_mode == "minimal-sh":
+        env["PATH"] = str(Path(state["run_dir"]) / "minimal-bin")
+    else:
+        env["PATH"] = ""
+    if extra:
+        env.update(extra)
+    return env
+
+
+def populate_minimal_bin(run_dir: Path, pace_bin: Path) -> None:
+    min_bin = run_dir / "minimal-bin"
+    min_bin.mkdir(parents=True, exist_ok=True)
+    pace_link = min_bin / "pace"
+    if not pace_link.exists():
+        pace_link.symlink_to(pace_bin)
+    for tool in ("sh", "cat", "sed", "printf", "head", "tr", "kill"):
+        found = shutil.which(tool)
+        if found:
+            target = min_bin / tool
+            if not target.exists():
+                target.symlink_to(found)
+
+
+def load_state(run_dir: Path) -> dict[str, Any]:
+    state_path = run_dir / STATE_FILENAME
+    if not state_path.is_file():
+        fail(f"Run state not found at {state_path}. Run `verify-pace launch` first.", exit_code=2)
+    try:
+        return json.loads(state_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        fail(f"Failed to read {state_path}: {exc}", exit_code=2)
+    raise AssertionError("unreachable")
+
+
+def write_evidence_json(evidence_dir: Path, name: str, data: dict[str, Any]) -> Path:
+    evidence_dir.mkdir(parents=True, exist_ok=True)
+    out = evidence_dir / f"{name}.json"
+    out.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    return out
+
+
+def json_path_lookup(doc: Any, path_expr: str) -> tuple[bool, Any]:
+    cur = doc
+    for part in path_expr.split("."):
+        if isinstance(cur, dict) and part in cur:
+            cur = cur[part]
+        elif isinstance(cur, list):
+            try:
+                idx = int(part)
+                cur = cur[idx]
+            except (ValueError, IndexError):
+                return False, None
+        else:
+            return False, None
+    return True, cur
+
+
+def parse_expected_value(raw: str) -> Any:
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        return raw
+
+
+def check_playwright_available(repo_root: Path) -> tuple[bool, str]:
+    pkg_json = repo_root / "apps/gui/package.json"
+    node = shutil.which("node")
+    if not node:
+        return False, "node is not on PATH"
+    script = (
+        'const fs=require("node:fs");'
+        'const path=require("node:path");'
+        'const {createRequire}=require("node:module");'
+        'const req=createRequire(process.argv[1]);'
+        'const pw=req("@playwright/test");'
+        'const exe=pw.chromium.executablePath();'
+        'let dir=path.dirname(exe);'
+        'let shellDir="";'
+        'while(dir!==path.dirname(dir)){'
+        'const base=path.basename(dir);'
+        'if(/^chromium-/.test(base)){'
+        'shellDir=path.join(path.dirname(dir),base.replace(/^chromium-/,"chromium_headless_shell-"));'
+        'break;'
+        '}'
+        'dir=path.dirname(dir);'
+        '}'
+        'const ok=fs.existsSync(exe) || (Boolean(shellDir) && fs.existsSync(shellDir));'
+        'console.log(JSON.stringify({ok, exe, shellDir}));'
+    )
+    proc = subprocess.run([node, "-e", script, str(pkg_json)], capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        return False, proc.stderr.strip() or "failed to resolve @playwright/test in apps/gui"
+    try:
+        info = json.loads(proc.stdout.strip())
+    except json.JSONDecodeError:
+        return False, f"unexpected playwright probe output: {proc.stdout.strip()}"
+    if not info.get("ok"):
+        return False, f"Playwright Chromium binary not installed ({info.get('exe')} / {info.get('shellDir')})"
+    return True, info.get("shellDir") if Path(info.get("shellDir", "")).exists() else info.get("exe", "ok")
+
+
+class TerminalScreen:
+    """Minimal VT100/ANSI screen buffer for rendering Ratatui PTY frames cleanly."""
+
+    CSI_RE = re.compile(r"^\[([0-9;?]*?)([A-Za-z])")
+
+    def __init__(self, rows: int, cols: int) -> None:
+        self.rows = rows
+        self.cols = cols
+        self.grid = [[" "] * cols for _ in range(rows)]
+        self.r = 0
+        self.c = 0
+
+    def feed(self, text: str) -> None:
+        i = 0
+        n = len(text)
+        while i < n:
+            ch = text[i]
+            if ch == "\x1b":
+                if i + 1 >= n:
+                    break
+                nxt = text[i + 1]
+                if nxt == "[":
+                    m = self.CSI_RE.match(text[i + 1 :])
+                    if m:
+                        params_str, cmd = m.group(1), m.group(2)
+                        self._handle_csi(params_str, cmd)
+                        i += 1 + m.end()
+                        continue
+                elif nxt == "]":
+                    end = text.find("\x07", i + 2)
+                    st = text.find("\x1b\\", i + 2)
+                    if end != -1 and (st == -1 or end < st):
+                        i = end + 1
+                        continue
+                    if st != -1:
+                        i = st + 2
+                        continue
+                i += 2
+                continue
+            if ch == "\r":
+                self.c = 0
+            elif ch == "\n":
+                self.r = min(self.rows - 1, self.r + 1)
+            elif ch == "\b":
+                self.c = max(0, self.c - 1)
+            elif ch >= " ":
+                if 0 <= self.r < self.rows and 0 <= self.c < self.cols:
+                    self.grid[self.r][self.c] = ch
+                self.c = min(self.cols - 1, self.c + 1)
+            i += 1
+
+    def _nums(self, params: str) -> list[int]:
+        if not params or params.startswith("?"):
+            return []
+        return [int(p) if p.isdigit() else 0 for p in params.split(";")]
+
+    def _handle_csi(self, params: str, cmd: str) -> None:
+        if params.startswith("?"):
+            return
+        nums = self._nums(params)
+        if cmd in ("H", "f"):
+            row = (nums[0] if len(nums) >= 1 and nums[0] > 0 else 1) - 1
+            col = (nums[1] if len(nums) >= 2 and nums[1] > 0 else 1) - 1
+            self.r = max(0, min(self.rows - 1, row))
+            self.c = max(0, min(self.cols - 1, col))
+        elif cmd == "A":
+            self.r = max(0, self.r - (nums[0] if nums and nums[0] > 0 else 1))
+        elif cmd == "B":
+            self.r = min(self.rows - 1, self.r + (nums[0] if nums and nums[0] > 0 else 1))
+        elif cmd == "C":
+            self.c = min(self.cols - 1, self.c + (nums[0] if nums and nums[0] > 0 else 1))
+        elif cmd == "D":
+            self.c = max(0, self.c - (nums[0] if nums and nums[0] > 0 else 1))
+        elif cmd == "G":
+            col = (nums[0] if nums and nums[0] > 0 else 1) - 1
+            self.c = max(0, min(self.cols - 1, col))
+        elif cmd == "J":
+            mode = nums[0] if nums else 0
+            if mode in (2, 3):
+                self.grid = [[" "] * self.cols for _ in range(self.rows)]
+            elif mode == 0:
+                for col in range(self.c, self.cols):
+                    self.grid[self.r][col] = " "
+                for row in range(self.r + 1, self.rows):
+                    self.grid[row] = [" "] * self.cols
+        elif cmd == "K":
+            mode = nums[0] if nums else 0
+            if mode == 0:
+                for col in range(self.c, self.cols):
+                    self.grid[self.r][col] = " "
+            elif mode == 2:
+                self.grid[self.r] = [" "] * self.cols
+
+    def render(self) -> str:
+        return "\n".join("".join(row).rstrip() for row in self.grid).rstrip()
+
+
+def first_pace_subcommand(pace_args: list[str]) -> str | None:
+    for arg in pace_args:
+        if arg == "--":
+            break
+        if not arg.startswith("-"):
+            return arg
+    return None
+
+
+def cmd_launch(args: argparse.Namespace, repo_root: Path) -> None:
+    run_id = f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:6]}"
+    run_dir = Path(args.run_dir).resolve() if args.run_dir else Path(tempfile.gettempdir()) / f"pace-verify-{run_id}"
+    evidence_dir = (
+        Path(args.evidence_dir).resolve()
+        if args.evidence_dir
+        else run_dir.parent / f"{run_dir.name}-evidence"
+    )
+
+    validate_safe_run_dir(run_dir, repo_root, allow_nonempty=False)
+
+    if is_subpath(evidence_dir, run_dir):
+        fail(
+            "--evidence-dir must be outside --run-dir so cleanup never removes proof artifacts",
+            {"run_dir": str(run_dir), "evidence_dir": str(evidence_dir)},
+            exit_code=2,
+        )
+
+    src_fixture = repo_root / "crates/providers/tests/fixtures" / args.fixture
+    if not src_fixture.is_dir():
+        fail(f"Fixture directory not found: {src_fixture}", exit_code=2)
+
+    pace_bin = repo_root / "target/debug/pace"
+    rust_mtime, rust_newest = newest_rust_source(repo_root)
+    bin_fresh, bin_reason = check_artifact_fresh(pace_bin, rust_mtime, rust_newest)
+    if args.build or not bin_fresh:
+        if not args.build:
+            fail(
+                f"pace CLI binary is unavailable or outdated ({bin_reason}). Run `bg-compute cargo build -p pace-cli --bin pace` or pass `--build`.",
+                exit_code=2,
+            )
+        build_cmd = wrap_bg_compute(["cargo", "build", "-p", "pace-cli", "--bin", "pace"])
+        proc = subprocess.run(build_cmd, cwd=repo_root, capture_output=True, text=True, check=False)
+        if proc.returncode != 0:
+            fail("Failed to build pace CLI binary", {"command": build_cmd, "stderr": proc.stderr[-2000:]})
+
+    gui_dir = repo_root / "apps/gui"
+    dist_index = gui_dir / "dist/index.html"
+    if not args.no_gui:
+        if not (gui_dir / "node_modules").is_dir():
+            fail(
+                "apps/gui/node_modules is missing. Run `bg-compute pnpm --dir apps/gui install --frozen-lockfile` first.",
+                exit_code=2,
+            )
+        if args.gui_mode == "preview":
+            gui_mtime, gui_newest = newest_gui_source(repo_root)
+            dist_fresh, dist_reason = check_artifact_fresh(dist_index, gui_mtime, gui_newest)
+            if args.build or not dist_fresh:
+                if not args.build:
+                    fail(
+                        f"GUI preview bundle is unavailable or outdated ({dist_reason}). Run `bg-compute pnpm --dir apps/gui build`, pass `--build`, or use `--gui-mode dev`.",
+                        exit_code=2,
+                    )
+                b_cmd = wrap_bg_compute(["pnpm", "--dir", "apps/gui", "build"])
+                b_proc = subprocess.run(b_cmd, cwd=repo_root, capture_output=True, text=True, check=False)
+                if b_proc.returncode != 0:
+                    fail("Failed to build GUI preview bundle", {"command": b_cmd, "stderr": b_proc.stderr[-2000:]})
+
+    run_dir.mkdir(parents=True, exist_ok=True)
+    evidence_dir.mkdir(parents=True, exist_ok=True)
+
+    fixture_copy = run_dir / "fixture"
+    shutil.copytree(src_fixture, fixture_copy)
+
+    isolated_home = run_dir / "home"
+    for sub in (".cache/pace", ".config", ".local/share"):
+        (isolated_home / sub).mkdir(parents=True, exist_ok=True)
+    populate_minimal_bin(run_dir, pace_bin)
+
+    state: dict[str, Any] = {
+        "managed_by": MANAGED_MARKER,
+        "run_id": run_id,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "repo_root": str(repo_root),
+        "git_rev": git_head_rev(repo_root),
+        "run_dir": str(run_dir),
+        "evidence_dir": str(evidence_dir),
+        "pace_bin": str(pace_bin),
+        "pace_bin_mtime": pace_bin.stat().st_mtime,
+        "dist_mtime": dist_index.stat().st_mtime if (not args.no_gui and args.gui_mode == "preview" and dist_index.is_file()) else None,
+        "fixture_name": args.fixture,
+        "fixture_dir": str(fixture_copy),
+        "isolated_home": str(isolated_home),
+        "now_unix": args.now,
+        "gui_mode": None if args.no_gui else args.gui_mode,
+        "gui_url": None,
+        "gui_port": None,
+        "gui_pid": None,
+        "gui_pgid": None,
+        "gui_start_ticks": None,
+        "gui_log": None,
+    }
+    state_path = run_dir / STATE_FILENAME
+
+    if not args.no_gui:
+        gui_port = args.port if args.port > 0 else pick_free_port()
+        gui_url = f"http://127.0.0.1:{gui_port}"
+        gui_log_file = run_dir / "gui-server.log"
+        vite_bin = gui_dir / "node_modules/.bin/vite"
+        vite_subcmd = ["preview"] if args.gui_mode == "preview" else []
+        if vite_bin.is_file():
+            gui_cmd = [
+                str(vite_bin),
+                *vite_subcmd,
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(gui_port),
+                "--strictPort",
+            ]
+            gui_cwd = gui_dir
+        else:
+            gui_cmd = [
+                "pnpm",
+                "--dir",
+                "apps/gui",
+                "exec",
+                "vite",
+                *vite_subcmd,
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(gui_port),
+                "--strictPort",
+            ]
+            gui_cwd = repo_root
+
+        log_fh = gui_log_file.open("wb")
+        try:
+            proc = subprocess.Popen(
+                gui_cmd,
+                cwd=gui_cwd,
+                stdin=subprocess.DEVNULL,
+                stdout=log_fh,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+        finally:
+            log_fh.close()
+
+        gui_pid = proc.pid
+        gui_pgid = os.getpgid(proc.pid)
+        gui_start_ticks = proc_start_ticks(proc.pid)
+        state.update(
+            {
+                "gui_url": gui_url,
+                "gui_port": gui_port,
+                "gui_pid": gui_pid,
+                "gui_pgid": gui_pgid,
+                "gui_start_ticks": gui_start_ticks,
+                "gui_log": str(gui_log_file),
+            }
+        )
+        # Write state immediately after spawning so an interrupted launch can still be cleaned up.
+        state_path.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+
+        def handle_interrupt(signum: int, _frame: Any) -> None:
+            kill_process_group(gui_pid, gui_pgid, gui_start_ticks)
+            shutil.rmtree(run_dir, ignore_errors=True)
+            sys.exit(128 + signum)
+
+        prev_int = signal.signal(signal.SIGINT, handle_interrupt)
+        prev_term = signal.signal(signal.SIGTERM, handle_interrupt)
+        try:
+            deadline = time.monotonic() + 30.0
+            ready = False
+            last_err = ""
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    last_err = f"GUI server exited early with code {proc.returncode}"
+                    break
+                ok, _status, err = check_gui_http(f"{gui_url}/", timeout=1.0)
+                if ok:
+                    ready = True
+                    break
+                last_err = err
+                time.sleep(0.2)
+        finally:
+            signal.signal(signal.SIGINT, prev_int)
+            signal.signal(signal.SIGTERM, prev_term)
+
+        if not ready:
+            kill_process_group(gui_pid, gui_pgid, gui_start_ticks)
+            log_tail = ""
+            if gui_log_file.is_file():
+                log_tail = gui_log_file.read_text(encoding="utf-8", errors="replace")[-2000:]
+            shutil.rmtree(run_dir, ignore_errors=True)
+            fail(
+                f"GUI server failed readiness check at {gui_url}: {last_err}",
+                {"gui_log_tail": log_tail},
+            )
+    else:
+        state_path.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+
+    emit({"ok": True, "action": "launch", **state})
+
+
+def cmd_doctor(args: argparse.Namespace, repo_root: Path) -> None:
+    run_dir = Path(args.run_dir).resolve()
+    state = load_state(run_dir)
+    checks: list[dict[str, Any]] = []
+    failures: list[str] = []
+
+    def record(name: str, ok: bool, detail: Any) -> None:
+        checks.append({"name": name, "ok": ok, "detail": detail})
+        if not ok:
+            failures.append(f"{name}: {detail}")
+
+    fixture_dir = Path(state["fixture_dir"])
+    iso_home = Path(state["isolated_home"])
+    ev_dir = Path(state["evidence_dir"])
+    record(
+        "isolation",
+        is_subpath(fixture_dir, run_dir) and is_subpath(iso_home, run_dir) and not is_subpath(ev_dir, run_dir),
+        {
+            "fixture_dir": str(fixture_dir),
+            "isolated_home": str(iso_home),
+            "evidence_dir": str(ev_dir),
+        },
+    )
+
+    pace_bin = Path(state["pace_bin"])
+    ver_proc = subprocess.run(
+        [str(pace_bin), "--version"],
+        input=b"",
+        env=isolated_env(state),
+        capture_output=True,
+        check=False,
+        timeout=10,
+    )
+    current_rev = git_head_rev(repo_root)
+    pace_version = ver_proc.stdout.decode("utf-8", errors="replace").strip()
+    rust_mtime, rust_newest = newest_rust_source(repo_root)
+    bin_fresh, bin_reason = check_artifact_fresh(pace_bin, rust_mtime, rust_newest)
+    bin_mtime_ok = pace_bin.is_file() and pace_bin.stat().st_mtime == state.get("pace_bin_mtime")
+    record(
+        "pace_binary",
+        pace_bin.is_file()
+        and ver_proc.returncode == 0
+        and state.get("git_rev") == current_rev
+        and bin_fresh
+        and bin_mtime_ok,
+        {
+            "version": pace_version,
+            "run_git_rev": state.get("git_rev"),
+            "current_git_rev": current_rev,
+            "freshness": bin_reason,
+            "unchanged_since_launch": bin_mtime_ok,
+        },
+    )
+
+    doc_proc = subprocess.run(
+        [
+            str(pace_bin),
+            "doctor",
+            "--json",
+            "--fixture-dir",
+            str(fixture_dir),
+            "--now",
+            str(state["now_unix"]),
+        ],
+        input=b"",
+        env=isolated_env(state),
+        capture_output=True,
+        check=False,
+        timeout=15,
+    )
+    if doc_proc.returncode != 0:
+        record(
+            "cli_fixture_probe",
+            False,
+            doc_proc.stderr.decode("utf-8", errors="replace").strip() or f"exit {doc_proc.returncode}",
+        )
+    else:
+        try:
+            snap = json.loads(doc_proc.stdout.decode("utf-8", errors="replace"))
+            fname = state["fixture_name"]
+            fixture_ok = snap.get("schema_version") == 2 and snap.get("total_providers") == 6
+            if fname == "full_active":
+                fixture_ok = (
+                    fixture_ok
+                    and snap.get("active_count") == 5
+                    and snap.get("degraded_count") == 0
+                    and (snap.get("bottleneck") or {}).get("provider_id") == "claude_pro"
+                )
+            elif fname == "empty_home":
+                fixture_ok = fixture_ok and snap.get("active_count") == 0 and snap.get("degraded_count") == 0
+            elif fname == "corrupt_home":
+                fixture_ok = fixture_ok and snap.get("degraded_count", 0) >= 1
+            record(
+                "cli_fixture_probe",
+                fixture_ok,
+                {
+                    "fixture": fname,
+                    "schema_version": snap.get("schema_version"),
+                    "active_count": snap.get("active_count"),
+                    "degraded_count": snap.get("degraded_count"),
+                    "total_providers": snap.get("total_providers"),
+                    "bottleneck_provider": (snap.get("bottleneck") or {}).get("provider_id"),
+                },
+            )
+        except json.JSONDecodeError as exc:
+            record("cli_fixture_probe", False, f"invalid JSON from pace doctor: {exc}")
+
+    if state.get("gui_url"):
+        alive = pid_alive(int(state["gui_pid"]), state.get("gui_start_ticks"))
+        record("gui_process", alive, {"pid": state["gui_pid"], "pgid": state["gui_pgid"]})
+
+        http_ok, status, err = check_gui_http(f"{state['gui_url']}/")
+        record("gui_http", http_ok, {"url": state["gui_url"], "status": status, "error": err})
+
+        if state.get("gui_mode") == "preview":
+            dist_index = repo_root / "apps/gui/dist/index.html"
+            gui_mtime, gui_newest = newest_gui_source(repo_root)
+            dist_fresh, dist_reason = check_artifact_fresh(dist_index, gui_mtime, gui_newest)
+            record("gui_preview_fresh", dist_fresh, dist_reason)
+
+        pw_ok, pw_detail = check_playwright_available(repo_root)
+        record("playwright_ready", pw_ok, pw_detail)
+
+    payload = {
+        "ok": len(failures) == 0,
+        "action": "doctor",
+        "run_id": state["run_id"],
+        "run_dir": str(run_dir),
+        "evidence_dir": str(ev_dir),
+        "gui_url": state.get("gui_url"),
+        "pace_version": pace_version,
+        "checks": checks,
+        "failures": failures,
+    }
+    if args.evidence:
+        payload["evidence_file"] = str(write_evidence_json(ev_dir, args.evidence, payload))
+    emit(payload, exit_code=0 if payload["ok"] else 1)
+
+
+def cmd_cli(args: argparse.Namespace, _repo_root: Path) -> None:
+    run_dir = Path(args.run_dir).resolve()
+    state = load_state(run_dir)
+    pace_args = list(args.pace_args)
+    if pace_args and pace_args[0] == "--":
+        pace_args = pace_args[1:]
+    if not pace_args:
+        fail("No pace CLI arguments supplied. Pass them after `--`.", exit_code=2)
+
+    if args.path_mode == "minimal-sh":
+        subcmd = first_pace_subcommand(pace_args)
+        if subcmd != "hook":
+            fail(
+                "`--path-mode minimal-sh` is restricted to `pace hook` commands because pace-providers augments non-empty PATH with system/Homebrew directories",
+                {"subcommand": subcmd},
+                exit_code=2,
+            )
+
+    if args.with_fixture:
+        now_val = args.now if args.now is not None else state["now_unix"]
+        pace_args.extend(["--fixture-dir", state["fixture_dir"], "--now", str(now_val)])
+
+    if args.stdin is not None and args.stdin_file is not None:
+        fail("Pass at most one of --stdin or --stdin-file", exit_code=2)
+    if args.stdin is not None:
+        stdin_bytes = args.stdin.encode("utf-8")
+    elif args.stdin_file is not None:
+        stdin_bytes = Path(args.stdin_file).read_bytes()
+    else:
+        stdin_bytes = b""
+
+    cmd = [state["pace_bin"], *pace_args]
+    try:
+        proc = subprocess.run(
+            cmd,
+            input=stdin_bytes,
+            env=isolated_env(state, path_mode=args.path_mode),
+            capture_output=True,
+            check=False,
+            timeout=args.timeout_secs,
+        )
+    except subprocess.TimeoutExpired:
+        fail(
+            f"pace CLI timed out after {args.timeout_secs}s",
+            {"command": ["pace", *pace_args]},
+            exit_code=1,
+        )
+        raise AssertionError("unreachable")
+
+    stdout = proc.stdout.decode("utf-8", errors="replace")
+    stderr = proc.stderr.decode("utf-8", errors="replace")
+
+    failures: list[str] = []
+    if proc.returncode != args.expect_exit:
+        failures.append(f"expected exit code {args.expect_exit}, got {proc.returncode}")
+    for needle in args.expect_contains:
+        if needle not in stdout:
+            failures.append(f"expected stdout to contain {needle!r}")
+    for needle in args.expect_stderr_contains:
+        if needle not in stderr:
+            failures.append(f"expected stderr to contain {needle!r}")
+    for needle in args.expect_absent:
+        if needle in stdout:
+            failures.append(f"expected stdout NOT to contain {needle!r}")
+
+    if args.expect_json_eq:
+        try:
+            parsed_json = json.loads(stdout)
+        except json.JSONDecodeError as exc:
+            failures.append(f"stdout is not valid JSON for --expect-json-eq: {exc}")
+        else:
+            for expr in args.expect_json_eq:
+                if "=" not in expr:
+                    fail(f"Invalid --expect-json-eq expression (expected path=value): {expr}", exit_code=2)
+                key_path, raw_val = expr.split("=", 1)
+                expected = parse_expected_value(raw_val)
+                found, actual = json_path_lookup(parsed_json, key_path)
+                if not found:
+                    failures.append(f"JSON path {key_path!r} not found")
+                elif actual != expected:
+                    failures.append(f"JSON path {key_path!r}: expected {expected!r}, got {actual!r}")
+
+    payload: dict[str, Any] = {
+        "ok": len(failures) == 0,
+        "action": "cli",
+        "command": ["pace", *pace_args],
+        "path_mode": args.path_mode,
+        "exit_code": proc.returncode,
+        "stdout": stdout,
+        "stderr": stderr,
+        "failures": failures,
+    }
+    if args.evidence:
+        ev_dir = Path(state["evidence_dir"])
+        ev_dir.mkdir(parents=True, exist_ok=True)
+        stdout_file = ev_dir / f"{args.evidence}.stdout.txt"
+        stdout_file.write_text(stdout, encoding="utf-8")
+        payload["stdout_file"] = str(stdout_file)
+        payload["evidence_file"] = str(write_evidence_json(ev_dir, args.evidence, payload))
+    emit(payload, exit_code=0 if payload["ok"] else 1)
+
+
+def read_pty_until_quiet(
+    master_fd: int,
+    screen: TerminalScreen,
+    decoder: codecs.IncrementalDecoder,
+    *,
+    wait_for_text: str | None = None,
+    max_wait_secs: float = 5.0,
+    quiet_secs: float = 0.15,
+    min_wait_secs: float = 0.0,
+) -> bool:
+    start = time.monotonic()
+    deadline = start + max_wait_secs
+    last_rx: float | None = None
+    saw_data = False
+    while True:
+        now = time.monotonic()
+        if now >= deadline:
+            break
+        if wait_for_text is not None:
+            ready = wait_for_text in screen.render()
+        else:
+            ready = saw_data or (now - start >= min_wait_secs)
+        if ready and last_rx is not None and (now - last_rx >= quiet_secs) and (now - start >= min_wait_secs):
+            break
+        if ready and last_rx is None and not wait_for_text and (now - start >= min_wait_secs):
+            break
+        timeout = min(0.05, max(0.0, deadline - now))
+        rlist, _, _ = select.select([master_fd], [], [], timeout)
+        if not rlist:
+            continue
+        try:
+            chunk = os.read(master_fd, 8192)
+        except OSError as exc:
+            if exc.errno in (errno.EIO, errno.EBADF):
+                break
+            raise
+        if not chunk:
+            break
+        saw_data = True
+        last_rx = time.monotonic()
+        screen.feed(decoder.decode(chunk))
+    return saw_data
+
+
+def encode_key(token: str) -> bytes:
+    low = token.lower()
+    if low in KEY_MAP:
+        return KEY_MAP[low]
+    if len(token) == 1:
+        return token.encode("utf-8")
+    fail(f"Unsupported TUI key token: {token!r}", exit_code=2)
+    raise AssertionError("unreachable")
+
+
+def cmd_tui(args: argparse.Namespace, _repo_root: Path) -> None:
+    run_dir = Path(args.run_dir).resolve()
+    state = load_state(run_dir)
+    now_val = args.now if args.now is not None else state["now_unix"]
+    keys = [k.strip() for k in args.keys.split(",") if k.strip()] if args.keys else []
+    if not keys or keys[-1].lower() not in ("q", "esc", "escape", "ctrl-c"):
+        keys.append("q")
+
+    # Validate and encode all key tokens before opening the PTY or spawning pace tui.
+    encoded_keys = [(k, encode_key(k)) for k in keys]
+
+    master_fd, slave_fd = pty.openpty()
+    winsize = struct.pack("HHHH", args.rows, args.cols, 0, 0)
+    fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, winsize)
+
+    env = isolated_env(state, extra={"TERM": "xterm-256color"})
+    cmd = [state["pace_bin"], "tui", "--fixture-dir", state["fixture_dir"], "--now", str(now_val)]
+    proc = subprocess.Popen(
+        cmd,
+        stdin=slave_fd,
+        stdout=slave_fd,
+        stderr=slave_fd,
+        env=env,
+        start_new_session=True,
+        close_fds=True,
+    )
+    os.close(slave_fd)
+
+    screen = TerminalScreen(args.rows, args.cols)
+    decoder = codecs.getincrementaldecoder("utf-8")("replace")
+    frames: list[dict[str, str]] = []
+    settle = args.settle_ms / 1000.0
+
+    try:
+        read_pty_until_quiet(
+            master_fd,
+            screen,
+            decoder,
+            wait_for_text="PACE",
+            max_wait_secs=10.0,
+            quiet_secs=max(0.15, settle / 2.0),
+        )
+        frames.append({"step": "initial", "screen": screen.render()})
+
+        for key, key_bytes in encoded_keys:
+            if proc.poll() is not None:
+                break
+            os.write(master_fd, key_bytes)
+            if key.lower() in ("q", "esc", "escape", "ctrl-c"):
+                read_pty_until_quiet(
+                    master_fd,
+                    screen,
+                    decoder,
+                    max_wait_secs=1.0,
+                    quiet_secs=0.1,
+                    min_wait_secs=0.1,
+                )
+            else:
+                read_pty_until_quiet(
+                    master_fd,
+                    screen,
+                    decoder,
+                    max_wait_secs=max(2.0, settle * 4.0),
+                    quiet_secs=max(0.15, settle / 2.0),
+                    min_wait_secs=settle,
+                )
+            frames.append({"step": f"key:{key}", "screen": screen.render()})
+
+        try:
+            proc.wait(timeout=3.0)
+        except subprocess.TimeoutExpired:
+            pass
+    finally:
+        if proc.poll() is None:
+            try:
+                pgid = os.getpgid(proc.pid)
+                os.killpg(pgid, signal.SIGTERM)
+                proc.wait(timeout=2.0)
+            except (ProcessLookupError, subprocess.TimeoutExpired):
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    pass
+        os.close(master_fd)
+
+    combined = "\n\n".join(f"=== {f['step']} ===\n{f['screen']}" for f in frames)
+    failures: list[str] = []
+    if proc.returncode != 0:
+        failures.append(f"pace tui exited with code {proc.returncode}")
+    for needle in args.expect_contains:
+        if needle not in combined:
+            failures.append(f"expected TUI transcript to contain {needle!r}")
+    for needle in args.expect_absent:
+        if needle in combined:
+            failures.append(f"expected TUI transcript NOT to contain {needle!r}")
+
+    payload: dict[str, Any] = {
+        "ok": len(failures) == 0,
+        "action": "tui",
+        "command": ["pace", "tui", "--fixture-dir", state["fixture_dir"], "--now", str(now_val)],
+        "keys": keys,
+        "exit_code": proc.returncode,
+        "frame_count": len(frames),
+        "failures": failures,
+    }
+    if args.evidence:
+        ev_dir = Path(state["evidence_dir"])
+        ev_dir.mkdir(parents=True, exist_ok=True)
+        transcript_file = ev_dir / f"{args.evidence}.txt"
+        transcript_file.write_text(combined + "\n", encoding="utf-8")
+        payload["transcript_file"] = str(transcript_file)
+        payload["evidence_file"] = str(write_evidence_json(ev_dir, args.evidence, {**payload, "frames": frames}))
+    emit(payload, exit_code=0 if payload["ok"] else 1)
+
+
+def parse_viewport(raw: str) -> dict[str, int]:
+    if "x" not in raw.lower():
+        fail(f"Invalid --viewport {raw!r}; expected WxH (e.g. 376x540)", exit_code=2)
+    w_s, h_s = raw.lower().split("x", 1)
+    try:
+        w, h = int(w_s), int(h_s)
+    except ValueError:
+        fail(f"Invalid --viewport {raw!r}; width and height must be integers", exit_code=2)
+    if w <= 0 or h <= 0:
+        fail(f"Invalid --viewport {raw!r}; width and height must be positive", exit_code=2)
+    return {"width": w, "height": h}
+
+
+def cmd_browser(args: argparse.Namespace, repo_root: Path) -> None:
+    run_dir = Path(args.run_dir).resolve()
+    state = load_state(run_dir)
+    if not state.get("gui_url"):
+        fail("GUI server was not started in this run (launched with --no-gui)", exit_code=2)
+    if not pid_alive(int(state["gui_pid"]), state.get("gui_start_ticks")):
+        fail("GUI server process is not running; run `verify-pace doctor`", exit_code=1)
+
+    actions: list[dict[str, Any]] = []
+    if args.actions_json:
+        raw = args.actions_json
+        if raw.startswith("@"):
+            raw = Path(raw[1:]).read_text(encoding="utf-8")
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            fail(f"Invalid --actions-json: {exc}", exit_code=2)
+        if not isinstance(parsed, list):
+            fail("--actions-json must decode to a JSON array of action objects", exit_code=2)
+        actions = parsed
+
+    ev_dir = Path(state["evidence_dir"])
+    ev_dir.mkdir(parents=True, exist_ok=True)
+
+    driver_cfg = {
+        "repo_root": str(repo_root),
+        "base_url": state["gui_url"],
+        "route": args.route,
+        "viewport": parse_viewport(args.viewport),
+        "actions": actions,
+        "evidence_dir": str(ev_dir),
+        "evidence_name": args.evidence,
+        "capture_screenshot": args.screenshot,
+        "capture_aria": args.aria,
+        "expect_contains": args.expect_contains,
+        "expect_absent": args.expect_absent,
+        "expect_no_overflow": args.expect_no_overflow,
+        "timeout_ms": args.timeout_ms,
+    }
+    node = shutil.which("node")
+    if not node:
+        fail("node is not on PATH", exit_code=2)
+
+    proc = subprocess.run(
+        [node, "-e", NODE_BROWSER_DRIVER],
+        input=json.dumps(driver_cfg),
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    stdout_text = proc.stdout.strip()
+    stderr_text = proc.stderr.strip()
+    if not stdout_text:
+        res: dict[str, Any] = {
+            "ok": False,
+            "error": stderr_text or f"Playwright browser driver exited with code {proc.returncode} and no stdout",
+            "stderr": stderr_text,
+            "exit_code": proc.returncode,
+        }
+    else:
+        try:
+            res = json.loads(stdout_text.splitlines()[-1])
+        except json.JSONDecodeError:
+            res = {
+                "ok": False,
+                "error": stderr_text or stdout_text[-1000:] or f"Playwright browser driver exited {proc.returncode}",
+                "stderr": stderr_text,
+                "exit_code": proc.returncode,
+            }
+
+    payload = {"action": "browser", **res}
+    if args.evidence:
+        payload["evidence_file"] = str(write_evidence_json(ev_dir, args.evidence, payload))
+    emit(payload, exit_code=0 if payload.get("ok") else 1)
+
+
+def cmd_suite(args: argparse.Namespace, repo_root: Path) -> None:
+    run_dir = Path(args.run_dir).resolve()
+    state = load_state(run_dir)
+    ev_dir = Path(state["evidence_dir"])
+    ev_dir.mkdir(parents=True, exist_ok=True)
+
+    targets = ["cli-e2e", "gui-e2e"] if args.target == "all" else [args.target]
+    results: list[dict[str, Any]] = []
+    failures: list[str] = []
+
+    for target in targets:
+        env = os.environ.copy()
+        if target == "cli-e2e":
+            base_cmd = ["cargo", "test", "-p", "pace-cli", "--test", "cli_e2e"]
+            if args.filter:
+                base_cmd.extend(["--", args.filter])
+        else:
+            if is_port_open("127.0.0.1", 1420):
+                fail(
+                    "Refusing to run `gui-e2e` because 127.0.0.1:1420 is already in use; stop the existing server so Playwright cannot test a foreign checkout",
+                    {"port": 1420},
+                    exit_code=1,
+                )
+            env["PACE_E2E_PREVIEW"] = "1"
+            base_cmd = ["pnpm", "--dir", "apps/gui", "e2e"]
+            if args.filter:
+                base_cmd.extend(["-g", args.filter])
+        full_cmd = wrap_bg_compute(base_cmd)
+        proc = subprocess.run(full_cmd, cwd=repo_root, env=env, capture_output=True, text=True, check=False)
+        ok = proc.returncode == 0
+        entry: dict[str, Any] = {
+            "target": target,
+            "command": full_cmd,
+            "exit_code": proc.returncode,
+            "ok": ok,
+        }
+        if args.evidence:
+            log_path = ev_dir / f"{args.evidence}-{target}.log"
+            log_path.write_text(proc.stdout + ("\n" + proc.stderr if proc.stderr else ""), encoding="utf-8")
+            entry["log_file"] = str(log_path)
+        if not ok:
+            failures.append(f"{target} exited with code {proc.returncode}")
+            entry["tail"] = (proc.stdout + "\n" + proc.stderr)[-1500:]
+        results.append(entry)
+
+    payload = {
+        "ok": len(failures) == 0,
+        "action": "suite",
+        "results": results,
+        "failures": failures,
+    }
+    if args.evidence:
+        payload["evidence_file"] = str(write_evidence_json(ev_dir, args.evidence, payload))
+    emit(payload, exit_code=0 if payload["ok"] else 1)
+
+
+def cmd_cleanup(args: argparse.Namespace, repo_root: Path) -> None:
+    run_dir = Path(args.run_dir).resolve()
+    validate_safe_run_dir(run_dir, repo_root, allow_nonempty=True)
+    state = load_state(run_dir)
+    if state.get("managed_by") != MANAGED_MARKER:
+        fail(
+            f"Refusing to remove {run_dir}: {STATE_FILENAME} is not marked as managed by {MANAGED_MARKER}",
+            exit_code=1,
+        )
+    ev_dir = Path(state["evidence_dir"]).resolve()
+
+    if is_subpath(ev_dir, run_dir):
+        fail(
+            f"Refusing to remove {run_dir} because evidence_dir {ev_dir} is inside it",
+            exit_code=1,
+        )
+
+    stopped_gui = False
+    if state.get("gui_pid") and state.get("gui_pgid"):
+        stopped_gui = kill_process_group(
+            int(state["gui_pid"]),
+            int(state["gui_pgid"]),
+            state.get("gui_start_ticks"),
+        )
+
+    shutil.rmtree(run_dir)
+    artifacts = sorted(str(p) for p in ev_dir.rglob("*") if p.is_file()) if ev_dir.is_dir() else []
+    emit(
+        {
+            "ok": True,
+            "action": "cleanup",
+            "run_id": state["run_id"],
+            "stopped_gui_pid": state.get("gui_pid") if stopped_gui else None,
+            "removed_run_dir": str(run_dir),
+            "evidence_dir": str(ev_dir),
+            "evidence_preserved": ev_dir.is_dir(),
+            "evidence_files": artifacts,
+        }
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="verify-pace",
+        description="Isolated verification harness for pace (CLI, TUI, and GUI).",
+    )
+    sub = p.add_subparsers(dest="subcommand", required=True)
+
+    p_launch = sub.add_parser("launch", help="Create isolated fixture/home state and start GUI server.")
+    p_launch.add_argument("--run-dir", help="Missing or empty scratch directory (removed on cleanup).")
+    p_launch.add_argument("--evidence-dir", help="Output directory for proof artifacts (survives cleanup).")
+    p_launch.add_argument("--fixture", choices=VALID_FIXTURES, default="full_active")
+    p_launch.add_argument("--now", type=int, default=DEFAULT_NOW_UNIX)
+    p_launch.add_argument("--build", action="store_true", help="Build missing or stale CLI/GUI artifacts via bg-compute.")
+    p_launch.add_argument("--no-gui", action="store_true", help="Skip launching the Vite GUI server.")
+    p_launch.add_argument("--gui-mode", choices=("dev", "preview"), default="dev")
+    p_launch.add_argument("--port", type=int, default=0, help="TCP port on 127.0.0.1 (0 picks a free port).")
+
+    p_doc = sub.add_parser("doctor", help="Read-only health check for a launched verification instance.")
+    p_doc.add_argument("--run-dir", required=True)
+    p_doc.add_argument("--evidence", help="Optional artifact basename to save JSON doctor output.")
+
+    p_cli = sub.add_parser("cli", help="Run pace CLI in isolated env with assertions and evidence capture.")
+    p_cli.add_argument("--run-dir", required=True)
+    p_cli.add_argument("--with-fixture", action="store_true", help="Append --fixture-dir and --now from run state.")
+    p_cli.add_argument("--now", type=int, help="Override --now UNIX timestamp when --with-fixture is set.")
+    p_cli.add_argument(
+        "--path-mode",
+        choices=("empty", "minimal-sh"),
+        default="empty",
+        help="Use `empty` by default; `minimal-sh` is restricted to `pace hook` chaining tests.",
+    )
+    p_cli.add_argument("--stdin", help="Literal UTF-8 stdin payload (defaults to empty EOF).")
+    p_cli.add_argument("--stdin-file", help="Path to stdin payload file.")
+    p_cli.add_argument("--timeout-secs", type=float, default=30.0, help="Subprocess timeout in seconds.")
+    p_cli.add_argument("--evidence", help="Artifact basename to save stdout + JSON result.")
+    p_cli.add_argument("--expect-exit", type=int, default=0)
+    p_cli.add_argument("--expect-contains", action="append", default=[])
+    p_cli.add_argument("--expect-stderr-contains", action="append", default=[])
+    p_cli.add_argument("--expect-absent", action="append", default=[])
+    p_cli.add_argument("--expect-json-eq", action="append", default=[], help="path=json_value assertion on JSON stdout.")
+    p_cli.add_argument("pace_args", nargs=argparse.REMAINDER, help="Arguments passed to pace after `--`.")
+
+    p_tui = sub.add_parser("tui", help="Drive pace tui in an isolated PTY and capture rendered frames.")
+    p_tui.add_argument("--run-dir", required=True)
+    p_tui.add_argument("--keys", default="Tab,s,w,q", help="Comma-separated key sequence (e.g. Tab,w,s,q).")
+    p_tui.add_argument("--cols", type=int, default=100)
+    p_tui.add_argument("--rows", type=int, default=32)
+    p_tui.add_argument("--settle-ms", type=int, default=300)
+    p_tui.add_argument("--now", type=int)
+    p_tui.add_argument("--evidence", help="Artifact basename to save rendered transcript + JSON.")
+    p_tui.add_argument("--expect-contains", action="append", default=[])
+    p_tui.add_argument("--expect-absent", action="append", default=[])
+
+    p_browser = sub.add_parser("browser", help="Drive the isolated GUI via Playwright with role-based actions.")
+    p_browser.add_argument("--run-dir", required=True)
+    p_browser.add_argument("--route", default="/")
+    p_browser.add_argument("--viewport", default="376x540")
+    p_browser.add_argument("--actions-json", help="JSON array (or @file) of role/label actions and assertions.")
+    p_browser.add_argument("--evidence", help="Artifact basename for PNG, ARIA snapshot, and JSON summary.")
+    p_browser.add_argument("--screenshot", action="store_true")
+    p_browser.add_argument("--aria", action="store_true")
+    p_browser.add_argument("--expect-contains", action="append", default=[])
+    p_browser.add_argument("--expect-absent", action="append", default=[])
+    p_browser.add_argument("--expect-no-overflow", action="store_true")
+    p_browser.add_argument("--timeout-ms", type=int, default=30000)
+
+    p_suite = sub.add_parser("suite", help="Run the repo's existing CLI and/or Playwright E2E test suites.")
+    p_suite.add_argument("--run-dir", required=True)
+    p_suite.add_argument("--target", choices=("cli-e2e", "gui-e2e", "all"), default="cli-e2e")
+    p_suite.add_argument("--filter", help="Optional test name filter.")
+    p_suite.add_argument("--evidence", help="Artifact basename for suite summary and logs.")
+
+    p_clean = sub.add_parser("cleanup", help="Stop spawned GUI server and remove run_dir while keeping evidence.")
+    p_clean.add_argument("--run-dir", required=True)
+
+    return p
+
+
+def main() -> None:
+    parser = build_parser()
+    args = parser.parse_args()
+    try:
+        repo_root = find_repo_root()
+    except RuntimeError as exc:
+        fail(str(exc), exit_code=2)
+
+    handlers = {
+        "launch": cmd_launch,
+        "doctor": cmd_doctor,
+        "cli": cmd_cli,
+        "tui": cmd_tui,
+        "browser": cmd_browser,
+        "suite": cmd_suite,
+        "cleanup": cmd_cleanup,
+    }
+    handlers[args.subcommand](args, repo_root)
+
+
+if __name__ == "__main__":
+    main()
