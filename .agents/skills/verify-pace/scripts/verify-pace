@@ -378,6 +378,24 @@ def kill_process_group(pid: int, pgid: int, expected_start_ticks: str | None = N
     return True
 
 
+def group_owns_port(pgid: int, port: int) -> bool:
+    """True when a process in our own group is the listener, so another server on the port can't pass as ours."""
+    inodes: set[str] = set()
+    for name in ("tcp", "tcp6"):
+        table = Path(f"/proc/net/{name}")
+        for line in table.read_text(encoding="utf-8").splitlines()[1:] if table.is_file() else []:
+            parts = line.split()
+            if parts[3] == "0A" and int(parts[1].rsplit(":", 1)[1], 16) == port:
+                inodes.add(f"socket:[{parts[9]}]")
+    for proc_dir in Path("/proc").glob("[0-9]*"):
+        try:
+            if os.getpgid(int(proc_dir.name)) == pgid and any(os.readlink(fd) in inodes for fd in (proc_dir / "fd").iterdir()):
+                return True
+        except OSError:
+            continue
+    return False
+
+
 def pick_free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
@@ -885,6 +903,8 @@ def cmd_launch(args: argparse.Namespace, repo_root: Path) -> None:
                     last_err = f"GUI server exited early with code {proc.returncode}"
                     break
                 ok, _status, err = check_gui_http(f"{gui_url}/", timeout=1.0)
+                if ok and not group_owns_port(gui_pgid, gui_port):
+                    ok, err = False, f"port {gui_port} is served by another process"
                 if ok:
                     ready = True
                     break
@@ -1020,6 +1040,9 @@ def cmd_doctor(args: argparse.Namespace, repo_root: Path) -> None:
     if state.get("gui_url"):
         alive = pid_alive(int(state["gui_pid"]), state.get("gui_start_ticks"))
         record("gui_process", alive, {"pid": state["gui_pid"], "pgid": state["gui_pgid"]})
+
+        owned = group_owns_port(int(state["gui_pgid"]), int(state["gui_port"]))
+        record("gui_port_owned", owned, {"port": state["gui_port"]})
 
         http_ok, status, err = check_gui_http(f"{state['gui_url']}/")
         record("gui_http", http_ok, {"url": state["gui_url"], "status": status, "error": err})
@@ -1494,6 +1517,9 @@ def cmd_cleanup(args: argparse.Namespace, repo_root: Path) -> None:
             int(state["gui_pgid"]),
             state.get("gui_start_ticks"),
         )
+
+        if group_owns_port(int(state["gui_pgid"]), int(state["gui_port"])):
+            fail(f"GUI server on port {state['gui_port']} did not stop; {run_dir} is kept so cleanup can run again")
 
     shutil.rmtree(run_dir)
     artifacts = sorted(str(p) for p in ev_dir.rglob("*") if p.is_file()) if ev_dir.is_dir() else []

@@ -59,7 +59,7 @@ Run this read-only health check immediately after `launch` and whenever anything
 1. `isolation`: copied fixture and isolated `HOME` live inside `$RUN_DIR`, and `$EVIDENCE_DIR` is outside `$RUN_DIR`.
 2. `pace_binary`: `target/debug/pace --version` succeeds, its mtime is newer than every Rust source/manifest under `crates/` and unchanged since launch, and `git HEAD` still matches launch.
 3. `cli_fixture_probe`: `pace doctor --json --fixture-dir <copy> --now <now>` returns `schema_version == 2`, `total_providers == 6`, and expected active/degraded counts for the chosen fixture.
-4. `gui_process`, `gui_http`, `gui_preview_fresh` (in `--gui-mode preview`), and `playwright_ready` (when GUI is enabled): the exact PID started by this run is alive, `GET <gui_url>/` returns `200` with the `pace` app shell, `apps/gui/dist/index.html` is fresh when in preview mode, and `@playwright/test` plus its Chromium binary resolve inside `apps/gui`.
+4. `gui_process`, `gui_port_owned`, `gui_http`, `gui_preview_fresh` (in `--gui-mode preview`), and `playwright_ready` (when GUI is enabled): the exact PID started by this run is alive, a process from this run is the one listening on the port, `GET <gui_url>/` returns `200` with the `pace` app shell, `apps/gui/dist/index.html` is fresh when in preview mode, and `@playwright/test` plus its Chromium binary resolve inside `apps/gui`.
 
 Never drive an instance that fails `doctor` or was not started by your run.
 

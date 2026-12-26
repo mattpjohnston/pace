@@ -1,6 +1,6 @@
 # Settings window and local integrations
 
-Settings lets users configure appearance, motion effects, live menu bar layouts, provider setup, and app preferences in a dedicated window, while `pace setup` and `pace hook claude-statusline` configure bar snippets and Claude Code's local status-line cache.
+Settings lets users configure appearance, live menu bar layouts, provider setup, and app preferences in a dedicated window, while `pace setup` and `pace hook claude-statusline` configure bar snippets and Claude Code's local status-line cache.
 
 ## Sub-features
 
