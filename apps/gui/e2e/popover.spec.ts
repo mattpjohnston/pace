@@ -93,18 +93,42 @@ test("popover renders connected-only continuous sheet, inline scrubber, and open
   await expect(page.getByRole("heading", { name: "Appearance", level: 1 })).toBeVisible();
 });
 
-test("dedicated native Settings window renders all 5 tabs, live previews, search, and About dialog", async ({
+test("dedicated native Settings window renders 5 simplified tabs, Appearance live scrubbable preview, search, and About dialog", async ({
   page,
 }) => {
   await page.setViewportSize({ width: 720, height: 540 });
-  await page.goto("/?window=settings&tab=appearance");
+  // Legacy `tab=motion` deep link lands cleanly on Appearance.
+  await page.goto("/?window=settings&tab=motion");
 
   await expect(page.getByRole("heading", { name: "Appearance", level: 1 })).toBeVisible();
+  await expect(page.getByRole("tab")).toHaveText([
+    "Appearance",
+    "Menu Bar",
+    "Providers",
+    "Usage & Spend",
+    "General",
+  ]);
+  await expect(page.getByRole("tab", { name: "Motion & Shaders" })).toHaveCount(0);
+  await expect(page.getByRole("radiogroup", { name: "Surface material" })).toHaveCount(0);
+  await expect(page.getByRole("radiogroup", { name: "OS appearance theme" })).toHaveCount(0);
 
-  // Default starts on Classic; switch to Stone + Dark + Glass and verify root data attributes update live.
-  await expect
-    .poll(() => page.evaluate(() => document.documentElement.dataset.material))
-    .toBe("classic");
+  // Live scrubbable preview renders quota bullet bar + interactive BurnScrubber inside Appearance.
+  const livePreview = page.getByTestId("appearance-live-preview");
+  await expect(livePreview).toBeVisible();
+  await expect(livePreview.getByRole("meter", { name: "Claude 5h quota" })).toHaveAttribute(
+    "aria-valuenow",
+    "72",
+  );
+  const previewSlider = livePreview.getByRole("slider", { name: "Appearance preview trace" });
+  await expect(livePreview.getByText("Latest · 72% of peak")).toBeVisible();
+  await previewSlider.fill("3");
+  await expect(livePreview.getByText("Bucket 4/12 · 22% of peak")).toBeVisible();
+  const initialBarHeight = await livePreview
+    .locator(".pace-meter-track")
+    .evaluate((el) => getComputedStyle(el).height);
+  expect(initialBarHeight).toBe("6px");
+
+  // Switch to Stone + Dark + Compact and verify root data attributes and live preview styles update.
   await page
     .getByRole("radiogroup", { name: "Color scheme" })
     .getByRole("radio", { name: "Dark" })
@@ -114,8 +138,8 @@ test("dedicated native Settings window renders all 5 tabs, live previews, search
     .getByRole("radio", { name: "Stone" })
     .click();
   await page
-    .getByRole("radiogroup", { name: "Surface material" })
-    .getByRole("radio", { name: "Glass" })
+    .getByRole("radiogroup", { name: "Row density" })
+    .getByRole("radio", { name: "Compact" })
     .click();
   await expect
     .poll(() =>
@@ -123,15 +147,24 @@ test("dedicated native Settings window renders all 5 tabs, live previews, search
         window: document.documentElement.dataset.window,
         scheme: document.documentElement.dataset.scheme,
         palette: document.documentElement.dataset.palette,
-        material: document.documentElement.dataset.material,
+        density: document.documentElement.dataset.density,
+        material: document.documentElement.dataset.material ?? null,
+        vibrancy: document.documentElement.dataset.vibrancy ?? null,
       })),
     )
     .toEqual({
       window: "settings",
       scheme: "dark",
       palette: "stone",
-      material: "glass",
+      density: "compact",
+      material: null,
+      vibrancy: null,
     });
+  await expect
+    .poll(() =>
+      livePreview.locator(".pace-meter-track").evaluate((el) => getComputedStyle(el).height),
+    )
+    .toBe("5px");
 
   // Switching away from a scrolled Settings category resets scrollTop so the new heading is in view.
   await page.setViewportSize({ width: 640, height: 460 });
@@ -140,20 +173,11 @@ test("dedicated native Settings window renders all 5 tabs, live previews, search
   });
   expect(await page.locator("main.pace-s-body").evaluate((el) => el.scrollTop)).toBeGreaterThan(0);
 
-  // Motion & Shaders live preview + Wake/Ripple/Warp switcher.
-  await page.getByRole("tab", { name: "Motion & Shaders" }).click();
-  await expect(page.getByRole("heading", { name: "Motion & Shaders", level: 1 })).toBeVisible();
-  expect(await page.locator("main.pace-s-body").evaluate((el) => el.scrollTop)).toBe(0);
-  await page.setViewportSize({ width: 720, height: 540 });
-  const effectGroup = page.getByRole("radiogroup", { name: "Cursor trail effect" });
-  await effectGroup.getByRole("radio", { name: "Ripple" }).click();
-  await expect(page.getByText(/Crisp concentric sonar rings/i)).toBeVisible();
-  await effectGroup.getByRole("radio", { name: "Warp" }).click();
-  await expect(page.getByText(/Kinetic comet-arc/i)).toBeVisible();
-  await page.getByRole("button", { name: "Replay" }).click();
-
   // Menu Bar live preview + connected-only focus (no unconfigured Grok) + keyboard focus retention.
   await page.getByRole("tab", { name: "Menu Bar" }).click();
+  await expect(page.getByRole("heading", { name: "Menu Bar", level: 1 })).toBeVisible();
+  expect(await page.locator("main.pace-s-body").evaluate((el) => el.scrollTop)).toBe(0);
+  await page.setViewportSize({ width: 720, height: 540 });
   await expect(page.getByText("Live menu bar preview")).toBeVisible();
   const focusGroup = page.getByRole("radiogroup", { name: "Tray icon focus" });
   await expect(focusGroup.getByRole("radio", { name: "Claude" })).toBeVisible();
@@ -168,6 +192,10 @@ test("dedicated native Settings window renders all 5 tabs, live previews, search
     .getByRole("radio", { name: "Full" })
     .click();
   await expect(page.getByText("Claude 72% · 3h00m !")).toBeVisible();
+
+  // Returning to Appearance resets the scrubbed preview bucket back to Latest.
+  await page.getByRole("tab", { name: "Appearance" }).click();
+  await expect(livePreview.getByText("Latest · 72% of peak")).toBeVisible();
 
   // Providers shows connected status, sign-in for Grok, diagnostics, and zero Claude hook UI.
   await page.getByRole("tab", { name: "Providers" }).click();
@@ -309,19 +337,13 @@ test("long plan labels and unbreakable degraded reasons stay within 376px", asyn
                 app_version: "1.3.6",
                 host_platform: "macos",
                 effective_theme: "macos",
-                vibrancy: true,
                 tray_title_supported: true,
                 menu_bar_display: "icon_only",
-                theme_override: "auto",
                 tray_focus: "auto",
                 color_scheme: "auto",
-                surface_material: "glass",
                 palette: "slate",
                 density: "comfortable",
                 default_layout: "all",
-                motion_speed: "snappy",
-                cursor_trail: true,
-                cursor_effect: "warp",
                 app_icon: "bright",
                 revision: 0,
               };
@@ -390,19 +412,13 @@ test("shrunken loading popover grows back, expands on manual drag past 540px, an
       app_version: "1.3.6",
       host_platform: "macos",
       effective_theme: "macos",
-      vibrancy: true,
       tray_title_supported: true,
       menu_bar_display: "icon_only",
-      theme_override: "auto",
       tray_focus: "auto",
       color_scheme: "auto",
-      surface_material: "glass",
       palette: "slate",
       density: "comfortable",
       default_layout: "all",
-      motion_speed: "snappy",
-      cursor_trail: true,
-      cursor_effect: "warp",
       app_icon: "bright",
       revision: 0,
     };
@@ -783,19 +799,13 @@ test("delayed native resize (>10 frames after resolve) preserves auto-sizing unt
                 app_version: "1.3.6",
                 host_platform: "macos",
                 effective_theme: "macos",
-                vibrancy: true,
                 tray_title_supported: true,
                 menu_bar_display: "icon_only",
-                theme_override: "auto",
                 tray_focus: "auto",
                 color_scheme: "auto",
-                surface_material: "glass",
                 palette: "slate",
                 density: "comfortable",
                 default_layout: "all",
-                motion_speed: "snappy",
-                cursor_trail: true,
-                cursor_effect: "warp",
                 app_icon: "bright",
                 revision: 0,
               };
@@ -957,19 +967,13 @@ test("macOS native Settings overlay drag bar never obscures scrolled controls", 
                 app_version: "1.3.6",
                 host_platform: "macos",
                 effective_theme: "macos",
-                vibrancy: true,
                 tray_title_supported: true,
                 menu_bar_display: "icon_only",
-                theme_override: "auto",
                 tray_focus: "auto",
                 color_scheme: "auto",
-                surface_material: "glass",
                 palette: "slate",
                 density: "comfortable",
                 default_layout: "all",
-                motion_speed: "snappy",
-                cursor_trail: true,
-                cursor_effect: "warp",
                 app_icon: "bright",
                 revision: 1,
               };
@@ -1110,20 +1114,14 @@ test("5-provider filter rail avoids label truncation and pace ticks stay flush i
                 app_version: "1.4.0",
                 host_platform: "linux",
                 effective_theme: "linux",
-                vibrancy: false,
                 tray_title_supported: true,
                 tray_color_mode: "dark_bar",
                 menu_bar_display: "icon_only",
-                theme_override: "auto",
                 tray_focus: "auto",
                 color_scheme: "light",
-                surface_material: "classic",
                 palette: "slate",
                 density: "comfortable",
                 default_layout: "all",
-                motion_speed: "snappy",
-                cursor_trail: true,
-                cursor_effect: "warp",
                 app_icon: "bright",
                 revision: 1,
               };
@@ -1354,7 +1352,7 @@ const BOUNDARY_TICK_CASES = [
   },
 ] as const;
 
-test.describe("rasterized pace tick contrast, Glass contrast, and tray preview persistence", () => {
+test.describe("rasterized pace tick contrast, opaque surface contrast, and tray preview persistence", () => {
   for (const dpr of [1, 2] as const) {
     test(`dual-clipped pace tick keeps >= 3:1 rasterized contrast at fractional boundaries (${dpr}x)`, async ({
       browser,
@@ -1428,20 +1426,14 @@ test.describe("rasterized pace tick contrast, Glass contrast, and tray preview p
                       app_version: "1.4.0",
                       host_platform: "linux",
                       effective_theme: "linux",
-                      vibrancy: false,
                       tray_title_supported: true,
                       tray_color_mode: "dark_bar",
                       menu_bar_display: "icon_only",
-                      theme_override: "auto",
                       tray_focus: "auto",
                       color_scheme: "light",
-                      surface_material: "classic",
                       palette: "slate",
                       density: "comfortable",
                       default_layout: "all",
-                      motion_speed: "off",
-                      cursor_trail: false,
-                      cursor_effect: "warp",
                       app_icon: "bright",
                       revision: 1,
                     };
@@ -1516,11 +1508,9 @@ test.describe("rasterized pace tick contrast, Glass contrast, and tray preview p
           ).toBeGreaterThanOrEqual(3.0);
         }
 
-        // Verify Native Glass accent/focus tokens maintain >= 4.5:1 over worst-case backdrops.
-        // Resolve every CSS Color 4 format (dev rgba(...), minified #rrggbbaa, color(srgb ...),
-        // oklch(...)) to canonical sRGB bytes + alpha so non-rgb() serializations are never misparsed,
-        // and verify each custom property is explicitly declared before compositing alpha.
-        const glassAudit = await page.evaluate(() => {
+        // Verify reading surfaces stay strictly opaque (alpha === 1, backdrop-filter: none)
+        // with frameless rounded corners and accessible token contrast across light/dark and slate/stone.
+        const surfaceAudit = await page.evaluate(() => {
           type Rgba = [number, number, number, number];
           const rgbRe =
             /^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)$/;
@@ -1574,27 +1564,42 @@ test.describe("rasterized pace tick contrast, Glass contrast, and tray preview p
             return { declared, resolved, rgba: parseCssColorToSrgb(resolved) };
           };
 
+          const shell = document.querySelector<HTMLElement>(".pace-shell");
           const tokens: Array<{
             mode: string;
+            shellBg: Rgba | null;
+            backdropFilter: string;
+            borderRadius: string;
             bg: { declared: string; resolved: string; rgba: Rgba | null };
+            ink: { declared: string; resolved: string; rgba: Rgba | null };
+            muted: { declared: string; resolved: string; rgba: Rgba | null };
+            warn: { declared: string; resolved: string; rgba: Rgba | null };
+            crit: { declared: string; resolved: string; rgba: Rgba | null };
             accent: { declared: string; resolved: string; rgba: Rgba | null };
             focus: { declared: string; resolved: string; rgba: Rgba | null };
           }> = [];
           for (const scheme of ["light", "dark"] as const) {
             for (const palette of ["slate", "stone"] as const) {
-              document.documentElement.dataset.vibrancy = "true";
-              document.documentElement.dataset.material = "glass";
               document.documentElement.dataset.scheme = scheme;
               document.documentElement.dataset.palette = palette;
+              const shellStyle = shell ? getComputedStyle(shell) : null;
               tokens.push({
                 mode: `${scheme}-${palette}`,
-                bg: resolveCssVar("--surface-glass"),
+                shellBg: shellStyle ? parseCssColorToSrgb(shellStyle.backgroundColor) : null,
+                backdropFilter: shellStyle?.backdropFilter ?? "",
+                borderRadius: shellStyle?.borderRadius ?? "",
+                bg: resolveCssVar("--surface"),
+                ink: resolveCssVar("--ink"),
+                muted: resolveCssVar("--muted"),
+                warn: resolveCssVar("--warn"),
+                crit: resolveCssVar("--crit"),
                 accent: resolveCssVar("--accent"),
                 focus: resolveCssVar("--focus"),
               });
             }
           }
           return {
+            bodyBg: parseCssColorToSrgb(getComputedStyle(document.body).backgroundColor),
             tokens,
             colorEquivalence: {
               rgbWhite: parseCssColorToSrgb("rgb(255, 255, 255)"),
@@ -1606,45 +1611,59 @@ test.describe("rasterized pace tick contrast, Glass contrast, and tray preview p
             },
           };
         });
-        const compositeOver = (
-          fg: readonly [number, number, number, number],
-          bg: readonly [number, number, number],
-        ): [number, number, number] => [
-          fg[0] * fg[3] + bg[0] * (1 - fg[3]),
-          fg[1] * fg[3] + bg[1] * (1 - fg[3]),
-          fg[2] * fg[3] + bg[2] * (1 - fg[3]),
-        ];
         // Regression: CSS Color 4 equivalents must produce identical sRGB values and never false-pass.
-        expect(glassAudit.colorEquivalence.rgbWhite).toEqual([255, 255, 255, 1]);
-        expect(glassAudit.colorEquivalence.hexWhite).toEqual([255, 255, 255, 1]);
-        expect(glassAudit.colorEquivalence.srgbWhite).toEqual([255, 255, 255, 1]);
-        expect(glassAudit.colorEquivalence.oklchWhite).toEqual([255, 255, 255, 1]);
-        expect(glassAudit.colorEquivalence.oklchHalfBlack?.[0]).toBe(0);
-        expect(glassAudit.colorEquivalence.oklchHalfBlack?.[1]).toBe(0);
-        expect(glassAudit.colorEquivalence.oklchHalfBlack?.[2]).toBe(0);
-        expect(glassAudit.colorEquivalence.oklchHalfBlack?.[3]).toBeCloseTo(0.5, 1);
-        expect(glassAudit.colorEquivalence.invalid).toBeNull();
-        for (const row of glassAudit.tokens) {
-          expect(row.bg.declared, `Glass --surface-glass ${row.mode}`).not.toBe("");
-          expect(row.accent.declared, `Glass --accent ${row.mode}`).not.toBe("");
-          expect(row.focus.declared, `Glass --focus ${row.mode}`).not.toBe("");
-          expect(row.bg.rgba, `Glass --surface-glass parsed (${row.bg.resolved})`).not.toBeNull();
-          expect(row.accent.rgba, `Glass --accent parsed (${row.accent.resolved})`).not.toBeNull();
-          expect(row.focus.rgba, `Glass --focus parsed (${row.focus.resolved})`).not.toBeNull();
-          const worstBackdrop: [number, number, number] = row.mode.startsWith("light")
-            ? [0, 0, 0]
-            : [255, 255, 255];
-          const comp = compositeOver(row.bg.rgba!, worstBackdrop);
-          const accentComp = compositeOver(row.accent.rgba!, comp);
-          const focusComp = compositeOver(row.focus.rgba!, comp);
+        expect(surfaceAudit.colorEquivalence.rgbWhite).toEqual([255, 255, 255, 1]);
+        expect(surfaceAudit.colorEquivalence.hexWhite).toEqual([255, 255, 255, 1]);
+        expect(surfaceAudit.colorEquivalence.srgbWhite).toEqual([255, 255, 255, 1]);
+        expect(surfaceAudit.colorEquivalence.oklchWhite).toEqual([255, 255, 255, 1]);
+        expect(surfaceAudit.colorEquivalence.oklchHalfBlack?.[0]).toBe(0);
+        expect(surfaceAudit.colorEquivalence.oklchHalfBlack?.[1]).toBe(0);
+        expect(surfaceAudit.colorEquivalence.oklchHalfBlack?.[2]).toBe(0);
+        expect(surfaceAudit.colorEquivalence.oklchHalfBlack?.[3]).toBeCloseTo(0.5, 1);
+        expect(surfaceAudit.colorEquivalence.invalid).toBeNull();
+        // Frameless popover body stays transparent behind rounded opaque .pace-shell.
+        expect(surfaceAudit.bodyBg?.[3]).toBe(0);
+        for (const row of surfaceAudit.tokens) {
+          expect(row.shellBg?.[3], `Opaque .pace-shell alpha ${row.mode}`).toBe(1);
+          expect(row.backdropFilter, `No backdrop blur ${row.mode}`).toBe("none");
           expect(
-            rgbContrastRatio(accentComp, comp),
-            `Glass accent ${row.mode} at ${dpr}x`,
+            Number.parseFloat(row.borderRadius),
+            `Rounded popover ${row.mode}`,
+          ).toBeGreaterThan(0);
+          expect(row.bg.declared, `Opaque --surface ${row.mode}`).not.toBe("");
+          expect(row.bg.rgba?.[3], `Opaque --surface alpha ${row.mode}`).toBe(1);
+          const bgRgb: [number, number, number] = [
+            row.bg.rgba![0],
+            row.bg.rgba![1],
+            row.bg.rgba![2],
+          ];
+          const toRgb = (
+            rgba: readonly [number, number, number, number],
+          ): [number, number, number] => [rgba[0], rgba[1], rgba[2]];
+          expect(
+            rgbContrastRatio(toRgb(row.ink.rgba!), bgRgb),
+            `Opaque ink ${row.mode} at ${dpr}x`,
+          ).toBeGreaterThanOrEqual(7.0);
+          expect(
+            rgbContrastRatio(toRgb(row.muted.rgba!), bgRgb),
+            `Opaque muted ${row.mode} at ${dpr}x`,
           ).toBeGreaterThanOrEqual(4.5);
           expect(
-            rgbContrastRatio(focusComp, comp),
-            `Glass focus ${row.mode} at ${dpr}x`,
+            rgbContrastRatio(toRgb(row.warn.rgba!), bgRgb),
+            `Opaque warn ${row.mode} at ${dpr}x`,
           ).toBeGreaterThanOrEqual(4.5);
+          expect(
+            rgbContrastRatio(toRgb(row.crit.rgba!), bgRgb),
+            `Opaque crit ${row.mode} at ${dpr}x`,
+          ).toBeGreaterThanOrEqual(4.5);
+          expect(
+            rgbContrastRatio(toRgb(row.accent.rgba!), bgRgb),
+            `Opaque accent ${row.mode} at ${dpr}x`,
+          ).toBeGreaterThanOrEqual(3.0);
+          expect(
+            rgbContrastRatio(toRgb(row.focus.rgba!), bgRgb),
+            `Opaque focus ${row.mode} at ${dpr}x`,
+          ).toBeGreaterThanOrEqual(3.0);
         }
       } finally {
         await context.close();
@@ -1843,22 +1862,16 @@ test.describe("header warning handoff and Paper Mono column alignment", () => {
                   return {
                     host_platform: "linux",
                     effective_theme: "linux",
-                    vibrancy: false,
                     tray_title_supported: true,
                     tray_color_mode: scheme === "dark" ? "light_bar" : "dark_bar",
                     app_version: "1.5.0",
                     revision: 1,
                     menu_bar_display: "icon_only",
-                    theme_override: "auto",
                     tray_focus: "auto",
                     color_scheme: scheme,
-                    surface_material: "classic",
                     palette: "slate",
                     density: "comfortable",
                     default_layout: "all",
-                    motion_speed: "snappy",
-                    cursor_trail: true,
-                    cursor_effect: "warp",
                     app_icon: "bright",
                   };
                 }
@@ -2058,22 +2071,16 @@ test("64-character account and 32-character pool truncate without hiding observa
             return {
               host_platform: "linux",
               effective_theme: "linux",
-              vibrancy: false,
               tray_title_supported: true,
               tray_color_mode: "dark_bar",
               app_version: "1.5.0",
               revision: 1,
               menu_bar_display: "icon_only",
-              theme_override: "auto",
               tray_focus: "auto",
               color_scheme: "light",
-              surface_material: "classic",
               palette: "slate",
               density: "comfortable",
               default_layout: "all",
-              motion_speed: "snappy",
-              cursor_trail: true,
-              cursor_effect: "warp",
               app_icon: "bright",
             };
           }
@@ -2357,22 +2364,16 @@ test("popover displays active reset tokens without horizontal overflow at 376px"
             return {
               host_platform: "linux",
               effective_theme: "linux",
-              vibrancy: false,
               tray_title_supported: true,
               tray_color_mode: "dark_bar",
               app_version: "1.5.0",
               revision: 1,
               menu_bar_display: "icon_only",
-              theme_override: "auto",
               tray_focus: "auto",
               color_scheme: "light",
-              surface_material: "classic",
               palette: "slate",
               density: "comfortable",
               default_layout: "all",
-              motion_speed: "snappy",
-              cursor_trail: false,
-              cursor_effect: "none",
               app_icon: "bright",
             };
           }
@@ -2613,13 +2614,14 @@ test("multi-account fleet card fits 376px in light & dark with deduplicated rail
               };
             }
             if (cmd === "get_ui_appearance") {
+              // Legacy payload with retired keys still normalizes cleanly to opaque host theme.
               return {
                 revision: 1,
                 app_version: "1.6.0",
                 host_platform: "linux",
-                theme_override: "auto",
-                effective_theme: "linux",
-                vibrancy_supported: false,
+                theme_override: "macos",
+                effective_theme: "macos",
+                vibrancy: true,
                 tray_title_supported: false,
                 tray_color_mode: "light_bar",
                 menu_bar_display: "icon_only",
@@ -2629,13 +2631,13 @@ test("multi-account fleet card fits 376px in light & dark with deduplicated rail
                 show_popover_spend: false,
                 tray_focus: "auto",
                 color_scheme: colorScheme,
-                surface_material: "classic",
+                surface_material: "glass",
                 palette: "slate",
                 density: "comfortable",
                 default_layout: "all",
-                motion_speed: "snappy",
-                cursor_trail: false,
-                cursor_effect: "wake",
+                motion_speed: "natural",
+                cursor_trail: true,
+                cursor_effect: "warp",
                 app_icon: "bright",
               };
             }
@@ -2686,6 +2688,25 @@ test("multi-account fleet card fits 376px in light & dark with deduplicated rail
           '[data-provider-account-section="claude_pro::Personal"] [data-highlighted="true"]',
         ),
       ).toHaveCount(0);
+
+      // Legacy appearance keys ignore retired theme_override/glass and keep opaque host theme.
+      await expect
+        .poll(() =>
+          page.evaluate(() => ({
+            theme: document.documentElement.dataset.theme,
+            scheme: document.documentElement.dataset.scheme,
+            material: document.documentElement.dataset.material ?? null,
+            vibrancy: document.documentElement.dataset.vibrancy ?? null,
+            shellBackdrop: getComputedStyle(document.querySelector(".pace-shell")!).backdropFilter,
+          })),
+        )
+        .toEqual({
+          theme: "linux",
+          scheme,
+          material: null,
+          vibrancy: null,
+          shellBackdrop: "none",
+        });
 
       // Zero horizontal overflow at 376px and zero console errors.
       const overflow = await page.evaluate(() => ({

@@ -88,16 +88,6 @@ function readInitialWindowRoute(): { isSettingsWindow: boolean; initialTab: Sett
   };
 }
 
-function resolveMotionSpeedMs(
-  speed: UiAppearance["motion_speed"],
-  prefersReduced: boolean,
-): number {
-  if (prefersReduced || speed === "off") {
-    return 0;
-  }
-  return speed === "natural" ? 340 : 155;
-}
-
 function webConnectorStateChanged(
   prev: ReadonlyArray<WebConnectorStatus> | undefined,
   next: ReadonlyArray<WebConnectorStatus>,
@@ -589,7 +579,7 @@ function App() {
       const appearance = uiAppearance();
       const dark =
         appearance.color_scheme === "dark" || (appearance.color_scheme === "auto" && systemDark());
-      const speedMs = resolveMotionSpeedMs(appearance.motion_speed, reducedMotion());
+      const speedMs = reducedMotion() ? 0 : 155;
 
       if (!isDedicatedSettingsWindow) {
         void store.snapshot;
@@ -614,9 +604,7 @@ function App() {
         const root = document.documentElement;
         root.dataset.window = isDedicatedSettingsWindow ? "settings" : "popover";
         root.dataset.theme = appearance.effective_theme;
-        root.dataset.vibrancy = appearance.vibrancy ? "true" : "false";
         root.dataset.scheme = dark ? "dark" : "light";
-        root.dataset.material = appearance.surface_material;
         root.dataset.palette = appearance.palette;
         root.dataset.density = appearance.density;
         root.style.setProperty("--speed", `${speedMs}ms`);

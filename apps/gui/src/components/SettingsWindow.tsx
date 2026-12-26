@@ -18,20 +18,16 @@ import type {
 import {
   type AppIconVariant,
   type ColorScheme,
-  type CursorEffect,
   defaultMenuBarRules,
   type EffectivePlatformTheme,
   installInAppUpdate,
   isTauriRuntime,
   MAX_MENU_BAR_RULES,
   type MenuBarDisplay,
-  type MotionSpeed,
-  type PlatformTheme,
   type PopoverLayout,
   type RowDensity,
   type SettingsTab,
   type SpendWindowDays,
-  type SurfaceMaterial,
   type TrayFocus,
   type UiAppearance,
   type UiPalette,
@@ -51,6 +47,7 @@ import {
   summarizeTrayFreshness,
 } from "../lib/format";
 import { AboutDialog } from "./AboutDialog";
+import { BulletBar } from "./BulletBar";
 import { BurnScrubber, type BurnSeverity } from "./BurnScrubber";
 import { PaceMark, ProviderGlyph, SettingsCategoryIcon } from "./Icons";
 import { SpendPanel } from "./SpendPanel";
@@ -97,12 +94,7 @@ const NAV_ITEMS: ReadonlyArray<NavItem> = [
     id: "appearance",
     label: "Appearance",
     keywords:
-      "theme light dark auto glass classic vibrancy material slate stone palette density compact comfortable layout scroll single tab macos windows linux",
-  },
-  {
-    id: "motion",
-    label: "Motion & Shaders",
-    keywords: "animation speed snappy natural off cursor trail wake ripple warp scrubber reduced",
+      "theme light dark auto slate stone palette density compact comfortable layout scroll single tab preview scrubber",
   },
   {
     id: "menubar",
@@ -189,11 +181,6 @@ function swatchTokensFor(
   return { bg: "#ffffff", track: "#e9e9ee", bar: "#2e333d", accent };
 }
 
-const MATERIAL_OPTIONS: ReadonlyArray<{ value: SurfaceMaterial; label: string }> = [
-  { value: "classic", label: "Classic" },
-  { value: "glass", label: "Glass" },
-];
-
 const PALETTE_OPTIONS: ReadonlyArray<{ value: UiPalette; label: string }> = [
   { value: "slate", label: "Slate" },
   { value: "stone", label: "Stone" },
@@ -208,31 +195,6 @@ const LAYOUT_OPTIONS: ReadonlyArray<{ value: PopoverLayout; label: string }> = [
   { value: "all", label: "All (scroll)" },
   { value: "single", label: "Single tab" },
 ];
-
-const OS_THEME_OPTIONS: ReadonlyArray<{ value: PlatformTheme; label: string }> = [
-  { value: "auto", label: "Auto" },
-  { value: "macos", label: "macOS" },
-  { value: "windows", label: "Win" },
-  { value: "linux", label: "Linux" },
-];
-
-const SPEED_OPTIONS: ReadonlyArray<{ value: MotionSpeed; label: string }> = [
-  { value: "snappy", label: "Snappy" },
-  { value: "natural", label: "Natural" },
-  { value: "off", label: "Off" },
-];
-
-const EFFECT_OPTIONS: ReadonlyArray<{ value: CursorEffect; label: string }> = [
-  { value: "wake", label: "Wake" },
-  { value: "ripple", label: "Ripple" },
-  { value: "warp", label: "Warp" },
-];
-
-const EFFECT_DESCRIPTIONS: Record<CursorEffect, string> = {
-  wake: "Subtle directional fade trailing behind the vertical time hairline",
-  ripple: "Crisp concentric sonar rings radiating from the exact data point",
-  warp: "Kinetic comet-arc stretching along the burn curve itself, snapping into the dot",
-};
 
 const MENU_BAR_OPTIONS: ReadonlyArray<{ value: MenuBarDisplay; label: string }> = [
   { value: "icon_only", label: "Icon" },
@@ -292,6 +254,23 @@ const APP_ICON_OPTIONS: ReadonlyArray<{ value: AppIconVariant; label: string }> 
 const DEMO_TRACE: readonly number[] = [
   8, 10, 12, 14, 15, 19, 24, 31, 35, 42, 48, 53, 58, 63, 68, 72,
 ];
+
+const DEMO_PREVIEW_WINDOW: QuotaWindow = {
+  kind: "rolling_5h",
+  pool_label: null,
+  used: 0.72,
+  elapsed: 0.4,
+  window_secs: 18_000,
+  resets_in_secs: 10_800,
+  pace: {
+    kind: "burning_hot",
+    overrun_ratio: 1.8,
+    projected_exhaustion_secs: 2_800,
+  },
+  observed_at_unix_secs: null,
+  cost_usd: null,
+  budget_usd: null,
+};
 
 function handleRadioGroupKeyDown<T>(
   event: KeyboardEvent,
@@ -1152,7 +1131,6 @@ export function SettingsWindow(props: SettingsWindowProps) {
   const [searchQuery, setSearchQuery] = createSignal("");
   let currentSearchQuery = "";
   const [aboutOpen, setAboutOpen] = createSignal(false);
-  const [replayNonce, setReplayNonce] = createSignal(0);
   const [demoIndex, setDemoIndex] = createSignal<number | null>(null);
   const [localInstalling, setLocalInstalling] = createSignal(false);
   const [localStatus, setLocalStatus] = createSignal<string | null>(null);
@@ -1358,28 +1336,47 @@ export function SettingsWindow(props: SettingsWindowProps) {
     void props.onUpdatePreferences({ menu_bar_rules: defaultMenuBarRules() });
   };
 
-  const demoTraceSource = createMemo(() => {
-    const live = activeProviders().find((p) => p.state.sparkline.length >= 4);
+  const appearancePreviewSource = createMemo(() => {
+    const active = activeProviders();
+    const live =
+      active.find((p) => p.state.windows.length > 0 && p.state.sparkline.length >= 4) ??
+      active.find((p) => p.state.windows.length > 0);
     if (live) {
+      let bestWin = live.state.windows[0] ?? DEMO_PREVIEW_WINDOW;
+      let bestKey = bottleneckSortKey(bestWin);
+      for (const win of live.state.windows.slice(1)) {
+        const key = bottleneckSortKey(win);
+        if (compareSortKeys(key, bestKey) > 0) {
+          bestWin = win;
+          bestKey = key;
+        }
+      }
+      const hasLiveTrace = live.state.sparkline.length >= 2;
       return {
-        title: `${live.state.plan_label} · activity trend`,
-        samples: live.state.sparkline,
-        severity: live.state.windows.some((w) => w.pace.kind === "exhausted")
-          ? ("crit" as BurnSeverity)
-          : live.state.windows.some((w) => w.pace.kind === "burning_hot")
-            ? ("warn" as BurnSeverity)
-            : ("ok" as BurnSeverity),
+        providerId: live.id as ProviderId | null,
+        providerName: live.display_name,
+        planLabel: live.state.plan_label,
+        window: bestWin,
+        samples: hasLiveTrace ? live.state.sparkline : DEMO_TRACE,
+        isSampleProvider: false,
+        isSampleTrace: !hasLiveTrace,
+        severity: paceBurnSeverity(bestWin.pace),
       };
     }
     return {
-      title: "Sample activity trend",
+      providerId: null as ProviderId | null,
+      providerName: "Claude",
+      planLabel: "Sample allowance",
+      window: DEMO_PREVIEW_WINDOW,
       samples: DEMO_TRACE,
+      isSampleProvider: true,
+      isSampleTrace: true,
       severity: "warn" as BurnSeverity,
     };
   });
 
   createEffect(
-    () => demoTraceSource().samples.length,
+    () => appearancePreviewSource().samples.length,
     (len) => {
       setDemoIndex((cur) => {
         if (cur === null || len === 0) {
@@ -1394,7 +1391,7 @@ export function SettingsWindow(props: SettingsWindowProps) {
   createEffect(
     () => props.activeTab,
     (tab) => {
-      if (tab !== "motion") {
+      if (tab !== "appearance") {
         setDemoIndex(null);
       }
       if (mainRef) {
@@ -1413,7 +1410,8 @@ export function SettingsWindow(props: SettingsWindowProps) {
     },
   );
 
-  const demoReadout = () => formatDemoActivityReadout(demoTraceSource().samples, demoIndex());
+  const demoReadout = () =>
+    formatDemoActivityReadout(appearancePreviewSource().samples, demoIndex());
 
   const isInstalling = () => localInstalling() || (props.updateInstallState?.installing ?? false);
   const installStatusMessage = () => {
@@ -1472,7 +1470,6 @@ export function SettingsWindow(props: SettingsWindowProps) {
     }
   };
 
-  const triggerReplay = () => setReplayNonce((n) => n + 1);
   const cliLink = () => props.setupStatus?.cli_link;
 
   const lightSwatch = createMemo(() =>
@@ -1622,9 +1619,6 @@ export function SettingsWindow(props: SettingsWindowProps) {
                 tabindex={props.activeTab === item.id ? 0 : -1}
                 onClick={() => {
                   props.onChangeTab(item.id);
-                  if (item.id === "motion") {
-                    triggerReplay();
-                  }
                 }}
                 onKeyDown={(event) => {
                   const items = filteredNavItems();
@@ -1645,9 +1639,6 @@ export function SettingsWindow(props: SettingsWindowProps) {
                   const nextItem = items[nextIdx];
                   if (!nextItem) return;
                   props.onChangeTab(nextItem.id);
-                  if (nextItem.id === "motion") {
-                    triggerReplay();
-                  }
                   const list = event.currentTarget.closest('[role="tablist"]');
                   list?.querySelectorAll<HTMLElement>('[role="tab"]').item(nextIdx)?.focus();
                 }}
@@ -1742,7 +1733,55 @@ export function SettingsWindow(props: SettingsWindowProps) {
           >
             <h1 class="mb-3.5 text-[15px] font-semibold tracking-tight">Appearance</h1>
 
-            <div class="pace-s-group-label">Theme &amp; Material</div>
+            <div
+              class="pace-live-well pace-appearance-preview mt-0 mb-3.5"
+              data-testid="appearance-live-preview"
+            >
+              <div class="mb-1.5 flex items-center justify-between gap-2">
+                <div class="flex min-w-0 items-center gap-1.5 text-xs font-semibold">
+                  <Show when={appearancePreviewSource().providerId}>
+                    {(id) => (
+                      <span style={{ color: "var(--muted)" }}>
+                        <ProviderGlyph id={id()} class="h-3.5 w-3.5" />
+                      </span>
+                    )}
+                  </Show>
+                  <span class="truncate" style={{ color: "var(--ink)" }}>
+                    {appearancePreviewSource().planLabel}
+                  </span>
+                </div>
+                <span class="shrink-0 text-[10.5px]" style={{ color: "var(--muted)" }}>
+                  {appearancePreviewSource().isSampleProvider ? "Sample preview" : "Live preview"}
+                </span>
+              </div>
+
+              <BulletBar
+                providerName={appearancePreviewSource().providerName}
+                window={appearancePreviewSource().window}
+              />
+
+              <div class="mt-2 border-t pt-2" style={{ "border-color": "var(--rule)" }}>
+                <div class="mb-1 flex items-baseline justify-between gap-2 text-[11px]">
+                  <strong class="font-semibold" style={{ color: "var(--ink)" }}>
+                    {appearancePreviewSource().isSampleTrace
+                      ? "Sample activity trend"
+                      : "Activity trend"}
+                  </strong>
+                  <span class="tabular-nums" style={{ color: "var(--muted)" }}>
+                    {demoReadout()}
+                  </span>
+                </div>
+                <BurnScrubber
+                  samples={appearancePreviewSource().samples}
+                  severity={appearancePreviewSource().severity}
+                  label="Appearance preview trace"
+                  heightPx={46}
+                  onIndexChange={(idx) => setDemoIndex(idx)}
+                />
+              </div>
+            </div>
+
+            <div class="pace-s-group-label">Theme &amp; Palette</div>
             <div class="pace-s-group">
               <div role="radiogroup" aria-label="Color scheme" class="pace-swatch-grid">
                 <For each={SCHEME_OPTIONS}>
@@ -1833,21 +1872,6 @@ export function SettingsWindow(props: SettingsWindowProps) {
 
               <div class="pace-s-row">
                 <div>
-                  Surface material
-                  <span class="pace-s-sub">Solid Classic surface or translucent Liquid Glass</span>
-                </div>
-                <SegmentedRadioGroup
-                  ariaLabel="Surface material"
-                  options={MATERIAL_OPTIONS}
-                  value={props.uiAppearance.surface_material}
-                  onChange={(surface_material) =>
-                    void props.onUpdatePreferences({ surface_material })
-                  }
-                />
-              </div>
-
-              <div class="pace-s-row">
-                <div>
                   Palette
                   <span class="pace-s-sub">Cool Slate neutral or warm Stone tint</span>
                 </div>
@@ -1910,145 +1934,11 @@ export function SettingsWindow(props: SettingsWindowProps) {
                   <span class="pace-switch-thumb" aria-hidden="true" />
                 </button>
               </div>
-
-              <div class="pace-s-row">
-                <div>
-                  OS style
-                  <span class="pace-s-sub">Match native host chrome or preview another OS</span>
-                </div>
-                <SegmentedRadioGroup
-                  ariaLabel="OS appearance theme"
-                  options={OS_THEME_OPTIONS}
-                  value={props.uiAppearance.theme_override}
-                  onChange={(theme_override) => void props.onUpdatePreferences({ theme_override })}
-                />
-              </div>
             </div>
 
             <p class="pace-s-note">
               Healthy bars stay calm monochrome. Amber and crimson appear only when a window burns
               ahead of elapsed time or hits 100%.
-            </p>
-          </div>
-        </Show>
-
-        {/* MOTION & SHADERS */}
-        <Show when={props.activeTab === "motion"}>
-          <div id="settings-panel-motion" role="tabpanel" aria-labelledby="settings-tab-motion">
-            <h1 class="mb-3.5 text-[15px] font-semibold tracking-tight">Motion &amp; Shaders</h1>
-
-            <div class="pace-s-group-label">Animation feel</div>
-            <div class="pace-s-group">
-              <div class="pace-s-row">
-                <div>
-                  Transition style
-                  <span class="pace-s-sub">
-                    Interruptible popover &amp; tab motion; measurements stay exact
-                  </span>
-                </div>
-                <SegmentedRadioGroup
-                  ariaLabel="Transition style"
-                  options={SPEED_OPTIONS}
-                  value={props.uiAppearance.motion_speed}
-                  onChange={(motion_speed) => {
-                    void props.onUpdatePreferences({ motion_speed }).then((applied) => {
-                      if (applied && motion_speed !== "off") {
-                        triggerReplay();
-                      }
-                    });
-                  }}
-                />
-              </div>
-            </div>
-
-            <div class="pace-s-group-label">Pace scrubber effect</div>
-            <div class="pace-s-group pb-2.5">
-              <div class="pace-s-row">
-                <div>
-                  Cursor trail
-                  <span class="pace-s-sub">
-                    Renders only while scrubbing — 0% GPU/CPU when settled
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  role="switch"
-                  aria-label="Cursor trail"
-                  aria-checked={props.uiAppearance.cursor_trail ? "true" : "false"}
-                  onClick={() => {
-                    const next = !props.uiAppearance.cursor_trail;
-                    void props.onUpdatePreferences({ cursor_trail: next }).then((applied) => {
-                      if (applied && next) {
-                        triggerReplay();
-                      }
-                    });
-                  }}
-                  class="pace-switch shrink-0 cursor-pointer"
-                >
-                  <span class="pace-switch-thumb" aria-hidden="true" />
-                </button>
-              </div>
-
-              <div class="pace-s-row">
-                <div class="min-w-0">
-                  Effect
-                  <span class="pace-s-sub">
-                    {EFFECT_DESCRIPTIONS[props.uiAppearance.cursor_effect]}
-                  </span>
-                </div>
-                <SegmentedRadioGroup
-                  ariaLabel="Cursor trail effect"
-                  options={EFFECT_OPTIONS}
-                  value={props.uiAppearance.cursor_effect}
-                  onChange={(cursor_effect) => {
-                    void props.onUpdatePreferences({ cursor_effect }).then((applied) => {
-                      if (applied) {
-                        triggerReplay();
-                      }
-                    });
-                  }}
-                />
-              </div>
-
-              <div class="pace-live-well">
-                <div class="mb-1.5 flex items-baseline justify-between gap-2 text-[11px]">
-                  <strong class="font-semibold" style={{ color: "var(--ink)" }}>
-                    {demoTraceSource().title}
-                  </strong>
-                  <span class="tabular-nums" style={{ color: "var(--muted)" }}>
-                    {demoReadout()}
-                  </span>
-                </div>
-                <BurnScrubber
-                  samples={demoTraceSource().samples}
-                  severity={demoTraceSource().severity}
-                  label="Motion preview trace"
-                  motionSpeed={props.uiAppearance.motion_speed}
-                  cursorTrail={props.uiAppearance.cursor_trail}
-                  cursorEffect={props.uiAppearance.cursor_effect}
-                  heightPx={68}
-                  replayNonce={replayNonce()}
-                  onIndexChange={(idx) => setDemoIndex(idx)}
-                />
-                <div
-                  class="mt-1.5 flex items-center justify-between gap-2 text-[10.5px]"
-                  style={{ color: "var(--muted)" }}
-                >
-                  <span>Drag across the trace or switch Wake / Ripple / Warp above</span>
-                  <button
-                    type="button"
-                    onClick={triggerReplay}
-                    class="pace-foot-link shrink-0 cursor-pointer px-2 py-0.5 text-[11px]"
-                  >
-                    Replay
-                  </button>
-                </div>
-              </div>
-            </div>
-
-            <p class="pace-s-note">
-              Respects OS Reduce Motion automatically. Lightweight SVG and Web Animations stop
-              immediately once the cursor settles.
             </p>
           </div>
         </Show>
