@@ -40,8 +40,11 @@ const OBSERVATIONS_SCHEMA_VERSION: u32 = 1;
 pub enum AmbientCacheOutcome {
     /// Returned from warm cache (`<= 30s`) with zero provider probes spawned.
     WarmHit,
-    /// Returned immediately from stale-but-usable cache (`> 30s` and `<= 24h`) with live sources
-    /// demoted to `SnapshotCache` and honest stale metadata attached.
+    /// Returned immediately from a cached snapshot past the warm TTL (`> 30s` and `<= 24h`) with
+    /// clocks advanced and a deduplicated background refresh scheduled when enabled. Healthy
+    /// readings stay unflagged while observation age is under `STALE_OBSERVATION_SECS` (`600s`);
+    /// live sources are demoted to `SnapshotCache` with stale metadata once a window expires or
+    /// observation age reaches `600s`.
     StaleHit,
     /// Cache was missing, expired (`> 24h`), corrupt, or failed auth/web fingerprint validation;
     /// ran a bounded live probe and persisted the fresh snapshot.
@@ -350,11 +353,14 @@ pub fn probe_local_system() -> DashboardSnapshot {
     .0;
     let post_web_fp = crate::web_telemetry::web_telemetry_state_fingerprint(&fs);
     if let Some(ref cache_dir) = persist_cache {
-        if post_web_fp == pre_web_fp {
-            crate::history::record_and_attach_allowance_history(cache_dir, &mut snapshot);
-        } else {
-            crate::history::attach_allowance_history(cache_dir, &mut snapshot);
-        }
+        let _ = crate::history::record_and_attach_allowance_history_if_web_unchanged(
+            cache_dir,
+            &mut snapshot,
+            || {
+                post_web_fp == pre_web_fp
+                    && crate::web_telemetry::web_telemetry_state_fingerprint(&fs) == pre_web_fp
+            },
+        );
     }
     snapshot
 }
@@ -1158,16 +1164,29 @@ pub fn load_local_retained_observation(observation_id: &str) -> Option<ObservedW
     load_retained_observation(&fs, observation_id)
 }
 
+/// Resolves `<cache_root>/pace`, refusing symlinked or non-directory paths as a defense-in-depth
+/// security control against symlink-redirection writes outside the cache root.
 fn ensure_real_pace_cache_dir(cache_root: &Path) -> Option<PathBuf> {
     let dir = cache_root.join("pace");
     if let Ok(meta) = std::fs::symlink_metadata(&dir)
         && !meta.file_type().is_dir()
     {
+        tracing::warn!(
+            dir = %dir.display(),
+            "refusing to use symlinked or non-directory pace cache path; caching disabled"
+        );
         return None;
     }
     std::fs::create_dir_all(&dir).ok()?;
     let meta = std::fs::symlink_metadata(&dir).ok()?;
-    meta.file_type().is_dir().then_some(dir)
+    if !meta.file_type().is_dir() {
+        tracing::warn!(
+            dir = %dir.display(),
+            "refusing to use symlinked or non-directory pace cache path; caching disabled"
+        );
+        return None;
+    }
+    Some(dir)
 }
 
 fn read_refresh_timestamp(file: &mut std::fs::File) -> Option<u64> {
@@ -1375,9 +1394,15 @@ fn persist_cached_snapshot_file(
     let Some(parent) = target.parent() else {
         return;
     };
+    // Security control: reject symlinked or non-directory cache parents so atomic temp writes
+    // never redirect outside `<cache_root>/pace`.
     if let Ok(meta) = std::fs::symlink_metadata(parent)
         && !meta.file_type().is_dir()
     {
+        tracing::warn!(
+            dir = %parent.display(),
+            "refusing to persist snapshot under symlinked or non-directory cache path"
+        );
         return;
     }
     let envelope = CachedSnapshotFile {
@@ -1434,13 +1459,19 @@ fn probe_live_and_persist(
         clock.now_unix_secs(),
         RECENT_LIVE_GRACE_SECS,
     );
-    if let Some(root) = opts.persist_cache_root {
-        if post_web_fp == pre_web_fp {
-            crate::history::record_and_attach_allowance_history(root, &mut snapshot);
-        } else {
-            crate::history::attach_allowance_history(root, &mut snapshot);
-        }
-    }
+    let web_unchanged = opts.persist_cache_root.map_or_else(
+        || post_web_fp == pre_web_fp,
+        |root| {
+            crate::history::record_and_attach_allowance_history_if_web_unchanged(
+                root,
+                &mut snapshot,
+                || {
+                    post_web_fp == pre_web_fp
+                        && crate::web_telemetry::web_telemetry_state_fingerprint(fs) == pre_web_fp
+                },
+            )
+        },
+    );
     let final_claude_active = snapshot
         .providers
         .iter()
@@ -1451,9 +1482,12 @@ fn probe_live_and_persist(
         _ => fresh_claude_auth,
     };
     if let Some(path) = cache_path {
-        if post_web_fp == pre_web_fp {
+        if web_unchanged {
             persist_cached_snapshot_file(path, &snapshot, persisted_auth, post_web_fp);
-        } else {
+        } else if Path::new(path)
+            .parent()
+            .is_some_and(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_dir()))
+        {
             let _ = std::fs::remove_file(path);
         }
     }

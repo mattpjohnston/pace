@@ -19,6 +19,10 @@ pub const ALLOWANCE_HISTORY_RESET_JITTER_SECS: u64 = 60;
 /// Minimum single-step percentage drop for the same window cadence that indicates a reset boundary.
 pub const ALLOWANCE_HISTORY_RESET_DROP_PCT: u8 = 15;
 
+/// Maximum forward clock skew in seconds tolerated for allowance history timestamps (`5m`,
+/// matching provider telemetry skew bounds) before future points are rejected or pruned.
+pub const ALLOWANCE_HISTORY_FUTURE_SKEW_SECS: u64 = 300;
+
 /// Errors produced when constructing validated domain refinement types.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum DomainError {
@@ -739,6 +743,107 @@ impl AllowanceHistoryRing {
         }
     }
 
+    /// Constructs an [`AllowanceHistoryRing`] from deserialized parts while enforcing strict
+    /// timestamp monotonicity and the [`MAX_ALLOWANCE_HISTORY_POINTS`] cap.
+    #[must_use]
+    pub fn from_sanitized(
+        raw_points: Vec<AllowanceHistoryPoint>,
+        last_resets_at_unix_secs: Option<u64>,
+        last_pool_label: Option<String>,
+    ) -> Self {
+        let mut points: Vec<AllowanceHistoryPoint> =
+            Vec::with_capacity(raw_points.len().min(MAX_ALLOWANCE_HISTORY_POINTS));
+        for pt in raw_points {
+            if points
+                .last()
+                .is_none_or(|prev| pt.observed_at_unix_secs > prev.observed_at_unix_secs)
+            {
+                points.push(pt);
+            }
+        }
+        let mut ring = Self {
+            points,
+            last_resets_at_unix_secs,
+            last_pool_label,
+        };
+        ring.trim_oldest(MAX_ALLOWANCE_HISTORY_POINTS);
+        ring
+    }
+
+    /// Prunes any points whose timestamp lies strictly beyond
+    /// `now_unix_secs + ALLOWANCE_HISTORY_FUTURE_SKEW_SECS` (for example after a forward clock
+    /// jump was corrected by NTP), returning `true` when at least one point was removed.
+    pub fn prune_future_beyond(&mut self, now_unix_secs: u64) -> bool {
+        let max_allowed = now_unix_secs.saturating_add(ALLOWANCE_HISTORY_FUTURE_SKEW_SECS);
+        let orig_len = self.points.len();
+        self.points
+            .retain(|pt| pt.observed_at_unix_secs <= max_allowed);
+        if self.points.len() == orig_len {
+            return false;
+        }
+        // Clear reset anchor metadata that may have originated from a pruned future point so the
+        // next valid observation establishes a clean anchor without false reset markers.
+        self.last_resets_at_unix_secs = None;
+        if self.points.is_empty() {
+            self.last_pool_label = None;
+        }
+        true
+    }
+
+    fn is_reset_boundary(
+        &self,
+        prev: AllowanceHistoryPoint,
+        obs: &AllowanceObservation,
+        comparable_window: bool,
+    ) -> bool {
+        if !comparable_window {
+            return false;
+        }
+        // Idle rolling windows often report a sliding `resets_at = now + full_window` at 0%;
+        // ignore passed resets on idle 0% -> 0% ticks and sliding `resets_at` advances from 0%.
+        let idle_zero_window = prev.used_percent == 0 && obs.used_percent == 0;
+        let reset_time_passed = !idle_zero_window
+            && self.last_resets_at_unix_secs.is_some_and(|prev_reset| {
+                prev.observed_at_unix_secs < prev_reset && obs.observed_at_unix_secs >= prev_reset
+            });
+        let reset_time_advanced = prev.used_percent > 0
+            && matches!(
+                (self.last_resets_at_unix_secs, obs.resets_at_unix_secs),
+                (Some(prev_reset), Some(new_reset))
+                    if new_reset > prev_reset.saturating_add(ALLOWANCE_HISTORY_RESET_JITTER_SECS)
+            );
+        let sharp_usage_drop =
+            prev.used_percent.saturating_sub(obs.used_percent) >= ALLOWANCE_HISTORY_RESET_DROP_PCT;
+        reset_time_passed || reset_time_advanced || sharp_usage_drop
+    }
+
+    /// Records `obs` relative to `now_unix_secs` while protecting against forward clock skew.
+    ///
+    /// - Rejects observations strictly beyond `now_unix_secs + ALLOWANCE_HISTORY_FUTURE_SKEW_SECS`
+    ///   without inserting them.
+    /// - Prunes any previously persisted points beyond that future horizon so a prior forward
+    ///   clock jump (later corrected by NTP) cannot permanently freeze recording.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError::InvalidPercent`] when `obs.used_percent > 100`.
+    pub fn record_at(
+        &mut self,
+        obs: AllowanceObservation,
+        now_unix_secs: u64,
+    ) -> Result<bool, DomainError> {
+        if obs.used_percent > 100 {
+            return Err(DomainError::InvalidPercent(obs.used_percent));
+        }
+        let pruned = self.prune_future_beyond(now_unix_secs);
+        let max_allowed = now_unix_secs.saturating_add(ALLOWANCE_HISTORY_FUTURE_SKEW_SECS);
+        if obs.observed_at_unix_secs > max_allowed {
+            return Ok(pruned);
+        }
+        let recorded = self.record(obs)?;
+        Ok(pruned || recorded)
+    }
+
     /// Records a new allowance observation while enforcing bounds, strict timestamp monotonicity,
     /// reset-boundary detection, and offline-gap detection.
     ///
@@ -782,23 +887,12 @@ impl AllowanceHistoryRing {
             _ => true,
         };
         let comparable_window = same_window_kind && same_pool;
-
-        let reset_time_passed = self.last_resets_at_unix_secs.is_some_and(|prev_reset| {
-            prev.observed_at_unix_secs < prev_reset && obs.observed_at_unix_secs >= prev_reset
-        });
-        let reset_time_advanced = matches!(
-            (self.last_resets_at_unix_secs, obs.resets_at_unix_secs),
-            (Some(prev_reset), Some(new_reset))
-                if new_reset > prev_reset.saturating_add(ALLOWANCE_HISTORY_RESET_JITTER_SECS)
-        );
-        let sharp_usage_drop =
-            prev.used_percent.saturating_sub(obs.used_percent) >= ALLOWANCE_HISTORY_RESET_DROP_PCT;
-        let reset_boundary =
-            comparable_window && (reset_time_passed || reset_time_advanced || sharp_usage_drop);
+        let reset_boundary = self.is_reset_boundary(prev, &obs, comparable_window);
 
         if comparable_window {
             if let Some(new_reset) = obs.resets_at_unix_secs {
                 let keep_prev_anchor = !reset_boundary
+                    && prev.used_percent > 0
                     && self.last_resets_at_unix_secs.is_some_and(|prev_reset| {
                         new_reset.abs_diff(prev_reset) <= ALLOWANCE_HISTORY_RESET_JITTER_SECS
                     });
@@ -854,23 +948,11 @@ impl AllowanceHistoryRing {
 impl<'de> Deserialize<'de> for AllowanceHistoryRing {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let raw = RawAllowanceHistoryRing::deserialize(deserializer)?;
-        let mut points: Vec<AllowanceHistoryPoint> =
-            Vec::with_capacity(raw.points.len().min(MAX_ALLOWANCE_HISTORY_POINTS));
-        for pt in raw.points {
-            if points
-                .last()
-                .is_none_or(|prev| pt.observed_at_unix_secs > prev.observed_at_unix_secs)
-            {
-                points.push(pt);
-            }
-        }
-        let mut ring = Self {
-            points,
-            last_resets_at_unix_secs: raw.last_resets_at_unix_secs,
-            last_pool_label: raw.last_pool_label,
-        };
-        ring.trim_oldest(MAX_ALLOWANCE_HISTORY_POINTS);
-        Ok(ring)
+        Ok(Self::from_sanitized(
+            raw.points,
+            raw.last_resets_at_unix_secs,
+            raw.last_pool_label,
+        ))
     }
 }
 

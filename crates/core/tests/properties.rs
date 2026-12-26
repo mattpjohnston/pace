@@ -1,12 +1,12 @@
 use pace_core::{
-    ALLOWANCE_HISTORY_OFFLINE_GAP_SECS, ALLOWANCE_HISTORY_RESET_DROP_PCT,
-    ALLOWANCE_HISTORY_RESET_JITTER_SECS, AllowanceHistoryPoint, AllowanceHistoryRing,
-    AllowanceObservation, Clock, DashboardSnapshot, DomainError, MAX_ALLOWANCE_HISTORY_POINTS,
-    NonEmptyLabel, PaceStatus, ProviderId, ProviderSnapshot, ProviderState, QuotaWindow, Ratio,
-    SimConfig, SourceHealth, SpendRollupEntry, SpendSnapshot, TokenCounts, UsdAmount, VirtualClock,
-    WindowDuration, WindowKind, build_dashboard, build_spend_snapshot, days_since_epoch_to_ymd,
-    evaluate_pace, remaining_secs, run_simulation, select_bottleneck, unix_secs_to_ymd,
-    ymd_to_days_since_epoch,
+    ALLOWANCE_HISTORY_FUTURE_SKEW_SECS, ALLOWANCE_HISTORY_OFFLINE_GAP_SECS,
+    ALLOWANCE_HISTORY_RESET_DROP_PCT, ALLOWANCE_HISTORY_RESET_JITTER_SECS, AllowanceHistoryPoint,
+    AllowanceHistoryRing, AllowanceObservation, Clock, DashboardSnapshot, DomainError,
+    MAX_ALLOWANCE_HISTORY_POINTS, NonEmptyLabel, PaceStatus, ProviderId, ProviderSnapshot,
+    ProviderState, QuotaWindow, Ratio, SimConfig, SourceHealth, SpendRollupEntry, SpendSnapshot,
+    TokenCounts, UsdAmount, VirtualClock, WindowDuration, WindowKind, build_dashboard,
+    build_spend_snapshot, days_since_epoch_to_ymd, evaluate_pace, remaining_secs, run_simulation,
+    select_bottleneck, unix_secs_to_ymd, ymd_to_days_since_epoch,
 };
 use proptest::prelude::*;
 
@@ -1132,6 +1132,85 @@ fn allowance_history_ring_enforces_bounds_sanitization_and_wire_compat()
     Ok(())
 }
 
+#[test]
+fn allowance_history_ring_ignores_idle_sliding_reset_advance()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut ring = AllowanceHistoryRing::new();
+    let t0 = 1_765_000_000_u64;
+    let w5 = Some(WindowKind::Rolling5h);
+    let dur = WindowDuration::ROLLING_5H.as_secs();
+
+    // Idle 0% window reporting a sliding `resets_at = now + 5h` on every poll must never
+    // emit false reset boundaries and must coalesce steady 0% plateaus.
+    assert!(ring.record(obs(t0, 0, w5, Some(t0 + dur)))?);
+    assert!(ring.record(obs(t0 + 300, 0, w5, Some(t0 + 300 + dur)))?);
+    assert!(ring.record(obs(t0 + 600, 0, w5, Some(t0 + 600 + dur)))?);
+    assert!(ring.record(obs(t0 + 900, 0, w5, Some(t0 + 900 + dur)))?);
+    assert_eq!(ring.len(), 2);
+    assert!(ring.points().iter().all(|pt| !pt.reset_boundary));
+    assert_eq!(ring.points()[1].observed_at_unix_secs, t0 + 900);
+
+    // Even after sleeping past the previous idle `resets_at` while still at 0%, mark offline_gap
+    // without a bogus reset_boundary.
+    let after_sleep = t0 + dur + 3_600;
+    assert!(ring.record(obs(after_sleep, 0, w5, Some(after_sleep + dur)))?);
+    assert_eq!(ring.len(), 3);
+    assert!(!ring.points()[2].reset_boundary);
+    assert!(ring.points()[2].offline_gap);
+
+    // First real usage starting from 0% with a fresh rolling anchor also must not mark a reset.
+    let first_use = after_sleep + 300;
+    assert!(ring.record(obs(first_use, 12, w5, Some(first_use + dur)))?);
+    assert_eq!(ring.len(), 4);
+    assert!(!ring.points()[3].reset_boundary);
+
+    // Real reset from active usage (12% -> 0% with advanced resets_at) DOES mark reset_boundary.
+    let after_reset = first_use + 600;
+    assert!(ring.record(obs(after_reset, 0, w5, Some(after_reset + dur)))?);
+    assert_eq!(ring.len(), 5);
+    assert!(ring.points()[4].reset_boundary);
+    Ok(())
+}
+
+#[test]
+fn allowance_history_ring_recovers_from_forward_clock_skew()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut ring = AllowanceHistoryRing::new();
+    let t0 = 1_765_000_000_u64;
+    let w5 = Some(WindowKind::Rolling5h);
+
+    assert!(ring.record_at(obs(t0, 20, w5, Some(t0 + 18_000)), t0)?);
+
+    // Bogus future observation beyond skew tolerance is rejected without freezing the ring.
+    let bogus_future = t0 + ALLOWANCE_HISTORY_FUTURE_SKEW_SECS + 1_000;
+    assert!(!ring.record_at(obs(bogus_future, 90, w5, Some(bogus_future + 18_000)), t0)?);
+    assert_eq!(ring.len(), 1);
+    assert_eq!(
+        ring.record_at(obs(t0 + 60, 101, w5, None), t0 + 60),
+        Err(DomainError::InvalidPercent(101))
+    );
+
+    // Simulate a forward system clock jump recording a future point, then NTP moving clock back.
+    let jumped_now = t0 + 7_200;
+    assert!(ring.record_at(
+        obs(jumped_now, 65, w5, Some(jumped_now + 18_000)),
+        jumped_now
+    )?);
+    assert_eq!(ring.len(), 2);
+
+    // Once the clock steps back to `t0 + 120`, the stale future point is pruned cleanly and new
+    // observations resume recording without freezing or emitting a bogus reset boundary.
+    let corrected_now = t0 + 120;
+    assert!(ring.record_at(obs(corrected_now, 28, w5, Some(t0 + 18_000)), corrected_now)?);
+    assert_eq!(ring.len(), 2);
+    assert_eq!(ring.points()[0].observed_at_unix_secs, t0);
+    assert_eq!(ring.points()[0].used_percent, 20);
+    assert_eq!(ring.points()[1].observed_at_unix_secs, corrected_now);
+    assert_eq!(ring.points()[1].used_percent, 28);
+    assert!(!ring.points()[1].reset_boundary);
+    Ok(())
+}
+
 proptest! {
     #[test]
     fn allowance_history_ring_always_bounded_monotonic_and_valid_percent(
@@ -1154,6 +1233,38 @@ proptest! {
             prop_assert!(ring.len() <= MAX_ALLOWANCE_HISTORY_POINTS);
             for pt in ring.points() {
                 prop_assert!(pt.used_percent <= 100);
+            }
+            for pair in ring.points().windows(2) {
+                prop_assert!(pair[1].observed_at_unix_secs > pair[0].observed_at_unix_secs);
+            }
+        }
+    }
+
+    #[test]
+    fn allowance_history_ring_record_at_preserves_invariants_under_clock_skew(
+        steps in prop::collection::vec((-10_000_i64..10_000_i64, -5_000_i64..5_000_i64, 0_u8..=100_u8), 1..160),
+    ) {
+        let mut ring = AllowanceHistoryRing::new();
+        let mut now = 1_765_000_000_u64;
+        for (now_delta, obs_offset, pct) in steps {
+            now = now.saturating_add_signed(now_delta).max(1_000_000);
+            let obs_ts = now.saturating_add_signed(obs_offset);
+            let res = ring.record_at(
+                AllowanceObservation {
+                    observed_at_unix_secs: obs_ts,
+                    used_percent: pct,
+                    window_kind: Some(WindowKind::Rolling5h),
+                    pool_label: None,
+                    resets_at_unix_secs: None,
+                },
+                now,
+            );
+            prop_assert!(res.is_ok());
+            prop_assert!(ring.len() <= MAX_ALLOWANCE_HISTORY_POINTS);
+            let max_allowed = now.saturating_add(ALLOWANCE_HISTORY_FUTURE_SKEW_SECS);
+            for pt in ring.points() {
+                prop_assert!(pt.used_percent <= 100);
+                prop_assert!(pt.observed_at_unix_secs <= max_allowed);
             }
             for pair in ring.points().windows(2) {
                 prop_assert!(pair[1].observed_at_unix_secs > pair[0].observed_at_unix_secs);

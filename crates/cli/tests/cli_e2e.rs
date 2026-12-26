@@ -206,7 +206,11 @@ fn layer0_surfaces_include_degraded_count_alongside_bottleneck() -> Result<(), B
 
     let waybar = pace_cli::render_status(&snapshot, pace_cli::OutputFormat::Waybar)?;
     assert!(waybar.contains("+1!"));
-    let tmux = pace_cli::render_status(&snapshot, pace_cli::OutputFormat::Tmux)?;
+    let tmux = pace_cli::render_status_with_color(
+        &snapshot,
+        pace_cli::OutputFormat::Tmux,
+        pace_cli::ColorMode::Color,
+    )?;
     assert!(tmux.contains("+1!") && tmux.contains("colour214"));
     let starship = pace_cli::render_status(&snapshot, pace_cli::OutputFormat::Starship)?;
     assert!(starship.contains("+1!"));
@@ -1541,6 +1545,251 @@ fn cli_honors_no_color_spec_for_clap_help_and_verbose_logs() -> Result<(), Box<d
         verbose_empty_stderr.contains('\u{1b}'),
         "expected NO_COLOR=\"\" to preserve default tracing ANSI escapes: {verbose_empty_stderr:?}"
     );
+
+    Ok(())
+}
+
+#[cfg(unix)]
+fn sgr_params_contain_color(params: &str) -> bool {
+    for part in params.split(';') {
+        let primary = part.split(':').next().unwrap_or("");
+        let code = if primary.is_empty() {
+            0_u16
+        } else {
+            primary.parse::<u16>().unwrap_or(0)
+        };
+        if matches!(
+            code,
+            30..=38 | 40..=48 | 58 | 90..=97 | 100..=107
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(unix)]
+fn collect_ansi_color_escapes(raw: &[u8]) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut i = 0_usize;
+    while i < raw.len() {
+        if raw[i] != 0x1b {
+            i += 1;
+            continue;
+        }
+        match raw.get(i + 1) {
+            Some(b'[') => {
+                let start = i;
+                let mut j = i + 2;
+                while j < raw.len() && !(0x40..=0x7e).contains(&raw[j]) {
+                    j += 1;
+                }
+                if j < raw.len() {
+                    if raw[j] == b'm' {
+                        let params = String::from_utf8_lossy(&raw[i + 2..j]);
+                        if sgr_params_contain_color(&params) {
+                            found.push(String::from_utf8_lossy(&raw[start..=j]).into_owned());
+                        }
+                    }
+                    i = j + 1;
+                } else {
+                    break;
+                }
+            }
+            Some(b']') => {
+                let start = i;
+                let mut j = i + 2;
+                while j < raw.len()
+                    && raw[j] != 0x07
+                    && !(raw[j] == 0x1b && raw.get(j + 1) == Some(&b'\\'))
+                {
+                    j += 1;
+                }
+                let body = String::from_utf8_lossy(&raw[i + 2..j]);
+                if body.starts_with("4;")
+                    || body.starts_with("10;")
+                    || body.starts_with("11;")
+                    || body.starts_with("12;")
+                {
+                    found.push(String::from_utf8_lossy(&raw[start..j]).into_owned());
+                }
+                i = if raw.get(j) == Some(&0x1b) {
+                    j + 2
+                } else {
+                    j + 1
+                };
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    found
+}
+
+#[cfg(unix)]
+fn strip_ansi_csi(raw: &[u8]) -> String {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0_usize;
+    while i < raw.len() {
+        if raw[i] == 0x1b && raw.get(i + 1) == Some(&b'[') {
+            i += 2;
+            while i < raw.len() && !(0x40..=0x7e).contains(&raw[i]) {
+                i += 1;
+            }
+            if i < raw.len() {
+                i += 1;
+            }
+        } else {
+            out.push(raw[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(unix)]
+fn run_pace_tui_in_pty(fixture: &str, no_color: Option<&str>) -> Result<Vec<u8>, Box<dyn Error>> {
+    let bin = env!("CARGO_BIN_EXE_pace");
+    let script = r#"
+import fcntl, os, pty, re, select, struct, subprocess, sys, termios, time
+
+bin_path, fixture_dir, now_str = sys.argv[1], sys.argv[2], sys.argv[3]
+master_fd, slave_fd = pty.openpty()
+fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
+os.set_blocking(master_fd, False)
+
+proc = subprocess.Popen(
+    [bin_path, "tui", "--fixture-dir", fixture_dir, "--now", now_str],
+    stdin=slave_fd,
+    stdout=slave_fd,
+    stderr=slave_fd,
+    close_fds=True,
+)
+os.close(slave_fd)
+
+csi_re = re.compile(rb"\x1b\[[0-9;?]*[ -/]*[@-~]")
+captured = bytearray()
+
+def read_until(marker: bytes, timeout: float = 5.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        r, _, _ = select.select([master_fd], [], [], 0.05)
+        if r:
+            try:
+                chunk = os.read(master_fd, 65536)
+                if not chunk:
+                    break
+                captured.extend(chunk)
+            except BlockingIOError:
+                pass
+            except OSError:
+                break
+        if marker in csi_re.sub(b"", bytes(captured)):
+            return True
+        if proc.poll() is not None:
+            break
+    return marker in csi_re.sub(b"", bytes(captured))
+
+try:
+    if not read_until(b"HUD"):
+        sys.stderr.write("timed out waiting for HUD frame\n")
+        sys.exit(2)
+    os.write(master_fd, b"\t")
+    if not read_until(b"INSPECTOR"):
+        sys.stderr.write("timed out waiting for INSPECTOR frame\n")
+        sys.exit(3)
+    os.write(master_fd, b"s")
+    if not read_until(b"SPEND"):
+        sys.stderr.write("timed out waiting for SPEND frame\n")
+        sys.exit(4)
+    os.write(master_fd, b"q")
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        r, _, _ = select.select([master_fd], [], [], 0.05)
+        if r:
+            try:
+                chunk = os.read(master_fd, 65536)
+                if not chunk:
+                    break
+                captured.extend(chunk)
+            except BlockingIOError:
+                pass
+            except OSError:
+                break
+        if proc.poll() is not None:
+            break
+    rc = proc.wait(timeout=2.0)
+    if rc != 0:
+        sys.stderr.write(f"pace tui exited with {rc}\n")
+        sys.exit(rc)
+finally:
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait()
+    os.close(master_fd)
+
+sys.stdout.buffer.write(captured)
+"#;
+
+    let mut cmd = Command::new("python3");
+    cmd.arg("-c")
+        .arg(script)
+        .arg(bin)
+        .arg(fixture)
+        .arg("1765000000")
+        .env("TERM", "xterm-256color");
+    match no_color {
+        Some(val) => {
+            cmd.env("NO_COLOR", val);
+        }
+        None => {
+            cmd.env_remove("NO_COLOR");
+        }
+    }
+    let out = cmd.output()?;
+    assert!(
+        out.status.success(),
+        "PTY smoke run (NO_COLOR={no_color:?}) failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(out.stdout)
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_tui_pty_smoke_test_honors_no_color_and_emits_color_by_default() -> Result<(), Box<dyn Error>>
+{
+    let fixture = full_active_fixture_dir();
+
+    // Under NO_COLOR=1, real `pace tui` across HUD, Inspector, and Spend views emits zero ANSI
+    // color escapes while rendering all quota content cleanly.
+    let no_color_raw = run_pace_tui_in_pty(&fixture, Some("1"))?;
+    let no_color_text = strip_ansi_csi(&no_color_raw);
+    assert!(
+        no_color_text.contains("Claude") && no_color_text.contains("72%"),
+        "expected rendered Claude 72% quota in PTY output, got: {no_color_text:?}"
+    );
+    assert!(no_color_text.contains("INSPECTOR"));
+    assert!(no_color_text.contains("SPEND"));
+    let leaked_colors = collect_ansi_color_escapes(&no_color_raw);
+    assert!(
+        leaked_colors.is_empty(),
+        "NO_COLOR=1 leaked ANSI color escapes in real PTY TUI output: {leaked_colors:?}"
+    );
+
+    // Negative control: with NO_COLOR unset (and empty NO_COLOR=""), real PTY TUI output DOES emit
+    // ANSI color SGR sequences for the burning-hot/active quota state.
+    for color_env in [None, Some("")] {
+        let colored_raw = run_pace_tui_in_pty(&fixture, color_env)?;
+        let colored_text = strip_ansi_csi(&colored_raw);
+        assert!(colored_text.contains("Claude") && colored_text.contains("72%"));
+        let color_escapes = collect_ansi_color_escapes(&colored_raw);
+        assert!(
+            !color_escapes.is_empty(),
+            "expected real PTY TUI output with NO_COLOR={color_env:?} to emit ANSI color escapes"
+        );
+    }
 
     Ok(())
 }

@@ -3699,6 +3699,103 @@ mod tests {
     }
 
     #[test]
+    fn clear_provider_files_propagates_history_cleanup_failure_to_disconnect_incomplete()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use pace_providers::web_telemetry::{
+            WEB_TELEMETRY_SCHEMA_VERSION, WebTelemetryFile, WebTelemetrySource, WebTelemetryWindow,
+            web_connector_attention_path, web_telemetry_path,
+        };
+
+        let tmp = TempDir::new()?;
+        let state_path = tmp.path().join("web-connectors.json");
+        let session_root = tmp.path().join("web-sessions");
+        let cache_root = tmp.path().join("cache");
+        let telemetry_path = web_telemetry_path(&cache_root, ProviderId::ClaudePro);
+        super::write_web_telemetry_atomic(
+            &cache_root,
+            &WebTelemetryFile {
+                schema_version: WEB_TELEMETRY_SCHEMA_VERSION,
+                provider: ProviderId::ClaudePro,
+                source: WebTelemetrySource::Webview,
+                plan_label: "Claude Pro".to_owned(),
+                account_label: None,
+                captured_at_unix_secs: 1_765_000_000,
+                windows: vec![WebTelemetryWindow {
+                    kind: pace_core::WindowKind::Rolling5h,
+                    pool_label: None,
+                    used_ratio: 0.40,
+                    elapsed_ratio: None,
+                    window_secs: Some(pace_core::WindowDuration::ROLLING_5H.as_secs()),
+                    resets_at_unix: Some(1_765_010_000),
+                    resets_at_iso: None,
+                    cost_usd: None,
+                    budget_usd: None,
+                }],
+                error_note: None,
+                unsupported_note: None,
+                reset_tokens: None,
+            },
+        )?;
+
+        // Placing a directory at `allowance-history.json` makes history cleanup fail across all
+        // platforms even though `web-telemetry/claude-pro.json` deletes cleanly.
+        let history_path = cache_root.join("pace").join("allowance-history.json");
+        fs::create_dir_all(&history_path)?;
+
+        let mgr = WebConnectorManager::for_paths(
+            state_path,
+            session_root.clone(),
+            Some(cache_root.clone()),
+        );
+        let plan = mgr.begin_disconnect(ProviderId::ClaudePro)?;
+        let report = mgr.clear_provider_files(ProviderId::ClaudePro, &plan.old_session_dir, false);
+        assert!(!telemetry_path.exists());
+        let err = report
+            .telemetry_error
+            .clone()
+            .ok_or("history cleanup failure must propagate into report.telemetry_error")?;
+        assert!(
+            err.contains("allowance-history.json") || err.contains("non-regular history"),
+            "unexpected telemetry_error: {err}"
+        );
+        assert!(
+            super::format_disconnect_cleanup_result(report.telemetry_error, &report.storage_errors)
+                .is_err()
+        );
+
+        let reason = "Session cleanup incomplete — click Disconnect to retry".to_owned();
+        mgr.mark_disconnect_incomplete(ProviderId::ClaudePro, reason.clone());
+        drop(plan);
+
+        let status = mgr
+            .status_list()
+            .into_iter()
+            .find(|s| s.provider == ProviderId::ClaudePro)
+            .ok_or("missing claude connector status")?;
+        assert_eq!(
+            status.state,
+            WebConnectorState::NeedsAttention {
+                reason,
+                attention_kind: Some(super::WebAttentionKind::DisconnectIncomplete),
+            }
+        );
+        let attn_path = web_connector_attention_path(&cache_root, ProviderId::ClaudePro);
+        let mirrored: serde_json::Value = serde_json::from_str(&fs::read_to_string(&attn_path)?)?;
+        assert_eq!(
+            mirrored.get("kind").and_then(serde_json::Value::as_str),
+            Some("disconnect_incomplete")
+        );
+
+        // Removing the obstructing directory lets a retry succeed and clear the attention mirror.
+        fs::remove_dir(&history_path)?;
+        let retry_report =
+            mgr.clear_provider_files(ProviderId::ClaudePro, &session_root.join("claude"), false);
+        assert_eq!(retry_report.telemetry_error, None);
+        assert!(!attn_path.exists());
+        Ok(())
+    }
+
+    #[test]
     fn clear_provider_files_keeps_attention_mirror_when_prior_cleanup_failed()
     -> Result<(), Box<dyn std::error::Error>> {
         let tmp = TempDir::new()?;
