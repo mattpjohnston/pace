@@ -7,7 +7,12 @@ import { computeTrayPreview } from "./components/SettingsWindow";
 import { SpendPanel } from "./components/SpendPanel";
 import type { DashboardSnapshot, ProviderSnapshot } from "./generated";
 import * as bridge from "./lib/bridge";
-import { formatHistoryTimestamp, formatUsdCompact, summarizeSnapshotHealth } from "./lib/format";
+import {
+  formatDurationCompact,
+  formatHistoryTimestamp,
+  formatUsdCompact,
+  summarizeSnapshotHealth,
+} from "./lib/format";
 
 function makeAppearance(overrides: Partial<bridge.UiAppearance> = {}): bridge.UiAppearance {
   const host = overrides.host_platform ?? "macos";
@@ -46,6 +51,39 @@ afterEach(() => {
 });
 
 describe("App progressive disclosure & native settings", () => {
+  test("compact resets drop hours at 100 days to keep the reading column fixed", () => {
+    expect(formatDurationCompact(99 * 86_400 + 23 * 3_600)).toBe("99d 23h");
+    expect(formatDurationCompact(100 * 86_400 + 23 * 3_600)).toBe("100d");
+    expect(formatDurationCompact(365 * 86_400)).toBe("365d");
+  });
+
+  test.each([
+    ["warn", "warning", "▲", "polygon"],
+    ["crit", "exhausted", "×", "path"],
+  ])(
+    "identifies %s in the header and filter rail without color",
+    async (severity, label, symbol, shape) => {
+      const snapshot = structuredClone(bridge.PREVIEW_SNAPSHOT);
+      const claude = snapshot.providers.find((p) => p.id === "claude_pro")!;
+      if (severity === "crit" && claude.state.status === "active") {
+        const win = claude.state.windows[0]!;
+        win.used = 1;
+        win.pace = { kind: "exhausted" };
+        snapshot.bottleneck = { ...snapshot.bottleneck!, used_percent: 100, pace: win.pace };
+      }
+      vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(snapshot);
+      render(() => <App />);
+      const follow = await screen.findByRole("button", { name: /^Follow Claude .* warning$/ });
+      expect(follow.textContent?.trim().startsWith(`${symbol} Claude`)).toBe(true);
+      expect(within(follow).getByText(symbol).getAttribute("aria-hidden")).toBe("true");
+      const rail = screen.getByRole("navigation", { name: "Filter providers" });
+      const pill = within(rail).getByRole("button", { name: `Claude, ${label}` });
+      const marker = pill.querySelector(`svg.pace-f-dot[data-severity="${severity}"]`);
+      expect(marker?.getAttribute("aria-hidden")).toBe("true");
+      expect(marker?.querySelector(shape)).toBeTruthy();
+    },
+  );
+
   test("passes force flag cleanly between focus refresh and explicit refresh triggers", async () => {
     const fetchSpy = vi
       .spyOn(bridge, "fetchDashboardSnapshot")
@@ -521,6 +559,7 @@ describe("App progressive disclosure & native settings", () => {
       expect(screen.getByText("Get started")).toBeTruthy();
       expect(screen.getByRole("button", { name: "Install pace CLI" })).toBeTruthy();
     });
+    expect(screen.getByText(/Or use .*GitHub Copilot/)).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Connect Claude Code" })).toBeNull();
 
     fireEvent.click(screen.getByRole("button", { name: "Install pace CLI" }));
@@ -2264,6 +2303,8 @@ describe("App progressive disclosure & native settings", () => {
         p.id === "claude_pro" ? { ...p, account_label: "Work" } : p,
       ),
     });
+    const workTrace = await screen.findByRole("button", { name: "Show Claude trace" });
+    fireEvent.click(workTrace);
     await waitFor(() => {
       const claudeSection = document.querySelector<HTMLElement>(
         '[data-provider-section="claude_pro"]',
@@ -2271,7 +2312,7 @@ describe("App progressive disclosure & native settings", () => {
       expect(claudeSection?.textContent).toContain("Work");
       expect(claudeSection?.querySelector('[data-highlighted="true"]')).toBeNull();
       expect(
-        screen.queryByRole("button", { name: "Copy Claude Pro observation reference" }),
+        screen.queryByRole("button", { name: "Copy Claude observation reference" }),
       ).toBeNull();
     });
 
@@ -6178,6 +6219,8 @@ describe("App progressive disclosure & native settings", () => {
     ) as HTMLButtonElement;
     expect(personalBtn).not.toBeNull();
     expect(workBtn).not.toBeNull();
+    expect(personalBtn.textContent).not.toContain("· Claude Pro");
+    expect(workBtn.textContent).toContain("· Claude Max");
     fireEvent.click(personalBtn);
     await waitFor(() => {
       expect(personalBtn.getAttribute("aria-expanded")).toBe("true");
@@ -6232,6 +6275,218 @@ describe("App progressive disclosure & native settings", () => {
       expect(claudeRows).toHaveLength(1);
       expect(claudeRows[0]?.textContent).toContain("2 accounts");
     });
+  });
+
+  async function openScrubbedClaudeTrace(initial: DashboardSnapshot) {
+    let pushSnapshot!: (next: DashboardSnapshot) => void;
+    vi.spyOn(bridge, "subscribeSnapshotUpdates").mockImplementation(async (handler) => {
+      pushSnapshot = handler;
+      return () => {};
+    });
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(initial);
+    render(() => <App />);
+    fireEvent.click(await screen.findByRole("button", { name: /^Follow Claude/ }));
+    await waitFor(() =>
+      expect(document.activeElement).toBe(screen.getByRole("button", { name: "Claude Pro" })),
+    );
+    const slider = screen.getByRole("slider", { name: "Scrub Claude allowance history" });
+    slider.focus();
+    fireEvent.input(slider, { target: { value: "7" } });
+    flush();
+    const reading = screen.getByText(/41% · Offline gap/).textContent!;
+    const timestamp = slider.getAttribute("aria-valuetext");
+    expect(timestamp).toBeTruthy();
+    return { pushSnapshot, slider, timestamp, reading };
+  }
+
+  test.each([
+    [null, "Personal"],
+    ["Personal", null],
+  ])(
+    "keeps the focused trace and scrubbed timestamp when a lone label changes from %s to %s",
+    async (before, after) => {
+      const initial = structuredClone(bridge.PREVIEW_SNAPSHOT);
+      const account = initial.providers.find((p) => p.id === "claude_pro")!;
+      account.account_label = before;
+      initial.bottleneck!.account_label = before;
+      const { pushSnapshot, slider, timestamp, reading } = await openScrubbedClaudeTrace(initial);
+
+      const next = structuredClone(initial);
+      const refreshed = next.providers.find((p) => p.id === "claude_pro")!;
+      if (refreshed.state.status !== "active") throw new Error("Expected active Claude fixture");
+      next.bottleneck = null;
+      refreshed.account_label = after;
+      refreshed.state.allowance_history!.shift();
+      pushSnapshot(next);
+      flush();
+
+      expect(screen.queryByRole("button", { name: "Hide Claude trace" })).toBeTruthy();
+      expect(screen.getByText(after ?? "Account unknown")).toBeTruthy();
+      expect(document.querySelector('[data-highlighted="true"]')?.textContent).toContain("5h");
+      expect(
+        screen.queryByRole("button", { name: "Copy Claude observation reference" }),
+      ).toBeNull();
+      expect(screen.getByRole("slider", { name: "Scrub Claude allowance history" })).toBe(slider);
+      expect(document.activeElement).toBe(slider);
+      expect((slider as HTMLInputElement).value).toBe("6");
+      expect(slider.getAttribute("aria-valuetext")).toBe(timestamp);
+      expect(screen.getByText(reading)).toBeTruthy();
+    },
+  );
+
+  test("keeps the focused trace and scrubbed timestamp when a sibling account appears and disappears", async () => {
+    const initial = bridge.PREVIEW_SNAPSHOT;
+    const personal = initial.providers.find((p) => p.id === "claude_pro")!;
+    const work = { ...personal, account_label: "Work", account_active: false };
+    const { pushSnapshot, slider, timestamp, reading } = await openScrubbedClaudeTrace(initial);
+    for (const fleet of [true, false]) {
+      const next = structuredClone(initial);
+      const account = next.providers.find((p) => p.id === "claude_pro")!;
+      if (account.state.status !== "active") throw new Error("Expected active Claude fixture");
+      account.state.allowance_history!.splice(0, fleet ? 1 : 2);
+      if (fleet) {
+        next.providers.unshift(work);
+        next.active_count++;
+        next.total_providers++;
+      }
+      pushSnapshot(next);
+      flush();
+      const scope = fleet ? "Claude Personal" : "Claude";
+      expect(screen.getByRole("button", { name: `Hide ${scope} trace` })).toBeTruthy();
+      expect(screen.getByRole("slider", { name: `Scrub ${scope} allowance history` })).toBe(slider);
+      expect(document.activeElement).toBe(slider);
+      expect((slider as HTMLInputElement).value).toBe(fleet ? "6" : "5");
+      expect(
+        document
+          .querySelector('[data-highlighted="true"] [role="meter"]')
+          ?.getAttribute("aria-label"),
+      ).toBe(`${scope} 5h quota`);
+      expect(slider.getAttribute("aria-valuetext")).toBe(timestamp);
+      expect(screen.getByText(reading)).toBeTruthy();
+    }
+  });
+
+  test("keeps a sibling drawer open when that account drops out for one refresh and returns", async () => {
+    const initial = structuredClone(bridge.PREVIEW_SNAPSHOT);
+    const personal = initial.providers.find((p) => p.id === "claude_pro")!;
+    const work = structuredClone(personal);
+    work.account_label = "Work";
+    work.account_active = false;
+    initial.providers.unshift(work);
+    initial.active_count++;
+    initial.total_providers++;
+
+    let pushSnapshot: ((next: DashboardSnapshot) => void) | undefined;
+    vi.spyOn(bridge, "subscribeSnapshotUpdates").mockImplementation(async (handler) => {
+      pushSnapshot = handler;
+      return () => {};
+    });
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(initial);
+    vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue(bridge.PREVIEW_SETUP_STATUS);
+
+    render(() => <App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Show Claude Work trace" }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Hide Claude Work trace" })).toBeTruthy();
+      expect(pushSnapshot).toBeDefined();
+    });
+
+    // Drop Work for one poll (2 -> 1), then restore it (1 -> 2).
+    const onlyPersonal = structuredClone(initial);
+    onlyPersonal.providers = onlyPersonal.providers.filter(
+      (p) => !(p.id === "claude_pro" && p.account_label === "Work"),
+    );
+    onlyPersonal.active_count--;
+    onlyPersonal.total_providers--;
+    pushSnapshot?.(onlyPersonal);
+    flush();
+    expect(screen.queryByRole("button", { name: "Hide Claude Work trace" })).toBeNull();
+
+    pushSnapshot?.(structuredClone(initial));
+    flush();
+    expect(screen.getByRole("button", { name: "Hide Claude Work trace" })).toBeTruthy();
+  });
+
+  test("keeps an unlabelled sibling drawer open across [null, Work] -> [Work] -> [null, Work]", async () => {
+    const initial = structuredClone(bridge.PREVIEW_SNAPSHOT);
+    const unlabelled = initial.providers.find((p) => p.id === "claude_pro")!;
+    unlabelled.account_label = null;
+    initial.bottleneck!.account_label = null;
+    const work = structuredClone(unlabelled);
+    work.account_label = "Work";
+    work.account_active = false;
+    initial.providers.push(work);
+    initial.active_count++;
+    initial.total_providers++;
+
+    let pushSnapshot: ((next: DashboardSnapshot) => void) | undefined;
+    vi.spyOn(bridge, "subscribeSnapshotUpdates").mockImplementation(async (handler) => {
+      pushSnapshot = handler;
+      return () => {};
+    });
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(initial);
+    vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue(bridge.PREVIEW_SETUP_STATUS);
+
+    render(() => <App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Show Claude Account trace" }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Hide Claude Account trace" })).toBeTruthy();
+      expect(pushSnapshot).toBeDefined();
+    });
+
+    const onlyWork = structuredClone(initial);
+    onlyWork.providers = onlyWork.providers.filter(
+      (p) => !(p.id === "claude_pro" && p.account_label == null),
+    );
+    onlyWork.active_count--;
+    onlyWork.total_providers--;
+    pushSnapshot?.(onlyWork);
+    flush();
+    expect(screen.queryByRole("button", { name: "Hide Claude Account trace" })).toBeNull();
+
+    pushSnapshot?.(structuredClone(initial));
+    flush();
+    expect(screen.getByRole("button", { name: "Hide Claude Account trace" })).toBeTruthy();
+  });
+
+  test("keeps distinct rows when [null] aliases to [Personal] and later coexists with [null, Personal]", async () => {
+    const initial = structuredClone(bridge.PREVIEW_SNAPSHOT);
+    const lone = initial.providers.find((p) => p.id === "claude_pro")!;
+    lone.account_label = null;
+    initial.bottleneck!.account_label = null;
+    const { pushSnapshot, slider, timestamp, reading } = await openScrubbedClaudeTrace(initial);
+
+    const labelled = structuredClone(initial);
+    const labelledClaude = labelled.providers.find((p) => p.id === "claude_pro")!;
+    if (labelledClaude.state.status !== "active") throw new Error("Expected active Claude");
+    labelledClaude.account_label = "Personal";
+    labelled.bottleneck!.account_label = "Personal";
+    labelledClaude.state.allowance_history!.shift();
+    pushSnapshot(labelled);
+    flush();
+
+    expect(screen.getByRole("slider", { name: "Scrub Claude allowance history" })).toBe(slider);
+    expect(document.activeElement).toBe(slider);
+
+    // Coexistence: both null and Personal appear together with distinct row keys; Personal keeps focus.
+    const both = structuredClone(labelled);
+    const unlabelledSibling = structuredClone(labelledClaude);
+    unlabelledSibling.account_label = null;
+    unlabelledSibling.account_active = false;
+    both.providers.push(unlabelledSibling);
+    both.active_count++;
+    both.total_providers++;
+    pushSnapshot(both);
+    flush();
+
+    expect(screen.getByRole("button", { name: "Hide Claude Personal trace" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Show Claude Account trace" })).toBeTruthy();
+    expect(screen.getByRole("slider", { name: "Scrub Claude Personal allowance history" })).toBe(
+      slider,
+    );
+    expect(document.activeElement).toBe(slider);
+    expect(slider.getAttribute("aria-valuetext")).toBe(timestamp);
+    expect(screen.getByText(reading)).toBeTruthy();
   });
 
   test("open fleet trace drawer scrubIndex and focus survive background refresh when an unrelated provider connects, and Settings Providers row preserves focus", async () => {
@@ -7001,6 +7256,31 @@ describe("App progressive disclosure & native settings", () => {
     expect(within(livePreview).getByText("Activity trend")).toBeTruthy();
     expect(within(livePreview).getByRole("meter", { name: "ChatGPT 5h quota" })).toBeTruthy();
     expect(within(livePreview).getByText("Latest · 86% of peak")).toBeTruthy();
+  });
+
+  test("reserves a single row under Allowance history for the full offline gap readout", () => {
+    const snapshot = structuredClone(bridge.PREVIEW_SNAPSHOT);
+    const claude = snapshot.providers.find((p) => p.id === "claude_pro")!;
+    if (claude.state.status !== "active") throw new Error("Expected active Claude fixture");
+    const history = claude.state.allowance_history!;
+    for (const sample of history) sample.observed_at_unix_secs -= 86_400;
+    const latest = history.at(-1)!;
+    latest.used_percent = 100;
+    latest.offline_gap = true;
+    render(() => (
+      <PopoverView snapshot={snapshot} uiAppearance={makeAppearance()} onOpenSettings={() => {}} />
+    ));
+    fireEvent.click(screen.getByRole("button", { name: "Show Claude trace" }));
+    flush();
+    const title = screen.getByText("Allowance history");
+    const time = formatHistoryTimestamp(
+      latest.observed_at_unix_secs,
+      snapshot.captured_at_unix_secs,
+    );
+    const reading = screen.getByText(`Latest · ${time} · 100% · Offline gap`);
+    expect(title.nextElementSibling).toBe(reading);
+    expect(title.parentElement?.classList.contains("flex-col")).toBe(true);
+    expect(reading.classList.contains("whitespace-nowrap")).toBe(true);
   });
 
   test("prefers allowance_history over relative sparklines, renders isolated single-point segments, and falls back cleanly", async () => {

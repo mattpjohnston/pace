@@ -90,7 +90,7 @@ html[data-scheme="dark"] {
   --active-pill: #353539;
   --ink: #f5f5f7;
   --muted: #a1a1a6;
-  --muted-soft: #8e8e93;
+  --muted-soft: #98989e;
   --rule: #38383c;
   --shell-highlight:
     inset 0 0 0 0.5px rgba(255, 255, 255, 0.14), inset 0 0.5px 0 rgba(255, 255, 255, 0.16);
@@ -350,7 +350,7 @@ html[data-scheme="dark"] .pace-f-pill[aria-pressed="true"] {
     0 0 0 0.5px rgba(255, 255, 255, 0.08);
 }
 
-.pace-f-pill[aria-pressed="true"] svg {
+.pace-f-pill[aria-pressed="true"] svg:where(:not(.pace-f-dot)) {
   color: var(--accent);
 }
 
@@ -358,17 +358,16 @@ html[data-scheme="dark"] .pace-f-pill[aria-pressed="true"] {
   position: absolute;
   top: 4px;
   right: 5px;
-  width: 4.5px;
-  height: 4.5px;
-  border-radius: 9999px;
+  width: 10px;
+  height: 10px;
 }
 
 .pace-f-dot[data-severity="warn"] {
-  background-color: var(--warn-fill);
+  color: var(--warn-fill);
 }
 
 .pace-f-dot[data-severity="crit"] {
-  background-color: var(--crit-fill);
+  color: var(--crit-fill);
 }
 
 /* Continuous scrollable provider rows with inset hairline dividers */
@@ -388,15 +387,11 @@ html[data-scheme="dark"] .pace-f-pill[aria-pressed="true"] {
 }
 
 /* Multi-account fleet card group */
-.pace-fleet-accounts {
-  display: flex;
-  flex-direction: column;
-  gap: 0;
-}
-
 .pace-fleet-account {
   position: relative;
-  padding: 6px 0 2px;
+  padding: 6px 8px 2px;
+  margin: 0 -8px;
+  transition-property: none;
 }
 
 .pace-fleet-account + .pace-fleet-account {
@@ -472,6 +467,11 @@ html[data-scheme="dark"] .pace-f-pill[aria-pressed="true"] {
   box-shadow: inset 2px 0 0 var(--accent);
   margin: 0 -8px;
   padding: 3px 8px;
+}
+
+html[data-scheme="dark"] .pace-window-row[data-highlighted="true"] {
+  background-color: color-mix(in srgb, var(--accent) 10%, var(--surface));
+  --muted-soft: var(--muted);
 }
 
 .pace-reading-cols {
@@ -779,6 +779,10 @@ html[data-scheme="dark"] .pace-f-pill[aria-pressed="true"] {
   padding: 2px;
   border-radius: var(--radius-control);
   background-color: color-mix(in srgb, var(--ink) 8%, transparent);
+}
+
+html[data-scheme="dark"] .pace-segmented {
+  background-color: var(--seg-track);
 }
 
 .pace-seg-btn {
@@ -1166,6 +1170,10 @@ html[data-theme="windows"] .pace-seg-btn[aria-pressed="true"] {
   background-color: var(--hover);
 }
 
+.pace-popover-spend:focus-visible {
+  outline-offset: -2px;
+}
+
 /* Settings Usage & Spend panel (rectilinear instrument styling) */
 .pace-spend-kpi-grid {
   display: grid;
@@ -1368,7 +1376,8 @@ summary:focus-visible,
     border: 1px solid CanvasText;
   }
 
-  .pace-window-row[data-highlighted="true"] {
+  .pace-window-row[data-highlighted="true"],
+  html[data-scheme="dark"] .pace-window-row[data-highlighted="true"] {
     background-color: Canvas;
     box-shadow: none;
     border-left: 2px solid Highlight;
@@ -1445,6 +1454,11 @@ summary:focus-visible,
     border: 1px solid CanvasText;
   }
 
+  .pace-f-pill,
+  .pace-f-pill * {
+    transition: none;
+  }
+
   .pace-f-pill[aria-pressed="true"] {
     forced-color-adjust: none;
     background-color: Highlight;
@@ -1457,14 +1471,19 @@ summary:focus-visible,
     color: HighlightText;
   }
 
-  .pace-f-dot {
+  .pace-f-dot[data-severity] {
     forced-color-adjust: none;
-    background-color: Highlight;
+    right: 2px;
+    width: 12px;
+    height: 12px;
+    padding: 1px;
+    background-color: CanvasText;
+    color: Canvas;
   }
 
   .pace-f-pill[aria-pressed="true"] .pace-f-dot {
     background-color: HighlightText;
-    box-shadow: none;
+    color: Highlight;
   }
 
   .pace-tray-track {

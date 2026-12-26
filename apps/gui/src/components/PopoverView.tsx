@@ -401,12 +401,14 @@ function ProviderTraceDrawer(props: {
   return (
     <div class="pace-scrub-drawer" data-has-trace={showTrace() ? "true" : "false"}>
       <Show when={showTrace()}>
-        <div class="mb-1.5 flex items-baseline justify-between gap-2 text-[11px]">
+        <div
+          class={`mb-1.5 flex text-[11px] ${useHistory() ? "flex-col" : "items-baseline justify-between gap-2"}`}
+        >
           <strong class="shrink-0 font-semibold" style={{ color: "var(--ink)" }}>
             {useHistory() ? "Allowance history" : "Activity trend"}
           </strong>
           <span
-            class={`tabular-nums truncate ${useHistory() ? "pace-history-readout" : ""}`}
+            class={`tabular-nums ${useHistory() ? "pace-history-readout whitespace-nowrap" : "truncate"}`}
             style={{ color: "var(--muted)" }}
           >
             {readout()}
@@ -662,19 +664,13 @@ function groupWorstSeverity(
   return worst;
 }
 
-function defaultAccountKeyForGroup(group: ConnectedProviderGroup): string | null {
-  if (group.accounts.length <= 1) {
-    return group.id;
-  }
-  const preferred = group.accounts.find((p) => p.account_active === true) ?? group.accounts[0];
-  return preferred ? providerInstanceKey(preferred) : null;
+function accountRowKey(provider: ProviderSnapshot & { rowKey?: string }): string {
+  return provider.rowKey ?? providerInstanceKey(provider);
 }
 
-function expansionKeyForAccount(
-  provider: Pick<ProviderSnapshot, "id" | "account_label">,
-  accountCountForProvider: number,
-): string {
-  return accountCountForProvider >= 2 ? providerInstanceKey(provider) : provider.id;
+function defaultAccountKeyForGroup(group: ConnectedProviderGroup): string | null {
+  const preferred = group.accounts.find((p) => p.account_active === true) ?? group.accounts[0];
+  return preferred ? accountRowKey(preferred) : null;
 }
 
 function resolveFocusAccount(
@@ -708,7 +704,7 @@ export function PopoverView(props: PopoverViewProps) {
   const [selectedFilter, setSelectedFilter] = createSignal<"all" | ProviderId>("all");
   const [expandedIds, setExpandedIds] = createSignal<ReadonlySet<string>>(new Set());
   const [highlightedWindow, setHighlightedWindow] = createSignal<{
-    provider_id: ProviderId;
+    rowKey: string;
     account_label: string | null;
     window_kind: QuotaWindow["kind"];
     pool_label: string | null;
@@ -792,17 +788,9 @@ export function PopoverView(props: PopoverViewProps) {
           : null;
       const hi = highlightedWindow();
       const activeHighlightedAccount =
-        hi !== null
-          ? (connected.find(
-              (p) =>
-                p.id === hi.provider_id && (p.account_label ?? null) === (hi.account_label ?? null),
-            ) ?? null)
-          : null;
+        hi !== null ? (connected.find((p) => accountRowKey(p) === hi.rowKey) ?? null) : null;
       const preferredAccount = pendingFocusAccount ?? activeHighlightedAccount;
       const fallbackGroup = groups[0];
-      const preferredAccountGroupCount = preferredAccount
-        ? (groups.find((g) => g.id === preferredAccount.id)?.accounts.length ?? 1)
-        : 1;
       return {
         connectedIds,
         layoutPref: props.uiAppearance.default_layout,
@@ -810,7 +798,7 @@ export function PopoverView(props: PopoverViewProps) {
         preferredFocusId: preferredAccount?.id ?? null,
         preferredExpandKey:
           preferredAccount !== null
-            ? expansionKeyForAccount(preferredAccount, preferredAccountGroupCount)
+            ? accountRowKey(preferredAccount)
             : fallbackGroup
               ? defaultAccountKeyForGroup(fallbackGroup)
               : null,
@@ -869,8 +857,7 @@ export function PopoverView(props: PopoverViewProps) {
         hi !== null &&
         connected.some(
           (p) =>
-            p.id === hi.provider_id &&
-            (p.account_label ?? null) === hi.account_label &&
+            accountRowKey(p) === hi.rowKey &&
             p.state.status === "active" &&
             p.state.windows.some((w) =>
               windowMatches(w, hi.window_kind, hi.pool_label, hi.anchored_window_secs),
@@ -879,24 +866,13 @@ export function PopoverView(props: PopoverViewProps) {
       const nonce = props.focusNonce ?? 0;
       const target = props.focusTarget ?? null;
       const resolvedTargetAccount = target !== null ? resolveFocusAccount(connected, target) : null;
-      const targetGroupCount = resolvedTargetAccount
-        ? (connectedGroups().find((g) => g.id === resolvedTargetAccount.id)?.accounts.length ?? 1)
-        : 1;
       return {
         groupCount,
         hasHi: hi !== null,
         hiStillPresent,
         nonce,
         target: target ? { ...target } : null,
-        resolvedAccountLabel: resolvedTargetAccount
-          ? (resolvedTargetAccount.account_label ?? null)
-          : null,
-        resolvedInstanceKey: resolvedTargetAccount
-          ? providerInstanceKey(resolvedTargetAccount)
-          : null,
-        resolvedExpandKey: resolvedTargetAccount
-          ? expansionKeyForAccount(resolvedTargetAccount, targetGroupCount)
-          : null,
+        resolvedTargetAccount,
         currentFilter: selectedFilter(),
         defaultLayout: props.uiAppearance.default_layout,
       };
@@ -907,9 +883,7 @@ export function PopoverView(props: PopoverViewProps) {
       hiStillPresent,
       nonce,
       target,
-      resolvedAccountLabel,
-      resolvedInstanceKey,
-      resolvedExpandKey,
+      resolvedTargetAccount,
       currentFilter,
       defaultLayout,
     }) => {
@@ -917,27 +891,23 @@ export function PopoverView(props: PopoverViewProps) {
         setHighlightedWindow(null);
       }
 
-      if (
-        !target ||
-        nonce === 0 ||
-        nonce === lastHandledFocusNonce ||
-        !resolvedInstanceKey ||
-        !resolvedExpandKey
-      ) {
+      if (!target || nonce === 0 || nonce === lastHandledFocusNonce || !resolvedTargetAccount) {
         return;
       }
+      const rowKey = accountRowKey(resolvedTargetAccount);
+      const resolvedInstanceKey = providerInstanceKey(resolvedTargetAccount);
       lastHandledFocusNonce = nonce;
       if (groupCount > 1 && currentFilter !== "all" && currentFilter !== target.provider_id) {
         setSelectedFilter(defaultLayout === "single" ? target.provider_id : "all");
       }
       setExpandedIds((prev) => {
         const next = new Set(prev);
-        next.add(resolvedExpandKey);
+        next.add(rowKey);
         return next;
       });
       setHighlightedWindow({
-        provider_id: target.provider_id,
-        account_label: resolvedAccountLabel,
+        rowKey,
+        account_label: resolvedTargetAccount.account_label ?? null,
         window_kind: target.window_kind,
         pool_label: target.pool_label,
         observation_id: target.observation_id,
@@ -990,13 +960,13 @@ export function PopoverView(props: PopoverViewProps) {
     return ids.filter((id) => id === filter);
   });
 
-  const toggleExpanded = (instanceKey: string) => {
+  const toggleExpanded = (rowKey: string) => {
     setExpandedIds((prev) => {
       const next = new Set(prev);
-      if (next.has(instanceKey)) {
-        next.delete(instanceKey);
+      if (next.has(rowKey)) {
+        next.delete(rowKey);
       } else {
-        next.add(instanceKey);
+        next.add(rowKey);
       }
       return next;
     });
@@ -1007,19 +977,21 @@ export function PopoverView(props: PopoverViewProps) {
 
   const renderAccountSection = (
     getProvider: () => ProviderSnapshot,
-    inFleetGroup: boolean,
+    inFleetGroup: () => boolean,
     accountIndex: () => number,
   ) => {
     const instanceKey = () => providerInstanceKey(getProvider());
-    const expansionKey = () => (inFleetGroup ? instanceKey() : getProvider().id);
-    const isExpanded = () => expandedIds().has(expansionKey());
+    const rowKey = accountRowKey(getProvider());
+    const isExpanded = () => expandedIds().has(rowKey);
     const connector = () => connectorForProvider(getProvider().id);
     const sev = () =>
       providerSeverity(getProvider(), props.snapshot.captured_at_unix_secs, effectiveNow());
     const accountTitle = () => getProvider().account_label ?? "Account";
     const accessibleScope = () =>
-      inFleetGroup ? `${getProvider().display_name} ${accountTitle()}` : getProvider().display_name;
-    const isReadOnlyFleetSibling = () => inFleetGroup && getProvider().account_active === false;
+      inFleetGroup()
+        ? `${getProvider().display_name} ${accountTitle()}`
+        : getProvider().display_name;
+    const isReadOnlyFleetSibling = () => inFleetGroup() && getProvider().account_active === false;
     const isDisconnectIncomplete = () => {
       if (getProvider().last_attempt?.kind === "disconnect_incomplete") {
         return true;
@@ -1075,7 +1047,7 @@ export function PopoverView(props: PopoverViewProps) {
     const renderAccountBadge = () => (
       <Show
         when={
-          inFleetGroup &&
+          inFleetGroup() &&
           getProvider().account_active !== null &&
           getProvider().account_active !== undefined
         }
@@ -1118,9 +1090,9 @@ export function PopoverView(props: PopoverViewProps) {
             }
             data-provider-account-section={instanceKey()}
             class={
-              inFleetGroup
+              inFleetGroup()
                 ? "pace-fleet-account flex min-w-0 flex-col gap-1 text-xs"
-                : "pace-prov-section flex min-w-0 flex-col gap-1 text-xs"
+                : "flex min-w-0 flex-col gap-1 text-xs"
             }
           >
             <div class="flex min-w-0 items-center justify-between gap-2">
@@ -1128,11 +1100,11 @@ export function PopoverView(props: PopoverViewProps) {
                 class="inline-flex min-w-0 items-center gap-1.5 font-semibold"
                 style={{ color: "var(--warn)" }}
               >
-                <Show when={!inFleetGroup}>
+                <Show when={!inFleetGroup()}>
                   <ProviderGlyph id={getProvider().id} class="h-3.5 w-3.5 shrink-0" />
                 </Show>
                 <span class="truncate">
-                  ▲ {inFleetGroup ? accountTitle() : getProvider().display_name}
+                  ▲ {inFleetGroup() ? accountTitle() : getProvider().display_name}
                 </span>
                 {renderAccountBadge()}
               </span>
@@ -1201,7 +1173,7 @@ export function PopoverView(props: PopoverViewProps) {
           });
 
           const drawerId = () =>
-            inFleetGroup
+            inFleetGroup()
               ? `provider-drawer-${getProvider().id}-${accountIndex()}`
               : `provider-drawer-${getProvider().id}`;
           const bottleneckMatchesProvider = () => {
@@ -1214,10 +1186,9 @@ export function PopoverView(props: PopoverViewProps) {
               : null;
           };
           const focusedWinForProvider = () => {
-            const p = getProvider();
             const capturedAt = props.snapshot.captured_at_unix_secs;
             const hi = highlightedWindow();
-            if (hi && hi.provider_id === p.id && (p.account_label ?? null) === hi.account_label) {
+            if (hi && hi.rowKey === rowKey) {
               const hit = pickAnchoredOrUrgentWindow(
                 active().windows,
                 hi.window_kind,
@@ -1283,7 +1254,7 @@ export function PopoverView(props: PopoverViewProps) {
             if (
               hi &&
               win &&
-              hi.provider_id === p.id &&
+              hi.rowKey === rowKey &&
               (p.account_label ?? null) === hi.account_label &&
               hi.observation_id &&
               windowMatches(win, hi.window_kind, hi.pool_label, hi.anchored_window_secs) &&
@@ -1303,26 +1274,26 @@ export function PopoverView(props: PopoverViewProps) {
           return (
             <section
               aria-label={accessibleScope()}
-              data-provider-section={inFleetGroup ? undefined : getProvider().id}
+              data-provider-section={inFleetGroup() ? undefined : getProvider().id}
               data-provider-account-section={instanceKey()}
               class={
-                inFleetGroup
+                inFleetGroup()
                   ? "pace-fleet-account flex min-w-0 flex-col"
-                  : "pace-prov-section flex min-w-0 flex-col"
+                  : "flex min-w-0 flex-col"
               }
             >
               <div class="mb-1 flex min-w-0 items-center justify-between gap-2">
                 <button
                   type="button"
-                  data-provider-disclosure={inFleetGroup ? undefined : getProvider().id}
+                  data-provider-disclosure={inFleetGroup() ? undefined : getProvider().id}
                   data-provider-account-disclosure={instanceKey()}
                   aria-expanded={isExpanded() ? "true" : "false"}
                   aria-controls={drawerId()}
-                  onClick={() => toggleExpanded(expansionKey())}
+                  onClick={() => toggleExpanded(rowKey)}
                   class="pace-prov-btn cursor-pointer"
                 >
                   <Show
-                    when={!inFleetGroup}
+                    when={!inFleetGroup()}
                     fallback={
                       <>
                         <span
@@ -1331,6 +1302,15 @@ export function PopoverView(props: PopoverViewProps) {
                         >
                           {accountTitle()}
                         </span>
+                        <Show when={active().plan_label !== getProvider().display_name}>
+                          <span
+                            class="max-w-[110px] shrink-0 truncate text-[11px]"
+                            style={{ color: "var(--muted)" }}
+                            title={active().plan_label}
+                          >
+                            · {active().plan_label}
+                          </span>
+                        </Show>
                         {renderAccountBadge()}
                       </>
                     }
@@ -1350,7 +1330,7 @@ export function PopoverView(props: PopoverViewProps) {
                   type="button"
                   aria-expanded={isExpanded() ? "true" : "false"}
                   aria-controls={drawerId()}
-                  onClick={() => toggleExpanded(expansionKey())}
+                  onClick={() => toggleExpanded(rowKey)}
                   aria-label={
                     hasTrace()
                       ? isExpanded()
@@ -1376,14 +1356,8 @@ export function PopoverView(props: PopoverViewProps) {
                 <For each={active().windows}>
                   {(win) => {
                     const isHighlighted = () => {
-                      const p = getProvider();
                       const hi = highlightedWindow();
-                      return (
-                        hi !== null &&
-                        hi.provider_id === p.id &&
-                        (p.account_label ?? null) === hi.account_label &&
-                        focusedWinForProvider() === win
-                      );
+                      return hi !== null && hi.rowKey === rowKey && focusedWinForProvider() === win;
                     };
                     return (
                       <BulletBar
@@ -1399,7 +1373,7 @@ export function PopoverView(props: PopoverViewProps) {
               <Show when={activeResetTokens(getProvider().reset_tokens, effectiveNow())}>
                 {(rt) => (
                   <div
-                    data-provider-reset-tokens={inFleetGroup ? instanceKey() : getProvider().id}
+                    data-provider-reset-tokens={inFleetGroup() ? instanceKey() : getProvider().id}
                     class="tabular-nums mt-0.5 flex min-w-0 items-baseline justify-between gap-2 text-[10.5px]"
                     style={{ color: "var(--muted)" }}
                   >
@@ -1450,7 +1424,9 @@ export function PopoverView(props: PopoverViewProps) {
                     reasonShort();
                   return (
                     <div
-                      data-provider-freshness-warn={inFleetGroup ? instanceKey() : getProvider().id}
+                      data-provider-freshness-warn={
+                        inFleetGroup() ? instanceKey() : getProvider().id
+                      }
                       class="tabular-nums mt-0.5 flex min-w-0 items-center justify-between gap-2 text-[10.5px]"
                       style={{ color: "var(--warn)" }}
                     >
@@ -1569,7 +1545,7 @@ export function PopoverView(props: PopoverViewProps) {
             <For each={connectedGroupIds()}>
               {(groupId) => {
                 const group = createMemo(() => connectedGroupById().get(groupId));
-                const sev = () => {
+                const sev = createMemo(() => {
                   const g = group();
                   return g
                     ? groupWorstSeverity(
@@ -1578,13 +1554,18 @@ export function PopoverView(props: PopoverViewProps) {
                         effectiveNow(),
                       )
                     : "ok";
-                };
+                });
                 return (
                   <Show when={group()}>
                     {(g) => (
                       <button
                         type="button"
                         class="pace-f-pill cursor-pointer"
+                        aria-label={
+                          sev() === "ok"
+                            ? undefined
+                            : `${g().shortCode}, ${sev() === "crit" ? "exhausted" : "warning"}`
+                        }
                         aria-pressed={selectedFilter() === groupId ? "true" : "false"}
                         onClick={() => {
                           setSelectedFilter(groupId);
@@ -1601,7 +1582,21 @@ export function PopoverView(props: PopoverViewProps) {
                         <ProviderGlyph id={groupId} class="h-3.5 w-3.5 shrink-0" />
                         <span class="max-w-full truncate">{g().shortCode}</span>
                         <Show when={sev() !== "ok"}>
-                          <i aria-hidden="true" class="pace-f-dot" data-severity={sev()} />
+                          <svg
+                            aria-hidden="true"
+                            class="pace-f-dot"
+                            data-severity={sev()}
+                            viewBox="0 0 10 10"
+                          >
+                            <Show
+                              when={sev() === "warn"}
+                              fallback={
+                                <path d="M2 2l6 6M8 2L2 8" stroke="currentColor" stroke-width="2" />
+                              }
+                            >
+                              <polygon points="5,0 10,9 0,9" fill="currentColor" />
+                            </Show>
+                          </svg>
                         </Show>
                       </button>
                     )}
@@ -1833,8 +1828,8 @@ export function PopoverView(props: PopoverViewProps) {
               </Show>
 
               <p class="text-[11px]">
-                Or use Claude Code, Codex, Gemini, OpenCode, or Grok CLI locally for automatic
-                detection.
+                Or use Claude Code, Codex, Gemini, GitHub Copilot, OpenCode, or Grok CLI locally for
+                automatic detection.
               </p>
             </div>
           }
@@ -1843,24 +1838,17 @@ export function PopoverView(props: PopoverViewProps) {
             {(groupId) => {
               const group = createMemo(() => connectedGroupById().get(groupId));
               const accounts = createMemo(() => group()?.accounts ?? []);
-              const singleAccount = createMemo(() => accounts()[0]);
+              const inFleetGroup = () => accounts().length >= 2;
               return (
                 <Show when={group()}>
                   {(g) => (
-                    <Show
-                      when={accounts().length >= 2}
-                      fallback={
-                        <Show when={singleAccount()}>
-                          {(single) => renderAccountSection(single, false, () => 0)}
-                        </Show>
-                      }
+                    <section
+                      aria-label={inFleetGroup() ? `${g().displayName} accounts` : undefined}
+                      data-provider-fleet={inFleetGroup() ? groupId : undefined}
+                      data-provider-section={inFleetGroup() ? groupId : undefined}
+                      class="pace-prov-section flex min-w-0 flex-col"
                     >
-                      <section
-                        aria-label={`${g().displayName} accounts`}
-                        data-provider-fleet={groupId}
-                        data-provider-section={groupId}
-                        class="pace-prov-section pace-fleet-group flex min-w-0 flex-col"
-                      >
+                      <Show when={inFleetGroup()}>
                         <div class="mb-1 flex min-w-0 items-center justify-between gap-2">
                           <div class="inline-flex min-w-0 items-center gap-1.5">
                             <span style={{ color: "var(--muted)" }}>
@@ -1880,13 +1868,11 @@ export function PopoverView(props: PopoverViewProps) {
                             {accounts().length} accounts
                           </span>
                         </div>
-                        <div class="pace-fleet-accounts">
-                          <For each={accounts()} keyed={providerInstanceKey}>
-                            {(account, idx) => renderAccountSection(account, true, idx)}
-                          </For>
-                        </div>
-                      </section>
-                    </Show>
+                      </Show>
+                      <For each={accounts()} keyed={accountRowKey}>
+                        {(account, idx) => renderAccountSection(account, inFleetGroup, idx)}
+                      </For>
+                    </section>
                   )}
                 </Show>
               );
