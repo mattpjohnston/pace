@@ -4923,9 +4923,12 @@ describe("App progressive disclosure & native settings", () => {
     fireEvent.click(screen.getByTestId("popover-spend-strip"));
     flush();
     await waitFor(() => {
-      expect(screen.getByTestId("spend-partial-notice").textContent).toContain(
-        "Incomplete spend coverage",
-      );
+      const partialNotice = screen.getByTestId("spend-partial-notice").textContent ?? "";
+      expect(partialNotice).toContain("Incomplete spend coverage");
+      expect(partialNotice).toContain("OpenCode");
+      const coverage = screen.getByTestId("spend-coverage-summary").textContent ?? "";
+      expect(coverage).toContain("Local CLI logs only");
+      expect(coverage).toContain("OpenCode");
       expect(screen.getByTestId("spend-estimated-note")).toBeTruthy();
       expect(screen.getByTestId("spend-kpi-grid").textContent).toContain("Unpriced");
     });
