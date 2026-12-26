@@ -61,7 +61,7 @@ From a terminal, use these commands to inspect allowances, follow a warning refe
 # Launch the interactive TUI (prints a single-line summary when not in a TTY)
 pace
 
-# Bypass the 30-second cache for a live probe
+# Force a blocking live probe instead of serving cached status
 pace status --fresh
 
 # Emit structured health diagnostics
