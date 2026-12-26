@@ -489,6 +489,7 @@ fn build_copilot_snapshot(
             plan_label,
             windows,
             sparkline: Vec::new(),
+            allowance_history: Vec::new(),
             top_attribution: None,
         },
         last_attempt,

@@ -5,6 +5,7 @@ pub mod fs_adapter;
 pub mod github_copilot;
 pub mod google_ultra;
 pub mod grok_ultra;
+pub mod history;
 pub mod opencode_go;
 pub mod registry;
 pub mod setup;

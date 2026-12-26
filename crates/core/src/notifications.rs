@@ -419,6 +419,7 @@ mod tests {
                 plan_label: label(id.display_name()),
                 windows,
                 sparkline: vec![],
+                allowance_history: Vec::new(),
                 top_attribution: None,
             },
             last_attempt: None,

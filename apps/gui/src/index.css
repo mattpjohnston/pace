@@ -652,6 +652,15 @@ html[data-scheme="dark"] .pace-f-pill[aria-pressed="true"] {
   cursor: col-resize;
 }
 
+.pace-history-readout {
+  font-family: var(--font-reading);
+  font-variant-ligatures: none;
+  font-feature-settings:
+    "zero" 0,
+    "calt" 0,
+    "liga" 0;
+}
+
 /* Popover bottom drag-to-expand handle */
 .pace-resize-handle {
   height: 10px;
@@ -1531,5 +1540,24 @@ summary:focus-visible,
   .pace-spend-bar-meter {
     forced-color-adjust: none;
     background-color: Highlight;
+  }
+
+  .pace-history-gap rect {
+    fill: Canvas;
+    fill-opacity: 1;
+    stroke: GrayText;
+  }
+
+  .pace-history-gap line {
+    stroke: GrayText;
+  }
+
+  .pace-history-reset line {
+    stroke: CanvasText;
+    stroke-opacity: 1;
+  }
+
+  .pace-history-reset circle {
+    fill: Highlight;
   }
 }

@@ -121,6 +121,7 @@ fn parse_grok_usage(
                 .with_resets_at(resets_ts.filter(|&ts| elapsed.is_some() && ts > now_secs)),
             ],
             sparkline: Vec::new(),
+            allowance_history: Vec::new(),
             top_attribution: None,
         },
         last_attempt: None,

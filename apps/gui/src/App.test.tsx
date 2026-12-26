@@ -7,7 +7,7 @@ import { computeTrayPreview } from "./components/SettingsWindow";
 import { SpendPanel } from "./components/SpendPanel";
 import type { DashboardSnapshot, ProviderSnapshot } from "./generated";
 import * as bridge from "./lib/bridge";
-import { formatUsdCompact, summarizeSnapshotHealth } from "./lib/format";
+import { formatHistoryTimestamp, formatUsdCompact, summarizeSnapshotHealth } from "./lib/format";
 
 function makeAppearance(overrides: Partial<bridge.UiAppearance> = {}): bridge.UiAppearance {
   const host = overrides.host_platform ?? "macos";
@@ -142,27 +142,37 @@ describe("App progressive disclosure & native settings", () => {
     expect(within(filterNav).queryByRole("button", { name: "Grok" })).toBeNull();
     expect(screen.getByText("4 active · 1 over pace")).toBeTruthy();
 
-    // Expanding a provider reveals inline activity trend scrubber + local attribution.
+    // Expanding a provider reveals inline allowance history scrubber + markers + local attribution.
     fireEvent.click(screen.getByRole("button", { name: "Show Claude trace" }));
     await waitFor(() => {
-      expect(screen.getByText("Activity trend")).toBeTruthy();
-      expect(screen.getByRole("slider", { name: "Scrub Claude activity history" })).toBeTruthy();
+      expect(screen.getByText("Allowance history")).toBeTruthy();
+      expect(screen.getByRole("slider", { name: "Scrub Claude allowance history" })).toBeTruthy();
       expect(screen.getByText("pace · claude-sonnet-4-6 · 89% cache")).toBeTruthy();
+      expect(screen.getByText("↻ 1 reset")).toBeTruthy();
+      expect(screen.getByText("⋯ 1 gap")).toBeTruthy();
     });
+    expect(document.querySelector('[data-reset-boundary-marker="4"]')).not.toBeNull();
+    expect(document.querySelector('[data-offline-gap-marker="7"]')).not.toBeNull();
+    expect(document.querySelectorAll("[data-history-segment]").length).toBe(3);
 
-    // Scrubbing updates exact peak-relative readout & aria-valuetext; closing and reopening resets to Latest.
-    const slider = screen.getByRole("slider", { name: "Scrub Claude activity history" });
-    expect(slider.getAttribute("aria-valuetext")).toBe("Latest, 72% of peak");
-    fireEvent.input(slider, { target: { value: "3" } });
+    // Scrubbing updates exact timestamped readout & aria-valuetext; closing and reopening resets to Latest.
+    const slider = screen.getByRole("slider", { name: "Scrub Claude allowance history" });
+    expect(slider.getAttribute("aria-valuetext")).toMatch(/^Latest, .*, 72% used$/);
+    fireEvent.input(slider, { target: { value: "4" } });
     await waitFor(() => {
-      expect(screen.getByText("Bucket 4/12 · 22% of peak")).toBeTruthy();
-      expect(slider.getAttribute("aria-valuetext")).toBe("Bucket 4 of 12, 22% of peak");
+      expect(screen.getByText(/6% · Reset/)).toBeTruthy();
+      expect(slider.getAttribute("aria-valuetext")).toMatch(/, 6% used, reset boundary$/);
+    });
+    fireEvent.input(slider, { target: { value: "7" } });
+    await waitFor(() => {
+      expect(screen.getByText(/41% · Offline gap/)).toBeTruthy();
+      expect(slider.getAttribute("aria-valuetext")).toMatch(/, 41% used, after offline gap$/);
     });
     fireEvent.click(screen.getByRole("button", { name: "Hide Claude trace" }));
     flush();
     fireEvent.click(screen.getByRole("button", { name: "Show Claude trace" }));
     await waitFor(() => {
-      expect(screen.getByText("Latest · 72% of peak")).toBeTruthy();
+      expect(screen.getByText(/Latest · .* · 72%/)).toBeTruthy();
     });
 
     // Filtering to one provider shows only that provider; clicking All restores the continuous list.
@@ -802,6 +812,7 @@ describe("App progressive disclosure & native settings", () => {
               state: {
                 ...p.state,
                 sparkline: [0, 0, 0],
+                allowance_history: [],
               },
             }
           : {
@@ -1819,6 +1830,7 @@ describe("App progressive disclosure & native settings", () => {
             state: {
               ...p.state,
               sparkline,
+              allowance_history: [],
               windows: [
                 {
                   ...p.state.windows[0]!,
@@ -2156,11 +2168,11 @@ describe("App progressive disclosure & native settings", () => {
       ).toBeTruthy();
     });
 
-    // Scrub earlier bucket in Claude's activity trend.
-    const slider = screen.getByRole("slider", { name: "Scrub Claude activity history" });
-    fireEvent.input(slider, { target: { value: "3" } });
+    // Scrub earlier reset point in Claude's allowance history.
+    const slider = screen.getByRole("slider", { name: "Scrub Claude allowance history" });
+    fireEvent.input(slider, { target: { value: "4" } });
     await waitFor(() => {
-      expect(screen.getByText("Bucket 4/12 · 22% of peak")).toBeTruthy();
+      expect(screen.getByText(/6% · Reset/)).toBeTruthy();
     });
 
     // Background refresh shifts bottleneck to Google Ultra and updates Claude's samples.
@@ -2188,6 +2200,9 @@ describe("App progressive disclosure & native settings", () => {
               state: {
                 ...p.state,
                 sparkline: [8, 12, 16, 22, 29, 35, 42, 48, 54, 61, 67, 74],
+                allowance_history: (p.state.allowance_history ?? []).map((pt, idx, arr) =>
+                  idx === arr.length - 1 ? { ...pt, used_percent: 74 } : pt,
+                ),
               },
             }
           : p.id === "google_ultra" && p.state.status === "active"
@@ -2215,7 +2230,7 @@ describe("App progressive disclosure & native settings", () => {
     };
     pushSnapshot?.(refreshed);
 
-    // Claude's drawer, highlighted 5h window, retained Copy ref, and scrubbed bucket MUST stay anchored!
+    // Claude's drawer, highlighted 5h window, retained Copy ref, and scrubbed sample MUST stay anchored!
     const writeText = vi.fn().mockResolvedValue(undefined);
     Object.defineProperty(navigator, "clipboard", {
       value: { writeText },
@@ -2225,7 +2240,7 @@ describe("App progressive disclosure & native settings", () => {
       expect(
         screen.getByRole("button", { name: "Follow Gemini 5h·Gemini 96%, resets 1h 00m warning" }),
       ).toBeTruthy();
-      expect(screen.getByText("Bucket 4/12 · 22% of peak")).toBeTruthy();
+      expect(screen.getByText(/6% · Reset/)).toBeTruthy();
       const claudeSection = document.querySelector<HTMLElement>(
         '[data-provider-section="claude_pro"]',
       );
@@ -6778,6 +6793,264 @@ describe("App progressive disclosure & native settings", () => {
     fireEvent.input(previewSlider, { target: { value: "2" } });
     await waitFor(() => {
       expect(within(livePreview).getByText("Bucket 3/16 · 12% of peak")).toBeTruthy();
+    });
+  });
+
+  test("prefers allowance_history over relative sparklines, renders isolated single-point segments, and falls back cleanly", async () => {
+    window.history.replaceState({}, "", "/");
+    const now = 1_765_000_000;
+    const withHistoryOnly: ProviderSnapshot = {
+      id: "google_ultra",
+      display_name: "Google AI",
+      short_code: "Gemini",
+      source_health: "live_local",
+      detected_path: "~/.gemini",
+      state: {
+        status: "active",
+        plan_label: "Google AI",
+        windows: [
+          {
+            kind: "rolling_5h",
+            pool_label: "Gemini",
+            used: 0.14,
+            elapsed: 0.25,
+            window_secs: 18_000,
+            resets_in_secs: 13_500,
+            pace: { kind: "on_pace", headroom: 0.11 },
+            observed_at_unix_secs: now,
+            cost_usd: null,
+            budget_usd: null,
+          },
+        ],
+        sparkline: [],
+        allowance_history: [
+          {
+            observed_at_unix_secs: now - 7_200,
+            used_percent: 65,
+            window_kind: "rolling_5h",
+            reset_boundary: false,
+            offline_gap: false,
+          },
+          {
+            observed_at_unix_secs: now - 3_600,
+            used_percent: 82,
+            window_kind: "rolling_5h",
+            reset_boundary: false,
+            offline_gap: true,
+          },
+          {
+            observed_at_unix_secs: now,
+            used_percent: 14,
+            window_kind: "rolling_5h",
+            reset_boundary: true,
+            offline_gap: true,
+          },
+        ],
+        top_attribution: null,
+      },
+    };
+
+    const withSparklineOnly: ProviderSnapshot = {
+      id: "chat_gpt_plus",
+      display_name: "ChatGPT",
+      short_code: "Codex",
+      source_health: "live_local",
+      detected_path: "~/.codex",
+      state: {
+        status: "active",
+        plan_label: "ChatGPT Plus",
+        windows: [
+          {
+            kind: "rolling_5h",
+            pool_label: null,
+            used: 0.5,
+            elapsed: 0.5,
+            window_secs: 18_000,
+            resets_in_secs: 9_000,
+            pace: { kind: "on_pace", headroom: 0 },
+            observed_at_unix_secs: now,
+            cost_usd: null,
+            budget_usd: null,
+          },
+        ],
+        sparkline: [10, 30, 50],
+        top_attribution: null,
+      },
+    };
+
+    const snap: DashboardSnapshot = {
+      schema_version: 2,
+      captured_at_unix_secs: now,
+      evaluated_at_unix_secs: null,
+      active_count: 2,
+      degraded_count: 0,
+      total_providers: 2,
+      bottleneck: null,
+      providers: [withHistoryOnly, withSparklineOnly],
+    };
+
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(snap);
+    vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue(bridge.PREVIEW_SETUP_STATUS);
+    vi.spyOn(bridge, "fetchUpdateNotice").mockResolvedValue(null);
+    vi.spyOn(bridge, "fetchUpdateInstallState").mockResolvedValue({
+      installing: false,
+      message: null,
+    });
+    vi.spyOn(bridge, "fetchProbeInFlight").mockResolvedValue({ probing: false, seq: 0 });
+    vi.spyOn(bridge, "resizePopoverWindow").mockResolvedValue(null);
+    vi.spyOn(bridge, "fetchUiAppearance").mockResolvedValue(makeAppearance({ revision: 1 }));
+
+    render(() => <App />);
+
+    // Google AI has empty sparkline but rich allowance_history -> Trace button + Allowance history with both Reset & Gap on latest sample.
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Show Google AI trace" })).toBeTruthy();
+      expect(screen.getByRole("button", { name: "Show ChatGPT trace" })).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Show Google AI trace" }));
+    await waitFor(() => {
+      expect(screen.getByText("Allowance history")).toBeTruthy();
+      expect(screen.getByText(/14% · Reset · Gap/)).toBeTruthy();
+      expect(screen.getByText("↻ 1 reset")).toBeTruthy();
+      expect(screen.getByText("⋯ 2 gaps")).toBeTruthy();
+    });
+    const googleSlider = screen.getByRole("slider", { name: "Scrub Google AI allowance history" });
+    expect(googleSlider.getAttribute("aria-valuetext")).toMatch(
+      /14% used, reset boundary, after offline gap$/,
+    );
+    // All 3 points are isolated single-point segments due to gaps/resets -> each renders a circle.
+    const googleSection = document.querySelector('[data-provider-section="google_ultra"]');
+    expect(googleSection?.querySelectorAll("[data-history-segment]").length).toBe(3);
+    expect(googleSection?.querySelectorAll("[data-history-segment] circle").length).toBe(3);
+
+    // ChatGPT has no allowance_history -> falls back cleanly to legacy Activity trend sparkline.
+    fireEvent.click(screen.getByRole("button", { name: "Show ChatGPT trace" }));
+    await waitFor(() => {
+      expect(screen.getByText("Activity trend")).toBeTruthy();
+      expect(screen.getByText("Latest · 50% of peak")).toBeTruthy();
+    });
+  });
+
+  test("anchors scrubbed allowance_history sample by timestamp across full 96-point ring eviction", async () => {
+    window.history.replaceState({}, "", "/");
+    const t0 = 1_765_000_000;
+    const refNow = t0 + 98 * 60;
+    const makeWindowSnap = (startIdx: number): DashboardSnapshot => ({
+      schema_version: 2,
+      captured_at_unix_secs: refNow,
+      evaluated_at_unix_secs: null,
+      active_count: 1,
+      degraded_count: 0,
+      total_providers: 1,
+      bottleneck: null,
+      providers: [
+        {
+          id: "claude_pro",
+          display_name: "Claude",
+          short_code: "Claude",
+          source_health: "live_local",
+          detected_path: "~/.claude",
+          state: {
+            status: "active",
+            plan_label: "Claude Pro",
+            windows: [
+              {
+                kind: "rolling_5h",
+                pool_label: null,
+                used: 0.5,
+                elapsed: 0.5,
+                window_secs: 18_000,
+                resets_in_secs: 9_000,
+                pace: { kind: "on_pace", headroom: 0 },
+                observed_at_unix_secs: refNow,
+                cost_usd: null,
+                budget_usd: null,
+              },
+            ],
+            sparkline: [],
+            allowance_history: Array.from({ length: 96 }, (_, offset) => {
+              const sampleIdx = startIdx + offset;
+              return {
+                observed_at_unix_secs: t0 + sampleIdx * 60,
+                used_percent: sampleIdx,
+                window_kind: "rolling_5h" as const,
+                reset_boundary: false,
+                offline_gap: false,
+              };
+            }),
+            top_attribution: null,
+          },
+        },
+      ],
+    });
+
+    let pushSnapshot: ((next: DashboardSnapshot) => void) | undefined;
+    vi.spyOn(bridge, "subscribeSnapshotUpdates").mockImplementation(async (handler) => {
+      pushSnapshot = handler;
+      return () => {};
+    });
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(makeWindowSnap(0));
+    vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue(bridge.PREVIEW_SETUP_STATUS);
+    vi.spyOn(bridge, "fetchUpdateNotice").mockResolvedValue(null);
+    vi.spyOn(bridge, "fetchUpdateInstallState").mockResolvedValue({
+      installing: false,
+      message: null,
+    });
+    vi.spyOn(bridge, "fetchProbeInFlight").mockResolvedValue({ probing: false, seq: 0 });
+    vi.spyOn(bridge, "resizePopoverWindow").mockResolvedValue(null);
+    vi.spyOn(bridge, "fetchUiAppearance").mockResolvedValue(makeAppearance({ revision: 1 }));
+
+    render(() => <App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Show Claude trace" }));
+    const slider = (await screen.findByRole("slider", {
+      name: "Scrub Claude allowance history",
+    })) as HTMLInputElement;
+    await waitFor(() => {
+      expect(pushSnapshot).toBeDefined();
+    });
+
+    // Pin sample 40 (t40, 40%) and evict index 0 via background refresh -> stays on t40, 40% at index 39.
+    const ts40 = formatHistoryTimestamp(t0 + 40 * 60, refNow);
+    fireEvent.input(slider, { target: { value: "40" } });
+    await waitFor(() => {
+      expect(slider.value).toBe("40");
+      expect(slider.getAttribute("aria-valuetext")).toContain(`${ts40}, 40% used`);
+      expect(screen.getByText(`${ts40} · 40%`)).toBeTruthy();
+    });
+
+    pushSnapshot?.(makeWindowSnap(1));
+    await waitFor(() => {
+      expect(slider.value).toBe("39");
+      expect(slider.getAttribute("aria-valuetext")).toContain(`${ts40}, 40% used`);
+      expect(screen.getByText(`${ts40} · 40%`)).toBeTruthy();
+    });
+
+    // Pin oldest sample (index 0, t1, 1%), then evict it -> clamps cleanly to new index 0 (t2, 2%).
+    const ts1 = formatHistoryTimestamp(t0 + 60, refNow);
+    const ts2 = formatHistoryTimestamp(t0 + 2 * 60, refNow);
+    fireEvent.input(slider, { target: { value: "0" } });
+    await waitFor(() => {
+      expect(screen.getByText(`${ts1} · 1%`)).toBeTruthy();
+    });
+    pushSnapshot?.(makeWindowSnap(2));
+    await waitFor(() => {
+      expect(slider.value).toBe("0");
+      expect(slider.getAttribute("aria-valuetext")).toContain(`${ts2}, 2% used`);
+      expect(screen.getByText(`${ts2} · 2%`)).toBeTruthy();
+    });
+
+    // Follow Latest (index 95, t97, 97%) -> background refresh advances to t98, 98%.
+    const ts98 = formatHistoryTimestamp(t0 + 98 * 60, refNow);
+    fireEvent.input(slider, { target: { value: "95" } });
+    await waitFor(() => {
+      expect(screen.getByText(/Latest · .* · 97%/)).toBeTruthy();
+    });
+    pushSnapshot?.(makeWindowSnap(3));
+    await waitFor(() => {
+      expect(slider.value).toBe("95");
+      expect(slider.getAttribute("aria-valuetext")).toContain(`${ts98}, 98% used`);
+      expect(screen.getByText(`Latest · ${ts98} · 98%`)).toBeTruthy();
     });
   });
 });
