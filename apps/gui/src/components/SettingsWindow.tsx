@@ -80,6 +80,10 @@ export interface SettingsWindowProps {
   onRefreshWebProvider?: (provider: ProviderId) => void;
   onDisconnectWebProvider?: (provider: ProviderId) => void;
   onUpdatePreferences: (patch: UiPreferencesPatch) => Promise<boolean>;
+  /** Rule edits are functions of the newest list, so none can overwrite another still saving. */
+  onEditMenuBarRules: (
+    edit: (rules: readonly MenuBarLayoutRule[]) => readonly MenuBarLayoutRule[],
+  ) => void;
   onBack?: () => void;
 }
 
@@ -1362,32 +1366,7 @@ export function SettingsWindow(props: SettingsWindowProps) {
     return opts;
   });
 
-  // Every rule edit goes through this one queue. The native side replaces the whole list on each
-  // save and may apply overlapping saves out of order, so saves run one at a time, each edit builds
-  // on the newest list, and the queue outlives the inputs and tab that fed it.
-  const [unsavedRules, setUnsavedRules] = createSignal<readonly MenuBarLayoutRule[] | null>(null);
-  const menuBarRules = () => unsavedRules() ?? props.uiAppearance.menu_bar_rules;
-  let queuedRules: readonly MenuBarLayoutRule[] | null = null;
-  let savingRules = false;
-
-  const editMenuBarRules = async (
-    edit: (rules: readonly MenuBarLayoutRule[]) => readonly MenuBarLayoutRule[],
-  ) => {
-    // Signal writes are batched, so back-to-back edits read `queuedRules` rather than the signal.
-    queuedRules = edit(queuedRules ?? props.uiAppearance.menu_bar_rules);
-    setUnsavedRules(queuedRules);
-    if (savingRules) return;
-    savingRules = true;
-    let sent: readonly MenuBarLayoutRule[];
-    do {
-      sent = queuedRules;
-      await props.onUpdatePreferences({ menu_bar_rules: [...sent] });
-    } while (queuedRules !== sent);
-    savingRules = false;
-    // Saved, or failed with the error banner up: either way the stored rules are the truth again.
-    queuedRules = null;
-    setUnsavedRules(null);
-  };
+  const menuBarRules = () => props.uiAppearance.menu_bar_rules;
 
   const menuBarPreview = createMemo(() =>
     computeTrayPreview(
@@ -1406,14 +1385,14 @@ export function SettingsWindow(props: SettingsWindowProps) {
   );
 
   const updateMenuBarRule = (index: number, change: Partial<MenuBarLayoutRule>) => {
-    void editMenuBarRules((rules) =>
+    props.onEditMenuBarRules((rules) =>
       rules.map((rule, i) => (i === index ? { ...rule, ...change } : rule)),
     );
   };
 
   const moveMenuBarRule = (index: number, direction: "up" | "down") => {
     const target = direction === "up" ? index - 1 : index + 1;
-    void editMenuBarRules((rules) => {
+    props.onEditMenuBarRules((rules) => {
       const next = [...rules];
       const moved = next[index];
       const displaced = next[target];
@@ -1433,13 +1412,13 @@ export function SettingsWindow(props: SettingsWindowProps) {
   };
 
   const addMenuBarRule = () => {
-    void editMenuBarRules((rules) =>
+    props.onEditMenuBarRules((rules) =>
       rules.length >= MAX_MENU_BAR_RULES ? rules : [...rules, nextDefaultRule(rules)],
     );
   };
 
   const removeMenuBarRule = (index: number) => {
-    void editMenuBarRules((rules) => rules.filter((_, i) => i !== index));
+    props.onEditMenuBarRules((rules) => rules.filter((_, i) => i !== index));
     queueMicrotask(() => {
       const remaining = menuBarRules().length;
       if (index < remaining) return;
@@ -1456,7 +1435,7 @@ export function SettingsWindow(props: SettingsWindowProps) {
   };
 
   const resetMenuBarRules = () => {
-    void editMenuBarRules(defaultMenuBarRules);
+    props.onEditMenuBarRules(defaultMenuBarRules);
   };
 
   const appearancePreviewSource = createMemo(() => {

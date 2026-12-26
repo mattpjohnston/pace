@@ -7671,7 +7671,7 @@ describe("App progressive disclosure & native settings", () => {
   });
 
   /** Opens Settings > Menu Bar with a backend whose saves land only when released. */
-  const renderDelayedRuleSettings = async () => {
+  const renderDelayedRuleSettings = async (view: "dedicated" | "inline" = "dedicated") => {
     let pref = makeAppearance({
       menu_bar_display: "custom",
       menu_bar_rules: [
@@ -7694,8 +7694,13 @@ describe("App progressive disclosure & native settings", () => {
           });
         }),
     );
-    window.history.replaceState({}, "", "/?window=settings&tab=menubar");
+    if (view === "dedicated") {
+      window.history.replaceState({}, "", "/?window=settings&tab=menubar");
+    }
     render(() => <App />);
+    if (view === "inline") {
+      await openInlineMenuBarSettings();
+    }
     await screen.findByTestId("menubar-rule-1");
     return {
       held,
@@ -7708,6 +7713,17 @@ describe("App progressive disclosure & native settings", () => {
         }
       },
     };
+  };
+  const openInlineMenuBarSettings = async () => {
+    fireEvent.click(await screen.findByRole("button", { name: "Open Pace Settings" }));
+    fireEvent.click(await screen.findByRole("tab", { name: "Menu Bar" }));
+  };
+  /** Leaves a two-rule save in flight with a third rule queued behind it. */
+  const queueThirdRule = async (held: readonly unknown[]) => {
+    fireEvent.input(percentInput(1), { target: { value: "95" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add rule" }));
+    await screen.findByTestId("menubar-rule-2");
+    expect(held).toHaveLength(1);
   };
   const percentInput = (rule: number) =>
     screen.getByLabelText<HTMLInputElement>(`Rule ${rule} minimum percent`);
@@ -7766,6 +7782,114 @@ describe("App progressive disclosure & native settings", () => {
     fireEvent.click(screen.getByRole("button", { name: "Defaults" }));
     await drain();
     expect(savedRules()).toEqual(bridge.defaultMenuBarRules());
+  });
+
+  test.each(["Escape", "Cmd+W", "native close"])(
+    "closing Settings with %s waits for queued rule edits to save",
+    async (trigger) => {
+      let requestNativeClose: (() => void) | undefined;
+      vi.spyOn(bridge, "subscribeSettingsCloseRequested").mockImplementation(async (handler) => {
+        requestNativeClose = handler;
+        return () => {};
+      });
+      const { held, savedRules } = await renderDelayedRuleSettings();
+      const rulesSavedAtClose: number[] = [];
+      vi.spyOn(bridge, "closeSettingsWindow").mockImplementation(async () => {
+        rulesSavedAtClose.push(savedRules().length);
+      });
+      const close = () => {
+        if (trigger === "Escape") fireEvent.keyDown(window, { key: "Escape" });
+        else if (trigger === "Cmd+W") fireEvent.keyDown(window, { key: "w", metaKey: true });
+        else requestNativeClose?.();
+      };
+      await queueThirdRule(held);
+
+      close();
+      close();
+      held.shift()?.apply();
+      await waitFor(() => {
+        expect(held).toHaveLength(1);
+      });
+      expect(savedRules()).toHaveLength(2);
+      expect(rulesSavedAtClose).toEqual([]);
+
+      held.shift()?.apply();
+      await waitFor(() => {
+        expect(rulesSavedAtClose).toEqual([3]);
+      });
+      expect(savedRules()[0]?.when).toEqual({ kind: "when_used_at_least", min_used_percent: 95 });
+
+      // With nothing queued, closing is immediate again.
+      close();
+      expect(rulesSavedAtClose).toEqual([3, 3]);
+    },
+  );
+
+  test("the native close subscription targets this window so Tauri holds the close", async () => {
+    const invoke = vi.fn(async (_command: string, _args: unknown) => 1);
+    Object.defineProperty(window, "__TAURI_INTERNALS__", {
+      configurable: true,
+      value: {
+        metadata: { currentWindow: { label: "settings" }, currentWebview: { label: "settings" } },
+        invoke,
+        transformCallback: () => 1,
+      },
+    });
+    try {
+      await bridge.subscribeSettingsCloseRequested(() => {});
+    } finally {
+      Reflect.deleteProperty(window, "__TAURI_INTERNALS__");
+    }
+    // A plain `listen` targets "Any", which Tauri ignores when deciding to hold a close.
+    expect(invoke.mock.calls[0]?.slice(0, 2)).toEqual([
+      "plugin:event|listen",
+      expect.objectContaining({
+        event: "tauri://close-requested",
+        target: { kind: "Window", label: "settings" },
+      }),
+    ]);
+  });
+
+  test("a failed save keeps Settings open with the error until closed again", async () => {
+    const closeSpy = vi.spyOn(bridge, "closeSettingsWindow").mockResolvedValue();
+    const { held } = await renderDelayedRuleSettings();
+    await queueThirdRule(held);
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    held.shift()?.apply();
+    await waitFor(() => {
+      expect(held).toHaveLength(1);
+    });
+    held.shift()?.fail();
+    await waitFor(() => {
+      expect(screen.getByText(/disk full/)).toBeTruthy();
+      expect(screen.queryByTestId("menubar-rule-2")).toBeNull();
+    });
+    expect(percentInput(1).value).toBe("95");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(closeSpy).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+  });
+
+  test("leaving inline Settings keeps queued rule edits visible on return and saves them", async () => {
+    const { held, savedRules, drain } = await renderDelayedRuleSettings("inline");
+    await queueThirdRule(held);
+
+    fireEvent.click(screen.getByRole("button", { name: "← Back to Popover" }));
+    await openInlineMenuBarSettings();
+    await screen.findByTestId("menubar-rule-2");
+    expect(percentInput(1).value).toBe("95");
+    expect(held).toHaveLength(1);
+
+    // An edit after reopening joins the same queue instead of overlapping the held save.
+    fireEvent.input(percentInput(1), { target: { value: "96" } });
+    expect(held).toHaveLength(1);
+    fireEvent.click(screen.getByRole("button", { name: "← Back to Popover" }));
+    await drain();
+    expect(savedRules()).toHaveLength(3);
+    expect(savedRules()[0]?.when).toEqual({ kind: "when_used_at_least", min_used_percent: 96 });
   });
 
   test("Search Settings finds Copilot, shows an empty state, and Escape clears before closing", async () => {
