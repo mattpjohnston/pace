@@ -307,6 +307,7 @@ fn build_allowance_snapshot(
             plan_label,
             windows,
             sparkline: Vec::new(),
+            allowance_history: Vec::new(),
             top_attribution: attribution,
         },
         last_attempt,

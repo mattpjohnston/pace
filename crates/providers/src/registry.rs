@@ -338,7 +338,8 @@ pub fn probe_local_system() -> DashboardSnapshot {
     if let Some(ref cache_dir) = persist_cache {
         crate::watchdog::maybe_sweep_once_for_cache_root(cache_dir);
     }
-    probe_all_internal(
+    let pre_web_fp = crate::web_telemetry::web_telemetry_state_fingerprint(&fs);
+    let mut snapshot = probe_all_internal(
         &fs,
         &cmd,
         &clock,
@@ -346,7 +347,16 @@ pub fn probe_local_system() -> DashboardSnapshot {
         cfg!(target_os = "macos"),
         true,
     )
-    .0
+    .0;
+    let post_web_fp = crate::web_telemetry::web_telemetry_state_fingerprint(&fs);
+    if let Some(ref cache_dir) = persist_cache {
+        if post_web_fp == pre_web_fp {
+            crate::history::record_and_attach_allowance_history(cache_dir, &mut snapshot);
+        } else {
+            crate::history::attach_allowance_history(cache_dir, &mut snapshot);
+        }
+    }
+    snapshot
 }
 
 fn load_cached_snapshot_at(
@@ -403,10 +413,13 @@ pub fn load_cached_snapshot(max_age_secs: u64) -> Option<DashboardSnapshot> {
     let cmd = RealCommandRunner;
     let clock = SystemClock;
     let now = clock.now_unix_secs();
+    let cache_root = fs.cache_dir().map(PathBuf::from);
     let snap = load_cached_snapshot_at(&fs, &cmd, &clock, max_age_secs, cfg!(target_os = "macos"))
-        .map(|(_, snap, _)| advance_cached_snapshot(snap, now))?;
-    if let Some(cache) = fs.cache_dir() {
-        record_observation_in_cache(Path::new(&cache), &snap);
+        .map(|(_, snap, _)| {
+            advance_cached_snapshot_with_history(snap, now, cache_root.as_deref())
+        })?;
+    if let Some(ref cache) = cache_root {
+        record_observation_in_cache(cache, &snap);
     }
     Some(snap)
 }
@@ -617,12 +630,11 @@ fn advance_provider_to_now(
     let demote_if_aged = policy == AdvanceLivePolicy::DemoteIfExpiredOrAged;
     let age_cap_reason =
         provider_age_cap_reason(p.source_health, &p.state, base_ts, now_secs, demote_if_aged);
-    let has_expired_anchor = match &p.state {
-        ProviderState::Active { windows, .. } => windows
-            .iter()
-            .any(|w| w.resets_at_unix_secs.is_some_and(|ra| ra <= now_secs)),
-        _ => false,
-    };
+    let has_expired_anchor = matches!(
+        &p.state,
+        ProviderState::Active { windows, .. }
+            if windows.iter().any(|w| w.resets_at_unix_secs.is_some_and(|ra| ra <= now_secs))
+    );
     let has_expired_reset_tokens = p
         .reset_tokens
         .as_ref()
@@ -650,6 +662,7 @@ fn advance_provider_to_now(
         plan_label,
         windows,
         sparkline,
+        allowance_history,
         top_attribution,
     } = p.state
     else {
@@ -659,10 +672,12 @@ fn advance_provider_to_now(
         };
     };
     let orig_len = windows.len();
+    let prev_primary = crate::history::primary_history_window_identity(&windows);
     let remaining: Vec<QuotaWindow> = windows
         .into_iter()
         .filter_map(|w| advance_window_clock(&w, base_ts, now_secs))
         .collect();
+    let next_primary = crate::history::primary_history_window_identity(&remaining);
     let dropped_any = remaining.len() < orig_len;
     if orig_len > 0 && remaining.is_empty() {
         let mut unconf = make_unconfigured(
@@ -690,23 +705,41 @@ fn advance_provider_to_now(
         resolve_advanced_source_health(p.source_health, policy, dropped_any, is_aged);
     let last_attempt =
         resolve_advanced_last_attempt(p.last_attempt, policy, dropped_any, is_aged, now_secs);
+    let allowance_history = if prev_primary == next_primary {
+        allowance_history
+    } else {
+        Vec::new()
+    };
     ProviderSnapshot {
-        id: p.id,
-        display_name: p.display_name,
-        short_code: p.short_code,
-        account_label: p.account_label,
-        account_active: p.account_active,
         source_health,
-        detected_path: p.detected_path,
         state: ProviderState::Active {
             plan_label,
             windows: remaining,
             sparkline,
+            allowance_history,
             top_attribution,
         },
         last_attempt,
         reset_tokens,
+        ..p
     }
+}
+
+fn advance_cached_snapshot_with_history(
+    cached: DashboardSnapshot,
+    now_secs: u64,
+    cache_root: Option<&Path>,
+) -> DashboardSnapshot {
+    let origin_sources: std::collections::BTreeMap<String, SourceHealth> = cached
+        .providers
+        .iter()
+        .map(|p| (p.instance_key(), p.source_health))
+        .collect();
+    let mut advanced = advance_cached_snapshot(cached, now_secs);
+    if let Some(root) = cache_root {
+        crate::history::attach_allowance_history_with_origin(root, &mut advanced, &origin_sources);
+    }
+    advanced
 }
 
 fn advance_cached_snapshot(cached: DashboardSnapshot, now_secs: u64) -> DashboardSnapshot {
@@ -840,6 +873,7 @@ fn preserve_recent_live_on_timeout_inner(
                 plan_label,
                 windows,
                 sparkline,
+                allowance_history,
                 top_attribution,
             } = &prev_provider.state
             && let Some(observed_at) =
@@ -848,16 +882,23 @@ fn preserve_recent_live_on_timeout_inner(
             && now_secs.saturating_sub(observed_at) <= grace_secs
         {
             let had_windows = !windows.is_empty();
+            let prev_primary = crate::history::primary_history_window_identity(windows);
             let advanced_windows: Vec<QuotaWindow> = windows
                 .iter()
                 .filter_map(|w| advance_window_clock(w, prev.captured_at_unix_secs, now_secs))
                 .collect();
+            let next_primary = crate::history::primary_history_window_identity(&advanced_windows);
             if !had_windows || !advanced_windows.is_empty() {
                 changed = true;
                 if prev_provider.id == ProviderId::ClaudePro {
                     claude_restored = true;
                 }
                 let last_attempt = carry_forward_timeout_attempt(&snap, prev_provider, now_secs);
+                let carried_history = if prev_primary == next_primary {
+                    allowance_history.clone()
+                } else {
+                    Vec::new()
+                };
                 // Explicitly demote carried-forward telemetry so repeated timeouts never masquerade as fresh live probes.
                 merged.push(ProviderSnapshot {
                     id: prev_provider.id,
@@ -871,6 +912,7 @@ fn preserve_recent_live_on_timeout_inner(
                         plan_label: plan_label.clone(),
                         windows: advanced_windows,
                         sparkline: sparkline.clone(),
+                        allowance_history: carried_history,
                         top_attribution: top_attribution.clone(),
                     },
                     last_attempt,
@@ -904,7 +946,7 @@ const NOFOLLOW_NONBLOCK: i32 = 0x20000 | 0x0800;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 const NOFOLLOW_NONBLOCK: i32 = 0x8000 | 0x0800;
 
-fn open_regular_file_nofollow(
+pub(crate) fn open_regular_file_nofollow(
     path: &Path,
     write: bool,
 ) -> Option<(std::fs::File, std::fs::Metadata)> {
@@ -1386,12 +1428,19 @@ fn probe_live_and_persist(
         opts.force_live,
     );
     let post_web_fp = crate::web_telemetry::web_telemetry_state_fingerprint(fs);
-    let (snapshot, claude_restored) = preserve_recent_live_on_timeout_inner(
+    let (mut snapshot, claude_restored) = preserve_recent_live_on_timeout_inner(
         previous.as_ref().map(|(_, s, _)| s),
         raw_snapshot,
         clock.now_unix_secs(),
         RECENT_LIVE_GRACE_SECS,
     );
+    if let Some(root) = opts.persist_cache_root {
+        if post_web_fp == pre_web_fp {
+            crate::history::record_and_attach_allowance_history(root, &mut snapshot);
+        } else {
+            crate::history::attach_allowance_history(root, &mut snapshot);
+        }
+    }
     let final_claude_active = snapshot
         .providers
         .iter()
@@ -1449,7 +1498,8 @@ fn probe_system_cached_with(
             age_secs = now - prev_snap.captured_at_unix_secs,
             "returning cached snapshot"
         );
-        let advanced = advance_cached_snapshot(prev_snap.clone(), now);
+        let advanced =
+            advance_cached_snapshot_with_history(prev_snap.clone(), now, opts.persist_cache_root);
         if let Some(root) = opts.persist_cache_root {
             record_observation_in_cache(root, &advanced);
         }
@@ -1507,12 +1557,11 @@ where
         opts.stale_max_age_secs,
         opts.allow_macos_keychain,
     );
-
     if let Some((_, snap, _)) = cached {
         let age_secs = now.saturating_sub(snap.captured_at_unix_secs);
         if age_secs <= opts.warm_ttl_secs {
             tracing::debug!(age_secs, "returning warm cached ambient snapshot");
-            let advanced = advance_cached_snapshot(snap, now);
+            let advanced = advance_cached_snapshot_with_history(snap, now, opts.persist_cache_root);
             if let Some(root) = opts.persist_cache_root {
                 record_observation_in_cache(root, &advanced);
             }
@@ -1527,7 +1576,7 @@ where
             age_secs,
             "returning stale cached ambient snapshot without blocking"
         );
-        let advanced = advance_cached_snapshot(snap, now);
+        let advanced = advance_cached_snapshot_with_history(snap, now, opts.persist_cache_root);
         if let Some(root) = opts.persist_cache_root {
             record_observation_in_cache(root, &advanced);
         }
@@ -1776,6 +1825,7 @@ mod tests {
                     plan_label: label("Grok Ultra"),
                     windows: vec![win],
                     sparkline: vec![27],
+                    allowance_history: Vec::new(),
                     top_attribution: None,
                 },
                 last_attempt: None,
@@ -1870,6 +1920,7 @@ mod tests {
                     plan_label: label("Grok Ultra"),
                     windows: vec![short_reset_win],
                     sparkline: vec![90],
+                    allowance_history: Vec::new(),
                     top_attribution: None,
                 },
                 last_attempt: None,
@@ -1966,6 +2017,7 @@ mod tests {
                         plan_label: label("ChatGPT Plus"),
                         windows: vec![short_5h, live_7d],
                         sparkline: vec![30],
+                        allowance_history: Vec::new(),
                         top_attribution: None,
                     },
                     last_attempt: None,
@@ -1983,6 +2035,7 @@ mod tests {
                         plan_label: label("Grok Ultra"),
                         windows: vec![solo_5h],
                         sparkline: vec![80],
+                        allowance_history: Vec::new(),
                         top_attribution: None,
                     },
                     last_attempt: None,
@@ -2054,6 +2107,7 @@ mod tests {
                     plan_label: label("Grok Ultra"),
                     windows: vec![solo_5h],
                     sparkline: vec![100],
+                    allowance_history: Vec::new(),
                     top_attribution: None,
                 },
                 last_attempt: None,
@@ -2106,6 +2160,7 @@ mod tests {
                     plan_label: label("Grok Ultra"),
                     windows: vec![short_5h, live_7d],
                     sparkline: vec![90, 40],
+                    allowance_history: Vec::new(),
                     top_attribution: None,
                 },
                 last_attempt: None,
@@ -2427,6 +2482,7 @@ mod tests {
                         None,
                     )],
                     sparkline: vec![10, 72],
+                    allowance_history: Vec::new(),
                     top_attribution: None,
                 },
                 last_attempt: None,
@@ -2459,6 +2515,7 @@ mod tests {
                         None,
                     )],
                     sparkline: Vec::new(),
+                    allowance_history: Vec::new(),
                     top_attribution: None,
                 },
                 last_attempt: None,
@@ -2518,6 +2575,7 @@ mod tests {
                         None,
                     )],
                     sparkline: Vec::new(),
+                    allowance_history: Vec::new(),
                     top_attribution: None,
                 },
                 last_attempt: None,
@@ -2574,6 +2632,7 @@ mod tests {
                         ),
                     ],
                     sparkline: Vec::new(),
+                    allowance_history: Vec::new(),
                     top_attribution: None,
                 },
                 last_attempt: None,
@@ -2654,6 +2713,7 @@ mod tests {
                             None,
                         )],
                         sparkline: Vec::new(),
+                        allowance_history: Vec::new(),
                         top_attribution: None,
                     },
                     last_attempt: None,
@@ -2717,6 +2777,7 @@ mod tests {
                             None,
                         )],
                         sparkline: Vec::new(),
+                        allowance_history: Vec::new(),
                         top_attribution: None,
                     },
                     last_attempt: None,
@@ -2775,6 +2836,7 @@ mod tests {
                 plan_label: label("ChatGPT Plus"),
                 windows: vec![expired_win],
                 sparkline: Vec::new(),
+                allowance_history: Vec::new(),
                 top_attribution: None,
             },
             last_attempt: None,
@@ -2824,6 +2886,7 @@ mod tests {
                     plan_label: label("Claude Pro"),
                     windows: vec![win],
                     sparkline: Vec::new(),
+                    allowance_history: Vec::new(),
                     top_attribution: None,
                 },
                 last_attempt: None,
@@ -2874,6 +2937,7 @@ mod tests {
                     plan_label: label("Claude Pro"),
                     windows: vec![win],
                     sparkline: Vec::new(),
+                    allowance_history: Vec::new(),
                     top_attribution: None,
                 },
                 last_attempt: None,
@@ -3009,6 +3073,7 @@ mod tests {
                     plan_label: label("Claude Pro"),
                     windows: vec![win],
                     sparkline: Vec::new(),
+                    allowance_history: Vec::new(),
                     top_attribution: None,
                 },
                 last_attempt: None,
@@ -3192,6 +3257,7 @@ mod tests {
                     .with_resets_at(Some(base_ts + 9_000)),
                 ],
                 sparkline: Vec::new(),
+                allowance_history: Vec::new(),
                 top_attribution: None,
             },
             last_attempt: None,
@@ -3407,6 +3473,7 @@ mod tests {
                     None,
                 )],
                 sparkline: vec![50],
+                allowance_history: Vec::new(),
                 top_attribution: None,
             },
             last_attempt: None,
@@ -3647,6 +3714,7 @@ mod tests {
                     None,
                 )],
                 sparkline: vec![45],
+                allowance_history: Vec::new(),
                 top_attribution: None,
             },
             last_attempt: None,
@@ -3673,6 +3741,7 @@ mod tests {
                     None,
                 )],
                 sparkline: Vec::new(),
+                allowance_history: Vec::new(),
                 top_attribution: None,
             },
             last_attempt: None,
@@ -3739,6 +3808,7 @@ mod tests {
                 plan_label: label(plan),
                 windows: vec![win],
                 sparkline: Vec::new(),
+                allowance_history: Vec::new(),
                 top_attribution: None,
             },
             last_attempt: attempt,
@@ -4030,6 +4100,220 @@ mod tests {
             .find(|p| p.id == ProviderId::ClaudePro)
             .ok_or("missing claude_out")?;
         assert!(!matches!(claude_out.state, ProviderState::Active { .. }));
+        Ok(())
+    }
+
+    #[test]
+    fn probe_system_cached_persists_and_attaches_allowance_history_across_live_and_cached_reads()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::{ProbeCacheOpts, probe_system_cached_with};
+        use crate::fs_adapter::{NullCommandRunner, RealFileSystem};
+        use pace_core::{ALLOWANCE_HISTORY_OFFLINE_GAP_SECS, VirtualClock};
+
+        let tmp = tempfile::TempDir::new()?;
+        let cache_root = tmp.path().join(".cache");
+        let pace_cache = cache_root.join("pace");
+        std::fs::create_dir_all(&pace_cache)?;
+        let usage_path = pace_cache.join("usage.json");
+
+        let write_usage = |obs: u64, used: f64, resets_in: u64| -> Result<(), std::io::Error> {
+            let resets_at = obs + resets_in;
+            let body = format!(
+                r#"{{
+                  "providers": {{
+                    "claude_pro": {{
+                      "plan_label": "Claude Pro",
+                      "account_label": "Personal",
+                      "observed_at_unix": {obs},
+                      "windows": [{{
+                        "kind": "rolling_5h",
+                        "used_ratio": {used},
+                        "resets_at_unix": {resets_at}
+                      }}]
+                    }}
+                  }}
+                }}"#
+            );
+            std::fs::write(&usage_path, body)
+        };
+
+        let fs = RealFileSystem::with_home(tmp.path().to_string_lossy().as_ref());
+        let cmd = NullCommandRunner;
+        let opts_live = ProbeCacheOpts {
+            ttl_secs: 0,
+            persist_cache_root: Some(&cache_root),
+            allow_macos_keychain: false,
+            force_live: true,
+        };
+
+        let t0 = 1_765_000_000_u64;
+        write_usage(t0, 0.42, 10_000)?;
+        let s1 = probe_system_cached_with(&fs, &cmd, &VirtualClock::new(t0), opts_live);
+        assert!(pace_cache.join("allowance-history.json").is_file());
+
+        // Second observation after a reset (resets_at advances, usage drops).
+        let t1 = t0 + 600;
+        write_usage(t1, 0.08, 17_400)?;
+        let _s2 = probe_system_cached_with(&fs, &cmd, &VirtualClock::new(t1), opts_live);
+
+        // Third observation after an offline gap (> 30m).
+        let t2 = t1 + ALLOWANCE_HISTORY_OFFLINE_GAP_SECS + 180;
+        write_usage(t2, 0.31, 15_400)?;
+        let s3 = probe_system_cached_with(&fs, &cmd, &VirtualClock::new(t2), opts_live);
+
+        // Cached read 10 seconds later returns attached history without fabricating a 4th point.
+        let opts_cached = ProbeCacheOpts {
+            ttl_secs: 30,
+            persist_cache_root: Some(&cache_root),
+            allow_macos_keychain: false,
+            force_live: false,
+        };
+        let cached = probe_system_cached_with(&fs, &cmd, &VirtualClock::new(t2 + 10), opts_cached);
+
+        for snap in [&s3, &cached] {
+            let claude = snap
+                .providers
+                .iter()
+                .find(|p| p.id == ProviderId::ClaudePro)
+                .ok_or("missing claude")?;
+            let ProviderState::Active {
+                allowance_history, ..
+            } = &claude.state
+            else {
+                return Err("expected active claude".into());
+            };
+            assert_eq!(allowance_history.len(), 3);
+            assert_eq!(allowance_history[0].used_percent, 42);
+            assert!(!allowance_history[0].reset_boundary && !allowance_history[0].offline_gap);
+            assert_eq!(allowance_history[1].used_percent, 8);
+            assert!(allowance_history[1].reset_boundary && !allowance_history[1].offline_gap);
+            assert_eq!(allowance_history[2].used_percent, 31);
+            assert!(!allowance_history[2].reset_boundary && allowance_history[2].offline_gap);
+        }
+
+        let _ = s1;
+        Ok(())
+    }
+
+    fn claude_history_test_window(
+        kind: pace_core::WindowKind,
+        dur: pace_core::WindowDuration,
+        used: f64,
+        obs: u64,
+        reset: u64,
+    ) -> pace_core::QuotaWindow {
+        use pace_core::{Ratio, make_quota_window};
+        let rem = reset.saturating_sub(obs).min(dur.as_secs());
+        make_quota_window(
+            kind,
+            None,
+            Ratio::clamped(used).unwrap_or(Ratio::ZERO),
+            Ratio::from_parts(dur.as_secs().saturating_sub(rem), dur.as_secs()).ok(),
+            dur,
+            Some(obs),
+            None,
+            None,
+        )
+        .with_resets_at(Some(reset))
+    }
+
+    #[test]
+    fn demoted_web_cache_and_expired_5h_window_preserve_history_isolation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::advance_cached_snapshot_with_history;
+        use pace_core::{NonEmptyLabel, WindowDuration, WindowKind};
+
+        let tmp = tempfile::TempDir::new()?;
+        let t0 = 1_765_000_000_u64;
+        let lbl = |s: &str| NonEmptyLabel::new(s).unwrap_or_else(|_| NonEmptyLabel::fallback());
+        let mk_claude = |source_health, windows| {
+            build_dashboard(
+                t0,
+                vec![ProviderSnapshot {
+                    id: ProviderId::ClaudePro,
+                    display_name: lbl("Claude"),
+                    short_code: lbl("Claude"),
+                    account_label: None,
+                    account_active: None,
+                    source_health,
+                    detected_path: None,
+                    state: ProviderState::Active {
+                        plan_label: lbl("Claude"),
+                        windows,
+                        sparkline: Vec::new(),
+                        allowance_history: Vec::new(),
+                        top_attribution: None,
+                    },
+                    last_attempt: None,
+                    reset_tokens: None,
+                }],
+            )
+        };
+
+        let mut local_snap = mk_claude(
+            SourceHealth::LiveLocal,
+            vec![claude_history_test_window(
+                WindowKind::Rolling5h,
+                WindowDuration::ROLLING_5H,
+                0.12,
+                t0,
+                t0 + 18_000,
+            )],
+        );
+        crate::history::record_and_attach_allowance_history(tmp.path(), &mut local_snap);
+
+        let mut web_snap = mk_claude(
+            SourceHealth::WebSession,
+            vec![
+                claude_history_test_window(
+                    WindowKind::Rolling5h,
+                    WindowDuration::ROLLING_5H,
+                    0.74,
+                    t0,
+                    t0 + 650,
+                ),
+                claude_history_test_window(
+                    WindowKind::Weekly7d,
+                    WindowDuration::WEEKLY_7D,
+                    0.33,
+                    t0,
+                    t0 + 604_800,
+                ),
+            ],
+        );
+        crate::history::record_and_attach_allowance_history(tmp.path(), &mut web_snap);
+
+        let aged =
+            advance_cached_snapshot_with_history(web_snap.clone(), t0 + 600, Some(tmp.path()));
+        assert_eq!(aged.providers[0].source_health, SourceHealth::SnapshotCache);
+        let ProviderState::Active {
+            allowance_history: aged_hist,
+            ..
+        } = &aged.providers[0].state
+        else {
+            return Err("expected active aged web snapshot".into());
+        };
+        assert_eq!(aged_hist.len(), 1);
+        assert_eq!(aged_hist[0].used_percent, 74);
+
+        let expired_5h = advance_cached_snapshot_with_history(web_snap, t0 + 700, Some(tmp.path()));
+        assert_eq!(
+            expired_5h.providers[0].source_health,
+            SourceHealth::SnapshotCache
+        );
+        let ProviderState::Active {
+            windows,
+            allowance_history: surviving_hist,
+            ..
+        } = &expired_5h.providers[0].state
+        else {
+            return Err("expected active surviving 7d window".into());
+        };
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].kind, WindowKind::Weekly7d);
+        assert_eq!(surviving_hist.len(), 1);
+        assert_eq!(surviving_hist[0].window_kind, Some(WindowKind::Weekly7d));
+        assert_eq!(surviving_hist[0].used_percent, 33);
         Ok(())
     }
 }

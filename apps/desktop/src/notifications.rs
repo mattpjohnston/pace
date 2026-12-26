@@ -389,6 +389,7 @@ mod tests {
                     plan_label: label("Claude Pro"),
                     windows: vec![active_window(used, elapsed, resets_at, now)],
                     sparkline: vec![],
+                    allowance_history: Vec::new(),
                     top_attribution: None,
                 },
                 last_attempt: None,

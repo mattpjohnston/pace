@@ -227,6 +227,7 @@ impl SimProviderState {
                 plan_label: NonEmptyLabel::new(self.id.display_name())?,
                 windows: vec![w5, w7],
                 sparkline,
+                allowance_history: Vec::new(),
                 top_attribution: None,
             },
             last_attempt: None,
@@ -312,7 +313,44 @@ fn verify_snapshot_invariants(
     let mut exhausted = 0_u64;
 
     for provider in &snapshot.providers {
-        if let ProviderState::Active { windows, .. } = &provider.state {
+        if let ProviderState::Active {
+            windows,
+            allowance_history,
+            ..
+        } = &provider.state
+        {
+            if allowance_history.len() > crate::domain::MAX_ALLOWANCE_HISTORY_POINTS {
+                return Err(SimViolation {
+                    seed,
+                    tick,
+                    reason: format!(
+                        "allowance_history len ({}) exceeds MAX_ALLOWANCE_HISTORY_POINTS",
+                        allowance_history.len()
+                    ),
+                });
+            }
+            for pair in allowance_history.windows(2) {
+                if pair[1].observed_at_unix_secs <= pair[0].observed_at_unix_secs {
+                    return Err(SimViolation {
+                        seed,
+                        tick,
+                        reason: "allowance_history timestamps are not strictly monotonic"
+                            .to_owned(),
+                    });
+                }
+            }
+            for pt in allowance_history {
+                if pt.used_percent > 100 {
+                    return Err(SimViolation {
+                        seed,
+                        tick,
+                        reason: format!(
+                            "allowance_history used_percent out of bounds: {}",
+                            pt.used_percent
+                        ),
+                    });
+                }
+            }
             for w in windows {
                 if let Some(elapsed) = w.elapsed {
                     let expected_pace = evaluate_pace(w.used, elapsed, w.window_secs);
@@ -608,12 +646,14 @@ mod tests {
                         plan_label: NonEmptyLabel::new(id.display_name())?,
                         windows: vec![first_win.clone()],
                         sparkline: vec![40],
+                        allowance_history: Vec::new(),
                         top_attribution: None,
                     },
                     (1, Some(w2)) => ProviderState::Active {
                         plan_label: NonEmptyLabel::new(id.display_name())?,
                         windows: vec![w2.clone()],
                         sparkline: vec![40],
+                        allowance_history: Vec::new(),
                         top_attribution: None,
                     },
                     _ => ProviderState::Degraded {

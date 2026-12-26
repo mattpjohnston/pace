@@ -446,6 +446,7 @@ fn build_active_edge_providers(now: u64) -> Result<Vec<ProviderSnapshot>, Box<dy
                 plan_label: NonEmptyLabel::new("Pro, Max")?,
                 windows: vec![win_a, win_b],
                 sparkline: vec![55],
+                allowance_history: Vec::new(),
                 top_attribution: None,
             },
             last_attempt: Some(RefreshAttempt {
@@ -475,6 +476,7 @@ fn build_active_edge_providers(now: u64) -> Result<Vec<ProviderSnapshot>, Box<dy
                 plan_label: NonEmptyLabel::new("Plus")?,
                 windows: vec![win_c],
                 sparkline: vec![100],
+                allowance_history: Vec::new(),
                 top_attribution: None,
             },
             last_attempt: Some(RefreshAttempt {
@@ -740,6 +742,7 @@ fn build_all_enum_variants_snapshot(now: u64) -> Result<DashboardSnapshot, Box<d
                     plan_label: NonEmptyLabel::new("Plan")?,
                     windows,
                     sparkline: vec![],
+                    allowance_history: Vec::new(),
                     top_attribution: None,
                 }
             }
@@ -976,6 +979,7 @@ fn toon_populated_bottleneck_and_evaluated_at_header() -> Result<(), Box<dyn Err
                 plan_label: NonEmptyLabel::new("Google AI Ultra")?,
                 windows: vec![win],
                 sparkline: vec![75],
+                allowance_history: Vec::new(),
                 top_attribution: None,
             },
             last_attempt: None,
@@ -1182,6 +1186,7 @@ fn toon_reset_tokens_expire_against_evaluated_at() -> Result<(), Box<dyn Error>>
                     plan_label: NonEmptyLabel::new("Plan")?,
                     windows: vec![],
                     sparkline: vec![],
+                    allowance_history: Vec::new(),
                     top_attribution: None,
                 },
                 last_attempt: None,
@@ -1382,6 +1387,7 @@ fn toon_multi_account_rows_expose_account_active_flag() -> Result<(), Box<dyn Er
             plan_label: NonEmptyLabel::new("Claude Max")?,
             windows: vec![],
             sparkline: vec![],
+            allowance_history: Vec::new(),
             top_attribution: None,
         },
         last_attempt: None,
@@ -1399,6 +1405,7 @@ fn toon_multi_account_rows_expose_account_active_flag() -> Result<(), Box<dyn Er
             plan_label: NonEmptyLabel::new("Claude Team")?,
             windows: vec![],
             sparkline: vec![],
+            allowance_history: Vec::new(),
             top_attribution: None,
         },
         last_attempt: None,

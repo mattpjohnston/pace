@@ -1,5 +1,6 @@
 import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js";
 import type {
+  AllowanceHistoryPoint,
   DashboardSnapshot,
   ProviderId,
   ProviderSnapshot,
@@ -15,17 +16,22 @@ import type {
 import type { FocusWarningTarget, PopoverLayout, SettingsTab, UiAppearance } from "../lib/bridge";
 import {
   formatDurationCompact,
+  formatHistoryReadout,
+  formatHistoryTimestamp,
   formatObservedAge,
   formatRefreshAttemptShort,
   formatSpendEstimate,
   formatTokensCompact,
   formatWindowLabel,
+  hasUsableAllowanceHistory,
   isProviderStaleOrFailing,
   isStaleObservation,
   providerInstanceKey,
   providerOldestObservedAt,
   ratioToPercentRounded,
   ratioToPpm,
+  resolveHistoryIndexForTimestamp,
+  summarizeHistoryEvents,
   summarizeSnapshotHealth,
 } from "../lib/format";
 import { BulletBar } from "./BulletBar";
@@ -265,6 +271,7 @@ function ProviderTraceDrawer(props: {
   displayName: string;
   accountLabel: string | null;
   samples: readonly number[];
+  allowanceHistory?: readonly AllowanceHistoryPoint[] | undefined;
   severity: BurnSeverity;
   attribution: string | null;
   providerSpend: ProviderSpendSummary | null;
@@ -281,8 +288,32 @@ function ProviderTraceDrawer(props: {
   onOpenSpend: () => void;
 }) {
   const [scrubIndex, setScrubIndex] = createSignal<number | null>(null);
+  const [scrubTimestamp, setScrubTimestamp] = createSignal<number | null>(null);
   const [copyState, setCopyState] = createSignal<"idle" | "copied" | "failed">("idle");
-  const showTrace = createMemo(() => hasUsableTrace(props.samples));
+  const useHistory = createMemo(() => hasUsableAllowanceHistory(props.allowanceHistory));
+  const useSparkline = createMemo(() => !useHistory() && hasUsableTrace(props.samples));
+  const showTrace = createMemo(() => useHistory() || useSparkline());
+  const seriesLength = createMemo(() =>
+    useHistory() ? (props.allowanceHistory?.length ?? 0) : props.samples.length,
+  );
+  const resolvedHistoryIndex = createMemo(() =>
+    useHistory() && props.allowanceHistory
+      ? resolveHistoryIndexForTimestamp(props.allowanceHistory, scrubTimestamp())
+      : null,
+  );
+  const historyMeta = createMemo(() => {
+    if (!useHistory() || !props.allowanceHistory) {
+      return null;
+    }
+    const summary = summarizeHistoryEvents(props.allowanceHistory);
+    const first = props.allowanceHistory[0];
+    const last = props.allowanceHistory[props.allowanceHistory.length - 1];
+    const spanText =
+      first && last
+        ? `${formatHistoryTimestamp(first.observed_at_unix_secs, props.nowUnix)} – ${formatHistoryTimestamp(last.observed_at_unix_secs, props.nowUnix)}`
+        : null;
+    return { ...summary, spanText };
+  });
   let copyTimer: number | undefined;
 
   onCleanup(() => {
@@ -291,13 +322,18 @@ function ProviderTraceDrawer(props: {
     }
   });
 
-  // Preserve scrubbed bucket across live refreshes, clamping to length and resetting when trace disappears.
+  // Preserve scrubbed bucket across live refreshes, anchoring history selections by timestamp
+  // and resetting when the trace disappears.
   createEffect(
-    () => ({ show: showTrace(), len: props.samples.length }),
-    ({ show, len }) => {
+    () => ({ show: showTrace(), len: seriesLength(), historyMode: useHistory() }),
+    ({ show, len, historyMode }) => {
       if (!show) {
         setScrubIndex(null);
+        setScrubTimestamp(null);
         return;
+      }
+      if (!historyMode) {
+        setScrubTimestamp(null);
       }
       setScrubIndex((cur) => {
         if (cur === null || len === 0) {
@@ -308,7 +344,12 @@ function ProviderTraceDrawer(props: {
     },
   );
 
-  const readout = () => formatActivityReadout(props.samples, scrubIndex());
+  const readout = () => {
+    if (useHistory() && props.allowanceHistory) {
+      return formatHistoryReadout(props.allowanceHistory, resolvedHistoryIndex(), props.nowUnix);
+    }
+    return formatActivityReadout(props.samples, scrubIndex());
+  };
   const hasSpend = () =>
     props.providerSpend !== null &&
     (props.providerSpend.today_tokens > 0 ||
@@ -361,19 +402,56 @@ function ProviderTraceDrawer(props: {
     <div class="pace-scrub-drawer" data-has-trace={showTrace() ? "true" : "false"}>
       <Show when={showTrace()}>
         <div class="mb-1.5 flex items-baseline justify-between gap-2 text-[11px]">
-          <strong class="font-semibold" style={{ color: "var(--ink)" }}>
-            Activity trend
+          <strong class="shrink-0 font-semibold" style={{ color: "var(--ink)" }}>
+            {useHistory() ? "Allowance history" : "Activity trend"}
           </strong>
-          <span class="tabular-nums truncate" style={{ color: "var(--muted)" }}>
+          <span
+            class={`tabular-nums truncate ${useHistory() ? "pace-history-readout" : ""}`}
+            style={{ color: "var(--muted)" }}
+          >
             {readout()}
           </span>
         </div>
         <BurnScrubber
           samples={props.samples}
+          historyPoints={useHistory() ? props.allowanceHistory : undefined}
+          referenceNowUnix={props.nowUnix}
           severity={props.severity}
-          label={`Scrub ${props.displayName} activity history`}
+          label={
+            useHistory()
+              ? `Scrub ${props.displayName} allowance history`
+              : `Scrub ${props.displayName} activity history`
+          }
           onIndexChange={(idx) => setScrubIndex(idx)}
+          onHistoryTimestampChange={(ts) => setScrubTimestamp(ts)}
         />
+        <Show when={historyMeta()}>
+          {(meta) => (
+            <div
+              class="pace-history-legend mt-1 flex min-w-0 items-center justify-between gap-2 text-[10px]"
+              style={{ color: "var(--muted)" }}
+            >
+              <span class="pace-history-readout tabular-nums min-w-0 truncate">
+                {meta().windowKind ? `${formatWindowLabel(meta().windowKind!, null)} · ` : ""}
+                {meta().spanText ?? ""}
+              </span>
+              <Show when={meta().resetCount > 0 || meta().gapCount > 0}>
+                <span class="flex shrink-0 items-center gap-2 whitespace-nowrap">
+                  <Show when={meta().resetCount > 0}>
+                    <span data-history-legend="reset" style={{ color: "var(--ink)" }}>
+                      ↻ {meta().resetCount} {meta().resetCount === 1 ? "reset" : "resets"}
+                    </span>
+                  </Show>
+                  <Show when={meta().gapCount > 0}>
+                    <span data-history-legend="gap">
+                      ⋯ {meta().gapCount} {meta().gapCount === 1 ? "gap" : "gaps"}
+                    </span>
+                  </Show>
+                </span>
+              </Show>
+            </div>
+          )}
+        </Show>
       </Show>
 
       <Show when={observedReading()}>
@@ -1107,7 +1185,11 @@ export function PopoverView(props: PopoverViewProps) {
         }
       >
         {(active) => {
-          const hasTrace = createMemo(() => hasUsableTrace(active().sparkline));
+          const hasTrace = createMemo(
+            () =>
+              hasUsableAllowanceHistory(active().allowance_history) ||
+              hasUsableTrace(active().sparkline),
+          );
           const attributionText = createMemo(() => {
             const attr = active().top_attribution;
             if (!attr) return null;
@@ -1445,6 +1527,7 @@ export function PopoverView(props: PopoverViewProps) {
                     displayName={accessibleScope()}
                     accountLabel={getProvider().account_label ?? null}
                     samples={active().sparkline}
+                    allowanceHistory={active().allowance_history}
                     severity={sev()}
                     attribution={attributionText()}
                     providerSpend={spendByProvider().get(getProvider().id) ?? null}

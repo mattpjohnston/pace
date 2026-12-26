@@ -7,12 +7,27 @@ use ts_rs::TS;
 /// Schema version for `DashboardSnapshot` payloads shared across CLI, TUI, and GUI IPC.
 pub const SNAPSHOT_SCHEMA_VERSION: u32 = 2;
 
+/// Maximum number of timestamped allowance history points retained per provider account.
+pub const MAX_ALLOWANCE_HISTORY_POINTS: usize = 96;
+
+/// Minimum elapsed time in seconds between consecutive observations to flag an offline gap (`> 30m`).
+pub const ALLOWANCE_HISTORY_OFFLINE_GAP_SECS: u64 = 1_800;
+
+/// Clock/API jitter tolerance in seconds when comparing window reset anchors across polls.
+pub const ALLOWANCE_HISTORY_RESET_JITTER_SECS: u64 = 60;
+
+/// Minimum single-step percentage drop for the same window cadence that indicates a reset boundary.
+pub const ALLOWANCE_HISTORY_RESET_DROP_PCT: u8 = 15;
+
 /// Errors produced when constructing validated domain refinement types.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum DomainError {
     /// Ratio was outside `[0.0, 1.0]` or non-finite.
     #[error("ratio must be finite and within 0.0..=1.0, got {0}")]
     InvalidRatio(String),
+    /// Percentage was outside `0..=100`.
+    #[error("percentage must be within 0..=100, got {0}")]
+    InvalidPercent(u8),
     /// Denominator was zero when building a ratio.
     #[error("ratio denominator must be non-zero")]
     ZeroDenominator,
@@ -552,6 +567,313 @@ pub enum SourceHealth {
     ParseError,
 }
 
+#[derive(Deserialize)]
+struct RawAllowanceHistoryPoint {
+    observed_at_unix_secs: u64,
+    used_percent: u8,
+    #[serde(default)]
+    window_kind: Option<WindowKind>,
+    #[serde(default)]
+    reset_boundary: bool,
+    #[serde(default)]
+    offline_gap: bool,
+}
+
+/// Single timestamped allowance reading recorded in a provider account's bounded local history ring.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+pub struct AllowanceHistoryPoint {
+    /// UNIX timestamp in seconds when this allowance reading was observed.
+    pub observed_at_unix_secs: u64,
+    /// Rounded consumed quota percentage (`0..=100`).
+    pub used_percent: u8,
+    /// Window cadence tracked by this reading when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_kind: Option<WindowKind>,
+    /// True when a quota window reset occurred between the previous reading and this point.
+    #[serde(default)]
+    pub reset_boundary: bool,
+    /// True when an offline/unobserved gap (`> 30m`) preceded this reading.
+    #[serde(default)]
+    pub offline_gap: bool,
+}
+
+impl AllowanceHistoryPoint {
+    /// Constructs a validated [`AllowanceHistoryPoint`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError::InvalidPercent`] if `used_percent > 100`.
+    pub const fn new(
+        observed_at_unix_secs: u64,
+        used_percent: u8,
+        window_kind: Option<WindowKind>,
+        reset_boundary: bool,
+        offline_gap: bool,
+    ) -> Result<Self, DomainError> {
+        if used_percent > 100 {
+            return Err(DomainError::InvalidPercent(used_percent));
+        }
+        Ok(Self {
+            observed_at_unix_secs,
+            used_percent,
+            window_kind,
+            reset_boundary,
+            offline_gap,
+        })
+    }
+
+    /// Constructs an [`AllowanceHistoryPoint`] from a validated [`Ratio`].
+    #[must_use]
+    pub fn from_ratio(
+        observed_at_unix_secs: u64,
+        used: Ratio,
+        window_kind: Option<WindowKind>,
+        reset_boundary: bool,
+        offline_gap: bool,
+    ) -> Self {
+        Self {
+            observed_at_unix_secs,
+            used_percent: used.percent_rounded(),
+            window_kind,
+            reset_boundary,
+            offline_gap,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for AllowanceHistoryPoint {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = RawAllowanceHistoryPoint::deserialize(deserializer)?;
+        Self::new(
+            raw.observed_at_unix_secs,
+            raw.used_percent,
+            raw.window_kind,
+            raw.reset_boundary,
+            raw.offline_gap,
+        )
+        .map_err(serde::de::Error::custom)
+    }
+}
+
+/// Input observation fed into an [`AllowanceHistoryRing`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AllowanceObservation {
+    /// UNIX timestamp in seconds when the window reading was observed.
+    pub observed_at_unix_secs: u64,
+    /// Rounded consumed quota percentage (`0..=100`).
+    pub used_percent: u8,
+    /// Window cadence tracked for this reading when known.
+    pub window_kind: Option<WindowKind>,
+    /// Optional sub-pool label used to prevent cross-pool false reset detection.
+    pub pool_label: Option<String>,
+    /// Immutable UNIX timestamp when this window resets when known.
+    pub resets_at_unix_secs: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct RawAllowanceHistoryRing {
+    #[serde(default)]
+    points: Vec<AllowanceHistoryPoint>,
+    #[serde(default)]
+    last_resets_at_unix_secs: Option<u64>,
+    #[serde(default)]
+    last_pool_label: Option<String>,
+}
+
+/// Bounded, strictly monotonic local ring of timestamped allowance readings for one provider account.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct AllowanceHistoryRing {
+    points: Vec<AllowanceHistoryPoint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_resets_at_unix_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_pool_label: Option<String>,
+}
+
+impl AllowanceHistoryRing {
+    /// Creates an empty [`AllowanceHistoryRing`].
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            points: Vec::new(),
+            last_resets_at_unix_secs: None,
+            last_pool_label: None,
+        }
+    }
+
+    /// Borrows the ordered, bounded history points (oldest first).
+    #[must_use]
+    pub fn points(&self) -> &[AllowanceHistoryPoint] {
+        &self.points
+    }
+
+    /// Returns the number of stored points (`<= MAX_ALLOWANCE_HISTORY_POINTS`).
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.points.len()
+    }
+
+    /// Returns `true` when no points have been recorded yet.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.points.is_empty()
+    }
+
+    /// Returns the newest recorded observation timestamp when non-empty.
+    #[must_use]
+    pub fn latest_observed_at(&self) -> Option<u64> {
+        self.points.last().map(|pt| pt.observed_at_unix_secs)
+    }
+
+    /// Returns the last tracked reset anchor timestamp when known.
+    #[must_use]
+    pub const fn last_resets_at_unix_secs(&self) -> Option<u64> {
+        self.last_resets_at_unix_secs
+    }
+
+    /// Drops the oldest points from the front so at most `max_points` remain.
+    pub fn trim_oldest(&mut self, max_points: usize) {
+        if self.points.len() > max_points {
+            let excess = self.points.len() - max_points;
+            self.points.drain(0..excess);
+        }
+    }
+
+    /// Records a new allowance observation while enforcing bounds, strict timestamp monotonicity,
+    /// reset-boundary detection, and offline-gap detection.
+    ///
+    /// Returns `Ok(true)` when the ring changed and `Ok(false)` when a stale or duplicate
+    /// timestamp was ignored.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError::InvalidPercent`] when `obs.used_percent > 100`.
+    pub fn record(&mut self, obs: AllowanceObservation) -> Result<bool, DomainError> {
+        if obs.used_percent > 100 {
+            return Err(DomainError::InvalidPercent(obs.used_percent));
+        }
+
+        let Some(&prev) = self.points.last() else {
+            self.points.push(AllowanceHistoryPoint {
+                observed_at_unix_secs: obs.observed_at_unix_secs,
+                used_percent: obs.used_percent,
+                window_kind: obs.window_kind,
+                reset_boundary: false,
+                offline_gap: false,
+            });
+            self.last_resets_at_unix_secs = obs.resets_at_unix_secs;
+            self.last_pool_label = obs.pool_label;
+            return Ok(true);
+        };
+
+        if obs.observed_at_unix_secs <= prev.observed_at_unix_secs {
+            return Ok(false);
+        }
+
+        let delta_secs = obs.observed_at_unix_secs - prev.observed_at_unix_secs;
+        let offline_gap = delta_secs > ALLOWANCE_HISTORY_OFFLINE_GAP_SECS;
+
+        let same_window_kind = match (prev.window_kind, obs.window_kind) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        };
+        let same_pool = match (self.last_pool_label.as_deref(), obs.pool_label.as_deref()) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        };
+        let comparable_window = same_window_kind && same_pool;
+
+        let reset_time_passed = self.last_resets_at_unix_secs.is_some_and(|prev_reset| {
+            prev.observed_at_unix_secs < prev_reset && obs.observed_at_unix_secs >= prev_reset
+        });
+        let reset_time_advanced = matches!(
+            (self.last_resets_at_unix_secs, obs.resets_at_unix_secs),
+            (Some(prev_reset), Some(new_reset))
+                if new_reset > prev_reset.saturating_add(ALLOWANCE_HISTORY_RESET_JITTER_SECS)
+        );
+        let sharp_usage_drop =
+            prev.used_percent.saturating_sub(obs.used_percent) >= ALLOWANCE_HISTORY_RESET_DROP_PCT;
+        let reset_boundary =
+            comparable_window && (reset_time_passed || reset_time_advanced || sharp_usage_drop);
+
+        if comparable_window {
+            if let Some(new_reset) = obs.resets_at_unix_secs {
+                let keep_prev_anchor = !reset_boundary
+                    && self.last_resets_at_unix_secs.is_some_and(|prev_reset| {
+                        new_reset.abs_diff(prev_reset) <= ALLOWANCE_HISTORY_RESET_JITTER_SECS
+                    });
+                if !keep_prev_anchor {
+                    self.last_resets_at_unix_secs = Some(new_reset);
+                }
+            } else if reset_boundary {
+                self.last_resets_at_unix_secs = None;
+            }
+            if obs.pool_label.is_some() {
+                self.last_pool_label = obs.pool_label;
+            }
+        } else {
+            self.last_resets_at_unix_secs = obs.resets_at_unix_secs;
+            self.last_pool_label = obs.pool_label;
+        }
+
+        // Coalesce continuous identical flat plateaus so 30s steady polling preserves multi-hour history
+        // while keeping both plateau endpoints, every transition, and every reset/gap marker intact.
+        let can_extend_plateau = !reset_boundary
+            && !offline_gap
+            && prev.used_percent == obs.used_percent
+            && prev.window_kind == obs.window_kind
+            && !prev.reset_boundary
+            && !prev.offline_gap
+            && self.points.len() >= 2
+            && self
+                .points
+                .get(self.points.len() - 2)
+                .is_some_and(|before_prev| {
+                    before_prev.used_percent == obs.used_percent
+                        && before_prev.window_kind == obs.window_kind
+                });
+        if can_extend_plateau {
+            if let Some(last) = self.points.last_mut() {
+                last.observed_at_unix_secs = obs.observed_at_unix_secs;
+            }
+            return Ok(true);
+        }
+
+        self.points.push(AllowanceHistoryPoint {
+            observed_at_unix_secs: obs.observed_at_unix_secs,
+            used_percent: obs.used_percent,
+            window_kind: obs.window_kind,
+            reset_boundary,
+            offline_gap,
+        });
+        self.trim_oldest(MAX_ALLOWANCE_HISTORY_POINTS);
+        Ok(true)
+    }
+}
+
+impl<'de> Deserialize<'de> for AllowanceHistoryRing {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = RawAllowanceHistoryRing::deserialize(deserializer)?;
+        let mut points: Vec<AllowanceHistoryPoint> =
+            Vec::with_capacity(raw.points.len().min(MAX_ALLOWANCE_HISTORY_POINTS));
+        for pt in raw.points {
+            if points
+                .last()
+                .is_none_or(|prev| pt.observed_at_unix_secs > prev.observed_at_unix_secs)
+            {
+                points.push(pt);
+            }
+        }
+        let mut ring = Self {
+            points,
+            last_resets_at_unix_secs: raw.last_resets_at_unix_secs,
+            last_pool_label: raw.last_pool_label,
+        };
+        ring.trim_oldest(MAX_ALLOWANCE_HISTORY_POINTS);
+        Ok(ring)
+    }
+}
+
 /// Current operational state for a provider in the dashboard snapshot.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -564,6 +886,9 @@ pub enum ProviderState {
         windows: Vec<QuotaWindow>,
         /// Normalized recent burn samples (`0..=100`) for Layer 2 sparklines.
         sparkline: Vec<u8>,
+        /// Bounded local timestamped allowance history recording reset boundaries and offline gaps.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        allowance_history: Vec<AllowanceHistoryPoint>,
         /// Optional top project/model attribution for Layer 2 inspector.
         top_attribution: Option<AttributionSummary>,
     },

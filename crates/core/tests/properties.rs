@@ -1,9 +1,12 @@
 use pace_core::{
-    Clock, DashboardSnapshot, DomainError, NonEmptyLabel, PaceStatus, ProviderId, ProviderSnapshot,
-    ProviderState, QuotaWindow, Ratio, SimConfig, SourceHealth, SpendRollupEntry, SpendSnapshot,
-    TokenCounts, UsdAmount, VirtualClock, WindowDuration, WindowKind, build_dashboard,
-    build_spend_snapshot, days_since_epoch_to_ymd, evaluate_pace, remaining_secs, run_simulation,
-    select_bottleneck, unix_secs_to_ymd, ymd_to_days_since_epoch,
+    ALLOWANCE_HISTORY_OFFLINE_GAP_SECS, ALLOWANCE_HISTORY_RESET_DROP_PCT,
+    ALLOWANCE_HISTORY_RESET_JITTER_SECS, AllowanceHistoryPoint, AllowanceHistoryRing,
+    AllowanceObservation, Clock, DashboardSnapshot, DomainError, MAX_ALLOWANCE_HISTORY_POINTS,
+    NonEmptyLabel, PaceStatus, ProviderId, ProviderSnapshot, ProviderState, QuotaWindow, Ratio,
+    SimConfig, SourceHealth, SpendRollupEntry, SpendSnapshot, TokenCounts, UsdAmount, VirtualClock,
+    WindowDuration, WindowKind, build_dashboard, build_spend_snapshot, days_since_epoch_to_ymd,
+    evaluate_pace, remaining_secs, run_simulation, select_bottleneck, unix_secs_to_ymd,
+    ymd_to_days_since_epoch,
 };
 use proptest::prelude::*;
 
@@ -332,6 +335,7 @@ fn bottleneck_prefers_exhausted_longest_lockout_and_smallest_eta()
                 plan_label: label("Plus"),
                 windows: vec![codex_w],
                 sparkline: vec![10, 40, 85],
+                allowance_history: Vec::new(),
                 top_attribution: None,
             },
             last_attempt: None,
@@ -349,6 +353,7 @@ fn bottleneck_prefers_exhausted_longest_lockout_and_smallest_eta()
                 plan_label: label("Pro"),
                 windows: vec![claude_w],
                 sparkline: vec![20, 50, 70],
+                allowance_history: Vec::new(),
                 top_attribution: None,
             },
             last_attempt: None,
@@ -409,6 +414,7 @@ fn bottleneck_exhausted_prefers_longest_lockout() -> Result<(), Box<dyn std::err
             plan_label: label("Ultra"),
             windows: vec![rolling_exhausted, weekly_exhausted],
             sparkline: vec![100],
+            allowance_history: Vec::new(),
             top_attribution: None,
         },
         last_attempt: None,
@@ -448,6 +454,7 @@ fn bottleneck_tie_break_preserves_first_provider() -> Result<(), Box<dyn std::er
                 plan_label: label("Pro"),
                 windows: vec![rolling_exhausted.clone()],
                 sparkline: vec![100],
+                allowance_history: Vec::new(),
                 top_attribution: None,
             },
             last_attempt: None,
@@ -465,6 +472,7 @@ fn bottleneck_tie_break_preserves_first_provider() -> Result<(), Box<dyn std::er
                 plan_label: label("Plus"),
                 windows: vec![rolling_exhausted],
                 sparkline: vec![100],
+                allowance_history: Vec::new(),
                 top_attribution: None,
             },
             last_attempt: None,
@@ -565,6 +573,7 @@ fn observation_id_and_extracted_warning_bind_account_and_window()
                     plan_label: label("Claude Pro"),
                     windows: vec![rolling_window.clone(), weekly_window],
                     sparkline: vec![10, 72],
+                    allowance_history: Vec::new(),
                     top_attribution: None,
                 },
                 last_attempt: None,
@@ -634,6 +643,7 @@ fn extract_observed_warning_picks_exhausted_among_duplicate_windows()
                 plan_label: label("Claude Pro"),
                 windows: vec![low_5h, exhausted_5h],
                 sparkline: Vec::new(),
+                allowance_history: Vec::new(),
                 top_attribution: None,
             },
             last_attempt: None,
@@ -702,6 +712,7 @@ fn extract_observed_warning_distinguishes_duplicate_exhausted_lockouts()
                 plan_label: label("Claude Pro"),
                 windows: vec![short_exhausted, long_exhausted.clone()],
                 sparkline: Vec::new(),
+                allowance_history: Vec::new(),
                 top_attribution: None,
             },
             last_attempt: None,
@@ -829,6 +840,7 @@ proptest! {
                     plan_label: label("Pro"),
                     windows: vec![win],
                     sparkline: vec![10, 20, 30],
+                    allowance_history: Vec::new(),
                     top_attribution: None,
                 },
                 last_attempt: None,
@@ -962,6 +974,7 @@ fn elapsed_only_window_anchors_to_observed_at_across_captures()
             plan_label: label("Claude Pro"),
             windows: vec![win.clone()],
             sparkline: Vec::new(),
+            allowance_history: Vec::new(),
             top_attribution: None,
         },
         last_attempt: None,
@@ -975,4 +988,176 @@ fn elapsed_only_window_anchors_to_observed_at_across_captures()
     assert_eq!(b2.resets_at_unix_secs, Some(obs_ts + 9_000));
     assert_eq!(b1.observation_id, b2.observation_id);
     Ok(())
+}
+
+const fn obs(
+    observed_at_unix_secs: u64,
+    used_percent: u8,
+    window_kind: Option<WindowKind>,
+    resets_at_unix_secs: Option<u64>,
+) -> AllowanceObservation {
+    AllowanceObservation {
+        observed_at_unix_secs,
+        used_percent,
+        window_kind,
+        pool_label: None,
+        resets_at_unix_secs,
+    }
+}
+
+#[test]
+fn allowance_history_ring_detects_resets_gaps_and_plateaus()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut ring = AllowanceHistoryRing::new();
+    let t0 = 1_765_000_000;
+    let w5 = Some(WindowKind::Rolling5h);
+
+    // Invalid >100% rejected cleanly without mutating ring.
+    assert_eq!(
+        ring.record(obs(t0, 120, w5, Some(t0 + 18_000))),
+        Err(DomainError::InvalidPercent(120))
+    );
+    assert!(ring.is_empty());
+
+    // First sample has no reset or gap markers; non-increasing timestamps are ignored.
+    assert!(ring.record(obs(t0, 25, w5, Some(t0 + 10_000)))?);
+    assert!(!ring.record(obs(t0, 30, w5, Some(t0 + 10_000)))?);
+    assert!(!ring.record(obs(t0 - 60, 10, w5, Some(t0 + 10_000)))?);
+    assert_eq!(ring.len(), 1);
+    assert!(!ring.points()[0].reset_boundary && !ring.points()[0].offline_gap);
+
+    // Reset jitter within tolerance (<= 60s) does NOT falsely mark reset_boundary.
+    assert!(ring.record(obs(
+        t0 + 300,
+        48,
+        w5,
+        Some(t0 + 10_000 + ALLOWANCE_HISTORY_RESET_JITTER_SECS),
+    ))?);
+    assert!(!ring.points()[1].reset_boundary && !ring.points()[1].offline_gap);
+
+    // Steady plateau coalesces intermediate identical polls while preserving endpoints.
+    assert!(ring.record(obs(t0 + 600, 48, w5, Some(t0 + 10_000)))?);
+    assert!(ring.record(obs(t0 + 900, 48, w5, Some(t0 + 10_000)))?);
+    assert_eq!(ring.len(), 3);
+    assert_eq!(ring.points()[2].observed_at_unix_secs, t0 + 900);
+
+    // Reset boundary detected when resets_at advances beyond jitter (>60s).
+    assert!(ring.record(obs(t0 + 1_200, 5, w5, Some(t0 + 28_000)))?);
+    assert!(ring.points()[3].reset_boundary && !ring.points()[3].offline_gap);
+
+    // Offline gap detected strictly above ALLOWANCE_HISTORY_OFFLINE_GAP_SECS (> 30m).
+    let after_gap = t0 + 1_200 + ALLOWANCE_HISTORY_OFFLINE_GAP_SECS + 1;
+    assert!(ring.record(obs(after_gap, 18, w5, Some(t0 + 28_000)))?);
+    assert!(!ring.points()[4].reset_boundary && ring.points()[4].offline_gap);
+
+    // Sharp usage drop (>= 15%) marks reset_boundary even without resets_at metadata.
+    let mut no_reset_ring = AllowanceHistoryRing::new();
+    no_reset_ring.record(obs(t0, 60, w5, None))?;
+    no_reset_ring.record(obs(
+        t0 + 300,
+        60 - ALLOWANCE_HISTORY_RESET_DROP_PCT,
+        w5,
+        None,
+    ))?;
+    assert!(no_reset_ring.points()[1].reset_boundary);
+
+    // Switching window_kind does NOT falsely trigger reset_boundary.
+    let mut switch_ring = AllowanceHistoryRing::new();
+    switch_ring.record(obs(t0, 85, w5, Some(t0 + 5_000)))?;
+    switch_ring.record(obs(
+        t0 + 300,
+        20,
+        Some(WindowKind::Weekly7d),
+        Some(t0 + 500_000),
+    ))?;
+    assert!(!switch_ring.points()[1].reset_boundary);
+    Ok(())
+}
+
+#[test]
+fn allowance_history_ring_enforces_bounds_sanitization_and_wire_compat()
+-> Result<(), Box<dyn std::error::Error>> {
+    let t0 = 1_765_000_000;
+    assert_eq!(
+        AllowanceHistoryPoint::new(t0, 101, Some(WindowKind::Rolling5h), false, false),
+        Err(DomainError::InvalidPercent(101))
+    );
+    assert!(
+        serde_json::from_str::<AllowanceHistoryPoint>(
+            r#"{"observed_at_unix_secs":1765000000,"used_percent":101}"#
+        )
+        .is_err()
+    );
+    let minimal: AllowanceHistoryPoint =
+        serde_json::from_str(r#"{"observed_at_unix_secs":1765000000,"used_percent":42}"#)?;
+    assert_eq!(minimal.window_kind, None);
+    assert!(!minimal.reset_boundary && !minimal.offline_gap);
+
+    // Wire compatibility: schema_version=2 Active state omits empty allowance_history and deserializes legacy JSON without it.
+    let legacy_json = r#"{"status":"active","plan_label":"Claude Pro","windows":[],"sparkline":[10,20],"top_attribution":null}"#;
+    let decoded: ProviderState = serde_json::from_str(legacy_json)?;
+    assert_eq!(
+        decoded,
+        ProviderState::Active {
+            plan_label: label("Claude Pro"),
+            windows: Vec::new(),
+            sparkline: vec![10, 20],
+            allowance_history: Vec::new(),
+            top_attribution: None,
+        }
+    );
+    assert!(!serde_json::to_string(&decoded)?.contains("allowance_history"));
+
+    // Ring bound enforcement + deserialization sanitization of out-of-order / duplicate payloads.
+    let mut bounded = AllowanceHistoryRing::new();
+    for idx in 0_u64..(MAX_ALLOWANCE_HISTORY_POINTS as u64 + 40) {
+        let pct = u8::try_from((idx * 7) % 101).unwrap_or(0);
+        bounded.record(obs(t0 + idx * 120, pct, Some(WindowKind::Rolling5h), None))?;
+    }
+    assert_eq!(bounded.len(), MAX_ALLOWANCE_HISTORY_POINTS);
+    for pair in bounded.points().windows(2) {
+        assert!(pair[1].observed_at_unix_secs > pair[0].observed_at_unix_secs);
+    }
+
+    let unsorted_json = r#"{"points":[
+        {"observed_at_unix_secs":200,"used_percent":20},
+        {"observed_at_unix_secs":150,"used_percent":10},
+        {"observed_at_unix_secs":200,"used_percent":25},
+        {"observed_at_unix_secs":300,"used_percent":35}
+    ]}"#;
+    let sanitized: AllowanceHistoryRing = serde_json::from_str(unsorted_json)?;
+    assert_eq!(sanitized.len(), 2);
+    assert_eq!(sanitized.points()[0].observed_at_unix_secs, 200);
+    assert_eq!(sanitized.points()[1].observed_at_unix_secs, 300);
+    Ok(())
+}
+
+proptest! {
+    #[test]
+    fn allowance_history_ring_always_bounded_monotonic_and_valid_percent(
+        deltas in prop::collection::vec(0_u64..7_200, 1..180),
+        percents in prop::collection::vec(0_u8..=100, 180),
+    ) {
+        let mut ring = AllowanceHistoryRing::new();
+        let mut ts = 1_765_000_000_u64;
+        for (idx, delta) in deltas.into_iter().enumerate() {
+            ts = ts.saturating_add(delta);
+            let pct = percents[idx];
+            let res = ring.record(AllowanceObservation {
+                observed_at_unix_secs: ts,
+                used_percent: pct,
+                window_kind: Some(WindowKind::Rolling5h),
+                pool_label: None,
+                resets_at_unix_secs: None,
+            });
+            prop_assert!(res.is_ok());
+            prop_assert!(ring.len() <= MAX_ALLOWANCE_HISTORY_POINTS);
+            for pt in ring.points() {
+                prop_assert!(pt.used_percent <= 100);
+            }
+            for pair in ring.points().windows(2) {
+                prop_assert!(pair[1].observed_at_unix_secs > pair[0].observed_at_unix_secs);
+            }
+        }
+    }
 }

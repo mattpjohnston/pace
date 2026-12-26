@@ -473,20 +473,27 @@ pub fn write_web_telemetry_atomic(
     Ok(target)
 }
 
-/// Removes `<cache_root>/pace/web-telemetry/<provider>.json` if present and invalidates `last-snapshot.json`.
+/// Removes `<cache_root>/pace/web-telemetry/<provider>.json` and persisted web allowance history
+/// for `id` if present, and invalidates `last-snapshot.json`.
 ///
 /// # Errors
 ///
-/// Returns an error if deleting the existing telemetry file fails (other than `NotFound`).
+/// Returns an error if deleting the existing telemetry file or clearing persisted web history fails
+/// (other than `NotFound`).
 pub fn remove_web_telemetry(cache_root: &Path, id: ProviderId) -> Result<bool, String> {
     let target = web_telemetry_path(cache_root, id);
-    let removed = match fs::remove_file(&target) {
-        Ok(()) => true,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
-        Err(err) => return Err(format!("failed to remove {}: {err}", target.display())),
+    let removed_telemetry = match fs::remove_file(&target) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(format!("failed to remove {}: {err}", target.display())),
     };
     let _ = fs::remove_file(cache_root.join("pace").join("last-snapshot.json"));
-    Ok(removed)
+    let removed_history = crate::history::remove_web_allowance_history(cache_root, id);
+    match (removed_telemetry, removed_history) {
+        (Ok(t), Ok(h)) => Ok(t || h),
+        (Err(e1), Err(e2)) => Err(format!("{e1}; {e2}")),
+        (Err(e), Ok(_)) | (Ok(_), Err(e)) => Err(e),
+    }
 }
 
 /// Typed reason a web connector needs user attention.
@@ -893,6 +900,7 @@ pub fn snapshot_from_web_telemetry(
             plan_label,
             windows,
             sparkline: Vec::new(),
+            allowance_history: Vec::new(),
             top_attribution: None,
         },
         last_attempt,
@@ -1267,6 +1275,7 @@ mod tests {
                 plan_label: NonEmptyLabel::new("Claude Pro")?,
                 windows: vec![older_win],
                 sparkline: vec![10, 15, 20, 25],
+                allowance_history: Vec::new(),
                 top_attribution: Some(AttributionSummary {
                     top_project: NonEmptyLabel::new("pace")?,
                     top_model: NonEmptyLabel::new("claude-sonnet-4-6")?,
@@ -1316,6 +1325,7 @@ mod tests {
                 plan_label: NonEmptyLabel::new("Claude Pro")?,
                 windows: vec![newer_win],
                 sparkline: vec![55],
+                allowance_history: Vec::new(),
                 top_attribution: None,
             },
             last_attempt: None,
@@ -1361,6 +1371,7 @@ mod tests {
                 plan_label: NonEmptyLabel::new("Claude Pro")?,
                 windows: vec![older_win],
                 sparkline: vec![10, 15, 20, 25],
+                allowance_history: Vec::new(),
                 top_attribution: Some(AttributionSummary {
                     top_project: NonEmptyLabel::new("pace")?,
                     top_model: NonEmptyLabel::new("claude-sonnet-4-6")?,
@@ -1548,6 +1559,7 @@ mod tests {
                 plan_label: NonEmptyLabel::new("ChatGPT Plus")?,
                 windows: vec![local_win],
                 sparkline: vec![25],
+                allowance_history: Vec::new(),
                 top_attribution: None,
             },
             last_attempt: None,
@@ -1594,6 +1606,7 @@ mod tests {
                 plan_label: NonEmptyLabel::new("Claude Pro")?,
                 windows: vec![older_win],
                 sparkline: vec![10, 20, 30],
+                allowance_history: Vec::new(),
                 top_attribution: Some(AttributionSummary {
                     top_project: NonEmptyLabel::new("private-repo")?,
                     top_model: NonEmptyLabel::new("claude-sonnet-4-6")?,
@@ -1658,6 +1671,7 @@ mod tests {
                 plan_label: NonEmptyLabel::new("Claude Pro")?,
                 windows: vec![older_win],
                 sparkline: vec![10, 20, 30],
+                allowance_history: Vec::new(),
                 top_attribution: Some(AttributionSummary {
                     top_project: NonEmptyLabel::new("private-repo")?,
                     top_model: NonEmptyLabel::new("claude-sonnet-4-6")?,
@@ -1779,6 +1793,7 @@ mod tests {
                 plan_label: NonEmptyLabel::new("Claude Pro")?,
                 windows: vec![older_win],
                 sparkline: vec![10, 20, 30],
+                allowance_history: Vec::new(),
                 top_attribution: Some(AttributionSummary {
                     top_project: NonEmptyLabel::new("private-repo")?,
                     top_model: NonEmptyLabel::new("claude-sonnet-4-6")?,
@@ -1840,6 +1855,7 @@ mod tests {
                 plan_label: NonEmptyLabel::new("Claude Pro")?,
                 windows: vec![older_win],
                 sparkline: vec![10, 20, 30],
+                allowance_history: Vec::new(),
                 top_attribution: Some(AttributionSummary {
                     top_project: NonEmptyLabel::new("team-a-repo")?,
                     top_model: NonEmptyLabel::new("claude-sonnet-4-6")?,
@@ -2105,6 +2121,7 @@ mod tests {
                     None,
                 )],
                 sparkline: Vec::new(),
+                allowance_history: Vec::new(),
                 top_attribution: None,
             },
             last_attempt: None,
