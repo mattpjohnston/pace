@@ -1239,7 +1239,10 @@ fn collect_setup_snippets(flags: [Option<SetupSnippetKind>; 4]) -> Vec<SetupSnip
 }
 
 fn default_command() -> Command {
-    if std::io::stdout().is_terminal() && std::io::stdin().is_terminal() {
+    if std::io::stdout().is_terminal()
+        && std::io::stdin().is_terminal()
+        && std::env::var_os("TERM").is_none_or(|term| !term.is_empty() && term != "dumb")
+    {
         Command::Tui {
             fixture_dir: None,
             now: 1_765_000_000,

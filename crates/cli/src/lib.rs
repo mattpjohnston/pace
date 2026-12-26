@@ -10,6 +10,10 @@ use pace_core::{
     DashboardSnapshot, ObservedWarning, PaceStatus, ProviderState, SourceHealth, SpendSnapshot,
     provider_freshness_tag, snapshot_ref_now, summarize_snapshot_freshness,
 };
+use pace_tui::format::{
+    display_width, fit_column, pool_suffix, provider_label, sanitize_terminal_label,
+    spend_model_label,
+};
 use pace_tui::{
     format_duration_opt, format_token_split, format_tokens_compact, format_tokens_per_min,
     format_usd_compact,
@@ -85,26 +89,19 @@ fn build_tooltip_lines(snapshot: &DashboardSnapshot) -> String {
     let ref_now = snapshot_ref_now(snapshot);
     let mut lines = Vec::new();
     for p in &snapshot.providers {
-        let multi_account = snapshot
-            .providers
-            .iter()
-            .filter(|other| other.id == p.id)
-            .count()
-            > 1;
-        let label = match p.account_label.as_ref() {
-            Some(acct) if multi_account => format!("{} ({acct})", p.short_code),
-            _ => p.short_code.to_string(),
-        };
+        let label = provider_label(
+            snapshot,
+            p.id,
+            p.short_code.as_str(),
+            p.account_label.as_ref(),
+        );
         match &p.state {
             ProviderState::Active { windows, .. } => {
                 let stale_suffix =
                     provider_freshness_tag(p, snapshot.captured_at_unix_secs, ref_now)
                         .map_or_else(String::new, |tag| format!(" [{tag}]"));
                 for w in windows {
-                    let pool = w
-                        .pool_label
-                        .as_ref()
-                        .map_or_else(String::new, |lbl| format!("·{lbl}"));
+                    let pool = pool_suffix(w.pool_label.as_ref(), p.short_code.as_str());
                     let reset = format_duration_opt(w.resets_in_secs);
                     let marker = match w.pace {
                         PaceStatus::BurningHot { .. } => " !",
@@ -156,16 +153,12 @@ fn build_tooltip_lines(snapshot: &DashboardSnapshot) -> String {
     }
 }
 
-fn format_bottleneck_label(b: &pace_core::BottleneckSummary) -> String {
-    let pool = b
-        .pool_label
-        .as_ref()
-        .map_or_else(String::new, |lbl| format!("·{lbl}"));
-    format!(
-        "{}{} {}",
-        b.provider_short,
-        pool,
-        b.window_kind.duration_label(b.window_secs)
+fn bottleneck_provider(snapshot: &DashboardSnapshot, b: &pace_core::BottleneckSummary) -> String {
+    provider_label(
+        snapshot,
+        b.provider_id,
+        b.provider_short.as_str(),
+        b.account_label.as_ref(),
     )
 }
 
@@ -233,15 +226,12 @@ fn render_text(snapshot: &DashboardSnapshot) -> String {
             } else {
                 String::new()
             };
+            let provider = bottleneck_provider(snapshot, b);
+            let pool = pool_suffix(b.pool_label.as_ref(), b.provider_short.as_str());
+            let duration = b.window_kind.duration_label(b.window_secs);
             format!(
-                "{} {}% · resets {}{}{}{}{}",
-                format_bottleneck_label(b),
-                b.used_percent,
-                reset,
-                flag,
-                tag_note,
-                degraded_note,
-                stale_note
+                "{provider}{pool} {duration} {}% · resets {}{}{}{}{}",
+                b.used_percent, reset, flag, tag_note, degraded_note, stale_note
             )
         },
     )
@@ -319,7 +309,7 @@ fn render_waybar(snapshot: &DashboardSnapshot) -> Result<String, serde_json::Err
             WaybarPayload {
                 text: escape_pango_markup(&format!(
                     "{} {}% · {}{}{}{}{}",
-                    b.provider_short,
+                    bottleneck_provider(snapshot, b),
                     b.used_percent,
                     reset,
                     marker,
@@ -393,33 +383,34 @@ fn render_tmux(snapshot: &DashboardSnapshot, color_mode: ColorMode) -> String {
             } else {
                 "#[fg=colour249]"
             };
+            let provider = bottleneck_provider(snapshot, b);
             match b.pace {
                 PaceStatus::BurningHot { .. } => (
                     "#[fg=colour214,bold]",
                     format!(
                         "{} {}% · {} !{stale_marker}{degraded}{stale_other}",
-                        b.provider_short, b.used_percent, reset
+                        provider, b.used_percent, reset
                     ),
                 ),
                 PaceStatus::Exhausted => (
                     "#[fg=colour196,bold]",
                     format!(
                         "{} {}% · {} x{stale_marker}{degraded}{stale_other}",
-                        b.provider_short, b.used_percent, reset
+                        provider, b.used_percent, reset
                     ),
                 ),
                 PaceStatus::OnPace { .. } => (
                     normal_style,
                     format!(
                         "{} {}% · {reset}{stale_marker}{degraded}{stale_other}",
-                        b.provider_short, b.used_percent
+                        provider, b.used_percent
                     ),
                 ),
                 PaceStatus::Unknown => (
                     normal_style,
                     format!(
                         "{} {}% · {reset} ?{stale_marker}{degraded}{stale_other}",
-                        b.provider_short, b.used_percent
+                        provider, b.used_percent
                     ),
                 ),
             }
@@ -454,7 +445,7 @@ fn render_starship(snapshot: &DashboardSnapshot) -> String {
             let reset = format_duration_opt(b.resets_in_secs);
             let badge = match b.pace {
                 PaceStatus::BurningHot { .. } => "!",
-                PaceStatus::Exhausted => "x",
+                PaceStatus::Exhausted => " x",
                 PaceStatus::OnPace { .. } => "",
                 PaceStatus::Unknown => "?",
             };
@@ -475,7 +466,8 @@ fn render_starship(snapshot: &DashboardSnapshot) -> String {
             };
             format!(
                 "{} {}% {reset}{badge}{stale_marker}{degraded}{stale_other}",
-                b.provider_short, b.used_percent
+                bottleneck_provider(snapshot, b),
+                b.used_percent
             )
         },
     )
@@ -634,10 +626,19 @@ pub fn render_inspect(
     } else {
         String::new()
     };
+    let provider = if warning
+        .plan_label
+        .as_str()
+        .eq_ignore_ascii_case(warning.display_name.as_str())
+    {
+        String::new()
+    } else {
+        format!(" ({})", warning.display_name)
+    };
     let mut lines = vec![
         format!(
-            "{} — {} ({})",
-            warning.observation_id, warning.plan_label, warning.display_name
+            "{} — {}{provider}",
+            warning.observation_id, warning.plan_label
         ),
         format!("  Account:  {account}"),
         format!(
@@ -698,7 +699,18 @@ pub fn render_doctor(snapshot: &DashboardSnapshot) -> String {
         .evaluated_at_unix_secs
         .unwrap_or(snapshot.captured_at_unix_secs);
 
-    for p in &snapshot.providers {
+    let slugs: Vec<_> = snapshot
+        .providers
+        .iter()
+        .map(|p| provider_label(snapshot, p.id, p.id.cli_slug(), p.account_label.as_ref()))
+        .collect();
+    let slug_width = slugs
+        .iter()
+        .map(|slug| display_width(slug))
+        .max()
+        .unwrap_or_default()
+        .max(14);
+    for (p, slug) in snapshot.providers.iter().zip(slugs) {
         let health = source_health_slug(p.source_health);
         let path = p.detected_path.as_deref().unwrap_or("-");
         let disconnect_detail = p
@@ -740,8 +752,13 @@ pub fn render_doctor(snapshot: &DashboardSnapshot) -> String {
                         let state = if rt.usable_now { "available" } else { "banked" };
                         format!(", {} {noun} {state}", rt.available_count)
                     });
+                let noun = if windows.len() == 1 {
+                    "window"
+                } else {
+                    "windows"
+                };
                 format!(
-                    "{plan_label} ({} windows{age_note}{reset_note})",
+                    "{plan_label} ({} {noun}{age_note}{reset_note})",
                     windows.len()
                 )
             }
@@ -757,32 +774,16 @@ pub fn render_doctor(snapshot: &DashboardSnapshot) -> String {
             .as_ref()
             .filter(|att| att.is_failure())
             .map_or_else(String::new, |att| {
-                let already_shown = matches!(
-                    p.state,
-                    ProviderState::Degraded { .. } | ProviderState::Unconfigured { .. }
-                ) && att.kind
-                    == pace_core::RefreshAttemptKind::DisconnectIncomplete;
-                let msg = if already_shown {
-                    String::new()
-                } else {
-                    att.detail
-                        .as_ref()
-                        .map_or_else(String::new, |d| format!(" ({d})"))
-                };
+                let msg = att
+                    .detail
+                    .as_ref()
+                    .filter(|d| d.as_str() != detail)
+                    .map_or_else(String::new, |d| format!(" ({d})"));
                 format!(" attempt={}{msg}", att.kind.slug())
             });
-        let multi_account = snapshot
-            .providers
-            .iter()
-            .filter(|other| other.id == p.id)
-            .count()
-            > 1;
-        let slug = match p.account_label.as_ref() {
-            Some(acct) if multi_account => format!("{} ({acct})", p.id.cli_slug()),
-            _ => p.id.cli_slug().to_owned(),
-        };
+        let slug = fit_column(&slug, slug_width);
         lines.push(format!(
-            "  {slug:<12} [{health:<17}] path={path} — {detail}{attempt_note}"
+            "  {slug} [{health:<17}] path={path} — {detail}{attempt_note}"
         ));
     }
 
@@ -877,22 +878,6 @@ fn daily_spark_line(snapshot: &SpendSnapshot) -> String {
     format!("  daily  {bars}   {first} .. {last}{peak}")
 }
 
-/// Escapes terminal control characters (`\n`, `\r`, `\x1b`, etc.) from session-derived labels
-/// before human-readable CLI output while keeping JSON snapshots untouched.
-fn sanitize_terminal_label(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        if ch.is_control() {
-            for esc in ch.escape_default() {
-                out.push(esc);
-            }
-        } else {
-            out.push(ch);
-        }
-    }
-    out
-}
-
 fn push_spend_table(lines: &mut Vec<String>, snapshot: &SpendSnapshot, by: SpendGroupBy) {
     match by {
         SpendGroupBy::Provider => {
@@ -941,21 +926,19 @@ fn push_spend_table(lines: &mut Vec<String>, snapshot: &SpendSnapshot, by: Spend
                 };
                 let est =
                     format_est_usd_cli(m.cost_usd, m.total_tokens, m.has_unpriced || !m.priced);
-                let marker = if !m.priced {
+                let marker = if est == "unpriced" {
+                    ""
+                } else if !m.priced {
                     "  [unpriced]"
                 } else if m.has_unpriced {
                     "  [partial]"
                 } else {
                     ""
                 };
-                let labeled = format!(
-                    "{} ({})",
-                    sanitize_terminal_label(m.model.as_str()),
-                    m.provider_id.short_code()
-                );
+                let labeled = spend_model_label(m.model.as_str(), m.provider_id, 32);
                 lines.push(format!(
-                    "  {:<32} {}  {:>7} tok  {:>13}{marker}",
-                    labeled,
+                    "  {} {}  {:>7} tok  {:>13}{marker}",
+                    fit_column(&labeled, 32),
                     spend_bar(ratio, 14),
                     format_tokens_compact(m.total_tokens),
                     est,
@@ -978,8 +961,8 @@ fn push_spend_table(lines: &mut Vec<String>, snapshot: &SpendSnapshot, by: Spend
                 let est = format_est_usd_cli(p.cost_usd, p.total_tokens, p.has_unpriced);
                 let project = sanitize_terminal_label(p.project.as_str());
                 lines.push(format!(
-                    "  {:<24} {}  {:>7} tok  {:>13}",
-                    project,
+                    "  {} {}  {:>7} tok  {:>13}",
+                    fit_column(&project, 24),
                     spend_bar(ratio, 16),
                     format_tokens_compact(p.total_tokens),
                     est,
@@ -1344,10 +1327,8 @@ mod tests {
             doctor.contains("attempt=auth-expired (Claude OAuth token expired)"),
             "{doctor}"
         );
-        assert!(
-            doctor.contains("attempt=transient-error (CLI timed out)"),
-            "{doctor}"
-        );
+        assert!(doctor.contains("attempt=transient-error"), "{doctor}");
+        assert_eq!(doctor.matches("CLI timed out").count(), 1, "{doctor}");
 
         let waybar = super::render_status(&dash, super::OutputFormat::Waybar)?;
         assert!(waybar.contains("[needs-attention]"), "{waybar}");
@@ -1391,6 +1372,17 @@ mod tests {
             last_attempt: Some(attn),
         };
         let inspect = render_inspect(&warning, now, false)?;
+        assert!(
+            inspect
+                .lines()
+                .next()
+                .is_some_and(|s| s.ends_with(" — Claude Pro")),
+            "{inspect}"
+        );
+        let mut other_plan = warning;
+        other_plan.plan_label = NonEmptyLabel::new("Claude Max")?;
+        let other = render_inspect(&other_plan, now, false)?;
+        assert!(other.contains(" — Claude Max (Claude Pro)\n"), "{other}");
         assert!(
             inspect.contains("Attempt:  needs-attention — Session expired — click Reconnect"),
             "{inspect}"
@@ -1882,9 +1874,9 @@ mod tests {
         };
         let snap = build_dashboard(now, vec![claude, codex]);
         let doctor = render_doctor(&snap);
-        assert!(doctor.contains("1 windows, 1 reset available"), "{doctor}");
+        assert!(doctor.contains("1 window, 1 reset available"), "{doctor}");
         assert!(
-            doctor.contains("ChatGPT Pro (1 windows)"),
+            doctor.contains("ChatGPT Pro (1 window)"),
             "expired reset tokens must be omitted from doctor: {doctor}"
         );
         assert!(!doctor.contains("2 resets banked"), "{doctor}");
@@ -2048,7 +2040,7 @@ mod tests {
             source_health: SourceHealth::DetectedNoApi,
             detected_path: None,
             state: ProviderState::Unconfigured {
-                hint: NonEmptyLabel::new("sign in")?,
+                hint: NonEmptyLabel::new("login required")?,
             },
             last_attempt: Some(RefreshAttempt {
                 kind: pace_core::RefreshAttemptKind::NeedsAttention,
@@ -2069,6 +2061,11 @@ mod tests {
         let now = 1_765_000_000_u64;
         let snap = build_dashboard(now, make_multi_account_fixture(now)?);
         let text = render_status(&snap, OutputFormat::Text)?;
+        assert!(text.starts_with("Claude (Personal) 5h 80%"), "{text}");
+        for format in [OutputFormat::Tmux, OutputFormat::Starship] {
+            let output = render_status(&snap, format)?;
+            assert!(output.contains("Claude (Personal) 80%"), "{output}");
+        }
         assert!(
             text.contains("(+2 attention)"),
             "expected non-stale sibling failure to count as attention, got: {text}"
@@ -2076,6 +2073,12 @@ mod tests {
 
         let waybar: serde_json::Value =
             serde_json::from_str(&render_status(&snap, OutputFormat::Waybar)?)?;
+        assert!(
+            waybar["text"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("Claude (Personal) 80%")),
+            "{waybar}"
+        );
         let tooltip = waybar["tooltip"].as_str().ok_or("missing tooltip")?;
         assert!(tooltip.contains("Claude (Personal) 5h: 80%"), "{tooltip}");
         assert!(
@@ -2096,6 +2099,39 @@ mod tests {
         assert!(doctor.contains("claude-pro (Work)"), "{doctor}");
         assert!(doctor.contains("grok-ultra (Alpha)"), "{doctor}");
         assert!(doctor.contains("grok-ultra (Beta)"), "{doctor}");
+        assert_eq!(doctor.matches("login required").count(), 1, "{doctor}");
+        for line in doctor.lines().skip(1) {
+            assert!(
+                line.starts_with("  ") && line.find('[') == Some(24),
+                "{doctor}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn account_labels_escape_waybar_markup_and_suppress_repeated_pool_names()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_765_000_000_u64;
+        let mut providers = make_multi_account_fixture(now)?;
+        providers[0].account_label = Some(NonEmptyLabel::new("R&D <test>")?);
+        let pace_core::ProviderState::Active { windows, .. } = &mut providers[0].state else {
+            return Err("expected an active provider".into());
+        };
+        windows[0].pool_label = Some(NonEmptyLabel::new("cLaUde")?);
+        let snap = pace_core::build_dashboard(now, providers);
+        let text = super::render_status(&snap, super::OutputFormat::Text)?;
+        assert!(text.starts_with("Claude (R&D <test>) 5h "), "{text}");
+        let waybar: serde_json::Value =
+            serde_json::from_str(&super::render_status(&snap, super::OutputFormat::Waybar)?)?;
+        for key in ["text", "tooltip"] {
+            let value = waybar[key].as_str().ok_or("expected Waybar label")?;
+            assert!(
+                value.starts_with("Claude (R&amp;D &lt;test&gt;)"),
+                "{value}"
+            );
+            assert!(!value.contains("·cLaUde"), "{value}");
+        }
         Ok(())
     }
 
@@ -2146,6 +2182,10 @@ mod tests {
         let now = 1_765_000_000_u64;
         let hot = make_active_dash(now, 0.75, Some(0.30))?;
         let exhausted = make_active_dash(now, 1.0, Some(0.50))?;
+        assert_eq!(
+            crate::render_status(&exhausted, OutputFormat::Starship)?,
+            "Claude 100% 2h 30m x"
+        );
         let on_pace = make_active_dash(now, 0.25, Some(0.50))?;
         let unknown = make_active_dash(now, 0.25, None)?;
         let idle = build_dashboard(now, Vec::new());

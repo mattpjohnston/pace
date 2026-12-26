@@ -1,5 +1,105 @@
-use pace_core::{PaceStatus, Ratio};
+use pace_core::{DashboardSnapshot, NonEmptyLabel, PaceStatus, ProviderId, Ratio};
 pub use pace_core::{format_token_split, format_tokens_compact, format_tokens_per_min};
+use ratatui::{style::Style, text::Span};
+
+/// Qualify a provider with its account only when there are siblings to distinguish.
+#[must_use]
+pub fn provider_label(
+    snapshot: &DashboardSnapshot,
+    id: ProviderId,
+    name: &str,
+    account: Option<&NonEmptyLabel>,
+) -> String {
+    if let Some(account) = account
+        && snapshot
+            .providers
+            .iter()
+            .filter(|p| p.id == id)
+            .nth(1)
+            .is_some()
+    {
+        return format!("{name} ({account})");
+    }
+    name.to_owned()
+}
+
+/// Show a pool only when it adds information to the provider label.
+#[must_use]
+pub fn pool_suffix(pool: Option<&NonEmptyLabel>, provider_short: &str) -> String {
+    pool.filter(|label| !label.as_str().eq_ignore_ascii_case(provider_short))
+        .map_or_else(String::new, |label| format!("·{label}"))
+}
+
+/// Number of terminal cells occupied by a label.
+#[must_use]
+pub fn display_width(raw: &str) -> usize {
+    Span::raw(raw).width()
+}
+
+pub(crate) fn truncate_display_width_ellipsis(raw: &str, max_cols: usize) -> String {
+    if max_cols == 0 {
+        return String::new();
+    }
+    if display_width(raw) <= max_cols {
+        return raw.to_owned();
+    }
+    if max_cols == 1 {
+        return "…".to_owned();
+    }
+    let budget = max_cols - 1;
+    let mut out = String::new();
+    let mut used = 0_usize;
+    let span = Span::raw(raw);
+    for g in span.styled_graphemes(Style::default()) {
+        let gw = display_width(g.symbol);
+        if used.saturating_add(gw) > budget {
+            break;
+        }
+        out.push_str(g.symbol);
+        used = used.saturating_add(gw);
+    }
+    out.push('…');
+    out
+}
+
+/// Ellipsize and pad a label to exactly the requested number of terminal cells.
+#[must_use]
+pub fn fit_column(raw: &str, target_cols: usize) -> String {
+    let mut out = truncate_display_width_ellipsis(raw, target_cols);
+    let pad = target_cols.saturating_sub(display_width(&out));
+    for _ in 0..pad {
+        out.push(' ');
+    }
+    out
+}
+
+/// Escape control characters in session-derived model and project names.
+#[must_use]
+pub fn sanitize_terminal_label(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_control() {
+            for esc in ch.escape_default() {
+                out.push(esc);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Reserve the provider suffix before shortening a model name.
+#[must_use]
+pub fn spend_model_label(model: &str, provider: ProviderId, width: usize) -> String {
+    let suffix = format!(" ({})", provider.short_code());
+    let model = sanitize_terminal_label(model);
+    if width <= display_width(&suffix) {
+        return truncate_display_width_ellipsis(&model, width);
+    }
+    let name = truncate_display_width_ellipsis(&model, width - display_width(&suffix));
+    format!("{name}{suffix}")
+}
 
 /// Formats optional seconds into a compact human-readable duration (`3d 4h`, `1h 42m`, `<1m`, or `—`).
 #[must_use]

@@ -720,6 +720,7 @@ fn stale_and_needs_attention_render_in_compact_hud_and_inspector()
     let mut hud_term = Terminal::new(TestBackend::new(98, 14))?;
     hud_term.draw(|frame| render_dashboard_at(frame, &snap, &mut hud_state, now))?;
     let hud_rendered = buffer_to_string(&hud_term);
+    assert!(hud_rendered.contains("attention: Claude"), "{hud_rendered}");
     assert!(hud_rendered.contains("! Claude Pro"), "{hud_rendered}");
     assert!(
         hud_rendered.contains("obs 2h 00m ago · needs-attention"),
@@ -1269,16 +1270,16 @@ fn spend_mode_wraps_pricing_note_and_keeps_unpriced_marker_at_60_cols() -> Resul
         );
     }
 
-    // 60-col unpriced model keeps `(unpriced)` intact.
     let mut term_60 = Terminal::new(TestBackend::new(60, 24))?;
     term_60.draw(|frame| {
         render_dashboard_with_spend(frame, &snapshot, Some(&yday_30d), &mut state);
     })?;
     let r60_model = buffer_to_string(&term_60);
-    assert!(
-        r60_model.contains("(unpriced)"),
-        "expected untruncated (unpriced) marker at 60 cols:\n{r60_model}"
-    );
+    let model = r60_model
+        .lines()
+        .find(|row| row.contains("local-custom-7b"))
+        .ok_or("missing model")?;
+    assert_eq!(model.matches("unpriced").count(), 1, "{model}");
     Ok(())
 }
 
@@ -1322,6 +1323,9 @@ fn spend_mode_wide_unicode_project_and_model_keep_readings_visible() -> Result<(
                     .and_then(|i| lines.get(i + 1))
                     .copied()
                     .ok_or_else(|| format!("missing row under {section} at {width} cols"))?;
+                if section == "Top Models" {
+                    assert!(row.contains("… (Claude)"), "{row}");
+                }
                 assert!(
                     row.contains("$3.00") && row.contains("1.0M"),
                     "expected $3.00 and 1.0M on {section} row at {width} cols for {sample:?}:\n{row}\nfull:\n{rendered}"
@@ -1651,6 +1655,62 @@ fn tui_renders_reset_tokens_and_hides_expired() -> Result<(), Box<dyn std::error
 }
 
 #[test]
+fn spend_summary_keeps_cache_and_rate_at_title_width_boundary() -> Result<(), Box<dyn Error>> {
+    let snapshot = sample_snapshot();
+    let today = SpendRollupEntry {
+        date: "2025-12-06".to_owned(),
+        provider: ProviderId::ClaudePro,
+        model: label("claude-sonnet-4-6"),
+        project: label("pace"),
+        tokens: TokenCounts {
+            input: 64_000,
+            cache_read: 336_000,
+            ..TokenCounts::default()
+        },
+        cache_write_1h_tokens: 0,
+        reported_cost_microusd: Some(400_000),
+        reported_cost_exact: None,
+        estimated_date: false,
+    };
+    let yesterday = SpendRollupEntry {
+        date: "2025-12-05".to_owned(),
+        tokens: TokenCounts {
+            output: 750_000,
+            ..TokenCounts::default()
+        },
+        reported_cost_microusd: Some(11_250_000),
+        ..today.clone()
+    };
+    let entries = [today, yesterday];
+    let reading = "cache 84% hit · 34.6K tok/min";
+    for (days, count, first_wide) in [(7, 1, 81), (30, 2, 109), (90, 2, 109)] {
+        let spend = build_spend_snapshot(1_765_000_000, 0, days, &entries[..count])
+            .with_recent_tokens_per_min(Some(34_600));
+        for width in [first_wide - 1, first_wide] {
+            let mut term = Terminal::new(TestBackend::new(width, 24))?;
+            let mut state = TuiState {
+                mode: UiMode::Spend,
+                ..TuiState::default()
+            };
+            term.draw(|frame| {
+                render_dashboard_with_spend(frame, &snapshot, Some(&spend), &mut state);
+            })?;
+            let screen = buffer_to_string(&term);
+            assert!(
+                !screen.contains("…/min"),
+                "{days}d at {width} cols:\n{screen}"
+            );
+            let row = screen
+                .lines()
+                .find(|line| line.contains(reading))
+                .ok_or_else(|| format!("missing {reading} at {width} cols:\n{screen}"))?;
+            assert_eq!(row.contains("Today"), width == first_wide, "{screen}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn spend_mode_renders_token_split_reasoning_active_rate_and_period_hint()
 -> Result<(), Box<dyn Error>> {
     let snapshot = sample_snapshot();
@@ -1835,6 +1895,13 @@ fn tui_multi_account_focus_warning_and_sync_selection_anchor_exact_sibling()
     hud_term.draw(|frame| render_dashboard(frame, &snap, &mut hud_state))?;
     let hud_rendered = buffer_to_string(&hud_term);
     assert!(
+        hud_rendered
+            .lines()
+            .next()
+            .is_some_and(|line| line.contains("Claude (Work)")),
+        "{hud_rendered}"
+    );
+    assert!(
         hud_rendered.contains("Claude Pro (Personal)")
             && hud_rendered.contains("Claude Team (Work)"),
         "expected disambiguated multi-account Compact HUD titles:\n{hud_rendered}"
@@ -1844,7 +1911,9 @@ fn tui_multi_account_focus_warning_and_sync_selection_anchor_exact_sibling()
     term.draw(|frame| render_dashboard(frame, &snap, &mut state))?;
     let rendered = buffer_to_string(&term);
     assert!(
-        rendered.contains("Claude Pro (Personal)") && rendered.contains("Claude Pro (Work)"),
+        rendered.contains("Claude Pro (Personal)")
+            && rendered.contains("Claude Pro (Work)")
+            && rendered.contains("Claude Team"),
         "expected disambiguated multi-account Inspector titles:\n{rendered}"
     );
     assert!(
@@ -2206,9 +2275,28 @@ fn inspector_renders_allowance_history_with_reset_and_offline_gap_markers()
         "expected attribution retained alongside history row:\n{rendered}"
     );
 
-    // Narrow width renders without panicking.
-    let mut narrow = Terminal::new(TestBackend::new(62, 18))?;
+    if let ProviderState::Active {
+        allowance_history, ..
+    } = &mut snap.providers[0].state
+    {
+        for i in 7..32 {
+            allowance_history.push(AllowanceHistoryPoint::new(
+                t0 + i * 900,
+                75,
+                Some(WindowKind::Rolling5h),
+                false,
+                false,
+            )?);
+        }
+    }
+    let mut narrow = Terminal::new(TestBackend::new(60, 20))?;
     narrow.draw(|frame| render_dashboard(frame, &snap, &mut state))?;
+
+    let text = buffer_to_string(&narrow);
+    assert!(
+        text.contains("↻1 reset") && text.contains("⋯1 gap"),
+        "{text}"
+    );
 
     // Flat history without reset or gap markers does not render history row.
     if let ProviderState::Active {
@@ -2263,5 +2351,196 @@ fn no_color_inspector_with_allowance_history_emits_zero_terminal_colors()
         rendered.contains("history") && rendered.contains("⋯") && rendered.contains('│'),
         "expected history markers in no-color inspector:\n{rendered}"
     );
+    Ok(())
+}
+
+#[test]
+fn dashboard_keeps_keys_modes_and_quota_columns_at_pty_sizes() -> Result<(), Box<dyn Error>> {
+    let mut snap = sample_snapshot();
+    if let ProviderState::Active { windows, .. } = &mut snap.providers[2].state {
+        windows[0].resets_in_secs = Some(15 * 86_400 - 3_600);
+        windows[0].cost_usd = Some(usd(12.50));
+        windows[0].budget_usd = Some(usd(100.0));
+    }
+    if let Some(b) = &mut snap.bottleneck {
+        b.pool_label = Some(label("cLaUdE"));
+    }
+    let spend = build_spend_snapshot(snap.captured_at_unix_secs, 0, 30, &[]);
+    for (width, height) in [(60, 20), (80, 24), (120, 40)] {
+        let mut term = Terminal::new(TestBackend::new(width, height))?;
+        for (mode, tag) in [
+            (UiMode::CompactHud, "[HUD]"),
+            (UiMode::Inspector, "[INSPECTOR]"),
+            (UiMode::Spend, "[SPEND]"),
+        ] {
+            let mut state = TuiState {
+                mode,
+                ..TuiState::default()
+            };
+            term.draw(|frame| render_dashboard_with_spend(frame, &snap, Some(&spend), &mut state))?;
+            let screen = buffer_to_string(&term);
+            let header = screen.lines().next().ok_or("no header")?;
+            let footer = screen.lines().last().ok_or("no footer")?;
+            assert!(
+                header.ends_with(tag) && footer.ends_with("[q] Quit"),
+                "{screen}"
+            );
+            assert!(header.contains("Claude 5h 72%"), "{screen}");
+            assert_eq!(header.chars().count(), footer.chars().count(), "{screen}");
+            if mode == UiMode::Spend {
+                assert!(footer.contains("[w] Period"), "{screen}");
+                assert!(screen.contains("automatically."), "{screen}");
+                continue;
+            }
+            assert!(footer.contains("[w] Warn"), "{screen}");
+            let gemini = screen
+                .lines()
+                .find(|row| row.contains("5h·"))
+                .ok_or("no Gemini row")?;
+            let monthly = screen
+                .lines()
+                .find(|row| row.contains("30d"))
+                .ok_or("no monthly row")?;
+            let (axis, bar) = gemini.split_once(['█', '░', '│']).ok_or("no meter")?;
+            assert!(
+                axis.ends_with(' ') && (axis.contains("5h·Gemini") || axis.contains('…')),
+                "{screen}"
+            );
+            assert!(
+                bar.contains("34%")
+                    && monthly.contains("14d 23h  $12.50/$100")
+                    && monthly.ends_with("on pace"),
+                "{screen}"
+            );
+            assert_eq!(
+                gemini.chars().position(|c| c == '%'),
+                monthly.chars().position(|c| c == '%'),
+                "{screen}"
+            );
+            if mode == UiMode::Inspector {
+                assert!(screen.contains("Google AI Ultra"), "{screen}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn narrow_inspector_keeps_account_path_and_stale_reason() -> Result<(), Box<dyn Error>> {
+    let mut work = make_claude_acct_fixture(
+        "Research and development",
+        "Claude Max",
+        true,
+        SourceHealth::SnapshotCache,
+        0.95,
+        0.5,
+        95,
+    );
+    work.detected_path = Some(format!("/home/{}/.claude", "long-directory/".repeat(8)));
+    let personal = make_claude_acct_fixture(
+        "Personal",
+        "Claude Pro",
+        false,
+        SourceHealth::LiveLocal,
+        0.1,
+        0.5,
+        10,
+    );
+    let snap = build_dashboard(1_765_000_000, vec![work, personal]);
+    for (width, height) in [(60, 20), (80, 24), (120, 40)] {
+        let mut term = Terminal::new(TestBackend::new(width, height))?;
+        let mut state = TuiState {
+            mode: UiMode::Inspector,
+            ..TuiState::default()
+        };
+        term.draw(|frame| render_dashboard(frame, &snap, &mut state))?;
+        let screen = buffer_to_string(&term);
+        let title = screen.lines().nth(2).ok_or("no title")?;
+        assert!(
+            screen.contains("Claude Max")
+                && title.contains("Claude Pro (Research and development)  ")
+                && title.ends_with("/.claude")
+                && title.contains('…'),
+            "{screen}"
+        );
+        assert!(screen.contains("obs now · stale"), "{screen}");
+    }
+    Ok(())
+}
+
+#[test]
+fn narrow_idle_and_diagnostic_copy_is_complete_and_not_repeated() -> Result<(), Box<dyn Error>> {
+    let mut grok = sample_grok_unconfigured();
+    let mut term = Terminal::new(TestBackend::new(60, 20))?;
+    let idle = build_dashboard(1_765_000_000, vec![grok.clone(); 6]);
+    term.draw(|frame| render_dashboard(frame, &idle, &mut TuiState::default()))?;
+    let screen = buffer_to_string(&term);
+    assert!(
+        screen.contains("idle: 6") && screen.contains("[q] Quit"),
+        "{screen}"
+    );
+    assert!(screen.contains("`pace doctor`"), "{screen}");
+    let detail =
+        label("Unable to read the local usage file. Check the configured directory and try again.");
+    grok.last_attempt = Some(pace_core::RefreshAttempt {
+        kind: pace_core::RefreshAttemptKind::NeedsAttention,
+        attempted_at_unix_secs: 1_765_000_000,
+        detail: Some(detail.clone()),
+        retry_after_unix_secs: None,
+    });
+    for provider_state in [
+        ProviderState::Degraded {
+            reason: detail.clone(),
+        },
+        ProviderState::Unconfigured {
+            hint: detail.clone(),
+        },
+    ] {
+        grok.state = provider_state;
+        let snap = build_dashboard(1_765_000_000, vec![grok.clone()]);
+        for mode in [UiMode::CompactHud, UiMode::Inspector] {
+            let mut state = TuiState {
+                mode,
+                ..TuiState::default()
+            };
+            term.draw(|frame| render_dashboard(frame, &snap, &mut state))?;
+            let screen = buffer_to_string(&term);
+            let text = screen.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert_eq!(text.matches(detail.as_str()).count(), 1, "{screen}");
+            assert_eq!(text.matches("Unable to read").count(), 1, "{screen}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn narrow_mixed_alerts_keep_both_counts_and_warning_key() -> Result<(), Box<dyn Error>> {
+    let snap = rich_anomaly_snapshot(1_765_003_600);
+    let spend = build_spend_snapshot(snap.captured_at_unix_secs, 0, 30, &[]);
+    let mut term = Terminal::new(TestBackend::new(60, 20))?;
+    for mode in [UiMode::CompactHud, UiMode::Inspector] {
+        let mut state = TuiState {
+            mode,
+            refreshing: true,
+            ..TuiState::default()
+        };
+        term.draw(|frame| render_dashboard_with_spend(frame, &snap, Some(&spend), &mut state))?;
+        let screen = buffer_to_string(&term);
+        let header = screen.lines().next().ok_or("no header")?;
+        let footer = screen.lines().last().ok_or("no footer")?;
+        assert!(
+            header.contains("Claude")
+                && header.contains("! 1 deg")
+                && header.contains("! 1 attn")
+                && header.ends_with(']'),
+            "{screen}"
+        );
+        assert!(
+            footer.contains("deg 1 attn 1")
+                && footer.contains("[w] Warn")
+                && footer.ends_with("[q] Quit"),
+            "{screen}"
+        );
+    }
     Ok(())
 }
