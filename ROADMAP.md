@@ -37,7 +37,7 @@ This roadmap carries no release dates. Items move forward once their checks pass
 
 ### Post-polish hardening and UX audit (Issue `#48`)
 
-- Close non-blocking follow-ups from PRs `#43` through `#47` covering packaging checks, CLI/TUI `NO_COLOR` docs and PTY coverage, provider history edge cases, and flaky Playwright tests.
+- Close non-blocking follow-ups from PRs `#43` through `#47` covering packaging checks, CLI/TUI `NO_COLOR` docs and PTY coverage, provider history edge cases, shared-scale joint comparison across equivalent allowance windows in the history ring (preserving reset boundaries, offline gaps, and unknown timing without merging tokens, cost, and quota onto one scale), and flaky Playwright tests.
 - Run live-app UX audits and layout fuzzing across the popover, Settings, CLI, and TUI against `docs/PRODUCT.md` and `docs/DESIGN.md`.
 
 ### Signing and distribution hygiene (Issues `#1` and `#22`)

@@ -412,6 +412,21 @@ export function SpendPanel(props: SpendPanelProps) {
               true,
             );
 
+          const partialNames = () =>
+            snap()
+              .partial_providers.map((id) => providerShortName(id))
+              .join(", ");
+          const coverageSummary = () => {
+            const count = snap().by_provider.length;
+            const provWord = count === 1 ? "provider" : "providers";
+            const names = partialNames();
+            const partialSuffix =
+              snap().partial_providers.length > 0
+                ? ` · ${snap().partial_providers.length} partial (${names})`
+                : "";
+            return `Local CLI logs only · ${count} ${provWord} observed${partialSuffix}`;
+          };
+
           return (
             <>
               <Show when={snap().has_partial_coverage}>
@@ -425,8 +440,8 @@ export function SpendPanel(props: SpendPanelProps) {
                     color: "var(--warn)",
                   }}
                 >
-                  Incomplete spend coverage: one or more provider spend probes failed or returned
-                  partial windows.
+                  Incomplete spend coverage{partialNames() ? ` (${partialNames()})` : ""}: one or
+                  more provider spend probes failed or returned partial windows.
                 </div>
               </Show>
               <Show
@@ -443,6 +458,13 @@ export function SpendPanel(props: SpendPanelProps) {
                   </div>
                 }
               >
+                <p
+                  data-testid="spend-coverage-summary"
+                  class="mb-2 text-[11px]"
+                  style={{ color: "var(--muted)" }}
+                >
+                  {coverageSummary()}
+                </p>
                 {/* Token-First KPI Summary Strip */}
                 <div
                   class="pace-spend-kpi-grid"
