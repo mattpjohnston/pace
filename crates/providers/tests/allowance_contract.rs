@@ -1,11 +1,16 @@
 use pace_core::{
     Clock, CommandError, CommandOutput, CommandRunner, FileSystem, FsError, ProviderId,
-    ProviderSnapshot, ProviderState, RefreshAttemptKind, SourceHealth, WindowKind,
+    ProviderSnapshot, ProviderState, RefreshAttemptKind, SourceHealth, VirtualClock, WindowKind,
     pacing::evaluate_pace,
 };
-use pace_providers::{RECENT_LIVE_GRACE_SECS, preserve_recent_live_on_timeout, probe_all};
+use pace_providers::{
+    AMBIENT_STALE_MAX_AGE_SECS, AMBIENT_WARM_TTL_SECS, AmbientCacheOutcome,
+    BACKGROUND_REFRESH_COOLDOWN_SECS, RECENT_LIVE_GRACE_SECS, RealFileSystem,
+    preserve_recent_live_on_timeout, probe_all, probe_ambient_with, try_trigger_background_refresh,
+};
 use std::collections::BTreeMap;
 use std::error::Error;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const T0: u64 = 1_765_000_000;
 const AGY_FIVE_HOUR_RESET: &str = "2025-12-06T07:46:40Z";
@@ -681,6 +686,325 @@ fn partial_timeout_without_prior_or_past_grace_degrades_only_google_ultra()
     assert_eq!(attempt_expired.kind, RefreshAttemptKind::TransientError);
     assert_eq!(attempt_expired.attempted_at_unix_secs, t_expired);
     assert_sibling_providers_live(&expired.providers)?;
+
+    Ok(())
+}
+
+struct CountingGrokRunner {
+    used_percent: f64,
+    resets_at_unix: u64,
+    calls: AtomicUsize,
+}
+
+impl CommandRunner for CountingGrokRunner {
+    fn run(
+        &self,
+        program: &str,
+        args: &[&str],
+        _timeout_ms: u64,
+    ) -> Result<CommandOutput, CommandError> {
+        self.calls.fetch_add(1, Ordering::AcqRel);
+        if program == "grok" && args == ["usage", "--json"] {
+            return Ok(CommandOutput {
+                exit_code: 0,
+                stderr: String::new(),
+                stdout: format!(
+                    r#"{{"plan":"Grok Ultra","used_percent":{:.1},"resets_at_unix":{}}}"#,
+                    self.used_percent, self.resets_at_unix
+                ),
+            });
+        }
+        Err(CommandError::NotFound(program.to_owned()))
+    }
+}
+
+fn seed_ambient_grok_home()
+-> Result<(tempfile::TempDir, RealFileSystem, std::path::PathBuf), Box<dyn Error>> {
+    let tmp = tempfile::TempDir::new()?;
+    let home = tmp.path();
+    let cache_root = home.join(".cache");
+    std::fs::create_dir_all(home.join(".grok"))?;
+    std::fs::create_dir_all(&cache_root)?;
+    let fs = RealFileSystem::with_home(home.to_string_lossy().into_owned());
+    let cmd = CountingGrokRunner {
+        used_percent: 34.0,
+        resets_at_unix: T0 + 100_000,
+        calls: AtomicUsize::new(0),
+    };
+    let cold = probe_ambient_with(
+        &fs,
+        &cmd,
+        &VirtualClock::new(T0),
+        Some(&cache_root),
+        true,
+        || true,
+    );
+    assert_eq!(cold.outcome, AmbientCacheOutcome::ColdMiss);
+    assert!(!cold.background_refresh_triggered);
+    assert!(cmd.calls.load(Ordering::Acquire) > 0);
+    assert!(cache_root.join("pace/last-snapshot.json").exists());
+    Ok((tmp, fs, cache_root))
+}
+
+#[test]
+fn ambient_fastpath_serves_warm_and_stale_cache_with_cooldown_dedup() -> Result<(), Box<dyn Error>>
+{
+    let (_tmp, fs, cache_root) = seed_ambient_grok_home()?;
+    let cmd_zero = CountingGrokRunner {
+        used_percent: 99.0,
+        resets_at_unix: T0 + 100_000,
+        calls: AtomicUsize::new(0),
+    };
+    let spawns = AtomicUsize::new(0);
+    let count_spawn = || {
+        spawns.fetch_add(1, Ordering::AcqRel);
+        true
+    };
+
+    // Warm cache hit (<= 30s): zero probes, LiveLocal preserved, clock advanced.
+    let warm = probe_ambient_with(
+        &fs,
+        &cmd_zero,
+        &VirtualClock::new(T0 + AMBIENT_WARM_TTL_SECS),
+        Some(&cache_root),
+        true,
+        count_spawn,
+    );
+    assert_eq!(warm.outcome, AmbientCacheOutcome::WarmHit);
+    assert!(!warm.background_refresh_triggered);
+    assert_eq!(
+        warm.snapshot.evaluated_at_unix_secs,
+        Some(T0 + AMBIENT_WARM_TTL_SECS)
+    );
+    let grok_warm = find_provider(&warm.snapshot.providers, ProviderId::GrokUltra)?;
+    assert_eq!(grok_warm.source_health, SourceHealth::LiveLocal);
+    assert!(grok_warm.last_attempt.is_none());
+
+    // Routine cache hit (> 30s, < 600s) with allow_background_refresh=false: no spawn, no lock file,
+    // healthy reading stays unflagged until STALE_OBSERVATION_SECS (600s).
+    let stale_no_bg = probe_ambient_with(
+        &fs,
+        &cmd_zero,
+        &VirtualClock::new(T0 + AMBIENT_WARM_TTL_SECS + 15),
+        Some(&cache_root),
+        false,
+        count_spawn,
+    );
+    assert_eq!(stale_no_bg.outcome, AmbientCacheOutcome::StaleHit);
+    assert!(!stale_no_bg.background_refresh_triggered);
+    assert!(!cache_root.join("pace/ambient-refresh.lock").exists());
+    let grok_stale = find_provider(&stale_no_bg.snapshot.providers, ProviderId::GrokUltra)?;
+    assert_eq!(grok_stale.source_health, SourceHealth::LiveLocal);
+    assert!(grok_stale.last_attempt.is_none());
+
+    // Aged cache hit (>= 600s, <= 24h) demotes to SnapshotCache and attaches RefreshAttemptKind::Stale.
+    let aged = probe_ambient_with(
+        &fs,
+        &cmd_zero,
+        &VirtualClock::new(T0 + pace_core::STALE_OBSERVATION_SECS),
+        Some(&cache_root),
+        false,
+        count_spawn,
+    );
+    assert_eq!(aged.outcome, AmbientCacheOutcome::StaleHit);
+    assert!(!aged.background_refresh_triggered);
+    let grok_aged = find_provider(&aged.snapshot.providers, ProviderId::GrokUltra)?;
+    assert_eq!(grok_aged.source_health, SourceHealth::SnapshotCache);
+    assert_eq!(
+        grok_aged.last_attempt.as_ref().map(|a| a.kind),
+        Some(RefreshAttemptKind::Stale)
+    );
+
+    // Stale hit triggers once, deduplicates within cooldown, then triggers again after cooldown.
+    let t_stale = T0 + 120;
+    let first = probe_ambient_with(
+        &fs,
+        &cmd_zero,
+        &VirtualClock::new(t_stale),
+        Some(&cache_root),
+        true,
+        count_spawn,
+    );
+    let second = probe_ambient_with(
+        &fs,
+        &cmd_zero,
+        &VirtualClock::new(t_stale + BACKGROUND_REFRESH_COOLDOWN_SECS - 1),
+        Some(&cache_root),
+        true,
+        count_spawn,
+    );
+    let third = probe_ambient_with(
+        &fs,
+        &cmd_zero,
+        &VirtualClock::new(t_stale + BACKGROUND_REFRESH_COOLDOWN_SECS),
+        Some(&cache_root),
+        true,
+        count_spawn,
+    );
+    assert!(first.background_refresh_triggered);
+    assert!(!second.background_refresh_triggered);
+    assert!(third.background_refresh_triggered);
+    assert_eq!(spawns.load(Ordering::Acquire), 2);
+    assert_eq!(cmd_zero.calls.load(Ordering::Acquire), 0);
+    Ok(())
+}
+
+#[test]
+fn ambient_fastpath_enforces_24h_boundary_and_web_fingerprint_invalidation()
+-> Result<(), Box<dyn Error>> {
+    let (_tmp, fs, cache_root) = seed_ambient_grok_home()?;
+    let cmd_zero = CountingGrokRunner {
+        used_percent: 99.0,
+        resets_at_unix: T0 + 100_000,
+        calls: AtomicUsize::new(0),
+    };
+
+    // Exact 24h boundary is still usable as stale cache.
+    let at_24h = probe_ambient_with(
+        &fs,
+        &cmd_zero,
+        &VirtualClock::new(T0 + AMBIENT_STALE_MAX_AGE_SECS),
+        Some(&cache_root),
+        false,
+        || true,
+    );
+    assert_eq!(at_24h.outcome, AmbientCacheOutcome::StaleHit);
+    assert_eq!(cmd_zero.calls.load(Ordering::Acquire), 0);
+
+    // Past 24h boundary (> 86_400s) is a ColdMiss and runs live probe.
+    let t_after_24h = T0 + AMBIENT_STALE_MAX_AGE_SECS + 1;
+    let cmd_after_24h = CountingGrokRunner {
+        used_percent: 55.0,
+        resets_at_unix: t_after_24h + 50_000,
+        calls: AtomicUsize::new(0),
+    };
+    let past_24h = probe_ambient_with(
+        &fs,
+        &cmd_after_24h,
+        &VirtualClock::new(t_after_24h),
+        Some(&cache_root),
+        true,
+        || true,
+    );
+    assert_eq!(past_24h.outcome, AmbientCacheOutcome::ColdMiss);
+    assert!(cmd_after_24h.calls.load(Ordering::Acquire) > 0);
+    let grok_fresh = find_provider(&past_24h.snapshot.providers, ProviderId::GrokUltra)?;
+    assert_eq!(grok_fresh.source_health, SourceHealth::LiveLocal);
+
+    // Invalidating web telemetry fingerprint prevents serving mismatched stale cache.
+    let web_dir = cache_root.join("pace/web-telemetry");
+    std::fs::create_dir_all(&web_dir)?;
+    std::fs::write(
+        web_dir.join("claude-pro.json"),
+        format!(
+            r#"{{"schema_version":1,"provider":"claude_pro","source":"webview","plan_label":"Claude Pro","captured_at_unix_secs":{},"windows":[{{"kind":"rolling_5h","used_ratio":0.62,"resets_at_unix":{}}}]}}"#,
+            t_after_24h + 100,
+            t_after_24h + 12_000
+        ),
+    )?;
+    let cmd_after_web = CountingGrokRunner {
+        used_percent: 66.0,
+        resets_at_unix: t_after_24h + 50_000,
+        calls: AtomicUsize::new(0),
+    };
+    let after_web = probe_ambient_with(
+        &fs,
+        &cmd_after_web,
+        &VirtualClock::new(t_after_24h + 120),
+        Some(&cache_root),
+        true,
+        || true,
+    );
+    assert_eq!(after_web.outcome, AmbientCacheOutcome::ColdMiss);
+    assert!(cmd_after_web.calls.load(Ordering::Acquire) > 0);
+    let claude = find_provider(&after_web.snapshot.providers, ProviderId::ClaudePro)?;
+    assert_eq!(claude.source_health, SourceHealth::WebSession);
+    Ok(())
+}
+
+#[test]
+fn background_refresh_gate_enforces_exclusive_lock_and_rejects_symlinks_or_fifos()
+-> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::TempDir::new()?;
+    let cache_root = tmp.path().join(".cache");
+    let pace_dir = cache_root.join("pace");
+    std::fs::create_dir_all(&pace_dir)?;
+
+    // Active lock holder blocks concurrent trigger immediately without invoking spawn.
+    let lock_path = pace_dir.join("ambient-refresh.lock");
+    let held = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    held.lock()?;
+    let spawned = AtomicUsize::new(0);
+    assert!(!try_trigger_background_refresh(
+        &cache_root,
+        T0,
+        BACKGROUND_REFRESH_COOLDOWN_SECS,
+        || {
+            spawned.fetch_add(1, Ordering::AcqRel);
+            true
+        }
+    ));
+    assert_eq!(spawned.load(Ordering::Acquire), 0);
+    drop(held);
+
+    // Failed spawn does not burn the cooldown window.
+    assert!(!try_trigger_background_refresh(
+        &cache_root,
+        T0,
+        BACKGROUND_REFRESH_COOLDOWN_SECS,
+        || false
+    ));
+    assert!(try_trigger_background_refresh(
+        &cache_root,
+        T0,
+        BACKGROUND_REFRESH_COOLDOWN_SECS,
+        || {
+            spawned.fetch_add(1, Ordering::AcqRel);
+            true
+        }
+    ));
+    assert_eq!(spawned.load(Ordering::Acquire), 1);
+
+    #[cfg(unix)]
+    {
+        // Symlinked lock file must fail closed without modifying target.
+        let sym_tmp = tempfile::TempDir::new()?;
+        let sym_cache = sym_tmp.path().join(".cache");
+        let sym_pace = sym_cache.join("pace");
+        std::fs::create_dir_all(&sym_pace)?;
+        let victim = sym_tmp.path().join("victim.txt");
+        std::fs::write(&victim, "keep")?;
+        std::os::unix::fs::symlink(&victim, sym_pace.join("ambient-refresh.lock"))?;
+        assert!(!try_trigger_background_refresh(
+            &sym_cache,
+            T0,
+            BACKGROUND_REFRESH_COOLDOWN_SECS,
+            || true
+        ));
+        assert_eq!(std::fs::read_to_string(&victim)?, "keep");
+
+        // FIFO at lock path must fail closed immediately without hanging.
+        let fifo_tmp = tempfile::TempDir::new()?;
+        let fifo_cache = fifo_tmp.path().join(".cache");
+        let fifo_pace = fifo_cache.join("pace");
+        std::fs::create_dir_all(&fifo_pace)?;
+        let fifo_path = fifo_pace.join("ambient-refresh.lock");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()?;
+        assert!(status.success());
+        assert!(!try_trigger_background_refresh(
+            &fifo_cache,
+            T0,
+            BACKGROUND_REFRESH_COOLDOWN_SECS,
+            || true
+        ));
+    }
 
     Ok(())
 }

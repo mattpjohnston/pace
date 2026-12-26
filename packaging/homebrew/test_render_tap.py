@@ -6,6 +6,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -127,14 +128,64 @@ class RenderTapTests(unittest.TestCase):
         self.assertNotIn("conflicts_with formula:", cask)
         self.assertIn("depends_on :macos", cask)
         self.assertIn('uninstall quit: "dev.mattpjohnston.pace"', cask)
-        self.assertIn('zap trash: "~/.cache/pace"', cask)
+
+        zap_match = re.search(r"  zap trash: \[\n(.*?)\n  \]", cask, re.DOTALL)
+        self.assertIsNotNone(zap_match)
+        assert zap_match is not None
+        zap_paths = re.findall(r'"([^"]+)"', zap_match.group(1))
+        self.assertEqual(zap_paths, list(render_tap.CASK_ZAP_TRASH_PATHS))
+        self.assertEqual(zap_paths, sorted(zap_paths, key=str.lower))
+        self.assertEqual(
+            zap_paths,
+            [
+                "~/.cache/pace",
+                "~/Library/Application Support/dev.mattpjohnston.pace",
+                "~/Library/Caches/dev.mattpjohnston.pace",
+                "~/Library/HTTPStorages/dev.mattpjohnston.pace",
+                "~/Library/LaunchAgents/pace.plist",
+                "~/Library/Preferences/dev.mattpjohnston.pace.plist",
+                "~/Library/Saved Application State/dev.mattpjohnston.pace.savedState",
+                "~/Library/WebKit/dev.mattpjohnston.pace",
+            ],
+        )
         self.assertLess(cask.index("zap trash:"), cask.index("caveats <<~EOS"))
+        self.assertNotIn("~/.config/pace", cask)
         self.assertNotIn("~/Library/Caches/pace", cask)
+        self.assertNotIn("~/Library/Logs/dev.mattpjohnston.pace", cask)
 
         missing = dict(checksums)
         del missing["pace_1.2.0_x64.dmg"]
         with self.assertRaises(KeyError):
             render_tap.render_cask_ruby("1.2.0", "v1.2.0", missing)
+
+    def test_checked_in_cask_stays_in_sync_with_render_cask_ruby(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "SHA256SUMS.txt"
+            path.write_text(SAMPLE_CHECKSUMS + "\n", encoding="utf-8")
+            checksums = render_tap.parse_checksums(path)
+
+        rendered = render_tap.render_cask_ruby("1.2.0", "v1.2.0", checksums)
+        checked_in = Path(__file__).with_name("pace.rb").read_text(encoding="utf-8")
+
+        self.assertNotIn("conflicts_with formula:", checked_in)
+        self.assertIn("depends_on :macos", checked_in)
+        self.assertIn('uninstall quit: "dev.mattpjohnston.pace"', checked_in)
+        self.assertLess(checked_in.index("zap trash:"), checked_in.index("caveats <<~EOS"))
+
+        zap_pattern = re.compile(r"  zap trash: \[\n(.*?)\n  \]", re.DOTALL)
+        rendered_zap = zap_pattern.search(rendered)
+        checked_in_zap = zap_pattern.search(checked_in)
+        self.assertIsNotNone(rendered_zap)
+        self.assertIsNotNone(checked_in_zap)
+        assert rendered_zap is not None and checked_in_zap is not None
+        self.assertEqual(checked_in_zap.group(0), rendered_zap.group(0))
+
+        # Everything outside the version/sha256 header block must stay identical.
+        header_re = re.compile(r'(?ms)^  version ".*?\n\n(?=  url )')
+        self.assertEqual(
+            header_re.sub("  <VERSION_AND_SHA256>\n\n", checked_in),
+            header_re.sub("  <VERSION_AND_SHA256>\n\n", rendered),
+        )
 
     def test_build_tauri_updater_manifest_scopes_to_signed_nsis_and_appimage(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

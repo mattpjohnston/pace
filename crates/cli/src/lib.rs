@@ -2,6 +2,7 @@ pub mod setup;
 mod toon;
 pub mod update_cmd;
 
+pub use pace_tui::ColorMode;
 pub use toon::{encode_toon_scalar, render_toon};
 
 use clap::ValueEnum;
@@ -339,9 +340,9 @@ fn render_waybar(snapshot: &DashboardSnapshot) -> Result<String, serde_json::Err
     serde_json::to_string(&payload)
 }
 
-fn render_tmux(snapshot: &DashboardSnapshot) -> String {
+fn render_tmux(snapshot: &DashboardSnapshot, color_mode: ColorMode) -> String {
     let fresh = summarize_snapshot_freshness(snapshot);
-    snapshot.bottleneck.as_ref().map_or_else(
+    let (style_tag, body) = snapshot.bottleneck.as_ref().map_or_else(
         || {
             if snapshot.degraded_count > 0 {
                 let stale_note = if fresh.attention_count > 0 {
@@ -349,9 +350,9 @@ fn render_tmux(snapshot: &DashboardSnapshot) -> String {
                 } else {
                     String::new()
                 };
-                format!(
-                    "#[fg=colour214,bold]! {} degraded{stale_note}#[default]",
-                    snapshot.degraded_count
+                (
+                    "#[fg=colour214,bold]",
+                    format!("! {} degraded{stale_note}", snapshot.degraded_count),
                 )
             } else if fresh.attention_count > 0 {
                 let label = if fresh.has_non_stale_failure {
@@ -359,12 +360,12 @@ fn render_tmux(snapshot: &DashboardSnapshot) -> String {
                 } else {
                     "stale"
                 };
-                format!(
-                    "#[fg=colour214,bold]! {} {label}#[default]",
-                    fresh.attention_count
+                (
+                    "#[fg=colour214,bold]",
+                    format!("! {} {label}", fresh.attention_count),
                 )
             } else {
-                "#[fg=colour244]AI idle#[default]".to_owned()
+                ("#[fg=colour244]", "AI idle".to_owned())
             }
         },
         |b| {
@@ -387,40 +388,49 @@ fn render_tmux(snapshot: &DashboardSnapshot) -> String {
             let has_warn = snapshot.degraded_count > 0
                 || fresh.attention_count > 0
                 || fresh.bottleneck_tag.is_some();
+            let normal_style = if has_warn {
+                "#[fg=colour214,bold]"
+            } else {
+                "#[fg=colour249]"
+            };
             match b.pace {
-                PaceStatus::BurningHot { .. } => format!(
-                    "#[fg=colour214,bold]{} {}% · {} !{stale_marker}{degraded}{stale_other}#[default]",
-                    b.provider_short, b.used_percent, reset
-                ),
-                PaceStatus::Exhausted => format!(
-                    "#[fg=colour196,bold]{} {}% · {} x{stale_marker}{degraded}{stale_other}#[default]",
-                    b.provider_short, b.used_percent, reset
-                ),
-                PaceStatus::OnPace { .. } => {
-                    let style = if has_warn {
-                        "#[fg=colour214,bold]"
-                    } else {
-                        "#[fg=colour249]"
-                    };
+                PaceStatus::BurningHot { .. } => (
+                    "#[fg=colour214,bold]",
                     format!(
-                        "{style}{} {}% · {reset}{stale_marker}{degraded}{stale_other}#[default]",
-                        b.provider_short, b.used_percent
-                    )
-                }
-                PaceStatus::Unknown => {
-                    let style = if has_warn {
-                        "#[fg=colour214,bold]"
-                    } else {
-                        "#[fg=colour249]"
-                    };
+                        "{} {}% · {} !{stale_marker}{degraded}{stale_other}",
+                        b.provider_short, b.used_percent, reset
+                    ),
+                ),
+                PaceStatus::Exhausted => (
+                    "#[fg=colour196,bold]",
                     format!(
-                        "{style}{} {}% · {reset} ?{stale_marker}{degraded}{stale_other}#[default]",
+                        "{} {}% · {} x{stale_marker}{degraded}{stale_other}",
+                        b.provider_short, b.used_percent, reset
+                    ),
+                ),
+                PaceStatus::OnPace { .. } => (
+                    normal_style,
+                    format!(
+                        "{} {}% · {reset}{stale_marker}{degraded}{stale_other}",
                         b.provider_short, b.used_percent
-                    )
-                }
+                    ),
+                ),
+                PaceStatus::Unknown => (
+                    normal_style,
+                    format!(
+                        "{} {}% · {reset} ?{stale_marker}{degraded}{stale_other}",
+                        b.provider_short, b.used_percent
+                    ),
+                ),
             }
         },
-    )
+    );
+
+    if color_mode.is_no_color() {
+        body
+    } else {
+        format!("{style_tag}{body}#[default]")
+    }
 }
 
 fn render_starship(snapshot: &DashboardSnapshot) -> String {
@@ -480,12 +490,29 @@ pub fn render_status(
     snapshot: &DashboardSnapshot,
     format: OutputFormat,
 ) -> Result<String, serde_json::Error> {
+    render_status_with_color(snapshot, format, ColorMode::Color)
+}
+
+/// Renders a [`DashboardSnapshot`] for Layer 0 ambient surfaces honoring [`ColorMode`].
+///
+/// When `color_mode` is [`ColorMode::NoColor`], `tmux` omits `#[fg=...]` / `#[default]` color
+/// directives while retaining all text and warning markers. Structured formats (`json`, `toon`,
+/// `waybar`) and plain-text formats (`text`, `starship`) remain unchanged and color-free.
+///
+/// # Errors
+///
+/// Returns [`serde_json::Error`] if JSON serialization fails.
+pub fn render_status_with_color(
+    snapshot: &DashboardSnapshot,
+    format: OutputFormat,
+    color_mode: ColorMode,
+) -> Result<String, serde_json::Error> {
     match format {
         OutputFormat::Json => serde_json::to_string_pretty(snapshot),
         OutputFormat::Toon => Ok(toon::render_toon(snapshot)),
         OutputFormat::Text => Ok(render_text(snapshot)),
         OutputFormat::Waybar => render_waybar(snapshot),
-        OutputFormat::Tmux => Ok(render_tmux(snapshot)),
+        OutputFormat::Tmux => Ok(render_tmux(snapshot, color_mode)),
         OutputFormat::Starship => Ok(render_starship(snapshot)),
     }
 }
@@ -2051,6 +2078,131 @@ mod tests {
         assert!(doctor.contains("claude-pro (Work)"), "{doctor}");
         assert!(doctor.contains("grok-ultra (Alpha)"), "{doctor}");
         assert!(doctor.contains("grok-ultra (Beta)"), "{doctor}");
+        Ok(())
+    }
+
+    fn make_active_dash(
+        now: u64,
+        used: f64,
+        elapsed: Option<f64>,
+    ) -> Result<pace_core::DashboardSnapshot, Box<dyn std::error::Error>> {
+        let win = make_quota_window(
+            WindowKind::Rolling5h,
+            None,
+            Ratio::new(used)?,
+            elapsed.map(Ratio::new).transpose()?,
+            WindowDuration::ROLLING_5H,
+            Some(now),
+            None,
+            None,
+        );
+        Ok(pace_core::build_dashboard(
+            now,
+            vec![pace_core::ProviderSnapshot {
+                id: ProviderId::ClaudePro,
+                display_name: NonEmptyLabel::new("Claude Pro")?,
+                short_code: NonEmptyLabel::new("Claude")?,
+                account_label: None,
+                account_active: None,
+                source_health: SourceHealth::LiveLocal,
+                detected_path: None,
+                state: pace_core::ProviderState::Active {
+                    plan_label: NonEmptyLabel::new("Claude Pro")?,
+                    windows: vec![win],
+                    sparkline: Vec::new(),
+                    top_attribution: None,
+                },
+                last_attempt: None,
+                reset_tokens: None,
+            }],
+        ))
+    }
+
+    #[test]
+    fn render_tmux_no_color_omits_directives_across_all_states()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::{ColorMode, OutputFormat, render_status_with_color};
+        use pace_core::{ProviderSnapshot, ProviderState, RefreshAttempt, build_dashboard};
+
+        let now = 1_765_000_000_u64;
+        let hot = make_active_dash(now, 0.75, Some(0.30))?;
+        let exhausted = make_active_dash(now, 1.0, Some(0.50))?;
+        let on_pace = make_active_dash(now, 0.25, Some(0.50))?;
+        let unknown = make_active_dash(now, 0.25, None)?;
+        let idle = build_dashboard(now, Vec::new());
+        let degraded = build_dashboard(
+            now,
+            vec![ProviderSnapshot {
+                id: ProviderId::GrokUltra,
+                display_name: NonEmptyLabel::new("Grok Ultra")?,
+                short_code: NonEmptyLabel::new("Grok")?,
+                account_label: None,
+                account_active: None,
+                source_health: SourceHealth::ParseError,
+                detected_path: None,
+                state: ProviderState::Degraded {
+                    reason: NonEmptyLabel::new("timeout")?,
+                },
+                last_attempt: None,
+                reset_tokens: None,
+            }],
+        );
+        let attention = build_dashboard(
+            now,
+            vec![ProviderSnapshot {
+                id: ProviderId::ClaudePro,
+                display_name: NonEmptyLabel::new("Claude Pro")?,
+                short_code: NonEmptyLabel::new("Claude")?,
+                account_label: None,
+                account_active: None,
+                source_health: SourceHealth::DetectedNoApi,
+                detected_path: None,
+                state: ProviderState::Unconfigured {
+                    hint: NonEmptyLabel::new("sign in")?,
+                },
+                last_attempt: Some(RefreshAttempt {
+                    kind: pace_core::RefreshAttemptKind::AuthExpired,
+                    attempted_at_unix_secs: now,
+                    detail: None,
+                    retry_after_unix_secs: None,
+                }),
+                reset_tokens: None,
+            }],
+        );
+
+        let cases = [
+            (&hot, "Claude 75% · 3h 30m !"),
+            (&exhausted, "Claude 100% · 2h 30m x"),
+            (&on_pace, "Claude 25% · 2h 30m"),
+            (&unknown, "Claude 25% · — ?"),
+            (&idle, "AI idle"),
+            (&degraded, "! 1 degraded"),
+            (&attention, "! 1 attn"),
+        ];
+
+        for (snap, expected_plain) in cases {
+            let colored = render_status_with_color(snap, OutputFormat::Tmux, ColorMode::Color)?;
+            assert!(colored.contains("#[fg=") && colored.ends_with("#[default]"));
+            assert!(colored.contains(expected_plain));
+
+            let plain = render_status_with_color(snap, OutputFormat::Tmux, ColorMode::NoColor)?;
+            assert_eq!(plain, expected_plain);
+            assert!(!plain.contains("#[") && !plain.contains('\u{1b}'));
+        }
+
+        for fmt in [
+            OutputFormat::Text,
+            OutputFormat::Json,
+            OutputFormat::Toon,
+            OutputFormat::Waybar,
+            OutputFormat::Starship,
+        ] {
+            let c = render_status_with_color(&hot, fmt, ColorMode::Color)?;
+            let nc = render_status_with_color(&hot, fmt, ColorMode::NoColor)?;
+            assert_eq!(c, nc, "format {fmt:?} should be invariant under ColorMode");
+            assert!(!nc.contains('\u{1b}'));
+        }
+
         Ok(())
     }
 }

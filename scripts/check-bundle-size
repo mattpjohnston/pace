@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+# Baseline measured 2026-12-25 on apps/gui/dist:
+#   JS gzip:  77,256 B  (ceiling:  94,000 B, ~20% headroom)
+#   CSS gzip:  9,454 B  (ceiling:  12,000 B)
+#   Total:    86,710 B  (ceiling: 106,000 B, ~20% headroom)
+python3 - <<'PY'
+import gzip
+import pathlib
+import sys
+
+dist = pathlib.Path("apps/gui/dist")
+if not dist.is_dir():
+    sys.exit("apps/gui/dist missing; run `pnpm --dir apps/gui run build` first.")
+
+limits = {".js": 94_000, ".css": 12_000}
+total_limit = 106_000
+totals: dict[str, int] = {}
+
+for ext, limit in limits.items():
+    files = sorted(dist.rglob(f"*{ext}"))
+    if not files:
+        sys.exit(f"No {ext} files found in {dist}.")
+    gz = sum(len(gzip.compress(f.read_bytes(), compresslevel=9)) for f in files)
+    totals[ext] = gz
+    print(f"gui {ext} gzip: {gz} B (limit {limit} B)")
+    if gz > limit:
+        sys.exit(f"gui {ext} gzip size {gz} B exceeds budget {limit} B.")
+
+total = sum(totals.values())
+print(f"gui total JS+CSS gzip: {total} B (limit {total_limit} B)")
+if total > total_limit:
+    sys.exit(f"gui total JS+CSS gzip size {total} B exceeds budget {total_limit} B.")
+PY

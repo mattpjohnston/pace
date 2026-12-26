@@ -21,16 +21,6 @@ pub(super) enum MenuBarDisplay {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum PlatformTheme {
-    #[default]
-    Auto,
-    Macos,
-    Windows,
-    Linux,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
 pub(super) enum TrayFocus {
     #[default]
     Auto,
@@ -69,14 +59,6 @@ pub(super) enum ColorScheme {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum SurfaceMaterial {
-    #[default]
-    Classic,
-    Glass,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
 pub(super) enum UiPalette {
     #[default]
     Slate,
@@ -97,24 +79,6 @@ pub(super) enum PopoverLayout {
     #[default]
     All,
     Single,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum MotionSpeed {
-    #[default]
-    Snappy,
-    Natural,
-    Off,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum CursorEffect {
-    Wake,
-    Ripple,
-    #[default]
-    Warp,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -143,17 +107,11 @@ pub(super) struct UiPreferences {
     pub(super) menu_bar_display: MenuBarDisplay,
     #[serde(default = "pace_core::default_menu_bar_rules")]
     pub(super) menu_bar_rules: Vec<MenuBarLayoutRule>,
-    pub(super) theme_override: PlatformTheme,
     pub(super) tray_focus: TrayFocus,
     pub(super) color_scheme: ColorScheme,
-    pub(super) surface_material: SurfaceMaterial,
     pub(super) palette: UiPalette,
     pub(super) density: RowDensity,
     pub(super) default_layout: PopoverLayout,
-    pub(super) motion_speed: MotionSpeed,
-    #[serde(default = "default_true")]
-    pub(super) cursor_trail: bool,
-    pub(super) cursor_effect: CursorEffect,
     pub(super) app_icon: AppIconVariant,
     #[serde(flatten)]
     display_toggles: DisplayToggles,
@@ -166,16 +124,11 @@ impl Default for UiPreferences {
         Self {
             menu_bar_display: MenuBarDisplay::default(),
             menu_bar_rules: pace_core::default_menu_bar_rules(),
-            theme_override: PlatformTheme::default(),
             tray_focus: TrayFocus::default(),
             color_scheme: ColorScheme::default(),
-            surface_material: SurfaceMaterial::default(),
             palette: UiPalette::default(),
             density: RowDensity::default(),
             default_layout: PopoverLayout::default(),
-            motion_speed: MotionSpeed::default(),
-            cursor_trail: true,
-            cursor_effect: CursorEffect::default(),
             app_icon: AppIconVariant::default(),
             display_toggles: DisplayToggles::default(),
             notify_on_reset: true,
@@ -188,16 +141,11 @@ impl Default for UiPreferences {
 pub(super) struct UiPreferencesPatch {
     pub(super) menu_bar_display: Option<MenuBarDisplay>,
     pub(super) menu_bar_rules: Option<Vec<MenuBarLayoutRule>>,
-    pub(super) theme_override: Option<PlatformTheme>,
     pub(super) tray_focus: Option<TrayFocus>,
     pub(super) color_scheme: Option<ColorScheme>,
-    pub(super) surface_material: Option<SurfaceMaterial>,
     pub(super) palette: Option<UiPalette>,
     pub(super) density: Option<RowDensity>,
     pub(super) default_layout: Option<PopoverLayout>,
-    pub(super) motion_speed: Option<MotionSpeed>,
-    pub(super) cursor_trail: Option<bool>,
-    pub(super) cursor_effect: Option<CursorEffect>,
     pub(super) app_icon: Option<AppIconVariant>,
     pub(super) show_popover_spend: Option<bool>,
     pub(super) show_tray_tokens: Option<bool>,
@@ -212,10 +160,8 @@ impl UiPreferencesPatch {
             || self.show_tray_tokens.is_some()
     }
 
-    pub(super) const fn affects_window_material(&self) -> bool {
-        self.theme_override.is_some()
-            || self.surface_material.is_some()
-            || self.color_scheme.is_some()
+    pub(super) const fn affects_window_theme(&self) -> bool {
+        self.color_scheme.is_some()
     }
 
     fn apply(self, target: &mut UiPreferences) {
@@ -225,17 +171,11 @@ impl UiPreferencesPatch {
         if let Some(v) = self.menu_bar_rules {
             target.menu_bar_rules = pace_core::sanitize_menu_bar_rules(v);
         }
-        if let Some(v) = self.theme_override {
-            target.theme_override = v;
-        }
         if let Some(v) = self.tray_focus {
             target.tray_focus = v;
         }
         if let Some(v) = self.color_scheme {
             target.color_scheme = v;
-        }
-        if let Some(v) = self.surface_material {
-            target.surface_material = v;
         }
         if let Some(v) = self.palette {
             target.palette = v;
@@ -245,15 +185,6 @@ impl UiPreferencesPatch {
         }
         if let Some(v) = self.default_layout {
             target.default_layout = v;
-        }
-        if let Some(v) = self.motion_speed {
-            target.motion_speed = v;
-        }
-        if let Some(v) = self.cursor_trail {
-            target.cursor_trail = v;
-        }
-        if let Some(v) = self.cursor_effect {
-            target.cursor_effect = v;
         }
         if let Some(v) = self.app_icon {
             target.app_icon = v;
@@ -297,21 +228,15 @@ pub(super) struct UiAppearance {
     pub(super) app_version: &'static str,
     pub(super) host_platform: &'static str,
     pub(super) effective_theme: &'static str,
-    pub(super) vibrancy: bool,
     pub(super) tray_title_supported: bool,
     pub(super) tray_color_mode: TrayColorMode,
     pub(super) menu_bar_display: MenuBarDisplay,
     pub(super) menu_bar_rules: Vec<MenuBarLayoutRule>,
-    pub(super) theme_override: PlatformTheme,
     pub(super) tray_focus: TrayFocus,
     pub(super) color_scheme: ColorScheme,
-    pub(super) surface_material: SurfaceMaterial,
     pub(super) palette: UiPalette,
     pub(super) density: RowDensity,
     pub(super) default_layout: PopoverLayout,
-    pub(super) motion_speed: MotionSpeed,
-    pub(super) cursor_trail: bool,
-    pub(super) cursor_effect: CursorEffect,
     pub(super) app_icon: AppIconVariant,
     pub(super) show_popover_spend: bool,
     pub(super) show_tray_tokens: bool,
@@ -335,23 +260,9 @@ pub(super) const fn tray_title_supported() -> bool {
     !cfg!(target_os = "windows")
 }
 
-#[must_use]
-pub(super) const fn resolve_effective_theme(
-    host: &'static str,
-    override_theme: PlatformTheme,
-) -> &'static str {
-    match override_theme {
-        PlatformTheme::Auto => host,
-        PlatformTheme::Macos => "macos",
-        PlatformTheme::Windows => "windows",
-        PlatformTheme::Linux => "linux",
-    }
-}
-
 #[derive(Clone, Debug)]
 struct UiPrefsState {
     prefs: UiPreferences,
-    hardware_vibrancy: bool,
     tray_color_mode: TrayColorMode,
     revision: u64,
 }
@@ -363,28 +274,19 @@ pub(super) struct UiPrefsManager {
 
 fn build_appearance(state: &UiPrefsState) -> UiAppearance {
     let host = host_platform();
-    let effective_theme = resolve_effective_theme(host, state.prefs.theme_override);
     UiAppearance {
         app_version: env!("CARGO_PKG_VERSION"),
         host_platform: host,
-        effective_theme,
-        vibrancy: state.hardware_vibrancy
-            && effective_theme == host
-            && state.prefs.surface_material == SurfaceMaterial::Glass,
+        effective_theme: host,
         tray_title_supported: tray_title_supported(),
         tray_color_mode: state.tray_color_mode,
         menu_bar_display: state.prefs.menu_bar_display,
         menu_bar_rules: state.prefs.menu_bar_rules.clone(),
-        theme_override: state.prefs.theme_override,
         tray_focus: state.prefs.tray_focus,
         color_scheme: state.prefs.color_scheme,
-        surface_material: state.prefs.surface_material,
         palette: state.prefs.palette,
         density: state.prefs.density,
         default_layout: state.prefs.default_layout,
-        motion_speed: state.prefs.motion_speed,
-        cursor_trail: state.prefs.cursor_trail,
-        cursor_effect: state.prefs.cursor_effect,
         app_icon: state.prefs.app_icon,
         show_popover_spend: state.prefs.display_toggles.show_popover_spend,
         show_tray_tokens: state.prefs.display_toggles.show_tray_tokens,
@@ -411,24 +313,18 @@ impl UiPrefsManager {
             path,
             state: Mutex::new(UiPrefsState {
                 prefs,
-                hardware_vibrancy: false,
                 tray_color_mode: TrayColorMode::host_default(),
                 revision: 0,
             }),
         }
     }
 
-    pub(super) fn set_runtime_state(
-        &self,
-        vibrancy: bool,
-        tray_color_mode: TrayColorMode,
-    ) -> UiAppearance {
+    pub(super) fn set_runtime_state(&self, tray_color_mode: TrayColorMode) -> UiAppearance {
         let mut guard = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.hardware_vibrancy != vibrancy || guard.tray_color_mode != tray_color_mode {
-            guard.hardware_vibrancy = vibrancy;
+        if guard.tray_color_mode != tray_color_mode {
             guard.tray_color_mode = tray_color_mode;
             guard.revision = guard.revision.saturating_add(1);
         }
@@ -450,30 +346,6 @@ impl UiPrefsManager {
         let appearance = build_appearance(&guard);
         drop(guard);
         Some(appearance)
-    }
-
-    #[cfg(test)]
-    pub(super) fn set_vibrancy(&self, active: bool) -> UiAppearance {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.hardware_vibrancy != active {
-            guard.hardware_vibrancy = active;
-            guard.revision = guard.revision.saturating_add(1);
-        }
-        let appearance = build_appearance(&guard);
-        drop(guard);
-        appearance
-    }
-
-    pub(super) fn wants_native_vibrancy(&self) -> bool {
-        let guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        resolve_effective_theme(host_platform(), guard.prefs.theme_override) == host_platform()
-            && guard.prefs.surface_material == SurfaceMaterial::Glass
     }
 
     pub(super) fn color_scheme(&self) -> ColorScheme {
@@ -619,14 +491,13 @@ fn persist_atomic(path: &Path, parent: &Path, prefs: &UiPreferences) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::{
-        AppIconVariant, ColorScheme, CursorEffect, MenuBarDisplay, MotionSpeed, PlatformTheme,
-        PopoverLayout, RowDensity, SurfaceMaterial, TrayColorMode, TrayFocus, UiPalette,
-        UiPreferencesPatch, UiPrefsManager, host_platform, resolve_effective_theme,
+        AppIconVariant, ColorScheme, MenuBarDisplay, PopoverLayout, RowDensity, TrayColorMode,
+        TrayFocus, UiPalette, UiPreferencesPatch, UiPrefsManager, host_platform,
         tray_title_supported,
     };
 
     #[test]
-    fn ui_prefs_roundtrip_persists_atomically_and_handles_corrupt_and_legacy_json()
+    fn ui_prefs_roundtrip_persists_atomically_and_updates_runtime_state()
     -> Result<(), Box<dyn std::error::Error>> {
         let tmp = tempfile::TempDir::new()?;
         let mgr = UiPrefsManager::load_or_default(tmp.path());
@@ -635,23 +506,18 @@ mod tests {
         assert_eq!(initial.host_platform, host_platform());
         assert_eq!(initial.effective_theme, host_platform());
         assert_eq!(initial.menu_bar_display, MenuBarDisplay::IconOnly);
-        assert_eq!(initial.theme_override, PlatformTheme::Auto);
         assert_eq!(initial.tray_focus, TrayFocus::Auto);
         assert_eq!(initial.color_scheme, ColorScheme::Auto);
-        assert_eq!(initial.surface_material, SurfaceMaterial::Classic);
         assert_eq!(initial.palette, UiPalette::Slate);
         assert_eq!(initial.density, RowDensity::Comfortable);
         assert_eq!(initial.default_layout, PopoverLayout::All);
-        assert_eq!(initial.motion_speed, MotionSpeed::Snappy);
-        assert!(initial.cursor_trail);
-        assert_eq!(initial.cursor_effect, CursorEffect::Warp);
         assert_eq!(initial.app_icon, AppIconVariant::Bright);
         assert!(!initial.show_popover_spend);
+        assert!(!initial.show_tray_tokens);
+        assert!(initial.notify_on_reset);
         assert_eq!(initial.tray_title_supported, tray_title_supported());
         assert_eq!(initial.tray_color_mode, TrayColorMode::host_default());
         assert_eq!(initial.revision, 0);
-        assert!(!initial.vibrancy);
-        assert!(!mgr.wants_native_vibrancy());
 
         let switched_tray = mgr.set_tray_color_mode(TrayColorMode::DarkBar);
         assert!(switched_tray.is_some());
@@ -661,21 +527,12 @@ mod tests {
         );
         assert!(mgr.set_tray_color_mode(TrayColorMode::DarkBar).is_none());
 
-        // Switching to Glass opts into native vibrancy.
-        let opted_glass = mgr.apply_patch(UiPreferencesPatch {
-            surface_material: Some(SurfaceMaterial::Glass),
-            ..UiPreferencesPatch::default()
-        })?;
-        assert!(mgr.wants_native_vibrancy());
-        let after_vib = mgr.set_vibrancy(true);
-        assert!(after_vib.revision > opted_glass.revision);
         let updated = mgr.apply_patch(UiPreferencesPatch {
             menu_bar_display: Some(MenuBarDisplay::Percent),
             ..UiPreferencesPatch::default()
         })?;
         assert_eq!(updated.menu_bar_display, MenuBarDisplay::Percent);
-        assert!(updated.vibrancy);
-        assert!(updated.revision > after_vib.revision);
+        assert!(updated.revision > 1);
 
         let focused = mgr.apply_patch(UiPreferencesPatch {
             tray_focus: Some(TrayFocus::ChatGptPlus),
@@ -684,51 +541,32 @@ mod tests {
         assert_eq!(focused.tray_focus, TrayFocus::ChatGptPlus);
         assert!(focused.revision > updated.revision);
 
-        // Switching to Classic material disables native vibrancy cleanly without losing theme.
-        let classic = mgr.apply_patch(UiPreferencesPatch {
-            surface_material: Some(SurfaceMaterial::Classic),
+        let theme_patch = UiPreferencesPatch {
             palette: Some(UiPalette::Stone),
             density: Some(RowDensity::Compact),
             default_layout: Some(PopoverLayout::Single),
-            motion_speed: Some(MotionSpeed::Natural),
-            cursor_trail: Some(false),
-            cursor_effect: Some(CursorEffect::Ripple),
             app_icon: Some(AppIconVariant::Twilight),
             color_scheme: Some(ColorScheme::Dark),
             show_popover_spend: Some(true),
             ..UiPreferencesPatch::default()
-        })?;
-        assert!(!classic.vibrancy);
-        assert!(!mgr.wants_native_vibrancy());
-        assert_eq!(classic.palette, UiPalette::Stone);
-        assert_eq!(classic.density, RowDensity::Compact);
-        assert_eq!(classic.default_layout, PopoverLayout::Single);
-        assert_eq!(classic.motion_speed, MotionSpeed::Natural);
-        assert!(!classic.cursor_trail);
-        assert_eq!(classic.cursor_effect, CursorEffect::Ripple);
-        assert_eq!(classic.app_icon, AppIconVariant::Twilight);
-        assert_eq!(classic.color_scheme, ColorScheme::Dark);
-        assert!(classic.show_popover_spend);
-
-        // Restoring Glass re-enables native vibrancy desire.
-        let back_glass = mgr.apply_patch(UiPreferencesPatch {
-            surface_material: Some(SurfaceMaterial::Glass),
-            ..UiPreferencesPatch::default()
-        })?;
-        assert!(mgr.wants_native_vibrancy());
-        assert!(back_glass.vibrancy);
+        };
+        assert!(theme_patch.affects_window_theme());
+        let styled = mgr.apply_patch(theme_patch)?;
+        assert_eq!(styled.palette, UiPalette::Stone);
+        assert_eq!(styled.density, RowDensity::Compact);
+        assert_eq!(styled.default_layout, PopoverLayout::Single);
+        assert_eq!(styled.app_icon, AppIconVariant::Twilight);
+        assert_eq!(styled.color_scheme, ColorScheme::Dark);
+        assert!(styled.show_popover_spend);
+        assert_eq!(styled.effective_theme, host_platform());
 
         let reloaded = UiPrefsManager::load_or_default(tmp.path());
         let snap = reloaded.appearance();
         assert_eq!(snap.menu_bar_display, MenuBarDisplay::Percent);
-        assert_eq!(snap.theme_override, PlatformTheme::Auto);
         assert_eq!(snap.tray_focus, TrayFocus::ChatGptPlus);
         assert_eq!(snap.palette, UiPalette::Stone);
         assert_eq!(snap.density, RowDensity::Compact);
         assert_eq!(snap.default_layout, PopoverLayout::Single);
-        assert_eq!(snap.motion_speed, MotionSpeed::Natural);
-        assert!(!snap.cursor_trail);
-        assert_eq!(snap.cursor_effect, CursorEffect::Ripple);
         assert_eq!(snap.app_icon, AppIconVariant::Twilight);
         assert_eq!(snap.color_scheme, ColorScheme::Dark);
         assert!(snap.show_popover_spend);
@@ -737,52 +575,108 @@ mod tests {
     }
 
     #[test]
-    fn ui_prefs_cross_os_override_disables_vibrancy_until_auto_restored()
+    fn ui_prefs_ignores_retired_legacy_keys_and_preserves_remaining_settings()
     -> Result<(), Box<dyn std::error::Error>> {
-        let tmp = tempfile::TempDir::new()?;
-        let mgr = UiPrefsManager::load_or_default(tmp.path());
-        let _ = mgr.apply_patch(UiPreferencesPatch {
-            surface_material: Some(SurfaceMaterial::Glass),
-            ..UiPreferencesPatch::default()
-        })?;
-        let _ = mgr.set_vibrancy(true);
-        let cross_os = if host_platform() == "windows" {
-            PlatformTheme::Macos
-        } else {
-            PlatformTheme::Windows
-        };
-        let expected_cross_name = resolve_effective_theme(host_platform(), cross_os);
-        let themed = mgr.apply_patch(UiPreferencesPatch {
-            theme_override: Some(cross_os),
-            ..UiPreferencesPatch::default()
-        })?;
-        assert!(!mgr.wants_native_vibrancy());
-        let synced_cross = mgr.set_vibrancy(false);
-        assert_eq!(synced_cross.effective_theme, expected_cross_name);
-        assert_eq!(synced_cross.theme_override, cross_os);
-        assert!(!synced_cross.vibrancy);
-        assert!(synced_cross.revision > themed.revision);
+        use pace_core::{MenuBarLayoutRule, MenuBarPredicate, MenuBarToken};
 
-        let auto_persisted = mgr.apply_patch(UiPreferencesPatch {
-            theme_override: Some(PlatformTheme::Auto),
-            ..UiPreferencesPatch::default()
-        })?;
-        let back_auto = mgr.set_vibrancy(true);
-        assert_eq!(back_auto.effective_theme, host_platform());
-        assert!(back_auto.vibrancy);
-        assert!(back_auto.revision > auto_persisted.revision);
+        let tmp = tempfile::TempDir::new()?;
+        let legacy_json = serde_json::json!({
+            "theme_override": "windows",
+            "surface_material": "glass",
+            "motion_speed": "natural",
+            "cursor_trail": false,
+            "cursor_effect": "ripple",
+            "palette": "stone",
+            "color_scheme": "dark",
+            "density": "compact",
+            "default_layout": "single",
+            "app_icon": "twilight",
+            "menu_bar_display": "custom",
+            "menu_bar_rules": [
+                {
+                    "token": "pace",
+                    "when": { "kind": "when_used_at_least", "min_used_percent": 75 }
+                }
+            ],
+            "tray_focus": "claude_pro",
+            "show_popover_spend": true,
+            "show_tray_tokens": true,
+            "notify_on_reset": false
+        });
+        std::fs::write(
+            tmp.path().join("ui-prefs.json"),
+            serde_json::to_string_pretty(&legacy_json)?,
+        )?;
+
+        let mgr = UiPrefsManager::load_or_default(tmp.path());
+        let loaded = mgr.appearance();
+        assert_eq!(loaded.host_platform, host_platform());
+        assert_eq!(loaded.effective_theme, host_platform());
+        assert_eq!(loaded.palette, UiPalette::Stone);
+        assert_eq!(loaded.color_scheme, ColorScheme::Dark);
+        assert_eq!(loaded.density, RowDensity::Compact);
+        assert_eq!(loaded.default_layout, PopoverLayout::Single);
+        assert_eq!(loaded.app_icon, AppIconVariant::Twilight);
+        assert_eq!(loaded.menu_bar_display, MenuBarDisplay::Custom);
+        assert_eq!(
+            loaded.menu_bar_rules,
+            vec![MenuBarLayoutRule {
+                token: MenuBarToken::Pace,
+                when: MenuBarPredicate::WhenUsedAtLeast {
+                    min_used_percent: 75,
+                },
+            }]
+        );
+        assert_eq!(loaded.tray_focus, TrayFocus::ClaudePro);
+        assert!(loaded.show_popover_spend);
+        assert!(loaded.show_tray_tokens);
+        assert!(!loaded.notify_on_reset);
+
+        // Legacy IPC patches containing retired keys must also deserialize cleanly and apply active fields.
+        let legacy_patch: UiPreferencesPatch = serde_json::from_str(
+            r#"{
+                "theme_override": "macos",
+                "surface_material": "glass",
+                "motion_speed": "off",
+                "cursor_trail": false,
+                "cursor_effect": "wake",
+                "palette": "slate"
+            }"#,
+        )?;
+        assert!(!legacy_patch.affects_window_theme());
+        let patched = mgr.apply_patch(legacy_patch)?;
+        assert_eq!(patched.palette, UiPalette::Slate);
+        assert_eq!(patched.color_scheme, ColorScheme::Dark);
+        assert_eq!(patched.density, RowDensity::Compact);
+        assert_eq!(patched.tray_focus, TrayFocus::ClaudePro);
+        assert!(patched.show_popover_spend);
+        assert!(patched.show_tray_tokens);
+        assert!(!patched.notify_on_reset);
+
+        // Persisted file no longer emits retired keys while retaining every active setting.
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(tmp.path().join("ui-prefs.json"))?)?;
+        for retired_key in [
+            "theme_override",
+            "surface_material",
+            "motion_speed",
+            "cursor_trail",
+            "cursor_effect",
+        ] {
+            assert!(
+                persisted.get(retired_key).is_none(),
+                "persisted ui-prefs.json should omit retired key `{retired_key}`"
+            );
+        }
+        assert_eq!(persisted["palette"], serde_json::json!("slate"));
+        assert_eq!(persisted["color_scheme"], serde_json::json!("dark"));
         Ok(())
     }
 
     #[test]
-    fn ui_prefs_merges_concurrent_writes_and_recovers_legacy_and_corrupt_json()
+    fn ui_prefs_merges_concurrent_writes_and_recovers_corrupt_json()
     -> Result<(), Box<dyn std::error::Error>> {
         let tmp = tempfile::TempDir::new()?;
-        let cross_os = if host_platform() == "windows" {
-            PlatformTheme::Macos
-        } else {
-            PlatformTheme::Windows
-        };
         let first = UiPrefsManager::load_or_default(tmp.path());
         let second = UiPrefsManager::load_or_default(tmp.path());
         let _ = first.apply_patch(UiPreferencesPatch {
@@ -790,7 +684,7 @@ mod tests {
             ..UiPreferencesPatch::default()
         })?;
         let _ = second.apply_patch(UiPreferencesPatch {
-            theme_override: Some(cross_os),
+            palette: Some(UiPalette::Stone),
             ..UiPreferencesPatch::default()
         })?;
         let merged = first.apply_patch(UiPreferencesPatch {
@@ -798,23 +692,20 @@ mod tests {
             ..UiPreferencesPatch::default()
         })?;
         assert_eq!(merged.menu_bar_display, MenuBarDisplay::Full);
-        assert_eq!(merged.theme_override, cross_os);
+        assert_eq!(merged.palette, UiPalette::Stone);
         assert_eq!(merged.tray_focus, TrayFocus::Overall);
 
-        // Legacy ui-prefs.json without new fields loads existing fields and defaults new fields cleanly.
+        // Partial legacy ui-prefs.json loads existing fields and defaults missing fields cleanly.
         std::fs::write(
             tmp.path().join("ui-prefs.json"),
             r#"{"menu_bar_display":"icon_percent","theme_override":"linux"}"#,
         )?;
         let legacy = UiPrefsManager::load_or_default(tmp.path()).appearance();
         assert_eq!(legacy.menu_bar_display, MenuBarDisplay::Percent);
-        assert_eq!(legacy.theme_override, PlatformTheme::Linux);
+        assert_eq!(legacy.effective_theme, host_platform());
         assert_eq!(legacy.tray_focus, TrayFocus::Auto);
         assert_eq!(legacy.color_scheme, ColorScheme::Auto);
-        assert_eq!(legacy.surface_material, SurfaceMaterial::Classic);
         assert_eq!(legacy.palette, UiPalette::Slate);
-        assert!(legacy.cursor_trail);
-        assert_eq!(legacy.cursor_effect, CursorEffect::Warp);
         assert!(!legacy.show_popover_spend);
         assert!(!legacy.show_tray_tokens);
 
@@ -822,18 +713,9 @@ mod tests {
         std::fs::write(tmp.path().join("ui-prefs.json"), "{not-valid-json")?;
         let recovered = UiPrefsManager::load_or_default(tmp.path()).appearance();
         assert_eq!(recovered.menu_bar_display, MenuBarDisplay::IconOnly);
-        assert_eq!(recovered.theme_override, PlatformTheme::Auto);
+        assert_eq!(recovered.effective_theme, host_platform());
         assert_eq!(recovered.tray_focus, TrayFocus::Auto);
-        assert!(recovered.cursor_trail);
-
-        assert_eq!(
-            resolve_effective_theme("linux", PlatformTheme::Auto),
-            "linux"
-        );
-        assert_eq!(
-            resolve_effective_theme("linux", PlatformTheme::Macos),
-            "macos"
-        );
+        assert!(recovered.notify_on_reset);
         Ok(())
     }
 

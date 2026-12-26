@@ -23,6 +23,17 @@ CLI_TRIPLES = (
 SHA256_RE = re.compile(r"\A[0-9a-fA-F]{64}\Z")
 TAG_RE = re.compile(r"\Av(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\Z")
 DEFAULT_UPDATER_PLATFORMS = ("linux-x86_64-appimage", "windows-x86_64-nsis")
+CASK_BUNDLE_ID = "dev.mattpjohnston.pace"
+CASK_ZAP_TRASH_PATHS = (
+    "~/.cache/pace",
+    f"~/Library/Application Support/{CASK_BUNDLE_ID}",
+    f"~/Library/Caches/{CASK_BUNDLE_ID}",
+    f"~/Library/HTTPStorages/{CASK_BUNDLE_ID}",
+    "~/Library/LaunchAgents/pace.plist",
+    f"~/Library/Preferences/{CASK_BUNDLE_ID}.plist",
+    f"~/Library/Saved Application State/{CASK_BUNDLE_ID}.savedState",
+    f"~/Library/WebKit/{CASK_BUNDLE_ID}",
+)
 
 
 def validate_version_tag(version: str, tag: str) -> str:
@@ -145,6 +156,7 @@ def render_cask_ruby(version: str, tag: str, checksums: dict[str, str]) -> str:
     x64_dmg = f"pace_{clean}_x64.dmg"
     sha_arm = require_asset_sha(checksums, arm_dmg)
     sha_x64 = require_asset_sha(checksums, x64_dmg)
+    zap_entries = "\n".join(f'    "{path}",' for path in CASK_ZAP_TRASH_PATHS)
 
     return f'''cask "pace" do
   arch arm: "aarch64", intel: "x64"
@@ -168,9 +180,11 @@ def render_cask_ruby(version: str, tag: str, checksums: dict[str, str]) -> str:
   app "pace.app"
   binary "#{{appdir}}/pace.app/Contents/MacOS/pace"
 
-  uninstall quit: "dev.mattpjohnston.pace"
+  uninstall quit: "{CASK_BUNDLE_ID}"
 
-  zap trash: "~/.cache/pace"
+  zap trash: [
+{zap_entries}
+  ]
 
   caveats <<~EOS
     macOS builds are currently unsigned. Before the first launch, clear Gatekeeper quarantine:

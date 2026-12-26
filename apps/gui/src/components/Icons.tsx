@@ -172,22 +172,6 @@ export function SettingsCategoryIcon(props: { tab: SettingsTab }) {
             </svg>
           </span>
         );
-      case "motion":
-        return (
-          <span class="pace-cat-icon" style={{ "--cat-hue": "#d97706" }} aria-hidden="true">
-            <svg
-              width="12.5"
-              height="12.5"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="2"
-              stroke-linecap="round"
-            >
-              <path d="M2 13h4l3-8 5 14 3-9 2 3h3" />
-            </svg>
-          </span>
-        );
       case "menubar":
         return (
           <span class="pace-cat-icon" style={{ "--cat-hue": "#0d9488" }} aria-hidden="true">

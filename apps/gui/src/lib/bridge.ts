@@ -1368,7 +1368,6 @@ export function sanitizeMenuBarRules(raw: unknown): MenuBarLayoutRule[] {
   return out;
 }
 export type TrayColorMode = "template" | "dark_bar" | "light_bar";
-export type PlatformTheme = "auto" | "macos" | "windows" | "linux";
 export type EffectivePlatformTheme = "macos" | "windows" | "linux";
 export type TrayFocus =
   | "auto"
@@ -1380,34 +1379,25 @@ export type TrayFocus =
   | "grok_ultra"
   | "git_hub_copilot";
 export type ColorScheme = "auto" | "light" | "dark";
-export type SurfaceMaterial = "glass" | "classic";
 export type UiPalette = "slate" | "stone";
 export type RowDensity = "comfortable" | "compact";
 export type PopoverLayout = "all" | "single";
-export type MotionSpeed = "snappy" | "natural" | "off";
-export type CursorEffect = "wake" | "ripple" | "warp";
 export type AppIconVariant = "bright" | "twilight" | "mono";
-export type SettingsTab = "appearance" | "motion" | "menubar" | "providers" | "spend" | "general";
+export type SettingsTab = "appearance" | "menubar" | "providers" | "spend" | "general";
 
 export interface UiAppearance {
   app_version: string;
   host_platform: EffectivePlatformTheme;
   effective_theme: EffectivePlatformTheme;
-  vibrancy: boolean;
   tray_title_supported: boolean;
   tray_color_mode: TrayColorMode;
   menu_bar_display: MenuBarDisplay;
   menu_bar_rules: MenuBarLayoutRule[];
-  theme_override: PlatformTheme;
   tray_focus: TrayFocus;
   color_scheme: ColorScheme;
-  surface_material: SurfaceMaterial;
   palette: UiPalette;
   density: RowDensity;
   default_layout: PopoverLayout;
-  motion_speed: MotionSpeed;
-  cursor_trail: boolean;
-  cursor_effect: CursorEffect;
   app_icon: AppIconVariant;
   show_popover_spend: boolean;
   show_tray_tokens: boolean;
@@ -1418,16 +1408,11 @@ export interface UiAppearance {
 export interface UiPreferencesPatch {
   menu_bar_display?: MenuBarDisplay;
   menu_bar_rules?: MenuBarLayoutRule[];
-  theme_override?: PlatformTheme;
   tray_focus?: TrayFocus;
   color_scheme?: ColorScheme;
-  surface_material?: SurfaceMaterial;
   palette?: UiPalette;
   density?: RowDensity;
   default_layout?: PopoverLayout;
-  motion_speed?: MotionSpeed;
-  cursor_trail?: boolean;
-  cursor_effect?: CursorEffect;
   app_icon?: AppIconVariant;
   show_popover_spend?: boolean;
   show_tray_tokens?: boolean;
@@ -1436,8 +1421,6 @@ export interface UiPreferencesPatch {
 
 export function sanitizeSettingsTab(raw: string | null | undefined): SettingsTab {
   switch (raw?.trim()) {
-    case "motion":
-      return "motion";
     case "menubar":
       return "menubar";
     case "providers":
@@ -1833,21 +1816,15 @@ export function defaultPreviewUiAppearance(): UiAppearance {
     app_version: "1.6.0",
     host_platform: host,
     effective_theme: host,
-    vibrancy: false,
     tray_title_supported: host !== "windows",
     tray_color_mode: defaultPreviewTrayColorMode(host),
     menu_bar_display: "icon_only",
     menu_bar_rules: defaultMenuBarRules(),
-    theme_override: "auto",
     tray_focus: "auto",
     color_scheme: "auto",
-    surface_material: "classic",
     palette: "slate",
     density: "comfortable",
     default_layout: "all",
-    motion_speed: "snappy",
-    cursor_trail: true,
-    cursor_effect: "warp",
     app_icon: "bright",
     show_popover_spend: false,
     show_tray_tokens: false,
@@ -1861,14 +1838,24 @@ export function normalizeUiAppearance(raw: Partial<UiAppearance>): UiAppearance 
   const host = raw.host_platform ?? base.host_platform;
   const fallbackTrayMode = defaultPreviewTrayColorMode(host);
   return {
-    ...base,
-    ...raw,
+    app_version: typeof raw.app_version === "string" ? raw.app_version : base.app_version,
+    host_platform: host,
+    effective_theme: host,
+    tray_title_supported:
+      typeof raw.tray_title_supported === "boolean"
+        ? raw.tray_title_supported
+        : base.tray_title_supported,
     tray_color_mode: sanitizeTrayColorMode(raw.tray_color_mode, fallbackTrayMode),
     menu_bar_display: sanitizeMenuBarDisplay(raw.menu_bar_display, base.menu_bar_display),
     menu_bar_rules: Array.isArray(raw.menu_bar_rules)
       ? sanitizeMenuBarRules(raw.menu_bar_rules)
       : base.menu_bar_rules,
-    cursor_trail: typeof raw.cursor_trail === "boolean" ? raw.cursor_trail : base.cursor_trail,
+    tray_focus: raw.tray_focus ?? base.tray_focus,
+    color_scheme: raw.color_scheme ?? base.color_scheme,
+    palette: raw.palette ?? base.palette,
+    density: raw.density ?? base.density,
+    default_layout: raw.default_layout ?? base.default_layout,
+    app_icon: raw.app_icon ?? base.app_icon,
     show_popover_spend:
       typeof raw.show_popover_spend === "boolean"
         ? raw.show_popover_spend
@@ -1877,6 +1864,7 @@ export function normalizeUiAppearance(raw: Partial<UiAppearance>): UiAppearance 
       typeof raw.show_tray_tokens === "boolean" ? raw.show_tray_tokens : base.show_tray_tokens,
     notify_on_reset:
       typeof raw.notify_on_reset === "boolean" ? raw.notify_on_reset : base.notify_on_reset,
+    revision: typeof raw.revision === "number" ? raw.revision : base.revision,
   };
 }
 
@@ -1907,10 +1895,6 @@ export async function updateUiPreferences(patch: UiPreferencesPatch): Promise<Ui
     return normalizeUiAppearance(raw ?? {});
   }
   const current = getPreviewAppearanceState();
-  const nextThemeOverride = patch.theme_override ?? current.theme_override;
-  const nextEffectiveTheme =
-    nextThemeOverride === "auto" ? current.host_platform : nextThemeOverride;
-  const nextMaterial = patch.surface_material ?? current.surface_material;
   const nextRules =
     patch.menu_bar_rules !== undefined
       ? sanitizeMenuBarRules(patch.menu_bar_rules)
@@ -1920,11 +1904,7 @@ export async function updateUiPreferences(patch: UiPreferencesPatch): Promise<Ui
     ...patch,
     menu_bar_rules: nextRules,
     tray_color_mode: defaultPreviewTrayColorMode(current.host_platform),
-    theme_override: nextThemeOverride,
-    effective_theme: nextEffectiveTheme,
-    surface_material: nextMaterial,
-    vibrancy:
-      current.vibrancy && nextEffectiveTheme === current.host_platform && nextMaterial === "glass",
+    effective_theme: current.host_platform,
     revision: current.revision + 1,
   };
   return { ...previewAppearanceState };

@@ -1,3 +1,4 @@
+use crate::ColorMode;
 use crate::bullet_graph::BulletGraph;
 use crate::format::{
     format_duration_compact, format_pace_verdict, format_token_split, format_tokens_compact,
@@ -91,6 +92,8 @@ pub struct TuiState {
     pub spend_refreshing: bool,
     /// Active lookback period for Spend mode (`7d`, `30d`, `90d`).
     pub spend_period: SpendPeriod,
+    /// Terminal color policy (`Color` by default, or `NoColor` when `NO_COLOR` is non-empty).
+    pub color_mode: ColorMode,
 }
 
 impl TuiState {
@@ -243,13 +246,66 @@ impl TuiState {
     }
 }
 
-const fn pace_style(pace: &PaceStatus) -> Style {
-    match pace {
-        PaceStatus::BurningHot { .. } => {
-            Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD)
+const fn secondary_style(color_mode: ColorMode) -> Style {
+    if color_mode.is_no_color() {
+        Style::new().fg(Color::Reset).bg(Color::Reset)
+    } else {
+        Style::new().fg(Color::Gray)
+    }
+}
+
+const fn muted_style(color_mode: ColorMode) -> Style {
+    if color_mode.is_no_color() {
+        Style::new()
+            .fg(Color::Reset)
+            .bg(Color::Reset)
+            .add_modifier(Modifier::DIM)
+    } else {
+        Style::new().fg(Color::DarkGray)
+    }
+}
+
+const fn warn_style(color_mode: ColorMode) -> Style {
+    if color_mode.is_no_color() {
+        Style::new()
+            .fg(Color::Reset)
+            .bg(Color::Reset)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::new().fg(Color::Yellow)
+    }
+}
+
+const fn warn_bold_style(color_mode: ColorMode) -> Style {
+    if color_mode.is_no_color() {
+        Style::new()
+            .fg(Color::Reset)
+            .bg(Color::Reset)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD)
+    }
+}
+
+const fn pace_style(pace: &PaceStatus, color_mode: ColorMode) -> Style {
+    if color_mode.is_no_color() {
+        match pace {
+            PaceStatus::BurningHot { .. } | PaceStatus::Exhausted => Style::new()
+                .fg(Color::Reset)
+                .bg(Color::Reset)
+                .add_modifier(Modifier::BOLD),
+            PaceStatus::OnPace { .. } | PaceStatus::Unknown => {
+                Style::new().fg(Color::Reset).bg(Color::Reset)
+            }
         }
-        PaceStatus::Exhausted => Style::new().fg(Color::Red).add_modifier(Modifier::BOLD),
-        PaceStatus::OnPace { .. } | PaceStatus::Unknown => Style::new().fg(Color::Gray),
+    } else {
+        match pace {
+            PaceStatus::BurningHot { .. } => {
+                Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD)
+            }
+            PaceStatus::Exhausted => Style::new().fg(Color::Red).add_modifier(Modifier::BOLD),
+            PaceStatus::OnPace { .. } | PaceStatus::Unknown => Style::new().fg(Color::Gray),
+        }
     }
 }
 
@@ -319,36 +375,29 @@ pub fn render_dashboard_with_spend_at(
     } else {
         state.refreshing
     };
-    render_header(frame, chunks[0], snapshot, state.mode, header_syncing);
+    render_header(
+        frame,
+        chunks[0],
+        snapshot,
+        state.mode,
+        header_syncing,
+        state.color_mode,
+    );
 
     state.scroll_offset = match state.mode {
-        UiMode::CompactHud => render_compact_hud(
-            frame,
-            chunks[1],
-            snapshot,
-            state.scroll_offset,
-            state.refreshing,
-            now_unix,
-        ),
-        UiMode::Inspector => render_inspector(
-            frame,
-            chunks[1],
-            snapshot,
-            state.selected,
-            state.focused_warning.as_ref(),
-            state.scroll_offset,
-            now_unix,
-        ),
-        UiMode::Spend => render_spend_view(
-            frame,
-            chunks[1],
-            spend,
-            state.scroll_offset,
-            state.spend_refreshing,
-        ),
+        UiMode::CompactHud => render_compact_hud(frame, chunks[1], snapshot, state, now_unix),
+        UiMode::Inspector => render_inspector(frame, chunks[1], snapshot, state, now_unix),
+        UiMode::Spend => render_spend_view(frame, chunks[1], spend, state),
     };
 
-    render_footer(frame, chunks[2], snapshot, state.mode, spend.is_some());
+    render_footer(
+        frame,
+        chunks[2],
+        snapshot,
+        state.mode,
+        spend.is_some(),
+        state.color_mode,
+    );
 }
 
 fn render_header(
@@ -357,6 +406,7 @@ fn render_header(
     snapshot: &DashboardSnapshot,
     mode: UiMode,
     refreshing: bool,
+    color_mode: ColorMode,
 ) {
     let mode_tag = match mode {
         UiMode::CompactHud => "HUD",
@@ -389,9 +439,9 @@ fn render_header(
             pool,
             b.used_percent,
         );
-        spans.push(Span::styled(txt, pace_style(&b.pace)));
+        spans.push(Span::styled(txt, pace_style(&b.pace, color_mode)));
     } else if !has_anomaly {
-        spans.push(Span::styled("idle", Style::default().fg(Color::Gray)));
+        spans.push(Span::styled("idle", secondary_style(color_mode)));
     }
 
     let mut need_sep = snapshot.bottleneck.is_some() || !has_anomaly;
@@ -401,9 +451,7 @@ fn render_header(
         }
         spans.push(Span::styled(
             format!("! {} degraded", snapshot.degraded_count),
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
+            warn_bold_style(color_mode),
         ));
         need_sep = true;
     }
@@ -420,30 +468,25 @@ fn render_header(
         };
         spans.push(Span::styled(
             format!("! {} {label}", fresh.attention_count),
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
+            warn_bold_style(color_mode),
         ));
     }
 
     spans.push(Span::raw("   "));
     spans.push(Span::styled(
         format!("[{mode_tag}]"),
-        Style::default().fg(Color::Gray),
+        secondary_style(color_mode),
     ));
 
     if refreshing {
         spans.push(Span::raw("  "));
-        spans.push(Span::styled(
-            "syncing…",
-            Style::default().fg(Color::DarkGray),
-        ));
+        spans.push(Span::styled("syncing…", muted_style(color_mode)));
     }
 
     let sep = "─".repeat(usize::from(area.width));
     let header = Paragraph::new(vec![
         Line::from(spans),
-        Line::from(Span::styled(sep, Style::default().fg(Color::DarkGray))),
+        Line::from(Span::styled(sep, muted_style(color_mode))),
     ]);
     frame.render_widget(header, area);
 }
@@ -477,6 +520,7 @@ fn render_rows_scrolled(
     rows: &[HudRow<'_>],
     desired_start: usize,
     focus_range: Option<(usize, usize)>,
+    color_mode: ColorMode,
 ) -> usize {
     let cap = usize::from(area.height);
     if cap == 0 || rows.is_empty() {
@@ -512,9 +556,18 @@ fn render_rows_scrolled(
                 right,
                 selected,
                 warn,
-            } => render_provider_title_row(frame, row_rect, left, right, *selected, *warn),
+            } => render_provider_title_row(
+                frame, row_rect, left, right, *selected, *warn, color_mode,
+            ),
             HudRow::Window { window, focused } => {
-                render_window_row(frame, row_rect, window, *focused, axis_col_width);
+                render_window_row(
+                    frame,
+                    row_rect,
+                    window,
+                    *focused,
+                    axis_col_width,
+                    color_mode,
+                );
             }
             HudRow::Sparkline { data, note } => {
                 let cols = Layout::default()
@@ -525,30 +578,16 @@ fn render_rows_scrolled(
                         Constraint::Min(10),
                     ])
                     .split(Rect::new(area.x + 2, y, area.width.saturating_sub(2), 1));
-                frame.render_widget(
-                    Paragraph::new(Span::styled("trend", Style::default().fg(Color::Gray))),
-                    cols[0],
-                );
-                frame.render_widget(
-                    Sparkline::default()
-                        .data(data)
-                        .max(100)
-                        .style(Style::default().fg(Color::Gray)),
-                    cols[1],
-                );
-                frame.render_widget(
-                    Paragraph::new(Span::styled(
-                        note.as_str(),
-                        Style::default().fg(Color::Gray),
-                    )),
-                    cols[2],
-                );
+                let sec = secondary_style(color_mode);
+                frame.render_widget(Paragraph::new(Span::styled("trend", sec)), cols[0]);
+                frame.render_widget(Sparkline::default().data(data).max(100).style(sec), cols[1]);
+                frame.render_widget(Paragraph::new(Span::styled(note.as_str(), sec)), cols[2]);
             }
             HudRow::Text { text, warn } => {
                 let style = if *warn {
-                    Style::default().fg(Color::Yellow)
+                    warn_style(color_mode)
                 } else {
-                    Style::default().fg(Color::Gray)
+                    secondary_style(color_mode)
                 };
                 frame.render_widget(Paragraph::new(Span::styled(text.as_str(), style)), row_rect);
             }
@@ -567,7 +606,7 @@ fn render_rows_scrolled(
                     shown_end,
                     rows.len()
                 ),
-                Style::default().fg(Color::Gray),
+                secondary_style(color_mode),
             )),
             Rect::new(area.x, overflow_y, area.width, 1),
         );
@@ -763,8 +802,7 @@ fn render_compact_hud(
     frame: &mut Frame<'_>,
     area: Rect,
     snapshot: &DashboardSnapshot,
-    scroll_offset: usize,
-    refreshing: bool,
+    state: &TuiState,
     now_unix: u64,
 ) -> usize {
     let mut rows: Vec<HudRow<'_>> = Vec::new();
@@ -785,16 +823,16 @@ fn render_compact_hud(
     }
 
     if rows.is_empty() {
-        let lines = if refreshing {
+        let lines = if state.refreshing {
             vec![
                 Line::raw(""),
                 Line::styled(
                     "  Probing local AI providers…",
-                    Style::default().fg(Color::Gray),
+                    secondary_style(state.color_mode),
                 ),
                 Line::styled(
                     "  Live CLI quotas appear automatically as each tool responds.",
-                    Style::default().fg(Color::DarkGray),
+                    muted_style(state.color_mode),
                 ),
             ]
         } else {
@@ -802,11 +840,11 @@ fn render_compact_hud(
                 Line::raw(""),
                 Line::styled(
                     "  No active provider telemetry found yet.",
-                    Style::default().fg(Color::Gray),
+                    secondary_style(state.color_mode),
                 ),
                 Line::styled(
                     "  Press [Tab] for Inspector setup paths or run `pace doctor`.",
-                    Style::default().fg(Color::DarkGray),
+                    muted_style(state.color_mode),
                 ),
             ]
         };
@@ -815,7 +853,14 @@ fn render_compact_hud(
         return 0;
     }
 
-    render_rows_scrolled(frame, area, &rows, scroll_offset, None)
+    render_rows_scrolled(
+        frame,
+        area,
+        &rows,
+        state.scroll_offset,
+        None,
+        state.color_mode,
+    )
 }
 
 fn format_inspector_evidence_line(warning: &ObservedWarning, now_unix: u64) -> String {
@@ -1122,9 +1167,7 @@ fn render_inspector(
     frame: &mut Frame<'_>,
     area: Rect,
     snapshot: &DashboardSnapshot,
-    selected: usize,
-    focused_warning: Option<&ObservedWarning>,
-    scroll_offset: usize,
+    state: &TuiState,
     now_unix: u64,
 ) -> usize {
     let mut rows: Vec<HudRow<'_>> = Vec::new();
@@ -1132,7 +1175,7 @@ fn render_inspector(
 
     for (idx, provider) in snapshot.providers.iter().enumerate() {
         let start_row = rows.len();
-        let is_selected = idx == selected;
+        let is_selected = idx == state.selected;
         let multi_account = snapshot
             .providers
             .iter()
@@ -1144,7 +1187,7 @@ fn render_inspector(
             provider,
             is_selected,
             multi_account,
-            focused_warning,
+            state.focused_warning.as_ref(),
             snapshot.captured_at_unix_secs,
             now_unix,
         );
@@ -1155,7 +1198,14 @@ fn render_inspector(
         rows.push(HudRow::Blank);
     }
 
-    render_rows_scrolled(frame, area, &rows, scroll_offset, focus_range)
+    render_rows_scrolled(
+        frame,
+        area,
+        &rows,
+        state.scroll_offset,
+        focus_range,
+        state.color_mode,
+    )
 }
 
 fn render_ratio_bar(fraction: f64, width: usize) -> String {
@@ -1820,11 +1870,11 @@ fn render_spend_view(
     frame: &mut Frame<'_>,
     area: Rect,
     spend: Option<&SpendSnapshot>,
-    scroll_offset: usize,
-    refreshing: bool,
+    state: &TuiState,
 ) -> usize {
+    let color_mode = state.color_mode;
     let Some(snap) = spend else {
-        let msg = if refreshing {
+        let msg = if state.spend_refreshing {
             "  Scanning local session logs for token usage & spend…"
         } else {
             "  No local token spend telemetry loaded yet."
@@ -1832,7 +1882,7 @@ fn render_spend_view(
         frame.render_widget(
             Paragraph::new(vec![
                 Line::raw(""),
-                Line::styled(msg, Style::default().fg(Color::Gray)),
+                Line::styled(msg, secondary_style(color_mode)),
             ]),
             area,
         );
@@ -1851,7 +1901,7 @@ fn render_spend_view(
         if snap.has_partial_coverage {
             lines.push(Line::styled(
                 "  ▲ Partial coverage: one or more provider spend probes failed.",
-                Style::default().fg(Color::Yellow),
+                warn_style(color_mode),
             ));
         }
         lines.push(Line::styled(
@@ -1859,17 +1909,17 @@ fn render_spend_view(
                 "  No local token logs found in the last {} days.",
                 snap.window_days
             ),
-            Style::default().fg(Color::Gray),
+            secondary_style(color_mode),
         ));
         lines.push(Line::styled(
             "  Session logs from Claude, Codex, Gemini, Copilot, Grok, and OpenCode appear here automatically.",
-            Style::default().fg(Color::DarkGray),
+            muted_style(color_mode),
         ));
         if snap.has_partial_coverage {
             lines.push(Line::raw(""));
             lines.push(Line::styled(
                 format!("  {}", snap.pricing_note),
-                Style::default().fg(Color::DarkGray),
+                muted_style(color_mode),
             ));
         }
         frame.render_widget(Paragraph::new(lines), area);
@@ -1877,7 +1927,7 @@ fn render_spend_view(
     }
 
     let rows = build_spend_rows(snap, area.width);
-    render_rows_scrolled(frame, area, &rows, scroll_offset, None)
+    render_rows_scrolled(frame, area, &rows, state.scroll_offset, None, color_mode)
 }
 
 fn render_provider_title_row(
@@ -1887,6 +1937,7 @@ fn render_provider_title_row(
     right: &str,
     selected: bool,
     warn: bool,
+    color_mode: ColorMode,
 ) {
     let max_right = area.width.saturating_sub(18).max(28);
     let right_width = u16::try_from(right.chars().count())
@@ -1898,7 +1949,11 @@ fn render_provider_title_row(
         .split(area);
 
     let marker = if selected { "▸ " } else { "  " };
-    let base_fg = if warn { Color::Yellow } else { Color::Reset };
+    let base_fg = if warn && !color_mode.is_no_color() {
+        Color::Yellow
+    } else {
+        Color::Reset
+    };
     let title_style = if selected {
         Style::default()
             .fg(base_fg)
@@ -1906,17 +1961,18 @@ fn render_provider_title_row(
     } else {
         Style::default().fg(base_fg).add_modifier(Modifier::BOLD)
     };
+    let right_style = if warn {
+        warn_style(color_mode)
+    } else {
+        secondary_style(color_mode)
+    };
 
     frame.render_widget(
         Paragraph::new(Span::styled(format!("{marker}{left}"), title_style)),
         cols[0],
     );
     frame.render_widget(
-        Paragraph::new(Span::styled(
-            right,
-            Style::default().fg(if warn { Color::Yellow } else { Color::Gray }),
-        ))
-        .right_aligned(),
+        Paragraph::new(Span::styled(right, right_style)).right_aligned(),
         cols[1],
     );
 }
@@ -1948,6 +2004,7 @@ fn render_window_row(
     w: &QuotaWindow,
     focused: bool,
     axis_col_width: u16,
+    color_mode: ColorMode,
 ) {
     let cols = Layout::default()
         .direction(Direction::Horizontal)
@@ -1971,11 +2028,14 @@ fn render_window_row(
             .fg(Color::Reset)
             .add_modifier(Modifier::BOLD)
     } else {
-        Style::default().fg(Color::Gray)
+        secondary_style(color_mode)
     };
     frame.render_widget(Paragraph::new(Span::styled(axis, axis_style)), cols[0]);
 
-    frame.render_widget(BulletGraph::new(w.used, w.elapsed, w.pace), cols[1]);
+    frame.render_widget(
+        BulletGraph::new(w.used, w.elapsed, w.pace).with_color_mode(color_mode),
+        cols[1],
+    );
 
     let pct_str = format!(" {:>3}%", w.used.percent_rounded());
     frame.render_widget(
@@ -1988,7 +2048,7 @@ fn render_window_row(
         |secs| format!(" {:>6}", format_duration_compact(secs)),
     );
     frame.render_widget(
-        Paragraph::new(Span::styled(reset_str, Style::default().fg(Color::Gray))),
+        Paragraph::new(Span::styled(reset_str, secondary_style(color_mode))),
         cols[3],
     );
 
@@ -2002,7 +2062,7 @@ fn render_window_row(
         _ => format!(" {}", format_pace_verdict(&w.pace, w.used)),
     };
     frame.render_widget(
-        Paragraph::new(Span::styled(verdict, pace_style(&w.pace))),
+        Paragraph::new(Span::styled(verdict, pace_style(&w.pace, color_mode))),
         cols[4],
     );
 }
@@ -2013,6 +2073,7 @@ fn render_footer(
     snapshot: &DashboardSnapshot,
     mode: UiMode,
     has_spend: bool,
+    color_mode: ColorMode,
 ) {
     let sep = "─".repeat(usize::from(area.width));
     let mut idle_names: Vec<&str> = Vec::new();
@@ -2067,19 +2128,19 @@ fn render_footer(
         ""
     };
 
-    let left_color = if degraded_names.is_empty() && attention_names.is_empty() {
-        Color::Gray
+    let left_style = if degraded_names.is_empty() && attention_names.is_empty() {
+        secondary_style(color_mode)
     } else {
-        Color::Yellow
+        warn_style(color_mode)
     };
 
     let footer = Paragraph::new(vec![
-        Line::from(Span::styled(sep, Style::default().fg(Color::DarkGray))),
+        Line::from(Span::styled(sep, muted_style(color_mode))),
         Line::from(vec![
-            Span::styled(format!("  {left_note}"), Style::default().fg(left_color)),
+            Span::styled(format!("  {left_note}"), left_style),
             Span::styled(
                 format!("   ·   {toggle_label}{spend_hint}   [r] Refresh   [q] Quit"),
-                Style::default().fg(Color::Gray),
+                secondary_style(color_mode),
             ),
         ]),
     ]);

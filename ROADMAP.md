@@ -4,6 +4,17 @@
 
 This roadmap carries no release dates. Items move forward once their checks pass.
 
+## Shipped on main (post-v1.6.0)
+
+- Documented `pace status --format json` (`schema_version: 2`, `docs/allowance-json-contract.md`) distinguishing current readings, timeout-preserved stale readings (`RECENT_LIVE_GRACE_SECS`), and missing readings, with verified live `v1.6.0` Antigravity timeout results and deterministic partial-timeout, grace-expiry, and cached fast-path contract tests (`#28`, closes `#13`).
+- Added spec-compliant `--format toon` output on `pace status` for compact agent consumption with tabular provider/window schemas and enum parity with `--format json` (`#29`).
+- Added a zero-unsafe orphan-probe watchdog (`ProbeRegistry`, monotonic/wall-clock `DeadlineTracker`, `GuardedChild` RAII cleanup, cross-platform process verification, and startup orphan reaper) so spawned local CLI probes cannot leak child processes on timeout, sleep, or crash (`#30`).
+- Added conditional `MenuBarLayoutRule` composition and rendering over `pace`, `resetCountdown`, `resetAbsolute`, and `tokensSparkline` tokens with `MenuBarDisplay::Custom` persistence and live Settings preview parity (`#31`).
+- Added deduplicated `LimitResetNotificationReceipt` tracking with atomic `0o600` receipt persistence, zero-interpolation OS notification dispatch, and a Settings `notify_on_reset` toggle so window resets emit at most one notification across sleep and wake cycles (`#32`).
+- Added read-only multi-account fleet cards in the popover with active-account visibility (`account_active`, `instance_key`), exact `(provider_id, account_label)` continuity, and deduplicated filter/Settings rows without auto-rotating accounts (`#33`).
+- Switched provider display names to tier-neutral labels and added neutral fallback plan labels when live local CLI output does not report the user's tier (`#34`).
+- Completed macOS Homebrew cask `zap trash:` paths and synced `packaging/homebrew/pace.rb` with `packaging/homebrew/render-tap.py`.
+
 ## Shipped in v1.6.0
 
 - Anchored warning handoff across the tray, popover, TUI, and CLI, with retained local observations (`pace inspect`, `pace doctor --json`), `account_label` scoping, and self-hosted Paper Mono for quota and reset readings (`#8`).
@@ -18,21 +29,7 @@ This roadmap carries no release dates. Items move forward once their checks pass
 
 ### Daily-driver ergonomics and agent output (Issue `#26`)
 
-- Add conditional menu-bar layout rules over tokens (`pace`, `resetCountdown`, `resetAbsolute`, `tokensSparkline`) so fields appear only when thresholds trigger or resets approach.
-- Persist `LimitResetNotificationReceipt` so window resets emit at most one OS notification across sleep and wake cycles.
-- Show multi-account fleet cards in the popover with clear active-account visibility (read-only, never auto-rotating accounts).
-- Add `--format toon` alongside `--format json` on `pace status` for compact output consumed by coding agents.
-- Add an orphan-probe watchdog so spawned local CLI probes cannot leak child processes on timeout, sleep, or crash.
-- Keep macOS `pace.app` under 30 MB.
-
-### Allowance readings for other tools (Issue `#13`)
-
-Let another tool check an allowance before it chooses a subscription. Keep model selection and allowance reservations outside `pace`.
-
-- Test the Antigravity timeout path on the current release and record the result.
-- Document `pace status --format json` as a versioned contract covering account, window length, used share, reset time, observation age, and source.
-- Distinguish a current reading, an older reading kept after a timeout, and no reading. Never let callers treat the last two as unused allowance.
-- Test with one provider timing out while the remaining providers respond.
+- Verify and keep macOS `pace.app` under 30 MB on a macOS release build (remains open until measured on a macOS release build; `--format toon` `#29`, orphan-probe watchdog `#30`, conditional menu-bar layout rules `#31`, deduplicated reset notification receipts `#32`, and read-only multi-account fleet cards `#33` have shipped on `main`).
 
 ### Observation history and Settings polish
 
@@ -45,14 +42,13 @@ Let another tool check an allowance before it chooses a subscription. Keep model
 
 - Configure Apple Developer ID signing and notarization so macOS installs do not require `xattr -cr` (`#1`).
 - Configure Microsoft Trusted Signing for Windows installers and publish a WinGet manifest (`#22`).
-- Complete `packaging/homebrew/pace.rb` `zap` paths and keep installer ownership aligned with each release artifact.
+- Keep installer ownership aligned with each release artifact across Homebrew, Linux packages, and Windows installers.
 
 ## Later
 
 ### Capability-driven providers and browser sync (Issues `#2`, `#3`, `#7`)
 
 - Move provider configuration, neutral provider IDs (with backward-compatible serde aliases), and per-provider capabilities into a typed, account-scoped registry, and add `DailyBudget` pacing in `pace-core` (`#3`).
-- Use a neutral fallback plan label when live local CLI output does not report the user's tier (such as `agy usage --json` on Google AI Pro or Free accounts).
 - Require explicit opt-in security review before adding custom command adapters.
 - Track upstream OpenCode Go allowance telemetry (`#2`).
 - Gate any companion MV3 browser extension (`#7`) on the account-scoped observation contract, clear source precedence, revocation controls, and one proven browser and provider pair before generalizing.

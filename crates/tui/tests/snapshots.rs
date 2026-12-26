@@ -4,9 +4,13 @@ use pace_core::{
     build_dashboard, build_spend_snapshot, make_quota_window,
 };
 use pace_tui::{
-    TuiState, UiMode, render_dashboard, render_dashboard_at, render_dashboard_with_spend,
+    ColorMode, TuiState, UiMode, render_dashboard, render_dashboard_at, render_dashboard_with_spend,
 };
-use ratatui::{Terminal, backend::TestBackend};
+use ratatui::{
+    Terminal,
+    backend::TestBackend,
+    style::{Color, Modifier},
+};
 use std::error::Error;
 
 fn label(s: &str) -> NonEmptyLabel {
@@ -1848,5 +1852,294 @@ fn tui_multi_account_focus_warning_and_sync_selection_anchor_exact_sibling()
         state.selected_provider,
         Some((ProviderId::ClaudePro, Some(label("Work"))))
     );
+    Ok(())
+}
+
+fn assert_all_cells_color_reset(terminal: &Terminal<TestBackend>, label: &str) {
+    let buf = terminal.backend().buffer();
+    for y in 0..buf.area.height {
+        for x in 0..buf.area.width {
+            if let Some(cell) = buf.cell((x, y)) {
+                assert_eq!(
+                    cell.fg,
+                    Color::Reset,
+                    "{label}: cell ({x},{y}) symbol={:?} had non-Reset fg {:?}",
+                    cell.symbol(),
+                    cell.fg
+                );
+                assert_eq!(
+                    cell.bg,
+                    Color::Reset,
+                    "{label}: cell ({x},{y}) symbol={:?} had non-Reset bg {:?}",
+                    cell.symbol(),
+                    cell.bg
+                );
+            }
+        }
+    }
+}
+
+fn rich_anomaly_snapshot(now: u64) -> pace_core::DashboardSnapshot {
+    let providers = vec![
+        ProviderSnapshot {
+            id: ProviderId::ClaudePro,
+            display_name: label("Claude Pro"),
+            short_code: label("Claude"),
+            account_label: Some(label("Personal")),
+            account_active: None,
+            source_health: SourceHealth::LiveLocal,
+            detected_path: Some("/home/demo/.claude".to_owned()),
+            state: ProviderState::Active {
+                plan_label: label("Claude Pro"),
+                windows: vec![
+                    make_quota_window(
+                        WindowKind::Rolling5h,
+                        None,
+                        ratio(1.0),
+                        Some(ratio(0.45)),
+                        WindowDuration::ROLLING_5H,
+                        Some(now),
+                        None,
+                        None,
+                    ),
+                    make_quota_window(
+                        WindowKind::Weekly7d,
+                        None,
+                        ratio(0.78),
+                        Some(ratio(0.40)),
+                        WindowDuration::WEEKLY_7D,
+                        Some(now),
+                        None,
+                        None,
+                    ),
+                ],
+                sparkline: vec![12, 28, 45, 70, 92, 100],
+                top_attribution: Some(AttributionSummary {
+                    top_project: label("pace"),
+                    top_model: label("claude-sonnet-4-6"),
+                    cache_hit_ratio: Some(ratio(0.84)),
+                }),
+            },
+            last_attempt: None,
+            reset_tokens: None,
+        },
+        ProviderSnapshot {
+            id: ProviderId::ChatGptPlus,
+            display_name: label("ChatGPT Plus"),
+            short_code: label("Codex"),
+            account_label: None,
+            account_active: None,
+            source_health: SourceHealth::WebSession,
+            detected_path: Some("/home/demo/.codex".to_owned()),
+            state: ProviderState::Active {
+                plan_label: label("ChatGPT Plus"),
+                windows: vec![make_quota_window(
+                    WindowKind::Rolling5h,
+                    None,
+                    ratio(0.30),
+                    Some(ratio(0.55)),
+                    WindowDuration::ROLLING_5H,
+                    Some(now - 7_200),
+                    None,
+                    None,
+                )],
+                sparkline: vec![10, 20, 30],
+                top_attribution: None,
+            },
+            last_attempt: Some(pace_core::RefreshAttempt {
+                kind: pace_core::RefreshAttemptKind::NeedsAttention,
+                attempted_at_unix_secs: now - 120,
+                detail: Some(label("Session expired — reconnect")),
+                retry_after_unix_secs: None,
+            }),
+            reset_tokens: None,
+        },
+        ProviderSnapshot {
+            id: ProviderId::GrokUltra,
+            display_name: label("Grok Ultra"),
+            short_code: label("Grok"),
+            account_label: None,
+            account_active: None,
+            source_health: SourceHealth::ParseError,
+            detected_path: Some("/home/demo/.grok".to_owned()),
+            state: ProviderState::Degraded {
+                reason: label("CLI probe timed out"),
+            },
+            last_attempt: None,
+            reset_tokens: None,
+        },
+        sample_grok_unconfigured(),
+    ];
+    build_dashboard(now, providers)
+}
+
+#[test]
+fn no_color_mode_emits_zero_terminal_colors_in_hud_and_inspector() -> Result<(), Box<dyn Error>> {
+    let now = 1_765_003_600;
+    let snap = rich_anomaly_snapshot(now);
+
+    // 1. Compact HUD with exhausted, burning-hot, stale/needs-attention, degraded, syncing.
+    let mut hud_state = TuiState {
+        mode: UiMode::CompactHud,
+        refreshing: true,
+        color_mode: ColorMode::NoColor,
+        ..TuiState::default()
+    };
+    let mut hud_term = Terminal::new(TestBackend::new(98, 22))?;
+    hud_term.draw(|frame| render_dashboard_at(frame, &snap, &mut hud_state, now))?;
+    assert_all_cells_color_reset(&hud_term, "compact_hud_no_color");
+
+    let hud_text = buffer_to_string(&hud_term);
+    assert!(hud_text.contains("! 1 degraded"), "{hud_text}");
+    assert!(hud_text.contains("! 1 attn"), "{hud_text}");
+    assert!(hud_text.contains("exhausted x"), "{hud_text}");
+    assert!(
+        hud_text.contains("out in ~") && hud_text.contains('!'),
+        "{hud_text}"
+    );
+    assert!(hud_text.contains("CLI probe timed out"), "{hud_text}");
+    assert!(hud_text.contains("syncing…"), "{hud_text}");
+
+    // Verify non-color hierarchy modifiers remain active (REVERSED, BOLD, DIM).
+    let hud_buf = hud_term.backend().buffer();
+    assert!(
+        hud_buf
+            .content()
+            .iter()
+            .any(|c| c.modifier.contains(Modifier::REVERSED)),
+        "expected REVERSED modifier in no-color HUD"
+    );
+    assert!(
+        hud_buf
+            .content()
+            .iter()
+            .any(|c| c.modifier.contains(Modifier::BOLD)),
+        "expected BOLD modifier in no-color HUD"
+    );
+    assert!(
+        hud_buf
+            .content()
+            .iter()
+            .any(|c| c.modifier.contains(Modifier::DIM)),
+        "expected DIM modifier in no-color HUD"
+    );
+
+    // 2. Inspector view with focused warning, sparklines, degraded, and unconfigured rows.
+    let mut insp_state = TuiState {
+        color_mode: ColorMode::NoColor,
+        ..TuiState::default()
+    };
+    assert!(insp_state.focus_warning(&snap));
+    let mut insp_term = Terminal::new(TestBackend::new(98, 28))?;
+    insp_term.draw(|frame| render_dashboard_at(frame, &snap, &mut insp_state, now))?;
+    assert_all_cells_color_reset(&insp_term, "inspector_no_color");
+
+    let insp_text = buffer_to_string(&insp_term);
+    assert!(insp_text.contains("[INSPECTOR]"), "{insp_text}");
+    assert!(insp_text.contains("▸  5h"), "{insp_text}");
+    assert!(insp_text.contains("trend"), "{insp_text}");
+    assert!(
+        insp_text.contains("degraded — CLI probe timed out"),
+        "{insp_text}"
+    );
+
+    // 3. Contrast check: default ColorMode::Color still emits semantic colors.
+    let mut colored_state = TuiState {
+        mode: UiMode::CompactHud,
+        color_mode: ColorMode::Color,
+        ..TuiState::default()
+    };
+    let mut colored_term = Terminal::new(TestBackend::new(98, 22))?;
+    colored_term.draw(|frame| render_dashboard_at(frame, &snap, &mut colored_state, now))?;
+    let colored_cells = colored_term.backend().buffer().content();
+    assert!(
+        colored_cells.iter().any(|c| c.fg == Color::Red),
+        "expected Color::Red for exhausted window in ColorMode::Color"
+    );
+    assert!(
+        colored_cells.iter().any(|c| c.fg == Color::Yellow),
+        "expected Color::Yellow for burning-hot/degraded in ColorMode::Color"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn no_color_mode_emits_zero_terminal_colors_in_spend_and_empty_views() -> Result<(), Box<dyn Error>>
+{
+    let now = 1_765_003_600;
+    let snap = rich_anomaly_snapshot(now);
+
+    // 1. Populated Spend view (with partial coverage + unpriced model warning rows).
+    let spend = pace_core::build_spend_snapshot_with_coverage(
+        now,
+        0,
+        30,
+        &[SpendRollupEntry {
+            date: "2025-12-06".to_owned(),
+            provider: ProviderId::ClaudePro,
+            model: label("unknown-experimental"),
+            project: label("pace"),
+            tokens: TokenCounts {
+                input: 120_000,
+                output: 30_000,
+                cache_read: 400_000,
+                cache_write: 50_000,
+                reasoning: 0,
+            },
+            cache_write_1h_tokens: 0,
+            reported_cost_microusd: None,
+            reported_cost_exact: None,
+            estimated_date: false,
+        }],
+        &[ProviderId::OpenCodeGo],
+    );
+    let mut spend_state = TuiState {
+        mode: UiMode::Spend,
+        color_mode: ColorMode::NoColor,
+        ..TuiState::default()
+    };
+    let mut spend_term = Terminal::new(TestBackend::new(98, 24))?;
+    spend_term
+        .draw(|frame| render_dashboard_with_spend(frame, &snap, Some(&spend), &mut spend_state))?;
+    assert_all_cells_color_reset(&spend_term, "spend_populated_no_color");
+    let spend_text = buffer_to_string(&spend_term);
+    assert!(spend_text.contains("[SPEND]"), "{spend_text}");
+    assert!(spend_text.contains("[partial]"), "{spend_text}");
+    assert!(spend_text.contains("(unpriced)"), "{spend_text}");
+
+    // 2. Empty Spend view with partial coverage `▲` warning banner.
+    let empty_partial =
+        pace_core::build_spend_snapshot_with_coverage(now, 0, 30, &[], &[ProviderId::OpenCodeGo]);
+    let mut empty_spend_term = Terminal::new(TestBackend::new(98, 16))?;
+    empty_spend_term.draw(|frame| {
+        render_dashboard_with_spend(frame, &snap, Some(&empty_partial), &mut spend_state);
+    })?;
+    assert_all_cells_color_reset(&empty_spend_term, "spend_empty_partial_no_color");
+    assert!(
+        buffer_to_string(&empty_spend_term).contains("▲ Partial coverage"),
+        "expected ▲ partial coverage marker preserved in no-color Spend view"
+    );
+
+    // 3. Loading Spend view & empty HUD views (idle + probing).
+    let mut loading_spend_term = Terminal::new(TestBackend::new(98, 14))?;
+    spend_state.spend_refreshing = true;
+    loading_spend_term
+        .draw(|frame| render_dashboard_with_spend(frame, &snap, None, &mut spend_state))?;
+    assert_all_cells_color_reset(&loading_spend_term, "spend_loading_no_color");
+
+    let empty_snap = build_dashboard(now, Vec::new());
+    for refreshing in [false, true] {
+        let mut empty_hud_state = TuiState {
+            mode: UiMode::CompactHud,
+            refreshing,
+            color_mode: ColorMode::NoColor,
+            ..TuiState::default()
+        };
+        let mut empty_hud_term = Terminal::new(TestBackend::new(98, 14))?;
+        empty_hud_term.draw(|frame| render_dashboard(frame, &empty_snap, &mut empty_hud_state))?;
+        assert_all_cells_color_reset(&empty_hud_term, "empty_hud_no_color");
+    }
+
     Ok(())
 }

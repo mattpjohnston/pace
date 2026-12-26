@@ -17,7 +17,6 @@
 
   /* Slate light palette (macOS Aqua calibrated default) */
   --surface: #ffffff;
-  --surface-glass: rgba(252, 252, 254, 0.78);
   --pane: #f2f2f5;
   --group: #efeff2;
   --card: #ffffff;
@@ -65,7 +64,6 @@
 /* Stone light palette (warm mineral tint) */
 html[data-palette="stone"] {
   --surface: #faf9f6;
-  --surface-glass: rgba(250, 249, 246, 0.8);
   --pane: #f4f2ed;
   --group: #ebe8e1;
   --card: #fdfcf9;
@@ -84,7 +82,6 @@ html[data-palette="stone"] {
 html[data-scheme="dark"] {
   color-scheme: dark;
   --surface: #1e1e1e;
-  --surface-glass: rgba(30, 30, 34, 0.74);
   --pane: #252527;
   --group: #28282b;
   --card: #28282b;
@@ -120,7 +117,6 @@ html[data-scheme="dark"] {
 /* Stone dark palette */
 html[data-scheme="dark"][data-palette="stone"] {
   --surface: #1f1e1c;
-  --surface-glass: rgba(33, 31, 29, 0.74);
   --pane: #252320;
   --group: #2f2c28;
   --card: #2c2925;
@@ -217,43 +213,6 @@ html[data-density="compact"] {
   --bar-h: 5px;
 }
 
-/* Native OS vibrancy translucency + WCAG AA scrim calibration (macOS Liquid Glass, Windows Mica) */
-html[data-vibrancy="true"][data-material="glass"] {
-  --surface-glass: rgba(250, 250, 253, 0.82);
-  --muted: #424247;
-  --muted-soft: #4c4c52;
-  --accent: #004eb0;
-  --accent-ink: #ffffff;
-  --focus: #004eb0;
-  --warn: #7c4602;
-  --crit: #a6221e;
-  --ok-dot: #1e754a;
-}
-
-html[data-vibrancy="true"][data-material="glass"][data-palette="stone"] {
-  --surface-glass: rgba(250, 249, 245, 0.84);
-  --muted: #47433c;
-  --muted-soft: #514c45;
-}
-
-html[data-vibrancy="true"][data-material="glass"][data-scheme="dark"] {
-  --surface-glass: rgba(24, 24, 28, 0.84);
-  --muted: #c7c7cd;
-  --muted-soft: #babac2;
-  --accent: #78bcff;
-  --accent-ink: #081c36;
-  --focus: #78bcff;
-  --warn: #f3be5e;
-  --crit: #ff948f;
-  --ok-dot: #66d19a;
-}
-
-html[data-vibrancy="true"][data-material="glass"][data-scheme="dark"][data-palette="stone"] {
-  --surface-glass: rgba(28, 26, 23, 0.84);
-  --muted: #c7c7cd;
-  --muted-soft: #babac2;
-}
-
 html,
 body {
   margin: 0;
@@ -280,25 +239,12 @@ html[data-window="popover"] body {
   font-variant-numeric: tabular-nums;
 }
 
-/* Popover continuous translucent sheet (zero nested card cages) */
+/* Popover opaque surface sheet (zero nested card cages) */
 .pace-shell {
   border-radius: var(--radius-shell);
   background-color: var(--surface);
   color: var(--ink);
   box-shadow: var(--shell-highlight);
-}
-
-html[data-material="glass"][data-vibrancy="true"] .pace-shell {
-  background-color: var(--surface-glass);
-  backdrop-filter: blur(26px) saturate(180%);
-  -webkit-backdrop-filter: blur(26px) saturate(180%);
-}
-
-html[data-material="classic"] .pace-shell,
-html[data-material="glass"][data-vibrancy="false"] .pace-shell {
-  background-color: var(--surface);
-  backdrop-filter: none;
-  -webkit-backdrop-filter: none;
 }
 
 .pace-mark {
@@ -628,12 +574,12 @@ html[data-scheme="dark"] .pace-f-pill[aria-pressed="true"] {
   background-color: var(--tick-over);
 }
 
-/* Inline burn-rate scrubber drawer (zero-cage hairline row when flat; crisp glass well with trace) */
+/* Inline burn-rate scrubber drawer (zero-cage hairline row when flat; opaque surface well with trace) */
 .pace-scrub-drawer {
   margin-top: 9px;
   padding: 9px 10px 8px;
   border-radius: 9px;
-  background-color: color-mix(in srgb, var(--surface) 62%, transparent);
+  background-color: var(--surface);
   box-shadow: 0 0 0 0.5px var(--rule);
   animation: paceFadeSlide var(--speed) var(--ease);
 }
@@ -1074,6 +1020,10 @@ html[data-theme="windows"] .pace-seg-btn[aria-pressed="true"] {
   box-shadow: 0 0 0 0.5px var(--rule);
 }
 
+.pace-appearance-preview {
+  padding: var(--row-py) 12px;
+}
+
 .pace-menubar-preview {
   height: 30px;
   border-radius: 8px;
@@ -1371,18 +1321,11 @@ summary:focus-visible,
   html[data-theme],
   html[data-scheme],
   html[data-palette],
-  html[data-material],
   html[data-theme][data-scheme],
   html[data-theme]:not([data-palette="stone"]),
   html[data-theme][data-scheme]:not([data-palette="stone"]),
-  html[data-scheme][data-palette],
-  html[data-vibrancy="true"],
-  html[data-vibrancy="true"][data-material="glass"],
-  html[data-vibrancy="true"][data-material="glass"][data-palette],
-  html[data-vibrancy="true"][data-material="glass"][data-scheme],
-  html[data-vibrancy="true"][data-material="glass"][data-scheme][data-palette] {
+  html[data-scheme][data-palette] {
     --surface: Canvas;
-    --surface-glass: Canvas;
     --pane: Canvas;
     --group: Canvas;
     --card: Canvas;

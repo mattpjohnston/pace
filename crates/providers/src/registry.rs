@@ -10,17 +10,63 @@ use pace_core::{
     build_dashboard, extract_observed_warning, pacing::make_quota_window,
 };
 use serde::{Deserialize, Serialize};
-use std::io::Write as _;
-use std::path::Path;
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+use std::path::{Path, PathBuf};
 use std::thread;
 use tempfile::NamedTempFile;
 
 const SNAPSHOT_INSTANT_MAX_AGE_SECS: u64 = 86_400;
+/// Warm cache TTL in seconds for ambient CLI status reads (`pace status` without `--fresh`).
+pub const AMBIENT_WARM_TTL_SECS: u64 = 30;
+/// Maximum age in seconds for serving a stale-but-usable cached snapshot on ambient CLI reads.
+pub const AMBIENT_STALE_MAX_AGE_SECS: u64 = SNAPSHOT_INSTANT_MAX_AGE_SECS;
+/// Minimum cooldown in seconds between detached background refresh triggers for ambient CLI reads.
+pub const BACKGROUND_REFRESH_COOLDOWN_SECS: u64 = 30;
+/// Environment variable that disables detached background refreshes on stale ambient cache hits.
+pub const BACKGROUND_REFRESH_DISABLE_ENV: &str = "PACE_NO_BACKGROUND_REFRESH";
 /// Grace window in seconds for retaining recent active telemetry across transient CLI timeouts.
 pub const RECENT_LIVE_GRACE_SECS: u64 = 600;
+const MAX_SNAPSHOT_FILE_BYTES: usize = 2 * 1024 * 1024;
+const AMBIENT_REFRESH_LOCK_FILE: &str = "ambient-refresh.lock";
+const MAX_REFRESH_LOCK_BYTES: usize = 128;
+const BACKGROUND_REFRESH_LOCK_WAIT_MS: u64 = 250;
+const BACKGROUND_REFRESH_LOCK_POLL_MS: u64 = 10;
 const MAX_RETAINED_OBSERVATIONS: usize = 32;
 const MAX_OBSERVATIONS_FILE_BYTES: usize = 256 * 1024;
 const OBSERVATIONS_SCHEMA_VERSION: u32 = 1;
+
+/// Cache path taken by an ambient CLI status read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AmbientCacheOutcome {
+    /// Returned from warm cache (`<= 30s`) with zero provider probes spawned.
+    WarmHit,
+    /// Returned immediately from stale-but-usable cache (`> 30s` and `<= 24h`) with live sources
+    /// demoted to `SnapshotCache` and honest stale metadata attached.
+    StaleHit,
+    /// Cache was missing, expired (`> 24h`), corrupt, or failed auth/web fingerprint validation;
+    /// ran a bounded live probe and persisted the fresh snapshot.
+    ColdMiss,
+}
+
+/// Result of an ambient cache-first status probe.
+#[derive(Debug, Clone)]
+pub struct AmbientProbeResult {
+    /// Snapshot ready to render for the caller.
+    pub snapshot: DashboardSnapshot,
+    /// Which cache path produced `snapshot`.
+    pub outcome: AmbientCacheOutcome,
+    /// `true` when this call launched a deduplicated detached background refresh.
+    pub background_refresh_triggered: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AdvanceLivePolicy {
+    /// Keep live source health unchanged (used while normalizing parallel in-flight probes).
+    PreserveLive,
+    /// Demote live sources (`LiveLocal`, `WebSession`, `BrowserExtension`) when a window expired
+    /// or observation age reached `STALE_OBSERVATION_SECS` (`600s`).
+    DemoteIfExpiredOrAged,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct RetainedObservationsFile {
@@ -257,7 +303,7 @@ fn probe_all_internal(
             snap,
             provider_now,
             dashboard_now,
-            false,
+            AdvanceLivePolicy::PreserveLive,
             "Quota window just reset; refreshing…",
         );
         push_provider_with_cached_accounts(&mut normalized, primary, &cache, dashboard_now);
@@ -315,8 +361,8 @@ fn load_cached_snapshot_at(
         .cache_dir()
         .map(|dir| join_path(&dir, &["pace", "last-snapshot.json"]))?;
 
-    if let Ok(raw) = fs.read_to_string(&cache_path)
-        && let Ok(cached) = serde_json::from_str::<CachedSnapshotFile>(&raw)
+    if let Ok((raw, false)) = fs.read_regular_bytes_bounded(&cache_path, MAX_SNAPSHOT_FILE_BYTES)
+        && let Ok(cached) = serde_json::from_slice::<CachedSnapshotFile>(&raw)
         && cached.snapshot.schema_version == pace_core::domain::SNAPSHOT_SCHEMA_VERSION
         && cached.snapshot.captured_at_unix_secs <= now
         && (now - cached.snapshot.captured_at_unix_secs) <= max_age_secs
@@ -469,6 +515,7 @@ fn provider_age_cap_reason(
     state: &ProviderState,
     base_ts: u64,
     now_secs: u64,
+    demote_if_aged: bool,
 ) -> Option<&'static str> {
     let ProviderState::Active { windows, .. } = state else {
         return None;
@@ -484,8 +531,11 @@ fn provider_age_cap_reason(
         {
             Some("Web telemetry is stale (>24h) or ahead of clock — sync or sign in again")
         }
-        SourceHealth::SnapshotCache
-            if crate::cache::is_telemetry_stale_or_future(obs_ts, now_secs) =>
+        SourceHealth::SnapshotCache | SourceHealth::LiveLocal
+            if (source_health == SourceHealth::SnapshotCache
+                || (demote_if_aged
+                    && now_secs.saturating_sub(obs_ts) >= pace_core::STALE_OBSERVATION_SECS))
+                && crate::cache::is_telemetry_stale_or_future(obs_ts, now_secs) =>
         {
             Some("Cached telemetry is stale (>7d) or ahead of clock")
         }
@@ -500,14 +550,73 @@ fn active_reset_tokens_at(
     rt.filter(|tokens| tokens.is_active_at(now_secs))
 }
 
+fn preserve_failure_or_stale(
+    last_attempt: Option<pace_core::RefreshAttempt>,
+    now_secs: u64,
+    stale_detail: &str,
+) -> pace_core::RefreshAttempt {
+    match last_attempt {
+        Some(att) if att.is_failure() => att,
+        _ => crate::cache::make_stale_attempt(now_secs, stale_detail),
+    }
+}
+
+const fn resolve_advanced_source_health(
+    source_health: SourceHealth,
+    policy: AdvanceLivePolicy,
+    dropped_any: bool,
+    is_aged: bool,
+) -> SourceHealth {
+    match policy {
+        AdvanceLivePolicy::PreserveLive => source_health,
+        AdvanceLivePolicy::DemoteIfExpiredOrAged => {
+            if matches!(
+                source_health,
+                SourceHealth::LiveLocal | SourceHealth::WebSession | SourceHealth::BrowserExtension
+            ) && (dropped_any || is_aged)
+            {
+                SourceHealth::SnapshotCache
+            } else {
+                source_health
+            }
+        }
+    }
+}
+
+fn resolve_advanced_last_attempt(
+    last_attempt: Option<pace_core::RefreshAttempt>,
+    policy: AdvanceLivePolicy,
+    dropped_any: bool,
+    is_aged: bool,
+    now_secs: u64,
+) -> Option<pace_core::RefreshAttempt> {
+    if dropped_any {
+        Some(preserve_failure_or_stale(
+            last_attempt,
+            now_secs,
+            "Shorter window reset since last cached observation",
+        ))
+    } else if policy == AdvanceLivePolicy::DemoteIfExpiredOrAged && is_aged {
+        Some(preserve_failure_or_stale(
+            last_attempt,
+            now_secs,
+            "Cached observation is older than 10m",
+        ))
+    } else {
+        last_attempt
+    }
+}
+
 fn advance_provider_to_now(
     p: ProviderSnapshot,
     base_ts: u64,
     now_secs: u64,
-    demote_live: bool,
+    policy: AdvanceLivePolicy,
     expired_hint: &str,
 ) -> ProviderSnapshot {
-    let age_cap_reason = provider_age_cap_reason(p.source_health, &p.state, base_ts, now_secs);
+    let demote_if_aged = policy == AdvanceLivePolicy::DemoteIfExpiredOrAged;
+    let age_cap_reason =
+        provider_age_cap_reason(p.source_health, &p.state, base_ts, now_secs, demote_if_aged);
     let has_expired_anchor = match &p.state {
         ProviderState::Active { windows, .. } => windows
             .iter()
@@ -529,10 +638,11 @@ fn advance_provider_to_now(
     if let Some(msg) = age_cap_reason {
         let mut degraded = crate::cache::make_degraded(p.id, p.detected_path, msg)
             .with_account_active(p.account_active)
-            .with_last_attempt(
-                p.last_attempt
-                    .or_else(|| Some(crate::cache::make_stale_attempt(now_secs, msg))),
-            );
+            .with_last_attempt(Some(preserve_failure_or_stale(
+                p.last_attempt,
+                now_secs,
+                msg,
+            )));
         degraded.account_label = p.account_label;
         return degraded;
     }
@@ -549,13 +659,12 @@ fn advance_provider_to_now(
         };
     };
     let orig_len = windows.len();
-    let had_windows = orig_len > 0;
     let remaining: Vec<QuotaWindow> = windows
         .into_iter()
         .filter_map(|w| advance_window_clock(&w, base_ts, now_secs))
         .collect();
     let dropped_any = remaining.len() < orig_len;
-    if had_windows && remaining.is_empty() {
+    if orig_len > 0 && remaining.is_empty() {
         let mut unconf = make_unconfigured(
             p.id,
             SourceHealth::DetectedNoApi,
@@ -563,10 +672,11 @@ fn advance_provider_to_now(
             expired_hint,
         )
         .with_account_active(p.account_active)
-        .with_last_attempt(
-            p.last_attempt
-                .or_else(|| Some(crate::cache::make_stale_attempt(now_secs, expired_hint))),
-        );
+        .with_last_attempt(Some(preserve_failure_or_stale(
+            p.last_attempt,
+            now_secs,
+            expired_hint,
+        )));
         unconf.account_label = p.account_label;
         return unconf;
     }
@@ -575,14 +685,11 @@ fn advance_provider_to_now(
         .filter_map(|w| w.observed_at_unix_secs)
         .min()
         .unwrap_or(base_ts);
-    let source_health = if demote_live
-        && p.source_health == SourceHealth::LiveLocal
-        && (dropped_any || now_secs.saturating_sub(obs_ts) >= pace_core::STALE_OBSERVATION_SECS)
-    {
-        SourceHealth::SnapshotCache
-    } else {
-        p.source_health
-    };
+    let is_aged = now_secs.saturating_sub(obs_ts) >= pace_core::STALE_OBSERVATION_SECS;
+    let source_health =
+        resolve_advanced_source_health(p.source_health, policy, dropped_any, is_aged);
+    let last_attempt =
+        resolve_advanced_last_attempt(p.last_attempt, policy, dropped_any, is_aged, now_secs);
     ProviderSnapshot {
         id: p.id,
         display_name: p.display_name,
@@ -597,14 +704,7 @@ fn advance_provider_to_now(
             sparkline,
             top_attribution,
         },
-        last_attempt: p.last_attempt.or_else(|| {
-            dropped_any.then(|| {
-                crate::cache::make_stale_attempt(
-                    now_secs,
-                    "Shorter window reset since last cached observation",
-                )
-            })
-        }),
+        last_attempt,
         reset_tokens,
     }
 }
@@ -624,7 +724,7 @@ fn advance_cached_snapshot(cached: DashboardSnapshot, now_secs: u64) -> Dashboar
                 p,
                 eval_base,
                 now_secs,
-                true,
+                AdvanceLivePolicy::DemoteIfExpiredOrAged,
                 "Cached quota window expired; refreshing…",
             )
         })
@@ -1016,19 +1116,235 @@ pub fn load_local_retained_observation(observation_id: &str) -> Option<ObservedW
     load_retained_observation(&fs, observation_id)
 }
 
+fn ensure_real_pace_cache_dir(cache_root: &Path) -> Option<PathBuf> {
+    let dir = cache_root.join("pace");
+    if let Ok(meta) = std::fs::symlink_metadata(&dir)
+        && !meta.file_type().is_dir()
+    {
+        return None;
+    }
+    std::fs::create_dir_all(&dir).ok()?;
+    let meta = std::fs::symlink_metadata(&dir).ok()?;
+    meta.file_type().is_dir().then_some(dir)
+}
+
+fn read_refresh_timestamp(file: &mut std::fs::File) -> Option<u64> {
+    file.seek(SeekFrom::Start(0)).ok()?;
+    let mut raw = Vec::new();
+    let limit = u64::try_from(MAX_REFRESH_LOCK_BYTES.saturating_add(1)).unwrap_or(u64::MAX);
+    std::io::Read::by_ref(file)
+        .take(limit)
+        .read_to_end(&mut raw)
+        .ok()?;
+    if raw.is_empty() || raw.len() > MAX_REFRESH_LOCK_BYTES {
+        return None;
+    }
+    std::str::from_utf8(&raw).ok()?.trim().parse::<u64>().ok()
+}
+
+fn write_refresh_timestamp(file: &mut std::fs::File, ts: u64) {
+    if file.seek(SeekFrom::Start(0)).is_ok()
+        && file.set_len(0).is_ok()
+        && writeln!(file, "{ts}").is_ok()
+    {
+        let _ = file.flush();
+    }
+}
+
+/// Returns `true` when `PACE_NO_BACKGROUND_REFRESH` disables detached background refreshes.
+#[must_use]
+pub fn is_background_refresh_disabled() -> bool {
+    crate::update::is_truthy_env(
+        std::env::var(BACKGROUND_REFRESH_DISABLE_ENV)
+            .ok()
+            .as_deref(),
+    )
+}
+
+/// Triggers at most one deduplicated background refresh guarded by
+/// `<cache_root>/pace/ambient-refresh.lock` with symlink/regular-file protection and a
+/// `cooldown_secs` window.
+///
+/// Returns `true` only when no refresh currently holds the lock, the cooldown has elapsed,
+/// and `spawn` reports a successful background launch.
+#[must_use]
+pub fn try_trigger_background_refresh<F>(
+    cache_root: &Path,
+    now_secs: u64,
+    cooldown_secs: u64,
+    spawn: F,
+) -> bool
+where
+    F: FnOnce() -> bool,
+{
+    let Some(dir) = ensure_real_pace_cache_dir(cache_root) else {
+        return false;
+    };
+    let lock_path = dir.join(AMBIENT_REFRESH_LOCK_FILE);
+    let Ok(mut file) = crate::fs_adapter::open_lock_file_nofollow(&lock_path) else {
+        return false;
+    };
+    if file.try_lock().is_err() {
+        return false;
+    }
+    if let Some(last_triggered) = read_refresh_timestamp(&mut file)
+        && last_triggered <= now_secs
+        && now_secs.saturating_sub(last_triggered) < cooldown_secs
+    {
+        return false;
+    }
+    if !spawn() {
+        return false;
+    }
+    write_refresh_timestamp(&mut file, now_secs);
+    true
+}
+
+/// Spawns `<exe> __refresh` as a detached background process with null stdio so ambient
+/// statusbar callers never block waiting on pipe EOF or slow provider probes.
+#[must_use]
+pub fn spawn_detached_refresh_executable(exe: &Path) -> bool {
+    use std::process::{Command, Stdio};
+
+    let mut cmd = Command::new(exe);
+    cmd.arg("__refresh")
+        .env(BACKGROUND_REFRESH_DISABLE_ENV, "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+    }
+    match cmd.spawn() {
+        Ok(child) => {
+            tracing::debug!(
+                pid = child.id(),
+                exe = %exe.display(),
+                "spawned detached ambient background refresh"
+            );
+            true
+        }
+        Err(err) => {
+            tracing::warn!(
+                exe = %exe.display(),
+                reason = %err,
+                "failed to spawn detached ambient background refresh"
+            );
+            false
+        }
+    }
+}
+
+fn resolve_default_pace_executable() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe()
+        && exe
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|stem| stem.eq_ignore_ascii_case("pace"))
+    {
+        return exe;
+    }
+    let path_var = std::env::var_os("PATH");
+    let fs = RealFileSystem::from_env();
+    crate::fs_adapter::resolve_program_path(
+        "pace",
+        path_var.as_deref(),
+        fs.home_dir(),
+        std::env::consts::OS,
+    )
+}
+
+fn spawn_default_pace_refresh() -> bool {
+    let exe = resolve_default_pace_executable();
+    spawn_detached_refresh_executable(&exe)
+}
+
+fn acquire_background_refresh_run_lock(cache_root: &Path) -> Option<std::fs::File> {
+    let dir = ensure_real_pace_cache_dir(cache_root)?;
+    let lock_path = dir.join(AMBIENT_REFRESH_LOCK_FILE);
+    let file = crate::fs_adapter::open_lock_file_nofollow(&lock_path).ok()?;
+    let deadline = std::time::Instant::now()
+        + std::time::Duration::from_millis(BACKGROUND_REFRESH_LOCK_WAIT_MS);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Some(file),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if std::time::Instant::now() >= deadline {
+                    return None;
+                }
+                thread::sleep(std::time::Duration::from_millis(
+                    BACKGROUND_REFRESH_LOCK_POLL_MS,
+                ));
+            }
+            Err(std::fs::TryLockError::Error(_)) => return None,
+        }
+    }
+}
+
+/// Runs one deduplicated background snapshot refresh while holding
+/// `<cache_root>/pace/ambient-refresh.lock`, updating `last-snapshot.json` atomically.
+///
+/// Returns `None` without probing if another refresh holds the lock, no cache root is
+/// available, or the lock path fails symlink/regular-file protection.
+#[must_use]
+pub fn run_locked_background_refresh() -> Option<DashboardSnapshot> {
+    let fs = RealFileSystem::from_env();
+    let cache_root = fs.cache_dir().map(PathBuf::from)?;
+    let lock = acquire_background_refresh_run_lock(&cache_root)?;
+    let cmd = RealCommandRunner;
+    let clock = SystemClock;
+    crate::watchdog::maybe_sweep_once_for_cache_root(&cache_root);
+    let snapshot = probe_system_cached_with(
+        &fs,
+        &cmd,
+        &clock,
+        ProbeCacheOpts {
+            ttl_secs: 0,
+            persist_cache_root: Some(&cache_root),
+            allow_macos_keychain: cfg!(target_os = "macos"),
+            force_live: false,
+        },
+    );
+    drop(lock);
+    Some(snapshot)
+}
+
 fn persist_cached_snapshot_file(
     cache_path: &str,
     snapshot: &DashboardSnapshot,
     claude_auth: claude_pro::ClaudeSnapshotAuth,
     web_state_fingerprint: String,
 ) {
+    let target = Path::new(cache_path);
+    if let Ok(meta) = std::fs::symlink_metadata(target)
+        && !meta.file_type().is_file()
+    {
+        return;
+    }
+    let Some(parent) = target.parent() else {
+        return;
+    };
+    if let Ok(meta) = std::fs::symlink_metadata(parent)
+        && !meta.file_type().is_dir()
+    {
+        return;
+    }
     let envelope = CachedSnapshotFile {
         snapshot: snapshot.clone(),
         claude_auth: Some(claude_auth),
         web_state_fingerprint: Some(web_state_fingerprint),
     };
-    if let Some(parent) = Path::new(cache_path).parent()
-        && std::fs::create_dir_all(parent).is_ok()
+    if std::fs::create_dir_all(parent).is_ok()
+        && std::fs::symlink_metadata(parent).is_ok_and(|meta| meta.file_type().is_dir())
         && let Ok(json) = serde_json::to_string(&envelope)
         && let Ok(mut tmp) = NamedTempFile::new_in(parent)
     {
@@ -1040,9 +1356,62 @@ fn persist_cached_snapshot_file(
                 .set_permissions(std::fs::Permissions::from_mode(0o600));
         }
         if tmp.write_all(json.as_bytes()).is_ok() {
-            let _ = tmp.persist(cache_path);
+            let _ = tmp.persist(target);
         }
     }
+}
+
+#[derive(Clone, Copy)]
+struct LiveProbeOpts<'a> {
+    persist_cache_root: Option<&'a Path>,
+    allow_macos_keychain: bool,
+    force_live: bool,
+}
+
+fn probe_live_and_persist(
+    fs: &dyn FileSystem,
+    cmd: &dyn CommandRunner,
+    clock: &dyn Clock,
+    cache_path: Option<&str>,
+    previous: Option<(String, DashboardSnapshot, claude_pro::ClaudeSnapshotAuth)>,
+    opts: LiveProbeOpts<'_>,
+) -> DashboardSnapshot {
+    let pre_web_fp = crate::web_telemetry::web_telemetry_state_fingerprint(fs);
+    let (raw_snapshot, fresh_claude_auth) = probe_all_internal(
+        fs,
+        cmd,
+        clock,
+        opts.persist_cache_root,
+        opts.allow_macos_keychain,
+        opts.force_live,
+    );
+    let post_web_fp = crate::web_telemetry::web_telemetry_state_fingerprint(fs);
+    let (snapshot, claude_restored) = preserve_recent_live_on_timeout_inner(
+        previous.as_ref().map(|(_, s, _)| s),
+        raw_snapshot,
+        clock.now_unix_secs(),
+        RECENT_LIVE_GRACE_SECS,
+    );
+    let final_claude_active = snapshot
+        .providers
+        .iter()
+        .any(|p| p.id == ProviderId::ClaudePro && matches!(p.state, ProviderState::Active { .. }));
+    let persisted_auth = match (claude_restored, final_claude_active, previous) {
+        (_, false, _) => claude_pro::ClaudeSnapshotAuth::NonOauth,
+        (true, true, Some((_, _, prev_auth))) => prev_auth,
+        _ => fresh_claude_auth,
+    };
+    if let Some(path) = cache_path {
+        if post_web_fp == pre_web_fp {
+            persist_cached_snapshot_file(path, &snapshot, persisted_auth, post_web_fp);
+        } else {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+    if let Some(root) = opts.persist_cache_root {
+        record_observation_in_cache(root, &snapshot);
+    }
+    snapshot
 }
 
 #[derive(Clone, Copy)]
@@ -1092,42 +1461,187 @@ fn probe_system_cached_with(
         force_live = opts.force_live,
         "probing live local providers"
     );
-    let pre_web_fp = crate::web_telemetry::web_telemetry_state_fingerprint(fs);
-    let (raw_snapshot, fresh_claude_auth) = probe_all_internal(
+    probe_live_and_persist(
         fs,
         cmd,
         clock,
-        opts.persist_cache_root,
+        cache_path.as_deref(),
+        previous,
+        LiveProbeOpts {
+            persist_cache_root: opts.persist_cache_root,
+            allow_macos_keychain: opts.allow_macos_keychain,
+            force_live: opts.force_live,
+        },
+    )
+}
+
+#[derive(Clone, Copy)]
+struct AmbientProbeOpts<'a> {
+    warm_ttl_secs: u64,
+    stale_max_age_secs: u64,
+    refresh_cooldown_secs: u64,
+    persist_cache_root: Option<&'a Path>,
+    allow_macos_keychain: bool,
+    allow_background_refresh: bool,
+    sweep_orphans_on_cold_miss: bool,
+}
+
+fn probe_system_ambient_with<F>(
+    fs: &dyn FileSystem,
+    cmd: &dyn CommandRunner,
+    clock: &dyn Clock,
+    opts: AmbientProbeOpts<'_>,
+    spawn_refresh: F,
+) -> AmbientProbeResult
+where
+    F: FnOnce() -> bool,
+{
+    let now = clock.now_unix_secs();
+    let cache_path = fs
+        .cache_dir()
+        .map(|dir| join_path(&dir, &["pace", "last-snapshot.json"]));
+    let cached = load_cached_snapshot_at(
+        fs,
+        cmd,
+        clock,
+        opts.stale_max_age_secs,
         opts.allow_macos_keychain,
-        opts.force_live,
     );
-    let post_web_fp = crate::web_telemetry::web_telemetry_state_fingerprint(fs);
-    let (snapshot, claude_restored) = preserve_recent_live_on_timeout_inner(
-        previous.as_ref().map(|(_, s, _)| s),
-        raw_snapshot,
-        clock.now_unix_secs(),
-        RECENT_LIVE_GRACE_SECS,
-    );
-    let final_claude_active = snapshot
-        .providers
-        .iter()
-        .any(|p| p.id == ProviderId::ClaudePro && matches!(p.state, ProviderState::Active { .. }));
-    let persisted_auth = match (claude_restored, final_claude_active, previous) {
-        (_, false, _) => claude_pro::ClaudeSnapshotAuth::NonOauth,
-        (true, true, Some((_, _, prev_auth))) => prev_auth,
-        _ => fresh_claude_auth,
-    };
-    if let Some(path) = &cache_path {
-        if post_web_fp == pre_web_fp {
-            persist_cached_snapshot_file(path, &snapshot, persisted_auth, post_web_fp);
-        } else {
-            let _ = std::fs::remove_file(path);
+
+    if let Some((_, snap, _)) = cached {
+        let age_secs = now.saturating_sub(snap.captured_at_unix_secs);
+        if age_secs <= opts.warm_ttl_secs {
+            tracing::debug!(age_secs, "returning warm cached ambient snapshot");
+            let advanced = advance_cached_snapshot(snap, now);
+            if let Some(root) = opts.persist_cache_root {
+                record_observation_in_cache(root, &advanced);
+            }
+            return AmbientProbeResult {
+                snapshot: advanced,
+                outcome: AmbientCacheOutcome::WarmHit,
+                background_refresh_triggered: false,
+            };
         }
+
+        tracing::debug!(
+            age_secs,
+            "returning stale cached ambient snapshot without blocking"
+        );
+        let advanced = advance_cached_snapshot(snap, now);
+        if let Some(root) = opts.persist_cache_root {
+            record_observation_in_cache(root, &advanced);
+        }
+        let background_refresh_triggered = if opts.allow_background_refresh
+            && let Some(root) = opts.persist_cache_root
+        {
+            try_trigger_background_refresh(root, now, opts.refresh_cooldown_secs, spawn_refresh)
+        } else {
+            false
+        };
+        return AmbientProbeResult {
+            snapshot: advanced,
+            outcome: AmbientCacheOutcome::StaleHit,
+            background_refresh_triggered,
+        };
     }
-    if let Some(root) = opts.persist_cache_root {
-        record_observation_in_cache(root, &snapshot);
+
+    tracing::debug!("cold miss on ambient snapshot cache; probing live local providers");
+    if opts.sweep_orphans_on_cold_miss
+        && let Some(root) = opts.persist_cache_root
+    {
+        crate::watchdog::maybe_sweep_once_for_cache_root(root);
     }
-    snapshot
+    let snapshot = probe_live_and_persist(
+        fs,
+        cmd,
+        clock,
+        cache_path.as_deref(),
+        None,
+        LiveProbeOpts {
+            persist_cache_root: opts.persist_cache_root,
+            allow_macos_keychain: opts.allow_macos_keychain,
+            force_live: false,
+        },
+    );
+    AmbientProbeResult {
+        snapshot,
+        outcome: AmbientCacheOutcome::ColdMiss,
+        background_refresh_triggered: false,
+    }
+}
+
+/// Cache-first ambient probe using injected filesystem, command runner, and clock boundaries.
+///
+/// - Warm cache (`<= 30s`, valid schema + auth/web fingerprint): returns immediately with zero probes.
+/// - Past warm TTL (`> 30s` and `<= 24h`, valid schema + auth/web fingerprint): advances clocks,
+///   keeps healthy readings unflagged while observation age is under `STALE_OBSERVATION_SECS` (`600s`),
+///   demotes live sources to `SnapshotCache` with `RefreshAttemptKind::Stale` once aged `>= 600s`
+///   or a window expired (preserving any failing `last_attempt`), returns immediately, and invokes
+///   `spawn_refresh` at most once per cooldown when `allow_background_refresh` is `true` and
+///   `persist_cache_root` is `Some`.
+/// - Cold miss or invalidated fingerprint: runs a bounded live probe and persists the cache.
+#[must_use]
+pub fn probe_ambient_with<F>(
+    fs: &dyn FileSystem,
+    cmd: &dyn CommandRunner,
+    clock: &dyn Clock,
+    persist_cache_root: Option<&Path>,
+    allow_background_refresh: bool,
+    spawn_refresh: F,
+) -> AmbientProbeResult
+where
+    F: FnOnce() -> bool,
+{
+    probe_system_ambient_with(
+        fs,
+        cmd,
+        clock,
+        AmbientProbeOpts {
+            warm_ttl_secs: AMBIENT_WARM_TTL_SECS,
+            stale_max_age_secs: AMBIENT_STALE_MAX_AGE_SECS,
+            refresh_cooldown_secs: BACKGROUND_REFRESH_COOLDOWN_SECS,
+            persist_cache_root,
+            allow_macos_keychain: false,
+            allow_background_refresh,
+            sweep_orphans_on_cold_miss: false,
+        },
+        spawn_refresh,
+    )
+}
+
+/// Runs the cache-first ambient fast path on the host environment, delegating detached
+/// background refreshes on stale hits to `spawn_refresh` unless `PACE_NO_BACKGROUND_REFRESH` is set.
+#[must_use]
+pub fn probe_local_system_ambient_with_refresh<F>(spawn_refresh: F) -> AmbientProbeResult
+where
+    F: FnOnce() -> bool,
+{
+    let fs = RealFileSystem::from_env();
+    let cmd = RealCommandRunner;
+    let clock = SystemClock;
+    let persist_cache = fs.cache_dir().map(PathBuf::from);
+    probe_system_ambient_with(
+        &fs,
+        &cmd,
+        &clock,
+        AmbientProbeOpts {
+            warm_ttl_secs: AMBIENT_WARM_TTL_SECS,
+            stale_max_age_secs: AMBIENT_STALE_MAX_AGE_SECS,
+            refresh_cooldown_secs: BACKGROUND_REFRESH_COOLDOWN_SECS,
+            persist_cache_root: persist_cache.as_deref(),
+            allow_macos_keychain: cfg!(target_os = "macos"),
+            allow_background_refresh: !is_background_refresh_disabled(),
+            sweep_orphans_on_cold_miss: true,
+        },
+        spawn_refresh,
+    )
+}
+
+/// Runs the cache-first ambient fast path on the host environment, spawning a detached `pace`
+/// background refresh on stale cache hits unless `PACE_NO_BACKGROUND_REFRESH` is set.
+#[must_use]
+pub fn probe_local_system_ambient() -> DashboardSnapshot {
+    probe_local_system_ambient_with_refresh(spawn_default_pace_refresh).snapshot
 }
 
 /// Returns a cached snapshot when younger than `ttl_secs`, otherwise probes live and writes atomically.
@@ -2270,7 +2784,7 @@ mod tests {
             provider,
             now,
             now,
-            false,
+            super::AdvanceLivePolicy::PreserveLive,
             "Quota window expired; refreshing…",
         );
         assert!(matches!(
@@ -2695,7 +3209,7 @@ mod tests {
             provider.clone(),
             base_ts,
             base_ts + 60,
-            false,
+            super::AdvanceLivePolicy::PreserveLive,
             "expired",
         );
         assert_eq!(
@@ -2710,7 +3224,7 @@ mod tests {
             provider.clone(),
             base_ts,
             base_ts + 1_200,
-            false,
+            super::AdvanceLivePolicy::PreserveLive,
             "expired",
         );
         assert!(expired_after.reset_tokens.is_none());
@@ -2720,8 +3234,13 @@ mod tests {
         if let Some(rt) = already_expired.reset_tokens.as_mut() {
             rt.earliest_expires_at_unix_secs = Some(base_ts - 10);
         }
-        let dropped_same_ts =
-            super::advance_provider_to_now(already_expired, base_ts, base_ts, false, "expired");
+        let dropped_same_ts = super::advance_provider_to_now(
+            already_expired,
+            base_ts,
+            base_ts,
+            super::AdvanceLivePolicy::PreserveLive,
+            "expired",
+        );
         assert!(dropped_same_ts.reset_tokens.is_none());
         Ok(())
     }
@@ -2841,8 +3360,13 @@ mod tests {
             .ok_or("missing GrokUltra")?;
         assert_eq!(grok.account_active, None);
 
-        let advanced =
-            super::advance_provider_to_now(claudes[1].clone(), now, now + 60, false, "expired");
+        let advanced = super::advance_provider_to_now(
+            claudes[1].clone(),
+            now,
+            now + 60,
+            super::AdvanceLivePolicy::PreserveLive,
+            "expired",
+        );
         assert_eq!(advanced.account_active, Some(false));
         assert_eq!(
             advanced
@@ -3193,6 +3717,319 @@ mod tests {
             ProviderState::Active { .. }
         ));
         assert_eq!(restored_personal.source_health, SourceHealth::SnapshotCache);
+        Ok(())
+    }
+
+    fn mk_stale_active_provider(
+        id: ProviderId,
+        health: SourceHealth,
+        plan: &str,
+        win: pace_core::QuotaWindow,
+        attempt: Option<pace_core::RefreshAttempt>,
+    ) -> ProviderSnapshot {
+        ProviderSnapshot {
+            id,
+            display_name: label(id.display_name()),
+            short_code: label(id.short_code()),
+            account_label: None,
+            account_active: None,
+            source_health: health,
+            detected_path: Some(format!("/h/.{}", id.cli_slug())),
+            state: ProviderState::Active {
+                plan_label: label(plan),
+                windows: vec![win],
+                sparkline: Vec::new(),
+                top_attribution: None,
+            },
+            last_attempt: attempt,
+            reset_tokens: None,
+        }
+    }
+
+    fn build_stale_demotion_fixture(
+        captured: u64,
+    ) -> Result<pace_core::DashboardSnapshot, Box<dyn std::error::Error>> {
+        use pace_core::{RefreshAttempt, RefreshAttemptKind};
+
+        let mk_win = |kind,
+                      used,
+                      elapsed: Option<f64>,
+                      dur,
+                      obs,
+                      reset|
+         -> Result<pace_core::QuotaWindow, Box<dyn std::error::Error>> {
+            let e = elapsed.map(Ratio::new).transpose()?;
+            Ok(
+                make_quota_window(kind, None, Ratio::new(used)?, e, dur, Some(obs), None, None)
+                    .with_resets_at(reset),
+            )
+        };
+
+        Ok(build_dashboard(
+            captured,
+            vec![
+                mk_stale_active_provider(
+                    ProviderId::ClaudePro,
+                    SourceHealth::LiveLocal,
+                    "Claude Pro",
+                    mk_win(
+                        WindowKind::Rolling5h,
+                        0.40,
+                        Some(0.20),
+                        WindowDuration::ROLLING_5H,
+                        captured,
+                        Some(captured + 14_400),
+                    )?,
+                    Some(RefreshAttempt {
+                        kind: RefreshAttemptKind::Ok,
+                        attempted_at_unix_secs: captured,
+                        detail: None,
+                        retry_after_unix_secs: None,
+                    }),
+                ),
+                mk_stale_active_provider(
+                    ProviderId::GrokUltra,
+                    SourceHealth::LiveLocal,
+                    "Grok Ultra",
+                    mk_win(
+                        WindowKind::Rolling5h,
+                        0.95,
+                        Some(0.99),
+                        WindowDuration::ROLLING_5H,
+                        captured,
+                        Some(captured + 60),
+                    )?,
+                    None,
+                ),
+                mk_stale_active_provider(
+                    ProviderId::GoogleUltra,
+                    SourceHealth::WebSession,
+                    "Google AI Ultra",
+                    mk_win(
+                        WindowKind::Weekly7d,
+                        0.25,
+                        Some(0.40),
+                        WindowDuration::WEEKLY_7D,
+                        captured - 23 * 3_600,
+                        Some(captured + 4 * 86_400),
+                    )?,
+                    None,
+                ),
+                mk_stale_active_provider(
+                    ProviderId::ChatGptPlus,
+                    SourceHealth::BrowserExtension,
+                    "ChatGPT Plus",
+                    mk_win(
+                        WindowKind::Monthly,
+                        0.30,
+                        None,
+                        WindowDuration::MONTHLY_30D,
+                        captured,
+                        None,
+                    )?,
+                    Some(RefreshAttempt {
+                        kind: RefreshAttemptKind::DisconnectIncomplete,
+                        attempted_at_unix_secs: captured - 10,
+                        detail: Some(label("cleanup incomplete")),
+                        retry_after_unix_secs: None,
+                    }),
+                ),
+                super::make_unconfigured(
+                    ProviderId::OpenCodeGo,
+                    SourceHealth::Missing,
+                    None,
+                    "Not installed",
+                ),
+            ],
+        ))
+    }
+
+    #[test]
+    fn advance_cached_snapshot_demotes_aged_live_sources_handles_expiry_and_preserves_failures()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use pace_core::RefreshAttemptKind;
+
+        let captured = 1_765_000_000_u64;
+        // Under STALE_OBSERVATION_SECS (600s), healthy live sources stay unflagged while clocks advance.
+        let recent =
+            super::advance_cached_snapshot(build_stale_demotion_fixture(captured)?, captured + 45);
+        let claude_recent = recent
+            .providers
+            .iter()
+            .find(|p| p.id == ProviderId::ClaudePro)
+            .ok_or("missing recent claude")?;
+        assert_eq!(claude_recent.source_health, SourceHealth::LiveLocal);
+        assert_eq!(
+            claude_recent.last_attempt.as_ref().map(|a| a.kind),
+            Some(RefreshAttemptKind::Ok)
+        );
+
+        let now = captured + 2 * 3_600;
+        let stale = super::advance_cached_snapshot(build_stale_demotion_fixture(captured)?, now);
+        assert_eq!(stale.captured_at_unix_secs, captured);
+        assert_eq!(stale.evaluated_at_unix_secs, Some(now));
+        assert_eq!(stale.active_count, 2);
+        assert_eq!(stale.degraded_count, 1);
+
+        let find = |id| {
+            stale
+                .providers
+                .iter()
+                .find(|p| p.id == id)
+                .ok_or_else(|| format!("missing {id:?}"))
+        };
+
+        let claude = find(ProviderId::ClaudePro)?;
+        assert_eq!(claude.source_health, SourceHealth::SnapshotCache);
+        assert_eq!(
+            claude.last_attempt.as_ref().map(|a| a.kind),
+            Some(RefreshAttemptKind::Stale)
+        );
+        let ProviderState::Active {
+            windows: c_wins, ..
+        } = &claude.state
+        else {
+            return Err("expected claude active".into());
+        };
+        assert_eq!(c_wins[0].resets_in_secs, Some(7_200));
+
+        let grok = find(ProviderId::GrokUltra)?;
+        assert_eq!(grok.source_health, SourceHealth::DetectedNoApi);
+        assert!(matches!(grok.state, ProviderState::Unconfigured { .. }));
+        assert_eq!(
+            grok.last_attempt.as_ref().map(|a| a.kind),
+            Some(RefreshAttemptKind::Stale)
+        );
+
+        let google = find(ProviderId::GoogleUltra)?;
+        assert!(matches!(google.state, ProviderState::Degraded { .. }));
+        assert_eq!(
+            google.last_attempt.as_ref().map(|a| a.kind),
+            Some(RefreshAttemptKind::Stale)
+        );
+
+        let codex = find(ProviderId::ChatGptPlus)?;
+        assert_eq!(codex.source_health, SourceHealth::SnapshotCache);
+        assert_eq!(
+            codex.last_attempt.as_ref().map(|a| a.kind),
+            Some(RefreshAttemptKind::DisconnectIncomplete)
+        );
+        let ProviderState::Active {
+            windows: x_wins, ..
+        } = &codex.state
+        else {
+            return Err("expected codex active".into());
+        };
+        assert_eq!(x_wins[0].pace, pace_core::PaceStatus::Unknown);
+        assert_eq!(x_wins[0].elapsed, None);
+
+        assert!(find(ProviderId::OpenCodeGo)?.last_attempt.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn ambient_stale_cache_invalidates_on_claude_oauth_change_or_signout()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::fs_adapter::RealFileSystem;
+        use pace_core::VirtualClock;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let tmp = tempfile::TempDir::new()?;
+        let claude_dir = tmp.path().join(".claude");
+        let cache_root = tmp.path().join(".cache");
+        std::fs::create_dir_all(&claude_dir)?;
+        std::fs::create_dir_all(&cache_root)?;
+        let cred_file = crate::claude_pro::test_credentials_path(&claude_dir);
+        std::fs::write(
+            &cred_file,
+            r#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-ambient-a","expiresAt":1900000000000,"subscriptionType":"pro"}}"#,
+        )?;
+        let fs = RealFileSystem::with_home(tmp.path().to_string_lossy().as_ref());
+        let now = 1_797_600_000_u64;
+
+        let cmd_a = OauthUsageRunner {
+            pct: 22.0,
+            curl_calls: AtomicUsize::new(0),
+        };
+        let cold = super::probe_ambient_with(
+            &fs,
+            &cmd_a,
+            &VirtualClock::new(now),
+            Some(&cache_root),
+            true,
+            || true,
+        );
+        assert_eq!(cold.outcome, super::AmbientCacheOutcome::ColdMiss);
+        assert_eq!(cmd_a.curl_calls.load(Ordering::Acquire), 1);
+
+        let stale = super::probe_ambient_with(
+            &fs,
+            &cmd_a,
+            &VirtualClock::new(now + 120),
+            Some(&cache_root),
+            true,
+            || true,
+        );
+        assert_eq!(stale.outcome, super::AmbientCacheOutcome::StaleHit);
+        assert!(stale.background_refresh_triggered);
+        assert_eq!(cmd_a.curl_calls.load(Ordering::Acquire), 1);
+        let claude_stale = stale
+            .snapshot
+            .providers
+            .iter()
+            .find(|p| p.id == ProviderId::ClaudePro)
+            .ok_or("missing claude")?;
+        assert_eq!(claude_stale.source_health, SourceHealth::LiveLocal);
+        assert!(claude_stale.last_attempt.is_none());
+
+        // Switching OAuth credentials invalidates the stale cache immediately.
+        std::fs::write(
+            &cred_file,
+            r#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-ambient-b","expiresAt":1900000000000,"subscriptionType":"max"}}"#,
+        )?;
+        let cmd_b = OauthUsageRunner {
+            pct: 77.0,
+            curl_calls: AtomicUsize::new(0),
+        };
+        let switched = super::probe_ambient_with(
+            &fs,
+            &cmd_b,
+            &VirtualClock::new(now + 125),
+            Some(&cache_root),
+            true,
+            || true,
+        );
+        assert_eq!(switched.outcome, super::AmbientCacheOutcome::ColdMiss);
+        assert_eq!(cmd_b.curl_calls.load(Ordering::Acquire), 1);
+        let claude_b = switched
+            .snapshot
+            .providers
+            .iter()
+            .find(|p| p.id == ProviderId::ClaudePro)
+            .ok_or("missing claude_b")?;
+        let ProviderState::Active { windows, .. } = &claude_b.state else {
+            return Err("expected active account B".into());
+        };
+        assert_eq!(windows[0].used.percent_rounded(), 77);
+
+        // Signing out also invalidates the stale cache immediately.
+        std::fs::remove_file(&cred_file)?;
+        let signed_out = super::probe_ambient_with(
+            &fs,
+            &super::NullCommandRunner,
+            &VirtualClock::new(now + 200),
+            Some(&cache_root),
+            true,
+            || true,
+        );
+        assert_eq!(signed_out.outcome, super::AmbientCacheOutcome::ColdMiss);
+        let claude_out = signed_out
+            .snapshot
+            .providers
+            .iter()
+            .find(|p| p.id == ProviderId::ClaudePro)
+            .ok_or("missing claude_out")?;
+        assert!(!matches!(claude_out.state, ProviderState::Active { .. }));
         Ok(())
     }
 }
