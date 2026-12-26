@@ -6799,6 +6799,210 @@ describe("App progressive disclosure & native settings", () => {
     });
   });
 
+  test("Appearance preview renders Sample preview and Sample activity trend when 0 providers are connected", async () => {
+    window.history.replaceState({}, "", "/?window=settings&tab=appearance");
+    const now = 1_765_000_000;
+    const snap: DashboardSnapshot = {
+      schema_version: 2,
+      captured_at_unix_secs: now,
+      evaluated_at_unix_secs: null,
+      active_count: 0,
+      degraded_count: 0,
+      total_providers: 2,
+      bottleneck: null,
+      providers: [
+        {
+          id: "claude_pro",
+          display_name: "Claude",
+          short_code: "Claude",
+          source_health: "missing",
+          detected_path: null,
+          state: { status: "unconfigured", hint: "Sign in to Claude" },
+        },
+        {
+          id: "google_ultra",
+          display_name: "Google AI",
+          short_code: "Gemini",
+          source_health: "missing",
+          detected_path: null,
+          state: { status: "unconfigured", hint: "Sign in to Gemini" },
+        },
+      ],
+    };
+
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(snap);
+    vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue(bridge.PREVIEW_SETUP_STATUS);
+    vi.spyOn(bridge, "fetchUpdateNotice").mockResolvedValue(null);
+    vi.spyOn(bridge, "fetchUpdateInstallState").mockResolvedValue({
+      installing: false,
+      message: null,
+    });
+    vi.spyOn(bridge, "fetchProbeInFlight").mockResolvedValue({ probing: false, seq: 0 });
+    vi.spyOn(bridge, "resizePopoverWindow").mockResolvedValue(null);
+    vi.spyOn(bridge, "fetchUiAppearance").mockResolvedValue(makeAppearance({ revision: 1 }));
+
+    render(() => <App />);
+
+    const livePreview = await screen.findByTestId("appearance-live-preview");
+    expect(within(livePreview).getByText("Sample preview")).toBeTruthy();
+    expect(within(livePreview).getByText("Sample allowance")).toBeTruthy();
+    expect(within(livePreview).getByText("Sample activity trend")).toBeTruthy();
+    expect(within(livePreview).queryByText("Live preview")).toBeNull();
+    expect(within(livePreview).queryByText("Activity trend")).toBeNull();
+    expect(within(livePreview).getByRole("meter", { name: "Claude 5h quota" })).toBeTruthy();
+
+    const previewSlider = within(livePreview).getByRole("slider", {
+      name: "Appearance preview trace",
+    });
+    expect(within(livePreview).getByText("Latest · 72% of peak")).toBeTruthy();
+    fireEvent.input(previewSlider, { target: { value: "0" } });
+    await waitFor(() => {
+      expect(within(livePreview).getByText("Bucket 1/16 · 8% of peak")).toBeTruthy();
+    });
+  });
+
+  test("Appearance preview prefers snapshot.bottleneck provider over an earlier non-bottleneck provider", async () => {
+    window.history.replaceState({}, "", "/?window=settings&tab=appearance");
+    const now = 1_765_000_000;
+    const claudeHealthy: ProviderSnapshot = {
+      id: "claude_pro",
+      display_name: "Claude",
+      short_code: "Claude",
+      account_label: "Personal",
+      source_health: "live_local",
+      detected_path: "~/.claude",
+      state: {
+        status: "active",
+        plan_label: "Claude Pro",
+        windows: [
+          {
+            kind: "rolling_5h",
+            pool_label: null,
+            used: 0.24,
+            elapsed: 0.4,
+            window_secs: 18_000,
+            resets_in_secs: 10_800,
+            pace: { kind: "on_pace", headroom: 0.16 },
+            observed_at_unix_secs: now,
+            cost_usd: null,
+            budget_usd: null,
+          },
+        ],
+        sparkline: [5, 7, 9, 11, 13, 15, 17, 19, 20, 21, 23, 24],
+        top_attribution: null,
+      },
+    };
+    const codexPersonal: ProviderSnapshot = {
+      id: "chat_gpt_plus",
+      display_name: "ChatGPT",
+      short_code: "Codex",
+      account_label: "Personal",
+      source_health: "live_local",
+      detected_path: "~/.codex",
+      state: {
+        status: "active",
+        plan_label: "ChatGPT Plus",
+        windows: [
+          {
+            kind: "rolling_5h",
+            pool_label: null,
+            used: 0.3,
+            elapsed: 0.45,
+            window_secs: 18_000,
+            resets_in_secs: 9_900,
+            pace: { kind: "on_pace", headroom: 0.15 },
+            observed_at_unix_secs: now,
+            cost_usd: null,
+            budget_usd: null,
+          },
+        ],
+        sparkline: [6, 10, 14, 18, 22, 26, 30],
+        top_attribution: null,
+      },
+    };
+    const codexWorkBottleneck: ProviderSnapshot = {
+      id: "chat_gpt_plus",
+      display_name: "ChatGPT",
+      short_code: "Codex",
+      account_label: "Work",
+      source_health: "live_local",
+      detected_path: "~/.codex-work",
+      state: {
+        status: "active",
+        plan_label: "ChatGPT Team",
+        windows: [
+          {
+            kind: "rolling_5h",
+            pool_label: null,
+            used: 0.86,
+            elapsed: 0.4,
+            window_secs: 18_000,
+            resets_in_secs: 10_800,
+            pace: {
+              kind: "burning_hot",
+              overrun_ratio: 2.15,
+              projected_exhaustion_secs: 1_200,
+            },
+            observed_at_unix_secs: now,
+            cost_usd: null,
+            budget_usd: null,
+          },
+        ],
+        sparkline: [32, 48, 61, 74, 86],
+        top_attribution: null,
+      },
+    };
+    const snap: DashboardSnapshot = {
+      schema_version: 2,
+      captured_at_unix_secs: now,
+      evaluated_at_unix_secs: null,
+      active_count: 3,
+      degraded_count: 0,
+      total_providers: 3,
+      bottleneck: {
+        provider_id: "chat_gpt_plus",
+        provider_short: "Codex",
+        pool_label: null,
+        window_kind: "rolling_5h",
+        used_percent: 86,
+        resets_in_secs: 10_800,
+        pace: {
+          kind: "burning_hot",
+          overrun_ratio: 2.15,
+          projected_exhaustion_secs: 1_200,
+        },
+        plan_label: "ChatGPT Team",
+        account_label: "Work",
+        source_health: "live_local",
+        observed_at_unix_secs: now,
+        observation_id: "obs-codex-work-5h",
+      },
+      providers: [claudeHealthy, codexPersonal, codexWorkBottleneck],
+    };
+
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(snap);
+    vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue(bridge.PREVIEW_SETUP_STATUS);
+    vi.spyOn(bridge, "fetchUpdateNotice").mockResolvedValue(null);
+    vi.spyOn(bridge, "fetchUpdateInstallState").mockResolvedValue({
+      installing: false,
+      message: null,
+    });
+    vi.spyOn(bridge, "fetchProbeInFlight").mockResolvedValue({ probing: false, seq: 0 });
+    vi.spyOn(bridge, "resizePopoverWindow").mockResolvedValue(null);
+    vi.spyOn(bridge, "fetchUiAppearance").mockResolvedValue(makeAppearance({ revision: 1 }));
+
+    render(() => <App />);
+
+    const livePreview = await screen.findByTestId("appearance-live-preview");
+    expect(within(livePreview).getByText("Live preview")).toBeTruthy();
+    expect(within(livePreview).getByText("ChatGPT Team")).toBeTruthy();
+    expect(within(livePreview).queryByText("Claude Pro")).toBeNull();
+    expect(within(livePreview).queryByText("ChatGPT Plus")).toBeNull();
+    expect(within(livePreview).getByText("Activity trend")).toBeTruthy();
+    expect(within(livePreview).getByRole("meter", { name: "ChatGPT 5h quota" })).toBeTruthy();
+    expect(within(livePreview).getByText("Latest · 86% of peak")).toBeTruthy();
+  });
+
   test("prefers allowance_history over relative sparklines, renders isolated single-point segments, and falls back cleanly", async () => {
     window.history.replaceState({}, "", "/");
     const now = 1_765_000_000;

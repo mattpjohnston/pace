@@ -10,6 +10,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -185,6 +186,21 @@ class RenderTapTests(unittest.TestCase):
         self.assertEqual(
             header_re.sub("  <VERSION_AND_SHA256>\n\n", checked_in),
             header_re.sub("  <VERSION_AND_SHA256>\n\n", rendered),
+        )
+
+    def test_checked_in_cask_version_matches_workspace_cargo_toml(self) -> None:
+        repo_root = Path(__file__).resolve().parents[2]
+        cargo_toml = tomllib.loads((repo_root / "Cargo.toml").read_text(encoding="utf-8"))
+        workspace_version = cargo_toml["workspace"]["package"]["version"]
+        self.assertIsInstance(workspace_version, str)
+        self.assertTrue(workspace_version)
+
+        checked_in = Path(__file__).with_name("pace.rb").read_text(encoding="utf-8")
+        version_matches = re.findall(r'(?m)^  version "([^"]+)"$', checked_in)
+        self.assertEqual(
+            version_matches,
+            [workspace_version],
+            "packaging/homebrew/pace.rb version drifted from Cargo.toml [workspace.package].version",
         )
 
     def test_build_tauri_updater_manifest_scopes_to_signed_nsis_and_appimage(self) -> None:
