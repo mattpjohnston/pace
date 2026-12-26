@@ -1,8 +1,9 @@
 use crate::ColorMode;
 use crate::bullet_graph::BulletGraph;
 use crate::format::{
-    format_duration_compact, format_pace_verdict, format_token_split, format_tokens_compact,
-    format_tokens_per_min, format_usd_compact,
+    display_width, fit_column, format_duration_compact, format_pace_verdict, format_token_split,
+    format_tokens_compact, format_tokens_per_min, format_usd_compact, pool_suffix, provider_label,
+    sanitize_terminal_label, spend_model_label, truncate_display_width_ellipsis,
 };
 use pace_core::{
     AllowanceHistoryPoint, DashboardSnapshot, NonEmptyLabel, ObservedWarning, PaceStatus,
@@ -14,7 +15,7 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Paragraph, Sparkline},
+    widgets::{Paragraph, Sparkline, Wrap},
 };
 
 /// Progressive disclosure level for the TUI.
@@ -409,86 +410,108 @@ fn render_header(
     color_mode: ColorMode,
 ) {
     let mode_tag = match mode {
-        UiMode::CompactHud => "HUD",
-        UiMode::Inspector => "INSPECTOR",
-        UiMode::Spend => "SPEND",
+        UiMode::CompactHud => "[HUD]",
+        UiMode::Inspector => "[INSPECTOR]",
+        UiMode::Spend => "[SPEND]",
     };
-
+    let width = usize::from(area.width);
+    let gap = if width < 80 { " " } else { "   " };
     let fresh = pace_core::summarize_snapshot_freshness(snapshot);
-    let has_anomaly = snapshot.degraded_count > 0 || fresh.attention_count > 0;
-    let mut spans = vec![
-        Span::styled(
-            " PACE ",
-            Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD),
-        ),
-        Span::raw("  "),
-    ];
-
-    if let Some(b) = snapshot.bottleneck.as_ref() {
-        let pool = b
-            .pool_label
-            .as_ref()
-            .map_or_else(String::new, |p| format!("·{p}"));
-        let reset_part = b.resets_in_secs.map_or_else(String::new, |secs| {
-            format!(" · {}", format_duration_compact(secs))
-        });
-        let txt = format!(
-            "{} {}{} {}%{reset_part}",
-            b.provider_short,
-            b.window_kind.duration_label(b.window_secs),
-            pool,
-            b.used_percent,
-        );
-        spans.push(Span::styled(txt, pace_style(&b.pace, color_mode)));
-    } else if !has_anomaly {
-        spans.push(Span::styled("idle", secondary_style(color_mode)));
-    }
-
-    let mut need_sep = snapshot.bottleneck.is_some() || !has_anomaly;
+    let mut tail = Line::default();
     if snapshot.degraded_count > 0 {
-        if need_sep {
-            spans.push(Span::raw("   "));
-        }
-        spans.push(Span::styled(
-            format!("! {} degraded", snapshot.degraded_count),
+        let label = if width < 80 && snapshot.bottleneck.is_some() {
+            "deg"
+        } else {
+            "degraded"
+        };
+        tail.push_span(Span::styled(
+            format!("{gap}! {} {label}", snapshot.degraded_count),
             warn_bold_style(color_mode),
         ));
-        need_sep = true;
     }
     if fresh.attention_count > 0 {
-        if need_sep {
-            spans.push(Span::raw("   "));
-        }
-        let label = if snapshot.bottleneck.is_some() && fresh.has_non_stale_failure {
-            "attn"
-        } else if fresh.has_non_stale_failure {
-            "needs attention"
-        } else {
+        let label = if !fresh.has_non_stale_failure {
             "stale"
+        } else if snapshot.bottleneck.is_some() || width < 80 {
+            "attn"
+        } else {
+            "needs attention"
         };
-        spans.push(Span::styled(
-            format!("! {} {label}", fresh.attention_count),
+        tail.push_span(Span::styled(
+            format!("{gap}! {} {label}", fresh.attention_count),
             warn_bold_style(color_mode),
         ));
     }
-
-    spans.push(Span::raw("   "));
-    spans.push(Span::styled(
-        format!("[{mode_tag}]"),
-        secondary_style(color_mode),
-    ));
-
     if refreshing {
-        spans.push(Span::raw("  "));
-        spans.push(Span::styled("syncing…", muted_style(color_mode)));
+        let syncing = if width < 80 { "↻" } else { "syncing…" };
+        tail.push_span(Span::styled(
+            format!("{gap}{syncing}"),
+            muted_style(color_mode),
+        ));
     }
 
-    let sep = "─".repeat(usize::from(area.width));
-    let header = Paragraph::new(vec![
-        Line::from(spans),
-        Line::from(Span::styled(sep, muted_style(color_mode))),
-    ]);
-    frame.render_widget(header, area);
+    let mut line = Line::from(Span::styled(
+        " PACE ",
+        Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD),
+    ));
+    let available = width.saturating_sub(mode_tag.len() + 1 + tail.width() + line.width());
+    if let Some(b) = &snapshot.bottleneck {
+        let provider = provider_label(
+            snapshot,
+            b.provider_id,
+            b.provider_short.as_str(),
+            b.account_label.as_ref(),
+        );
+        let pool = pool_suffix(b.pool_label.as_ref(), b.provider_short.as_str());
+        let reset = b.resets_in_secs.map_or_else(String::new, |secs| {
+            format!(" · {}", format_duration_compact(secs))
+        });
+        let reading = format!(
+            " {}{} {}%{reset}",
+            b.window_kind.duration_label(b.window_secs),
+            pool,
+            b.used_percent
+        );
+        let pad = if width < 80 { " " } else { "  " };
+        let reading = if pad.len() + display_width(&provider) + display_width(&reading) > available
+        {
+            format!(" {}%{reset}", b.used_percent)
+        } else {
+            reading
+        };
+        let label = if display_width(&reading) + pad.len() < available {
+            let name = truncate_display_width_ellipsis(
+                &provider,
+                available - pad.len() - display_width(&reading),
+            );
+            format!("{pad}{name}{reading}")
+        } else {
+            truncate_display_width_ellipsis(
+                &format!("{pad}{provider} {}%", b.used_percent),
+                available,
+            )
+        };
+        line.push_span(Span::styled(label, pace_style(&b.pace, color_mode)));
+    } else if snapshot.degraded_count == 0 && fresh.attention_count == 0 {
+        line.push_span(Span::styled("  idle", secondary_style(color_mode)));
+    }
+    line.spans.extend(tail.spans);
+    let (left, right) = split_right(area, mode_tag.len());
+    frame.render_widget(line, left);
+    frame.render_widget(Span::styled(mode_tag, secondary_style(color_mode)), right);
+    frame.render_widget(
+        Span::styled("─".repeat(width), muted_style(color_mode)),
+        Rect::new(area.x, area.y + 1, area.width, 1),
+    );
+}
+
+fn split_right(area: Rect, right_width: usize) -> (Rect, Rect) {
+    let width = u16::try_from(right_width)
+        .unwrap_or(u16::MAX)
+        .min(area.width);
+    let left = Rect::new(area.x, area.y, area.width - width, 1);
+    let right = Rect::new(left.right(), area.y, width, 1);
+    (left, right)
 }
 
 #[derive(Clone, Copy)]
@@ -598,7 +621,7 @@ fn render_rows_scrolled(
         }
     }
 
-    let axis_col_width = window_axis_width(rows);
+    let axis_col_width = window_axis_width(rows).min(if area.width < 80 { 11 } else { 18 });
 
     for (slot, row) in rows.iter().skip(start).take(visible_slots).enumerate() {
         let y = area.y + u16::try_from(slot).unwrap_or(0);
@@ -739,31 +762,28 @@ fn format_reset_tokens_compact(rt: &ResetTokensSummary, now_unix: u64) -> String
     parts.join(" · ")
 }
 
-fn format_tui_provider_title(
-    provider: &ProviderSnapshot,
-    base: &str,
-    multi_account: bool,
-) -> String {
-    match provider.account_label.as_ref() {
-        Some(acct) if multi_account => format!("{base} ({acct})"),
-        _ => base.to_owned(),
-    }
+fn provider_title(snapshot: &DashboardSnapshot, provider: &ProviderSnapshot) -> String {
+    let name = match &provider.state {
+        ProviderState::Active { plan_label, .. } => plan_label,
+        _ => &provider.display_name,
+    };
+    provider_label(
+        snapshot,
+        provider.id,
+        name.as_str(),
+        provider.account_label.as_ref(),
+    )
 }
 
 fn push_compact_hud_provider_rows<'a>(
     rows: &mut Vec<HudRow<'a>>,
     provider: &'a ProviderSnapshot,
-    multi_account: bool,
+    title: String,
     captured_at: u64,
     now_unix: u64,
 ) {
     match &provider.state {
-        ProviderState::Active {
-            plan_label,
-            windows,
-            ..
-        } => {
-            let title = format_tui_provider_title(provider, plan_label.as_str(), multi_account);
+        ProviderState::Active { windows, .. } => {
             let stale_note = provider_stale_note(provider, windows, captured_at, now_unix);
             let primary_reset = windows
                 .first()
@@ -771,10 +791,10 @@ fn push_compact_hud_provider_rows<'a>(
                 .map_or_else(String::new, |secs| {
                     format!("resets {}", format_duration_compact(secs))
                 });
-            let (title_left, title_right, warn) = stale_note.as_ref().map_or_else(
-                || (title.clone(), primary_reset, false),
-                |note| (format!("! {title}"), note.clone(), true),
-            );
+            let (title_left, title_right, warn) = match stale_note {
+                Some(note) => (format!("! {title}"), note, true),
+                None => (title, primary_reset, false),
+            };
             rows.push(HudRow::Title {
                 left: title_left,
                 right: title_right,
@@ -819,8 +839,6 @@ fn push_compact_hud_provider_rows<'a>(
                         (att.kind.slug().to_owned(), format!("    {detail}"))
                     },
                 );
-            let title =
-                format_tui_provider_title(provider, provider.display_name.as_str(), multi_account);
             rows.push(HudRow::Title {
                 left: format!("! {title}"),
                 right,
@@ -833,11 +851,6 @@ fn push_compact_hud_provider_rows<'a>(
         ProviderState::Unconfigured { hint } => {
             if let Some(att) = provider.last_attempt.as_ref().filter(|a| a.is_failure()) {
                 let detail = att.detail.as_ref().map_or(hint.as_str(), |d| d.as_str());
-                let title = format_tui_provider_title(
-                    provider,
-                    provider.display_name.as_str(),
-                    multi_account,
-                );
                 rows.push(HudRow::Title {
                     left: format!("! {title}"),
                     right: att.kind.slug().to_owned(),
@@ -854,6 +867,16 @@ fn push_compact_hud_provider_rows<'a>(
     }
 }
 
+fn render_empty_state(frame: &mut Frame<'_>, area: Rect, lines: Vec<Line<'_>>) {
+    let inset = Rect::new(
+        area.x + 2,
+        area.y,
+        area.width.saturating_sub(2),
+        area.height,
+    );
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inset);
+}
+
 fn render_compact_hud(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -863,16 +886,10 @@ fn render_compact_hud(
 ) -> usize {
     let mut rows: Vec<HudRow<'_>> = Vec::new();
     for provider in &snapshot.providers {
-        let multi_account = snapshot
-            .providers
-            .iter()
-            .filter(|other| other.id == provider.id)
-            .count()
-            > 1;
         push_compact_hud_provider_rows(
             &mut rows,
             provider,
-            multi_account,
+            provider_title(snapshot, provider),
             snapshot.captured_at_unix_secs,
             now_unix,
         );
@@ -883,11 +900,11 @@ fn render_compact_hud(
             vec![
                 Line::raw(""),
                 Line::styled(
-                    "  Probing local AI providers…",
+                    "Probing local AI providers…",
                     secondary_style(state.color_mode),
                 ),
                 Line::styled(
-                    "  Live CLI quotas appear automatically as each tool responds.",
+                    "Live quotas appear as each tool responds.",
                     muted_style(state.color_mode),
                 ),
             ]
@@ -895,20 +912,20 @@ fn render_compact_hud(
             vec![
                 Line::raw(""),
                 Line::styled(
-                    "  No active provider telemetry found yet.",
+                    "No active provider telemetry found yet.",
                     secondary_style(state.color_mode),
                 ),
                 Line::styled(
-                    "  Press [Tab] for Inspector setup paths or run `pace doctor`.",
+                    "Press [Tab] for setup paths or run `pace doctor`.",
                     muted_style(state.color_mode),
                 ),
             ]
         };
-        let empty = Paragraph::new(lines);
-        frame.render_widget(empty, area);
+        render_empty_state(frame, area, lines);
         return 0;
     }
 
+    let rows = wrap_provider_rows(rows, area.width);
     render_rows_scrolled(
         frame,
         area,
@@ -1027,11 +1044,16 @@ fn find_focused_window_idx(
         .map(|(idx, _)| idx)
 }
 
-fn push_inspector_attempt_row(rows: &mut Vec<HudRow<'_>>, provider: &ProviderSnapshot) {
+fn push_inspector_attempt_row(
+    rows: &mut Vec<HudRow<'_>>,
+    provider: &ProviderSnapshot,
+    already_shown: Option<&str>,
+) {
     if let Some(att) = provider.last_attempt.as_ref().filter(|a| a.is_failure()) {
         let detail = att
             .detail
             .as_ref()
+            .filter(|d| Some(d.as_str()) != already_shown)
             .map_or_else(String::new, |d| format!(": {d}"));
         rows.push(HudRow::Text {
             text: format!("    attempt — {}{detail}", att.kind.slug()),
@@ -1062,26 +1084,8 @@ fn push_inspector_fallback_rows<'a>(
             text: format!("    {fallback_prefix} — {fallback_text}"),
             warn: fallback_warn,
         });
-        push_inspector_attempt_row(rows, provider);
+        push_inspector_attempt_row(rows, provider, Some(fallback_text));
     }
-}
-
-fn push_inspector_degraded_rows<'a>(
-    rows: &mut Vec<HudRow<'a>>,
-    provider: &'a ProviderSnapshot,
-    multi_account: bool,
-    reason: &'a str,
-    path_note: String,
-    is_selected: bool,
-) {
-    let title = format_tui_provider_title(provider, provider.display_name.as_str(), multi_account);
-    rows.push(HudRow::Title {
-        left: format!("! {title}"),
-        right: path_note,
-        selected: is_selected,
-        warn: true,
-    });
-    push_inspector_fallback_rows(rows, provider, "degraded", reason, true);
 }
 
 fn has_usable_allowance_history(history: &[AllowanceHistoryPoint]) -> bool {
@@ -1223,21 +1227,58 @@ fn push_inspector_attribution_rows<'a>(
     }
 }
 
+fn title_budget(width: u16) -> usize {
+    usize::from(width).saturating_sub(4)
+}
+
 fn push_inspector_provider_rows<'a>(
     rows: &mut Vec<HudRow<'a>>,
     provider: &'a ProviderSnapshot,
     is_selected: bool,
-    multi_account: bool,
+    snapshot: &DashboardSnapshot,
     focused_warning: Option<&ObservedWarning>,
-    captured_at: u64,
+    width: u16,
     now_unix: u64,
 ) {
-    let title = format_tui_provider_title(provider, provider.display_name.as_str(), multi_account);
-    let path_note = provider
-        .detected_path
-        .as_deref()
-        .unwrap_or("not detected")
-        .to_owned();
+    let captured_at = snapshot.captured_at_unix_secs;
+    let stale_note = match &provider.state {
+        ProviderState::Active { windows, .. } => {
+            provider_stale_note(provider, windows, captured_at, now_unix)
+        }
+        _ => None,
+    };
+    let failed = provider
+        .last_attempt
+        .as_ref()
+        .is_some_and(pace_core::RefreshAttempt::is_failure);
+    let warn =
+        failed || stale_note.is_some() || matches!(provider.state, ProviderState::Degraded { .. });
+    let title = provider_label(
+        snapshot,
+        provider.id,
+        provider.display_name.as_str(),
+        provider.account_label.as_ref(),
+    );
+    let left = if warn { format!("! {title}") } else { title };
+    let right = provider.detected_path.as_deref().map_or_else(
+        || "not detected".to_owned(),
+        |path| {
+            let trimmed = path.trim_end_matches(['/', '\\']);
+            if display_width(&left) + display_width(path) > title_budget(width)
+                && let Some(index) = trimmed.rfind(['/', '\\'])
+            {
+                format!("…{}", &trimmed[index..])
+            } else {
+                path.to_owned()
+            }
+        },
+    );
+    rows.push(HudRow::Title {
+        left,
+        right,
+        selected: is_selected,
+        warn,
+    });
 
     match &provider.state {
         ProviderState::Active {
@@ -1245,19 +1286,17 @@ fn push_inspector_provider_rows<'a>(
             sparkline,
             allowance_history,
             top_attribution,
-            ..
+            plan_label,
         } => {
-            let stale_note = provider_stale_note(provider, windows, captured_at, now_unix);
-            rows.push(HudRow::Title {
-                left: if stale_note.is_some() {
-                    format!("! {title}")
-                } else {
-                    title
-                },
-                right: path_note,
-                selected: is_selected,
-                warn: stale_note.is_some(),
-            });
+            if !plan_label
+                .as_str()
+                .eq_ignore_ascii_case(provider.display_name.as_str())
+            {
+                rows.push(HudRow::Text {
+                    text: format!("  plan      {plan_label}"),
+                    warn: false,
+                });
+            }
             let focused_idx =
                 find_focused_window_idx(provider, windows, focused_warning, captured_at);
             let mut evidence_line: Option<String> = None;
@@ -1271,7 +1310,14 @@ fn push_inspector_provider_rows<'a>(
                     focused: is_focused,
                 });
             }
-            push_inspector_attempt_row(rows, provider);
+            if failed {
+                push_inspector_attempt_row(rows, provider, None);
+            } else if let Some(text) = stale_note {
+                rows.push(HudRow::Text {
+                    text: format!("    {text}"),
+                    warn: true,
+                });
+            }
             push_inspector_attribution_rows(
                 rows,
                 provider,
@@ -1283,31 +1329,10 @@ fn push_inspector_provider_rows<'a>(
             );
         }
         ProviderState::Unconfigured { hint } => {
-            let has_fail = provider
-                .last_attempt
-                .as_ref()
-                .is_some_and(pace_core::RefreshAttempt::is_failure);
-            rows.push(HudRow::Title {
-                left: if has_fail {
-                    format!("! {title}")
-                } else {
-                    title
-                },
-                right: path_note,
-                selected: is_selected,
-                warn: has_fail,
-            });
             push_inspector_fallback_rows(rows, provider, "unconfigured", hint.as_str(), false);
         }
         ProviderState::Degraded { reason } => {
-            push_inspector_degraded_rows(
-                rows,
-                provider,
-                multi_account,
-                reason.as_str(),
-                path_note,
-                is_selected,
-            );
+            push_inspector_fallback_rows(rows, provider, "degraded", reason.as_str(), true);
         }
     }
 }
@@ -1320,33 +1345,31 @@ fn render_inspector(
     now_unix: u64,
 ) -> usize {
     let mut rows: Vec<HudRow<'_>> = Vec::new();
-    let mut focus_range: Option<(usize, usize)> = None;
-
     for (idx, provider) in snapshot.providers.iter().enumerate() {
-        let start_row = rows.len();
         let is_selected = idx == state.selected;
-        let multi_account = snapshot
-            .providers
-            .iter()
-            .filter(|other| other.id == provider.id)
-            .count()
-            > 1;
         push_inspector_provider_rows(
             &mut rows,
             provider,
             is_selected,
-            multi_account,
+            snapshot,
             state.focused_warning.as_ref(),
-            snapshot.captured_at_unix_secs,
+            area.width,
             now_unix,
         );
-        let end_row = rows.len();
-        if is_selected {
-            focus_range = Some((start_row, end_row));
-        }
         rows.push(HudRow::Blank);
     }
 
+    let rows = wrap_provider_rows(rows, area.width);
+    let focus_range = rows
+        .iter()
+        .position(|row| matches!(row, HudRow::Title { selected: true, .. }))
+        .map(|start| {
+            let len = rows[start..]
+                .iter()
+                .take_while(|row| !matches!(row, HudRow::Blank))
+                .count();
+            (start, start + len)
+        });
     render_rows_scrolled(
         frame,
         area,
@@ -1486,12 +1509,16 @@ fn push_narrow_spend_kpi_rows(
         }
     } else {
         push_pair_or_split(rows, segs.today, segs.week, width);
-        push_pair_or_split(rows, segs.period, segs.cache, width);
-        if let Some(rate) = segs.rate {
+        if let Some(rate) = segs.rate
+            && display_width(segs.right) + 2 > width
+        {
+            push_pair_or_split(rows, segs.period, segs.cache, width);
             rows.push(HudRow::Text {
                 text: format!("  {rate}"),
                 warn: false,
             });
+        } else {
+            push_pair_or_split(rows, segs.period, segs.right, width);
         }
     }
 }
@@ -1560,12 +1587,11 @@ fn push_spend_kpi_rows(rows: &mut Vec<HudRow<'_>>, snap: &SpendSnapshot, width: 
         left_parts.push("[partial]");
     }
     let left = left_parts.join("  ·  ");
-    let right_reserved = right_seg.chars().count().max(28);
-    let avail_left = usize::from(width).saturating_sub(right_reserved);
+    let right_width = display_width(&right_seg);
     let w = usize::from(width);
     if width < 76
-        || left.chars().count().saturating_add(3) > avail_left
-        || right_seg.chars().count() > w.saturating_sub(20)
+        || display_width(&left) + right_width.max(28) > title_budget(width)
+        || right_width > w.saturating_sub(20)
     {
         let segs = SpendKpiSegments {
             window_days: snap.window_days,
@@ -1653,85 +1679,89 @@ fn build_spend_rows(snap: &SpendSnapshot, width: u16) -> Vec<HudRow<'_>> {
 
     push_spend_breakdown_rows(&mut rows, snap, width);
     rows.push(HudRow::Blank);
-    push_wrapped_text_rows(&mut rows, &snap.pricing_note, width);
+    push_wrapped_text_rows(&mut rows, &format!("  {}", snap.pricing_note), width, false);
     rows
 }
 
-fn display_width(raw: &str) -> usize {
-    Span::raw(raw).width()
-}
-
-fn truncate_display_width_ellipsis(raw: &str, max_cols: usize) -> String {
-    if max_cols == 0 {
-        return String::new();
-    }
-    if display_width(raw) <= max_cols {
-        return raw.to_owned();
-    }
-    if max_cols == 1 {
-        return "…".to_owned();
-    }
-    let budget = max_cols - 1;
-    let mut out = String::new();
-    let mut used = 0_usize;
-    let span = Span::raw(raw);
-    for g in span.styled_graphemes(Style::default()) {
-        let gw = display_width(g.symbol);
-        if used.saturating_add(gw) > budget {
-            break;
-        }
-        out.push_str(g.symbol);
-        used = used.saturating_add(gw);
-    }
-    out.push('…');
-    out
-}
-
-fn pad_right_display_width(raw: &str, target_cols: usize) -> String {
-    let mut out = truncate_display_width_ellipsis(raw, target_cols);
-    let pad = target_cols.saturating_sub(display_width(&out));
-    for _ in 0..pad {
-        out.push(' ');
-    }
-    out
-}
-
-fn push_wrapped_text_rows(rows: &mut Vec<HudRow<'_>>, text: &str, width: u16) {
-    let max_cols = usize::from(width).saturating_sub(2).max(1);
-    let mut line = String::new();
-    let mut line_len = 0_usize;
-    for word in text.split_whitespace() {
-        let wlen = display_width(word);
-        if line.is_empty() {
-            if wlen <= max_cols {
-                line.push_str(word);
-                line_len = wlen;
-            } else {
-                rows.push(HudRow::Text {
-                    text: format!("  {}", truncate_display_width_ellipsis(word, max_cols)),
-                    warn: false,
-                });
+fn wrap_provider_rows(rows: Vec<HudRow<'_>>, width: u16) -> Vec<HudRow<'_>> {
+    let mut wrapped = Vec::with_capacity(rows.len());
+    for mut row in rows {
+        let overflow = match &mut row {
+            HudRow::Text { text, warn } if display_width(text) > usize::from(width) => {
+                push_wrapped_text_rows(&mut wrapped, text, width, *warn);
+                continue;
             }
-        } else if line_len.saturating_add(1).saturating_add(wlen) <= max_cols {
-            line.push(' ');
-            line.push_str(word);
-            line_len = line_len.saturating_add(1).saturating_add(wlen);
-        } else {
+            HudRow::Sparkline { note, .. } if 30 + display_width(note) > usize::from(width) => {
+                Some(std::mem::take(note))
+            }
+            HudRow::AllowanceHistory { trace, note }
+                if 14 + trace.len().max(8) + display_width(note) > usize::from(width) =>
+            {
+                Some(format!("  {}", std::mem::take(note)))
+            }
+            _ => None,
+        };
+        wrapped.push(row);
+        if let Some(note) = overflow {
+            push_wrapped_text_rows(&mut wrapped, &note, width, false);
+        }
+    }
+    wrapped
+}
+
+fn push_wrapped_text_rows(rows: &mut Vec<HudRow<'_>>, text: &str, width: u16, warn: bool) {
+    let indent = &text[..text.len() - text.trim_start().len()];
+    let limit = usize::from(width)
+        .saturating_sub(display_width(indent))
+        .max(1);
+    let mut line = String::new();
+    let mut used = 0;
+    for word in text.split_whitespace() {
+        let word_width = display_width(word);
+        if !line.is_empty() && used + 1 + word_width > limit {
             rows.push(HudRow::Text {
-                text: format!("  {line}"),
-                warn: false,
+                text: format!("{indent}{line}"),
+                warn,
             });
             line.clear();
+            used = 0;
+        }
+        if !line.is_empty() {
+            line.push(' ');
+            used += 1;
+        }
+        if word_width <= limit {
             line.push_str(word);
-            line_len = wlen;
+            used += word_width;
+            continue;
+        }
+        for g in Span::raw(word).styled_graphemes(Style::default()) {
+            let cells = display_width(g.symbol);
+            if used + cells > limit {
+                rows.push(HudRow::Text {
+                    text: format!("{indent}{line}"),
+                    warn,
+                });
+                line.clear();
+                used = 0;
+            }
+            line.push_str(g.symbol);
+            used += cells;
         }
     }
     if !line.is_empty() {
         rows.push(HudRow::Text {
-            text: format!("  {}", truncate_display_width_ellipsis(&line, max_cols)),
-            warn: false,
+            text: format!("{indent}{line}"),
+            warn,
         });
     }
+}
+
+fn inline_label_width(width: u16, reading: &str) -> Option<usize> {
+    // Reserve two leading spaces and the separator before the reading.
+    usize::from(width)
+        .checked_sub(5 + display_width(reading))
+        .filter(|&cols| cols >= 5)
 }
 
 fn push_labeled_reading_rows(
@@ -1742,10 +1772,7 @@ fn push_labeled_reading_rows(
     warn: bool,
 ) {
     let w = usize::from(width);
-    // Reserve display cells for `  {label} · {reading}` (prefix 2 + sep 3).
-    let overhead = 5_usize.saturating_add(display_width(reading));
-    if w >= overhead.saturating_add(5) {
-        let max_label = w - overhead;
+    if let Some(max_label) = inline_label_width(width, reading) {
         let clipped = truncate_display_width_ellipsis(label, max_label);
         rows.push(HudRow::Text {
             text: format!("  {clipped} · {reading}"),
@@ -1924,20 +1951,6 @@ fn push_spend_breakdown_rows(rows: &mut Vec<HudRow<'_>>, snap: &SpendSnapshot, w
     push_spend_model_project_rows(rows, snap, width);
 }
 
-fn sanitize_tui_label(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        if ch.is_control() {
-            for esc in ch.escape_default() {
-                out.push(esc);
-            }
-        } else {
-            out.push(ch);
-        }
-    }
-    out
-}
-
 fn push_spend_model_project_rows(rows: &mut Vec<HudRow<'_>>, snap: &SpendSnapshot, width: u16) {
     if !snap.by_model.is_empty() {
         rows.push(HudRow::Blank);
@@ -1949,18 +1962,15 @@ fn push_spend_model_project_rows(rows: &mut Vec<HudRow<'_>>, snap: &SpendSnapsho
         });
         for m in snap.by_model.iter().take(6) {
             let est = format_est_usd_tui(m.cost_usd, m.total_tokens, m.has_unpriced || !m.priced);
-            let marker = if !m.priced {
+            let marker = if est == "unpriced" {
+                ""
+            } else if !m.priced {
                 " (unpriced)"
             } else if m.has_unpriced {
                 " (partial)"
             } else {
                 ""
             };
-            let labeled = format!(
-                "{} ({})",
-                sanitize_tui_label(m.model.as_str()),
-                m.provider_id.short_code()
-            );
             let reading = format!("{} · {est}{marker}", format_tokens_compact(m.total_tokens));
             let wide_reading = format!(
                 "{:>7} tok  {:>13}{marker}",
@@ -1969,6 +1979,9 @@ fn push_spend_model_project_rows(rows: &mut Vec<HudRow<'_>>, snap: &SpendSnapsho
             );
             let min_wide = 35_usize.saturating_add(display_width(&wide_reading));
             if usize::from(width) < min_wide {
+                let label_width = inline_label_width(width, &reading)
+                    .unwrap_or_else(|| usize::from(width.saturating_sub(2)));
+                let labeled = spend_model_label(m.model.as_str(), m.provider_id, label_width);
                 push_labeled_reading_rows(
                     rows,
                     &labeled,
@@ -1977,8 +1990,9 @@ fn push_spend_model_project_rows(rows: &mut Vec<HudRow<'_>>, snap: &SpendSnapsho
                     !m.priced || m.has_unpriced,
                 );
             } else {
+                let labeled = spend_model_label(m.model.as_str(), m.provider_id, 32);
                 rows.push(HudRow::Text {
-                    text: format!("  {} {wide_reading}", pad_right_display_width(&labeled, 32)),
+                    text: format!("  {} {wide_reading}", fit_column(&labeled, 32)),
                     warn: !m.priced || m.has_unpriced,
                 });
             }
@@ -1994,7 +2008,7 @@ fn push_spend_model_project_rows(rows: &mut Vec<HudRow<'_>>, snap: &SpendSnapsho
             warn: false,
         });
         for proj in snap.by_project.iter().take(5) {
-            let project = sanitize_tui_label(proj.project.as_str());
+            let project = sanitize_terminal_label(proj.project.as_str());
             let est = format_est_usd_tui(proj.cost_usd, proj.total_tokens, proj.has_unpriced);
             let reading = format!("{} · {est}", format_tokens_compact(proj.total_tokens));
             let wide_reading = format!(
@@ -2007,7 +2021,7 @@ fn push_spend_model_project_rows(rows: &mut Vec<HudRow<'_>>, snap: &SpendSnapsho
                 push_labeled_reading_rows(rows, &project, &reading, width, false);
             } else {
                 rows.push(HudRow::Text {
-                    text: format!("  {} {wide_reading}", pad_right_display_width(&project, 32)),
+                    text: format!("  {} {wide_reading}", fit_column(&project, 32)),
                     warn: false,
                 });
             }
@@ -2024,16 +2038,17 @@ fn render_spend_view(
     let color_mode = state.color_mode;
     let Some(snap) = spend else {
         let msg = if state.spend_refreshing {
-            "  Scanning local session logs for token usage & spend…"
+            "Scanning local session logs for token usage & spend…"
         } else {
-            "  No local token spend telemetry loaded yet."
+            "No local token spend telemetry loaded yet."
         };
-        frame.render_widget(
-            Paragraph::new(vec![
+        render_empty_state(
+            frame,
+            area,
+            vec![
                 Line::raw(""),
                 Line::styled(msg, secondary_style(color_mode)),
-            ]),
-            area,
+            ],
         );
         return 0;
     };
@@ -2049,29 +2064,29 @@ fn render_spend_view(
         let mut lines = vec![Line::raw("")];
         if snap.has_partial_coverage {
             lines.push(Line::styled(
-                "  ▲ Partial coverage: one or more provider spend probes failed.",
+                "▲ Partial coverage: one or more provider spend probes failed.",
                 warn_style(color_mode),
             ));
         }
         lines.push(Line::styled(
             format!(
-                "  No local token logs found in the last {} days.",
+                "No local token logs found in the last {} days.",
                 snap.window_days
             ),
             secondary_style(color_mode),
         ));
         lines.push(Line::styled(
-            "  Session logs from Claude, Codex, Gemini, Copilot, Grok, and OpenCode appear here automatically.",
+            "Session logs from Claude, Codex, Gemini, Copilot, Grok, and OpenCode appear here automatically.",
             muted_style(color_mode),
         ));
         if snap.has_partial_coverage {
             lines.push(Line::raw(""));
             lines.push(Line::styled(
-                format!("  {}", snap.pricing_note),
+                snap.pricing_note.as_str(),
                 muted_style(color_mode),
             ));
         }
-        frame.render_widget(Paragraph::new(lines), area);
+        render_empty_state(frame, area, lines);
         return 0;
     }
 
@@ -2088,16 +2103,14 @@ fn render_provider_title_row(
     warn: bool,
     color_mode: ColorMode,
 ) {
-    let max_right = area.width.saturating_sub(18).max(28);
-    let right_width = u16::try_from(right.chars().count())
-        .unwrap_or(u16::MAX)
-        .clamp(28, max_right);
-    let cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Min(18), Constraint::Length(right_width)])
-        .split(area);
-
     let marker = if selected { "▸ " } else { "  " };
+    let budget = title_budget(area.width);
+    let right = truncate_display_width_ellipsis(
+        right,
+        budget.saturating_sub(display_width(left).min(budget / 2)),
+    );
+    let left = truncate_display_width_ellipsis(left, budget.saturating_sub(display_width(&right)));
+    let (title_area, note_area) = split_right(area, display_width(&right));
     let base_fg = if warn && !color_mode.is_no_color() {
         Color::Yellow
     } else {
@@ -2118,12 +2131,9 @@ fn render_provider_title_row(
 
     frame.render_widget(
         Paragraph::new(Span::styled(format!("{marker}{left}"), title_style)),
-        cols[0],
+        title_area,
     );
-    frame.render_widget(
-        Paragraph::new(Span::styled(right, right_style)).right_aligned(),
-        cols[1],
-    );
+    frame.render_widget(Span::styled(right, right_style), note_area);
 }
 
 fn window_axis_width(rows: &[HudRow]) -> u16 {
@@ -2136,7 +2146,7 @@ fn window_axis_width(rows: &[HudRow]) -> u16 {
                     .duration_label(Some(window.window_secs.as_secs()));
                 let len = window.pool_label.as_ref().map_or_else(
                     || win_label.chars().count().max(3),
-                    |pool| win_label.chars().count() + 1 + pool.as_str().chars().count(),
+                    |pool| display_width(&win_label) + 1 + display_width(pool.as_str()),
                 );
                 Some(len + 3)
             }
@@ -2155,14 +2165,21 @@ fn render_window_row(
     axis_col_width: u16,
     color_mode: ColorMode,
 ) {
+    let percent_width = 6;
+    let reset_width = 9;
+    let bar_min = 14;
+    let verdict_width = area
+        .width
+        .saturating_sub(axis_col_width + percent_width + reset_width + bar_min)
+        .min(30);
     let cols = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([
             Constraint::Length(axis_col_width),
-            Constraint::Min(10),
-            Constraint::Length(6),
-            Constraint::Length(8),
-            Constraint::Length(30),
+            Constraint::Min(bar_min),
+            Constraint::Length(percent_width),
+            Constraint::Length(reset_width),
+            Constraint::Length(verdict_width),
         ])
         .split(area);
 
@@ -2179,7 +2196,8 @@ fn render_window_row(
     } else {
         secondary_style(color_mode)
     };
-    frame.render_widget(Paragraph::new(Span::styled(axis, axis_style)), cols[0]);
+    let axis = truncate_display_width_ellipsis(&axis, usize::from(cols[0].width.saturating_sub(1)));
+    frame.render_widget(Span::styled(axis, axis_style), cols[0]);
 
     frame.render_widget(
         BulletGraph::new(w.used, w.elapsed, w.pace).with_color_mode(color_mode),
@@ -2194,26 +2212,59 @@ fn render_window_row(
 
     let reset_str = w.resets_in_secs.map_or_else(
         || " ".to_owned(),
-        |secs| format!(" {:>6}", format_duration_compact(secs)),
+        |secs| format!(" {:>7}", format_duration_compact(secs)),
     );
     frame.render_widget(
         Paragraph::new(Span::styled(reset_str, secondary_style(color_mode))),
         cols[3],
     );
 
-    let verdict = match (w.cost_usd, w.budget_usd) {
-        (Some(spent), Some(budget)) => format!(
-            " ${:.2}/${:.0} · {}",
-            spent.get(),
-            budget.get(),
-            format_pace_verdict(&w.pace, w.used)
-        ),
-        _ => format!(" {}", format_pace_verdict(&w.pace, w.used)),
+    let pace = format_pace_verdict(&w.pace, w.used);
+    let verdict = if let (Some(spent), Some(budget)) = (w.cost_usd, w.budget_usd) {
+        let cost = format!("${:.2}/${:.0}", spent.get(), budget.get());
+        let available = usize::from(cols[4].width).saturating_sub(display_width(&pace));
+        if cost.len() + 4 <= available {
+            format!(" {cost} · {pace}")
+        } else if cost.len() + 2 <= available {
+            format!(" {cost} {pace}")
+        } else if available >= 3 {
+            format!(" … {pace}")
+        } else {
+            format!(" {pace}")
+        }
+    } else {
+        format!(" {pace}")
     };
     frame.render_widget(
         Paragraph::new(Span::styled(verdict, pace_style(&w.pace, color_mode))),
         cols[4],
     );
+}
+
+fn footer_keys(mode: UiMode, has_spend: bool, has_warning: bool, width: u16) -> String {
+    let compact = width < 80;
+    let mut keys = match mode {
+        UiMode::CompactHud if compact => vec!["[Tab] Info"],
+        UiMode::CompactHud => vec!["[Tab] Inspector"],
+        UiMode::Spend if compact => Vec::new(),
+        UiMode::Inspector | UiMode::Spend => vec!["[Tab] HUD"],
+    };
+    if mode == UiMode::Spend {
+        keys.extend(["[s] Quotas", "[w] Period"]);
+    } else {
+        if has_spend {
+            keys.push("[s] Spend");
+        }
+        if has_warning {
+            keys.push("[w] Warn");
+        }
+    }
+    keys.extend([if compact { "[r] Sync" } else { "[r] Refresh" }, "[q] Quit"]);
+    let gap = if compact { " " } else { "  " };
+    while keys.join(gap).len() > usize::from(width) {
+        keys.remove(0);
+    }
+    keys.join(gap)
 }
 
 fn render_footer(
@@ -2224,74 +2275,68 @@ fn render_footer(
     has_spend: bool,
     color_mode: ColorMode,
 ) {
-    let sep = "─".repeat(usize::from(area.width));
-    let mut idle_names: Vec<&str> = Vec::new();
-    let mut attention_names: Vec<&str> = Vec::new();
-    let mut degraded_names: Vec<&str> = Vec::new();
+    let keys = footer_keys(mode, has_spend, snapshot.bottleneck.is_some(), area.width);
+    let (left, right) = split_right(Rect::new(area.x, area.y + 1, area.width, 1), keys.len());
+    let budget = usize::from(left.width.saturating_sub(1));
+    let mut idle = Vec::new();
+    let mut attention = Vec::new();
+    let mut degraded = Vec::new();
+    let now = pace_core::snapshot_ref_now(snapshot);
     for p in &snapshot.providers {
-        match p.state {
-            ProviderState::Unconfigured { .. } => {
-                if p.last_attempt
-                    .as_ref()
-                    .is_some_and(pace_core::RefreshAttempt::is_failure)
-                {
-                    attention_names.push(p.short_code.as_str());
-                } else {
-                    idle_names.push(p.short_code.as_str());
-                }
-            }
-            ProviderState::Degraded { .. } => degraded_names.push(p.short_code.as_str()),
-            ProviderState::Active { .. } => {}
+        let name = p.short_code.as_str();
+        if matches!(p.state, ProviderState::Degraded { .. }) {
+            degraded.push(name);
+        } else if pace_core::provider_freshness_tag(p, snapshot.captured_at_unix_secs, now)
+            .is_some()
+        {
+            attention.push(name);
+        } else if matches!(p.state, ProviderState::Unconfigured { .. }) {
+            idle.push(name);
         }
     }
-
-    let mut status_parts = Vec::new();
-    if !degraded_names.is_empty() {
-        status_parts.push(format!("degraded: {}", degraded_names.join(", ")));
-    }
-    if !attention_names.is_empty() {
-        status_parts.push(format!("attention: {}", attention_names.join(", ")));
-    }
-    if !idle_names.is_empty() {
-        status_parts.push(format!("idle: {}", idle_names.join(", ")));
-    }
-    let left_note = if status_parts.is_empty() {
-        format!(
-            "{}/{} active",
-            snapshot.active_count, snapshot.total_providers
-        )
-    } else {
-        status_parts.join(" · ")
-    };
-
-    let toggle_label = match mode {
-        UiMode::CompactHud => "[Tab] Inspector",
-        UiMode::Inspector | UiMode::Spend => "[Tab] Compact HUD",
-    };
-    let spend_hint = if has_spend || mode == UiMode::Spend {
-        match mode {
-            UiMode::Spend => "   [s] Quotas   [w] Period",
-            UiMode::CompactHud | UiMode::Inspector => "   [s] Spend",
-        }
-    } else {
-        ""
-    };
-
-    let left_style = if degraded_names.is_empty() && attention_names.is_empty() {
+    let style = if degraded.is_empty() && attention.is_empty() {
         secondary_style(color_mode)
     } else {
         warn_style(color_mode)
     };
-
-    let footer = Paragraph::new(vec![
-        Line::from(Span::styled(sep, muted_style(color_mode))),
-        Line::from(vec![
-            Span::styled(format!("  {left_note}"), left_style),
-            Span::styled(
-                format!("   ·   {toggle_label}{spend_hint}   [r] Refresh   [q] Quit"),
-                secondary_style(color_mode),
-            ),
-        ]),
-    ]);
-    frame.render_widget(footer, area);
+    let groups = [
+        ("degraded", &degraded),
+        ("attention", &attention),
+        ("idle", &idle),
+    ];
+    let mut parts: Vec<_> = groups
+        .iter()
+        .filter(|(_, names)| !names.is_empty())
+        .map(|(label, names)| format!("{label}: {}", names.join(", ")))
+        .collect();
+    let mut note = parts.join(" · ");
+    if parts.is_empty() {
+        note = format!(
+            "{}/{} active",
+            snapshot.active_count, snapshot.total_providers
+        );
+    } else if display_width(&note) > budget {
+        parts.clear();
+        if !degraded.is_empty() {
+            parts.push(format!("deg {}", degraded.len()));
+        }
+        if !attention.is_empty() {
+            parts.push(format!("attn {}", attention.len()));
+        }
+        if !idle.is_empty() {
+            parts.push(format!("idle: {}", idle.len()));
+        }
+        note = parts.join(" ");
+        if note.len() > budget && parts.len() > 1 && !idle.is_empty() {
+            parts.pop();
+            note = parts.join(" ");
+        }
+    }
+    let sep = "─".repeat(usize::from(area.width));
+    frame.render_widget(Span::styled(sep, muted_style(color_mode)), area);
+    frame.render_widget(
+        Span::styled(truncate_display_width_ellipsis(&note, budget), style),
+        left,
+    );
+    frame.render_widget(Span::styled(keys, secondary_style(color_mode)), right);
 }

@@ -149,6 +149,40 @@ fn cli_hook_claude_statusline_writes_cache_and_pipes_status_when_non_tty()
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn bare_pace_prints_status_on_a_dumb_or_empty_terminal() -> Result<(), Box<dyn Error>> {
+    let home = tempfile::TempDir::new()?;
+    let script = r"
+import os, pty, subprocess, sys
+master, slave = pty.openpty()
+env = dict(HOME=sys.argv[2], PATH='', TERM=sys.argv[3], PACE_NO_UPDATE_CHECK='1')
+subprocess.run([sys.argv[1]], stdin=slave, stdout=slave, env=env, timeout=5, check=True)
+os.set_blocking(master, False)
+sys.stdout.buffer.write(os.read(master, 4096))
+";
+    for term in ["dumb", ""] {
+        let output = Command::new("python3")
+            .arg("-c")
+            .arg(script)
+            .arg(env!("CARGO_BIN_EXE_pace"))
+            .arg(home.path())
+            .arg(term)
+            .output()?;
+        assert!(
+            output.status.success(),
+            "TERM={term:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let status = String::from_utf8(output.stdout)?;
+        assert!(
+            status.starts_with("pace: idle") && status.lines().count() == 1,
+            "{status:?}"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn layer0_surfaces_include_degraded_count_alongside_bottleneck() -> Result<(), Box<dyn Error>> {
     use pace_core::{
@@ -978,6 +1012,45 @@ fn cli_spend_renders_text_groupings_and_json_deterministically() -> Result<(), B
         assert!(!bad.status.success(), "expected --days {bad_days} to fail");
     }
 
+    Ok(())
+}
+
+#[test]
+fn cli_spend_limits_long_columns_and_shows_unpriced_once() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::TempDir::new()?;
+    let dir = tmp.path().join(".claude/projects/sample");
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(
+        dir.join("session.jsonl"),
+        concat!(
+            r#"{"timestamp":"2025-12-06T12:00:00Z","cwd":"/tmp/long-project-name-that-will-overflow","message":{"id":"msg_long","model":"custom-model-name-that-exceeds-the-column","usage":{"input_tokens":1000}}}"#,
+            "\n"
+        ),
+    )?;
+    for (by, width) in [("model", 32), ("project", 24)] {
+        let out = run_pace(&[
+            "spend",
+            "--days",
+            "7",
+            "--by",
+            by,
+            "--fixture-dir",
+            &tmp.path().to_string_lossy(),
+            "--now",
+            "1765026000",
+        ])?;
+        let row = out
+            .lines()
+            .find(|line| line.contains("██"))
+            .ok_or("missing spend row")?;
+        let (label, reading) = row.split_once('█').ok_or("missing spend bar")?;
+        assert_eq!(label.chars().count(), width + 3, "{row}");
+        assert!(label.contains('…'), "{row}");
+        if by == "model" {
+            assert!(label.contains("… (Claude)"), "{row}");
+        }
+        assert_eq!(reading.matches("unpriced").count(), 1, "{row}");
+    }
     Ok(())
 }
 
