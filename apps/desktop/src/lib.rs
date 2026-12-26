@@ -3689,7 +3689,6 @@ const fn color_scheme_to_tauri_theme(scheme: ui_prefs::ColorScheme) -> Option<ta
 
 fn sanitize_settings_tab(tab: Option<&str>) -> &'static str {
     match tab.map(str::trim) {
-        Some("motion") => "motion",
         Some("menubar") => "menubar",
         Some("providers") => "providers",
         Some("spend") => "spend",
@@ -3903,7 +3902,7 @@ fn take_pending_settings_tab(app: tauri::AppHandle) -> Option<&'static str> {
     app.state::<SettingsWindowState>().take_pending_tab()
 }
 
-async fn sync_window_material_on_main_thread(
+async fn sync_window_theme_on_main_thread(
     app: &tauri::AppHandle,
     fallback: ui_prefs::UiAppearance,
 ) -> ui_prefs::UiAppearance {
@@ -3925,15 +3924,10 @@ async fn sync_window_material_on_main_thread(
                     |win| {
                         #[cfg(any(target_os = "macos", target_os = "windows"))]
                         let _ = win.set_theme(target_theme);
-                        let wants_vibrancy = prefs_mgr.wants_native_vibrancy();
-                        let applied = if wants_vibrancy {
-                            apply_native_window_material(&win, scheme)
-                        } else {
-                            clear_native_window_material(&win);
-                            false
-                        };
+                        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+                        let _ = win;
                         let ui_tray_mode = to_ui_tray_color_mode(tray_color_mode(&main_handle));
-                        prefs_mgr.set_runtime_state(applied, ui_tray_mode)
+                        prefs_mgr.set_runtime_state(ui_tray_mode)
                     },
                 );
                 let _ = tx.send(appearance);
@@ -3956,7 +3950,7 @@ async fn update_ui_preferences(
     patch: ui_prefs::UiPreferencesPatch,
 ) -> Result<ui_prefs::UiAppearance, String> {
     let affects_tray = patch.affects_tray();
-    let affects_window_material = patch.affects_window_material();
+    let affects_window_theme = patch.affects_window_theme();
     let persist_app = app.clone();
     let persisted = tauri::async_runtime::spawn_blocking(move || {
         persist_app
@@ -3973,8 +3967,8 @@ async fn update_ui_preferences(
             refresh_spend_if_idle_async(&app);
         }
     }
-    if affects_window_material {
-        Ok(sync_window_material_on_main_thread(&app, persisted).await)
+    if affects_window_theme {
+        Ok(sync_window_theme_on_main_thread(&app, persisted).await)
     } else {
         let _ = app.emit("pace://ui-appearance", persisted.clone());
         Ok(persisted)
@@ -5153,87 +5147,16 @@ fn refresh_if_idle_async(app: &tauri::AppHandle) {
     }));
 }
 
-#[cfg(target_os = "macos")]
-fn apply_native_window_material(
-    win: &tauri::WebviewWindow,
-    _scheme: ui_prefs::ColorScheme,
-) -> bool {
-    let _ = window_vibrancy::clear_liquid_glass(win);
-    let _ = window_vibrancy::clear_vibrancy(win);
-    let glass =
-        window_vibrancy::LiquidGlassOptions::new(window_vibrancy::NSGlassEffectViewStyle::Regular)
-            .radius(14.0);
-    match window_vibrancy::apply_liquid_glass(win, glass) {
-        Ok(()) => true,
-        Err(window_vibrancy::Error::UnsupportedPlatformVersion(_)) => {
-            window_vibrancy::apply_vibrancy(
-                win,
-                window_vibrancy::NSVisualEffectMaterial::Popover,
-                Some(window_vibrancy::NSVisualEffectState::Active),
-                Some(14.0),
-            )
-            .is_ok()
-        }
-        Err(_) => false,
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn clear_native_window_material(win: &tauri::WebviewWindow) {
-    let _ = window_vibrancy::clear_liquid_glass(win);
-    let _ = window_vibrancy::clear_vibrancy(win);
-}
-
-#[cfg(target_os = "windows")]
-fn color_scheme_to_mica_dark(
-    win: &tauri::WebviewWindow,
-    scheme: ui_prefs::ColorScheme,
-) -> Option<bool> {
-    match scheme {
-        ui_prefs::ColorScheme::Auto => win.theme().ok().map(|theme| theme == tauri::Theme::Dark),
-        ui_prefs::ColorScheme::Light => Some(false),
-        ui_prefs::ColorScheme::Dark => Some(true),
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn apply_native_window_material(win: &tauri::WebviewWindow, scheme: ui_prefs::ColorScheme) -> bool {
-    let _ = window_vibrancy::clear_mica(win);
-    window_vibrancy::apply_mica(win, color_scheme_to_mica_dark(win, scheme)).is_ok()
-}
-
-#[cfg(target_os = "windows")]
-fn clear_native_window_material(win: &tauri::WebviewWindow) {
-    let _ = window_vibrancy::clear_mica(win);
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
-const fn apply_native_window_material(
-    _win: &tauri::WebviewWindow,
-    _scheme: ui_prefs::ColorScheme,
-) -> bool {
-    false
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
-const fn clear_native_window_material(_win: &tauri::WebviewWindow) {}
-
 fn attach_main_window_events(app: &tauri::App) {
     if let Some(win) = app.get_webview_window("main") {
         let prefs_mgr = app.state::<ui_prefs::UiPrefsManager>();
-        let scheme = prefs_mgr.color_scheme();
         #[cfg(any(target_os = "macos", target_os = "windows"))]
-        let _ = win.set_theme(color_scheme_to_tauri_theme(scheme));
-        let vibrancy = if prefs_mgr.wants_native_vibrancy() {
-            apply_native_window_material(&win, scheme)
-        } else {
-            clear_native_window_material(&win);
-            false
-        };
-        let initial_appearance = prefs_mgr.set_runtime_state(
-            vibrancy,
-            to_ui_tray_color_mode(tray_color_mode(app.handle())),
-        );
+        {
+            let scheme = prefs_mgr.color_scheme();
+            let _ = win.set_theme(color_scheme_to_tauri_theme(scheme));
+        }
+        let initial_appearance =
+            prefs_mgr.set_runtime_state(to_ui_tray_color_mode(tray_color_mode(app.handle())));
         configure_macos_popover_window(&win);
         {
             let debounce = app.state::<TrayDebounce>();
@@ -5290,14 +5213,6 @@ fn attach_main_window_events(app: &tauri::App) {
                 }
             }
             WindowEvent::ThemeChanged(_) => {
-                #[cfg(target_os = "windows")]
-                {
-                    let prefs_mgr = app_handle.state::<ui_prefs::UiPrefsManager>();
-                    let scheme = prefs_mgr.color_scheme();
-                    if prefs_mgr.wants_native_vibrancy() && scheme == ui_prefs::ColorScheme::Auto {
-                        let _ = apply_native_window_material(&win_handle, scheme);
-                    }
-                }
                 sync_tray_widgets(&app_handle);
             }
             _ => {}
@@ -5502,7 +5417,7 @@ mod tests {
 
         assert_eq!(sanitize_settings_tab(None), "appearance");
         assert_eq!(sanitize_settings_tab(Some("unknown")), "appearance");
-        assert_eq!(sanitize_settings_tab(Some(" motion ")), "motion");
+        assert_eq!(sanitize_settings_tab(Some(" motion ")), "appearance");
         assert_eq!(sanitize_settings_tab(Some("menubar")), "menubar");
         assert_eq!(sanitize_settings_tab(Some("providers")), "providers");
         assert_eq!(sanitize_settings_tab(Some("spend")), "spend");

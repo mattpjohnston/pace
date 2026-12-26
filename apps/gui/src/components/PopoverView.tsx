@@ -372,9 +372,6 @@ function ProviderTraceDrawer(props: {
           samples={props.samples}
           severity={props.severity}
           label={`Scrub ${props.displayName} activity history`}
-          motionSpeed={props.uiAppearance.motion_speed}
-          cursorTrail={props.uiAppearance.cursor_trail}
-          cursorEffect={props.uiAppearance.cursor_effect}
           onIndexChange={(idx) => setScrubIndex(idx)}
         />
       </Show>

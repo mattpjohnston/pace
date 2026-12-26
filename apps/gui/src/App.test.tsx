@@ -15,7 +15,6 @@ function makeAppearance(overrides: Partial<bridge.UiAppearance> = {}): bridge.Ui
     ...bridge.defaultPreviewUiAppearance(),
     host_platform: host,
     effective_theme: host,
-    vibrancy: false,
     tray_title_supported: host !== "windows",
     tray_color_mode: host === "macos" ? "template" : "dark_bar",
     revision: 1,
@@ -41,9 +40,7 @@ afterEach(() => {
   window.history.replaceState({}, "", "/");
   delete document.documentElement.dataset.window;
   delete document.documentElement.dataset.theme;
-  delete document.documentElement.dataset.vibrancy;
   delete document.documentElement.dataset.scheme;
-  delete document.documentElement.dataset.material;
   delete document.documentElement.dataset.palette;
   delete document.documentElement.dataset.density;
 });
@@ -594,10 +591,10 @@ describe("App progressive disclosure & native settings", () => {
 
     // Active search is cleared when external pace://settings-tab routes to another category.
     fireEvent.input(screen.getByRole("searchbox", { name: "Search Settings" }), {
-      target: { value: "motion" },
+      target: { value: "tray" },
     });
     await waitFor(() => {
-      expect(screen.getByRole("heading", { name: "Motion & Shaders", level: 1 })).toBeTruthy();
+      expect(screen.getByRole("heading", { name: "Menu Bar", level: 1 })).toBeTruthy();
     });
 
     pushSettingsTab?.("providers");
@@ -989,7 +986,7 @@ describe("App progressive disclosure & native settings", () => {
     expect(screen.queryByText("Get started")).toBeNull();
   });
 
-  test("syncs data-theme, data-vibrancy, data-palette, data-material, and data-scheme monotonically", async () => {
+  test("syncs data-theme, data-palette, data-density, and data-scheme monotonically without vibrancy attributes", async () => {
     const eventsOrder: string[] = [];
     let pushAppearance: ((appearance: bridge.UiAppearance) => void) | undefined;
     let resolveInitial!: (appearance: bridge.UiAppearance) => void;
@@ -1009,6 +1006,35 @@ describe("App progressive disclosure & native settings", () => {
       return () => {};
     });
 
+    // Legacy payloads with retired keys ignore retired settings and keep effective_theme == host_platform.
+    const normalizedLegacy = bridge.normalizeUiAppearance({
+      host_platform: "linux",
+      effective_theme: "macos",
+      palette: "stone",
+      color_scheme: "dark",
+      density: "compact",
+      default_layout: "single",
+      ...({
+        theme_override: "macos",
+        surface_material: "glass",
+        vibrancy: true,
+        motion_speed: "natural",
+        cursor_trail: false,
+        cursor_effect: "ripple",
+      } as Record<string, unknown>),
+    } as Partial<bridge.UiAppearance>);
+    expect(normalizedLegacy.host_platform).toBe("linux");
+    expect(normalizedLegacy.effective_theme).toBe("linux");
+    expect(normalizedLegacy.palette).toBe("stone");
+    expect(normalizedLegacy.color_scheme).toBe("dark");
+    expect(normalizedLegacy.density).toBe("compact");
+    expect(normalizedLegacy.default_layout).toBe("single");
+    expect("vibrancy" in normalizedLegacy).toBe(false);
+    expect("surface_material" in normalizedLegacy).toBe(false);
+    expect("theme_override" in normalizedLegacy).toBe(false);
+    expect("motion_speed" in normalizedLegacy).toBe(false);
+    expect(bridge.sanitizeSettingsTab("motion")).toBe("appearance");
+
     render(() => <App />);
     await waitFor(() => {
       expect(eventsOrder).toEqual(["subscribe", "fetch"]);
@@ -1020,26 +1046,23 @@ describe("App progressive disclosure & native settings", () => {
       makeAppearance({
         host_platform: "macos",
         effective_theme: "macos",
-        vibrancy: true,
         palette: "stone",
         color_scheme: "dark",
-        surface_material: "glass",
         revision: 2,
       }),
     );
     await waitFor(() => {
       expect(document.documentElement.dataset.theme).toBe("macos");
-      expect(document.documentElement.dataset.vibrancy).toBe("true");
       expect(document.documentElement.dataset.palette).toBe("stone");
       expect(document.documentElement.dataset.scheme).toBe("dark");
-      expect(document.documentElement.dataset.material).toBe("glass");
+      expect(document.documentElement.dataset.vibrancy).toBeUndefined();
+      expect(document.documentElement.dataset.material).toBeUndefined();
     });
 
     resolveInitial(
       makeAppearance({
         host_platform: "linux",
         effective_theme: "linux",
-        vibrancy: false,
         palette: "slate",
         revision: 1,
       }),
@@ -1053,16 +1076,14 @@ describe("App progressive disclosure & native settings", () => {
       makeAppearance({
         host_platform: "macos",
         effective_theme: "macos",
-        vibrancy: false,
-        surface_material: "classic",
         density: "compact",
         revision: 3,
       }),
     );
     await waitFor(() => {
-      expect(document.documentElement.dataset.vibrancy).toBe("false");
-      expect(document.documentElement.dataset.material).toBe("classic");
       expect(document.documentElement.dataset.density).toBe("compact");
+      expect(document.documentElement.dataset.vibrancy).toBeUndefined();
+      expect(document.documentElement.dataset.material).toBeUndefined();
     });
   });
 
@@ -1087,7 +1108,6 @@ describe("App progressive disclosure & native settings", () => {
       makeAppearance({
         host_platform: "windows",
         effective_theme: "windows",
-        vibrancy: false,
         tray_title_supported: false,
         menu_bar_display: "icon_full",
         tray_focus: "chat_gpt_plus",
@@ -1110,7 +1130,6 @@ describe("App progressive disclosure & native settings", () => {
       makeAppearance({
         host_platform: "windows",
         effective_theme: "windows",
-        vibrancy: false,
         tray_title_supported: false,
         menu_bar_display: "icon_full",
         tray_focus: "auto",
@@ -1146,7 +1165,6 @@ describe("App progressive disclosure & native settings", () => {
       makeAppearance({
         host_platform: "windows",
         effective_theme: "windows",
-        vibrancy: false,
         tray_title_supported: false,
         menu_bar_display: "icon_only",
         tray_focus: "auto",
@@ -1221,7 +1239,6 @@ describe("App progressive disclosure & native settings", () => {
       makeAppearance({
         host_platform: "windows",
         effective_theme: "windows",
-        vibrancy: false,
         tray_title_supported: false,
         menu_bar_display: "icon_only",
         tray_focus: "auto",
@@ -1239,7 +1256,7 @@ describe("App progressive disclosure & native settings", () => {
     });
   });
 
-  test("updates Slate/Stone, Glass/Classic, Motion effects, Menu bar focus, Search, Updates live region, and About dialog in Settings", async () => {
+  test("renders simplified 5-tab Settings, Appearance live scrubbable preview, Menu bar focus, Search, Updates live region, and About dialog", async () => {
     let currentAppearance = makeAppearance({ revision: 1 });
     vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(bridge.PREVIEW_SNAPSHOT);
     vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue(bridge.PREVIEW_SETUP_STATUS);
@@ -1250,17 +1267,10 @@ describe("App progressive disclosure & native settings", () => {
     const updatePrefSpy = vi
       .spyOn(bridge, "updateUiPreferences")
       .mockImplementation(async (patch) => {
-        const nextOverride = patch.theme_override ?? currentAppearance.theme_override;
-        const nextEffective =
-          nextOverride === "auto" ? currentAppearance.host_platform : nextOverride;
-        const nextMaterial = patch.surface_material ?? currentAppearance.surface_material;
         currentAppearance = {
           ...currentAppearance,
           ...patch,
-          theme_override: nextOverride,
-          effective_theme: nextEffective,
-          surface_material: nextMaterial,
-          vibrancy: nextEffective === currentAppearance.host_platform && nextMaterial === "glass",
+          effective_theme: currentAppearance.host_platform,
           revision: currentAppearance.revision + 1,
         };
         return { ...currentAppearance };
@@ -1280,31 +1290,48 @@ describe("App progressive disclosure & native settings", () => {
       expect(screen.getByRole("heading", { name: "Appearance", level: 1 })).toBeTruthy();
     });
 
-    // Default starts on Classic, then switches Palette to Stone and Material to Glass.
-    expect(document.documentElement.dataset.material).toBe("classic");
-    expect(document.documentElement.dataset.vibrancy).toBe("false");
+    // Simplified Settings sidebar exposes 5 categories with Motion & Shaders, Surface material, and OS style retired.
+    const tabs = screen.getAllByRole("tab").map((el) => el.textContent?.trim());
+    expect(tabs).toEqual(["Appearance", "Menu Bar", "Providers", "Usage & Spend", "General"]);
+    expect(screen.queryByRole("tab", { name: "Motion & Shaders" })).toBeNull();
+    expect(screen.queryByRole("radiogroup", { name: "Surface material" })).toBeNull();
+    expect(screen.queryByRole("radiogroup", { name: "OS appearance theme" })).toBeNull();
+
+    // Live scrubbable preview inside Appearance renders both the quota bullet bar and interactive BurnScrubber.
+    const livePreview = screen.getByTestId("appearance-live-preview");
+    expect(within(livePreview).getByText("Live preview")).toBeTruthy();
+    expect(within(livePreview).getByText("Activity trend")).toBeTruthy();
+    expect(within(livePreview).queryByText("Sample activity trend")).toBeNull();
+    expect(within(livePreview).getByRole("meter", { name: "Claude 5h quota" })).toBeTruthy();
+    const previewSlider = within(livePreview).getByRole("slider", {
+      name: "Appearance preview trace",
+    });
+    expect(within(livePreview).getByText("Latest · 72% of peak")).toBeTruthy();
+    fireEvent.input(previewSlider, { target: { value: "2" } });
+    await waitFor(() => {
+      expect(within(livePreview).getByText("Bucket 3/12 · 16% of peak")).toBeTruthy();
+    });
+    // Crisp scrubbing emits no ornamental trail particles inside the scrubber graph.
+    const scrubGraph = previewSlider.closest(".pace-scrub-graph");
+    expect(scrubGraph?.querySelectorAll("i").length).toBe(2);
+    expect(scrubGraph?.querySelectorAll("svg").length).toBe(1);
+
+    // Switch Color scheme to Dark, Palette to Stone, and Row density to Compact.
+    const schemeGroup = screen.getByRole("radiogroup", { name: "Color scheme" });
+    fireEvent.click(within(schemeGroup).getByRole("radio", { name: "Dark" }));
     const paletteGroup = screen.getByRole("radiogroup", { name: "Palette" });
     fireEvent.click(within(paletteGroup).getByRole("radio", { name: "Stone" }));
-    const materialGroup = screen.getByRole("radiogroup", { name: "Surface material" });
-    fireEvent.click(within(materialGroup).getByRole("radio", { name: "Glass" }));
+    const densityGroup = screen.getByRole("radiogroup", { name: "Row density" });
+    fireEvent.click(within(densityGroup).getByRole("radio", { name: "Compact" }));
     await waitFor(() => {
+      expect(updatePrefSpy).toHaveBeenCalledWith({ color_scheme: "dark" });
       expect(updatePrefSpy).toHaveBeenCalledWith({ palette: "stone" });
-      expect(updatePrefSpy).toHaveBeenCalledWith({ surface_material: "glass" });
+      expect(updatePrefSpy).toHaveBeenCalledWith({ density: "compact" });
+      expect(document.documentElement.dataset.scheme).toBe("dark");
       expect(document.documentElement.dataset.palette).toBe("stone");
-      expect(document.documentElement.dataset.material).toBe("glass");
-      expect(document.documentElement.dataset.vibrancy).toBe("true");
-    });
-
-    // Motion & Shaders tab switches between Wake / Ripple / Warp and updates effect description.
-    fireEvent.click(screen.getByRole("tab", { name: "Motion & Shaders" }));
-    await waitFor(() => {
-      expect(screen.getByRole("heading", { name: "Motion & Shaders", level: 1 })).toBeTruthy();
-    });
-    const effectGroup = screen.getByRole("radiogroup", { name: "Cursor trail effect" });
-    fireEvent.click(within(effectGroup).getByRole("radio", { name: "Ripple" }));
-    await waitFor(() => {
-      expect(updatePrefSpy).toHaveBeenCalledWith({ cursor_effect: "ripple" });
-      expect(screen.getByText(/Crisp concentric sonar rings/i)).toBeTruthy();
+      expect(document.documentElement.dataset.density).toBe("compact");
+      expect(document.documentElement.dataset.vibrancy).toBeUndefined();
+      expect(document.documentElement.dataset.material).toBeUndefined();
     });
 
     // Menu Bar tab shows only connected providers in Allowance focus, mirrors Rust formatting,
@@ -1344,28 +1371,17 @@ describe("App progressive disclosure & native settings", () => {
       expect(screen.getByTestId("tray-pill-top").style.background).toBe("currentcolor");
     });
 
-    // Leaving Motion after scrubbing an earlier bucket with motion off resets readout back to Latest.
-    fireEvent.click(screen.getByRole("tab", { name: "Motion & Shaders" }));
-    flush();
-    const speedGroup = screen.getByRole("radiogroup", { name: "Transition style" });
-    fireEvent.click(within(speedGroup).getByRole("radio", { name: "Off" }));
-    const demoSlider = await screen.findByRole("slider", { name: "Motion preview trace" });
-    fireEvent.input(demoSlider, { target: { value: "2" } });
-    await waitFor(() => {
-      expect(screen.getByText("Bucket 3/12 · 16% of peak")).toBeTruthy();
-    });
+    // Returning to Appearance after leaving it resets the scrubbed preview bucket back to Latest.
     fireEvent.click(screen.getByRole("tab", { name: "Appearance" }));
-    flush();
-    fireEvent.click(screen.getByRole("tab", { name: "Motion & Shaders" }));
     await waitFor(() => {
       expect(screen.getByText("Latest · 72% of peak")).toBeTruthy();
     });
 
-    // Search filters sidebar categories by keyword ("warp" -> Motion & Shaders).
+    // Search filters sidebar categories by keyword ("scrubber" -> Appearance).
     const searchInput = screen.getByRole("searchbox", { name: "Search Settings" });
-    fireEvent.input(searchInput, { target: { value: "warp" } });
+    fireEvent.input(searchInput, { target: { value: "scrubber" } });
     await waitFor(() => {
-      expect(screen.getByRole("tab", { name: "Motion & Shaders" })).toBeTruthy();
+      expect(screen.getByRole("tab", { name: "Appearance" })).toBeTruthy();
       expect(screen.queryByRole("tab", { name: "General" })).toBeNull();
     });
     fireEvent.input(searchInput, { target: { value: "" } });
@@ -3264,93 +3280,77 @@ describe("App progressive disclosure & native settings", () => {
     expect(screen.getByText("Connected OpenCode Go")).toBeTruthy();
   });
 
-  test("opening Motion tab runs initial replay once and subsequent live refreshes preserve scrubbed demo bucket", async () => {
-    vi.useFakeTimers();
-    try {
-      let pushSnapshot: ((snap: typeof bridge.PREVIEW_SNAPSHOT) => void) | undefined;
-      vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(bridge.PREVIEW_SNAPSHOT);
-      vi.spyOn(bridge, "subscribeSnapshotUpdates").mockImplementation(async (handler) => {
-        pushSnapshot = handler;
-        return () => {};
-      });
-      vi.spyOn(bridge, "fetchUiAppearance").mockResolvedValue(
-        makeAppearance({ motion_speed: "snappy", cursor_trail: true, cursor_effect: "warp" }),
-      );
+  test("Appearance live preview preserves scrubbed bucket across live refreshes and clamps on trace shrink", async () => {
+    let pushSnapshot: ((snap: typeof bridge.PREVIEW_SNAPSHOT) => void) | undefined;
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(bridge.PREVIEW_SNAPSHOT);
+    vi.spyOn(bridge, "subscribeSnapshotUpdates").mockImplementation(async (handler) => {
+      pushSnapshot = handler;
+      return () => {};
+    });
+    vi.spyOn(bridge, "fetchUiAppearance").mockResolvedValue(makeAppearance());
 
-      window.history.replaceState({}, "", "/?window=settings&tab=appearance");
-      render(() => <App />);
-      await vi.waitFor(() => {
-        expect(screen.getByRole("heading", { name: "Appearance", level: 1 })).toBeTruthy();
-        expect(pushSnapshot).toBeDefined();
-      });
+    // Legacy `tab=motion` deep link routes cleanly to Appearance where the live preview lives.
+    window.history.replaceState({}, "", "/?window=settings&tab=motion");
+    render(() => <App />);
+    await waitFor(() => {
+      expect(screen.getByRole("heading", { name: "Appearance", level: 1 })).toBeTruthy();
+      expect(pushSnapshot).toBeDefined();
+    });
 
-      // Clicking Motion & Shaders triggers the initial entrance replay immediately on mount.
-      fireEvent.click(screen.getByRole("tab", { name: "Motion & Shaders" }));
-      flush();
-      const slider = screen.getByRole("slider", {
-        name: "Motion preview trace",
-      }) as HTMLInputElement;
-      expect(slider.value).toBe("1");
+    const slider = screen.getByRole("slider", {
+      name: "Appearance preview trace",
+    }) as HTMLInputElement;
+    expect(slider.value).toBe("11");
 
-      // Advance replay to completion, then manually scrub to bucket 4/12 (index 3).
-      await vi.advanceTimersByTimeAsync(1_000);
-      expect(slider.value).toBe("11");
+    // Scrub to bucket 4/12 (index 3).
+    fireEvent.input(slider, { target: { value: "3" } });
+    flush();
+    expect(slider.value).toBe("3");
+    expect(screen.getByText("Bucket 4/12 · 22% of peak")).toBeTruthy();
+    expect(slider.getAttribute("aria-valuetext")).toBe("Bucket 4 of 12, 22% of peak");
 
-      fireEvent.input(slider, { target: { value: "3" } });
-      flush();
-      expect(slider.value).toBe("3");
-      expect(screen.getByText("Bucket 4/12 · 22% of peak")).toBeTruthy();
-      expect(slider.getAttribute("aria-valuetext")).toBe("Bucket 4 of 12, 22% of peak");
-
-      // Live snapshot refresh updating samples must NOT re-fire the entrance replay or desync readout.
-      const updated = structuredClone(bridge.PREVIEW_SNAPSHOT);
-      updated.captured_at_unix_secs += 5;
-      const claude = updated.providers[0];
-      if (claude && claude.state.status === "active") {
-        claude.state.sparkline[11] = 75;
-      }
-      pushSnapshot?.(updated);
-      flush();
-      await vi.advanceTimersByTimeAsync(500);
-
-      expect(slider.value).toBe("3");
-      expect(screen.getByText("Bucket 4/12 · 22% of peak")).toBeTruthy();
-      expect(slider.getAttribute("aria-valuetext")).toBe("Bucket 4 of 12, 22% of peak");
-
-      // Scrubbing to index 7, shrinking the trace to length 4, then growing to length 10
-      // must persist the clamped bucket 3 instead of jumping back to 7.
-      fireEvent.input(slider, { target: { value: "7" } });
-      flush();
-      expect(slider.value).toBe("7");
-
-      const shrunk = structuredClone(updated);
-      shrunk.captured_at_unix_secs += 5;
-      if (shrunk.providers[0]?.state.status === "active") {
-        shrunk.providers[0].state.sparkline = shrunk.providers[0].state.sparkline.slice(0, 4);
-      }
-      pushSnapshot?.(shrunk);
-      flush();
-      expect(slider.value).toBe("3");
-
-      const regrown = structuredClone(shrunk);
-      regrown.captured_at_unix_secs += 5;
-      if (regrown.providers[0]?.state.status === "active") {
-        regrown.providers[0].state.sparkline =
-          bridge.PREVIEW_SNAPSHOT.providers[0]?.state.status === "active"
-            ? bridge.PREVIEW_SNAPSHOT.providers[0].state.sparkline.slice(0, 10)
-            : [8, 12, 16, 22, 29, 35, 42, 48, 54, 61];
-      }
-      pushSnapshot?.(regrown);
-      flush();
-      expect(slider.value).toBe("3");
-      expect(screen.getByText("Bucket 4/10 · 22% of peak")).toBeTruthy();
-      expect(slider.getAttribute("aria-valuetext")).toBe("Bucket 4 of 10, 22% of peak");
-    } finally {
-      cleanup();
-      // Drain jsdom RenderingScheduler's private timer before restoring real timers so future rAF runs.
-      vi.advanceTimersByTime(20);
-      vi.useRealTimers();
+    // Live snapshot refresh updating samples must preserve scrubbed bucket without desyncing readout.
+    const updated = structuredClone(bridge.PREVIEW_SNAPSHOT);
+    updated.captured_at_unix_secs += 5;
+    const claude = updated.providers[0];
+    if (claude && claude.state.status === "active") {
+      claude.state.sparkline[11] = 75;
     }
+    pushSnapshot?.(updated);
+    flush();
+
+    expect(slider.value).toBe("3");
+    expect(screen.getByText("Bucket 4/12 · 22% of peak")).toBeTruthy();
+    expect(slider.getAttribute("aria-valuetext")).toBe("Bucket 4 of 12, 22% of peak");
+
+    // Scrubbing to index 7, shrinking the trace to length 4, then growing to length 10
+    // must persist the clamped bucket 3 instead of jumping back to 7.
+    fireEvent.input(slider, { target: { value: "7" } });
+    flush();
+    expect(slider.value).toBe("7");
+
+    const shrunk = structuredClone(updated);
+    shrunk.captured_at_unix_secs += 5;
+    if (shrunk.providers[0]?.state.status === "active") {
+      shrunk.providers[0].state.sparkline = shrunk.providers[0].state.sparkline.slice(0, 4);
+    }
+    pushSnapshot?.(shrunk);
+    flush();
+    expect(slider.value).toBe("3");
+
+    const regrown = structuredClone(shrunk);
+    regrown.captured_at_unix_secs += 5;
+    if (regrown.providers[0]?.state.status === "active") {
+      regrown.providers[0].state.sparkline =
+        bridge.PREVIEW_SNAPSHOT.providers[0]?.state.status === "active"
+          ? bridge.PREVIEW_SNAPSHOT.providers[0].state.sparkline.slice(0, 10)
+          : [8, 12, 16, 22, 29, 35, 42, 48, 54, 61];
+    }
+    pushSnapshot?.(regrown);
+    flush();
+    expect(slider.value).toBe("3");
+    expect(screen.getByText("Bucket 4/10 · 22% of peak")).toBeTruthy();
+    expect(slider.getAttribute("aria-valuetext")).toBe("Bucket 4 of 10, 22% of peak");
   });
 
   test("surfaces stale web NeedsAttention and AuthExpired actions without cluttering fresh live providers", async () => {
@@ -6706,6 +6706,78 @@ describe("App progressive disclosure & native settings", () => {
         within(workSection as HTMLElement).queryByRole("button", { name: "Manage Claude Pro" }),
       ).toBeNull();
       expect(workSection?.textContent).toContain("Stale");
+    });
+  });
+
+  test("labels fallback demo trace as sample when connected provider has empty sparkline", async () => {
+    window.history.replaceState({}, "", "/?window=settings&tab=appearance");
+    const now = Math.floor(Date.now() / 1000);
+    const googleOnly: ProviderSnapshot = {
+      id: "google_ultra",
+      display_name: "Google AI",
+      short_code: "Gemini",
+      account_label: null,
+      source_health: "live_local",
+      detected_path: "~/.gemini",
+      state: {
+        status: "active",
+        plan_label: "Google AI",
+        windows: [
+          {
+            kind: "rolling_5h",
+            pool_label: "Gemini",
+            used: 0.34,
+            elapsed: 0.4,
+            window_secs: 18_000,
+            resets_in_secs: 10_800,
+            pace: { kind: "on_pace", headroom: 0.06 },
+            observed_at_unix_secs: now,
+            cost_usd: null,
+            budget_usd: null,
+          },
+        ],
+        sparkline: [],
+        top_attribution: null,
+      },
+    };
+    const snap: DashboardSnapshot = {
+      schema_version: 2,
+      captured_at_unix_secs: now,
+      evaluated_at_unix_secs: null,
+      active_count: 1,
+      degraded_count: 0,
+      total_providers: 1,
+      bottleneck: null,
+      providers: [googleOnly],
+    };
+
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(snap);
+    vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue(bridge.PREVIEW_SETUP_STATUS);
+    vi.spyOn(bridge, "fetchUpdateNotice").mockResolvedValue(null);
+    vi.spyOn(bridge, "fetchUpdateInstallState").mockResolvedValue({
+      installing: false,
+      message: null,
+    });
+    vi.spyOn(bridge, "fetchProbeInFlight").mockResolvedValue({ probing: false, seq: 0 });
+    vi.spyOn(bridge, "resizePopoverWindow").mockResolvedValue(null);
+    vi.spyOn(bridge, "fetchUiAppearance").mockResolvedValue(makeAppearance({ revision: 1 }));
+
+    render(() => <App />);
+
+    const livePreview = await screen.findByTestId("appearance-live-preview");
+    expect(within(livePreview).getByText("Live preview")).toBeTruthy();
+    expect(
+      within(livePreview).getByRole("meter", { name: "Google AI 5h·Gemini quota" }),
+    ).toBeTruthy();
+    expect(within(livePreview).getByText("Sample activity trend")).toBeTruthy();
+    expect(within(livePreview).queryByText("Activity trend")).toBeNull();
+
+    const previewSlider = within(livePreview).getByRole("slider", {
+      name: "Appearance preview trace",
+    });
+    fireEvent.input(previewSlider, { target: { value: "2" } });
+    await waitFor(() => {
+      expect(within(livePreview).getByText("Bucket 3/16 · 12% of peak")).toBeTruthy();
     });
   });
 });
