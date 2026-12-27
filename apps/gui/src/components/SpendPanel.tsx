@@ -528,13 +528,13 @@ export function SpendPanel(props: SpendPanelProps) {
                 <div class="pace-s-group-label">Daily Activity</div>
                 <div class="pace-live-well">
                   <div
-                    class="mb-2 flex min-h-4 items-baseline justify-between gap-2 text-[11px]"
+                    class="mb-2 flex min-h-4 items-center justify-between gap-2 text-[11px] leading-4"
                     data-testid="spend-chart-readout"
                   >
                     <Show
                       when={activeDay()}
                       fallback={
-                        <div class="flex w-full flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5">
+                        <div class="flex w-full flex-wrap items-center justify-between gap-x-2 gap-y-0.5">
                           <span class="shrink-0 font-medium" style={{ color: "var(--ink)" }}>
                             Last {snap().window_days} days
                           </span>
