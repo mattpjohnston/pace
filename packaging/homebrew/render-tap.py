@@ -24,6 +24,9 @@ SHA256_RE = re.compile(r"\A[0-9a-fA-F]{64}\Z")
 TAG_RE = re.compile(r"\Av(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\Z")
 DEFAULT_UPDATER_PLATFORMS = ("linux-x86_64-appimage", "windows-x86_64-nsis")
 CASK_BUNDLE_ID = "dev.mattpjohnston.pace"
+# Keep LaunchAgents/pace.plist in zap trash instead of uninstall delete: Homebrew runs
+# `uninstall` during `brew upgrade --cask`, so deleting the plist there would erase the
+# user's Launch at login opt-in on every upgrade, whereas `uninstall quit:` stops the app.
 CASK_ZAP_TRASH_PATHS = (
     "~/.cache/pace",
     f"~/Library/Application Support/{CASK_BUNDLE_ID}",

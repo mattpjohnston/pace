@@ -10,9 +10,40 @@ import re
 import subprocess
 import sys
 import tempfile
-import tomllib
 import unittest
 from pathlib import Path
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python < 3.11
+    tomllib = None  # type: ignore[assignment]
+
+
+def read_workspace_version_regex(text: str) -> str:
+    section_match = re.search(
+        r"(?ms)^\[workspace\.package\]\s*(.*?)(?=^\[|\Z)",
+        text,
+    )
+    if section_match is None:
+        raise ValueError("missing [workspace.package] section")
+    version_match = re.search(
+        r'(?m)^\s*version\s*=\s*"([^"]+)"\s*(?:#.*)?$',
+        section_match.group(1),
+    )
+    if version_match is None:
+        raise ValueError("missing version in [workspace.package]")
+    return version_match.group(1)
+
+
+def read_workspace_version(cargo_toml_path: Path) -> str:
+    text = cargo_toml_path.read_text(encoding="utf-8")
+    if tomllib is not None:
+        cargo_toml = tomllib.loads(text)
+        version = cargo_toml["workspace"]["package"]["version"]
+        if not isinstance(version, str) or not version:
+            raise ValueError("invalid [workspace.package].version")
+        return version
+    return read_workspace_version_regex(text)
 
 MODULE_PATH = Path(__file__).with_name("render-tap.py")
 SPEC = importlib.util.spec_from_file_location("render_tap", MODULE_PATH)
@@ -190,8 +221,7 @@ class RenderTapTests(unittest.TestCase):
 
     def test_checked_in_cask_version_matches_workspace_cargo_toml(self) -> None:
         repo_root = Path(__file__).resolve().parents[2]
-        cargo_toml = tomllib.loads((repo_root / "Cargo.toml").read_text(encoding="utf-8"))
-        workspace_version = cargo_toml["workspace"]["package"]["version"]
+        workspace_version = read_workspace_version(repo_root / "Cargo.toml")
         self.assertIsInstance(workspace_version, str)
         self.assertTrue(workspace_version)
 
@@ -202,6 +232,25 @@ class RenderTapTests(unittest.TestCase):
             [workspace_version],
             "packaging/homebrew/pace.rb version drifted from Cargo.toml [workspace.package].version",
         )
+
+    def test_read_workspace_version_regex_fallback_scopes_to_workspace_package(self) -> None:
+        fixture = (
+            "[package]\n"
+            'version = "0.0.1"\n'
+            "\n"
+            "[dependencies]\n"
+            'serde = { version = "1.0" }\n'
+            "\n"
+            "[workspace.package]\n"
+            'edition = "2024"\n'
+            'version = "1.6.0" # current release\n'
+            "\n"
+            "[workspace.dependencies]\n"
+            'foo = { version = "9.9.9" }\n'
+        )
+        self.assertEqual(read_workspace_version_regex(fixture), "1.6.0")
+        with self.assertRaises(ValueError):
+            read_workspace_version_regex('[package]\nversion = "0.0.1"\n')
 
     def test_build_tauri_updater_manifest_scopes_to_signed_nsis_and_appimage(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

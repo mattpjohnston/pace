@@ -1530,19 +1530,21 @@ def cmd_cleanup(args: argparse.Namespace, repo_root: Path) -> None:
             fail(f"GUI server on port {state['gui_port']} did not stop; {run_dir} is kept so cleanup can run again")
 
     shutil.rmtree(run_dir)
-    artifacts = sorted(str(p) for p in ev_dir.rglob("*") if p.is_file()) if ev_dir.is_dir() else []
-    emit(
-        {
-            "ok": True,
-            "action": "cleanup",
-            "run_id": state["run_id"],
-            "stopped_gui_pid": state.get("gui_pid") if stopped_gui else None,
-            "removed_run_dir": str(run_dir),
-            "evidence_dir": str(ev_dir),
-            "evidence_preserved": ev_dir.is_dir(),
-            "evidence_files": artifacts,
-        }
-    )
+    preserved = ev_dir.is_dir()
+    artifacts = sorted(str(p) for p in ev_dir.rglob("*") if p.is_file()) if preserved else []
+    payload: dict[str, Any] = {
+        "ok": preserved,
+        "action": "cleanup",
+        "run_id": state["run_id"],
+        "stopped_gui_pid": state.get("gui_pid") if stopped_gui else None,
+        "removed_run_dir": str(run_dir),
+        "evidence_dir": str(ev_dir),
+        "evidence_preserved": preserved,
+        "evidence_files": artifacts,
+    }
+    if not preserved:
+        payload["error"] = f"Evidence directory missing after cleanup: {ev_dir}"
+    emit(payload, exit_code=0 if preserved else 1)
 
 
 def build_parser() -> argparse.ArgumentParser:

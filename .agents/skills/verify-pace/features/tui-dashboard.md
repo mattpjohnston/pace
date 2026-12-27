@@ -55,9 +55,9 @@ Preconditions:
     --cols 100 --rows 32 \
     --evidence tui-spend-cycle \
     --expect-contains "[SPEND]" \
-    --expect-contains "30d" \
-    --expect-contains "90d" \
-    --expect-contains "7d" \
+    --expect-contains "2025-11-07 .. 2025-12-06" \
+    --expect-contains "90d 222K" \
+    --expect-contains "2025-11-30 .. 2025-12-06" \
     --expect-contains "222K"
   ```
   Exit code `0`, and `$EVIDENCE_DIR/tui-spend-cycle.txt` records the rendered `[SPEND]` view across all three lookback periods.
