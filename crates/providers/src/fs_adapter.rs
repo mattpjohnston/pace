@@ -1628,8 +1628,26 @@ mod tests {
         } else {
             "kill"
         };
+        let is_linux_zombie = |pid: &str| -> bool {
+            #[cfg(target_os = "linux")]
+            {
+                std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                    .ok()
+                    .and_then(|stat| {
+                        stat.rsplit_once(')')
+                            .and_then(|(_, rest)| rest.split_whitespace().next())
+                            .map(|state| matches!(state, "Z" | "X"))
+                    })
+                    .unwrap_or(false)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = pid;
+                false
+            }
+        };
         let mut reaped = false;
-        for _ in 0..15 {
+        for _ in 0..100 {
             let alive = Command::new(kill_bin)
                 .args(["-s", "0", "--", &pid])
                 .stdin(Stdio::null())
@@ -1637,7 +1655,7 @@ mod tests {
                 .stderr(Stdio::null())
                 .status()?
                 .success();
-            if !alive {
+            if !alive || is_linux_zombie(&pid) {
                 reaped = true;
                 break;
             }

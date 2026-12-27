@@ -1253,25 +1253,28 @@ fn run_formal_and_packaging_lane(root: &Path) -> Result<Vec<String>, String> {
     logs.push(run_prove(root).map_err(|err| err.to_string())?);
     logs.push(run_eval(root).map_err(|err| err.to_string())?);
     if let Some(python) = find_python_binary() {
-        let py_out = run_step_captured(
-            root,
-            python,
-            &[
-                "-B",
-                "-m",
-                "unittest",
-                "discover",
-                "-s",
-                "packaging/homebrew",
-                "-p",
-                "test_*.py",
-                "-v",
-            ],
-        )?;
-        logs.push(py_out.trim_end().to_owned());
+        for dir in ["packaging/homebrew", ".agents/skills/verify-pace/scripts"] {
+            let py_out = run_step_captured(
+                root,
+                python,
+                &[
+                    "-B",
+                    "-m",
+                    "unittest",
+                    "discover",
+                    "-s",
+                    dir,
+                    "-p",
+                    "test_*.py",
+                    "-v",
+                ],
+            )?;
+            logs.push(py_out.trim_end().to_owned());
+        }
     } else {
         logs.push(
-            "check note: skipping packaging/homebrew Python tests (python3 not found)".to_owned(),
+            "check note: skipping packaging/homebrew and verify-pace Python tests (python3 not found)"
+                .to_owned(),
         );
     }
     Ok(logs)
