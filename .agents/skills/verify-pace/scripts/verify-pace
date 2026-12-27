@@ -1234,6 +1234,57 @@ def encode_key(token: str) -> bytes:
     raise AssertionError("unreachable")
 
 
+def parse_frame_expectation(spec: str) -> tuple[int, str]:
+    if ":" not in spec:
+        raise ValueError(f"Invalid frame expectation {spec!r}; expected '<index>:<text>'")
+    idx_raw, needle = spec.split(":", 1)
+    try:
+        idx = int(idx_raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"Invalid frame index in {spec!r}; expected an integer before ':'"
+        ) from exc
+    return idx, needle
+
+
+def evaluate_tui_expectations(
+    frames: list[dict[str, str]],
+    combined: str,
+    expect_contains: list[str],
+    expect_absent: list[str],
+    expect_frame_contains: list[str],
+    expect_frame_absent: list[str],
+) -> list[str]:
+    failures: list[str] = []
+    for needle in expect_contains:
+        if needle not in combined:
+            failures.append(f"expected TUI transcript to contain {needle!r}")
+    for needle in expect_absent:
+        if needle in combined:
+            failures.append(f"expected TUI transcript NOT to contain {needle!r}")
+    for spec in expect_frame_contains:
+        idx, needle = parse_frame_expectation(spec)
+        if idx < -len(frames) or idx >= len(frames):
+            failures.append(
+                f"frame expectation {spec!r} index {idx} out of range (0..{len(frames) - 1})"
+            )
+            continue
+        if needle not in frames[idx]["screen"]:
+            failures.append(f"expected TUI frame {idx} ({frames[idx]['step']}) to contain {needle!r}")
+    for spec in expect_frame_absent:
+        idx, needle = parse_frame_expectation(spec)
+        if idx < -len(frames) or idx >= len(frames):
+            failures.append(
+                f"frame expectation {spec!r} index {idx} out of range (0..{len(frames) - 1})"
+            )
+            continue
+        if needle in frames[idx]["screen"]:
+            failures.append(
+                f"expected TUI frame {idx} ({frames[idx]['step']}) NOT to contain {needle!r}"
+            )
+    return failures
+
+
 def cmd_tui(args: argparse.Namespace, _repo_root: Path) -> None:
     run_dir = Path(args.run_dir).resolve()
     state = load_state(run_dir)
@@ -1242,7 +1293,12 @@ def cmd_tui(args: argparse.Namespace, _repo_root: Path) -> None:
     if not keys or keys[-1].lower() not in ("q", "esc", "escape", "ctrl-c"):
         keys.append("q")
 
-    # Validate and encode all key tokens before opening the PTY or spawning pace tui.
+    # Validate frame expectations and key tokens before opening the PTY or spawning pace tui.
+    for spec in (*args.expect_frame_contains, *args.expect_frame_absent):
+        try:
+            parse_frame_expectation(spec)
+        except ValueError as exc:
+            fail(str(exc), exit_code=2)
     encoded_keys = [(k, encode_key(k)) for k in keys]
 
     master_fd, slave_fd = pty.openpty()
@@ -1327,12 +1383,16 @@ def cmd_tui(args: argparse.Namespace, _repo_root: Path) -> None:
     failures: list[str] = []
     if proc.returncode != 0:
         failures.append(f"pace tui exited with code {proc.returncode}")
-    for needle in args.expect_contains:
-        if needle not in combined:
-            failures.append(f"expected TUI transcript to contain {needle!r}")
-    for needle in args.expect_absent:
-        if needle in combined:
-            failures.append(f"expected TUI transcript NOT to contain {needle!r}")
+    failures.extend(
+        evaluate_tui_expectations(
+            frames,
+            combined,
+            args.expect_contains,
+            args.expect_absent,
+            args.expect_frame_contains,
+            args.expect_frame_absent,
+        )
+    )
 
     payload: dict[str, Any] = {
         "ok": len(failures) == 0,
@@ -1599,6 +1659,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_tui.add_argument("--evidence", help="Artifact basename to save rendered transcript + JSON.")
     p_tui.add_argument("--expect-contains", action="append", default=[])
     p_tui.add_argument("--expect-absent", action="append", default=[])
+    p_tui.add_argument(
+        "--expect-frame-contains",
+        action="append",
+        default=[],
+        help="Assert frame <index>:<text> contains <text> (supports negative indices like -1).",
+    )
+    p_tui.add_argument(
+        "--expect-frame-absent",
+        action="append",
+        default=[],
+        help="Assert frame <index>:<text> does NOT contain <text> (supports negative indices like -1).",
+    )
 
     p_browser = sub.add_parser("browser", help="Drive the isolated GUI via Playwright with role-based actions.")
     p_browser.add_argument("--run-dir", required=True)
