@@ -2786,3 +2786,124 @@ test("multi-account fleet card fits 376px in light & dark with deduplicated rail
     }
   }
 });
+
+test("Settings layouts wrap cleanly across 720x540, 640x460, 600x540, and 376x540", async ({
+  page,
+}) => {
+  const consoleErrors: string[] = [];
+  page.on("console", (msg) => {
+    if (msg.type() === "error") consoleErrors.push(msg.text());
+  });
+  page.on("pageerror", (err) => consoleErrors.push(String(err)));
+
+  await page.setViewportSize({ width: 720, height: 540 });
+  await page.goto("/?window=settings&tab=menubar");
+  await expect(page.getByRole("heading", { name: "Menu Bar", level: 1 })).toBeVisible();
+  await page
+    .getByRole("radiogroup", { name: "Menu bar display" })
+    .getByRole("radio", { name: "Custom" })
+    .click();
+  await expect(page.getByTestId("menubar-rules-composer")).toBeVisible();
+
+  for (const vp of [
+    { width: 720, height: 540 },
+    { width: 640, height: 460 },
+    { width: 600, height: 540 },
+    { width: 376, height: 540 },
+  ]) {
+    await page.setViewportSize(vp);
+    const metrics = await page.evaluate(() => {
+      const overflow = document.documentElement.scrollWidth <= document.documentElement.clientWidth;
+      const focusGroup = document.querySelector<HTMLElement>('[aria-label="Tray icon focus"]');
+      const groupRect = focusGroup?.getBoundingClientRect();
+      const buttonsInside = focusGroup
+        ? Array.from(focusGroup.querySelectorAll("button")).every((btn) => {
+            const r = btn.getBoundingClientRect();
+            return (
+              groupRect !== undefined &&
+              r.left >= groupRect.left - 1 &&
+              r.right <= groupRect.right + 1 &&
+              r.bottom <= groupRect.bottom + 1
+            );
+          })
+        : false;
+      const tokenSelect = document.querySelector<HTMLSelectElement>('[aria-label="Rule 2 token"]');
+      let selectFits = false;
+      if (tokenSelect) {
+        const style = getComputedStyle(tokenSelect);
+        const canvas = document.createElement("canvas");
+        const ctx = canvas.getContext("2d");
+        const textWidth = ctx
+          ? ((ctx.font = `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`),
+            ctx.measureText("Reset countdown").width)
+          : 0;
+        const padding =
+          Number.parseFloat(style.paddingLeft) + Number.parseFloat(style.paddingRight);
+        selectFits = tokenSelect.getBoundingClientRect().width >= textWidth + padding + 14;
+      }
+      return { overflow, buttonsInside, selectFits };
+    });
+    expect(metrics.overflow, `overflow at ${vp.width}x${vp.height}`).toBe(true);
+    expect(metrics.buttonsInside, `Allowance focus bounds at ${vp.width}x${vp.height}`).toBe(true);
+    expect(metrics.selectFits, `Reset countdown width at ${vp.width}x${vp.height}`).toBe(true);
+  }
+
+  // Inline Settings at 376x540 keeps tabs on one row and KPI grid switches to 2 columns.
+  await page.goto("/");
+  await page.setViewportSize({ width: 376, height: 540 });
+  await page.getByRole("button", { name: "Settings…" }).click();
+  await expect(page.getByRole("heading", { name: "Appearance", level: 1 })).toBeVisible();
+  const compactMetrics = await page.evaluate(() => {
+    const tablist = document.querySelector<HTMLElement>('[role="tablist"]');
+    const tabs = tablist ? Array.from(tablist.querySelectorAll<HTMLElement>('[role="tab"]')) : [];
+    const tabTops = new Set(tabs.map((t) => Math.round(t.getBoundingClientRect().top)));
+    const back = document.querySelector<HTMLElement>(".pace-s-back");
+    const about = document.querySelector<HTMLElement>(".pace-s-foot button");
+    const sameHeaderRow =
+      back !== null &&
+      about !== null &&
+      Math.abs(back.getBoundingClientRect().top - about.getBoundingClientRect().top) <= 6;
+    const sidebar = document.querySelector<HTMLElement>(".pace-s-sidebar");
+    const domOrder = sidebar
+      ? Array.from(sidebar.querySelectorAll<HTMLElement>("button, input")).map(
+          (el) => el.getAttribute("aria-label") ?? el.textContent?.trim() ?? "",
+        )
+      : [];
+    return {
+      singleTabRow: tabTops.size === 1,
+      sameHeaderRow,
+      domOrderPrefix: domOrder.slice(0, 4),
+    };
+  });
+  expect(compactMetrics.singleTabRow).toBe(true);
+  expect(compactMetrics.sameHeaderRow).toBe(true);
+  expect(compactMetrics.domOrderPrefix).toEqual([
+    "← Back to Popover",
+    "About",
+    "Search Settings",
+    "Appearance",
+  ]);
+
+  await page.getByRole("tab", { name: "Usage & Spend" }).click();
+  await expect(page.getByRole("heading", { name: "Usage & Spend", level: 1 })).toBeVisible();
+  await page
+    .getByRole("radiogroup", { name: "Spend lookback period" })
+    .getByRole("radio", { name: "90d" })
+    .click();
+  const spendMetrics = await page.evaluate(() => {
+    const grid = document.querySelector<HTMLElement>('[data-testid="spend-kpi-grid"]');
+    const cols = grid ? getComputedStyle(grid).gridTemplateColumns.split(" ").length : 0;
+    const readout = document.querySelector<HTMLElement>('[data-testid="spend-chart-readout"]');
+    const peakSpan = readout?.querySelector<HTMLElement>(".pace-spend-num");
+    const unclipped =
+      readout !== null &&
+      peakSpan != null &&
+      peakSpan.scrollWidth <= peakSpan.clientWidth + 1 &&
+      getComputedStyle(peakSpan).textOverflow !== "ellipsis";
+    return { cols, text: readout?.textContent ?? "", unclipped };
+  });
+  expect(spendMetrics.cols).toBe(2);
+  expect(spendMetrics.text).toContain("Nov 18");
+  expect(spendMetrics.unclipped).toBe(true);
+  expect(consoleErrors).toEqual([]);
+});

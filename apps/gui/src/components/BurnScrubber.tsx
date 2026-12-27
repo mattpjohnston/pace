@@ -25,10 +25,19 @@ function clampPct(value: number): number {
   return Math.min(100, Math.max(0, value));
 }
 
-function pointToCoords(samples: readonly number[], idx: number): { xPct: number; yPct: number } {
+function clamp01(value: number): number {
+  return Math.min(1, Math.max(0, value));
+}
+
+function pointToCoords(
+  samples: readonly number[],
+  idx: number,
+  xFracs?: readonly number[] | null,
+): { xPct: number; yPct: number } {
   const denom = Math.max(1, samples.length - 1);
   const clampedVal = clampPct(samples[idx] ?? 0);
-  const xPct = (idx / denom) * 100;
+  const xFrac = xFracs?.[idx] ?? idx / denom;
+  const xPct = clamp01(xFrac) * 100;
   const yPct = ((BASE_Y - (clampedVal / 100) * PLOT_H) / SVG_H) * 100;
   return { xPct, yPct };
 }
@@ -156,15 +165,31 @@ export function BurnScrubber(props: BurnScrubberProps) {
       .join(" ");
   });
 
-  const historyGeometry = createMemo(() => {
+  const historyXFracs = createMemo<readonly number[] | null>(() => {
     const history = activeHistory();
     if (!history) {
       return null;
     }
     const denom = Math.max(1, history.length - 1);
+    const firstTs = history[0]?.observed_at_unix_secs ?? 0;
+    const lastTs = history[history.length - 1]?.observed_at_unix_secs ?? firstTs;
+    const span = lastTs - firstTs;
+    if (span <= 0) {
+      return history.map((_, idx) => idx / denom);
+    }
+    return history.map((pt) => clamp01((pt.observed_at_unix_secs - firstTs) / span));
+  });
+
+  const historyGeometry = createMemo(() => {
+    const history = activeHistory();
+    const xFracs = historyXFracs();
+    if (!history || !xFracs) {
+      return null;
+    }
+    const denom = Math.max(1, history.length - 1);
     const coords = history.map((pt, idx) => ({
       idx,
-      x: (idx / denom) * SVG_W,
+      x: clamp01(xFracs[idx] ?? idx / denom) * SVG_W,
       y: BASE_Y - (clampPct(pt.used_percent) / 100) * PLOT_H,
       reset: pt.reset_boundary,
       gap: pt.offline_gap,
@@ -213,7 +238,9 @@ export function BurnScrubber(props: BurnScrubberProps) {
     return { segments, gaps, resets };
   });
 
-  const activeCoords = createMemo(() => pointToCoords(normalizedSamples(), activeIndex()));
+  const activeCoords = createMemo(() =>
+    pointToCoords(normalizedSamples(), activeIndex(), historyXFracs()),
+  );
 
   const activeValueText = createMemo(() => {
     const pts = normalizedSamples();
@@ -236,8 +263,22 @@ export function BurnScrubber(props: BurnScrubberProps) {
     if (!graphRef) return;
     const rect = graphRef.getBoundingClientRect();
     if (rect.width <= 0) return;
-    const frac = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-    const nextIdx = Math.round(frac * (normalizedSamples().length - 1));
+    const frac = clamp01((clientX - rect.left) / rect.width);
+    const xFracs = historyXFracs();
+    let nextIdx: number;
+    if (xFracs && xFracs.length > 0) {
+      nextIdx = 0;
+      let bestDist = Infinity;
+      for (let i = 0; i < xFracs.length; i += 1) {
+        const dist = Math.abs((xFracs[i] ?? 0) - frac);
+        if (dist < bestDist) {
+          bestDist = dist;
+          nextIdx = i;
+        }
+      }
+    } else {
+      nextIdx = Math.round(frac * (normalizedSamples().length - 1));
+    }
     if (nextIdx !== activeIndex()) {
       commitIndex(nextIdx);
     }

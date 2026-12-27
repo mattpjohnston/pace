@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js";
 import type {
   BottleneckSummary,
   DashboardSnapshot,
@@ -1229,6 +1229,20 @@ export function SettingsWindow(props: SettingsWindowProps) {
   const [demoIndex, setDemoIndex] = createSignal<number | null>(null);
   const [localInstalling, setLocalInstalling] = createSignal(false);
   const [localStatus, setLocalStatus] = createSignal<string | null>(null);
+  const compactQuery =
+    typeof window !== "undefined" && typeof window.matchMedia === "function"
+      ? window.matchMedia("(max-width: 560px)")
+      : null;
+  const [compactSettings, setCompactSettings] = createSignal<boolean>(
+    compactQuery ? compactQuery.matches : Boolean(props.onBack),
+  );
+  if (compactQuery) {
+    const onCompactChange = (event: MediaQueryListEvent) => setCompactSettings(event.matches);
+    compactQuery.addEventListener?.("change", onCompactChange);
+    onCleanup(() => {
+      compactQuery.removeEventListener?.("change", onCompactChange);
+    });
+  }
   let localInstallingRef = false;
   let mainRef: HTMLElement | undefined;
   let tablistRef: HTMLElement | undefined;
@@ -1683,6 +1697,22 @@ export function SettingsWindow(props: SettingsWindowProps) {
     return showsDegradedPip(p.top, p.bottom, p.degradedCount);
   });
 
+  const renderSidebarFoot = () => (
+    <div
+      class="pace-s-foot mt-auto flex items-center justify-between border-t px-1.5 pt-2 text-[11px]"
+      style={{ "border-color": "var(--rule)", color: "var(--muted)" }}
+    >
+      <span>Pace {props.uiAppearance.app_version}</span>
+      <button
+        type="button"
+        onClick={() => setAboutOpen(true)}
+        class="pace-foot-link cursor-pointer px-1.5 py-0.5 text-[11px]"
+      >
+        About
+      </button>
+    </div>
+  );
+
   return (
     <div class="pace-settings-win" data-macos-overlay={isMacosNativeOverlay() ? "true" : "false"}>
       <Show when={isMacosNativeOverlay()}>
@@ -1705,6 +1735,8 @@ export function SettingsWindow(props: SettingsWindowProps) {
             ← Back to Popover
           </button>
         </Show>
+
+        <Show when={compactSettings()}>{renderSidebarFoot()}</Show>
 
         <input
           ref={(el) => {
@@ -1777,19 +1809,7 @@ export function SettingsWindow(props: SettingsWindowProps) {
           </For>
         </div>
 
-        <div
-          class="pace-s-foot mt-auto flex items-center justify-between border-t px-1.5 pt-2 text-[11px]"
-          style={{ "border-color": "var(--rule)", color: "var(--muted)" }}
-        >
-          <span>Pace {props.uiAppearance.app_version}</span>
-          <button
-            type="button"
-            onClick={() => setAboutOpen(true)}
-            class="pace-foot-link cursor-pointer px-1.5 py-0.5 text-[11px]"
-          >
-            About
-          </button>
-        </div>
+        <Show when={!compactSettings()}>{renderSidebarFoot()}</Show>
       </aside>
 
       <main

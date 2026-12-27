@@ -2,6 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@solidjs/te
 import { createSignal, flush } from "solid-js";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import App from "./App";
+import { BurnScrubber } from "./components/BurnScrubber";
 import { PopoverView } from "./components/PopoverView";
 import { computeTrayPreview } from "./components/SettingsWindow";
 import { SpendPanel } from "./components/SpendPanel";
@@ -7996,5 +7997,311 @@ describe("App progressive disclosure & native settings", () => {
     const note = screen.getByText(/sync automatically once/).textContent ?? "";
     expect(note).toMatch(/OpenCode.*needs web sign-in or an allowance file/);
     expect(note.split("sync automatically")[0]).not.toContain("OpenCode");
+  });
+
+  test("app quit waits for queued menu bar rule edits and still quits on save failure", async () => {
+    let triggerQuit: (() => void) | undefined;
+    vi.spyOn(bridge, "subscribeSettingsQuitRequested").mockImplementation(async (handler) => {
+      triggerQuit = handler;
+      return () => {};
+    });
+    const quitSpy = vi.spyOn(bridge, "finishAppQuit").mockResolvedValue();
+    const { held, savedRules, drain } = await renderDelayedRuleSettings();
+    await queueThirdRule(held);
+
+    expect(triggerQuit).toBeDefined();
+    triggerQuit?.();
+    triggerQuit?.();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(quitSpy).not.toHaveBeenCalled();
+
+    await drain();
+    await waitFor(() => {
+      expect(quitSpy).toHaveBeenCalledTimes(1);
+    });
+    expect(savedRules()).toHaveLength(3);
+    expect(savedRules()[0]?.when).toEqual({ kind: "when_used_at_least", min_used_percent: 95 });
+
+    // On a failed save, explicit Quit still finishes after the attempt completes.
+    quitSpy.mockClear();
+    fireEvent.click(screen.getByRole("button", { name: "Remove rule 3" }));
+    await waitFor(() => {
+      expect(held).toHaveLength(1);
+    });
+    triggerQuit?.();
+    expect(quitSpy).not.toHaveBeenCalled();
+    held.shift()?.fail();
+    await waitFor(() => {
+      expect(quitSpy).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  test("compact inline Settings orders Back, About, Search, Tabs in DOM while wide keeps About last", async () => {
+    const originalMatchMedia = window.matchMedia;
+    const listeners = new Set<(event: MediaQueryListEvent) => void>();
+    let compact = true;
+    const mql = {
+      get matches() {
+        return compact;
+      },
+      media: "(max-width: 560px)",
+      addEventListener: (_type: string, fn: (event: MediaQueryListEvent) => void) =>
+        listeners.add(fn),
+      removeEventListener: (_type: string, fn: (event: MediaQueryListEvent) => void) =>
+        listeners.delete(fn),
+    } as unknown as MediaQueryList;
+    Object.defineProperty(window, "matchMedia", {
+      configurable: true,
+      value: () => mql,
+    });
+    try {
+      window.history.replaceState({}, "", "/");
+      render(() => <App />);
+      fireEvent.click(await screen.findByRole("button", { name: "Settings…" }));
+      await screen.findByRole("heading", { name: "Appearance", level: 1 });
+
+      const sidebar = document.querySelector<HTMLElement>(".pace-s-sidebar")!;
+      const controls = () =>
+        Array.from(sidebar.querySelectorAll<HTMLElement>("button, input")).map(
+          (el) => el.getAttribute("aria-label") ?? el.textContent?.trim() ?? "",
+        );
+      expect(screen.getAllByRole("button", { name: "About" })).toHaveLength(1);
+      expect(controls().slice(0, 4)).toEqual([
+        "← Back to Popover",
+        "About",
+        "Search Settings",
+        "Appearance",
+      ]);
+
+      compact = false;
+      for (const fn of listeners) {
+        fn({ matches: false } as MediaQueryListEvent);
+      }
+      await waitFor(() => {
+        const order = controls();
+        expect(order.indexOf("Search Settings")).toBeLessThan(order.indexOf("Appearance"));
+        expect(order[order.length - 1]).toBe("About");
+      });
+      expect(screen.getAllByRole("button", { name: "About" })).toHaveLength(1);
+    } finally {
+      Object.defineProperty(window, "matchMedia", {
+        configurable: true,
+        value: originalMatchMedia,
+      });
+    }
+  });
+
+  test("BurnScrubber positions history points proportionally by timestamp and snaps pointer scrubs", () => {
+    const history = [
+      {
+        observed_at_unix_secs: 1_000,
+        used_percent: 20,
+        reset_boundary: false,
+        offline_gap: false,
+      },
+      {
+        observed_at_unix_secs: 1_010,
+        used_percent: 40,
+        reset_boundary: false,
+        offline_gap: false,
+      },
+      {
+        observed_at_unix_secs: 1_100,
+        used_percent: 80,
+        reset_boundary: false,
+        offline_gap: true,
+      },
+    ];
+    let latestIdx = -1;
+    render(() => (
+      <BurnScrubber
+        samples={[]}
+        historyPoints={history}
+        referenceNowUnix={1_100}
+        severity="ok"
+        label="Scrub uneven history"
+        onIndexChange={(idx) => {
+          latestIdx = idx;
+        }}
+      />
+    ));
+
+    const slider = screen.getByRole<HTMLInputElement>("slider", { name: "Scrub uneven history" });
+    const dot = document.querySelector<HTMLElement>(".pace-scrub-dot")!;
+    expect(dot.style.left).toBe("100%");
+
+    fireEvent.input(slider, { target: { value: "1" } });
+    flush();
+    expect(dot.style.left).toBe("10%");
+    expect(latestIdx).toBe(1);
+
+    const graph = document.querySelector<HTMLElement>(".pace-scrub-graph")!;
+    vi.spyOn(graph, "getBoundingClientRect").mockReturnValue({
+      left: 0,
+      width: 100,
+      top: 0,
+      right: 100,
+      bottom: 54,
+      height: 54,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+    // Pointer at 35% is closer to 10% (idx 1) than 100% (idx 2).
+    fireEvent.pointerDown(graph, { button: 0, pointerId: 1, clientX: 35 });
+    flush();
+    expect(dot.style.left).toBe("10%");
+    expect(latestIdx).toBe(1);
+    // Pointer at 60% snaps to 100% (idx 2).
+    fireEvent.pointerDown(graph, { button: 0, pointerId: 2, clientX: 60 });
+    flush();
+    expect(dot.style.left).toBe("100%");
+    expect(latestIdx).toBe(2);
+  });
+
+  test("assignProviderRowKeys isolates literal #1 labels and prevents cross-account alias theft", async () => {
+    let pushSnapshot: ((snap: DashboardSnapshot) => void) | undefined;
+    const makeClaude = (account_label: string | null, tag: string): ProviderSnapshot => ({
+      id: "claude_pro",
+      display_name: "Claude Pro",
+      short_code: "Claude",
+      account_label,
+      account_active: null,
+      source_health: "live_local",
+      detected_path: `/tmp/${tag}`,
+      state: {
+        status: "active",
+        plan_label: `Plan ${tag}`,
+        windows: [
+          {
+            kind: "rolling_5h",
+            pool_label: null,
+            used: 0.4,
+            elapsed: 0.3,
+            window_secs: 18_000,
+            resets_in_secs: 12_600,
+            resets_at_unix_secs: 1_765_012_600,
+            pace: { kind: "on_pace", headroom: 0.1 },
+            observed_at_unix_secs: 1_765_000_000,
+            cost_usd: null,
+            budget_usd: null,
+          },
+        ],
+        sparkline: [10, 20, 40],
+        top_attribution: null,
+      },
+      last_attempt: null,
+      reset_tokens: null,
+    });
+    const emit = (providers: ProviderSnapshot[], capturedAt: number) => {
+      pushSnapshot?.({
+        schema_version: 2,
+        captured_at_unix_secs: capturedAt,
+        evaluated_at_unix_secs: capturedAt,
+        active_count: providers.length,
+        degraded_count: 0,
+        total_providers: providers.length,
+        bottleneck: null,
+        providers,
+      });
+    };
+
+    vi.spyOn(bridge, "subscribeSnapshotUpdates").mockImplementation(async (cb) => {
+      pushSnapshot = cb;
+      return () => {};
+    });
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue({
+      schema_version: 2,
+      captured_at_unix_secs: 100,
+      evaluated_at_unix_secs: 100,
+      active_count: 2,
+      degraded_count: 0,
+      total_providers: 2,
+      bottleneck: null,
+      providers: [makeClaude("Personal", "p"), makeClaude("Work", "w")],
+    });
+    window.history.replaceState({}, "", "/");
+    render(() => <App />);
+
+    // (d) [Personal, Work] -> [Personal] -> [Personal, Work] keeps Work's open drawer.
+    const workBtn = () =>
+      within(
+        document.querySelector('[data-provider-account-section="claude_pro::Work"]')!,
+      ).getByRole("button", { name: /trace$/ });
+    await waitFor(() => expect(workBtn()).toBeTruthy());
+    fireEvent.click(workBtn());
+    await waitFor(() => expect(workBtn().getAttribute("aria-expanded")).toBe("true"));
+    emit([makeClaude("Personal", "p")], 101);
+    await waitFor(() =>
+      expect(
+        document.querySelector('[data-provider-account-section="claude_pro::Work"]'),
+      ).toBeNull(),
+    );
+    emit([makeClaude("Personal", "p"), makeClaude("Work", "w")], 102);
+    await waitFor(() => expect(workBtn().getAttribute("aria-expanded")).toBe("true"));
+
+    // (b) [Personal, Work] -> [null] -> [Personal] preserves a drawer opened on unowned [null].
+    emit([makeClaude(null, "u")], 103);
+    const hideNull = () =>
+      within(document.querySelector('[data-provider-account-section="claude_pro::"]')!).getByRole(
+        "button",
+        { name: /trace$/ },
+      );
+    await waitFor(() => expect(hideNull()).toBeTruthy());
+    fireEvent.click(hideNull());
+    await waitFor(() => expect(hideNull().getAttribute("aria-expanded")).toBe("true"));
+    emit([makeClaude("Personal", "p")], 104);
+    await waitFor(() => {
+      const pBtn = within(
+        document.querySelector('[data-provider-account-section="claude_pro::Personal"]')!,
+      ).getByRole("button", { name: /trace$/ });
+      expect(pBtn.getAttribute("aria-expanded")).toBe("true");
+    });
+
+    // (e) [Personal] -> [null] -> [Personal] keeps Personal's drawer open.
+    emit([makeClaude(null, "u")], 105);
+    await waitFor(() => expect(hideNull().getAttribute("aria-expanded")).toBe("true"));
+    emit([makeClaude("Personal", "p")], 106);
+    await waitFor(() => {
+      const pBtn = within(
+        document.querySelector('[data-provider-account-section="claude_pro::Personal"]')!,
+      ).getByRole("button", { name: /trace$/ });
+      expect(pBtn.getAttribute("aria-expanded")).toBe("true");
+    });
+
+    // (c) [Personal] -> [null] -> [Work] -> [Personal] does not steal Personal's key for Work.
+    emit([makeClaude(null, "u")], 107);
+    await waitFor(() => expect(hideNull().getAttribute("aria-expanded")).toBe("true"));
+    emit([makeClaude("Work", "w")], 108);
+    await waitFor(() => {
+      const wSection = document.querySelector('[data-provider-account-section="claude_pro::Work"]');
+      expect(wSection).toBeTruthy();
+      expect(
+        within(wSection as HTMLElement)
+          .getByRole("button", { name: /trace$/ })
+          .getAttribute("aria-expanded"),
+      ).toBe("true");
+    });
+    // Close Work's drawer and confirm Personal returning keeps its own distinct key.
+    emit([makeClaude("Personal", "p")], 109);
+    await waitFor(() => {
+      const pBtn = within(
+        document.querySelector('[data-provider-account-section="claude_pro::Personal"]')!,
+      ).getByRole("button", { name: /trace$/ });
+      expect(pBtn.getAttribute("aria-expanded")).toBe("true");
+    });
+
+    // (a) Literal "#1" account label stays distinct alongside duplicate unlabeled rows.
+    emit([makeClaude(null, "u1"), makeClaude(null, "u2"), makeClaude("#1", "h1")], 110);
+    await waitFor(() => {
+      const sections = document.querySelectorAll("[data-provider-account-section]");
+      expect(sections).toHaveLength(3);
+      expect(
+        document.querySelector('[data-provider-account-section="claude_pro::#1"]'),
+      ).toBeTruthy();
+      expect(
+        document.querySelectorAll('[data-provider-account-section="claude_pro::"]'),
+      ).toHaveLength(2);
+    });
   });
 });
