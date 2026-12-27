@@ -1,5 +1,5 @@
 use crate::ColorMode;
-use crate::ui::{TuiState, UiMode, render_dashboard_with_spend_at};
+use crate::ui::{TuiState, UiMode, filtered_providers, render_dashboard_with_spend_at};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use pace_core::{DashboardSnapshot, SpendSnapshot};
 use ratatui::DefaultTerminal;
@@ -213,17 +213,88 @@ fn handle_key_press(
                 KeyAction::Continue
             }
         }
+        KeyCode::Char('f') if state.mode != UiMode::Spend => {
+            if state.cycle_provider_filter(snapshot) {
+                KeyAction::Redraw
+            } else {
+                KeyAction::Continue
+            }
+        }
+        KeyCode::Char('a') if state.mode != UiMode::Spend => {
+            if state.clear_provider_filter() {
+                KeyAction::Redraw
+            } else {
+                KeyAction::Continue
+            }
+        }
         KeyCode::Char('r') => KeyAction::Refresh,
         KeyCode::Up | KeyCode::Char('k') => {
-            state.move_prev(&snapshot.providers);
+            if state.provider_filter.is_some() {
+                let visible: Vec<_> = filtered_providers(snapshot, state.provider_filter)
+                    .into_iter()
+                    .cloned()
+                    .collect();
+                state.move_prev(&visible);
+            } else {
+                state.move_prev(&snapshot.providers);
+            }
             KeyAction::Redraw
         }
         KeyCode::Down | KeyCode::Char('j') => {
-            state.move_next(&snapshot.providers);
+            if state.provider_filter.is_some() {
+                let visible: Vec<_> = filtered_providers(snapshot, state.provider_filter)
+                    .into_iter()
+                    .cloned()
+                    .collect();
+                state.move_next(&visible);
+            } else {
+                state.move_next(&snapshot.providers);
+            }
             KeyAction::Redraw
         }
         _ => KeyAction::Continue,
     }
+}
+
+fn display_now_unix(snapshot: &DashboardSnapshot, auto_refresh: bool) -> u64 {
+    if auto_refresh {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(snapshot.captured_at_unix_secs, |d| d.as_secs())
+    } else {
+        snapshot
+            .evaluated_at_unix_secs
+            .unwrap_or(snapshot.captured_at_unix_secs)
+    }
+}
+
+fn sync_snapshot_update(state: &mut TuiState, updated: &DashboardSnapshot) {
+    state.sync_filter(updated);
+    if state.provider_filter.is_some() {
+        let visible: Vec<_> = filtered_providers(updated, state.provider_filter)
+            .into_iter()
+            .cloned()
+            .collect();
+        state.sync_selection(&visible);
+    } else {
+        state.sync_selection(&updated.providers);
+    }
+}
+
+fn queue_refresh(
+    tracker: &mut RefreshTracker,
+    spend_tracker: &mut RefreshTracker,
+    req_tx: &mpsc::Sender<(u64, bool)>,
+    spend_req_tx: &mpsc::Sender<(u64, u16, bool)>,
+    state: &mut TuiState,
+    force: bool,
+) {
+    let req_id = tracker.begin_request();
+    let spend_req_id = spend_tracker.begin_request();
+    let _ = req_tx.send((req_id, force));
+    let _ = spend_req_tx.send((spend_req_id, state.spend_period.days(), force));
+    state.refreshing = tracker.in_flight;
+    state.spend_refreshing = spend_tracker.in_flight;
 }
 
 fn run_loop<F, S>(
@@ -250,12 +321,14 @@ where
         ..TuiState::default()
     };
     if auto_refresh {
-        let req_id = tracker.begin_request();
-        let spend_req_id = spend_tracker.begin_request();
-        let _ = req_tx.send((req_id, false));
-        let _ = spend_req_tx.send((spend_req_id, state.spend_period.days(), false));
-        state.refreshing = tracker.in_flight;
-        state.spend_refreshing = spend_tracker.in_flight;
+        queue_refresh(
+            &mut tracker,
+            &mut spend_tracker,
+            &req_tx,
+            &spend_req_tx,
+            &mut state,
+            false,
+        );
     }
 
     let mut last_refresh_req = Instant::now();
@@ -264,7 +337,7 @@ where
 
     loop {
         while let Ok((completed_id, updated)) = snap_rx.try_recv() {
-            state.sync_selection(&updated.providers);
+            sync_snapshot_update(&mut state, &updated);
             snapshot = updated;
             state.refreshing = tracker.complete_request(completed_id);
             dirty = true;
@@ -281,20 +354,20 @@ where
         }
 
         if auto_refresh && last_refresh_req.elapsed() >= refresh_interval {
-            let req_id = tracker.begin_request();
-            let spend_req_id = spend_tracker.begin_request();
-            state.refreshing = true;
-            state.spend_refreshing = true;
-            let _ = req_tx.send((req_id, false));
-            let _ = spend_req_tx.send((spend_req_id, state.spend_period.days(), false));
+            queue_refresh(
+                &mut tracker,
+                &mut spend_tracker,
+                &req_tx,
+                &spend_req_tx,
+                &mut state,
+                false,
+            );
             last_refresh_req = Instant::now();
             dirty = true;
         }
 
         if dirty {
-            let now_unix = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(snapshot.captured_at_unix_secs, |d| d.as_secs());
+            let now_unix = display_now_unix(&snapshot, auto_refresh);
             terminal.draw(|frame| {
                 render_dashboard_with_spend_at(
                     frame,
@@ -321,13 +394,14 @@ where
                             dirty = true;
                         }
                         KeyAction::Refresh => {
-                            let req_id = tracker.begin_request();
-                            let spend_req_id = spend_tracker.begin_request();
-                            state.refreshing = true;
-                            state.spend_refreshing = true;
-                            let _ = req_tx.send((req_id, true));
-                            let _ =
-                                spend_req_tx.send((spend_req_id, state.spend_period.days(), true));
+                            queue_refresh(
+                                &mut tracker,
+                                &mut spend_tracker,
+                                &req_tx,
+                                &spend_req_tx,
+                                &mut state,
+                                true,
+                            );
                             last_refresh_req = Instant::now();
                             dirty = true;
                         }
@@ -403,5 +477,134 @@ mod tests {
             KeyAction::Continue
         );
         assert_eq!(state.spend_period, SpendPeriod::Days30);
+    }
+
+    #[test]
+    fn display_now_unix_uses_pinned_clock_when_auto_refresh_disabled() {
+        let mut snap = build_dashboard(1_765_000_000, Vec::new());
+        assert_eq!(super::display_now_unix(&snap, false), 1_765_000_000);
+        snap.evaluated_at_unix_secs = Some(1_765_000_120);
+        assert_eq!(super::display_now_unix(&snap, false), 1_765_000_120);
+        assert!(super::display_now_unix(&snap, true) > 1_765_000_120);
+    }
+
+    fn test_provider(
+        id: pace_core::ProviderId,
+        name: &str,
+        short: &str,
+        acct: Option<&str>,
+        active: bool,
+    ) -> Result<pace_core::ProviderSnapshot, pace_core::DomainError> {
+        use pace_core::{
+            NonEmptyLabel, ProviderSnapshot, ProviderState, Ratio, SourceHealth, WindowDuration,
+            WindowKind, make_quota_window,
+        };
+        Ok(ProviderSnapshot {
+            id,
+            display_name: NonEmptyLabel::new(name)?,
+            short_code: NonEmptyLabel::new(short)?,
+            account_label: acct.map(NonEmptyLabel::new).transpose()?,
+            account_active: None,
+            source_health: SourceHealth::LiveLocal,
+            detected_path: None,
+            state: if active {
+                ProviderState::Active {
+                    plan_label: NonEmptyLabel::new(name)?,
+                    windows: vec![make_quota_window(
+                        WindowKind::Rolling5h,
+                        None,
+                        Ratio::new(0.8)?,
+                        Some(Ratio::new(0.4)?),
+                        WindowDuration::ROLLING_5H,
+                        Some(3_600),
+                        None,
+                        None,
+                    )],
+                    sparkline: vec![],
+                    allowance_history: vec![],
+                    top_attribution: None,
+                }
+            } else {
+                ProviderState::Unconfigured {
+                    hint: NonEmptyLabel::new("install")?,
+                }
+            },
+            last_attempt: None,
+            reset_tokens: None,
+        })
+    }
+
+    #[test]
+    fn provider_filter_cycles_connected_only_clears_on_a_w_and_disconnect()
+    -> Result<(), pace_core::DomainError> {
+        use pace_core::ProviderId;
+        let mk = test_provider;
+        let snap = build_dashboard(
+            1_765_000_000,
+            vec![
+                mk(
+                    ProviderId::ClaudePro,
+                    "Claude",
+                    "Claude",
+                    Some("Personal"),
+                    true,
+                )?,
+                mk(
+                    ProviderId::ClaudePro,
+                    "Claude",
+                    "Claude",
+                    Some("Work"),
+                    true,
+                )?,
+                mk(ProviderId::GoogleUltra, "Google AI", "Gemini", None, true)?,
+                mk(ProviderId::GrokUltra, "Grok", "Grok", None, false)?,
+            ],
+        );
+
+        let mut state = TuiState::default();
+        assert_eq!(state.provider_filter, None);
+        assert_eq!(
+            handle_key_press(KeyCode::Char('f'), KeyModifiers::NONE, &snap, &mut state),
+            KeyAction::Redraw
+        );
+        assert_eq!(state.provider_filter, Some(ProviderId::ClaudePro));
+        // Deduplicated: next `f` skips Claude Work and goes straight to Gemini.
+        assert_eq!(
+            handle_key_press(KeyCode::Char('f'), KeyModifiers::NONE, &snap, &mut state),
+            KeyAction::Redraw
+        );
+        assert_eq!(state.provider_filter, Some(ProviderId::GoogleUltra));
+        // Unconfigured Grok is skipped; cycles back to All.
+        assert_eq!(
+            handle_key_press(KeyCode::Char('f'), KeyModifiers::NONE, &snap, &mut state),
+            KeyAction::Redraw
+        );
+        assert_eq!(state.provider_filter, None);
+
+        // `a` clears active filter to All; `w` warning jump also clears filter.
+        handle_key_press(KeyCode::Char('f'), KeyModifiers::NONE, &snap, &mut state);
+        assert_eq!(state.provider_filter, Some(ProviderId::ClaudePro));
+        assert_eq!(
+            handle_key_press(KeyCode::Char('a'), KeyModifiers::NONE, &snap, &mut state),
+            KeyAction::Redraw
+        );
+        assert_eq!(state.provider_filter, None);
+
+        state.provider_filter = Some(ProviderId::GoogleUltra);
+        assert_eq!(
+            handle_key_press(KeyCode::Char('w'), KeyModifiers::NONE, &snap, &mut state),
+            KeyAction::Redraw
+        );
+        assert_eq!(state.provider_filter, None);
+
+        // Disconnecting filtered provider auto-clears filter.
+        state.provider_filter = Some(ProviderId::GoogleUltra);
+        let without_gemini = build_dashboard(
+            1_765_000_000,
+            vec![mk(ProviderId::ClaudePro, "Claude", "Claude", None, true)?],
+        );
+        state.sync_filter(&without_gemini);
+        assert_eq!(state.provider_filter, None);
+        Ok(())
     }
 }

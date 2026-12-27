@@ -1,5 +1,6 @@
 ---
 source: crates/tui/tests/snapshots.rs
+assertion_line: 190
 expression: buffer_to_string(&terminal)
 ---
  PACE   Claude 5h 72% · 3h 00m                                                         [HUD]
@@ -19,4 +20,4 @@ expression: buffer_to_string(&terminal)
 
 
 ────────────────────────────────────────────────────────────────────────────────────────────
-idle: Grok                                  [Tab] Inspector  [w] Warn  [r] Refresh  [q] Quit
+idle: Grok                      [Tab] Inspector  [f] Filter  [w] Warn  [r] Refresh  [q] Quit

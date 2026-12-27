@@ -95,6 +95,35 @@ pub struct TuiState {
     pub spend_period: SpendPeriod,
     /// Terminal color policy (`Color` by default, or `NoColor` when `NO_COLOR` is non-empty).
     pub color_mode: ColorMode,
+    /// Optional provider filter applied to HUD and Inspector (`None` shows all providers).
+    pub provider_filter: Option<ProviderId>,
+}
+
+/// Returns connected providers (`Active` or `Degraded`) in snapshot order, deduplicated by ID.
+#[must_use]
+pub fn connected_provider_ids(snapshot: &DashboardSnapshot) -> Vec<ProviderId> {
+    let mut ids = Vec::new();
+    for provider in &snapshot.providers {
+        if !matches!(provider.state, ProviderState::Unconfigured { .. })
+            && !ids.contains(&provider.id)
+        {
+            ids.push(provider.id);
+        }
+    }
+    ids
+}
+
+/// Returns the providers visible under `filter` (`None` keeps every row in snapshot order).
+#[must_use]
+pub fn filtered_providers(
+    snapshot: &DashboardSnapshot,
+    filter: Option<ProviderId>,
+) -> Vec<&ProviderSnapshot> {
+    snapshot
+        .providers
+        .iter()
+        .filter(|provider| filter.is_none_or(|id| provider.id == id))
+        .collect()
 }
 
 impl TuiState {
@@ -123,6 +152,51 @@ impl TuiState {
         self.spend_period.days()
     }
 
+    /// Cycles `provider_filter` through `All -> <connected providers> -> All`, resetting scroll.
+    pub fn cycle_provider_filter(&mut self, snapshot: &DashboardSnapshot) -> bool {
+        let ids = connected_provider_ids(snapshot);
+        if ids.is_empty() {
+            return self.clear_provider_filter();
+        }
+        self.provider_filter = self.provider_filter.map_or_else(
+            || ids.first().copied(),
+            |current| {
+                ids.iter()
+                    .position(|id| *id == current)
+                    .and_then(|idx| ids.get(idx + 1).copied())
+            },
+        );
+        self.scroll_offset = 0;
+        self.selected = 0;
+        self.selected_provider = None;
+        true
+    }
+
+    /// Clears `provider_filter` back to `All`, returning `true` when the filter changed.
+    pub fn clear_provider_filter(&mut self) -> bool {
+        if self.provider_filter.is_some() {
+            self.provider_filter = None;
+            self.scroll_offset = 0;
+            self.selected = 0;
+            self.selected_provider = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Clears `provider_filter` if its provider is no longer connected in `snapshot`.
+    pub fn sync_filter(&mut self, snapshot: &DashboardSnapshot) {
+        if let Some(target) = self.provider_filter
+            && !connected_provider_ids(snapshot).contains(&target)
+        {
+            self.provider_filter = None;
+            self.scroll_offset = 0;
+            self.selected = 0;
+            self.selected_provider = None;
+        }
+    }
+
     /// Jumps to Inspector focused on `snapshot.bottleneck`'s exact provider and limiting window.
     pub fn focus_warning(&mut self, snapshot: &DashboardSnapshot) -> bool {
         let Some(warning) = extract_observed_warning(snapshot) else {
@@ -143,6 +217,7 @@ impl TuiState {
         else {
             return false;
         };
+        self.provider_filter = None;
         self.mode = UiMode::Inspector;
         self.selected = idx;
         self.selected_provider = snapshot
@@ -371,6 +446,13 @@ pub fn render_dashboard_with_spend_at(
         ])
         .split(layout_area);
 
+    state.sync_filter(snapshot);
+    let visible = filtered_providers(snapshot, state.provider_filter);
+    if state.provider_filter.is_some() {
+        let owned: Vec<ProviderSnapshot> = visible.iter().map(|p| (*p).clone()).collect();
+        state.sync_selection(&owned);
+    }
+
     let header_syncing = if state.mode == UiMode::Spend {
         state.spend_refreshing
     } else {
@@ -381,6 +463,7 @@ pub fn render_dashboard_with_spend_at(
         chunks[0],
         snapshot,
         state.mode,
+        state.provider_filter,
         header_syncing,
         state.color_mode,
     );
@@ -391,14 +474,46 @@ pub fn render_dashboard_with_spend_at(
         UiMode::Spend => render_spend_view(frame, chunks[1], spend, state),
     };
 
+    let filter = if state.provider_filter.is_some() {
+        FilterKeyState::Active
+    } else if connected_provider_ids(snapshot).len() > 1 {
+        FilterKeyState::Available
+    } else {
+        FilterKeyState::Hidden
+    };
     render_footer(
         frame,
         chunks[2],
         snapshot,
-        state.mode,
-        spend.is_some(),
-        state.color_mode,
+        FooterContext {
+            mode: state.mode,
+            has_spend: spend.is_some(),
+            filter,
+            color_mode: state.color_mode,
+        },
     );
+}
+
+fn push_filter_badge(
+    line: &mut Line<'_>,
+    snapshot: &DashboardSnapshot,
+    mode: UiMode,
+    provider_filter: Option<ProviderId>,
+    color_mode: ColorMode,
+) {
+    if let Some(filter_id) = provider_filter
+        && mode != UiMode::Spend
+    {
+        let filter_name = snapshot
+            .providers
+            .iter()
+            .find(|p| p.id == filter_id)
+            .map_or_else(|| filter_id.short_code(), |p| p.short_code.as_str());
+        line.push_span(Span::styled(
+            format!(" filter: {filter_name}"),
+            secondary_style(color_mode),
+        ));
+    }
 }
 
 fn render_header(
@@ -406,6 +521,7 @@ fn render_header(
     area: Rect,
     snapshot: &DashboardSnapshot,
     mode: UiMode,
+    provider_filter: Option<ProviderId>,
     refreshing: bool,
     color_mode: ColorMode,
 ) {
@@ -454,6 +570,7 @@ fn render_header(
         " PACE ",
         Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD),
     ));
+    push_filter_badge(&mut line, snapshot, mode, provider_filter, color_mode);
     let available = width.saturating_sub(mode_tag.len() + 1 + tail.width() + line.width());
     if let Some(b) = &snapshot.bottleneck {
         let provider = provider_label(
@@ -885,7 +1002,7 @@ fn render_compact_hud(
     now_unix: u64,
 ) -> usize {
     let mut rows: Vec<HudRow<'_>> = Vec::new();
-    for provider in &snapshot.providers {
+    for provider in filtered_providers(snapshot, state.provider_filter) {
         push_compact_hud_provider_rows(
             &mut rows,
             provider,
@@ -1345,7 +1462,10 @@ fn render_inspector(
     now_unix: u64,
 ) -> usize {
     let mut rows: Vec<HudRow<'_>> = Vec::new();
-    for (idx, provider) in snapshot.providers.iter().enumerate() {
+    for (idx, provider) in filtered_providers(snapshot, state.provider_filter)
+        .into_iter()
+        .enumerate()
+    {
         let is_selected = idx == state.selected;
         push_inspector_provider_rows(
             &mut rows,
@@ -2241,18 +2361,39 @@ fn render_window_row(
     );
 }
 
-fn footer_keys(mode: UiMode, has_spend: bool, has_warning: bool, width: u16) -> String {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FilterKeyState {
+    Hidden,
+    Available,
+    Active,
+}
+
+#[derive(Clone, Copy)]
+struct FooterContext {
+    mode: UiMode,
+    has_spend: bool,
+    filter: FilterKeyState,
+    color_mode: ColorMode,
+}
+
+fn footer_keys(ctx: FooterContext, has_warning: bool, width: u16) -> String {
     let compact = width < 80;
-    let mut keys = match mode {
+    let mut keys = match ctx.mode {
         UiMode::CompactHud if compact => vec!["[Tab] Info"],
         UiMode::CompactHud => vec!["[Tab] Inspector"],
         UiMode::Spend if compact => Vec::new(),
         UiMode::Inspector | UiMode::Spend => vec!["[Tab] HUD"],
     };
-    if mode == UiMode::Spend {
+    if ctx.mode == UiMode::Spend {
         keys.extend(["[s] Quotas", "[w] Period"]);
     } else {
-        if has_spend {
+        if ctx.filter != FilterKeyState::Hidden && !compact {
+            keys.push("[f] Filter");
+            if ctx.filter == FilterKeyState::Active {
+                keys.push("[a] All");
+            }
+        }
+        if ctx.has_spend {
             keys.push("[s] Spend");
         }
         if has_warning {
@@ -2260,7 +2401,11 @@ fn footer_keys(mode: UiMode, has_spend: bool, has_warning: bool, width: u16) -> 
         }
     }
     keys.extend([if compact { "[r] Sync" } else { "[r] Refresh" }, "[q] Quit"]);
-    let gap = if compact { " " } else { "  " };
+    let gap = if compact || keys.join("  ").len() + 14 > usize::from(width) {
+        " "
+    } else {
+        "  "
+    };
     while keys.join(gap).len() > usize::from(width) {
         keys.remove(0);
     }
@@ -2271,11 +2416,10 @@ fn render_footer(
     frame: &mut Frame<'_>,
     area: Rect,
     snapshot: &DashboardSnapshot,
-    mode: UiMode,
-    has_spend: bool,
-    color_mode: ColorMode,
+    ctx: FooterContext,
 ) {
-    let keys = footer_keys(mode, has_spend, snapshot.bottleneck.is_some(), area.width);
+    let color_mode = ctx.color_mode;
+    let keys = footer_keys(ctx, snapshot.bottleneck.is_some(), area.width);
     let (left, right) = split_right(Rect::new(area.x, area.y + 1, area.width, 1), keys.len());
     let budget = usize::from(left.width.saturating_sub(1));
     let mut idle = Vec::new();
@@ -2324,7 +2468,7 @@ fn render_footer(
             parts.push(format!("attn {}", attention.len()));
         }
         if !idle.is_empty() {
-            parts.push(format!("idle: {}", idle.len()));
+            parts.push(format!("idle {}", idle.len()));
         }
         note = parts.join(" ");
         if note.len() > budget && parts.len() > 1 && !idle.is_empty() {

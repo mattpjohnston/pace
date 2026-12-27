@@ -2476,7 +2476,7 @@ fn narrow_idle_and_diagnostic_copy_is_complete_and_not_repeated() -> Result<(), 
     term.draw(|frame| render_dashboard(frame, &idle, &mut TuiState::default()))?;
     let screen = buffer_to_string(&term);
     assert!(
-        screen.contains("idle: 6") && screen.contains("[q] Quit"),
+        screen.contains("idle 6") && screen.contains("[q] Quit"),
         "{screen}"
     );
     assert!(screen.contains("`pace doctor`"), "{screen}");
@@ -2542,5 +2542,54 @@ fn narrow_mixed_alerts_keep_both_counts_and_warning_key() -> Result<(), Box<dyn 
             "{screen}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn provider_filter_renders_compact_badge_and_isolates_rows_across_widths()
+-> Result<(), Box<dyn Error>> {
+    let snap = sample_snapshot();
+    for (width, height) in [(60, 20), (80, 24), (120, 40)] {
+        let mut term = Terminal::new(TestBackend::new(width, height))?;
+        for mode in [UiMode::CompactHud, UiMode::Inspector] {
+            let mut state = TuiState {
+                mode,
+                provider_filter: Some(ProviderId::GoogleUltra),
+                ..TuiState::default()
+            };
+            term.draw(|frame| render_dashboard(frame, &snap, &mut state))?;
+            let screen = buffer_to_string(&term);
+            let header = screen.lines().next().ok_or("no header")?;
+            let footer = screen.lines().last().ok_or("no footer")?;
+            assert!(
+                header.contains("filter: Gemini"),
+                "{width}x{height}: {screen}"
+            );
+            assert!(screen.contains("Google"), "{width}x{height}: {screen}");
+            assert!(
+                !screen.contains("OpenCode Go"),
+                "{width}x{height}: {screen}"
+            );
+            if width >= 80 {
+                assert!(footer.contains("[f] Filter"), "{width}x{height}: {screen}");
+                assert!(footer.contains("[a] All"), "{width}x{height}: {screen}");
+            }
+            assert!(footer.ends_with("[q] Quit"), "{width}x{height}: {screen}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn footer_compact_idle_omits_stray_colon() -> Result<(), Box<dyn Error>> {
+    let grok = sample_grok_unconfigured();
+    let snap = build_dashboard(1_765_000_000, vec![grok; 6]);
+    let mut term = Terminal::new(TestBackend::new(60, 20))?;
+    let mut state = TuiState::default();
+    term.draw(|frame| render_dashboard(frame, &snap, &mut state))?;
+    let screen = buffer_to_string(&term);
+    let footer = screen.lines().last().ok_or("no footer")?;
+    assert!(footer.contains("idle 6"), "{screen}");
+    assert!(!footer.contains("idle:"), "{screen}");
     Ok(())
 }

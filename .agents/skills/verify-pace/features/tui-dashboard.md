@@ -6,14 +6,15 @@ The Ratatui terminal UI (`pace` in a TTY or `pace tui`) provides a Layer 1 Compa
 
 - `tui-compact-hud` renders the `[HUD]` header, single limiting bottleneck summary, rectilinear bullet bars, and active provider rows.
 - `tui-inspector` toggles to `[INSPECTOR]` via `Tab` or `i`, navigates providers with `j`/`k` (or `Down`/`Up`), and shows sparkline, attribution, and source health details.
-- `tui-warning-jump` presses `w` from HUD to jump straight into `[INSPECTOR]` anchored on the bottleneck warning observation.
+- `tui-warning-jump` presses `w` from HUD to jump straight into `[INSPECTOR]` anchored on the bottleneck warning observation (clearing any active provider filter).
+- `tui-provider-filter` presses `f` in HUD or Inspector to cycle connected providers (`All -> <provider> -> All`) and `a` to reset to `All`.
 - `tui-spend-view` presses `s` to open `[SPEND]`, cycles lookback periods (`30d -> 90d -> 7d`) with `w`, and exits cleanly to code `0` on `q`.
 
 ## How to get to it (user POV)
 
 - Run `pace` inside an interactive terminal (TTY).
 - Run `pace tui` (or `pace tui --fixture-dir <dir> --now <unix>` for deterministic preview).
-- Press `Tab` / `i` for Inspector, `j` / `k` or `Down` / `Up` to select providers, `w` to jump to the active warning (or cycle spend periods in Spend mode), `s` to toggle Spend, `r` to refresh, and `q` or `Esc` to quit.
+- Press `Tab` / `i` for Inspector, `f` to cycle connected-provider filters (`a` for All), `j` / `k` or `Down` / `Up` to select providers, `w` to jump to the active warning (or cycle spend periods in Spend mode), `s` to toggle Spend, `r` to refresh, and `q` or `Esc` to quit.
 
 ## Driving it with verify-pace
 
@@ -47,6 +48,18 @@ Preconditions:
     --expect-contains "obs-e891bc6acf74"
   ```
   Exit code `0`, and the frame after `key:w` renders `[INSPECTOR]` with the bottleneck warning reference.
+- **Connected-provider filter (`f`, `a`).** From `[HUD]`, press `f` to filter to the first connected provider (`Claude`), `f` again to advance to the next connected provider (`Google AI`), and `a` to clear back to all providers. Run:
+  ```sh
+  .agents/skills/verify-pace/scripts/verify-pace tui \
+    --run-dir "$RUN_DIR" \
+    --keys "f,f,a,q" \
+    --cols 100 --rows 32 \
+    --evidence tui-provider-filter \
+    --expect-contains "filter: Claude" \
+    --expect-contains "filter: Gemini" \
+    --expect-contains "OpenCode Go"
+  ```
+  Exit code `0`, confirming deduplicated connected-provider filtering and reset back to all providers.
 - **Spend view and lookback cycling (`s`, `w`).** Toggle into `[SPEND]` (`30d` default), press `w` twice to cycle `30d -> 90d -> 7d`, and quit cleanly. Run:
   ```sh
   .agents/skills/verify-pace/scripts/verify-pace tui \
@@ -65,7 +78,6 @@ Preconditions:
 ## Gotchas
 
 - Running `pace` without a TTY (piped stdout/stdin) falls back to single-line `pace status --format text` instead of launching the TUI. Always drive the TUI inside a real PTY (`verify-pace tui`).
-- With `--fixture-dir`, automatic 30-second background polling is disabled so frames stay deterministic; pressing `r` re-reads the fixture rather than running live host CLIs.
-- `pace tui --fixture-dir <dir> --now <ts>` currently computes observation-age labels against the host wall clock (`SystemTime::now()`) in `crates/tui/src/app.rs` rather than `--now`, so historical fixtures display stale age tags (for example `obs ... ago · stale`) even though quota bars and verdicts use `--now`.
+- With `--fixture-dir`, automatic 30-second background polling is disabled and observation-age labels use the fixture's pinned clock (`--now`); pressing `r` re-reads the fixture rather than running live host CLIs.
 - Terminals narrower than `20` columns or shorter than `6` rows skip rendering intentionally. Keep `--cols >= 80` and `--rows >= 24` for full readable frames.
 - **Not covered locally:** live background auto-refresh (`r` and 30s ticker) probing real host provider CLIs or live user session directories is excluded.
