@@ -528,7 +528,7 @@ export function SpendPanel(props: SpendPanelProps) {
                 <div class="pace-s-group-label">Daily Activity</div>
                 <div class="pace-live-well">
                   <div
-                    class="mb-2 flex min-h-4 items-center justify-between gap-2 text-[11px] leading-4"
+                    class="pace-spend-readout mb-2 flex min-h-4 items-center justify-between gap-2 text-[11px] leading-4"
                     data-testid="spend-chart-readout"
                   >
                     <Show
@@ -564,7 +564,7 @@ export function SpendPanel(props: SpendPanelProps) {
                             day().has_unpriced,
                           );
                         return (
-                          <>
+                          <div class="pace-spend-readout-row flex w-full items-center justify-between gap-x-2 gap-y-0.5">
                             <span
                               class="pace-spend-num tabular-nums shrink-0 font-medium"
                               style={{ color: "var(--ink)" }}
@@ -582,7 +582,7 @@ export function SpendPanel(props: SpendPanelProps) {
                             >
                               {formatDayProviderSplit(day())}
                             </span>
-                          </>
+                          </div>
                         );
                       }}
                     </Show>

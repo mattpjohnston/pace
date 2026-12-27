@@ -53,6 +53,7 @@ export interface PopoverViewProps {
   onInstallCli?: () => void;
   onConnectWebProvider?: (provider: ProviderId) => void;
   onRefreshWebProvider?: (provider: ProviderId) => void;
+  onExpandedRowKeysChange?: (keys: ReadonlySet<string>) => void;
   onOpenSettings: (tab?: SettingsTab) => void;
 }
 
@@ -872,7 +873,13 @@ export function PopoverView(props: PopoverViewProps) {
         hiStillPresent,
         nonce,
         target: target ? { ...target } : null,
-        resolvedTargetAccount,
+        resolvedTargetRowKey: resolvedTargetAccount ? accountRowKey(resolvedTargetAccount) : null,
+        resolvedInstanceKey: resolvedTargetAccount
+          ? providerInstanceKey(resolvedTargetAccount)
+          : null,
+        resolvedTargetAccountLabel: resolvedTargetAccount
+          ? (resolvedTargetAccount.account_label ?? null)
+          : null,
         currentFilter: selectedFilter(),
         defaultLayout: props.uiAppearance.default_layout,
       };
@@ -883,7 +890,9 @@ export function PopoverView(props: PopoverViewProps) {
       hiStillPresent,
       nonce,
       target,
-      resolvedTargetAccount,
+      resolvedTargetRowKey,
+      resolvedInstanceKey,
+      resolvedTargetAccountLabel,
       currentFilter,
       defaultLayout,
     }) => {
@@ -891,11 +900,16 @@ export function PopoverView(props: PopoverViewProps) {
         setHighlightedWindow(null);
       }
 
-      if (!target || nonce === 0 || nonce === lastHandledFocusNonce || !resolvedTargetAccount) {
+      if (
+        !target ||
+        nonce === 0 ||
+        nonce === lastHandledFocusNonce ||
+        resolvedTargetRowKey === null ||
+        resolvedInstanceKey === null
+      ) {
         return;
       }
-      const rowKey = accountRowKey(resolvedTargetAccount);
-      const resolvedInstanceKey = providerInstanceKey(resolvedTargetAccount);
+      const rowKey = resolvedTargetRowKey;
       lastHandledFocusNonce = nonce;
       if (groupCount > 1 && currentFilter !== "all" && currentFilter !== target.provider_id) {
         setSelectedFilter(defaultLayout === "single" ? target.provider_id : "all");
@@ -907,7 +921,7 @@ export function PopoverView(props: PopoverViewProps) {
       });
       setHighlightedWindow({
         rowKey,
-        account_label: resolvedTargetAccount.account_label ?? null,
+        account_label: resolvedTargetAccountLabel,
         window_kind: target.window_kind,
         pool_label: target.pool_label,
         observation_id: target.observation_id,
@@ -972,6 +986,13 @@ export function PopoverView(props: PopoverViewProps) {
     });
   };
 
+  createEffect(
+    () => expandedIds(),
+    (keys) => {
+      props.onExpandedRowKeysChange?.(keys);
+    },
+  );
+
   const cliLink = () => props.setupStatus?.cli_link;
   const webConnectors = () => props.setupStatus?.web_connectors ?? [];
 
@@ -981,8 +1002,8 @@ export function PopoverView(props: PopoverViewProps) {
     accountIndex: () => number,
   ) => {
     const instanceKey = () => providerInstanceKey(getProvider());
-    const rowKey = accountRowKey(getProvider());
-    const isExpanded = () => expandedIds().has(rowKey);
+    const rowKey = () => accountRowKey(getProvider());
+    const isExpanded = () => expandedIds().has(rowKey());
     const connector = () => connectorForProvider(getProvider().id);
     const sev = () =>
       providerSeverity(getProvider(), props.snapshot.captured_at_unix_secs, effectiveNow());
@@ -1188,7 +1209,7 @@ export function PopoverView(props: PopoverViewProps) {
           const focusedWinForProvider = () => {
             const capturedAt = props.snapshot.captured_at_unix_secs;
             const hi = highlightedWindow();
-            if (hi && hi.rowKey === rowKey) {
+            if (hi && hi.rowKey === rowKey()) {
               const hit = pickAnchoredOrUrgentWindow(
                 active().windows,
                 hi.window_kind,
@@ -1254,7 +1275,7 @@ export function PopoverView(props: PopoverViewProps) {
             if (
               hi &&
               win &&
-              hi.rowKey === rowKey &&
+              hi.rowKey === rowKey() &&
               (p.account_label ?? null) === hi.account_label &&
               hi.observation_id &&
               windowMatches(win, hi.window_kind, hi.pool_label, hi.anchored_window_secs) &&
@@ -1289,7 +1310,7 @@ export function PopoverView(props: PopoverViewProps) {
                   data-provider-account-disclosure={instanceKey()}
                   aria-expanded={isExpanded() ? "true" : "false"}
                   aria-controls={drawerId()}
-                  onClick={() => toggleExpanded(rowKey)}
+                  onClick={() => toggleExpanded(rowKey())}
                   class="pace-prov-btn cursor-pointer"
                 >
                   <Show
@@ -1330,7 +1351,7 @@ export function PopoverView(props: PopoverViewProps) {
                   type="button"
                   aria-expanded={isExpanded() ? "true" : "false"}
                   aria-controls={drawerId()}
-                  onClick={() => toggleExpanded(rowKey)}
+                  onClick={() => toggleExpanded(rowKey())}
                   aria-label={
                     hasTrace()
                       ? isExpanded()
@@ -1357,7 +1378,9 @@ export function PopoverView(props: PopoverViewProps) {
                   {(win) => {
                     const isHighlighted = () => {
                       const hi = highlightedWindow();
-                      return hi !== null && hi.rowKey === rowKey && focusedWinForProvider() === win;
+                      return (
+                        hi !== null && hi.rowKey === rowKey() && focusedWinForProvider() === win
+                      );
                     };
                     return (
                       <BulletBar

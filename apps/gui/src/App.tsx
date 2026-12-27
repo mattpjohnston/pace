@@ -135,6 +135,7 @@ function assignProviderRowKeys(
   rememberedRowKeys: Map<string, string>,
   keyOwner: Map<string, string>,
   allocId: () => number,
+  openRowKeys: ReadonlySet<string> = new Set(),
 ): ProviderRow[] {
   const usedKeys = new Set<string>();
   const usedPrevIndices = new Set<number>();
@@ -211,8 +212,15 @@ function assignProviderRowKeys(
         ? lonePrev.rowKey
         : undefined;
 
+    const preferLoneAliasForOpenDrawer =
+      loneAlias !== undefined &&
+      openRowKeys.has(loneAlias) &&
+      !(isLabeled && remembered !== undefined && openRowKeys.has(remembered));
+
     let key: string;
-    if (isLabeled && remembered && canUseFor(remembered, instKey, true)) {
+    if (preferLoneAliasForOpenDrawer) {
+      key = loneAlias;
+    } else if (isLabeled && remembered && canUseFor(remembered, instKey, true)) {
       key = remembered;
     } else if (loneAlias) {
       key = loneAlias;
@@ -244,6 +252,7 @@ function App() {
   let nextRowId = 0;
   const rememberedRowKeys = new Map<string, string>();
   const rowKeyOwners = new Map<string, string>();
+  let expandedRowKeys: ReadonlySet<string> = new Set();
   const [store, setStore] = createStore<{ snapshot: DashboardRows | null }>({
     snapshot: null,
   });
@@ -748,6 +757,7 @@ function App() {
       rememberedRowKeys,
       rowKeyOwners,
       () => ++nextRowId,
+      expandedRowKeys,
     );
     setStore(reconcile({ snapshot: { ...dashboard, providers } }, "rowKey"));
     setErrorMsg(null);
@@ -1906,6 +1916,9 @@ function App() {
                   onInstallCli={handleInstallCli}
                   onConnectWebProvider={handleConnectWebProvider}
                   onRefreshWebProvider={handleRefreshWebProvider}
+                  onExpandedRowKeysChange={(keys) => {
+                    expandedRowKeys = keys;
+                  }}
                   onOpenSettings={handleOpenSettings}
                 />
               )}

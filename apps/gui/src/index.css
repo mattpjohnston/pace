@@ -1227,6 +1227,17 @@ html[data-theme="windows"] .pace-seg-btn[aria-pressed="true"] {
     "liga" 0;
 }
 
+@media (max-width: 560px) {
+  .pace-spend-readout {
+    min-height: 34px;
+    align-items: flex-start;
+  }
+
+  .pace-spend-readout-row {
+    flex-wrap: wrap;
+  }
+}
+
 /* Popover compact Today spend strip */
 .pace-popover-spend {
   display: flex;
