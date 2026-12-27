@@ -534,12 +534,12 @@ export function SpendPanel(props: SpendPanelProps) {
                     <Show
                       when={activeDay()}
                       fallback={
-                        <>
+                        <div class="flex w-full flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5">
                           <span class="shrink-0 font-medium" style={{ color: "var(--ink)" }}>
                             Last {snap().window_days} days
                           </span>
                           <span
-                            class="pace-spend-num tabular-nums truncate"
+                            class="pace-spend-num tabular-nums"
                             style={{ color: "var(--muted)" }}
                           >
                             {(() => {
@@ -553,7 +553,7 @@ export function SpendPanel(props: SpendPanelProps) {
                               return `Peak ${formatTokensCompact(pk.total_tokens)} tok (${est}) · ${formatSpendDateShort(pk.date)}`;
                             })()}
                           </span>
-                        </>
+                        </div>
                       }
                     >
                       {(day) => {

@@ -4693,6 +4693,33 @@ fn rebuild_tray_menu(app: &tauri::AppHandle, notice: Option<&UpdateNotice>) {
     }
 }
 
+const QUIT_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuitAction {
+    ExitNow,
+    FlushSettingsThenExit { timeout: Duration },
+}
+
+const fn resolve_quit_action(settings_window_open: bool) -> QuitAction {
+    if settings_window_open {
+        QuitAction::FlushSettingsThenExit {
+            timeout: QUIT_FLUSH_TIMEOUT,
+        }
+    } else {
+        QuitAction::ExitNow
+    }
+}
+
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "2026-12-27: Tauri command extractor requires owned AppHandle"
+)]
+#[tauri::command]
+fn finish_app_quit(app: tauri::AppHandle) {
+    app.exit(0);
+}
+
 fn handle_menu_event(app: &tauri::AppHandle, menu_id: &str) {
     match menu_id {
         "toggle" => toggle_popover(app),
@@ -4719,7 +4746,23 @@ fn handle_menu_event(app: &tauri::AppHandle, menu_id: &str) {
             }));
         }
         "restart-update" => restart_for_update(app),
-        "quit" => app.exit(0),
+        "quit" => match resolve_quit_action(app.get_webview_window("settings").is_some()) {
+            QuitAction::ExitNow => app.exit(0),
+            QuitAction::FlushSettingsThenExit { timeout } => {
+                if app
+                    .emit_to("settings", "pace://quit-requested", ())
+                    .is_err()
+                {
+                    app.exit(0);
+                } else {
+                    let fallback_app = app.clone();
+                    thread::spawn(move || {
+                        thread::sleep(timeout);
+                        fallback_app.exit(0);
+                    });
+                }
+            }
+        },
         _ => {}
     }
 }
@@ -5301,6 +5344,7 @@ pub fn run() {
             update_ui_preferences,
             open_settings_window,
             close_settings_window,
+            finish_app_quit,
             take_pending_settings_tab,
             get_update_notice,
             check_for_updates_now,
@@ -5396,6 +5440,20 @@ mod tests {
     };
     use std::time::{Duration, Instant};
     use tauri_plugin_updater::UpdaterExt as _;
+
+    #[test]
+    fn resolve_quit_action_waits_for_settings_window_only_when_open() {
+        assert_eq!(
+            super::resolve_quit_action(false),
+            super::QuitAction::ExitNow
+        );
+        assert_eq!(
+            super::resolve_quit_action(true),
+            super::QuitAction::FlushSettingsThenExit {
+                timeout: super::QUIT_FLUSH_TIMEOUT,
+            }
+        );
+    }
 
     #[test]
     fn startup_onboarding_and_settings_tab_state_behave_cleanly() {

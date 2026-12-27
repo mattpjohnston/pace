@@ -1790,6 +1790,23 @@ export async function subscribeSettingsCloseRequested(
   });
 }
 
+export async function subscribeSettingsQuitRequested(
+  onQuitRequested: () => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  return getCurrentWindow().listen("pace://quit-requested", () => {
+    onQuitRequested();
+  });
+}
+
+export async function finishAppQuit(): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke("finish_app_quit");
+  }
+}
+
 export async function hidePopoverWindow(): Promise<void> {
   if (isTauriRuntime()) {
     await invoke("hide_popover");

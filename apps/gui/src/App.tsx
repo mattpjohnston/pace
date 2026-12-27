@@ -39,6 +39,7 @@ import {
   fetchUiAppearance,
   fetchUpdateInstallState,
   fetchUpdateNotice,
+  finishAppQuit,
   hidePopoverWindow,
   installMacosCli,
   isTauriRuntime,
@@ -54,6 +55,7 @@ import {
   subscribePopoverManualResize,
   subscribeProbeState,
   subscribeSettingsCloseRequested,
+  subscribeSettingsQuitRequested,
   subscribeSettingsTab,
   subscribeSetupUpdated,
   subscribeSnapshotUpdates,
@@ -131,16 +133,46 @@ function assignProviderRowKeys(
   previous: ReadonlyArray<ProviderRow>,
   nextProviders: ReadonlyArray<ProviderSnapshot>,
   rememberedRowKeys: Map<string, string>,
+  keyOwner: Map<string, string>,
   allocId: () => number,
 ): ProviderRow[] {
   const usedKeys = new Set<string>();
   const usedPrevIndices = new Set<number>();
+  const recordedInstKeys = new Set<string>();
   const assigned: Array<string | undefined> = Array.from({ length: nextProviders.length });
+  // Keep synthetic duplicate keys in a namespace disjoint from `${providerId}::${accountLabel}`.
+  const allocSyntheticKey = (): string => {
+    let key: string;
+    do {
+      key = `row#${allocId()}`;
+    } while (usedKeys.has(key));
+    return key;
+  };
+  const canUseFor = (candidate: string, instKey: string, isLabeled: boolean): boolean => {
+    if (usedKeys.has(candidate)) return false;
+    const owner = keyOwner.get(candidate);
+    if (!owner) return true;
+    return isLabeled && owner === instKey;
+  };
+  const recordKey = (instKey: string, key: string, isLabeled: boolean) => {
+    if (recordedInstKeys.has(instKey)) return;
+    recordedInstKeys.add(instKey);
+    if (isLabeled) {
+      const prevRemembered = rememberedRowKeys.get(instKey);
+      if (prevRemembered && prevRemembered !== key && keyOwner.get(prevRemembered) === instKey) {
+        keyOwner.delete(prevRemembered);
+      }
+      keyOwner.set(key, instKey);
+    }
+    rememberedRowKeys.set(instKey, key);
+  };
 
   // Pass 1: preserve exact live matches first so returning siblings never steal an active row key.
   for (let i = 0; i < nextProviders.length; i += 1) {
     const provider = nextProviders[i];
     if (!provider) continue;
+    const instKey = providerInstanceKey(provider);
+    const isLabeled = provider.account_label != null;
     const prevIdx = previous.findIndex(
       (p, idx) =>
         !usedPrevIndices.has(idx) &&
@@ -153,48 +185,53 @@ function assignProviderRowKeys(
         usedPrevIndices.add(prevIdx);
         usedKeys.add(exactPrev.rowKey);
         assigned[i] = exactPrev.rowKey;
-        rememberedRowKeys.set(providerInstanceKey(provider), exactPrev.rowKey);
+        recordKey(instKey, exactPrev.rowKey, isLabeled);
       }
     }
   }
 
-  // Pass 2: reuse remembered keys for returning siblings and lone-account null <-> label aliases
-  // while guaranteeing distinct live keys across every row in the snapshot.
+  // Pass 2: prefer each labeled account's remembered key over unowned null aliases, keep lone
+  // null <-> label continuity intact, and prevent one labeled account from claiming another's key.
   for (let i = 0; i < nextProviders.length; i += 1) {
     if (assigned[i] !== undefined) continue;
     const provider = nextProviders[i];
     if (!provider) continue;
     const instKey = providerInstanceKey(provider);
+    const isLabeled = provider.account_label != null;
     const remembered = rememberedRowKeys.get(instKey);
     const before = previous.filter((p) => p.id === provider.id);
     const after = nextProviders.filter((p) => p.id === provider.id);
     const lonePrev = before.length === 1 && after.length === 1 ? before[0] : undefined;
+    const lonePrevOwner = lonePrev ? keyOwner.get(lonePrev.rowKey) : undefined;
     const loneAlias =
-      lonePrev && (lonePrev.account_label == null || provider.account_label == null)
+      lonePrev &&
+      (lonePrev.account_label == null || provider.account_label == null) &&
+      !usedKeys.has(lonePrev.rowKey) &&
+      (!isLabeled || lonePrevOwner === undefined || lonePrevOwner === instKey)
         ? lonePrev.rowKey
         : undefined;
 
     let key: string;
-    if (provider.account_label != null && remembered && !usedKeys.has(remembered)) {
+    if (isLabeled && remembered && canUseFor(remembered, instKey, true)) {
       key = remembered;
-    } else if (loneAlias && !usedKeys.has(loneAlias)) {
+    } else if (loneAlias) {
       key = loneAlias;
-    } else if (remembered && !usedKeys.has(remembered)) {
+    } else if (!isLabeled && remembered && canUseFor(remembered, instKey, false)) {
       key = remembered;
-    } else if (!usedKeys.has(instKey)) {
+    } else if (canUseFor(instKey, instKey, isLabeled)) {
       key = instKey;
     } else {
-      key = `${instKey}#${allocId()}`;
+      key = allocSyntheticKey();
     }
 
     usedKeys.add(key);
     assigned[i] = key;
-    rememberedRowKeys.set(instKey, key);
+    recordKey(instKey, key, isLabeled);
   }
 
   return nextProviders.map((provider, i) => ({
     ...provider,
-    rowKey: assigned[i] ?? `${providerInstanceKey(provider)}#${allocId()}`,
+    rowKey: assigned[i] ?? allocSyntheticKey(),
   }));
 }
 
@@ -206,6 +243,7 @@ function App() {
   const [externalSettingsNavNonce, setExternalSettingsNavNonce] = createSignal(0);
   let nextRowId = 0;
   const rememberedRowKeys = new Map<string, string>();
+  const rowKeyOwners = new Map<string, string>();
   const [store, setStore] = createStore<{ snapshot: DashboardRows | null }>({
     snapshot: null,
   });
@@ -708,6 +746,7 @@ function App() {
       previous,
       dashboard.providers,
       rememberedRowKeys,
+      rowKeyOwners,
       () => ++nextRowId,
     );
     setStore(reconcile({ snapshot: { ...dashboard, providers } }, "rowKey"));
@@ -984,6 +1023,7 @@ function App() {
   let queuedMenuBarRules: readonly MenuBarLayoutRule[] | null = null;
   let menuBarRulesDrainPromise: Promise<boolean> | null = null;
   let settingsClosePending = false;
+  let appQuitPending = false;
 
   /** Resolves to whether the newest list was saved. */
   const drainMenuBarRules = async (): Promise<boolean> => {
@@ -1034,6 +1074,29 @@ function App() {
       void closeSettingsWindow();
     } else if (!settingsClosePending) {
       void closeSettingsAfterDrain();
+    }
+  };
+
+  const quitAppAfterDrain = async () => {
+    appQuitPending = true;
+    try {
+      while (menuBarRulesDrainPromise !== null) {
+        await menuBarRulesDrainPromise;
+      }
+    } finally {
+      appQuitPending = false;
+    }
+    // Explicit Quit always completes after attempting to flush queued rule edits.
+    if (!disposed) {
+      await finishAppQuit();
+    }
+  };
+
+  const requestAppQuit = () => {
+    if (menuBarRulesDrainPromise === null) {
+      void finishAppQuit();
+    } else if (!appQuitPending) {
+      void quitAppAfterDrain();
     }
   };
 
@@ -1097,6 +1160,7 @@ function App() {
     let unlistenInstallState: (() => void) | undefined;
     let unlistenSettingsTab: (() => void) | undefined;
     let unlistenSettingsClose: (() => void) | undefined;
+    let unlistenSettingsQuit: (() => void) | undefined;
     let unlistenSetupUpdated: (() => void) | undefined;
     let unlistenProbeState: (() => void) | undefined;
     let unlistenFocusWarning: (() => void) | undefined;
@@ -1285,6 +1349,20 @@ function App() {
             fn();
           } else {
             unlistenSettingsClose = fn;
+          }
+        })
+        .catch(() => {});
+
+      void subscribeSettingsQuitRequested(() => {
+        if (!disposed) {
+          requestAppQuit();
+        }
+      })
+        .then((fn) => {
+          if (disposed) {
+            fn();
+          } else {
+            unlistenSettingsQuit = fn;
           }
         })
         .catch(() => {});
@@ -1535,6 +1613,7 @@ function App() {
       unlistenInstallState?.();
       unlistenSettingsTab?.();
       unlistenSettingsClose?.();
+      unlistenSettingsQuit?.();
       unlistenSetupUpdated?.();
       unlistenProbeState?.();
       unlistenFocusWarning?.();
