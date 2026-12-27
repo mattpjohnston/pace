@@ -2905,5 +2905,39 @@ test("Settings layouts wrap cleanly across 720x540, 640x460, 600x540, and 376x54
   expect(spendMetrics.cols).toBe(2);
   expect(spendMetrics.text).toContain("Nov 18");
   expect(spendMetrics.unclipped).toBe(true);
+  const compactChart = page.getByRole("slider", { name: "Daily spend activity chart" });
+  const measureCompactReadout = () =>
+    page.evaluate(() => {
+      const readout = document.querySelector<HTMLElement>('[data-testid="spend-chart-readout"]');
+      const chart = document.querySelector<HTMLElement>('[data-testid="spend-daily-chart"]');
+      if (!readout || !chart) return null;
+      const rr = readout.getBoundingClientRect();
+      const cr = chart.getBoundingClientRect();
+      return { readoutH: rr.height, deltaY: cr.top - rr.bottom, chartY: cr.top };
+    });
+  const compactBefore = await measureCompactReadout();
+  expect(compactBefore).not.toBeNull();
+  await compactChart.focus();
+  await page.keyboard.press("End");
+  await expect(page.getByTestId("spend-chart-readout")).toContainText("Dec 6");
+  const compactAfterEnd = await measureCompactReadout();
+  expect(compactAfterEnd).not.toBeNull();
+  expect(
+    Math.abs((compactAfterEnd?.readoutH ?? 0) - (compactBefore?.readoutH ?? 0)),
+  ).toBeLessThanOrEqual(1);
+  expect(
+    Math.abs((compactAfterEnd?.deltaY ?? 0) - (compactBefore?.deltaY ?? 0)),
+  ).toBeLessThanOrEqual(1);
+  await page.keyboard.press("ArrowLeft");
+  await expect(page.getByTestId("spend-chart-readout")).toContainText("Dec 5");
+  const compactAfterLeft = await measureCompactReadout();
+  expect(
+    Math.abs((compactAfterLeft?.chartY ?? 0) - (compactAfterEnd?.chartY ?? 0)),
+  ).toBeLessThanOrEqual(1);
+  const compactOverflow = await page.evaluate(() => ({
+    doc: document.documentElement.scrollWidth,
+    client: document.documentElement.clientWidth,
+  }));
+  expect(compactOverflow.doc).toBeLessThanOrEqual(compactOverflow.client);
   expect(consoleErrors).toEqual([]);
 });

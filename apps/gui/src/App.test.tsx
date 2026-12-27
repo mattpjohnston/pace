@@ -8342,4 +8342,145 @@ describe("App progressive disclosure & native settings", () => {
       ).toBe("false");
     });
   });
+
+  test("assignProviderRowKeys preserves Case B drawer opened on null while keeping cross-account isolation", async () => {
+    let pushSnapshot: ((snap: DashboardSnapshot) => void) | undefined;
+    const makeClaude = (account_label: string | null, tag: string): ProviderSnapshot => ({
+      id: "claude_pro",
+      display_name: "Claude Pro",
+      short_code: "Claude",
+      account_label,
+      account_active: null,
+      source_health: "live_local",
+      detected_path: `/tmp/${tag}`,
+      state: {
+        status: "active",
+        plan_label: `Plan ${tag}`,
+        windows: [
+          {
+            kind: "rolling_5h",
+            pool_label: null,
+            used: 0.4,
+            elapsed: 0.3,
+            window_secs: 18_000,
+            resets_in_secs: 12_600,
+            resets_at_unix_secs: 1_765_012_600,
+            pace: { kind: "on_pace", headroom: 0.1 },
+            observed_at_unix_secs: 1_765_000_000,
+            cost_usd: null,
+            budget_usd: null,
+          },
+        ],
+        sparkline: [10, 20, 40],
+        top_attribution: null,
+      },
+      last_attempt: null,
+      reset_tokens: null,
+    });
+    const emit = (providers: ProviderSnapshot[], capturedAt: number) => {
+      pushSnapshot?.({
+        schema_version: 2,
+        captured_at_unix_secs: capturedAt,
+        evaluated_at_unix_secs: capturedAt,
+        active_count: providers.length,
+        degraded_count: 0,
+        total_providers: providers.length,
+        bottleneck: null,
+        providers,
+      });
+    };
+
+    vi.spyOn(bridge, "subscribeSnapshotUpdates").mockImplementation(async (cb) => {
+      pushSnapshot = cb;
+      return () => {};
+    });
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue({
+      schema_version: 2,
+      captured_at_unix_secs: 200,
+      evaluated_at_unix_secs: 200,
+      active_count: 2,
+      degraded_count: 0,
+      total_providers: 2,
+      bottleneck: null,
+      providers: [makeClaude("Personal", "p"), makeClaude("Work", "w")],
+    });
+    window.history.replaceState({}, "", "/");
+    render(() => <App />);
+
+    const btnFor = (sel: string) =>
+      within(document.querySelector(sel) as HTMLElement).getByRole("button", { name: /trace$/ });
+
+    // Case B: [Personal(closed), Work] -> [null(open)] -> [Personal] keeps the open drawer.
+    await waitFor(() =>
+      expect(
+        btnFor('[data-provider-account-section="claude_pro::Personal"]').getAttribute(
+          "aria-expanded",
+        ),
+      ).toBe("false"),
+    );
+    emit([makeClaude(null, "u")], 201);
+    await waitFor(() =>
+      expect(btnFor('[data-provider-account-section="claude_pro::"]')).toBeTruthy(),
+    );
+    fireEvent.click(btnFor('[data-provider-account-section="claude_pro::"]'));
+    await waitFor(() =>
+      expect(
+        btnFor('[data-provider-account-section="claude_pro::"]').getAttribute("aria-expanded"),
+      ).toBe("true"),
+    );
+    emit([makeClaude("Personal", "p")], 202);
+    await waitFor(() =>
+      expect(
+        btnFor('[data-provider-account-section="claude_pro::Personal"]').getAttribute(
+          "aria-expanded",
+        ),
+      ).toBe("true"),
+    );
+
+    // Cross-account isolation still holds after Case B: [null] -> [Work] -> [Personal].
+    emit([makeClaude(null, "u")], 203);
+    await waitFor(() =>
+      expect(
+        btnFor('[data-provider-account-section="claude_pro::"]').getAttribute("aria-expanded"),
+      ).toBe("true"),
+    );
+    emit([makeClaude("Work", "w")], 204);
+    await waitFor(() =>
+      expect(
+        btnFor('[data-provider-account-section="claude_pro::Work"]').getAttribute("aria-expanded"),
+      ).toBe("false"),
+    );
+    emit([makeClaude("Personal", "p")], 205);
+    await waitFor(() =>
+      expect(
+        btnFor('[data-provider-account-section="claude_pro::Personal"]').getAttribute(
+          "aria-expanded",
+        ),
+      ).toBe("true"),
+    );
+
+    // Case A: [Personal(open), Work] -> [null] -> [Personal] keeps Personal's open drawer.
+    emit([makeClaude("Personal", "p"), makeClaude("Work", "w")], 206);
+    await waitFor(() =>
+      expect(
+        btnFor('[data-provider-account-section="claude_pro::Personal"]').getAttribute(
+          "aria-expanded",
+        ),
+      ).toBe("true"),
+    );
+    emit([makeClaude(null, "u")], 207);
+    await waitFor(() =>
+      expect(
+        btnFor('[data-provider-account-section="claude_pro::"]').getAttribute("aria-expanded"),
+      ).toBe("false"),
+    );
+    emit([makeClaude("Personal", "p")], 208);
+    await waitFor(() =>
+      expect(
+        btnFor('[data-provider-account-section="claude_pro::Personal"]').getAttribute(
+          "aria-expanded",
+        ),
+      ).toBe("true"),
+    );
+  });
 });
