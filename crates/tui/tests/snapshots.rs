@@ -2593,3 +2593,97 @@ fn footer_compact_idle_omits_stray_colon() -> Result<(), Box<dyn Error>> {
     assert!(!footer.contains("idle:"), "{screen}");
     Ok(())
 }
+
+#[test]
+fn filtered_mixed_alerts_preserve_bottleneck_pct_and_footer_counts() -> Result<(), Box<dyn Error>> {
+    let snap = rich_anomaly_snapshot(1_765_003_600);
+    let spend = build_spend_snapshot(snap.captured_at_unix_secs, 0, 30, &[]);
+    for (width, height) in [(80, 24), (60, 20)] {
+        let mut term = Terminal::new(TestBackend::new(width, height))?;
+        for mode in [UiMode::CompactHud, UiMode::Inspector] {
+            for refreshing in [false, true] {
+                for filter in [
+                    ProviderId::GrokUltra,
+                    ProviderId::ClaudePro,
+                    ProviderId::ChatGptPlus,
+                ] {
+                    let mut state = TuiState {
+                        mode,
+                        refreshing,
+                        provider_filter: Some(filter),
+                        ..TuiState::default()
+                    };
+                    term.draw(|frame| {
+                        render_dashboard_with_spend(frame, &snap, Some(&spend), &mut state);
+                    })?;
+                    let screen = buffer_to_string(&term);
+                    let header = screen.lines().next().ok_or("no header")?;
+                    let footer = screen.lines().last().ok_or("no footer")?;
+                    let deg_tag = if width >= 80 {
+                        "! 1 degraded"
+                    } else {
+                        "! 1 deg"
+                    };
+                    assert!(
+                        header.contains("100%")
+                            && !header.contains("10…")
+                            && header.contains(deg_tag)
+                            && header.contains("! 1 attn")
+                            && header.ends_with(']'),
+                        "{width}x{height} {mode:?} refreshing={refreshing} filter={filter:?}:\n{screen}"
+                    );
+                    assert!(
+                        footer.contains("deg 1 attn 1")
+                            && !footer.contains("deg …")
+                            && !footer.contains("attn…")
+                            && footer.contains("[w] Warn")
+                            && footer.ends_with("[q] Quit"),
+                        "{width}x{height} {mode:?} refreshing={refreshing} filter={filter:?}:\n{screen}"
+                    );
+                    if width == 80 {
+                        assert!(
+                            footer.contains("[f] Filter") && footer.contains("[a] All"),
+                            "{width}x{height} {mode:?} refreshing={refreshing} filter={filter:?}:\n{screen}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    let base = sample_snapshot();
+    let stale_attempt = Some(pace_core::RefreshAttempt {
+        kind: pace_core::RefreshAttemptKind::NeedsAttention,
+        attempted_at_unix_secs: base.captured_at_unix_secs,
+        detail: Some(label("stale")),
+        retry_after_unix_secs: None,
+    });
+    let mut providers = base.providers;
+    providers[1].last_attempt.clone_from(&stale_attempt);
+    providers[2].last_attempt.clone_from(&stale_attempt);
+    let mut extra_a = providers[1].clone();
+    extra_a.id = ProviderId::ChatGptPlus;
+    extra_a.short_code = label("Codex");
+    extra_a.display_name = label("ChatGPT Plus");
+    let mut extra_b = providers[1].clone();
+    extra_b.id = ProviderId::GitHubCopilot;
+    extra_b.short_code = label("Copilot");
+    extra_b.display_name = label("GitHub Copilot");
+    providers.push(extra_a);
+    providers.push(extra_b);
+    let full_like = build_dashboard(base.captured_at_unix_secs, providers);
+    let mut term = Terminal::new(TestBackend::new(80, 24))?;
+    let mut state = TuiState {
+        mode: UiMode::CompactHud,
+        provider_filter: Some(ProviderId::ClaudePro),
+        ..TuiState::default()
+    };
+    term.draw(|frame| render_dashboard_with_spend(frame, &full_like, Some(&spend), &mut state))?;
+    let screen = buffer_to_string(&term);
+    let footer = screen.lines().last().ok_or("no footer")?;
+    assert!(
+        footer.contains("attn 4 idle 1") && !footer.contains("attn…"),
+        "{screen}"
+    );
+    Ok(())
+}

@@ -499,6 +499,7 @@ fn push_filter_badge(
     snapshot: &DashboardSnapshot,
     mode: UiMode,
     provider_filter: Option<ProviderId>,
+    available_for_badge: usize,
     color_mode: ColorMode,
 ) {
     if let Some(filter_id) = provider_filter
@@ -509,10 +510,65 @@ fn push_filter_badge(
             .iter()
             .find(|p| p.id == filter_id)
             .map_or_else(|| filter_id.short_code(), |p| p.short_code.as_str());
-        line.push_span(Span::styled(
-            format!(" filter: {filter_name}"),
-            secondary_style(color_mode),
-        ));
+        let full = format!(" filter: {filter_name}");
+        let compact = format!(" f:{filter_name}");
+        let badge = if display_width(&full) <= available_for_badge {
+            full
+        } else if display_width(&compact) <= available_for_badge {
+            compact
+        } else {
+            return;
+        };
+        line.push_span(Span::styled(badge, secondary_style(color_mode)));
+    }
+}
+
+fn format_bottleneck_header(
+    snapshot: &DashboardSnapshot,
+    b: &pace_core::BottleneckSummary,
+    available: usize,
+    width: usize,
+) -> String {
+    let provider = provider_label(
+        snapshot,
+        b.provider_id,
+        b.provider_short.as_str(),
+        b.account_label.as_ref(),
+    );
+    let pool = pool_suffix(b.pool_label.as_ref(), b.provider_short.as_str());
+    let reset = b.resets_in_secs.map_or_else(String::new, |secs| {
+        format!(" · {}", format_duration_compact(secs))
+    });
+    let reading = format!(
+        " {}{} {}%{reset}",
+        b.window_kind.duration_label(b.window_secs),
+        pool,
+        b.used_percent
+    );
+    let pad = if width < 80 { " " } else { "  " };
+    let reading = if pad.len() + display_width(&provider) + display_width(&reading) > available {
+        format!(" {}%{reset}", b.used_percent)
+    } else {
+        reading
+    };
+    let pct_tail = format!(" {}%", b.used_percent);
+    let pct_only = format!("{}%", b.used_percent);
+    if display_width(&reading) + pad.len() < available {
+        let name = truncate_display_width_ellipsis(
+            &provider,
+            available - pad.len() - display_width(&reading),
+        );
+        format!("{pad}{name}{reading}")
+    } else if pad.len() + pct_tail.len() < available {
+        let name =
+            truncate_display_width_ellipsis(&provider, available - pad.len() - pct_tail.len());
+        format!("{pad}{name}{pct_tail}")
+    } else if pad.len() + pct_only.len() <= available {
+        format!("{pad}{pct_only}")
+    } else if pct_only.len() <= available {
+        pct_only
+    } else {
+        String::new()
     }
 }
 
@@ -570,45 +626,31 @@ fn render_header(
         " PACE ",
         Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD),
     ));
-    push_filter_badge(&mut line, snapshot, mode, provider_filter, color_mode);
-    let available = width.saturating_sub(mode_tag.len() + 1 + tail.width() + line.width());
-    if let Some(b) = &snapshot.bottleneck {
+    let pad = if width < 80 { " " } else { "  " };
+    let free = width.saturating_sub(mode_tag.len() + 1 + tail.width() + line.width());
+    let reserve = snapshot.bottleneck.as_ref().map_or(0, |b| {
         let provider = provider_label(
             snapshot,
             b.provider_id,
             b.provider_short.as_str(),
             b.account_label.as_ref(),
         );
-        let pool = pool_suffix(b.pool_label.as_ref(), b.provider_short.as_str());
-        let reset = b.resets_in_secs.map_or_else(String::new, |secs| {
-            format!(" · {}", format_duration_compact(secs))
-        });
-        let reading = format!(
-            " {}{} {}%{reset}",
-            b.window_kind.duration_label(b.window_secs),
-            pool,
-            b.used_percent
-        );
-        let pad = if width < 80 { " " } else { "  " };
-        let reading = if pad.len() + display_width(&provider) + display_width(&reading) > available
-        {
-            format!(" {}%{reset}", b.used_percent)
-        } else {
-            reading
-        };
-        let label = if display_width(&reading) + pad.len() < available {
-            let name = truncate_display_width_ellipsis(
-                &provider,
-                available - pad.len() - display_width(&reading),
-            );
-            format!("{pad}{name}{reading}")
-        } else {
-            truncate_display_width_ellipsis(
-                &format!("{pad}{provider} {}%", b.used_percent),
-                available,
-            )
-        };
-        line.push_span(Span::styled(label, pace_style(&b.pace, color_mode)));
+        pad.len() + display_width(&provider) + 1 + format!("{}%", b.used_percent).len()
+    });
+    push_filter_badge(
+        &mut line,
+        snapshot,
+        mode,
+        provider_filter,
+        free.saturating_sub(reserve),
+        color_mode,
+    );
+    let available = width.saturating_sub(mode_tag.len() + 1 + tail.width() + line.width());
+    if let Some(b) = &snapshot.bottleneck {
+        let label = format_bottleneck_header(snapshot, b, available, width);
+        if !label.is_empty() {
+            line.push_span(Span::styled(label, pace_style(&b.pace, color_mode)));
+        }
     } else if snapshot.degraded_count == 0 && fresh.attention_count == 0 {
         line.push_span(Span::styled("  idle", secondary_style(color_mode)));
     }
@@ -2376,18 +2418,22 @@ struct FooterContext {
     color_mode: ColorMode,
 }
 
-fn footer_keys(ctx: FooterContext, has_warning: bool, width: u16) -> String {
-    let compact = width < 80;
+fn build_footer_keys(
+    ctx: FooterContext,
+    has_warning: bool,
+    hide_filter: bool,
+    compact_labels: bool,
+) -> Vec<&'static str> {
     let mut keys = match ctx.mode {
-        UiMode::CompactHud if compact => vec!["[Tab] Info"],
+        UiMode::CompactHud if compact_labels => vec!["[Tab] Info"],
         UiMode::CompactHud => vec!["[Tab] Inspector"],
-        UiMode::Spend if compact => Vec::new(),
+        UiMode::Spend if hide_filter => Vec::new(),
         UiMode::Inspector | UiMode::Spend => vec!["[Tab] HUD"],
     };
     if ctx.mode == UiMode::Spend {
         keys.extend(["[s] Quotas", "[w] Period"]);
     } else {
-        if ctx.filter != FilterKeyState::Hidden && !compact {
+        if ctx.filter != FilterKeyState::Hidden && !hide_filter {
             keys.push("[f] Filter");
             if ctx.filter == FilterKeyState::Active {
                 keys.push("[a] All");
@@ -2400,8 +2446,24 @@ fn footer_keys(ctx: FooterContext, has_warning: bool, width: u16) -> String {
             keys.push("[w] Warn");
         }
     }
-    keys.extend([if compact { "[r] Sync" } else { "[r] Refresh" }, "[q] Quit"]);
-    let gap = if compact || keys.join("  ").len() + 14 > usize::from(width) {
+    keys.extend([
+        if compact_labels {
+            "[r] Sync"
+        } else {
+            "[r] Refresh"
+        },
+        "[q] Quit",
+    ]);
+    keys
+}
+
+fn footer_keys(ctx: FooterContext, has_warning: bool, width: u16) -> String {
+    let hide_filter = width < 80;
+    let mut keys = build_footer_keys(ctx, has_warning, hide_filter, hide_filter);
+    if !hide_filter && keys.join(" ").len() + 14 > usize::from(width) {
+        keys = build_footer_keys(ctx, has_warning, false, true);
+    }
+    let gap = if hide_filter || keys.join("  ").len() + 14 > usize::from(width) {
         " "
     } else {
         "  "
