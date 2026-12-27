@@ -160,7 +160,7 @@ Always run cleanup after every verification run, including failed runs:
 
 - Sends `SIGTERM` (then `SIGKILL` after 3s) **only** to the exact `gui_pgid` recorded in `$RUN_DIR/state.json` after verifying the process start timestamp on Linux. Never kills processes by name.
 - Removes `$RUN_DIR` (copied fixtures, isolated `HOME`, server logs, `state.json`).
-- **Never removes `$EVIDENCE_DIR`.** Check `"evidence_preserved": true` and `"evidence_files"` in the JSON response to confirm proof artifacts survived teardown.
+- **Never removes `$EVIDENCE_DIR`.** Check `"evidence_preserved": true` and `"evidence_files"` in the JSON response to confirm proof artifacts survived teardown. If `$EVIDENCE_DIR` is missing after teardown, `cleanup` exits with code `1`, `"ok": false`, and `"evidence_preserved": false`.
 
 ## Helpers
 
