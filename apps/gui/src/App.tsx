@@ -138,21 +138,33 @@ function assignProviderRowKeys(
 ): ProviderRow[] {
   const usedKeys = new Set<string>();
   const usedPrevIndices = new Set<number>();
+  const recordedInstKeys = new Set<string>();
   const assigned: Array<string | undefined> = Array.from({ length: nextProviders.length });
-  const allocDistinctKey = (instKey: string): string => {
+  // Keep synthetic duplicate keys in a namespace disjoint from `${providerId}::${accountLabel}`.
+  const allocSyntheticKey = (): string => {
     let key: string;
     do {
-      key = `${instKey}#${allocId()}`;
-    } while (usedKeys.has(key) || keyOwner.has(key) || rememberedValues.has(key));
-    rememberedValues.add(key);
+      key = `row#${allocId()}`;
+    } while (usedKeys.has(key));
     return key;
   };
-  const rememberedValues = new Set<string>(rememberedRowKeys.values());
   const canUseFor = (candidate: string, instKey: string, isLabeled: boolean): boolean => {
     if (usedKeys.has(candidate)) return false;
     const owner = keyOwner.get(candidate);
     if (!owner) return true;
     return isLabeled && owner === instKey;
+  };
+  const recordKey = (instKey: string, key: string, isLabeled: boolean) => {
+    if (recordedInstKeys.has(instKey)) return;
+    recordedInstKeys.add(instKey);
+    if (isLabeled) {
+      const prevRemembered = rememberedRowKeys.get(instKey);
+      if (prevRemembered && prevRemembered !== key && keyOwner.get(prevRemembered) === instKey) {
+        keyOwner.delete(prevRemembered);
+      }
+      keyOwner.set(key, instKey);
+    }
+    rememberedRowKeys.set(instKey, key);
   };
 
   // Pass 1: preserve exact live matches first so returning siblings never steal an active row key.
@@ -173,17 +185,13 @@ function assignProviderRowKeys(
         usedPrevIndices.add(prevIdx);
         usedKeys.add(exactPrev.rowKey);
         assigned[i] = exactPrev.rowKey;
-        rememberedRowKeys.set(instKey, exactPrev.rowKey);
-        rememberedValues.add(exactPrev.rowKey);
-        if (isLabeled) {
-          keyOwner.set(exactPrev.rowKey, instKey);
-        }
+        recordKey(instKey, exactPrev.rowKey, isLabeled);
       }
     }
   }
 
-  // Pass 2: reuse remembered keys for returning siblings and lone-account null <-> label aliases
-  // while keeping keys owned by one labeled account isolated from other labeled accounts.
+  // Pass 2: prefer each labeled account's remembered key over unowned null aliases, keep lone
+  // null <-> label continuity intact, and prevent one labeled account from claiming another's key.
   for (let i = 0; i < nextProviders.length; i += 1) {
     if (assigned[i] !== undefined) continue;
     const provider = nextProviders[i];
@@ -202,40 +210,28 @@ function assignProviderRowKeys(
       (!isLabeled || lonePrevOwner === undefined || lonePrevOwner === instKey)
         ? lonePrev.rowKey
         : undefined;
-    const unownedLoneNull =
-      isLabeled &&
-      lonePrev?.account_label == null &&
-      loneAlias !== undefined &&
-      lonePrevOwner === undefined;
 
     let key: string;
-    if (unownedLoneNull) {
-      // Keep an open drawer on an unowned [null] row alive when it resolves to a label.
-      key = loneAlias;
-    } else if (isLabeled && remembered && canUseFor(remembered, instKey, true)) {
+    if (isLabeled && remembered && canUseFor(remembered, instKey, true)) {
       key = remembered;
     } else if (loneAlias) {
       key = loneAlias;
-    } else if (remembered && canUseFor(remembered, instKey, isLabeled)) {
+    } else if (!isLabeled && remembered && canUseFor(remembered, instKey, false)) {
       key = remembered;
     } else if (canUseFor(instKey, instKey, isLabeled)) {
       key = instKey;
     } else {
-      key = allocDistinctKey(instKey);
+      key = allocSyntheticKey();
     }
 
     usedKeys.add(key);
     assigned[i] = key;
-    rememberedRowKeys.set(instKey, key);
-    rememberedValues.add(key);
-    if (isLabeled) {
-      keyOwner.set(key, instKey);
-    }
+    recordKey(instKey, key, isLabeled);
   }
 
   return nextProviders.map((provider, i) => ({
     ...provider,
-    rowKey: assigned[i] ?? allocDistinctKey(providerInstanceKey(provider)),
+    rowKey: assigned[i] ?? allocSyntheticKey(),
   }));
 }
 

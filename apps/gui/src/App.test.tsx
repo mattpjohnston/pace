@@ -8073,6 +8073,10 @@ describe("App progressive disclosure & native settings", () => {
         "Appearance",
       ]);
 
+      const aboutBtn = screen.getByRole("button", { name: "About" });
+      aboutBtn.focus();
+      expect(document.activeElement).toBe(aboutBtn);
+
       compact = false;
       for (const fn of listeners) {
         fn({ matches: false } as MediaQueryListEvent);
@@ -8083,6 +8087,21 @@ describe("App progressive disclosure & native settings", () => {
         expect(order[order.length - 1]).toBe("About");
       });
       expect(screen.getAllByRole("button", { name: "About" })).toHaveLength(1);
+      expect(document.activeElement).toBe(screen.getByRole("button", { name: "About" }));
+
+      compact = true;
+      for (const fn of listeners) {
+        fn({ matches: true } as MediaQueryListEvent);
+      }
+      await waitFor(() => {
+        expect(controls().slice(0, 4)).toEqual([
+          "← Back to Popover",
+          "About",
+          "Search Settings",
+          "Appearance",
+        ]);
+      });
+      expect(document.activeElement).toBe(screen.getByRole("button", { name: "About" }));
     } finally {
       Object.defineProperty(window, "matchMedia", {
         configurable: true,
@@ -8240,39 +8259,46 @@ describe("App progressive disclosure & native settings", () => {
     emit([makeClaude("Personal", "p"), makeClaude("Work", "w")], 102);
     await waitFor(() => expect(workBtn().getAttribute("aria-expanded")).toBe("true"));
 
-    // (b) [Personal, Work] -> [null] -> [Personal] preserves a drawer opened on unowned [null].
-    emit([makeClaude(null, "u")], 103);
+    // Close Work so (c) cleanly verifies Work cannot inherit Personal's key.
+    fireEvent.click(workBtn());
+    await waitFor(() => expect(workBtn().getAttribute("aria-expanded")).toBe("false"));
+
+    // (b) [Personal, Work] -> [null] -> [Personal] preserves Personal's own open drawer
+    // across repeated cycles without collapsing or drifting keys.
+    const personalBtn = () =>
+      within(
+        document.querySelector('[data-provider-account-section="claude_pro::Personal"]')!,
+      ).getByRole("button", { name: /trace$/ });
+    fireEvent.click(personalBtn());
+    await waitFor(() => expect(personalBtn().getAttribute("aria-expanded")).toBe("true"));
+    let ts = 103;
+    for (let cycle = 0; cycle < 10; cycle += 1) {
+      emit([makeClaude(null, "u")], ts++);
+      await waitFor(() =>
+        expect(
+          document.querySelector('[data-provider-account-section="claude_pro::"]'),
+        ).toBeTruthy(),
+      );
+      emit([makeClaude("Personal", "p")], ts++);
+      await waitFor(() => expect(personalBtn().getAttribute("aria-expanded")).toBe("true"));
+    }
+
     const hideNull = () =>
       within(document.querySelector('[data-provider-account-section="claude_pro::"]')!).getByRole(
         "button",
         { name: /trace$/ },
       );
-    await waitFor(() => expect(hideNull()).toBeTruthy());
-    fireEvent.click(hideNull());
-    await waitFor(() => expect(hideNull().getAttribute("aria-expanded")).toBe("true"));
-    emit([makeClaude("Personal", "p")], 104);
-    await waitFor(() => {
-      const pBtn = within(
-        document.querySelector('[data-provider-account-section="claude_pro::Personal"]')!,
-      ).getByRole("button", { name: /trace$/ });
-      expect(pBtn.getAttribute("aria-expanded")).toBe("true");
-    });
 
     // (e) [Personal] -> [null] -> [Personal] keeps Personal's drawer open.
-    emit([makeClaude(null, "u")], 105);
+    emit([makeClaude(null, "u")], ts++);
     await waitFor(() => expect(hideNull().getAttribute("aria-expanded")).toBe("true"));
-    emit([makeClaude("Personal", "p")], 106);
-    await waitFor(() => {
-      const pBtn = within(
-        document.querySelector('[data-provider-account-section="claude_pro::Personal"]')!,
-      ).getByRole("button", { name: /trace$/ });
-      expect(pBtn.getAttribute("aria-expanded")).toBe("true");
-    });
+    emit([makeClaude("Personal", "p")], ts++);
+    await waitFor(() => expect(personalBtn().getAttribute("aria-expanded")).toBe("true"));
 
     // (c) [Personal] -> [null] -> [Work] -> [Personal] does not steal Personal's key for Work.
-    emit([makeClaude(null, "u")], 107);
+    emit([makeClaude(null, "u")], ts++);
     await waitFor(() => expect(hideNull().getAttribute("aria-expanded")).toBe("true"));
-    emit([makeClaude("Work", "w")], 108);
+    emit([makeClaude("Work", "w")], ts++);
     await waitFor(() => {
       const wSection = document.querySelector('[data-provider-account-section="claude_pro::Work"]');
       expect(wSection).toBeTruthy();
@@ -8280,28 +8306,40 @@ describe("App progressive disclosure & native settings", () => {
         within(wSection as HTMLElement)
           .getByRole("button", { name: /trace$/ })
           .getAttribute("aria-expanded"),
-      ).toBe("true");
+      ).toBe("false");
     });
-    // Close Work's drawer and confirm Personal returning keeps its own distinct key.
-    emit([makeClaude("Personal", "p")], 109);
-    await waitFor(() => {
-      const pBtn = within(
-        document.querySelector('[data-provider-account-section="claude_pro::Personal"]')!,
-      ).getByRole("button", { name: /trace$/ });
-      expect(pBtn.getAttribute("aria-expanded")).toBe("true");
-    });
+    emit([makeClaude("Personal", "p")], ts++);
+    await waitFor(() => expect(personalBtn().getAttribute("aria-expanded")).toBe("true"));
 
-    // (a) Literal "#1" account label stays distinct alongside duplicate unlabeled rows.
-    emit([makeClaude(null, "u1"), makeClaude(null, "u2"), makeClaude("#1", "h1")], 110);
-    await waitFor(() => {
-      const sections = document.querySelectorAll("[data-provider-account-section]");
-      expect(sections).toHaveLength(3);
-      expect(
-        document.querySelector('[data-provider-account-section="claude_pro::#1"]'),
-      ).toBeTruthy();
+    // (a) Opening the 2nd drawer in [null, null] -> [null] -> [null, "#1"] must not let "#1" inherit it.
+    emit([makeClaude(null, "u1"), makeClaude(null, "u2")], ts++);
+    await waitFor(() =>
       expect(
         document.querySelectorAll('[data-provider-account-section="claude_pro::"]'),
-      ).toHaveLength(2);
+      ).toHaveLength(2),
+    );
+    const secondNullBtn = within(
+      document.querySelectorAll('[data-provider-account-section="claude_pro::"]')[1] as HTMLElement,
+    ).getByRole("button", { name: /trace$/ });
+    fireEvent.click(secondNullBtn);
+    await waitFor(() => expect(secondNullBtn.getAttribute("aria-expanded")).toBe("true"));
+    emit([makeClaude(null, "u1")], ts++);
+    await waitFor(() =>
+      expect(
+        document.querySelectorAll('[data-provider-account-section="claude_pro::"]'),
+      ).toHaveLength(1),
+    );
+    emit([makeClaude(null, "u1"), makeClaude("#1", "h1")], ts++);
+    await waitFor(() => {
+      const hashSection = document.querySelector(
+        '[data-provider-account-section="claude_pro::#1"]',
+      );
+      expect(hashSection).toBeTruthy();
+      expect(
+        within(hashSection as HTMLElement)
+          .getByRole("button", { name: /trace$/ })
+          .getAttribute("aria-expanded"),
+      ).toBe("false");
     });
   });
 });

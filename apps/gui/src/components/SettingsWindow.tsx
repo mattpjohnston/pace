@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, flush, For, onCleanup, Show } from "solid-js";
 import type {
   BottleneckSummary,
   DashboardSnapshot,
@@ -1229,6 +1229,7 @@ export function SettingsWindow(props: SettingsWindowProps) {
   const [demoIndex, setDemoIndex] = createSignal<number | null>(null);
   const [localInstalling, setLocalInstalling] = createSignal(false);
   const [localStatus, setLocalStatus] = createSignal<string | null>(null);
+  let aboutBtnRef: HTMLButtonElement | undefined;
   const compactQuery =
     typeof window !== "undefined" && typeof window.matchMedia === "function"
       ? window.matchMedia("(max-width: 560px)")
@@ -1237,7 +1238,17 @@ export function SettingsWindow(props: SettingsWindowProps) {
     compactQuery ? compactQuery.matches : Boolean(props.onBack),
   );
   if (compactQuery) {
-    const onCompactChange = (event: MediaQueryListEvent) => setCompactSettings(event.matches);
+    const onCompactChange = (event: MediaQueryListEvent) => {
+      const restoreAboutFocus =
+        typeof document !== "undefined" &&
+        aboutBtnRef !== undefined &&
+        document.activeElement === aboutBtnRef;
+      setCompactSettings(event.matches);
+      if (restoreAboutFocus) {
+        flush();
+        aboutBtnRef?.focus();
+      }
+    };
     compactQuery.addEventListener?.("change", onCompactChange);
     onCleanup(() => {
       compactQuery.removeEventListener?.("change", onCompactChange);
@@ -1704,6 +1715,9 @@ export function SettingsWindow(props: SettingsWindowProps) {
     >
       <span>Pace {props.uiAppearance.app_version}</span>
       <button
+        ref={(el) => {
+          aboutBtnRef = el;
+        }}
         type="button"
         onClick={() => setAboutOpen(true)}
         class="pace-foot-link cursor-pointer px-1.5 py-0.5 text-[11px]"
