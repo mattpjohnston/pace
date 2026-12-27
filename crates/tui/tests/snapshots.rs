@@ -2598,7 +2598,8 @@ fn footer_compact_idle_omits_stray_colon() -> Result<(), Box<dyn Error>> {
 fn filtered_mixed_alerts_preserve_bottleneck_pct_and_footer_counts() -> Result<(), Box<dyn Error>> {
     let snap = rich_anomaly_snapshot(1_765_003_600);
     let spend = build_spend_snapshot(snap.captured_at_unix_secs, 0, 30, &[]);
-    for (width, height) in [(80, 24), (60, 20)] {
+    for width in 60..=130 {
+        let height = if width < 80 { 20 } else { 24 };
         let mut term = Terminal::new(TestBackend::new(width, height))?;
         for mode in [UiMode::CompactHud, UiMode::Inspector] {
             for refreshing in [false, true] {
@@ -2625,8 +2626,11 @@ fn filtered_mixed_alerts_preserve_bottleneck_pct_and_footer_counts() -> Result<(
                         "! 1 deg"
                     };
                     assert!(
-                        header.contains("100%")
+                        header.contains("Claude")
+                            && header.contains("100%")
                             && !header.contains("10…")
+                            && !header.contains("C…")
+                            && !header.contains("… 100%")
                             && header.contains(deg_tag)
                             && header.contains("! 1 attn")
                             && header.ends_with(']'),
@@ -2640,7 +2644,7 @@ fn filtered_mixed_alerts_preserve_bottleneck_pct_and_footer_counts() -> Result<(
                             && footer.ends_with("[q] Quit"),
                         "{width}x{height} {mode:?} refreshing={refreshing} filter={filter:?}:\n{screen}"
                     );
-                    if width == 80 {
+                    if width >= 80 {
                         assert!(
                             footer.contains("[f] Filter") && footer.contains("[a] All"),
                             "{width}x{height} {mode:?} refreshing={refreshing} filter={filter:?}:\n{screen}"

@@ -539,27 +539,27 @@ fn format_bottleneck_header(
     let reset = b.resets_in_secs.map_or_else(String::new, |secs| {
         format!(" · {}", format_duration_compact(secs))
     });
-    let reading = format!(
-        " {}{} {}%{reset}",
+    let pad = if width < 80 { " " } else { "  " };
+    let full = format!(
+        "{pad}{provider} {}{} {}%{reset}",
         b.window_kind.duration_label(b.window_secs),
         pool,
         b.used_percent
     );
-    let pad = if width < 80 { " " } else { "  " };
-    let reading = if pad.len() + display_width(&provider) + display_width(&reading) > available {
-        format!(" {}%{reset}", b.used_percent)
-    } else {
-        reading
-    };
+    if display_width(&full) <= available {
+        return full;
+    }
+    let with_reset = format!("{pad}{provider} {}%{reset}", b.used_percent);
+    if display_width(&with_reset) <= available {
+        return with_reset;
+    }
     let pct_tail = format!(" {}%", b.used_percent);
+    let with_pct = format!("{pad}{provider}{pct_tail}");
+    if display_width(&with_pct) <= available {
+        return with_pct;
+    }
     let pct_only = format!("{}%", b.used_percent);
-    if display_width(&reading) + pad.len() < available {
-        let name = truncate_display_width_ellipsis(
-            &provider,
-            available - pad.len() - display_width(&reading),
-        );
-        format!("{pad}{name}{reading}")
-    } else if pad.len() + pct_tail.len() < available {
+    if pad.len() + pct_tail.len() < available {
         let name =
             truncate_display_width_ellipsis(&provider, available - pad.len() - pct_tail.len());
         format!("{pad}{name}{pct_tail}")
