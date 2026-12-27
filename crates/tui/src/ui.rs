@@ -558,6 +558,10 @@ fn format_bottleneck_header(
     if display_width(&with_pct) <= available {
         return with_pct;
     }
+    let short_with_pct = format!("{pad}{}{pct_tail}", b.provider_short.as_str());
+    if display_width(&short_with_pct) <= available {
+        return short_with_pct;
+    }
     let pct_only = format!("{}%", b.used_percent);
     if pad.len() + pct_tail.len() < available {
         let name =
@@ -629,13 +633,10 @@ fn render_header(
     let pad = if width < 80 { " " } else { "  " };
     let free = width.saturating_sub(mode_tag.len() + 1 + tail.width() + line.width());
     let reserve = snapshot.bottleneck.as_ref().map_or(0, |b| {
-        let provider = provider_label(
-            snapshot,
-            b.provider_id,
-            b.provider_short.as_str(),
-            b.account_label.as_ref(),
-        );
-        pad.len() + display_width(&provider) + 1 + format!("{}%", b.used_percent).len()
+        pad.len()
+            + display_width(b.provider_short.as_str())
+            + 1
+            + format!("{}%", b.used_percent).len()
     });
     push_filter_badge(
         &mut line,
@@ -2433,8 +2434,10 @@ fn build_footer_keys(
     if ctx.mode == UiMode::Spend {
         keys.extend(["[s] Quotas", "[w] Period"]);
     } else {
-        if ctx.filter != FilterKeyState::Hidden && !hide_filter {
-            keys.push("[f] Filter");
+        if ctx.filter != FilterKeyState::Hidden {
+            if !hide_filter {
+                keys.push("[f] Filter");
+            }
             if ctx.filter == FilterKeyState::Active {
                 keys.push("[a] All");
             }
@@ -2462,6 +2465,11 @@ fn footer_keys(ctx: FooterContext, has_warning: bool, width: u16) -> String {
     let mut keys = build_footer_keys(ctx, has_warning, hide_filter, hide_filter);
     if !hide_filter && keys.join(" ").len() + 14 > usize::from(width) {
         keys = build_footer_keys(ctx, has_warning, false, true);
+    } else if hide_filter
+        && ctx.filter == FilterKeyState::Active
+        && keys.join(" ").len() + 14 > usize::from(width)
+    {
+        keys.retain(|k| *k != "[r] Sync");
     }
     let gap = if hide_filter || keys.join("  ").len() + 14 > usize::from(width) {
         " "
