@@ -1293,6 +1293,7 @@ fn build_oauth_snapshot(
             .reset_tokens
             .clone()
             .filter(|rt| rt.is_active_at(now_secs)),
+        quota_model: None,
     })
 }
 
@@ -1357,6 +1358,7 @@ fn build_statusline_snapshot(
         },
         last_attempt,
         reset_tokens: None,
+        quota_model: None,
     })
 }
 

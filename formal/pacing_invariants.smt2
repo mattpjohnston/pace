@@ -94,3 +94,59 @@
 (assert (not (and (>= (- e5 u5) 0) (<= (- e5 u5) 1000000))))
 (check-sat)
 (pop)
+
+; Integer ratio matching Ratio::from_parts(num, den) for den >= 1 and 0 <= num.
+(define-fun budget-ppm ((spent Int) (budget Int)) Int
+  (ite (<= spent 0) 0
+    (ite (>= spent budget) 1000000
+      (let ((raw (div (* spent 1000000) budget)))
+        (ite (< raw 1) 1
+          (ite (> raw 999999) 999999 raw))))))
+
+; Theorem 6: Budget ratio stays in [0, 1_000_000] with exact zero and exhaustion boundaries.
+(push)
+(declare-const s6 Int)
+(declare-const b6 Int)
+(assert (<= 0 s6))
+(assert (<= s6 10000000000000))
+(assert (<= 1 b6))
+(assert (<= b6 10000000000000))
+(assert (let ((r (budget-ppm s6 b6)))
+  (not (and
+    (<= 0 r)
+    (<= r 1000000)
+    (= (= r 1000000) (>= s6 b6))
+    (= (= r 0) (= s6 0))))))
+(check-sat)
+(pop)
+
+; Theorem 7: Budget ratio monotonicity - higher spend never lowers consumed ppm.
+(push)
+(declare-const sa Int)
+(declare-const sb Int)
+(declare-const b7 Int)
+(assert (<= 0 sa))
+(assert (<= sa sb))
+(assert (<= sb 10000000000000))
+(assert (<= 1 b7))
+(assert (<= b7 10000000000000))
+(assert (> (budget-ppm sa b7) (budget-ppm sb b7)))
+(check-sat)
+(pop)
+
+; Theorem 8: Calendar elapsed window soundness - strictly elapsed < window keeps e in [0, 999_999]
+; and resets-secs in [1, window].
+(push)
+(declare-const el8 Int)
+(declare-const w8 Int)
+(assert (>= w8 86400))
+(assert (<= 0 el8))
+(assert (< el8 w8))
+(assert (let ((e (budget-ppm el8 w8)))
+  (not (and
+    (<= 0 e)
+    (<= e 999999)
+    (>= (resets-secs e w8) 1)
+    (<= (resets-secs e w8) w8)))))
+(check-sat)
+(pop)

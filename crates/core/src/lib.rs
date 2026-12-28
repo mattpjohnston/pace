@@ -9,10 +9,12 @@ pub mod spend;
 pub use domain::{
     ALLOWANCE_HISTORY_FUTURE_SKEW_SECS, ALLOWANCE_HISTORY_OFFLINE_GAP_SECS,
     ALLOWANCE_HISTORY_RESET_DROP_PCT, ALLOWANCE_HISTORY_RESET_JITTER_SECS, AllowanceHistoryPoint,
-    AllowanceHistoryRing, AllowanceObservation, AttributionSummary, BottleneckSummary,
-    DashboardSnapshot, DomainError, MAX_ALLOWANCE_HISTORY_POINTS, NonEmptyLabel, ObservedWarning,
-    PaceStatus, ProviderId, ProviderSnapshot, ProviderState, QuotaWindow, Ratio, RefreshAttempt,
-    RefreshAttemptKind, ResetTokensSummary, SourceHealth, UsdAmount, WindowDuration, WindowKind,
+    AllowanceHistoryRing, AllowanceObservation, AttributionSummary, BUDGET_CONFIG_SCHEMA_VERSION,
+    BottleneckSummary, BudgetConfig, BudgetPeriod, BudgetRule, DashboardSnapshot, DomainError,
+    MAX_ALLOWANCE_HISTORY_POINTS, MAX_BUDGET_RULES, NonEmptyLabel, ObservedWarning, PaceStatus,
+    ProviderCapabilities, ProviderDescriptor, ProviderId, ProviderSnapshot, ProviderState,
+    QuotaModel, QuotaWindow, Ratio, RefreshAttempt, RefreshAttemptKind, ResetTokensSummary,
+    SourceHealth, UsdAmount, WindowDuration, WindowKind,
 };
 pub use menubar::{
     MAX_MENU_BAR_RULES, MenuBarEvalInput, MenuBarLayoutRule, MenuBarPredicate, MenuBarSeverity,
@@ -25,10 +27,12 @@ pub use notifications::{
     has_receipt, record_receipt,
 };
 pub use pacing::{
-    STALE_OBSERVATION_SECS, SnapshotFreshnessSummary, build_dashboard, compute_observation_id,
-    evaluate_pace, extract_observed_warning, extract_observed_warning_for_bottleneck,
-    find_bottleneck_provider_idx, make_quota_window, provider_freshness_tag, remaining_secs,
-    select_bottleneck, select_bottleneck_at, snapshot_ref_now, summarize_snapshot_freshness,
+    STALE_OBSERVATION_SECS, SnapshotFreshnessSummary, budget_used_ratio, build_dashboard,
+    calendar_day_window, calendar_month_window, compute_observation_id, evaluate_pace,
+    extract_observed_warning, extract_observed_warning_for_bottleneck,
+    find_bottleneck_provider_idx, make_budget_quota_window, make_quota_window,
+    provider_freshness_tag, remaining_secs, select_bottleneck, select_bottleneck_at,
+    snapshot_ref_now, summarize_snapshot_freshness,
 };
 pub use ports::{Clock, CommandError, CommandOutput, CommandRunner, FileSystem, FsError};
 pub use sim::{SimConfig, SimReport, SimViolation, VirtualClock, run_simulation};

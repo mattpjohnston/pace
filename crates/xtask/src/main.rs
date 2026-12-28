@@ -1,5 +1,7 @@
 use cargo_metadata::MetadataCommand;
-use pace_core::{DashboardSnapshot, MenuBarLayoutRule, ObservedWarning, SpendSnapshot};
+use pace_core::{
+    BudgetConfig, DashboardSnapshot, MenuBarLayoutRule, ObservedWarning, SpendSnapshot,
+};
 use pace_providers::setup::{SetupActionResult, SetupStatus};
 use pace_providers::update::UpdateNotice;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -27,6 +29,7 @@ fn export_bindings_to(dir: &Path) -> Result<BTreeMap<String, String>, Box<dyn Er
     }
 
     let cfg = Config::new().with_out_dir(dir).with_large_int("number");
+    BudgetConfig::export_all(&cfg)?;
     DashboardSnapshot::export_all(&cfg)?;
     ObservedWarning::export_all(&cfg)?;
     SpendSnapshot::export_all(&cfg)?;
@@ -945,8 +948,8 @@ fn run_z3_on_file(smt_path: &Path) -> Result<Vec<String>, Box<dyn Error>> {
 fn run_prove(root: &Path) -> Result<String, Box<dyn Error>> {
     let smt = root.join("formal/pacing_invariants.smt2");
     let results = run_z3_on_file(&smt)?;
-    if results.len() < 5 {
-        return Err(format!("expected >= 5 Z3 theorem checks, got {}", results.len()).into());
+    if results.len() < 8 {
+        return Err(format!("expected >= 8 Z3 theorem checks, got {}", results.len()).into());
     }
     for (idx, line) in results.iter().enumerate() {
         if line != "unsat" {

@@ -463,6 +463,7 @@ fn build_active_edge_providers(now: u64) -> Result<Vec<ProviderSnapshot>, Box<dy
                 scope_label: None,
                 redeem_hint: None,
             }),
+            quota_model: None,
         },
         ProviderSnapshot {
             id: ProviderId::ChatGptPlus,
@@ -493,6 +494,7 @@ fn build_active_edge_providers(now: u64) -> Result<Vec<ProviderSnapshot>, Box<dy
                 scope_label: None,
                 redeem_hint: None,
             }),
+            quota_model: None,
         },
     ])
 }
@@ -517,6 +519,7 @@ fn build_edge_case_snapshot(now: u64) -> Result<DashboardSnapshot, Box<dyn Error
             retry_after_unix_secs: None,
         }),
         reset_tokens: None,
+        quota_model: None,
     });
     providers.push(ProviderSnapshot {
         id: ProviderId::OpenCodeGo,
@@ -536,6 +539,7 @@ fn build_edge_case_snapshot(now: u64) -> Result<DashboardSnapshot, Box<dyn Error
             retry_after_unix_secs: None,
         }),
         reset_tokens: None,
+        quota_model: None,
     });
     Ok(build_dashboard(now, providers))
 }
@@ -763,6 +767,7 @@ fn build_all_enum_variants_snapshot(now: u64) -> Result<DashboardSnapshot, Box<d
                 retry_after_unix_secs: None,
             }),
             reset_tokens: None,
+            quota_model: None,
         });
     }
     Ok(build_dashboard(now, providers))
@@ -866,6 +871,7 @@ fn toon_empty_windows_and_null_bottleneck_without_evaluated_at() -> Result<(), B
                 },
                 last_attempt: None,
                 reset_tokens: None,
+                quota_model: None,
             },
             ProviderSnapshot {
                 id: ProviderId::GitHubCopilot,
@@ -880,6 +886,7 @@ fn toon_empty_windows_and_null_bottleneck_without_evaluated_at() -> Result<(), B
                 },
                 last_attempt: None,
                 reset_tokens: None,
+                quota_model: None,
             },
         ],
     );
@@ -984,6 +991,7 @@ fn toon_populated_bottleneck_and_evaluated_at_header() -> Result<(), Box<dyn Err
             },
             last_attempt: None,
             reset_tokens: None,
+            quota_model: None,
         }],
     );
     active_snap.evaluated_at_unix_secs = Some(now + 120);
@@ -1119,6 +1127,7 @@ fn toon_degraded_disconnect_incomplete_prefers_attempt_detail_over_reason()
                     retry_after_unix_secs: None,
                 }),
                 reset_tokens: None,
+                quota_model: None,
             },
             ProviderSnapshot {
                 id: ProviderId::GrokUltra,
@@ -1138,6 +1147,7 @@ fn toon_degraded_disconnect_incomplete_prefers_attempt_detail_over_reason()
                     retry_after_unix_secs: None,
                 }),
                 reset_tokens: None,
+                quota_model: None,
             },
         ],
     );
@@ -1198,6 +1208,7 @@ fn toon_reset_tokens_expire_against_evaluated_at() -> Result<(), Box<dyn Error>>
                     scope_label: None,
                     redeem_hint: None,
                 }),
+                quota_model: None,
             })
         };
 
@@ -1392,6 +1403,7 @@ fn toon_multi_account_rows_expose_account_active_flag() -> Result<(), Box<dyn Er
         },
         last_attempt: None,
         reset_tokens: None,
+        quota_model: None,
     };
     let readonly_sibling = ProviderSnapshot {
         id: ProviderId::ClaudePro,
@@ -1410,6 +1422,7 @@ fn toon_multi_account_rows_expose_account_active_flag() -> Result<(), Box<dyn Er
         },
         last_attempt: None,
         reset_tokens: None,
+        quota_model: None,
     };
     let single = ProviderSnapshot {
         id: ProviderId::GrokUltra,
@@ -1424,6 +1437,7 @@ fn toon_multi_account_rows_expose_account_active_flag() -> Result<(), Box<dyn Er
         },
         last_attempt: None,
         reset_tokens: None,
+        quota_model: None,
     };
     let snap = build_dashboard(now, vec![active_primary, readonly_sibling, single]);
     let toon = render_status(&snap, OutputFormat::Toon)?;

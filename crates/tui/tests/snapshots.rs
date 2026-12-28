@@ -39,6 +39,7 @@ fn sample_grok_unconfigured() -> ProviderSnapshot {
         },
         last_attempt: None,
         reset_tokens: None,
+        quota_model: None,
     }
 }
 
@@ -69,6 +70,7 @@ fn sample_opencode_active() -> ProviderSnapshot {
         },
         last_attempt: None,
         reset_tokens: None,
+        quota_model: None,
     }
 }
 
@@ -116,6 +118,7 @@ fn sample_snapshot() -> pace_core::DashboardSnapshot {
             },
             last_attempt: None,
             reset_tokens: None,
+            quota_model: None,
         },
         ProviderSnapshot {
             id: ProviderId::GoogleUltra,
@@ -147,6 +150,7 @@ fn sample_snapshot() -> pace_core::DashboardSnapshot {
             },
             last_attempt: None,
             reset_tokens: None,
+            quota_model: None,
         },
         sample_opencode_active(),
         sample_grok_unconfigured(),
@@ -305,6 +309,7 @@ fn idle_windows_and_refreshing_header_omit_placeholder_noise() -> Result<(), Box
         },
         last_attempt: None,
         reset_tokens: None,
+        quota_model: None,
     };
     let snap = build_dashboard(1_765_000_000, vec![codex]);
 
@@ -529,6 +534,7 @@ fn stale_cached_warning_reports_real_age_and_keeps_longer_lockout_focused()
             },
             last_attempt: None,
             reset_tokens: None,
+            quota_model: None,
         }],
     );
     if let Some(b) = snap.bottleneck.as_mut() {
@@ -613,6 +619,7 @@ fn nonstandard_duration_shows_1h_and_removal_clears_focus_without_binding_5h_sib
             },
             last_attempt: None,
             reset_tokens: None,
+            quota_model: None,
         }],
     );
 
@@ -656,6 +663,7 @@ fn nonstandard_duration_shows_1h_and_removal_clears_focus_without_binding_5h_sib
         },
         last_attempt: None,
         reset_tokens: None,
+        quota_model: None,
     }];
     state.sync_selection(&only_5h_providers);
     assert!(state.focused_warning.is_none());
@@ -713,6 +721,7 @@ fn stale_and_needs_attention_render_in_compact_hud_and_inspector()
                 retry_after_unix_secs: None,
             }),
             reset_tokens: None,
+            quota_model: None,
         }],
     );
 
@@ -767,6 +776,7 @@ fn auth_expired_unconfigured_header_and_footer_show_attention_not_idle()
                 retry_after_unix_secs: None,
             }),
             reset_tokens: None,
+            quota_model: None,
         }],
     );
     let mut hud_state = TuiState::default();
@@ -805,6 +815,7 @@ fn mixed_auth_expired_and_degraded_header_omits_idle_and_shows_both() -> Result<
                     retry_after_unix_secs: None,
                 }),
                 reset_tokens: None,
+                quota_model: None,
             },
             ProviderSnapshot {
                 id: ProviderId::GrokUltra,
@@ -819,6 +830,7 @@ fn mixed_auth_expired_and_degraded_header_omits_idle_and_shows_both() -> Result<
                 },
                 last_attempt: None,
                 reset_tokens: None,
+                quota_model: None,
             },
         ],
     );
@@ -862,6 +874,7 @@ fn degraded_disconnect_incomplete_prioritizes_cleanup_warning_in_compact_hud()
                 retry_after_unix_secs: None,
             }),
             reset_tokens: None,
+            quota_model: None,
         }],
     );
     let mut hud_state = TuiState::default();
@@ -914,6 +927,7 @@ fn degraded_disconnect_incomplete_prioritizes_cleanup_warning_in_compact_hud()
                 retry_after_unix_secs: None,
             }),
             reset_tokens: None,
+            quota_model: None,
         }],
     );
     let mut unconf_state = TuiState::default();
@@ -1496,6 +1510,7 @@ fn tui_renders_github_copilot_quota_and_spend() -> Result<(), Box<dyn std::error
         },
         last_attempt: None,
         reset_tokens: None,
+        quota_model: None,
     };
     let snapshot = build_dashboard(1_798_048_800, vec![copilot]);
     let mut state = TuiState::default();
@@ -1553,74 +1568,68 @@ fn tui_renders_github_copilot_quota_and_spend() -> Result<(), Box<dyn std::error
 #[test]
 fn tui_renders_reset_tokens_and_hides_expired() -> Result<(), Box<dyn std::error::Error>> {
     let now = 1_798_048_800_u64;
-    let claude = ProviderSnapshot {
-        id: ProviderId::ClaudePro,
-        display_name: label("Claude Pro"),
-        short_code: label("Claude"),
-        account_label: None,
-        account_active: None,
-        source_health: SourceHealth::LiveLocal,
-        detected_path: Some("/home/demo/.claude".to_owned()),
-        state: ProviderState::Active {
-            plan_label: label("Claude Pro"),
-            windows: vec![make_quota_window(
-                WindowKind::Rolling5h,
-                None,
-                Ratio::new(0.25)?,
-                Some(Ratio::new(0.5)?),
-                WindowDuration::ROLLING_5H,
-                Some(now),
-                None,
-                None,
-            )],
-            sparkline: Vec::new(),
-            allowance_history: Vec::new(),
-            top_attribution: None,
-        },
-        last_attempt: None,
-        reset_tokens: Some(pace_core::ResetTokensSummary {
+    let mk_active = |id: ProviderId, name, short, plan, used, path: &str, reset_tokens| {
+        Ok::<_, Box<dyn std::error::Error>>(ProviderSnapshot {
+            id,
+            display_name: label(name),
+            short_code: label(short),
+            account_label: None,
+            account_active: None,
+            source_health: SourceHealth::LiveLocal,
+            detected_path: Some(path.to_owned()),
+            state: ProviderState::Active {
+                plan_label: label(plan),
+                windows: vec![make_quota_window(
+                    WindowKind::Rolling5h,
+                    None,
+                    Ratio::new(used)?,
+                    Some(Ratio::new(0.5)?),
+                    WindowDuration::ROLLING_5H,
+                    Some(now),
+                    None,
+                    None,
+                )],
+                sparkline: Vec::new(),
+                allowance_history: Vec::new(),
+                top_attribution: None,
+            },
+            last_attempt: None,
+            reset_tokens: Some(reset_tokens),
+            quota_model: None,
+        })
+    };
+    let claude = mk_active(
+        ProviderId::ClaudePro,
+        "Claude Pro",
+        "Claude",
+        "Claude Pro",
+        0.25,
+        "/home/demo/.claude",
+        pace_core::ResetTokensSummary {
             available_count: 1,
             usable_now: true,
             requires_limit: false,
             earliest_expires_at_unix_secs: Some(now + 2 * 86_400),
             scope_label: Some(label("5h & 7d")),
             redeem_hint: Some(label("Redeem in Claude Settings -> Usage")),
-        }),
-    };
-    let codex = ProviderSnapshot {
-        id: ProviderId::ChatGptPlus,
-        display_name: label("ChatGPT Plus"),
-        short_code: label("Codex"),
-        account_label: None,
-        account_active: None,
-        source_health: SourceHealth::LiveLocal,
-        detected_path: Some("/home/demo/.codex".to_owned()),
-        state: ProviderState::Active {
-            plan_label: label("ChatGPT Pro"),
-            windows: vec![make_quota_window(
-                WindowKind::Rolling5h,
-                None,
-                Ratio::new(0.30)?,
-                Some(Ratio::new(0.5)?),
-                WindowDuration::ROLLING_5H,
-                Some(now),
-                None,
-                None,
-            )],
-            sparkline: Vec::new(),
-            allowance_history: Vec::new(),
-            top_attribution: None,
         },
-        last_attempt: None,
-        reset_tokens: Some(pace_core::ResetTokensSummary {
+    )?;
+    let codex = mk_active(
+        ProviderId::ChatGptPlus,
+        "ChatGPT Plus",
+        "Codex",
+        "ChatGPT Pro",
+        0.30,
+        "/home/demo/.codex",
+        pace_core::ResetTokensSummary {
             available_count: 2,
             usable_now: false,
             requires_limit: true,
             earliest_expires_at_unix_secs: Some(now - 10),
             scope_label: Some(label("Codex limits")),
             redeem_hint: Some(label("Redeem in ChatGPT Settings")),
-        }),
-    };
+        },
+    )?;
     let snapshot = build_dashboard(now, vec![claude, codex]);
     let mut state = TuiState::default();
     let mut term = Terminal::new(TestBackend::new(96, 24))?;
@@ -1845,6 +1854,7 @@ fn make_claude_acct_fixture(
         },
         last_attempt: None,
         reset_tokens: None,
+        quota_model: None,
     }
 }
 
@@ -2004,6 +2014,7 @@ fn rich_anomaly_snapshot(now: u64) -> pace_core::DashboardSnapshot {
             },
             last_attempt: None,
             reset_tokens: None,
+            quota_model: None,
         },
         ProviderSnapshot {
             id: ProviderId::ChatGptPlus,
@@ -2036,6 +2047,7 @@ fn rich_anomaly_snapshot(now: u64) -> pace_core::DashboardSnapshot {
                 retry_after_unix_secs: None,
             }),
             reset_tokens: None,
+            quota_model: None,
         },
         ProviderSnapshot {
             id: ProviderId::GrokUltra,
@@ -2050,6 +2062,7 @@ fn rich_anomaly_snapshot(now: u64) -> pace_core::DashboardSnapshot {
             },
             last_attempt: None,
             reset_tokens: None,
+            quota_model: None,
         },
         sample_grok_unconfigured(),
     ];

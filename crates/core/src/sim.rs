@@ -170,6 +170,7 @@ impl SimProviderState {
                 },
                 last_attempt: None,
                 reset_tokens: None,
+                quota_model: None,
             });
         }
 
@@ -232,6 +233,7 @@ impl SimProviderState {
             },
             last_attempt: None,
             reset_tokens: None,
+            quota_model: None,
         })
     }
 }
@@ -671,6 +673,7 @@ mod tests {
                     state,
                     last_attempt: None,
                     reset_tokens: None,
+                    quota_model: None,
                 });
             }
             Ok(build_dashboard(1_765_000_000, providers))

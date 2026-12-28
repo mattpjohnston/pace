@@ -494,6 +494,7 @@ fn build_copilot_snapshot(
         },
         last_attempt,
         reset_tokens: None,
+        quota_model: None,
     })
 }
 

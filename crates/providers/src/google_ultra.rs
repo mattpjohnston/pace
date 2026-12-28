@@ -195,6 +195,7 @@ fn parse_agy_usage_json(
         },
         last_attempt: None,
         reset_tokens,
+        quota_model: None,
     }))
 }
 
@@ -328,6 +329,7 @@ fn build_gemini_cache_snapshot(
         },
         last_attempt,
         reset_tokens,
+        quota_model: None,
     }
 }
 

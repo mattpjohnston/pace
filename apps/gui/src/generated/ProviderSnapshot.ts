@@ -2,6 +2,7 @@
 import type { NonEmptyLabel } from "./NonEmptyLabel";
 import type { ProviderId } from "./ProviderId";
 import type { ProviderState } from "./ProviderState";
+import type { QuotaModel } from "./QuotaModel";
 import type { RefreshAttempt } from "./RefreshAttempt";
 import type { ResetTokensSummary } from "./ResetTokensSummary";
 import type { SourceHealth } from "./SourceHealth";
@@ -50,4 +51,8 @@ last_attempt?: RefreshAttempt | null,
 /**
  * Optional non-secret summary of redeemable quota-reset tokens available on this provider.
  */
-reset_tokens?: ResetTokensSummary | null, };
+reset_tokens?: ResetTokensSummary | null,
+/**
+ * Optional billing/allowance model (`subscription_window`, `credit_balance`, `local_session_only`).
+ */
+quota_model?: QuotaModel | null, };

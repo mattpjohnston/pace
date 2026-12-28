@@ -220,6 +220,7 @@ fn layer0_surfaces_include_degraded_count_alongside_bottleneck() -> Result<(), B
                 },
                 last_attempt: None,
                 reset_tokens: None,
+                quota_model: None,
             },
             ProviderSnapshot {
                 id: ProviderId::GrokUltra,
@@ -234,6 +235,7 @@ fn layer0_surfaces_include_degraded_count_alongside_bottleneck() -> Result<(), B
                 },
                 last_attempt: None,
                 reset_tokens: None,
+                quota_model: None,
             },
         ],
     );

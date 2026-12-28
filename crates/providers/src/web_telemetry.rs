@@ -905,6 +905,7 @@ pub fn snapshot_from_web_telemetry(
         },
         last_attempt,
         reset_tokens,
+        quota_model: None,
     }
 }
 
@@ -1284,6 +1285,7 @@ mod tests {
             },
             last_attempt: None,
             reset_tokens: None,
+            quota_model: None,
         };
 
         let merged = merge_with_web_telemetry(&rfs, &clock, local_older);
@@ -1330,6 +1332,7 @@ mod tests {
             },
             last_attempt: None,
             reset_tokens: None,
+            quota_model: None,
         };
         let kept_local = merge_with_web_telemetry(&rfs, &clock, local_newer);
         assert_eq!(kept_local.source_health, SourceHealth::LiveLocal);
@@ -1380,6 +1383,7 @@ mod tests {
             },
             last_attempt: None,
             reset_tokens: None,
+            quota_model: None,
         };
         let verified_merged = merge_with_web_telemetry(&rfs, &clock, verified_local);
         assert_eq!(verified_merged.source_health, SourceHealth::WebSession);
@@ -1460,6 +1464,7 @@ mod tests {
             },
             last_attempt: None,
             reset_tokens: None,
+            quota_model: None,
         };
         let merged = merge_with_web_telemetry(&rfs, &clock, local_missing);
         assert_eq!(merged.source_health, SourceHealth::DetectedNoApi);
@@ -1528,6 +1533,7 @@ mod tests {
             },
             last_attempt: None,
             reset_tokens: None,
+            quota_model: None,
         };
         let rescued = merge_with_web_telemetry(&rfs, &clock, degraded_local);
         assert_eq!(rescued.source_health, SourceHealth::WebSession);
@@ -1564,6 +1570,7 @@ mod tests {
             },
             last_attempt: None,
             reset_tokens: None,
+            quota_model: None,
         };
         let preserved = merge_with_web_telemetry(&rfs, &clock, active_local);
         assert_eq!(preserved.source_health, SourceHealth::LiveLocal);
@@ -1615,6 +1622,7 @@ mod tests {
             },
             last_attempt: None,
             reset_tokens: None,
+            quota_model: None,
         };
 
         let merged = merge_with_web_telemetry(&rfs, &clock, local_personal);
@@ -1680,6 +1688,7 @@ mod tests {
             },
             last_attempt: None,
             reset_tokens: None,
+            quota_model: None,
         };
 
         let merged = merge_with_web_telemetry(&rfs, &clock, local_personal);
@@ -1802,6 +1811,7 @@ mod tests {
             },
             last_attempt: None,
             reset_tokens: None,
+            quota_model: None,
         };
 
         let merged = merge_with_web_telemetry(&rfs, &clock, local);
@@ -1864,6 +1874,7 @@ mod tests {
             },
             last_attempt: None,
             reset_tokens: None,
+            quota_model: None,
         };
 
         let merged = merge_with_web_telemetry(&rfs, &clock, local);
@@ -2015,6 +2026,7 @@ mod tests {
                 retry_after_unix_secs: None,
             }),
             reset_tokens: None,
+            quota_model: None,
         })
     }
 
@@ -2126,6 +2138,7 @@ mod tests {
             },
             last_attempt: None,
             reset_tokens: None,
+            quota_model: None,
         };
         let live_merged = merge_with_web_telemetry(&rfs, &clock, local_live);
         assert_eq!(live_merged.source_health, SourceHealth::LiveLocal);

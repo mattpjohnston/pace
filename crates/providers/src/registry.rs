@@ -926,6 +926,7 @@ fn preserve_recent_live_on_timeout_inner(
                         .reset_tokens
                         .clone()
                         .filter(|rt| rt.is_active_at(now_secs)),
+                    quota_model: prev_provider.quota_model,
                 });
                 continue;
             }
@@ -1823,6 +1824,7 @@ mod tests {
                 },
                 last_attempt: None,
                 reset_tokens: None,
+                quota_model: None,
             }],
         )
     }
@@ -1864,6 +1866,7 @@ mod tests {
                 },
                 last_attempt: None,
                 reset_tokens: None,
+                quota_model: None,
             }],
         );
 
@@ -1959,6 +1962,7 @@ mod tests {
                 },
                 last_attempt: None,
                 reset_tokens: None,
+                quota_model: None,
             }],
         );
         let after_reset = preserve_recent_live_on_timeout(
@@ -2001,6 +2005,36 @@ mod tests {
         Ok(())
     }
 
+    fn test_live_provider(
+        id: ProviderId,
+        name: &str,
+        short: &str,
+        path: &str,
+        plan: &str,
+        windows: Vec<pace_core::QuotaWindow>,
+        sample: u8,
+    ) -> ProviderSnapshot {
+        ProviderSnapshot {
+            id,
+            display_name: label(name),
+            short_code: label(short),
+            account_label: None,
+            account_active: None,
+            source_health: SourceHealth::LiveLocal,
+            detected_path: Some(path.to_owned()),
+            state: ProviderState::Active {
+                plan_label: label(plan),
+                windows,
+                sparkline: vec![sample],
+                allowance_history: Vec::new(),
+                top_attribution: None,
+            },
+            last_attempt: None,
+            reset_tokens: None,
+            quota_model: None,
+        }
+    }
+
     #[test]
     fn advance_cached_snapshot_updates_countdown_and_clears_reset_windows()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -2039,42 +2073,24 @@ mod tests {
         let cached = build_dashboard(
             captured,
             vec![
-                ProviderSnapshot {
-                    id: ProviderId::ChatGptPlus,
-                    display_name: label("ChatGPT Plus"),
-                    short_code: label("Codex"),
-                    account_label: None,
-                    account_active: None,
-                    source_health: SourceHealth::LiveLocal,
-                    detected_path: Some("/Users/matt/.codex".to_owned()),
-                    state: ProviderState::Active {
-                        plan_label: label("ChatGPT Plus"),
-                        windows: vec![short_5h, live_7d],
-                        sparkline: vec![30],
-                        allowance_history: Vec::new(),
-                        top_attribution: None,
-                    },
-                    last_attempt: None,
-                    reset_tokens: None,
-                },
-                ProviderSnapshot {
-                    id: ProviderId::GrokUltra,
-                    display_name: label("Grok Ultra"),
-                    short_code: label("Grok"),
-                    account_label: None,
-                    account_active: None,
-                    source_health: SourceHealth::LiveLocal,
-                    detected_path: Some("/Users/matt/.grok".to_owned()),
-                    state: ProviderState::Active {
-                        plan_label: label("Grok Ultra"),
-                        windows: vec![solo_5h],
-                        sparkline: vec![80],
-                        allowance_history: Vec::new(),
-                        top_attribution: None,
-                    },
-                    last_attempt: None,
-                    reset_tokens: None,
-                },
+                test_live_provider(
+                    ProviderId::ChatGptPlus,
+                    "ChatGPT Plus",
+                    "Codex",
+                    "/Users/matt/.codex",
+                    "ChatGPT Plus",
+                    vec![short_5h, live_7d],
+                    30,
+                ),
+                test_live_provider(
+                    ProviderId::GrokUltra,
+                    "Grok Ultra",
+                    "Grok",
+                    "/Users/matt/.grok",
+                    "Grok Ultra",
+                    vec![solo_5h],
+                    80,
+                ),
             ],
         );
 
@@ -2146,6 +2162,7 @@ mod tests {
                 },
                 last_attempt: None,
                 reset_tokens: None,
+                quota_model: None,
             }],
         );
         let advanced = advance_cached_snapshot(cached, captured + 300);
@@ -2199,6 +2216,7 @@ mod tests {
                 },
                 last_attempt: None,
                 reset_tokens: None,
+                quota_model: None,
             }],
         );
 
@@ -2521,6 +2539,7 @@ mod tests {
                 },
                 last_attempt: None,
                 reset_tokens: None,
+                quota_model: None,
             }],
         );
         let obs_1 = bottleneck_obs_id(&snap_1)?;
@@ -2554,6 +2573,7 @@ mod tests {
                 },
                 last_attempt: None,
                 reset_tokens: None,
+                quota_model: None,
             }],
         );
         let obs_2 = bottleneck_obs_id(&snap_2)?;
@@ -2614,6 +2634,7 @@ mod tests {
                 },
                 last_attempt: None,
                 reset_tokens: None,
+                quota_model: None,
             }],
         ))
     }
@@ -2671,6 +2692,7 @@ mod tests {
                 },
                 last_attempt: None,
                 reset_tokens: None,
+                quota_model: None,
             }],
         );
         let promo_1 = advance_cached_snapshot(promoted_snap.clone(), t1 + 5);
@@ -2752,6 +2774,7 @@ mod tests {
                     },
                     last_attempt: None,
                     reset_tokens: None,
+                    quota_model: None,
                 }],
             );
             let id = bottleneck_obs_id(&snap)?;
@@ -2816,6 +2839,7 @@ mod tests {
                     },
                     last_attempt: None,
                     reset_tokens: None,
+                    quota_model: None,
                 }],
             );
             last_id = bottleneck_obs_id(&snap)?;
@@ -2875,6 +2899,7 @@ mod tests {
             },
             last_attempt: None,
             reset_tokens: None,
+            quota_model: None,
         };
         let normalized = advance_provider_to_now(
             provider,
@@ -2925,6 +2950,7 @@ mod tests {
                 },
                 last_attempt: None,
                 reset_tokens: None,
+                quota_model: None,
             }],
         );
         let advanced = super::advance_cached_snapshot(cached, captured + 2 * 3_600);
@@ -2976,6 +3002,7 @@ mod tests {
                 },
                 last_attempt: None,
                 reset_tokens: None,
+                quota_model: None,
             }],
         );
         let reused = super::advance_cached_snapshot(cached, captured + 1);
@@ -3112,6 +3139,7 @@ mod tests {
                 },
                 last_attempt: None,
                 reset_tokens: None,
+                quota_model: None,
             }],
         );
         let timed_out = build_dashboard(
@@ -3136,6 +3164,7 @@ mod tests {
                     retry_after_unix_secs: None,
                 }),
                 reset_tokens: None,
+                quota_model: None,
             }],
         );
         let merged = super::preserve_recent_live_on_timeout(Some(&prev), timed_out, now, 600);
@@ -3303,6 +3332,7 @@ mod tests {
                 scope_label: Some(pace_core::NonEmptyLabel::new("5h & 7d")?),
                 redeem_hint: None,
             }),
+            quota_model: None,
         };
 
         let still_live = super::advance_provider_to_now(
@@ -3512,6 +3542,7 @@ mod tests {
             },
             last_attempt: None,
             reset_tokens: None,
+            quota_model: None,
         })
     }
 
@@ -3531,6 +3562,7 @@ mod tests {
             },
             last_attempt: None,
             reset_tokens: None,
+            quota_model: None,
         })
     }
 
@@ -3753,6 +3785,7 @@ mod tests {
             },
             last_attempt: None,
             reset_tokens: None,
+            quota_model: None,
         };
         let work_active = ProviderSnapshot {
             id: ProviderId::ClaudePro,
@@ -3780,6 +3813,7 @@ mod tests {
             },
             last_attempt: None,
             reset_tokens: None,
+            quota_model: None,
         };
         let prev = build_dashboard(now - 30, vec![personal, work_active.clone()]);
         let timed_out_personal = ProviderSnapshot {
@@ -3795,6 +3829,7 @@ mod tests {
             },
             last_attempt: None,
             reset_tokens: None,
+            quota_model: None,
         };
         let fresh = build_dashboard(now, vec![timed_out_personal, work_active]);
         let (merged, claude_restored) = super::preserve_recent_live_on_timeout_inner(
@@ -3847,6 +3882,7 @@ mod tests {
             },
             last_attempt: attempt,
             reset_tokens: None,
+            quota_model: None,
         }
     }
 
@@ -4280,6 +4316,7 @@ mod tests {
                     },
                     last_attempt: None,
                     reset_tokens: None,
+                    quota_model: None,
                 }],
             )
         };
