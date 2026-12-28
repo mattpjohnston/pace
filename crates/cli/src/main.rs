@@ -1564,25 +1564,47 @@ fn init_tracing(verbose: bool, color_mode: ColorMode) {
 }
 
 #[cfg(unix)]
+fn is_tty_disconnected(fd: &std::os::fd::OwnedFd) -> bool {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    let zero = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    let mut fds = [PollFd::new(fd, PollFlags::HUP)];
+    if let Ok(n) = poll(&mut fds, Some(&zero))
+        && n > 0
+    {
+        let revents = fds[0].revents();
+        if !revents.contains(PollFlags::NVAL) && revents.intersects(PollFlags::HUP | PollFlags::ERR)
+        {
+            return true;
+        }
+    }
+    rustix::termios::tcgetattr(fd).is_err()
+}
+
+#[cfg(unix)]
 struct TerminalWatchGuard {
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    disconnected: std::sync::Arc<std::sync::atomic::AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
 #[cfg(unix)]
 impl TerminalWatchGuard {
-    fn shutdown(&mut self) {
+    fn shutdown(&mut self) -> bool {
         self.stop.store(true, std::sync::atomic::Ordering::Release);
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
+        self.disconnected.load(std::sync::atomic::Ordering::Acquire)
     }
 }
 
 #[cfg(unix)]
 impl Drop for TerminalWatchGuard {
     fn drop(&mut self) {
-        self.shutdown();
+        let _ = self.shutdown();
     }
 }
 
@@ -1613,7 +1635,9 @@ fn watch_terminal_disconnect() -> std::io::Result<TerminalWatchGuard> {
             .into()
     };
     let stop = Arc::new(AtomicBool::new(false));
+    let disconnected = Arc::new(AtomicBool::new(false));
     let thread_stop = Arc::clone(&stop);
+    let thread_disconnected = Arc::clone(&disconnected);
     let handle = std::thread::Builder::new()
         .name("terminal-watch".into())
         .spawn(move || {
@@ -1626,27 +1650,43 @@ fn watch_terminal_disconnect() -> std::io::Result<TerminalWatchGuard> {
             let mut fds = [PollFd::new(&input, PollFlags::HUP)];
             loop {
                 if thread_stop.load(Ordering::Acquire) {
-                    return;
+                    break;
                 }
                 match poll(&mut fds, Some(&timeout)) {
-                    Ok(0) | Err(Errno::INTR) => {}
-                    Err(_) => return,
-                    Ok(_) => break,
+                    Ok(0) => {
+                        if rustix::termios::tcgetattr(&input).is_err() {
+                            std::process::exit(0);
+                        }
+                    }
+                    Err(Errno::INTR) => {}
+                    Err(_) => {
+                        if rustix::termios::tcgetattr(&input).is_err() {
+                            std::process::exit(0);
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    Ok(_) => {
+                        let events = fds[0].revents();
+                        // macOS can report NVAL for a healthy but unpollable /dev/tty.
+                        if !events.contains(PollFlags::NVAL)
+                            && events.intersects(PollFlags::HUP | PollFlags::ERR)
+                        {
+                            std::process::exit(0);
+                        }
+                        if rustix::termios::tcgetattr(&input).is_err() {
+                            std::process::exit(0);
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
                 }
             }
-            if thread_stop.load(Ordering::Acquire) {
-                return;
-            }
-            let events = fds[0].revents();
-            // macOS can report NVAL for a healthy but unpollable /dev/tty.
-            if !events.contains(PollFlags::NVAL)
-                && events.intersects(PollFlags::HUP | PollFlags::ERR)
-            {
-                std::process::exit(0);
+            if is_tty_disconnected(&input) {
+                thread_disconnected.store(true, Ordering::Release);
             }
         })?;
     Ok(TerminalWatchGuard {
         stop,
+        disconnected,
         handle: Some(handle),
     })
 }
@@ -1656,7 +1696,7 @@ fn run_tui_command(fixture_dir: Option<&str>, now: u64, color_mode: ColorMode) -
     let mut terminal_watch = match watch_terminal_disconnect() {
         Ok(guard) => guard,
         Err(err) => {
-            eprintln!("pace tui error: {err}");
+            let _ = writeln!(std::io::stderr(), "pace tui error: {err}");
             return ExitCode::FAILURE;
         }
     };
@@ -1666,9 +1706,15 @@ fn run_tui_command(fixture_dir: Option<&str>, now: u64, color_mode: ColorMode) -
     let auto_refresh = fixture_dir.is_none();
     let fixture_owned = fixture_dir.map(str::to_owned);
     let spend_fixture = fixture_owned.clone();
+    #[cfg(unix)]
+    let was_disconnected = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    #[cfg(unix)]
+    let disconnected_flag = std::sync::Arc::clone(&was_disconnected);
     let before_restore = move || {
         #[cfg(unix)]
-        terminal_watch.shutdown();
+        if terminal_watch.shutdown() {
+            disconnected_flag.store(true, std::sync::atomic::Ordering::Release);
+        }
     };
     let res = pace_tui::run_tui_with_spend_color_and_before_restore(
         initial,
@@ -1698,7 +1744,12 @@ fn run_tui_command(fixture_dir: Option<&str>, now: u64, color_mode: ColorMode) -
         before_restore,
     );
     if let Err(err) = res {
-        eprintln!("pace tui error: {err}");
+        #[cfg(unix)]
+        if was_disconnected.load(std::sync::atomic::Ordering::Acquire) {
+            return ExitCode::SUCCESS;
+        }
+        // Write without `eprintln!` so a closed PTY stderr cannot panic.
+        let _ = writeln!(std::io::stderr(), "pace tui error: {err}");
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS

@@ -1,12 +1,16 @@
 use crate::ColorMode;
 use crate::ui::{TuiState, UiMode, filtered_providers, render_dashboard_with_spend_at};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::execute;
+use crossterm::terminal::{
+    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+};
 use pace_core::{DashboardSnapshot, SpendSnapshot};
-use ratatui::DefaultTerminal;
-use ratatui::backend::{Backend as _, ClearType};
+use ratatui::backend::{Backend as _, ClearType, CrosstermBackend};
 use ratatui::layout::Position;
+use ratatui::{DefaultTerminal, Terminal};
 use std::io;
-use std::sync::mpsc;
+use std::sync::{Once, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -101,10 +105,23 @@ where
     )
 }
 
+fn install_quiet_panic_hook() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            // Never emit diagnostics to stderr here: a closed PTY can trigger a double panic.
+            let _ = disable_raw_mode();
+            let _ = execute!(io::stdout(), LeaveAlternateScreen);
+            prev(info);
+        }));
+    });
+}
+
 /// Launches the interactive TUI with explicit [`ColorMode`] and a cleanup hook invoked before
 /// restoring terminal state.
 ///
-/// Running `before_restore` prior to [`ratatui::try_restore`] lets callers release any auxiliary
+/// Running `before_restore` prior to restoring raw mode lets callers release any auxiliary
 /// `/dev/tty` descriptor so restoration succeeds even under tight file-descriptor limits.
 ///
 /// # Errors
@@ -125,26 +142,53 @@ where
     S: FnMut(u16, bool) -> Option<SpendSnapshot> + Send + 'static,
     C: FnOnce(),
 {
-    let mut terminal = ratatui::try_init()?;
-    let result = (|| {
-        // Clear via the backend directly instead of `terminal.clear()`, which queries
-        // cursor position (`\x1b[6n`) and can stall or fail on redirected/truncated streams.
-        terminal.backend_mut().clear_region(ClearType::All)?;
-        terminal
-            .backend_mut()
-            .set_cursor_position(Position::ORIGIN)?;
-        run_loop(
-            &mut terminal,
-            initial,
-            initial_spend,
-            auto_refresh,
-            color_mode,
-            load_snapshot,
-            load_spend,
-        )
-    })();
+    install_quiet_panic_hook();
+    let mut alt_screen = false;
+    let (raw_enabled, result) = if let Err(err) = enable_raw_mode() {
+        (false, Err(err))
+    } else {
+        let res = (|| {
+            execute!(io::stdout(), EnterAlternateScreen)?;
+            alt_screen = true;
+            let backend = CrosstermBackend::new(io::stdout());
+            let mut terminal: DefaultTerminal = Terminal::new(backend)?;
+            // Clear via the backend directly instead of `terminal.clear()`, which queries
+            // cursor position (`\x1b[6n`) and can stall or fail on redirected/truncated streams.
+            terminal.backend_mut().clear_region(ClearType::All)?;
+            terminal
+                .backend_mut()
+                .set_cursor_position(Position::ORIGIN)?;
+            run_loop(
+                &mut terminal,
+                initial,
+                initial_spend,
+                auto_refresh,
+                color_mode,
+                load_snapshot,
+                load_spend,
+            )
+        })();
+        (true, res)
+    };
     before_restore();
-    let restore_result = ratatui::try_restore();
+    let raw_restore = if raw_enabled {
+        disable_raw_mode()
+    } else {
+        Ok(())
+    };
+    let alt_restore = if alt_screen {
+        execute!(io::stdout(), LeaveAlternateScreen)
+    } else {
+        Ok(())
+    };
+    let restore_result = match (raw_restore, alt_restore) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(err), Ok(())) | (Ok(()), Err(err)) => Err(err),
+        (Err(raw_err), Err(alt_err)) => Err(io::Error::new(
+            raw_err.kind(),
+            format!("{raw_err}; {alt_err}"),
+        )),
+    };
     match (result, restore_result) {
         (Ok(()), Ok(())) => Ok(()),
         (Ok(()), Err(restore_err)) => Err(io::Error::new(

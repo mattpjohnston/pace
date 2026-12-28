@@ -5,6 +5,8 @@ use std::process::Command;
 // A single shared PTY driver covers both non-controlling-TTY sessions (where
 // SIGHUP cannot mask a broken-read hang) and controlling-TTY sessions (matching
 // interactive shells, including redirected stdin with SIGHUP ignored).
+// Restoration tests run a session-leader wrapper around the pace grandchild so
+// XNU cannot revoke the slave PTY before tcgetattr inspects it.
 const DRIVER: &str = r"
 import codecs, errno, fcntl, os, pty, re, resource, select, signal, struct, sys, termios, time
 
@@ -86,39 +88,80 @@ def read_chunk(master, timeout):
         raise
     return chunk
 
-def spawn_pty(controlling_tty, redirect_stdin, ignore_hup, keep_slave, nofile=None):
+def exec_target(slave, master, redirect_stdin, ignore_hup, nofile, close_stdout):
+    if close_stdout:
+        pr, pw = os.pipe()
+        os.close(pr)
+        os.dup2(pw, 1)
+        if pw != 1:
+            os.close(pw)
+    else:
+        os.dup2(slave, 1)
+    os.dup2(slave, 2)
+    if redirect_stdin:
+        null_fd = os.open(os.devnull, os.O_RDONLY)
+        os.dup2(null_fd, 0)
+        if null_fd != 0:
+            os.close(null_fd)
+    else:
+        os.dup2(slave, 0)
+    if slave > 2:
+        os.close(slave)
+    if master is not None and master > 2:
+        os.close(master)
+    if ignore_hup:
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    if nofile is not None:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (nofile, nofile))
+    os.execve(binary, cmd, env)
+
+def spawn_pty(controlling_tty, redirect_stdin, ignore_hup, use_wrapper, nofile=None, close_stdout=False):
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 32, 100, 0, 0))
+    if not use_wrapper:
+        pid = os.fork()
+        if pid == 0:
+            try:
+                os.setsid()
+                if controlling_tty:
+                    fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+                exec_target(slave, master, redirect_stdin, ignore_hup, nofile, close_stdout)
+            except BaseException:
+                os._exit(127)
+        os.close(slave)
+        return pid, master, None
+    r_fd, w_fd = os.pipe()
     pid = os.fork()
     if pid == 0:
         try:
             os.setsid()
             if controlling_tty:
                 fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
-            os.dup2(slave, 1)
-            os.dup2(slave, 2)
-            if redirect_stdin:
-                null_fd = os.open(os.devnull, os.O_RDONLY)
-                os.dup2(null_fd, 0)
-                if null_fd != 0:
-                    os.close(null_fd)
-            else:
-                os.dup2(slave, 0)
-            if slave > 2:
-                os.close(slave)
-            if master > 2:
-                os.close(master)
-            if ignore_hup:
-                signal.signal(signal.SIGHUP, signal.SIG_IGN)
-            if nofile is not None:
-                resource.setrlimit(resource.RLIMIT_NOFILE, (nofile, nofile))
-            os.execve(binary, cmd, env)
-        except BaseException:
-            os._exit(127)
-    if not keep_slave:
-        os.close(slave)
-        slave = None
-    return pid, master, slave
+            os.close(master)
+            os.close(r_fd)
+            grandchild = os.fork()
+            if grandchild == 0:
+                try:
+                    os.close(w_fd)
+                    exec_target(slave, None, redirect_stdin, ignore_hup, nofile, close_stdout)
+                except BaseException:
+                    os._exit(127)
+            _, status = os.waitpid(grandchild, 0)
+            rc = os.waitstatus_to_exitcode(status)
+            lflag = termios.tcgetattr(slave)[3]
+            write_all(w_fd, f'{rc} {lflag}\n'.encode())
+            os.close(w_fd)
+            os.close(slave)
+            os._exit(0)
+        except BaseException as exc:
+            try:
+                write_all(w_fd, f'ERR {exc!r}\n'.encode())
+            except OSError:
+                pass
+            os._exit(1)
+    os.close(slave)
+    os.close(w_fd)
+    return pid, master, r_fd
 
 def reap_child(pid, deadline):
     while True:
@@ -157,11 +200,24 @@ def wait_and_drain(pid, master, raw, scr, deadline):
         scr.feed(chunk)
     return rc
 
-def cleanup(pid, master, slave, reaped):
+def read_wrapper_result(label, r_fd):
+    data = bytearray()
+    while True:
+        chunk = os.read(r_fd, 256)
+        if not chunk:
+            break
+        data.extend(chunk)
+    text = data.decode('utf-8', 'replace').strip()
+    if not text or text.startswith('ERR '):
+        sys.exit(f'{label}: wrapper failed: {text!r}')
+    rc_str, lflag_str = text.split()
+    return int(rc_str), int(lflag_str)
+
+def cleanup(pid, master, r_fd, reaped):
     if master is not None:
         os.close(master)
-    if slave is not None:
-        os.close(slave)
+    if r_fd is not None:
+        os.close(r_fd)
     if not reaped:
         try:
             done_pid, _ = os.waitpid(pid, os.WNOHANG)
@@ -171,12 +227,14 @@ def cleanup(pid, master, slave, reaped):
             os.kill(pid, signal.SIGKILL)
             os.waitpid(pid, 0)
 
-def check_terminal_restored(label, raw, slave):
+def check_mode_restored(label, lflag):
+    if not (lflag & termios.ICANON) or not (lflag & termios.ECHO):
+        sys.exit(f'{label}: terminal mode not restored; lflag={lflag:#x}')
+
+def check_terminal_restored(label, raw, lflag):
     if b'\x1b[?1049l' not in raw:
         sys.exit(f'{label}: missing alternate-screen exit sequence; tail={bytes(raw[-120:])!r}')
-    attrs = termios.tcgetattr(slave)
-    if not (attrs[3] & termios.ICANON) or not (attrs[3] & termios.ECHO):
-        sys.exit(f'{label}: terminal mode not restored; lflag={attrs[3]:#x}')
+    check_mode_restored(label, lflag)
 
 def read_until(master, raw, scr, check, deadline):
     while not check(raw, scr):
@@ -190,11 +248,11 @@ def read_until(master, raw, scr, check, deadline):
     return 'ok'
 
 def run_interactive(label, controlling_tty, redirect_stdin, verify_spend, nofile=None):
-    pid, master, slave = spawn_pty(
+    pid, master, r_fd = spawn_pty(
         controlling_tty=controlling_tty,
         redirect_stdin=redirect_stdin,
         ignore_hup=False,
-        keep_slave=True,
+        use_wrapper=True,
         nofile=nofile,
     )
     raw = bytearray()
@@ -211,15 +269,18 @@ def run_interactive(label, controlling_tty, redirect_stdin, verify_spend, nofile
         if b'\x1b[6n' in raw:
             sys.exit(f'{label}: emitted cursor query \\x1b[6n')
         if ready != 'ok':
-            rc = wait_and_drain(pid, master, raw, scr, time.monotonic() + 5)
-            reaped = rc is not None
+            wrc = wait_and_drain(pid, master, raw, scr, time.monotonic() + 5)
+            reaped = wrc is not None
             if nofile is not None:
-                if rc is None:
+                if wrc is None:
                     sys.exit(f'{label}: hung during startup (nofile={nofile})')
+                rc, lflag = read_wrapper_result(label, r_fd)
                 if b'\x1b[?1049h' in raw:
-                    check_terminal_restored(label, raw, slave)
+                    check_terminal_restored(label, raw, lflag)
+                else:
+                    check_mode_restored(label, lflag)
                 return rc
-            sys.exit(f'{label}: never rendered PACE ({ready}); rc={rc}; raw={bytes(raw[:160])!r}')
+            sys.exit(f'{label}: never rendered PACE ({ready}); raw={bytes(raw[:160])!r}')
         if verify_spend:
             write_all(master, b's')
             spend = read_until(
@@ -232,28 +293,56 @@ def run_interactive(label, controlling_tty, redirect_stdin, verify_spend, nofile
             if spend != 'ok':
                 sys.exit(f'{label}: [SPEND] never appeared ({spend}); top={scr.text()[:120]!r}')
         write_all(master, b'q')
-        rc = wait_and_drain(pid, master, raw, scr, time.monotonic() + 5)
-        reaped = rc is not None
-        if rc is None:
+        wrc = wait_and_drain(pid, master, raw, scr, time.monotonic() + 5)
+        reaped = wrc is not None
+        if wrc is None:
             sys.exit(f'{label}: still running 5s after q')
+        rc, lflag = read_wrapper_result(label, r_fd)
         if b'\x1b[6n' in raw:
             sys.exit(f'{label}: emitted cursor query \\x1b[6n')
         if rc == 0:
-            check_terminal_restored(label, raw, slave)
+            check_terminal_restored(label, raw, lflag)
         elif nofile is not None and b'\x1b[?1049h' in raw:
-            check_terminal_restored(label, raw, slave)
+            check_terminal_restored(label, raw, lflag)
         else:
             sys.exit(f'{label}: unexpected exit {rc}; tail={bytes(raw[-160:])!r}')
         return rc
     finally:
-        cleanup(pid, master, slave, reaped)
+        cleanup(pid, master, r_fd, reaped)
+
+def run_broken_stdout():
+    pid, master, r_fd = spawn_pty(
+        controlling_tty=True,
+        redirect_stdin=True,
+        ignore_hup=False,
+        use_wrapper=True,
+        close_stdout=True,
+    )
+    raw = bytearray()
+    scr = Screen()
+    reaped = False
+    try:
+        wrc = wait_and_drain(pid, master, raw, scr, time.monotonic() + 5)
+        reaped = wrc is not None
+        if wrc is None:
+            sys.exit(f'broken_stdout: still running after 5s; output={bytes(raw)!r}')
+        rc, lflag = read_wrapper_result('broken_stdout', r_fd)
+        if rc != 1:
+            sys.exit(f'broken_stdout: expected exit 1, got {rc}; output={bytes(raw)!r}')
+        if b'\x1b[?1049h' in raw:
+            sys.exit(f'broken_stdout: entered alternate screen; output={bytes(raw)!r}')
+        if b'panic' in raw.lower():
+            sys.exit(f'broken_stdout: panicked; output={bytes(raw)!r}')
+        check_mode_restored('broken_stdout', lflag)
+    finally:
+        cleanup(pid, master, r_fd, reaped)
 
 def run_disconnect(label, controlling_tty, redirect_stdin, ignore_hup, marker):
-    pid, master, slave = spawn_pty(
+    pid, master, r_fd = spawn_pty(
         controlling_tty=controlling_tty,
         redirect_stdin=redirect_stdin,
         ignore_hup=ignore_hup,
-        keep_slave=False,
+        use_wrapper=False,
     )
     raw = bytearray()
     scr = Screen()
@@ -279,14 +368,14 @@ def run_disconnect(label, controlling_tty, redirect_stdin, ignore_hup, marker):
         if rc != 0:
             sys.exit(f'{label}: unexpected exit {rc}')
     finally:
-        cleanup(pid, master, slave, reaped)
+        cleanup(pid, master, r_fd, reaped)
 
 def run_no_tty():
-    pid, master, slave = spawn_pty(
+    pid, master, r_fd = spawn_pty(
         controlling_tty=False,
         redirect_stdin=True,
         ignore_hup=False,
-        keep_slave=False,
+        use_wrapper=False,
     )
     raw = bytearray()
     scr = Screen()
@@ -300,13 +389,13 @@ def run_no_tty():
             sys.exit(f'no_tty: expected exit 1, got {rc}; output={bytes(raw)!r}')
         if b'\x1b[?1049h' in raw:
             sys.exit(f'no_tty: entered alternate screen; output={bytes(raw)!r}')
-        expected = b'pace tui requires an interactive terminal on stdin or a controlling /dev/tty'
+        expected = b'pace tui error: pace tui requires an interactive terminal on stdin or a controlling /dev/tty:'
         if expected not in raw:
-            sys.exit(f'no_tty: missing actionable message; output={bytes(raw)!r}')
+            sys.exit(f'no_tty: missing actionable message prefix; output={bytes(raw)!r}')
         if b'panic' in raw.lower():
             sys.exit(f'no_tty: panicked; output={bytes(raw)!r}')
     finally:
-        cleanup(pid, master, slave, reaped)
+        cleanup(pid, master, r_fd, reaped)
 
 if case == 'quit':
     run_interactive('quit', controlling_tty=False, redirect_stdin=False, verify_spend=False)
@@ -322,6 +411,8 @@ elif case == 'redirected_startup':
     run_disconnect('redirected_startup', controlling_tty=True, redirect_stdin=True, ignore_hup=True, marker=b'\x1b[?1049h')
 elif case == 'redirected_dashboard':
     run_disconnect('redirected_dashboard', controlling_tty=True, redirect_stdin=True, ignore_hup=True, marker=b'PACE')
+elif case == 'broken_stdout':
+    run_broken_stdout()
 elif case == 'tight_fd':
     saw_failure = False
     first_ok = None
@@ -391,6 +482,11 @@ fn redirected_stdin_with_controlling_tty_renders_and_quits() -> std::io::Result<
 fn redirected_stdin_disconnect_with_sighup_ignored() -> std::io::Result<()> {
     check_terminal("redirected_startup", true)?;
     check_terminal("redirected_dashboard", true)
+}
+
+#[test]
+fn partial_init_broken_stdout_restores_raw_mode() -> std::io::Result<()> {
+    check_terminal("broken_stdout", true)
 }
 
 #[test]
