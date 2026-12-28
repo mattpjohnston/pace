@@ -3037,6 +3037,7 @@ test("Settings Providers renders shared-scale allowance history comparison clean
   await expect(card.getByTestId("compare-peer-claude_pro::Personal")).toContainText(
     "▲ Burning hot",
   );
+  await expect(card.getByTestId("compare-peer-google_ultra::")).toContainText("Google AI · Gemini");
   // Healthy peers stay neutral monochrome; warning peer uses amber.
   await expect(
     card
@@ -3157,6 +3158,7 @@ test("Settings Providers renders shared-scale allowance history comparison clean
   await expect(card.getByTestId("compare-peer-claude_pro::Personal")).toContainText(
     "▲ Burning hot",
   );
+  await expect(card.getByTestId("compare-peer-google_ultra::")).toContainText("Google AI · Gemini");
 
   expect(consoleErrors).toEqual([]);
 });

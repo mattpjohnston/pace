@@ -1763,6 +1763,8 @@ summary:focus-visible,
 }
 
 .pace-compare-pct {
+  min-width: 4ch;
+  text-align: right;
   font-size: 12px;
   font-weight: 500;
   color: var(--ink);

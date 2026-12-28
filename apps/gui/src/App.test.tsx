@@ -9613,4 +9613,226 @@ describe("App progressive disclosure & native settings", () => {
       expect(screen.getByTestId("allowance-compare-timestamp").textContent).toContain("Latest");
     });
   });
+
+  test("buildSharedAllowanceComparison matches status and pool_label strictly to the primary history window", () => {
+    const baseNow = 1_765_000_000;
+    const googleTwoPools: ProviderSnapshot = {
+      id: "google_ultra",
+      display_name: "Google AI",
+      short_code: "Gemini",
+      account_label: null,
+      account_active: null,
+      source_health: "live_local",
+      detected_path: "~/.gemini",
+      state: {
+        status: "active",
+        plan_label: "Google AI",
+        windows: [
+          {
+            kind: "rolling_5h",
+            pool_label: "Gemini",
+            used: 0.34,
+            elapsed: 0.5,
+            window_secs: 18_000,
+            resets_in_secs: 9_000,
+            pace: { kind: "on_pace", headroom: 0.16 },
+            observed_at_unix_secs: baseNow,
+            cost_usd: null,
+            budget_usd: null,
+          },
+          {
+            kind: "rolling_5h",
+            pool_label: "Claude & GPT",
+            used: 1,
+            elapsed: 0.5,
+            window_secs: 18_000,
+            resets_in_secs: 9_000,
+            pace: { kind: "exhausted" },
+            observed_at_unix_secs: baseNow,
+            cost_usd: null,
+            budget_usd: null,
+          },
+        ],
+        sparkline: [],
+        allowance_history: [
+          {
+            observed_at_unix_secs: baseNow - 600,
+            used_percent: 20,
+            window_kind: "rolling_5h",
+            reset_boundary: false,
+            offline_gap: false,
+          },
+          {
+            observed_at_unix_secs: baseNow,
+            used_percent: 34,
+            window_kind: "rolling_5h",
+            reset_boundary: false,
+            offline_gap: false,
+          },
+        ],
+        top_attribution: null,
+      },
+      last_attempt: null,
+      reset_tokens: null,
+    };
+
+    const claudePeer: ProviderSnapshot = {
+      id: "claude_pro",
+      display_name: "Claude",
+      short_code: "Claude",
+      account_label: "Personal",
+      account_active: null,
+      source_health: "live_local",
+      detected_path: "~/.claude",
+      state: {
+        status: "active",
+        plan_label: "Claude Pro",
+        windows: [
+          {
+            kind: "rolling_5h",
+            pool_label: null,
+            used: 0.2,
+            elapsed: 0.5,
+            window_secs: 18_000,
+            resets_in_secs: 9_000,
+            pace: { kind: "on_pace", headroom: 0.3 },
+            observed_at_unix_secs: baseNow,
+            cost_usd: null,
+            budget_usd: null,
+          },
+        ],
+        sparkline: [],
+        allowance_history: [
+          {
+            observed_at_unix_secs: baseNow - 600,
+            used_percent: 10,
+            window_kind: "rolling_5h",
+            reset_boundary: false,
+            offline_gap: false,
+          },
+          {
+            observed_at_unix_secs: baseNow,
+            used_percent: 20,
+            window_kind: "rolling_5h",
+            reset_boundary: false,
+            offline_gap: false,
+          },
+        ],
+        top_attribution: null,
+      },
+      last_attempt: null,
+      reset_tokens: null,
+    };
+
+    const snapshot: DashboardSnapshot = {
+      schema_version: 2,
+      captured_at_unix_secs: baseNow,
+      evaluated_at_unix_secs: baseNow,
+      active_count: 2,
+      degraded_count: 0,
+      total_providers: 2,
+      bottleneck: null,
+      providers: [googleTwoPools, claudePeer],
+    };
+
+    const groups = buildSharedAllowanceComparison(snapshot, baseNow);
+    expect(groups).toHaveLength(1);
+    const googleSeries = groups[0]!.series.find((s) => s.providerId === "google_ultra")!;
+    // Primary history window is the first min-duration window (`Gemini`), not exhausted `Claude & GPT`.
+    expect(googleSeries.poolLabel).toBe("Gemini");
+    expect(googleSeries.severity).toBe("ok");
+    expect(googleSeries.statusMarker).toEqual({ kind: "none" });
+
+    render(() => <AllowanceCompareCard snapshot={snapshot} />);
+    const googleRow = screen.getByTestId("compare-peer-google_ultra::");
+    expect(googleRow.textContent).toContain("Google AI · Gemini");
+    expect(googleRow.textContent).not.toContain("Exhausted");
+  });
+
+  test("AllowanceCompareCard pins the displayed cadence once scrubbed so newly arriving cadences do not yank the user", async () => {
+    const baseNow = 1_765_000_000;
+    const makeWeeklyPeer = (
+      id: ProviderSnapshot["id"],
+      display_name: string,
+    ): ProviderSnapshot => ({
+      id,
+      display_name,
+      short_code: display_name,
+      account_label: null,
+      account_active: null,
+      source_health: "live_local",
+      detected_path: `/tmp/${id}`,
+      state: {
+        status: "active",
+        plan_label: `${display_name} Plan`,
+        windows: [
+          {
+            kind: "weekly_7d",
+            pool_label: null,
+            used: 0.3,
+            elapsed: 0.4,
+            window_secs: 604_800,
+            resets_in_secs: 300_000,
+            pace: { kind: "on_pace", headroom: 0.1 },
+            observed_at_unix_secs: baseNow,
+            cost_usd: null,
+            budget_usd: null,
+          },
+        ],
+        sparkline: [],
+        allowance_history: [
+          {
+            observed_at_unix_secs: baseNow - 3_600,
+            used_percent: 20,
+            window_kind: "weekly_7d",
+            reset_boundary: false,
+            offline_gap: false,
+          },
+          {
+            observed_at_unix_secs: baseNow,
+            used_percent: 30,
+            window_kind: "weekly_7d",
+            reset_boundary: false,
+            offline_gap: false,
+          },
+        ],
+        top_attribution: null,
+      },
+      last_attempt: null,
+      reset_tokens: null,
+    });
+
+    const initial: DashboardSnapshot = {
+      schema_version: 2,
+      captured_at_unix_secs: baseNow,
+      evaluated_at_unix_secs: baseNow,
+      active_count: 2,
+      degraded_count: 0,
+      total_providers: 2,
+      bottleneck: null,
+      providers: [
+        makeWeeklyPeer("claude_pro", "Claude"),
+        makeWeeklyPeer("google_ultra", "Google AI"),
+      ],
+    };
+    const [snap, setSnap] = createSignal(initial);
+    render(() => <AllowanceCompareCard snapshot={snap()} />);
+
+    const slider = screen.getByRole("slider", { name: "Compare 7d allowance history" });
+    fireEvent.keyDown(slider, { key: "ArrowLeft" });
+    await waitFor(() => {
+      expect(screen.getByTestId("allowance-compare-card").textContent).toContain("7d window");
+    });
+
+    // Background refresh introduces a qualifying 5h cadence group; user stays on 7d.
+    const withFiveHour: DashboardSnapshot = {
+      ...structuredClone(bridge.PREVIEW_SNAPSHOT),
+      providers: [...initial.providers, ...structuredClone(bridge.PREVIEW_SNAPSHOT.providers)],
+    };
+    setSnap(withFiveHour);
+    await waitFor(() => {
+      expect(screen.getByTestId("allowance-compare-card").textContent).toContain("7d window");
+      expect(screen.getByRole("button", { name: "7d" }).getAttribute("aria-pressed")).toBe("true");
+    });
+  });
 });

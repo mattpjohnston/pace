@@ -16,9 +16,14 @@ export interface AllowanceCompareCardProps {
 }
 
 function peerHeading(series: AllowanceComparisonSeries): string {
-  return series.accountLabel
-    ? `${series.displayName} · ${series.accountLabel}`
-    : series.displayName;
+  const parts = [series.displayName];
+  if (series.accountLabel) {
+    parts.push(series.accountLabel);
+  }
+  if (series.poolLabel) {
+    parts.push(series.poolLabel);
+  }
+  return parts.join(" · ");
 }
 
 function formatSpanBounds(minTs: number, maxTs: number, refNowUnix: number): string {
@@ -148,6 +153,9 @@ export function AllowanceCompareCard(props: AllowanceCompareCardProps) {
       return undefined;
     }
     const snapped = nearestTimestamp(group.timestamps, rawTs);
+    if (selectedKind() === null) {
+      setSelectedKind(group.windowKind);
+    }
     setPinnedTs(snapped >= group.maxTs ? null : snapped);
     return snapped;
   };
@@ -174,6 +182,9 @@ export function AllowanceCompareCard(props: AllowanceCompareCardProps) {
     e.preventDefault();
     const targetTs = group.timestamps[nextIdx];
     if (targetTs !== undefined) {
+      if (selectedKind() === null) {
+        setSelectedKind(group.windowKind);
+      }
       setPinnedTs(nextIdx >= lastIdx ? null : targetTs);
     }
   };
@@ -330,13 +341,13 @@ export function AllowanceCompareCard(props: AllowanceCompareCardProps) {
                                     );
                                     return (
                                       <>
-                                        <span class="pace-compare-pct">{pct}%</span>
                                         <Show when={r.point.reset_boundary}>
                                           <span class="pace-compare-event">Reset</span>
                                         </Show>
                                         <Show when={r.point.offline_gap}>
                                           <span class="pace-compare-event">Gap</span>
                                         </Show>
+                                        <span class="pace-compare-pct">{pct}%</span>
                                       </>
                                     );
                                   })()}

@@ -7,6 +7,7 @@ import type {
   MenuBarToken,
   PaceStatus,
   ProviderSnapshot,
+  QuotaWindow,
   RefreshAttempt,
   SourceHealth,
   TokenCounts,
@@ -477,6 +478,7 @@ export interface AllowanceComparisonSeries {
   shortCode: string;
   accountLabel: string | null;
   accountActive: boolean | null;
+  poolLabel: string | null;
   planLabel: string;
   windowKind: WindowKind;
   points: AllowanceHistoryPoint[];
@@ -580,19 +582,46 @@ function normalizeComparisonPoints(
   );
 }
 
+/** Mirrors `pace_providers::history::select_primary_history_window` (`min_by_key` keeps first on ties). */
+function selectPrimaryHistoryWindow(windows: readonly QuotaWindow[]): QuotaWindow | null {
+  let best: QuotaWindow | null = null;
+  for (const win of windows) {
+    if (best === null || win.window_secs < best.window_secs) {
+      best = win;
+    }
+  }
+  return best;
+}
+
 function comparisonStatusForProvider(
   provider: ProviderSnapshot,
   windowKind: WindowKind,
   capturedAtUnix: number,
   nowUnix: number,
-): { severity: AllowanceComparisonSeverity; statusMarker: AllowanceComparisonStatusMarker } {
+): {
+  severity: AllowanceComparisonSeverity;
+  statusMarker: AllowanceComparisonStatusMarker;
+  poolLabel: string | null;
+} {
+  let poolLabel: string | null = null;
   if (provider.state.status === "active") {
-    const matching = provider.state.windows.filter((w) => w.kind === windowKind);
-    if (matching.some((w) => w.pace.kind === "exhausted")) {
-      return { severity: "crit", statusMarker: { kind: "exhausted", label: "Exhausted" } };
-    }
-    if (matching.some((w) => w.pace.kind === "burning_hot")) {
-      return { severity: "warn", statusMarker: { kind: "burning_hot", label: "Burning hot" } };
+    const primary = selectPrimaryHistoryWindow(provider.state.windows);
+    if (primary && primary.kind === windowKind) {
+      poolLabel = primary.pool_label;
+      if (primary.pace.kind === "exhausted") {
+        return {
+          severity: "crit",
+          statusMarker: { kind: "exhausted", label: "Exhausted" },
+          poolLabel,
+        };
+      }
+      if (primary.pace.kind === "burning_hot") {
+        return {
+          severity: "warn",
+          statusMarker: { kind: "burning_hot", label: "Burning hot" },
+          poolLabel,
+        };
+      }
     }
   }
   if (isProviderStaleOrFailing(provider, capturedAtUnix, nowUnix)) {
@@ -600,9 +629,9 @@ function comparisonStatusForProvider(
       provider.last_attempt && provider.last_attempt.kind !== "ok"
         ? formatRefreshAttemptShort(provider.last_attempt)
         : "Stale";
-    return { severity: "warn", statusMarker: { kind: "degraded", label } };
+    return { severity: "warn", statusMarker: { kind: "degraded", label }, poolLabel };
   }
-  return { severity: "ok", statusMarker: { kind: "none" } };
+  return { severity: "ok", statusMarker: { kind: "none" }, poolLabel };
 }
 
 /**
@@ -644,7 +673,7 @@ export function buildSharedAllowanceComparison(
       seenKeys.set(baseKey, count);
       const key = count === 1 ? baseKey : `${baseKey}#${count}`;
       const { resetCount, gapCount } = summarizeHistoryEvents(points);
-      const { severity, statusMarker } = comparisonStatusForProvider(
+      const { severity, statusMarker, poolLabel } = comparisonStatusForProvider(
         provider,
         windowKind,
         snapshot.captured_at_unix_secs,
@@ -657,6 +686,7 @@ export function buildSharedAllowanceComparison(
         shortCode: provider.short_code,
         accountLabel: provider.account_label ?? null,
         accountActive: provider.account_active ?? null,
+        poolLabel,
         planLabel: provider.state.plan_label,
         windowKind,
         points,
