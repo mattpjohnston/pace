@@ -1,12 +1,14 @@
 import { createMemo, createSignal, For, Show } from "solid-js";
-import type { DashboardSnapshot, WindowKind } from "../generated";
+import type { DashboardSnapshot } from "../generated";
 import {
   type AllowanceComparisonGroup,
   type AllowanceComparisonSeries,
+  type AllowanceComparisonStatusMarker,
   buildSharedAllowanceComparison,
   formatHistoryTimestamp,
   resolveComparisonSampleAtTimestamp,
   type ResolvedComparisonSample,
+  spanRequiresHistoryDate,
 } from "../lib/format";
 import { BurnScrubber } from "./BurnScrubber";
 import { ProviderGlyph } from "./Icons";
@@ -26,8 +28,15 @@ function peerHeading(series: AllowanceComparisonSeries): string {
   return parts.join(" · ");
 }
 
-function formatSpanBounds(minTs: number, maxTs: number, refNowUnix: number): string {
-  return `${formatHistoryTimestamp(minTs, refNowUnix)}–${formatHistoryTimestamp(maxTs, refNowUnix)}`;
+function formatSpanBounds(
+  minTs: number,
+  maxTs: number,
+  refNowUnix: number,
+  includeDate: boolean,
+): string {
+  const start = formatHistoryTimestamp(minTs, refNowUnix, undefined, includeDate);
+  const end = formatHistoryTimestamp(maxTs, refNowUnix, undefined, includeDate);
+  return `${start}–${end}`;
 }
 
 function noReadingDetail(
@@ -45,11 +54,11 @@ function noReadingDetail(
   }
 }
 
-function statusSymbol(kind: AllowanceComparisonSeries["statusMarker"]["kind"]): string {
+function statusSymbol(kind: AllowanceComparisonStatusMarker["kind"]): string {
   return kind === "exhausted" ? "×" : "▲";
 }
 
-function statusColor(kind: AllowanceComparisonSeries["statusMarker"]["kind"]): string {
+function statusColor(kind: AllowanceComparisonStatusMarker["kind"]): string {
   return kind === "exhausted" ? "var(--crit)" : "var(--warn)";
 }
 
@@ -85,6 +94,7 @@ function peerValueText(
   series: AllowanceComparisonSeries,
   resolved: ResolvedComparisonSample,
   refNowUnix: number,
+  includeDate: boolean,
 ): string {
   const name = peerHeading(series);
   if (resolved.kind === "no_reading") {
@@ -93,7 +103,13 @@ function peerValueText(
   const pct = Math.min(100, Math.max(0, Math.round(resolved.point.used_percent)));
   const extras: string[] = [];
   if (!resolved.exact) {
-    extras.push(`at ${formatHistoryTimestamp(resolved.point.observed_at_unix_secs, refNowUnix)}`);
+    const stamp = formatHistoryTimestamp(
+      resolved.point.observed_at_unix_secs,
+      refNowUnix,
+      undefined,
+      includeDate,
+    );
+    extras.push(`at ${stamp}`);
   }
   if (resolved.point.reset_boundary) {
     extras.push("reset boundary");
@@ -110,63 +126,69 @@ export function AllowanceCompareCard(props: AllowanceCompareCardProps) {
   );
   const groups = createMemo(() => buildSharedAllowanceComparison(props.snapshot, refNowUnix()));
 
-  const [selectedKind, setSelectedKind] = createSignal<WindowKind | null>(null);
-  const [pinnedTs, setPinnedTs] = createSignal<number | null>(null);
+  const [selectedGroupKey, setSelectedGroupKey] = createSignal<string | null>(null);
+  const [pinnedByGroup, setPinnedByGroup] = createSignal<Record<string, number>>({});
 
   const activeGroup = createMemo<AllowanceComparisonGroup | null>(() => {
     const list = groups();
     if (list.length === 0) {
       return null;
     }
-    const chosen = selectedKind();
-    return list.find((g) => g.windowKind === chosen) ?? list[0] ?? null;
+    const chosen = selectedGroupKey();
+    return list.find((g) => g.key === chosen) ?? list[0] ?? null;
   });
 
-  const activeTs = createMemo<number>(() => {
-    const group = activeGroup();
-    return group ? resolveGroupTimestamp(group, pinnedTs()) : 0;
-  });
-
-  const activeSliderIdx = createMemo<number>(() => {
-    const group = activeGroup();
-    if (!group || group.timestamps.length === 0) {
-      return 0;
-    }
-    const target = activeTs();
-    const idx = group.timestamps.indexOf(target);
-    return idx >= 0 ? idx : Math.max(0, group.timestamps.length - 1);
-  });
-
-  const isLatest = createMemo(() => {
-    const group = activeGroup();
-    return group !== null && activeTs() >= group.maxTs;
-  });
-
-  const handleSelectKind = (kind: WindowKind) => {
-    setSelectedKind(kind);
-    setPinnedTs(null);
+  const handleSelectGroup = (groupKey: string) => {
+    setSelectedGroupKey(groupKey);
+    setPinnedByGroup((prev) => {
+      if (!(groupKey in prev)) {
+        return prev;
+      }
+      const next = { ...prev };
+      delete next[groupKey];
+      return next;
+    });
   };
 
-  const handleScrubTimestamp = (rawTs: number): number | undefined => {
-    const group = activeGroup();
-    if (!group || group.timestamps.length === 0) {
+  const setGroupPinnedTs = (group: AllowanceComparisonGroup, nextTs: number | null) => {
+    setSelectedGroupKey(group.key);
+    setPinnedByGroup((prev) => {
+      if (nextTs === null || nextTs >= group.maxTs) {
+        if (!(group.key in prev)) {
+          return prev;
+        }
+        const next = { ...prev };
+        delete next[group.key];
+        return next;
+      }
+      if (prev[group.key] === nextTs) {
+        return prev;
+      }
+      return { ...prev, [group.key]: nextTs };
+    });
+  };
+
+  const handleScrubTimestamp = (
+    group: AllowanceComparisonGroup,
+    rawTs: number,
+  ): number | undefined => {
+    if (group.timestamps.length === 0) {
       return undefined;
     }
     const snapped = nearestTimestamp(group.timestamps, rawTs);
-    if (selectedKind() === null) {
-      setSelectedKind(group.windowKind);
-    }
-    setPinnedTs(snapped >= group.maxTs ? null : snapped);
+    setGroupPinnedTs(group, snapped >= group.maxTs ? null : snapped);
     return snapped;
   };
 
-  const handleSliderKeyDown = (e: KeyboardEvent) => {
-    const group = activeGroup();
-    if (!group || group.timestamps.length === 0) {
+  const handleSliderKeyDown = (
+    group: AllowanceComparisonGroup,
+    curIdx: number,
+    e: KeyboardEvent,
+  ) => {
+    if (group.timestamps.length === 0) {
       return;
     }
     const lastIdx = group.timestamps.length - 1;
-    const curIdx = activeSliderIdx();
     let nextIdx = -1;
     if (e.key === "ArrowLeft" || e.key === "ArrowDown") {
       nextIdx = Math.max(0, curIdx - 1);
@@ -182,33 +204,44 @@ export function AllowanceCompareCard(props: AllowanceCompareCardProps) {
     e.preventDefault();
     const targetTs = group.timestamps[nextIdx];
     if (targetTs !== undefined) {
-      if (selectedKind() === null) {
-        setSelectedKind(group.windowKind);
-      }
-      setPinnedTs(nextIdx >= lastIdx ? null : targetTs);
+      setGroupPinnedTs(group, nextIdx >= lastIdx ? null : targetTs);
     }
   };
 
-  const sharedValueText = createMemo(() => {
-    const group = activeGroup();
-    if (!group) {
-      return "";
-    }
-    const target = activeTs();
-    const now = refNowUnix();
-    const stamp = formatHistoryTimestamp(target, now);
-    const prefix = isLatest() ? `Latest, ${stamp}` : stamp;
-    const peers = group.series.map((s) =>
-      peerValueText(s, resolveComparisonSampleAtTimestamp(s.points, target), now),
-    );
-    return `${prefix}: ${peers.join("; ")}`;
-  });
-
-  const groupIds = createMemo(() => groups().map((g) => g.windowKind));
+  const groupKeys = createMemo(() => groups().map((g) => g.key));
 
   return (
     <Show when={activeGroup()}>
       {(group) => {
+        const activeTs = createMemo(() => {
+          const g = group();
+          const pinned = pinnedByGroup()[g.key] ?? null;
+          return resolveGroupTimestamp(g, pinned);
+        });
+        const activeSliderIdx = createMemo(() => {
+          const g = group();
+          if (g.timestamps.length === 0) {
+            return 0;
+          }
+          const idx = g.timestamps.indexOf(activeTs());
+          return idx >= 0 ? idx : Math.max(0, g.timestamps.length - 1);
+        });
+        const isLatest = createMemo(() => activeTs() >= group().maxTs);
+        const includeDate = createMemo(() =>
+          spanRequiresHistoryDate(group().minTs, group().maxTs, refNowUnix()),
+        );
+        const sharedValueText = createMemo(() => {
+          const g = group();
+          const target = activeTs();
+          const now = refNowUnix();
+          const withDate = includeDate();
+          const stamp = formatHistoryTimestamp(target, now, undefined, withDate);
+          const prefix = isLatest() ? `Latest, ${stamp}` : stamp;
+          const peers = g.series.map((s) =>
+            peerValueText(s, resolveComparisonSampleAtTimestamp(s.points, target), now, withDate),
+          );
+          return `${prefix}: ${peers.join("; ")}`;
+        });
         const groupSeriesKeys = createMemo(() => group().series.map((s) => s.key));
         const seriesByKey = createMemo(() => {
           const map = new Map<string, AllowanceComparisonSeries>();
@@ -232,18 +265,18 @@ export function AllowanceCompareCard(props: AllowanceCompareCardProps) {
                   aria-label="Comparison window cadence"
                   class="pace-segmented pace-compare-switcher"
                 >
-                  <For each={groupIds()}>
-                    {(kind) => {
-                      const entry = () => groups().find((g) => g.windowKind === kind);
-                      const active = () => group().windowKind === kind;
+                  <For each={groupKeys()}>
+                    {(groupKey) => {
+                      const entry = () => groups().find((g) => g.key === groupKey);
+                      const active = () => group().key === groupKey;
                       return (
                         <button
                           type="button"
                           aria-pressed={active() ? "true" : "false"}
-                          onClick={() => handleSelectKind(kind)}
+                          onClick={() => handleSelectGroup(groupKey)}
                           class="pace-seg-btn cursor-pointer"
                         >
-                          {entry()?.label ?? kind}
+                          {entry()?.label ?? groupKey}
                         </button>
                       );
                     }}
@@ -254,10 +287,10 @@ export function AllowanceCompareCard(props: AllowanceCompareCardProps) {
 
             <div class="pace-s-group pace-compare-card">
               <div class="pace-compare-meta">
-                <span class="min-w-0 truncate">
+                <span class="min-w-0 max-w-full break-words">
                   {group().label} window · {group().series.length} accounts ·{" "}
-                  <span class="pace-compare-mono">
-                    {formatSpanBounds(group().minTs, group().maxTs, refNowUnix())}
+                  <span class="pace-compare-mono whitespace-normal">
+                    {formatSpanBounds(group().minTs, group().maxTs, refNowUnix(), includeDate())}
                   </span>
                 </span>
                 <span
@@ -265,8 +298,8 @@ export function AllowanceCompareCard(props: AllowanceCompareCardProps) {
                   data-testid="allowance-compare-timestamp"
                 >
                   {isLatest()
-                    ? `Latest · ${formatHistoryTimestamp(activeTs(), refNowUnix())}`
-                    : formatHistoryTimestamp(activeTs(), refNowUnix())}
+                    ? `Latest · ${formatHistoryTimestamp(activeTs(), refNowUnix(), undefined, includeDate())}`
+                    : formatHistoryTimestamp(activeTs(), refNowUnix(), undefined, includeDate())}
                 </span>
               </div>
 
@@ -286,7 +319,7 @@ export function AllowanceCompareCard(props: AllowanceCompareCardProps) {
                               data-testid={`compare-peer-${series().key}`}
                             >
                               <div class="pace-compare-row-top">
-                                <div class="flex min-w-0 items-center gap-1.5">
+                                <div class="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5">
                                   <span class="shrink-0" style={{ color: "var(--muted)" }}>
                                     <ProviderGlyph id={series().providerId} class="h-3.5 w-3.5" />
                                   </span>
@@ -297,30 +330,17 @@ export function AllowanceCompareCard(props: AllowanceCompareCardProps) {
                                   >
                                     {peerHeading(series())}
                                   </span>
-                                  <Show
-                                    when={
-                                      series().statusMarker.kind !== "none"
-                                        ? series().statusMarker
-                                        : null
-                                    }
-                                  >
+                                  <For each={series().statusMarkers}>
                                     {(marker) => (
-                                      <Show when={marker().kind !== "none"}>
-                                        <span
-                                          class="pace-compare-status"
-                                          style={{ color: statusColor(marker().kind) }}
-                                        >
-                                          <span aria-hidden="true">
-                                            {statusSymbol(marker().kind)}
-                                          </span>{" "}
-                                          {(() => {
-                                            const m = marker();
-                                            return m.kind === "none" ? "" : m.label;
-                                          })()}
-                                        </span>
-                                      </Show>
+                                      <span
+                                        class="pace-compare-status"
+                                        style={{ color: statusColor(marker.kind) }}
+                                      >
+                                        <span aria-hidden="true">{statusSymbol(marker.kind)}</span>{" "}
+                                        {marker.label}
+                                      </span>
                                     )}
-                                  </Show>
+                                  </For>
                                 </div>
 
                                 <div
@@ -369,7 +389,9 @@ export function AllowanceCompareCard(props: AllowanceCompareCardProps) {
                                     referenceNowUnix={refNowUnix()}
                                     timeBounds={{ minTs: group().minTs, maxTs: group().maxTs }}
                                     highlightTimestamp={activeTs()}
-                                    onHighlightTimestamp={handleScrubTimestamp}
+                                    onHighlightTimestamp={(ts) => {
+                                      handleScrubTimestamp(group(), ts);
+                                    }}
                                     hideInput
                                     neutralStroke
                                     severity={series().severity}
@@ -388,7 +410,7 @@ export function AllowanceCompareCard(props: AllowanceCompareCardProps) {
                                     }
                                     return r.exact
                                       ? "Observed"
-                                      : `Nearest ${formatHistoryTimestamp(r.point.observed_at_unix_secs, refNowUnix())}`;
+                                      : `Nearest ${formatHistoryTimestamp(r.point.observed_at_unix_secs, refNowUnix(), undefined, includeDate())}`;
                                   })()}
                                 </span>
                                 <Show when={series().resetCount > 0 || series().gapCount > 0}>
@@ -429,19 +451,19 @@ export function AllowanceCompareCard(props: AllowanceCompareCardProps) {
                   aria-valuetext={sharedValueText()}
                   class="pace-compare-range"
                   onInput={(e) => {
-                    const snapped = handleScrubTimestamp(Number(e.currentTarget.value));
+                    const snapped = handleScrubTimestamp(group(), Number(e.currentTarget.value));
                     if (snapped !== undefined) {
                       e.currentTarget.value = String(snapped);
                     }
                   }}
-                  onKeyDown={handleSliderKeyDown}
+                  onKeyDown={(e) => handleSliderKeyDown(group(), activeSliderIdx(), e)}
                 />
                 <div class="pace-compare-axis-row pace-compare-mono">
                   <span class="pace-compare-axis-label">
-                    {formatHistoryTimestamp(group().minTs, refNowUnix())}
+                    {formatHistoryTimestamp(group().minTs, refNowUnix(), undefined, includeDate())}
                   </span>
                   <span class="pace-compare-axis-label text-right">
-                    {formatHistoryTimestamp(group().maxTs, refNowUnix())}
+                    {formatHistoryTimestamp(group().maxTs, refNowUnix(), undefined, includeDate())}
                   </span>
                 </div>
               </div>
