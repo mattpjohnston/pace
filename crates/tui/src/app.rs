@@ -3,6 +3,8 @@ use crate::ui::{TuiState, UiMode, filtered_providers, render_dashboard_with_spen
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use pace_core::{DashboardSnapshot, SpendSnapshot};
 use ratatui::DefaultTerminal;
+use ratatui::backend::{Backend as _, ClearType};
+use ratatui::layout::Position;
 use std::io;
 use std::sync::mpsc;
 use std::thread;
@@ -88,19 +90,73 @@ where
     F: FnMut(bool) -> DashboardSnapshot + Send + 'static,
     S: FnMut(u16, bool) -> Option<SpendSnapshot> + Send + 'static,
 {
-    let mut terminal = ratatui::init();
-    let _ = terminal.clear();
-    let result = run_loop(
-        &mut terminal,
+    run_tui_with_spend_color_and_before_restore(
         initial,
         initial_spend,
         auto_refresh,
         color_mode,
         load_snapshot,
         load_spend,
-    );
-    ratatui::restore();
-    result
+        || {},
+    )
+}
+
+/// Launches the interactive TUI with explicit [`ColorMode`] and a cleanup hook invoked before
+/// restoring terminal state.
+///
+/// Running `before_restore` prior to [`ratatui::try_restore`] lets callers release any auxiliary
+/// `/dev/tty` descriptor so restoration succeeds even under tight file-descriptor limits.
+///
+/// # Errors
+///
+/// Returns any terminal I/O error encountered while initializing, clearing, running the event
+/// loop, or restoring the terminal.
+pub fn run_tui_with_spend_color_and_before_restore<F, S, C>(
+    initial: DashboardSnapshot,
+    initial_spend: Option<SpendSnapshot>,
+    auto_refresh: bool,
+    color_mode: ColorMode,
+    load_snapshot: F,
+    load_spend: S,
+    before_restore: C,
+) -> io::Result<()>
+where
+    F: FnMut(bool) -> DashboardSnapshot + Send + 'static,
+    S: FnMut(u16, bool) -> Option<SpendSnapshot> + Send + 'static,
+    C: FnOnce(),
+{
+    let mut terminal = ratatui::try_init()?;
+    let result = (|| {
+        // Clear via the backend directly instead of `terminal.clear()`, which queries
+        // cursor position (`\x1b[6n`) and can stall or fail on redirected/truncated streams.
+        terminal.backend_mut().clear_region(ClearType::All)?;
+        terminal
+            .backend_mut()
+            .set_cursor_position(Position::ORIGIN)?;
+        run_loop(
+            &mut terminal,
+            initial,
+            initial_spend,
+            auto_refresh,
+            color_mode,
+            load_snapshot,
+            load_spend,
+        )
+    })();
+    before_restore();
+    let restore_result = ratatui::try_restore();
+    match (result, restore_result) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Ok(()), Err(restore_err)) => Err(io::Error::new(
+            restore_err.kind(),
+            format!("failed to restore terminal: {restore_err}"),
+        )),
+        (Err(loop_err), Ok(())) => Err(loop_err),
+        (Err(loop_err), Err(restore_err)) => Err(io::Error::new(
+            loop_err.kind(),
+            format!("{loop_err}; failed to restore terminal: {restore_err}"),
+        )),
+    }
 }
 
 #[derive(Debug, Default)]

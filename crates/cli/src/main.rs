@@ -1563,14 +1563,39 @@ fn init_tracing(verbose: bool, color_mode: ColorMode) {
         .try_init();
 }
 
+#[cfg(unix)]
+struct TerminalWatchGuard {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(unix)]
+impl TerminalWatchGuard {
+    fn shutdown(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for TerminalWatchGuard {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
 // Crossterm 0.29 can retry EOF or EIO inside a read forever, even during
 // Ratatui's initial cursor query. Watch the same input independently for
 // the lifetime of the TUI command. No terminal remains to restore on hangup.
 #[cfg(unix)]
-fn watch_terminal_disconnect() -> std::io::Result<()> {
+fn watch_terminal_disconnect() -> std::io::Result<TerminalWatchGuard> {
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
     use rustix::io::Errno;
     use std::os::fd::{AsFd, OwnedFd};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     let stdin = std::io::stdin();
     let input: OwnedFd = if stdin.is_terminal() {
@@ -1587,21 +1612,30 @@ fn watch_terminal_disconnect() -> std::io::Result<()> {
             })?
             .into()
     };
-    std::thread::Builder::new()
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread_stop = Arc::clone(&stop);
+    let handle = std::thread::Builder::new()
         .name("terminal-watch".into())
         .spawn(move || {
             // Re-arm periodically on macOS, where a keypress can mask a later hangup.
+            // Use a 100ms slice so shutdown joins crisply and frees the /dev/tty FD.
             let timeout = Timespec {
-                tv_sec: 1,
-                tv_nsec: 0,
+                tv_sec: 0,
+                tv_nsec: 100_000_000,
             };
             let mut fds = [PollFd::new(&input, PollFlags::HUP)];
             loop {
+                if thread_stop.load(Ordering::Acquire) {
+                    return;
+                }
                 match poll(&mut fds, Some(&timeout)) {
                     Ok(0) | Err(Errno::INTR) => {}
                     Err(_) => return,
                     Ok(_) => break,
                 }
+            }
+            if thread_stop.load(Ordering::Acquire) {
+                return;
             }
             let events = fds[0].revents();
             // macOS can report NVAL for a healthy but unpollable /dev/tty.
@@ -1611,22 +1645,32 @@ fn watch_terminal_disconnect() -> std::io::Result<()> {
                 std::process::exit(0);
             }
         })?;
-    Ok(())
+    Ok(TerminalWatchGuard {
+        stop,
+        handle: Some(handle),
+    })
 }
 
 fn run_tui_command(fixture_dir: Option<&str>, now: u64, color_mode: ColorMode) -> ExitCode {
     #[cfg(unix)]
-    if let Err(err) = watch_terminal_disconnect() {
-        eprintln!("pace tui error: {err}");
-        return ExitCode::FAILURE;
-    }
+    let mut terminal_watch = match watch_terminal_disconnect() {
+        Ok(guard) => guard,
+        Err(err) => {
+            eprintln!("pace tui error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
     let initial = fixture_dir.map_or_else(probe_local_instant, |dir| probe_fixture_dir(dir, now));
     let initial_spend =
         fixture_dir.map(|dir| probe_fixture_spend(dir, now, DEFAULT_SPEND_WINDOW_DAYS));
     let auto_refresh = fixture_dir.is_none();
     let fixture_owned = fixture_dir.map(str::to_owned);
     let spend_fixture = fixture_owned.clone();
-    let res = pace_tui::run_tui_with_spend_and_color(
+    let before_restore = move || {
+        #[cfg(unix)]
+        terminal_watch.shutdown();
+    };
+    let res = pace_tui::run_tui_with_spend_color_and_before_restore(
         initial,
         initial_spend,
         auto_refresh,
@@ -1651,6 +1695,7 @@ fn run_tui_command(fixture_dir: Option<&str>, now: u64, color_mode: ColorMode) -
                 force,
             ))
         },
+        before_restore,
     );
     if let Err(err) = res {
         eprintln!("pace tui error: {err}");
