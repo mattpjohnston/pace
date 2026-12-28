@@ -18,6 +18,12 @@ This roadmap carries no release dates. Items move forward once their checks pass
 - Added a cache-first ambient CLI fast path with deduplicated background refresh, keeping `--fresh` for blocking live probes (`#45`).
 - Simplified Settings by retiring `Motion & Shaders` and OS-style override preferences, keeping reading surfaces opaque, and adding a live scrubbable Appearance preview (`#46`).
 - Added a bounded local timestamped allowance history ring recording reset boundaries and offline gaps, scoped per account, source class, window, and pool with Disconnect cleanup (`#47`).
+- Added the isolated `verify-pace` end-to-end verification skill and harness across CLI, PTY TUI, and Playwright GUI, keeping skill docs and tests aligned with the app (`#42`, `#51`, `#54`, `#60`, `#65`, `#66`).
+- Added `SpendPanel` local-scope coverage denominators and partial provider names (`#50`).
+- Closed Issue `#48` hardening follow-ups across allowance history, disconnect races, `NO_COLOR`, Homebrew cask sync, Appearance bottleneck preview, and flaky tests (`#52`, `#53`, `#59`, `#60`, `#66`).
+- Improved popover non-color cues, dark contrast, account trace continuity, Settings layouts, rule saves, search, provider status, and Spend scrub layout stability across WebKit and narrow `376px` views (`#56`, `#58`, `#59`, `#63`, `#64`).
+- Kept CLI and TUI layouts readable across narrow widths with consistent account labels, added connected-provider filtering (`f`/`a`), pinned fixture clock rendering, and protected narrow filter and alert header badges (`#57`, `#61`, `#65`).
+- Exited the dashboard cleanly on Unix terminal disconnect before initialization and after render (`#70`, closes `#62`).
 
 ## Shipped in v1.6.0
 
@@ -35,10 +41,13 @@ This roadmap carries no release dates. Items move forward once their checks pass
 
 - Verify and keep macOS `pace.app` under 30 MB on a macOS release build (remains open until measured on native macOS).
 
-### Post-polish hardening and UX audit (Issue `#48`)
+### Shared-scale allowance history comparison
 
-- Close non-blocking follow-ups from PRs `#43` through `#47` covering packaging checks, CLI/TUI `NO_COLOR` docs and PTY coverage, provider history edge cases, shared-scale joint comparison across equivalent allowance windows in the history ring (preserving reset boundaries, offline gaps, and unknown timing without merging tokens, cost, and quota onto one scale), and flaky Playwright tests.
-- Run live-app UX audits and layout fuzzing across the popover, Settings, CLI, and TUI against `docs/PRODUCT.md` and `docs/DESIGN.md`.
+- Support shared-scale joint comparison across equivalent allowance windows in the history ring, preserving reset boundaries, offline gaps, and unknown timing without merging tokens, cost, and quota onto one scale.
+
+### Hardware checks (Issue `#67`)
+
+- Complete native macOS and Windows hardware verification tracked in `#67` (Homebrew `--zap` smoke test, opaque macOS and Windows window chrome, and macOS quit-during-save for queued `menu_bar_rules`).
 
 ### Signing and distribution hygiene (Issues `#1` and `#22`)
 

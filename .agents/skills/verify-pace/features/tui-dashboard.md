@@ -58,11 +58,14 @@ Preconditions:
     --expect-frame-contains "1:filter: Claude" \
     --expect-frame-absent "1:OpenCode Go" \
     --expect-frame-contains "2:filter: Gemini" \
+    --expect-frame-absent "2:out in ~46m" \
     --expect-frame-absent "2:OpenCode Go" \
+    --expect-frame-contains "3:ChatGPT Plus" \
+    --expect-frame-contains "3:Grok Ultra" \
     --expect-frame-contains "3:OpenCode Go" \
     --expect-frame-absent "3:filter:"
   ```
-  Exit code `0`, confirming deduplicated connected-provider filtering hides other providers on frames `1` and `2` and `a` restores all providers on frame `3`.
+  Exit code `0`, confirming deduplicated connected-provider filtering hides other providers on frames `1` and `2` (including Claude's body row on frame `2`, while keeping Claude in the bottleneck header) and `a` restores all providers on frame `3`.
 - **Spend view and lookback cycling (`s`, `w`).** Toggle into `[SPEND]` (`30d` default), press `w` twice to cycle `30d -> 90d -> 7d`, and quit cleanly. Run:
   ```sh
   .agents/skills/verify-pace/scripts/verify-pace tui \

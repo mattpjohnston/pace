@@ -499,7 +499,8 @@ fn push_filter_badge(
     snapshot: &DashboardSnapshot,
     mode: UiMode,
     provider_filter: Option<ProviderId>,
-    available_for_badge: usize,
+    available_full: usize,
+    available_short: usize,
     color_mode: ColorMode,
 ) {
     if let Some(filter_id) = provider_filter
@@ -512,9 +513,9 @@ fn push_filter_badge(
             .map_or_else(|| filter_id.short_code(), |p| p.short_code.as_str());
         let full = format!(" filter: {filter_name}");
         let compact = format!(" f:{filter_name}");
-        let badge = if display_width(&full) <= available_for_badge {
+        let badge = if display_width(&full) <= available_full {
             full
-        } else if display_width(&compact) <= available_for_badge {
+        } else if display_width(&compact) <= available_short {
             compact
         } else {
             return;
@@ -632,18 +633,26 @@ fn render_header(
     ));
     let pad = if width < 80 { " " } else { "  " };
     let free = width.saturating_sub(mode_tag.len() + 1 + tail.width() + line.width());
-    let reserve = snapshot.bottleneck.as_ref().map_or(0, |b| {
-        pad.len()
-            + display_width(b.provider_short.as_str())
-            + 1
-            + format!("{}%", b.used_percent).len()
+    let (full_reserve, short_reserve) = snapshot.bottleneck.as_ref().map_or((0, 0), |b| {
+        let pct_len = 1 + format!("{}%", b.used_percent).len();
+        let provider = provider_label(
+            snapshot,
+            b.provider_id,
+            b.provider_short.as_str(),
+            b.account_label.as_ref(),
+        );
+        (
+            pad.len() + display_width(&provider) + pct_len,
+            pad.len() + display_width(b.provider_short.as_str()) + pct_len,
+        )
     });
     push_filter_badge(
         &mut line,
         snapshot,
         mode,
         provider_filter,
-        free.saturating_sub(reserve),
+        free.saturating_sub(full_reserve),
+        free.saturating_sub(short_reserve),
         color_mode,
     );
     let available = width.saturating_sub(mode_tag.len() + 1 + tail.width() + line.width());
