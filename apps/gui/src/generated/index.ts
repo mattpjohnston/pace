@@ -2,6 +2,9 @@
 export type * from "./AllowanceHistoryPoint";
 export type * from "./AttributionSummary";
 export type * from "./BottleneckSummary";
+export type * from "./BudgetConfig";
+export type * from "./BudgetPeriod";
+export type * from "./BudgetRule";
 export type * from "./ClaudeHookStatus";
 export type * from "./CliLinkStatus";
 export type * from "./DailySpendBucket";
@@ -20,6 +23,7 @@ export type * from "./ProviderId";
 export type * from "./ProviderSnapshot";
 export type * from "./ProviderSpendSummary";
 export type * from "./ProviderState";
+export type * from "./QuotaModel";
 export type * from "./QuotaWindow";
 export type * from "./Ratio";
 export type * from "./RefreshAttempt";

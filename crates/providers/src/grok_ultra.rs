@@ -126,6 +126,7 @@ fn parse_grok_usage(
         },
         last_attempt: None,
         reset_tokens,
+        quota_model: None,
     })
 }
 

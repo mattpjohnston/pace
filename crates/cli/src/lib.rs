@@ -1222,6 +1222,7 @@ mod tests {
                 },
                 last_attempt: None,
                 reset_tokens: None,
+                quota_model: None,
             }],
         );
         let status_text = super::render_status(&dash_1h, super::OutputFormat::Text)?;
@@ -1229,6 +1230,43 @@ mod tests {
         let status_waybar = super::render_status(&dash_1h, super::OutputFormat::Waybar)?;
         assert!(status_waybar.contains("Claude 1h: 70%"), "{status_waybar}");
         Ok(())
+    }
+
+    fn test_attempt(
+        kind: pace_core::RefreshAttemptKind,
+        at: u64,
+        detail: &str,
+    ) -> Result<pace_core::RefreshAttempt, Box<dyn std::error::Error>> {
+        Ok(pace_core::RefreshAttempt {
+            kind,
+            attempted_at_unix_secs: at,
+            detail: Some(NonEmptyLabel::new(detail)?),
+            retry_after_unix_secs: None,
+        })
+    }
+
+    fn test_snap(
+        id: ProviderId,
+        name: &str,
+        short: &str,
+        health: SourceHealth,
+        path: Option<&str>,
+        state: pace_core::ProviderState,
+        att: pace_core::RefreshAttempt,
+    ) -> Result<pace_core::ProviderSnapshot, Box<dyn std::error::Error>> {
+        Ok(pace_core::ProviderSnapshot {
+            id,
+            display_name: NonEmptyLabel::new(name)?,
+            short_code: NonEmptyLabel::new(short)?,
+            account_label: None,
+            account_active: None,
+            source_health: health,
+            detected_path: path.map(str::to_owned),
+            state,
+            last_attempt: Some(att),
+            reset_tokens: None,
+            quota_model: None,
+        })
     }
 
     #[test]
@@ -1247,73 +1285,61 @@ mod tests {
             None,
         )
         .with_resets_at(Some(now + 90_000));
-        let attn = pace_core::RefreshAttempt {
-            kind: pace_core::RefreshAttemptKind::NeedsAttention,
-            attempted_at_unix_secs: now - 300,
-            detail: Some(NonEmptyLabel::new("Session expired — click Reconnect")?),
-            retry_after_unix_secs: None,
-        };
-        let auth = pace_core::RefreshAttempt {
-            kind: pace_core::RefreshAttemptKind::AuthExpired,
-            attempted_at_unix_secs: now - 60,
-            detail: Some(NonEmptyLabel::new("Claude OAuth token expired")?),
-            retry_after_unix_secs: None,
-        };
-        let err = pace_core::RefreshAttempt {
-            kind: pace_core::RefreshAttemptKind::TransientError,
-            attempted_at_unix_secs: now - 30,
-            detail: Some(NonEmptyLabel::new("CLI timed out")?),
-            retry_after_unix_secs: None,
-        };
+        let attn = test_attempt(
+            pace_core::RefreshAttemptKind::NeedsAttention,
+            now - 300,
+            "Session expired — click Reconnect",
+        )?;
+        let auth = test_attempt(
+            pace_core::RefreshAttemptKind::AuthExpired,
+            now - 60,
+            "Claude OAuth token expired",
+        )?;
+        let err = test_attempt(
+            pace_core::RefreshAttemptKind::TransientError,
+            now - 30,
+            "CLI timed out",
+        )?;
         let mut dash = pace_core::build_dashboard(
             now,
             vec![
-                pace_core::ProviderSnapshot {
-                    id: ProviderId::ClaudePro,
-                    display_name: NonEmptyLabel::new("Claude Pro")?,
-                    short_code: NonEmptyLabel::new("Claude")?,
-                    account_label: None,
-                    account_active: None,
-                    source_health: SourceHealth::WebSession,
-                    detected_path: Some("/h/.claude".to_owned()),
-                    state: pace_core::ProviderState::Active {
+                test_snap(
+                    ProviderId::ClaudePro,
+                    "Claude Pro",
+                    "Claude",
+                    SourceHealth::WebSession,
+                    Some("/h/.claude"),
+                    pace_core::ProviderState::Active {
                         plan_label: NonEmptyLabel::new("Claude Pro")?,
                         windows: vec![win],
                         sparkline: Vec::new(),
                         allowance_history: Vec::new(),
                         top_attribution: None,
                     },
-                    last_attempt: Some(attn),
-                    reset_tokens: None,
-                },
-                pace_core::ProviderSnapshot {
-                    id: ProviderId::ChatGptPlus,
-                    display_name: NonEmptyLabel::new("ChatGPT Plus")?,
-                    short_code: NonEmptyLabel::new("Codex")?,
-                    account_label: None,
-                    account_active: None,
-                    source_health: SourceHealth::DetectedNoApi,
-                    detected_path: Some("/h/.codex".to_owned()),
-                    state: pace_core::ProviderState::Unconfigured {
+                    attn,
+                )?,
+                test_snap(
+                    ProviderId::ChatGptPlus,
+                    "ChatGPT Plus",
+                    "Codex",
+                    SourceHealth::DetectedNoApi,
+                    Some("/h/.codex"),
+                    pace_core::ProviderState::Unconfigured {
                         hint: NonEmptyLabel::new("Run codex login")?,
                     },
-                    last_attempt: Some(auth),
-                    reset_tokens: None,
-                },
-                pace_core::ProviderSnapshot {
-                    id: ProviderId::GrokUltra,
-                    display_name: NonEmptyLabel::new("Grok Ultra")?,
-                    short_code: NonEmptyLabel::new("Grok")?,
-                    account_label: None,
-                    account_active: None,
-                    source_health: SourceHealth::ParseError,
-                    detected_path: None,
-                    state: pace_core::ProviderState::Degraded {
+                    auth,
+                )?,
+                test_snap(
+                    ProviderId::GrokUltra,
+                    "Grok Ultra",
+                    "Grok",
+                    SourceHealth::ParseError,
+                    None,
+                    pace_core::ProviderState::Degraded {
                         reason: NonEmptyLabel::new("CLI timed out")?,
                     },
-                    last_attempt: Some(err),
-                    reset_tokens: None,
-                },
+                    err,
+                )?,
             ],
         );
         dash.evaluated_at_unix_secs = Some(now);
@@ -1427,6 +1453,7 @@ mod tests {
                 },
                 last_attempt: None,
                 reset_tokens: None,
+                quota_model: None,
             }],
         );
         stale_dash.evaluated_at_unix_secs = Some(now);
@@ -1469,6 +1496,7 @@ mod tests {
                     retry_after_unix_secs: None,
                 }),
                 reset_tokens: None,
+                quota_model: None,
             }],
         );
         let waybar_attn = render_status(&attn_dash, OutputFormat::Waybar)?;
@@ -1506,6 +1534,7 @@ mod tests {
                     retry_after_unix_secs: None,
                 }),
                 reset_tokens: None,
+                quota_model: None,
             }],
         );
         let waybar_auth = render_status(&auth_dash, OutputFormat::Waybar)?;
@@ -1553,6 +1582,7 @@ mod tests {
                 retry_after_unix_secs: None,
             }),
             reset_tokens: None,
+            quota_model: None,
         };
         let active_plus_auth = build_dashboard(
             now,
@@ -1574,6 +1604,7 @@ mod tests {
                     },
                     last_attempt: None,
                     reset_tokens: None,
+                    quota_model: None,
                 },
                 auth_claude.clone(),
             ],
@@ -1598,6 +1629,7 @@ mod tests {
                     },
                     last_attempt: None,
                     reset_tokens: None,
+                    quota_model: None,
                 },
                 auth_claude,
             ],
@@ -1637,6 +1669,7 @@ mod tests {
                     retry_after_unix_secs: None,
                 }),
                 reset_tokens: None,
+                quota_model: None,
             }],
         );
         let waybar_disconnect = render_status(&degraded_disconnect, OutputFormat::Waybar)?;
@@ -1689,6 +1722,7 @@ mod tests {
                     retry_after_unix_secs: None,
                 }),
                 reset_tokens: None,
+                quota_model: None,
             }],
         );
         let doctor_unconf = crate::render_doctor(&unconfigured_disconnect);
@@ -1837,6 +1871,7 @@ mod tests {
                 scope_label: Some(NonEmptyLabel::new("5h & 7d")?),
                 redeem_hint: Some(NonEmptyLabel::new("Redeem in Claude Settings")?),
             }),
+            quota_model: None,
         };
         let codex = ProviderSnapshot {
             id: ProviderId::ChatGptPlus,
@@ -1871,6 +1906,7 @@ mod tests {
                 scope_label: None,
                 redeem_hint: None,
             }),
+            quota_model: None,
         };
         let snap = build_dashboard(now, vec![claude, codex]);
         let doctor = render_doctor(&snap);
@@ -1926,6 +1962,7 @@ mod tests {
             },
             last_attempt: None,
             reset_tokens: None,
+            quota_model: None,
         };
         let degraded = ProviderSnapshot {
             id: ProviderId::GrokUltra,
@@ -1940,6 +1977,7 @@ mod tests {
             },
             last_attempt: None,
             reset_tokens: None,
+            quota_model: None,
         };
         let snap = build_dashboard(now, vec![gemini, degraded]);
         let waybar = render_status(&snap, OutputFormat::Waybar)?;
@@ -1984,6 +2022,7 @@ mod tests {
             },
             last_attempt: None,
             reset_tokens: None,
+            quota_model: None,
         };
         let work = ProviderSnapshot {
             id: ProviderId::ClaudePro,
@@ -2016,6 +2055,7 @@ mod tests {
                 retry_after_unix_secs: None,
             }),
             reset_tokens: None,
+            quota_model: None,
         };
         let grok_degraded_a = ProviderSnapshot {
             id: ProviderId::GrokUltra,
@@ -2030,6 +2070,7 @@ mod tests {
             },
             last_attempt: None,
             reset_tokens: None,
+            quota_model: None,
         };
         let grok_unconf_b = ProviderSnapshot {
             id: ProviderId::GrokUltra,
@@ -2049,6 +2090,7 @@ mod tests {
                 retry_after_unix_secs: None,
             }),
             reset_tokens: None,
+            quota_model: None,
         };
         Ok(vec![personal, work, grok_degraded_a, grok_unconf_b])
     }
@@ -2169,6 +2211,7 @@ mod tests {
                 },
                 last_attempt: None,
                 reset_tokens: None,
+                quota_model: None,
             }],
         ))
     }
@@ -2204,6 +2247,7 @@ mod tests {
                 },
                 last_attempt: None,
                 reset_tokens: None,
+                quota_model: None,
             }],
         );
         let attention = build_dashboard(
@@ -2226,6 +2270,7 @@ mod tests {
                     retry_after_unix_secs: None,
                 }),
                 reset_tokens: None,
+                quota_model: None,
             }],
         );
 

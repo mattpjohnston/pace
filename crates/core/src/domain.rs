@@ -44,6 +44,9 @@ pub enum DomainError {
     /// Monetary USD amount was negative or non-finite.
     #[error("USD amount must be finite and >= 0.0, got {0}")]
     InvalidUsdAmount(String),
+    /// Monetary budget limit was zero.
+    #[error("budget limit must be greater than zero USD")]
+    ZeroBudget,
 }
 
 fn u64_to_f64_exact(value: u64) -> f64 {
@@ -181,6 +184,8 @@ pub struct UsdAmount(u64);
 impl UsdAmount {
     /// Zero USD (`$0.00`).
     pub const ZERO: Self = Self(0);
+    /// Maximum supported amount in tenths of a cent (`$1_000_000_000.0000`).
+    pub const MAX_TENTH_CENTS: u64 = 10_000_000_000_000;
 
     /// Constructs a validated non-negative [`UsdAmount`] quantized to `$0.0001`.
     ///
@@ -189,12 +194,33 @@ impl UsdAmount {
     /// Returns [`DomainError::InvalidUsdAmount`] if `value` is `NaN`, infinite, negative, or exceeds `$1_000_000_000`.
     pub fn new(value: f64) -> Result<Self, DomainError> {
         const MAX_USD: f64 = 1_000_000_000.0;
-        const MAX_UNITS: u64 = 10_000_000_000_000;
         if !value.is_finite() || value < 0.0 || value > MAX_USD {
             return Err(DomainError::InvalidUsdAmount(value.to_string()));
         }
-        let units = round_nonneg_f64_to_u64(value.mul_add(10_000.0, 0.5), MAX_UNITS);
+        let units = round_nonneg_f64_to_u64(value.mul_add(10_000.0, 0.5), Self::MAX_TENTH_CENTS);
         Ok(Self(units))
+    }
+
+    /// Constructs a [`UsdAmount`] from exact integer tenths of a cent (`$0.0001` units).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError::InvalidUsdAmount`] when `units > Self::MAX_TENTH_CENTS`.
+    pub fn from_tenth_cents(units: u64) -> Result<Self, DomainError> {
+        if units > Self::MAX_TENTH_CENTS {
+            return Err(DomainError::InvalidUsdAmount(format!(
+                "{}.{:04}",
+                units / 10_000,
+                units % 10_000
+            )));
+        }
+        Ok(Self(units))
+    }
+
+    /// Returns the exact quantized integer representation in tenths of a cent (`$0.0001` units).
+    #[must_use]
+    pub const fn to_tenth_cents(self) -> u64 {
+        self.0
     }
 
     /// Returns the quantized USD value.
@@ -302,11 +328,293 @@ impl fmt::Display for NonEmptyLabel {
     }
 }
 
+/// Schema version for persisted local spend budget configuration (`budgets.json`).
+pub const BUDGET_CONFIG_SCHEMA_VERSION: u32 = 1;
+
+/// Maximum number of local spend budget rules accepted in a [`BudgetConfig`].
+pub const MAX_BUDGET_RULES: usize = 64;
+
+/// Billing or allowance model exposed by a provider snapshot or adapter descriptor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaModel {
+    /// Rolling or calendar subscription quota windows (e.g. 5h, 7d, monthly).
+    SubscriptionWindow,
+    /// Monetary spend or credit balance compared against a budget cap.
+    CreditBalance,
+    /// Local session activity only without an upstream quota meter.
+    LocalSessionOnly,
+}
+
+/// Calendar cadence for a user-configured local spend budget rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum BudgetPeriod {
+    /// Local calendar day (`YYYY-MM-DD`).
+    Daily,
+    /// Local calendar month (`YYYY-MM`).
+    Monthly,
+}
+
+impl BudgetPeriod {
+    /// Corresponding quota window cadence for this budget period.
+    #[must_use]
+    pub const fn window_kind(self) -> WindowKind {
+        match self {
+            Self::Daily => WindowKind::DailyApi,
+            Self::Monthly => WindowKind::Monthly,
+        }
+    }
+
+    /// Human-readable pool label rendered alongside the budget meter.
+    #[must_use]
+    pub const fn pool_label(self) -> &'static str {
+        match self {
+            Self::Daily => "Daily budget",
+            Self::Monthly => "Monthly budget",
+        }
+    }
+
+    /// Compact CLI/spec slug for this budget period.
+    #[must_use]
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Daily => "day",
+            Self::Monthly => "month",
+        }
+    }
+
+    /// Parses a case-insensitive budget period token (`day|daily|d`, `month|monthly|mo|m`).
+    #[must_use]
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "day" | "daily" | "d" => Some(Self::Daily),
+            "month" | "monthly" | "mo" | "m" => Some(Self::Monthly),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct RawBudgetRule {
+    provider_id: ProviderId,
+    #[serde(default)]
+    account_label: Option<NonEmptyLabel>,
+    period: BudgetPeriod,
+    limit_usd: UsdAmount,
+}
+
+/// Validated strictly positive local spend budget rule for one provider (and optional account).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+pub struct BudgetRule {
+    /// Provider receiving this local spend budget window.
+    pub provider_id: ProviderId,
+    /// Optional exact account label scope (`None` applies to single/active account).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_label: Option<NonEmptyLabel>,
+    /// Calendar period (`daily` or `monthly`).
+    pub period: BudgetPeriod,
+    /// Strictly positive dollar budget cap.
+    pub limit_usd: UsdAmount,
+}
+
+impl BudgetRule {
+    /// Constructs a validated [`BudgetRule`] enforcing `limit_usd > UsdAmount::ZERO`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError::ZeroBudget`] when `limit_usd` is zero.
+    pub fn new(
+        provider_id: ProviderId,
+        account_label: Option<NonEmptyLabel>,
+        period: BudgetPeriod,
+        limit_usd: UsdAmount,
+    ) -> Result<Self, DomainError> {
+        if limit_usd == UsdAmount::ZERO {
+            return Err(DomainError::ZeroBudget);
+        }
+        Ok(Self {
+            provider_id,
+            account_label,
+            period,
+            limit_usd,
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for BudgetRule {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = RawBudgetRule::deserialize(deserializer)?;
+        Self::new(
+            raw.provider_id,
+            raw.account_label,
+            raw.period,
+            raw.limit_usd,
+        )
+        .map_err(serde::de::Error::custom)
+    }
+}
+
+#[derive(Deserialize)]
+struct RawBudgetConfig {
+    schema_version: u32,
+    #[serde(default)]
+    rules: Vec<BudgetRule>,
+}
+
+/// Validated local spend budget configuration persisted at `<config_dir>/pace/budgets.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+pub struct BudgetConfig {
+    /// Schema version (`BUDGET_CONFIG_SCHEMA_VERSION`).
+    pub schema_version: u32,
+    /// Configured budget rules (bounded by `MAX_BUDGET_RULES`).
+    #[serde(default)]
+    pub rules: Vec<BudgetRule>,
+}
+
+impl Default for BudgetConfig {
+    fn default() -> Self {
+        Self {
+            schema_version: BUDGET_CONFIG_SCHEMA_VERSION,
+            rules: Vec::new(),
+        }
+    }
+}
+
+impl BudgetConfig {
+    /// Inserts or replaces a rule matching `(provider_id, account_label, period)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when inserting a new rule would exceed [`MAX_BUDGET_RULES`].
+    pub fn upsert(&mut self, rule: BudgetRule) -> Result<(), &'static str> {
+        if let Some(existing) = self.rules.iter_mut().find(|r| {
+            r.provider_id == rule.provider_id
+                && r.account_label == rule.account_label
+                && r.period == rule.period
+        }) {
+            existing.limit_usd = rule.limit_usd;
+            return Ok(());
+        }
+        if self.rules.len() >= MAX_BUDGET_RULES {
+            return Err("budget rule limit exceeded (max 64)");
+        }
+        self.rules.push(rule);
+        Ok(())
+    }
+
+    /// Removes rules matching `(provider_id, account_label)` and optional `period_filter`.
+    /// Returns the number of rules removed.
+    pub fn remove(
+        &mut self,
+        provider_id: ProviderId,
+        account_label: Option<&str>,
+        period_filter: Option<BudgetPeriod>,
+    ) -> usize {
+        let orig = self.rules.len();
+        self.rules.retain(|r| {
+            let same_provider = r.provider_id == provider_id;
+            let same_account = r.account_label.as_ref().map(NonEmptyLabel::as_str) == account_label;
+            let same_period = period_filter.is_none_or(|p| r.period == p);
+            !(same_provider && same_account && same_period)
+        });
+        orig - self.rules.len()
+    }
+
+    /// Returns effective rules for `(provider_id, account_label)`, ordered `Daily` then `Monthly`.
+    /// An exact `(provider_id, Some(account_label))` rule overrides an unscoped rule for the same period.
+    #[must_use]
+    pub fn rules_for_provider(
+        &self,
+        provider_id: ProviderId,
+        account_label: Option<&str>,
+    ) -> Vec<&BudgetRule> {
+        let mut resolved = Vec::new();
+        for period in [BudgetPeriod::Daily, BudgetPeriod::Monthly] {
+            let exact = account_label.and_then(|acct| {
+                self.rules.iter().find(|r| {
+                    r.provider_id == provider_id
+                        && r.period == period
+                        && r.account_label.as_ref().map(NonEmptyLabel::as_str) == Some(acct)
+                })
+            });
+            let found = exact.or_else(|| {
+                self.rules.iter().find(|r| {
+                    r.provider_id == provider_id && r.period == period && r.account_label.is_none()
+                })
+            });
+            if let Some(rule) = found {
+                resolved.push(rule);
+            }
+        }
+        resolved
+    }
+}
+
+impl<'de> Deserialize<'de> for BudgetConfig {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = RawBudgetConfig::deserialize(deserializer)?;
+        if raw.schema_version != BUDGET_CONFIG_SCHEMA_VERSION {
+            return Err(serde::de::Error::custom(format!(
+                "unsupported budgets schema_version {}, expected {BUDGET_CONFIG_SCHEMA_VERSION}",
+                raw.schema_version
+            )));
+        }
+        if raw.rules.len() > MAX_BUDGET_RULES {
+            return Err(serde::de::Error::custom(format!(
+                "budgets config contains {} rules, max is {MAX_BUDGET_RULES}",
+                raw.rules.len()
+            )));
+        }
+        Ok(Self {
+            schema_version: raw.schema_version,
+            rules: raw.rules,
+        })
+    }
+}
+
+/// Static capability flags describing a built-in provider adapter.
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "2026-12-28: orthogonal static provider capability flags mirrored in JSON/TS"
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ProviderCapabilities {
+    /// Primary billing/allowance model exposed by this provider.
+    pub quota_model: QuotaModel,
+    /// Whether the provider is always emitted even when unconfigured locally.
+    pub always_present: bool,
+    /// Whether Pace supports an isolated desktop web-session connector.
+    pub supports_web_connector: bool,
+    /// Whether multiple named accounts can be represented via `usage.json`.
+    pub supports_multi_account: bool,
+    /// Whether local spend logs can feed a user-configured dollar budget window.
+    pub supports_local_budget: bool,
+}
+
+/// Static metadata descriptor for a built-in provider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProviderDescriptor {
+    /// Closed provider identifier.
+    pub id: ProviderId,
+    /// Human-readable tier-neutral provider name.
+    pub display_name: &'static str,
+    /// Compact identifier used in Layer 0 statusbar output.
+    pub short_code: &'static str,
+    /// Canonical kebab-case CLI slug and cache key.
+    pub cli_slug: &'static str,
+    /// Neutral aliases accepted alongside `cli_slug` and serde `snake_case`.
+    pub aliases: &'static [&'static str],
+    /// Static capability flags.
+    pub capabilities: ProviderCapabilities,
+}
+
 /// Closed set of Tier-1 AI providers tracked by `pace`.
 ///
 /// Variant names and serde `snake_case` values are stable `schema_version: 2` wire identifiers
-/// covering all subscription tiers for each provider.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, TS)]
+/// covering all subscription tiers for each provider. Deserialization also accepts canonical CLI
+/// slugs and neutral aliases via [`ProviderId::from_cli_slug_or_alias`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderId {
     /// Google AI (Antigravity / Gemini CLI); wire ID covers all Google AI tiers.
@@ -323,6 +631,14 @@ pub enum ProviderId {
     GitHubCopilot,
 }
 
+impl<'de> Deserialize<'de> for ProviderId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::from_cli_slug_or_alias(&raw)
+            .ok_or_else(|| serde::de::Error::custom(format!("unknown provider identifier `{raw}`")))
+    }
+}
+
 impl ProviderId {
     /// Canonical ordered list of all Tier-1 providers.
     pub const ALL: [Self; 6] = [
@@ -334,43 +650,110 @@ impl ProviderId {
         Self::GitHubCopilot,
     ];
 
+    /// Canonical static descriptor table entry for this provider.
+    #[must_use]
+    pub const fn descriptor(self) -> ProviderDescriptor {
+        const SUB_WEB: ProviderCapabilities = ProviderCapabilities {
+            quota_model: QuotaModel::SubscriptionWindow,
+            always_present: true,
+            supports_web_connector: true,
+            supports_multi_account: true,
+            supports_local_budget: true,
+        };
+        const SUB_NO_WEB: ProviderCapabilities = ProviderCapabilities {
+            quota_model: QuotaModel::SubscriptionWindow,
+            always_present: true,
+            supports_web_connector: false,
+            supports_multi_account: true,
+            supports_local_budget: true,
+        };
+        match self {
+            Self::GoogleUltra => ProviderDescriptor {
+                id: Self::GoogleUltra,
+                display_name: "Google AI",
+                short_code: "Gemini",
+                cli_slug: "google-ultra",
+                aliases: &["google", "gemini", "google-ultra"],
+                capabilities: SUB_WEB,
+            },
+            Self::ChatGptPlus => ProviderDescriptor {
+                id: Self::ChatGptPlus,
+                display_name: "ChatGPT",
+                short_code: "Codex",
+                cli_slug: "chatgpt-plus",
+                aliases: &["chatgpt", "codex", "chatgpt-plus", "chatgpt_plus"],
+                capabilities: SUB_WEB,
+            },
+            Self::ClaudePro => ProviderDescriptor {
+                id: Self::ClaudePro,
+                display_name: "Claude",
+                short_code: "Claude",
+                cli_slug: "claude-pro",
+                aliases: &["claude", "claude-pro"],
+                capabilities: SUB_WEB,
+            },
+            Self::OpenCodeGo => ProviderDescriptor {
+                id: Self::OpenCodeGo,
+                display_name: "OpenCode",
+                short_code: "OpenCode",
+                cli_slug: "opencode-go",
+                aliases: &["opencode", "opencode-go", "opencode_go"],
+                capabilities: SUB_WEB,
+            },
+            Self::GrokUltra => ProviderDescriptor {
+                id: Self::GrokUltra,
+                display_name: "Grok",
+                short_code: "Grok",
+                cli_slug: "grok-ultra",
+                aliases: &["grok", "grok-ultra"],
+                capabilities: SUB_WEB,
+            },
+            Self::GitHubCopilot => ProviderDescriptor {
+                id: Self::GitHubCopilot,
+                display_name: "GitHub Copilot",
+                short_code: "Copilot",
+                cli_slug: "github-copilot",
+                aliases: &["copilot", "github-copilot", "github_copilot"],
+                capabilities: SUB_NO_WEB,
+            },
+        }
+    }
+
+    /// Resolves a provider by canonical CLI slug, serde `snake_case` wire ID, or neutral alias.
+    #[must_use]
+    pub fn from_cli_slug_or_alias(raw: &str) -> Option<Self> {
+        let needle = raw.trim().to_ascii_lowercase();
+        match needle.as_str() {
+            "google_ultra" | "google-ultra" | "google" | "gemini" => Some(Self::GoogleUltra),
+            "chat_gpt_plus" | "chatgpt-plus" | "chatgpt_plus" | "chatgpt" | "codex" => {
+                Some(Self::ChatGptPlus)
+            }
+            "claude_pro" | "claude-pro" | "claude" => Some(Self::ClaudePro),
+            "open_code_go" | "opencode-go" | "opencode_go" | "opencode" => Some(Self::OpenCodeGo),
+            "grok_ultra" | "grok-ultra" | "grok" => Some(Self::GrokUltra),
+            "git_hub_copilot" | "github-copilot" | "github_copilot" | "copilot" => {
+                Some(Self::GitHubCopilot)
+            }
+            _ => None,
+        }
+    }
+
     /// Human-readable tier-neutral provider name.
     #[must_use]
     pub const fn display_name(self) -> &'static str {
-        match self {
-            Self::GoogleUltra => "Google AI",
-            Self::ChatGptPlus => "ChatGPT",
-            Self::ClaudePro => "Claude",
-            Self::OpenCodeGo => "OpenCode",
-            Self::GrokUltra => "Grok",
-            Self::GitHubCopilot => "GitHub Copilot",
-        }
+        self.descriptor().display_name
     }
 
     /// Compact identifier used in Layer 0 statusbar / tmux / Waybar output.
     #[must_use]
     pub const fn short_code(self) -> &'static str {
-        match self {
-            Self::GoogleUltra => "Gemini",
-            Self::ChatGptPlus => "Codex",
-            Self::ClaudePro => "Claude",
-            Self::OpenCodeGo => "OpenCode",
-            Self::GrokUltra => "Grok",
-            Self::GitHubCopilot => "Copilot",
-        }
+        self.descriptor().short_code
     }
 
     /// Kebab-case slug for CLI flags and cache keys.
     #[must_use]
     pub const fn cli_slug(self) -> &'static str {
-        match self {
-            Self::GoogleUltra => "google-ultra",
-            Self::ChatGptPlus => "chatgpt-plus",
-            Self::ClaudePro => "claude-pro",
-            Self::OpenCodeGo => "opencode-go",
-            Self::GrokUltra => "grok-ultra",
-            Self::GitHubCopilot => "github-copilot",
-        }
+        self.descriptor().cli_slug
     }
 }
 
@@ -1110,6 +1493,9 @@ pub struct ProviderSnapshot {
     /// Optional non-secret summary of redeemable quota-reset tokens available on this provider.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reset_tokens: Option<ResetTokensSummary>,
+    /// Optional billing/allowance model (`subscription_window`, `credit_balance`, `local_session_only`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_model: Option<QuotaModel>,
 }
 
 impl ProviderSnapshot {
@@ -1117,6 +1503,13 @@ impl ProviderSnapshot {
     #[must_use]
     pub const fn with_account_active(mut self, active: Option<bool>) -> Self {
         self.account_active = active;
+        self
+    }
+
+    /// Attaches the provider's billing/allowance model classification.
+    #[must_use]
+    pub const fn with_quota_model(mut self, model: Option<QuotaModel>) -> Self {
+        self.quota_model = model;
         self
     }
 

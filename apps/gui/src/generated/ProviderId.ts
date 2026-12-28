@@ -4,6 +4,7 @@
  * Closed set of Tier-1 AI providers tracked by `pace`.
  *
  * Variant names and serde `snake_case` values are stable `schema_version: 2` wire identifiers
- * covering all subscription tiers for each provider.
+ * covering all subscription tiers for each provider. Deserialization also accepts canonical CLI
+ * slugs and neutral aliases via [`ProviderId::from_cli_slug_or_alias`].
  */
 export type ProviderId = "google_ultra" | "chat_gpt_plus" | "claude_pro" | "open_code_go" | "grok_ultra" | "git_hub_copilot";

@@ -1,12 +1,14 @@
 use pace_core::{
     ALLOWANCE_HISTORY_FUTURE_SKEW_SECS, ALLOWANCE_HISTORY_OFFLINE_GAP_SECS,
     ALLOWANCE_HISTORY_RESET_DROP_PCT, ALLOWANCE_HISTORY_RESET_JITTER_SECS, AllowanceHistoryPoint,
-    AllowanceHistoryRing, AllowanceObservation, Clock, DashboardSnapshot, DomainError,
-    MAX_ALLOWANCE_HISTORY_POINTS, NonEmptyLabel, PaceStatus, ProviderId, ProviderSnapshot,
-    ProviderState, QuotaWindow, Ratio, SimConfig, SourceHealth, SpendRollupEntry, SpendSnapshot,
-    TokenCounts, UsdAmount, VirtualClock, WindowDuration, WindowKind, build_dashboard,
-    build_spend_snapshot, days_since_epoch_to_ymd, evaluate_pace, remaining_secs, run_simulation,
-    select_bottleneck, unix_secs_to_ymd, ymd_to_days_since_epoch,
+    AllowanceHistoryRing, AllowanceObservation, BUDGET_CONFIG_SCHEMA_VERSION, BudgetConfig,
+    BudgetPeriod, BudgetRule, Clock, DashboardSnapshot, DomainError, MAX_ALLOWANCE_HISTORY_POINTS,
+    MAX_BUDGET_RULES, NonEmptyLabel, PaceStatus, ProviderId, ProviderSnapshot, ProviderState,
+    QuotaModel, QuotaWindow, Ratio, SimConfig, SourceHealth, SpendRollupEntry, SpendSnapshot,
+    TokenCounts, UsdAmount, VirtualClock, WindowDuration, WindowKind, budget_used_ratio,
+    build_dashboard, build_spend_snapshot, calendar_day_window, calendar_month_window,
+    days_since_epoch_to_ymd, evaluate_pace, make_budget_quota_window, remaining_secs,
+    run_simulation, select_bottleneck, unix_secs_to_ymd, ymd_to_days_since_epoch,
 };
 use proptest::prelude::*;
 
@@ -340,6 +342,7 @@ fn bottleneck_prefers_exhausted_longest_lockout_and_smallest_eta()
             },
             last_attempt: None,
             reset_tokens: None,
+            quota_model: None,
         },
         ProviderSnapshot {
             id: ProviderId::ClaudePro,
@@ -358,6 +361,7 @@ fn bottleneck_prefers_exhausted_longest_lockout_and_smallest_eta()
             },
             last_attempt: None,
             reset_tokens: None,
+            quota_model: None,
         },
     ];
 
@@ -419,6 +423,7 @@ fn bottleneck_exhausted_prefers_longest_lockout() -> Result<(), Box<dyn std::err
         },
         last_attempt: None,
         reset_tokens: None,
+        quota_model: None,
     }]);
     assert_eq!(ex_pick.map(|b| b.window_kind), Some(WindowKind::Weekly7d));
     Ok(())
@@ -459,6 +464,7 @@ fn bottleneck_tie_break_preserves_first_provider() -> Result<(), Box<dyn std::er
             },
             last_attempt: None,
             reset_tokens: None,
+            quota_model: None,
         },
         ProviderSnapshot {
             id: ProviderId::ChatGptPlus,
@@ -477,6 +483,7 @@ fn bottleneck_tie_break_preserves_first_provider() -> Result<(), Box<dyn std::er
             },
             last_attempt: None,
             reset_tokens: None,
+            quota_model: None,
         },
     ];
     assert_eq!(
@@ -500,6 +507,7 @@ fn sample_grok_degraded_for_obs() -> ProviderSnapshot {
         },
         last_attempt: None,
         reset_tokens: None,
+        quota_model: None,
     }
 }
 
@@ -578,6 +586,7 @@ fn observation_id_and_extracted_warning_bind_account_and_window()
                 },
                 last_attempt: None,
                 reset_tokens: None,
+                quota_model: None,
             },
             sample_grok_degraded_for_obs(),
         ],
@@ -648,6 +657,7 @@ fn extract_observed_warning_picks_exhausted_among_duplicate_windows()
             },
             last_attempt: None,
             reset_tokens: None,
+            quota_model: None,
         }],
     );
     let dup_warning =
@@ -717,6 +727,7 @@ fn extract_observed_warning_distinguishes_duplicate_exhausted_lockouts()
             },
             last_attempt: None,
             reset_tokens: None,
+            quota_model: None,
         }],
     );
     let lockout_warn =
@@ -845,6 +856,7 @@ proptest! {
                 },
                 last_attempt: None,
                 reset_tokens: None,
+                quota_model: None,
             }],
         );
         let encoded = serde_json::to_string(&snapshot).unwrap_or_default();
@@ -979,6 +991,7 @@ fn elapsed_only_window_anchors_to_observed_at_across_captures()
         },
         last_attempt: None,
         reset_tokens: None,
+        quota_model: None,
     };
     let s1 = build_dashboard(obs_ts, vec![provider()]);
     let s2 = build_dashboard(obs_ts + 60, vec![provider()]);
@@ -1271,4 +1284,279 @@ proptest! {
             }
         }
     }
+
+    #[test]
+    fn budget_used_ratio_bounds_and_monotonicity(
+        sa in 0_u64..=10_000_000_000_000_u64,
+        sb in 0_u64..=10_000_000_000_000_u64,
+        budget in 1_u64..=10_000_000_000_000_u64,
+    ) {
+        let (lo, hi) = (sa.min(sb), sa.max(sb));
+        let u_lo = UsdAmount::from_tenth_cents(lo).map_err(|e| TestCaseError::fail(e.to_string()))?;
+        let u_hi = UsdAmount::from_tenth_cents(hi).map_err(|e| TestCaseError::fail(e.to_string()))?;
+        let b = UsdAmount::from_tenth_cents(budget).map_err(|e| TestCaseError::fail(e.to_string()))?;
+        let r_lo = budget_used_ratio(u_lo, b).map_err(|e| TestCaseError::fail(e.to_string()))?;
+        let r_hi = budget_used_ratio(u_hi, b).map_err(|e| TestCaseError::fail(e.to_string()))?;
+        prop_assert!(r_lo <= r_hi);
+        prop_assert_eq!(r_lo.to_ppm() == 1_000_000, lo >= budget);
+        prop_assert_eq!(r_lo.to_ppm() == 0, lo == 0);
+    }
+
+    #[test]
+    fn calendar_windows_stay_bounded_and_reset_in_future(
+        ts in 0_u64..4_102_444_800_u64,
+        offset in -50_400_i32..=50_400_i32,
+    ) {
+        let (d_elapsed, d_dur, d_reset) = calendar_day_window(ts, offset);
+        prop_assert_eq!(d_dur, WindowDuration::DAILY_24H);
+        prop_assert!(d_elapsed.to_ppm() < 1_000_000);
+        prop_assert!(d_reset > ts && d_reset - ts <= d_dur.as_secs());
+
+        let (m_elapsed, m_dur, m_reset) = calendar_month_window(ts, offset);
+        prop_assert!((28 * 86_400..=31 * 86_400).contains(&m_dur.as_secs()));
+        prop_assert!(m_elapsed.to_ppm() < 1_000_000);
+        prop_assert!(m_reset > ts && m_reset - ts <= m_dur.as_secs());
+    }
+}
+
+#[test]
+fn usd_tenth_cents_and_budget_period_validation() -> Result<(), Box<dyn std::error::Error>> {
+    assert_eq!(
+        UsdAmount::from_tenth_cents(123_456)?.to_tenth_cents(),
+        123_456
+    );
+    assert!(UsdAmount::from_tenth_cents(UsdAmount::MAX_TENTH_CENTS + 1).is_err());
+
+    assert_eq!(BudgetPeriod::parse_str("DAY"), Some(BudgetPeriod::Daily));
+    assert_eq!(BudgetPeriod::parse_str("d"), Some(BudgetPeriod::Daily));
+    assert_eq!(BudgetPeriod::parse_str("Daily"), Some(BudgetPeriod::Daily));
+    assert_eq!(BudgetPeriod::parse_str("mo"), Some(BudgetPeriod::Monthly));
+    assert_eq!(BudgetPeriod::parse_str("m"), Some(BudgetPeriod::Monthly));
+    assert_eq!(
+        BudgetPeriod::parse_str("Monthly"),
+        Some(BudgetPeriod::Monthly)
+    );
+    assert_eq!(BudgetPeriod::parse_str("week"), None);
+    assert_eq!(BudgetPeriod::Daily.window_kind(), WindowKind::DailyApi);
+    assert_eq!(BudgetPeriod::Monthly.pool_label(), "Monthly budget");
+    assert_eq!(BudgetPeriod::Daily.slug(), "day");
+
+    assert_eq!(
+        BudgetRule::new(
+            ProviderId::ClaudePro,
+            None,
+            BudgetPeriod::Daily,
+            UsdAmount::ZERO
+        ),
+        Err(DomainError::ZeroBudget)
+    );
+    assert!(
+        serde_json::from_str::<BudgetRule>(
+            r#"{"provider_id":"claude","period":"daily","limit_usd":0}"#
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn budget_config_precedence_remove_and_max_cap() -> Result<(), Box<dyn std::error::Error>> {
+    let mut cfg = BudgetConfig::default();
+    assert_eq!(cfg.schema_version, BUDGET_CONFIG_SCHEMA_VERSION);
+    let unscoped_day = BudgetRule::new(
+        ProviderId::ClaudePro,
+        None,
+        BudgetPeriod::Daily,
+        UsdAmount::new(10.0)?,
+    )?;
+    let work_day = BudgetRule::new(
+        ProviderId::ClaudePro,
+        Some(label("Work")),
+        BudgetPeriod::Daily,
+        UsdAmount::new(25.0)?,
+    )?;
+    let unscoped_mo = BudgetRule::new(
+        ProviderId::ClaudePro,
+        None,
+        BudgetPeriod::Monthly,
+        UsdAmount::new(100.0)?,
+    )?;
+    cfg.upsert(unscoped_day)?;
+    cfg.upsert(work_day)?;
+    cfg.upsert(unscoped_mo)?;
+
+    let work_rules = cfg.rules_for_provider(ProviderId::ClaudePro, Some("Work"));
+    assert_eq!(work_rules.len(), 2);
+    assert_eq!(work_rules[0].period, BudgetPeriod::Daily);
+    assert_eq!(work_rules[0].limit_usd, UsdAmount::new(25.0)?);
+    assert_eq!(work_rules[1].period, BudgetPeriod::Monthly);
+    assert_eq!(work_rules[1].limit_usd, UsdAmount::new(100.0)?);
+
+    assert_eq!(
+        cfg.remove(
+            ProviderId::ClaudePro,
+            Some("Work"),
+            Some(BudgetPeriod::Daily)
+        ),
+        1
+    );
+    assert_eq!(
+        cfg.rules_for_provider(ProviderId::ClaudePro, Some("Work"))[0].limit_usd,
+        UsdAmount::new(10.0)?
+    );
+
+    let mut capped = BudgetConfig::default();
+    for i in 0..MAX_BUDGET_RULES {
+        capped.upsert(BudgetRule::new(
+            ProviderId::ClaudePro,
+            Some(label(&format!("acct-{i}"))),
+            BudgetPeriod::Daily,
+            UsdAmount::new(5.0)?,
+        )?)?;
+    }
+    assert!(
+        capped
+            .upsert(BudgetRule::new(
+                ProviderId::ClaudePro,
+                Some(label("overflow")),
+                BudgetPeriod::Daily,
+                UsdAmount::new(5.0)?,
+            )?)
+            .is_err()
+    );
+    let mut too_many = serde_json::to_value(&capped)?;
+    if let Some(arr) = too_many
+        .get_mut("rules")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        arr.push(serde_json::json!({
+            "provider_id": "claude",
+            "account_label": "overflow",
+            "period": "daily",
+            "limit_usd": 5.0
+        }));
+    }
+    assert!(serde_json::from_value::<BudgetConfig>(too_many).is_err());
+    Ok(())
+}
+
+#[test]
+fn provider_aliases_and_descriptors_preserve_wire_ids() -> Result<(), Box<dyn std::error::Error>> {
+    let cases = [
+        (
+            ProviderId::ClaudePro,
+            "\"claude_pro\"",
+            &["claude", "claude-pro"][..],
+        ),
+        (
+            ProviderId::GoogleUltra,
+            "\"google_ultra\"",
+            &["google", "gemini", "google-ultra"][..],
+        ),
+        (
+            ProviderId::ChatGptPlus,
+            "\"chat_gpt_plus\"",
+            &["chatgpt", "codex", "chatgpt-plus", "chatgpt_plus"][..],
+        ),
+        (
+            ProviderId::OpenCodeGo,
+            "\"open_code_go\"",
+            &["opencode", "opencode-go", "opencode_go"][..],
+        ),
+        (
+            ProviderId::GrokUltra,
+            "\"grok_ultra\"",
+            &["grok", "grok-ultra"][..],
+        ),
+        (
+            ProviderId::GitHubCopilot,
+            "\"git_hub_copilot\"",
+            &["copilot", "github-copilot", "github_copilot"][..],
+        ),
+    ];
+    for (id, wire, aliases) in cases {
+        assert_eq!(serde_json::to_string(&id)?, wire);
+        for alias in aliases {
+            assert_eq!(ProviderId::from_cli_slug_or_alias(alias), Some(id));
+            assert_eq!(
+                serde_json::from_str::<ProviderId>(&format!("\"{alias}\""))?,
+                id
+            );
+        }
+        let desc = id.descriptor();
+        assert_eq!(
+            desc.capabilities.quota_model,
+            QuotaModel::SubscriptionWindow
+        );
+        assert!(desc.capabilities.always_present);
+        assert!(desc.capabilities.supports_local_budget);
+        assert_eq!(
+            desc.capabilities.supports_web_connector,
+            id != ProviderId::GitHubCopilot
+        );
+    }
+    assert_eq!(ProviderId::from_cli_slug_or_alias("unknown"), None);
+    Ok(())
+}
+
+#[test]
+fn calendar_windows_handle_leap_years_rollovers_offsets_and_u64_max()
+-> Result<(), Box<dyn std::error::Error>> {
+    let ymd_ts = |ymd: &str, hour: u64| -> Result<u64, Box<dyn std::error::Error>> {
+        let days = ymd_to_days_since_epoch(ymd).ok_or("bad ymd")?;
+        Ok(u64::try_from(days)? * 86_400 + hour * 3_600)
+    };
+    let (_, feb_2000, r_2000) = calendar_month_window(ymd_ts("2000-02-15", 0)?, 0);
+    assert_eq!(feb_2000.as_secs(), 29 * 86_400);
+    assert_eq!(unix_secs_to_ymd(r_2000, 0), "2000-03-01");
+
+    let (_, feb_2024, r_2024) = calendar_month_window(ymd_ts("2024-02-28", 12)?, 0);
+    assert_eq!(feb_2024.as_secs(), 29 * 86_400);
+    assert_eq!(unix_secs_to_ymd(r_2024, 0), "2024-03-01");
+
+    let (_, feb_2100, r_2100) = calendar_month_window(ymd_ts("2100-02-28", 12)?, 0);
+    assert_eq!(feb_2100.as_secs(), 28 * 86_400);
+    assert_eq!(unix_secs_to_ymd(r_2100, 0), "2100-03-01");
+
+    let (_, jan_dur, jan_reset) = calendar_month_window(ymd_ts("2025-01-31", 23)?, 0);
+    assert_eq!(jan_dur.as_secs(), 31 * 86_400);
+    assert_eq!(unix_secs_to_ymd(jan_reset, 0), "2025-02-01");
+
+    let (_, dec_dur, dec_reset) = calendar_month_window(ymd_ts("2025-12-31", 20)?, 0);
+    assert_eq!(dec_dur.as_secs(), 31 * 86_400);
+    assert_eq!(unix_secs_to_ymd(dec_reset, 0), "2026-01-01");
+
+    // 2025-01-31 20:00 UTC in UTC+9 is 2025-02-01 05:00 local (28-day February).
+    let (_, feb_shifted, _) = calendar_month_window(ymd_ts("2025-01-31", 20)?, 9 * 3_600);
+    assert_eq!(feb_shifted.as_secs(), 28 * 86_400);
+    // 2025-02-01 02:00 UTC in UTC-5 is 2025-01-31 21:00 local (31-day January).
+    let (_, jan_shifted, _) = calendar_month_window(ymd_ts("2025-02-01", 2)?, -5 * 3_600);
+    assert_eq!(jan_shifted.as_secs(), 31 * 86_400);
+
+    // Extreme timestamp fallback never panics.
+    let (ext_el, ext_dur, _) = calendar_month_window(u64::MAX, 0);
+    assert_eq!(ext_dur, WindowDuration::MONTHLY_30D);
+    assert!(ext_el.to_ppm() < 1_000_000);
+
+    assert_eq!(
+        budget_used_ratio(UsdAmount::new(1.0)?, UsdAmount::ZERO),
+        Err(DomainError::ZeroDenominator)
+    );
+    let win = make_budget_quota_window(
+        UsdAmount::new(5.0)?,
+        UsdAmount::new(10.0)?,
+        BudgetPeriod::Daily,
+        None,
+        ymd_ts("2025-06-10", 12)?,
+        0,
+        Some(ymd_ts("2025-06-10", 12)?),
+    )?;
+    assert_eq!(win.cost_usd, Some(UsdAmount::new(5.0)?));
+    assert_eq!(win.budget_usd, Some(UsdAmount::new(10.0)?));
+    assert_eq!(
+        win.pool_label.as_ref().map(NonEmptyLabel::as_str),
+        Some("Daily budget")
+    );
+    assert_eq!(win.resets_at_unix_secs, Some(ymd_ts("2025-06-11", 0)?));
+    Ok(())
 }

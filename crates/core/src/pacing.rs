@@ -1,8 +1,13 @@
 use crate::domain::{
-    BottleneckSummary, DashboardSnapshot, NonEmptyLabel, ObservedWarning, PaceStatus, ProviderId,
-    ProviderSnapshot, ProviderState, QuotaWindow, Ratio, SNAPSHOT_SCHEMA_VERSION, UsdAmount,
-    WindowDuration, WindowKind,
+    BottleneckSummary, BudgetPeriod, DashboardSnapshot, DomainError, NonEmptyLabel,
+    ObservedWarning, PaceStatus, ProviderId, ProviderSnapshot, ProviderState, QuotaWindow, Ratio,
+    SNAPSHOT_SCHEMA_VERSION, UsdAmount, WindowDuration, WindowKind,
 };
+use crate::spend::{civil_from_days, days_from_civil};
+
+const SECS_PER_DAY_I128: i128 = 86_400;
+const MIN_CIVIL_DAY: i64 = -719_528;
+const MAX_CIVIL_DAY: i64 = 2_932_896;
 
 const FNV1A_64_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV1A_64_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -166,6 +171,126 @@ pub fn make_quota_window(
         budget_usd,
         resets_at_unix_secs: None,
     }
+}
+
+/// Computes normalized budget consumption ratio from exact tenth-cent integer units.
+///
+/// # Errors
+///
+/// Returns [`DomainError::ZeroDenominator`] when `budget` is zero.
+pub fn budget_used_ratio(spent: UsdAmount, budget: UsdAmount) -> Result<Ratio, DomainError> {
+    Ratio::from_parts(spent.to_tenth_cents(), budget.to_tenth_cents())
+}
+
+/// Computes `(elapsed, duration, resets_at_unix_secs)` for the local calendar day containing `now_unix_secs`.
+#[must_use]
+pub fn calendar_day_window(
+    now_unix_secs: u64,
+    utc_offset_secs: i32,
+) -> (Ratio, WindowDuration, u64) {
+    let shifted = i128::from(now_unix_secs) + i128::from(utc_offset_secs);
+    let elapsed_secs = u64::try_from(shifted.rem_euclid(SECS_PER_DAY_I128)).unwrap_or(0);
+    let total_secs = WindowDuration::DAILY_24H.as_secs();
+    let remaining = total_secs.saturating_sub(elapsed_secs);
+    let elapsed = Ratio::from_parts(elapsed_secs, total_secs).unwrap_or(Ratio::ZERO);
+    (
+        elapsed,
+        WindowDuration::DAILY_24H,
+        now_unix_secs.saturating_add(remaining),
+    )
+}
+
+/// Computes `(elapsed, duration, resets_at_unix_secs)` for the local calendar month containing `now_unix_secs`.
+///
+/// Handles 28/29/30/31-day months and leap years via shared Howard Hinnant civil-calendar helpers,
+/// falling back cleanly to `WindowDuration::MONTHLY_30D` for extreme out-of-range timestamps.
+#[must_use]
+pub fn calendar_month_window(
+    now_unix_secs: u64,
+    utc_offset_secs: i32,
+) -> (Ratio, WindowDuration, u64) {
+    let shifted = i128::from(now_unix_secs) + i128::from(utc_offset_secs);
+    let local_day_i128 = shifted.div_euclid(SECS_PER_DAY_I128);
+    let Ok(local_day) = i64::try_from(local_day_i128) else {
+        return monthly_fallback_window(now_unix_secs, shifted);
+    };
+    if !(MIN_CIVIL_DAY..=MAX_CIVIL_DAY).contains(&local_day) {
+        return monthly_fallback_window(now_unix_secs, shifted);
+    }
+    let (year, month, _day) = civil_from_days(local_day);
+    let start_day = days_from_civil(year, month, 1);
+    let (next_year, next_month) = if month == 12 {
+        (year + 1, 1)
+    } else {
+        (year, month + 1)
+    };
+    let end_day = days_from_civil(next_year, next_month, 1);
+    let start_shifted = i128::from(start_day) * SECS_PER_DAY_I128;
+    let end_shifted = i128::from(end_day) * SECS_PER_DAY_I128;
+    let total_i128 = end_shifted - start_shifted;
+    let elapsed_i128 = shifted - start_shifted;
+    let remaining_i128 = end_shifted - shifted;
+    let (Ok(total_secs), Ok(elapsed_secs), Ok(remaining_secs)) = (
+        u64::try_from(total_i128),
+        u64::try_from(elapsed_i128),
+        u64::try_from(remaining_i128),
+    ) else {
+        return monthly_fallback_window(now_unix_secs, shifted);
+    };
+    let Ok(duration) = WindowDuration::new(total_secs) else {
+        return monthly_fallback_window(now_unix_secs, shifted);
+    };
+    let elapsed = Ratio::from_parts(elapsed_secs, total_secs).unwrap_or(Ratio::ZERO);
+    (
+        elapsed,
+        duration,
+        now_unix_secs.saturating_add(remaining_secs),
+    )
+}
+
+fn monthly_fallback_window(now_unix_secs: u64, shifted: i128) -> (Ratio, WindowDuration, u64) {
+    let total = WindowDuration::MONTHLY_30D.as_secs();
+    let elapsed_secs = u64::try_from(shifted.rem_euclid(i128::from(total))).unwrap_or(0);
+    let remaining = total.saturating_sub(elapsed_secs);
+    let elapsed = Ratio::from_parts(elapsed_secs, total).unwrap_or(Ratio::ZERO);
+    (
+        elapsed,
+        WindowDuration::MONTHLY_30D,
+        now_unix_secs.saturating_add(remaining),
+    )
+}
+
+/// Builds a local spend budget [`QuotaWindow`] anchored to the current local calendar day or month.
+///
+/// # Errors
+///
+/// Returns [`DomainError::ZeroDenominator`] when `budget` is zero.
+pub fn make_budget_quota_window(
+    spent: UsdAmount,
+    budget: UsdAmount,
+    period: BudgetPeriod,
+    pool_label: Option<NonEmptyLabel>,
+    now_unix_secs: u64,
+    utc_offset_secs: i32,
+    observed_at_unix_secs: Option<u64>,
+) -> Result<QuotaWindow, DomainError> {
+    let used = budget_used_ratio(spent, budget)?;
+    let (elapsed, duration, resets_at) = match period {
+        BudgetPeriod::Daily => calendar_day_window(now_unix_secs, utc_offset_secs),
+        BudgetPeriod::Monthly => calendar_month_window(now_unix_secs, utc_offset_secs),
+    };
+    let label = pool_label.or_else(|| NonEmptyLabel::new(period.pool_label()).ok());
+    Ok(make_quota_window(
+        period.window_kind(),
+        label,
+        used,
+        Some(elapsed),
+        duration,
+        observed_at_unix_secs,
+        Some(spent),
+        Some(budget),
+    )
+    .with_resets_at(Some(resets_at)))
 }
 
 fn bottleneck_sort_key(window: &QuotaWindow) -> (u8, u64, u64) {
@@ -584,6 +709,7 @@ mod tests {
             },
             last_attempt: None,
             reset_tokens: None,
+            quota_model: None,
         })
     }
 
@@ -693,6 +819,7 @@ mod tests {
             },
             last_attempt: None,
             reset_tokens: None,
+            quota_model: None,
         };
         let mut snapshot = build_dashboard(now, vec![personal]);
         let work_bottleneck = crate::domain::BottleneckSummary {

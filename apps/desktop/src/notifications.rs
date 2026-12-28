@@ -394,6 +394,7 @@ mod tests {
                 },
                 last_attempt: None,
                 reset_tokens: None,
+                quota_model: None,
             }],
         )
     }

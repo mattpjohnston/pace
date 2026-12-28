@@ -945,11 +945,11 @@ pub fn lookup_model_pricing(model: &str) -> Option<ModelPricing> {
     lookup_openai_pricing(&normalized).or_else(|| lookup_other_pricing(&normalized))
 }
 
-/// Pure Howard Hinnant civil-from-days conversion (`days` since 1970-01-01 -> `YYYY-MM-DD`).
+/// Pure Howard Hinnant civil-from-days conversion (`days` since 1970-01-01 -> `(year, month, day)`).
 ///
 /// Clamps extreme out-of-range inputs to years `0000..=9999` so calendar arithmetic can never overflow.
 #[must_use]
-pub fn days_since_epoch_to_ymd(days: i64) -> String {
+pub(crate) fn civil_from_days(days: i64) -> (i64, u32, u32) {
     // 0000-01-01 = -719_528, 9999-12-31 = 2_932_896.
     let clamped = days.clamp(-719_528, 2_932_896);
     let z = clamped + 719_468;
@@ -962,6 +962,31 @@ pub fn days_since_epoch_to_ymd(days: i64) -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = y + i64::from(m <= 2);
+    let month = u32::try_from(m).unwrap_or(1);
+    let day = u32::try_from(d).unwrap_or(1);
+    (year, month, day)
+}
+
+/// Pure Howard Hinnant days-from-civil conversion (`(year, month, day)` -> days since 1970-01-01).
+#[must_use]
+pub(crate) fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let m = i64::from(month);
+    let d = i64::from(day);
+    let y_adj = year - i64::from(m <= 2);
+    let era = y_adj.div_euclid(400);
+    let yoe = y_adj - era * 400;
+    let m_adj = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * m_adj + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Pure Howard Hinnant civil-from-days conversion (`days` since 1970-01-01 -> `YYYY-MM-DD`).
+///
+/// Clamps extreme out-of-range inputs to years `0000..=9999` so calendar arithmetic can never overflow.
+#[must_use]
+pub fn days_since_epoch_to_ymd(days: i64) -> String {
+    let (year, m, d) = civil_from_days(days);
     format!("{year:04}-{m:02}-{d:02}")
 }
 
@@ -981,18 +1006,12 @@ pub fn ymd_to_days_since_epoch(ymd: &str) -> Option<i64> {
         return None;
     }
     let y: i64 = ymd[0..4].parse().ok()?;
-    let m: i64 = ymd[5..7].parse().ok()?;
-    let d: i64 = ymd[8..10].parse().ok()?;
+    let m: u32 = ymd[5..7].parse().ok()?;
+    let d: u32 = ymd[8..10].parse().ok()?;
     if !(1970..=9999).contains(&y) || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
         return None;
     }
-    let y_adj = y - i64::from(m <= 2);
-    let era = y_adj.div_euclid(400);
-    let yoe = y_adj - era * 400;
-    let m_adj = if m > 2 { m - 3 } else { m + 9 };
-    let doy = (153 * m_adj + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
+    let days = days_from_civil(y, m, d);
     (days_since_epoch_to_ymd(days) == ymd).then_some(days)
 }
 

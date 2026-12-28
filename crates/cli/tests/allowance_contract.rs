@@ -302,6 +302,7 @@ fn build_live_claude(ts: u64) -> Result<ProviderSnapshot, Box<dyn Error>> {
         },
         last_attempt: None,
         reset_tokens: None,
+        quota_model: None,
     })
 }
 
@@ -335,6 +336,7 @@ fn build_live_google(ts: u64) -> Result<ProviderSnapshot, Box<dyn Error>> {
         },
         last_attempt: None,
         reset_tokens: None,
+        quota_model: None,
     })
 }
 
@@ -357,6 +359,7 @@ fn build_timed_out_google(ts: u64) -> Result<ProviderSnapshot, Box<dyn Error>> {
             retry_after_unix_secs: None,
         }),
         reset_tokens: None,
+        quota_model: None,
     })
 }
 
@@ -374,6 +377,7 @@ fn build_unconfigured_grok() -> Result<ProviderSnapshot, Box<dyn Error>> {
         },
         last_attempt: None,
         reset_tokens: None,
+        quota_model: None,
     })
 }
 

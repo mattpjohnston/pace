@@ -630,6 +630,7 @@ pub fn snapshot_from_cache(
         },
         last_attempt,
         reset_tokens,
+        quota_model: None,
     }
 }
 
@@ -736,6 +737,7 @@ pub fn snapshot_from_cached_account(
         },
         last_attempt,
         reset_tokens,
+        quota_model: None,
     })
 }
 
@@ -760,6 +762,7 @@ pub fn make_unconfigured(
         },
         last_attempt: None,
         reset_tokens: None,
+        quota_model: None,
     }
 }
 
@@ -785,6 +788,7 @@ pub fn make_degraded(
         },
         last_attempt: None,
         reset_tokens: None,
+        quota_model: None,
     }
 }
 
