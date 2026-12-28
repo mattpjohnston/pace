@@ -2749,3 +2749,62 @@ fn multi_account_filtered_header_keeps_badge_provider_and_pct() -> Result<(), Bo
     }
     Ok(())
 }
+
+#[test]
+fn narrow_multi_account_inspector_prefers_compact_badge_to_keep_account_label()
+-> Result<(), Box<dyn Error>> {
+    let now = 1_765_000_000;
+    let personal = make_claude_acct_fixture(
+        "Personal",
+        "Claude Pro",
+        true,
+        SourceHealth::LiveLocal,
+        0.72,
+        0.40,
+        72,
+    );
+    let work = make_claude_acct_fixture(
+        "Work",
+        "Claude Max",
+        false,
+        SourceHealth::LiveLocal,
+        0.35,
+        0.45,
+        35,
+    );
+    let attn_attempt = || {
+        Some(pace_core::RefreshAttempt {
+            kind: pace_core::RefreshAttemptKind::NeedsAttention,
+            attempted_at_unix_secs: now - 120,
+            detail: Some(label("Session expired")),
+            retry_after_unix_secs: None,
+        })
+    };
+    let mut codex = sample_opencode_active();
+    codex.id = ProviderId::ChatGptPlus;
+    codex.display_name = label("ChatGPT Plus");
+    codex.short_code = label("Codex");
+    codex.last_attempt = attn_attempt();
+    let mut grok = sample_grok_unconfigured();
+    grok.last_attempt = attn_attempt();
+    let snap = build_dashboard(now, vec![personal, work, codex, grok]);
+
+    let mut term = Terminal::new(TestBackend::new(60, 20))?;
+    let mut state = TuiState {
+        mode: UiMode::Inspector,
+        provider_filter: Some(ProviderId::ClaudePro),
+        ..TuiState::default()
+    };
+    term.draw(|frame| render_dashboard(frame, &snap, &mut state))?;
+    let screen = buffer_to_string(&term);
+    let header = screen.lines().next().ok_or("no header")?;
+    assert!(
+        header.contains("f:Claude")
+            && header.contains("Claude (Personal)")
+            && header.contains("72%")
+            && header.contains("! 2 attn")
+            && !header.contains("filter: Claude"),
+        "expected compact badge to preserve account label:\n{screen}"
+    );
+    Ok(())
+}

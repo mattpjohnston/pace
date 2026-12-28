@@ -155,7 +155,7 @@ class VerifyPaceTuiExpectationTests(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            for bad in ["missing-colon", "abc:PACE"]:
+            for bad in ["missing-colon", "abc:PACE", "1:", "-1:"]:
                 res = subprocess.run(
                     [
                         sys.executable,
@@ -171,6 +171,36 @@ class VerifyPaceTuiExpectationTests(unittest.TestCase):
                     check=False,
                 )
                 self.assertEqual(res.returncode, 2, msg=bad)
+
+    def test_parse_frame_expectation_rejects_empty_needle_and_accepts_equals_negative_flag(
+        self,
+    ) -> None:
+        with self.assertRaises(ValueError):
+            self.mod.parse_frame_expectation("1:")
+        with self.assertRaises(ValueError):
+            self.mod.parse_frame_expectation("-1:")
+        args = self.mod.build_parser().parse_args(
+            [
+                "tui",
+                "--run-dir",
+                "run",
+                "--expect-frame-contains=-1:OpenCode Go",
+                "--expect-frame-absent=-1:filter:",
+            ]
+        )
+        self.assertEqual(args.expect_frame_contains, ["-1:OpenCode Go"])
+        self.assertEqual(args.expect_frame_absent, ["-1:filter:"])
+        self.assertEqual(
+            self.mod.evaluate_tui_expectations(
+                self.frames,
+                self.combined,
+                [],
+                [],
+                args.expect_frame_contains,
+                args.expect_frame_absent,
+            ),
+            [],
+        )
 
 
 if __name__ == "__main__":

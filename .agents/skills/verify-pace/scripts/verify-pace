@@ -1244,6 +1244,10 @@ def parse_frame_expectation(spec: str) -> tuple[int, str]:
         raise ValueError(
             f"Invalid frame index in {spec!r}; expected an integer before ':'"
         ) from exc
+    if not needle:
+        raise ValueError(
+            f"Invalid frame expectation {spec!r}; expected non-empty '<text>' after ':'"
+        )
     return idx, needle
 
 
@@ -1663,13 +1667,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--expect-frame-contains",
         action="append",
         default=[],
-        help="Assert frame <index>:<text> contains <text> (supports negative indices like -1).",
+        help="Assert frame <index>:<text> contains <text> (for negative indices on Python 3.11-3.13, pass --expect-frame-contains=-1:TEXT).",
     )
     p_tui.add_argument(
         "--expect-frame-absent",
         action="append",
         default=[],
-        help="Assert frame <index>:<text> does NOT contain <text> (supports negative indices like -1).",
+        help="Assert frame <index>:<text> does NOT contain <text> (for negative indices on Python 3.11-3.13, pass --expect-frame-absent=-1:TEXT).",
     )
 
     p_browser = sub.add_parser("browser", help="Drive the isolated GUI via Playwright with role-based actions.")

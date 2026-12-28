@@ -1253,7 +1253,15 @@ fn run_formal_and_packaging_lane(root: &Path) -> Result<Vec<String>, String> {
     logs.push(run_prove(root).map_err(|err| err.to_string())?);
     logs.push(run_eval(root).map_err(|err| err.to_string())?);
     if let Some(python) = find_python_binary() {
-        for dir in ["packaging/homebrew", ".agents/skills/verify-pace/scripts"] {
+        let mut dirs = vec!["packaging/homebrew"];
+        if cfg!(windows) {
+            logs.push(
+                "check note: skipping Unix-only verify-pace Python tests on Windows".to_owned(),
+            );
+        } else {
+            dirs.push(".agents/skills/verify-pace/scripts");
+        }
+        for dir in dirs {
             let py_out = run_step_captured(
                 root,
                 python,
