@@ -263,6 +263,21 @@ function assignProviderRowKeys(
     recordKey(instKey, key, isLabeled);
   }
 
+  // After labeled accounts release any old keys in Pass 2, let unlabeled rows remember
+  // their retained now-unowned key so a subsequent [Personal] -> [null, Personal] keeps it.
+  const recordedUnlabeledPost = new Set<string>();
+  for (let i = 0; i < nextProviders.length; i += 1) {
+    const provider = nextProviders[i];
+    const key = assigned[i];
+    if (!provider || provider.account_label != null || !key) continue;
+    const instKey = providerInstanceKey(provider);
+    if (recordedUnlabeledPost.has(instKey)) continue;
+    recordedUnlabeledPost.add(instKey);
+    if (!keyOwner.has(key)) {
+      rememberedRowKeys.set(instKey, key);
+    }
+  }
+
   return nextProviders.map((provider, i) => ({
     ...provider,
     rowKey: assigned[i] ?? allocSyntheticKey(),

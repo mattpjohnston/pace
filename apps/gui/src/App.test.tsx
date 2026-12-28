@@ -8809,7 +8809,7 @@ describe("App progressive disclosure & native settings", () => {
     await waitFor(() => {
       expect(document.querySelectorAll("[data-provider-account-section]")).toHaveLength(3);
       // Same row node is preserved across [null, Personal] -> [Personal, null, Work].
-      // Solid's <For> uses insertBefore to reorder, which blurs focused nodes in jsdom.
+      // DOM insertBefore can blur moved focused nodes in browsers (including Chromium and jsdom).
       expect(btnFor(personalSel)).toBe(mixedPersonalBtn);
       expect(mixedPersonalBtn.isConnected).toBe(true);
     });
@@ -8820,6 +8820,98 @@ describe("App progressive disclosure & native settings", () => {
       expect(btnFor(personalSel)).toBe(mixedPersonalBtn);
       expect(mixedPersonalBtn.isConnected).toBe(true);
       expect(document.activeElement).toBe(mixedPersonalBtn);
+    });
+  });
+
+  test("assignProviderRowKeys remembers released key for null across [Personal(closed)] -> [null(open)] -> [null, Personal] -> [Personal] -> [null, Personal]", async () => {
+    let pushSnapshot: ((snap: DashboardSnapshot) => void) | undefined;
+    const makeClaude = (account_label: string | null, tag: string): ProviderSnapshot => ({
+      id: "claude_pro",
+      display_name: "Claude Pro",
+      short_code: "Claude",
+      account_label,
+      account_active: null,
+      source_health: "live_local",
+      detected_path: `/tmp/${tag}`,
+      state: {
+        status: "active",
+        plan_label: `Plan ${tag}`,
+        windows: [
+          {
+            kind: "rolling_5h",
+            pool_label: null,
+            used: 0.4,
+            elapsed: 0.3,
+            window_secs: 18_000,
+            resets_in_secs: 12_600,
+            resets_at_unix_secs: 1_765_012_600,
+            pace: { kind: "on_pace", headroom: 0.1 },
+            observed_at_unix_secs: 1_765_000_000,
+            cost_usd: null,
+            budget_usd: null,
+          },
+        ],
+        sparkline: [10, 20, 40],
+        top_attribution: null,
+      },
+      last_attempt: null,
+      reset_tokens: null,
+    });
+    const emit = (providers: ProviderSnapshot[], capturedAt: number) => {
+      pushSnapshot?.({
+        schema_version: 2,
+        captured_at_unix_secs: capturedAt,
+        evaluated_at_unix_secs: capturedAt,
+        active_count: providers.length,
+        degraded_count: 0,
+        total_providers: providers.length,
+        bottleneck: null,
+        providers,
+      });
+    };
+
+    vi.spyOn(bridge, "subscribeSnapshotUpdates").mockImplementation(async (cb) => {
+      pushSnapshot = cb;
+      return () => {};
+    });
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue({
+      schema_version: 2,
+      captured_at_unix_secs: 500,
+      evaluated_at_unix_secs: 500,
+      active_count: 1,
+      degraded_count: 0,
+      total_providers: 1,
+      bottleneck: null,
+      providers: [makeClaude("Personal", "p")],
+    });
+    window.history.replaceState({}, "", "/");
+    render(() => <App />);
+
+    const nullSel = '[data-provider-account-section="claude_pro::"]';
+    const personalSel = '[data-provider-account-section="claude_pro::Personal"]';
+    const btnFor = (sel: string) =>
+      within(document.querySelector(sel) as HTMLElement).getByRole("button", { name: /trace$/ });
+
+    let ts = 501;
+    await waitFor(() => expect(btnFor(personalSel).getAttribute("aria-expanded")).toBe("false"));
+    emit([makeClaude(null, "u")], ts++);
+    await waitFor(() => expect(btnFor(nullSel).getAttribute("aria-expanded")).toBe("false"));
+    fireEvent.click(btnFor(nullSel));
+    await waitFor(() => expect(btnFor(nullSel).getAttribute("aria-expanded")).toBe("true"));
+    emit([makeClaude(null, "u"), makeClaude("Personal", "p")], ts++);
+    await waitFor(() => {
+      expect(btnFor(nullSel).getAttribute("aria-expanded")).toBe("true");
+      expect(btnFor(personalSel).getAttribute("aria-expanded")).toBe("false");
+    });
+    emit([makeClaude("Personal", "p")], ts++);
+    await waitFor(() => {
+      expect(document.querySelector(nullSel)).toBeNull();
+      expect(btnFor(personalSel).getAttribute("aria-expanded")).toBe("false");
+    });
+    emit([makeClaude(null, "u"), makeClaude("Personal", "p")], ts++);
+    await waitFor(() => {
+      expect(btnFor(nullSel).getAttribute("aria-expanded")).toBe("true");
+      expect(btnFor(personalSel).getAttribute("aria-expanded")).toBe("false");
     });
   });
 });
