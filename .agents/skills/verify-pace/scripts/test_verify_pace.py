@@ -203,5 +203,44 @@ class VerifyPaceTuiExpectationTests(unittest.TestCase):
         )
 
 
+class VerifyPaceBudgetFixtureArgsTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.mod = load_verify_pace_module()
+
+    def test_budget_subcommand_omits_implicit_now_and_inserts_before_separator(self) -> None:
+        self.assertEqual(
+            self.mod.append_fixture_args(
+                ["budget", "set", "opencode", "10/day"], "/tmp/fix", None, 1765000000
+            ),
+            ["budget", "set", "opencode", "10/day", "--fixture-dir", "/tmp/fix"],
+        )
+        self.assertEqual(
+            self.mod.append_fixture_args(
+                ["budget", "set", "opencode", "--", "-5/day"], "/tmp/fix", None, 1765000000
+            ),
+            ["budget", "set", "opencode", "--fixture-dir", "/tmp/fix", "--", "-5/day"],
+        )
+        self.assertEqual(
+            self.mod.append_fixture_args(
+                ["budget", "list"], "/tmp/fix", 1765000123, 1765000000
+            ),
+            ["budget", "list", "--fixture-dir", "/tmp/fix", "--now", "1765000123"],
+        )
+        self.assertEqual(
+            self.mod.append_fixture_args(
+                ["status", "--format", "json"], "/tmp/fix", None, 1765000000
+            ),
+            [
+                "status",
+                "--format",
+                "json",
+                "--fixture-dir",
+                "/tmp/fix",
+                "--now",
+                "1765000000",
+            ],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

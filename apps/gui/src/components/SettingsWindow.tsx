@@ -1190,6 +1190,27 @@ function unifiedProviderSubtitle(
   };
 }
 
+type ProviderBudgetKind = "local_budget" | "credit_balance" | null;
+
+function providerBudgetKind(accounts: readonly ProviderSnapshot[]): ProviderBudgetKind {
+  const hasLocalBudgetWindow = accounts.some(
+    (provider) =>
+      provider.state.status === "active" &&
+      provider.state.windows.some(
+        (w) =>
+          w.budget_usd !== null &&
+          (w.pool_label === "Daily budget" || w.pool_label === "Monthly budget"),
+      ),
+  );
+  if (hasLocalBudgetWindow) {
+    return "local_budget";
+  }
+  if (accounts.some((provider) => provider.quota_model === "credit_balance")) {
+    return "credit_balance";
+  }
+  return null;
+}
+
 /** Why an account is not reporting, or `null` when it is active. */
 function accountProblem(provider: ProviderSnapshot): string | null {
   if (provider.state.status === "active") {
@@ -2516,6 +2537,7 @@ export function SettingsWindow(props: SettingsWindowProps) {
                           return base;
                         };
                         const connKind = () => connector()?.state.kind ?? "disconnected";
+                        const budgetKind = () => providerBudgetKind(g().accounts);
                         const isActiveLocalCli = () => {
                           const p = provider();
                           return p.state.status === "active" && p.source_health === "live_local";
@@ -2542,6 +2564,30 @@ export function SettingsWindow(props: SettingsWindowProps) {
                                       ▲ Degraded
                                     </span>
                                   </Show>
+                                  <Show when={budgetKind() === "local_budget"}>
+                                    <span
+                                      data-local-budget-indicator="true"
+                                      class="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap"
+                                      style={{
+                                        "background-color": "var(--surface)",
+                                        color: "var(--muted)",
+                                      }}
+                                    >
+                                      Local budget
+                                    </span>
+                                  </Show>
+                                  <Show when={budgetKind() === "credit_balance"}>
+                                    <span
+                                      data-credit-balance-indicator="true"
+                                      class="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap"
+                                      style={{
+                                        "background-color": "var(--surface)",
+                                        color: "var(--muted)",
+                                      }}
+                                    >
+                                      Credit balance
+                                    </span>
+                                  </Show>
                                 </div>
                                 <span
                                   title={subtitle().text.replaceAll("`", "")}
@@ -2552,6 +2598,22 @@ export function SettingsWindow(props: SettingsWindowProps) {
                                 >
                                   <InlineCodeText text={subtitle().text} />
                                 </span>
+                                <Show when={budgetKind() === "local_budget"}>
+                                  <span
+                                    class="pace-s-sub block"
+                                    style={{ color: "var(--muted-soft)" }}
+                                  >
+                                    <InlineCodeText text="Manage local cap with `pace budget set` or `pace budget unset`" />
+                                  </span>
+                                </Show>
+                                <Show when={budgetKind() === "credit_balance"}>
+                                  <span
+                                    class="pace-s-sub block"
+                                    style={{ color: "var(--muted-soft)" }}
+                                  >
+                                    <InlineCodeText text="Provider-reported budget window. Use `pace budget set` to track an extra local daily or monthly cap." />
+                                  </span>
+                                </Show>
                               </div>
                             </div>
 

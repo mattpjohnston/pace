@@ -5,13 +5,18 @@ use pace_cli::setup::{
 };
 use pace_cli::update_cmd::run_update;
 use pace_cli::{
-    ColorMode, OutputFormat, SpendGroupBy, render_doctor, render_inspect, render_spend,
-    render_status_with_color,
+    ColorMode, OutputFormat, SpendGroupBy, render_budget_list, render_doctor, render_inspect,
+    render_spend, render_status_with_color, valid_provider_slugs_help,
 };
 use pace_core::Clock;
 use pace_core::{
-    DEFAULT_SPEND_WINDOW_DAYS, DashboardSnapshot, FileSystem, SimConfig, SpendSnapshot,
-    extract_observed_warning, run_simulation,
+    BudgetConfig, BudgetPeriod, BudgetRule, DEFAULT_SPEND_WINDOW_DAYS, DashboardSnapshot,
+    FileSystem, NonEmptyLabel, ProviderId, SimConfig, SpendSnapshot, extract_observed_warning,
+    run_simulation,
+};
+use pace_providers::budgets::{
+    BUDGETS_FILE_NAME, BudgetsLoad, ensure_real_subdirs, load_budgets_from_dir, parse_budget_spec,
+    save_budgets_to_dir, verify_real_subdirs_existing, with_budgets_lock,
 };
 use pace_providers::setup::{
     CLAUDE_STATUSLINE_COMMAND, ClaudeHookInstallMode, ClaudeHookInstallResult,
@@ -137,6 +142,11 @@ enum Command {
         #[command(subcommand)]
         hook: HookCommand,
     },
+    /// Configure local USD spend budget caps tracked against local session logs.
+    Budget {
+        #[command(subcommand)]
+        budget: BudgetCommand,
+    },
     /// Launch the desktop tray & popover GUI (`pace-desktop`).
     Gui,
     /// Detect local AI tools and configure optional shell/bar/Claude Code integrations.
@@ -187,6 +197,46 @@ enum HookCommand {
         /// Hex-encoded `statusLine` shell command (used on Windows for shell-agnostic transport).
         #[arg(long, conflicts_with = "chain")]
         chain_hex: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum BudgetCommand {
+    /// Add or replace a local spend budget rule (`<amount>/<day|month>`).
+    Set {
+        /// Canonical provider slug or neutral alias (e.g. `opencode`, `claude`, `codex`).
+        provider: String,
+        /// Strictly positive USD budget spec (`<amount>/<day|month>`, e.g. `10/day`, `$2.50/day`, `25/month`).
+        spec: String,
+        /// Optional exact account label scope.
+        #[arg(long)]
+        account: Option<String>,
+        /// Optional synthetic home directory for isolated testing (`<dir>/.config/pace`).
+        #[arg(long)]
+        fixture_dir: Option<String>,
+    },
+    /// List configured local spend budget rules.
+    List {
+        /// Emit structured `BudgetConfig` JSON.
+        #[arg(long)]
+        json: bool,
+        /// Optional synthetic home directory for isolated testing (`<dir>/.config/pace`).
+        #[arg(long)]
+        fixture_dir: Option<String>,
+    },
+    /// Remove matching local spend budget rule(s).
+    Unset {
+        /// Canonical provider slug or neutral alias.
+        provider: String,
+        /// Optional period filter (`day` or `month`).
+        #[arg(long)]
+        period: Option<String>,
+        /// Optional exact account label scope.
+        #[arg(long)]
+        account: Option<String>,
+        /// Optional synthetic home directory for isolated testing (`<dir>/.config/pace`).
+        #[arg(long)]
+        fixture_dir: Option<String>,
     },
 }
 
@@ -1135,6 +1185,325 @@ fn run_doctor_command(json: bool, fixture_dir: Option<&str>, now: u64) -> ExitCo
     ExitCode::SUCCESS
 }
 
+struct BudgetDirTarget {
+    base: PathBuf,
+    subdirs: Vec<String>,
+}
+
+impl BudgetDirTarget {
+    fn from_root(home: Option<&str>, root: &str, leaf: &str) -> Self {
+        let root_path = Path::new(root);
+        if let Some(h) = home
+            && let Ok(rel) = root_path.strip_prefix(Path::new(h))
+        {
+            let mut subdirs: Vec<String> = rel
+                .components()
+                .filter_map(|c| match c {
+                    std::path::Component::Normal(seg) => Some(seg.to_string_lossy().into_owned()),
+                    _ => None,
+                })
+                .collect();
+            subdirs.push(leaf.to_owned());
+            return Self {
+                base: PathBuf::from(h),
+                subdirs,
+            };
+        }
+        Self {
+            base: root_path.to_path_buf(),
+            subdirs: vec![leaf.to_owned()],
+        }
+    }
+
+    fn subdir_refs(&self) -> Vec<&str> {
+        self.subdirs.iter().map(String::as_str).collect()
+    }
+}
+
+fn resolve_budget_targets(
+    fixture_dir: Option<&str>,
+) -> Result<(BudgetDirTarget, Option<BudgetDirTarget>), String> {
+    if let Some(dir) = fixture_dir {
+        let base = PathBuf::from(dir);
+        return Ok((
+            BudgetDirTarget {
+                base: base.clone(),
+                subdirs: vec![".config".to_owned(), "pace".to_owned()],
+            },
+            Some(BudgetDirTarget {
+                base,
+                subdirs: vec![".cache".to_owned(), "pace".to_owned()],
+            }),
+        ));
+    }
+    let fs_handle = RealFileSystem::from_env();
+    let config_root = fs_handle
+        .config_dir()
+        .ok_or_else(|| "unable to resolve config directory".to_owned())?;
+    let home = fs_handle.home_dir();
+    let config_target = BudgetDirTarget::from_root(home, &config_root, "pace");
+    let cache_target = fs_handle
+        .cache_dir()
+        .map(|cache_root| BudgetDirTarget::from_root(home, &cache_root, "pace"));
+    Ok((config_target, cache_target))
+}
+
+fn budget_scope_display(account_label: Option<&NonEmptyLabel>) -> &str {
+    account_label.map_or("all accounts", NonEmptyLabel::as_str)
+}
+
+fn parse_budget_provider(raw: &str) -> Result<ProviderId, String> {
+    ProviderId::from_cli_slug_or_alias(raw).ok_or_else(|| {
+        format!(
+            "unknown provider `{raw}` (valid: {})",
+            valid_provider_slugs_help()
+        )
+    })
+}
+
+fn parse_budget_account(raw: Option<&str>) -> Result<Option<NonEmptyLabel>, String> {
+    raw.map(|label| {
+        NonEmptyLabel::new(label).map_err(|_| "account label must not be empty".to_owned())
+    })
+    .transpose()
+}
+
+fn verify_cache_target(cache_target: Option<&BudgetDirTarget>) -> Result<Option<PathBuf>, String> {
+    let Some(target) = cache_target else {
+        return Ok(None);
+    };
+    let refs = target.subdir_refs();
+    verify_real_subdirs_existing(&target.base, &refs)
+}
+
+fn invalidate_snapshot_cache(cache_target: Option<&BudgetDirTarget>) -> Result<(), String> {
+    let Some(pace_dir) = verify_cache_target(cache_target)? else {
+        return Ok(());
+    };
+    let snap = pace_dir.join("last-snapshot.json");
+    match fs::remove_file(&snap) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!("failed to invalidate {}: {err}", snap.display())),
+    }
+}
+
+fn load_editable_budgets_in_dir(pace_dir: &Path) -> Result<BudgetConfig, String> {
+    match load_budgets_from_dir(pace_dir) {
+        BudgetsLoad::Missing => Ok(BudgetConfig::default()),
+        BudgetsLoad::Loaded(cfg) => Ok(cfg),
+        BudgetsLoad::Corrupt(err) => Err(format!(
+            "cannot modify corrupt {}: {err}",
+            pace_dir.join(BUDGETS_FILE_NAME).display()
+        )),
+    }
+}
+
+fn run_budget_set_command(
+    provider_raw: &str,
+    spec_raw: &str,
+    account_raw: Option<&str>,
+    fixture_dir: Option<&str>,
+) -> ExitCode {
+    let provider_id = match parse_budget_provider(provider_raw) {
+        Ok(id) => id,
+        Err(err) => {
+            eprintln!("pace budget: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let (limit_usd, period) = match parse_budget_spec(spec_raw) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            eprintln!("pace budget: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let account_label = match parse_budget_account(account_raw) {
+        Ok(label) => label,
+        Err(err) => {
+            eprintln!("pace budget: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let rule = match BudgetRule::new(provider_id, account_label, period, limit_usd) {
+        Ok(rule) => rule,
+        Err(err) => {
+            eprintln!("pace budget: {err}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let result = (|| -> Result<PathBuf, String> {
+        let (config_target, cache_target) = resolve_budget_targets(fixture_dir)?;
+        let _ = verify_cache_target(cache_target.as_ref())?;
+        let config_refs = config_target.subdir_refs();
+        let pace_dir = ensure_real_subdirs(&config_target.base, &config_refs)?;
+        let config_root = pace_dir
+            .parent()
+            .ok_or_else(|| "invalid budget config directory".to_owned())?;
+        with_budgets_lock(&pace_dir, || {
+            let mut config = load_editable_budgets_in_dir(&pace_dir)?;
+            config.upsert(rule.clone()).map_err(str::to_owned)?;
+            let path = save_budgets_to_dir(config_root, &config)?;
+            invalidate_snapshot_cache(cache_target.as_ref())?;
+            Ok(path)
+        })
+    })();
+    match result {
+        Ok(path) => {
+            let scope = budget_scope_display(rule.account_label.as_ref());
+            println!(
+                "Set {} ({scope}) {} budget to {} in {}",
+                rule.provider_id.cli_slug(),
+                rule.period.slug(),
+                pace_tui::format::format_usd_budget_limit(rule.limit_usd),
+                path.display()
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("pace budget error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_budget_list_command(json: bool, fixture_dir: Option<&str>) -> ExitCode {
+    let result = (|| -> Result<String, String> {
+        let (config_target, _) = resolve_budget_targets(fixture_dir)?;
+        let config_refs = config_target.subdir_refs();
+        let config = match verify_real_subdirs_existing(&config_target.base, &config_refs)? {
+            None => BudgetConfig::default(),
+            Some(pace_dir) => match load_budgets_from_dir(&pace_dir) {
+                BudgetsLoad::Missing => BudgetConfig::default(),
+                BudgetsLoad::Loaded(cfg) => cfg,
+                BudgetsLoad::Corrupt(err) => return Err(err),
+            },
+        };
+        render_budget_list(&config, json).map_err(|err| err.to_string())
+    })();
+    match result {
+        Ok(out) => {
+            println!("{out}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("pace budget error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_budget_unset_command(
+    provider_raw: &str,
+    period_raw: Option<&str>,
+    account_raw: Option<&str>,
+    fixture_dir: Option<&str>,
+) -> ExitCode {
+    let provider_id = match parse_budget_provider(provider_raw) {
+        Ok(id) => id,
+        Err(err) => {
+            eprintln!("pace budget: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let period_filter = match period_raw {
+        Some(raw) => {
+            if let Some(period) = BudgetPeriod::parse_str(raw) {
+                Some(period)
+            } else {
+                eprintln!(
+                    "pace budget: invalid budget period `{raw}` (expected day|daily|d or month|monthly|mo|m)"
+                );
+                return ExitCode::from(2);
+            }
+        }
+        None => None,
+    };
+    let account_label = match parse_budget_account(account_raw) {
+        Ok(label) => label,
+        Err(err) => {
+            eprintln!("pace budget: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let scope = budget_scope_display(account_label.as_ref());
+
+    let result = (|| -> Result<usize, String> {
+        let (config_target, cache_target) = resolve_budget_targets(fixture_dir)?;
+        let _ = verify_cache_target(cache_target.as_ref())?;
+        let config_refs = config_target.subdir_refs();
+        let Some(pace_dir) = verify_real_subdirs_existing(&config_target.base, &config_refs)?
+        else {
+            return Ok(0);
+        };
+        let config_root = pace_dir
+            .parent()
+            .ok_or_else(|| "invalid budget config directory".to_owned())?;
+        with_budgets_lock(&pace_dir, || {
+            let mut config = load_editable_budgets_in_dir(&pace_dir)?;
+            let removed = config.remove(
+                provider_id,
+                account_label.as_ref().map(NonEmptyLabel::as_str),
+                period_filter,
+            );
+            if removed == 0 {
+                return Ok(0);
+            }
+            save_budgets_to_dir(config_root, &config)?;
+            invalidate_snapshot_cache(cache_target.as_ref())?;
+            Ok(removed)
+        })
+    })();
+    match result {
+        Ok(0) => {
+            println!(
+                "No matching budget rule found for {} ({scope}).",
+                provider_id.cli_slug()
+            );
+            ExitCode::SUCCESS
+        }
+        Ok(removed) => {
+            let noun = if removed == 1 { "rule" } else { "rules" };
+            println!(
+                "Removed {removed} budget {noun} for {} ({scope}).",
+                provider_id.cli_slug()
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("pace budget error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_budget_command(budget: BudgetCommand) -> ExitCode {
+    match budget {
+        BudgetCommand::Set {
+            provider,
+            spec,
+            account,
+            fixture_dir,
+        } => run_budget_set_command(&provider, &spec, account.as_deref(), fixture_dir.as_deref()),
+        BudgetCommand::List { json, fixture_dir } => {
+            run_budget_list_command(json, fixture_dir.as_deref())
+        }
+        BudgetCommand::Unset {
+            provider,
+            period,
+            account,
+            fixture_dir,
+        } => run_budget_unset_command(
+            &provider,
+            period.as_deref(),
+            account.as_deref(),
+            fixture_dir.as_deref(),
+        ),
+    }
+}
+
 enum SetupSnippetKind {
     Waybar,
     Tmux,
@@ -1348,6 +1717,7 @@ fn dispatch_command(cmd: Command, color_mode: ColorMode) -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Command::Budget { budget } => run_budget_command(budget),
         Command::Gui => match run_gui() {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {

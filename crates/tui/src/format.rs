@@ -1,4 +1,4 @@
-use pace_core::{DashboardSnapshot, NonEmptyLabel, PaceStatus, ProviderId, Ratio};
+use pace_core::{DashboardSnapshot, NonEmptyLabel, PaceStatus, ProviderId, Ratio, UsdAmount};
 pub use pace_core::{format_token_split, format_tokens_compact, format_tokens_per_min};
 use ratatui::{style::Style, text::Span};
 
@@ -184,9 +184,39 @@ pub fn format_usd_compact(usd: f64) -> String {
     out
 }
 
+/// Formats a [`UsdAmount`] budget limit compactly (`$10`, `$2.50`, or `$2.505`).
+#[must_use]
+pub fn format_usd_budget_limit(amount: UsdAmount) -> String {
+    let units = amount.to_tenth_cents();
+    if units.is_multiple_of(10_000) {
+        return format!("${}", units / 10_000);
+    }
+    let whole = units / 10_000;
+    let frac = units % 10_000;
+    if frac.is_multiple_of(100) {
+        format!("${whole}.{:02}", frac / 100)
+    } else {
+        let raw = format!("{frac:04}");
+        format!("${whole}.{}", raw.trim_end_matches('0'))
+    }
+}
+
+/// Formats a spent/limit USD budget pair (`$5.00/$10`, `$1.25/$2.50`) using half-up cent rounding.
+#[must_use]
+pub fn format_usd_budget_pair(spent: UsdAmount, budget: UsdAmount) -> String {
+    let cents = spent.to_tenth_cents().saturating_add(50) / 100;
+    format!(
+        "${}.{:02}/{}",
+        cents / 100,
+        cents % 100,
+        format_usd_budget_limit(budget)
+    )
+}
+
 #[cfg(test)]
 mod tests {
-    use super::format_usd_compact;
+    use super::{format_usd_budget_limit, format_usd_budget_pair, format_usd_compact};
+    use pace_core::UsdAmount;
 
     #[test]
     fn format_usd_compact_uses_shared_half_up_rounding() {
@@ -199,5 +229,28 @@ mod tests {
         assert_eq!(format_usd_compact(999.994), "$999.99");
         assert_eq!(format_usd_compact(999.995), "$1,000");
         assert_eq!(format_usd_compact(1_240.5), "$1,241");
+    }
+
+    #[test]
+    fn format_usd_budget_handles_whole_fractional_and_sub_cent_limits()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(format_usd_budget_limit(UsdAmount::new(10.0)?), "$10");
+        assert_eq!(format_usd_budget_limit(UsdAmount::new(2.5)?), "$2.50");
+        assert_eq!(format_usd_budget_limit(UsdAmount::new(2.505)?), "$2.505");
+        assert_eq!(format_usd_budget_limit(UsdAmount::new(0.0001)?), "$0.0001");
+        assert_eq!(
+            format_usd_budget_pair(UsdAmount::new(5.0)?, UsdAmount::new(10.0)?),
+            "$5.00/$10"
+        );
+        assert_eq!(
+            format_usd_budget_pair(UsdAmount::new(1.25)?, UsdAmount::new(2.5)?),
+            "$1.25/$2.50"
+        );
+        // Half-up cent rounding matches Chromium/JS BulletBar formatting (1.125 -> $1.13).
+        assert_eq!(
+            format_usd_budget_pair(UsdAmount::new(1.125)?, UsdAmount::new(2.505)?),
+            "$1.13/$2.505"
+        );
+        Ok(())
     }
 }

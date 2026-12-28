@@ -8003,6 +8003,79 @@ describe("App progressive disclosure & native settings", () => {
     expect(note.split("sync automatically")[0]).not.toContain("OpenCode");
   });
 
+  test("settings providers tab distinguishes local budget caps from provider credit balances", async () => {
+    const snap = structuredClone(bridge.PREVIEW_SNAPSHOT);
+    const opencode = snap.providers.find((p) => p.id === "open_code_go");
+    const grok = snap.providers.find((p) => p.id === "grok_ultra");
+    if (opencode && opencode.state.status === "active") {
+      opencode.state.windows.push({
+        kind: "daily_api",
+        pool_label: "Daily budget",
+        used: 0.5,
+        elapsed: 0.5,
+        window_secs: 86_400,
+        resets_in_secs: 43_200,
+        pace: { kind: "on_pace", headroom: 0 },
+        observed_at_unix_secs: 1_765_000_000,
+        cost_usd: 1.25,
+        budget_usd: 2.5,
+      });
+    }
+    if (grok) {
+      grok.source_health = "live_local";
+      grok.quota_model = "credit_balance";
+      grok.state = {
+        status: "active",
+        plan_label: "Provider plan",
+        windows: [
+          {
+            kind: "monthly",
+            pool_label: null,
+            used: 0.2,
+            elapsed: 0.5,
+            window_secs: 2_592_000,
+            resets_in_secs: 1_296_000,
+            pace: { kind: "on_pace", headroom: 0.3 },
+            observed_at_unix_secs: 1_765_000_000,
+            cost_usd: 2,
+            budget_usd: 10,
+          },
+        ],
+        sparkline: [],
+        top_attribution: null,
+      };
+    }
+
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(snap);
+    vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue(bridge.PREVIEW_SETUP_STATUS);
+    vi.spyOn(bridge, "fetchUiAppearance").mockResolvedValue(makeAppearance());
+    window.history.replaceState({}, "", "/?window=settings&tab=providers");
+    render(() => <App />);
+
+    const row = (id: string) =>
+      document.querySelector<HTMLElement>(`[data-settings-provider-row="${id}"]`);
+    await waitFor(() => {
+      expect(row("open_code_go")).toBeTruthy();
+      expect(row("grok_ultra")).toBeTruthy();
+    });
+    const opencodeRow = row("open_code_go")!;
+    const grokRow = row("grok_ultra")!;
+    const claudeRow = row("claude_pro")!;
+
+    expect(within(opencodeRow).getByText("Local budget")).toBeTruthy();
+    expect(within(opencodeRow).getByText("pace budget set").tagName).toBe("CODE");
+    expect(within(opencodeRow).getByText("pace budget unset").tagName).toBe("CODE");
+    expect(opencodeRow.querySelector("[data-credit-balance-indicator]")).toBeNull();
+
+    expect(within(grokRow).getByText("Credit balance")).toBeTruthy();
+    expect(within(grokRow).getByText(/Provider-reported budget window\./)).toBeTruthy();
+    expect(within(grokRow).getByText("pace budget set").tagName).toBe("CODE");
+    expect(grokRow.querySelector("[data-local-budget-indicator]")).toBeNull();
+
+    expect(claudeRow.querySelector("[data-local-budget-indicator]")).toBeNull();
+    expect(claudeRow.querySelector("[data-credit-balance-indicator]")).toBeNull();
+  });
+
   test("app quit waits for queued menu bar rule edits and still quits on save failure", async () => {
     let triggerQuit: (() => void) | undefined;
     vi.spyOn(bridge, "subscribeSettingsQuitRequested").mockImplementation(async (handler) => {

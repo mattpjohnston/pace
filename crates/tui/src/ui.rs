@@ -2,8 +2,9 @@ use crate::ColorMode;
 use crate::bullet_graph::BulletGraph;
 use crate::format::{
     display_width, fit_column, format_duration_compact, format_pace_verdict, format_token_split,
-    format_tokens_compact, format_tokens_per_min, format_usd_compact, pool_suffix, provider_label,
-    sanitize_terminal_label, spend_model_label, truncate_display_width_ellipsis,
+    format_tokens_compact, format_tokens_per_min, format_usd_budget_pair, format_usd_compact,
+    pool_suffix, provider_label, sanitize_terminal_label, spend_model_label,
+    truncate_display_width_ellipsis,
 };
 use pace_core::{
     AllowanceHistoryPoint, DashboardSnapshot, NonEmptyLabel, ObservedWarning, PaceStatus,
@@ -2399,7 +2400,7 @@ fn render_window_row(
 
     let pace = format_pace_verdict(&w.pace, w.used);
     let verdict = if let (Some(spent), Some(budget)) = (w.cost_usd, w.budget_usd) {
-        let cost = format!("${:.2}/${:.0}", spent.get(), budget.get());
+        let cost = format_usd_budget_pair(spent, budget);
         let available = usize::from(cols[4].width).saturating_sub(display_width(&pace));
         if cost.len() + 4 <= available {
             format!(" {cost} · {pace}")
@@ -2612,5 +2613,50 @@ mod tests {
         assert_eq!(badge_text(0, w_compact), compact);
         // Neither fits alongside short+pct.
         assert_eq!(badge_text(0, w_compact - 1), "");
+    }
+
+    #[test]
+    fn window_row_formats_whole_and_fractional_usd_budgets()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use pace_core::{Ratio, UsdAmount, WindowDuration, WindowKind, make_quota_window};
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let render_verdict =
+            |cost: f64, budget: f64| -> Result<String, Box<dyn std::error::Error>> {
+                let win = make_quota_window(
+                    WindowKind::DailyApi,
+                    Some(NonEmptyLabel::new("Daily budget")?),
+                    Ratio::new(0.5)?,
+                    Some(Ratio::new(0.5)?),
+                    WindowDuration::DAILY_24H,
+                    Some(1_765_000_000),
+                    Some(UsdAmount::new(cost)?),
+                    Some(UsdAmount::new(budget)?),
+                );
+                let mut terminal = Terminal::new(TestBackend::new(80, 3))?;
+                terminal.draw(|frame| {
+                    render_window_row(
+                        frame,
+                        Rect::new(0, 0, 80, 1),
+                        &win,
+                        false,
+                        16,
+                        ColorMode::NoColor,
+                    );
+                })?;
+                let buf = terminal.backend().buffer();
+                let mut row = String::new();
+                for x in 0..80 {
+                    row.push_str(buf[(x, 0)].symbol());
+                }
+                Ok(row)
+            };
+
+        let whole = render_verdict(5.0, 10.0)?;
+        assert!(whole.contains("$5.00/$10 · on pace"), "got: {whole:?}");
+        let frac = render_verdict(1.25, 2.5)?;
+        assert!(frac.contains("$1.25/$2.50 · on pace"), "got: {frac:?}");
+        Ok(())
     }
 }

@@ -1868,3 +1868,405 @@ fn cli_tui_pty_smoke_test_honors_no_color_and_emits_color_by_default() -> Result
 
     Ok(())
 }
+
+fn run_budget_isolated(
+    fake_home: &std::path::Path,
+    args: &[&str],
+) -> Result<std::process::Output, Box<dyn Error>> {
+    Ok(Command::new(env!("CARGO_BIN_EXE_pace"))
+        .args(args)
+        .env("HOME", fake_home)
+        .env("XDG_CONFIG_HOME", fake_home.join(".config"))
+        .env("XDG_CACHE_HOME", fake_home.join(".cache"))
+        .output()?)
+}
+
+#[test]
+fn cli_budget_rejects_invalid_inputs_with_exit_2() -> Result<(), Box<dyn Error>> {
+    let fake_home = tempfile::TempDir::new()?;
+    let fixture = tempfile::TempDir::new()?;
+    let fixture_str = fixture.path().to_string_lossy().into_owned();
+
+    let bad_provider = run_budget_isolated(
+        fake_home.path(),
+        &[
+            "budget",
+            "set",
+            "unknown-ai",
+            "10/day",
+            "--fixture-dir",
+            &fixture_str,
+        ],
+    )?;
+    assert_eq!(bad_provider.status.code(), Some(2));
+    let bad_provider_err = String::from_utf8(bad_provider.stderr)?;
+    assert!(bad_provider_err.contains("opencode-go") && bad_provider_err.contains("claude"));
+
+    for bad_spec in ["0/day", "10/week", "bad"] {
+        let out = run_budget_isolated(
+            fake_home.path(),
+            &[
+                "budget",
+                "set",
+                "opencode",
+                bad_spec,
+                "--fixture-dir",
+                &fixture_str,
+            ],
+        )?;
+        assert_eq!(out.status.code(), Some(2), "expected exit 2 for {bad_spec}");
+    }
+    let bad_neg = run_budget_isolated(
+        fake_home.path(),
+        &[
+            "budget",
+            "set",
+            "opencode",
+            "--",
+            "-5/day",
+            "--fixture-dir",
+            &fixture_str,
+        ],
+    )?;
+    assert_eq!(bad_neg.status.code(), Some(2));
+
+    let bad_period = run_budget_isolated(
+        fake_home.path(),
+        &[
+            "budget",
+            "unset",
+            "opencode",
+            "--period",
+            "year",
+            "--fixture-dir",
+            &fixture_str,
+        ],
+    )?;
+    assert_eq!(bad_period.status.code(), Some(2));
+    assert!(!fake_home.path().join(".config/pace/budgets.json").exists());
+    Ok(())
+}
+
+fn assert_budget_status_and_doctor(
+    fake_home: &std::path::Path,
+    fixture_str: &str,
+) -> Result<(), Box<dyn Error>> {
+    let status_out = run_budget_isolated(
+        fake_home,
+        &[
+            "status",
+            "--format",
+            "json",
+            "--fixture-dir",
+            fixture_str,
+            "--now",
+            "1765000000",
+        ],
+    )?;
+    assert!(status_out.status.success());
+    let status_json: serde_json::Value = serde_json::from_slice(&status_out.stdout)?;
+    let oc = status_json["providers"]
+        .as_array()
+        .ok_or("missing providers")?
+        .iter()
+        .find(|p| p["id"].as_str() == Some("open_code_go"))
+        .ok_or("missing open_code_go")?;
+    assert_eq!(oc["quota_model"].as_str(), Some("credit_balance"));
+    assert_eq!(oc["state"]["status"].as_str(), Some("active"));
+    let oc_win = &oc["state"]["windows"][0];
+    assert_eq!(oc_win["kind"].as_str(), Some("daily_api"));
+    assert_eq!(oc_win["pool_label"].as_str(), Some("Daily budget"));
+    assert!(oc_win["elapsed"].as_f64().is_some());
+    assert_eq!(oc_win["cost_usd"].as_f64(), Some(0.0));
+    assert_eq!(oc_win["budget_usd"].as_f64(), Some(10.0));
+    assert_eq!(oc_win["pace"]["kind"].as_str(), Some("on_pace"));
+
+    let doctor_out = run_budget_isolated(
+        fake_home,
+        &[
+            "doctor",
+            "--fixture-dir",
+            fixture_str,
+            "--now",
+            "1765000000",
+        ],
+    )?;
+    assert!(doctor_out.status.success());
+    assert!(String::from_utf8(doctor_out.stdout)?.contains("model=credit_balance"));
+    Ok(())
+}
+
+#[test]
+fn cli_budget_lifecycle_attaches_promotes_and_isolates_home() -> Result<(), Box<dyn Error>> {
+    let fake_home = tempfile::TempDir::new()?;
+    let fixture = tempfile::TempDir::new()?;
+    let fixture_str = fixture.path().to_string_lossy().into_owned();
+    let cache_snap = fixture.path().join(".cache/pace/last-snapshot.json");
+    std::fs::create_dir_all(cache_snap.parent().ok_or("missing cache parent")?)?;
+    std::fs::write(&cache_snap, "{}")?;
+
+    let empty_list = run_budget_isolated(
+        fake_home.path(),
+        &["budget", "list", "--fixture-dir", &fixture_str],
+    )?;
+    assert!(empty_list.status.success());
+    assert!(String::from_utf8(empty_list.stdout)?.contains("No local spend budgets configured"));
+
+    let set_out = run_budget_isolated(
+        fake_home.path(),
+        &[
+            "budget",
+            "set",
+            "opencode",
+            "10/day",
+            "--fixture-dir",
+            &fixture_str,
+        ],
+    )?;
+    assert!(
+        set_out.status.success(),
+        "budget set failed: {}",
+        String::from_utf8_lossy(&set_out.stderr)
+    );
+    assert!(String::from_utf8(set_out.stdout)?.contains("(all accounts) day budget to $10"));
+    assert!(
+        !cache_snap.exists(),
+        "expected last-snapshot.json invalidation"
+    );
+
+    let set_frac = run_budget_isolated(
+        fake_home.path(),
+        &[
+            "budget",
+            "set",
+            "claude",
+            "2.50/month",
+            "--account",
+            "Work",
+            "--fixture-dir",
+            &fixture_str,
+        ],
+    )?;
+    assert!(set_frac.status.success());
+
+    let set_default_acct = run_budget_isolated(
+        fake_home.path(),
+        &[
+            "budget",
+            "set",
+            "opencode",
+            "20/month",
+            "--account",
+            "default",
+            "--fixture-dir",
+            &fixture_str,
+        ],
+    )?;
+    assert!(set_default_acct.status.success());
+    assert!(String::from_utf8(set_default_acct.stdout)?.contains("(default) month budget to $20"));
+
+    let list_json = run_budget_isolated(
+        fake_home.path(),
+        &["budget", "list", "--json", "--fixture-dir", &fixture_str],
+    )?;
+    assert!(list_json.status.success());
+    let cfg: pace_core::BudgetConfig = serde_json::from_slice(&list_json.stdout)?;
+    assert_eq!(cfg.rules.len(), 3);
+    assert_eq!(cfg.rules[0].provider_id, pace_core::ProviderId::OpenCodeGo);
+    assert_eq!(cfg.rules[0].period, pace_core::BudgetPeriod::Daily);
+    assert_eq!(cfg.rules[0].limit_usd, pace_core::UsdAmount::new(10.0)?);
+
+    let list_text = run_budget_isolated(
+        fake_home.path(),
+        &["budget", "list", "--fixture-dir", &fixture_str],
+    )?;
+    let list_str = String::from_utf8(list_text.stdout)?;
+    assert!(
+        list_str.contains("opencode-go") && list_str.contains("(all)") && list_str.contains("$10")
+    );
+    assert!(list_str.contains("default") && list_str.contains("$20"));
+    assert!(
+        list_str.contains("claude-pro") && list_str.contains("Work") && list_str.contains("$2.50")
+    );
+    for line in list_str.lines() {
+        assert_eq!(
+            line,
+            line.trim_end(),
+            "unexpected trailing whitespace: {line:?}"
+        );
+    }
+
+    assert_budget_status_and_doctor(fake_home.path(), &fixture_str)?;
+    assert_budget_unset_and_isolation(fake_home.path(), &fixture_str, &cache_snap)
+}
+
+fn assert_budget_unset_and_isolation(
+    fake_home: &std::path::Path,
+    fixture_str: &str,
+    cache_snap: &std::path::Path,
+) -> Result<(), Box<dyn Error>> {
+    std::fs::write(cache_snap, "{}")?;
+    let unset_out = run_budget_isolated(
+        fake_home,
+        &["budget", "unset", "opencode", "--fixture-dir", fixture_str],
+    )?;
+    assert!(unset_out.status.success());
+    assert!(
+        String::from_utf8(unset_out.stdout)?
+            .contains("Removed 1 budget rule for opencode-go (all accounts).")
+    );
+    assert!(!cache_snap.exists());
+
+    // Literal `--account default` rule remains untouched when unscoped rule is removed.
+    let remain_json = run_budget_isolated(
+        fake_home,
+        &["budget", "list", "--json", "--fixture-dir", fixture_str],
+    )?;
+    let remain_cfg: pace_core::BudgetConfig = serde_json::from_slice(&remain_json.stdout)?;
+    assert_eq!(remain_cfg.rules.len(), 2);
+
+    let unset_miss = run_budget_isolated(
+        fake_home,
+        &["budget", "unset", "opencode", "--fixture-dir", fixture_str],
+    )?;
+    assert!(unset_miss.status.success());
+    assert!(
+        String::from_utf8(unset_miss.stdout)?
+            .contains("No matching budget rule found for opencode-go (all accounts).")
+    );
+    assert!(!fake_home.join(".config/pace/budgets.json").exists());
+    assert!(!fake_home.join(".cache/pace/last-snapshot.json").exists());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_budget_rejects_symlinked_parent_dirs_without_touching_target() -> Result<(), Box<dyn Error>>
+{
+    let victim = tempfile::TempDir::new()?;
+    let victim_cfg_pace = victim.path().join(".config/pace");
+    let victim_cache_pace = victim.path().join(".cache/pace");
+    std::fs::create_dir_all(&victim_cfg_pace)?;
+    std::fs::create_dir_all(&victim_cache_pace)?;
+    let victim_budgets = victim_cfg_pace.join("budgets.json");
+    let victim_snap = victim_cache_pace.join("last-snapshot.json");
+    std::fs::write(&victim_budgets, r#"{"schema_version":1,"rules":[]}"#)?;
+    std::fs::write(&victim_snap, r#"{"sentinel":true}"#)?;
+
+    let fixture = tempfile::TempDir::new()?;
+    let fixture_str = fixture.path().to_string_lossy().into_owned();
+    std::os::unix::fs::symlink(
+        victim.path().join(".config"),
+        fixture.path().join(".config"),
+    )?;
+    std::os::unix::fs::symlink(victim.path().join(".cache"), fixture.path().join(".cache"))?;
+
+    let fake_home = tempfile::TempDir::new()?;
+    for args in [
+        vec!["budget", "list", "--fixture-dir", &fixture_str],
+        vec![
+            "budget",
+            "set",
+            "opencode",
+            "10/day",
+            "--fixture-dir",
+            &fixture_str,
+        ],
+        vec!["budget", "unset", "opencode", "--fixture-dir", &fixture_str],
+    ] {
+        let out = run_budget_isolated(fake_home.path(), &args)?;
+        assert!(
+            !out.status.success(),
+            "expected symlink rejection for {args:?}, stdout={:?}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("symlink"),
+            "expected symlink message in stderr for {args:?}, got: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(&victim_budgets)?,
+        r#"{"schema_version":1,"rules":[]}"#
+    );
+    assert_eq!(
+        std::fs::read_to_string(&victim_snap)?,
+        r#"{"sentinel":true}"#
+    );
+
+    // Also reject when only `.cache` is symlinked so `set` never modifies `budgets.json`.
+    let cache_only = tempfile::TempDir::new()?;
+    let cache_only_str = cache_only.path().to_string_lossy().into_owned();
+    std::os::unix::fs::symlink(
+        victim.path().join(".cache"),
+        cache_only.path().join(".cache"),
+    )?;
+    let set_cache_sym = run_budget_isolated(
+        fake_home.path(),
+        &[
+            "budget",
+            "set",
+            "opencode",
+            "10/day",
+            "--fixture-dir",
+            &cache_only_str,
+        ],
+    )?;
+    assert!(!set_cache_sym.status.success());
+    assert!(!cache_only.path().join(".config/pace/budgets.json").exists());
+    assert_eq!(
+        std::fs::read_to_string(&victim_snap)?,
+        r#"{"sentinel":true}"#
+    );
+    Ok(())
+}
+
+#[test]
+fn cli_budget_concurrent_sets_preserve_all_six_rules() -> Result<(), Box<dyn Error>> {
+    let fake_home = tempfile::TempDir::new()?;
+    let fixture = tempfile::TempDir::new()?;
+    let fixture_str = fixture.path().to_string_lossy().into_owned();
+    let providers = ["claude", "google", "codex", "opencode", "grok", "copilot"];
+    std::thread::scope(|scope| -> Result<(), Box<dyn Error>> {
+        let handles: Vec<_> = providers
+            .iter()
+            .map(|&prov| {
+                let home_path = fake_home.path().to_path_buf();
+                let fix = fixture_str.clone();
+                scope.spawn(move || {
+                    run_budget_isolated(
+                        &home_path,
+                        &["budget", "set", prov, "10/day", "--fixture-dir", &fix],
+                    )
+                    .map_err(|err| err.to_string())
+                })
+            })
+            .collect();
+        for handle in handles {
+            let out = handle
+                .join()
+                .map_err(|_| "concurrent budget set thread panicked")??;
+            assert!(
+                out.status.success(),
+                "concurrent budget set failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        Ok(())
+    })?;
+
+    let list_json = run_budget_isolated(
+        fake_home.path(),
+        &["budget", "list", "--json", "--fixture-dir", &fixture_str],
+    )?;
+    assert!(list_json.status.success());
+    let cfg: pace_core::BudgetConfig = serde_json::from_slice(&list_json.stdout)?;
+    assert_eq!(
+        cfg.rules.len(),
+        6,
+        "expected all 6 concurrent rules to persist, got: {:?}",
+        cfg.rules
+    );
+    Ok(())
+}
