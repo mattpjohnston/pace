@@ -8644,4 +8644,182 @@ describe("App progressive disclosure & native settings", () => {
       expect(btnFor(personalSel).getAttribute("aria-expanded")).toBe("false");
     });
   });
+
+  test("assignProviderRowKeys preserves closed-row focus and warning highlight across label flips", async () => {
+    let pushSnapshot: ((snap: DashboardSnapshot) => void) | undefined;
+    let pushFocus: ((target: bridge.FocusWarningTarget) => void) | undefined;
+    const makeClaude = (account_label: string | null, tag: string): ProviderSnapshot => ({
+      id: "claude_pro",
+      display_name: "Claude Pro",
+      short_code: "Claude",
+      account_label,
+      account_active: null,
+      source_health: "live_local",
+      detected_path: `/tmp/${tag}`,
+      state: {
+        status: "active",
+        plan_label: `Plan ${tag}`,
+        windows: [
+          {
+            kind: "rolling_5h",
+            pool_label: null,
+            used: 0.4,
+            elapsed: 0.3,
+            window_secs: 18_000,
+            resets_in_secs: 12_600,
+            resets_at_unix_secs: 1_765_012_600,
+            pace: { kind: "on_pace", headroom: 0.1 },
+            observed_at_unix_secs: 1_765_000_000,
+            cost_usd: null,
+            budget_usd: null,
+          },
+        ],
+        sparkline: [10, 20, 40],
+        top_attribution: null,
+      },
+      last_attempt: null,
+      reset_tokens: null,
+    });
+    const emit = (providers: ProviderSnapshot[], capturedAt: number) => {
+      pushSnapshot?.({
+        schema_version: 2,
+        captured_at_unix_secs: capturedAt,
+        evaluated_at_unix_secs: capturedAt,
+        active_count: providers.length,
+        degraded_count: 0,
+        total_providers: providers.length,
+        bottleneck: null,
+        providers,
+      });
+    };
+
+    vi.spyOn(bridge, "subscribeSnapshotUpdates").mockImplementation(async (cb) => {
+      pushSnapshot = cb;
+      return () => {};
+    });
+    vi.spyOn(bridge, "subscribeFocusWarning").mockImplementation(async (cb) => {
+      pushFocus = cb;
+      return () => {};
+    });
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue({
+      schema_version: 2,
+      captured_at_unix_secs: 400,
+      evaluated_at_unix_secs: 400,
+      active_count: 1,
+      degraded_count: 0,
+      total_providers: 1,
+      bottleneck: null,
+      providers: [makeClaude("Personal", "p")],
+    });
+    window.history.replaceState({}, "", "/");
+    render(() => <App />);
+
+    const nullSel = '[data-provider-account-section="claude_pro::"]';
+    const personalSel = '[data-provider-account-section="claude_pro::Personal"]';
+    const btnFor = (sel: string) =>
+      within(document.querySelector(sel) as HTMLElement).getByRole("button", { name: /trace$/ });
+
+    // (1) Closed-row focus on labeled Personal survives Personal -> null -> Personal -> null -> Personal.
+    await waitFor(() => expect(btnFor(personalSel)).toBeTruthy());
+    const personalBtn = btnFor(personalSel);
+    personalBtn.focus();
+    expect(document.activeElement).toBe(personalBtn);
+    let ts = 401;
+    for (const [label, expectedSel] of [
+      [null, nullSel],
+      ["Personal", personalSel],
+      [null, nullSel],
+      ["Personal", personalSel],
+    ] as const) {
+      emit([makeClaude(label, label === null ? "u" : "p")], ts++);
+      await waitFor(() => {
+        expect(document.querySelector(expectedSel)).toBeTruthy();
+        expect(personalBtn.isConnected).toBe(true);
+        expect(document.activeElement).toBe(personalBtn);
+      });
+    }
+
+    // (2) Closed-row focus on unlabeled row survives null -> Personal -> null -> Personal.
+    emit([makeClaude(null, "u")], ts++);
+    await waitFor(() => expect(btnFor(nullSel)).toBeTruthy());
+    const nullBtn = btnFor(nullSel);
+    nullBtn.focus();
+    for (const [label, expectedSel] of [
+      ["Personal", personalSel],
+      [null, nullSel],
+      ["Personal", personalSel],
+    ] as const) {
+      emit([makeClaude(label, label === null ? "u" : "p")], ts++);
+      await waitFor(() => {
+        expect(document.querySelector(expectedSel)).toBeTruthy();
+        expect(nullBtn.isConnected).toBe(true);
+        expect(document.activeElement).toBe(nullBtn);
+      });
+    }
+
+    // (3) Warning highlight with closed drawer survives Personal -> null -> Personal.
+    pushFocus?.({
+      provider_id: "claude_pro",
+      account_label: "Personal",
+      window_kind: "rolling_5h",
+      pool_label: null,
+      observation_id: "obs-p",
+      used_percent: 40,
+      used_ppm: 400_000,
+      window_secs: 18_000,
+      observed_at_unix_secs: 1_765_000_000,
+      resets_at_unix_secs: 1_765_012_600,
+      resets_in_secs: 12_600,
+      pace_kind: "on_pace",
+    });
+    await waitFor(() =>
+      expect(document.querySelectorAll(`${personalSel} [data-highlighted="true"]`)).toHaveLength(1),
+    );
+    fireEvent.click(btnFor(personalSel));
+    await waitFor(() => expect(btnFor(personalSel).getAttribute("aria-expanded")).toBe("false"));
+    emit([makeClaude(null, "u")], ts++);
+    await waitFor(() =>
+      expect(document.querySelectorAll(`${nullSel} [data-highlighted="true"]`)).toHaveLength(1),
+    );
+    emit([makeClaude("Personal", "p")], ts++);
+    await waitFor(() =>
+      expect(document.querySelectorAll(`${personalSel} [data-highlighted="true"]`)).toHaveLength(1),
+    );
+
+    // (4) Mixed [Personal, null] reorder keeps the same Personal button node (and focus when not moved by insertBefore).
+    emit([makeClaude("Personal", "p"), makeClaude(null, "u")], ts++);
+    await waitFor(() => {
+      expect(document.querySelector(personalSel)).toBeTruthy();
+      expect(document.querySelector(nullSel)).toBeTruthy();
+    });
+    const mixedPersonalBtn = btnFor(personalSel);
+    mixedPersonalBtn.focus();
+    emit([makeClaude(null, "u"), makeClaude("Personal", "p")], ts++);
+    await waitFor(() => {
+      const sections = Array.from(document.querySelectorAll("[data-provider-account-section]"));
+      expect(sections.map((el) => el.getAttribute("data-provider-account-section"))).toEqual([
+        "claude_pro::",
+        "claude_pro::Personal",
+      ]);
+      expect(btnFor(personalSel)).toBe(mixedPersonalBtn);
+      expect(mixedPersonalBtn.isConnected).toBe(true);
+      expect(document.activeElement).toBe(mixedPersonalBtn);
+    });
+    emit([makeClaude("Personal", "p"), makeClaude(null, "u"), makeClaude("Work", "w")], ts++);
+    await waitFor(() => {
+      expect(document.querySelectorAll("[data-provider-account-section]")).toHaveLength(3);
+      // Same row node is preserved across [null, Personal] -> [Personal, null, Work].
+      // Solid's <For> uses insertBefore to reorder, which blurs focused nodes in jsdom.
+      expect(btnFor(personalSel)).toBe(mixedPersonalBtn);
+      expect(mixedPersonalBtn.isConnected).toBe(true);
+    });
+    mixedPersonalBtn.focus();
+    emit([makeClaude("Personal", "p")], ts++);
+    await waitFor(() => {
+      expect(document.querySelectorAll("[data-provider-account-section]")).toHaveLength(1);
+      expect(btnFor(personalSel)).toBe(mixedPersonalBtn);
+      expect(mixedPersonalBtn.isConnected).toBe(true);
+      expect(document.activeElement).toBe(mixedPersonalBtn);
+    });
+  });
 });

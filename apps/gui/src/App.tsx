@@ -136,6 +136,7 @@ function assignProviderRowKeys(
   keyOwner: Map<string, string>,
   allocId: () => number,
   openRowKeys: ReadonlySet<string> = new Set(),
+  drawerOpenedLabel: ReadonlyMap<string, string | null> = new Map(),
 ): ProviderRow[] {
   const usedKeys = new Set<string>();
   const usedPrevIndices = new Set<number>();
@@ -180,7 +181,7 @@ function assignProviderRowKeys(
   // Pass 1a: preserve exact live matches for labeled accounts first so an unlabeled row holding
   // a transiently borrowed key can never evict its labeled owner.
   // Pass 1b: preserve exact live matches for unlabeled accounts unless the key's labeled owner
-  // is present in this snapshot.
+  // is present in this snapshot (except when the drawer was opened directly on the null row).
   for (const matchLabeled of [true, false]) {
     for (let i = 0; i < nextProviders.length; i += 1) {
       if (assigned[i] !== undefined) continue;
@@ -194,7 +195,9 @@ function assignProviderRowKeys(
           !usedPrevIndices.has(idx) &&
           p.id === provider.id &&
           (p.account_label ?? null) === (provider.account_label ?? null) &&
-          (isLabeled || !nextLabeledInstKeys.has(keyOwner.get(p.rowKey) ?? "")),
+          (isLabeled ||
+            !nextLabeledInstKeys.has(keyOwner.get(p.rowKey) ?? "") ||
+            (openRowKeys.has(p.rowKey) && drawerOpenedLabel.get(p.rowKey) === null)),
       );
       if (prevIdx >= 0) {
         const exactPrev = previous[prevIdx];
@@ -227,8 +230,7 @@ function assignProviderRowKeys(
       !usedKeys.has(lonePrev.rowKey) &&
       (isLabeled
         ? lonePrevOwner === undefined || lonePrevOwner === instKey
-        : openRowKeys.has(lonePrev.rowKey) &&
-          !(
+        : !(
             remembered !== undefined &&
             canUseFor(remembered, instKey, false) &&
             openRowKeys.has(remembered)
@@ -277,6 +279,8 @@ function App() {
   const rememberedRowKeys = new Map<string, string>();
   const rowKeyOwners = new Map<string, string>();
   let expandedRowKeys: ReadonlySet<string> = new Set();
+  const drawerOpenedLabel = new Map<string, string | null>();
+  let currentRowLabels = new Map<string, string | null>();
   const [store, setStore] = createStore<{ snapshot: DashboardRows | null }>({
     snapshot: null,
   });
@@ -782,7 +786,9 @@ function App() {
       rowKeyOwners,
       () => ++nextRowId,
       expandedRowKeys,
+      drawerOpenedLabel,
     );
+    currentRowLabels = new Map(providers.map((p) => [p.rowKey, p.account_label ?? null]));
     setStore(reconcile({ snapshot: { ...dashboard, providers } }, "rowKey"));
     setErrorMsg(null);
     setNowUnix(isTauriRuntime() ? Math.floor(Date.now() / 1000) : next.captured_at_unix_secs);
@@ -1942,6 +1948,16 @@ function App() {
                   onRefreshWebProvider={handleRefreshWebProvider}
                   onExpandedRowKeysChange={(keys) => {
                     expandedRowKeys = keys;
+                    for (const key of Array.from(drawerOpenedLabel.keys())) {
+                      if (!keys.has(key)) {
+                        drawerOpenedLabel.delete(key);
+                      }
+                    }
+                    for (const key of keys) {
+                      if (!drawerOpenedLabel.has(key) && currentRowLabels.has(key)) {
+                        drawerOpenedLabel.set(key, currentRowLabels.get(key) ?? null);
+                      }
+                    }
                   }}
                   onOpenSettings={handleOpenSettings}
                 />
