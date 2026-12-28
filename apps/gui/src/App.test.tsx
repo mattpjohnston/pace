@@ -2,16 +2,20 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@solidjs/te
 import { createSignal, flush } from "solid-js";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import App from "./App";
+import { AllowanceCompareCard } from "./components/AllowanceCompareCard";
 import { BurnScrubber } from "./components/BurnScrubber";
 import { PopoverView } from "./components/PopoverView";
 import { computeTrayPreview } from "./components/SettingsWindow";
 import { SpendPanel } from "./components/SpendPanel";
-import type { DashboardSnapshot, ProviderSnapshot } from "./generated";
+import type { AllowanceHistoryPoint, DashboardSnapshot, ProviderSnapshot } from "./generated";
 import * as bridge from "./lib/bridge";
 import {
+  buildSharedAllowanceComparison,
   formatDurationCompact,
   formatHistoryTimestamp,
   formatUsdCompact,
+  resolveComparisonSampleAtTimestamp,
+  spanRequiresHistoryDate,
   summarizeSnapshotHealth,
 } from "./lib/format";
 
@@ -8913,5 +8917,1378 @@ describe("App progressive disclosure & native settings", () => {
       expect(btnFor(nullSel).getAttribute("aria-expanded")).toBe("true");
       expect(btnFor(personalSel).getAttribute("aria-expanded")).toBe("false");
     });
+  });
+
+  test("buildSharedAllowanceComparison groups by known window_kind, isolates null/single-point series, and preserves markers", () => {
+    const baseNow = 1_765_000_000;
+    const makeProvider = (
+      id: ProviderSnapshot["id"],
+      display_name: string,
+      account_label: string | null,
+      history: AllowanceHistoryPoint[],
+      windowKind: "rolling_5h" | "weekly_7d" | "monthly" | "daily_api" = "rolling_5h",
+      pace:
+        | { kind: "on_pace"; headroom: number }
+        | { kind: "burning_hot"; overrun_ratio: number; projected_exhaustion_secs: number }
+        | { kind: "exhausted" } = { kind: "on_pace", headroom: 0.2 },
+    ): ProviderSnapshot => ({
+      id,
+      display_name,
+      short_code: display_name,
+      account_label,
+      account_active: null,
+      source_health: "live_local",
+      detected_path: `/tmp/${id}`,
+      state: {
+        status: "active",
+        plan_label: `${display_name} Plan`,
+        windows: [
+          {
+            kind: windowKind,
+            pool_label: null,
+            used: pace.kind === "exhausted" ? 1 : 0.4,
+            elapsed: 0.4,
+            window_secs:
+              windowKind === "weekly_7d"
+                ? 604_800
+                : windowKind === "monthly"
+                  ? 2_592_000
+                  : windowKind === "daily_api"
+                    ? 86_400
+                    : 18_000,
+            resets_in_secs: 10_800,
+            pace,
+            observed_at_unix_secs: baseNow,
+            cost_usd: null,
+            budget_usd: null,
+          },
+        ],
+        sparkline: [],
+        allowance_history: history,
+        top_attribution: null,
+      },
+      last_attempt: null,
+      reset_tokens: null,
+    });
+
+    const snapshot: DashboardSnapshot = {
+      schema_version: 2,
+      captured_at_unix_secs: baseNow,
+      evaluated_at_unix_secs: baseNow,
+      active_count: 6,
+      degraded_count: 1,
+      total_providers: 7,
+      bottleneck: null,
+      providers: [
+        // Qualifies for rolling_5h; also has an unrelated weekly_7d warning that must NOT color 5h.
+        {
+          ...makeProvider(
+            "claude_pro",
+            "Claude",
+            "Personal",
+            [
+              {
+                observed_at_unix_secs: baseNow - 6_000,
+                used_percent: 40,
+                window_kind: "rolling_5h",
+                reset_boundary: false,
+                offline_gap: false,
+              },
+              {
+                observed_at_unix_secs: baseNow - 4_800,
+                used_percent: 10,
+                window_kind: "rolling_5h",
+                reset_boundary: true,
+                offline_gap: false,
+              },
+              {
+                observed_at_unix_secs: baseNow - 1_200,
+                used_percent: 35,
+                window_kind: "rolling_5h",
+                reset_boundary: false,
+                offline_gap: true,
+              },
+              // Unknown window_kind point must be excluded from comparison.
+              {
+                observed_at_unix_secs: baseNow - 600,
+                used_percent: 99,
+                window_kind: null,
+                reset_boundary: false,
+                offline_gap: false,
+              },
+            ],
+            "rolling_5h",
+            { kind: "on_pace", headroom: 0.2 },
+          ),
+          state: {
+            ...makeProvider(
+              "claude_pro",
+              "Claude",
+              "Personal",
+              [
+                {
+                  observed_at_unix_secs: baseNow - 6_000,
+                  used_percent: 40,
+                  window_kind: "rolling_5h",
+                  reset_boundary: false,
+                  offline_gap: false,
+                },
+                {
+                  observed_at_unix_secs: baseNow - 4_800,
+                  used_percent: 10,
+                  window_kind: "rolling_5h",
+                  reset_boundary: true,
+                  offline_gap: false,
+                },
+                {
+                  observed_at_unix_secs: baseNow - 1_200,
+                  used_percent: 35,
+                  window_kind: "rolling_5h",
+                  reset_boundary: false,
+                  offline_gap: true,
+                },
+                {
+                  observed_at_unix_secs: baseNow - 600,
+                  used_percent: 99,
+                  window_kind: null,
+                  reset_boundary: false,
+                  offline_gap: false,
+                },
+              ],
+              "rolling_5h",
+              { kind: "on_pace", headroom: 0.2 },
+            ).state,
+            status: "active",
+            plan_label: "Claude Plan",
+            sparkline: [],
+            allowance_history: [
+              {
+                observed_at_unix_secs: baseNow - 6_000,
+                used_percent: 40,
+                window_kind: "rolling_5h",
+                reset_boundary: false,
+                offline_gap: false,
+              },
+              {
+                observed_at_unix_secs: baseNow - 4_800,
+                used_percent: 10,
+                window_kind: "rolling_5h",
+                reset_boundary: true,
+                offline_gap: false,
+              },
+              {
+                observed_at_unix_secs: baseNow - 1_200,
+                used_percent: 35,
+                window_kind: "rolling_5h",
+                reset_boundary: false,
+                offline_gap: true,
+              },
+              {
+                observed_at_unix_secs: baseNow - 600,
+                used_percent: 99,
+                window_kind: null,
+                reset_boundary: false,
+                offline_gap: false,
+              },
+            ],
+            top_attribution: null,
+            windows: [
+              {
+                kind: "rolling_5h",
+                pool_label: null,
+                used: 0.35,
+                elapsed: 0.4,
+                window_secs: 18_000,
+                resets_in_secs: 10_800,
+                pace: { kind: "on_pace", headroom: 0.05 },
+                observed_at_unix_secs: baseNow,
+                cost_usd: null,
+                budget_usd: null,
+              },
+              {
+                kind: "weekly_7d",
+                pool_label: null,
+                used: 1,
+                elapsed: 0.5,
+                window_secs: 604_800,
+                resets_in_secs: 302_400,
+                pace: { kind: "exhausted" },
+                observed_at_unix_secs: baseNow,
+                cost_usd: null,
+                budget_usd: null,
+              },
+            ],
+          },
+        },
+        // Qualifies for rolling_5h (exhausted on 5h).
+        makeProvider(
+          "google_ultra",
+          "Google AI",
+          null,
+          [
+            {
+              observed_at_unix_secs: baseNow - 3_000,
+              used_percent: 80,
+              window_kind: "rolling_5h",
+              reset_boundary: false,
+              offline_gap: false,
+            },
+            {
+              observed_at_unix_secs: baseNow,
+              used_percent: 100,
+              window_kind: "rolling_5h",
+              reset_boundary: false,
+              offline_gap: false,
+            },
+          ],
+          "rolling_5h",
+          { kind: "exhausted" },
+        ),
+        // Only 1 rolling_5h point + 1 null point -> must be excluded.
+        makeProvider("chat_gpt_plus", "ChatGPT", null, [
+          {
+            observed_at_unix_secs: baseNow - 300,
+            used_percent: 15,
+            window_kind: "rolling_5h",
+            reset_boundary: false,
+            offline_gap: false,
+          },
+          {
+            observed_at_unix_secs: baseNow,
+            used_percent: 25,
+            window_kind: null,
+            reset_boundary: false,
+            offline_gap: false,
+          },
+        ]),
+        // Only 1 account with monthly history -> monthly group must be omitted.
+        makeProvider(
+          "open_code_go",
+          "OpenCode",
+          null,
+          [
+            {
+              observed_at_unix_secs: baseNow - 3_600,
+              used_percent: 20,
+              window_kind: "monthly",
+              reset_boundary: false,
+              offline_gap: false,
+            },
+            {
+              observed_at_unix_secs: baseNow,
+              used_percent: 40,
+              window_kind: "monthly",
+              reset_boundary: false,
+              offline_gap: false,
+            },
+          ],
+          "monthly",
+        ),
+        // Degraded provider must be excluded.
+        {
+          id: "grok_ultra",
+          display_name: "Grok",
+          short_code: "Grok",
+          source_health: "parse_error",
+          detected_path: null,
+          state: { status: "degraded", reason: "Bad payload" },
+        },
+        // Two weekly_7d peers (duplicate unlabeled key test).
+        makeProvider(
+          "git_hub_copilot",
+          "Copilot",
+          null,
+          [
+            {
+              observed_at_unix_secs: baseNow - 7_200,
+              used_percent: 12,
+              window_kind: "weekly_7d",
+              reset_boundary: false,
+              offline_gap: false,
+            },
+            {
+              observed_at_unix_secs: baseNow - 3_600,
+              used_percent: 18,
+              window_kind: "weekly_7d",
+              reset_boundary: false,
+              offline_gap: false,
+            },
+          ],
+          "weekly_7d",
+        ),
+        makeProvider(
+          "git_hub_copilot",
+          "Copilot",
+          null,
+          [
+            {
+              observed_at_unix_secs: baseNow - 5_400,
+              used_percent: 30,
+              window_kind: "weekly_7d",
+              reset_boundary: false,
+              offline_gap: false,
+            },
+            {
+              observed_at_unix_secs: baseNow - 1_800,
+              used_percent: 50,
+              window_kind: "weekly_7d",
+              reset_boundary: false,
+              offline_gap: false,
+            },
+          ],
+          "weekly_7d",
+        ),
+      ],
+    };
+
+    const groups = buildSharedAllowanceComparison(snapshot, baseNow);
+    expect(groups.map((g) => g.windowKind)).toEqual(["rolling_5h", "weekly_7d"]);
+
+    const fiveHour = groups[0]!;
+    expect(fiveHour.label).toBe("5h");
+    expect(fiveHour.minTs).toBe(baseNow - 6_000);
+    expect(fiveHour.maxTs).toBe(baseNow);
+    expect(fiveHour.timestamps).toEqual([
+      baseNow - 6_000,
+      baseNow - 4_800,
+      baseNow - 3_000,
+      baseNow - 1_200,
+      baseNow,
+    ]);
+    expect(fiveHour.series).toHaveLength(2);
+    expect(fiveHour.series[0]?.points).toHaveLength(3);
+    expect(fiveHour.series[0]?.resetCount).toBe(1);
+    expect(fiveHour.series[0]?.gapCount).toBe(1);
+    // weekly_7d exhaustion does not leak onto rolling_5h comparison.
+    expect(fiveHour.series[0]?.severity).toBe("ok");
+    expect(fiveHour.series[0]?.statusMarkers).toEqual([]);
+    expect(fiveHour.series[1]?.severity).toBe("crit");
+    expect(fiveHour.series[1]?.statusMarkers).toEqual([{ kind: "exhausted", label: "Exhausted" }]);
+
+    const weekly = groups[1]!;
+    expect(weekly.label).toBe("7d");
+    expect(weekly.series.map((s) => s.key)).toEqual(["git_hub_copilot::", "git_hub_copilot::#2"]);
+  });
+
+  test("resolveComparisonSampleAtTimestamp returns No reading before first sample, inside offline gaps, and when stale beyond 30m", () => {
+    const pts: AllowanceHistoryPoint[] = [
+      {
+        observed_at_unix_secs: 1_000,
+        used_percent: 20,
+        window_kind: "rolling_5h",
+        reset_boundary: false,
+        offline_gap: false,
+      },
+      {
+        observed_at_unix_secs: 1_600,
+        used_percent: 45,
+        window_kind: "rolling_5h",
+        reset_boundary: false,
+        offline_gap: false,
+      },
+      {
+        observed_at_unix_secs: 4_300,
+        used_percent: 60,
+        window_kind: "rolling_5h",
+        reset_boundary: false,
+        offline_gap: true,
+      },
+    ];
+
+    expect(resolveComparisonSampleAtTimestamp([], 1_000)).toEqual({
+      kind: "no_reading",
+      reason: "empty",
+    });
+    expect(resolveComparisonSampleAtTimestamp(pts, 900)).toEqual({
+      kind: "no_reading",
+      reason: "before_first",
+    });
+    expect(resolveComparisonSampleAtTimestamp(pts, 1_000)).toEqual({
+      kind: "sample",
+      index: 0,
+      point: pts[0],
+      exact: true,
+    });
+    // Midpoint tie resolves to earlier observation without interpolation.
+    expect(resolveComparisonSampleAtTimestamp(pts, 1_300)).toEqual({
+      kind: "sample",
+      index: 0,
+      point: pts[0],
+      exact: false,
+    });
+    expect(resolveComparisonSampleAtTimestamp(pts, 1_400)).toEqual({
+      kind: "sample",
+      index: 1,
+      point: pts[1],
+      exact: false,
+    });
+    // Strictly inside offline gap -> No reading.
+    expect(resolveComparisonSampleAtTimestamp(pts, 2_500)).toEqual({
+      kind: "no_reading",
+      reason: "offline_gap",
+    });
+    // Exact post-gap observation is retained with its offline_gap marker.
+    expect(resolveComparisonSampleAtTimestamp(pts, 4_300)).toEqual({
+      kind: "sample",
+      index: 2,
+      point: pts[2],
+      exact: true,
+    });
+    // Within 30m after last sample -> nearest latest reading marked non-exact.
+    expect(resolveComparisonSampleAtTimestamp(pts, 4_600)).toEqual({
+      kind: "sample",
+      index: 2,
+      point: pts[2],
+      exact: false,
+    });
+    // More than 30m after last sample -> No reading.
+    expect(resolveComparisonSampleAtTimestamp(pts, 6_500)).toEqual({
+      kind: "no_reading",
+      reason: "after_last",
+    });
+
+    // Flat-compressed plateau endpoints > 30m apart with offline_gap: false remain observed readings.
+    const flatPts: AllowanceHistoryPoint[] = [
+      {
+        observed_at_unix_secs: 1_000,
+        used_percent: 40,
+        window_kind: "rolling_5h",
+        reset_boundary: false,
+        offline_gap: false,
+      },
+      {
+        observed_at_unix_secs: 8_200,
+        used_percent: 40,
+        window_kind: "rolling_5h",
+        reset_boundary: false,
+        offline_gap: false,
+      },
+    ];
+    expect(resolveComparisonSampleAtTimestamp(flatPts, 4_000)).toEqual({
+      kind: "sample",
+      index: 0,
+      point: flatPts[0],
+      exact: false,
+    });
+    expect(resolveComparisonSampleAtTimestamp(flatPts, 6_000)).toEqual({
+      kind: "sample",
+      index: 1,
+      point: flatPts[1],
+      exact: false,
+    });
+  });
+
+  test("BurnScrubber aligns series on shared timeBounds, hides dot on No reading, and forwards pointer scrubs", () => {
+    const history: AllowanceHistoryPoint[] = [
+      {
+        observed_at_unix_secs: 1_500,
+        used_percent: 25,
+        window_kind: "rolling_5h",
+        reset_boundary: false,
+        offline_gap: false,
+      },
+      {
+        observed_at_unix_secs: 2_000,
+        used_percent: 75,
+        window_kind: "rolling_5h",
+        reset_boundary: false,
+        offline_gap: false,
+      },
+    ];
+    const onScrub = vi.fn();
+    render(() => (
+      <BurnScrubber
+        samples={[]}
+        historyPoints={history}
+        timeBounds={{ minTs: 1_000, maxTs: 2_000 }}
+        highlightTimestamp={1_200}
+        onHighlightTimestamp={onScrub}
+        hideInput
+        neutralStroke
+        severity="ok"
+        label="Shared peer curve"
+      />
+    ));
+
+    // Shared 100% guide exists and healthy neutral curve uses --bar-neutral.
+    expect(document.querySelector('line[stroke-dasharray="2 3"]')).not.toBeNull();
+    const polyline = document.querySelector("polyline");
+    expect(polyline?.getAttribute("stroke")).toBe("var(--bar-neutral)");
+    // First point sits halfway across SVG_W=300 (150.0) because 1500 is midpoint of [1000, 2000].
+    expect(polyline?.getAttribute("points")).toContain("150.0,");
+    // Highlight at 1200 is before first sample -> hairline at 20%, gap flag, no dot, no range input.
+    const cursor = document.querySelector<HTMLElement>(".pace-scrub-cursor")!;
+    expect(cursor.style.left).toBe("20%");
+    expect(cursor.getAttribute("data-gap")).toBe("true");
+    expect(document.querySelector(".pace-scrub-dot")).toBeNull();
+    expect(document.querySelector('input[type="range"]')).toBeNull();
+
+    const graph = document.querySelector<HTMLElement>(".pace-scrub-graph")!;
+    Object.defineProperty(graph, "getBoundingClientRect", {
+      value: () => ({ left: 0, width: 200, top: 0, height: 54, right: 200, bottom: 54 }),
+    });
+    fireEvent.pointerDown(graph, { button: 0, clientX: 150 });
+    expect(onScrub).toHaveBeenCalledWith(1_750);
+
+    cleanup();
+    render(() => (
+      <BurnScrubber
+        samples={[]}
+        historyPoints={history}
+        timeBounds={{ minTs: 1_000, maxTs: 2_000 }}
+        highlightTimestamp={2_000}
+        hideInput
+        neutralStroke
+        severity="ok"
+        label="Shared peer curve"
+      />
+    ));
+    expect(
+      document.querySelector<HTMLElement>(".pace-scrub-cursor")?.getAttribute("data-gap"),
+    ).toBeNull();
+    expect(document.querySelector(".pace-scrub-dot")).not.toBeNull();
+  });
+
+  test("AllowanceCompareCard hides when no cadence has >= 2 peers, switches cadences, and scrubs peers in sync across refreshes", async () => {
+    const soloSnapshot: DashboardSnapshot = {
+      ...bridge.PREVIEW_SNAPSHOT,
+      providers: bridge.PREVIEW_SNAPSHOT.providers.filter((p) => p.id === "claude_pro"),
+    };
+    const { unmount } = render(() => <AllowanceCompareCard snapshot={soloSnapshot} />);
+    expect(screen.queryByTestId("allowance-compare-card")).toBeNull();
+    unmount();
+
+    const baseNow = 1_765_000_000;
+    const makeMultiCadenceSnap = (extraTs?: number): DashboardSnapshot => {
+      const snap = structuredClone(bridge.PREVIEW_SNAPSHOT);
+      snap.evaluated_at_unix_secs = extraTs ?? baseNow;
+      snap.captured_at_unix_secs = extraTs ?? baseNow;
+      const claude = snap.providers.find((p) => p.id === "claude_pro")!;
+      if (extraTs && claude.state.status === "active") {
+        claude.state.allowance_history = [
+          ...(claude.state.allowance_history ?? []),
+          {
+            observed_at_unix_secs: extraTs,
+            used_percent: 78,
+            window_kind: "rolling_5h",
+            reset_boundary: false,
+            offline_gap: false,
+          },
+        ];
+      }
+      // Add a second monthly peer so both 5h and 30d qualify.
+      snap.providers.push({
+        id: "git_hub_copilot",
+        display_name: "Copilot",
+        short_code: "Copilot",
+        account_label: null,
+        account_active: null,
+        source_health: "live_local",
+        detected_path: "~/.copilot",
+        state: {
+          status: "active",
+          plan_label: "Copilot Pro",
+          windows: [
+            {
+              kind: "monthly",
+              pool_label: null,
+              used: 0.55,
+              elapsed: 0.5,
+              window_secs: 2_592_000,
+              resets_in_secs: 1_296_000,
+              pace: { kind: "on_pace", headroom: 0.05 },
+              observed_at_unix_secs: baseNow,
+              cost_usd: null,
+              budget_usd: null,
+            },
+          ],
+          sparkline: [],
+          allowance_history: [
+            {
+              observed_at_unix_secs: baseNow - 3_600,
+              used_percent: 40,
+              window_kind: "monthly",
+              reset_boundary: false,
+              offline_gap: false,
+            },
+            {
+              observed_at_unix_secs: baseNow,
+              used_percent: 55,
+              window_kind: "monthly",
+              reset_boundary: false,
+              offline_gap: false,
+            },
+          ],
+          top_attribution: null,
+        },
+        last_attempt: null,
+        reset_tokens: null,
+      });
+      return snap;
+    };
+
+    const [snap, setSnap] = createSignal(makeMultiCadenceSnap());
+    render(() => <AllowanceCompareCard snapshot={snap()} />);
+
+    const card = screen.getByTestId("allowance-compare-card");
+    expect(card).toBeTruthy();
+    // Cadence switcher appears because both 5h and 30d have >= 2 peers.
+    const switcher = within(card).getByRole("group", { name: "Comparison window cadence" });
+    expect(within(switcher).getByRole("button", { name: "5h" }).getAttribute("aria-pressed")).toBe(
+      "true",
+    );
+    expect(within(switcher).getByRole("button", { name: "30d" }).getAttribute("aria-pressed")).toBe(
+      "false",
+    );
+    expect(screen.getByTestId("compare-reading-claude_pro::Personal").textContent).toContain("72%");
+    expect(screen.getByTestId("compare-reading-google_ultra::").textContent).toContain("34%");
+    expect(screen.getByTestId("compare-reading-chat_gpt_plus::").textContent).toContain("24%");
+
+    // Scrub to index 0 (Claude's earliest sample, before Google AI and ChatGPT started).
+    const initialGroup = buildSharedAllowanceComparison(snap(), baseNow).find(
+      (g) => g.windowKind === "rolling_5h",
+    )!;
+    const slider = screen.getByRole("slider", {
+      name: "Compare 5h allowance history",
+    }) as HTMLInputElement;
+    expect(slider.min).toBe(String(initialGroup.minTs));
+    expect(slider.max).toBe(String(initialGroup.maxTs));
+    fireEvent.input(slider, { target: { value: String(initialGroup.minTs) } });
+    await waitFor(() => {
+      expect(screen.getByTestId("compare-reading-claude_pro::Personal").textContent).toContain(
+        "42%",
+      );
+      expect(screen.getByTestId("compare-reading-google_ultra::").textContent).toBe("No reading");
+      expect(screen.getByTestId("compare-reading-chat_gpt_plus::").textContent).toBe("No reading");
+    });
+
+    // Scrub to Google AI's first sample (1_764_996_400), which lies inside Claude's offline gap.
+    fireEvent.input(slider, { target: { value: "1764996400" } });
+    await waitFor(() => {
+      expect(screen.getByTestId("compare-reading-claude_pro::Personal").textContent).toBe(
+        "No reading",
+      );
+      expect(screen.getByTestId("compare-reading-google_ultra::").textContent).toContain("12%");
+      expect(screen.getByTestId("compare-reading-chat_gpt_plus::").textContent).toBe("No reading");
+      expect(screen.getByTestId("compare-peer-claude_pro::Personal").textContent).toContain(
+        "Offline gap",
+      );
+    });
+
+    // Background snapshot refresh preserves the pinned scrub timestamp.
+    setSnap(makeMultiCadenceSnap(baseNow + 300));
+    await waitFor(() => {
+      expect(screen.getByTestId("compare-reading-claude_pro::Personal").textContent).toBe(
+        "No reading",
+      );
+      expect(screen.getByTestId("compare-reading-google_ultra::").textContent).toContain("12%");
+    });
+
+    // Switching cadence to 30d shows OpenCode + Copilot and resets scrub position to Latest.
+    fireEvent.click(within(switcher).getByRole("button", { name: "30d" }));
+    await waitFor(() => {
+      expect(screen.getByTestId("allowance-compare-timestamp").textContent).toContain("Latest");
+      expect(screen.getByTestId("compare-reading-open_code_go::").textContent).toContain("42%");
+      expect(screen.getByTestId("compare-reading-git_hub_copilot::").textContent).toContain("55%");
+    });
+  });
+
+  test("AllowanceCompareCard slider aligns proportionally on uneven timestamps and steps by union timestamp on keyboard input", async () => {
+    const makePeer = (
+      id: ProviderSnapshot["id"],
+      display_name: string,
+      points: AllowanceHistoryPoint[],
+    ): ProviderSnapshot => ({
+      id,
+      display_name,
+      short_code: display_name,
+      account_label: null,
+      account_active: null,
+      source_health: "live_local",
+      detected_path: `/tmp/${id}`,
+      state: {
+        status: "active",
+        plan_label: `${display_name} Plan`,
+        windows: [
+          {
+            kind: "rolling_5h",
+            pool_label: null,
+            used: 0.5,
+            elapsed: 0.5,
+            window_secs: 18_000,
+            resets_in_secs: 9_000,
+            pace: { kind: "on_pace", headroom: 0.1 },
+            observed_at_unix_secs: 1_100,
+            cost_usd: null,
+            budget_usd: null,
+          },
+        ],
+        sparkline: [],
+        allowance_history: points,
+        top_attribution: null,
+      },
+      last_attempt: null,
+      reset_tokens: null,
+    });
+
+    const unevenSnapshot: DashboardSnapshot = {
+      schema_version: 2,
+      captured_at_unix_secs: 1_100,
+      evaluated_at_unix_secs: 1_100,
+      active_count: 2,
+      degraded_count: 0,
+      total_providers: 2,
+      bottleneck: null,
+      providers: [
+        makePeer("claude_pro", "Claude", [
+          {
+            observed_at_unix_secs: 1_000,
+            used_percent: 10,
+            window_kind: "rolling_5h",
+            reset_boundary: false,
+            offline_gap: false,
+          },
+          {
+            observed_at_unix_secs: 1_010,
+            used_percent: 30,
+            window_kind: "rolling_5h",
+            reset_boundary: false,
+            offline_gap: false,
+          },
+          {
+            observed_at_unix_secs: 1_100,
+            used_percent: 60,
+            window_kind: "rolling_5h",
+            reset_boundary: false,
+            offline_gap: false,
+          },
+        ]),
+        makePeer("google_ultra", "Google AI", [
+          {
+            observed_at_unix_secs: 1_000,
+            used_percent: 20,
+            window_kind: "rolling_5h",
+            reset_boundary: false,
+            offline_gap: false,
+          },
+          {
+            observed_at_unix_secs: 1_100,
+            used_percent: 50,
+            window_kind: "rolling_5h",
+            reset_boundary: false,
+            offline_gap: false,
+          },
+        ]),
+      ],
+    };
+
+    render(() => <AllowanceCompareCard snapshot={unevenSnapshot} />);
+    const slider = screen.getByRole("slider", {
+      name: "Compare 5h allowance history",
+    }) as HTMLInputElement;
+    expect(slider.min).toBe("1000");
+    expect(slider.max).toBe("1100");
+    expect(slider.value).toBe("1100");
+
+    // ArrowLeft steps from 1100 to union timestamp 1010 (10% elapsed), matching the chart hairline.
+    fireEvent.keyDown(slider, { key: "ArrowLeft" });
+    await waitFor(() => {
+      expect(slider.value).toBe("1010");
+      const cursor = document.querySelector<HTMLElement>(
+        '[data-testid="compare-peer-claude_pro::"] .pace-scrub-cursor',
+      );
+      expect(cursor?.style.left).toBe("10%");
+    });
+
+    // Pointer/input at 1025 snaps to nearest union timestamp 1010.
+    fireEvent.input(slider, { target: { value: "1025" } });
+    await waitFor(() => {
+      expect(slider.value).toBe("1010");
+      const sliderFrac =
+        (Number(slider.value) - Number(slider.min)) / (Number(slider.max) - Number(slider.min));
+      expect(sliderFrac).toBeCloseTo(0.1, 5);
+    });
+
+    // Home jumps to 1000, ArrowRight steps to 1010, End returns to Latest (1100).
+    fireEvent.keyDown(slider, { key: "Home" });
+    await waitFor(() => expect(slider.value).toBe("1000"));
+    fireEvent.keyDown(slider, { key: "ArrowRight" });
+    await waitFor(() => expect(slider.value).toBe("1010"));
+    fireEvent.keyDown(slider, { key: "End" });
+    await waitFor(() => {
+      expect(slider.value).toBe("1100");
+      expect(screen.getByTestId("allowance-compare-timestamp").textContent).toContain("Latest");
+    });
+  });
+
+  test("buildSharedAllowanceComparison matches status and pool_label strictly to the primary history window", () => {
+    const baseNow = 1_765_000_000;
+    const googleTwoPools: ProviderSnapshot = {
+      id: "google_ultra",
+      display_name: "Google AI",
+      short_code: "Gemini",
+      account_label: null,
+      account_active: null,
+      source_health: "live_local",
+      detected_path: "~/.gemini",
+      state: {
+        status: "active",
+        plan_label: "Google AI",
+        windows: [
+          {
+            kind: "rolling_5h",
+            pool_label: "Gemini",
+            used: 0.34,
+            elapsed: 0.5,
+            window_secs: 18_000,
+            resets_in_secs: 9_000,
+            pace: { kind: "on_pace", headroom: 0.16 },
+            observed_at_unix_secs: baseNow,
+            cost_usd: null,
+            budget_usd: null,
+          },
+          {
+            kind: "rolling_5h",
+            pool_label: "Claude & GPT",
+            used: 1,
+            elapsed: 0.5,
+            window_secs: 18_000,
+            resets_in_secs: 9_000,
+            pace: { kind: "exhausted" },
+            observed_at_unix_secs: baseNow,
+            cost_usd: null,
+            budget_usd: null,
+          },
+        ],
+        sparkline: [],
+        allowance_history: [
+          {
+            observed_at_unix_secs: baseNow - 600,
+            used_percent: 20,
+            window_kind: "rolling_5h",
+            reset_boundary: false,
+            offline_gap: false,
+          },
+          {
+            observed_at_unix_secs: baseNow,
+            used_percent: 34,
+            window_kind: "rolling_5h",
+            reset_boundary: false,
+            offline_gap: false,
+          },
+        ],
+        top_attribution: null,
+      },
+      last_attempt: null,
+      reset_tokens: null,
+    };
+
+    const claudePeer: ProviderSnapshot = {
+      id: "claude_pro",
+      display_name: "Claude",
+      short_code: "Claude",
+      account_label: "Personal",
+      account_active: null,
+      source_health: "live_local",
+      detected_path: "~/.claude",
+      state: {
+        status: "active",
+        plan_label: "Claude Pro",
+        windows: [
+          {
+            kind: "rolling_5h",
+            pool_label: null,
+            used: 0.2,
+            elapsed: 0.5,
+            window_secs: 18_000,
+            resets_in_secs: 9_000,
+            pace: { kind: "on_pace", headroom: 0.3 },
+            observed_at_unix_secs: baseNow,
+            cost_usd: null,
+            budget_usd: null,
+          },
+        ],
+        sparkline: [],
+        allowance_history: [
+          {
+            observed_at_unix_secs: baseNow - 600,
+            used_percent: 10,
+            window_kind: "rolling_5h",
+            reset_boundary: false,
+            offline_gap: false,
+          },
+          {
+            observed_at_unix_secs: baseNow,
+            used_percent: 20,
+            window_kind: "rolling_5h",
+            reset_boundary: false,
+            offline_gap: false,
+          },
+        ],
+        top_attribution: null,
+      },
+      last_attempt: null,
+      reset_tokens: null,
+    };
+
+    const snapshot: DashboardSnapshot = {
+      schema_version: 2,
+      captured_at_unix_secs: baseNow,
+      evaluated_at_unix_secs: baseNow,
+      active_count: 2,
+      degraded_count: 0,
+      total_providers: 2,
+      bottleneck: null,
+      providers: [googleTwoPools, claudePeer],
+    };
+
+    const groups = buildSharedAllowanceComparison(snapshot, baseNow);
+    expect(groups).toHaveLength(1);
+    const googleSeries = groups[0]!.series.find((s) => s.providerId === "google_ultra")!;
+    // Primary history window is the first min-duration window (`Gemini`), not exhausted `Claude & GPT`.
+    expect(googleSeries.poolLabel).toBe("Gemini");
+    expect(googleSeries.severity).toBe("ok");
+    expect(googleSeries.statusMarkers).toEqual([]);
+
+    render(() => <AllowanceCompareCard snapshot={snapshot} />);
+    const googleRow = screen.getByTestId("compare-peer-google_ultra::");
+    expect(googleRow.textContent).toContain("Google AI · Gemini");
+    expect(googleRow.textContent).not.toContain("Exhausted");
+  });
+
+  test("AllowanceCompareCard pins the displayed cadence once scrubbed so newly arriving cadences do not yank the user", async () => {
+    const baseNow = 1_765_000_000;
+    const makeWeeklyPeer = (
+      id: ProviderSnapshot["id"],
+      display_name: string,
+    ): ProviderSnapshot => ({
+      id,
+      display_name,
+      short_code: display_name,
+      account_label: null,
+      account_active: null,
+      source_health: "live_local",
+      detected_path: `/tmp/${id}`,
+      state: {
+        status: "active",
+        plan_label: `${display_name} Plan`,
+        windows: [
+          {
+            kind: "weekly_7d",
+            pool_label: null,
+            used: 0.3,
+            elapsed: 0.4,
+            window_secs: 604_800,
+            resets_in_secs: 300_000,
+            pace: { kind: "on_pace", headroom: 0.1 },
+            observed_at_unix_secs: baseNow,
+            cost_usd: null,
+            budget_usd: null,
+          },
+        ],
+        sparkline: [],
+        allowance_history: [
+          {
+            observed_at_unix_secs: baseNow - 3_600,
+            used_percent: 20,
+            window_kind: "weekly_7d",
+            reset_boundary: false,
+            offline_gap: false,
+          },
+          {
+            observed_at_unix_secs: baseNow,
+            used_percent: 30,
+            window_kind: "weekly_7d",
+            reset_boundary: false,
+            offline_gap: false,
+          },
+        ],
+        top_attribution: null,
+      },
+      last_attempt: null,
+      reset_tokens: null,
+    });
+
+    const initial: DashboardSnapshot = {
+      schema_version: 2,
+      captured_at_unix_secs: baseNow,
+      evaluated_at_unix_secs: baseNow,
+      active_count: 2,
+      degraded_count: 0,
+      total_providers: 2,
+      bottleneck: null,
+      providers: [
+        makeWeeklyPeer("claude_pro", "Claude"),
+        makeWeeklyPeer("google_ultra", "Google AI"),
+      ],
+    };
+    const [snap, setSnap] = createSignal(initial);
+    render(() => <AllowanceCompareCard snapshot={snap()} />);
+
+    const slider = screen.getByRole("slider", { name: "Compare 7d allowance history" });
+    fireEvent.keyDown(slider, { key: "ArrowLeft" });
+    await waitFor(() => {
+      expect(screen.getByTestId("allowance-compare-card").textContent).toContain("7d window");
+    });
+
+    // Background refresh introduces a qualifying 5h cadence group; user stays on 7d.
+    const withFiveHour: DashboardSnapshot = {
+      ...structuredClone(bridge.PREVIEW_SNAPSHOT),
+      providers: [...initial.providers, ...structuredClone(bridge.PREVIEW_SNAPSHOT.providers)],
+    };
+    setSnap(withFiveHour);
+    await waitFor(() => {
+      expect(screen.getByTestId("allowance-compare-card").textContent).toContain("7d window");
+      expect(screen.getByRole("button", { name: "7d" }).getAttribute("aria-pressed")).toBe("true");
+    });
+  });
+
+  test("buildSharedAllowanceComparison separates 1h vs 5h durations, groups 30d/31d monthly windows, and emits both pacing and freshness markers", () => {
+    const baseNow = 1_765_000_000;
+    const makeDurationPeer = (
+      id: ProviderSnapshot["id"],
+      display_name: string,
+      kind: "rolling_5h" | "weekly_7d" | "monthly" | "daily_api",
+      windowSecs: number,
+      pace:
+        | { kind: "on_pace"; headroom: number }
+        | { kind: "burning_hot"; overrun_ratio: number; projected_exhaustion_secs: number }
+        | { kind: "exhausted" } = { kind: "on_pace", headroom: 0.2 },
+      extra?: Partial<ProviderSnapshot>,
+    ): ProviderSnapshot => ({
+      id,
+      display_name,
+      short_code: display_name,
+      account_label: null,
+      account_active: null,
+      source_health: "live_local",
+      detected_path: `/tmp/${id}`,
+      state: {
+        status: "active",
+        plan_label: `${display_name} Plan`,
+        windows: [
+          {
+            kind,
+            pool_label: null,
+            used: pace.kind === "exhausted" ? 1 : 0.4,
+            elapsed: 0.4,
+            window_secs: windowSecs,
+            resets_in_secs: Math.floor(windowSecs / 2),
+            pace,
+            observed_at_unix_secs: baseNow,
+            cost_usd: null,
+            budget_usd: null,
+          },
+        ],
+        sparkline: [],
+        allowance_history: [
+          {
+            observed_at_unix_secs: baseNow - 600,
+            used_percent: 25,
+            window_kind: kind,
+            reset_boundary: false,
+            offline_gap: false,
+          },
+          {
+            observed_at_unix_secs: baseNow,
+            used_percent: pace.kind === "exhausted" ? 100 : 40,
+            window_kind: kind,
+            reset_boundary: false,
+            offline_gap: false,
+          },
+        ],
+        top_attribution: null,
+      },
+      last_attempt: null,
+      reset_tokens: null,
+      ...extra,
+    });
+
+    const snapshot: DashboardSnapshot = {
+      schema_version: 2,
+      captured_at_unix_secs: baseNow,
+      evaluated_at_unix_secs: baseNow,
+      active_count: 6,
+      degraded_count: 0,
+      total_providers: 6,
+      bottleneck: null,
+      providers: [
+        // Two 1h peers (exhausted+stale, burning_hot+refresh failed).
+        makeDurationPeer(
+          "chat_gpt_plus",
+          "Codex",
+          "rolling_5h",
+          3_600,
+          { kind: "exhausted" },
+          {
+            source_health: "snapshot_cache",
+          },
+        ),
+        makeDurationPeer(
+          "grok_ultra",
+          "Grok",
+          "rolling_5h",
+          3_600,
+          { kind: "burning_hot", overrun_ratio: 1.5, projected_exhaustion_secs: 600 },
+          {
+            last_attempt: {
+              kind: "transient_error",
+              attempted_at_unix_secs: baseNow,
+              detail: "timeout",
+            },
+          },
+        ),
+        // Two 5h peers (must stay separate from 1h).
+        makeDurationPeer("claude_pro", "Claude", "rolling_5h", 18_000),
+        makeDurationPeer("google_ultra", "Google AI", "rolling_5h", 18_000),
+        // 30-day and 31-day monthly peers normalize together under monthly:2592000.
+        makeDurationPeer("open_code_go", "OpenCode", "monthly", 30 * 86_400),
+        makeDurationPeer("git_hub_copilot", "Copilot", "monthly", 31 * 86_400),
+      ],
+    };
+
+    const groups = buildSharedAllowanceComparison(snapshot, baseNow);
+    expect(groups.map((g) => ({ key: g.key, label: g.label }))).toEqual([
+      { key: "rolling_5h:3600", label: "1h" },
+      { key: "rolling_5h:18000", label: "5h" },
+      { key: "monthly:2592000", label: "30d" },
+    ]);
+
+    const oneHour = groups[0]!;
+    expect(oneHour.series[0]?.severity).toBe("crit");
+    expect(oneHour.series[0]?.statusMarkers).toEqual([
+      { kind: "exhausted", label: "Exhausted" },
+      { kind: "degraded", label: "Stale" },
+    ]);
+    expect(oneHour.series[1]?.severity).toBe("warn");
+    expect(oneHour.series[1]?.statusMarkers).toEqual([
+      { kind: "burning_hot", label: "Burning hot" },
+      { kind: "degraded", label: "Refresh failed" },
+    ]);
+
+    render(() => <AllowanceCompareCard snapshot={snapshot} />);
+    const codexRow = screen.getByTestId("compare-peer-chat_gpt_plus::");
+    expect(codexRow.textContent).toContain("Exhausted");
+    expect(codexRow.textContent).toContain("Stale");
+    const grokRow = screen.getByTestId("compare-peer-grok_ultra::");
+    expect(grokRow.textContent).toContain("Burning hot");
+    expect(grokRow.textContent).toContain("Refresh failed");
+
+    // 1h and 5h both appear as distinct buttons even though they share window_kind rolling_5h.
+    expect(screen.getByRole("button", { name: "1h" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "5h" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "30d" })).toBeTruthy();
+  });
+
+  test("AllowanceCompareCard scopes scrub pins per group key across fallback and return transitions", async () => {
+    const baseNow = 1_765_000_000;
+    const makePeer = (
+      id: ProviderSnapshot["id"],
+      display_name: string,
+      kind: "rolling_5h" | "weekly_7d",
+      windowSecs: number,
+      t0: number,
+      t1: number,
+    ): ProviderSnapshot => ({
+      id,
+      display_name,
+      short_code: display_name,
+      account_label: null,
+      account_active: null,
+      source_health: "live_local",
+      detected_path: `/tmp/${id}`,
+      state: {
+        status: "active",
+        plan_label: `${display_name} Plan`,
+        windows: [
+          {
+            kind,
+            pool_label: null,
+            used: 0.4,
+            elapsed: 0.4,
+            window_secs: windowSecs,
+            resets_in_secs: Math.floor(windowSecs / 2),
+            pace: { kind: "on_pace", headroom: 0.1 },
+            observed_at_unix_secs: t1,
+            cost_usd: null,
+            budget_usd: null,
+          },
+        ],
+        sparkline: [],
+        allowance_history: [
+          {
+            observed_at_unix_secs: t0,
+            used_percent: 20,
+            window_kind: kind,
+            reset_boundary: false,
+            offline_gap: false,
+          },
+          {
+            observed_at_unix_secs: t1,
+            used_percent: 40,
+            window_kind: kind,
+            reset_boundary: false,
+            offline_gap: false,
+          },
+        ],
+        top_attribution: null,
+      },
+      last_attempt: null,
+      reset_tokens: null,
+    });
+
+    const fiveHourPeers = [
+      makePeer("claude_pro", "Claude", "rolling_5h", 18_000, baseNow - 1_200, baseNow),
+      makePeer("google_ultra", "Google AI", "rolling_5h", 18_000, baseNow - 1_200, baseNow),
+    ];
+    const weeklyPeers = [
+      makePeer("open_code_go", "OpenCode", "weekly_7d", 604_800, baseNow - 7_200, baseNow),
+      makePeer("git_hub_copilot", "Copilot", "weekly_7d", 604_800, baseNow - 7_200, baseNow),
+    ];
+    const snapWith = (providers: ProviderSnapshot[]): DashboardSnapshot => ({
+      schema_version: 2,
+      captured_at_unix_secs: baseNow,
+      evaluated_at_unix_secs: baseNow,
+      active_count: providers.length,
+      degraded_count: 0,
+      total_providers: providers.length,
+      bottleneck: null,
+      providers,
+    });
+
+    const [snap, setSnap] = createSignal(snapWith([...fiveHourPeers, ...weeklyPeers]));
+    render(() => <AllowanceCompareCard snapshot={snap()} />);
+
+    // Select 7d and pin to its earliest timestamp (baseNow - 7_200).
+    fireEvent.click(screen.getByRole("button", { name: "7d" }));
+    const sevenDaySlider = (await screen.findByRole("slider", {
+      name: "Compare 7d allowance history",
+    })) as HTMLInputElement;
+    fireEvent.keyDown(sevenDaySlider, { key: "Home" });
+    await waitFor(() => expect(sevenDaySlider.value).toBe(String(baseNow - 7_200)));
+
+    // Drop 7d below 2 peers -> fallback 5h opens cleanly at Latest (not 7d's timestamp).
+    setSnap(snapWith([...fiveHourPeers, weeklyPeers[0]!]));
+    const fiveHourSlider = (await screen.findByRole("slider", {
+      name: "Compare 5h allowance history",
+    })) as HTMLInputElement;
+    expect(fiveHourSlider.value).toBe(String(baseNow));
+    expect(screen.getByTestId("allowance-compare-timestamp").textContent).toContain("Latest");
+
+    // 7d returns untouched -> restores 7d at its pinned timestamp (baseNow - 7_200).
+    setSnap(snapWith([...fiveHourPeers, ...weeklyPeers]));
+    const restoredSevenDay = (await screen.findByRole("slider", {
+      name: "Compare 7d allowance history",
+    })) as HTMLInputElement;
+    expect(restoredSevenDay.value).toBe(String(baseNow - 7_200));
+
+    // Drop 7d again, scrub fallback 5h to baseNow - 1_200, then restore 7d -> stays on 5h at its pin.
+    setSnap(snapWith([...fiveHourPeers, weeklyPeers[0]!]));
+    const fallbackFiveHour = (await screen.findByRole("slider", {
+      name: "Compare 5h allowance history",
+    })) as HTMLInputElement;
+    fireEvent.keyDown(fallbackFiveHour, { key: "Home" });
+    await waitFor(() => expect(fallbackFiveHour.value).toBe(String(baseNow - 1_200)));
+    setSnap(snapWith([...fiveHourPeers, ...weeklyPeers]));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "5h" }).getAttribute("aria-pressed")).toBe("true");
+      expect(
+        (screen.getByRole("slider", { name: "Compare 5h allowance history" }) as HTMLInputElement)
+          .value,
+      ).toBe(String(baseNow - 1_200));
+    });
+  });
+
+  test("formatHistoryTimestamp includes dates when comparison spans >= 7 calendar days", () => {
+    // 2025-12-01 09:00 UTC (Monday) and 2025-12-08 09:00 UTC (next Monday)
+    const mon1 = Date.UTC(2025, 11, 1, 9, 0, 0) / 1_000;
+    const mon2 = Date.UTC(2025, 11, 8, 9, 0, 0) / 1_000;
+    expect(spanRequiresHistoryDate(mon1, mon2, mon2, 0)).toBe(true);
+    expect(formatHistoryTimestamp(mon1, mon2, 0, true)).toBe("Dec 1 09:00");
+    expect(formatHistoryTimestamp(mon2, mon2, 0, true)).toBe("Dec 8 09:00");
+    // Cross-year date includes year cleanly.
+    const decPrev = Date.UTC(2024, 11, 30, 9, 0, 0) / 1_000;
+    expect(formatHistoryTimestamp(decPrev, mon2, 0, true)).toBe("Dec 30 2024 09:00");
+
+    // 7-day comparison card uses date-qualified span bounds, active readout, and aria-valuetext.
+    const makeWeeklyPeer = (
+      id: ProviderSnapshot["id"],
+      display_name: string,
+    ): ProviderSnapshot => ({
+      id,
+      display_name,
+      short_code: display_name,
+      account_label: null,
+      account_active: null,
+      source_health: "live_local",
+      detected_path: `/tmp/${id}`,
+      state: {
+        status: "active",
+        plan_label: `${display_name} Plan`,
+        windows: [
+          {
+            kind: "weekly_7d",
+            pool_label: null,
+            used: 0.5,
+            elapsed: 0.5,
+            window_secs: 604_800,
+            resets_in_secs: 302_400,
+            pace: { kind: "on_pace", headroom: 0.1 },
+            observed_at_unix_secs: mon2,
+            cost_usd: null,
+            budget_usd: null,
+          },
+        ],
+        sparkline: [],
+        allowance_history: [
+          {
+            observed_at_unix_secs: mon1,
+            used_percent: 10,
+            window_kind: "weekly_7d",
+            reset_boundary: false,
+            offline_gap: false,
+          },
+          {
+            observed_at_unix_secs: mon2,
+            used_percent: 50,
+            window_kind: "weekly_7d",
+            reset_boundary: false,
+            offline_gap: false,
+          },
+        ],
+        top_attribution: null,
+      },
+      last_attempt: null,
+      reset_tokens: null,
+    });
+
+    render(() => (
+      <AllowanceCompareCard
+        snapshot={{
+          schema_version: 2,
+          captured_at_unix_secs: mon2,
+          evaluated_at_unix_secs: mon2,
+          active_count: 2,
+          degraded_count: 0,
+          total_providers: 2,
+          bottleneck: null,
+          providers: [
+            makeWeeklyPeer("claude_pro", "Claude"),
+            makeWeeklyPeer("google_ultra", "Google AI"),
+          ],
+        }}
+      />
+    ));
+
+    const expectedStart = formatHistoryTimestamp(mon1, mon2, undefined, true);
+    const expectedEnd = formatHistoryTimestamp(mon2, mon2, undefined, true);
+    expect(expectedStart).not.toBe(expectedEnd);
+    const card = screen.getByTestId("allowance-compare-card");
+    expect(card.textContent).toContain(`${expectedStart}–${expectedEnd}`);
+    expect(screen.getByTestId("allowance-compare-timestamp").textContent).toBe(
+      `Latest · ${expectedEnd}`,
+    );
+    const slider = screen.getByRole("slider", { name: "Compare 7d allowance history" });
+    expect(slider.getAttribute("aria-valuetext")).toContain(`Latest, ${expectedEnd}`);
   });
 });

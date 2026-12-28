@@ -24,6 +24,7 @@ This roadmap carries no release dates. Items move forward once their checks pass
 - Improved popover non-color cues, dark contrast, account trace continuity, Settings layouts, rule saves, search, provider status, and Spend scrub layout stability across WebKit and narrow `376px` views (`#56`, `#58`, `#59`, `#63`, `#64`).
 - Kept CLI and TUI layouts readable across narrow widths with consistent account labels, added connected-provider filtering (`f`/`a`), pinned fixture clock rendering, and protected narrow filter and alert header badges (`#57`, `#61`, `#65`).
 - Exited the dashboard cleanly on Unix terminal disconnect before initialization and after render (`#70`, closes `#62`).
+- Added Layer 2 shared-scale allowance history comparison in Settings -> Providers across accounts sharing the same known window cadence, preserving reset boundaries, offline gaps, and primary-pool status and labels with synchronized timestamp scrubbing (`#74`).
 
 ## Shipped in v1.6.0
 
@@ -40,10 +41,6 @@ This roadmap carries no release dates. Items move forward once their checks pass
 ### Daily-driver ergonomics and agent output (Issue `#26`)
 
 - Verify and keep macOS `pace.app` under 30 MB on a macOS release build (remains open until measured on native macOS).
-
-### Shared-scale allowance history comparison
-
-- Support shared-scale joint comparison across equivalent allowance windows in the history ring, preserving reset boundaries, offline gaps, and unknown timing without merging tokens, cost, and quota onto one scale.
 
 ### Hardware checks (Issue `#67`)
 

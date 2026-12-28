@@ -7,6 +7,7 @@ import type {
   MenuBarToken,
   PaceStatus,
   ProviderSnapshot,
+  QuotaWindow,
   RefreshAttempt,
   SourceHealth,
   TokenCounts,
@@ -312,26 +313,53 @@ function resolveLocalUtcOffsetSecs(unixSecs: number, utcOffsetSecs?: number): nu
   return -new Date(unixSecs * 1_000).getTimezoneOffset() * 60;
 }
 
-/** Formats a history sample timestamp as `HH:MM` (or `Day HH:MM` when on a prior local calendar day). */
+/** Formats a history sample timestamp as `HH:MM`, `Day HH:MM`, or `Dec 21 09:00` when `includeDate` is true. */
 export function formatHistoryTimestamp(
   observedAtUnix: number,
   referenceNowUnix: number,
   utcOffsetSecs?: number,
+  includeDate?: boolean,
 ): string {
   const offset = resolveLocalUtcOffsetSecs(observedAtUnix, utcOffsetSecs);
   const shifted = observedAtUnix + offset;
-  const refShifted = referenceNowUnix + resolveLocalUtcOffsetSecs(referenceNowUnix, utcOffsetSecs);
+  const refOffset = resolveLocalUtcOffsetSecs(referenceNowUnix, utcOffsetSecs);
+  const refShifted = referenceNowUnix + refOffset;
   const obsDay = Math.floor(shifted / 86_400);
   const refDay = Math.floor(refShifted / 86_400);
   const secOfDay = ((shifted % 86_400) + 86_400) % 86_400;
   const hour = Math.floor(secOfDay / 3_600);
   const minute = Math.floor((secOfDay % 3_600) / 60);
   const hhmm = `${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}`;
+  if (includeDate) {
+    const obsDate = new Date(shifted * 1_000);
+    const refDate = new Date(refShifted * 1_000);
+    const month = SHORT_MONTHS[obsDate.getUTCMonth()] ?? "Jan";
+    const day = obsDate.getUTCDate();
+    if (obsDate.getUTCFullYear() !== refDate.getUTCFullYear()) {
+      return `${month} ${day} ${obsDate.getUTCFullYear()} ${hhmm}`;
+    }
+    return `${month} ${day} ${hhmm}`;
+  }
   if (obsDay !== refDay) {
     const wdIdx = (((obsDay + 4) % 7) + 7) % 7;
     return `${HISTORY_WEEKDAYS[wdIdx] ?? "Sun"} ${hhmm}`;
   }
   return hhmm;
+}
+
+/** Returns true when a comparison span or endpoint sits >= 7 local calendar days apart. */
+export function spanRequiresHistoryDate(
+  minTs: number,
+  maxTs: number,
+  referenceNowUnix: number,
+  utcOffsetSecs?: number,
+): boolean {
+  const dayOf = (ts: number) =>
+    Math.floor((ts + resolveLocalUtcOffsetSecs(ts, utcOffsetSecs)) / 86_400);
+  const minDay = dayOf(minTs);
+  const maxDay = dayOf(maxTs);
+  const refDay = dayOf(referenceNowUnix);
+  return maxDay - minDay >= 7 || Math.abs(minDay - refDay) >= 7 || Math.abs(maxDay - refDay) >= 7;
 }
 
 /** Returns true when a timestamped allowance history ring has >= 2 points with change, reset, or gap markers. */
@@ -450,6 +478,339 @@ export function summarizeHistoryEvents(points: readonly AllowanceHistoryPoint[])
   }
   const windowKind = points[points.length - 1]?.window_kind ?? null;
   return { resetCount, gapCount, windowKind };
+}
+
+const COMPARISON_WINDOW_KINDS: ReadonlyArray<WindowKind> = [
+  "rolling_5h",
+  "weekly_7d",
+  "monthly",
+  "daily_api",
+];
+
+/** Mirrors `pace_core::ALLOWANCE_HISTORY_OFFLINE_GAP_SECS` (`> 30m`). */
+const ALLOWANCE_HISTORY_OFFLINE_GAP_SECS = 1_800;
+
+export type AllowanceComparisonSeverity = "ok" | "warn" | "crit";
+
+export type AllowanceComparisonStatusMarker =
+  | { kind: "burning_hot"; label: string }
+  | { kind: "exhausted"; label: string }
+  | { kind: "degraded"; label: string };
+
+export interface AllowanceComparisonSeries {
+  key: string;
+  providerId: ProviderSnapshot["id"];
+  displayName: string;
+  shortCode: string;
+  accountLabel: string | null;
+  accountActive: boolean | null;
+  poolLabel: string | null;
+  planLabel: string;
+  windowKind: WindowKind;
+  points: AllowanceHistoryPoint[];
+  severity: AllowanceComparisonSeverity;
+  statusMarkers: AllowanceComparisonStatusMarker[];
+  resetCount: number;
+  gapCount: number;
+  firstTs: number;
+  lastTs: number;
+}
+
+export interface AllowanceComparisonGroup {
+  key: string;
+  durationSecs: number;
+  windowKind: WindowKind;
+  label: string;
+  minTs: number;
+  maxTs: number;
+  timestamps: number[];
+  series: AllowanceComparisonSeries[];
+}
+
+export type ResolvedComparisonSample =
+  | {
+      kind: "sample";
+      index: number;
+      point: AllowanceHistoryPoint;
+      exact: boolean;
+    }
+  | {
+      kind: "no_reading";
+      reason: "before_first" | "offline_gap" | "after_last" | "empty";
+    };
+
+/**
+ * Resolves a peer account's observation at a shared comparison timestamp without fabricating
+ * intermediate values. Returns `no_reading` before the peer's first sample, strictly inside an
+ * offline gap, or more than 30 minutes after the peer's latest sample.
+ */
+export function resolveComparisonSampleAtTimestamp(
+  points: readonly AllowanceHistoryPoint[],
+  targetTs: number,
+): ResolvedComparisonSample {
+  const len = points.length;
+  if (len === 0) {
+    return { kind: "no_reading", reason: "empty" };
+  }
+  const first = points[0];
+  const last = points[len - 1];
+  if (!first || !last) {
+    return { kind: "no_reading", reason: "empty" };
+  }
+  if (targetTs < first.observed_at_unix_secs) {
+    return { kind: "no_reading", reason: "before_first" };
+  }
+  if (targetTs > last.observed_at_unix_secs) {
+    if (targetTs - last.observed_at_unix_secs > ALLOWANCE_HISTORY_OFFLINE_GAP_SECS) {
+      return { kind: "no_reading", reason: "after_last" };
+    }
+    return { kind: "sample", index: len - 1, point: last, exact: false };
+  }
+  for (let i = 0; i < len; i += 1) {
+    const cur = points[i];
+    if (!cur) continue;
+    if (cur.observed_at_unix_secs === targetTs) {
+      return { kind: "sample", index: i, point: cur, exact: true };
+    }
+    if (cur.observed_at_unix_secs > targetTs) {
+      const prev = points[i - 1];
+      if (!prev) {
+        return { kind: "no_reading", reason: "before_first" };
+      }
+      // Rely on the ring's recorded `offline_gap` marker rather than raw timestamp delta:
+      // `AllowanceHistoryRing` coalesces continuous flat plateaus by advancing the last
+      // endpoint timestamp, so healthy steady readings can legitimately sit > 30m apart.
+      if (cur.offline_gap) {
+        return { kind: "no_reading", reason: "offline_gap" };
+      }
+      const distPrev = targetTs - prev.observed_at_unix_secs;
+      const distCur = cur.observed_at_unix_secs - targetTs;
+      return distPrev <= distCur
+        ? { kind: "sample", index: i - 1, point: prev, exact: false }
+        : { kind: "sample", index: i, point: cur, exact: false };
+    }
+  }
+  return { kind: "sample", index: len - 1, point: last, exact: true };
+}
+
+function normalizeComparisonPoints(
+  points: readonly AllowanceHistoryPoint[],
+  windowKind: WindowKind,
+): AllowanceHistoryPoint[] {
+  const byTs = new Map<number, AllowanceHistoryPoint>();
+  for (const pt of points) {
+    if (pt.window_kind !== windowKind) {
+      continue;
+    }
+    const clampedPct = Math.min(100, Math.max(0, Math.round(pt.used_percent)));
+    byTs.set(pt.observed_at_unix_secs, { ...pt, used_percent: clampedPct });
+  }
+  return Array.from(byTs.values()).sort(
+    (a, b) => a.observed_at_unix_secs - b.observed_at_unix_secs,
+  );
+}
+
+/** Mirrors `pace_providers::history::select_primary_history_window` (`min_by_key` keeps first on ties). */
+function selectPrimaryHistoryWindow(windows: readonly QuotaWindow[]): QuotaWindow | null {
+  let best: QuotaWindow | null = null;
+  for (const win of windows) {
+    if (best === null || win.window_secs < best.window_secs) {
+      best = win;
+    }
+  }
+  return best;
+}
+
+/** Mirrors `pace_providers::history::history_window_duration_key` (canonicalize monthly to 30d). */
+function historyWindowDurationKey(windowKind: WindowKind, windowSecs: number): number {
+  return windowKind === "monthly" ? 2_592_000 : windowSecs;
+}
+
+function comparisonStatusForProvider(
+  provider: ProviderSnapshot,
+  windowKind: WindowKind,
+  capturedAtUnix: number,
+  nowUnix: number,
+): {
+  severity: AllowanceComparisonSeverity;
+  statusMarkers: AllowanceComparisonStatusMarker[];
+  poolLabel: string | null;
+} {
+  const statusMarkers: AllowanceComparisonStatusMarker[] = [];
+  let severity: AllowanceComparisonSeverity = "ok";
+  let poolLabel: string | null = null;
+  if (provider.state.status === "active") {
+    const primary = selectPrimaryHistoryWindow(provider.state.windows);
+    if (primary && primary.kind === windowKind) {
+      poolLabel = primary.pool_label;
+      if (primary.pace.kind === "exhausted") {
+        severity = "crit";
+        statusMarkers.push({ kind: "exhausted", label: "Exhausted" });
+      } else if (primary.pace.kind === "burning_hot") {
+        severity = "warn";
+        statusMarkers.push({ kind: "burning_hot", label: "Burning hot" });
+      }
+    }
+  }
+  if (isProviderStaleOrFailing(provider, capturedAtUnix, nowUnix)) {
+    const label =
+      provider.last_attempt && provider.last_attempt.kind !== "ok"
+        ? formatRefreshAttemptShort(provider.last_attempt)
+        : "Stale";
+    if (severity === "ok") {
+      severity = "warn";
+    }
+    statusMarkers.push({ kind: "degraded", label });
+  }
+  return { severity, statusMarkers, poolLabel };
+}
+
+/**
+ * Builds shared-scale comparison groups across connected active accounts sharing the same known
+ * `window_kind` and normalized duration (`rolling_5h` / `weekly_7d` / `daily_api` exact
+ * `window_secs`, `monthly` normalized to `2_592_000`). Excludes points with unknown `window_kind`,
+ * never mixes cadences or durations on one axis, and omits groups with fewer than 2 accounts.
+ */
+export function buildSharedAllowanceComparison(
+  snapshot: DashboardSnapshot,
+  nowUnix?: number,
+): AllowanceComparisonGroup[] {
+  const effectiveNow = nowUnix ?? snapshot.evaluated_at_unix_secs ?? snapshot.captured_at_unix_secs;
+  const buckets = new Map<
+    string,
+    {
+      windowKind: WindowKind;
+      durationSecs: number;
+      series: AllowanceComparisonSeries[];
+      seenKeys: Map<string, number>;
+    }
+  >();
+
+  const pushCandidate = (
+    provider: ProviderSnapshot & {
+      state: Extract<ProviderSnapshot["state"], { status: "active" }>;
+    },
+    windowKind: WindowKind,
+    durationSecs: number,
+  ) => {
+    const rawHistory = provider.state.allowance_history;
+    if (!rawHistory || rawHistory.length < 2) {
+      return;
+    }
+    const points = normalizeComparisonPoints(rawHistory, windowKind);
+    if (points.length < 2) {
+      return;
+    }
+    const first = points[0];
+    const last = points[points.length - 1];
+    if (!first || !last) {
+      return;
+    }
+    const bucketKey = `${windowKind}:${durationSecs}`;
+    let bucket = buckets.get(bucketKey);
+    if (!bucket) {
+      bucket = { windowKind, durationSecs, series: [], seenKeys: new Map<string, number>() };
+      buckets.set(bucketKey, bucket);
+    }
+    const baseKey = providerInstanceKey(provider);
+    const count = (bucket.seenKeys.get(baseKey) ?? 0) + 1;
+    bucket.seenKeys.set(baseKey, count);
+    const key = count === 1 ? baseKey : `${baseKey}#${count}`;
+    const { resetCount, gapCount } = summarizeHistoryEvents(points);
+    const { severity, statusMarkers, poolLabel } = comparisonStatusForProvider(
+      provider,
+      windowKind,
+      snapshot.captured_at_unix_secs,
+      effectiveNow,
+    );
+    bucket.series.push({
+      key,
+      providerId: provider.id,
+      displayName: provider.display_name,
+      shortCode: provider.short_code,
+      accountLabel: provider.account_label ?? null,
+      accountActive: provider.account_active ?? null,
+      poolLabel,
+      planLabel: provider.state.plan_label,
+      windowKind,
+      points,
+      severity,
+      statusMarkers,
+      resetCount,
+      gapCount,
+      firstTs: first.observed_at_unix_secs,
+      lastTs: last.observed_at_unix_secs,
+    });
+  };
+
+  for (const provider of snapshot.providers) {
+    if (provider.state.status !== "active") {
+      continue;
+    }
+    const rawHistory = provider.state.allowance_history;
+    if (!rawHistory || rawHistory.length < 2) {
+      continue;
+    }
+    const activeProvider = provider as ProviderSnapshot & {
+      state: Extract<ProviderSnapshot["state"], { status: "active" }>;
+    };
+    if (activeProvider.state.windows.length > 0) {
+      const primary = selectPrimaryHistoryWindow(activeProvider.state.windows);
+      if (!primary) {
+        continue;
+      }
+      const durationSecs = historyWindowDurationKey(primary.kind, primary.window_secs);
+      pushCandidate(activeProvider, primary.kind, durationSecs);
+    } else {
+      for (const windowKind of COMPARISON_WINDOW_KINDS) {
+        pushCandidate(activeProvider, windowKind, defaultWindowDurationSecs(windowKind));
+      }
+    }
+  }
+
+  const groups: AllowanceComparisonGroup[] = [];
+  for (const [key, bucket] of buckets) {
+    if (bucket.series.length < 2) {
+      continue;
+    }
+    let minTs = Infinity;
+    let maxTs = -Infinity;
+    const tsSet = new Set<number>();
+    for (const entry of bucket.series) {
+      if (entry.firstTs < minTs) {
+        minTs = entry.firstTs;
+      }
+      if (entry.lastTs > maxTs) {
+        maxTs = entry.lastTs;
+      }
+      for (const pt of entry.points) {
+        tsSet.add(pt.observed_at_unix_secs);
+      }
+    }
+    const timestamps = Array.from(tsSet).sort((a, b) => a - b);
+
+    groups.push({
+      key,
+      durationSecs: bucket.durationSecs,
+      windowKind: bucket.windowKind,
+      label: formatWindowLabel(bucket.windowKind, null, bucket.durationSecs),
+      minTs,
+      maxTs,
+      timestamps,
+      series: bucket.series,
+    });
+  }
+
+  groups.sort((a, b) => {
+    if (a.durationSecs !== b.durationSecs) {
+      return a.durationSecs - b.durationSecs;
+    }
+    return (
+      COMPARISON_WINDOW_KINDS.indexOf(a.windowKind) - COMPARISON_WINDOW_KINDS.indexOf(b.windowKind)
+    );
+  });
+
+  return groups;
 }
 
 export function isStaleObservation(
