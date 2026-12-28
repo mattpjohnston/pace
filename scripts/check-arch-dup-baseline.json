@@ -3,90 +3,90 @@
   "entries": [
     {
       "hash": "088beedb32a29b0c83f58d8f24d82f2bbe142c58d20ca8cfe22d0e29c9db05b0",
-      "files": [
-        "crates/cli/src/setup.rs",
-        "crates/providers/src/setup.rs"
-      ],
+      "files": {
+        "crates/cli/src/setup.rs": 1,
+        "crates/providers/src/setup.rs": 1
+      },
       "note": "merge_claude_creates_new_settings_when_missing"
     },
     {
       "hash": "0cba509a1ef367c7c5fc5cf83f6c9d4e8736fe89905b5bfbb0ab9e276dfa26f8",
-      "files": [
-        "crates/providers/src/claude_pro.rs",
-        "crates/providers/src/setup.rs"
-      ],
+      "files": {
+        "crates/providers/src/claude_pro.rs": 1,
+        "crates/providers/src/setup.rs": 1
+      },
       "note": "hex_nibble"
     },
     {
       "hash": "2479d2119d3708d019bb203ca4001de5a83a815373ff2b9de39a89b24eb4f2df",
-      "files": [
-        "crates/providers/src/github_copilot.rs",
-        "crates/providers/src/spend.rs"
-      ],
+      "files": {
+        "crates/providers/src/github_copilot.rs": 1,
+        "crates/providers/src/spend.rs": 1
+      },
       "note": "is_real_dir_path"
     },
     {
       "hash": "38964db39e9506b90ada696af9d5d9b2ede0468b3757db938cb4d7741740953a",
-      "files": [
-        "crates/cli/src/toon.rs",
-        "crates/cli/tests/toon_output.rs"
-      ],
+      "files": {
+        "crates/cli/src/toon.rs": 1,
+        "crates/cli/tests/toon_output.rs": 1
+      },
       "note": "is_ascii_numeric_literal"
     },
     {
       "hash": "43b84fc371e6dd4cb0387b7f6247e9fb7a777991040231a3fe9cf075822fb85d",
-      "files": [
-        "crates/cli/src/lib.rs",
-        "crates/tui/src/ui.rs"
-      ],
+      "files": {
+        "crates/cli/src/lib.rs": 1,
+        "crates/tui/src/ui.rs": 1
+      },
       "note": "format_est_usd_cli / format_est_usd_tui"
     },
     {
       "hash": "462813e6a4f3f5941a3aeeb9868c35b7d3c198e423dc05c9a3ac3a3841bd3e44",
-      "files": [
-        "crates/providers/src/github_copilot.rs",
-        "crates/providers/src/spend.rs"
-      ],
+      "files": {
+        "crates/providers/src/github_copilot.rs": 1,
+        "crates/providers/src/spend.rs": 1
+      },
       "note": "normalize_no_trailing_sep"
     },
     {
       "hash": "486d0658e356ca3c7108fcca22f6783c07a0e11c8a985e2d0dae5f2e52cee351",
-      "files": [
-        "crates/cli/tests/cli_e2e.rs",
-        "crates/cli/tests/toon_output.rs"
-      ],
+      "files": {
+        "crates/cli/tests/cli_e2e.rs": 1,
+        "crates/cli/tests/toon_output.rs": 1
+      },
       "note": "full_active_fixture_dir"
     },
     {
       "hash": "7af267860ec8e40d3335bde0a1475d525253cfb314a97e968869ceca6d38c69c",
-      "files": [
-        "crates/providers/src/github_copilot.rs",
-        "crates/providers/src/spend.rs"
-      ],
+      "files": {
+        "crates/providers/src/github_copilot.rs": 1,
+        "crates/providers/src/spend.rs": 1
+      },
       "note": "path_has_symlink_component"
     },
     {
       "hash": "dc8a050bdcf9d9ea064a63041770f2925bf0d63bdba3bdee0acd68ff45bfe0b5",
-      "files": [
-        "crates/core/src/pacing.rs",
-        "crates/tui/src/ui.rs"
-      ],
+      "files": {
+        "crates/core/src/pacing.rs": 1,
+        "crates/tui/src/ui.rs": 1
+      },
       "note": "bottleneck_sort_key / window_urgency_key"
     },
     {
       "hash": "f383b9eb8a94542ca58c8a452e316b873fb9f5b61f5140c0affc138a32adced5",
-      "files": [
-        "crates/core/src/menubar.rs",
-        "crates/tui/src/format.rs"
-      ],
+      "files": {
+        "crates/core/src/menubar.rs": 1,
+        "crates/tui/src/format.rs": 1
+      },
       "note": "format_reset_countdown / format_duration_compact"
     },
     {
       "hash": "fe533220bbb40a34e0ea35ee53447d3f5ef2eb810ebe4b08bb5914cb43cd9e32",
-      "files": [
-        "crates/providers/src/github_copilot.rs",
-        "crates/providers/src/spend.rs"
-      ],
+      "files": {
+        "crates/providers/src/github_copilot.rs": 1,
+        "crates/providers/src/spend.rs": 1
+      },
       "note": "ensure_real_dir"
     }
   ]

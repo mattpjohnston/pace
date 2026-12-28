@@ -1263,7 +1263,716 @@ def test_workspace_scanning_and_target_pruning() -> None:
         )
         assert_pass(
             run_dup_check(tmp, baseline),
-            "nested target, root target, hidden dirs, node_modules, and workspace exclude pruned",
+            "nested target, root target, hidden dirs, node_modules, and vendor pruned",
+        )
+
+
+def test_implicit_workspace_members_and_standalone_crates() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        baseline = os.path.join(tmp, "baseline.json")
+        write_json(baseline, EMPTY_BASELINE)
+        write_tree(
+            tmp,
+            {
+                "Cargo.toml": '[workspace]\nmembers = ["crates/a"]\nexclude = ["apps/desktop"]\n',
+                "crates/a/Cargo.toml": (
+                    '[package]\nname = "a"\nversion = "0.1.0"\n'
+                    '[dependencies]\nb = { path = "../../deps/b" }\n'
+                ),
+                "crates/a/src/lib.rs": SIX_LINE_HELPER,
+                "deps/b/Cargo.toml": '[package]\nname = "b"\nversion = "0.1.0"\n',
+                "deps/b/src/lib.rs": SIX_LINE_HELPER_RENAMED_REFORMATTED,
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "implicit path-dependency workspace member scanned",
+            [
+                "deps/b/src/lib.rs:1 (fn helper_two) duplicates crates/a/src/lib.rs:1 (fn helper_one)",
+            ],
+        )
+
+    with tempfile.TemporaryDirectory() as tmp:
+        baseline = os.path.join(tmp, "baseline.json")
+        write_json(baseline, EMPTY_BASELINE)
+        write_tree(
+            tmp,
+            {
+                "Cargo.toml": '[workspace]\nmembers = ["crates/a"]\nexclude = ["apps/desktop"]\n',
+                "crates/a/Cargo.toml": '[package]\nname = "a"\nversion = "0.1.0"\n',
+                "crates/a/src/lib.rs": SIX_LINE_HELPER,
+                "apps/desktop/Cargo.toml": '[package]\nname = "desktop"\nversion = "0.1.0"\n',
+                "apps/desktop/src/lib.rs": SIX_LINE_HELPER_RENAMED_REFORMATTED,
+                "apps/desktop/target/debug/gen.rs": SIX_LINE_HELPER,
+                "vendor/third_party/Cargo.toml": '[package]\nname = "third"\nversion = "0.1.0"\n',
+                "vendor/third_party/src/lib.rs": SIX_LINE_HELPER,
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "excluded standalone Cargo crate scanned while target and vendor stay pruned",
+            [
+                "crates/a/src/lib.rs:1 (fn helper_one) duplicates apps/desktop/src/lib.rs:1 (fn helper_two)",
+            ],
+            forbidden_substrings=["target/debug/gen.rs", "vendor/third_party"],
+        )
+
+
+def test_match_arm_continuation_after_block() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        baseline = os.path.join(tmp, "baseline.json")
+        write_json(baseline, EMPTY_BASELINE)
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """fn arm_if_a(opt: Option<u32>, flag: bool) -> u32 {
+    match opt {
+        None => 0,
+        Some(val) => if flag { val.saturating_add(1) } else { val.saturating_add(2) },
+    }
+}
+""",
+                "crates/a/tests/two.rs": """fn arm_if_b(opt: Option<u32>, flag: bool) -> u32 {
+    match opt {
+        None => 0,
+        Some(item) => if flag { item.saturating_add(1) } else { item.saturating_add(2) },
+    }
+}
+""",
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "match arm if/else continuation keeps arm binding in else branch",
+            [
+                "crates/a/tests/two.rs:1 (fn arm_if_b) duplicates crates/a/tests/one.rs:1 (fn arm_if_a)",
+            ],
+        )
+
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """fn arm_dot_a(opt: Option<u32>) -> u32 {
+    match opt {
+        None => 0,
+        Some(val) => { let base = 10_u32; base }.saturating_add(val).saturating_mul(2),
+    }
+}
+""",
+                "crates/a/tests/two.rs": """fn arm_dot_b(opt: Option<u32>) -> u32 {
+    match opt {
+        None => 0,
+        Some(item) => { let base = 10_u32; base }.saturating_add(item).saturating_mul(2),
+    }
+}
+""",
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "match arm method chain after block keeps arm binding",
+            [
+                "crates/a/tests/two.rs:1 (fn arm_dot_b) duplicates crates/a/tests/one.rs:1 (fn arm_dot_a)",
+            ],
+        )
+
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """fn arm_plus_a(opt: Option<u32>) -> u32 {
+    match opt {
+        None => 0,
+        Some(val) => unsafe { read_base(val) } + val.saturating_mul(2),
+    }
+}
+""",
+                "crates/a/tests/two.rs": """fn arm_plus_b(opt: Option<u32>) -> u32 {
+    match opt {
+        None => 0,
+        Some(item) => unsafe { read_base(item) } + item.saturating_mul(2),
+    }
+}
+""",
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "match arm binary op after unsafe block keeps arm binding",
+            [
+                "crates/a/tests/two.rs:1 (fn arm_plus_b) duplicates crates/a/tests/one.rs:1 (fn arm_plus_a)",
+            ],
+        )
+
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """fn arm_shadow_inner(opt: Option<u32>, flag: bool, val: u32) -> u32 {
+    match opt {
+        None => val,
+        Some(val) => if flag { val.saturating_add(1) } else { val.saturating_add(2) },
+    }
+}
+""",
+                "crates/a/tests/two.rs": """fn arm_shadow_outer(opt: Option<u32>, flag: bool, fallback: u32) -> u32 {
+    match opt {
+        None => fallback,
+        Some(item) => if flag { item.saturating_add(1) } else { fallback.saturating_add(2) },
+    }
+}
+""",
+            },
+        )
+        assert_pass(
+            run_dup_check(tmp, baseline),
+            "match arm else branch distinguishes shadowed arm binding from outer parameter",
+        )
+
+
+def test_single_element_tuple_and_macro_commas_preserved() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        baseline = os.path.join(tmp, "baseline.json")
+        write_json(baseline, EMPTY_BASELINE)
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """fn tuple_one(c: u32) -> (u32,) {
+    let a = c.saturating_add(1);
+    let b = a.saturating_mul(2);
+    let _ = format!("{:?}", (b,));
+    (b,)
+}
+""",
+                "crates/a/tests/two.rs": """fn paren_one(c: u32) -> (u32) {
+    let a = c.saturating_add(1);
+    let b = a.saturating_mul(2);
+    let _ = format!("{:?}", (b));
+    (b)
+}
+""",
+            },
+        )
+        assert_pass(
+            run_dup_check(tmp, baseline),
+            "1-tuple (b,) and (u32,) stay distinct from parenthesised (b) and (u32)",
+        )
+
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """fn custom_mac_a(x: u32) -> u32 {
+    let a = x.saturating_add(1);
+    let b = a.saturating_mul(2);
+    custom_macro!(a, b,)
+}
+""",
+                "crates/a/tests/two.rs": """fn custom_mac_b(x: u32) -> u32 {
+    let a = x.saturating_add(1);
+    let b = a.saturating_mul(2);
+    custom_macro!(a, b)
+}
+""",
+            },
+        )
+        assert_pass(
+            run_dup_check(tmp, baseline),
+            "custom macro token trees preserve trailing commas",
+        )
+
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """fn cmp_tuple_a(a: u32, b: u32) -> bool {
+    let x = a.saturating_add(1);
+    let y = b.saturating_mul(2);
+    let _ = x.saturating_sub(3);
+    x > (y,)
+}
+""",
+                "crates/a/tests/two.rs": """fn cmp_paren_b(a: u32, b: u32) -> bool {
+    let x = a.saturating_add(1);
+    let y = b.saturating_mul(2);
+    let _ = x.saturating_sub(3);
+    x > (y)
+}
+""",
+            },
+        )
+        assert_pass(
+            run_dup_check(tmp, baseline),
+            "comparison operator before 1-tuple preserves trailing comma",
+        )
+
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """fn multi_tuple_a(x: u32, y: u32) -> (u32, u32) {
+    let a = x.saturating_add(1);
+    let b = y.saturating_mul(2);
+    let _ = format!("{:?}", a,);
+    (a, b,)
+}
+""",
+                "crates/a/tests/two.rs": """fn multi_tuple_b(x: u32, y: u32) -> (u32, u32) {
+    let a = x.saturating_add(1);
+    let b = y.saturating_mul(2);
+    let _ = format!("{:?}", a);
+    (a, b)
+}
+""",
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "multi-element tuple and std format! top-level trailing commas still normalise",
+            [
+                "crates/a/tests/two.rs:1 (fn multi_tuple_b) duplicates crates/a/tests/one.rs:1 (fn multi_tuple_a)",
+            ],
+        )
+
+
+def test_uppercase_and_raw_ident_binding_renames() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        baseline = os.path.join(tmp, "baseline.json")
+        write_json(baseline, EMPTY_BASELINE)
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """fn norm_bind_a(x: u32, y: u32) -> u32 {
+    let a = x.saturating_add(y);
+    let b = a.saturating_mul(2);
+    let c = b.saturating_sub(3);
+    c ^ 0x55
+}
+""",
+                "crates/a/tests/two.rs": """fn norm_bind_b(Input: u32, r#other: u32) -> u32 {
+    let Res = Input.saturating_add(other);
+    let b = Res.saturating_mul(2);
+    let c = b.saturating_sub(3);
+    c ^ 0x55
+}
+""",
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "uppercase parameter/local bindings and raw r#ident normalise to plain bindings",
+            [
+                "crates/a/tests/two.rs:1 (fn norm_bind_b) duplicates crates/a/tests/one.rs:1 (fn norm_bind_a)",
+            ],
+        )
+
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """fn kw_bind_a(kind: u32) -> u32 {
+    let a = kind.saturating_add(1);
+    let b = a.saturating_mul(2);
+    let c = b.saturating_sub(3);
+    c ^ 0x55
+}
+""",
+                "crates/a/tests/two.rs": """fn kw_bind_b(r#type: u32) -> u32 {
+    let a = r#type.saturating_add(1);
+    let b = a.saturating_mul(2);
+    let c = b.saturating_sub(3);
+    c ^ 0x55
+}
+""",
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "keyword-escaped raw identifier r#type normalises as parameter binding",
+            [
+                "crates/a/tests/two.rs:1 (fn kw_bind_b) duplicates crates/a/tests/one.rs:1 (fn kw_bind_a)",
+            ],
+        )
+
+
+def test_qualified_recursive_self_calls() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        baseline = os.path.join(tmp, "baseline.json")
+        write_json(baseline, EMPTY_BASELINE)
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """struct Walker;
+impl Walker {
+    fn walk_a(&self, n: u32) -> u32 {
+        if n == 0 {
+            return 0;
+        }
+        let next = n.saturating_sub(1);
+        self.walk_a(next).saturating_add(Self::walk_a(self, 0))
+    }
+}
+""",
+                "crates/a/tests/two.rs": """struct Walker;
+impl Walker {
+    fn walk_b(&self, count: u32) -> u32 {
+        if count == 0 {
+            return 0;
+        }
+        let prev = count.saturating_sub(1);
+        self.walk_b(prev).saturating_add(Self::walk_b(self, 0))
+    }
+}
+""",
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "self.fn and Self::fn recursive calls normalise across renamed methods",
+            [
+                "crates/a/tests/two.rs:3 (fn walk_b) duplicates crates/a/tests/one.rs:3 (fn walk_a)",
+            ],
+        )
+
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """fn mod_walk_a<T: Copy>(n: u32, v: T) -> u32 {
+    if n == 0 {
+        return 0;
+    }
+    let next = n.saturating_sub(1);
+    self::mod_walk_a::<T>(next, v).saturating_add(1)
+}
+""",
+                "crates/a/tests/two.rs": """fn mod_walk_b<U: Copy>(count: u32, item: U) -> u32 {
+    if count == 0 {
+        return 0;
+    }
+    let prev = count.saturating_sub(1);
+    self::mod_walk_b::<U>(prev, item).saturating_add(1)
+}
+""",
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "self::fn::<T> turbofish recursive call normalises across renamed functions",
+            [
+                "crates/a/tests/two.rs:1 (fn mod_walk_b) duplicates crates/a/tests/one.rs:1 (fn mod_walk_a)",
+            ],
+        )
+
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """struct Walker;
+impl Walker {
+    fn run_a(&self, other: &Other, n: u32) -> u32 {
+        let next = n.saturating_sub(1);
+        other.run_a(next).saturating_add(Other::run_a(0))
+    }
+}
+""",
+                "crates/a/tests/two.rs": """struct Walker;
+impl Walker {
+    fn run_b(&self, other: &Other, n: u32) -> u32 {
+        let next = n.saturating_sub(1);
+        other.run_b(next).saturating_add(Other::run_b(0))
+    }
+}
+""",
+            },
+        )
+        assert_pass(
+            run_dup_check(tmp, baseline),
+            "calls to other receivers or types with matching names stay distinct",
+        )
+
+
+def test_block_in_match_scrutinee() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        baseline = os.path.join(tmp, "baseline.json")
+        write_json(baseline, EMPTY_BASELINE)
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """fn scrut_a(flag: bool, value: u32) -> u32 {
+    match if flag { None } else { Some(value) } {
+        Some(binding) => binding.saturating_add(1).saturating_mul(2),
+        None => 0,
+    }
+}
+""",
+                "crates/a/tests/two.rs": """fn scrut_b(flag: bool, value: u32) -> u32 {
+    match if flag { None } else { Some(value) } {
+        Some(picked) => picked.saturating_add(1).saturating_mul(2),
+        None => 0,
+    }
+}
+""",
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "if/else block in match scrutinee preserves arm binding normalisation",
+            [
+                "crates/a/tests/two.rs:1 (fn scrut_b) duplicates crates/a/tests/one.rs:1 (fn scrut_a)",
+            ],
+        )
+
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """fn nested_scrut_a(inner: Option<u32>) -> u32 {
+    match match inner { Some(x) => Some(x + 1), None => None } {
+        Some(binding) => binding.saturating_mul(2),
+        None => 0,
+    }
+}
+""",
+                "crates/a/tests/two.rs": """fn nested_scrut_b(inner: Option<u32>) -> u32 {
+    match match inner { Some(y) => Some(y + 1), None => None } {
+        Some(picked) => picked.saturating_mul(2),
+        None => 0,
+    }
+}
+""",
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "nested match inside match scrutinee preserves outer arm bindings",
+            [
+                "crates/a/tests/two.rs:1 (fn nested_scrut_b) duplicates crates/a/tests/one.rs:1 (fn nested_scrut_a)",
+            ],
+        )
+
+
+def test_bitwise_or_after_try_operator_not_closure() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        baseline = os.path.join(tmp, "baseline.json")
+        write_json(baseline, EMPTY_BASELINE)
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """fn bits_a(a: Result<u32, ()>, x: u32, y: u32, z: u32) -> Result<u32, ()> {
+    let v = a()? | x | z;
+    let w = v.saturating_add(y).saturating_mul(2);
+    Ok(w ^ 0x55)
+}
+""",
+                "crates/a/tests/two.rs": """fn bits_b(a: Result<u32, ()>, x: u32, y: u32, z: u32) -> Result<u32, ()> {
+    let v = a()? | y | z;
+    let w = v.saturating_add(y).saturating_mul(2);
+    Ok(w ^ 0x55)
+}
+""",
+            },
+        )
+        assert_pass(
+            run_dup_check(tmp, baseline),
+            "postfix ? before bitwise-or chain does not parse |x| as a closure",
+        )
+
+
+def test_pattern_attributes_preserved() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        baseline = os.path.join(tmp, "baseline.json")
+        write_json(baseline, EMPTY_BASELINE)
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """fn attr_a(#[cfg(unix)] x: u32) -> u32 {
+    let a = x.saturating_add(1);
+    let b = a.saturating_mul(2);
+    let c = b.saturating_sub(3);
+    c ^ 0x55
+}
+""",
+                "crates/a/tests/two.rs": """fn attr_b(#[cfg(windows)] x: u32) -> u32 {
+    let a = x.saturating_add(1);
+    let b = a.saturating_mul(2);
+    let c = b.saturating_sub(3);
+    c ^ 0x55
+}
+""",
+            },
+        )
+        assert_pass(
+            run_dup_check(tmp, baseline),
+            "distinct parameter cfg attributes do not collide",
+        )
+
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """fn arm_attr_a(opt: Option<u32>) -> u32 {
+    match opt {
+        #[cfg(unix)]
+        Some(v) => v.saturating_add(1).saturating_mul(2),
+        _ => 0,
+    }
+}
+""",
+                "crates/a/tests/two.rs": """fn arm_attr_b(opt: Option<u32>) -> u32 {
+    match opt {
+        #[cfg(windows)]
+        Some(n) => n.saturating_add(1).saturating_mul(2),
+        _ => 0,
+    }
+}
+""",
+            },
+        )
+        assert_pass(
+            run_dup_check(tmp, baseline),
+            "distinct match-arm cfg attributes do not collide",
+        )
+
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """fn same_attr_a(#[cfg(unix)] x: u32) -> u32 {
+    let a = x.saturating_add(1);
+    let b = a.saturating_mul(2);
+    let c = b.saturating_sub(3);
+    c ^ 0x55
+}
+""",
+                "crates/a/tests/two.rs": """fn same_attr_b(#[cfg(unix)] input: u32) -> u32 {
+    let p = input.saturating_add(1);
+    let q = p.saturating_mul(2);
+    let r = q.saturating_sub(3);
+    r ^ 0x55
+}
+""",
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "identical parameter cfg attribute still catches renamed duplicate",
+            [
+                "crates/a/tests/two.rs:1 (fn same_attr_b) duplicates crates/a/tests/one.rs:1 (fn same_attr_a)",
+            ],
+        )
+
+
+def test_generic_type_lifetime_and_const_param_normalisation() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        baseline = os.path.join(tmp, "baseline.json")
+        write_json(baseline, EMPTY_BASELINE)
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """fn gen_a<'a, T: AsRef<Path>, const N: usize>(p: &'a T, buf: &[u8; N]) -> usize
+where
+    T: Clone,
+{
+    let _: &'a T = p;
+    let _ = format!("cap={N}");
+    let len = buf.len().min(N);
+    let copy: T = p.clone();
+    let _ = std::mem::size_of::<T>();
+    copy.as_ref().as_os_str().len().saturating_add(len)
+}
+""",
+                "crates/a/tests/two.rs": """fn gen_b<'b, P: AsRef<Path>, const CAP: usize>(path: &'b P, out: &[u8; CAP]) -> usize
+where
+    P: Clone,
+{
+    let _: &'b P = path;
+    let _ = format!("cap={CAP}");
+    let count = out.len().min(CAP);
+    let cloned: P = path.clone();
+    let _ = std::mem::size_of::<P>();
+    cloned.as_ref().as_os_str().len().saturating_add(count)
+}
+""",
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "renamed lifetime, type, and const-generic parameters normalise identically",
+            [
+                "crates/a/tests/two.rs:1 (fn gen_b) duplicates crates/a/tests/one.rs:1 (fn gen_a)",
+            ],
+        )
+
+
+def test_brace_delimited_format_and_matches_with_width_precision() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        baseline = os.path.join(tmp, "baseline.json")
+        write_json(baseline, EMPTY_BASELINE)
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """fn fmt_brace_a(opt: Option<u32>, width: usize, prec: usize) -> String {
+    if matches!{ opt, Some(val) if val > 0 } {
+        let value = opt.unwrap_or(0);
+        format!{ "{value:width$.prec$}" }
+    } else {
+        String::new()
+    }
+}
+""",
+                "crates/a/tests/two.rs": """fn fmt_brace_b(opt: Option<u32>, w: usize, p: usize) -> String {
+    if matches!{ opt, Some(n) if n > 0 } {
+        let item = opt.unwrap_or(0);
+        format!{ "{item:w$.p$}" }
+    } else {
+        String::new()
+    }
+}
+""",
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "brace-delimited format! and matches! with named width/precision captures normalise",
+            [
+                "crates/a/tests/two.rs:1 (fn fmt_brace_b) duplicates crates/a/tests/one.rs:1 (fn fmt_brace_a)",
+            ],
+        )
+
+
+def test_operator_prefixed_block_in_cond_and_for_headers() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        baseline = os.path.join(tmp, "baseline.json")
+        write_json(baseline, EMPTY_BASELINE)
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """fn cond_op_a(items: &[u32]) -> u32 {
+    let mut sum = 0;
+    if let Some(x) = !{ compute_opt(items) } {
+        sum = sum.saturating_add(x);
+    }
+    if let Some(y) = &mut { compute_mut(items) } {
+        sum = sum.saturating_add(*y);
+    }
+    for elem in &{ items.to_vec() } {
+        sum = sum.saturating_add(*elem);
+    }
+    sum
+}
+""",
+                "crates/a/tests/two.rs": """fn cond_op_b(values: &[u32]) -> u32 {
+    let mut total = 0;
+    if let Some(picked) = !{ compute_opt(values) } {
+        total = total.saturating_add(picked);
+    }
+    if let Some(mut_ref) = &mut { compute_mut(values) } {
+        total = total.saturating_add(*mut_ref);
+    }
+    for item in &{ values.to_vec() } {
+        total = total.saturating_add(*item);
+    }
+    total
+}
+""",
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "unary/binary operator before block in if-let and for headers keeps condition bindings",
+            [
+                "crates/a/tests/two.rs:1 (fn cond_op_b) duplicates crates/a/tests/one.rs:1 (fn cond_op_a)",
+            ],
         )
 
 
@@ -1277,10 +1986,10 @@ def test_baseline_stale_and_new_copy_behaviour() -> None:
                 "entries": [
                     {
                         "hash": HELPER_DIGEST,
-                        "files": [
-                            "crates/tui/tests/b.rs",
-                            "crates/tui/tests/c.rs",
-                        ],
+                        "files": {
+                            "crates/tui/tests/b.rs": 1,
+                            "crates/tui/tests/c.rs": 1,
+                        },
                     }
                 ],
             },
@@ -1294,6 +2003,68 @@ def test_baseline_stale_and_new_copy_behaviour() -> None:
         )
         assert_pass(run_dup_check(tmp, baseline), "exact baselined pair passes")
 
+        write_tree(
+            tmp,
+            {
+                "crates/tui/tests/c.rs": (
+                    SIX_LINE_HELPER_RENAMED_REFORMATTED
+                    + "\n"
+                    + SIX_LINE_HELPER.replace("helper_one", "helper_extra_in_baselined_file")
+                ),
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "adding another copy inside an already-baselined file fails",
+            [
+                "crates/tui/tests/c.rs:11 (fn helper_extra_in_baselined_file) duplicates crates/tui/tests/b.rs:1 (fn helper_one)",
+            ],
+        )
+
+        write_json(
+            baseline,
+            {
+                "version": 1,
+                "entries": [
+                    {
+                        "hash": HELPER_DIGEST,
+                        "files": {
+                            "crates/tui/tests/b.rs": 1,
+                            "crates/tui/tests/c.rs": 2,
+                        },
+                    }
+                ],
+            },
+        )
+        assert_pass(run_dup_check(tmp, baseline), "explicit count 2 matches two copies in file")
+
+        write_tree(
+            tmp,
+            {
+                "crates/tui/tests/c.rs": SIX_LINE_HELPER_RENAMED_REFORMATTED,
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "reducing copies below baselined per-file count fails as stale",
+            [HELPER_DIGEST, "crates/tui/tests/c.rs", "baselined 2, found 1", "reduce this count"],
+        )
+
+        write_json(
+            baseline,
+            {
+                "version": 1,
+                "entries": [
+                    {
+                        "hash": HELPER_DIGEST,
+                        "files": {
+                            "crates/tui/tests/b.rs": 1,
+                            "crates/tui/tests/c.rs": 1,
+                        },
+                    }
+                ],
+            },
+        )
         write_tree(
             tmp,
             {
@@ -1324,11 +2095,11 @@ def test_baseline_stale_and_new_copy_behaviour() -> None:
                 "entries": [
                     {
                         "hash": HELPER_DIGEST,
-                        "files": [
-                            "crates/tui/tests/a.rs",
-                            "crates/tui/tests/b.rs",
-                            "crates/tui/tests/c.rs",
-                        ],
+                        "files": {
+                            "crates/tui/tests/a.rs": 1,
+                            "crates/tui/tests/b.rs": 1,
+                            "crates/tui/tests/c.rs": 1,
+                        },
                     }
                 ],
             },
@@ -1348,10 +2119,10 @@ def test_baseline_stale_and_new_copy_behaviour() -> None:
                 "entries": [
                     {
                         "hash": HELPER_DIGEST,
-                        "files": [
-                            "crates/tui/tests/old_one.rs",
-                            "crates/tui/tests/old_two.rs",
-                        ],
+                        "files": {
+                            "crates/tui/tests/old_one.rs": 1,
+                            "crates/tui/tests/old_two.rs": 1,
+                        },
                     }
                 ],
             },
@@ -1436,32 +2207,47 @@ def test_missing_and_malformed_baselines_fail_loudly() -> None:
             ("extra top key", json.dumps({"version": 1, "entries": [], "extra": 1}), "top-level keys"),
             (
                 "short hash",
-                json.dumps({"version": 1, "entries": [{"hash": "abcd", "files": ["crates/a/src/a.rs", "crates/a/src/b.rs"]}]}),
+                json.dumps({"version": 1, "entries": [{"hash": "abcd", "files": {"crates/a/src/a.rs": 1, "crates/a/src/b.rs": 1}}]}),
                 "64-character",
             ),
             (
                 "trailing newline hash",
-                json.dumps({"version": 1, "entries": [{"hash": HELPER_DIGEST + "\n", "files": ["crates/a/src/a.rs", "crates/a/src/b.rs"]}]}),
+                json.dumps({"version": 1, "entries": [{"hash": HELPER_DIGEST + "\n", "files": {"crates/a/src/a.rs": 1, "crates/a/src/b.rs": 1}}]}),
                 "64-character",
             ),
             (
+                "list files rejected",
+                json.dumps({"version": 1, "entries": [{"hash": HELPER_DIGEST, "files": ["crates/a/src/a.rs", "crates/a/src/b.rs"]}]}),
+                "object mapping at least two",
+            ),
+            (
                 "single file",
-                json.dumps({"version": 1, "entries": [{"hash": HELPER_DIGEST, "files": ["crates/a/src/a.rs"]}]}),
+                json.dumps({"version": 1, "entries": [{"hash": HELPER_DIGEST, "files": {"crates/a/src/a.rs": 1}}]}),
                 "at least two",
             ),
             (
+                "zero count",
+                json.dumps({"version": 1, "entries": [{"hash": HELPER_DIGEST, "files": {"crates/a/src/a.rs": 0, "crates/a/src/b.rs": 1}}]}),
+                "positive integer count",
+            ),
+            (
+                "bool count",
+                json.dumps({"version": 1, "entries": [{"hash": HELPER_DIGEST, "files": {"crates/a/src/a.rs": True, "crates/a/src/b.rs": 1}}]}),
+                "positive integer count",
+            ),
+            (
                 "unsorted files",
-                json.dumps({"version": 1, "entries": [{"hash": HELPER_DIGEST, "files": ["crates/a/src/b.rs", "crates/a/src/a.rs"]}]}),
+                json.dumps({"version": 1, "entries": [{"hash": HELPER_DIGEST, "files": {"crates/a/src/b.rs": 1, "crates/a/src/a.rs": 1}}]}),
                 "sorted lexicographically",
             ),
             (
                 "traversal path",
-                json.dumps({"version": 1, "entries": [{"hash": HELPER_DIGEST, "files": ["crates/../escape.rs", "crates/a/src/a.rs"]}]}),
+                json.dumps({"version": 1, "entries": [{"hash": HELPER_DIGEST, "files": {"crates/../escape.rs": 1, "crates/a/src/a.rs": 1}}]}),
                 "relative '*.rs'",
             ),
             (
                 "pruned target path",
-                json.dumps({"version": 1, "entries": [{"hash": HELPER_DIGEST, "files": ["crates/a/src/a.rs", "crates/a/target/gen.rs"]}]}),
+                json.dumps({"version": 1, "entries": [{"hash": HELPER_DIGEST, "files": {"crates/a/src/a.rs": 1, "crates/a/target/gen.rs": 1}}]}),
                 "outside pruned directories",
             ),
         ]
@@ -1483,6 +2269,17 @@ def main() -> None:
         test_inherent_impl_scanned_and_trait_impl_excluded,
         test_const_generics_macros_labelled_blocks_nested_expr_bom_unicode_and_glob_root,
         test_workspace_scanning_and_target_pruning,
+        test_implicit_workspace_members_and_standalone_crates,
+        test_match_arm_continuation_after_block,
+        test_single_element_tuple_and_macro_commas_preserved,
+        test_uppercase_and_raw_ident_binding_renames,
+        test_qualified_recursive_self_calls,
+        test_block_in_match_scrutinee,
+        test_bitwise_or_after_try_operator_not_closure,
+        test_pattern_attributes_preserved,
+        test_generic_type_lifetime_and_const_param_normalisation,
+        test_brace_delimited_format_and_matches_with_width_precision,
+        test_operator_prefixed_block_in_cond_and_for_headers,
         test_baseline_stale_and_new_copy_behaviour,
         test_missing_and_malformed_baselines_fail_loudly,
     ]
