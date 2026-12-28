@@ -1,0 +1,414 @@
+import { createMemo, createSignal, For, Show } from "solid-js";
+import type { DashboardSnapshot, WindowKind } from "../generated";
+import {
+  type AllowanceComparisonGroup,
+  type AllowanceComparisonSeries,
+  buildSharedAllowanceComparison,
+  formatHistoryTimestamp,
+  resolveComparisonSampleAtTimestamp,
+  type ResolvedComparisonSample,
+} from "../lib/format";
+import { BurnScrubber } from "./BurnScrubber";
+import { ProviderGlyph } from "./Icons";
+
+export interface AllowanceCompareCardProps {
+  snapshot: DashboardSnapshot;
+}
+
+function peerHeading(series: AllowanceComparisonSeries): string {
+  return series.accountLabel
+    ? `${series.displayName} · ${series.accountLabel}`
+    : series.displayName;
+}
+
+function formatSpanBounds(minTs: number, maxTs: number, refNowUnix: number): string {
+  return `${formatHistoryTimestamp(minTs, refNowUnix)}–${formatHistoryTimestamp(maxTs, refNowUnix)}`;
+}
+
+function noReadingDetail(
+  reason: Extract<ResolvedComparisonSample, { kind: "no_reading" }>["reason"],
+): string {
+  switch (reason) {
+    case "before_first":
+      return "Before first sample";
+    case "offline_gap":
+      return "Offline gap";
+    case "after_last":
+      return "No recent sample";
+    case "empty":
+      return "No samples";
+  }
+}
+
+function statusSymbol(kind: AllowanceComparisonSeries["statusMarker"]["kind"]): string {
+  return kind === "exhausted" ? "×" : "▲";
+}
+
+function statusColor(kind: AllowanceComparisonSeries["statusMarker"]["kind"]): string {
+  return kind === "exhausted" ? "var(--crit)" : "var(--warn)";
+}
+
+function nearestTimestamp(timestamps: readonly number[], targetTs: number): number {
+  let best = timestamps[0] ?? targetTs;
+  let bestDist = Math.abs(best - targetTs);
+  for (let i = 1; i < timestamps.length; i += 1) {
+    const ts = timestamps[i];
+    if (ts === undefined) continue;
+    const dist = Math.abs(ts - targetTs);
+    if (dist < bestDist) {
+      best = ts;
+      bestDist = dist;
+    }
+  }
+  return best;
+}
+
+function resolveGroupTimestamp(group: AllowanceComparisonGroup, pinnedTs: number | null): number {
+  if (pinnedTs === null) {
+    return group.maxTs;
+  }
+  if (pinnedTs <= group.minTs) {
+    return group.minTs;
+  }
+  if (pinnedTs >= group.maxTs) {
+    return group.maxTs;
+  }
+  return nearestTimestamp(group.timestamps, pinnedTs);
+}
+
+function peerValueText(
+  series: AllowanceComparisonSeries,
+  resolved: ResolvedComparisonSample,
+  refNowUnix: number,
+): string {
+  const name = peerHeading(series);
+  if (resolved.kind === "no_reading") {
+    return `${name} No reading (${noReadingDetail(resolved.reason).toLowerCase()})`;
+  }
+  const pct = Math.min(100, Math.max(0, Math.round(resolved.point.used_percent)));
+  const extras: string[] = [];
+  if (!resolved.exact) {
+    extras.push(`at ${formatHistoryTimestamp(resolved.point.observed_at_unix_secs, refNowUnix)}`);
+  }
+  if (resolved.point.reset_boundary) {
+    extras.push("reset boundary");
+  }
+  if (resolved.point.offline_gap) {
+    extras.push("after offline gap");
+  }
+  return extras.length > 0 ? `${name} ${pct}% (${extras.join(", ")})` : `${name} ${pct}%`;
+}
+
+export function AllowanceCompareCard(props: AllowanceCompareCardProps) {
+  const refNowUnix = createMemo(
+    () => props.snapshot.evaluated_at_unix_secs ?? props.snapshot.captured_at_unix_secs,
+  );
+  const groups = createMemo(() => buildSharedAllowanceComparison(props.snapshot, refNowUnix()));
+
+  const [selectedKind, setSelectedKind] = createSignal<WindowKind | null>(null);
+  const [pinnedTs, setPinnedTs] = createSignal<number | null>(null);
+
+  const activeGroup = createMemo<AllowanceComparisonGroup | null>(() => {
+    const list = groups();
+    if (list.length === 0) {
+      return null;
+    }
+    const chosen = selectedKind();
+    return list.find((g) => g.windowKind === chosen) ?? list[0] ?? null;
+  });
+
+  const activeTs = createMemo<number>(() => {
+    const group = activeGroup();
+    return group ? resolveGroupTimestamp(group, pinnedTs()) : 0;
+  });
+
+  const activeSliderIdx = createMemo<number>(() => {
+    const group = activeGroup();
+    if (!group || group.timestamps.length === 0) {
+      return 0;
+    }
+    const target = activeTs();
+    const idx = group.timestamps.indexOf(target);
+    return idx >= 0 ? idx : Math.max(0, group.timestamps.length - 1);
+  });
+
+  const isLatest = createMemo(() => {
+    const group = activeGroup();
+    return group !== null && activeTs() >= group.maxTs;
+  });
+
+  const handleSelectKind = (kind: WindowKind) => {
+    setSelectedKind(kind);
+    setPinnedTs(null);
+  };
+
+  const handleScrubTimestamp = (rawTs: number) => {
+    const group = activeGroup();
+    if (!group || group.timestamps.length === 0) {
+      return;
+    }
+    const snapped = nearestTimestamp(group.timestamps, rawTs);
+    setPinnedTs(snapped >= group.maxTs ? null : snapped);
+  };
+
+  const sharedValueText = createMemo(() => {
+    const group = activeGroup();
+    if (!group) {
+      return "";
+    }
+    const target = activeTs();
+    const now = refNowUnix();
+    const stamp = formatHistoryTimestamp(target, now);
+    const prefix = isLatest() ? `Latest, ${stamp}` : stamp;
+    const peers = group.series.map((s) =>
+      peerValueText(s, resolveComparisonSampleAtTimestamp(s.points, target), now),
+    );
+    return `${prefix}: ${peers.join("; ")}`;
+  });
+
+  const groupIds = createMemo(() => groups().map((g) => g.windowKind));
+
+  return (
+    <Show when={activeGroup()}>
+      {(group) => {
+        const groupSeriesKeys = createMemo(() => group().series.map((s) => s.key));
+        const seriesByKey = createMemo(() => {
+          const map = new Map<string, AllowanceComparisonSeries>();
+          for (const item of group().series) {
+            map.set(item.key, item);
+          }
+          return map;
+        });
+
+        return (
+          <section
+            aria-label="Allowance history comparison"
+            class="pace-compare-section"
+            data-testid="allowance-compare-card"
+          >
+            <div class="pace-compare-head">
+              <div class="pace-s-group-label m-0">Allowance history comparison</div>
+              <Show when={groups().length >= 2}>
+                <div
+                  role="group"
+                  aria-label="Comparison window cadence"
+                  class="pace-segmented pace-compare-switcher"
+                >
+                  <For each={groupIds()}>
+                    {(kind) => {
+                      const entry = () => groups().find((g) => g.windowKind === kind);
+                      const active = () => group().windowKind === kind;
+                      return (
+                        <button
+                          type="button"
+                          aria-pressed={active() ? "true" : "false"}
+                          onClick={() => handleSelectKind(kind)}
+                          class="pace-seg-btn cursor-pointer"
+                        >
+                          {entry()?.label ?? kind}
+                        </button>
+                      );
+                    }}
+                  </For>
+                </div>
+              </Show>
+            </div>
+
+            <div class="pace-s-group pace-compare-card">
+              <div class="pace-compare-meta">
+                <span class="min-w-0 truncate">
+                  {group().label} window · {group().series.length} accounts ·{" "}
+                  <span class="pace-compare-mono">
+                    {formatSpanBounds(group().minTs, group().maxTs, refNowUnix())}
+                  </span>
+                </span>
+                <span
+                  class="pace-compare-ts pace-compare-mono"
+                  data-testid="allowance-compare-timestamp"
+                >
+                  {isLatest()
+                    ? `Latest · ${formatHistoryTimestamp(activeTs(), refNowUnix())}`
+                    : formatHistoryTimestamp(activeTs(), refNowUnix())}
+                </span>
+              </div>
+
+              <div class="pace-compare-rows">
+                <For each={groupSeriesKeys()}>
+                  {(seriesKey) => {
+                    const item = createMemo(() => seriesByKey().get(seriesKey));
+                    return (
+                      <Show when={item()}>
+                        {(series) => {
+                          const resolved = createMemo(() =>
+                            resolveComparisonSampleAtTimestamp(series().points, activeTs()),
+                          );
+                          return (
+                            <div
+                              class="pace-compare-row"
+                              data-testid={`compare-peer-${series().key}`}
+                            >
+                              <div class="pace-compare-row-top">
+                                <div class="flex min-w-0 items-center gap-1.5">
+                                  <span class="shrink-0" style={{ color: "var(--muted)" }}>
+                                    <ProviderGlyph id={series().providerId} class="h-3.5 w-3.5" />
+                                  </span>
+                                  <span
+                                    class="min-w-0 truncate text-[12px] font-medium"
+                                    style={{ color: "var(--ink)" }}
+                                    title={peerHeading(series())}
+                                  >
+                                    {peerHeading(series())}
+                                  </span>
+                                  <Show
+                                    when={
+                                      series().statusMarker.kind !== "none"
+                                        ? series().statusMarker
+                                        : null
+                                    }
+                                  >
+                                    {(marker) => (
+                                      <Show when={marker().kind !== "none"}>
+                                        <span
+                                          class="pace-compare-status"
+                                          style={{ color: statusColor(marker().kind) }}
+                                        >
+                                          <span aria-hidden="true">
+                                            {statusSymbol(marker().kind)}
+                                          </span>{" "}
+                                          {(() => {
+                                            const m = marker();
+                                            return m.kind === "none" ? "" : m.label;
+                                          })()}
+                                        </span>
+                                      </Show>
+                                    )}
+                                  </Show>
+                                </div>
+
+                                <div
+                                  class="pace-compare-reading pace-compare-mono"
+                                  data-testid={`compare-reading-${series().key}`}
+                                  data-no-reading={
+                                    resolved().kind === "no_reading" ? "true" : "false"
+                                  }
+                                >
+                                  {(() => {
+                                    const r = resolved();
+                                    if (r.kind === "no_reading") {
+                                      return <span class="pace-compare-missing">No reading</span>;
+                                    }
+                                    const pct = Math.min(
+                                      100,
+                                      Math.max(0, Math.round(r.point.used_percent)),
+                                    );
+                                    return (
+                                      <>
+                                        <span class="pace-compare-pct">{pct}%</span>
+                                        <Show when={r.point.reset_boundary}>
+                                          <span class="pace-compare-event">Reset</span>
+                                        </Show>
+                                        <Show when={r.point.offline_gap}>
+                                          <span class="pace-compare-event">Gap</span>
+                                        </Show>
+                                      </>
+                                    );
+                                  })()}
+                                </div>
+                              </div>
+
+                              <div class="pace-compare-plot-wrap">
+                                <div
+                                  class="pace-compare-y-axis pace-compare-mono"
+                                  aria-hidden="true"
+                                >
+                                  <span class="pace-compare-y-max">100</span>
+                                  <span class="pace-compare-y-min">0</span>
+                                </div>
+                                <div class="min-w-0 flex-1">
+                                  <BurnScrubber
+                                    samples={[]}
+                                    historyPoints={series().points}
+                                    referenceNowUnix={refNowUnix()}
+                                    timeBounds={{ minTs: group().minTs, maxTs: group().maxTs }}
+                                    highlightTimestamp={activeTs()}
+                                    onHighlightTimestamp={handleScrubTimestamp}
+                                    hideInput
+                                    neutralStroke
+                                    severity={series().severity}
+                                    label={`${peerHeading(series())} ${group().label} allowance history`}
+                                    heightPx={46}
+                                  />
+                                </div>
+                              </div>
+
+                              <div class="pace-compare-row-foot">
+                                <span>
+                                  {(() => {
+                                    const r = resolved();
+                                    if (r.kind === "no_reading") {
+                                      return noReadingDetail(r.reason);
+                                    }
+                                    return r.exact
+                                      ? "Observed"
+                                      : `Nearest ${formatHistoryTimestamp(r.point.observed_at_unix_secs, refNowUnix())}`;
+                                  })()}
+                                </span>
+                                <Show when={series().resetCount > 0 || series().gapCount > 0}>
+                                  <span class="flex shrink-0 items-center gap-2 whitespace-nowrap">
+                                    <Show when={series().resetCount > 0}>
+                                      <span style={{ color: "var(--ink)" }}>
+                                        ↻ {series().resetCount}{" "}
+                                        {series().resetCount === 1 ? "reset" : "resets"}
+                                      </span>
+                                    </Show>
+                                    <Show when={series().gapCount > 0}>
+                                      <span>
+                                        ⋯ {series().gapCount}{" "}
+                                        {series().gapCount === 1 ? "gap" : "gaps"}
+                                      </span>
+                                    </Show>
+                                  </span>
+                                </Show>
+                              </div>
+                            </div>
+                          );
+                        }}
+                      </Show>
+                    );
+                  }}
+                </For>
+              </div>
+
+              <div class="pace-compare-scrubber">
+                <input
+                  type="range"
+                  min={0}
+                  max={Math.max(1, group().timestamps.length - 1)}
+                  value={activeSliderIdx()}
+                  aria-label={`Compare ${group().label} allowance history`}
+                  aria-valuetext={sharedValueText()}
+                  class="pace-compare-range"
+                  onInput={(e) => {
+                    const idx = Math.round(Number(e.currentTarget.value));
+                    const ts = group().timestamps[idx];
+                    if (ts !== undefined) {
+                      setPinnedTs(idx >= group().timestamps.length - 1 ? null : ts);
+                    }
+                  }}
+                />
+                <div class="pace-compare-axis-row pace-compare-mono">
+                  <span class="pace-compare-axis-label">
+                    {formatHistoryTimestamp(group().minTs, refNowUnix())}
+                  </span>
+                  <span class="pace-compare-axis-label text-right">
+                    {formatHistoryTimestamp(group().maxTs, refNowUnix())}
+                  </span>
+                </div>
+              </div>
+            </div>
+          </section>
+        );
+      }}
+    </Show>
+  );
+}

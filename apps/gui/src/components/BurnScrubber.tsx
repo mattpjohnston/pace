@@ -1,13 +1,27 @@
 import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
 import type { AllowanceHistoryPoint } from "../generated";
-import { formatHistoryValueText, resolveHistoryIndexForTimestamp } from "../lib/format";
+import {
+  formatHistoryValueText,
+  resolveComparisonSampleAtTimestamp,
+  resolveHistoryIndexForTimestamp,
+} from "../lib/format";
 
 export type BurnSeverity = "ok" | "warn" | "crit";
+
+export interface BurnScrubberTimeBounds {
+  minTs: number;
+  maxTs: number;
+}
 
 export interface BurnScrubberProps {
   samples: readonly number[];
   historyPoints?: readonly AllowanceHistoryPoint[] | undefined;
   referenceNowUnix?: number | undefined;
+  timeBounds?: BurnScrubberTimeBounds | undefined;
+  highlightTimestamp?: number | null | undefined;
+  onHighlightTimestamp?: ((observedAtUnix: number) => void) | undefined;
+  hideInput?: boolean | undefined;
+  neutralStroke?: boolean | undefined;
   severity: BurnSeverity;
   label: string;
   heightPx?: number;
@@ -47,6 +61,35 @@ export function BurnScrubber(props: BurnScrubberProps) {
     props.historyPoints && props.historyPoints.length >= 2 ? props.historyPoints : null,
   );
 
+  const isExternallyHighlighted = createMemo(
+    () =>
+      activeHistory() !== null &&
+      props.highlightTimestamp !== undefined &&
+      props.highlightTimestamp !== null,
+  );
+
+  const effectiveTimeBounds = createMemo<BurnScrubberTimeBounds | null>(() => {
+    const history = activeHistory();
+    if (!history) {
+      return null;
+    }
+    if (props.timeBounds) {
+      return props.timeBounds;
+    }
+    const firstTs = history[0]?.observed_at_unix_secs ?? 0;
+    const lastTs = history[history.length - 1]?.observed_at_unix_secs ?? firstTs;
+    return { minTs: firstTs, maxTs: lastTs };
+  });
+
+  const externalResolution = createMemo(() => {
+    const history = activeHistory();
+    const targetTs = props.highlightTimestamp;
+    if (!history || targetTs === undefined || targetTs === null) {
+      return null;
+    }
+    return resolveComparisonSampleAtTimestamp(history, targetTs);
+  });
+
   const normalizedSamples = createMemo(() => {
     const history = activeHistory();
     if (history) {
@@ -63,6 +106,10 @@ export function BurnScrubber(props: BurnScrubberProps) {
   const [scrubbedTimestamp, setScrubbedTimestamp] = createSignal<number | null>(null);
   const activeIndex = createMemo(() => {
     const history = activeHistory();
+    const extRes = externalResolution();
+    if (extRes) {
+      return extRes.kind === "sample" ? extRes.index : Math.max(0, (history?.length ?? 1) - 1);
+    }
     if (history) {
       const latest = Math.max(0, history.length - 1);
       const resolved = resolveHistoryIndexForTimestamp(history, scrubbedTimestamp());
@@ -83,11 +130,13 @@ export function BurnScrubber(props: BurnScrubberProps) {
   // evictions keep the readout pinned to the exact sample the user inspected.
   createEffect(
     () => {
+      const external = isExternallyHighlighted();
       const history = activeHistory();
       const pts = normalizedSamples();
       const idx = activeIndex();
       const pinnedTs = scrubbedTimestamp();
       return {
+        external,
         hasHistory: history !== null,
         firstTs: history?.[0]?.observed_at_unix_secs ?? null,
         lastTs: history?.[history.length - 1]?.observed_at_unix_secs ?? null,
@@ -102,6 +151,9 @@ export function BurnScrubber(props: BurnScrubberProps) {
       };
     },
     (state, prev) => {
+      if (state.external) {
+        return;
+      }
       if (prev === undefined) {
         lastCommittedIndex = state.idx;
         return;
@@ -150,6 +202,7 @@ export function BurnScrubber(props: BurnScrubberProps) {
   const strokeColor = () => {
     if (props.severity === "crit") return "var(--crit-fill)";
     if (props.severity === "warn") return "var(--warn-fill)";
+    if (props.neutralStroke) return "var(--bar-neutral)";
     return "var(--accent)";
   };
 
@@ -167,17 +220,16 @@ export function BurnScrubber(props: BurnScrubberProps) {
 
   const historyXFracs = createMemo<readonly number[] | null>(() => {
     const history = activeHistory();
-    if (!history) {
+    const bounds = effectiveTimeBounds();
+    if (!history || !bounds) {
       return null;
     }
     const denom = Math.max(1, history.length - 1);
-    const firstTs = history[0]?.observed_at_unix_secs ?? 0;
-    const lastTs = history[history.length - 1]?.observed_at_unix_secs ?? firstTs;
-    const span = lastTs - firstTs;
+    const span = bounds.maxTs - bounds.minTs;
     if (span <= 0) {
       return history.map((_, idx) => idx / denom);
     }
-    return history.map((pt) => clamp01((pt.observed_at_unix_secs - firstTs) / span));
+    return history.map((pt) => clamp01((pt.observed_at_unix_secs - bounds.minTs) / span));
   });
 
   const historyGeometry = createMemo(() => {
@@ -242,6 +294,18 @@ export function BurnScrubber(props: BurnScrubberProps) {
     pointToCoords(normalizedSamples(), activeIndex(), historyXFracs()),
   );
 
+  const cursorXPct = createMemo(() => {
+    const bounds = effectiveTimeBounds();
+    const targetTs = props.highlightTimestamp;
+    if (isExternallyHighlighted() && bounds && targetTs !== undefined && targetTs !== null) {
+      const span = bounds.maxTs - bounds.minTs;
+      return span <= 0 ? 100 : clamp01((targetTs - bounds.minTs) / span) * 100;
+    }
+    return activeCoords().xPct;
+  });
+
+  const isGapHighlight = createMemo(() => externalResolution()?.kind === "no_reading");
+
   const activeValueText = createMemo(() => {
     const pts = normalizedSamples();
     const idx = activeIndex();
@@ -264,6 +328,12 @@ export function BurnScrubber(props: BurnScrubberProps) {
     const rect = graphRef.getBoundingClientRect();
     if (rect.width <= 0) return;
     const frac = clamp01((clientX - rect.left) / rect.width);
+    const bounds = effectiveTimeBounds();
+    if (isExternallyHighlighted() && props.onHighlightTimestamp && bounds) {
+      const span = bounds.maxTs - bounds.minTs;
+      props.onHighlightTimestamp(bounds.minTs + frac * span);
+      return;
+    }
     const xFracs = historyXFracs();
     let nextIdx: number;
     if (xFracs && xFracs.length > 0) {
@@ -318,6 +388,19 @@ export function BurnScrubber(props: BurnScrubberProps) {
         class="block h-full w-full overflow-visible"
         aria-hidden="true"
       >
+        <Show when={props.timeBounds !== undefined}>
+          <line
+            x1="0"
+            y1={BASE_Y - PLOT_H}
+            x2={SVG_W}
+            y2={BASE_Y - PLOT_H}
+            stroke="var(--rule)"
+            stroke-opacity="0.7"
+            stroke-width="1"
+            stroke-dasharray="2 3"
+            vector-effect="non-scaling-stroke"
+          />
+        </Show>
         <line x1="0" y1={BASE_Y} x2={SVG_W} y2={BASE_Y} stroke="var(--rule)" stroke-width="1" />
         <Show
           when={historyGeometry()}
@@ -456,28 +539,37 @@ export function BurnScrubber(props: BurnScrubberProps) {
         </Show>
       </svg>
 
-      <i aria-hidden="true" class="pace-scrub-cursor" style={{ left: `${activeCoords().xPct}%` }} />
       <i
         aria-hidden="true"
-        class="pace-scrub-dot"
-        style={{
-          left: `${activeCoords().xPct}%`,
-          top: `${activeCoords().yPct}%`,
-        }}
+        class="pace-scrub-cursor"
+        data-gap={isGapHighlight() ? "true" : undefined}
+        style={{ left: `${cursorXPct()}%` }}
       />
+      <Show when={!isGapHighlight()}>
+        <i
+          aria-hidden="true"
+          class="pace-scrub-dot"
+          style={{
+            left: `${activeCoords().xPct}%`,
+            top: `${activeCoords().yPct}%`,
+          }}
+        />
+      </Show>
 
-      <input
-        type="range"
-        min={0}
-        max={Math.max(1, normalizedSamples().length - 1)}
-        value={activeIndex()}
-        aria-label={props.label}
-        aria-valuetext={activeValueText()}
-        class="pace-scrub-range"
-        onInput={(e) => {
-          commitIndex(Number(e.currentTarget.value));
-        }}
-      />
+      <Show when={!props.hideInput}>
+        <input
+          type="range"
+          min={0}
+          max={Math.max(1, normalizedSamples().length - 1)}
+          value={activeIndex()}
+          aria-label={props.label}
+          aria-valuetext={activeValueText()}
+          class="pace-scrub-range"
+          onInput={(e) => {
+            commitIndex(Number(e.currentTarget.value));
+          }}
+        />
+      </Show>
     </div>
   );
 }

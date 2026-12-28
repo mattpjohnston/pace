@@ -47,6 +47,7 @@ import {
   summarizeTrayFreshness,
 } from "../lib/format";
 import { AboutDialog } from "./AboutDialog";
+import { AllowanceCompareCard } from "./AllowanceCompareCard";
 import { BulletBar } from "./BulletBar";
 import { BurnScrubber, type BurnSeverity } from "./BurnScrubber";
 import { PaceMark, ProviderGlyph, SettingsCategoryIcon } from "./Icons";
@@ -110,7 +111,7 @@ const NAV_ITEMS: ReadonlyArray<NavItem> = [
     id: "providers",
     label: "Providers",
     keywords:
-      "claude codex chatgpt gemini google grok opencode copilot github sign in connect sync disconnect cli path diagnostics extension",
+      "claude codex chatgpt gemini google grok opencode copilot github sign in connect sync disconnect cli path diagnostics extension compare comparison history overlay",
   },
   {
     id: "spend",
@@ -2693,6 +2694,8 @@ export function SettingsWindow(props: SettingsWindowProps) {
               limits, so it needs web sign-in or an allowance file. Only connected providers appear
               in your popover and menu bar selector.
             </p>
+
+            <AllowanceCompareCard snapshot={props.snapshot} />
 
             <Show when={diagnosticAccounts().length > 0}>
               <details

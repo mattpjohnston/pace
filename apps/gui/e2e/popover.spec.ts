@@ -3005,3 +3005,129 @@ test("Settings layouts wrap cleanly across 720x540, 640x460, 600x540, and 376x54
   }
   expect(consoleErrors).toEqual([]);
 });
+
+test("Settings Providers renders shared-scale allowance history comparison cleanly at 720x540 and 376x540", async ({
+  page,
+}) => {
+  const consoleErrors: string[] = [];
+  page.on("console", (msg) => {
+    if (msg.type() === "error") consoleErrors.push(msg.text());
+  });
+  page.on("pageerror", (err) => consoleErrors.push(String(err)));
+
+  // Never rendered in Layer 1 Popover.
+  await page.setViewportSize({ width: 376, height: 540 });
+  await page.goto("/");
+  await expect(page.getByRole("heading", { name: "pace", level: 1 })).toBeVisible();
+  await expect(page.getByTestId("allowance-compare-card")).toHaveCount(0);
+
+  // Never rendered inside Usage & Spend (never mix tokens/USD with quota %).
+  await page.setViewportSize({ width: 720, height: 540 });
+  await page.goto("/?window=settings&tab=spend");
+  await expect(page.getByRole("heading", { name: "Usage & Spend", level: 1 })).toBeVisible();
+  await expect(page.getByTestId("allowance-compare-card")).toHaveCount(0);
+
+  // Rendered in Settings -> Providers with aligned bounds and synchronized scrubbing.
+  await page.goto("/?window=settings&tab=providers");
+  await expect(page.getByRole("heading", { name: "Providers", level: 1 })).toBeVisible();
+  const card = page.getByTestId("allowance-compare-card");
+  await card.scrollIntoViewIfNeeded();
+  await expect(card).toBeVisible();
+  await expect(card).toContainText("5h window · 3 accounts");
+  await expect(card.getByTestId("compare-peer-claude_pro::Personal")).toContainText(
+    "▲ Burning hot",
+  );
+  // Healthy peers stay neutral monochrome; warning peer uses amber.
+  await expect(
+    card
+      .locator('[data-testid="compare-peer-claude_pro::Personal"] .pace-scrub-graph polyline')
+      .first(),
+  ).toHaveAttribute("stroke", "var(--warn-fill)");
+  await expect(
+    card.locator('[data-testid="compare-peer-google_ultra::"] .pace-scrub-graph polyline').first(),
+  ).toHaveAttribute("stroke", "var(--bar-neutral)");
+  await expect(
+    card.locator('[data-testid="compare-peer-chat_gpt_plus::"] .pace-scrub-graph polyline').first(),
+  ).toHaveAttribute("stroke", "var(--bar-neutral)");
+
+  // Default Latest position shows all three peers on the shared scale.
+  await expect(card.getByTestId("compare-reading-claude_pro::Personal")).toContainText("72%");
+  await expect(card.getByTestId("compare-reading-google_ultra::")).toContainText("34%");
+  await expect(card.getByTestId("compare-reading-chat_gpt_plus::")).toContainText("24%");
+
+  // Shared x-axis width matches across every peer plot.
+  const plotWidths720 = await card.evaluate(() =>
+    Array.from(
+      document.querySelectorAll<HTMLElement>(".pace-compare-plot-wrap .pace-scrub-graph"),
+    ).map((el) => Math.round(el.getBoundingClientRect().width)),
+  );
+  expect(plotWidths720.length).toBe(3);
+  expect(new Set(plotWidths720).size).toBe(1);
+
+  // Scrubbing to index 0 (Claude's earliest reading): peers without data show No reading & dashed cursor without dot.
+  const slider = card.getByRole("slider", { name: "Compare 5h allowance history" });
+  await slider.fill("0");
+  await expect(card.getByTestId("compare-reading-claude_pro::Personal")).toContainText("42%");
+  await expect(card.getByTestId("compare-reading-google_ultra::")).toHaveAttribute(
+    "data-no-reading",
+    "true",
+  );
+  await expect(card.getByTestId("compare-reading-chat_gpt_plus::")).toHaveAttribute(
+    "data-no-reading",
+    "true",
+  );
+  await expect(
+    card.locator('[data-testid="compare-peer-google_ultra::"] .pace-scrub-cursor'),
+  ).toHaveAttribute("data-gap", "true");
+  await expect(
+    card.locator('[data-testid="compare-peer-google_ultra::"] .pace-scrub-dot'),
+  ).toHaveCount(0);
+
+  // Scrubbing to Claude's reset boundary index 4.
+  await slider.fill("4");
+  await expect(card.getByTestId("compare-reading-claude_pro::Personal")).toContainText("6%");
+  await expect(card.getByTestId("compare-reading-claude_pro::Personal")).toContainText("Reset");
+
+  // Scrubbing to index 7 (1_764_996_400, Google AI's first reading inside Claude's offline gap).
+  await slider.fill("7");
+  await expect(card.getByTestId("compare-reading-claude_pro::Personal")).toHaveAttribute(
+    "data-no-reading",
+    "true",
+  );
+  await expect(card.getByTestId("compare-peer-claude_pro::Personal")).toContainText("Offline gap");
+  await expect(card.getByTestId("compare-reading-google_ultra::")).toContainText("12%");
+  await expect(card.getByTestId("compare-reading-chat_gpt_plus::")).toHaveAttribute(
+    "data-no-reading",
+    "true",
+  );
+
+  // Zero horizontal overflow at 720x540 and 376x540.
+  for (const vp of [
+    { width: 720, height: 540 },
+    { width: 376, height: 540 },
+  ]) {
+    await page.setViewportSize(vp);
+    await card.scrollIntoViewIfNeeded();
+    const overflow = await page.evaluate(() => {
+      const main = document.querySelector<HTMLElement>("main.pace-s-body");
+      return {
+        doc: document.documentElement.scrollWidth,
+        client: document.documentElement.clientWidth,
+        mainScroll: main?.scrollWidth ?? 0,
+        mainClient: main?.clientWidth ?? 0,
+      };
+    });
+    expect(overflow.doc, `doc overflow at ${vp.width}x${vp.height}`).toBeLessThanOrEqual(
+      overflow.client,
+    );
+    expect(overflow.mainScroll, `main overflow at ${vp.width}x${vp.height}`).toBeLessThanOrEqual(
+      overflow.mainClient,
+    );
+  }
+  // Warning text cue remains visible at 376x540 (never color-only).
+  await expect(card.getByTestId("compare-peer-claude_pro::Personal")).toContainText(
+    "▲ Burning hot",
+  );
+
+  expect(consoleErrors).toEqual([]);
+});
