@@ -123,6 +123,6 @@ Preconditions:
 ## Gotchas
 
 - `pace budget` subcommands accept `--fixture-dir` but not `--now`; `verify-pace cli --with-fixture` omits `--now` automatically for `budget` so the rule is written into `$RUN_DIR/fixture/.config/pace/budgets.json`.
-- Real host `$HOME`, `$XDG_CONFIG_HOME`, and `$XDG_CACHE_HOME` are bypassed when `--fixture-dir` is supplied. Symlinked `.config`, `.cache`, or `pace` directory segments are rejected with a non-zero exit code.
+- Real host `$HOME`, `$XDG_CONFIG_HOME`, and `$XDG_CACHE_HOME` are bypassed when `--fixture-dir` is supplied. Symlinked `.config` or `pace` directory segments are rejected on `list`, `set`, and `unset`, and symlinked `.cache` segments are also rejected on `set` and `unset` before mutating `budgets.json` or invalidating `last-snapshot.json`.
 - Unscoped rules display as `(all)` in `pace budget list` and `(all accounts)` in confirmations, distinct from a literal `--account default` scope.
 - **Not covered locally:** Tier B credentialed balance adapters and Tier C `providers.toml` custom commands are out of scope for Phase 1; GUI preview data does not run Tauri IPC against a user's live `budgets.json`.
