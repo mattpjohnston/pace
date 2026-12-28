@@ -55,6 +55,21 @@ describe("BulletBar", () => {
     render(() => <BulletBar providerName="OpenCode Go" window={win} />);
     expect(screen.getByText("$4.20/$10 · on pace")).toBeTruthy();
     expect(screen.getByText("58% left")).toBeTruthy();
+
+    const fracWin: QuotaWindow = {
+      ...win,
+      kind: "daily_api",
+      pool_label: "Daily budget",
+      used: 0.5,
+      window_secs: 86_400,
+      resets_in_secs: 43_200,
+      pace: { kind: "on_pace", headroom: 0 },
+      cost_usd: 1.25,
+      budget_usd: 2.5,
+    };
+    render(() => <BulletBar providerName="OpenCode Go" window={fracWin} />);
+    expect(screen.getByText("$1.25/$2.50 · on pace")).toBeTruthy();
+    expect(screen.getByText("50% left")).toBeTruthy();
   });
 
   test("renders unknown pace cleanly when elapsed is null", () => {

@@ -45,4 +45,5 @@ Each feature file starts with an H1 title and one paragraph describing the user-
 - [Desktop popover sheet, filtering, and inline trace](./popover-and-trace.md) covers the `376px` connected-only popover, rectilinear quota meters, provider filtering, header warning jump, and interactive burn scrubber.
 - [Interactive terminal dashboard](./tui-dashboard.md) covers the Ratatui Layer 1 Compact HUD, Layer 2 Inspector, `[w]` warning focus, `[s]` Spend mode with period cycling, and clean PTY teardown.
 - [Local usage and spend analytics](./spend-and-usage.md) covers `pace spend` / `pace usage` groupings and JSON output, the GUI `Usage & Spend` chart/periods/breakdowns, and the opt-in popover spend strip.
+- [Local spend budgets](./local-budgets.md) covers `pace budget <set|list|unset>`, isolated `--fixture-dir` persistence, `credit_balance` promotion, `quota_model` diagnostics, and Settings -> Providers budget hints.
 - [Settings window and local integrations](./settings-and-integrations.md) covers Settings tabs, live Appearance and Menu Bar previews, About dialog, `pace setup` snippets, and `pace setup --claude` / `pace hook claude-statusline` persistence.

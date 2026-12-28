@@ -1078,6 +1078,19 @@ def cmd_doctor(args: argparse.Namespace, repo_root: Path) -> None:
     emit(payload, exit_code=0 if payload["ok"] else 1)
 
 
+def append_fixture_args(
+    pace_args: list[str], fixture_dir: str, now_val: int | None, state_now: int
+) -> list[str]:
+    subcmd = first_pace_subcommand(pace_args)
+    extra = ["--fixture-dir", fixture_dir]
+    if subcmd != "budget" or now_val is not None:
+        extra.extend(["--now", str(now_val if now_val is not None else state_now)])
+    if "--" in pace_args:
+        sep = pace_args.index("--")
+        return [*pace_args[:sep], *extra, *pace_args[sep:]]
+    return [*pace_args, *extra]
+
+
 def cmd_cli(args: argparse.Namespace, _repo_root: Path) -> None:
     run_dir = Path(args.run_dir).resolve()
     state = load_state(run_dir)
@@ -1097,8 +1110,9 @@ def cmd_cli(args: argparse.Namespace, _repo_root: Path) -> None:
             )
 
     if args.with_fixture:
-        now_val = args.now if args.now is not None else state["now_unix"]
-        pace_args.extend(["--fixture-dir", state["fixture_dir"], "--now", str(now_val)])
+        pace_args = append_fixture_args(
+            pace_args, state["fixture_dir"], args.now, state["now_unix"]
+        )
 
     if args.stdin is not None and args.stdin_file is not None:
         fail("Pass at most one of --stdin or --stdin-file", exit_code=2)

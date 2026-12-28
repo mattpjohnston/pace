@@ -13,6 +13,15 @@ export interface BulletBarProps {
   highlighted?: boolean;
 }
 
+function formatUsdBudgetLimit(usd: number): string {
+  if (!Number.isFinite(usd) || usd <= 0) return "$0";
+  const tenthCents = Math.round(usd * 10_000);
+  if (tenthCents === 0) return "$0";
+  if (tenthCents % 10_000 === 0) return `$${tenthCents / 10_000}`;
+  if (tenthCents % 100 === 0) return `$${(tenthCents / 10_000).toFixed(2)}`;
+  return `$${(tenthCents / 10_000).toFixed(4).replace(/0+$/, "")}`;
+}
+
 export function BulletBar(props: BulletBarProps) {
   const usedPct = () => ratioToPercentRounded(props.window.used);
   const usedBarPct = () => Math.min(Math.max(props.window.used, 0), 1) * 100;
@@ -31,7 +40,7 @@ export function BulletBar(props: BulletBarProps) {
     const w = props.window;
     const base = paceVerdict();
     if (w.cost_usd !== null && w.budget_usd !== null) {
-      return `$${w.cost_usd.toFixed(2)}/$${w.budget_usd.toFixed(0)} · ${base}`;
+      return `$${w.cost_usd.toFixed(2)}/${formatUsdBudgetLimit(w.budget_usd)} · ${base}`;
     }
     return base;
   };

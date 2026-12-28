@@ -7,12 +7,13 @@ pub use toon::{encode_toon_scalar, render_toon};
 
 use clap::ValueEnum;
 use pace_core::{
-    DashboardSnapshot, ObservedWarning, PaceStatus, ProviderState, SourceHealth, SpendSnapshot,
-    provider_freshness_tag, snapshot_ref_now, summarize_snapshot_freshness,
+    BudgetConfig, DashboardSnapshot, ObservedWarning, PaceStatus, ProviderId, ProviderState,
+    QuotaModel, SourceHealth, SpendSnapshot, provider_freshness_tag, snapshot_ref_now,
+    summarize_snapshot_freshness,
 };
 use pace_tui::format::{
-    display_width, fit_column, pool_suffix, provider_label, sanitize_terminal_label,
-    spend_model_label,
+    display_width, fit_column, format_usd_budget_limit, format_usd_budget_pair, pool_suffix,
+    provider_label, sanitize_terminal_label, spend_model_label,
 };
 use pace_tui::{
     format_duration_opt, format_token_split, format_tokens_compact, format_tokens_per_min,
@@ -525,6 +526,14 @@ const fn source_health_slug(health: SourceHealth) -> &'static str {
     }
 }
 
+const fn quota_model_slug(model: QuotaModel) -> &'static str {
+    match model {
+        QuotaModel::SubscriptionWindow => "subscription_window",
+        QuotaModel::CreditBalance => "credit_balance",
+        QuotaModel::LocalSessionOnly => "local_session_only",
+    }
+}
+
 fn format_inspect_timing(
     warning: &ObservedWarning,
     evaluated_at: u64,
@@ -575,6 +584,38 @@ fn format_inspect_timing(
     }
 }
 
+fn append_inspect_optional_lines(lines: &mut Vec<String>, warning: &ObservedWarning) {
+    if let Some(att) = &warning.last_attempt
+        && att.is_failure()
+    {
+        let detail = att
+            .detail
+            .as_ref()
+            .map_or_else(String::new, |d| format!(" — {d}"));
+        lines.push(format!("  Attempt:  {}{detail}", att.kind.slug()));
+    }
+    if let Some(attr) = &warning.top_attribution {
+        let cache = attr.cache_hit_ratio.map_or_else(String::new, |r| {
+            format!(" · {}% cache", r.percent_rounded())
+        });
+        lines.push(format!(
+            "  Activity: {} · {}{cache}",
+            attr.top_project, attr.top_model
+        ));
+    }
+    if !warning.degraded_providers.is_empty() {
+        lines.push(format!(
+            "  Degraded: {}",
+            warning
+                .degraded_providers
+                .iter()
+                .map(pace_core::NonEmptyLabel::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+}
+
 /// Renders a secret-free retained or current [`ObservedWarning`] for `pace inspect`.
 ///
 /// # Errors
@@ -607,12 +648,16 @@ pub fn render_inspect(
     let has_distinct_eval = warning
         .evaluated_at_unix_secs
         .is_some_and(|ts| ts != warning.captured_at_unix_secs);
-    let basis = if has_distinct_eval {
-        "at evaluation"
-    } else {
-        "at capture"
-    };
-    let window_timing = format_inspect_timing(warning, evaluated_at, basis, now_unix_secs);
+    let window_timing = format_inspect_timing(
+        warning,
+        evaluated_at,
+        if has_distinct_eval {
+            "at evaluation"
+        } else {
+            "at capture"
+        },
+        now_unix_secs,
+    );
     let age_secs = now_unix_secs.saturating_sub(observed_at);
     let stale_note = if warning.source_health == SourceHealth::SnapshotCache
         || age_secs >= pace_core::STALE_OBSERVATION_SECS
@@ -635,6 +680,13 @@ pub fn render_inspect(
     } else {
         format!(" ({})", warning.display_name)
     };
+    let budget_note = warning
+        .window
+        .cost_usd
+        .zip(warning.window.budget_usd)
+        .map_or_else(String::new, |(s, b)| {
+            format!(" · {}", format_usd_budget_pair(s, b))
+        });
     let mut lines = vec![
         format!(
             "{} — {}{provider}",
@@ -642,7 +694,7 @@ pub fn render_inspect(
         ),
         format!("  Account:  {account}"),
         format!(
-            "  Window:   {}{} · {}% used · {window_timing}",
+            "  Window:   {}{} · {}% used{budget_note} · {window_timing}",
             warning
                 .window
                 .kind
@@ -656,33 +708,48 @@ pub fn render_inspect(
             format_duration_opt(Some(age_secs))
         ),
     ];
-    if let Some(att) = &warning.last_attempt
-        && att.is_failure()
-    {
-        let detail = att
-            .detail
-            .as_ref()
-            .map_or_else(String::new, |d| format!(" — {d}"));
-        lines.push(format!("  Attempt:  {}{detail}", att.kind.slug()));
-    }
-    if let Some(attr) = &warning.top_attribution {
-        let cache = attr.cache_hit_ratio.map_or_else(String::new, |r| {
-            format!(" · {}% cache", r.percent_rounded())
-        });
-        lines.push(format!(
-            "  Activity: {} · {}{cache}",
-            attr.top_project, attr.top_model
-        ));
-    }
-    if !warning.degraded_providers.is_empty() {
-        let names: Vec<&str> = warning
-            .degraded_providers
-            .iter()
-            .map(pace_core::NonEmptyLabel::as_str)
-            .collect();
-        lines.push(format!("  Degraded: {}", names.join(", ")));
-    }
+    append_inspect_optional_lines(&mut lines, warning);
     Ok(lines.join("\n"))
+}
+
+fn format_doctor_active_detail(
+    plan_label: &str,
+    windows: &[pace_core::QuotaWindow],
+    captured_at: u64,
+    ref_now: u64,
+    reset_tokens: Option<&pace_core::ResetTokensSummary>,
+) -> String {
+    let obs_ts = windows
+        .iter()
+        .filter_map(|w| w.observed_at_unix_secs)
+        .min()
+        .unwrap_or(captured_at);
+    let age_secs = ref_now.saturating_sub(obs_ts);
+    let age_note = if age_secs >= 15 {
+        format!(", observed {} ago", format_duration_opt(Some(age_secs)))
+    } else {
+        String::new()
+    };
+    let reset_note = reset_tokens
+        .filter(|rt| rt.is_active_at(ref_now))
+        .map_or_else(String::new, |rt| {
+            let noun = if rt.available_count == 1 {
+                "reset"
+            } else {
+                "resets"
+            };
+            let state = if rt.usable_now { "available" } else { "banked" };
+            format!(", {} {noun} {state}", rt.available_count)
+        });
+    let noun = if windows.len() == 1 {
+        "window"
+    } else {
+        "windows"
+    };
+    format!(
+        "{plan_label} ({} {noun}{age_note}{reset_note})",
+        windows.len()
+    )
 }
 
 /// Renders diagnostic status for every Tier-1 provider (`pace doctor`).
@@ -727,41 +794,13 @@ pub fn render_doctor(snapshot: &DashboardSnapshot) -> String {
                 plan_label,
                 windows,
                 ..
-            } => {
-                let obs_ts = windows
-                    .iter()
-                    .filter_map(|w| w.observed_at_unix_secs)
-                    .min()
-                    .unwrap_or(snapshot.captured_at_unix_secs);
-                let age_secs = ref_now.saturating_sub(obs_ts);
-                let age_note = if age_secs >= 15 {
-                    format!(", observed {} ago", format_duration_opt(Some(age_secs)))
-                } else {
-                    String::new()
-                };
-                let reset_note = p
-                    .reset_tokens
-                    .as_ref()
-                    .filter(|rt| rt.is_active_at(ref_now))
-                    .map_or_else(String::new, |rt| {
-                        let noun = if rt.available_count == 1 {
-                            "reset"
-                        } else {
-                            "resets"
-                        };
-                        let state = if rt.usable_now { "available" } else { "banked" };
-                        format!(", {} {noun} {state}", rt.available_count)
-                    });
-                let noun = if windows.len() == 1 {
-                    "window"
-                } else {
-                    "windows"
-                };
-                format!(
-                    "{plan_label} ({} {noun}{age_note}{reset_note})",
-                    windows.len()
-                )
-            }
+            } => format_doctor_active_detail(
+                plan_label.as_str(),
+                windows,
+                snapshot.captured_at_unix_secs,
+                ref_now,
+                p.reset_tokens.as_ref(),
+            ),
             ProviderState::Unconfigured { hint } => {
                 disconnect_detail.unwrap_or_else(|| hint.to_string())
             }
@@ -781,13 +820,103 @@ pub fn render_doctor(snapshot: &DashboardSnapshot) -> String {
                     .map_or_else(String::new, |d| format!(" ({d})"));
                 format!(" attempt={}{msg}", att.kind.slug())
             });
+        let model_note = p.quota_model.map_or_else(String::new, |model| {
+            format!(" model={}", quota_model_slug(model))
+        });
         let slug = fit_column(&slug, slug_width);
         lines.push(format!(
-            "  {slug} [{health:<17}] path={path} — {detail}{attempt_note}"
+            "  {slug} [{health:<17}] path={path} — {detail}{model_note}{attempt_note}"
         ));
     }
 
     lines.join("\n")
+}
+
+/// Lists valid CLI slugs and neutral aliases for error messages.
+#[must_use]
+pub fn valid_provider_slugs_help() -> String {
+    ProviderId::ALL
+        .into_iter()
+        .map(|id| {
+            let desc = id.descriptor();
+            let extras: Vec<&str> = desc
+                .aliases
+                .iter()
+                .copied()
+                .filter(|alias| *alias != desc.cli_slug)
+                .collect();
+            if extras.is_empty() {
+                desc.cli_slug.to_owned()
+            } else {
+                format!("{} ({})", desc.cli_slug, extras.join(", "))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Renders configured local spend budgets as JSON or a trimmed human table.
+///
+/// # Errors
+///
+/// Returns [`serde_json::Error`] if JSON serialization fails.
+pub fn render_budget_list(config: &BudgetConfig, json: bool) -> Result<String, serde_json::Error> {
+    if json {
+        return serde_json::to_string_pretty(config);
+    }
+    if config.rules.is_empty() {
+        return Ok(
+            "No local spend budgets configured. Set one with `pace budget set <provider> <amount>/<day|month>`."
+                .to_owned(),
+        );
+    }
+    let rows: Vec<(&str, &str, &str, String)> = config
+        .rules
+        .iter()
+        .map(|r| {
+            (
+                r.provider_id.cli_slug(),
+                r.account_label
+                    .as_ref()
+                    .map_or("default", pace_core::NonEmptyLabel::as_str),
+                r.period.slug(),
+                format_usd_budget_limit(r.limit_usd),
+            )
+        })
+        .collect();
+    let p_w = rows
+        .iter()
+        .map(|(p, _, _, _)| display_width(p))
+        .max()
+        .unwrap_or(0)
+        .max("PROVIDER".len());
+    let a_w = rows
+        .iter()
+        .map(|(_, a, _, _)| display_width(a))
+        .max()
+        .unwrap_or(0)
+        .max("ACCOUNT".len());
+    let per_w = rows
+        .iter()
+        .map(|(_, _, per, _)| display_width(per))
+        .max()
+        .unwrap_or(0)
+        .max("PERIOD".len());
+    let mut lines = vec![format!(
+        "{}  {}  {}  LIMIT",
+        fit_column("PROVIDER", p_w),
+        fit_column("ACCOUNT", a_w),
+        fit_column("PERIOD", per_w),
+    )];
+    for (prov, acct, period, limit) in rows {
+        lines.push(format!(
+            "{}  {}  {}  {limit}",
+            fit_column(prov, p_w),
+            fit_column(acct, a_w),
+            fit_column(period, per_w),
+        ));
+    }
+    Ok(lines.join("\n"))
 }
 
 #[allow(
@@ -2307,6 +2436,90 @@ mod tests {
             assert!(!nc.contains('\u{1b}'));
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn render_budget_list_doctor_quota_model_and_inspect_budget_pair()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use pace_core::{
+            BudgetConfig, BudgetPeriod, BudgetRule, ProviderSnapshot, ProviderState, QuotaModel,
+            Ratio, UsdAmount, WindowDuration, WindowKind, build_dashboard,
+            extract_observed_warning, pacing::make_quota_window,
+        };
+
+        let mut cfg = BudgetConfig::default();
+        assert!(
+            super::render_budget_list(&cfg, false)?.contains("No local spend budgets configured")
+        );
+        cfg.upsert(BudgetRule::new(
+            ProviderId::OpenCodeGo,
+            None,
+            BudgetPeriod::Daily,
+            UsdAmount::new(10.0)?,
+        )?)?;
+        cfg.upsert(BudgetRule::new(
+            ProviderId::ClaudePro,
+            Some(NonEmptyLabel::new("Work")?),
+            BudgetPeriod::Monthly,
+            UsdAmount::new(2.5)?,
+        )?)?;
+        let table = super::render_budget_list(&cfg, false)?;
+        assert!(table.contains("opencode-go") && table.contains("$10"));
+        assert!(table.contains("claude-pro") && table.contains("Work") && table.contains("$2.50"));
+        for line in table.lines() {
+            assert_eq!(line, line.trim_end());
+        }
+
+        let json_cfg: BudgetConfig = serde_json::from_str(&super::render_budget_list(&cfg, true)?)?;
+        assert_eq!(json_cfg, cfg);
+
+        let now = 1_765_000_000_u64;
+        for (cost, budget, expected) in [(5.0, 10.0, "$5.00/$10"), (1.25, 2.5, "$1.25/$2.50")] {
+            let win = make_quota_window(
+                WindowKind::DailyApi,
+                Some(NonEmptyLabel::new("Daily budget")?),
+                Ratio::new(0.5)?,
+                Some(Ratio::new(0.5)?),
+                WindowDuration::DAILY_24H,
+                Some(now),
+                Some(UsdAmount::new(cost)?),
+                Some(UsdAmount::new(budget)?),
+            );
+            let snap = build_dashboard(
+                now,
+                vec![ProviderSnapshot {
+                    id: ProviderId::OpenCodeGo,
+                    display_name: NonEmptyLabel::new("OpenCode")?,
+                    short_code: NonEmptyLabel::new("OpenCode")?,
+                    account_label: None,
+                    account_active: None,
+                    source_health: SourceHealth::LiveLocal,
+                    detected_path: None,
+                    state: ProviderState::Active {
+                        plan_label: NonEmptyLabel::new("Local budget")?,
+                        windows: vec![win],
+                        sparkline: Vec::new(),
+                        allowance_history: Vec::new(),
+                        top_attribution: None,
+                    },
+                    last_attempt: None,
+                    reset_tokens: None,
+                    quota_model: Some(QuotaModel::CreditBalance),
+                }],
+            );
+            let doctor = super::render_doctor(&snap);
+            assert!(
+                doctor.contains("model=credit_balance"),
+                "doctor missing model=credit_balance: {doctor}"
+            );
+            let warning = extract_observed_warning(&snap).ok_or("expected warning")?;
+            let inspect = render_inspect(&warning, now, false)?;
+            assert!(
+                inspect.contains(expected),
+                "inspect missing {expected}: {inspect}"
+            );
+        }
         Ok(())
     }
 }

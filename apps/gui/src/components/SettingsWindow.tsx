@@ -1190,6 +1190,18 @@ function unifiedProviderSubtitle(
   };
 }
 
+function hasLocalBudgetSignal(provider: ProviderSnapshot): boolean {
+  if (provider.quota_model === "credit_balance") {
+    return true;
+  }
+  return (
+    provider.state.status === "active" &&
+    provider.state.windows.some(
+      (w) => w.pool_label === "Daily budget" || w.pool_label === "Monthly budget",
+    )
+  );
+}
+
 /** Why an account is not reporting, or `null` when it is active. */
 function accountProblem(provider: ProviderSnapshot): string | null {
   if (provider.state.status === "active") {
@@ -2516,6 +2528,7 @@ export function SettingsWindow(props: SettingsWindowProps) {
                           return base;
                         };
                         const connKind = () => connector()?.state.kind ?? "disconnected";
+                        const hasLocalBudget = () => g().accounts.some(hasLocalBudgetSignal);
                         const isActiveLocalCli = () => {
                           const p = provider();
                           return p.state.status === "active" && p.source_health === "live_local";
@@ -2542,6 +2555,18 @@ export function SettingsWindow(props: SettingsWindowProps) {
                                       ▲ Degraded
                                     </span>
                                   </Show>
+                                  <Show when={hasLocalBudget()}>
+                                    <span
+                                      data-local-budget-indicator="true"
+                                      class="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap"
+                                      style={{
+                                        "background-color": "var(--surface)",
+                                        color: "var(--muted)",
+                                      }}
+                                    >
+                                      Local budget
+                                    </span>
+                                  </Show>
                                 </div>
                                 <span
                                   title={subtitle().text.replaceAll("`", "")}
@@ -2552,6 +2577,14 @@ export function SettingsWindow(props: SettingsWindowProps) {
                                 >
                                   <InlineCodeText text={subtitle().text} />
                                 </span>
+                                <Show when={hasLocalBudget()}>
+                                  <span
+                                    class="pace-s-sub block"
+                                    style={{ color: "var(--muted-soft)" }}
+                                  >
+                                    <InlineCodeText text="Manage local cap with `pace budget set`" />
+                                  </span>
+                                </Show>
                               </div>
                             </div>
 

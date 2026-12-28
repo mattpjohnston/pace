@@ -72,19 +72,26 @@ Each element of `providers` describes one provider account entry, keyed uniquely
 | `state` | `ProviderState` object | required | Operational state tagged by `status`. |
 | `last_attempt` | `RefreshAttempt` object | omitted when absent | Outcome metadata for the most recent refresh attempt when recorded. |
 | `reset_tokens` | `ResetTokensSummary` object | omitted when absent | Non-secret summary of redeemable quota-reset tokens when `available_count >= 1`. |
+| `quota_model` | `QuotaModel` string | omitted when absent | Optional billing or allowance model: `"subscription_window"`, `"credit_balance"`, or `"local_session_only"`. |
+
+### `QuotaModel` values
+
+- `"subscription_window"` means rolling or calendar subscription quota windows (such as `rolling_5h`, `weekly_7d`, or unbudgeted `monthly`).
+- `"credit_balance"` means monetary spend or credit balance compared against a budget cap (including providers promoted from local `budgets.json` rules or where every active window carries `budget_usd`).
+- `"local_session_only"` means local session activity only without an upstream quota meter.
 
 ### `ProviderId` values
 
-`ProviderId` uses serde `snake_case` serialization. Three identifiers contain extra underscores compared with CLI slugs. Display names are tier-neutral across all plans. JSON `id` values and CLI slugs remain unchanged for `schema_version: 2` compatibility.
+`ProviderId` uses serde `snake_case` serialization. Three identifiers contain extra underscores compared with CLI slugs. Display names are tier-neutral across all plans. JSON `id` values and CLI slugs remain unchanged for `schema_version: 2` compatibility. Deserialization and CLI provider arguments also accept neutral aliases via `ProviderId::from_cli_slug_or_alias` (case-insensitive, trimmed).
 
-| JSON `id` | CLI slug | `display_name` | `short_code` |
-| --- | --- | --- | --- |
-| `"claude_pro"` | `claude-pro` | `"Claude"` | `"Claude"` |
-| `"google_ultra"` | `google-ultra` | `"Google AI"` | `"Gemini"` |
-| `"chat_gpt_plus"` | `chatgpt-plus` | `"ChatGPT"` | `"Codex"` |
-| `"open_code_go"` | `opencode-go` | `"OpenCode"` | `"OpenCode"` |
-| `"grok_ultra"` | `grok-ultra` | `"Grok"` | `"Grok"` |
-| `"git_hub_copilot"` | `github-copilot` | `"GitHub Copilot"` | `"Copilot"` |
+| JSON `id` | CLI slug | Neutral aliases | `display_name` | `short_code` |
+| --- | --- | --- | --- | --- |
+| `"claude_pro"` | `claude-pro` | `claude`, `claude-pro` | `"Claude"` | `"Claude"` |
+| `"google_ultra"` | `google-ultra` | `google`, `gemini`, `google-ultra` | `"Google AI"` | `"Gemini"` |
+| `"chat_gpt_plus"` | `chatgpt-plus` | `chatgpt`, `codex`, `chatgpt-plus`, `chatgpt_plus` | `"ChatGPT"` | `"Codex"` |
+| `"open_code_go"` | `opencode-go` | `opencode`, `opencode-go`, `opencode_go` | `"OpenCode"` | `"OpenCode"` |
+| `"grok_ultra"` | `grok-ultra` | `grok`, `grok-ultra` | `"Grok"` | `"Grok"` |
+| `"git_hub_copilot"` | `github-copilot` | `copilot`, `github-copilot`, `github_copilot` | `"GitHub Copilot"` | `"Copilot"` |
 
 ### `SourceHealth` values
 
