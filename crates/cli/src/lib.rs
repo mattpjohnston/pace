@@ -846,7 +846,7 @@ pub fn valid_provider_slugs_help() -> String {
                 .filter(|alias| *alias != desc.cli_slug)
                 .collect();
             if extras.is_empty() {
-                desc.cli_slug.to_owned()
+                desc.cli_slug.into_owned()
             } else {
                 format!("{} ({})", desc.cli_slug, extras.join(", "))
             }

@@ -41,6 +41,7 @@ import {
   formatTokensCompact,
   formatWindowLabel,
   providerFreshnessTag,
+  providerShortName,
   ratioToPercentRounded,
   ratioToPpm,
   renderMenuBarRules,
@@ -462,20 +463,7 @@ interface PreviewPill {
 const EMPTY_PILL: PreviewPill = { remaining: null, severity: "ok" };
 
 function providerShortCode(id: ProviderId): string {
-  switch (id) {
-    case "google_ultra":
-      return "Gemini";
-    case "chat_gpt_plus":
-      return "Codex";
-    case "claude_pro":
-      return "Claude";
-    case "open_code_go":
-      return "OpenCode";
-    case "grok_ultra":
-      return "Grok";
-    case "git_hub_copilot":
-      return "Copilot";
-  }
+  return providerShortName(id);
 }
 
 function paceSeverityRank(pace: PaceStatus): number {

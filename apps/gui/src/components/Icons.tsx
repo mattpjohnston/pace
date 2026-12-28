@@ -148,6 +148,102 @@ export function ProviderGlyph(props: { id: ProviderId | "all"; class?: string })
             <path d="M9.5 11.2v1.6m5-1.6v1.6" />
           </svg>
         );
+      case "openrouter":
+        return (
+          <svg
+            class={cls()}
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.9"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <circle cx="5.5" cy="12" r="2.2" />
+            <circle cx="18.5" cy="6.5" r="2.2" />
+            <circle cx="18.5" cy="17.5" r="2.2" />
+            <path d="M7.7 11.2l8.6-3.8M7.7 12.8l8.6 3.8" />
+          </svg>
+        );
+      case "kimi":
+        return (
+          <svg
+            class={cls()}
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.9"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M19.5 14.5A8 8 0 0 1 9.5 4.5a8.5 8.5 0 1 0 10 10z" />
+          </svg>
+        );
+      case "deepseek":
+        return (
+          <svg
+            class={cls()}
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.9"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M3.5 9.5c2.5-2.5 5 2.5 8.5 0s6-2.5 8.5 0" />
+            <path d="M3.5 15c2.5-2.5 5 2.5 8.5 0s6-2.5 8.5 0" />
+          </svg>
+        );
+      case "cursor":
+        return (
+          <svg
+            class={cls()}
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.9"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M5 4l14 6.5-6.2 2.2L10.5 19 5 4z" />
+          </svg>
+        );
+      case "aider":
+        return (
+          <svg
+            class={cls()}
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.9"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M12 19.5h8.5" />
+            <path d="M16 4a2.1 2.1 0 0 1 3 3L8.2 17.8 4 19l1.2-4.2L16 4z" />
+          </svg>
+        );
+      default:
+        return (
+          <svg
+            class={cls()}
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.9"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <polygon points="12 3 20 7.5 20 16.5 12 21 4 16.5 4 7.5 12 3" />
+            <circle cx="12" cy="12" r="2.2" />
+          </svg>
+        );
     }
   };
   return <>{renderIcon()}</>;

@@ -361,19 +361,21 @@ pub fn load_usage_cache(fs: &dyn FileSystem) -> CacheLoad {
     CacheLoad::Missing
 }
 
-/// Looks up a cached provider entry by slug (`chatgpt-plus`), serde `snake_case` (`chat_gpt_plus`),
-/// compact (`chatgpt_plus`), or neutral provider alias (e.g. `claude`, `codex`, `gemini`).
+/// Looks up a cached provider entry by slug, wire ID, compact snake key, or alias.
+///
+/// Custom providers match their exact `"custom:<slug>"` wire identifier.
 #[must_use]
 pub fn find_cached_entry(cache: &UsageCacheFile, id: ProviderId) -> Option<&CachedProviderEntry> {
-    let serde_key = serde_json::to_value(id)
-        .ok()
-        .and_then(|v| v.as_str().map(str::to_owned));
+    if matches!(id, ProviderId::Custom(_)) {
+        return cache.providers.get(id.wire_id());
+    }
+    let wire_key = id.wire_id();
     let compact_snake = id.cli_slug().replace('-', "_");
 
     cache
         .providers
         .get(id.cli_slug())
-        .or_else(|| serde_key.as_deref().and_then(|k| cache.providers.get(k)))
+        .or_else(|| cache.providers.get(wire_key))
         .or_else(|| cache.providers.get(&compact_snake))
         .or_else(|| {
             id.descriptor()
@@ -799,9 +801,9 @@ pub fn make_degraded(
     }
 }
 
-/// Converts a static non-empty string slice into a [`NonEmptyLabel`] without panicking.
+/// Converts a non-empty string slice into a [`NonEmptyLabel`] without panicking.
 #[must_use]
-pub fn static_label(text: &'static str) -> NonEmptyLabel {
+pub fn static_label(text: &str) -> NonEmptyLabel {
     NonEmptyLabel::new(text).unwrap_or_else(|_| NonEmptyLabel::fallback())
 }
 
@@ -2872,6 +2874,57 @@ mod tests {
             super::find_cached_entry(&precedence, ProviderId::ChatGptPlus)
                 .map(|e| e.plan_label.as_str()),
             Some("Slug")
+        );
+
+        let extended: super::UsageCacheFile = serde_json::from_str(
+            r#"{"providers":{
+                "open-router":{"plan_label":"OR"},
+                "moonshot":{"plan_label":"Kimi"},
+                "deep-seek":{"plan_label":"DS"},
+                "cursor":{"plan_label":"Cur"},
+                "aider":{"plan_label":"Aid"},
+                "custom:my-tool":{"plan_label":"Hyphen"},
+                "custom:my_tool":{"plan_label":"Underscore"}
+            }}"#,
+        )?;
+        assert_eq!(
+            super::find_cached_entry(&extended, ProviderId::OpenRouter)
+                .map(|e| e.plan_label.as_str()),
+            Some("OR")
+        );
+        assert_eq!(
+            super::find_cached_entry(&extended, ProviderId::Kimi).map(|e| e.plan_label.as_str()),
+            Some("Kimi")
+        );
+        assert_eq!(
+            super::find_cached_entry(&extended, ProviderId::DeepSeek)
+                .map(|e| e.plan_label.as_str()),
+            Some("DS")
+        );
+        assert_eq!(
+            super::find_cached_entry(&extended, ProviderId::Cursor).map(|e| e.plan_label.as_str()),
+            Some("Cur")
+        );
+        assert_eq!(
+            super::find_cached_entry(&extended, ProviderId::Aider).map(|e| e.plan_label.as_str()),
+            Some("Aid")
+        );
+        let hyphen = ProviderId::Custom(pace_core::CustomProviderId::new("my-tool")?);
+        let underscore = ProviderId::Custom(pace_core::CustomProviderId::new("my_tool")?);
+        assert_eq!(
+            super::find_cached_entry(&extended, hyphen).map(|e| e.plan_label.as_str()),
+            Some("Hyphen")
+        );
+        assert_eq!(
+            super::find_cached_entry(&extended, underscore).map(|e| e.plan_label.as_str()),
+            Some("Underscore")
+        );
+        assert!(
+            super::find_cached_entry(
+                &extended,
+                ProviderId::Custom(pace_core::CustomProviderId::new("other")?)
+            )
+            .is_none()
         );
         Ok(())
     }

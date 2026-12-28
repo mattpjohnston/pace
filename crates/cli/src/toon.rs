@@ -3,17 +3,6 @@ use pace_core::{
     QuotaWindow, RefreshAttemptKind, SourceHealth, WindowKind, snapshot_ref_now,
 };
 
-const fn provider_id_slug(id: ProviderId) -> &'static str {
-    match id {
-        ProviderId::ClaudePro => "claude_pro",
-        ProviderId::GoogleUltra => "google_ultra",
-        ProviderId::ChatGptPlus => "chat_gpt_plus",
-        ProviderId::OpenCodeGo => "open_code_go",
-        ProviderId::GrokUltra => "grok_ultra",
-        ProviderId::GitHubCopilot => "git_hub_copilot",
-    }
-}
-
 const fn source_health_slug(health: SourceHealth) -> &'static str {
     match health {
         SourceHealth::LiveLocal => "live_local",
@@ -178,7 +167,7 @@ fn push_bottleneck(lines: &mut Vec<String>, bottleneck: Option<&BottleneckSummar
         return;
     };
     lines.push("bottleneck:".to_owned());
-    lines.push(format!("  provider: {}", provider_id_slug(b.provider_id)));
+    lines.push(format!("  provider: {}", b.provider_id.wire_id()));
     lines.push(format!(
         "  pool: {}",
         format_opt_label(b.pool_label.as_ref())
@@ -263,7 +252,7 @@ pub fn render_toon(snapshot: &DashboardSnapshot) -> String {
         };
         lines.push(format!(
             "  {},{},{},{},{},{},{},{},{}",
-            provider_id_slug(p.id),
+            p.id.wire_id(),
             provider_status_slug(&p.state),
             source_health_slug(p.source_health),
             format_opt_str(plan),
@@ -282,7 +271,7 @@ pub fn render_toon(snapshot: &DashboardSnapshot) -> String {
     for (provider_id, account, win) in active_windows {
         lines.push(format!(
             "  {},{},{},{},{},{},{},{},{},{}",
-            provider_id_slug(provider_id),
+            provider_id.wire_id(),
             format_opt_label(account),
             window_kind_slug(win.kind),
             format_opt_label(win.pool_label.as_ref()),

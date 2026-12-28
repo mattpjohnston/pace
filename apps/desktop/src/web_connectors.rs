@@ -255,7 +255,7 @@ const fn spec_for_provider(provider: ProviderId) -> Option<&'static WebConnector
         ProviderId::GrokUltra => Some(&GROK_SPEC),
         ProviderId::GoogleUltra => Some(&GEMINI_SPEC),
         ProviderId::OpenCodeGo => Some(&OPENCODE_SPEC),
-        ProviderId::GitHubCopilot => None,
+        _ => None,
     }
 }
 
@@ -1273,7 +1273,7 @@ impl WebConnectorManager {
                 nonce,
                 expected_epoch,
                 was_visible,
-                file,
+                *file,
             ),
             ParsedWebPayload::AuthRequired(reason)
             | ParsedWebPayload::ChallengeRequired(reason) => {
@@ -1668,7 +1668,7 @@ fn build_extractor_script(provider: ProviderId, nonce: &str) -> Option<String> {
         ProviderId::GrokUltra => grok_extractor_body(),
         ProviderId::GoogleUltra => gemini_extractor_body(),
         ProviderId::OpenCodeGo => opencode_extractor_body(),
-        ProviderId::GitHubCopilot => return None,
+        _ => return None,
     };
     Some(format!(
         r#"(function(){{
@@ -2777,6 +2777,15 @@ mod tests {
         }
         assert!(build_extractor_script(ProviderId::GitHubCopilot, nonce).is_none());
         assert!(spec_for_provider(ProviderId::GitHubCopilot).is_none());
+        for optional in ProviderId::OPTIONAL_BUILTIN {
+            assert!(build_extractor_script(optional, nonce).is_none());
+            assert!(spec_for_provider(optional).is_none());
+        }
+        if let Ok(custom) = pace_core::CustomProviderId::new("my-api") {
+            let id = ProviderId::Custom(custom);
+            assert!(build_extractor_script(id, nonce).is_none());
+            assert!(spec_for_provider(id).is_none());
+        }
     }
 
     #[test]

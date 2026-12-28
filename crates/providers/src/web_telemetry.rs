@@ -153,7 +153,7 @@ pub enum WebTelemetryLoad {
     /// No telemetry file exists for this provider.
     Missing,
     /// Validated schema JSON was loaded cleanly.
-    Loaded(WebTelemetryFile),
+    Loaded(Box<WebTelemetryFile>),
     /// File existed on disk but could not be read or violated schema rules.
     Corrupt(String),
 }
@@ -242,7 +242,7 @@ pub fn load_web_telemetry(fs: &dyn FileSystem, id: ProviderId) -> WebTelemetryLo
                     );
                 };
                 return match serde_json::from_str::<WebTelemetryFile>(raw) {
-                    Ok(parsed) => WebTelemetryLoad::Loaded(parsed),
+                    Ok(parsed) => WebTelemetryLoad::Loaded(Box::new(parsed)),
                     Err(err) => {
                         WebTelemetryLoad::Corrupt(format!("invalid web telemetry JSON: {err}"))
                     }

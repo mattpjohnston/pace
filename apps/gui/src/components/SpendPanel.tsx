@@ -1,5 +1,5 @@
 import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
-import type { DailySpendBucket, ProviderId, SpendSnapshot } from "../generated";
+import type { DailySpendBucket, SpendSnapshot } from "../generated";
 import type { SpendWindowDays } from "../lib/bridge";
 import {
   buildTokenSplitSegments,
@@ -7,6 +7,7 @@ import {
   formatSpendEstimate,
   formatTokensCompact,
   formatTokensPerMin,
+  providerShortName,
   ratioToPercentRounded,
 } from "../lib/format";
 import { ProviderGlyph } from "./Icons";
@@ -35,23 +36,6 @@ const BREAKDOWN_OPTIONS: ReadonlyArray<{ value: BreakdownTab; label: string }> =
   { value: "models", label: "Models" },
   { value: "projects", label: "Projects" },
 ];
-
-function providerShortName(id: ProviderId): string {
-  switch (id) {
-    case "claude_pro":
-      return "Claude";
-    case "google_ultra":
-      return "Gemini";
-    case "chat_gpt_plus":
-      return "Codex";
-    case "open_code_go":
-      return "OpenCode";
-    case "grok_ultra":
-      return "Grok";
-    case "git_hub_copilot":
-      return "Copilot";
-  }
-}
 
 function dayMetric(day: DailySpendBucket): number {
   return day.total_tokens;

@@ -10515,11 +10515,13 @@ describe("App progressive disclosure & native settings", () => {
       expect(screen.getByTestId("allowance-compare-timestamp").textContent).toContain("Latest");
     });
 
-    // Clamps cleanly at both bounds.
+    // Clamps cleanly at both bounds (PageDown from index 1 clamps to index 0).
     fireEvent.keyDown(slider, { key: "PageUp" });
     await waitFor(() => expect(slider.value).toBe("3000"));
     fireEvent.keyDown(slider, { key: "Home" });
     await waitFor(() => expect(slider.value).toBe("1000"));
+    fireEvent.keyDown(slider, { key: "ArrowRight" });
+    await waitFor(() => expect(slider.value).toBe("1005"));
     fireEvent.keyDown(slider, { key: "PageDown" });
     await waitFor(() => expect(slider.value).toBe("1000"));
     fireEvent.keyDown(slider, { key: "PageUp" });

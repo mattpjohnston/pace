@@ -1,3 +1,4 @@
+use crate::domain::ProviderId;
 use thiserror::Error;
 
 /// Errors produced by filesystem boundary implementations.
@@ -234,4 +235,53 @@ pub trait CommandRunner: Send + Sync {
         let _ = (args, stdin_payload, stop_predicate, timeout_ms);
         Err(CommandError::NotFound(program.to_owned()))
     }
+}
+
+/// Errors produced by OS keychain or platform secret-store operations.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum SecretStoreError {
+    /// Requested secret entry does not exist.
+    #[error("secret not found")]
+    NotFound,
+    /// Secret store backend is unavailable on this host or session.
+    #[error("secret store unavailable: {0}")]
+    Unavailable(String),
+    /// Access to the secret store was denied by OS permissions or policy.
+    #[error("secret store permission denied: {0}")]
+    PermissionDenied(String),
+    /// Provider or account lookup key failed validation.
+    #[error("invalid secret store key: {0}")]
+    InvalidKey(String),
+    /// Underlying secret store I/O failure.
+    #[error("secret store I/O error: {0}")]
+    Io(String),
+}
+
+/// Pure boundary for reading and writing provider credentials in a platform secret store.
+pub trait SecretStore: Send + Sync {
+    /// Reads the secret stored for `(provider, account)`, returning `Ok(None)` when absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SecretStoreError`] if the backend is unavailable, denied, rejects the key, or fails I/O.
+    fn get(&self, provider: ProviderId, account: &str) -> Result<Option<String>, SecretStoreError>;
+
+    /// Stores or replaces the secret for `(provider, account)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SecretStoreError`] if the backend is unavailable, denied, rejects the key, or fails I/O.
+    fn set(
+        &self,
+        provider: ProviderId,
+        account: &str,
+        secret: &str,
+    ) -> Result<(), SecretStoreError>;
+
+    /// Deletes the secret for `(provider, account)`, returning `Ok(true)` if an entry existed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SecretStoreError`] if the backend is unavailable, denied, rejects the key, or fails I/O.
+    fn delete(&self, provider: ProviderId, account: &str) -> Result<bool, SecretStoreError>;
 }

@@ -414,25 +414,29 @@ fn push_provider_with_cached_accounts(
     normalized.extend(secondary_accounts.into_iter().map(|item| item.snapshot));
 }
 
-fn probe_all_internal(
+struct ProbeSweepOpts<'a> {
+    persist_cache_root: Option<&'a Path>,
+    allow_macos_keychain: bool,
+    force_live: bool,
+    budget_tz: &'a crate::spend::SpendTimeZone,
+}
+
+fn probe_all_with_registry(
+    registry: &ProviderRegistry,
     fs: &dyn FileSystem,
     cmd: &dyn CommandRunner,
     clock: &dyn Clock,
-    persist_cache_root: Option<&Path>,
-    allow_macos_keychain: bool,
-    force_live: bool,
-    budget_tz: &crate::spend::SpendTimeZone,
+    opts: &ProbeSweepOpts<'_>,
 ) -> (DashboardSnapshot, claude_pro::ClaudeSnapshotAuth) {
-    let registry = ProviderRegistry::default_builtin();
     let cache = load_usage_cache(fs);
     let ctx = ProviderProbeContext {
         fs,
         cmd,
         clock,
         cache: &cache,
-        persist_cache_root,
-        allow_macos_keychain,
-        force_live,
+        persist_cache_root: opts.persist_cache_root,
+        allow_macos_keychain: opts.allow_macos_keychain,
+        force_live: opts.force_live,
     };
     let ctx_ref = &ctx;
 
@@ -501,8 +505,8 @@ fn probe_all_internal(
                 fs,
                 cmd,
                 &anchor_clock,
-                budget_tz,
-                persist_cache_root,
+                opts.budget_tz,
+                opts.persist_cache_root,
                 cfg,
                 &mut normalized,
             );
@@ -512,6 +516,11 @@ fn probe_all_internal(
         }
         crate::budgets::BudgetsLoad::Missing => {}
     }
+    // Omit optional built-in and custom providers when unconfigured so default snapshots stay scoped.
+    normalized.retain(|p| {
+        p.id.descriptor().capabilities.always_present
+            || !matches!(p.state, ProviderState::Unconfigured { .. })
+    });
     assign_quota_models(&mut normalized);
     if !normalized
         .iter()
@@ -521,6 +530,25 @@ fn probe_all_internal(
     }
 
     (build_dashboard(dashboard_now, normalized), claude_auth)
+}
+
+fn probe_all_internal(
+    fs: &dyn FileSystem,
+    cmd: &dyn CommandRunner,
+    clock: &dyn Clock,
+    persist_cache_root: Option<&Path>,
+    allow_macos_keychain: bool,
+    force_live: bool,
+    budget_tz: &crate::spend::SpendTimeZone,
+) -> (DashboardSnapshot, claude_pro::ClaudeSnapshotAuth) {
+    let registry = ProviderRegistry::default_builtin();
+    let opts = ProbeSweepOpts {
+        persist_cache_root,
+        allow_macos_keychain,
+        force_live,
+        budget_tz,
+    };
+    probe_all_with_registry(&registry, fs, cmd, clock, &opts)
 }
 
 /// Probes all 6 Tier-1 providers in parallel using the injected boundaries and a single cache load.
@@ -4844,6 +4872,127 @@ mod tests {
         };
         assert_eq!(windows[0].observed_at_unix_secs, Some(may14_end));
         assert_eq!(windows[0].resets_at_unix_secs, Some(may14_end + 1));
+        Ok(())
+    }
+
+    struct StubAdapter {
+        id: ProviderId,
+        mode: StubMode,
+    }
+
+    #[derive(Clone, Copy)]
+    enum StubMode {
+        Unconfigured,
+        Active,
+        Degraded,
+    }
+
+    impl super::ProviderAdapter for StubAdapter {
+        fn descriptor(&self) -> pace_core::ProviderDescriptor {
+            self.id.descriptor()
+        }
+        fn detect_presence(&self, _fs: &dyn pace_core::FileSystem) -> Option<String> {
+            None
+        }
+        fn probe(&self, ctx: &super::ProviderProbeContext<'_>) -> super::ProviderProbeOutcome {
+            let snap = match self.mode {
+                StubMode::Unconfigured => {
+                    crate::cache::make_unconfigured(self.id, SourceHealth::Missing, None, "missing")
+                }
+                StubMode::Degraded => crate::cache::make_degraded(self.id, None, "boom"),
+                StubMode::Active => ProviderSnapshot {
+                    id: self.id,
+                    display_name: crate::cache::static_label(self.id.display_name()),
+                    short_code: crate::cache::static_label(self.id.short_code()),
+                    account_label: None,
+                    account_active: None,
+                    source_health: SourceHealth::LiveLocal,
+                    detected_path: None,
+                    state: ProviderState::Active {
+                        plan_label: crate::cache::static_label("API"),
+                        windows: vec![make_quota_window(
+                            pace_core::WindowKind::Monthly,
+                            None,
+                            Ratio::from_parts(1, 4).unwrap_or(Ratio::ZERO),
+                            None,
+                            pace_core::WindowDuration::MONTHLY_30D,
+                            Some(ctx.clock.now_unix_secs()),
+                            None,
+                            None,
+                        )],
+                        sparkline: Vec::new(),
+                        allowance_history: Vec::new(),
+                        top_attribution: None,
+                    },
+                    last_attempt: None,
+                    reset_tokens: None,
+                    quota_model: Some(self.id.descriptor().capabilities.quota_model),
+                },
+            };
+            super::ProviderProbeOutcome::new(snap)
+        }
+    }
+
+    #[test]
+    fn optional_unconfigured_providers_are_omitted_while_active_and_degraded_stay()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::TempDir::new()?;
+        let fs = super::RealFileSystem::with_home(tmp.path().to_string_lossy().as_ref());
+        let cmd = super::NullCommandRunner;
+        let clock = pace_core::VirtualClock::new(1_765_000_000);
+        let default_snap = super::probe_all(&fs, &cmd, &clock);
+        assert_eq!(default_snap.total_providers, 6);
+        assert_eq!(default_snap.providers.len(), 6);
+
+        let custom_unconf = ProviderId::Custom(pace_core::CustomProviderId::new("opt-hidden")?);
+        let custom_active = ProviderId::Custom(pace_core::CustomProviderId::new("opt-shown")?);
+        let registry = super::ProviderRegistry::new(vec![
+            Box::new(StubAdapter {
+                id: ProviderId::ClaudePro,
+                mode: StubMode::Unconfigured,
+            }),
+            Box::new(StubAdapter {
+                id: ProviderId::OpenRouter,
+                mode: StubMode::Unconfigured,
+            }),
+            Box::new(StubAdapter {
+                id: ProviderId::Kimi,
+                mode: StubMode::Degraded,
+            }),
+            Box::new(StubAdapter {
+                id: ProviderId::DeepSeek,
+                mode: StubMode::Active,
+            }),
+            Box::new(StubAdapter {
+                id: custom_unconf,
+                mode: StubMode::Unconfigured,
+            }),
+            Box::new(StubAdapter {
+                id: custom_active,
+                mode: StubMode::Active,
+            }),
+        ]);
+        let tz = crate::spend::SpendTimeZone::FixedOffset(0);
+        let opts = super::ProbeSweepOpts {
+            persist_cache_root: None,
+            allow_macos_keychain: false,
+            force_live: false,
+            budget_tz: &tz,
+        };
+        let (snap, _) = super::probe_all_with_registry(&registry, &fs, &cmd, &clock, &opts);
+        let ids: Vec<ProviderId> = snap.providers.iter().map(|p| p.id).collect();
+        assert_eq!(
+            ids,
+            vec![
+                ProviderId::ClaudePro,
+                ProviderId::Kimi,
+                ProviderId::DeepSeek,
+                custom_active,
+            ]
+        );
+        assert_eq!(snap.total_providers, 4);
+        assert_eq!(snap.active_count, 2);
+        assert_eq!(snap.degraded_count, 1);
         Ok(())
     }
 }
