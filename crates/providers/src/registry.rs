@@ -4814,8 +4814,15 @@ mod tests {
             jump_at: usize::MAX,
             calls: AtomicUsize::new(0),
         };
-        let _ =
-            super::probe_live_and_persist(&fs, &cmd, &baseline_clock, None, prev.clone(), &opts);
+        let _ = super::probe_all_internal(
+            &fs,
+            &cmd,
+            &baseline_clock,
+            opts.persist_cache_root,
+            opts.allow_macos_keychain,
+            opts.force_live,
+            &opts.budget_tz,
+        );
         let probe_calls = baseline_clock.calls.load(Ordering::Relaxed);
 
         let midnight_clock = JumpAfterClock {
