@@ -513,9 +513,15 @@ fn push_filter_badge(
             .map_or_else(|| filter_id.short_code(), |p| p.short_code.as_str());
         let full = format!(" filter: {filter_name}");
         let compact = format!(" f:{filter_name}");
-        let badge = if display_width(&full) <= available_full {
+        let w_full = display_width(&full);
+        let w_compact = display_width(&compact);
+        // Only shorten `filter:` to `f:` when it recovers the full account label
+        // or keeps the short provider + percent visible.
+        let badge = if w_full <= available_full
+            || (w_compact > available_full && w_full <= available_short)
+        {
             full
-        } else if display_width(&compact) <= available_short {
+        } else if w_compact <= available_short {
             compact
         } else {
             return;
@@ -2562,4 +2568,49 @@ fn render_footer(
         left,
     );
     frame.render_widget(Span::styled(keys, secondary_style(color_mode)), right);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn badge_text(available_full: usize, available_short: usize) -> String {
+        let snapshot = pace_core::build_dashboard(0, vec![]);
+        let mut line = Line::default();
+        push_filter_badge(
+            &mut line,
+            &snapshot,
+            UiMode::Inspector,
+            Some(ProviderId::ClaudePro),
+            available_full,
+            available_short,
+            ColorMode::NoColor,
+        );
+        line.spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect()
+    }
+
+    #[test]
+    fn push_filter_badge_only_compacts_when_it_recovers_header_content() {
+        let name = ProviderId::ClaudePro.short_code();
+        let full = format!(" filter: {name}");
+        let compact = format!(" f:{name}");
+        let w_full = display_width(&full);
+        let w_compact = display_width(&compact);
+
+        // Full fits alongside the full account label.
+        assert_eq!(badge_text(w_full, w_full + 10), full);
+        // Compact fits alongside the full account label while full does not.
+        assert_eq!(badge_text(w_compact, w_full + 10), compact);
+        // Compact does not recover the full account label, and full still fits short+pct:
+        // keep `filter:` instead of shortening pointlessly to `f:`.
+        assert_eq!(badge_text(w_compact - 1, w_full), full);
+        // Only compact fits alongside short+pct.
+        assert_eq!(badge_text(w_compact - 1, w_full - 1), compact);
+        assert_eq!(badge_text(0, w_compact), compact);
+        // Neither fits alongside short+pct.
+        assert_eq!(badge_text(0, w_compact - 1), "");
+    }
 }

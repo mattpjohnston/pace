@@ -138,6 +138,11 @@ export function AllowanceCompareCard(props: AllowanceCompareCardProps) {
     return list.find((g) => g.key === chosen) ?? list[0] ?? null;
   });
 
+  const isFallback = createMemo(() => {
+    const chosen = selectedGroupKey();
+    return chosen !== null && !groups().some((g) => g.key === chosen);
+  });
+
   const handleSelectGroup = (groupKey: string) => {
     setSelectedGroupKey(groupKey);
     setPinnedByGroup((prev) => {
@@ -189,11 +194,16 @@ export function AllowanceCompareCard(props: AllowanceCompareCardProps) {
       return;
     }
     const lastIdx = group.timestamps.length - 1;
+    const pageStep = Math.max(1, Math.round(lastIdx / 4));
     let nextIdx = -1;
     if (e.key === "ArrowLeft" || e.key === "ArrowDown") {
       nextIdx = Math.max(0, curIdx - 1);
     } else if (e.key === "ArrowRight" || e.key === "ArrowUp") {
       nextIdx = Math.min(lastIdx, curIdx + 1);
+    } else if (e.key === "PageDown") {
+      nextIdx = Math.max(0, curIdx - pageStep);
+    } else if (e.key === "PageUp") {
+      nextIdx = Math.min(lastIdx, curIdx + pageStep);
     } else if (e.key === "Home") {
       nextIdx = 0;
     } else if (e.key === "End") {
@@ -215,7 +225,7 @@ export function AllowanceCompareCard(props: AllowanceCompareCardProps) {
       {(group) => {
         const activeTs = createMemo(() => {
           const g = group();
-          const pinned = pinnedByGroup()[g.key] ?? null;
+          const pinned = isFallback() ? null : (pinnedByGroup()[g.key] ?? null);
           return resolveGroupTimestamp(g, pinned);
         });
         const activeSliderIdx = createMemo(() => {
