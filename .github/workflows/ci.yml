@@ -26,6 +26,12 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Check Rust duplicate function bodies
+        run: |
+          set -euo pipefail
+          bash scripts/check-arch
+          bash scripts/test-check-arch
+
       - name: Install Z3 solver
         run: |
           sudo apt-get update
@@ -131,7 +137,7 @@ jobs:
             printf '  %s\n' "$file"
             case "$file" in
               # Safe non-cross-OS / non-desktop exclusions (still fully checked by `verify`):
-              README.md|ROADMAP.md|AGENTS.md|CLAUDE.md|docs/*|LICENSE|.editorconfig|.gitignore|rustfmt.toml|mutants.toml|.githooks/*|formal/*|packaging/systemd/*|packaging/homebrew/pace.rb|packaging/homebrew/Formula/*|packaging/homebrew/test_render_tap.py)
+              README.md|ROADMAP.md|AGENTS.md|CLAUDE.md|docs/*|LICENSE|.editorconfig|.gitignore|rustfmt.toml|mutants.toml|.githooks/*|formal/*|packaging/systemd/*|packaging/homebrew/pace.rb|packaging/homebrew/Formula/*|packaging/homebrew/test_render_tap.py|scripts/check-arch|scripts/test-check-arch|scripts/check-arch-dup-baseline.json)
                 ;;
               # Root & shared desktop-dependency manifests/lockfiles:
               Cargo.toml|Cargo.lock|crates/core/Cargo.toml|crates/providers/Cargo.toml)
