@@ -1379,17 +1379,17 @@ def test_match_arm_continuation_after_block() -> None:
         write_tree(
             tmp,
             {
-                "crates/a/tests/one.rs": """fn arm_plus_a(opt: Option<u32>) -> u32 {
+                "crates/a/tests/one.rs": """fn arm_unsafe_a(opt: Option<u32>) -> u32 {
     match opt {
         None => 0,
-        Some(val) => unsafe { read_base(val) } + val.saturating_mul(2),
+        Some(val) => unsafe { read_base(val) }.saturating_add(val.saturating_mul(2)),
     }
 }
 """,
-                "crates/a/tests/two.rs": """fn arm_plus_b(opt: Option<u32>) -> u32 {
+                "crates/a/tests/two.rs": """fn arm_unsafe_b(opt: Option<u32>) -> u32 {
     match opt {
         None => 0,
-        Some(item) => unsafe { read_base(item) } + item.saturating_mul(2),
+        Some(item) => unsafe { read_base(item) }.saturating_add(item.saturating_mul(2)),
     }
 }
 """,
@@ -1397,9 +1397,46 @@ def test_match_arm_continuation_after_block() -> None:
         )
         assert_fail(
             run_dup_check(tmp, baseline),
-            "match arm binary op after unsafe block keeps arm binding",
+            "match arm method chain after unsafe block keeps arm binding",
             [
-                "crates/a/tests/two.rs:1 (fn arm_plus_b) duplicates crates/a/tests/one.rs:1 (fn arm_plus_a)",
+                "crates/a/tests/two.rs:1 (fn arm_unsafe_b) duplicates crates/a/tests/one.rs:1 (fn arm_unsafe_a)",
+            ],
+        )
+
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """fn comma_free_arms_a(slice: &[u32], pair: (u32, u32)) -> u32 {
+    let first = match slice {
+        [] => { 0 }
+        [head, ..] => head.saturating_add(1),
+    };
+    let second = match pair {
+        (0, 0) => { 0 }
+        (left, right) => left.saturating_add(right),
+    };
+    first.saturating_add(second)
+}
+""",
+                "crates/a/tests/two.rs": """fn comma_free_arms_b(slice: &[u32], pair: (u32, u32)) -> u32 {
+    let first = match slice {
+        [] => { 0 }
+        [x, ..] => x.saturating_add(1),
+    };
+    let second = match pair {
+        (0, 0) => { 0 }
+        (a, b) => a.saturating_add(b),
+    };
+    first.saturating_add(second)
+}
+""",
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "comma-free match arms followed by slice and tuple patterns normalise bindings",
+            [
+                "crates/a/tests/two.rs:1 (fn comma_free_arms_b) duplicates crates/a/tests/one.rs:1 (fn comma_free_arms_a)",
             ],
         )
 
@@ -1505,6 +1542,30 @@ def test_single_element_tuple_and_macro_commas_preserved() -> None:
         write_tree(
             tmp,
             {
+                "crates/a/tests/one.rs": """fn gen_tuple_a(x: Foo<u32, u32>) -> (Foo<u32, u32>,) {
+    let a = x.step(1);
+    let b = a.step(2);
+    let c = b.step(3);
+    (c,)
+}
+""",
+                "crates/a/tests/two.rs": """fn gen_paren_b(x: Foo<u32, u32>) -> (Foo<u32, u32>) {
+    let a = x.step(1);
+    let b = a.step(2);
+    let c = b.step(3);
+    (c)
+}
+""",
+            },
+        )
+        assert_pass(
+            run_dup_check(tmp, baseline),
+            "generic argument commas inside 1-tuple do not collapse 1-tuple into parenthesised type",
+        )
+
+        write_tree(
+            tmp,
+            {
                 "crates/a/tests/one.rs": """fn multi_tuple_a(x: u32, y: u32) -> (u32, u32) {
     let a = x.saturating_add(1);
     let b = y.saturating_mul(2);
@@ -1564,27 +1625,50 @@ def test_uppercase_and_raw_ident_binding_renames() -> None:
         write_tree(
             tmp,
             {
-                "crates/a/tests/one.rs": """fn kw_bind_a(kind: u32) -> u32 {
+                "crates/a/tests/one.rs": """fn kw_bind_a(kind: u32) -> String {
     let a = kind.saturating_add(1);
     let b = a.saturating_mul(2);
     let c = b.saturating_sub(3);
-    c ^ 0x55
+    format!("{kind}:{c}")
 }
 """,
-                "crates/a/tests/two.rs": """fn kw_bind_b(r#type: u32) -> u32 {
+                "crates/a/tests/two.rs": """fn kw_bind_b(r#type: u32) -> String {
     let a = r#type.saturating_add(1);
     let b = a.saturating_mul(2);
     let c = b.saturating_sub(3);
-    c ^ 0x55
+    format!("{type}:{c}")
 }
 """,
             },
         )
         assert_fail(
             run_dup_check(tmp, baseline),
-            "keyword-escaped raw identifier r#type normalises as parameter binding",
+            "keyword-escaped raw identifier r#type normalises across bindings and format captures",
             [
                 "crates/a/tests/two.rs:1 (fn kw_bind_b) duplicates crates/a/tests/one.rs:1 (fn kw_bind_a)",
+            ],
+        )
+
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """fn let_if_a(flag: bool, x: u32) -> u32 {
+    let val = if flag { x.saturating_add(1) } else { x.saturating_add(2) };
+    val.saturating_mul(3) ^ 0x55
+}
+""",
+                "crates/a/tests/two.rs": """fn let_if_b(flag: bool, x: u32) -> u32 {
+    let Input = if flag { x.saturating_add(1) } else { x.saturating_add(2) };
+    Input.saturating_mul(3) ^ 0x55
+}
+""",
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "uppercase let binding with if/else initialiser normalises identically to lowercase",
+            [
+                "crates/a/tests/two.rs:1 (fn let_if_b) duplicates crates/a/tests/one.rs:1 (fn let_if_a)",
             ],
         )
 
@@ -1683,6 +1767,34 @@ impl Walker {
             "calls to other receivers or types with matching names stay distinct",
         )
 
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """struct Palette;
+impl Palette {
+    fn red(&self, x: u32) -> u32 {
+        let a = x.saturating_add(1);
+        let b = a.saturating_mul(2);
+        self::red(b).saturating_sub(3)
+    }
+}
+""",
+                "crates/a/tests/two.rs": """struct Palette;
+impl Palette {
+    fn blue(&self, x: u32) -> u32 {
+        let a = x.saturating_add(1);
+        let b = a.saturating_mul(2);
+        self::blue(b).saturating_sub(3)
+    }
+}
+""",
+            },
+        )
+        assert_pass(
+            run_dup_check(tmp, baseline),
+            "module-qualified self::fn inside inherent methods resolves to distinct free functions",
+        )
+
 
 def test_block_in_match_scrutinee() -> None:
     with tempfile.TemporaryDirectory() as tmp:
@@ -1742,6 +1854,41 @@ def test_block_in_match_scrutinee() -> None:
             ],
         )
 
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """fn turbo_scrut_a() -> u32 {
+    let a = match None::<u32> {
+        Some(val) => val.saturating_add(1),
+        None => 0,
+    };
+    if let Some(item) = None::<u32> {
+        return a.saturating_add(item);
+    }
+    a
+}
+""",
+                "crates/a/tests/two.rs": """fn turbo_scrut_b() -> u32 {
+    let a = match None::<u32> {
+        Some(n) => n.saturating_add(1),
+        None => 0,
+    };
+    if let Some(picked) = None::<u32> {
+        return a.saturating_add(picked);
+    }
+    a
+}
+""",
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "closing turbofish > before match and if-let blocks is not treated as binary operator",
+            [
+                "crates/a/tests/two.rs:1 (fn turbo_scrut_b) duplicates crates/a/tests/one.rs:1 (fn turbo_scrut_a)",
+            ],
+        )
+
 
 def test_bitwise_or_after_try_operator_not_closure() -> None:
     with tempfile.TemporaryDirectory() as tmp:
@@ -1750,13 +1897,13 @@ def test_bitwise_or_after_try_operator_not_closure() -> None:
         write_tree(
             tmp,
             {
-                "crates/a/tests/one.rs": """fn bits_a(a: Result<u32, ()>, x: u32, y: u32, z: u32) -> Result<u32, ()> {
+                "crates/a/tests/one.rs": """fn bits_a(a: impl Fn() -> Result<u32, ()>, x: u32, y: u32, z: u32) -> Result<u32, ()> {
     let v = a()? | x | z;
     let w = v.saturating_add(y).saturating_mul(2);
     Ok(w ^ 0x55)
 }
 """,
-                "crates/a/tests/two.rs": """fn bits_b(a: Result<u32, ()>, x: u32, y: u32, z: u32) -> Result<u32, ()> {
+                "crates/a/tests/two.rs": """fn bits_b(a: impl Fn() -> Result<u32, ()>, x: u32, y: u32, z: u32) -> Result<u32, ()> {
     let v = a()? | y | z;
     let w = v.saturating_add(y).saturating_mul(2);
     Ok(w ^ 0x55)
@@ -1891,6 +2038,30 @@ where
             [
                 "crates/a/tests/two.rs:1 (fn gen_b) duplicates crates/a/tests/one.rs:1 (fn gen_a)",
             ],
+        )
+
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """fn pair_left<Left: Pair<Left = u32>>(x: Left) -> u32 {
+    let a = x.value().saturating_add(1);
+    let b = a.saturating_mul(2);
+    let c = b.saturating_sub(3);
+    c ^ 0x55
+}
+""",
+                "crates/a/tests/two.rs": """fn pair_right<Right: Pair<Right = u32>>(x: Right) -> u32 {
+    let a = x.value().saturating_add(1);
+    let b = a.saturating_mul(2);
+    let c = b.saturating_sub(3);
+    c ^ 0x55
+}
+""",
+            },
+        )
+        assert_pass(
+            run_dup_check(tmp, baseline),
+            "associated-type binding names matching generic type names stay distinct",
         )
 
 
