@@ -10199,6 +10199,260 @@ describe("App progressive disclosure & native settings", () => {
     });
   });
 
+  test("AllowanceCompareCard clears prior pin on explicit cadence switch and opens fallback at Latest", async () => {
+    const baseNow = 1_765_000_000;
+    const makePeer = (
+      id: ProviderSnapshot["id"],
+      display_name: string,
+      kind: "rolling_5h" | "weekly_7d",
+      windowSecs: number,
+      t0: number,
+      t1: number,
+    ): ProviderSnapshot => ({
+      id,
+      display_name,
+      short_code: display_name,
+      account_label: null,
+      account_active: null,
+      source_health: "live_local",
+      detected_path: `/tmp/${id}`,
+      state: {
+        status: "active",
+        plan_label: `${display_name} Plan`,
+        windows: [
+          {
+            kind,
+            pool_label: null,
+            used: 0.4,
+            elapsed: 0.4,
+            window_secs: windowSecs,
+            resets_in_secs: Math.floor(windowSecs / 2),
+            pace: { kind: "on_pace", headroom: 0.1 },
+            observed_at_unix_secs: t1,
+            cost_usd: null,
+            budget_usd: null,
+          },
+        ],
+        sparkline: [],
+        allowance_history: [
+          {
+            observed_at_unix_secs: t0,
+            used_percent: 20,
+            window_kind: kind,
+            reset_boundary: false,
+            offline_gap: false,
+          },
+          {
+            observed_at_unix_secs: t1,
+            used_percent: 40,
+            window_kind: kind,
+            reset_boundary: false,
+            offline_gap: false,
+          },
+        ],
+        top_attribution: null,
+      },
+      last_attempt: null,
+      reset_tokens: null,
+    });
+
+    const fiveHourPeers = [
+      makePeer("claude_pro", "Claude", "rolling_5h", 18_000, baseNow - 1_200, baseNow),
+      makePeer("google_ultra", "Google AI", "rolling_5h", 18_000, baseNow - 1_200, baseNow),
+    ];
+    const weeklyPeers = [
+      makePeer("open_code_go", "OpenCode", "weekly_7d", 604_800, baseNow - 7_200, baseNow),
+      makePeer("git_hub_copilot", "Copilot", "weekly_7d", 604_800, baseNow - 7_200, baseNow),
+    ];
+    const snapWith = (providers: ProviderSnapshot[]): DashboardSnapshot => ({
+      schema_version: 2,
+      captured_at_unix_secs: baseNow,
+      evaluated_at_unix_secs: baseNow,
+      active_count: providers.length,
+      degraded_count: 0,
+      total_providers: providers.length,
+      bottleneck: null,
+      providers,
+    });
+
+    const [snap, setSnap] = createSignal(snapWith([...fiveHourPeers, ...weeklyPeers]));
+    render(() => <AllowanceCompareCard snapshot={snap()} />);
+
+    // Scrub 5h to its earlier timestamp, then explicitly switch to 7d.
+    const initialFiveHour = screen.getByRole("slider", {
+      name: "Compare 5h allowance history",
+    }) as HTMLInputElement;
+    fireEvent.keyDown(initialFiveHour, { key: "Home" });
+    await waitFor(() => expect(initialFiveHour.value).toBe(String(baseNow - 1_200)));
+
+    fireEvent.click(screen.getByRole("button", { name: "7d" }));
+    const sevenDaySlider = (await screen.findByRole("slider", {
+      name: "Compare 7d allowance history",
+    })) as HTMLInputElement;
+    expect(sevenDaySlider.value).toBe(String(baseNow));
+
+    // Drop 7d below 2 peers -> fallback 5h opens at Latest instead of its old saved pin.
+    setSnap(snapWith([...fiveHourPeers, weeklyPeers[0]!]));
+    const fallbackFiveHour = (await screen.findByRole("slider", {
+      name: "Compare 5h allowance history",
+    })) as HTMLInputElement;
+    expect(fallbackFiveHour.value).toBe(String(baseNow));
+    expect(screen.getByTestId("allowance-compare-timestamp").textContent).toContain("Latest");
+
+    // Restore 7d, pin 7d to its earliest timestamp, drop 7d, then restore 7d untouched -> restores 7d's pin.
+    setSnap(snapWith([...fiveHourPeers, ...weeklyPeers]));
+    const restoredSevenDay = (await screen.findByRole("slider", {
+      name: "Compare 7d allowance history",
+    })) as HTMLInputElement;
+    fireEvent.keyDown(restoredSevenDay, { key: "Home" });
+    await waitFor(() => expect(restoredSevenDay.value).toBe(String(baseNow - 7_200)));
+
+    setSnap(snapWith([...fiveHourPeers, weeklyPeers[0]!]));
+    const secondFallback = (await screen.findByRole("slider", {
+      name: "Compare 5h allowance history",
+    })) as HTMLInputElement;
+    expect(secondFallback.value).toBe(String(baseNow));
+    expect(screen.getByTestId("allowance-compare-timestamp").textContent).toContain("Latest");
+
+    setSnap(snapWith([...fiveHourPeers, ...weeklyPeers]));
+    const repinnedSevenDay = (await screen.findByRole("slider", {
+      name: "Compare 7d allowance history",
+    })) as HTMLInputElement;
+    expect(repinnedSevenDay.value).toBe(String(baseNow - 7_200));
+
+    // Explicitly clicking 5h clears 5h's prior pin and opens at Latest even across a refresh.
+    fireEvent.click(screen.getByRole("button", { name: "5h" }));
+    const explicitFiveHour = (await screen.findByRole("slider", {
+      name: "Compare 5h allowance history",
+    })) as HTMLInputElement;
+    expect(explicitFiveHour.value).toBe(String(baseNow));
+    expect(screen.getByTestId("allowance-compare-timestamp").textContent).toContain("Latest");
+
+    setSnap({
+      ...snapWith([...fiveHourPeers, ...weeklyPeers]),
+      captured_at_unix_secs: baseNow + 60,
+      evaluated_at_unix_secs: baseNow + 60,
+    });
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "5h" }).getAttribute("aria-pressed")).toBe("true");
+      expect(
+        (screen.getByRole("slider", { name: "Compare 5h allowance history" }) as HTMLInputElement)
+          .value,
+      ).toBe(String(baseNow));
+      expect(screen.getByTestId("allowance-compare-timestamp").textContent).toContain("Latest");
+    });
+  });
+
+  test("AllowanceCompareCard steps across sparse timestamps with PageUp and PageDown", async () => {
+    const claudeTimestamps = [1_000, 1_020, 1_250, 1_900, 3_000];
+    const googleTimestamps = [1_000, 1_005, 1_200, 1_600, 2_400, 3_000];
+    // Union timestamps (9 entries, lastIdx = 8 -> pageStep = round(8 / 4) = 2):
+    // [1000, 1005, 1020, 1200, 1250, 1600, 1900, 2400, 3000]
+    const makePeer = (
+      id: ProviderSnapshot["id"],
+      display_name: string,
+      timestamps: number[],
+    ): ProviderSnapshot => ({
+      id,
+      display_name,
+      short_code: display_name,
+      account_label: null,
+      account_active: null,
+      source_health: "live_local",
+      detected_path: `/tmp/${id}`,
+      state: {
+        status: "active",
+        plan_label: `${display_name} Plan`,
+        windows: [
+          {
+            kind: "rolling_5h",
+            pool_label: null,
+            used: 0.5,
+            elapsed: 0.5,
+            window_secs: 18_000,
+            resets_in_secs: 9_000,
+            pace: { kind: "on_pace", headroom: 0.1 },
+            observed_at_unix_secs: 3_000,
+            cost_usd: null,
+            budget_usd: null,
+          },
+        ],
+        sparkline: [],
+        allowance_history: timestamps.map((ts, idx) => ({
+          observed_at_unix_secs: ts,
+          used_percent: (idx + 1) * 10,
+          window_kind: "rolling_5h" as const,
+          reset_boundary: false,
+          offline_gap: false,
+        })),
+        top_attribution: null,
+      },
+      last_attempt: null,
+      reset_tokens: null,
+    });
+
+    render(() => (
+      <AllowanceCompareCard
+        snapshot={{
+          schema_version: 2,
+          captured_at_unix_secs: 3_000,
+          evaluated_at_unix_secs: 3_000,
+          active_count: 2,
+          degraded_count: 0,
+          total_providers: 2,
+          bottleneck: null,
+          providers: [
+            makePeer("claude_pro", "Claude", claudeTimestamps),
+            makePeer("google_ultra", "Google AI", googleTimestamps),
+          ],
+        }}
+      />
+    ));
+
+    const slider = screen.getByRole("slider", {
+      name: "Compare 5h allowance history",
+    }) as HTMLInputElement;
+    expect(slider.value).toBe("3000");
+
+    const pageDown1 = new KeyboardEvent("keydown", {
+      key: "PageDown",
+      bubbles: true,
+      cancelable: true,
+    });
+    slider.dispatchEvent(pageDown1);
+    expect(pageDown1.defaultPrevented).toBe(true);
+    await waitFor(() => expect(slider.value).toBe("1900"));
+    expect(screen.getByTestId("allowance-compare-timestamp").textContent).not.toContain("Latest");
+
+    fireEvent.keyDown(slider, { key: "PageDown" });
+    await waitFor(() => expect(slider.value).toBe("1250"));
+
+    const pageUp1 = new KeyboardEvent("keydown", {
+      key: "PageUp",
+      bubbles: true,
+      cancelable: true,
+    });
+    slider.dispatchEvent(pageUp1);
+    expect(pageUp1.defaultPrevented).toBe(true);
+    await waitFor(() => expect(slider.value).toBe("1900"));
+
+    fireEvent.keyDown(slider, { key: "PageUp" });
+    await waitFor(() => {
+      expect(slider.value).toBe("3000");
+      expect(screen.getByTestId("allowance-compare-timestamp").textContent).toContain("Latest");
+    });
+
+    // Clamps cleanly at both bounds.
+    fireEvent.keyDown(slider, { key: "PageUp" });
+    await waitFor(() => expect(slider.value).toBe("3000"));
+    fireEvent.keyDown(slider, { key: "Home" });
+    await waitFor(() => expect(slider.value).toBe("1000"));
+    fireEvent.keyDown(slider, { key: "PageDown" });
+    await waitFor(() => expect(slider.value).toBe("1000"));
+    fireEvent.keyDown(slider, { key: "PageUp" });
+    await waitFor(() => expect(slider.value).toBe("1020"));
+  });
+
   test("formatHistoryTimestamp includes dates when comparison spans >= 7 calendar days", () => {
     // 2025-12-01 09:00 UTC (Monday) and 2025-12-08 09:00 UTC (next Monday)
     const mon1 = Date.UTC(2025, 11, 1, 9, 0, 0) / 1_000;
