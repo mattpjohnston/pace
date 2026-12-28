@@ -1194,7 +1194,54 @@ fn init_tracing(verbose: bool, color_mode: ColorMode) {
         .try_init();
 }
 
+// Crossterm 0.29 can retry EOF or EIO inside a read forever, even during
+// Ratatui's initial cursor query. Watch the same input independently for
+// the lifetime of the TUI command. No terminal remains to restore on hangup.
+#[cfg(unix)]
+fn watch_terminal_disconnect() -> std::io::Result<()> {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    use rustix::io::Errno;
+    use std::os::fd::{AsFd, OwnedFd};
+
+    let stdin = std::io::stdin();
+    let input: OwnedFd = if stdin.is_terminal() {
+        stdin.as_fd().try_clone_to_owned()?
+    } else {
+        std::fs::File::open("/dev/tty")?.into()
+    };
+    std::thread::Builder::new()
+        .name("terminal-watch".into())
+        .spawn(move || {
+            // Re-arm periodically on macOS, where a keypress can mask a later hangup.
+            let timeout = Timespec {
+                tv_sec: 1,
+                tv_nsec: 0,
+            };
+            let mut fds = [PollFd::new(&input, PollFlags::HUP)];
+            loop {
+                match poll(&mut fds, Some(&timeout)) {
+                    Ok(0) | Err(Errno::INTR) => {}
+                    Err(_) => return,
+                    Ok(_) => break,
+                }
+            }
+            let events = fds[0].revents();
+            // macOS can report NVAL for a healthy but unpollable /dev/tty.
+            if !events.contains(PollFlags::NVAL)
+                && events.intersects(PollFlags::HUP | PollFlags::ERR)
+            {
+                std::process::exit(0);
+            }
+        })?;
+    Ok(())
+}
+
 fn run_tui_command(fixture_dir: Option<&str>, now: u64, color_mode: ColorMode) -> ExitCode {
+    #[cfg(unix)]
+    if let Err(err) = watch_terminal_disconnect() {
+        eprintln!("pace tui error: {err}");
+        return ExitCode::FAILURE;
+    }
     let initial = fixture_dir.map_or_else(probe_local_instant, |dir| probe_fixture_dir(dir, now));
     let initial_spend =
         fixture_dir.map(|dir| probe_fixture_spend(dir, now, DEFAULT_SPEND_WINDOW_DAYS));

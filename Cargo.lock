@@ -1130,6 +1130,7 @@ dependencies = [
  "pace-providers",
  "pace-tui",
  "process-wrap",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
