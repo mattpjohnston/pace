@@ -1,0 +1,710 @@
+use crate::cache::{join_path, push_unique_path, static_label};
+use pace_core::{
+    BUDGET_CONFIG_SCHEMA_VERSION, BudgetConfig, BudgetPeriod, BudgetRule, Clock, CommandRunner,
+    FileSystem, FsError, MAX_BUDGET_RULES, NonEmptyLabel, ProviderId, ProviderSnapshot,
+    ProviderState, QuotaModel, SourceHealth, UsdAmount, make_budget_quota_window,
+};
+use std::collections::BTreeMap;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use tempfile::NamedTempFile;
+
+/// Filename for persisted zero-secret local spend budget rules.
+pub const BUDGETS_FILE_NAME: &str = "budgets.json";
+
+/// Maximum byte size accepted when reading or writing `budgets.json` (`64 KiB`).
+pub const MAX_BUDGETS_FILE_BYTES: usize = 64 * 1024;
+
+const MAX_MICROUSD: f64 = 1_000_000_000_000_000.0;
+
+/// Result of reading `<config_dir>/pace/budgets.json` (fallback `~/.config/pace/budgets.json`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BudgetsLoad {
+    /// No `budgets.json` file exists.
+    Missing,
+    /// Validated budget configuration loaded from disk.
+    Loaded(BudgetConfig),
+    /// File existed but was oversized, symlinked, unreadable, or invalid JSON.
+    Corrupt(String),
+}
+
+/// Returns the canonical path `<config_root>/pace/budgets.json`.
+#[must_use]
+pub fn budgets_path(config_root: &Path) -> PathBuf {
+    config_root.join("pace").join(BUDGETS_FILE_NAME)
+}
+
+fn budgets_candidates(fs: &dyn FileSystem) -> Vec<String> {
+    let mut candidates = Vec::new();
+    if let Some(config_dir) = fs.config_dir() {
+        push_unique_path(
+            &mut candidates,
+            join_path(&config_dir, &["pace", BUDGETS_FILE_NAME]),
+        );
+    }
+    if let Some(home) = fs.home_dir() {
+        push_unique_path(
+            &mut candidates,
+            join_path(home, &[".config", "pace", BUDGETS_FILE_NAME]),
+        );
+    }
+    candidates
+}
+
+/// Loads zero-secret local spend budget rules using bounded regular-file reads (no symlinks).
+#[must_use]
+pub fn load_budgets(fs: &dyn FileSystem) -> BudgetsLoad {
+    for path in budgets_candidates(fs) {
+        match fs.read_regular_bytes_bounded(&path, MAX_BUDGETS_FILE_BYTES) {
+            Ok((_, true)) => {
+                return BudgetsLoad::Corrupt(format!(
+                    "{BUDGETS_FILE_NAME} exceeds {MAX_BUDGETS_FILE_BYTES} byte limit"
+                ));
+            }
+            Ok((bytes, false)) => {
+                let Ok(raw) = std::str::from_utf8(&bytes) else {
+                    return BudgetsLoad::Corrupt(format!("{BUDGETS_FILE_NAME} is not valid UTF-8"));
+                };
+                return match serde_json::from_str::<BudgetConfig>(raw) {
+                    Ok(cfg) => BudgetsLoad::Loaded(cfg),
+                    Err(err) => BudgetsLoad::Corrupt(format!("invalid {BUDGETS_FILE_NAME}: {err}")),
+                };
+            }
+            Err(FsError::NotFound(_)) => {}
+            Err(err) => return BudgetsLoad::Corrupt(err.to_string()),
+        }
+    }
+    BudgetsLoad::Missing
+}
+
+/// Computes a SHA-256 fingerprint of `budgets.json` candidates, returning `None` when absent
+/// so warm caches created without `budgets.json` remain valid.
+#[must_use]
+pub fn budgets_state_fingerprint(fs: &dyn FileSystem) -> Option<String> {
+    use sha2::{Digest as _, Sha256};
+    use std::fmt::Write as _;
+
+    let candidates = budgets_candidates(fs);
+    let mut found_any = false;
+    let mut hasher = Sha256::new();
+    for path in candidates {
+        match fs.read_regular_bytes_bounded(&path, MAX_BUDGETS_FILE_BYTES) {
+            Ok((bytes, truncated)) => {
+                found_any = true;
+                hasher.update(if truncated {
+                    b"trunc:".as_slice()
+                } else {
+                    b"ok:".as_slice()
+                });
+                hasher.update(bytes.len().to_be_bytes());
+                hasher.update(&bytes);
+            }
+            Err(FsError::NotFound(_)) => {
+                hasher.update(b"missing");
+            }
+            Err(_) => {
+                found_any = true;
+                hasher.update(b"err");
+            }
+        }
+        hasher.update(b";");
+    }
+    if !found_any {
+        return None;
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    Some(hex)
+}
+
+/// Atomically writes validated `config` to `<config_root>/pace/budgets.json` rejecting symlinks.
+///
+/// # Errors
+///
+/// Returns an error if validation fails, the config directory or target is a symlink, the
+/// serialized payload exceeds [`MAX_BUDGETS_FILE_BYTES`], or disk persistence fails.
+pub fn save_budgets_to_dir(config_root: &Path, config: &BudgetConfig) -> Result<PathBuf, String> {
+    if config.schema_version != BUDGET_CONFIG_SCHEMA_VERSION {
+        return Err(format!(
+            "unsupported budgets schema_version {}, expected {BUDGET_CONFIG_SCHEMA_VERSION}",
+            config.schema_version
+        ));
+    }
+    if config.rules.len() > MAX_BUDGET_RULES {
+        return Err(format!(
+            "budgets config contains {} rules, max is {MAX_BUDGET_RULES}",
+            config.rules.len()
+        ));
+    }
+    let dir = config_root.join("pace");
+    if let Ok(meta) = std::fs::symlink_metadata(&dir)
+        && !meta.file_type().is_dir()
+    {
+        return Err("refusing to write budgets under non-directory or symlink path".to_owned());
+    }
+    std::fs::create_dir_all(&dir).map_err(|err| format!("failed to create config dir: {err}"))?;
+    if !std::fs::symlink_metadata(&dir)
+        .map_err(|err| format!("failed to stat config dir: {err}"))?
+        .file_type()
+        .is_dir()
+    {
+        return Err("refusing to write budgets under non-directory or symlink path".to_owned());
+    }
+    let target = dir.join(BUDGETS_FILE_NAME);
+    if let Ok(meta) = std::fs::symlink_metadata(&target)
+        && !meta.file_type().is_file()
+    {
+        return Err("refusing to overwrite symlink or non-regular budgets.json".to_owned());
+    }
+
+    let mut json = serde_json::to_string_pretty(config)
+        .map_err(|err| format!("failed to serialize budgets config: {err}"))?;
+    json.push('\n');
+    if json.len() > MAX_BUDGETS_FILE_BYTES {
+        return Err(format!(
+            "serialized {BUDGETS_FILE_NAME} exceeds {MAX_BUDGETS_FILE_BYTES} byte limit"
+        ));
+    }
+
+    let mut tmp =
+        NamedTempFile::new_in(&dir).map_err(|err| format!("failed to create temp file: {err}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = tmp
+            .as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o600));
+    }
+    tmp.write_all(json.as_bytes())
+        .map_err(|err| format!("failed to write temp budgets file: {err}"))?;
+    tmp.persist(&target)
+        .map_err(|err| format!("failed to persist {BUDGETS_FILE_NAME}: {}", err.error))?;
+    Ok(target)
+}
+
+/// Parses a budget spec such as `"$10/day"`, `"10.50/d"`, `"25/month"`, `"25/mo"`, or `"25/m"`.
+///
+/// # Errors
+///
+/// Returns an error if the format is malformed, the amount is zero/negative/non-finite/out of
+/// range, or the period token is unrecognized.
+pub fn parse_budget_spec(raw: &str) -> Result<(UsdAmount, BudgetPeriod), String> {
+    let trimmed = raw.trim();
+    let (amount_raw, period_raw) = trimmed
+        .split_once('/')
+        .ok_or_else(|| "expected `<amount>/<period>` (e.g. `$10/day` or `25/month`)".to_owned())?;
+    if period_raw.contains('/') {
+        return Err("expected a single `/` in `<amount>/<period>`".to_owned());
+    }
+    let period = BudgetPeriod::parse_str(period_raw).ok_or_else(|| {
+        format!(
+            "invalid budget period `{}` (expected day|daily|d or month|monthly|mo|m)",
+            period_raw.trim()
+        )
+    })?;
+    let amount_str = amount_raw.trim();
+    let unsigned = amount_str.strip_prefix('$').unwrap_or(amount_str);
+    let units = parse_tenth_cents_decimal(unsigned)?;
+    if units == 0 {
+        return Err("budget limit must be greater than zero USD".to_owned());
+    }
+    let amount = UsdAmount::from_tenth_cents(units).map_err(|err| err.to_string())?;
+    Ok((amount, period))
+}
+
+fn parse_tenth_cents_decimal(raw: &str) -> Result<u64, String> {
+    if raw.is_empty() {
+        return Err("missing budget dollar amount".to_owned());
+    }
+    let (int_part, frac_part) = if let Some((i, f)) = raw.split_once('.') {
+        if i.is_empty() || f.is_empty() || f.len() > 4 {
+            return Err(format!("invalid USD amount `{raw}`"));
+        }
+        (i, f)
+    } else {
+        (raw, "")
+    };
+    if !int_part.bytes().all(|b| b.is_ascii_digit())
+        || !frac_part.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(format!("invalid USD amount `{raw}`"));
+    }
+    let whole: u64 = int_part
+        .parse()
+        .map_err(|_| format!("USD amount `{raw}` is out of range"))?;
+    let mut scaled_frac = 0_u64;
+    for i in 0..4 {
+        let digit = frac_part
+            .as_bytes()
+            .get(i)
+            .map_or(0, |&b| u64::from(b - b'0'));
+        scaled_frac = scaled_frac * 10 + digit;
+    }
+    whole
+        .checked_mul(10_000)
+        .and_then(|base| base.checked_add(scaled_frac))
+        .ok_or_else(|| format!("USD amount `{raw}` is out of range"))
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "2026-12-28: finite non-negative USD clamped to <= 1e9 ($1B = 1e15 microusd < 2^53)"
+)]
+fn usd_f64_to_microusd(value: f64) -> u128 {
+    if !value.is_finite() || value <= 0.0 {
+        return 0;
+    }
+    let micro = value.mul_add(1_000_000.0, 0.5).clamp(0.0, MAX_MICROUSD);
+    u128::from(micro as u64)
+}
+
+fn microusd_to_usd_amount(micro: u128) -> UsdAmount {
+    let tenth_cents = u64::try_from(micro.saturating_add(50) / 100)
+        .unwrap_or(UsdAmount::MAX_TENTH_CENTS)
+        .min(UsdAmount::MAX_TENTH_CENTS);
+    UsdAmount::from_tenth_cents(tenth_cents).unwrap_or(UsdAmount::ZERO)
+}
+
+/// Attaches configured local spend budget windows onto matching provider snapshots.
+///
+/// Fast-paths immediately without scanning session logs when `budgets.rules` is empty.
+/// Preserves `Degraded` providers unchanged and avoids duplicating unscoped spend across
+/// read-only multi-account siblings (`account_active == Some(false)`).
+pub fn attach_local_budgets(
+    fs: &dyn FileSystem,
+    cmd: &dyn CommandRunner,
+    clock: &dyn Clock,
+    tz_offset_secs: i32,
+    persist_cache_root: Option<&Path>,
+    budgets: &BudgetConfig,
+    providers: &mut [ProviderSnapshot],
+) {
+    if budgets.rules.is_empty() {
+        return;
+    }
+    let spend = crate::spend::probe_spend(
+        fs,
+        cmd,
+        clock,
+        tz_offset_secs,
+        31,
+        persist_cache_root,
+        false,
+    );
+    let now_secs = clock.now_unix_secs();
+    let today_date = spend.today_date.as_str();
+    let month_prefix = today_date.get(..8);
+
+    let mut daily_micro: BTreeMap<ProviderId, u128> = BTreeMap::new();
+    let mut monthly_micro: BTreeMap<ProviderId, u128> = BTreeMap::new();
+    for bucket in &spend.daily {
+        let is_today = bucket.date == today_date;
+        let is_month = month_prefix.is_some_and(|m| bucket.date.starts_with(m));
+        if !is_today && !is_month {
+            continue;
+        }
+        for slice in &bucket.by_provider {
+            let micro = usd_f64_to_microusd(slice.cost_usd);
+            if is_today {
+                *daily_micro.entry(slice.provider_id).or_default() += micro;
+            }
+            if is_month {
+                *monthly_micro.entry(slice.provider_id).or_default() += micro;
+            }
+        }
+    }
+
+    for provider in providers.iter_mut() {
+        if !provider.id.descriptor().capabilities.supports_local_budget {
+            continue;
+        }
+        if matches!(provider.state, ProviderState::Degraded { .. }) {
+            continue;
+        }
+        let acct = provider.account_label.as_ref().map(NonEmptyLabel::as_str);
+        let applicable: Vec<&BudgetRule> = budgets
+            .rules_for_provider(provider.id, acct)
+            .into_iter()
+            .filter(|rule| rule.account_label.is_some() || provider.account_active != Some(false))
+            .collect();
+        if applicable.is_empty() {
+            continue;
+        }
+
+        let mut new_windows = Vec::with_capacity(applicable.len());
+        for rule in applicable {
+            let spent_micro = match rule.period {
+                BudgetPeriod::Daily => daily_micro.get(&provider.id).copied().unwrap_or(0),
+                BudgetPeriod::Monthly => monthly_micro.get(&provider.id).copied().unwrap_or(0),
+            };
+            let used_usd = microusd_to_usd_amount(spent_micro);
+            if let Ok(win) = make_budget_quota_window(
+                used_usd,
+                rule.limit_usd,
+                rule.period,
+                None,
+                now_secs,
+                tz_offset_secs,
+                Some(now_secs),
+            ) {
+                new_windows.push(win);
+            }
+        }
+        if new_windows.is_empty() {
+            continue;
+        }
+
+        match &mut provider.state {
+            ProviderState::Active { windows, .. } => {
+                for win in new_windows {
+                    let exists = windows
+                        .iter()
+                        .any(|w| w.kind == win.kind && w.pool_label == win.pool_label);
+                    if !exists {
+                        windows.push(win);
+                    }
+                }
+            }
+            ProviderState::Unconfigured { .. } => {
+                provider.source_health = SourceHealth::LiveLocal;
+                provider.quota_model = Some(QuotaModel::CreditBalance);
+                provider.state = ProviderState::Active {
+                    plan_label: static_label("Local budget"),
+                    windows: new_windows,
+                    sparkline: Vec::new(),
+                    allowance_history: Vec::new(),
+                    top_attribution: None,
+                };
+            }
+            ProviderState::Degraded { .. } => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        BudgetsLoad, MAX_BUDGETS_FILE_BYTES, attach_local_budgets, budgets_state_fingerprint,
+        load_budgets, parse_budget_spec, save_budgets_to_dir,
+    };
+    use crate::cache::{make_degraded, make_unconfigured, static_label};
+    use crate::fs_adapter::{NullCommandRunner, RealFileSystem};
+    use pace_core::{
+        BudgetConfig, BudgetPeriod, BudgetRule, FileSystem, FsError, NonEmptyLabel, ProviderId,
+        ProviderSnapshot, ProviderState, QuotaModel, Ratio, SourceHealth, UsdAmount, VirtualClock,
+        WindowDuration, WindowKind, make_quota_window,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tempfile::TempDir;
+
+    struct CountingFs {
+        inner: RealFileSystem,
+        reads: AtomicUsize,
+        lists: AtomicUsize,
+    }
+
+    impl FileSystem for CountingFs {
+        fn home_dir(&self) -> Option<&str> {
+            self.inner.home_dir()
+        }
+        fn cache_dir(&self) -> Option<String> {
+            self.inner.cache_dir()
+        }
+        fn config_dir(&self) -> Option<String> {
+            self.inner.config_dir()
+        }
+        fn data_dir(&self) -> Option<String> {
+            self.inner.data_dir()
+        }
+        fn is_dir(&self, path: &str) -> bool {
+            self.inner.is_dir(path)
+        }
+        fn mtime_unix_secs(&self, path: &str) -> Result<u64, FsError> {
+            self.inner.mtime_unix_secs(path)
+        }
+        fn read_to_string(&self, path: &str) -> Result<String, FsError> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            self.inner.read_to_string(path)
+        }
+        fn read_head(&self, path: &str, max_bytes: usize) -> Result<String, FsError> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            self.inner.read_head(path, max_bytes)
+        }
+        fn read_bytes_bounded(
+            &self,
+            path: &str,
+            max_bytes: usize,
+        ) -> Result<(Vec<u8>, bool), FsError> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            self.inner.read_bytes_bounded(path, max_bytes)
+        }
+        fn read_tail(&self, path: &str, max_bytes: usize) -> Result<String, FsError> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            self.inner.read_tail(path, max_bytes)
+        }
+        fn read_tail_filtered(
+            &self,
+            path: &str,
+            max_scan_bytes: usize,
+            needle: &str,
+            max_out_bytes: usize,
+        ) -> Result<Vec<String>, FsError> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            self.inner
+                .read_tail_filtered(path, max_scan_bytes, needle, max_out_bytes)
+        }
+        fn list_dir(&self, dir_path: &str) -> Result<Vec<String>, FsError> {
+            self.lists.fetch_add(1, Ordering::Relaxed);
+            self.inner.list_dir(dir_path)
+        }
+    }
+
+    #[test]
+    fn parse_budget_spec_accepts_valid_and_rejects_malformed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(
+            parse_budget_spec("$10/day")?,
+            (UsdAmount::new(10.0)?, BudgetPeriod::Daily)
+        );
+        assert_eq!(
+            parse_budget_spec("10.50/d")?,
+            (UsdAmount::new(10.5)?, BudgetPeriod::Daily)
+        );
+        assert_eq!(
+            parse_budget_spec("25/month")?,
+            (UsdAmount::new(25.0)?, BudgetPeriod::Monthly)
+        );
+        assert_eq!(
+            parse_budget_spec("25/mo")?,
+            (UsdAmount::new(25.0)?, BudgetPeriod::Monthly)
+        );
+        assert_eq!(
+            parse_budget_spec("0.25/m")?,
+            (UsdAmount::new(0.25)?, BudgetPeriod::Monthly)
+        );
+        for bad in [
+            "0/day",
+            "-10/day",
+            "$-10/day",
+            "NaN/day",
+            "inf/month",
+            "10.12345/day",
+            "10./day",
+            "10/week",
+            "10/day/extra",
+            "/day",
+        ] {
+            assert!(
+                parse_budget_spec(bad).is_err(),
+                "expected error for `{bad}`"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn save_load_fingerprint_and_symlink_protection() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let home = tmp.path().to_string_lossy().into_owned();
+        let fs = RealFileSystem::with_home(&home);
+        let cfg_root = tmp.path().join(".config");
+
+        assert_eq!(load_budgets(&fs), BudgetsLoad::Missing);
+        assert_eq!(budgets_state_fingerprint(&fs), None);
+
+        let mut cfg = BudgetConfig::default();
+        cfg.upsert(BudgetRule::new(
+            ProviderId::ClaudePro,
+            None,
+            BudgetPeriod::Daily,
+            UsdAmount::new(10.0)?,
+        )?)?;
+        let saved = save_budgets_to_dir(&cfg_root, &cfg)?;
+        assert_eq!(load_budgets(&fs), BudgetsLoad::Loaded(cfg.clone()));
+        let fp1 = budgets_state_fingerprint(&fs).ok_or("missing fingerprint")?;
+
+        cfg.upsert(BudgetRule::new(
+            ProviderId::ClaudePro,
+            None,
+            BudgetPeriod::Daily,
+            UsdAmount::new(20.0)?,
+        )?)?;
+        save_budgets_to_dir(&cfg_root, &cfg)?;
+        let fp2 = budgets_state_fingerprint(&fs).ok_or("missing fingerprint 2")?;
+        assert_ne!(fp1, fp2);
+
+        let oversized = vec![b' '; MAX_BUDGETS_FILE_BYTES + 1];
+        std::fs::write(&saved, oversized)?;
+        assert!(matches!(load_budgets(&fs), BudgetsLoad::Corrupt(_)));
+
+        std::fs::remove_file(&saved)?;
+        assert_eq!(budgets_state_fingerprint(&fs), None);
+
+        #[cfg(unix)]
+        {
+            let target = tmp.path().join("outside.json");
+            std::fs::write(&target, "{}")?;
+            std::os::unix::fs::symlink(&target, &saved)?;
+            assert!(save_budgets_to_dir(&cfg_root, &cfg).is_err());
+        }
+        Ok(())
+    }
+
+    fn sample_budget_fixture()
+    -> Result<(BudgetConfig, Vec<ProviderSnapshot>), Box<dyn std::error::Error>> {
+        let mut cfg = BudgetConfig::default();
+        for (id, acct, period, limit) in [
+            (ProviderId::ClaudePro, None, BudgetPeriod::Daily, 10.0),
+            (ProviderId::ClaudePro, None, BudgetPeriod::Monthly, 20.0),
+            (
+                ProviderId::ClaudePro,
+                Some("Work"),
+                BudgetPeriod::Daily,
+                50.0,
+            ),
+            (ProviderId::GrokUltra, None, BudgetPeriod::Daily, 5.0),
+            (ProviderId::OpenCodeGo, None, BudgetPeriod::Daily, 10.0),
+        ] {
+            let label = acct.map(NonEmptyLabel::new).transpose()?;
+            cfg.upsert(BudgetRule::new(id, label, period, UsdAmount::new(limit)?)?)?;
+        }
+        let sub_win = make_quota_window(
+            WindowKind::Rolling5h,
+            None,
+            Ratio::new(0.2)?,
+            Some(Ratio::new(0.5)?),
+            WindowDuration::ROLLING_5H,
+            Some(1_747_310_400),
+            None,
+            None,
+        );
+        let active_claude = ProviderSnapshot {
+            id: ProviderId::ClaudePro,
+            display_name: static_label("Claude"),
+            short_code: static_label("Claude"),
+            account_label: Some(NonEmptyLabel::new("Personal")?),
+            account_active: Some(true),
+            source_health: SourceHealth::LiveLocal,
+            detected_path: None,
+            state: ProviderState::Active {
+                plan_label: static_label("Claude Pro"),
+                windows: vec![sub_win],
+                sparkline: Vec::new(),
+                allowance_history: Vec::new(),
+                top_attribution: None,
+            },
+            last_attempt: None,
+            reset_tokens: None,
+            quota_model: None,
+        };
+        let mut sibling_claude = active_claude.clone();
+        sibling_claude.account_label = Some(NonEmptyLabel::new("Work")?);
+        sibling_claude.account_active = Some(false);
+        let providers = vec![
+            active_claude,
+            sibling_claude,
+            make_degraded(ProviderId::GrokUltra, None, "cli failed"),
+            make_unconfigured(
+                ProviderId::OpenCodeGo,
+                SourceHealth::Missing,
+                None,
+                "not installed",
+            ),
+        ];
+        Ok((cfg, providers))
+    }
+
+    #[test]
+    fn attach_local_budgets_fast_paths_empty_and_respects_states_and_siblings()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let home = tmp.path().to_string_lossy().into_owned();
+        let proj = tmp.path().join(".claude").join("projects").join("demo");
+        std::fs::create_dir_all(&proj)?;
+        // 2025-05-15T12:00:00Z = 1_747_310_400; 1M input tokens on claude-sonnet-4 is $3.00 per day.
+        std::fs::write(
+            proj.join("sess.jsonl"),
+            concat!(
+                r#"{"type":"assistant","timestamp":"2025-05-15T11:00:00Z","message":{"id":"m1","model":"claude-sonnet-4","usage":{"input_tokens":1000000,"output_tokens":0}}}"#,
+                "\n",
+                r#"{"type":"assistant","timestamp":"2025-05-10T11:00:00Z","message":{"id":"m2","model":"claude-sonnet-4","usage":{"input_tokens":1000000,"output_tokens":0}}}"#,
+                "\n",
+                r#"{"type":"assistant","timestamp":"2025-04-28T11:00:00Z","message":{"id":"m3","model":"claude-sonnet-4","usage":{"input_tokens":1000000,"output_tokens":0}}}"#,
+                "\n"
+            ),
+        )?;
+
+        let counting = CountingFs {
+            inner: RealFileSystem::with_home(&home),
+            reads: AtomicUsize::new(0),
+            lists: AtomicUsize::new(0),
+        };
+        let cmd = NullCommandRunner;
+        let clock = VirtualClock::new(1_747_310_400);
+
+        let mut empty_providers = vec![make_unconfigured(
+            ProviderId::ClaudePro,
+            SourceHealth::Missing,
+            None,
+            "not set up",
+        )];
+        attach_local_budgets(
+            &counting,
+            &cmd,
+            &clock,
+            0,
+            None,
+            &BudgetConfig::default(),
+            &mut empty_providers,
+        );
+        assert_eq!(counting.reads.load(Ordering::Relaxed), 0);
+        assert_eq!(counting.lists.load(Ordering::Relaxed), 0);
+
+        let (cfg, mut providers) = sample_budget_fixture()?;
+        attach_local_budgets(&counting, &cmd, &clock, 0, None, &cfg, &mut providers);
+
+        // Active primary receives unscoped Daily ($3/$10) and Monthly ($6/$20; April excluded).
+        let ProviderState::Active {
+            windows: p_wins, ..
+        } = &providers[0].state
+        else {
+            return Err("expected active primary".into());
+        };
+        assert_eq!(p_wins.len(), 3);
+        assert_eq!(p_wins[1].cost_usd, Some(UsdAmount::new(3.0)?));
+        assert_eq!(p_wins[1].budget_usd, Some(UsdAmount::new(10.0)?));
+        assert_eq!(p_wins[2].cost_usd, Some(UsdAmount::new(6.0)?));
+        assert_eq!(p_wins[2].budget_usd, Some(UsdAmount::new(20.0)?));
+
+        // Read-only sibling receives ONLY its exact-scoped Daily ($50) rule, never the unscoped Monthly rule.
+        let ProviderState::Active {
+            windows: s_wins, ..
+        } = &providers[1].state
+        else {
+            return Err("expected active sibling".into());
+        };
+        assert_eq!(s_wins.len(), 2);
+        assert_eq!(s_wins[1].budget_usd, Some(UsdAmount::new(50.0)?));
+
+        assert!(matches!(providers[2].state, ProviderState::Degraded { .. }));
+        assert_eq!(providers[3].source_health, SourceHealth::LiveLocal);
+        assert_eq!(providers[3].quota_model, Some(QuotaModel::CreditBalance));
+        let ProviderState::Active {
+            plan_label,
+            windows: o_wins,
+            ..
+        } = &providers[3].state
+        else {
+            return Err("expected promoted unconfigured provider".into());
+        };
+        assert_eq!(plan_label.as_str(), "Local budget");
+        assert_eq!(o_wins.len(), 1);
+        assert_eq!(o_wins[0].cost_usd, Some(UsdAmount::ZERO));
+        assert_eq!(o_wins[0].budget_usd, Some(UsdAmount::new(10.0)?));
+        Ok(())
+    }
+}

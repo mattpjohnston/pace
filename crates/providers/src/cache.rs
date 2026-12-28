@@ -361,7 +361,8 @@ pub fn load_usage_cache(fs: &dyn FileSystem) -> CacheLoad {
     CacheLoad::Missing
 }
 
-/// Looks up a cached provider entry by slug (`chatgpt-plus`), serde `snake_case` (`chat_gpt_plus`), or compact (`chatgpt_plus`).
+/// Looks up a cached provider entry by slug (`chatgpt-plus`), serde `snake_case` (`chat_gpt_plus`),
+/// compact (`chatgpt_plus`), or neutral provider alias (e.g. `claude`, `codex`, `gemini`).
 #[must_use]
 pub fn find_cached_entry(cache: &UsageCacheFile, id: ProviderId) -> Option<&CachedProviderEntry> {
     let serde_key = serde_json::to_value(id)
@@ -374,6 +375,12 @@ pub fn find_cached_entry(cache: &UsageCacheFile, id: ProviderId) -> Option<&Cach
         .get(id.cli_slug())
         .or_else(|| serde_key.as_deref().and_then(|k| cache.providers.get(k)))
         .or_else(|| cache.providers.get(&compact_snake))
+        .or_else(|| {
+            id.descriptor()
+                .aliases
+                .iter()
+                .find_map(|alias| cache.providers.get(*alias))
+        })
 }
 
 /// Resolves a provider snapshot from loaded or corrupt `usage.json` cache state, if applicable.
@@ -2839,5 +2846,33 @@ mod tests {
         assert_eq!(map_chatgpt_plan_label(Some("edu")), "ChatGPT Edu");
         assert_eq!(map_chatgpt_plan_label(Some("go")), "ChatGPT Go");
         assert_eq!(map_chatgpt_plan_label(Some("free")), "ChatGPT Free");
+    }
+
+    #[test]
+    fn find_cached_entry_resolves_neutral_aliases_after_canonical_keys()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let alias_only: super::UsageCacheFile = serde_json::from_str(
+            r#"{"providers":{"claude":{"plan_label":"Alias Claude"},"codex":{"plan_label":"Alias Codex"}}}"#,
+        )?;
+        assert_eq!(
+            super::find_cached_entry(&alias_only, ProviderId::ClaudePro)
+                .map(|e| e.plan_label.as_str()),
+            Some("Alias Claude")
+        );
+        assert_eq!(
+            super::find_cached_entry(&alias_only, ProviderId::ChatGptPlus)
+                .map(|e| e.plan_label.as_str()),
+            Some("Alias Codex")
+        );
+
+        let precedence: super::UsageCacheFile = serde_json::from_str(
+            r#"{"providers":{"chatgpt-plus":{"plan_label":"Slug"},"codex":{"plan_label":"Alias"}}}"#,
+        )?;
+        assert_eq!(
+            super::find_cached_entry(&precedence, ProviderId::ChatGptPlus)
+                .map(|e| e.plan_label.as_str()),
+            Some("Slug")
+        );
+        Ok(())
     }
 }

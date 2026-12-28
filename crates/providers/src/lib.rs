@@ -1,3 +1,4 @@
+pub mod budgets;
 pub mod cache;
 pub mod chatgpt_plus;
 pub mod claude_pro;
@@ -15,13 +16,18 @@ pub mod watchdog;
 pub mod web_parsers;
 pub mod web_telemetry;
 
+pub use budgets::{
+    BUDGETS_FILE_NAME, BudgetsLoad, MAX_BUDGETS_FILE_BYTES, attach_local_budgets, budgets_path,
+    budgets_state_fingerprint, load_budgets, parse_budget_spec, save_budgets_to_dir,
+};
 pub use fs_adapter::{
     NullCommandRunner, RealCommandRunner, RealFileSystem, SystemClock, augmented_search_path,
     local_utc_offset_secs, resolve_program_path,
 };
 pub use registry::{
     AMBIENT_STALE_MAX_AGE_SECS, AMBIENT_WARM_TTL_SECS, AmbientCacheOutcome, AmbientProbeResult,
-    BACKGROUND_REFRESH_COOLDOWN_SECS, BACKGROUND_REFRESH_DISABLE_ENV, RECENT_LIVE_GRACE_SECS,
+    BACKGROUND_REFRESH_COOLDOWN_SECS, BACKGROUND_REFRESH_DISABLE_ENV, ProviderAdapter,
+    ProviderProbeContext, ProviderProbeOutcome, ProviderRegistry, RECENT_LIVE_GRACE_SECS,
     is_background_refresh_disabled, load_cached_snapshot, load_local_retained_observation,
     load_retained_observation, preserve_recent_live_on_timeout, probe_all, probe_ambient_with,
     probe_fixture_dir, probe_fixture_with_cmd, probe_local_instant, probe_local_presence,
