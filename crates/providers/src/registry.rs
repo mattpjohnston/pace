@@ -1663,11 +1663,12 @@ fn probe_live_and_persist(
         opts.force_live,
         &opts.budget_tz,
     );
+    let snapshot_now = raw_snapshot.captured_at_unix_secs;
     let post_web_fp = crate::web_telemetry::web_telemetry_state_fingerprint(fs);
     let (mut snapshot, claude_restored) = preserve_recent_live_on_timeout_inner(
         previous.as_ref().map(|(_, s, _)| s),
         raw_snapshot,
-        clock.now_unix_secs(),
+        snapshot_now,
         RECENT_LIVE_GRACE_SECS,
     );
     let web_unchanged = opts.persist_cache_root.map_or_else(
@@ -4711,6 +4712,131 @@ mod tests {
             .find(|p| p.id == ProviderId::GrokUltra)
             .ok_or("missing grok5")?;
         assert!(matches!(grok5.state, ProviderState::Unconfigured { .. }));
+        Ok(())
+    }
+
+    struct JumpAfterClock {
+        before: u64,
+        after: u64,
+        jump_at: usize,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+    impl pace_core::Clock for JumpAfterClock {
+        fn now_unix_secs(&self) -> u64 {
+            if self
+                .calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                < self.jump_at
+            {
+                self.before
+            } else {
+                self.after
+            }
+        }
+    }
+
+    struct GrokTimeoutRunner;
+    impl pace_core::CommandRunner for GrokTimeoutRunner {
+        fn run(
+            &self,
+            program: &str,
+            _args: &[&str],
+            _timeout_ms: u64,
+        ) -> Result<pace_core::CommandOutput, pace_core::CommandError> {
+            if program == "grok" {
+                return Err(pace_core::CommandError::TimedOut {
+                    program: program.to_owned(),
+                    timeout_ms: 1_000,
+                });
+            }
+            Err(pace_core::CommandError::NotFound(program.to_owned()))
+        }
+    }
+
+    #[test]
+    fn probe_live_and_persist_keeps_snapshot_anchor_across_midnight_timeout_recovery()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let tmp = tempfile::TempDir::new()?;
+        let home = tmp.path().to_string_lossy().into_owned();
+        let grok_dir = tmp.path().join(".grok");
+        std::fs::create_dir_all(&grok_dir)?;
+        let mut cfg = pace_core::BudgetConfig::default();
+        cfg.upsert(pace_core::BudgetRule::new(
+            ProviderId::ClaudePro,
+            None,
+            pace_core::BudgetPeriod::Daily,
+            pace_core::UsdAmount::new(10.0)?,
+        )?)?;
+        crate::budgets::save_budgets_to_dir(&tmp.path().join(".config"), &cfg)?;
+
+        let may14_end =
+            u64::try_from(pace_core::ymd_to_days_since_epoch("2026-05-14").ok_or("bad date")?)?
+                * 86_400
+                + 86_399;
+        let may15_start = may14_end + 2;
+        let fs = crate::fs_adapter::RealFileSystem::with_home(&home);
+        let cmd = GrokTimeoutRunner;
+        let opts = super::LiveProbeOpts {
+            persist_cache_root: None,
+            allow_macos_keychain: false,
+            force_live: true,
+            budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
+        };
+        let prev_grok = test_live_provider(
+            ProviderId::GrokUltra,
+            "Grok",
+            "Grok",
+            &grok_dir.to_string_lossy(),
+            "Grok",
+            vec![make_quota_window(
+                WindowKind::Rolling5h,
+                None,
+                Ratio::new(0.25)?,
+                Some(Ratio::new(0.5)?),
+                WindowDuration::ROLLING_5H,
+                Some(may14_end - 60),
+                None,
+                None,
+            )],
+            25,
+        );
+        let prev = Some((
+            String::new(),
+            build_dashboard(may14_end - 60, vec![prev_grok]),
+            crate::claude_pro::ClaudeSnapshotAuth::NonOauth,
+        ));
+
+        let baseline_clock = JumpAfterClock {
+            before: may14_end,
+            after: may15_start,
+            jump_at: usize::MAX,
+            calls: AtomicUsize::new(0),
+        };
+        let _ =
+            super::probe_live_and_persist(&fs, &cmd, &baseline_clock, None, prev.clone(), &opts);
+        let probe_calls = baseline_clock.calls.load(Ordering::Relaxed);
+
+        let midnight_clock = JumpAfterClock {
+            before: may14_end,
+            after: may15_start,
+            jump_at: probe_calls,
+            calls: AtomicUsize::new(0),
+        };
+        let snap = super::probe_live_and_persist(&fs, &cmd, &midnight_clock, None, prev, &opts);
+        assert_eq!(snap.captured_at_unix_secs, may14_end);
+        assert_eq!(midnight_clock.calls.load(Ordering::Relaxed), probe_calls);
+        let claude = snap
+            .providers
+            .iter()
+            .find(|p| p.id == ProviderId::ClaudePro)
+            .ok_or("missing claude")?;
+        let ProviderState::Active { windows, .. } = &claude.state else {
+            return Err("expected active claude budget".into());
+        };
+        assert_eq!(windows[0].observed_at_unix_secs, Some(may14_end));
+        assert_eq!(windows[0].resets_at_unix_secs, Some(may14_end + 1));
         Ok(())
     }
 }
