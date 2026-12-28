@@ -82,15 +82,20 @@ fn history_scope_key(
     window_kind: pace_core::WindowKind,
     window_secs: u64,
     pool_label: Option<&str>,
+    budget_tenth_cents: Option<u64>,
 ) -> String {
     let duration_key = history_window_duration_key(window_kind, window_secs);
     let tail = serde_json::to_string(&(account_label.unwrap_or(""), pool_label.unwrap_or("")))
         .unwrap_or_else(|_| "[\"\",\"\"]".to_owned());
-    format!(
+    let base = format!(
         "{}|{source_class}|{}|{duration_key}|{tail}",
         id.cli_slug(),
         window_kind_slug(window_kind)
-    )
+    );
+    match budget_tenth_cents {
+        Some(limit) => format!("{base}|budget:{limit}"),
+        None => base,
+    }
 }
 
 fn web_history_key_prefix(id: pace_core::ProviderId) -> String {
@@ -103,12 +108,13 @@ pub(crate) fn select_primary_history_window(windows: &[QuotaWindow]) -> Option<&
 
 pub(crate) fn primary_history_window_identity(
     windows: &[QuotaWindow],
-) -> Option<(pace_core::WindowKind, u64, Option<String>)> {
+) -> Option<(pace_core::WindowKind, u64, Option<String>, Option<u64>)> {
     let win = select_primary_history_window(windows)?;
     Some((
         win.kind,
         history_window_duration_key(win.kind, win.window_secs.as_secs()),
         win.pool_label.as_ref().map(|l| l.as_str().to_owned()),
+        win.budget_usd.map(pace_core::UsdAmount::to_tenth_cents),
     ))
 }
 
@@ -318,6 +324,7 @@ fn attach_entries_to_snapshot_with_origin(
                         .pool_label
                         .as_ref()
                         .map(pace_core::NonEmptyLabel::as_str),
+                    primary.budget_usd.map(pace_core::UsdAmount::to_tenth_cents),
                 );
                 if let Some(ring) = entries.get(&key) {
                     let valid: Vec<pace_core::AllowanceHistoryPoint> = ring
@@ -400,6 +407,7 @@ where
                 win.pool_label
                     .as_ref()
                     .map(pace_core::NonEmptyLabel::as_str),
+                win.budget_usd.map(pace_core::UsdAmount::to_tenth_cents),
             );
             let ring = entries.entry(key).or_default();
             if ring
@@ -1106,6 +1114,7 @@ mod tests {
             WindowKind::Rolling5h,
             WindowDuration::ROLLING_5H.as_secs(),
             None,
+            None,
         );
         let codex_key = super::history_scope_key(
             ProviderId::ChatGptPlus,
@@ -1114,6 +1123,7 @@ mod tests {
             WindowKind::Rolling5h,
             WindowDuration::ROLLING_5H.as_secs(),
             None,
+            None,
         );
         let broken_scope_key = super::history_scope_key(
             ProviderId::GrokUltra,
@@ -1121,6 +1131,7 @@ mod tests {
             "local",
             WindowKind::Rolling5h,
             WindowDuration::ROLLING_5H.as_secs(),
+            None,
             None,
         );
 
@@ -1368,6 +1379,76 @@ mod tests {
             entries.keys().any(|k| k.starts_with("chatgpt-plus|local|")),
             "unrelated local CLI ring should still persist cleanly: {entries:?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn budget_limit_change_starts_fresh_history_ring_without_false_reset()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let t0 = 1_765_000_000_u64;
+        let mk_budget_snap =
+            |ts: u64, spent: f64, limit: f64| -> Result<_, Box<dyn std::error::Error>> {
+                let win = pace_core::make_budget_quota_window(
+                    pace_core::UsdAmount::new(spent)?,
+                    pace_core::UsdAmount::new(limit)?,
+                    pace_core::BudgetPeriod::Daily,
+                    None,
+                    ts,
+                    0,
+                    Some(ts),
+                )?;
+                Ok(build_dashboard(
+                    ts,
+                    vec![ProviderSnapshot {
+                        id: ProviderId::GrokUltra,
+                        display_name: label("Grok"),
+                        short_code: label("Grok"),
+                        account_label: None,
+                        account_active: None,
+                        source_health: SourceHealth::LiveLocal,
+                        detected_path: None,
+                        state: ProviderState::Active {
+                            plan_label: label("Local budget"),
+                            windows: vec![win],
+                            sparkline: Vec::new(),
+                            allowance_history: Vec::new(),
+                            top_attribution: None,
+                        },
+                        last_attempt: None,
+                        reset_tokens: None,
+                        quota_model: Some(pace_core::QuotaModel::CreditBalance),
+                    }],
+                ))
+            };
+
+        let mut s1 = mk_budget_snap(t0, 8.0, 10.0)?;
+        record_and_attach_allowance_history(tmp.path(), &mut s1);
+        let mut s2 = mk_budget_snap(t0 + 60, 8.0, 20.0)?;
+        record_and_attach_allowance_history(tmp.path(), &mut s2);
+
+        let ProviderState::Active {
+            allowance_history: h2,
+            ..
+        } = &s2.providers[0].state
+        else {
+            return Err("expected active provider".into());
+        };
+        assert_eq!(h2.len(), 1);
+        assert_eq!(h2[0].used_percent, 40);
+        assert!(!h2[0].reset_boundary);
+
+        let mut s1_again = mk_budget_snap(t0 + 120, 8.0, 10.0)?;
+        attach_allowance_history(tmp.path(), &mut s1_again);
+        let ProviderState::Active {
+            allowance_history: h1,
+            ..
+        } = &s1_again.providers[0].state
+        else {
+            return Err("expected active provider".into());
+        };
+        assert_eq!(h1.len(), 1);
+        assert_eq!(h1[0].used_percent, 80);
         Ok(())
     }
 }
