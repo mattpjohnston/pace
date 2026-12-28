@@ -8483,4 +8483,165 @@ describe("App progressive disclosure & native settings", () => {
       ).toBe("true"),
     );
   });
+
+  test("assignProviderRowKeys keeps open drawers attached across mixed unlabeled and labeled rows", async () => {
+    let pushSnapshot: ((snap: DashboardSnapshot) => void) | undefined;
+    const makeClaude = (account_label: string | null, tag: string): ProviderSnapshot => ({
+      id: "claude_pro",
+      display_name: "Claude Pro",
+      short_code: "Claude",
+      account_label,
+      account_active: null,
+      source_health: "live_local",
+      detected_path: `/tmp/${tag}`,
+      state: {
+        status: "active",
+        plan_label: `Plan ${tag}`,
+        windows: [
+          {
+            kind: "rolling_5h",
+            pool_label: null,
+            used: 0.4,
+            elapsed: 0.3,
+            window_secs: 18_000,
+            resets_in_secs: 12_600,
+            resets_at_unix_secs: 1_765_012_600,
+            pace: { kind: "on_pace", headroom: 0.1 },
+            observed_at_unix_secs: 1_765_000_000,
+            cost_usd: null,
+            budget_usd: null,
+          },
+        ],
+        sparkline: [10, 20, 40],
+        top_attribution: null,
+      },
+      last_attempt: null,
+      reset_tokens: null,
+    });
+    const emit = (providers: ProviderSnapshot[], capturedAt: number) => {
+      pushSnapshot?.({
+        schema_version: 2,
+        captured_at_unix_secs: capturedAt,
+        evaluated_at_unix_secs: capturedAt,
+        active_count: providers.length,
+        degraded_count: 0,
+        total_providers: providers.length,
+        bottleneck: null,
+        providers,
+      });
+    };
+
+    vi.spyOn(bridge, "subscribeSnapshotUpdates").mockImplementation(async (cb) => {
+      pushSnapshot = cb;
+      return () => {};
+    });
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue({
+      schema_version: 2,
+      captured_at_unix_secs: 300,
+      evaluated_at_unix_secs: 300,
+      active_count: 1,
+      degraded_count: 0,
+      total_providers: 1,
+      bottleneck: null,
+      providers: [makeClaude("Personal", "p")],
+    });
+    window.history.replaceState({}, "", "/");
+    render(() => <App />);
+
+    const btnFor = (sel: string) =>
+      within(document.querySelector(sel) as HTMLElement).getByRole("button", { name: /trace$/ });
+    const nullSel = '[data-provider-account-section="claude_pro::"]';
+    const personalSel = '[data-provider-account-section="claude_pro::Personal"]';
+    const workSel = '[data-provider-account-section="claude_pro::Work"]';
+
+    // [Personal(open)] -> [null] -> [null, Personal] keeps drawer on Personal, not null.
+    await waitFor(() => expect(btnFor(personalSel)).toBeTruthy());
+    fireEvent.click(btnFor(personalSel));
+    await waitFor(() => expect(btnFor(personalSel).getAttribute("aria-expanded")).toBe("true"));
+    let ts = 301;
+    emit([makeClaude(null, "u")], ts++);
+    await waitFor(() => expect(btnFor(nullSel).getAttribute("aria-expanded")).toBe("true"));
+    emit([makeClaude(null, "u"), makeClaude("Personal", "p")], ts++);
+    await waitFor(() => {
+      expect(btnFor(personalSel).getAttribute("aria-expanded")).toBe("true");
+      expect(btnFor(nullSel).getAttribute("aria-expanded")).toBe("false");
+    });
+
+    // [null(closed), Personal(open)] -> [null] -> [null, Personal] keeps null closed and Personal open.
+    emit([makeClaude(null, "u")], ts++);
+    await waitFor(() => expect(btnFor(nullSel).getAttribute("aria-expanded")).toBe("false"));
+    emit([makeClaude(null, "u"), makeClaude("Personal", "p")], ts++);
+    await waitFor(() => {
+      expect(btnFor(personalSel).getAttribute("aria-expanded")).toBe("true");
+      expect(btnFor(nullSel).getAttribute("aria-expanded")).toBe("false");
+    });
+
+    // Reversed order: [Personal(open)] -> [null] -> [Personal, null] keeps drawer on Personal.
+    emit([makeClaude("Personal", "p")], ts++);
+    await waitFor(() => expect(btnFor(personalSel).getAttribute("aria-expanded")).toBe("true"));
+    emit([makeClaude(null, "u")], ts++);
+    await waitFor(() => expect(btnFor(nullSel).getAttribute("aria-expanded")).toBe("true"));
+    emit([makeClaude("Personal", "p"), makeClaude(null, "u")], ts++);
+    await waitFor(() => {
+      expect(btnFor(personalSel).getAttribute("aria-expanded")).toBe("true");
+      expect(btnFor(nullSel).getAttribute("aria-expanded")).toBe("false");
+    });
+
+    // [Personal(open)] -> [null] -> [null, Work] -> [null, Personal, Work] yields key back to Personal.
+    emit([makeClaude("Personal", "p")], ts++);
+    await waitFor(() => expect(btnFor(personalSel).getAttribute("aria-expanded")).toBe("true"));
+    emit([makeClaude(null, "u")], ts++);
+    await waitFor(() => expect(btnFor(nullSel).getAttribute("aria-expanded")).toBe("true"));
+    emit([makeClaude(null, "u"), makeClaude("Work", "w")], ts++);
+    await waitFor(() => expect(btnFor(workSel).getAttribute("aria-expanded")).toBe("false"));
+    emit([makeClaude(null, "u"), makeClaude("Personal", "p"), makeClaude("Work", "w")], ts++);
+    await waitFor(() => {
+      expect(btnFor(personalSel).getAttribute("aria-expanded")).toBe("true");
+      expect(btnFor(nullSel).getAttribute("aria-expanded")).toBe("false");
+      expect(btnFor(workSel).getAttribute("aria-expanded")).toBe("false");
+    });
+
+    // [null(open), Personal(open)] -> [Personal] -> [null] -> [null, Personal] keeps both open.
+    fireEvent.click(btnFor(nullSel));
+    await waitFor(() => expect(btnFor(nullSel).getAttribute("aria-expanded")).toBe("true"));
+    emit([makeClaude("Personal", "p")], ts++);
+    await waitFor(() => expect(btnFor(personalSel).getAttribute("aria-expanded")).toBe("true"));
+    emit([makeClaude(null, "u")], ts++);
+    await waitFor(() => expect(btnFor(nullSel).getAttribute("aria-expanded")).toBe("true"));
+    emit([makeClaude(null, "u"), makeClaude("Personal", "p")], ts++);
+    await waitFor(() => {
+      expect(btnFor(nullSel).getAttribute("aria-expanded")).toBe("true");
+      expect(btnFor(personalSel).getAttribute("aria-expanded")).toBe("true");
+    });
+
+    // Repeated mixed <-> single cycles keep each row's drawer state isolated without drifting.
+    fireEvent.click(btnFor(nullSel));
+    await waitFor(() => expect(btnFor(nullSel).getAttribute("aria-expanded")).toBe("false"));
+    for (let cycle = 0; cycle < 8; cycle += 1) {
+      emit([makeClaude("Personal", "p")], ts++);
+      await waitFor(() => expect(btnFor(personalSel).getAttribute("aria-expanded")).toBe("true"));
+      emit([makeClaude(null, "u")], ts++);
+      await waitFor(() => expect(btnFor(nullSel).getAttribute("aria-expanded")).toBe("true"));
+      emit([makeClaude(null, "u"), makeClaude("Personal", "p")], ts++);
+      await waitFor(() => {
+        expect(btnFor(personalSel).getAttribute("aria-expanded")).toBe("true");
+        expect(btnFor(nullSel).getAttribute("aria-expanded")).toBe("false");
+      });
+    }
+
+    // [Personal(closed)] -> [null] -> open null -> [null, Personal] keeps drawer on null, not Personal.
+    emit([makeClaude("Personal", "p")], ts++);
+    await waitFor(() => expect(btnFor(personalSel).getAttribute("aria-expanded")).toBe("true"));
+    fireEvent.click(btnFor(personalSel));
+    await waitFor(() => expect(btnFor(personalSel).getAttribute("aria-expanded")).toBe("false"));
+    emit([makeClaude(null, "u")], ts++);
+    await waitFor(() => expect(btnFor(nullSel).getAttribute("aria-expanded")).toBe("false"));
+    fireEvent.click(btnFor(nullSel));
+    await waitFor(() => expect(btnFor(nullSel).getAttribute("aria-expanded")).toBe("true"));
+    emit([makeClaude(null, "u"), makeClaude("Personal", "p")], ts++);
+    await waitFor(() => {
+      expect(btnFor(nullSel).getAttribute("aria-expanded")).toBe("true");
+      expect(btnFor(personalSel).getAttribute("aria-expanded")).toBe("false");
+    });
+  });
 });

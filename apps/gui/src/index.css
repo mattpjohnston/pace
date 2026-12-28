@@ -1227,17 +1227,6 @@ html[data-theme="windows"] .pace-seg-btn[aria-pressed="true"] {
     "liga" 0;
 }
 
-@media (max-width: 560px) {
-  .pace-spend-readout {
-    min-height: 34px;
-    align-items: flex-start;
-  }
-
-  .pace-spend-readout-row {
-    flex-wrap: wrap;
-  }
-}
-
 /* Popover compact Today spend strip */
 .pace-popover-spend {
   display: flex;
@@ -1278,6 +1267,15 @@ html[data-theme="windows"] .pace-seg-btn[aria-pressed="true"] {
   .pace-spend-kpi-grid,
   .pace-spend-kpi-grid[data-cols="3"] {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .pace-spend-readout {
+    min-height: 34px;
+    align-items: flex-start;
+  }
+
+  .pace-spend-readout-row {
+    flex-wrap: wrap;
   }
 }
 

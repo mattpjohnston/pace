@@ -2792,7 +2792,7 @@ test("Settings layouts wrap cleanly across 720x540, 640x460, 600x540, and 376x54
 }) => {
   const consoleErrors: string[] = [];
   page.on("console", (msg) => {
-    if (msg.type() === "error") consoleErrors.push(msg.text());
+    if (msg.type() === "error" || msg.type() === "warning") consoleErrors.push(msg.text());
   });
   page.on("pageerror", (err) => consoleErrors.push(String(err)));
 
@@ -2939,5 +2939,69 @@ test("Settings layouts wrap cleanly across 720x540, 640x460, 600x540, and 376x54
     client: document.documentElement.clientWidth,
   }));
   expect(compactOverflow.doc).toBeLessThanOrEqual(compactOverflow.client);
+
+  // Dedicated Settings Spend readout height stays locked (<= 1px shift) across container breakpoints.
+  await page.goto("/?window=settings&tab=spend");
+  await expect(page.getByRole("heading", { name: "Usage & Spend", level: 1 })).toBeVisible();
+  for (const period of ["30d", "90d"]) {
+    await page
+      .getByRole("radiogroup", { name: "Spend lookback period" })
+      .getByRole("radio", { name: period })
+      .click();
+    for (const width of [376, 560, 561, 580, 600, 640, 720]) {
+      await page.setViewportSize({ width, height: 760 });
+      await page.evaluate(
+        () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))),
+      );
+      const before = await page.evaluate(() => {
+        const readout = document.querySelector<HTMLElement>('[data-testid="spend-chart-readout"]');
+        const chart = document.querySelector<HTMLElement>('[data-testid="spend-daily-chart"]');
+        if (!readout || !chart) return null;
+        const rr = readout.getBoundingClientRect();
+        const cr = chart.getBoundingClientRect();
+        return {
+          readoutH: rr.height,
+          deltaY: cr.top - rr.bottom,
+          chartY: cr.top,
+          overflow: document.documentElement.scrollWidth <= document.documentElement.clientWidth,
+        };
+      });
+      expect(before, `before metrics at ${period} ${width}px`).not.toBeNull();
+      expect(before?.overflow, `overflow at ${period} ${width}px`).toBe(true);
+      await page.getByTestId("spend-daily-chart").focus();
+      await page.keyboard.press("End");
+      await expect(page.getByTestId("spend-chart-readout")).toContainText("Dec 6");
+      await page.evaluate(
+        () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))),
+      );
+      const after = await page.evaluate(() => {
+        const readout = document.querySelector<HTMLElement>('[data-testid="spend-chart-readout"]');
+        const chart = document.querySelector<HTMLElement>('[data-testid="spend-daily-chart"]');
+        if (!readout || !chart) return null;
+        const rr = readout.getBoundingClientRect();
+        const cr = chart.getBoundingClientRect();
+        return { readoutH: rr.height, deltaY: cr.top - rr.bottom, chartY: cr.top };
+      });
+      expect(after, `after metrics at ${period} ${width}px`).not.toBeNull();
+      expect(
+        Math.abs((after?.readoutH ?? 0) - (before?.readoutH ?? 0)),
+        `readoutH delta at ${period} ${width}px`,
+      ).toBeLessThanOrEqual(1);
+      expect(
+        Math.abs((after?.deltaY ?? 0) - (before?.deltaY ?? 0)),
+        `gap delta at ${period} ${width}px`,
+      ).toBeLessThanOrEqual(1);
+      expect(
+        Math.abs((after?.chartY ?? 0) - (before?.chartY ?? 0)),
+        `chartY delta at ${period} ${width}px`,
+      ).toBeLessThanOrEqual(1);
+      await page.keyboard.press("Escape");
+      await page.evaluate(() => {
+        if (document.activeElement instanceof HTMLElement) {
+          document.activeElement.blur();
+        }
+      });
+    }
+  }
   expect(consoleErrors).toEqual([]);
 });

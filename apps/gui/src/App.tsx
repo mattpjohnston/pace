@@ -141,12 +141,18 @@ function assignProviderRowKeys(
   const usedPrevIndices = new Set<number>();
   const recordedInstKeys = new Set<string>();
   const assigned: Array<string | undefined> = Array.from({ length: nextProviders.length });
+  const nextLabeledInstKeys = new Set<string>();
+  for (const provider of nextProviders) {
+    if (provider.account_label != null) {
+      nextLabeledInstKeys.add(providerInstanceKey(provider));
+    }
+  }
   // Keep synthetic duplicate keys in a namespace disjoint from `${providerId}::${accountLabel}`.
   const allocSyntheticKey = (): string => {
     let key: string;
     do {
       key = `row#${allocId()}`;
-    } while (usedKeys.has(key));
+    } while (usedKeys.has(key) || keyOwner.has(key));
     return key;
   };
   const canUseFor = (candidate: string, instKey: string, isLabeled: boolean): boolean => {
@@ -164,29 +170,40 @@ function assignProviderRowKeys(
         keyOwner.delete(prevRemembered);
       }
       keyOwner.set(key, instKey);
+      rememberedRowKeys.set(instKey, key);
+    } else if (!keyOwner.has(key)) {
+      // Never overwrite null's remembered key with a key borrowed from a labeled account.
+      rememberedRowKeys.set(instKey, key);
     }
-    rememberedRowKeys.set(instKey, key);
   };
 
-  // Pass 1: preserve exact live matches first so returning siblings never steal an active row key.
-  for (let i = 0; i < nextProviders.length; i += 1) {
-    const provider = nextProviders[i];
-    if (!provider) continue;
-    const instKey = providerInstanceKey(provider);
-    const isLabeled = provider.account_label != null;
-    const prevIdx = previous.findIndex(
-      (p, idx) =>
-        !usedPrevIndices.has(idx) &&
-        p.id === provider.id &&
-        (p.account_label ?? null) === (provider.account_label ?? null),
-    );
-    if (prevIdx >= 0) {
-      const exactPrev = previous[prevIdx];
-      if (exactPrev && !usedKeys.has(exactPrev.rowKey)) {
-        usedPrevIndices.add(prevIdx);
-        usedKeys.add(exactPrev.rowKey);
-        assigned[i] = exactPrev.rowKey;
-        recordKey(instKey, exactPrev.rowKey, isLabeled);
+  // Pass 1a: preserve exact live matches for labeled accounts first so an unlabeled row holding
+  // a transiently borrowed key can never evict its labeled owner.
+  // Pass 1b: preserve exact live matches for unlabeled accounts unless the key's labeled owner
+  // is present in this snapshot.
+  for (const matchLabeled of [true, false]) {
+    for (let i = 0; i < nextProviders.length; i += 1) {
+      if (assigned[i] !== undefined) continue;
+      const provider = nextProviders[i];
+      if (!provider) continue;
+      const isLabeled = provider.account_label != null;
+      if (isLabeled !== matchLabeled) continue;
+      const instKey = providerInstanceKey(provider);
+      const prevIdx = previous.findIndex(
+        (p, idx) =>
+          !usedPrevIndices.has(idx) &&
+          p.id === provider.id &&
+          (p.account_label ?? null) === (provider.account_label ?? null) &&
+          (isLabeled || !nextLabeledInstKeys.has(keyOwner.get(p.rowKey) ?? "")),
+      );
+      if (prevIdx >= 0) {
+        const exactPrev = previous[prevIdx];
+        if (exactPrev && !usedKeys.has(exactPrev.rowKey)) {
+          usedPrevIndices.add(prevIdx);
+          usedKeys.add(exactPrev.rowKey);
+          assigned[i] = exactPrev.rowKey;
+          recordKey(instKey, exactPrev.rowKey, isLabeled);
+        }
       }
     }
   }
@@ -208,7 +225,14 @@ function assignProviderRowKeys(
       lonePrev &&
       (lonePrev.account_label == null || provider.account_label == null) &&
       !usedKeys.has(lonePrev.rowKey) &&
-      (!isLabeled || lonePrevOwner === undefined || lonePrevOwner === instKey)
+      (isLabeled
+        ? lonePrevOwner === undefined || lonePrevOwner === instKey
+        : openRowKeys.has(lonePrev.rowKey) &&
+          !(
+            remembered !== undefined &&
+            canUseFor(remembered, instKey, false) &&
+            openRowKeys.has(remembered)
+          ))
         ? lonePrev.rowKey
         : undefined;
 
