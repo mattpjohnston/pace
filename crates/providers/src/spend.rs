@@ -7653,6 +7653,39 @@ pub fn local_tz_offset_secs(now_unix_secs: u64) -> i32 {
     DateMapper::system_local().offset_at(now_unix_secs)
 }
 
+/// Timezone strategy used when aggregating local spend for calendar budgets.
+#[derive(Clone)]
+pub(crate) enum SpendTimeZone {
+    /// Host local timezone with historical DST transitions applied per timestamp.
+    SystemLocal,
+    /// Deterministic fixed offset in seconds east of UTC (tests and fixtures).
+    FixedOffset(i32),
+    /// Explicit IANA timezone (DST regression tests).
+    #[cfg(test)]
+    Named(jiff::tz::TimeZone),
+}
+
+/// Scans local spend logs using DST-accurate calendar attribution and returns `(snapshot, today_tz_offset)`.
+#[must_use]
+pub(crate) fn probe_spend_for_budgets(
+    fs: &dyn FileSystem,
+    cmd: &dyn CommandRunner,
+    clock: &dyn Clock,
+    tz: &SpendTimeZone,
+    window_days: u16,
+    cache_root: Option<&Path>,
+) -> (SpendSnapshot, i32) {
+    let dates = match tz {
+        SpendTimeZone::SystemLocal => DateMapper::system_local(),
+        SpendTimeZone::FixedOffset(off) => DateMapper::FixedOffset(*off),
+        #[cfg(test)]
+        SpendTimeZone::Named(zone) => DateMapper::SystemLocal(zone.clone()),
+    };
+    let snapshot = probe_spend_inner(fs, cmd, clock, &dates, window_days, cache_root, false, true);
+    let today_tz_offset = dates.offset_at(snapshot.captured_at_unix_secs);
+    (snapshot, today_tz_offset)
+}
+
 /// Scans all 5 Tier-1 local provider session logs incrementally and aggregates a [`SpendSnapshot`].
 ///
 /// File rollups are incrementally cached by nanosecond `(mtime_nanos, file_size_bytes)` (plus

@@ -421,7 +421,7 @@ fn probe_all_internal(
     persist_cache_root: Option<&Path>,
     allow_macos_keychain: bool,
     force_live: bool,
-    tz_offset_secs: i32,
+    budget_tz: &crate::spend::SpendTimeZone,
 ) -> (DashboardSnapshot, claude_pro::ClaudeSnapshotAuth) {
     let registry = ProviderRegistry::default_builtin();
     let cache = load_usage_cache(fs);
@@ -496,11 +496,12 @@ fn probe_all_internal(
     }
     match crate::budgets::load_budgets(fs) {
         crate::budgets::BudgetsLoad::Loaded(ref cfg) => {
-            crate::budgets::attach_local_budgets(
+            let anchor_clock = VirtualClock::new(dashboard_now);
+            crate::budgets::attach_local_budgets_with_tz(
                 fs,
                 cmd,
-                clock,
-                tz_offset_secs,
+                &anchor_clock,
+                budget_tz,
                 persist_cache_root,
                 cfg,
                 &mut normalized,
@@ -529,7 +530,16 @@ pub fn probe_all(
     cmd: &dyn CommandRunner,
     clock: &dyn Clock,
 ) -> DashboardSnapshot {
-    probe_all_internal(fs, cmd, clock, None, false, false, 0).0
+    probe_all_internal(
+        fs,
+        cmd,
+        clock,
+        None,
+        false,
+        false,
+        &crate::spend::SpendTimeZone::FixedOffset(0),
+    )
+    .0
 }
 
 /// Probes the real host user environment (`$HOME` / XDG + real CLI subprocess probes).
@@ -542,7 +552,6 @@ pub fn probe_local_system() -> DashboardSnapshot {
     if let Some(ref cache_dir) = persist_cache {
         crate::watchdog::maybe_sweep_once_for_cache_root(cache_dir);
     }
-    let tz_offset_secs = crate::spend::local_tz_offset_secs(clock.now_unix_secs());
     let pre_web_fp = crate::web_telemetry::web_telemetry_state_fingerprint(&fs);
     let mut snapshot = probe_all_internal(
         &fs,
@@ -551,7 +560,7 @@ pub fn probe_local_system() -> DashboardSnapshot {
         persist_cache.as_deref(),
         cfg!(target_os = "macos"),
         true,
-        tz_offset_secs,
+        &crate::spend::SpendTimeZone::SystemLocal,
     )
     .0;
     let post_web_fp = crate::web_telemetry::web_telemetry_state_fingerprint(&fs);
@@ -1569,7 +1578,7 @@ pub fn run_locked_background_refresh() -> Option<DashboardSnapshot> {
             persist_cache_root: Some(&cache_root),
             allow_macos_keychain: cfg!(target_os = "macos"),
             force_live: false,
-            tz_offset_secs: crate::spend::local_tz_offset_secs(clock.now_unix_secs()),
+            budget_tz: crate::spend::SpendTimeZone::SystemLocal,
         },
     );
     drop(lock);
@@ -1627,12 +1636,12 @@ fn persist_cached_snapshot_file(
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct LiveProbeOpts<'a> {
     persist_cache_root: Option<&'a Path>,
     allow_macos_keychain: bool,
     force_live: bool,
-    tz_offset_secs: i32,
+    budget_tz: crate::spend::SpendTimeZone,
 }
 
 fn probe_live_and_persist(
@@ -1641,7 +1650,7 @@ fn probe_live_and_persist(
     clock: &dyn Clock,
     cache_path: Option<&str>,
     previous: Option<(String, DashboardSnapshot, claude_pro::ClaudeSnapshotAuth)>,
-    opts: LiveProbeOpts<'_>,
+    opts: &LiveProbeOpts<'_>,
 ) -> DashboardSnapshot {
     let pre_web_fp = crate::web_telemetry::web_telemetry_state_fingerprint(fs);
     let pre_budgets_fp = crate::budgets::budgets_state_fingerprint(fs);
@@ -1652,7 +1661,7 @@ fn probe_live_and_persist(
         opts.persist_cache_root,
         opts.allow_macos_keychain,
         opts.force_live,
-        opts.tz_offset_secs,
+        &opts.budget_tz,
     );
     let post_web_fp = crate::web_telemetry::web_telemetry_state_fingerprint(fs);
     let (mut snapshot, claude_restored) = preserve_recent_live_on_timeout_inner(
@@ -1705,13 +1714,13 @@ fn probe_live_and_persist(
     snapshot
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct ProbeCacheOpts<'a> {
     ttl_secs: u64,
     persist_cache_root: Option<&'a Path>,
     allow_macos_keychain: bool,
     force_live: bool,
-    tz_offset_secs: i32,
+    budget_tz: crate::spend::SpendTimeZone,
 }
 
 fn probe_system_cached_with(
@@ -1760,16 +1769,16 @@ fn probe_system_cached_with(
         clock,
         cache_path.as_deref(),
         previous,
-        LiveProbeOpts {
+        &LiveProbeOpts {
             persist_cache_root: opts.persist_cache_root,
             allow_macos_keychain: opts.allow_macos_keychain,
             force_live: opts.force_live,
-            tz_offset_secs: opts.tz_offset_secs,
+            budget_tz: opts.budget_tz,
         },
     )
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct AmbientProbeOpts<'a> {
     warm_ttl_secs: u64,
     stale_max_age_secs: u64,
@@ -1778,7 +1787,7 @@ struct AmbientProbeOpts<'a> {
     allow_macos_keychain: bool,
     allow_background_refresh: bool,
     sweep_orphans_on_cold_miss: bool,
-    tz_offset_secs: i32,
+    budget_tz: crate::spend::SpendTimeZone,
 }
 
 fn probe_system_ambient_with<F>(
@@ -1851,11 +1860,11 @@ where
         clock,
         cache_path.as_deref(),
         None,
-        LiveProbeOpts {
+        &LiveProbeOpts {
             persist_cache_root: opts.persist_cache_root,
             allow_macos_keychain: opts.allow_macos_keychain,
             force_live: false,
-            tz_offset_secs: opts.tz_offset_secs,
+            budget_tz: opts.budget_tz,
         },
     );
     AmbientProbeResult {
@@ -1899,7 +1908,7 @@ where
             allow_macos_keychain: false,
             allow_background_refresh,
             sweep_orphans_on_cold_miss: false,
-            tz_offset_secs: 0,
+            budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
         },
         spawn_refresh,
     )
@@ -1928,7 +1937,7 @@ where
             allow_macos_keychain: cfg!(target_os = "macos"),
             allow_background_refresh: !is_background_refresh_disabled(),
             sweep_orphans_on_cold_miss: true,
-            tz_offset_secs: crate::spend::local_tz_offset_secs(clock.now_unix_secs()),
+            budget_tz: crate::spend::SpendTimeZone::SystemLocal,
         },
         spawn_refresh,
     )
@@ -1960,7 +1969,7 @@ pub fn probe_local_system_cached(ttl_secs: u64) -> DashboardSnapshot {
             persist_cache_root: persist_cache.as_deref(),
             allow_macos_keychain: cfg!(target_os = "macos"),
             force_live: false,
-            tz_offset_secs: crate::spend::local_tz_offset_secs(clock.now_unix_secs()),
+            budget_tz: crate::spend::SpendTimeZone::SystemLocal,
         },
     )
 }
@@ -1985,7 +1994,7 @@ pub fn probe_local_system_fresh() -> DashboardSnapshot {
             persist_cache_root: persist_cache.as_deref(),
             allow_macos_keychain: cfg!(target_os = "macos"),
             force_live: true,
-            tz_offset_secs: crate::spend::local_tz_offset_secs(clock.now_unix_secs()),
+            budget_tz: crate::spend::SpendTimeZone::SystemLocal,
         },
     )
 }
@@ -2639,7 +2648,7 @@ mod tests {
                 persist_cache_root: Some(&cache_root),
                 allow_macos_keychain: false,
                 force_live: false,
-                tz_offset_secs: 0,
+                budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
             },
         );
         assert_eq!(cmd_a.curl_calls.load(Ordering::Acquire), 1);
@@ -2655,7 +2664,7 @@ mod tests {
                 persist_cache_root: Some(&cache_root),
                 allow_macos_keychain: false,
                 force_live: false,
-                tz_offset_secs: 0,
+                budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
             },
         );
         assert_eq!(cmd_a.curl_calls.load(Ordering::Acquire), 1);
@@ -2682,7 +2691,7 @@ mod tests {
                 persist_cache_root: Some(&cache_root),
                 allow_macos_keychain: false,
                 force_live: false,
-                tz_offset_secs: 0,
+                budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
             },
         );
         assert_eq!(cmd_b.curl_calls.load(Ordering::Acquire), 1);
@@ -3289,7 +3298,7 @@ mod tests {
                 persist_cache_root: Some(&cache_root),
                 allow_macos_keychain: false,
                 force_live: false,
-                tz_offset_secs: 0,
+                budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
             },
         );
         // Because Claude's attention file changed while `grok` ran, stale cache must not be written.
@@ -3307,7 +3316,7 @@ mod tests {
                 persist_cache_root: Some(&cache_root),
                 allow_macos_keychain: false,
                 force_live: false,
-                tz_offset_secs: 0,
+                budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
             },
         );
         let claude = second
@@ -3409,7 +3418,7 @@ mod tests {
             persist_cache_root: Some(cache_root),
             allow_macos_keychain: false,
             force_live,
-            tz_offset_secs: 0,
+            budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
         }
     }
 
@@ -4431,18 +4440,18 @@ mod tests {
             persist_cache_root: Some(&cache_root),
             allow_macos_keychain: false,
             force_live: true,
-            tz_offset_secs: 0,
+            budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
         };
 
         let t0 = 1_765_000_000_u64;
         write_usage(t0, 0.42, 10_000)?;
-        let s1 = probe_system_cached_with(&fs, &cmd, &VirtualClock::new(t0), opts_live);
+        let s1 = probe_system_cached_with(&fs, &cmd, &VirtualClock::new(t0), opts_live.clone());
         assert!(pace_cache.join("allowance-history.json").is_file());
 
         // Second observation after a reset (resets_at advances, usage drops).
         let t1 = t0 + 600;
         write_usage(t1, 0.08, 17_400)?;
-        let _s2 = probe_system_cached_with(&fs, &cmd, &VirtualClock::new(t1), opts_live);
+        let _s2 = probe_system_cached_with(&fs, &cmd, &VirtualClock::new(t1), opts_live.clone());
 
         // Third observation after an offline gap (> 30m).
         let t2 = t1 + ALLOWANCE_HISTORY_OFFLINE_GAP_SECS + 180;
@@ -4455,7 +4464,7 @@ mod tests {
             persist_cache_root: Some(&cache_root),
             allow_macos_keychain: false,
             force_live: false,
-            tz_offset_secs: 0,
+            budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
         };
         let cached = probe_system_cached_with(&fs, &cmd, &VirtualClock::new(t2 + 10), opts_cached);
 

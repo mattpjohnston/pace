@@ -1,10 +1,11 @@
 use crate::cache::{join_path, push_unique_path, static_label};
 use pace_core::{
-    BUDGET_CONFIG_SCHEMA_VERSION, BudgetConfig, BudgetPeriod, BudgetRule, Clock, CommandRunner,
-    FileSystem, FsError, MAX_BUDGET_RULES, NonEmptyLabel, ProviderId, ProviderSnapshot,
-    ProviderState, QuotaModel, SourceHealth, UsdAmount, make_budget_quota_window,
+    BUDGET_CONFIG_SCHEMA_VERSION, BudgetConfig, BudgetPeriod, Clock, CommandRunner, FileSystem,
+    FsError, MAX_BUDGET_RULES, NonEmptyLabel, ProviderId, ProviderSnapshot, ProviderState,
+    QuotaModel, QuotaWindow, RefreshAttempt, RefreshAttemptKind, SourceHealth, UsdAmount,
+    make_budget_quota_window,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
@@ -269,38 +270,31 @@ fn microusd_to_usd_amount(micro: u128) -> UsdAmount {
     UsdAmount::from_tenth_cents(tenth_cents).unwrap_or(UsdAmount::ZERO)
 }
 
-/// Attaches configured local spend budget windows onto matching provider snapshots.
-///
-/// Fast-paths immediately without scanning session logs when `budgets.rules` is empty.
-/// Preserves `Degraded` providers unchanged and avoids duplicating unscoped spend across
-/// read-only multi-account siblings (`account_active == Some(false)`).
-pub fn attach_local_budgets(
-    fs: &dyn FileSystem,
-    cmd: &dyn CommandRunner,
-    clock: &dyn Clock,
-    tz_offset_secs: i32,
-    persist_cache_root: Option<&Path>,
-    budgets: &BudgetConfig,
-    providers: &mut [ProviderSnapshot],
-) {
-    if budgets.rules.is_empty() {
-        return;
-    }
-    let spend = crate::spend::probe_spend(
-        fs,
-        cmd,
-        clock,
-        tz_offset_secs,
-        31,
-        persist_cache_root,
-        false,
-    );
-    let now_secs = clock.now_unix_secs();
+struct SpendTotalsByProvider {
+    daily_micro: BTreeMap<ProviderId, u128>,
+    monthly_micro: BTreeMap<ProviderId, u128>,
+    daily_unpriced: BTreeSet<ProviderId>,
+    monthly_unpriced: BTreeSet<ProviderId>,
+    partial_providers: BTreeSet<ProviderId>,
+    anchor_now: u64,
+    anchor_tz_offset: i32,
+}
+
+fn summarize_spend_for_budgets(
+    spend: &pace_core::SpendSnapshot,
+    anchor_tz_offset: i32,
+) -> SpendTotalsByProvider {
     let today_date = spend.today_date.as_str();
     let month_prefix = today_date.get(..8);
-
-    let mut daily_micro: BTreeMap<ProviderId, u128> = BTreeMap::new();
-    let mut monthly_micro: BTreeMap<ProviderId, u128> = BTreeMap::new();
+    let mut totals = SpendTotalsByProvider {
+        daily_micro: BTreeMap::new(),
+        monthly_micro: BTreeMap::new(),
+        daily_unpriced: BTreeSet::new(),
+        monthly_unpriced: BTreeSet::new(),
+        partial_providers: spend.partial_providers.iter().copied().collect(),
+        anchor_now: spend.captured_at_unix_secs,
+        anchor_tz_offset,
+    };
     for bucket in &spend.daily {
         let is_today = bucket.date == today_date;
         let is_month = month_prefix.is_some_and(|m| bucket.date.starts_with(m));
@@ -310,79 +304,223 @@ pub fn attach_local_budgets(
         for slice in &bucket.by_provider {
             let micro = usd_f64_to_microusd(slice.cost_usd);
             if is_today {
-                *daily_micro.entry(slice.provider_id).or_default() += micro;
+                *totals.daily_micro.entry(slice.provider_id).or_default() += micro;
+                if slice.has_unpriced {
+                    totals.daily_unpriced.insert(slice.provider_id);
+                }
             }
             if is_month {
-                *monthly_micro.entry(slice.provider_id).or_default() += micro;
+                *totals.monthly_micro.entry(slice.provider_id).or_default() += micro;
+                if slice.has_unpriced {
+                    totals.monthly_unpriced.insert(slice.provider_id);
+                }
             }
         }
     }
+    totals
+}
 
-    for provider in providers.iter_mut() {
+fn select_budget_targets(
+    budgets: &BudgetConfig,
+    providers: &[ProviderSnapshot],
+) -> BTreeMap<ProviderId, (usize, u8)> {
+    // Attach local spend to at most one non-inactive snapshot per provider:
+    // priority 2 = exact-scoped rule match, 1 = account_active == Some(true), 0 = first entry.
+    let mut targets: BTreeMap<ProviderId, (usize, u8)> = BTreeMap::new();
+    for (idx, provider) in providers.iter().enumerate() {
         if !provider.id.descriptor().capabilities.supports_local_budget {
             continue;
         }
-        if matches!(provider.state, ProviderState::Degraded { .. }) {
+        if provider.account_active == Some(false) {
             continue;
         }
         let acct = provider.account_label.as_ref().map(NonEmptyLabel::as_str);
-        let applicable: Vec<&BudgetRule> = budgets
-            .rules_for_provider(provider.id, acct)
-            .into_iter()
-            .filter(|rule| rule.account_label.is_some() || provider.account_active != Some(false))
-            .collect();
-        if applicable.is_empty() {
+        let rules = budgets.rules_for_provider(provider.id, acct);
+        if rules.is_empty() {
             continue;
         }
-
-        let mut new_windows = Vec::with_capacity(applicable.len());
-        for rule in applicable {
-            let spent_micro = match rule.period {
-                BudgetPeriod::Daily => daily_micro.get(&provider.id).copied().unwrap_or(0),
-                BudgetPeriod::Monthly => monthly_micro.get(&provider.id).copied().unwrap_or(0),
-            };
-            let used_usd = microusd_to_usd_amount(spent_micro);
-            if let Ok(win) = make_budget_quota_window(
-                used_usd,
-                rule.limit_usd,
-                rule.period,
-                None,
-                now_secs,
-                tz_offset_secs,
-                Some(now_secs),
-            ) {
-                new_windows.push(win);
-            }
-        }
-        if new_windows.is_empty() {
-            continue;
-        }
-
-        match &mut provider.state {
-            ProviderState::Active { windows, .. } => {
-                for win in new_windows {
-                    let exists = windows
-                        .iter()
-                        .any(|w| w.kind == win.kind && w.pool_label == win.pool_label);
-                    if !exists {
-                        windows.push(win);
-                    }
-                }
-            }
-            ProviderState::Unconfigured { .. } => {
-                provider.source_health = SourceHealth::LiveLocal;
-                provider.quota_model = Some(QuotaModel::CreditBalance);
-                provider.state = ProviderState::Active {
-                    plan_label: static_label("Local budget"),
-                    windows: new_windows,
-                    sparkline: Vec::new(),
-                    allowance_history: Vec::new(),
-                    top_attribution: None,
-                };
-            }
-            ProviderState::Degraded { .. } => {}
+        let has_exact_rule = rules.iter().any(|r| r.account_label.is_some());
+        let priority = if has_exact_rule {
+            2
+        } else {
+            u8::from(provider.account_active == Some(true))
+        };
+        let replace = targets
+            .get(&provider.id)
+            .is_none_or(|&(_, best_prio)| priority > best_prio);
+        if replace {
+            targets.insert(provider.id, (idx, priority));
         }
     }
+    targets
+}
+
+const fn withheld_reason(withheld_partial: bool, withheld_unpriced: bool) -> &'static str {
+    match (withheld_partial, withheld_unpriced) {
+        (true, true) => "Local spend scan is incomplete and includes unpriced model usage",
+        (true, false) => "Local spend scan is incomplete; local budget withheld",
+        (false, true) => "Local spend includes unpriced model usage; local budget withheld",
+        (false, false) => "",
+    }
+}
+
+fn apply_budget_to_provider(
+    provider: &mut ProviderSnapshot,
+    budgets: &BudgetConfig,
+    totals: &SpendTotalsByProvider,
+) {
+    if matches!(provider.state, ProviderState::Degraded { .. }) {
+        return;
+    }
+    let acct = provider.account_label.as_ref().map(NonEmptyLabel::as_str);
+    let applicable = budgets.rules_for_provider(provider.id, acct);
+    if applicable.is_empty() {
+        return;
+    }
+    let is_partial = totals.partial_providers.contains(&provider.id);
+    let mut withheld_partial = false;
+    let mut withheld_unpriced = false;
+    let mut new_windows: Vec<QuotaWindow> = Vec::with_capacity(applicable.len());
+
+    for rule in applicable {
+        if is_partial {
+            withheld_partial = true;
+            continue;
+        }
+        let is_unpriced = match rule.period {
+            BudgetPeriod::Daily => totals.daily_unpriced.contains(&provider.id),
+            BudgetPeriod::Monthly => totals.monthly_unpriced.contains(&provider.id),
+        };
+        if is_unpriced {
+            withheld_unpriced = true;
+            continue;
+        }
+        let spent_micro = match rule.period {
+            BudgetPeriod::Daily => totals.daily_micro.get(&provider.id).copied().unwrap_or(0),
+            BudgetPeriod::Monthly => totals.monthly_micro.get(&provider.id).copied().unwrap_or(0),
+        };
+        let used_usd = microusd_to_usd_amount(spent_micro);
+        if let Ok(win) = make_budget_quota_window(
+            used_usd,
+            rule.limit_usd,
+            rule.period,
+            None,
+            totals.anchor_now,
+            totals.anchor_tz_offset,
+            Some(totals.anchor_now),
+        ) {
+            new_windows.push(win);
+        }
+    }
+
+    let reason = withheld_reason(withheld_partial, withheld_unpriced);
+    let withheld_attempt = (!reason.is_empty()
+        && provider
+            .last_attempt
+            .as_ref()
+            .is_none_or(|a| !a.is_failure()))
+    .then(|| RefreshAttempt {
+        kind: RefreshAttemptKind::TransientError,
+        attempted_at_unix_secs: totals.anchor_now,
+        detail: NonEmptyLabel::new(reason).ok(),
+        retry_after_unix_secs: None,
+    });
+
+    match &mut provider.state {
+        ProviderState::Active { windows, .. } => {
+            for win in new_windows {
+                if !windows
+                    .iter()
+                    .any(|w| w.kind == win.kind && w.pool_label == win.pool_label)
+                {
+                    windows.push(win);
+                }
+            }
+            if let Some(att) = withheld_attempt {
+                provider.last_attempt = Some(att);
+            }
+        }
+        ProviderState::Unconfigured { .. } if new_windows.is_empty() && !reason.is_empty() => {
+            provider.source_health = SourceHealth::ParseError;
+            provider.state = ProviderState::Degraded {
+                reason: NonEmptyLabel::new(reason)
+                    .unwrap_or_else(|_| static_label("Local spend unavailable")),
+            };
+            if let Some(att) = withheld_attempt {
+                provider.last_attempt = Some(att);
+            }
+        }
+        ProviderState::Unconfigured { .. } if !new_windows.is_empty() => {
+            provider.source_health = SourceHealth::LiveLocal;
+            provider.quota_model = Some(QuotaModel::CreditBalance);
+            provider.state = ProviderState::Active {
+                plan_label: static_label("Local budget"),
+                windows: new_windows,
+                sparkline: Vec::new(),
+                allowance_history: Vec::new(),
+                top_attribution: None,
+            };
+            if let Some(att) = withheld_attempt {
+                provider.last_attempt = Some(att);
+            }
+        }
+        ProviderState::Unconfigured { .. } | ProviderState::Degraded { .. } => {}
+    }
+}
+
+/// Attaches configured local spend budget windows using DST-accurate timezone attribution.
+pub(crate) fn attach_local_budgets_with_tz(
+    fs: &dyn FileSystem,
+    cmd: &dyn CommandRunner,
+    clock: &dyn Clock,
+    tz: &crate::spend::SpendTimeZone,
+    persist_cache_root: Option<&Path>,
+    budgets: &BudgetConfig,
+    providers: &mut [ProviderSnapshot],
+) {
+    if budgets.rules.is_empty() {
+        return;
+    }
+    let targets = select_budget_targets(budgets, providers);
+    if targets.is_empty() {
+        return;
+    }
+    let (spend, anchor_tz_offset) =
+        crate::spend::probe_spend_for_budgets(fs, cmd, clock, tz, 31, persist_cache_root);
+    let totals = summarize_spend_for_budgets(&spend, anchor_tz_offset);
+    let mut attached_providers: BTreeSet<ProviderId> = BTreeSet::new();
+    for (id, (idx, _)) in targets {
+        if attached_providers.insert(id)
+            && let Some(provider) = providers.get_mut(idx)
+        {
+            apply_budget_to_provider(provider, budgets, &totals);
+        }
+    }
+}
+
+/// Attaches configured local spend budget windows onto matching provider snapshots.
+///
+/// Fast-paths immediately without scanning session logs when `budgets.rules` is empty.
+/// Preserves `Degraded` providers unchanged, never attaches local spend to read-only multi-account
+/// siblings (`account_active == Some(false)`), and withholds incomplete or unpriced budget windows.
+pub fn attach_local_budgets(
+    fs: &dyn FileSystem,
+    cmd: &dyn CommandRunner,
+    clock: &dyn Clock,
+    tz_offset_secs: i32,
+    persist_cache_root: Option<&Path>,
+    budgets: &BudgetConfig,
+    providers: &mut [ProviderSnapshot],
+) {
+    attach_local_budgets_with_tz(
+        fs,
+        cmd,
+        clock,
+        &crate::spend::SpendTimeZone::FixedOffset(tz_offset_secs),
+        persist_cache_root,
+        budgets,
+        providers,
+    );
 }
 
 #[cfg(test)]
@@ -680,15 +818,15 @@ mod tests {
         assert_eq!(p_wins[2].cost_usd, Some(UsdAmount::new(6.0)?));
         assert_eq!(p_wins[2].budget_usd, Some(UsdAmount::new(20.0)?));
 
-        // Read-only sibling receives ONLY its exact-scoped Daily ($50) rule, never the unscoped Monthly rule.
+        // Read-only sibling (account_active == Some(false)) never receives duplicated local spend,
+        // even when a rule names its account_label.
         let ProviderState::Active {
             windows: s_wins, ..
         } = &providers[1].state
         else {
             return Err("expected active sibling".into());
         };
-        assert_eq!(s_wins.len(), 2);
-        assert_eq!(s_wins[1].budget_usd, Some(UsdAmount::new(50.0)?));
+        assert_eq!(s_wins.len(), 1);
 
         assert!(matches!(providers[2].state, ProviderState::Degraded { .. }));
         assert_eq!(providers[3].source_health, SourceHealth::LiveLocal);
@@ -705,6 +843,234 @@ mod tests {
         assert_eq!(o_wins.len(), 1);
         assert_eq!(o_wins[0].cost_usd, Some(UsdAmount::ZERO));
         assert_eq!(o_wins[0].budget_usd, Some(UsdAmount::new(10.0)?));
+        Ok(())
+    }
+
+    #[test]
+    fn dst_europe_london_keeps_feb_28_utc_late_session_out_of_march_budget()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let home = tmp.path().to_string_lossy().into_owned();
+        let proj = tmp.path().join(".claude").join("projects").join("demo");
+        std::fs::create_dir_all(&proj)?;
+        std::fs::write(
+            proj.join("sess.jsonl"),
+            concat!(
+                r#"{"type":"assistant","timestamp":"2026-02-28T23:30:00Z","message":{"id":"m1","model":"claude-sonnet-4","usage":{"input_tokens":1000000,"output_tokens":0}}}"#,
+                "\n",
+                r#"{"type":"assistant","timestamp":"2026-03-10T12:00:00Z","message":{"id":"m2","model":"claude-sonnet-4","usage":{"input_tokens":1000000,"output_tokens":0}}}"#,
+                "\n"
+            ),
+        )?;
+        let fs = RealFileSystem::with_home(&home);
+        let cmd = NullCommandRunner;
+        // 2026-03-29T12:00:00Z = 1_774_785_600 (Europe/London is in BST +01:00; Feb 28 was GMT +00:00).
+        let now =
+            u64::try_from(pace_core::ymd_to_days_since_epoch("2026-03-29").ok_or("bad date")?)?
+                * 86_400
+                + 12 * 3_600;
+        let clock = VirtualClock::new(now);
+        let london = jiff::tz::TimeZone::get("Europe/London")?;
+        let mut cfg = BudgetConfig::default();
+        cfg.upsert(BudgetRule::new(
+            ProviderId::ClaudePro,
+            None,
+            BudgetPeriod::Monthly,
+            UsdAmount::new(20.0)?,
+        )?)?;
+        let mut providers = vec![make_unconfigured(
+            ProviderId::ClaudePro,
+            SourceHealth::Missing,
+            None,
+            "not set up",
+        )];
+        super::attach_local_budgets_with_tz(
+            &fs,
+            &cmd,
+            &clock,
+            &crate::spend::SpendTimeZone::Named(london),
+            None,
+            &cfg,
+            &mut providers,
+        );
+        let ProviderState::Active { windows, .. } = &providers[0].state else {
+            return Err("expected active claude".into());
+        };
+        assert_eq!(windows[0].cost_usd, Some(UsdAmount::new(3.0)?));
+        Ok(())
+    }
+
+    #[test]
+    fn ticking_clock_across_midnight_uses_single_anchor_from_spend_snapshot()
+    -> Result<(), Box<dyn std::error::Error>> {
+        struct TickingClock {
+            first: u64,
+            after: u64,
+            calls: AtomicUsize,
+        }
+        impl pace_core::Clock for TickingClock {
+            fn now_unix_secs(&self) -> u64 {
+                if self.calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                    self.first
+                } else {
+                    self.after
+                }
+            }
+        }
+
+        let tmp = TempDir::new()?;
+        let home = tmp.path().to_string_lossy().into_owned();
+        let proj = tmp.path().join(".claude").join("projects").join("demo");
+        std::fs::create_dir_all(&proj)?;
+        std::fs::write(
+            proj.join("sess.jsonl"),
+            r#"{"type":"assistant","timestamp":"2026-05-14T23:00:00Z","message":{"id":"m1","model":"claude-sonnet-4","usage":{"input_tokens":1000000,"output_tokens":0}}}"#,
+        )?;
+        let may14_end =
+            u64::try_from(pace_core::ymd_to_days_since_epoch("2026-05-14").ok_or("bad date")?)?
+                * 86_400
+                + 86_399;
+        let may15_start = may14_end + 2;
+        let clock = TickingClock {
+            first: may14_end,
+            after: may15_start,
+            calls: AtomicUsize::new(0),
+        };
+        let fs = RealFileSystem::with_home(&home);
+        let cmd = NullCommandRunner;
+        let mut cfg = BudgetConfig::default();
+        cfg.upsert(BudgetRule::new(
+            ProviderId::ClaudePro,
+            None,
+            BudgetPeriod::Daily,
+            UsdAmount::new(10.0)?,
+        )?)?;
+        let mut providers = vec![make_unconfigured(
+            ProviderId::ClaudePro,
+            SourceHealth::Missing,
+            None,
+            "not set up",
+        )];
+        attach_local_budgets(&fs, &cmd, &clock, 0, None, &cfg, &mut providers);
+        assert_eq!(clock.calls.load(Ordering::Relaxed), 1);
+        let ProviderState::Active { windows, .. } = &providers[0].state else {
+            return Err("expected active claude".into());
+        };
+        assert_eq!(windows[0].cost_usd, Some(UsdAmount::new(3.0)?));
+        assert_eq!(windows[0].observed_at_unix_secs, Some(may14_end));
+        assert_eq!(windows[0].resets_at_unix_secs, Some(may14_end + 1));
+        Ok(())
+    }
+
+    struct FailingOpencodeRunner;
+    impl pace_core::CommandRunner for FailingOpencodeRunner {
+        fn run(
+            &self,
+            program: &str,
+            _args: &[&str],
+            _timeout_ms: u64,
+        ) -> Result<pace_core::CommandOutput, pace_core::CommandError> {
+            if program == "opencode" {
+                return Err(pace_core::CommandError::ExecutionFailed {
+                    program: program.to_owned(),
+                    reason: "boom".to_owned(),
+                });
+            }
+            Err(pace_core::CommandError::NotFound(program.to_owned()))
+        }
+    }
+
+    #[test]
+    fn withholds_unpriced_and_partial_spend_honestly() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let home = tmp.path().to_string_lossy().into_owned();
+        let proj = tmp.path().join(".claude").join("projects").join("demo");
+        std::fs::create_dir_all(&proj)?;
+        std::fs::write(
+            proj.join("sess.jsonl"),
+            r#"{"type":"assistant","timestamp":"2025-05-15T11:00:00Z","message":{"id":"m1","model":"custom-unpriced-model","usage":{"input_tokens":100000,"output_tokens":0}}}"#,
+        )?;
+        let fs = RealFileSystem::with_home(&home);
+        let cmd = FailingOpencodeRunner;
+        let clock = VirtualClock::new(1_747_310_400);
+
+        let mut cfg = BudgetConfig::default();
+        cfg.upsert(BudgetRule::new(
+            ProviderId::ClaudePro,
+            None,
+            BudgetPeriod::Daily,
+            UsdAmount::new(10.0)?,
+        )?)?;
+        cfg.upsert(BudgetRule::new(
+            ProviderId::OpenCodeGo,
+            None,
+            BudgetPeriod::Daily,
+            UsdAmount::new(10.0)?,
+        )?)?;
+
+        let sub_win = make_quota_window(
+            WindowKind::Rolling5h,
+            None,
+            Ratio::new(0.2)?,
+            Some(Ratio::new(0.5)?),
+            WindowDuration::ROLLING_5H,
+            Some(1_747_310_400),
+            None,
+            None,
+        );
+        let mut providers = vec![
+            make_unconfigured(
+                ProviderId::ClaudePro,
+                SourceHealth::Missing,
+                None,
+                "not set up",
+            ),
+            ProviderSnapshot {
+                id: ProviderId::OpenCodeGo,
+                display_name: static_label("OpenCode"),
+                short_code: static_label("OpenCode"),
+                account_label: None,
+                account_active: None,
+                source_health: SourceHealth::LiveLocal,
+                detected_path: None,
+                state: ProviderState::Active {
+                    plan_label: static_label("OpenCode"),
+                    windows: vec![sub_win],
+                    sparkline: Vec::new(),
+                    allowance_history: Vec::new(),
+                    top_attribution: None,
+                },
+                last_attempt: None,
+                reset_tokens: None,
+                quota_model: None,
+            },
+        ];
+        attach_local_budgets(&fs, &cmd, &clock, 0, None, &cfg, &mut providers);
+
+        // Unconfigured Claude with only unpriced spend -> Degraded (never fabricated $0).
+        assert_eq!(providers[0].source_health, SourceHealth::ParseError);
+        let ProviderState::Degraded { reason } = &providers[0].state else {
+            return Err("expected degraded claude for unpriced spend".into());
+        };
+        assert!(reason.as_str().contains("unpriced"), "got: {reason}");
+
+        // Active OpenCode with partial scan -> keeps subscription window, omits budget, records last_attempt.
+        let ProviderState::Active { windows, .. } = &providers[1].state else {
+            return Err("expected active opencode".into());
+        };
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].kind, WindowKind::Rolling5h);
+        let attempt = providers[1]
+            .last_attempt
+            .as_ref()
+            .ok_or("expected last_attempt for partial spend")?;
+        assert_eq!(attempt.kind, pace_core::RefreshAttemptKind::TransientError);
+        assert!(
+            attempt
+                .detail
+                .as_ref()
+                .is_some_and(|d| d.as_str().contains("incomplete"))
+        );
         Ok(())
     }
 }
