@@ -8003,7 +8003,7 @@ describe("App progressive disclosure & native settings", () => {
     expect(note.split("sync automatically")[0]).not.toContain("OpenCode");
   });
 
-  test("settings providers tab shows local budget hint only for credit-balance or budget-window providers", async () => {
+  test("settings providers tab distinguishes local budget caps from provider credit balances", async () => {
     const snap = structuredClone(bridge.PREVIEW_SNAPSHOT);
     const opencode = snap.providers.find((p) => p.id === "open_code_go");
     const grok = snap.providers.find((p) => p.id === "grok_ultra");
@@ -8026,15 +8026,15 @@ describe("App progressive disclosure & native settings", () => {
       grok.quota_model = "credit_balance";
       grok.state = {
         status: "active",
-        plan_label: "Local budget",
+        plan_label: "Provider plan",
         windows: [
           {
-            kind: "daily_api",
-            pool_label: "Daily budget",
+            kind: "monthly",
+            pool_label: null,
             used: 0.2,
             elapsed: 0.5,
-            window_secs: 86_400,
-            resets_in_secs: 43_200,
+            window_secs: 2_592_000,
+            resets_in_secs: 1_296_000,
             pace: { kind: "on_pace", headroom: 0.3 },
             observed_at_unix_secs: 1_765_000_000,
             cost_usd: 2,
@@ -8064,9 +8064,16 @@ describe("App progressive disclosure & native settings", () => {
 
     expect(within(opencodeRow).getByText("Local budget")).toBeTruthy();
     expect(within(opencodeRow).getByText("pace budget set").tagName).toBe("CODE");
-    expect(within(grokRow).getByText("Local budget")).toBeTruthy();
+    expect(within(opencodeRow).getByText("pace budget unset").tagName).toBe("CODE");
+    expect(opencodeRow.querySelector("[data-credit-balance-indicator]")).toBeNull();
+
+    expect(within(grokRow).getByText("Credit balance")).toBeTruthy();
+    expect(within(grokRow).getByText(/Provider-reported budget window\./)).toBeTruthy();
     expect(within(grokRow).getByText("pace budget set").tagName).toBe("CODE");
+    expect(grokRow.querySelector("[data-local-budget-indicator]")).toBeNull();
+
     expect(claudeRow.querySelector("[data-local-budget-indicator]")).toBeNull();
+    expect(claudeRow.querySelector("[data-credit-balance-indicator]")).toBeNull();
   });
 
   test("app quit waits for queued menu bar rule edits and still quits on save failure", async () => {

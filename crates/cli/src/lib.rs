@@ -878,7 +878,7 @@ pub fn render_budget_list(config: &BudgetConfig, json: bool) -> Result<String, s
                 r.provider_id.cli_slug(),
                 r.account_label
                     .as_ref()
-                    .map_or("default", pace_core::NonEmptyLabel::as_str),
+                    .map_or("(all)", pace_core::NonEmptyLabel::as_str),
                 r.period.slug(),
                 format_usd_budget_limit(r.limit_usd),
             )
@@ -2464,8 +2464,15 @@ mod tests {
             BudgetPeriod::Monthly,
             UsdAmount::new(2.5)?,
         )?)?;
+        cfg.upsert(BudgetRule::new(
+            ProviderId::OpenCodeGo,
+            Some(NonEmptyLabel::new("default")?),
+            BudgetPeriod::Monthly,
+            UsdAmount::new(20.0)?,
+        )?)?;
         let table = super::render_budget_list(&cfg, false)?;
-        assert!(table.contains("opencode-go") && table.contains("$10"));
+        assert!(table.contains("opencode-go") && table.contains("(all)") && table.contains("$10"));
+        assert!(table.contains("default") && table.contains("$20"));
         assert!(table.contains("claude-pro") && table.contains("Work") && table.contains("$2.50"));
         for line in table.lines() {
             assert_eq!(line, line.trim_end());

@@ -13,6 +13,9 @@ use tempfile::NamedTempFile;
 /// Filename for persisted zero-secret local spend budget rules.
 pub const BUDGETS_FILE_NAME: &str = "budgets.json";
 
+/// Filename for the exclusive lock serializing local budget edits.
+pub const BUDGETS_LOCK_FILE_NAME: &str = "budgets.lock";
+
 /// Maximum byte size accepted when reading or writing `budgets.json` (`64 KiB`).
 pub const MAX_BUDGETS_FILE_BYTES: usize = 64 * 1024;
 
@@ -33,6 +36,181 @@ pub enum BudgetsLoad {
 #[must_use]
 pub fn budgets_path(config_root: &Path) -> PathBuf {
     config_root.join("pace").join(BUDGETS_FILE_NAME)
+}
+
+fn verify_base_dir(base_root: &Path, create: bool) -> Result<(), String> {
+    match std::fs::symlink_metadata(base_root) {
+        Ok(meta) if meta.file_type().is_dir() => Ok(()),
+        Ok(_) => Err(format!(
+            "refusing to traverse symlink or non-directory path {}",
+            base_root.display()
+        )),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound && create => {
+            std::fs::create_dir_all(base_root).map_err(|create_err| {
+                format!(
+                    "failed to create directory {}: {create_err}",
+                    base_root.display()
+                )
+            })?;
+            let meta = std::fs::symlink_metadata(base_root).map_err(|stat_err| {
+                format!(
+                    "failed to stat directory {}: {stat_err}",
+                    base_root.display()
+                )
+            })?;
+            if meta.file_type().is_dir() {
+                Ok(())
+            } else {
+                Err(format!(
+                    "refusing to traverse symlink or non-directory path {}",
+                    base_root.display()
+                ))
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!("failed to stat {}: {err}", base_root.display())),
+    }
+}
+
+/// Checks each segment in `subdirs` under `base_root` without following symlinks.
+///
+/// Returns `Ok(None)` when a segment does not exist yet.
+///
+/// # Errors
+///
+/// Returns an error if any existing segment (or `base_root` when present) is a symlink or non-directory.
+pub fn verify_real_subdirs_existing(
+    base_root: &Path,
+    subdirs: &[&str],
+) -> Result<Option<PathBuf>, String> {
+    match std::fs::symlink_metadata(base_root) {
+        Ok(meta) if meta.file_type().is_dir() => {}
+        Ok(_) => {
+            return Err(format!(
+                "refusing to traverse symlink or non-directory path {}",
+                base_root.display()
+            ));
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("failed to stat {}: {err}", base_root.display())),
+    }
+    let mut cur = base_root.to_path_buf();
+    for segment in subdirs {
+        cur.push(segment);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_dir() => {}
+            Ok(_) => {
+                return Err(format!(
+                    "refusing to traverse symlink or non-directory path {}",
+                    cur.display()
+                ));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(format!("failed to stat {}: {err}", cur.display())),
+        }
+    }
+    Ok(Some(cur))
+}
+
+/// Creates and verifies each segment in `subdirs` under `base_root` without following symlinks.
+///
+/// # Errors
+///
+/// Returns an error if `base_root` or any created/existing segment is a symlink or non-directory,
+/// or if directory creation fails.
+pub fn ensure_real_subdirs(base_root: &Path, subdirs: &[&str]) -> Result<PathBuf, String> {
+    verify_base_dir(base_root, true)?;
+    let mut cur = base_root.to_path_buf();
+    for segment in subdirs {
+        cur.push(segment);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_dir() => {}
+            Ok(_) => {
+                return Err(format!(
+                    "refusing to traverse symlink or non-directory path {}",
+                    cur.display()
+                ));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if let Err(create_err) = std::fs::create_dir(&cur)
+                    && create_err.kind() != std::io::ErrorKind::AlreadyExists
+                {
+                    return Err(format!(
+                        "failed to create directory {}: {create_err}",
+                        cur.display()
+                    ));
+                }
+                let meta = std::fs::symlink_metadata(&cur).map_err(|stat_err| {
+                    format!("failed to stat directory {}: {stat_err}", cur.display())
+                })?;
+                if !meta.file_type().is_dir() {
+                    return Err(format!(
+                        "refusing to traverse symlink or non-directory path {}",
+                        cur.display()
+                    ));
+                }
+            }
+            Err(err) => return Err(format!("failed to stat {}: {err}", cur.display())),
+        }
+    }
+    Ok(cur)
+}
+
+/// Loads `budgets.json` directly from a verified directory without following symlinks.
+#[must_use]
+pub fn load_budgets_from_dir(pace_dir: &Path) -> BudgetsLoad {
+    use std::io::Read as _;
+
+    let path = pace_dir.join(BUDGETS_FILE_NAME);
+    let file = match crate::fs_adapter::open_regular_file_nofollow(&path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return BudgetsLoad::Missing,
+        Err(err) => return BudgetsLoad::Corrupt(err.to_string()),
+    };
+    let limit = u64::try_from(MAX_BUDGETS_FILE_BYTES.saturating_add(1)).unwrap_or(u64::MAX);
+    let mut bytes = Vec::new();
+    if let Err(err) = file.take(limit).read_to_end(&mut bytes) {
+        return BudgetsLoad::Corrupt(err.to_string());
+    }
+    if bytes.len() > MAX_BUDGETS_FILE_BYTES {
+        return BudgetsLoad::Corrupt(format!(
+            "{BUDGETS_FILE_NAME} exceeds {MAX_BUDGETS_FILE_BYTES} byte limit"
+        ));
+    }
+    let Ok(raw) = std::str::from_utf8(&bytes) else {
+        return BudgetsLoad::Corrupt(format!("{BUDGETS_FILE_NAME} is not valid UTF-8"));
+    };
+    match serde_json::from_str::<BudgetConfig>(raw) {
+        Ok(cfg) => BudgetsLoad::Loaded(cfg),
+        Err(err) => BudgetsLoad::Corrupt(format!("invalid {BUDGETS_FILE_NAME}: {err}")),
+    }
+}
+
+/// Holds an exclusive file lock on `<pace_dir>/budgets.lock` (nofollow) for `op`.
+///
+/// # Errors
+///
+/// Returns an error if `pace_dir` is a symlink/non-directory, the lock file cannot be opened
+/// without following symlinks, or acquiring the lock fails.
+pub fn with_budgets_lock<T, F>(pace_dir: &Path, op: F) -> Result<T, String>
+where
+    F: FnOnce() -> Result<T, String>,
+{
+    let meta = std::fs::symlink_metadata(pace_dir)
+        .map_err(|err| format!("failed to stat {}: {err}", pace_dir.display()))?;
+    if !meta.file_type().is_dir() {
+        return Err(format!(
+            "refusing to lock budgets under symlink or non-directory path {}",
+            pace_dir.display()
+        ));
+    }
+    let lock_path = pace_dir.join(BUDGETS_LOCK_FILE_NAME);
+    let lock_file = crate::fs_adapter::open_lock_file_nofollow(&lock_path)
+        .map_err(|err| format!("failed to open {BUDGETS_LOCK_FILE_NAME}: {err}"))?;
+    lock_file
+        .lock()
+        .map_err(|err| format!("failed to lock {BUDGETS_LOCK_FILE_NAME}: {err}"))?;
+    op()
 }
 
 fn budgets_candidates(fs: &dyn FileSystem) -> Vec<String> {
@@ -140,20 +318,7 @@ pub fn save_budgets_to_dir(config_root: &Path, config: &BudgetConfig) -> Result<
             config.rules.len()
         ));
     }
-    let dir = config_root.join("pace");
-    if let Ok(meta) = std::fs::symlink_metadata(&dir)
-        && !meta.file_type().is_dir()
-    {
-        return Err("refusing to write budgets under non-directory or symlink path".to_owned());
-    }
-    std::fs::create_dir_all(&dir).map_err(|err| format!("failed to create config dir: {err}"))?;
-    if !std::fs::symlink_metadata(&dir)
-        .map_err(|err| format!("failed to stat config dir: {err}"))?
-        .file_type()
-        .is_dir()
-    {
-        return Err("refusing to write budgets under non-directory or symlink path".to_owned());
-    }
+    let dir = ensure_real_subdirs(config_root, &["pace"])?;
     let target = dir.join(BUDGETS_FILE_NAME);
     if let Ok(meta) = std::fs::symlink_metadata(&target)
         && !meta.file_type().is_file()

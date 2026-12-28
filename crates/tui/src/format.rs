@@ -201,10 +201,16 @@ pub fn format_usd_budget_limit(amount: UsdAmount) -> String {
     }
 }
 
-/// Formats a spent/limit USD budget pair (`$5.00/$10`, `$1.25/$2.50`).
+/// Formats a spent/limit USD budget pair (`$5.00/$10`, `$1.25/$2.50`) using half-up cent rounding.
 #[must_use]
 pub fn format_usd_budget_pair(spent: UsdAmount, budget: UsdAmount) -> String {
-    format!("${:.2}/{}", spent.get(), format_usd_budget_limit(budget))
+    let cents = spent.to_tenth_cents().saturating_add(50) / 100;
+    format!(
+        "${}.{:02}/{}",
+        cents / 100,
+        cents % 100,
+        format_usd_budget_limit(budget)
+    )
 }
 
 #[cfg(test)]
@@ -239,6 +245,11 @@ mod tests {
         assert_eq!(
             format_usd_budget_pair(UsdAmount::new(1.25)?, UsdAmount::new(2.5)?),
             "$1.25/$2.50"
+        );
+        // Half-up cent rounding matches Chromium/JS BulletBar formatting (1.125 -> $1.13).
+        assert_eq!(
+            format_usd_budget_pair(UsdAmount::new(1.125)?, UsdAmount::new(2.505)?),
+            "$1.13/$2.505"
         );
         Ok(())
     }
