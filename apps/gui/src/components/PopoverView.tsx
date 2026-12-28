@@ -704,7 +704,7 @@ function resolveFocusAccount(
 export function PopoverView(props: PopoverViewProps) {
   const [selectedFilter, setSelectedFilter] = createSignal<"all" | ProviderId>("all");
   const [expandedIds, setExpandedIds] = createSignal<ReadonlySet<string>>(new Set());
-  const [highlightedWindow, setHighlightedWindow] = createSignal<{
+  type HighlightedWindow = {
     rowKey: string;
     account_label: string | null;
     window_kind: QuotaWindow["kind"];
@@ -716,11 +716,35 @@ export function PopoverView(props: PopoverViewProps) {
     anchored_observed_at: number | null;
     anchored_resets_at: number | null;
     anchored_resets_in_secs: number | null;
-  } | null>(null);
+  };
+  const [rawHighlightedWindow, setRawHighlightedWindow] = createSignal<
+    (HighlightedWindow & { id: number }) | null
+  >(null);
+  const [clearedHighlightId, setClearedHighlightId] = createSignal(0);
+  let nextHighlightId = 0;
   let lastAppliedDefaultLayout: PopoverLayout | null = null;
   let lastHandledFocusNonce = 0;
 
   const connectedProviders = createMemo(() => props.snapshot.providers.filter(isConnectedProvider));
+  const isHighlightPresent = (
+    connected: ReadonlyArray<ProviderSnapshot>,
+    hi: HighlightedWindow,
+  ): boolean =>
+    connected.some(
+      (p) =>
+        accountRowKey(p) === hi.rowKey &&
+        p.state.status === "active" &&
+        p.state.windows.some((w) =>
+          windowMatches(w, hi.window_kind, hi.pool_label, hi.anchored_window_secs),
+        ),
+    );
+  const highlightedWindow = createMemo<HighlightedWindow | null>(() => {
+    const hi = rawHighlightedWindow();
+    if (hi === null || hi.id === clearedHighlightId()) {
+      return null;
+    }
+    return isHighlightPresent(connectedProviders(), hi) ? hi : null;
+  });
   const connectedGroups = createMemo((): ReadonlyArray<ConnectedProviderGroup> => {
     const byId = new Map<ProviderId, ConnectedProviderGroup>();
     const order: ConnectedProviderGroup[] = [];
@@ -848,29 +872,35 @@ export function PopoverView(props: PopoverViewProps) {
     },
   );
 
-  // Keep highlighted window valid across refreshes and jump when tray/header triggers focus.
+  // Clear vanished highlights permanently without writing a signal this effect reads.
+  createEffect(
+    () => {
+      const hi = rawHighlightedWindow();
+      if (hi === null) {
+        return null;
+      }
+      return {
+        id: hi.id,
+        stillPresent: isHighlightPresent(connectedProviders(), hi),
+      };
+    },
+    (state) => {
+      if (state !== null && !state.stillPresent) {
+        setClearedHighlightId(state.id);
+      }
+    },
+  );
+
+  // Jump to the focused warning window when tray/header triggers focus.
   createEffect(
     () => {
       const connected = connectedProviders();
       const groupCount = connectedGroups().length;
-      const hi = highlightedWindow();
-      const hiStillPresent =
-        hi !== null &&
-        connected.some(
-          (p) =>
-            accountRowKey(p) === hi.rowKey &&
-            p.state.status === "active" &&
-            p.state.windows.some((w) =>
-              windowMatches(w, hi.window_kind, hi.pool_label, hi.anchored_window_secs),
-            ),
-        );
       const nonce = props.focusNonce ?? 0;
       const target = props.focusTarget ?? null;
       const resolvedTargetAccount = target !== null ? resolveFocusAccount(connected, target) : null;
       return {
         groupCount,
-        hasHi: hi !== null,
-        hiStillPresent,
         nonce,
         target: target ? { ...target } : null,
         resolvedTargetRowKey: resolvedTargetAccount ? accountRowKey(resolvedTargetAccount) : null,
@@ -880,26 +910,18 @@ export function PopoverView(props: PopoverViewProps) {
         resolvedTargetAccountLabel: resolvedTargetAccount
           ? (resolvedTargetAccount.account_label ?? null)
           : null,
-        currentFilter: selectedFilter(),
         defaultLayout: props.uiAppearance.default_layout,
       };
     },
     ({
       groupCount,
-      hasHi,
-      hiStillPresent,
       nonce,
       target,
       resolvedTargetRowKey,
       resolvedInstanceKey,
       resolvedTargetAccountLabel,
-      currentFilter,
       defaultLayout,
     }) => {
-      if (hasHi && !hiStillPresent) {
-        setHighlightedWindow(null);
-      }
-
       if (
         !target ||
         nonce === 0 ||
@@ -911,15 +933,22 @@ export function PopoverView(props: PopoverViewProps) {
       }
       const rowKey = resolvedTargetRowKey;
       lastHandledFocusNonce = nonce;
-      if (groupCount > 1 && currentFilter !== "all" && currentFilter !== target.provider_id) {
-        setSelectedFilter(defaultLayout === "single" ? target.provider_id : "all");
+      if (groupCount > 1) {
+        setSelectedFilter((currentFilter) =>
+          currentFilter !== "all" && currentFilter !== target.provider_id
+            ? defaultLayout === "single"
+              ? target.provider_id
+              : "all"
+            : currentFilter,
+        );
       }
       setExpandedIds((prev) => {
         const next = new Set(prev);
         next.add(rowKey);
         return next;
       });
-      setHighlightedWindow({
+      setRawHighlightedWindow({
+        id: ++nextHighlightId,
         rowKey,
         account_label: resolvedTargetAccountLabel,
         window_kind: target.window_kind,
