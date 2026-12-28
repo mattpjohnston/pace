@@ -1564,13 +1564,13 @@ fn init_tracing(verbose: bool, color_mode: ColorMode) {
 }
 
 #[cfg(unix)]
-fn is_tty_disconnected(fd: &std::os::fd::OwnedFd) -> bool {
+fn is_fd_hung_up(fd: std::os::fd::BorrowedFd<'_>) -> bool {
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
     let zero = Timespec {
         tv_sec: 0,
         tv_nsec: 0,
     };
-    let mut fds = [PollFd::new(fd, PollFlags::HUP)];
+    let mut fds = [PollFd::new(&fd, PollFlags::HUP)];
     if let Ok(n) = poll(&mut fds, Some(&zero))
         && n > 0
     {
@@ -1620,10 +1620,12 @@ fn watch_terminal_disconnect() -> std::io::Result<TerminalWatchGuard> {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    let stderr = std::io::stderr();
     let input: OwnedFd = if stdin.is_terminal() {
         stdin.as_fd().try_clone_to_owned()?
     } else {
-        std::fs::File::open("/dev/tty")
+        let dev_tty: OwnedFd = std::fs::File::open("/dev/tty")
             .map_err(|err| {
                 std::io::Error::new(
                     err.kind(),
@@ -1632,7 +1634,18 @@ fn watch_terminal_disconnect() -> std::io::Result<TerminalWatchGuard> {
                     ),
                 )
             })?
-            .into()
+            .into();
+        // Prefer a real tty FD (stdout/stderr) over /dev/tty so macOS poll() sees POLLHUP
+        // instead of POLLNVAL; drop the temporary probe FD first to avoid extra FD pressure.
+        if stdout.is_terminal() {
+            drop(dev_tty);
+            stdout.as_fd().try_clone_to_owned()?
+        } else if stderr.is_terminal() {
+            drop(dev_tty);
+            stderr.as_fd().try_clone_to_owned()?
+        } else {
+            dev_tty
+        }
     };
     let stop = Arc::new(AtomicBool::new(false));
     let disconnected = Arc::new(AtomicBool::new(false));
@@ -1642,7 +1655,7 @@ fn watch_terminal_disconnect() -> std::io::Result<TerminalWatchGuard> {
         .name("terminal-watch".into())
         .spawn(move || {
             // Re-arm periodically on macOS, where a keypress can mask a later hangup.
-            // Use a 100ms slice so shutdown joins crisply and frees the /dev/tty FD.
+            // Use a 100ms slice so shutdown joins crisply and frees the watched FD.
             let timeout = Timespec {
                 tv_sec: 0,
                 tv_nsec: 100_000_000,
@@ -1680,7 +1693,7 @@ fn watch_terminal_disconnect() -> std::io::Result<TerminalWatchGuard> {
                     }
                 }
             }
-            if is_tty_disconnected(&input) {
+            if is_fd_hung_up(input.as_fd()) {
                 thread_disconnected.store(true, Ordering::Release);
             }
         })?;
@@ -1692,6 +1705,12 @@ fn watch_terminal_disconnect() -> std::io::Result<TerminalWatchGuard> {
 }
 
 fn run_tui_command(fixture_dir: Option<&str>, now: u64, color_mode: ColorMode) -> ExitCode {
+    #[cfg(unix)]
+    let (stdin_was_tty, stdout_was_tty, stderr_was_tty) = (
+        std::io::stdin().is_terminal(),
+        std::io::stdout().is_terminal(),
+        std::io::stderr().is_terminal(),
+    );
     #[cfg(unix)]
     let mut terminal_watch = match watch_terminal_disconnect() {
         Ok(guard) => guard,
@@ -1745,8 +1764,15 @@ fn run_tui_command(fixture_dir: Option<&str>, now: u64, color_mode: ColorMode) -
     );
     if let Err(err) = res {
         #[cfg(unix)]
-        if was_disconnected.load(std::sync::atomic::Ordering::Acquire) {
-            return ExitCode::SUCCESS;
+        {
+            use std::os::fd::AsFd as _;
+            if was_disconnected.load(std::sync::atomic::Ordering::Acquire)
+                || (stdin_was_tty && is_fd_hung_up(std::io::stdin().as_fd()))
+                || (stdout_was_tty && is_fd_hung_up(std::io::stdout().as_fd()))
+                || (stderr_was_tty && is_fd_hung_up(std::io::stderr().as_fd()))
+            {
+                return ExitCode::SUCCESS;
+            }
         }
         // Write without `eprintln!` so a closed PTY stderr cannot panic.
         let _ = writeln!(std::io::stderr(), "pace tui error: {err}");

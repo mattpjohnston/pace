@@ -224,7 +224,13 @@ def cleanup(pid, master, r_fd, reaped):
         except ChildProcessError:
             done_pid = pid
         if done_pid == 0:
-            os.kill(pid, signal.SIGKILL)
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
             os.waitpid(pid, 0)
 
 def check_mode_restored(label, lflag):
@@ -333,6 +339,8 @@ def run_broken_stdout():
             sys.exit(f'broken_stdout: entered alternate screen; output={bytes(raw)!r}')
         if b'panic' in raw.lower():
             sys.exit(f'broken_stdout: panicked; output={bytes(raw)!r}')
+        if b'Broken pipe' not in raw and b'os error 32' not in raw and b'EPIPE' not in raw:
+            sys.exit(f'broken_stdout: expected broken pipe error; output={bytes(raw)!r}')
         check_mode_restored('broken_stdout', lflag)
     finally:
         cleanup(pid, master, r_fd, reaped)
@@ -390,7 +398,7 @@ def run_no_tty():
         if b'\x1b[?1049h' in raw:
             sys.exit(f'no_tty: entered alternate screen; output={bytes(raw)!r}')
         expected = b'pace tui error: pace tui requires an interactive terminal on stdin or a controlling /dev/tty:'
-        if expected not in raw:
+        if not raw.startswith(expected):
             sys.exit(f'no_tty: missing actionable message prefix; output={bytes(raw)!r}')
         if b'panic' in raw.lower():
             sys.exit(f'no_tty: panicked; output={bytes(raw)!r}')
