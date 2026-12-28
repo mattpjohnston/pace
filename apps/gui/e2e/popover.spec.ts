@@ -3064,9 +3064,11 @@ test("Settings Providers renders shared-scale allowance history comparison clean
   expect(plotWidths720.length).toBe(3);
   expect(new Set(plotWidths720).size).toBe(1);
 
-  // Scrubbing to index 0 (Claude's earliest reading): peers without data show No reading & dashed cursor without dot.
+  // Scrubbing to Claude's earliest reading (1_764_989_100): peers without data show No reading & dashed cursor without dot.
   const slider = card.getByRole("slider", { name: "Compare 5h allowance history" });
-  await slider.fill("0");
+  await expect(slider).toHaveAttribute("min", "1764989100");
+  await expect(slider).toHaveAttribute("max", "1765000000");
+  await slider.fill("1764989100");
   await expect(card.getByTestId("compare-reading-claude_pro::Personal")).toContainText("42%");
   await expect(card.getByTestId("compare-reading-google_ultra::")).toHaveAttribute(
     "data-no-reading",
@@ -3083,13 +3085,14 @@ test("Settings Providers renders shared-scale allowance history comparison clean
     card.locator('[data-testid="compare-peer-google_ultra::"] .pace-scrub-dot'),
   ).toHaveCount(0);
 
-  // Scrubbing to Claude's reset boundary index 4.
-  await slider.fill("4");
+  // Scrubbing to Claude's reset boundary (1_764_993_000).
+  await slider.fill("1764993000");
   await expect(card.getByTestId("compare-reading-claude_pro::Personal")).toContainText("6%");
   await expect(card.getByTestId("compare-reading-claude_pro::Personal")).toContainText("Reset");
 
-  // Scrubbing to index 7 (1_764_996_400, Google AI's first reading inside Claude's offline gap).
-  await slider.fill("7");
+  // Scrubbing to Google AI's first reading (1_764_996_400, inside Claude's offline gap):
+  // slider fraction matches chart hairline elapsed position (~67.0%) on uneven timestamps.
+  await slider.fill("1764996400");
   await expect(card.getByTestId("compare-reading-claude_pro::Personal")).toHaveAttribute(
     "data-no-reading",
     "true",
@@ -3100,6 +3103,32 @@ test("Settings Providers renders shared-scale allowance history comparison clean
     "data-no-reading",
     "true",
   );
+  const alignment = await card.evaluate(() => {
+    const input = document.querySelector<HTMLInputElement>(
+      '[aria-label="Compare 5h allowance history"]',
+    );
+    const cursor = document.querySelector<HTMLElement>(
+      '[data-testid="compare-peer-google_ultra::"] .pace-scrub-cursor',
+    );
+    if (!input || !cursor) return null;
+    const min = Number(input.min);
+    const max = Number(input.max);
+    const val = Number(input.value);
+    const sliderPct = ((val - min) / (max - min)) * 100;
+    const cursorPct = Number.parseFloat(cursor.style.left);
+    return { val, sliderPct, cursorPct };
+  });
+  expect(alignment).not.toBeNull();
+  expect(alignment?.val).toBe(1_764_996_400);
+  expect(Math.abs((alignment?.sliderPct ?? 0) - (alignment?.cursorPct ?? 0))).toBeLessThanOrEqual(
+    0.5,
+  );
+  // Keyboard stepping moves cleanly between union timestamps.
+  await slider.focus();
+  await page.keyboard.press("ArrowRight");
+  await expect(slider).toHaveValue("1764997300");
+  await page.keyboard.press("ArrowLeft");
+  await expect(slider).toHaveValue("1764996400");
 
   // Zero horizontal overflow at 720x540 and 376x540.
   for (const vp of [

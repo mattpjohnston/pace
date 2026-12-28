@@ -547,10 +547,10 @@ export function resolveComparisonSampleAtTimestamp(
       if (!prev) {
         return { kind: "no_reading", reason: "before_first" };
       }
-      if (
-        cur.offline_gap ||
-        cur.observed_at_unix_secs - prev.observed_at_unix_secs > ALLOWANCE_HISTORY_OFFLINE_GAP_SECS
-      ) {
+      // Rely on the ring's recorded `offline_gap` marker rather than raw timestamp delta:
+      // `AllowanceHistoryRing` coalesces continuous flat plateaus by advancing the last
+      // endpoint timestamp, so healthy steady readings can legitimately sit > 30m apart.
+      if (cur.offline_gap) {
         return { kind: "no_reading", reason: "offline_gap" };
       }
       const distPrev = targetTs - prev.observed_at_unix_secs;

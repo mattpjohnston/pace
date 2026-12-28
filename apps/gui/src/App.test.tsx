@@ -9239,6 +9239,36 @@ describe("App progressive disclosure & native settings", () => {
       kind: "no_reading",
       reason: "after_last",
     });
+
+    // Flat-compressed plateau endpoints > 30m apart with offline_gap: false remain observed readings.
+    const flatPts: AllowanceHistoryPoint[] = [
+      {
+        observed_at_unix_secs: 1_000,
+        used_percent: 40,
+        window_kind: "rolling_5h",
+        reset_boundary: false,
+        offline_gap: false,
+      },
+      {
+        observed_at_unix_secs: 8_200,
+        used_percent: 40,
+        window_kind: "rolling_5h",
+        reset_boundary: false,
+        offline_gap: false,
+      },
+    ];
+    expect(resolveComparisonSampleAtTimestamp(flatPts, 4_000)).toEqual({
+      kind: "sample",
+      index: 0,
+      point: flatPts[0],
+      exact: false,
+    });
+    expect(resolveComparisonSampleAtTimestamp(flatPts, 6_000)).toEqual({
+      kind: "sample",
+      index: 1,
+      point: flatPts[1],
+      exact: false,
+    });
   });
 
   test("BurnScrubber aligns series on shared timeBounds, hides dot on No reading, and forwards pointer scrubs", () => {
@@ -9408,8 +9438,15 @@ describe("App progressive disclosure & native settings", () => {
     expect(screen.getByTestId("compare-reading-chat_gpt_plus::").textContent).toContain("24%");
 
     // Scrub to index 0 (Claude's earliest sample, before Google AI and ChatGPT started).
-    const slider = screen.getByRole("slider", { name: "Compare 5h allowance history" });
-    fireEvent.input(slider, { target: { value: "0" } });
+    const initialGroup = buildSharedAllowanceComparison(snap(), baseNow).find(
+      (g) => g.windowKind === "rolling_5h",
+    )!;
+    const slider = screen.getByRole("slider", {
+      name: "Compare 5h allowance history",
+    }) as HTMLInputElement;
+    expect(slider.min).toBe(String(initialGroup.minTs));
+    expect(slider.max).toBe(String(initialGroup.maxTs));
+    fireEvent.input(slider, { target: { value: String(initialGroup.minTs) } });
     await waitFor(() => {
       expect(screen.getByTestId("compare-reading-claude_pro::Personal").textContent).toContain(
         "42%",
@@ -9419,12 +9456,7 @@ describe("App progressive disclosure & native settings", () => {
     });
 
     // Scrub to Google AI's first sample (1_764_996_400), which lies inside Claude's offline gap.
-    const group = buildSharedAllowanceComparison(snap(), baseNow).find(
-      (g) => g.windowKind === "rolling_5h",
-    )!;
-    const gapIdx = group.timestamps.indexOf(1_764_996_400);
-    expect(gapIdx).toBeGreaterThan(0);
-    fireEvent.input(slider, { target: { value: String(gapIdx) } });
+    fireEvent.input(slider, { target: { value: "1764996400" } });
     await waitFor(() => {
       expect(screen.getByTestId("compare-reading-claude_pro::Personal").textContent).toBe(
         "No reading",
@@ -9451,6 +9483,134 @@ describe("App progressive disclosure & native settings", () => {
       expect(screen.getByTestId("allowance-compare-timestamp").textContent).toContain("Latest");
       expect(screen.getByTestId("compare-reading-open_code_go::").textContent).toContain("42%");
       expect(screen.getByTestId("compare-reading-git_hub_copilot::").textContent).toContain("55%");
+    });
+  });
+
+  test("AllowanceCompareCard slider aligns proportionally on uneven timestamps and steps by union timestamp on keyboard input", async () => {
+    const makePeer = (
+      id: ProviderSnapshot["id"],
+      display_name: string,
+      points: AllowanceHistoryPoint[],
+    ): ProviderSnapshot => ({
+      id,
+      display_name,
+      short_code: display_name,
+      account_label: null,
+      account_active: null,
+      source_health: "live_local",
+      detected_path: `/tmp/${id}`,
+      state: {
+        status: "active",
+        plan_label: `${display_name} Plan`,
+        windows: [
+          {
+            kind: "rolling_5h",
+            pool_label: null,
+            used: 0.5,
+            elapsed: 0.5,
+            window_secs: 18_000,
+            resets_in_secs: 9_000,
+            pace: { kind: "on_pace", headroom: 0.1 },
+            observed_at_unix_secs: 1_100,
+            cost_usd: null,
+            budget_usd: null,
+          },
+        ],
+        sparkline: [],
+        allowance_history: points,
+        top_attribution: null,
+      },
+      last_attempt: null,
+      reset_tokens: null,
+    });
+
+    const unevenSnapshot: DashboardSnapshot = {
+      schema_version: 2,
+      captured_at_unix_secs: 1_100,
+      evaluated_at_unix_secs: 1_100,
+      active_count: 2,
+      degraded_count: 0,
+      total_providers: 2,
+      bottleneck: null,
+      providers: [
+        makePeer("claude_pro", "Claude", [
+          {
+            observed_at_unix_secs: 1_000,
+            used_percent: 10,
+            window_kind: "rolling_5h",
+            reset_boundary: false,
+            offline_gap: false,
+          },
+          {
+            observed_at_unix_secs: 1_010,
+            used_percent: 30,
+            window_kind: "rolling_5h",
+            reset_boundary: false,
+            offline_gap: false,
+          },
+          {
+            observed_at_unix_secs: 1_100,
+            used_percent: 60,
+            window_kind: "rolling_5h",
+            reset_boundary: false,
+            offline_gap: false,
+          },
+        ]),
+        makePeer("google_ultra", "Google AI", [
+          {
+            observed_at_unix_secs: 1_000,
+            used_percent: 20,
+            window_kind: "rolling_5h",
+            reset_boundary: false,
+            offline_gap: false,
+          },
+          {
+            observed_at_unix_secs: 1_100,
+            used_percent: 50,
+            window_kind: "rolling_5h",
+            reset_boundary: false,
+            offline_gap: false,
+          },
+        ]),
+      ],
+    };
+
+    render(() => <AllowanceCompareCard snapshot={unevenSnapshot} />);
+    const slider = screen.getByRole("slider", {
+      name: "Compare 5h allowance history",
+    }) as HTMLInputElement;
+    expect(slider.min).toBe("1000");
+    expect(slider.max).toBe("1100");
+    expect(slider.value).toBe("1100");
+
+    // ArrowLeft steps from 1100 to union timestamp 1010 (10% elapsed), matching the chart hairline.
+    fireEvent.keyDown(slider, { key: "ArrowLeft" });
+    await waitFor(() => {
+      expect(slider.value).toBe("1010");
+      const cursor = document.querySelector<HTMLElement>(
+        '[data-testid="compare-peer-claude_pro::"] .pace-scrub-cursor',
+      );
+      expect(cursor?.style.left).toBe("10%");
+    });
+
+    // Pointer/input at 1025 snaps to nearest union timestamp 1010.
+    fireEvent.input(slider, { target: { value: "1025" } });
+    await waitFor(() => {
+      expect(slider.value).toBe("1010");
+      const sliderFrac =
+        (Number(slider.value) - Number(slider.min)) / (Number(slider.max) - Number(slider.min));
+      expect(sliderFrac).toBeCloseTo(0.1, 5);
+    });
+
+    // Home jumps to 1000, ArrowRight steps to 1010, End returns to Latest (1100).
+    fireEvent.keyDown(slider, { key: "Home" });
+    await waitFor(() => expect(slider.value).toBe("1000"));
+    fireEvent.keyDown(slider, { key: "ArrowRight" });
+    await waitFor(() => expect(slider.value).toBe("1010"));
+    fireEvent.keyDown(slider, { key: "End" });
+    await waitFor(() => {
+      expect(slider.value).toBe("1100");
+      expect(screen.getByTestId("allowance-compare-timestamp").textContent).toContain("Latest");
     });
   });
 });

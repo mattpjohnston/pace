@@ -142,13 +142,40 @@ export function AllowanceCompareCard(props: AllowanceCompareCardProps) {
     setPinnedTs(null);
   };
 
-  const handleScrubTimestamp = (rawTs: number) => {
+  const handleScrubTimestamp = (rawTs: number): number | undefined => {
+    const group = activeGroup();
+    if (!group || group.timestamps.length === 0) {
+      return undefined;
+    }
+    const snapped = nearestTimestamp(group.timestamps, rawTs);
+    setPinnedTs(snapped >= group.maxTs ? null : snapped);
+    return snapped;
+  };
+
+  const handleSliderKeyDown = (e: KeyboardEvent) => {
     const group = activeGroup();
     if (!group || group.timestamps.length === 0) {
       return;
     }
-    const snapped = nearestTimestamp(group.timestamps, rawTs);
-    setPinnedTs(snapped >= group.maxTs ? null : snapped);
+    const lastIdx = group.timestamps.length - 1;
+    const curIdx = activeSliderIdx();
+    let nextIdx = -1;
+    if (e.key === "ArrowLeft" || e.key === "ArrowDown") {
+      nextIdx = Math.max(0, curIdx - 1);
+    } else if (e.key === "ArrowRight" || e.key === "ArrowUp") {
+      nextIdx = Math.min(lastIdx, curIdx + 1);
+    } else if (e.key === "Home") {
+      nextIdx = 0;
+    } else if (e.key === "End") {
+      nextIdx = lastIdx;
+    } else {
+      return;
+    }
+    e.preventDefault();
+    const targetTs = group.timestamps[nextIdx];
+    if (targetTs !== undefined) {
+      setPinnedTs(nextIdx >= lastIdx ? null : targetTs);
+    }
   };
 
   const sharedValueText = createMemo(() => {
@@ -382,19 +409,21 @@ export function AllowanceCompareCard(props: AllowanceCompareCardProps) {
               <div class="pace-compare-scrubber">
                 <input
                   type="range"
-                  min={0}
-                  max={Math.max(1, group().timestamps.length - 1)}
-                  value={activeSliderIdx()}
+                  min={group().minTs}
+                  max={group().maxTs}
+                  step={1}
+                  disabled={group().maxTs <= group().minTs}
+                  value={activeTs()}
                   aria-label={`Compare ${group().label} allowance history`}
                   aria-valuetext={sharedValueText()}
                   class="pace-compare-range"
                   onInput={(e) => {
-                    const idx = Math.round(Number(e.currentTarget.value));
-                    const ts = group().timestamps[idx];
-                    if (ts !== undefined) {
-                      setPinnedTs(idx >= group().timestamps.length - 1 ? null : ts);
+                    const snapped = handleScrubTimestamp(Number(e.currentTarget.value));
+                    if (snapped !== undefined) {
+                      e.currentTarget.value = String(snapped);
                     }
                   }}
+                  onKeyDown={handleSliderKeyDown}
                 />
                 <div class="pace-compare-axis-row pace-compare-mono">
                   <span class="pace-compare-axis-label">
