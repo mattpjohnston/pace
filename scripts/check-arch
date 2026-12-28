@@ -371,26 +371,91 @@ def find_fn_body_bounds(toks: list[tuple[str, str, int]], start_idx: int) -> tup
 
 def skip_back_generic_args(toks: list[tuple[str, str]], close_idx: int) -> int | None:
     depth = 0
+    dp = db = dbr = 0
     i = close_idx
     while i >= 0:
         kind, text = toks[i]
         if kind == 'punct':
-            if text == '>':
-                depth += 1
-            elif text == '>>':
-                depth += 2
-            elif text == '<':
-                depth -= 1
-                if depth == 0:
-                    return i - 1
-            elif text == '<<':
-                depth -= 2
-                if depth <= 0:
-                    return i - 1
-            elif text == ';':
-                return None
+            if text == ')':
+                dp += 1
+            elif text == '(':
+                if dp == 0:
+                    return None
+                dp -= 1
+            elif text == ']':
+                db += 1
+            elif text == '[':
+                if db == 0:
+                    return None
+                db -= 1
+            elif text == '}':
+                dbr += 1
+            elif text == '{':
+                if dbr == 0:
+                    return None
+                dbr -= 1
+            elif dp == 0 and db == 0 and dbr == 0:
+                if text == '>':
+                    depth += 1
+                elif text == '>>':
+                    depth += 2
+                elif text == '<':
+                    depth -= 1
+                    if depth == 0:
+                        return i - 1
+                elif text == '<<':
+                    depth -= 2
+                    if depth <= 0:
+                        return i - 1
+                elif text == ';':
+                    return None
         i -= 1
     return None
+
+
+def has_closing_generic_angle(toks: list[tuple[str, str, int]], open_idx: int) -> bool:
+    n = len(toks)
+    da = 2 if toks[open_idx][1] == '<<' else 1
+    dp = db = dbr = 0
+    j = open_idx + 1
+    while j < n:
+        tk, tt, _ = toks[j]
+        if tk == 'punct':
+            if tt == '(':
+                dp += 1
+            elif tt == ')':
+                if dp == 0:
+                    return False
+                dp -= 1
+            elif tt == '[':
+                db += 1
+            elif tt == ']':
+                if db == 0:
+                    return False
+                db -= 1
+            elif tt == '{':
+                dbr += 1
+            elif tt == '}':
+                if dbr == 0:
+                    return False
+                dbr -= 1
+            elif dp == 0 and db == 0 and dbr == 0:
+                if tt == '<':
+                    da += 1
+                elif tt == '<<':
+                    da += 2
+                elif tt in ('>', '>='):
+                    da -= 1
+                    if da <= 0:
+                        return True
+                elif tt in ('>>', '>>='):
+                    da -= 2
+                    if da <= 0:
+                        return True
+                elif tt in (';', '&&', '||', '==', '!=', '=>'):
+                    return False
+        j += 1
+    return False
 
 
 def strip_trailing_commas(
@@ -480,6 +545,7 @@ def strip_trailing_commas(
                                 toks[idx - 1][0] == 'ident'
                                 and toks[idx - 1][1] not in NON_BINDING_KEYWORDS
                                 and normalise_raw_ident(toks[idx - 1][1])[0].isupper()
+                                and has_closing_generic_angle(toks, idx)
                             )
                         )
                     )

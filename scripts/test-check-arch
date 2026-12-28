@@ -1542,25 +1542,50 @@ def test_single_element_tuple_and_macro_commas_preserved() -> None:
         write_tree(
             tmp,
             {
-                "crates/a/tests/one.rs": """fn gen_tuple_a(x: Foo<u32, u32>) -> (Foo<u32, u32>,) {
-    let a = x.step(1);
+                "crates/a/tests/one.rs": """fn gen_tuple_a(x: Foo<u32, u32>) -> u32 {
+    let pair: (Foo<u32, u32>,) = (x,);
+    let a = pair.0.step(1);
     let b = a.step(2);
-    let c = b.step(3);
-    (c,)
+    b.step(3)
 }
 """,
-                "crates/a/tests/two.rs": """fn gen_paren_b(x: Foo<u32, u32>) -> (Foo<u32, u32>) {
-    let a = x.step(1);
+                "crates/a/tests/two.rs": """fn gen_paren_b(x: Foo<u32, u32>) -> u32 {
+    let pair: (Foo<u32, u32>) = (x,);
+    let a = pair.0.step(1);
     let b = a.step(2);
-    let c = b.step(3);
-    (c)
+    b.step(3)
 }
 """,
             },
         )
         assert_pass(
             run_dup_check(tmp, baseline),
-            "generic argument commas inside 1-tuple do not collapse 1-tuple into parenthesised type",
+            "generic argument commas inside 1-tuple type annotation stay distinct from parenthesised type",
+        )
+
+        write_tree(
+            tmp,
+            {
+                "crates/a/tests/one.rs": """fn upper_cmp_a(input: u32, c: u32) -> bool {
+    let a = input.saturating_add(1);
+    let b = c.saturating_add(2);
+    black_box(a < b)
+}
+""",
+                "crates/a/tests/two.rs": """fn upper_cmp_b(Input: u32, c: u32) -> bool {
+    let A = Input.saturating_add(1);
+    let b = c.saturating_add(2);
+    black_box(A < b,)
+}
+""",
+            },
+        )
+        assert_fail(
+            run_dup_check(tmp, baseline),
+            "uppercase comparison inside call arg list still strips optional trailing comma",
+            [
+                "crates/a/tests/two.rs:1 (fn upper_cmp_b) duplicates crates/a/tests/one.rs:1 (fn upper_cmp_a)",
+            ],
         )
 
         write_tree(
@@ -1858,8 +1883,8 @@ def test_block_in_match_scrutinee() -> None:
             tmp,
             {
                 "crates/a/tests/one.rs": """fn turbo_scrut_a() -> u32 {
-    let a = match None::<u32> {
-        Some(val) => val.saturating_add(1),
+    let a = match None::<[u32; 2]> {
+        Some(val) => val[0].saturating_add(1),
         None => 0,
     };
     if let Some(item) = None::<u32> {
@@ -1869,8 +1894,8 @@ def test_block_in_match_scrutinee() -> None:
 }
 """,
                 "crates/a/tests/two.rs": """fn turbo_scrut_b() -> u32 {
-    let a = match None::<u32> {
-        Some(n) => n.saturating_add(1),
+    let a = match None::<[u32; 2]> {
+        Some(n) => n[0].saturating_add(1),
         None => 0,
     };
     if let Some(picked) = None::<u32> {
@@ -1883,7 +1908,7 @@ def test_block_in_match_scrutinee() -> None:
         )
         assert_fail(
             run_dup_check(tmp, baseline),
-            "closing turbofish > before match and if-let blocks is not treated as binary operator",
+            "closing turbofish > including array types before match and if-let blocks is not treated as binary operator",
             [
                 "crates/a/tests/two.rs:1 (fn turbo_scrut_b) duplicates crates/a/tests/one.rs:1 (fn turbo_scrut_a)",
             ],
