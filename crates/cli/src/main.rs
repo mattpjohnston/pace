@@ -1576,7 +1576,16 @@ fn watch_terminal_disconnect() -> std::io::Result<()> {
     let input: OwnedFd = if stdin.is_terminal() {
         stdin.as_fd().try_clone_to_owned()?
     } else {
-        std::fs::File::open("/dev/tty")?.into()
+        std::fs::File::open("/dev/tty")
+            .map_err(|err| {
+                std::io::Error::new(
+                    err.kind(),
+                    format!(
+                        "pace tui requires an interactive terminal on stdin or a controlling /dev/tty: {err}"
+                    ),
+                )
+            })?
+            .into()
     };
     std::thread::Builder::new()
         .name("terminal-watch".into())

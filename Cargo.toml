@@ -37,7 +37,7 @@ module_name_repetitions = "allow"
 
 [workspace.dependencies]
 cargo_metadata = "0.23"
-crossterm = "0.29"
+crossterm = { version = "0.29", features = ["use-dev-tty"] }
 clap = { version = "4.6", features = ["derive"] }
 insta = { version = "1.49", features = ["json"] }
 jiff = "1.1"
