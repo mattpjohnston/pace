@@ -5,7 +5,7 @@ import App from "./App";
 import { AllowanceCompareCard } from "./components/AllowanceCompareCard";
 import { BurnScrubber } from "./components/BurnScrubber";
 import { PopoverView } from "./components/PopoverView";
-import { computeTrayPreview } from "./components/SettingsWindow";
+import { computeTrayPreview, SettingsWindow } from "./components/SettingsWindow";
 import { SpendPanel } from "./components/SpendPanel";
 import type { AllowanceHistoryPoint, DashboardSnapshot, ProviderSnapshot } from "./generated";
 import * as bridge from "./lib/bridge";
@@ -8110,6 +8110,7 @@ describe("App progressive disclosure & native settings", () => {
         observed_at_unix_secs: 1_765_000_000,
         cost_usd: 1.25,
         budget_usd: 2.5,
+        is_local_budget: true,
       });
     }
     if (grok) {
@@ -10759,5 +10760,830 @@ describe("App progressive disclosure & native settings", () => {
     );
     const slider = screen.getByRole("slider", { name: "Compare 7d allowance history" });
     expect(slider.getAttribute("aria-valuetext")).toContain(`Latest, ${expectedEnd}`);
+  });
+
+  test("renders connected zero and positive credit balances, Live via API, Balance label, and gates budget hints", async () => {
+    const now = 1_765_000_000;
+    const balanceSnap: DashboardSnapshot = {
+      schema_version: 2,
+      captured_at_unix_secs: now,
+      evaluated_at_unix_secs: now,
+      active_count: 2,
+      degraded_count: 0,
+      total_providers: 2,
+      bottleneck: null,
+      providers: [
+        {
+          id: "deepseek",
+          display_name: "DeepSeek",
+          short_code: "DeepSeek",
+          account_label: "default",
+          account_active: null,
+          source_health: "live_api",
+          detected_path: null,
+          state: {
+            status: "active",
+            plan_label: "DeepSeek",
+            windows: [
+              {
+                kind: "balance",
+                pool_label: "Credit balance",
+                used: 1,
+                elapsed: null,
+                window_secs: 2_592_000,
+                resets_in_secs: null,
+                pace: { kind: "exhausted" },
+                observed_at_unix_secs: now,
+                cost_usd: null,
+                budget_usd: null,
+              },
+            ],
+            sparkline: [],
+            top_attribution: null,
+          },
+          last_attempt: null,
+          reset_tokens: null,
+          quota_model: "credit_balance",
+          credit_balances: [
+            { currency: "USD", remaining: 0, observed_at_unix_secs: now },
+            { currency: "CNY", remaining: 50, observed_at_unix_secs: now },
+          ],
+        },
+        {
+          id: "kimi",
+          display_name: "Kimi",
+          short_code: "Kimi",
+          account_label: "default",
+          account_active: null,
+          source_health: "live_api",
+          detected_path: null,
+          state: {
+            status: "active",
+            plan_label: "Moonshot (USD)",
+            windows: [],
+            sparkline: [],
+            top_attribution: null,
+          },
+          last_attempt: null,
+          reset_tokens: null,
+          quota_model: "credit_balance",
+          credit_balances: [{ currency: "USD", remaining: 14.2, observed_at_unix_secs: now }],
+        },
+      ],
+    };
+
+    const [liveSnap, setLiveSnap] = createSignal<DashboardSnapshot>(balanceSnap);
+    const { unmount } = render(() => (
+      <PopoverView
+        snapshot={liveSnap()}
+        uiAppearance={makeAppearance()}
+        refreshing={false}
+        onOpenSettings={() => {}}
+      />
+    ));
+    expect(screen.getByText("$0.00 USD")).toBeTruthy();
+    expect(screen.getByText("¥50.00 CNY")).toBeTruthy();
+    expect(screen.getByText("$14.20 USD")).toBeTruthy();
+    expect(screen.getByText(/Credit balance/)).toBeTruthy();
+    expect(screen.queryByText(/30d/)).toBeNull();
+
+    // Open Kimi's balance-only Details drawer and verify account, provenance, and observation age.
+    fireEvent.click(screen.getByRole("button", { name: "Show Kimi details" }));
+    await waitFor(() => {
+      expect(screen.getByText("Live via API")).toBeTruthy();
+      expect(screen.getByText("default")).toBeTruthy();
+      expect(screen.getByText(/observed/i)).toBeTruthy();
+      expect(
+        screen.getByRole("button", { name: "Hide Kimi details" }).getAttribute("aria-expanded"),
+      ).toBe("true");
+    });
+
+    // Keep drawer open across sub-cent, tiny positive, degraded, and recovery refreshes.
+    const kimiWith = (
+      state: DashboardSnapshot["providers"][number]["state"],
+      credit_balances: NonNullable<DashboardSnapshot["providers"][number]["credit_balances"]>,
+      source_health: DashboardSnapshot["providers"][number]["source_health"] = "live_api",
+    ): DashboardSnapshot => ({
+      ...balanceSnap,
+      providers: [
+        balanceSnap.providers[0]!,
+        { ...balanceSnap.providers[1]!, state, credit_balances, source_health },
+      ],
+    });
+    setLiveSnap(
+      kimiWith(balanceSnap.providers[1]!.state, [
+        { currency: "USD", remaining: 0.001, observed_at_unix_secs: now },
+      ]),
+    );
+    await waitFor(() => expect(screen.getByText("$0.0010 USD")).toBeTruthy());
+    setLiveSnap(
+      kimiWith(balanceSnap.providers[1]!.state, [
+        { currency: "USD", remaining: 0.00001, observed_at_unix_secs: now },
+      ]),
+    );
+    await waitFor(() => expect(screen.getByText("<$0.0001 USD")).toBeTruthy());
+    setLiveSnap(kimiWith({ status: "degraded", reason: "temporary outage" }, [], "parse_error"));
+    await waitFor(() => expect(screen.getByText(/temporary outage/)).toBeTruthy());
+    setLiveSnap(
+      kimiWith(balanceSnap.providers[1]!.state, [
+        { currency: "USD", remaining: 9.5, observed_at_unix_secs: now },
+      ]),
+    );
+    await waitFor(() => {
+      expect(screen.getByText("$9.50 USD")).toBeTruthy();
+      expect(screen.getByText("Live via API")).toBeTruthy();
+    });
+    unmount();
+
+    // Unsupported provider with a cached "Daily budget" window must NOT recommend `pace budget set`.
+    const unsupportedBudgetSnap: DashboardSnapshot = {
+      ...balanceSnap,
+      providers: [
+        {
+          id: "deepseek",
+          display_name: "DeepSeek",
+          short_code: "DeepSeek",
+          account_label: "default",
+          account_active: null,
+          source_health: "snapshot_cache",
+          detected_path: null,
+          state: {
+            status: "active",
+            plan_label: "DeepSeek",
+            windows: [
+              {
+                kind: "daily_api",
+                pool_label: "Daily budget",
+                used: 0.4,
+                elapsed: 0.5,
+                window_secs: 86_400,
+                resets_in_secs: 43_200,
+                pace: { kind: "on_pace", headroom: 0.1 },
+                observed_at_unix_secs: now,
+                cost_usd: 4,
+                budget_usd: 10,
+              },
+            ],
+            sparkline: [],
+            top_attribution: null,
+          },
+          last_attempt: null,
+          reset_tokens: null,
+          quota_model: "credit_balance",
+          credit_balances: [{ currency: "USD", remaining: 0.00001, observed_at_unix_secs: now }],
+        },
+        balanceSnap.providers[1]!,
+      ],
+    };
+    render(() => (
+      <SettingsWindow
+        snapshot={unsupportedBudgetSnap}
+        activeTab="providers"
+        onChangeTab={() => {}}
+        uiAppearance={makeAppearance()}
+        onUpdatePreferences={async () => true}
+        onEditMenuBarRules={() => {}}
+      />
+    ));
+    const dsRow = screen.getByText("DeepSeek").closest("[data-settings-provider-row]");
+    const kimiRow = screen.getByText("Kimi").closest("[data-settings-provider-row]");
+    expect(dsRow?.textContent).not.toContain("pace budget set");
+    expect(kimiRow?.textContent).toContain("Live via API");
+    expect(kimiRow?.textContent).toContain("Provider-reported credit balance.");
+    expect(kimiRow?.textContent).toContain("pace budget set");
+  });
+
+  test("covers half-cent rounding parity, stale/local-budget drawers, timestamp-only balance reset, and Settings previews", async () => {
+    const { formatCurrencyBalance } = await import("./lib/format");
+    expect(formatCurrencyBalance("USD", 0.125)).toBe("$0.13 USD");
+    expect(formatCurrencyBalance("USD", -0.125)).toBe("-$0.13 USD");
+
+    const now = 1_765_000_000;
+    const staleKimiSnap: DashboardSnapshot = {
+      schema_version: 2,
+      captured_at_unix_secs: now,
+      active_count: 2,
+      degraded_count: 0,
+      total_providers: 2,
+      bottleneck: null,
+      providers: [
+        {
+          id: "deepseek",
+          display_name: "DeepSeek",
+          short_code: "DeepSeek",
+          account_label: "default",
+          account_active: null,
+          source_health: "live_api",
+          detected_path: null,
+          state: {
+            status: "active",
+            plan_label: "DeepSeek",
+            windows: [],
+            sparkline: [],
+            top_attribution: null,
+          },
+          last_attempt: null,
+          reset_tokens: null,
+          quota_model: "credit_balance",
+          credit_balances: [
+            { currency: "USD", remaining: 0, observed_at_unix_secs: now },
+            { currency: "CNY", remaining: 50, observed_at_unix_secs: now },
+          ],
+        },
+        {
+          id: "kimi",
+          display_name: "Kimi",
+          short_code: "Kimi",
+          account_label: "default",
+          account_active: null,
+          source_health: "live_api",
+          detected_path: null,
+          state: {
+            status: "active",
+            plan_label: "Moonshot",
+            windows: [
+              {
+                kind: "balance",
+                pool_label: "Key limit",
+                used: 0.25,
+                elapsed: null,
+                window_secs: 2_592_000,
+                resets_in_secs: null,
+                resets_at_unix_secs: now + 7200,
+                pace: { kind: "unknown" },
+                observed_at_unix_secs: now - 900,
+                cost_usd: null,
+                budget_usd: null,
+              },
+            ],
+            sparkline: [],
+            top_attribution: null,
+          },
+          last_attempt: null,
+          reset_tokens: null,
+          quota_model: "credit_balance",
+          credit_balances: [{ currency: "USD", remaining: 5, observed_at_unix_secs: now - 900 }],
+        },
+      ],
+    };
+
+    const pop = render(() => (
+      <PopoverView
+        snapshot={staleKimiSnap}
+        nowUnix={now}
+        refreshing={false}
+        uiAppearance={makeAppearance()}
+        onOpenSettings={() => {}}
+      />
+    ));
+    expect(screen.getByText(/pace unknown/)).toBeTruthy();
+    expect(screen.getByText(/2h/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Show Kimi details" }));
+    await waitFor(() => {
+      expect(screen.getAllByText(/Stale/).length).toBeGreaterThan(0);
+    });
+    pop.unmount();
+
+    // Local budget window on a live_api provider shows "Live via local CLI" in drawer.
+    const localBudgetSnap: DashboardSnapshot = {
+      ...staleKimiSnap,
+      providers: [
+        {
+          ...staleKimiSnap.providers[1]!,
+          state: {
+            status: "active",
+            plan_label: "Moonshot",
+            windows: [
+              {
+                kind: "monthly",
+                pool_label: "Monthly budget",
+                used: 0.3,
+                elapsed: 0.5,
+                window_secs: 2_592_000,
+                resets_in_secs: 86_400,
+                pace: { kind: "on_pace", headroom: 0.2 },
+                observed_at_unix_secs: now,
+                cost_usd: 3,
+                budget_usd: 10,
+                is_local_budget: true,
+              },
+            ],
+            sparkline: [],
+            top_attribution: null,
+          },
+        },
+      ],
+    };
+    const lb = render(() => (
+      <PopoverView
+        snapshot={localBudgetSnap}
+        nowUnix={now}
+        refreshing={false}
+        uiAppearance={makeAppearance()}
+        onOpenSettings={() => {}}
+      />
+    ));
+    fireEvent.click(screen.getByRole("button", { name: "Show Kimi details" }));
+    await waitFor(() => expect(screen.getByText("Live via local CLI")).toBeTruthy());
+    lb.unmount();
+
+    // Settings menu bar preview shows positive-first balance across providers (skipping verified-only OpenRouter)
+    // and pinned preview matches.
+    const verifiedFirstSnap: DashboardSnapshot = {
+      ...staleKimiSnap,
+      providers: [
+        {
+          id: "openrouter",
+          display_name: "OpenRouter",
+          short_code: "OpenRouter",
+          account_label: "default",
+          account_active: null,
+          source_health: "live_api",
+          detected_path: null,
+          state: {
+            status: "active",
+            plan_label: "OpenRouter",
+            windows: [],
+            sparkline: [],
+            top_attribution: null,
+          },
+          last_attempt: null,
+          reset_tokens: null,
+          quota_model: "credit_balance",
+          credit_balances: [
+            {
+              currency: "USD",
+              remaining: null,
+              note: "Key verified; set a key limit for a quota meter",
+              observed_at_unix_secs: now,
+            },
+          ],
+        },
+        staleKimiSnap.providers[0]!,
+      ],
+    };
+    const setAuto = render(() => (
+      <SettingsWindow
+        snapshot={verifiedFirstSnap}
+        activeTab="menubar"
+        onChangeTab={() => {}}
+        uiAppearance={makeAppearance({ menu_bar_display: "icon_full", tray_focus: "auto" })}
+        onUpdatePreferences={async () => true}
+        onEditMenuBarRules={() => {}}
+      />
+    ));
+    expect(screen.getByText("DeepSeek ¥50.00 CNY")).toBeTruthy();
+    expect(screen.getByText(/Auto showing DeepSeek ¥50.00 CNY credit balance/)).toBeTruthy();
+    setAuto.unmount();
+
+    const setPinned = render(() => (
+      <SettingsWindow
+        snapshot={verifiedFirstSnap}
+        activeTab="menubar"
+        onChangeTab={() => {}}
+        uiAppearance={makeAppearance({ menu_bar_display: "icon_full", tray_focus: "deepseek" })}
+        onUpdatePreferences={async () => true}
+        onEditMenuBarRules={() => {}}
+      />
+    ));
+    expect(screen.getByText("DeepSeek ¥50.00 CNY")).toBeTruthy();
+    expect(screen.getByText(/Pinned to DeepSeek: tracking DeepSeek ¥50.00 CNY/)).toBeTruthy();
+    setPinned.unmount();
+
+    // Settings Auto explanation shows "Pace unknown" when bottleneck has an absolute reset anchor.
+    const absResetAutoSnap: DashboardSnapshot = {
+      ...staleKimiSnap,
+      bottleneck: {
+        provider_id: "openrouter",
+        provider_short: "OpenRouter",
+        pool_label: "Key limit",
+        window_kind: "balance",
+        used_percent: 25,
+        resets_in_secs: null,
+        resets_at_unix_secs: now + 7200,
+        pace: { kind: "unknown" },
+      },
+      providers: [verifiedFirstSnap.providers[0]!],
+    };
+    const setAbs = render(() => (
+      <SettingsWindow
+        snapshot={absResetAutoSnap}
+        activeTab="menubar"
+        onChangeTab={() => {}}
+        uiAppearance={makeAppearance({ menu_bar_display: "icon_full", tray_focus: "auto" })}
+        onUpdatePreferences={async () => true}
+        onEditMenuBarRules={() => {}}
+      />
+    ));
+    expect(screen.getByText(/2h00m/)).toBeTruthy();
+    expect(screen.getByText(/Pace unknown/)).toBeTruthy();
+    expect(screen.queryByText(/Reset unknown/)).toBeNull();
+    setAbs.unmount();
+
+    // Settings Appearance live preview passes nowUnix into BulletBar for absolute-only resets.
+    const appAbsSnap: DashboardSnapshot = {
+      ...staleKimiSnap,
+      bottleneck: null,
+      providers: [
+        {
+          ...verifiedFirstSnap.providers[0]!,
+          state: {
+            status: "active",
+            plan_label: "OpenRouter",
+            windows: [
+              {
+                kind: "balance",
+                pool_label: "Key limit",
+                used: 0.25,
+                elapsed: null,
+                window_secs: 2_592_000,
+                resets_in_secs: null,
+                resets_at_unix_secs: now + 7200,
+                pace: { kind: "unknown" },
+                observed_at_unix_secs: now,
+                cost_usd: null,
+                budget_usd: null,
+              },
+            ],
+            sparkline: [],
+            top_attribution: null,
+          },
+        },
+      ],
+    };
+    const setAppear = render(() => (
+      <SettingsWindow
+        snapshot={appAbsSnap}
+        activeTab="appearance"
+        onChangeTab={() => {}}
+        uiAppearance={makeAppearance()}
+        onUpdatePreferences={async () => true}
+        onEditMenuBarRules={() => {}}
+      />
+    ));
+    expect(screen.getByText(/· 2h/)).toBeTruthy();
+    expect(screen.getByText("pace unknown")).toBeTruthy();
+    expect(screen.getByRole("meter").getAttribute("aria-valuetext")).toContain("resets 2h");
+    setAppear.unmount();
+
+    // Exhausted Kimi (Balance window), verified-only OpenRouter, and rejected/empty hints in Settings.
+    const hintSnap: DashboardSnapshot = {
+      ...staleKimiSnap,
+      providers: [
+        verifiedFirstSnap.providers[0]!,
+        {
+          ...staleKimiSnap.providers[1]!,
+          state: {
+            status: "active",
+            plan_label: "Moonshot",
+            windows: [
+              {
+                kind: "balance",
+                pool_label: "Credit balance",
+                used: 1,
+                elapsed: null,
+                window_secs: 2_592_000,
+                resets_in_secs: null,
+                pace: { kind: "exhausted" },
+                observed_at_unix_secs: now,
+                cost_usd: null,
+                budget_usd: null,
+              },
+            ],
+            sparkline: [],
+            top_attribution: null,
+          },
+          credit_balances: [{ currency: "USD", remaining: 0, observed_at_unix_secs: now }],
+        },
+        {
+          id: "deepseek",
+          display_name: "DeepSeek",
+          short_code: "DeepSeek",
+          account_label: "default",
+          account_active: null,
+          source_health: "parse_error",
+          detected_path: null,
+          state: { status: "degraded", reason: "rejected key" },
+          last_attempt: null,
+          reset_tokens: null,
+          quota_model: "credit_balance",
+          credit_balances: [],
+        },
+      ],
+    };
+    const setHints = render(() => (
+      <SettingsWindow
+        snapshot={hintSnap}
+        activeTab="providers"
+        onChangeTab={() => {}}
+        uiAppearance={makeAppearance()}
+        onUpdatePreferences={async () => true}
+        onEditMenuBarRules={() => {}}
+      />
+    ));
+    const orRow = document.querySelector('[data-settings-provider-row="openrouter"]');
+    const kimiRow = document.querySelector('[data-settings-provider-row="kimi"]');
+    const dsRow = document.querySelector('[data-settings-provider-row="deepseek"]');
+    expect(orRow?.textContent).toContain("API key verified");
+    expect(orRow?.textContent).not.toContain("Provider-reported credit balance.");
+    expect(kimiRow?.textContent).toContain("Provider-reported credit balance.");
+    expect(kimiRow?.textContent).not.toContain("Provider-reported budget window.");
+    expect(dsRow?.textContent).not.toContain("API key verified");
+    setHints.unmount();
+
+    // Exhausted empty-balance DeepSeek shows credit balance hint (not "Connect an API key").
+    const dsEmptySnap: DashboardSnapshot = {
+      ...staleKimiSnap,
+      bottleneck: null,
+      providers: [
+        {
+          id: "deepseek",
+          display_name: "DeepSeek",
+          short_code: "DeepSeek",
+          account_label: "default",
+          account_active: null,
+          source_health: "live_api",
+          detected_path: null,
+          state: {
+            status: "active",
+            plan_label: "DeepSeek",
+            windows: [
+              {
+                kind: "balance",
+                pool_label: "Credit balance",
+                used: 1,
+                elapsed: null,
+                window_secs: 2_592_000,
+                resets_in_secs: null,
+                pace: { kind: "exhausted" },
+                observed_at_unix_secs: now,
+                cost_usd: null,
+                budget_usd: null,
+              },
+            ],
+            sparkline: [],
+            top_attribution: null,
+          },
+          last_attempt: null,
+          reset_tokens: null,
+          quota_model: "credit_balance",
+          credit_balances: [],
+        },
+      ],
+    };
+    const setDsEmpty = render(() => (
+      <SettingsWindow
+        snapshot={dsEmptySnap}
+        activeTab="providers"
+        onChangeTab={() => {}}
+        uiAppearance={makeAppearance()}
+        onUpdatePreferences={async () => true}
+        onEditMenuBarRules={() => {}}
+      />
+    ));
+    const dsEmptyRow = document.querySelector('[data-settings-provider-row="deepseek"]');
+    expect(dsEmptyRow?.textContent).toContain("Provider-reported credit balance.");
+    expect(dsEmptyRow?.textContent).not.toContain("Connect an API key");
+    setDsEmpty.unmount();
+
+    // Multi-account balance-only DeepSeek keeps account identity in Settings Auto and Pinned previews.
+    const dsMultiSnap: DashboardSnapshot = {
+      ...staleKimiSnap,
+      bottleneck: null,
+      providers: [
+        {
+          id: "deepseek",
+          display_name: "DeepSeek",
+          short_code: "DeepSeek",
+          account_label: "personal",
+          account_active: true,
+          source_health: "live_api",
+          detected_path: null,
+          state: {
+            status: "active",
+            plan_label: "DeepSeek",
+            windows: [],
+            sparkline: [],
+            top_attribution: null,
+          },
+          last_attempt: null,
+          reset_tokens: null,
+          quota_model: "credit_balance",
+          credit_balances: [{ currency: "USD", remaining: 5, observed_at_unix_secs: now }],
+        },
+        {
+          id: "deepseek",
+          display_name: "DeepSeek",
+          short_code: "DeepSeek",
+          account_label: "work",
+          account_active: false,
+          source_health: "live_api",
+          detected_path: null,
+          state: {
+            status: "active",
+            plan_label: "DeepSeek",
+            windows: [],
+            sparkline: [],
+            top_attribution: null,
+          },
+          last_attempt: null,
+          reset_tokens: null,
+          quota_model: "credit_balance",
+          credit_balances: [{ currency: "USD", remaining: 10, observed_at_unix_secs: now }],
+        },
+      ],
+    };
+    const setDsAuto = render(() => (
+      <SettingsWindow
+        snapshot={dsMultiSnap}
+        activeTab="menubar"
+        onChangeTab={() => {}}
+        uiAppearance={makeAppearance({ tray_focus: "auto" })}
+        onUpdatePreferences={async () => true}
+        onEditMenuBarRules={() => {}}
+      />
+    ));
+    expect(screen.getAllByText(/DeepSeek \(personal\) \$5\.00 USD/).length).toBeGreaterThan(0);
+    setDsAuto.unmount();
+
+    const setDsPin = render(() => (
+      <SettingsWindow
+        snapshot={dsMultiSnap}
+        activeTab="menubar"
+        onChangeTab={() => {}}
+        uiAppearance={makeAppearance({ tray_focus: "deepseek" })}
+        onUpdatePreferences={async () => true}
+        onEditMenuBarRules={() => {}}
+      />
+    ));
+    expect(screen.getAllByText(/DeepSeek \(personal\) \$5\.00 USD/).length).toBeGreaterThan(0);
+    setDsPin.unmount();
+
+    // Imported Kimi "Daily budget" without is_local_budget is not misclassified as a local budget.
+    const importedKimiSnap: DashboardSnapshot = {
+      ...staleKimiSnap,
+      bottleneck: null,
+      providers: [
+        {
+          id: "kimi",
+          display_name: "Kimi",
+          short_code: "Kimi",
+          account_label: "default",
+          account_active: null,
+          source_health: "snapshot_cache",
+          detected_path: null,
+          state: {
+            status: "active",
+            plan_label: "Kimi",
+            windows: [
+              {
+                kind: "daily_api",
+                pool_label: "Daily budget",
+                used: 1,
+                elapsed: null,
+                window_secs: 86_400,
+                resets_in_secs: null,
+                pace: { kind: "exhausted" },
+                observed_at_unix_secs: now,
+                cost_usd: null,
+                budget_usd: 10,
+              },
+            ],
+            sparkline: [],
+            top_attribution: null,
+          },
+          last_attempt: null,
+          reset_tokens: null,
+          quota_model: "credit_balance",
+          credit_balances: [],
+        },
+      ],
+    };
+    const setImpKimi = render(() => (
+      <SettingsWindow
+        snapshot={importedKimiSnap}
+        activeTab="providers"
+        onChangeTab={() => {}}
+        uiAppearance={makeAppearance()}
+        onUpdatePreferences={async () => true}
+        onEditMenuBarRules={() => {}}
+      />
+    ));
+    const impKimiRow = document.querySelector('[data-settings-provider-row="kimi"]');
+    expect(impKimiRow?.textContent).toContain("Credit balance");
+    expect(impKimiRow?.textContent).not.toContain("Local budget");
+    expect(impKimiRow?.textContent).not.toContain("pace budget unset");
+    setImpKimi.unmount();
+
+    // Verified-only OpenRouter retained in snapshot_cache during grace keeps verified-key guidance.
+    const verifiedGraceSnap: DashboardSnapshot = {
+      ...staleKimiSnap,
+      bottleneck: null,
+      providers: [
+        {
+          ...verifiedFirstSnap.providers[0]!,
+          source_health: "snapshot_cache",
+        },
+      ],
+    };
+    const setOrGrace = render(() => (
+      <SettingsWindow
+        snapshot={verifiedGraceSnap}
+        activeTab="providers"
+        onChangeTab={() => {}}
+        uiAppearance={makeAppearance()}
+        onUpdatePreferences={async () => true}
+        onEditMenuBarRules={() => {}}
+      />
+    ));
+    const orGraceRow = document.querySelector('[data-settings-provider-row="openrouter"]');
+    expect(orGraceRow?.textContent).toContain(
+      "API key verified; set a key limit on the provider for a quota meter.",
+    );
+    expect(orGraceRow?.textContent).not.toContain("Connect an API key");
+    setOrGrace.unmount();
+
+    // Fresh local budgets report "Live via local CLI" even on snapshot_cache grace providers,
+    // while timeout-carried, aged ambient-cache, and legacy snapshots show "Cached local telemetry".
+    for (const [sourceHealth, localLive, aged, expectedLabel] of [
+      ["web_session", true, false, "Live via local CLI"],
+      ["browser_extension", true, false, "Live via local CLI"],
+      ["snapshot_cache", true, false, "Live via local CLI"],
+      ["snapshot_cache", false, false, "Cached local telemetry"],
+      ["snapshot_cache", undefined, false, "Cached local telemetry"],
+      ["snapshot_cache", false, true, "Cached local telemetry"],
+    ] as const) {
+      const webLocalSnap: DashboardSnapshot = {
+        ...staleKimiSnap,
+        bottleneck: null,
+        providers: [
+          {
+            id: "claude_pro",
+            display_name: "Claude",
+            short_code: "Claude",
+            account_label: "default",
+            account_active: null,
+            source_health: sourceHealth,
+            detected_path: null,
+            state: {
+              status: "active",
+              plan_label: "Claude",
+              windows: [
+                {
+                  kind: "daily_api",
+                  pool_label: "Daily budget",
+                  used: 0.4,
+                  elapsed: 0.5,
+                  window_secs: 86_400,
+                  resets_in_secs: 43_200,
+                  pace: { kind: "on_pace", headroom: 0.1 },
+                  observed_at_unix_secs: aged ? now - 660 : localLive === true ? now : now - 120,
+                  cost_usd: 4,
+                  budget_usd: 10,
+                  is_local_budget: true,
+                  ...(localLive === undefined ? {} : { local_budget_live: localLive }),
+                },
+              ],
+              sparkline: [],
+              top_attribution: null,
+            },
+            last_attempt:
+              localLive === true
+                ? null
+                : aged
+                  ? {
+                      kind: "stale",
+                      attempted_at_unix_secs: now,
+                      detail: "Cached observation is older than 10m",
+                      retry_after_unix_secs: null,
+                    }
+                  : {
+                      kind: "transient_error",
+                      attempted_at_unix_secs: now,
+                      detail: "Command timed out",
+                      retry_after_unix_secs: null,
+                    },
+            reset_tokens: null,
+            quota_model: "subscription_window",
+            credit_balances: [],
+          },
+        ],
+      };
+      const wView = render(() => (
+        <PopoverView
+          snapshot={webLocalSnap}
+          nowUnix={now}
+          refreshing={false}
+          uiAppearance={makeAppearance()}
+          onOpenSettings={() => {}}
+        />
+      ));
+      fireEvent.click(screen.getByRole("button", { name: "Show Claude details" }));
+      await waitFor(() => expect(screen.getByText(expectedLabel)).toBeTruthy());
+      if (expectedLabel === "Cached local telemetry") {
+        expect(screen.queryByText("Live via local CLI")).toBeNull();
+      }
+      wView.unmount();
+    }
   });
 });

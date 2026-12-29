@@ -529,6 +529,7 @@ fn build_codex_snapshot(
         last_attempt,
         reset_tokens: None,
         quota_model: None,
+        credit_balances: Vec::new(),
     })
 }
 

@@ -956,6 +956,7 @@ fn build_active_plugin_snapshot(
         last_attempt: None,
         reset_tokens: None,
         quota_model: Some(quota_model),
+        credit_balances: Vec::new(),
     })
 }
 
@@ -1035,6 +1036,7 @@ pub fn parse_plugin_payload(
                     last_attempt: None,
                     reset_tokens: None,
                     quota_model: payload.quota_model,
+                    credit_balances: Vec::new(),
                 })
             } else {
                 let reason = hint.map_or_else(

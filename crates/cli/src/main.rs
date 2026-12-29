@@ -1,4 +1,8 @@
 use clap::{ColorChoice, CommandFactory as _, FromArgMatches as _, Parser, Subcommand};
+use pace_cli::auth_cmd::{
+    SecretInputError, execute_auth_delete, execute_auth_set, parse_auth_account,
+    parse_auth_provider, parse_auth_region, read_secret_interactive_or_stdin, render_auth_list,
+};
 use pace_cli::setup::{
     DesktopLaunchTarget, has_linux_graphical_session, resolve_desktop_launcher, starship_snippet,
     systemd_service_unit, tmux_snippet, waybar_snippet,
@@ -23,6 +27,9 @@ use pace_providers::custom_plugins::{
     CUSTOM_PROVIDER_SCHEMA_VERSION, CustomProvidersListReport, PluginsConfigLoad,
     build_list_report, execute_custom_plugin, load_providers_config, parse_custom_provider_arg,
     providers_config_path,
+};
+use pace_providers::secret_store::{
+    AuthIndex, AuthIndexLoad, DEFAULT_ACCOUNT_LABEL, OsSecretStore, load_auth_index_from_dir,
 };
 use pace_providers::setup::{
     CLAUDE_STATUSLINE_COMMAND, ClaudeHookInstallMode, ClaudeHookInstallResult,
@@ -159,6 +166,11 @@ enum Command {
         #[command(subcommand)]
         providers: ProvidersCommand,
     },
+    /// Manage opt-in API keys in the OS secret store (`openrouter`, `kimi`, `deepseek`).
+    Auth {
+        #[command(subcommand)]
+        auth: AuthCommand,
+    },
     /// Launch the desktop tray & popover GUI (`pace-desktop`).
     Gui,
     /// Detect local AI tools and configure optional shell/bar/Claude Code integrations.
@@ -209,6 +221,44 @@ enum HookCommand {
         /// Hex-encoded `statusLine` shell command (used on Windows for shell-agnostic transport).
         #[arg(long, conflicts_with = "chain")]
         chain_hex: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum AuthCommand {
+    /// Store or replace an API key read from piped stdin or a hidden TTY prompt (never argv).
+    Set {
+        /// Provider slug (`openrouter`, `kimi`, `deepseek`).
+        provider: String,
+        /// Optional account slot label (defaults to `default`).
+        #[arg(long, default_value = DEFAULT_ACCOUNT_LABEL)]
+        account: String,
+        /// Optional API region for `kimi` (`global` or `cn`).
+        #[arg(long)]
+        region: Option<String>,
+        /// Rejected for mutating keyring commands so fixtures never alter host credentials.
+        #[arg(long)]
+        fixture_dir: Option<String>,
+    },
+    /// List configured non-secret API key slots from `auth-index.json`.
+    List {
+        /// Emit structured `AuthIndex` JSON.
+        #[arg(long)]
+        json: bool,
+        /// Optional synthetic home directory for isolated testing (`<dir>/.config/pace`).
+        #[arg(long)]
+        fixture_dir: Option<String>,
+    },
+    /// Delete an API key from the OS secret store and clear matching local balance caches.
+    Delete {
+        /// Provider slug (`openrouter`, `kimi`, `deepseek`).
+        provider: String,
+        /// Account slot label to remove (defaults to `default`).
+        #[arg(long, default_value = DEFAULT_ACCOUNT_LABEL)]
+        account: String,
+        /// Rejected for mutating keyring commands so fixtures never alter host credentials.
+        #[arg(long)]
+        fixture_dir: Option<String>,
     },
 }
 
@@ -1654,6 +1704,186 @@ fn run_providers_command(providers: ProvidersCommand) -> ExitCode {
     }
 }
 
+fn run_auth_set_command(
+    provider: &str,
+    account: &str,
+    region: Option<&str>,
+    fixture_dir: Option<&str>,
+) -> ExitCode {
+    if fixture_dir.is_some() {
+        eprintln!("pace auth: --fixture-dir cannot modify the host OS secret store");
+        return ExitCode::from(2);
+    }
+    let provider_id = match parse_auth_provider(provider) {
+        Ok(id) => id,
+        Err(err) => {
+            eprintln!("pace auth: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let account_label = match parse_auth_account(account) {
+        Ok(a) => a,
+        Err(err) => {
+            eprintln!("pace auth: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let parsed_region = match parse_auth_region(provider_id, region) {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("pace auth: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let secret = match read_secret_interactive_or_stdin(provider_id, &account_label) {
+        Ok(s) => s,
+        Err(SecretInputError::Cancelled) => return ExitCode::from(130),
+        Err(SecretInputError::Failed(err)) => {
+            eprintln!("pace auth: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let result = (|| -> Result<PathBuf, String> {
+        let (config_target, cache_target) = resolve_budget_targets(None)?;
+        let cache_dir = verify_cache_target(cache_target.as_ref())?;
+        let config_refs = config_target.subdir_refs();
+        let cmd = RealCommandRunner;
+        let store = OsSecretStore::new(&cmd);
+        let now = SystemClock.now_unix_secs();
+        execute_auth_set(
+            &store,
+            &config_target.base,
+            &config_refs,
+            cache_dir.as_deref(),
+            provider_id,
+            &account_label,
+            parsed_region,
+            &secret,
+            now,
+        )
+    })();
+    match result {
+        Ok(path) => {
+            println!(
+                "Stored {} ({account_label}) API key in OS secret store; updated {}",
+                provider_id.cli_slug(),
+                path.display()
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("pace auth error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_auth_list_command(json: bool, fixture_dir: Option<&str>) -> ExitCode {
+    let result = (|| -> Result<String, String> {
+        let (config_target, _) = resolve_budget_targets(fixture_dir)?;
+        let config_refs = config_target.subdir_refs();
+        let index = match verify_real_subdirs_existing(&config_target.base, &config_refs)? {
+            None => AuthIndex::default(),
+            Some(pace_dir) => match load_auth_index_from_dir(&pace_dir) {
+                AuthIndexLoad::Missing => AuthIndex::default(),
+                AuthIndexLoad::Loaded(idx) => idx,
+                AuthIndexLoad::Corrupt(err) => return Err(err),
+            },
+        };
+        render_auth_list(&index, json).map_err(|err| err.to_string())
+    })();
+    match result {
+        Ok(out) => {
+            println!("{out}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("pace auth error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_auth_delete_command(provider: &str, account: &str, fixture_dir: Option<&str>) -> ExitCode {
+    if fixture_dir.is_some() {
+        eprintln!("pace auth: --fixture-dir cannot modify the host OS secret store");
+        return ExitCode::from(2);
+    }
+    let provider_id = match parse_auth_provider(provider) {
+        Ok(id) => id,
+        Err(err) => {
+            eprintln!("pace auth: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let account_label = match parse_auth_account(account) {
+        Ok(a) => a,
+        Err(err) => {
+            eprintln!("pace auth: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let result = (|| -> Result<(bool, bool), String> {
+        let (config_target, cache_target) = resolve_budget_targets(None)?;
+        let cache_dir = verify_cache_target(cache_target.as_ref())?;
+        let config_refs = config_target.subdir_refs();
+        let cmd = RealCommandRunner;
+        let store = OsSecretStore::new(&cmd);
+        execute_auth_delete(
+            &store,
+            &config_target.base,
+            &config_refs,
+            cache_dir.as_deref(),
+            provider_id,
+            &account_label,
+        )
+    })();
+    match result {
+        Ok((false, false)) => {
+            println!(
+                "No API key slot found for {} ({account_label}).",
+                provider_id.cli_slug()
+            );
+            ExitCode::SUCCESS
+        }
+        Ok(_) => {
+            println!(
+                "Deleted {} ({account_label}) API key and cleared local balance cache.",
+                provider_id.cli_slug()
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("pace auth error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_auth_command(auth: AuthCommand) -> ExitCode {
+    match auth {
+        AuthCommand::Set {
+            provider,
+            account,
+            region,
+            fixture_dir,
+        } => run_auth_set_command(
+            &provider,
+            &account,
+            region.as_deref(),
+            fixture_dir.as_deref(),
+        ),
+        AuthCommand::List { json, fixture_dir } => {
+            run_auth_list_command(json, fixture_dir.as_deref())
+        }
+        AuthCommand::Delete {
+            provider,
+            account,
+            fixture_dir,
+        } => run_auth_delete_command(&provider, &account, fixture_dir.as_deref()),
+    }
+}
+
 fn run_budget_command(budget: BudgetCommand) -> ExitCode {
     match budget {
         BudgetCommand::Set {
@@ -1738,61 +1968,308 @@ fn init_tracing(verbose: bool, color_mode: ColorMode) {
         .try_init();
 }
 
+#[cfg(unix)]
+const fn is_disconnect_errno(err: rustix::io::Errno) -> bool {
+    use rustix::io::Errno;
+    matches!(err, Errno::IO | Errno::NXIO | Errno::NOTTY | Errno::BADF)
+}
+
+#[cfg(target_os = "macos")]
+fn dev_tty_eof_now_macos(fd: std::os::fd::BorrowedFd<'_>) -> bool {
+    use std::os::fd::AsRawFd as _;
+
+    let mut pfds = [filedescriptor::pollfd {
+        fd: fd.as_raw_fd(),
+        events: filedescriptor::POLLIN,
+        revents: 0,
+    }];
+    if let Ok(n) = filedescriptor::poll(&mut pfds, Some(Duration::ZERO))
+        && n > 0
+        && (pfds[0].revents & filedescriptor::POLLIN) != 0
+    {
+        return match rustix::io::ioctl_fionread(fd) {
+            Ok(0) => true,
+            Ok(_) => false,
+            Err(err) => is_disconnect_errno(err),
+        };
+    }
+    false
+}
+
+#[cfg(target_os = "macos")]
+fn watch_dev_tty_eof_macos(input: &std::os::fd::OwnedFd, stop: &std::sync::atomic::AtomicBool) {
+    use std::os::fd::AsRawFd as _;
+    use std::sync::atomic::Ordering;
+
+    let mut eof_since: Option<Instant> = None;
+    while !stop.load(Ordering::Acquire) {
+        match rustix::termios::tcgetattr(input) {
+            Err(err) if is_disconnect_errno(err) => std::process::exit(0),
+            Err(_) => {
+                eof_since = None;
+            }
+            Ok(_) => {}
+        }
+        let mut pfds = [filedescriptor::pollfd {
+            fd: input.as_raw_fd(),
+            events: filedescriptor::POLLIN,
+            revents: 0,
+        }];
+        let poll_timeout = if eof_since.is_some() {
+            Duration::from_millis(20)
+        } else {
+            Duration::from_millis(100)
+        };
+        match filedescriptor::poll(&mut pfds, Some(poll_timeout)) {
+            Ok(0) => {
+                eof_since = None;
+            }
+            Ok(_) if (pfds[0].revents & filedescriptor::POLLIN) != 0 => {
+                match rustix::io::ioctl_fionread(input) {
+                    Err(err) if is_disconnect_errno(err) => std::process::exit(0),
+                    Ok(0) => {
+                        // Require 250ms of uninterrupted EOF so rapid keystrokes drained
+                        // between select() and FIONREAD cannot trigger a false exit.
+                        let start = *eof_since.get_or_insert_with(Instant::now);
+                        if start.elapsed() >= Duration::from_millis(250) {
+                            std::process::exit(0);
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    Ok(_) | Err(_) => {
+                        eof_since = None;
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                }
+            }
+            Ok(_) => {
+                eof_since = None;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => {
+                eof_since = None;
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn is_fd_hung_up(fd: std::os::fd::BorrowedFd<'_>) -> bool {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    let zero = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    let mut fds = [PollFd::new(&fd, PollFlags::HUP)];
+    if let Ok(n) = poll(&mut fds, Some(&zero))
+        && n > 0
+    {
+        let revents = fds[0].revents();
+        if !revents.contains(PollFlags::NVAL) && revents.intersects(PollFlags::HUP | PollFlags::ERR)
+        {
+            return true;
+        }
+        #[cfg(target_os = "macos")]
+        if revents.contains(PollFlags::NVAL) {
+            return rustix::termios::tcgetattr(fd).is_err_and(is_disconnect_errno)
+                || dev_tty_eof_now_macos(fd);
+        }
+    }
+    rustix::termios::tcgetattr(fd).is_err_and(is_disconnect_errno)
+}
+
+#[cfg(unix)]
+struct TerminalWatchGuard {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    disconnected: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+    stdin_is_tty: bool,
+    stdout_matches_ctrl: bool,
+    stderr_matches_ctrl: bool,
+}
+
+#[cfg(unix)]
+impl TerminalWatchGuard {
+    fn shutdown(&mut self) -> bool {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+        self.disconnected.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for TerminalWatchGuard {
+    fn drop(&mut self) {
+        let _ = self.shutdown();
+    }
+}
+
+#[cfg(unix)]
+fn matching_ctrl_outputs(
+    ctrl_fd: std::os::fd::BorrowedFd<'_>,
+    stdout: &std::io::Stdout,
+    stderr: &std::io::Stderr,
+) -> (bool, bool) {
+    use std::os::fd::AsFd as _;
+    let Ok(ctrl_sid) = rustix::termios::tcgetsid(ctrl_fd) else {
+        return (false, false);
+    };
+    let out_match =
+        stdout.is_terminal() && rustix::termios::tcgetsid(stdout.as_fd()).ok() == Some(ctrl_sid);
+    let err_match =
+        stderr.is_terminal() && rustix::termios::tcgetsid(stderr.as_fd()).ok() == Some(ctrl_sid);
+    (out_match, err_match)
+}
+
+#[cfg(unix)]
+fn select_watched_tty() -> std::io::Result<(std::os::fd::OwnedFd, bool, bool, bool)> {
+    use std::os::fd::{AsFd, OwnedFd};
+
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    let stderr = std::io::stderr();
+    if stdin.is_terminal() {
+        let cloned = stdin.as_fd().try_clone_to_owned()?;
+        let (out_match, err_match) = matching_ctrl_outputs(cloned.as_fd(), &stdout, &stderr);
+        return Ok((cloned, true, out_match, err_match));
+    }
+    let dev_tty: OwnedFd = std::fs::File::open("/dev/tty")
+        .map_err(|err| {
+            std::io::Error::new(
+                err.kind(),
+                format!(
+                    "pace tui requires an interactive terminal on stdin or a controlling /dev/tty: {err}"
+                ),
+            )
+        })?
+        .into();
+    let (out_match, err_match) = matching_ctrl_outputs(dev_tty.as_fd(), &stdout, &stderr);
+    // Prefer a real tty FD (stdout/stderr) belonging to the same controlling session
+    // so macOS poll() sees POLLHUP instead of POLLNVAL without tracking an unrelated PTY.
+    let chosen = if out_match {
+        drop(dev_tty);
+        stdout.as_fd().try_clone_to_owned()?
+    } else if err_match {
+        drop(dev_tty);
+        stderr.as_fd().try_clone_to_owned()?
+    } else {
+        dev_tty
+    };
+    Ok((chosen, false, out_match, err_match))
+}
+
 // Crossterm 0.29 can retry EOF or EIO inside a read forever, even during
 // Ratatui's initial cursor query. Watch the same input independently for
 // the lifetime of the TUI command. No terminal remains to restore on hangup.
 #[cfg(unix)]
-fn watch_terminal_disconnect() -> std::io::Result<()> {
+fn watch_terminal_disconnect() -> std::io::Result<TerminalWatchGuard> {
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
     use rustix::io::Errno;
-    use std::os::fd::{AsFd, OwnedFd};
+    use std::os::fd::AsFd;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
-    let stdin = std::io::stdin();
-    let input: OwnedFd = if stdin.is_terminal() {
-        stdin.as_fd().try_clone_to_owned()?
-    } else {
-        std::fs::File::open("/dev/tty")?.into()
-    };
-    std::thread::Builder::new()
+    let (input, stdin_is_tty, stdout_matches_ctrl, stderr_matches_ctrl) = select_watched_tty()?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let disconnected = Arc::new(AtomicBool::new(false));
+    let thread_stop = Arc::clone(&stop);
+    let thread_disconnected = Arc::clone(&disconnected);
+    let handle = std::thread::Builder::new()
         .name("terminal-watch".into())
         .spawn(move || {
             // Re-arm periodically on macOS, where a keypress can mask a later hangup.
+            // Use a 100ms slice so shutdown joins crisply and frees the watched FD.
             let timeout = Timespec {
-                tv_sec: 1,
-                tv_nsec: 0,
+                tv_sec: 0,
+                tv_nsec: 100_000_000,
             };
             let mut fds = [PollFd::new(&input, PollFlags::HUP)];
             loop {
+                if thread_stop.load(Ordering::Acquire) {
+                    break;
+                }
                 match poll(&mut fds, Some(&timeout)) {
-                    Ok(0) | Err(Errno::INTR) => {}
-                    Err(_) => return,
-                    Ok(_) => break,
+                    Ok(0) => {
+                        if rustix::termios::tcgetattr(&input).is_err_and(is_disconnect_errno) {
+                            std::process::exit(0);
+                        }
+                    }
+                    Err(Errno::INTR) => {}
+                    Err(_) => {
+                        if rustix::termios::tcgetattr(&input).is_err_and(is_disconnect_errno) {
+                            std::process::exit(0);
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    Ok(_) => {
+                        let events = fds[0].revents();
+                        // macOS can report NVAL for a healthy but unpollable /dev/tty.
+                        if !events.contains(PollFlags::NVAL)
+                            && events.intersects(PollFlags::HUP | PollFlags::ERR)
+                        {
+                            std::process::exit(0);
+                        }
+                        #[cfg(target_os = "macos")]
+                        if events.contains(PollFlags::NVAL) {
+                            watch_dev_tty_eof_macos(&input, &thread_stop);
+                            break;
+                        }
+                        if rustix::termios::tcgetattr(&input).is_err_and(is_disconnect_errno) {
+                            std::process::exit(0);
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
                 }
             }
-            let events = fds[0].revents();
-            // macOS can report NVAL for a healthy but unpollable /dev/tty.
-            if !events.contains(PollFlags::NVAL)
-                && events.intersects(PollFlags::HUP | PollFlags::ERR)
-            {
-                std::process::exit(0);
+            if is_fd_hung_up(input.as_fd()) {
+                thread_disconnected.store(true, Ordering::Release);
             }
         })?;
-    Ok(())
+    Ok(TerminalWatchGuard {
+        stop,
+        disconnected,
+        handle: Some(handle),
+        stdin_is_tty,
+        stdout_matches_ctrl,
+        stderr_matches_ctrl,
+    })
 }
 
 fn run_tui_command(fixture_dir: Option<&str>, now: u64, color_mode: ColorMode) -> ExitCode {
     #[cfg(unix)]
-    if let Err(err) = watch_terminal_disconnect() {
-        eprintln!("pace tui error: {err}");
-        return ExitCode::FAILURE;
-    }
+    let mut terminal_watch = match watch_terminal_disconnect() {
+        Ok(guard) => guard,
+        Err(err) => {
+            let _ = writeln!(std::io::stderr(), "pace tui error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    #[cfg(unix)]
+    let (stdin_is_tty, stdout_matches_ctrl, stderr_matches_ctrl) = (
+        terminal_watch.stdin_is_tty,
+        terminal_watch.stdout_matches_ctrl,
+        terminal_watch.stderr_matches_ctrl,
+    );
     let initial = fixture_dir.map_or_else(probe_local_instant, |dir| probe_fixture_dir(dir, now));
     let initial_spend =
         fixture_dir.map(|dir| probe_fixture_spend(dir, now, DEFAULT_SPEND_WINDOW_DAYS));
     let auto_refresh = fixture_dir.is_none();
     let fixture_owned = fixture_dir.map(str::to_owned);
     let spend_fixture = fixture_owned.clone();
-    let res = pace_tui::run_tui_with_spend_and_color(
+    #[cfg(unix)]
+    let was_disconnected = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    #[cfg(unix)]
+    let disconnected_flag = std::sync::Arc::clone(&was_disconnected);
+    let before_restore = move || {
+        #[cfg(unix)]
+        if terminal_watch.shutdown() {
+            disconnected_flag.store(true, std::sync::atomic::Ordering::Release);
+        }
+    };
+    let res = pace_tui::run_tui_with_spend_color_and_before_restore(
         initial,
         initial_spend,
         auto_refresh,
@@ -1817,9 +2294,22 @@ fn run_tui_command(fixture_dir: Option<&str>, now: u64, color_mode: ColorMode) -
                 force,
             ))
         },
+        before_restore,
     );
     if let Err(err) = res {
-        eprintln!("pace tui error: {err}");
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsFd as _;
+            if was_disconnected.load(std::sync::atomic::Ordering::Acquire)
+                || (stdin_is_tty && is_fd_hung_up(std::io::stdin().as_fd()))
+                || (stdout_matches_ctrl && is_fd_hung_up(std::io::stdout().as_fd()))
+                || (stderr_matches_ctrl && is_fd_hung_up(std::io::stderr().as_fd()))
+            {
+                return ExitCode::SUCCESS;
+            }
+        }
+        // Write without `eprintln!` so a closed PTY stderr cannot panic.
+        let _ = writeln!(std::io::stderr(), "pace tui error: {err}");
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
@@ -1894,6 +2384,7 @@ fn dispatch_command(cmd: Command, color_mode: ColorMode) -> ExitCode {
         },
         Command::Budget { budget } => run_budget_command(budget),
         Command::Providers { providers } => run_providers_command(providers),
+        Command::Auth { auth } => run_auth_command(auth),
         Command::Gui => match run_gui() {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
@@ -2077,6 +2568,25 @@ mod tests {
 
         let default_cmd = cli_command(ColorMode::Color);
         assert_eq!(default_cmd.get_color(), ColorChoice::Auto);
+    }
+
+    #[test]
+    fn cli_auth_rejects_key_flag_and_parses_list_fixture_dir() {
+        assert!(
+            Cli::try_parse_from(["pace", "auth", "set", "openrouter", "--key", "sk-nope"]).is_err()
+        );
+        assert!(Cli::try_parse_from(["pace", "auth", "set", "openrouter", "sk-nope"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "pace",
+                "auth",
+                "list",
+                "--json",
+                "--fixture-dir",
+                "/tmp/pace-fixture"
+            ])
+            .is_ok()
+        );
     }
 
     #[cfg(unix)]

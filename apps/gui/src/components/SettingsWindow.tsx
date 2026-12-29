@@ -35,12 +35,16 @@ import {
   type UpdateInstallState,
 } from "../lib/bridge";
 import {
+  effectiveResetsInSecs,
   findBottleneckProviderIndex,
+  formatCurrencyBalance,
   formatPaceVerdict,
   formatRefreshAttemptShort,
   formatTokensCompact,
   formatWindowLabel,
+  isLocalBudgetWindow,
   providerFreshnessTag,
+  providerSupportsLocalBudget,
   providerShortName,
   ratioToPercentRounded,
   ratioToPpm,
@@ -488,11 +492,15 @@ function usedPercentRounded(used: number): number {
   return ratioToPercentRounded(used);
 }
 
-function bottleneckSortKey(w: QuotaWindow): readonly [number, number, number] {
+function bottleneckSortKey(w: QuotaWindow, refNow: number): readonly [number, number, number] {
   const usedPpm = ratioToPpm(w.used);
   switch (w.pace.kind) {
     case "exhausted":
-      return [3, w.resets_in_secs ?? 0, usedPpm];
+      return [
+        3,
+        effectiveResetsInSecs(w.resets_in_secs, w.resets_at_unix_secs, refNow) ?? 0,
+        usedPpm,
+      ];
     case "burning_hot":
       return [2, Number.MAX_SAFE_INTEGER - w.pace.projected_exhaustion_secs, usedPpm];
     case "on_pace":
@@ -513,6 +521,7 @@ function compareSortKeys(
 
 function selectProvidersBottleneck(
   providers: readonly ProviderSnapshot[],
+  refNow: number,
 ): { bottleneck: BottleneckSummary; provider: ProviderSnapshot } | null {
   let bestKey: readonly [number, number, number] | null = null;
   let bestProvider: ProviderSnapshot | null = null;
@@ -522,7 +531,7 @@ function selectProvidersBottleneck(
       continue;
     }
     for (const w of provider.state.windows) {
-      const key = bottleneckSortKey(w);
+      const key = bottleneckSortKey(w, refNow);
       if (!bestKey || compareSortKeys(key, bestKey) > 0) {
         bestKey = key;
         bestProvider = provider;
@@ -573,7 +582,7 @@ function aggregatePinnedPreview(
   if (matching.length === 0) {
     return null;
   }
-  const picked = selectProvidersBottleneck(matching);
+  const picked = selectProvidersBottleneck(matching, refNow);
   const bottleneck = picked?.bottleneck ?? null;
   const bottleneckProvider = picked?.provider ?? null;
   let degradedCount = 0;
@@ -689,6 +698,7 @@ function paceMarker(pace: PaceStatus): string {
 
 function formatBottleneckTitle(
   b: BottleneckSummary,
+  refNow: number,
   degradedCount: number,
   bottleneckStale: boolean,
   otherAttention: number,
@@ -697,8 +707,8 @@ function formatBottleneckTitle(
   const stale = bottleneckStale ? " ~" : "";
   const degraded = degradedCount > 0 ? ` !${degradedCount}` : "";
   const other = otherAttention > 0 ? ` ~${otherAttention}` : "";
-  const resetSuffix =
-    b.resets_in_secs !== null ? ` · ${formatTrayCompactSecs(b.resets_in_secs)}` : "";
+  const rem = effectiveResetsInSecs(b.resets_in_secs, b.resets_at_unix_secs, refNow);
+  const resetSuffix = rem !== null ? ` · ${formatTrayCompactSecs(rem)}` : "";
   return `${b.provider_short} ${b.used_percent}%${resetSuffix}${marker}${stale}${degraded}${other}`;
 }
 
@@ -941,6 +951,7 @@ export function computeTrayPreview(
       } else if (pinnedAgg.bottleneck) {
         text = formatBottleneckTitle(
           pinnedAgg.bottleneck,
+          refNow,
           pinnedAgg.degradedCount,
           pinnedAgg.bottleneckStale,
           pinnedAgg.otherAttention,
@@ -950,11 +961,14 @@ export function computeTrayPreview(
       } else if (pinnedAgg.attentionCount > 0) {
         text = `${pinnedAgg.representative.short_code} ~`;
       } else {
-        text = pinnedAgg.representative.short_code;
+        text =
+          summarizeProviderBalance(snapshot, pinnedAgg.representative) ??
+          pinnedAgg.representative.short_code;
       }
     } else if (snapshot.bottleneck) {
       text = formatBottleneckTitle(
         snapshot.bottleneck,
+        refNow,
         snapshot.degraded_count,
         fresh.bottleneckTag !== null,
         fresh.otherAttentionCount,
@@ -965,7 +979,7 @@ export function computeTrayPreview(
     } else if (fresh.attentionCount > 0) {
       text = `! ${fresh.attentionCount} ${fresh.hasNonStaleFailure ? "attn" : "stale"}`;
     } else {
-      text = "pace";
+      text = summarizeTrayBalanceTitle(snapshot) ?? "pace";
     }
   } else if (display === "custom") {
     const activeRules = menuBarRules ?? defaultMenuBarRules();
@@ -1067,9 +1081,12 @@ export function computeTrayPreview(
       const pinnedLabel = formatFreshnessTagLabel(pinnedTag, p);
       const staleNote = pinnedLabel ? ` · ${pinnedLabel}` : "";
       const pb = pinnedAgg.bottleneck;
+      const bal = summarizeProviderBalance(snapshot, p);
       explain = pb
         ? `Pinned to ${p.display_name}: tracking ${p.short_code} ${formatWindowLabel(pb.window_kind, pb.pool_label, pb.window_secs)} (${pb.used_percent}%)${staleNote}.`
-        : `Pinned to ${p.display_name}: waiting for quota windows${staleNote}.`;
+        : bal
+          ? `Pinned to ${p.display_name}: tracking ${bal}${staleNote}.`
+          : `Pinned to ${p.display_name}: waiting for quota windows${staleNote}.`;
     }
   } else if (focus === "overall") {
     const notes: string[] = [];
@@ -1093,7 +1110,10 @@ export function computeTrayPreview(
           ? `Burning hot (${b.provider_short} ${lbl}, ${formatPaceVerdict(b.pace, b.used_percent / 100)})`
           : b.pace.kind === "on_pace"
             ? `On pace (${b.provider_short} ${lbl}, ${b.used_percent}% used)`
-            : `Reset unknown (${b.provider_short} ${lbl}, ${b.used_percent}% used)`;
+            : b.resets_in_secs !== null ||
+                (b.resets_at_unix_secs !== null && b.resets_at_unix_secs !== undefined)
+              ? `Pace unknown (${b.provider_short} ${lbl}, ${b.used_percent}% used)`
+              : `Reset unknown (${b.provider_short} ${lbl}, ${b.used_percent}% used)`;
     const bottleneckIdx = findBottleneckProviderIndex(snapshot.providers, b);
     const bottleneckProvider = bottleneckIdx >= 0 ? snapshot.providers[bottleneckIdx] : undefined;
     const bottleneckFreshLabel = formatFreshnessTagLabel(fresh.bottleneckTag, bottleneckProvider);
@@ -1119,7 +1139,10 @@ export function computeTrayPreview(
   } else if (fresh.attentionCount > 0) {
     explain = `${fresh.attentionCount} provider(s) ${attnPhrase}; tray surfaces anomaly count.`;
   } else {
-    explain = "Connect a provider or use a local CLI to populate live menu bar telemetry.";
+    const bal = summarizeTrayBalanceTitle(snapshot);
+    explain = bal
+      ? `Auto showing ${bal} credit balance.`
+      : "Connect a provider or use a local CLI to populate live menu bar telemetry.";
   }
 
   if (showTrayTokens) {
@@ -1155,6 +1178,9 @@ function unifiedProviderSubtitle(
     if (connector.state.note) {
       return { text: `${connector.site_label} · ${connector.state.note}`, warn: false };
     }
+    if (provider.state.status === "active" && provider.source_health === "live_api") {
+      return { text: "Live via API", warn: false };
+    }
     if (provider.state.status === "active" && provider.source_health === "live_local") {
       return { text: "Live via local CLI", warn: false };
     }
@@ -1169,6 +1195,9 @@ function unifiedProviderSubtitle(
     }
     if (provider.source_health === "browser_extension") {
       return { text: "Synced from browser", warn: false };
+    }
+    if (provider.source_health === "live_api") {
+      return { text: "Live via API", warn: false };
     }
     return { text: "Live via local CLI", warn: false };
   }
@@ -1189,11 +1218,7 @@ function providerBudgetKind(
     const hasLocalBudgetWindow = accounts.some(
       (provider) =>
         provider.state.status === "active" &&
-        provider.state.windows.some(
-          (w) =>
-            w.budget_usd !== null &&
-            (w.pool_label === "Daily budget" || w.pool_label === "Monthly budget"),
-        ),
+        provider.state.windows.some((w) => isLocalBudgetWindow(provider.id, w)),
     );
     if (hasLocalBudgetWindow) {
       return "local_budget";
@@ -1203,6 +1228,94 @@ function providerBudgetKind(
     return isCustom ? "custom_credit_balance" : "credit_balance";
   }
   return null;
+}
+
+function summarizeProviderBalance(
+  snapshot: DashboardSnapshot,
+  provider: ProviderSnapshot,
+): string | null {
+  if (provider.state.status !== "active" || !provider.credit_balances?.length) {
+    return null;
+  }
+  const positive = provider.credit_balances.find(
+    (b) => b.remaining !== null && b.remaining !== undefined && b.remaining > 0,
+  );
+  const firstNumeric = provider.credit_balances.find(
+    (b) => b.remaining !== null && b.remaining !== undefined,
+  );
+  const chosen = positive ?? firstNumeric;
+  const val =
+    chosen?.remaining !== null && chosen?.remaining !== undefined
+      ? formatCurrencyBalance(chosen.currency, chosen.remaining)
+      : "verified";
+  const multiAccount = snapshot.providers.filter((other) => other.id === provider.id).length > 1;
+  const label =
+    multiAccount && provider.account_label
+      ? `${provider.short_code} (${provider.account_label})`
+      : provider.short_code;
+  return `${label} ${val}`;
+}
+
+function summarizeTrayBalanceTitle(snapshot: DashboardSnapshot): string | null {
+  const positive = snapshot.providers.find(
+    (p) =>
+      p.state.status === "active" &&
+      p.credit_balances?.some(
+        (b) => b.remaining !== null && b.remaining !== undefined && b.remaining > 0,
+      ),
+  );
+  if (positive) {
+    return summarizeProviderBalance(snapshot, positive);
+  }
+  const numeric = snapshot.providers.find(
+    (p) =>
+      p.state.status === "active" &&
+      p.credit_balances?.some((b) => b.remaining !== null && b.remaining !== undefined),
+  );
+  if (numeric) {
+    return summarizeProviderBalance(snapshot, numeric);
+  }
+  const verified = snapshot.providers.find(
+    (p) => p.state.status === "active" && (p.credit_balances?.length ?? 0) > 0,
+  );
+  return verified ? summarizeProviderBalance(snapshot, verified) : null;
+}
+
+function providerCreditHint(providerId: ProviderId, accounts: readonly ProviderSnapshot[]): string {
+  const hasMonetaryBalance = accounts.some((provider) =>
+    provider.credit_balances?.some((b) => b.remaining !== null && b.remaining !== undefined),
+  );
+  const hasActiveBalanceWindow = accounts.some(
+    (provider) =>
+      provider.state.status === "active" &&
+      provider.state.windows.some((w) => w.kind === "balance"),
+  );
+  const hasNonBalanceWindow = accounts.some(
+    (provider) =>
+      provider.state.status === "active" &&
+      provider.state.windows.some((w) => w.kind !== "balance"),
+  );
+  const isVerifiedOnly = accounts.some(
+    (provider) =>
+      provider.state.status === "active" &&
+      (provider.source_health === "live_api" || provider.source_health === "snapshot_cache") &&
+      provider.credit_balances?.some(
+        (b) => (b.remaining === null || b.remaining === undefined) && Boolean(b.note),
+      ),
+  );
+  const suffix = providerSupportsLocalBudget(providerId)
+    ? " Use `pace budget set` to track an extra local daily or monthly cap."
+    : "";
+  if (hasNonBalanceWindow) {
+    return `Provider-reported budget window.${suffix}`;
+  }
+  if (hasMonetaryBalance || hasActiveBalanceWindow) {
+    return `Provider-reported credit balance.${suffix}`;
+  }
+  if (isVerifiedOnly) {
+    return `API key verified; set a key limit on the provider for a quota meter.${suffix}`;
+  }
+  return `Connect an API key or wait for a balance check.${suffix}`;
 }
 
 /** Why an account is not reporting, or `null` when it is active. */
@@ -1492,10 +1605,11 @@ export function SettingsWindow(props: SettingsWindowProps) {
       active.find((p) => p.state.windows.length > 0 && p.state.sparkline.length >= 4) ??
       active.find((p) => p.state.windows.length > 0);
     if (live) {
+      const refNow = props.snapshot.evaluated_at_unix_secs ?? props.snapshot.captured_at_unix_secs;
       let bestWin = live.state.windows[0] ?? DEMO_PREVIEW_WINDOW;
-      let bestKey = bottleneckSortKey(bestWin);
+      let bestKey = bottleneckSortKey(bestWin, refNow);
       for (const win of live.state.windows.slice(1)) {
-        const key = bottleneckSortKey(win);
+        const key = bottleneckSortKey(win, refNow);
         if (compareSortKeys(key, bestKey) > 0) {
           bestWin = win;
           bestKey = key;
@@ -1507,6 +1621,7 @@ export function SettingsWindow(props: SettingsWindowProps) {
         providerName: live.display_name,
         planLabel: live.state.plan_label,
         window: bestWin,
+        refNow,
         samples: hasLiveTrace ? live.state.sparkline : DEMO_TRACE,
         isSampleProvider: false,
         isSampleTrace: !hasLiveTrace,
@@ -1518,6 +1633,7 @@ export function SettingsWindow(props: SettingsWindowProps) {
       providerName: "Claude",
       planLabel: "Sample allowance",
       window: DEMO_PREVIEW_WINDOW,
+      refNow: undefined as number | undefined,
       samples: DEMO_TRACE,
       isSampleProvider: true,
       isSampleTrace: true,
@@ -1956,6 +2072,7 @@ export function SettingsWindow(props: SettingsWindowProps) {
               <BulletBar
                 providerName={appearancePreviewSource().providerName}
                 window={appearancePreviewSource().window}
+                nowUnix={appearancePreviewSource().refNow}
               />
 
               <div class="mt-2 border-t pt-2" style={{ "border-color": "var(--rule)" }}>
@@ -2534,7 +2651,10 @@ export function SettingsWindow(props: SettingsWindowProps) {
                         const budgetKind = () => providerBudgetKind(providerId, g().accounts);
                         const isActiveLocalCli = () => {
                           const p = provider();
-                          return p.state.status === "active" && p.source_health === "live_local";
+                          return (
+                            p.state.status === "active" &&
+                            (p.source_health === "live_local" || p.source_health === "live_api")
+                          );
                         };
                         return (
                           <div class="pace-s-row" data-settings-provider-row={providerId}>
@@ -2610,7 +2730,9 @@ export function SettingsWindow(props: SettingsWindowProps) {
                                     class="pace-s-sub block"
                                     style={{ color: "var(--muted-soft)" }}
                                   >
-                                    <InlineCodeText text="Provider-reported budget window. Use `pace budget set` to track an extra local daily or monthly cap." />
+                                    <InlineCodeText
+                                      text={providerCreditHint(providerId, g().accounts)}
+                                    />
                                   </span>
                                 </Show>
                                 <Show when={budgetKind() === "custom_credit_balance"}>

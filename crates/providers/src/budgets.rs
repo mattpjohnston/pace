@@ -1,9 +1,9 @@
-use crate::cache::{join_path, push_unique_path, static_label};
+use crate::cache::{join_path, static_label};
 use pace_core::{
     BUDGET_CONFIG_SCHEMA_VERSION, BudgetConfig, BudgetPeriod, Clock, CommandRunner, FileSystem,
     FsError, MAX_BUDGET_RULES, NonEmptyLabel, ProviderId, ProviderSnapshot, ProviderState,
     QuotaModel, QuotaWindow, RefreshAttempt, RefreshAttemptKind, SourceHealth, UsdAmount,
-    make_budget_quota_window,
+    WindowKind, make_budget_quota_window,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
@@ -21,7 +21,8 @@ pub const MAX_BUDGETS_FILE_BYTES: usize = 64 * 1024;
 
 const MAX_MICROUSD: f64 = 1_000_000_000_000_000.0;
 
-/// Result of reading `<config_dir>/pace/budgets.json` (fallback `~/.config/pace/budgets.json`).
+/// Result of reading `<config_dir>/pace/budgets.json` (`~/.config/pace/budgets.json` only when
+/// no config directory is reported).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BudgetsLoad {
     /// No `budgets.json` file exists.
@@ -39,6 +40,12 @@ pub fn budgets_path(config_root: &Path) -> PathBuf {
 }
 
 fn verify_base_dir(base_root: &Path, create: bool) -> Result<(), String> {
+    if crate::fs_adapter::path_has_symlink_component(base_root) {
+        return Err(format!(
+            "refusing to traverse symlink or non-directory path {}",
+            base_root.display()
+        ));
+    }
     match std::fs::symlink_metadata(base_root) {
         Ok(meta) if meta.file_type().is_dir() => Ok(()),
         Ok(_) => Err(format!(
@@ -83,6 +90,7 @@ pub fn verify_real_subdirs_existing(
     base_root: &Path,
     subdirs: &[&str],
 ) -> Result<Option<PathBuf>, String> {
+    verify_base_dir(base_root, false)?;
     match std::fs::symlink_metadata(base_root) {
         Ok(meta) if meta.file_type().is_dir() => {}
         Ok(_) => {
@@ -156,34 +164,72 @@ pub fn ensure_real_subdirs(base_root: &Path, subdirs: &[&str]) -> Result<PathBuf
     Ok(cur)
 }
 
+pub(crate) fn load_json_from_dir_nofollow<T: serde::de::DeserializeOwned>(
+    pace_dir: &Path,
+    file_name: &str,
+    max_bytes: usize,
+) -> Result<Option<T>, String> {
+    use std::io::Read as _;
+
+    let path = pace_dir.join(file_name);
+    let file = match crate::fs_adapter::open_regular_file_nofollow(&path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.to_string()),
+    };
+    let limit = u64::try_from(max_bytes.saturating_add(1)).unwrap_or(u64::MAX);
+    let mut bytes = Vec::new();
+    file.take(limit)
+        .read_to_end(&mut bytes)
+        .map_err(|err| err.to_string())?;
+    if bytes.len() > max_bytes {
+        return Err(format!("{file_name} exceeds {max_bytes} byte limit"));
+    }
+    let raw = std::str::from_utf8(&bytes).map_err(|_| format!("{file_name} is not valid UTF-8"))?;
+    serde_json::from_str::<T>(raw)
+        .map(Some)
+        .map_err(|err| format!("invalid {file_name}: {err}"))
+}
+
 /// Loads `budgets.json` directly from a verified directory without following symlinks.
 #[must_use]
 pub fn load_budgets_from_dir(pace_dir: &Path) -> BudgetsLoad {
-    use std::io::Read as _;
-
-    let path = pace_dir.join(BUDGETS_FILE_NAME);
-    let file = match crate::fs_adapter::open_regular_file_nofollow(&path) {
-        Ok(file) => file,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return BudgetsLoad::Missing,
-        Err(err) => return BudgetsLoad::Corrupt(err.to_string()),
-    };
-    let limit = u64::try_from(MAX_BUDGETS_FILE_BYTES.saturating_add(1)).unwrap_or(u64::MAX);
-    let mut bytes = Vec::new();
-    if let Err(err) = file.take(limit).read_to_end(&mut bytes) {
-        return BudgetsLoad::Corrupt(err.to_string());
+    match load_json_from_dir_nofollow::<BudgetConfig>(
+        pace_dir,
+        BUDGETS_FILE_NAME,
+        MAX_BUDGETS_FILE_BYTES,
+    ) {
+        Ok(None) => BudgetsLoad::Missing,
+        Ok(Some(cfg)) => BudgetsLoad::Loaded(cfg),
+        Err(err) => BudgetsLoad::Corrupt(err),
     }
-    if bytes.len() > MAX_BUDGETS_FILE_BYTES {
-        return BudgetsLoad::Corrupt(format!(
-            "{BUDGETS_FILE_NAME} exceeds {MAX_BUDGETS_FILE_BYTES} byte limit"
+}
+
+pub(crate) fn with_dir_lock<T, F>(pace_dir: &Path, lock_file_name: &str, op: F) -> Result<T, String>
+where
+    F: FnOnce() -> Result<T, String>,
+{
+    if crate::fs_adapter::path_has_symlink_component(pace_dir) {
+        return Err(format!(
+            "refusing to lock {lock_file_name} under symlink or non-directory path {}",
+            pace_dir.display()
         ));
     }
-    let Ok(raw) = std::str::from_utf8(&bytes) else {
-        return BudgetsLoad::Corrupt(format!("{BUDGETS_FILE_NAME} is not valid UTF-8"));
-    };
-    match serde_json::from_str::<BudgetConfig>(raw) {
-        Ok(cfg) => BudgetsLoad::Loaded(cfg),
-        Err(err) => BudgetsLoad::Corrupt(format!("invalid {BUDGETS_FILE_NAME}: {err}")),
+    let meta = std::fs::symlink_metadata(pace_dir)
+        .map_err(|err| format!("failed to stat {}: {err}", pace_dir.display()))?;
+    if !meta.file_type().is_dir() {
+        return Err(format!(
+            "refusing to lock {lock_file_name} under symlink or non-directory path {}",
+            pace_dir.display()
+        ));
     }
+    let lock_path = pace_dir.join(lock_file_name);
+    let lock_file = crate::fs_adapter::open_lock_file_nofollow(&lock_path)
+        .map_err(|err| format!("failed to open {lock_file_name}: {err}"))?;
+    lock_file
+        .lock()
+        .map_err(|err| format!("failed to lock {lock_file_name}: {err}"))?;
+    op()
 }
 
 /// Holds an exclusive file lock on `<pace_dir>/budgets.lock` (nofollow) for `op`.
@@ -196,78 +242,104 @@ pub fn with_budgets_lock<T, F>(pace_dir: &Path, op: F) -> Result<T, String>
 where
     F: FnOnce() -> Result<T, String>,
 {
-    let meta = std::fs::symlink_metadata(pace_dir)
-        .map_err(|err| format!("failed to stat {}: {err}", pace_dir.display()))?;
-    if !meta.file_type().is_dir() {
-        return Err(format!(
-            "refusing to lock budgets under symlink or non-directory path {}",
-            pace_dir.display()
-        ));
-    }
-    let lock_path = pace_dir.join(BUDGETS_LOCK_FILE_NAME);
-    let lock_file = crate::fs_adapter::open_lock_file_nofollow(&lock_path)
-        .map_err(|err| format!("failed to open {BUDGETS_LOCK_FILE_NAME}: {err}"))?;
-    lock_file
-        .lock()
-        .map_err(|err| format!("failed to lock {BUDGETS_LOCK_FILE_NAME}: {err}"))?;
-    op()
+    with_dir_lock(pace_dir, BUDGETS_LOCK_FILE_NAME, op)
 }
 
-fn budgets_candidates(fs: &dyn FileSystem) -> Vec<String> {
-    let mut candidates = Vec::new();
+pub(crate) fn config_dir_specs(fs: &dyn FileSystem) -> Vec<(String, Vec<&'static str>)> {
+    let mut specs = Vec::new();
+    // Strict XDG single-directory resolution: `fs.config_dir()` is authoritative whenever present,
+    // falling back to `~/.config` only when `fs.config_dir()` returns `None`.
     if let Some(config_dir) = fs.config_dir() {
-        push_unique_path(
-            &mut candidates,
-            join_path(&config_dir, &["pace", BUDGETS_FILE_NAME]),
-        );
+        specs.push((config_dir, vec!["pace"]));
+    } else if let Some(home) = fs.home_dir() {
+        specs.push((home.to_owned(), vec![".config", "pace"]));
     }
-    if let Some(home) = fs.home_dir() {
-        push_unique_path(
-            &mut candidates,
-            join_path(home, &[".config", "pace", BUDGETS_FILE_NAME]),
-        );
+    specs
+}
+
+pub(crate) fn config_pace_dir_for_fs(fs: &dyn FileSystem) -> Option<PathBuf> {
+    for (base, subdirs) in config_dir_specs(fs) {
+        if let Ok(Some(dir)) = crate::cache::check_real_parent_dir(fs, &base, &subdirs) {
+            return Some(PathBuf::from(dir));
+        }
     }
-    candidates
+    None
+}
+
+pub(crate) fn load_json_config_with_dir<T: serde::de::DeserializeOwned>(
+    fs: &dyn FileSystem,
+    file_name: &str,
+    max_bytes: usize,
+) -> Result<Option<(PathBuf, T)>, String> {
+    for (base, subdirs) in config_dir_specs(fs) {
+        let dir = match crate::cache::check_real_parent_dir(fs, &base, &subdirs) {
+            Ok(Some(dir)) => dir,
+            Ok(None) => continue,
+            Err(err) => return Err(err.to_string()),
+        };
+        let path = join_path(&dir, &[file_name]);
+        match fs.read_regular_bytes_bounded(&path, max_bytes) {
+            Ok((_, true)) => {
+                return Err(format!("{file_name} exceeds {max_bytes} byte limit"));
+            }
+            Ok((bytes, false)) => {
+                let raw = std::str::from_utf8(&bytes)
+                    .map_err(|_| format!("{file_name} is not valid UTF-8"))?;
+                return serde_json::from_str::<T>(raw)
+                    .map(|val| Some((PathBuf::from(&dir), val)))
+                    .map_err(|err| format!("invalid {file_name}: {err}"));
+            }
+            Err(FsError::NotFound(_)) => {}
+            Err(err) => return Err(err.to_string()),
+        }
+    }
+    Ok(None)
+}
+
+pub(crate) fn load_json_config<T: serde::de::DeserializeOwned>(
+    fs: &dyn FileSystem,
+    file_name: &str,
+    max_bytes: usize,
+) -> Result<Option<T>, String> {
+    load_json_config_with_dir(fs, file_name, max_bytes).map(|opt| opt.map(|(_, val)| val))
 }
 
 /// Loads zero-secret local spend budget rules using bounded regular-file reads (no symlinks).
 #[must_use]
 pub fn load_budgets(fs: &dyn FileSystem) -> BudgetsLoad {
-    for path in budgets_candidates(fs) {
-        match fs.read_regular_bytes_bounded(&path, MAX_BUDGETS_FILE_BYTES) {
-            Ok((_, true)) => {
-                return BudgetsLoad::Corrupt(format!(
-                    "{BUDGETS_FILE_NAME} exceeds {MAX_BUDGETS_FILE_BYTES} byte limit"
-                ));
-            }
-            Ok((bytes, false)) => {
-                let Ok(raw) = std::str::from_utf8(&bytes) else {
-                    return BudgetsLoad::Corrupt(format!("{BUDGETS_FILE_NAME} is not valid UTF-8"));
-                };
-                return match serde_json::from_str::<BudgetConfig>(raw) {
-                    Ok(cfg) => BudgetsLoad::Loaded(cfg),
-                    Err(err) => BudgetsLoad::Corrupt(format!("invalid {BUDGETS_FILE_NAME}: {err}")),
-                };
-            }
-            Err(FsError::NotFound(_)) => {}
-            Err(err) => return BudgetsLoad::Corrupt(err.to_string()),
-        }
+    match load_json_config::<BudgetConfig>(fs, BUDGETS_FILE_NAME, MAX_BUDGETS_FILE_BYTES) {
+        Ok(None) => BudgetsLoad::Missing,
+        Ok(Some(cfg)) => BudgetsLoad::Loaded(cfg),
+        Err(err) => BudgetsLoad::Corrupt(err),
     }
-    BudgetsLoad::Missing
 }
 
-/// Computes a SHA-256 fingerprint of `budgets.json` candidates, returning `None` when absent
-/// so warm caches created without `budgets.json` remain valid.
-#[must_use]
-pub fn budgets_state_fingerprint(fs: &dyn FileSystem) -> Option<String> {
+pub(crate) fn config_state_fingerprint(
+    fs: &dyn FileSystem,
+    file_name: &str,
+    max_bytes: usize,
+) -> Option<String> {
     use sha2::{Digest as _, Sha256};
     use std::fmt::Write as _;
 
-    let candidates = budgets_candidates(fs);
+    let specs = config_dir_specs(fs);
     let mut found_any = false;
     let mut hasher = Sha256::new();
-    for path in candidates {
-        match fs.read_regular_bytes_bounded(&path, MAX_BUDGETS_FILE_BYTES) {
+    for (base, subdirs) in specs {
+        let dir = match crate::cache::check_real_parent_dir(fs, &base, &subdirs) {
+            Ok(Some(dir)) => dir,
+            Ok(None) => {
+                hasher.update(b"missing");
+                continue;
+            }
+            Err(_) => {
+                found_any = true;
+                hasher.update(b"err");
+                continue;
+            }
+        };
+        let path = join_path(&dir, &[file_name]);
+        match fs.read_regular_bytes_bounded(&path, max_bytes) {
             Ok((bytes, truncated)) => {
                 found_any = true;
                 hasher.update(if truncated {
@@ -299,6 +371,54 @@ pub fn budgets_state_fingerprint(fs: &dyn FileSystem) -> Option<String> {
     Some(hex)
 }
 
+/// Computes a SHA-256 fingerprint of `budgets.json` candidates, returning `None` when absent
+/// so warm caches created without `budgets.json` remain valid.
+#[must_use]
+pub fn budgets_state_fingerprint(fs: &dyn FileSystem) -> Option<String> {
+    config_state_fingerprint(fs, BUDGETS_FILE_NAME, MAX_BUDGETS_FILE_BYTES)
+}
+
+pub(crate) fn save_json_to_dir_atomic<T: serde::Serialize>(
+    config_root: &Path,
+    file_name: &str,
+    max_bytes: usize,
+    value: &T,
+) -> Result<PathBuf, String> {
+    let dir = ensure_real_subdirs(config_root, &["pace"])?;
+    let target = dir.join(file_name);
+    if let Ok(meta) = std::fs::symlink_metadata(&target)
+        && !meta.file_type().is_file()
+    {
+        return Err(format!(
+            "refusing to overwrite symlink or non-regular {file_name}"
+        ));
+    }
+
+    let mut json = serde_json::to_string_pretty(value)
+        .map_err(|err| format!("failed to serialize {file_name}: {err}"))?;
+    json.push('\n');
+    if json.len() > max_bytes {
+        return Err(format!(
+            "serialized {file_name} exceeds {max_bytes} byte limit"
+        ));
+    }
+
+    let mut tmp =
+        NamedTempFile::new_in(&dir).map_err(|err| format!("failed to create temp file: {err}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = tmp
+            .as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o600));
+    }
+    tmp.write_all(json.as_bytes())
+        .map_err(|err| format!("failed to write temp {file_name}: {err}"))?;
+    tmp.persist(&target)
+        .map_err(|err| format!("failed to persist {file_name}: {}", err.error))?;
+    Ok(target)
+}
+
 /// Atomically writes validated `config` to `<config_root>/pace/budgets.json` rejecting symlinks.
 ///
 /// # Errors
@@ -318,37 +438,12 @@ pub fn save_budgets_to_dir(config_root: &Path, config: &BudgetConfig) -> Result<
             config.rules.len()
         ));
     }
-    let dir = ensure_real_subdirs(config_root, &["pace"])?;
-    let target = dir.join(BUDGETS_FILE_NAME);
-    if let Ok(meta) = std::fs::symlink_metadata(&target)
-        && !meta.file_type().is_file()
-    {
-        return Err("refusing to overwrite symlink or non-regular budgets.json".to_owned());
-    }
-
-    let mut json = serde_json::to_string_pretty(config)
-        .map_err(|err| format!("failed to serialize budgets config: {err}"))?;
-    json.push('\n');
-    if json.len() > MAX_BUDGETS_FILE_BYTES {
-        return Err(format!(
-            "serialized {BUDGETS_FILE_NAME} exceeds {MAX_BUDGETS_FILE_BYTES} byte limit"
-        ));
-    }
-
-    let mut tmp =
-        NamedTempFile::new_in(&dir).map_err(|err| format!("failed to create temp file: {err}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let _ = tmp
-            .as_file()
-            .set_permissions(std::fs::Permissions::from_mode(0o600));
-    }
-    tmp.write_all(json.as_bytes())
-        .map_err(|err| format!("failed to write temp budgets file: {err}"))?;
-    tmp.persist(&target)
-        .map_err(|err| format!("failed to persist {BUDGETS_FILE_NAME}: {}", err.error))?;
-    Ok(target)
+    save_json_to_dir_atomic(
+        config_root,
+        BUDGETS_FILE_NAME,
+        MAX_BUDGETS_FILE_BYTES,
+        config,
+    )
 }
 
 /// Parses a budget spec such as `"$10/day"`, `"10.50/d"`, `"25/month"`, `"25/mo"`, or `"25/m"`.
@@ -441,6 +536,7 @@ struct SpendTotalsByProvider {
     daily_unpriced: BTreeSet<ProviderId>,
     monthly_unpriced: BTreeSet<ProviderId>,
     partial_providers: BTreeSet<ProviderId>,
+    undated_providers: BTreeSet<ProviderId>,
     collected_providers: BTreeSet<ProviderId>,
     anchor_now: u64,
     anchor_tz_offset: i32,
@@ -458,6 +554,7 @@ fn summarize_spend_for_budgets(
         daily_unpriced: BTreeSet::new(),
         monthly_unpriced: BTreeSet::new(),
         partial_providers: spend.partial_providers.iter().copied().collect(),
+        undated_providers: BTreeSet::new(),
         collected_providers: BTreeSet::new(),
         anchor_now: spend.captured_at_unix_secs,
         anchor_tz_offset,
@@ -522,41 +619,70 @@ fn select_budget_targets(
     targets
 }
 
-const fn withheld_reason(
-    withheld_unavailable: bool,
-    withheld_partial: bool,
-    withheld_unpriced: bool,
-) -> &'static str {
-    if withheld_unavailable {
-        return "Local spend data unavailable; local budget withheld";
+const WITHHELD_UNAVAILABLE: u8 = 1 << 0;
+const WITHHELD_PARTIAL: u8 = 1 << 1;
+const WITHHELD_UNDATED: u8 = 1 << 2;
+const WITHHELD_UNPRICED: u8 = 1 << 3;
+
+const WITHHELD_MSG_UNAVAILABLE: &str = "Local spend data unavailable; local budget withheld";
+const WITHHELD_MSG_UNDATED: &str = "Local spend contains undated records; local budget withheld";
+const WITHHELD_MSG_PARTIAL_AND_UNPRICED: &str =
+    "Local spend scan is incomplete and includes unpriced model usage";
+const WITHHELD_MSG_PARTIAL: &str = "Local spend scan is incomplete; local budget withheld";
+const WITHHELD_MSG_UNPRICED: &str =
+    "Local spend includes unpriced model usage; local budget withheld";
+
+const fn withheld_reason(flags: u8) -> &'static str {
+    if flags & WITHHELD_UNAVAILABLE != 0 {
+        return WITHHELD_MSG_UNAVAILABLE;
     }
-    match (withheld_partial, withheld_unpriced) {
-        (true, true) => "Local spend scan is incomplete and includes unpriced model usage",
-        (true, false) => "Local spend scan is incomplete; local budget withheld",
-        (false, true) => "Local spend includes unpriced model usage; local budget withheld",
+    if flags & WITHHELD_UNDATED != 0 {
+        return WITHHELD_MSG_UNDATED;
+    }
+    match (
+        flags & WITHHELD_PARTIAL != 0,
+        flags & WITHHELD_UNPRICED != 0,
+    ) {
+        (true, true) => WITHHELD_MSG_PARTIAL_AND_UNPRICED,
+        (true, false) => WITHHELD_MSG_PARTIAL,
+        (false, true) => WITHHELD_MSG_UNPRICED,
         (false, false) => "",
     }
+}
+
+pub(crate) fn is_local_budget_withheld_message(msg: &str) -> bool {
+    matches!(
+        msg,
+        WITHHELD_MSG_UNAVAILABLE
+            | WITHHELD_MSG_UNDATED
+            | WITHHELD_MSG_PARTIAL_AND_UNPRICED
+            | WITHHELD_MSG_PARTIAL
+            | WITHHELD_MSG_UNPRICED
+    )
 }
 
 fn build_budget_windows(
     provider_id: ProviderId,
     applicable: &[&pace_core::BudgetRule],
     totals: &SpendTotalsByProvider,
-) -> (Vec<QuotaWindow>, &'static str) {
+) -> (Vec<(QuotaWindow, bool)>, &'static str) {
     let has_collector = totals.collected_providers.contains(&provider_id);
     let is_partial = totals.partial_providers.contains(&provider_id);
-    let mut withheld_unavailable = false;
-    let mut withheld_partial = false;
-    let mut withheld_unpriced = false;
-    let mut new_windows: Vec<QuotaWindow> = Vec::with_capacity(applicable.len());
+    let is_undated = totals.undated_providers.contains(&provider_id);
+    let mut flags = 0_u8;
+    let mut new_windows: Vec<(QuotaWindow, bool)> = Vec::with_capacity(applicable.len());
 
     for rule in applicable {
         if is_partial {
-            withheld_partial = true;
+            flags |= WITHHELD_PARTIAL;
             continue;
         }
         if !has_collector {
-            withheld_unavailable = true;
+            flags |= WITHHELD_UNAVAILABLE;
+            continue;
+        }
+        if is_undated {
+            flags |= WITHHELD_UNDATED;
             continue;
         }
         let is_unpriced = match rule.period {
@@ -564,7 +690,7 @@ fn build_budget_windows(
             BudgetPeriod::Monthly => totals.monthly_unpriced.contains(&provider_id),
         };
         if is_unpriced {
-            withheld_unpriced = true;
+            flags |= WITHHELD_UNPRICED;
             continue;
         }
         let spent_micro = match rule.period {
@@ -580,30 +706,39 @@ fn build_budget_windows(
             totals.anchor_tz_offset,
             Some(totals.anchor_now),
         ) {
-            new_windows.push(win);
+            new_windows.push((win, rule.account_label.is_some()));
         }
     }
 
-    (
-        new_windows,
-        withheld_reason(withheld_unavailable, withheld_partial, withheld_unpriced),
-    )
+    (new_windows, withheld_reason(flags))
 }
+
+/// Exact local budget windows and withheld/promotion state attached by `budgets.json` during a sweep.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct AttachedBudgetRecord {
+    pub(crate) windows: Vec<(WindowKind, Option<NonEmptyLabel>)>,
+    pub(crate) account_scoped_windows: Vec<(WindowKind, Option<NonEmptyLabel>)>,
+    pub(crate) attached_withheld: bool,
+    pub(crate) promoted_or_degraded_from_unconfigured: bool,
+}
+
+/// Map of `(provider_id, account_label)` to the exact local budget attachments made in a sweep.
+pub(crate) type AttachedBudgetsMap = BTreeMap<(ProviderId, Option<String>), AttachedBudgetRecord>;
 
 fn apply_budget_to_provider(
     provider: &mut ProviderSnapshot,
     budgets: &BudgetConfig,
     totals: &SpendTotalsByProvider,
-) {
+) -> Option<AttachedBudgetRecord> {
     if matches!(provider.state, ProviderState::Degraded { .. })
         || !provider.id.capabilities().supports_local_budget
     {
-        return;
+        return None;
     }
     let acct = provider.account_label.as_ref().map(NonEmptyLabel::as_str);
     let applicable = budgets.rules_for_provider(provider.id, acct);
     if applicable.is_empty() {
-        return;
+        return None;
     }
     let (new_windows, reason) = build_budget_windows(provider.id, &applicable, totals);
     let withheld_attempt = (!reason.is_empty()
@@ -618,17 +753,24 @@ fn apply_budget_to_provider(
         retry_after_unix_secs: None,
     });
 
+    let mut rec = AttachedBudgetRecord::default();
     match &mut provider.state {
         ProviderState::Active { windows, .. } => {
-            for win in new_windows {
+            for (win, is_account_scoped) in new_windows {
                 if !windows
                     .iter()
                     .any(|w| w.kind == win.kind && w.pool_label == win.pool_label)
                 {
+                    rec.windows.push((win.kind, win.pool_label.clone()));
+                    if is_account_scoped {
+                        rec.account_scoped_windows
+                            .push((win.kind, win.pool_label.clone()));
+                    }
                     windows.push(win);
                 }
             }
             if let Some(att) = withheld_attempt {
+                rec.attached_withheld = true;
                 provider.last_attempt = Some(att);
             }
         }
@@ -638,26 +780,41 @@ fn apply_budget_to_provider(
                 reason: NonEmptyLabel::new(reason)
                     .unwrap_or_else(|_| static_label("Local spend unavailable")),
             };
+            rec.promoted_or_degraded_from_unconfigured = true;
             if let Some(att) = withheld_attempt {
+                rec.attached_withheld = true;
                 provider.last_attempt = Some(att);
             }
         }
         ProviderState::Unconfigured { .. } if !new_windows.is_empty() => {
             provider.source_health = SourceHealth::LiveLocal;
             provider.quota_model = Some(QuotaModel::CreditBalance);
+            rec.windows = new_windows
+                .iter()
+                .map(|(w, _)| (w.kind, w.pool_label.clone()))
+                .collect();
+            rec.account_scoped_windows = new_windows
+                .iter()
+                .filter(|(_, scoped)| *scoped)
+                .map(|(w, _)| (w.kind, w.pool_label.clone()))
+                .collect();
+            rec.promoted_or_degraded_from_unconfigured = true;
             provider.state = ProviderState::Active {
                 plan_label: static_label("Local budget"),
-                windows: new_windows,
+                windows: new_windows.into_iter().map(|(w, _)| w).collect(),
                 sparkline: Vec::new(),
                 allowance_history: Vec::new(),
                 top_attribution: None,
             };
             if let Some(att) = withheld_attempt {
+                rec.attached_withheld = true;
                 provider.last_attempt = Some(att);
             }
         }
         ProviderState::Unconfigured { .. } | ProviderState::Degraded { .. } => {}
     }
+    (!rec.windows.is_empty() || rec.attached_withheld || rec.promoted_or_degraded_from_unconfigured)
+        .then_some(rec)
 }
 
 /// Attaches configured local spend budget windows using DST-accurate timezone attribution.
@@ -669,20 +826,19 @@ pub(crate) fn attach_local_budgets_with_tz(
     persist_cache_root: Option<&Path>,
     budgets: &BudgetConfig,
     providers: &mut [ProviderSnapshot],
-) {
+) -> AttachedBudgetsMap {
+    let mut attached = AttachedBudgetsMap::new();
     if budgets.rules.is_empty() {
-        return;
+        return attached;
     }
     let targets = select_budget_targets(budgets, providers);
     if targets.is_empty() {
-        return;
+        return attached;
     }
-    let (spend, anchor_tz_offset, opencode_collected) =
-        crate::spend::probe_spend_for_budgets(fs, cmd, clock, tz, 31, persist_cache_root);
-    let mut totals = summarize_spend_for_budgets(&spend, anchor_tz_offset);
-    if opencode_collected {
-        totals.collected_providers.insert(ProviderId::OpenCodeGo);
-    }
+    let probe = crate::spend::probe_spend_for_budgets(fs, cmd, clock, tz, 31, persist_cache_root);
+    let mut totals = summarize_spend_for_budgets(&probe.snapshot, probe.anchor_tz_offset);
+    totals.collected_providers.extend(probe.collected_providers);
+    totals.undated_providers.extend(probe.undated_providers);
     if fs.home_dir().is_some() {
         for id in [
             ProviderId::ClaudePro,
@@ -698,10 +854,16 @@ pub(crate) fn attach_local_budgets_with_tz(
     for (id, (idx, _)) in targets {
         if attached_providers.insert(id)
             && let Some(provider) = providers.get_mut(idx)
+            && let Some(rec) = apply_budget_to_provider(provider, budgets, &totals)
         {
-            apply_budget_to_provider(provider, budgets, &totals);
+            let acct_key = provider
+                .account_label
+                .as_ref()
+                .map(|l| l.as_str().to_owned());
+            attached.insert((id, acct_key), rec);
         }
     }
+    attached
 }
 
 /// Attaches configured local spend budget windows onto matching provider snapshots.
@@ -718,7 +880,7 @@ pub fn attach_local_budgets(
     budgets: &BudgetConfig,
     providers: &mut [ProviderSnapshot],
 ) {
-    attach_local_budgets_with_tz(
+    let _ = attach_local_budgets_with_tz(
         fs,
         cmd,
         clock,
@@ -944,6 +1106,7 @@ mod tests {
             last_attempt: None,
             reset_tokens: None,
             quota_model: None,
+            credit_balances: Vec::new(),
         };
         let mut sibling_claude = active_claude.clone();
         sibling_claude.account_label = Some(NonEmptyLabel::new("Work")?);
@@ -1303,6 +1466,7 @@ mod tests {
                 last_attempt: None,
                 reset_tokens: None,
                 quota_model: None,
+                credit_balances: Vec::new(),
             },
         ];
         attach_local_budgets(&fs, &cmd, &clock, 0, None, &cfg, &mut providers);
@@ -1425,6 +1589,289 @@ mod tests {
             providers[2].state,
             ProviderState::Unconfigured { .. }
         ));
+        Ok(())
+    }
+
+    fn tier_a_budget_cfg_and_providers()
+    -> Result<(BudgetConfig, Vec<ProviderSnapshot>), Box<dyn std::error::Error>> {
+        let mut cfg = BudgetConfig::default();
+        for id in [ProviderId::Kimi, ProviderId::Aider, ProviderId::Cursor] {
+            cfg.upsert(BudgetRule::new(
+                id,
+                None,
+                BudgetPeriod::Monthly,
+                UsdAmount::new(20.0)?,
+            )?)?;
+        }
+        let providers = vec![
+            make_unconfigured(ProviderId::Kimi, SourceHealth::DetectedNoApi, None, "kimi"),
+            make_unconfigured(
+                ProviderId::Aider,
+                SourceHealth::DetectedNoApi,
+                None,
+                "aider",
+            ),
+            make_unconfigured(
+                ProviderId::Cursor,
+                SourceHealth::DetectedNoApi,
+                None,
+                "cursor",
+            ),
+        ];
+        Ok((cfg, providers))
+    }
+
+    #[test]
+    fn tier_a_local_budgets_promote_honestly_and_withhold_missing_or_undated()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let home = tmp.path();
+        std::fs::create_dir_all(home.join(".kimi/sessions/h1/s1"))?;
+        std::fs::write(
+            home.join(".kimi/sessions/h1/s1/wire.jsonl"),
+            r#"{"type":"StatusUpdate","timestamp":1747310000,"message_id":"k1","model":"moonshot-v1-32k","token_usage":{"input_other":1000000,"output":1000000}}"#,
+        )?;
+        std::fs::create_dir_all(home.join(".aider"))?;
+        std::fs::write(
+            home.join(".aider/analytics.jsonl"),
+            r#"{"event":"message_send","time":1747310000,"properties":{"main_model":"deepseek-v3","prompt_tokens":1000,"completion_tokens":500,"cost":2.5}}"#,
+        )?;
+        std::fs::create_dir_all(home.join(".cursor"))?;
+
+        let clock = VirtualClock::new(1_747_310_400);
+        let fs = RealFileSystem::with_home(home.to_string_lossy().into_owned());
+        let (cfg, mut with_home) = tier_a_budget_cfg_and_providers()?;
+        attach_local_budgets(
+            &fs,
+            &NullCommandRunner,
+            &clock,
+            0,
+            None,
+            &cfg,
+            &mut with_home,
+        );
+        for (prov, expected_usd) in [(&with_home[0], 4.0), (&with_home[1], 2.5)] {
+            assert_eq!(prov.source_health, SourceHealth::LiveLocal);
+            assert_eq!(prov.quota_model, Some(QuotaModel::CreditBalance));
+            let ProviderState::Active { windows, .. } = &prov.state else {
+                return Err(format!("expected active budget for {:?}", prov.id).into());
+            };
+            assert_eq!(windows[0].cost_usd, Some(UsdAmount::new(expected_usd)?));
+            assert_eq!(windows[0].budget_usd, Some(UsdAmount::new(20.0)?));
+        }
+        assert!(matches!(
+            &with_home[2].state,
+            ProviderState::Degraded { reason } if reason.as_str().contains("unavailable")
+        ));
+
+        let (_, mut without_home) = tier_a_budget_cfg_and_providers()?;
+        attach_local_budgets(
+            &NoHomeFs,
+            &NullCommandRunner,
+            &clock,
+            0,
+            None,
+            &cfg,
+            &mut without_home,
+        );
+        for prov in &without_home {
+            assert_eq!(prov.source_health, SourceHealth::ParseError);
+            assert!(matches!(
+                &prov.state,
+                ProviderState::Degraded { reason } if reason.as_str().contains("unavailable")
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tier_a_local_budgets_handle_empty_undated_missing_and_unreadable_sources()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let home = tmp.path();
+        std::fs::create_dir_all(home.join(".cache/pace"))?;
+        std::fs::create_dir_all(home.join(".aider"))?;
+        let clock = VirtualClock::new(1_747_310_400);
+        let fs = RealFileSystem::with_home(home.to_string_lossy().into_owned());
+        let (cfg, mut with_empty) = tier_a_budget_cfg_and_providers()?;
+
+        std::fs::write(home.join(".cache/pace/cursor-usage.jsonl"), "")?;
+        attach_local_budgets(
+            &fs,
+            &NullCommandRunner,
+            &clock,
+            0,
+            None,
+            &cfg,
+            &mut with_empty,
+        );
+        let ProviderState::Active { windows, .. } = &with_empty[2].state else {
+            return Err("expected active cursor for empty readable export".into());
+        };
+        assert_eq!(windows[0].cost_usd, Some(UsdAmount::ZERO));
+        assert!(matches!(
+            &with_empty[1].state,
+            ProviderState::Degraded { reason } if reason.as_str().contains("unavailable")
+        ));
+
+        std::fs::write(
+            home.join(".cache/pace/cursor-usage.jsonl"),
+            r#"{"model":"gpt-4o","input_tokens":1000,"output_tokens":100}"#,
+        )?;
+        let (_, mut with_undated) = tier_a_budget_cfg_and_providers()?;
+        attach_local_budgets(
+            &fs,
+            &NullCommandRunner,
+            &clock,
+            0,
+            None,
+            &cfg,
+            &mut with_undated,
+        );
+        assert!(matches!(
+            &with_undated[2].state,
+            ProviderState::Degraded { reason } if reason.as_str().contains("undated")
+        ));
+
+        std::fs::write(home.join(".aider/analytics.jsonl"), "")?;
+        let (_, mut aider_empty) = tier_a_budget_cfg_and_providers()?;
+        attach_local_budgets(
+            &fs,
+            &NullCommandRunner,
+            &clock,
+            0,
+            None,
+            &cfg,
+            &mut aider_empty,
+        );
+        let ProviderState::Active { windows, .. } = &aider_empty[1].state else {
+            return Err("expected active aider for empty readable analytics.jsonl".into());
+        };
+        assert_eq!(windows[0].cost_usd, Some(UsdAmount::ZERO));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let p = home.join(".aider/analytics.jsonl");
+            let cache_dir = home.join(".cache");
+            // Seed a warm cache entry first, then `chmod 000` (unchanged mtime/size).
+            let (_, mut warm) = tier_a_budget_cfg_and_providers()?;
+            attach_local_budgets(
+                &fs,
+                &NullCommandRunner,
+                &clock,
+                0,
+                Some(&cache_dir),
+                &cfg,
+                &mut warm,
+            );
+            assert_eq!(warm[1].source_health, SourceHealth::LiveLocal);
+            let orig = std::fs::metadata(&p)?.permissions();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o000))?;
+            let can_read = std::fs::File::open(&p).is_ok();
+            let (_, mut aider_unreadable) = tier_a_budget_cfg_and_providers()?;
+            attach_local_budgets(
+                &fs,
+                &NullCommandRunner,
+                &clock,
+                0,
+                Some(&cache_dir),
+                &cfg,
+                &mut aider_unreadable,
+            );
+            if !can_read {
+                assert_ne!(aider_unreadable[1].source_health, SourceHealth::LiveLocal);
+                assert!(matches!(
+                    &aider_unreadable[1].state,
+                    ProviderState::Degraded { reason } if reason.as_str().contains("incomplete")
+                ));
+            }
+            let _ = std::fs::set_permissions(&p, orig);
+        }
+        Ok(())
+    }
+
+    struct SplitConfigFs {
+        inner: RealFileSystem,
+        xdg_config: Option<String>,
+    }
+
+    impl FileSystem for SplitConfigFs {
+        fn home_dir(&self) -> Option<&str> {
+            self.inner.home_dir()
+        }
+        fn cache_dir(&self) -> Option<String> {
+            self.inner.cache_dir()
+        }
+        fn config_dir(&self) -> Option<String> {
+            self.xdg_config.clone()
+        }
+        fn data_dir(&self) -> Option<String> {
+            self.inner.data_dir()
+        }
+        fn is_dir(&self, path: &str) -> bool {
+            self.inner.is_dir(path)
+        }
+        fn mtime_unix_secs(&self, path: &str) -> Result<u64, pace_core::FsError> {
+            self.inner.mtime_unix_secs(path)
+        }
+        fn read_to_string(&self, path: &str) -> Result<String, pace_core::FsError> {
+            self.inner.read_to_string(path)
+        }
+        fn read_head(&self, path: &str, max_bytes: usize) -> Result<String, pace_core::FsError> {
+            self.inner.read_head(path, max_bytes)
+        }
+        fn read_bytes_bounded(
+            &self,
+            path: &str,
+            max_bytes: usize,
+        ) -> Result<(Vec<u8>, bool), pace_core::FsError> {
+            self.inner.read_bytes_bounded(path, max_bytes)
+        }
+        fn read_tail(&self, path: &str, max_bytes: usize) -> Result<String, pace_core::FsError> {
+            self.inner.read_tail(path, max_bytes)
+        }
+        fn read_tail_filtered(
+            &self,
+            path: &str,
+            max_scan_bytes: usize,
+            needle: &str,
+            max_out_bytes: usize,
+        ) -> Result<Vec<String>, pace_core::FsError> {
+            self.inner
+                .read_tail_filtered(path, max_scan_bytes, needle, max_out_bytes)
+        }
+        fn list_dir(&self, path: &str) -> Result<Vec<String>, pace_core::FsError> {
+            self.inner.list_dir(path)
+        }
+    }
+
+    #[test]
+    fn explicit_config_dir_does_not_fall_back_and_none_uses_home_dot_config()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let empty_xdg = tmp.path().join("empty-xdg");
+        std::fs::create_dir_all(&empty_xdg)?;
+        let mut cfg = BudgetConfig::default();
+        cfg.upsert(BudgetRule::new(
+            ProviderId::ClaudePro,
+            None,
+            BudgetPeriod::Daily,
+            UsdAmount::new(12.0)?,
+        )?)?;
+        save_budgets_to_dir(&tmp.path().join(".config"), &cfg)?;
+
+        let explicit_xdg_fs = SplitConfigFs {
+            inner: RealFileSystem::with_home(tmp.path().to_string_lossy().into_owned()),
+            xdg_config: Some(empty_xdg.to_string_lossy().into_owned()),
+        };
+        assert_eq!(load_budgets(&explicit_xdg_fs), BudgetsLoad::Missing);
+
+        let no_config_dir_fs = SplitConfigFs {
+            inner: RealFileSystem::with_home(tmp.path().to_string_lossy().into_owned()),
+            xdg_config: None,
+        };
+        assert_eq!(load_budgets(&no_config_dir_fs), BudgetsLoad::Loaded(cfg));
         Ok(())
     }
 }

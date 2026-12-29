@@ -40,6 +40,7 @@ fn sample_grok_unconfigured() -> ProviderSnapshot {
         last_attempt: None,
         reset_tokens: None,
         quota_model: None,
+        credit_balances: Vec::new(),
     }
 }
 
@@ -71,6 +72,7 @@ fn sample_opencode_active() -> ProviderSnapshot {
         last_attempt: None,
         reset_tokens: None,
         quota_model: None,
+        credit_balances: Vec::new(),
     }
 }
 
@@ -119,6 +121,7 @@ fn sample_snapshot() -> pace_core::DashboardSnapshot {
             last_attempt: None,
             reset_tokens: None,
             quota_model: None,
+            credit_balances: Vec::new(),
         },
         ProviderSnapshot {
             id: ProviderId::GoogleUltra,
@@ -151,6 +154,7 @@ fn sample_snapshot() -> pace_core::DashboardSnapshot {
             last_attempt: None,
             reset_tokens: None,
             quota_model: None,
+            credit_balances: Vec::new(),
         },
         sample_opencode_active(),
         sample_grok_unconfigured(),
@@ -192,6 +196,71 @@ fn compact_hud_snapshot_matches_golden_layout() -> Result<(), Box<dyn Error>> {
     let mut terminal = Terminal::new(backend)?;
     terminal.draw(|frame| render_dashboard(frame, &snapshot, &mut state))?;
     insta::assert_snapshot!("compact_hud", buffer_to_string(&terminal));
+    Ok(())
+}
+
+#[test]
+fn compact_hud_keeps_usage_aligned_when_reset_becomes_unknown() -> Result<(), Box<dyn Error>> {
+    let known = sample_snapshot();
+    let mut providers = known.providers.clone();
+    let ProviderState::Active { windows, .. } = &mut providers[0].state else {
+        return Err("expected an active Claude allowance".into());
+    };
+    windows[0] = make_quota_window(
+        WindowKind::Rolling5h,
+        None,
+        ratio(0.72),
+        None,
+        WindowDuration::ROLLING_5H,
+        Some(known.captured_at_unix_secs),
+        None,
+        None,
+    );
+    let unknown = build_dashboard(known.captured_at_unix_secs, providers);
+
+    let mut terminal = Terminal::new(TestBackend::new(80, 24))?;
+    let mut state = TuiState {
+        color_mode: ColorMode::NoColor,
+        ..TuiState::default()
+    };
+    let mut render_reading = |snapshot: &pace_core::DashboardSnapshot| {
+        terminal.draw(|frame| render_dashboard(frame, snapshot, &mut state))?;
+        let screen = buffer_to_string(&terminal);
+        screen
+            .lines()
+            .find(|line| line.trim_start().starts_with("5h ") && line.contains("72%"))
+            .map(str::to_owned)
+            .ok_or_else(|| -> Box<dyn Error> {
+                format!("missing Claude quota row:\n{screen}").into()
+            })
+    };
+    let hot = render_reading(&known)?;
+    let no_reset = render_reading(&unknown)?;
+
+    assert!(
+        hot.contains("3h 00m") && hot.ends_with("out in ~46m !"),
+        "{hot}"
+    );
+    let (_, beyond_tick) = hot.split_once('│').ok_or("missing elapsed tick")?;
+    assert!(beyond_tick.starts_with('█'), "{hot}");
+    assert!(
+        !no_reset.contains('│')
+            && no_reset
+                .split_once("72%")
+                .map(|(_, verdict)| verdict.trim())
+                == Some("reset unknown"),
+        "{no_reset}"
+    );
+    assert_eq!(
+        hot.chars().position(|c| c == '░'),
+        no_reset.chars().position(|c| c == '░'),
+        "quota fill moved:\n{hot}\n{no_reset}"
+    );
+    assert_eq!(
+        hot.chars().position(|c| c == '%'),
+        no_reset.chars().position(|c| c == '%'),
+        "percentage column moved:\n{hot}\n{no_reset}"
+    );
     Ok(())
 }
 
@@ -310,6 +379,7 @@ fn idle_windows_and_refreshing_header_omit_placeholder_noise() -> Result<(), Box
         last_attempt: None,
         reset_tokens: None,
         quota_model: None,
+        credit_balances: Vec::new(),
     };
     let snap = build_dashboard(1_765_000_000, vec![codex]);
 
@@ -535,6 +605,7 @@ fn stale_cached_warning_reports_real_age_and_keeps_longer_lockout_focused()
             last_attempt: None,
             reset_tokens: None,
             quota_model: None,
+            credit_balances: Vec::new(),
         }],
     );
     if let Some(b) = snap.bottleneck.as_mut() {
@@ -620,6 +691,7 @@ fn nonstandard_duration_shows_1h_and_removal_clears_focus_without_binding_5h_sib
             last_attempt: None,
             reset_tokens: None,
             quota_model: None,
+            credit_balances: Vec::new(),
         }],
     );
 
@@ -664,6 +736,7 @@ fn nonstandard_duration_shows_1h_and_removal_clears_focus_without_binding_5h_sib
         last_attempt: None,
         reset_tokens: None,
         quota_model: None,
+        credit_balances: Vec::new(),
     }];
     state.sync_selection(&only_5h_providers);
     assert!(state.focused_warning.is_none());
@@ -722,6 +795,7 @@ fn stale_and_needs_attention_render_in_compact_hud_and_inspector()
             }),
             reset_tokens: None,
             quota_model: None,
+            credit_balances: Vec::new(),
         }],
     );
 
@@ -777,6 +851,7 @@ fn auth_expired_unconfigured_header_and_footer_show_attention_not_idle()
             }),
             reset_tokens: None,
             quota_model: None,
+            credit_balances: Vec::new(),
         }],
     );
     let mut hud_state = TuiState::default();
@@ -816,6 +891,7 @@ fn mixed_auth_expired_and_degraded_header_omits_idle_and_shows_both() -> Result<
                 }),
                 reset_tokens: None,
                 quota_model: None,
+                credit_balances: Vec::new(),
             },
             ProviderSnapshot {
                 id: ProviderId::GrokUltra,
@@ -831,6 +907,7 @@ fn mixed_auth_expired_and_degraded_header_omits_idle_and_shows_both() -> Result<
                 last_attempt: None,
                 reset_tokens: None,
                 quota_model: None,
+                credit_balances: Vec::new(),
             },
         ],
     );
@@ -875,6 +952,7 @@ fn degraded_disconnect_incomplete_prioritizes_cleanup_warning_in_compact_hud()
             }),
             reset_tokens: None,
             quota_model: None,
+            credit_balances: Vec::new(),
         }],
     );
     let mut hud_state = TuiState::default();
@@ -928,6 +1006,7 @@ fn degraded_disconnect_incomplete_prioritizes_cleanup_warning_in_compact_hud()
             }),
             reset_tokens: None,
             quota_model: None,
+            credit_balances: Vec::new(),
         }],
     );
     let mut unconf_state = TuiState::default();
@@ -1511,6 +1590,7 @@ fn tui_renders_github_copilot_quota_and_spend() -> Result<(), Box<dyn std::error
         last_attempt: None,
         reset_tokens: None,
         quota_model: None,
+        credit_balances: Vec::new(),
     };
     let snapshot = build_dashboard(1_798_048_800, vec![copilot]);
     let mut state = TuiState::default();
@@ -1596,6 +1676,7 @@ fn tui_renders_reset_tokens_and_hides_expired() -> Result<(), Box<dyn std::error
             last_attempt: None,
             reset_tokens: Some(reset_tokens),
             quota_model: None,
+            credit_balances: Vec::new(),
         })
     };
     let claude = mk_active(
@@ -1855,6 +1936,7 @@ fn make_claude_acct_fixture(
         last_attempt: None,
         reset_tokens: None,
         quota_model: None,
+        credit_balances: Vec::new(),
     }
 }
 
@@ -2015,6 +2097,7 @@ fn rich_anomaly_snapshot(now: u64) -> pace_core::DashboardSnapshot {
             last_attempt: None,
             reset_tokens: None,
             quota_model: None,
+            credit_balances: Vec::new(),
         },
         ProviderSnapshot {
             id: ProviderId::ChatGptPlus,
@@ -2048,6 +2131,7 @@ fn rich_anomaly_snapshot(now: u64) -> pace_core::DashboardSnapshot {
             }),
             reset_tokens: None,
             quota_model: None,
+            credit_balances: Vec::new(),
         },
         ProviderSnapshot {
             id: ProviderId::GrokUltra,
@@ -2063,6 +2147,7 @@ fn rich_anomaly_snapshot(now: u64) -> pace_core::DashboardSnapshot {
             last_attempt: None,
             reset_tokens: None,
             quota_model: None,
+            credit_balances: Vec::new(),
         },
         sample_grok_unconfigured(),
     ];

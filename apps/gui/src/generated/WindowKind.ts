@@ -3,4 +3,4 @@
 /**
  * Time window cadence for a provider quota meter.
  */
-export type WindowKind = "rolling_5h" | "weekly_7d" | "monthly" | "daily_api";
+export type WindowKind = "rolling_5h" | "weekly_7d" | "monthly" | "daily_api" | "balance";

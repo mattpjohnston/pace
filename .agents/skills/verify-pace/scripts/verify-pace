@@ -1083,9 +1083,9 @@ def append_fixture_args(
 ) -> list[str]:
     subcmd = first_pace_subcommand(pace_args)
     positional = [arg for arg in pace_args if not arg.startswith("-")]
-    is_providers_list = positional[:2] == ["providers", "list"]
+    omits_now = positional[:2] in (["providers", "list"], ["auth", "list"])
     extra = ["--fixture-dir", fixture_dir]
-    if is_providers_list:
+    if omits_now:
         pass
     elif subcmd != "budget" or now_val is not None:
         extra.extend(["--now", str(now_val if now_val is not None else state_now)])

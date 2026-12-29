@@ -805,12 +805,19 @@ const CAP_OPT_CREDIT: ProviderCapabilities = ProviderCapabilities {
     supports_multi_account: true,
     supports_local_budget: false,
 };
+const CAP_OPT_CREDIT_BUDGET: ProviderCapabilities = ProviderCapabilities {
+    quota_model: QuotaModel::CreditBalance,
+    always_present: false,
+    supports_web_connector: false,
+    supports_multi_account: true,
+    supports_local_budget: true,
+};
 const CAP_OPT_LOCAL_SESSION: ProviderCapabilities = ProviderCapabilities {
     quota_model: QuotaModel::LocalSessionOnly,
     always_present: false,
     supports_web_connector: false,
     supports_multi_account: true,
-    supports_local_budget: false,
+    supports_local_budget: true,
 };
 
 impl ProviderId {
@@ -915,7 +922,7 @@ impl ProviderId {
                 "Kimi",
                 "kimi",
                 &["kimi", "kimi-code", "moonshot"],
-                CAP_OPT_CREDIT,
+                CAP_OPT_CREDIT_BUDGET,
             ),
             Self::DeepSeek => (
                 "DeepSeek",
@@ -1060,6 +1067,8 @@ pub enum WindowKind {
     Monthly,
     /// Daily spend or request budget.
     DailyApi,
+    /// Non-recurring or unspecified-cadence credit balance window (never rendered as `30d`).
+    Balance,
 }
 
 impl WindowKind {
@@ -1071,6 +1080,7 @@ impl WindowKind {
             Self::Weekly7d => "7d",
             Self::Monthly => "30d",
             Self::DailyApi => "Day",
+            Self::Balance => "Bal",
         }
     }
 
@@ -1080,7 +1090,7 @@ impl WindowKind {
         match self {
             Self::Rolling5h => 18_000,
             Self::Weekly7d => 604_800,
-            Self::Monthly => 2_592_000,
+            Self::Monthly | Self::Balance => 2_592_000,
             Self::DailyApi => 86_400,
         }
     }
@@ -1089,6 +1099,9 @@ impl WindowKind {
     /// differs from the cadence's standard duration (e.g. `3_600` seconds renders `"1h"`).
     #[must_use]
     pub fn duration_label(self, window_secs: Option<u64>) -> String {
+        if self == Self::Balance {
+            return "Balance".to_owned();
+        }
         let Some(secs) = window_secs.filter(|&s| s > 0 && s != self.default_duration_secs()) else {
             return self.short_label().to_owned();
         };
@@ -1201,6 +1214,15 @@ pub struct QuotaWindow {
     /// Immutable UNIX timestamp when this window resets when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resets_at_unix_secs: Option<u64>,
+    /// `true` when Pace synthesized this window from a local `budgets.json` rule rather than
+    /// provider, web, or imported telemetry.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_local_budget: bool,
+    /// `true` when this local-budget window was computed freshly during the current sweep
+    /// (or served from a fresh grace cache hit) rather than carried across a timeout or aged
+    /// ambient snapshot.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_budget_live: bool,
 }
 
 impl QuotaWindow {
@@ -1208,6 +1230,21 @@ impl QuotaWindow {
     #[must_use]
     pub const fn with_resets_at(mut self, resets_at_unix_secs: Option<u64>) -> Self {
         self.resets_at_unix_secs = resets_at_unix_secs;
+        self
+    }
+
+    /// Marks whether this window was synthesized from a local `budgets.json` rule.
+    #[must_use]
+    pub const fn with_local_budget(mut self, is_local_budget: bool) -> Self {
+        self.is_local_budget = is_local_budget;
+        self
+    }
+
+    /// Marks whether this local-budget window is backed by a fresh calculation rather than an
+    /// aged or timeout-carried cached snapshot.
+    #[must_use]
+    pub const fn with_local_budget_live(mut self, local_budget_live: bool) -> Self {
+        self.local_budget_live = local_budget_live;
         self
     }
 }
@@ -1229,6 +1266,8 @@ pub struct AttributionSummary {
 pub enum SourceHealth {
     /// Parsed directly from live provider CLI or session rate-limit telemetry.
     LiveLocal,
+    /// Fetched directly from an opt-in read-only provider HTTPS balance API.
+    LiveApi,
     /// Captured from `pace`'s isolated in-app `WebView` session telemetry sink.
     WebSession,
     /// Captured from the optional companion browser extension telemetry sink.
@@ -1241,6 +1280,23 @@ pub enum SourceHealth {
     Missing,
     /// Local files existed, but telemetry payload could not be parsed cleanly.
     ParseError,
+}
+
+impl SourceHealth {
+    /// Kebab-case identifier for human-readable CLI and TUI provenance lines.
+    #[must_use]
+    pub const fn kebab_slug(self) -> &'static str {
+        match self {
+            Self::LiveLocal => "live-local",
+            Self::LiveApi => "live-api",
+            Self::WebSession => "web-session",
+            Self::BrowserExtension => "browser-extension",
+            Self::SnapshotCache => "snapshot-cache",
+            Self::DetectedNoApi => "detected-no-api",
+            Self::Missing => "missing",
+            Self::ParseError => "parse-error",
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -1754,6 +1810,167 @@ impl ResetTokensSummary {
     }
 }
 
+/// Formats a monetary balance with currency symbol/code, sign, and sub-cent precision.
+#[must_use]
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "2026-12-29: guarded finite non-negative abs < 1e13 fits safely in u64"
+)]
+pub fn format_currency_balance(currency: &str, amount: f64) -> String {
+    let sign = if amount < 0.0 { "-" } else { "" };
+    let abs = amount.abs();
+    if abs > 0.0 && abs < 0.0001 {
+        return match currency {
+            "USD" => format!("{sign}<$0.0001 USD"),
+            "CNY" => format!("{sign}<¥0.0001 CNY"),
+            other => format!("{sign}<{other} 0.0001"),
+        };
+    }
+    let formatted_num = if abs.is_finite() && abs < 1.0e13 {
+        if (0.0001..0.01).contains(&abs) {
+            let units = abs.mul_add(10_000.0, 0.5).floor() as u64;
+            format!("{}.{:04}", units / 10_000, units % 10_000)
+        } else {
+            let units = abs.mul_add(100.0, 0.5).floor() as u64;
+            format!("{}.{:02}", units / 100, units % 100)
+        }
+    } else {
+        let decimals = if (0.0001..0.01).contains(&abs) { 4 } else { 2 };
+        format!("{abs:.decimals$}")
+    };
+    match currency {
+        "USD" => format!("{sign}${formatted_num} USD"),
+        "CNY" => format!("{sign}¥{formatted_num} CNY"),
+        other => format!("{sign}{other} {formatted_num}"),
+    }
+}
+
+/// Selects one headline active credit balance across all providers: first preferring any positive
+/// monetary balance, then any numeric balance, then a verified-only balance entry.
+#[must_use]
+pub fn select_headline_credit_balance(
+    providers: &[ProviderSnapshot],
+) -> Option<(&ProviderSnapshot, String)> {
+    if let Some((p, b)) = providers.iter().find_map(|p| {
+        matches!(p.state, ProviderState::Active { .. }).then(|| {
+            p.credit_balances
+                .iter()
+                .find(|b| b.remaining.is_some_and(|r| r > 0.0))
+                .map(|b| (p, b))
+        })?
+    }) && let Some(rem) = b.remaining
+    {
+        return Some((p, format_currency_balance(b.currency.as_str(), rem)));
+    }
+    if let Some((p, b)) = providers.iter().find_map(|p| {
+        matches!(p.state, ProviderState::Active { .. }).then(|| {
+            p.credit_balances
+                .iter()
+                .find(|b| b.remaining.is_some())
+                .map(|b| (p, b))
+        })?
+    }) && let Some(rem) = b.remaining
+    {
+        return Some((p, format_currency_balance(b.currency.as_str(), rem)));
+    }
+    providers
+        .iter()
+        .find(|p| matches!(p.state, ProviderState::Active { .. }) && !p.credit_balances.is_empty())
+        .map(|p| (p, "verified".to_owned()))
+}
+
+#[derive(Deserialize)]
+struct RawCreditBalanceEntry {
+    currency: NonEmptyLabel,
+    #[serde(default)]
+    remaining: Option<f64>,
+    #[serde(default)]
+    cash_balance: Option<f64>,
+    #[serde(default)]
+    voucher_balance: Option<f64>,
+    #[serde(default)]
+    note: Option<NonEmptyLabel>,
+    #[serde(default)]
+    observed_at_unix_secs: Option<u64>,
+}
+
+/// Non-secret monetary credit balance observation kept separate from percentage quota windows.
+#[derive(Debug, Clone, PartialEq, Serialize, TS)]
+pub struct CreditBalanceEntry {
+    /// ISO-like uppercase ASCII currency code (2..=8 chars, e.g. `USD`, `CNY`).
+    pub currency: NonEmptyLabel,
+    /// Remaining credit balance in `currency` (`None` when upstream only verifies key/usage).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining: Option<f64>,
+    /// Optional cash balance breakdown in `currency`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cash_balance: Option<f64>,
+    /// Optional promotional/voucher balance breakdown in `currency`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voucher_balance: Option<f64>,
+    /// Optional sanitized human note (e.g. verified key usage summary without a hard cap).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<NonEmptyLabel>,
+    /// UNIX timestamp when this monetary balance was observed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_at_unix_secs: Option<u64>,
+}
+
+impl CreditBalanceEntry {
+    /// Validates and constructs a [`CreditBalanceEntry`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError::InvalidUsdAmount`] for non-finite amounts or invalid currency codes.
+    pub fn new(
+        currency: &str,
+        remaining: Option<f64>,
+        cash_balance: Option<f64>,
+        voucher_balance: Option<f64>,
+        note: Option<NonEmptyLabel>,
+        observed_at_unix_secs: Option<u64>,
+    ) -> Result<Self, DomainError> {
+        let code = currency.trim();
+        if !(2..=8).contains(&code.len()) || !code.bytes().all(|b| b.is_ascii_uppercase()) {
+            return Err(DomainError::InvalidUsdAmount(format!(
+                "invalid currency code: {code}"
+            )));
+        }
+        for val in [remaining, cash_balance, voucher_balance]
+            .into_iter()
+            .flatten()
+        {
+            if !val.is_finite() {
+                return Err(DomainError::InvalidUsdAmount(val.to_string()));
+            }
+        }
+        Ok(Self {
+            currency: NonEmptyLabel::new(code)?,
+            remaining,
+            cash_balance,
+            voucher_balance,
+            note,
+            observed_at_unix_secs,
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for CreditBalanceEntry {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = RawCreditBalanceEntry::deserialize(deserializer)?;
+        Self::new(
+            raw.currency.as_str(),
+            raw.remaining,
+            raw.cash_balance,
+            raw.voucher_balance,
+            raw.note,
+            raw.observed_at_unix_secs,
+        )
+        .map_err(serde::de::Error::custom)
+    }
+}
+
 /// Complete status snapshot for one built-in or custom provider account.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct ProviderSnapshot {
@@ -1785,6 +2002,9 @@ pub struct ProviderSnapshot {
     /// Optional billing/allowance model (`subscription_window`, `credit_balance`, `local_session_only`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_model: Option<QuotaModel>,
+    /// Optional provider-reported monetary credit balances kept independent of quota windows.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub credit_balances: Vec<CreditBalanceEntry>,
 }
 
 impl ProviderSnapshot {
@@ -1799,6 +2019,13 @@ impl ProviderSnapshot {
     #[must_use]
     pub const fn with_quota_model(mut self, model: Option<QuotaModel>) -> Self {
         self.quota_model = model;
+        self
+    }
+
+    /// Attaches provider-reported monetary credit balance observations.
+    #[must_use]
+    pub fn with_credit_balances(mut self, credit_balances: Vec<CreditBalanceEntry>) -> Self {
+        self.credit_balances = credit_balances;
         self
     }
 
@@ -1930,4 +2157,20 @@ pub struct DashboardSnapshot {
     pub bottleneck: Option<BottleneckSummary>,
     /// Ordered list of provider snapshots.
     pub providers: Vec<ProviderSnapshot>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_currency_balance;
+
+    #[test]
+    fn format_currency_balance_preserves_sub_cent_and_tiny_positive_values() {
+        assert_eq!(format_currency_balance("USD", 0.0), "$0.00 USD");
+        assert_eq!(format_currency_balance("USD", 0.001), "$0.0010 USD");
+        assert_eq!(format_currency_balance("USD", 0.00001), "<$0.0001 USD");
+        assert_eq!(format_currency_balance("USD", -0.00001), "-<$0.0001 USD");
+        assert_eq!(format_currency_balance("CNY", 0.00001), "<¥0.0001 CNY");
+        assert_eq!(format_currency_balance("USD", 0.125), "$0.13 USD");
+        assert_eq!(format_currency_balance("USD", -0.125), "-$0.13 USD");
+    }
 }

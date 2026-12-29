@@ -685,20 +685,50 @@ fn hash_candidate_file(hasher: &mut sha2::Sha256, fs: &dyn FileSystem, path: &st
     hasher.update(b";");
 }
 
-pub(crate) fn web_telemetry_state_fingerprint(fs: &dyn FileSystem) -> String {
+fn provider_web_state_fingerprint(fs: &dyn FileSystem, id: ProviderId) -> String {
+    use sha2::{Digest as _, Sha256};
+    use std::fmt::Write as _;
+
+    let mut hasher = Sha256::new();
+    hasher.update(id.cli_slug().as_bytes());
+    hasher.update(b":tel:");
+    for path in web_telemetry_candidates(fs, id) {
+        hash_candidate_file(&mut hasher, fs, &path);
+    }
+    hasher.update(b":attn:");
+    for path in connector_attention_candidates(fs, id) {
+        hash_candidate_file(&mut hasher, fs, &path);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+pub(crate) fn web_telemetry_provider_fingerprints(
+    fs: &dyn FileSystem,
+) -> std::collections::BTreeMap<ProviderId, String> {
+    WEB_CONNECTOR_PROVIDERS
+        .iter()
+        .copied()
+        .map(|id| (id, provider_web_state_fingerprint(fs, id)))
+        .collect()
+}
+
+pub(crate) fn aggregate_web_state_fingerprint(
+    by_provider: &std::collections::BTreeMap<ProviderId, String>,
+) -> String {
     use sha2::{Digest as _, Sha256};
     use std::fmt::Write as _;
 
     let mut hasher = Sha256::new();
     for id in WEB_CONNECTOR_PROVIDERS {
         hasher.update(id.cli_slug().as_bytes());
-        hasher.update(b":tel:");
-        for path in web_telemetry_candidates(fs, id) {
-            hash_candidate_file(&mut hasher, fs, &path);
-        }
-        hasher.update(b":attn:");
-        for path in connector_attention_candidates(fs, id) {
-            hash_candidate_file(&mut hasher, fs, &path);
+        hasher.update(b"=");
+        if let Some(fp) = by_provider.get(&id) {
+            hasher.update(fp.as_bytes());
         }
         hasher.update(b"\n");
     }
@@ -708,6 +738,10 @@ pub(crate) fn web_telemetry_state_fingerprint(fs: &dyn FileSystem) -> String {
         let _ = write!(hex, "{byte:02x}");
     }
     hex
+}
+
+pub(crate) fn web_telemetry_state_fingerprint(fs: &dyn FileSystem) -> String {
+    aggregate_web_state_fingerprint(&web_telemetry_provider_fingerprints(fs))
 }
 
 fn attention_to_attempt(attn: &WebConnectorAttention) -> RefreshAttempt {
@@ -757,6 +791,26 @@ fn build_web_quota_window(
         Some(r) => Some(Ratio::clamped(r).map_err(|_| "Invalid elapsed_ratio in web telemetry")?),
         None => None,
     };
+    if w.kind == WindowKind::Balance {
+        let Some((eff_used, anchored_reset)) =
+            crate::cache::resolve_balance_window_anchor(used, reset_ts, now)
+        else {
+            return Ok(None);
+        };
+        return Ok(Some(
+            make_quota_window(
+                WindowKind::Balance,
+                pool_label,
+                eff_used,
+                None,
+                duration,
+                Some(captured_at),
+                cost_usd,
+                budget_usd,
+            )
+            .with_resets_at(anchored_reset),
+        ));
+    }
     let resolved = resolve_window_with_anchor(
         used,
         reset_ts,
@@ -788,6 +842,31 @@ fn build_web_quota_window(
 pub(crate) const fn is_web_telemetry_stale_or_future(captured_at: u64, now: u64) -> bool {
     captured_at > now.saturating_add(300)
         || now.saturating_sub(captured_at) > WEB_TELEMETRY_MAX_AGE_SECS
+}
+
+fn empty_windows_web_snapshot(
+    expected_id: ProviderId,
+    file: &WebTelemetryFile,
+    detected_path: Option<String>,
+) -> ProviderSnapshot {
+    if let Some(unsupported_note) = file
+        .unsupported_note
+        .as_deref()
+        .and_then(|s| sanitize_telemetry_text(s, MAX_ERROR_NOTE_CHARS))
+    {
+        return make_unconfigured(
+            expected_id,
+            SourceHealth::DetectedNoApi,
+            detected_path,
+            &unsupported_note,
+        );
+    }
+    let note = file
+        .error_note
+        .as_deref()
+        .and_then(|s| sanitize_telemetry_text(s, MAX_ERROR_NOTE_CHARS))
+        .unwrap_or_else(|| "Web telemetry contains zero quota windows".to_owned());
+    make_degraded(expected_id, detected_path, &note)
 }
 
 /// Converts a [`WebTelemetryFile`] into a validated [`ProviderSnapshot`].
@@ -831,24 +910,7 @@ pub fn snapshot_from_web_telemetry(
     }
 
     if file.windows.is_empty() {
-        if let Some(unsupported_note) = file
-            .unsupported_note
-            .as_deref()
-            .and_then(|s| sanitize_telemetry_text(s, MAX_ERROR_NOTE_CHARS))
-        {
-            return make_unconfigured(
-                expected_id,
-                SourceHealth::DetectedNoApi,
-                detected_path,
-                &unsupported_note,
-            );
-        }
-        let note = file
-            .error_note
-            .as_deref()
-            .and_then(|s| sanitize_telemetry_text(s, MAX_ERROR_NOTE_CHARS))
-            .unwrap_or_else(|| "Web telemetry contains zero quota windows".to_owned());
-        return make_degraded(expected_id, detected_path, &note);
+        return empty_windows_web_snapshot(expected_id, file, detected_path);
     }
 
     let mut windows = Vec::with_capacity(file.windows.len());
@@ -906,6 +968,7 @@ pub fn snapshot_from_web_telemetry(
         last_attempt,
         reset_tokens,
         quota_model: None,
+        credit_balances: Vec::new(),
     }
 }
 
@@ -1286,6 +1349,7 @@ mod tests {
             last_attempt: None,
             reset_tokens: None,
             quota_model: None,
+            credit_balances: Vec::new(),
         };
 
         let merged = merge_with_web_telemetry(&rfs, &clock, local_older);
@@ -1333,6 +1397,7 @@ mod tests {
             last_attempt: None,
             reset_tokens: None,
             quota_model: None,
+            credit_balances: Vec::new(),
         };
         let kept_local = merge_with_web_telemetry(&rfs, &clock, local_newer);
         assert_eq!(kept_local.source_health, SourceHealth::LiveLocal);
@@ -1384,6 +1449,7 @@ mod tests {
             last_attempt: None,
             reset_tokens: None,
             quota_model: None,
+            credit_balances: Vec::new(),
         };
         let verified_merged = merge_with_web_telemetry(&rfs, &clock, verified_local);
         assert_eq!(verified_merged.source_health, SourceHealth::WebSession);
@@ -1465,6 +1531,7 @@ mod tests {
             last_attempt: None,
             reset_tokens: None,
             quota_model: None,
+            credit_balances: Vec::new(),
         };
         let merged = merge_with_web_telemetry(&rfs, &clock, local_missing);
         assert_eq!(merged.source_health, SourceHealth::DetectedNoApi);
@@ -1534,6 +1601,7 @@ mod tests {
             last_attempt: None,
             reset_tokens: None,
             quota_model: None,
+            credit_balances: Vec::new(),
         };
         let rescued = merge_with_web_telemetry(&rfs, &clock, degraded_local);
         assert_eq!(rescued.source_health, SourceHealth::WebSession);
@@ -1571,6 +1639,7 @@ mod tests {
             last_attempt: None,
             reset_tokens: None,
             quota_model: None,
+            credit_balances: Vec::new(),
         };
         let preserved = merge_with_web_telemetry(&rfs, &clock, active_local);
         assert_eq!(preserved.source_health, SourceHealth::LiveLocal);
@@ -1623,6 +1692,7 @@ mod tests {
             last_attempt: None,
             reset_tokens: None,
             quota_model: None,
+            credit_balances: Vec::new(),
         };
 
         let merged = merge_with_web_telemetry(&rfs, &clock, local_personal);
@@ -1689,6 +1759,7 @@ mod tests {
             last_attempt: None,
             reset_tokens: None,
             quota_model: None,
+            credit_balances: Vec::new(),
         };
 
         let merged = merge_with_web_telemetry(&rfs, &clock, local_personal);
@@ -1812,6 +1883,7 @@ mod tests {
             last_attempt: None,
             reset_tokens: None,
             quota_model: None,
+            credit_balances: Vec::new(),
         };
 
         let merged = merge_with_web_telemetry(&rfs, &clock, local);
@@ -1875,6 +1947,7 @@ mod tests {
             last_attempt: None,
             reset_tokens: None,
             quota_model: None,
+            credit_balances: Vec::new(),
         };
 
         let merged = merge_with_web_telemetry(&rfs, &clock, local);
@@ -2027,6 +2100,7 @@ mod tests {
             }),
             reset_tokens: None,
             quota_model: None,
+            credit_balances: Vec::new(),
         })
     }
 
@@ -2139,6 +2213,7 @@ mod tests {
             last_attempt: None,
             reset_tokens: None,
             quota_model: None,
+            credit_balances: Vec::new(),
         };
         let live_merged = merge_with_web_telemetry(&rfs, &clock, local_live);
         assert_eq!(live_merged.source_health, SourceHealth::LiveLocal);

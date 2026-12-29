@@ -159,10 +159,16 @@ const fn evaluate_predicate(input: &MenuBarEvalInput<'_>, predicate: MenuBarPred
             };
             input.used_percent >= threshold
         }
-        MenuBarPredicate::WhenResetWithinSecs { max_secs } => match input.resets_in_secs {
-            Some(secs) => secs <= max_secs,
-            None => false,
-        },
+        MenuBarPredicate::WhenResetWithinSecs { max_secs } => {
+            match crate::effective_resets_in_secs(
+                input.resets_in_secs,
+                input.resets_at_unix_secs,
+                input.ref_now_unix_secs,
+            ) {
+                Some(secs) => secs <= max_secs,
+                None => false,
+            }
+        }
     }
 }
 
@@ -245,7 +251,12 @@ fn render_token(input: &MenuBarEvalInput<'_>, token: MenuBarToken) -> Option<Str
             input.used_percent,
             pace_marker_symbol(input.pace)
         )),
-        MenuBarToken::ResetCountdown => input.resets_in_secs.map(format_reset_countdown),
+        MenuBarToken::ResetCountdown => crate::effective_resets_in_secs(
+            input.resets_in_secs,
+            input.resets_at_unix_secs,
+            input.ref_now_unix_secs,
+        )
+        .map(format_reset_countdown),
         MenuBarToken::ResetAbsolute => format_reset_absolute(input),
         MenuBarToken::TokensSparkline => format_tokens_sparkline(input.sparkline_samples),
     }

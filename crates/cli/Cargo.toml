@@ -32,4 +32,7 @@ insta = { workspace = true }
 process-wrap = { version = "11.1", default-features = false, features = ["std", "job-object", "kill-on-drop"] }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1.1", features = ["event"] }
+rustix = { version = "1.1", features = ["event", "termios"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+filedescriptor = "0.8"

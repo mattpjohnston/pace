@@ -240,6 +240,18 @@ class VerifyPaceBudgetFixtureArgsTests(unittest.TestCase):
         )
         self.assertEqual(
             self.mod.append_fixture_args(
+                ["auth", "list", "--json"], "/tmp/fix", 1765000123, 1765000000
+            ),
+            ["auth", "list", "--json", "--fixture-dir", "/tmp/fix"],
+        )
+        self.assertEqual(
+            self.mod.append_fixture_args(
+                ["auth", "list", "--json"], "/tmp/fix", None, 1765000000
+            ),
+            ["auth", "list", "--json", "--fixture-dir", "/tmp/fix"],
+        )
+        self.assertEqual(
+            self.mod.append_fixture_args(
                 ["providers", "test", "my-proxy", "--json"],
                 "/tmp/fix",
                 None,

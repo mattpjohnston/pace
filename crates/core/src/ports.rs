@@ -320,6 +320,11 @@ impl std::error::Error for SecretStoreError {}
 
 /// Pure boundary for reading and writing provider credentials in a platform secret store.
 pub trait SecretStore: Send + Sync {
+    /// Returns `true` when this store is a disabled fixture/no-op implementation.
+    fn is_disabled(&self) -> bool {
+        false
+    }
+
     /// Reads the secret stored for `(provider, account)`, returning `Ok(None)` when absent.
     ///
     /// # Errors

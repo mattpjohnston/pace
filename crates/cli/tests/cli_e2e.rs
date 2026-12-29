@@ -221,6 +221,7 @@ fn layer0_surfaces_include_degraded_count_alongside_bottleneck() -> Result<(), B
                 last_attempt: None,
                 reset_tokens: None,
                 quota_model: None,
+                credit_balances: Vec::new(),
             },
             ProviderSnapshot {
                 id: ProviderId::GrokUltra,
@@ -236,6 +237,7 @@ fn layer0_surfaces_include_degraded_count_alongside_bottleneck() -> Result<(), B
                 last_attempt: None,
                 reset_tokens: None,
                 quota_model: None,
+                credit_balances: Vec::new(),
             },
         ],
     );
@@ -2285,14 +2287,7 @@ fn cli_budget_rejects_unsupported_optional_and_custom_set_but_allows_list_and_un
     let fixture = tempfile::TempDir::new()?;
     let fixture_str = fixture.path().to_string_lossy().into_owned();
 
-    for unsupported in [
-        "openrouter",
-        "kimi",
-        "deepseek",
-        "cursor",
-        "aider",
-        "custom:my-tool",
-    ] {
+    for unsupported in ["openrouter", "deepseek", "custom:my-tool"] {
         let out = run_budget_isolated(
             fake_home.path(),
             &[
@@ -2355,6 +2350,101 @@ fn cli_budget_rejects_unsupported_optional_and_custom_set_but_allows_list_and_un
     assert!(after.status.success());
     let after_cfg: pace_core::BudgetConfig = serde_json::from_slice(&after.stdout)?;
     assert_eq!(after_cfg.rules, [] as [pace_core::BudgetRule; 0]);
+
+    // Tier A local adapters now accept `pace budget set`.
+    for (prov, spec) in [
+        ("kimi", "20/month"),
+        ("aider", "15/month"),
+        ("cursor", "10/month"),
+    ] {
+        let set_out = run_budget_isolated(
+            fake_home.path(),
+            &["budget", "set", prov, spec, "--fixture-dir", &fixture_str],
+        )?;
+        assert!(
+            set_out.status.success(),
+            "budget set {prov} {spec} failed: {}",
+            String::from_utf8_lossy(&set_out.stderr)
+        );
+    }
+    let tier_a_list = run_budget_isolated(
+        fake_home.path(),
+        &["budget", "list", "--json", "--fixture-dir", &fixture_str],
+    )?;
+    assert!(tier_a_list.status.success());
+    let tier_a_cfg: pace_core::BudgetConfig = serde_json::from_slice(&tier_a_list.stdout)?;
+    assert_eq!(tier_a_cfg.rules.len(), 3);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_auth_list_sanitizes_corrupt_index_stderr_and_rejects_symlink_ancestor()
+-> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::tempdir()?;
+    let real_home = tmp.path().join("real/home");
+    let pace_dir = real_home.join(".config/pace");
+    std::fs::create_dir_all(&pace_dir)?;
+    let bin = env!("CARGO_BIN_EXE_pace");
+
+    // 1. Unknown field sentinel must not appear in CLI stderr.
+    std::fs::write(
+        pace_dir.join("auth-index.json"),
+        r#"{"schema_version":1,"SENTINEL":true}"#,
+    )?;
+    let out_sentinel = Command::new(bin)
+        .args([
+            "auth",
+            "list",
+            "--fixture-dir",
+            real_home.to_string_lossy().as_ref(),
+        ])
+        .env("HOME", tmp.path())
+        .output()?;
+    assert!(!out_sentinel.status.success());
+    let stderr_sentinel = String::from_utf8_lossy(&out_sentinel.stderr);
+    assert!(!stderr_sentinel.contains("SENTINEL"), "{stderr_sentinel}");
+
+    // 2. Untrusted numeric schema_version must not appear in CLI stderr.
+    std::fs::write(
+        pace_dir.join("auth-index.json"),
+        r#"{"schema_version":99999,"entries":[]}"#,
+    )?;
+    let out_ver = Command::new(bin)
+        .args([
+            "auth",
+            "list",
+            "--fixture-dir",
+            real_home.to_string_lossy().as_ref(),
+        ])
+        .env("HOME", tmp.path())
+        .output()?;
+    assert!(!out_ver.status.success());
+    let stderr_ver = String::from_utf8_lossy(&out_ver.stderr);
+    assert!(!stderr_ver.contains("99999"), "{stderr_ver}");
+
+    // 3. Symlinked ancestor in `--fixture-dir` is rejected even when leaf dir is real.
+    let link_parent = tmp.path().join("link");
+    std::os::unix::fs::symlink(tmp.path().join("real"), &link_parent)?;
+    std::fs::write(
+        pace_dir.join("auth-index.json"),
+        r#"{"schema_version":1,"entries":[]}"#,
+    )?;
+    let out_sym = Command::new(bin)
+        .args([
+            "auth",
+            "list",
+            "--fixture-dir",
+            link_parent.join("home").to_string_lossy().as_ref(),
+        ])
+        .env("HOME", tmp.path())
+        .output()?;
+    assert!(!out_sym.status.success());
+    let stderr_sym = String::from_utf8_lossy(&out_sym.stderr);
+    assert!(
+        stderr_sym.contains("symlink"),
+        "expected symlink rejection, got: {stderr_sym}"
+    );
     Ok(())
 }
 
