@@ -1588,6 +1588,9 @@ struct TerminalWatchGuard {
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     disconnected: std::sync::Arc<std::sync::atomic::AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
+    stdin_is_tty: bool,
+    stdout_matches_ctrl: bool,
+    stderr_matches_ctrl: bool,
 }
 
 #[cfg(unix)]
@@ -1608,6 +1611,60 @@ impl Drop for TerminalWatchGuard {
     }
 }
 
+#[cfg(unix)]
+fn matching_ctrl_outputs(
+    ctrl_fd: std::os::fd::BorrowedFd<'_>,
+    stdout: &std::io::Stdout,
+    stderr: &std::io::Stderr,
+) -> (bool, bool) {
+    use std::os::fd::AsFd as _;
+    let Ok(ctrl_sid) = rustix::termios::tcgetsid(ctrl_fd) else {
+        return (false, false);
+    };
+    let out_match =
+        stdout.is_terminal() && rustix::termios::tcgetsid(stdout.as_fd()).ok() == Some(ctrl_sid);
+    let err_match =
+        stderr.is_terminal() && rustix::termios::tcgetsid(stderr.as_fd()).ok() == Some(ctrl_sid);
+    (out_match, err_match)
+}
+
+#[cfg(unix)]
+fn select_watched_tty() -> std::io::Result<(std::os::fd::OwnedFd, bool, bool, bool)> {
+    use std::os::fd::{AsFd, OwnedFd};
+
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    let stderr = std::io::stderr();
+    if stdin.is_terminal() {
+        let cloned = stdin.as_fd().try_clone_to_owned()?;
+        let (out_match, err_match) = matching_ctrl_outputs(cloned.as_fd(), &stdout, &stderr);
+        return Ok((cloned, true, out_match, err_match));
+    }
+    let dev_tty: OwnedFd = std::fs::File::open("/dev/tty")
+        .map_err(|err| {
+            std::io::Error::new(
+                err.kind(),
+                format!(
+                    "pace tui requires an interactive terminal on stdin or a controlling /dev/tty: {err}"
+                ),
+            )
+        })?
+        .into();
+    let (out_match, err_match) = matching_ctrl_outputs(dev_tty.as_fd(), &stdout, &stderr);
+    // Prefer a real tty FD (stdout/stderr) belonging to the same controlling session
+    // so macOS poll() sees POLLHUP instead of POLLNVAL without tracking an unrelated PTY.
+    let chosen = if out_match {
+        drop(dev_tty);
+        stdout.as_fd().try_clone_to_owned()?
+    } else if err_match {
+        drop(dev_tty);
+        stderr.as_fd().try_clone_to_owned()?
+    } else {
+        dev_tty
+    };
+    Ok((chosen, false, out_match, err_match))
+}
+
 // Crossterm 0.29 can retry EOF or EIO inside a read forever, even during
 // Ratatui's initial cursor query. Watch the same input independently for
 // the lifetime of the TUI command. No terminal remains to restore on hangup.
@@ -1615,38 +1672,11 @@ impl Drop for TerminalWatchGuard {
 fn watch_terminal_disconnect() -> std::io::Result<TerminalWatchGuard> {
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
     use rustix::io::Errno;
-    use std::os::fd::{AsFd, OwnedFd};
+    use std::os::fd::AsFd;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    let stdin = std::io::stdin();
-    let stdout = std::io::stdout();
-    let stderr = std::io::stderr();
-    let input: OwnedFd = if stdin.is_terminal() {
-        stdin.as_fd().try_clone_to_owned()?
-    } else {
-        let dev_tty: OwnedFd = std::fs::File::open("/dev/tty")
-            .map_err(|err| {
-                std::io::Error::new(
-                    err.kind(),
-                    format!(
-                        "pace tui requires an interactive terminal on stdin or a controlling /dev/tty: {err}"
-                    ),
-                )
-            })?
-            .into();
-        // Prefer a real tty FD (stdout/stderr) over /dev/tty so macOS poll() sees POLLHUP
-        // instead of POLLNVAL; drop the temporary probe FD first to avoid extra FD pressure.
-        if stdout.is_terminal() {
-            drop(dev_tty);
-            stdout.as_fd().try_clone_to_owned()?
-        } else if stderr.is_terminal() {
-            drop(dev_tty);
-            stderr.as_fd().try_clone_to_owned()?
-        } else {
-            dev_tty
-        }
-    };
+    let (input, stdin_is_tty, stdout_matches_ctrl, stderr_matches_ctrl) = select_watched_tty()?;
     let stop = Arc::new(AtomicBool::new(false));
     let disconnected = Arc::new(AtomicBool::new(false));
     let thread_stop = Arc::clone(&stop);
@@ -1701,16 +1731,13 @@ fn watch_terminal_disconnect() -> std::io::Result<TerminalWatchGuard> {
         stop,
         disconnected,
         handle: Some(handle),
+        stdin_is_tty,
+        stdout_matches_ctrl,
+        stderr_matches_ctrl,
     })
 }
 
 fn run_tui_command(fixture_dir: Option<&str>, now: u64, color_mode: ColorMode) -> ExitCode {
-    #[cfg(unix)]
-    let (stdin_was_tty, stdout_was_tty, stderr_was_tty) = (
-        std::io::stdin().is_terminal(),
-        std::io::stdout().is_terminal(),
-        std::io::stderr().is_terminal(),
-    );
     #[cfg(unix)]
     let mut terminal_watch = match watch_terminal_disconnect() {
         Ok(guard) => guard,
@@ -1719,6 +1746,12 @@ fn run_tui_command(fixture_dir: Option<&str>, now: u64, color_mode: ColorMode) -
             return ExitCode::FAILURE;
         }
     };
+    #[cfg(unix)]
+    let (stdin_is_tty, stdout_matches_ctrl, stderr_matches_ctrl) = (
+        terminal_watch.stdin_is_tty,
+        terminal_watch.stdout_matches_ctrl,
+        terminal_watch.stderr_matches_ctrl,
+    );
     let initial = fixture_dir.map_or_else(probe_local_instant, |dir| probe_fixture_dir(dir, now));
     let initial_spend =
         fixture_dir.map(|dir| probe_fixture_spend(dir, now, DEFAULT_SPEND_WINDOW_DAYS));
@@ -1767,9 +1800,9 @@ fn run_tui_command(fixture_dir: Option<&str>, now: u64, color_mode: ColorMode) -
         {
             use std::os::fd::AsFd as _;
             if was_disconnected.load(std::sync::atomic::Ordering::Acquire)
-                || (stdin_was_tty && is_fd_hung_up(std::io::stdin().as_fd()))
-                || (stdout_was_tty && is_fd_hung_up(std::io::stdout().as_fd()))
-                || (stderr_was_tty && is_fd_hung_up(std::io::stderr().as_fd()))
+                || (stdin_is_tty && is_fd_hung_up(std::io::stdin().as_fd()))
+                || (stdout_matches_ctrl && is_fd_hung_up(std::io::stdout().as_fd()))
+                || (stderr_matches_ctrl && is_fd_hung_up(std::io::stderr().as_fd()))
             {
                 return ExitCode::SUCCESS;
             }

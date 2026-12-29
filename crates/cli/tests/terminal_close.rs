@@ -378,6 +378,52 @@ def run_disconnect(label, controlling_tty, redirect_stdin, ignore_hup, marker):
     finally:
         cleanup(pid, master, r_fd, reaped)
 
+def run_dual_pty_disconnect():
+    master_a, slave_a = pty.openpty()
+    master_b, slave_b = pty.openpty()
+    fcntl.ioctl(slave_a, termios.TIOCSWINSZ, struct.pack('HHHH', 32, 100, 0, 0))
+    fcntl.ioctl(slave_b, termios.TIOCSWINSZ, struct.pack('HHHH', 32, 100, 0, 0))
+    pid = os.fork()
+    if pid == 0:
+        try:
+            os.setsid()
+            fcntl.ioctl(slave_a, termios.TIOCSCTTY, 0)
+            os.close(master_a)
+            os.close(master_b)
+            os.close(slave_a)
+            exec_target(slave_b, None, redirect_stdin=True, ignore_hup=True, nofile=None, close_stdout=False)
+        except BaseException:
+            os._exit(127)
+    os.close(slave_a)
+    os.close(slave_b)
+    raw = bytearray()
+    scr = Screen()
+    reaped = False
+    try:
+        ready = read_until(
+            master_b,
+            raw,
+            scr,
+            lambda r, _s: b'PACE' in r and b'Quit' in r,
+            time.monotonic() + 9,
+        )
+        if ready != 'ok':
+            sys.exit(f'dual_pty: never rendered PACE ({ready}); raw={bytes(raw[:160])!r}')
+        if b'\x1b[6n' in raw:
+            sys.exit('dual_pty: emitted cursor query \\x1b[6n')
+        os.close(master_a)
+        master_a = None
+        rc = reap_child(pid, time.monotonic() + 5)
+        reaped = rc is not None
+        if rc is None:
+            sys.exit('dual_pty: still running 5s after closing controlling PTY A')
+        if rc != 0:
+            sys.exit(f'dual_pty: unexpected exit {rc}; tail={bytes(raw[-160:])!r}')
+    finally:
+        if master_a is not None:
+            os.close(master_a)
+        cleanup(pid, master_b, None, reaped)
+
 def run_no_tty():
     pid, master, r_fd = spawn_pty(
         controlling_tty=False,
@@ -435,6 +481,8 @@ elif case == 'tight_fd':
         sys.exit('tight_fd: never observed non-zero failure below working RLIMIT_NOFILE')
     if first_ok is None:
         sys.exit('tight_fd: never succeeded up to RLIMIT_NOFILE=32')
+elif case == 'dual_pty':
+    run_dual_pty_disconnect()
 elif case == 'no_tty':
     run_no_tty()
 else:
@@ -500,6 +548,11 @@ fn partial_init_broken_stdout_restores_raw_mode() -> std::io::Result<()> {
 #[test]
 fn redirected_stdin_restores_terminal_under_tight_nofile() -> std::io::Result<()> {
     check_terminal("tight_fd", true)
+}
+
+#[test]
+fn dual_pty_closing_controlling_tty_exits_promptly() -> std::io::Result<()> {
+    check_terminal("dual_pty", true)
 }
 
 #[test]

@@ -201,7 +201,7 @@ fn install_quiet_panic_hook() {
         std::panic::set_hook(Box::new(move |info| {
             // Never emit diagnostics to stderr here: a closed PTY can trigger a double panic.
             let _ = disable_raw_mode();
-            let _ = execute!(io::stdout(), LeaveAlternateScreen);
+            let _ = execute!(io::stdout(), crossterm::cursor::Show, LeaveAlternateScreen);
             prev(info);
         }));
     });
@@ -802,27 +802,41 @@ mod tests {
 
     #[test]
     fn quiet_drop_backend_returns_show_cursor_error_without_drop_panic() {
-        struct FailingWriter;
-        impl std::io::Write for FailingWriter {
-            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
-                Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct ToggleWriter(Arc<AtomicBool>);
+        impl std::io::Write for ToggleWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if self.0.load(Ordering::Acquire) {
+                    Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+                } else {
+                    Ok(buf.len())
+                }
             }
 
             fn flush(&mut self) -> std::io::Result<()> {
-                Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+                if self.0.load(Ordering::Acquire) {
+                    Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+                } else {
+                    Ok(())
+                }
             }
         }
 
+        let fail = Arc::new(AtomicBool::new(false));
         let options = ratatui::TerminalOptions {
             viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 80, 24)),
         };
-        let backend = super::QuietDropBackend::new(FailingWriter);
+        let backend = super::QuietDropBackend::new(ToggleWriter(Arc::clone(&fail)));
         let terminal = ratatui::Terminal::with_options(backend, options);
         assert!(
             terminal.is_ok(),
             "fixed viewport init must not touch writer"
         );
-        if let Ok(terminal) = terminal {
+        if let Ok(mut terminal) = terminal {
+            assert!(terminal.hide_cursor().is_ok());
+            fail.store(true, Ordering::Release);
             let err = super::finish_terminal(terminal);
             assert_eq!(
                 err.err().map(|e| e.kind()),
