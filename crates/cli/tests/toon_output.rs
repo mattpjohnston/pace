@@ -1525,3 +1525,46 @@ fn toon_quotes_custom_provider_wire_ids_with_colons() -> Result<(), Box<dyn Erro
     assert_eq!(wins.rows[0][0], ToonVal::Str("custom:my-tool".to_owned()));
     Ok(())
 }
+
+#[test]
+fn toon_renders_credit_balances_table_distinguishing_amounts() -> Result<(), Box<dyn Error>> {
+    let now = 1_765_000_000_u64;
+    let render_amount = |amount: f64| -> Result<String, Box<dyn Error>> {
+        let bal =
+            pace_core::CreditBalanceEntry::new("USD", Some(amount), None, None, None, Some(now))?;
+        let provider = ProviderSnapshot {
+            id: ProviderId::DeepSeek,
+            display_name: NonEmptyLabel::new("DeepSeek")?,
+            short_code: NonEmptyLabel::new("DeepSeek")?,
+            account_label: Some(NonEmptyLabel::new("default")?),
+            account_active: None,
+            source_health: SourceHealth::LiveApi,
+            detected_path: None,
+            state: ProviderState::Active {
+                plan_label: NonEmptyLabel::new("DeepSeek")?,
+                windows: Vec::new(),
+                sparkline: Vec::new(),
+                allowance_history: Vec::new(),
+                top_attribution: None,
+            },
+            last_attempt: None,
+            reset_tokens: None,
+            quota_model: Some(pace_core::QuotaModel::CreditBalance),
+            credit_balances: vec![bal],
+        };
+        Ok(render_status(
+            &build_dashboard(now, vec![provider]),
+            OutputFormat::Toon,
+        )?)
+    };
+    let toon_1 = render_amount(1.0)?;
+    let toon_100 = render_amount(100.0)?;
+    assert_ne!(toon_1, toon_100);
+    assert!(
+        toon_1
+            .contains("credit_balances[1]{provider,account,currency,remaining,note,observed_at}:")
+    );
+    assert!(toon_1.contains("$1.00 USD"), "{toon_1}");
+    assert!(toon_100.contains("$100.00 USD"), "{toon_100}");
+    Ok(())
+}

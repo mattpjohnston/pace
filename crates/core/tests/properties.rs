@@ -394,6 +394,8 @@ fn bottleneck_exhausted_prefers_longest_lockout() -> Result<(), Box<dyn std::err
         cost_usd: None,
         budget_usd: None,
         resets_at_unix_secs: None,
+        is_local_budget: false,
+        local_budget_live: false,
     };
     let weekly_exhausted = QuotaWindow {
         kind: WindowKind::Weekly7d,
@@ -407,6 +409,8 @@ fn bottleneck_exhausted_prefers_longest_lockout() -> Result<(), Box<dyn std::err
         cost_usd: None,
         budget_usd: None,
         resets_at_unix_secs: None,
+        is_local_budget: false,
+        local_budget_live: false,
     };
     let ex_pick = select_bottleneck(&[ProviderSnapshot {
         id: ProviderId::GoogleUltra,
@@ -446,6 +450,8 @@ fn bottleneck_tie_break_preserves_first_provider() -> Result<(), Box<dyn std::er
         cost_usd: None,
         budget_usd: None,
         resets_at_unix_secs: None,
+        is_local_budget: false,
+        local_budget_live: false,
     };
 
     // Stable tie-break: equal sort keys preserve the earlier provider (`>` rather than `>=`).

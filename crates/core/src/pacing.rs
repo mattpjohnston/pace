@@ -142,7 +142,13 @@ pub fn make_quota_window(
     cost_usd: Option<UsdAmount>,
     budget_usd: Option<UsdAmount>,
 ) -> QuotaWindow {
-    let (resets_in_secs, pace) = elapsed.map_or_else(
+    // Non-recurring balance windows never carry fabricated elapsed pacing ratios.
+    let effective_elapsed = if kind == WindowKind::Balance {
+        None
+    } else {
+        elapsed
+    };
+    let (resets_in_secs, pace) = effective_elapsed.map_or_else(
         || {
             let pace = if used.to_ppm() >= 1_000_000 {
                 PaceStatus::Exhausted
@@ -162,7 +168,7 @@ pub fn make_quota_window(
         kind,
         pool_label,
         used,
-        elapsed,
+        elapsed: effective_elapsed,
         window_secs: window,
         resets_in_secs,
         pace,
@@ -170,6 +176,8 @@ pub fn make_quota_window(
         cost_usd,
         budget_usd,
         resets_at_unix_secs: None,
+        is_local_budget: false,
+        local_budget_live: false,
     }
 }
 
@@ -290,10 +298,71 @@ pub fn make_budget_quota_window(
         Some(spent),
         Some(budget),
     )
-    .with_resets_at(Some(resets_at)))
+    .with_resets_at(Some(resets_at))
+    .with_local_budget(true)
+    .with_local_budget_live(true))
 }
 
-fn bottleneck_sort_key(window: &QuotaWindow) -> (u8, u64, u64) {
+/// Returns remaining seconds until reset using `resets_in_secs`, or deriving from an absolute
+/// `resets_at_unix_secs` anchor relative to `ref_now` (preserving null elapsed/relative wire fields).
+#[must_use]
+pub const fn effective_resets_in_secs(
+    resets_in_secs: Option<u64>,
+    resets_at_unix_secs: Option<u64>,
+    ref_now: u64,
+) -> Option<u64> {
+    if let Some(secs) = resets_in_secs {
+        return Some(secs);
+    }
+    if let Some(ts) = resets_at_unix_secs
+        && ts > ref_now
+    {
+        return Some(ts - ref_now);
+    }
+    None
+}
+
+/// Returns the earliest `observed_at_unix_secs` across `windows` and `credit_balances`, if any.
+#[must_use]
+pub fn windows_and_balances_min_observed_ts(
+    windows: &[QuotaWindow],
+    credit_balances: &[crate::domain::CreditBalanceEntry],
+) -> Option<u64> {
+    windows
+        .iter()
+        .filter_map(|w| w.observed_at_unix_secs)
+        .chain(
+            credit_balances
+                .iter()
+                .filter_map(|b| b.observed_at_unix_secs),
+        )
+        .min()
+}
+
+/// Returns the earliest `observed_at_unix_secs` across a provider's active quota windows and
+/// credit balances, falling back to `fallback` when none carry timestamps.
+#[must_use]
+pub fn provider_min_observed_ts(p: &ProviderSnapshot, fallback: u64) -> u64 {
+    let windows = match &p.state {
+        ProviderState::Active { windows, .. } => windows.as_slice(),
+        ProviderState::Unconfigured { .. } | ProviderState::Degraded { .. } => &[],
+    };
+    windows_and_balances_min_observed_ts(windows, &p.credit_balances).unwrap_or(fallback)
+}
+
+/// Returns `true` when `window` is a local spend budget window synthesized from `budgets.json`
+/// for a provider that supports local budget rules.
+#[must_use]
+pub const fn is_attached_local_budget_window(
+    provider_id: ProviderId,
+    window: &QuotaWindow,
+) -> bool {
+    provider_id.capabilities().supports_local_budget && window.is_local_budget
+}
+
+/// Ranks a quota window by urgency relative to `ref_now` (higher tuple = more urgent).
+#[must_use]
+pub fn window_urgency_sort_key_at(window: &QuotaWindow, ref_now: u64) -> (u8, u64, u64) {
     // Higher tuple value = higher urgency bottleneck.
     // Tier 3: Exhausted -> longest lockout remaining first
     // Tier 2: BurningHot -> smallest ETA first, tie-break highest used ppm
@@ -301,7 +370,12 @@ fn bottleneck_sort_key(window: &QuotaWindow) -> (u8, u64, u64) {
     // Tier 0: Unknown -> highest used ppm first
     let used_ppm = u64::from(window.used.to_ppm());
     match window.pace {
-        PaceStatus::Exhausted => (3, window.resets_in_secs.unwrap_or(0), used_ppm),
+        PaceStatus::Exhausted => (
+            3,
+            effective_resets_in_secs(window.resets_in_secs, window.resets_at_unix_secs, ref_now)
+                .unwrap_or(0),
+            used_ppm,
+        ),
         PaceStatus::BurningHot {
             projected_exhaustion_secs,
             ..
@@ -319,10 +393,32 @@ fn bottleneck_sort_key(window: &QuotaWindow) -> (u8, u64, u64) {
     }
 }
 
-/// Selects the single highest-pressure active window across all providers anchored to `captured_at_unix_secs`.
+const fn effective_window_source_health(
+    provider: &ProviderSnapshot,
+    window: &QuotaWindow,
+) -> crate::domain::SourceHealth {
+    if is_attached_local_budget_window(provider.id, window) {
+        if matches!(
+            provider.source_health,
+            crate::domain::SourceHealth::SnapshotCache
+        ) && !window.local_budget_live
+        {
+            crate::domain::SourceHealth::SnapshotCache
+        } else {
+            crate::domain::SourceHealth::LiveLocal
+        }
+    } else {
+        provider.source_health
+    }
+}
+
+/// Selects the single highest-pressure active window across all providers, ranking exhausted
+/// lockouts against `eval_now_unix_secs` while anchoring observation IDs and reset bases to
+/// `captured_at_unix_secs`.
 #[must_use]
-pub fn select_bottleneck_at(
+pub fn select_bottleneck_evaluated_at(
     captured_at_unix_secs: u64,
+    eval_now_unix_secs: u64,
     providers: &[ProviderSnapshot],
 ) -> Option<BottleneckSummary> {
     let mut best: Option<((u8, u64, u64), BottleneckSummary)> = None;
@@ -335,7 +431,7 @@ pub fn select_bottleneck_at(
         } = &provider.state
         {
             for window in windows {
-                let key = bottleneck_sort_key(window);
+                let key = window_urgency_sort_key_at(window, eval_now_unix_secs);
                 let replace = best.as_ref().is_none_or(|(best_key, _)| key > *best_key);
                 if replace {
                     let observation_id = compute_observation_id(
@@ -362,7 +458,7 @@ pub fn select_bottleneck_at(
                             pace: window.pace,
                             plan_label: Some(plan_label.clone()),
                             account_label: provider.account_label.clone(),
-                            source_health: Some(provider.source_health),
+                            source_health: Some(effective_window_source_health(provider, window)),
                             observed_at_unix_secs: window.observed_at_unix_secs,
                             observation_id: Some(observation_id),
                             resets_at_unix_secs,
@@ -376,6 +472,15 @@ pub fn select_bottleneck_at(
     }
 
     best.map(|(_, summary)| summary)
+}
+
+/// Selects the single highest-pressure active window across all providers anchored to `captured_at_unix_secs`.
+#[must_use]
+pub fn select_bottleneck_at(
+    captured_at_unix_secs: u64,
+    providers: &[ProviderSnapshot],
+) -> Option<BottleneckSummary> {
+    select_bottleneck_evaluated_at(captured_at_unix_secs, captured_at_unix_secs, providers)
 }
 
 /// Selects the single highest-pressure active window across all providers for Layer 0 display.
@@ -472,7 +577,7 @@ pub fn extract_observed_warning_for_bottleneck(
                             .window_secs
                             .is_none_or(|secs| w.window_secs.as_secs() == secs)
                 })
-                .max_by_key(|w| bottleneck_sort_key(w))
+                .max_by_key(|w| window_urgency_sort_key_at(w, snapshot_ref_now(snapshot)))
         })?;
     let observation_id = bottleneck.observation_id.clone().unwrap_or_else(|| {
         compute_observation_id(
@@ -498,7 +603,7 @@ pub fn extract_observed_warning_for_bottleneck(
         short_code: provider.short_code.clone(),
         plan_label: plan_label.clone(),
         account_label: provider.account_label.clone(),
-        source_health: provider.source_health,
+        source_health: effective_window_source_health(provider, window),
         window: window.clone(),
         top_attribution: top_attribution.clone(),
         degraded_providers,
@@ -555,6 +660,40 @@ pub fn build_dashboard(
     }
 }
 
+/// Builds a dashboard snapshot ranking exhausted windows at `evaluated_at_unix_secs` (falling back
+/// to `captured_at_unix_secs`) while keeping `captured_at_unix_secs` as the observation anchor.
+#[must_use]
+pub fn build_dashboard_evaluated_at(
+    captured_at_unix_secs: u64,
+    evaluated_at_unix_secs: Option<u64>,
+    providers: Vec<ProviderSnapshot>,
+) -> DashboardSnapshot {
+    let active_count_usize = providers
+        .iter()
+        .filter(|p| matches!(p.state, ProviderState::Active { .. }))
+        .count();
+    let degraded_count_usize = providers
+        .iter()
+        .filter(|p| matches!(p.state, ProviderState::Degraded { .. }))
+        .count();
+    let active_count = u8::try_from(active_count_usize).unwrap_or(u8::MAX);
+    let degraded_count = u8::try_from(degraded_count_usize).unwrap_or(u8::MAX);
+    let total_providers = u8::try_from(providers.len()).unwrap_or(u8::MAX);
+    let eval_now = evaluated_at_unix_secs.unwrap_or(captured_at_unix_secs);
+    let bottleneck = select_bottleneck_evaluated_at(captured_at_unix_secs, eval_now, &providers);
+
+    DashboardSnapshot {
+        schema_version: SNAPSHOT_SCHEMA_VERSION,
+        captured_at_unix_secs,
+        evaluated_at_unix_secs,
+        active_count,
+        degraded_count,
+        total_providers,
+        bottleneck,
+        providers,
+    }
+}
+
 /// Age threshold in seconds after which an active observation is treated as stale.
 pub const STALE_OBSERVATION_SECS: u64 = 600;
 
@@ -576,20 +715,11 @@ pub fn provider_freshness_tag(
     if let Some(att) = p.last_attempt.as_ref().filter(|a| a.is_failure()) {
         return Some(att.kind.slug());
     }
-    if let ProviderState::Active { windows, .. } = &p.state {
+    if matches!(p.state, ProviderState::Active { .. }) {
         if p.source_health == crate::domain::SourceHealth::SnapshotCache {
             return Some("stale");
         }
-        let oldest = windows
-            .iter()
-            .filter_map(|w| w.observed_at_unix_secs)
-            .chain(
-                p.credit_balances
-                    .iter()
-                    .filter_map(|b| b.observed_at_unix_secs),
-            )
-            .min()
-            .unwrap_or(captured_at);
+        let oldest = provider_min_observed_ts(p, captured_at);
         if ref_now.saturating_sub(oldest) >= STALE_OBSERVATION_SECS {
             return Some("stale");
         }
@@ -870,6 +1000,160 @@ mod tests {
             resolved.account_label.as_ref().map(NonEmptyLabel::as_str),
             Some("Personal")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn balance_window_never_fabricates_elapsed_and_local_budget_uses_live_local_source()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_765_000_000_u64;
+        let bal_win = make_quota_window(
+            WindowKind::Balance,
+            Some(NonEmptyLabel::new("Key limit")?),
+            Ratio::new(0.25)?,
+            Some(Ratio::new(0.80)?),
+            WindowDuration::MONTHLY_30D,
+            Some(now),
+            None,
+            None,
+        );
+        assert!(bal_win.elapsed.is_none());
+        assert!(bal_win.resets_in_secs.is_none());
+        assert_eq!(bal_win.pace, crate::PaceStatus::Unknown);
+
+        let local_budget_win = make_quota_window(
+            WindowKind::Monthly,
+            Some(NonEmptyLabel::new("Monthly budget")?),
+            Ratio::new(0.60)?,
+            Some(Ratio::new(0.40)?),
+            WindowDuration::MONTHLY_30D,
+            Some(now),
+            crate::domain::UsdAmount::new(12.0).ok(),
+            crate::domain::UsdAmount::new(20.0).ok(),
+        )
+        .with_local_budget(true);
+        let snap = build_dashboard(
+            now,
+            vec![ProviderSnapshot {
+                id: ProviderId::Kimi,
+                display_name: NonEmptyLabel::new("Kimi")?,
+                short_code: NonEmptyLabel::new("Kimi")?,
+                account_label: Some(NonEmptyLabel::new("default")?),
+                account_active: None,
+                source_health: SourceHealth::LiveApi,
+                detected_path: None,
+                state: ProviderState::Active {
+                    plan_label: NonEmptyLabel::new("Moonshot (USD)")?,
+                    windows: vec![local_budget_win],
+                    sparkline: Vec::new(),
+                    allowance_history: Vec::new(),
+                    top_attribution: None,
+                },
+                last_attempt: None,
+                reset_tokens: None,
+                quota_model: Some(crate::domain::QuotaModel::CreditBalance),
+                credit_balances: Vec::new(),
+            }],
+        );
+        let b = snap.bottleneck.as_ref().ok_or("expected bottleneck")?;
+        assert_eq!(b.source_health, Some(SourceHealth::LiveLocal));
+        let warning = extract_observed_warning(&snap).ok_or("expected warning")?;
+        assert_eq!(warning.source_health, SourceHealth::LiveLocal);
+        Ok(())
+    }
+
+    #[test]
+    fn cached_and_legacy_local_budgets_report_snapshot_cache_source()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_765_000_000_u64;
+        let bal_win = make_quota_window(
+            WindowKind::Balance,
+            Some(NonEmptyLabel::new("Key limit")?),
+            Ratio::new(0.25)?,
+            Some(Ratio::new(0.80)?),
+            WindowDuration::MONTHLY_30D,
+            Some(now),
+            None,
+            None,
+        );
+        let base_provider = ProviderSnapshot {
+            id: ProviderId::Kimi,
+            display_name: NonEmptyLabel::new("Kimi")?,
+            short_code: NonEmptyLabel::new("Kimi")?,
+            account_label: Some(NonEmptyLabel::new("default")?),
+            account_active: None,
+            source_health: SourceHealth::LiveApi,
+            detected_path: None,
+            state: ProviderState::Active {
+                plan_label: NonEmptyLabel::new("Plan")?,
+                windows: vec![
+                    bal_win
+                        .clone()
+                        .with_local_budget(true)
+                        .with_local_budget_live(true),
+                ],
+                sparkline: Vec::new(),
+                allowance_history: Vec::new(),
+                top_attribution: None,
+            },
+            last_attempt: None,
+            reset_tokens: None,
+            quota_model: Some(crate::domain::QuotaModel::CreditBalance),
+            credit_balances: Vec::new(),
+        };
+        let with_window = |src, win: crate::domain::QuotaWindow| ProviderSnapshot {
+            source_health: src,
+            state: ProviderState::Active {
+                plan_label: NonEmptyLabel::new("Plan").unwrap_or_else(|_| unreachable!()),
+                windows: vec![win],
+                sparkline: Vec::new(),
+                allowance_history: Vec::new(),
+                top_attribution: None,
+            },
+            ..base_provider.clone()
+        };
+        let stale_win = bal_win
+            .clone()
+            .with_local_budget(true)
+            .with_local_budget_live(false);
+        let legacy_win: crate::domain::QuotaWindow = serde_json::from_value(serde_json::json!({
+            "kind": "daily_api", "pool_label": "Daily budget", "used": 0.4, "elapsed": 0.5,
+            "window_secs": 86_400, "resets_in_secs": 43_200, "pace": { "kind": "on_pace", "headroom": 0.1 },
+            "observed_at_unix_secs": now, "cost_usd": 4.0, "budget_usd": 10.0, "is_local_budget": true
+        }))?;
+        assert!(!legacy_win.local_budget_live);
+        let non_local_win = bal_win.with_local_budget(false);
+        let source_of =
+            |s: &crate::DashboardSnapshot| s.bottleneck.as_ref().and_then(|x| x.source_health);
+        for src in [
+            SourceHealth::WebSession,
+            SourceHealth::BrowserExtension,
+            SourceHealth::LiveApi,
+            SourceHealth::SnapshotCache,
+        ] {
+            let live = build_dashboard(
+                now,
+                vec![ProviderSnapshot {
+                    source_health: src,
+                    ..base_provider.clone()
+                }],
+            );
+            assert_eq!(source_of(&live), Some(SourceHealth::LiveLocal));
+            let stale = build_dashboard(now, vec![with_window(src, stale_win.clone())]);
+            let exp = if src == SourceHealth::SnapshotCache {
+                SourceHealth::SnapshotCache
+            } else {
+                SourceHealth::LiveLocal
+            };
+            assert_eq!(source_of(&stale), Some(exp));
+            let ext = build_dashboard(now, vec![with_window(src, non_local_win.clone())]);
+            assert_eq!(source_of(&ext), Some(src));
+        }
+        let legacy = build_dashboard(
+            now,
+            vec![with_window(SourceHealth::SnapshotCache, legacy_win)],
+        );
+        assert_eq!(source_of(&legacy), Some(SourceHealth::SnapshotCache));
         Ok(())
     }
 }

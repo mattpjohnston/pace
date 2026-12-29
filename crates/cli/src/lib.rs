@@ -115,34 +115,15 @@ fn format_credit_balance_entry(entry: &CreditBalanceEntry) -> String {
 }
 
 fn summarize_active_credit_balances(snapshot: &DashboardSnapshot) -> Option<String> {
-    let mut parts = Vec::new();
-    for p in &snapshot.providers {
-        if !matches!(p.state, ProviderState::Active { .. }) || p.credit_balances.is_empty() {
-            continue;
-        }
-        let label = provider_label(
-            snapshot,
-            p.id,
-            p.short_code.as_str(),
-            p.account_label.as_ref(),
-        );
-        let vals: Vec<String> = p
-            .credit_balances
-            .iter()
-            .map(|b| {
-                b.remaining.map_or_else(
-                    || {
-                        b.note
-                            .as_ref()
-                            .map_or_else(|| "verified".to_owned(), ToString::to_string)
-                    },
-                    |amt| format_currency_balance(b.currency.as_str(), amt),
-                )
-            })
-            .collect();
-        parts.push(format!("{label}: {}", vals.join(", ")));
-    }
-    (!parts.is_empty()).then(|| parts.join(" · "))
+    // Layer 0 emits a single limiting balance signal (never an account list or multi-word note).
+    let (chosen, val) = pace_core::select_headline_credit_balance(&snapshot.providers)?;
+    let label = provider_label(
+        snapshot,
+        chosen.id,
+        chosen.short_code.as_str(),
+        chosen.account_label.as_ref(),
+    );
+    Some(format!("{label} {val}"))
 }
 
 fn build_tooltip_lines(snapshot: &DashboardSnapshot) -> String {
@@ -162,7 +143,11 @@ fn build_tooltip_lines(snapshot: &DashboardSnapshot) -> String {
                         .map_or_else(String::new, |tag| format!(" [{tag}]"));
                 for w in windows {
                     let pool = pool_suffix(w.pool_label.as_ref(), p.short_code.as_str());
-                    let reset = format_duration_opt(w.resets_in_secs);
+                    let reset = format_duration_opt(pace_core::effective_resets_in_secs(
+                        w.resets_in_secs,
+                        w.resets_at_unix_secs,
+                        ref_now,
+                    ));
                     let marker = match w.pace {
                         PaceStatus::BurningHot { .. } => " !",
                         PaceStatus::Exhausted => " x",
@@ -266,7 +251,11 @@ fn render_text(snapshot: &DashboardSnapshot) -> String {
             }
         },
         |b| {
-            let reset = format_duration_opt(b.resets_in_secs);
+            let reset = format_duration_opt(pace_core::effective_resets_in_secs(
+                b.resets_in_secs,
+                b.resets_at_unix_secs,
+                snapshot_ref_now(snapshot),
+            ));
             let flag = match b.pace {
                 PaceStatus::BurningHot { .. } => " [HOT]",
                 PaceStatus::Exhausted => " [EXHAUSTED]",
@@ -359,7 +348,11 @@ fn render_waybar(snapshot: &DashboardSnapshot) -> Result<String, serde_json::Err
             }
         },
         |b| {
-            let reset = format_duration_opt(b.resets_in_secs);
+            let reset = format_duration_opt(pace_core::effective_resets_in_secs(
+                b.resets_in_secs,
+                b.resets_at_unix_secs,
+                snapshot_ref_now(snapshot),
+            ));
             let marker = match b.pace {
                 PaceStatus::BurningHot { .. } => " !",
                 PaceStatus::Exhausted => " x",
@@ -436,7 +429,11 @@ fn render_tmux(snapshot: &DashboardSnapshot, color_mode: ColorMode) -> String {
             }
         },
         |b| {
-            let reset = format_duration_opt(b.resets_in_secs);
+            let reset = format_duration_opt(pace_core::effective_resets_in_secs(
+                b.resets_in_secs,
+                b.resets_at_unix_secs,
+                snapshot_ref_now(snapshot),
+            ));
             let stale_marker = if fresh.bottleneck_tag.is_some() {
                 " ~"
             } else {
@@ -521,7 +518,11 @@ fn render_starship(snapshot: &DashboardSnapshot) -> String {
             }
         },
         |b| {
-            let reset = format_duration_opt(b.resets_in_secs);
+            let reset = format_duration_opt(pace_core::effective_resets_in_secs(
+                b.resets_in_secs,
+                b.resets_at_unix_secs,
+                snapshot_ref_now(snapshot),
+            ));
             let badge = match b.pace {
                 PaceStatus::BurningHot { .. } => "!",
                 PaceStatus::Exhausted => " x",
@@ -592,19 +593,6 @@ pub fn render_status_with_color(
     }
 }
 
-const fn source_health_slug(health: SourceHealth) -> &'static str {
-    match health {
-        SourceHealth::LiveLocal => "live-local",
-        SourceHealth::LiveApi => "live-api",
-        SourceHealth::WebSession => "web-session",
-        SourceHealth::BrowserExtension => "browser-extension",
-        SourceHealth::SnapshotCache => "snapshot-cache",
-        SourceHealth::DetectedNoApi => "detected-no-api",
-        SourceHealth::Missing => "missing",
-        SourceHealth::ParseError => "parse-error",
-    }
-}
-
 const fn quota_model_slug(model: QuotaModel) -> &'static str {
     match model {
         QuotaModel::SubscriptionWindow => "subscription_window",
@@ -619,7 +607,17 @@ fn format_inspect_timing(
     basis: &str,
     now_unix_secs: u64,
 ) -> String {
-    let reset = format_duration_opt(warning.window.resets_in_secs);
+    let reset = format_duration_opt(pace_core::effective_resets_in_secs(
+        warning.window.resets_in_secs,
+        warning.window.resets_at_unix_secs,
+        evaluated_at,
+    ));
+    let reset_anchor = warning.window.resets_at_unix_secs.or_else(|| {
+        warning
+            .window
+            .resets_in_secs
+            .map(|r| evaluated_at.saturating_add(r))
+    });
     let verdict = match warning.window.pace {
         PaceStatus::OnPace { .. } => "on pace".to_owned(),
         PaceStatus::BurningHot {
@@ -633,17 +631,13 @@ fn format_inspect_timing(
         PaceStatus::Unknown => {
             if warning.window.used.to_ppm() == 0 {
                 "idle".to_owned()
+            } else if reset_anchor.is_some() {
+                "pace unknown".to_owned()
             } else {
                 "reset unknown".to_owned()
             }
         }
     };
-    let reset_anchor = warning.window.resets_at_unix_secs.or_else(|| {
-        warning
-            .window
-            .resets_in_secs
-            .map(|r| evaluated_at.saturating_add(r))
-    });
     match reset_anchor {
         Some(reset_at) if now_unix_secs >= reset_at => {
             let elapsed_since_reset = now_unix_secs.saturating_sub(reset_at);
@@ -783,7 +777,7 @@ pub fn render_inspect(
         ),
         format!(
             "  Source:   {}{stale_note} (observed {observed_at}, {} ago{eval_note})",
-            source_health_slug(warning.source_health),
+            warning.source_health.kebab_slug(),
             format_duration_opt(Some(age_secs))
         ),
     ];
@@ -799,15 +793,7 @@ fn format_doctor_active_detail(
     ref_now: u64,
     reset_tokens: Option<&pace_core::ResetTokensSummary>,
 ) -> String {
-    let obs_ts = windows
-        .iter()
-        .filter_map(|w| w.observed_at_unix_secs)
-        .chain(
-            credit_balances
-                .iter()
-                .filter_map(|b| b.observed_at_unix_secs),
-        )
-        .min()
+    let obs_ts = pace_core::windows_and_balances_min_observed_ts(windows, credit_balances)
         .unwrap_or(captured_at);
     let age_secs = ref_now.saturating_sub(obs_ts);
     let age_note = if age_secs >= 15 {
@@ -875,7 +861,7 @@ pub fn render_doctor(snapshot: &DashboardSnapshot) -> String {
         .unwrap_or_default()
         .max(14);
     for (p, slug) in snapshot.providers.iter().zip(slugs) {
-        let health = source_health_slug(p.source_health);
+        let health = p.source_health.kebab_slug();
         let path = p.detected_path.as_deref().unwrap_or("-");
         let disconnect_detail = p
             .last_attempt
@@ -2690,19 +2676,119 @@ mod tests {
         let now = 1_765_000_000_u64;
         let bal_usd = CreditBalanceEntry::new("USD", Some(0.0), None, None, None, Some(now))?;
         let bal_cny = CreditBalanceEntry::new("CNY", Some(50.0), None, None, None, Some(now))?;
+        let or_verified = ProviderSnapshot {
+            id: ProviderId::OpenRouter,
+            display_name: NonEmptyLabel::new("OpenRouter")?,
+            short_code: NonEmptyLabel::new("OpenRouter")?,
+            account_label: Some(NonEmptyLabel::new("default")?),
+            account_active: None,
+            source_health: SourceHealth::LiveApi,
+            detected_path: None,
+            state: ProviderState::Active {
+                plan_label: NonEmptyLabel::new("OpenRouter")?,
+                windows: Vec::new(),
+                sparkline: Vec::new(),
+                allowance_history: Vec::new(),
+                top_attribution: None,
+            },
+            last_attempt: None,
+            reset_tokens: None,
+            quota_model: Some(QuotaModel::CreditBalance),
+            credit_balances: vec![CreditBalanceEntry::new(
+                "USD",
+                None,
+                None,
+                None,
+                Some(NonEmptyLabel::new(
+                    "Key verified; set a key limit for a quota meter",
+                )?),
+                Some(now),
+            )?],
+        };
         let snap = build_dashboard(
             now,
+            vec![
+                or_verified,
+                ProviderSnapshot {
+                    id: ProviderId::DeepSeek,
+                    display_name: NonEmptyLabel::new("DeepSeek")?,
+                    short_code: NonEmptyLabel::new("DeepSeek")?,
+                    account_label: Some(NonEmptyLabel::new("default")?),
+                    account_active: None,
+                    source_health: SourceHealth::LiveApi,
+                    detected_path: None,
+                    state: ProviderState::Active {
+                        plan_label: NonEmptyLabel::new("DeepSeek")?,
+                        windows: Vec::new(),
+                        sparkline: Vec::new(),
+                        allowance_history: Vec::new(),
+                        top_attribution: None,
+                    },
+                    last_attempt: None,
+                    reset_tokens: None,
+                    quota_model: Some(QuotaModel::CreditBalance),
+                    credit_balances: vec![bal_usd, bal_cny],
+                },
+            ],
+        );
+        let text = super::render_text(&snap);
+        assert_eq!(text, "DeepSeek ¥50.00 CNY");
+        assert!(!text.contains("idle"));
+        let waybar = super::render_waybar(&snap)?;
+        let waybar_json: serde_json::Value = serde_json::from_str(&waybar)?;
+        assert_eq!(waybar_json["class"], "balance");
+        assert_eq!(waybar_json["text"], "DeepSeek ¥50.00 CNY");
+        assert!(
+            waybar_json["tooltip"]
+                .as_str()
+                .is_some_and(|t| t.contains("$0.00 USD remaining")
+                    && t.contains("¥50.00 CNY remaining")
+                    && t.contains("set a key limit"))
+        );
+        let starship = super::render_starship(&snap);
+        assert_eq!(starship, "DeepSeek ¥50.00 CNY");
+        let tmux = super::render_tmux(&snap, super::ColorMode::NoColor);
+        assert_eq!(tmux, "DeepSeek ¥50.00 CNY");
+        let doctor = super::render_doctor(&snap);
+        assert!(doctor.contains("[live-api"));
+        assert!(doctor.contains("$0.00 USD remaining") && doctor.contains("¥50.00 CNY remaining"));
+        assert_eq!(
+            WindowKind::Balance.duration_label(Some(2_592_000)),
+            "Balance"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cli_timestamp_only_balance_window_shows_countdown_and_pace_unknown()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use pace_core::{ProviderSnapshot, ProviderState, QuotaModel, build_dashboard};
+        let now = 1_765_000_000_u64;
+        // Timestamp-only Balance window derives known countdown and prints "pace unknown".
+        let ts_win = pace_core::make_quota_window(
+            WindowKind::Balance,
+            Some(NonEmptyLabel::new("Key limit")?),
+            pace_core::Ratio::clamped(0.25)?,
+            None,
+            pace_core::WindowDuration::MONTHLY_30D,
+            Some(now),
+            None,
+            None,
+        )
+        .with_resets_at(Some(now + 7200));
+        let ts_snap = build_dashboard(
+            now,
             vec![ProviderSnapshot {
-                id: ProviderId::DeepSeek,
-                display_name: NonEmptyLabel::new("DeepSeek")?,
-                short_code: NonEmptyLabel::new("DeepSeek")?,
+                id: ProviderId::OpenRouter,
+                display_name: NonEmptyLabel::new("OpenRouter")?,
+                short_code: NonEmptyLabel::new("OpenRouter")?,
                 account_label: Some(NonEmptyLabel::new("default")?),
                 account_active: None,
                 source_health: SourceHealth::LiveApi,
                 detected_path: None,
                 state: ProviderState::Active {
-                    plan_label: NonEmptyLabel::new("DeepSeek")?,
-                    windows: Vec::new(),
+                    plan_label: NonEmptyLabel::new("OpenRouter")?,
+                    windows: vec![ts_win],
                     sparkline: Vec::new(),
                     allowance_history: Vec::new(),
                     top_attribution: None,
@@ -2710,22 +2796,20 @@ mod tests {
                 last_attempt: None,
                 reset_tokens: None,
                 quota_model: Some(QuotaModel::CreditBalance),
-                credit_balances: vec![bal_usd, bal_cny],
+                credit_balances: Vec::new(),
             }],
         );
-        let text = super::render_text(&snap);
-        assert!(text.contains("$0.00 USD") && text.contains("¥50.00 CNY"));
-        assert!(!text.contains("idle"));
-        let waybar = super::render_waybar(&snap)?;
-        assert!(waybar.contains("\"class\":\"balance\""));
-        let starship = super::render_starship(&snap);
-        assert!(starship.contains("DeepSeek"));
-        let doctor = super::render_doctor(&snap);
-        assert!(doctor.contains("[live-api"));
-        assert!(doctor.contains("$0.00 USD remaining") && doctor.contains("¥50.00 CNY remaining"));
-        assert_eq!(
-            WindowKind::Balance.duration_label(Some(2_592_000)),
-            "Balance"
+        let ts_text = super::render_text(&ts_snap);
+        assert!(ts_text.contains("2h"), "{ts_text}");
+        let ts_warn = pace_core::extract_observed_warning_for_bottleneck(
+            &ts_snap,
+            ts_snap.bottleneck.as_ref().ok_or("missing bottleneck")?,
+        )
+        .ok_or("missing warning")?;
+        let ts_inspect = super::format_inspect_timing(&ts_warn, now, "live", now);
+        assert!(
+            ts_inspect.contains("2h") && ts_inspect.contains("pace unknown"),
+            "{ts_inspect}"
         );
         Ok(())
     }

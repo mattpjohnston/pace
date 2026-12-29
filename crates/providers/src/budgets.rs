@@ -3,7 +3,7 @@ use pace_core::{
     BUDGET_CONFIG_SCHEMA_VERSION, BudgetConfig, BudgetPeriod, Clock, CommandRunner, FileSystem,
     FsError, MAX_BUDGET_RULES, NonEmptyLabel, ProviderId, ProviderSnapshot, ProviderState,
     QuotaModel, QuotaWindow, RefreshAttempt, RefreshAttemptKind, SourceHealth, UsdAmount,
-    make_budget_quota_window,
+    WindowKind, make_budget_quota_window,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
@@ -40,6 +40,12 @@ pub fn budgets_path(config_root: &Path) -> PathBuf {
 }
 
 fn verify_base_dir(base_root: &Path, create: bool) -> Result<(), String> {
+    if crate::fs_adapter::path_has_symlink_component(base_root) {
+        return Err(format!(
+            "refusing to traverse symlink or non-directory path {}",
+            base_root.display()
+        ));
+    }
     match std::fs::symlink_metadata(base_root) {
         Ok(meta) if meta.file_type().is_dir() => Ok(()),
         Ok(_) => Err(format!(
@@ -84,6 +90,7 @@ pub fn verify_real_subdirs_existing(
     base_root: &Path,
     subdirs: &[&str],
 ) -> Result<Option<PathBuf>, String> {
+    verify_base_dir(base_root, false)?;
     match std::fs::symlink_metadata(base_root) {
         Ok(meta) if meta.file_type().is_dir() => {}
         Ok(_) => {
@@ -202,6 +209,12 @@ pub(crate) fn with_dir_lock<T, F>(pace_dir: &Path, lock_file_name: &str, op: F) 
 where
     F: FnOnce() -> Result<T, String>,
 {
+    if crate::fs_adapter::path_has_symlink_component(pace_dir) {
+        return Err(format!(
+            "refusing to lock {lock_file_name} under symlink or non-directory path {}",
+            pace_dir.display()
+        ));
+    }
     let meta = std::fs::symlink_metadata(pace_dir)
         .map_err(|err| format!("failed to stat {}: {err}", pace_dir.display()))?;
     if !meta.file_type().is_dir() {
@@ -253,11 +266,11 @@ pub(crate) fn config_pace_dir_for_fs(fs: &dyn FileSystem) -> Option<PathBuf> {
     None
 }
 
-pub(crate) fn load_json_config<T: serde::de::DeserializeOwned>(
+pub(crate) fn load_json_config_with_dir<T: serde::de::DeserializeOwned>(
     fs: &dyn FileSystem,
     file_name: &str,
     max_bytes: usize,
-) -> Result<Option<T>, String> {
+) -> Result<Option<(PathBuf, T)>, String> {
     for (base, subdirs) in config_dir_specs(fs) {
         let dir = match crate::cache::check_real_parent_dir(fs, &base, &subdirs) {
             Ok(Some(dir)) => dir,
@@ -273,7 +286,7 @@ pub(crate) fn load_json_config<T: serde::de::DeserializeOwned>(
                 let raw = std::str::from_utf8(&bytes)
                     .map_err(|_| format!("{file_name} is not valid UTF-8"))?;
                 return serde_json::from_str::<T>(raw)
-                    .map(Some)
+                    .map(|val| Some((PathBuf::from(&dir), val)))
                     .map_err(|err| format!("invalid {file_name}: {err}"));
             }
             Err(FsError::NotFound(_)) => {}
@@ -281,6 +294,14 @@ pub(crate) fn load_json_config<T: serde::de::DeserializeOwned>(
         }
     }
     Ok(None)
+}
+
+pub(crate) fn load_json_config<T: serde::de::DeserializeOwned>(
+    fs: &dyn FileSystem,
+    file_name: &str,
+    max_bytes: usize,
+) -> Result<Option<T>, String> {
+    load_json_config_with_dir(fs, file_name, max_bytes).map(|opt| opt.map(|(_, val)| val))
 }
 
 /// Loads zero-secret local spend budget rules using bounded regular-file reads (no symlinks).
@@ -603,34 +624,53 @@ const WITHHELD_PARTIAL: u8 = 1 << 1;
 const WITHHELD_UNDATED: u8 = 1 << 2;
 const WITHHELD_UNPRICED: u8 = 1 << 3;
 
+const WITHHELD_MSG_UNAVAILABLE: &str = "Local spend data unavailable; local budget withheld";
+const WITHHELD_MSG_UNDATED: &str = "Local spend contains undated records; local budget withheld";
+const WITHHELD_MSG_PARTIAL_AND_UNPRICED: &str =
+    "Local spend scan is incomplete and includes unpriced model usage";
+const WITHHELD_MSG_PARTIAL: &str = "Local spend scan is incomplete; local budget withheld";
+const WITHHELD_MSG_UNPRICED: &str =
+    "Local spend includes unpriced model usage; local budget withheld";
+
 const fn withheld_reason(flags: u8) -> &'static str {
     if flags & WITHHELD_UNAVAILABLE != 0 {
-        return "Local spend data unavailable; local budget withheld";
+        return WITHHELD_MSG_UNAVAILABLE;
     }
     if flags & WITHHELD_UNDATED != 0 {
-        return "Local spend contains undated records; local budget withheld";
+        return WITHHELD_MSG_UNDATED;
     }
     match (
         flags & WITHHELD_PARTIAL != 0,
         flags & WITHHELD_UNPRICED != 0,
     ) {
-        (true, true) => "Local spend scan is incomplete and includes unpriced model usage",
-        (true, false) => "Local spend scan is incomplete; local budget withheld",
-        (false, true) => "Local spend includes unpriced model usage; local budget withheld",
+        (true, true) => WITHHELD_MSG_PARTIAL_AND_UNPRICED,
+        (true, false) => WITHHELD_MSG_PARTIAL,
+        (false, true) => WITHHELD_MSG_UNPRICED,
         (false, false) => "",
     }
+}
+
+pub(crate) fn is_local_budget_withheld_message(msg: &str) -> bool {
+    matches!(
+        msg,
+        WITHHELD_MSG_UNAVAILABLE
+            | WITHHELD_MSG_UNDATED
+            | WITHHELD_MSG_PARTIAL_AND_UNPRICED
+            | WITHHELD_MSG_PARTIAL
+            | WITHHELD_MSG_UNPRICED
+    )
 }
 
 fn build_budget_windows(
     provider_id: ProviderId,
     applicable: &[&pace_core::BudgetRule],
     totals: &SpendTotalsByProvider,
-) -> (Vec<QuotaWindow>, &'static str) {
+) -> (Vec<(QuotaWindow, bool)>, &'static str) {
     let has_collector = totals.collected_providers.contains(&provider_id);
     let is_partial = totals.partial_providers.contains(&provider_id);
     let is_undated = totals.undated_providers.contains(&provider_id);
     let mut flags = 0_u8;
-    let mut new_windows: Vec<QuotaWindow> = Vec::with_capacity(applicable.len());
+    let mut new_windows: Vec<(QuotaWindow, bool)> = Vec::with_capacity(applicable.len());
 
     for rule in applicable {
         if is_partial {
@@ -666,27 +706,39 @@ fn build_budget_windows(
             totals.anchor_tz_offset,
             Some(totals.anchor_now),
         ) {
-            new_windows.push(win);
+            new_windows.push((win, rule.account_label.is_some()));
         }
     }
 
     (new_windows, withheld_reason(flags))
 }
 
+/// Exact local budget windows and withheld/promotion state attached by `budgets.json` during a sweep.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct AttachedBudgetRecord {
+    pub(crate) windows: Vec<(WindowKind, Option<NonEmptyLabel>)>,
+    pub(crate) account_scoped_windows: Vec<(WindowKind, Option<NonEmptyLabel>)>,
+    pub(crate) attached_withheld: bool,
+    pub(crate) promoted_or_degraded_from_unconfigured: bool,
+}
+
+/// Map of `(provider_id, account_label)` to the exact local budget attachments made in a sweep.
+pub(crate) type AttachedBudgetsMap = BTreeMap<(ProviderId, Option<String>), AttachedBudgetRecord>;
+
 fn apply_budget_to_provider(
     provider: &mut ProviderSnapshot,
     budgets: &BudgetConfig,
     totals: &SpendTotalsByProvider,
-) {
+) -> Option<AttachedBudgetRecord> {
     if matches!(provider.state, ProviderState::Degraded { .. })
         || !provider.id.capabilities().supports_local_budget
     {
-        return;
+        return None;
     }
     let acct = provider.account_label.as_ref().map(NonEmptyLabel::as_str);
     let applicable = budgets.rules_for_provider(provider.id, acct);
     if applicable.is_empty() {
-        return;
+        return None;
     }
     let (new_windows, reason) = build_budget_windows(provider.id, &applicable, totals);
     let withheld_attempt = (!reason.is_empty()
@@ -701,17 +753,24 @@ fn apply_budget_to_provider(
         retry_after_unix_secs: None,
     });
 
+    let mut rec = AttachedBudgetRecord::default();
     match &mut provider.state {
         ProviderState::Active { windows, .. } => {
-            for win in new_windows {
+            for (win, is_account_scoped) in new_windows {
                 if !windows
                     .iter()
                     .any(|w| w.kind == win.kind && w.pool_label == win.pool_label)
                 {
+                    rec.windows.push((win.kind, win.pool_label.clone()));
+                    if is_account_scoped {
+                        rec.account_scoped_windows
+                            .push((win.kind, win.pool_label.clone()));
+                    }
                     windows.push(win);
                 }
             }
             if let Some(att) = withheld_attempt {
+                rec.attached_withheld = true;
                 provider.last_attempt = Some(att);
             }
         }
@@ -721,26 +780,41 @@ fn apply_budget_to_provider(
                 reason: NonEmptyLabel::new(reason)
                     .unwrap_or_else(|_| static_label("Local spend unavailable")),
             };
+            rec.promoted_or_degraded_from_unconfigured = true;
             if let Some(att) = withheld_attempt {
+                rec.attached_withheld = true;
                 provider.last_attempt = Some(att);
             }
         }
         ProviderState::Unconfigured { .. } if !new_windows.is_empty() => {
             provider.source_health = SourceHealth::LiveLocal;
             provider.quota_model = Some(QuotaModel::CreditBalance);
+            rec.windows = new_windows
+                .iter()
+                .map(|(w, _)| (w.kind, w.pool_label.clone()))
+                .collect();
+            rec.account_scoped_windows = new_windows
+                .iter()
+                .filter(|(_, scoped)| *scoped)
+                .map(|(w, _)| (w.kind, w.pool_label.clone()))
+                .collect();
+            rec.promoted_or_degraded_from_unconfigured = true;
             provider.state = ProviderState::Active {
                 plan_label: static_label("Local budget"),
-                windows: new_windows,
+                windows: new_windows.into_iter().map(|(w, _)| w).collect(),
                 sparkline: Vec::new(),
                 allowance_history: Vec::new(),
                 top_attribution: None,
             };
             if let Some(att) = withheld_attempt {
+                rec.attached_withheld = true;
                 provider.last_attempt = Some(att);
             }
         }
         ProviderState::Unconfigured { .. } | ProviderState::Degraded { .. } => {}
     }
+    (!rec.windows.is_empty() || rec.attached_withheld || rec.promoted_or_degraded_from_unconfigured)
+        .then_some(rec)
 }
 
 /// Attaches configured local spend budget windows using DST-accurate timezone attribution.
@@ -752,13 +826,14 @@ pub(crate) fn attach_local_budgets_with_tz(
     persist_cache_root: Option<&Path>,
     budgets: &BudgetConfig,
     providers: &mut [ProviderSnapshot],
-) {
+) -> AttachedBudgetsMap {
+    let mut attached = AttachedBudgetsMap::new();
     if budgets.rules.is_empty() {
-        return;
+        return attached;
     }
     let targets = select_budget_targets(budgets, providers);
     if targets.is_empty() {
-        return;
+        return attached;
     }
     let probe = crate::spend::probe_spend_for_budgets(fs, cmd, clock, tz, 31, persist_cache_root);
     let mut totals = summarize_spend_for_budgets(&probe.snapshot, probe.anchor_tz_offset);
@@ -779,10 +854,16 @@ pub(crate) fn attach_local_budgets_with_tz(
     for (id, (idx, _)) in targets {
         if attached_providers.insert(id)
             && let Some(provider) = providers.get_mut(idx)
+            && let Some(rec) = apply_budget_to_provider(provider, budgets, &totals)
         {
-            apply_budget_to_provider(provider, budgets, &totals);
+            let acct_key = provider
+                .account_label
+                .as_ref()
+                .map(|l| l.as_str().to_owned());
+            attached.insert((id, acct_key), rec);
         }
     }
+    attached
 }
 
 /// Attaches configured local spend budget windows onto matching provider snapshots.
@@ -799,7 +880,7 @@ pub fn attach_local_budgets(
     budgets: &BudgetConfig,
     providers: &mut [ProviderSnapshot],
 ) {
-    attach_local_budgets_with_tz(
+    let _ = attach_local_budgets_with_tz(
         fs,
         cmd,
         clock,

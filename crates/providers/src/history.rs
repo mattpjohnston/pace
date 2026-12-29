@@ -45,6 +45,96 @@ struct ParsedHistoryFile {
     dropped_malformed: bool,
 }
 
+fn is_tier_b_api_balance_window(
+    provider_id: pace_core::ProviderId,
+    has_credit_balances: bool,
+    quota_model: Option<pace_core::QuotaModel>,
+    last_attempt: Option<&pace_core::RefreshAttempt>,
+    win: &pace_core::QuotaWindow,
+) -> bool {
+    has_credit_balances
+        || (provider_id == pace_core::ProviderId::DeepSeek
+            && quota_model == Some(pace_core::QuotaModel::CreditBalance)
+            && win.kind == pace_core::WindowKind::Balance
+            && win.used == pace_core::Ratio::ONE
+            && last_attempt.is_some_and(|a| {
+                matches!(
+                    a.kind,
+                    pace_core::RefreshAttemptKind::TransientError
+                        | pace_core::RefreshAttemptKind::RateLimited
+                )
+            }))
+}
+
+fn effective_history_source_class(
+    provider_id: pace_core::ProviderId,
+    is_tier_b_api_balance: bool,
+    effective_source: SourceHealth,
+    win: &pace_core::QuotaWindow,
+) -> Option<&'static str> {
+    if pace_core::is_attached_local_budget_window(provider_id, win) {
+        return Some("local");
+    }
+    if effective_source == SourceHealth::SnapshotCache
+        && matches!(
+            provider_id,
+            pace_core::ProviderId::OpenRouter
+                | pace_core::ProviderId::DeepSeek
+                | pace_core::ProviderId::Kimi
+        )
+        && is_tier_b_api_balance
+    {
+        return Some("api");
+    }
+    history_source_class(effective_source)
+}
+
+/// Auth/slot recheck disposition under `allowance-history.lock`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AuthRecheckState {
+    Ok,
+    SupersededOnly,
+    Invalidated,
+}
+
+pub(crate) type ScopedBudgetWindowKey = (
+    pace_core::ProviderId,
+    Option<String>,
+    pace_core::WindowKind,
+    Option<String>,
+);
+
+/// Outcome of re-checking external fingerprint state while holding `allowance-history.lock`.
+#[derive(Debug, Clone)]
+pub(crate) struct HistoryRecheck {
+    pub(crate) web_ok: bool,
+    pub(crate) unchanged_web_providers: Option<BTreeSet<pace_core::ProviderId>>,
+    pub(crate) account_scoped_budget_windows: BTreeSet<ScopedBudgetWindowKey>,
+    pub(crate) auth_state: AuthRecheckState,
+    pub(crate) budgets_ok: bool,
+    pub(crate) lock_failed: bool,
+}
+
+impl HistoryRecheck {
+    pub(crate) const fn auth_ok(&self) -> bool {
+        matches!(self.auth_state, AuthRecheckState::Ok)
+    }
+
+    pub(crate) const fn auth_invalidated(&self) -> bool {
+        matches!(self.auth_state, AuthRecheckState::Invalidated)
+    }
+
+    const fn all_ok(&self) -> bool {
+        self.web_ok && self.auth_ok() && self.budgets_ok
+    }
+
+    pub(crate) fn web_ok_for(&self, id: pace_core::ProviderId) -> bool {
+        self.unchanged_web_providers
+            .as_ref()
+            .map_or(self.web_ok, |set| set.contains(&id))
+    }
+}
+
 const fn history_source_class(source_health: SourceHealth) -> Option<&'static str> {
     match source_health {
         SourceHealth::WebSession => Some("web"),
@@ -208,6 +298,17 @@ fn read_history_file_nofollow(path: &Path) -> Option<BTreeMap<String, AllowanceH
     parse_history_file_resilient(&raw).map(|parsed| parsed.entries)
 }
 
+#[cfg(test)]
+thread_local! {
+    static UNDER_HISTORY_LOCK_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+pub(crate) fn set_under_history_lock_hook_for_test(f: impl FnOnce() + 'static) {
+    UNDER_HISTORY_LOCK_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(f)));
+}
+
 fn acquire_history_lock(dir: &Path) -> Option<std::fs::File> {
     let lock_path = dir.join(HISTORY_LOCK_NAME);
     // Retry if simultaneous first-time writers race on `create_new` creation of the sidecar lock file.
@@ -299,48 +400,58 @@ fn attach_entries_to_snapshot_with_origin(
         } else {
             provider.source_health
         };
-        let Some(source_class) = history_source_class(effective_source) else {
-            if let ProviderState::Active {
-                allowance_history, ..
-            } = &mut provider.state
-            {
-                allowance_history.clear();
-            }
-            continue;
-        };
+        let provider_id = provider.id;
+        let has_credit_balances = !provider.credit_balances.is_empty();
+        let account_label = provider
+            .account_label
+            .as_ref()
+            .map(pace_core::NonEmptyLabel::as_str);
         if let ProviderState::Active {
             windows,
             allowance_history,
             ..
         } = &mut provider.state
         {
-            if let Some(primary) = select_primary_history_window(windows) {
-                let key = history_scope_key(
-                    provider.id,
-                    provider
-                        .account_label
-                        .as_ref()
-                        .map(pace_core::NonEmptyLabel::as_str),
-                    source_class,
-                    primary.kind,
-                    primary.window_secs.as_secs(),
-                    primary
-                        .pool_label
-                        .as_ref()
-                        .map(pace_core::NonEmptyLabel::as_str),
-                    primary.budget_usd.map(pace_core::UsdAmount::to_tenth_cents),
-                );
-                if let Some(ring) = entries.get(&key) {
-                    let valid: Vec<pace_core::AllowanceHistoryPoint> = ring
-                        .points()
-                        .iter()
-                        .copied()
-                        .filter(|pt| pt.observed_at_unix_secs <= max_allowed)
-                        .collect();
-                    *allowance_history = valid;
-                } else {
-                    allowance_history.clear();
-                }
+            let Some(primary) = select_primary_history_window(windows) else {
+                allowance_history.clear();
+                continue;
+            };
+            let is_tier_b_api_balance = is_tier_b_api_balance_window(
+                provider_id,
+                has_credit_balances,
+                provider.quota_model,
+                provider.last_attempt.as_ref(),
+                primary,
+            );
+            let Some(source_class) = effective_history_source_class(
+                provider_id,
+                is_tier_b_api_balance,
+                effective_source,
+                primary,
+            ) else {
+                allowance_history.clear();
+                continue;
+            };
+            let key = history_scope_key(
+                provider_id,
+                account_label,
+                source_class,
+                primary.kind,
+                primary.window_secs.as_secs(),
+                primary
+                    .pool_label
+                    .as_ref()
+                    .map(pace_core::NonEmptyLabel::as_str),
+                primary.budget_usd.map(pace_core::UsdAmount::to_tenth_cents),
+            );
+            if let Some(ring) = entries.get(&key) {
+                let valid: Vec<pace_core::AllowanceHistoryPoint> = ring
+                    .points()
+                    .iter()
+                    .copied()
+                    .filter(|pt| pt.observed_at_unix_secs <= max_allowed)
+                    .collect();
+                *allowance_history = valid;
             } else {
                 allowance_history.clear();
             }
@@ -361,50 +472,102 @@ pub(crate) fn record_and_attach_allowance_history_if_web_unchanged<F>(
 where
     F: FnOnce() -> bool,
 {
-    let dir = cache_root.join("pace");
-    if let Ok(meta) = std::fs::symlink_metadata(&dir)
-        && !meta.file_type().is_dir()
-    {
-        return web_state_matches();
-    }
-    if std::fs::create_dir_all(&dir).is_err() {
-        return web_state_matches();
-    }
-    let Some(_lock) = acquire_history_lock(&dir) else {
-        return web_state_matches();
-    };
-    let web_unchanged = web_state_matches();
+    record_and_attach_allowance_history_if_state_unchanged(cache_root, snapshot, || {
+        let ok = web_state_matches();
+        HistoryRecheck {
+            web_ok: ok,
+            unchanged_web_providers: None,
+            account_scoped_budget_windows: BTreeSet::new(),
+            auth_state: if ok {
+                AuthRecheckState::Ok
+            } else {
+                AuthRecheckState::Invalidated
+            },
+            budgets_ok: ok,
+            lock_failed: false,
+        }
+    })
+}
+
+fn record_and_attach_under_history_lock(
+    dir: &Path,
+    snapshot: &mut DashboardSnapshot,
+    recheck: &HistoryRecheck,
+) {
     let path = dir.join(HISTORY_FILE_NAME);
     if let Ok(meta) = std::fs::symlink_metadata(&path)
         && !meta.file_type().is_file()
     {
-        return web_unchanged;
+        return;
     }
-
     let mut entries = read_history_file_nofollow(&path).unwrap_or_default();
     let mut dirty = false;
     for provider in &snapshot.providers {
-        let Some(source_class) = history_source_class(provider.source_health) else {
-            continue;
-        };
-        if !web_unchanged && matches!(source_class, "web" | "ext") {
-            continue;
-        }
         let ProviderState::Active { windows, .. } = &provider.state else {
             continue;
         };
-        let account = provider
-            .account_label
-            .as_ref()
-            .map(pace_core::NonEmptyLabel::as_str);
         for win in windows {
+            let is_tier_b_api_balance = is_tier_b_api_balance_window(
+                provider.id,
+                !provider.credit_balances.is_empty(),
+                provider.quota_model,
+                provider.last_attempt.as_ref(),
+                win,
+            );
+            let Some(source_class) = effective_history_source_class(
+                provider.id,
+                is_tier_b_api_balance,
+                provider.source_health,
+                win,
+            ) else {
+                continue;
+            };
+            let is_budget = pace_core::is_attached_local_budget_window(provider.id, win);
+            if (!recheck.web_ok_for(provider.id) && matches!(source_class, "web" | "ext"))
+                || (!recheck.auth_ok()
+                    && (source_class == "api"
+                        || matches!(
+                            provider.id,
+                            pace_core::ProviderId::OpenRouter
+                                | pace_core::ProviderId::DeepSeek
+                                | pace_core::ProviderId::Kimi
+                        )))
+                || (!recheck.budgets_ok && is_budget)
+            {
+                continue;
+            }
             let Some(obs) = observation_from_window(provider, win, snapshot.captured_at_unix_secs)
             else {
                 continue;
             };
+            let history_account = if is_budget
+                && !recheck.web_ok_for(provider.id)
+                && matches!(
+                    provider.source_health,
+                    SourceHealth::WebSession | SourceHealth::BrowserExtension
+                ) {
+                let scoped_key = (
+                    provider.id,
+                    provider
+                        .account_label
+                        .as_ref()
+                        .map(|l| l.as_str().to_owned()),
+                    win.kind,
+                    win.pool_label.as_ref().map(|l| l.as_str().to_owned()),
+                );
+                if recheck.account_scoped_budget_windows.contains(&scoped_key) {
+                    continue;
+                }
+                None
+            } else {
+                provider
+                    .account_label
+                    .as_ref()
+                    .map(pace_core::NonEmptyLabel::as_str)
+            };
             let key = history_scope_key(
                 provider.id,
-                account,
+                history_account,
                 source_class,
                 win.kind,
                 win.window_secs.as_secs(),
@@ -422,13 +585,108 @@ where
             }
         }
     }
-
     if dirty {
-        let _ = write_history_file_atomic_checked(&dir, &path, &mut entries);
+        let _ = write_history_file_atomic_checked(dir, &path, &mut entries);
     }
-
     attach_entries_to_snapshot_with_origin(&entries, snapshot, None);
-    web_unchanged
+}
+
+/// Records allowance history and executes `commit_fn` while holding `allowance-history.lock`
+/// (and optionally `tier-b-cache.lock`, in canonical order `allowance-history.lock` then
+/// `tier-b-cache.lock`) so concurrent unauthorized markers cannot land between recheck and commit.
+pub(crate) fn record_history_and_commit_locked<FRecheck, FCommit>(
+    cache_root: &Path,
+    snapshot: &mut DashboardSnapshot,
+    acquire_tier_b_lock: bool,
+    recheck_fn: FRecheck,
+    commit_fn: FCommit,
+) -> HistoryRecheck
+where
+    FRecheck: FnOnce() -> HistoryRecheck,
+    FCommit: FnOnce(&DashboardSnapshot, HistoryRecheck),
+{
+    let dir = cache_root.join("pace");
+    let run_fail_closed = |snapshot: &mut DashboardSnapshot, recheck: FRecheck, commit: FCommit| {
+        let mut r = recheck();
+        r.lock_failed = true;
+        if acquire_tier_b_lock {
+            r.auth_state = AuthRecheckState::Invalidated;
+        }
+        commit(snapshot, r.clone());
+        r
+    };
+    if crate::fs_adapter::path_has_symlink_component(&dir) {
+        return run_fail_closed(snapshot, recheck_fn, commit_fn);
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(&dir)
+        && !meta.file_type().is_dir()
+    {
+        return run_fail_closed(snapshot, recheck_fn, commit_fn);
+    }
+    if std::fs::create_dir_all(&dir).is_err()
+        || !crate::fs_adapter::check_real_dir_no_symlink_ancestors(&dir).unwrap_or(false)
+    {
+        return run_fail_closed(snapshot, recheck_fn, commit_fn);
+    }
+    let Some(_lock) = acquire_history_lock(&dir) else {
+        return run_fail_closed(snapshot, recheck_fn, commit_fn);
+    };
+    #[cfg(test)]
+    UNDER_HISTORY_LOCK_HOOK.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().take() {
+            hook();
+        }
+    });
+    let mut recheck_opt = Some(recheck_fn);
+    let mut commit_opt = Some(commit_fn);
+    let mut execute = |tier_b_ok: bool| -> HistoryRecheck {
+        let mut recheck = recheck_opt.take().map_or(
+            HistoryRecheck {
+                web_ok: false,
+                unchanged_web_providers: None,
+                account_scoped_budget_windows: BTreeSet::new(),
+                auth_state: AuthRecheckState::Invalidated,
+                budgets_ok: false,
+                lock_failed: true,
+            },
+            |f| f(),
+        );
+        if !tier_b_ok {
+            recheck.auth_state = AuthRecheckState::Invalidated;
+            recheck.lock_failed = true;
+        }
+        record_and_attach_under_history_lock(&dir, snapshot, &recheck);
+        if let Some(commit) = commit_opt.take() {
+            commit(snapshot, recheck.clone());
+        }
+        recheck
+    };
+    if acquire_tier_b_lock {
+        let mut out = None;
+        let lock_res = crate::tier_b_balance::with_tier_b_cache_lock(cache_root, |_| {
+            out = Some(execute(true));
+            Ok(())
+        });
+        match (lock_res, out) {
+            (Ok(()), Some(r)) => r,
+            _ => execute(false),
+        }
+    } else {
+        execute(true)
+    }
+}
+
+/// Records allowance history guarded by `allowance-history.lock`, skipping sources whose
+/// underlying state changed according to `recheck`.
+pub(crate) fn record_and_attach_allowance_history_if_state_unchanged<F>(
+    cache_root: &Path,
+    snapshot: &mut DashboardSnapshot,
+    recheck_fn: F,
+) -> bool
+where
+    F: FnOnce() -> HistoryRecheck,
+{
+    record_history_and_commit_locked(cache_root, snapshot, false, recheck_fn, |_, _| {}).all_ok()
 }
 
 /// Records observed active windows into `<cache_root>/pace/allowance-history.json` and attaches
@@ -450,7 +708,9 @@ pub fn attach_allowance_history_with_origin(
     origin_sources: &BTreeMap<String, SourceHealth>,
 ) {
     let dir = cache_root.join("pace");
-    let entries = if std::fs::symlink_metadata(&dir).is_ok_and(|meta| meta.file_type().is_dir()) {
+    let entries = if !crate::fs_adapter::path_has_symlink_component(&dir)
+        && crate::fs_adapter::check_real_dir_no_symlink_ancestors(&dir).unwrap_or(false)
+    {
         read_history_file_nofollow(&dir.join(HISTORY_FILE_NAME)).unwrap_or_default()
     } else {
         BTreeMap::new()
@@ -462,7 +722,9 @@ pub fn attach_allowance_history_with_origin(
 /// to active providers in `snapshot` without writing or fabricating samples.
 pub fn attach_allowance_history(cache_root: &Path, snapshot: &mut DashboardSnapshot) {
     let dir = cache_root.join("pace");
-    let entries = if std::fs::symlink_metadata(&dir).is_ok_and(|meta| meta.file_type().is_dir()) {
+    let entries = if !crate::fs_adapter::path_has_symlink_component(&dir)
+        && crate::fs_adapter::check_real_dir_no_symlink_ancestors(&dir).unwrap_or(false)
+    {
         read_history_file_nofollow(&dir.join(HISTORY_FILE_NAME)).unwrap_or_default()
     } else {
         BTreeMap::new()
@@ -493,8 +755,21 @@ pub fn remove_web_allowance_history(
     id: pace_core::ProviderId,
 ) -> Result<bool, String> {
     let dir = cache_root.join("pace");
+    if crate::fs_adapter::path_has_symlink_component(&dir) {
+        return Err(format!(
+            "refusing to clean history path through symlink {}",
+            dir.display()
+        ));
+    }
     match std::fs::symlink_metadata(&dir) {
-        Ok(meta) if meta.file_type().is_dir() => {}
+        Ok(meta) if meta.file_type().is_dir() => {
+            if !crate::fs_adapter::check_real_dir_no_symlink_ancestors(&dir).unwrap_or(false) {
+                return Err(format!(
+                    "refusing to clean history path through symlink {}",
+                    dir.display()
+                ));
+            }
+        }
         Ok(_) => {
             return Err(format!(
                 "refusing to clean non-directory history path {}",

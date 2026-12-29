@@ -168,14 +168,34 @@ export function formatWindowLabel(
 export function formatCurrencyBalance(currency: string, amount: number): string {
   const sign = amount < 0 ? "-" : "";
   const abs = Math.abs(amount);
-  const decimals = abs > 0 && abs < 0.01 ? 4 : 2;
+  if (abs > 0 && abs < 0.0001) {
+    if (currency === "USD") {
+      return `${sign}<$0.0001 USD`;
+    }
+    if (currency === "CNY") {
+      return `${sign}<¥0.0001 CNY`;
+    }
+    return `${sign}<${currency} 0.0001`;
+  }
+  const formatted = (() => {
+    if (Number.isFinite(abs) && abs < 1e13) {
+      if (abs >= 0.0001 && abs < 0.01) {
+        const units = Math.floor(abs * 10_000 + 0.5);
+        return `${Math.floor(units / 10_000)}.${String(units % 10_000).padStart(4, "0")}`;
+      }
+      const units = Math.floor(abs * 100 + 0.5);
+      return `${Math.floor(units / 100)}.${String(units % 100).padStart(2, "0")}`;
+    }
+    const decimals = abs >= 0.0001 && abs < 0.01 ? 4 : 2;
+    return abs.toFixed(decimals);
+  })();
   if (currency === "USD") {
-    return `${sign}$${abs.toFixed(decimals)} USD`;
+    return `${sign}$${formatted} USD`;
   }
   if (currency === "CNY") {
-    return `${sign}¥${abs.toFixed(decimals)} CNY`;
+    return `${sign}¥${formatted} CNY`;
   }
-  return `${sign}${currency} ${abs.toFixed(decimals)}`;
+  return `${sign}${currency} ${formatted}`;
 }
 
 /** Formats a single `CreditBalanceEntry` without fabricating percentage denominators. */
@@ -194,7 +214,33 @@ export function formatCreditBalance(entry: CreditBalanceEntry): string {
   return entry.note ?? `${entry.currency} connected`;
 }
 
-export function formatPaceVerdict(pace: PaceStatus, usedRatio?: number): string {
+export function providerSupportsLocalBudget(id: ProviderId): boolean {
+  return id !== "openrouter" && id !== "deepseek" && !id.startsWith("custom:");
+}
+
+export function isLocalBudgetWindow(providerId: ProviderId, window: QuotaWindow | null): boolean {
+  return providerSupportsLocalBudget(providerId) && window?.is_local_budget === true;
+}
+
+export function effectiveWindowSourceHealth(
+  providerId: ProviderId,
+  sourceHealth: SourceHealth,
+  window: QuotaWindow | null,
+): SourceHealth {
+  if (isLocalBudgetWindow(providerId, window)) {
+    if (sourceHealth === "snapshot_cache" && window?.local_budget_live !== true) {
+      return "snapshot_cache";
+    }
+    return "live_local";
+  }
+  return sourceHealth;
+}
+
+export function formatPaceVerdict(
+  pace: PaceStatus,
+  usedRatio?: number,
+  hasKnownReset = false,
+): string {
   switch (pace.kind) {
     case "on_pace":
       return "on pace";
@@ -203,7 +249,10 @@ export function formatPaceVerdict(pace: PaceStatus, usedRatio?: number): string 
     case "exhausted":
       return "exhausted";
     case "unknown":
-      return usedRatio !== undefined && usedRatio <= 0 ? "idle" : "reset unknown";
+      if (usedRatio !== undefined && usedRatio <= 0) {
+        return "idle";
+      }
+      return hasKnownReset ? "pace unknown" : "reset unknown";
   }
 }
 
@@ -1308,6 +1357,21 @@ const MENU_BAR_MAX_RULES = 8;
 const MENU_BAR_WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
 const MENU_BAR_SPARK_CHARS = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"] as const;
 
+/** Derives remaining seconds until reset from `resets_in_secs` or an absolute `resets_at_unix_secs` anchor. */
+export function effectiveResetsInSecs(
+  resetsInSecs: number | null,
+  resetsAtUnixSecs: number | null | undefined,
+  refNow: number,
+): number | null {
+  if (resetsInSecs !== null) {
+    return resetsInSecs;
+  }
+  if (resetsAtUnixSecs !== null && resetsAtUnixSecs !== undefined && resetsAtUnixSecs > refNow) {
+    return resetsAtUnixSecs - refNow;
+  }
+  return null;
+}
+
 function evaluateMenuBarPredicate(input: MenuBarEvalInput, predicate: MenuBarPredicate): boolean {
   switch (predicate.kind) {
     case "always":
@@ -1324,8 +1388,14 @@ function evaluateMenuBarPredicate(input: MenuBarEvalInput, predicate: MenuBarPre
       const threshold = Math.max(0, Math.min(100, Math.round(predicate.min_used_percent)));
       return input.used_percent >= threshold;
     }
-    case "when_reset_within_secs":
-      return input.resets_in_secs !== null && input.resets_in_secs <= predicate.max_secs;
+    case "when_reset_within_secs": {
+      const rem = effectiveResetsInSecs(
+        input.resets_in_secs,
+        input.resets_at_unix_secs,
+        input.ref_now_unix_secs,
+      );
+      return rem !== null && rem <= predicate.max_secs;
+    }
   }
 }
 
@@ -1391,8 +1461,14 @@ function renderMenuBarToken(input: MenuBarEvalInput, token: MenuBarToken): strin
   switch (token) {
     case "pace":
       return `${input.used_percent}%${renderMenuBarPaceMarker(input.pace)}`;
-    case "resetCountdown":
-      return input.resets_in_secs !== null ? formatDurationCompact(input.resets_in_secs) : null;
+    case "resetCountdown": {
+      const rem = effectiveResetsInSecs(
+        input.resets_in_secs,
+        input.resets_at_unix_secs,
+        input.ref_now_unix_secs,
+      );
+      return rem !== null ? formatDurationCompact(rem) : null;
+    }
     case "resetAbsolute":
       return renderMenuBarResetAbsolute(input);
     case "tokensSparkline":

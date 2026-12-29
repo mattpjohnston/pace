@@ -685,20 +685,50 @@ fn hash_candidate_file(hasher: &mut sha2::Sha256, fs: &dyn FileSystem, path: &st
     hasher.update(b";");
 }
 
-pub(crate) fn web_telemetry_state_fingerprint(fs: &dyn FileSystem) -> String {
+fn provider_web_state_fingerprint(fs: &dyn FileSystem, id: ProviderId) -> String {
+    use sha2::{Digest as _, Sha256};
+    use std::fmt::Write as _;
+
+    let mut hasher = Sha256::new();
+    hasher.update(id.cli_slug().as_bytes());
+    hasher.update(b":tel:");
+    for path in web_telemetry_candidates(fs, id) {
+        hash_candidate_file(&mut hasher, fs, &path);
+    }
+    hasher.update(b":attn:");
+    for path in connector_attention_candidates(fs, id) {
+        hash_candidate_file(&mut hasher, fs, &path);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+pub(crate) fn web_telemetry_provider_fingerprints(
+    fs: &dyn FileSystem,
+) -> std::collections::BTreeMap<ProviderId, String> {
+    WEB_CONNECTOR_PROVIDERS
+        .iter()
+        .copied()
+        .map(|id| (id, provider_web_state_fingerprint(fs, id)))
+        .collect()
+}
+
+pub(crate) fn aggregate_web_state_fingerprint(
+    by_provider: &std::collections::BTreeMap<ProviderId, String>,
+) -> String {
     use sha2::{Digest as _, Sha256};
     use std::fmt::Write as _;
 
     let mut hasher = Sha256::new();
     for id in WEB_CONNECTOR_PROVIDERS {
         hasher.update(id.cli_slug().as_bytes());
-        hasher.update(b":tel:");
-        for path in web_telemetry_candidates(fs, id) {
-            hash_candidate_file(&mut hasher, fs, &path);
-        }
-        hasher.update(b":attn:");
-        for path in connector_attention_candidates(fs, id) {
-            hash_candidate_file(&mut hasher, fs, &path);
+        hasher.update(b"=");
+        if let Some(fp) = by_provider.get(&id) {
+            hasher.update(fp.as_bytes());
         }
         hasher.update(b"\n");
     }
@@ -708,6 +738,10 @@ pub(crate) fn web_telemetry_state_fingerprint(fs: &dyn FileSystem) -> String {
         let _ = write!(hex, "{byte:02x}");
     }
     hex
+}
+
+pub(crate) fn web_telemetry_state_fingerprint(fs: &dyn FileSystem) -> String {
+    aggregate_web_state_fingerprint(&web_telemetry_provider_fingerprints(fs))
 }
 
 fn attention_to_attempt(attn: &WebConnectorAttention) -> RefreshAttempt {
@@ -757,6 +791,26 @@ fn build_web_quota_window(
         Some(r) => Some(Ratio::clamped(r).map_err(|_| "Invalid elapsed_ratio in web telemetry")?),
         None => None,
     };
+    if w.kind == WindowKind::Balance {
+        let Some((eff_used, anchored_reset)) =
+            crate::cache::resolve_balance_window_anchor(used, reset_ts, now)
+        else {
+            return Ok(None);
+        };
+        return Ok(Some(
+            make_quota_window(
+                WindowKind::Balance,
+                pool_label,
+                eff_used,
+                None,
+                duration,
+                Some(captured_at),
+                cost_usd,
+                budget_usd,
+            )
+            .with_resets_at(anchored_reset),
+        ));
+    }
     let resolved = resolve_window_with_anchor(
         used,
         reset_ts,
@@ -790,8 +844,6 @@ pub(crate) const fn is_web_telemetry_stale_or_future(captured_at: u64, now: u64)
         || now.saturating_sub(captured_at) > WEB_TELEMETRY_MAX_AGE_SECS
 }
 
-/// Converts a [`WebTelemetryFile`] into a validated [`ProviderSnapshot`].
-#[must_use]
 fn empty_windows_web_snapshot(
     expected_id: ProviderId,
     file: &WebTelemetryFile,
@@ -817,6 +869,8 @@ fn empty_windows_web_snapshot(
     make_degraded(expected_id, detected_path, &note)
 }
 
+/// Converts a [`WebTelemetryFile`] into a validated [`ProviderSnapshot`].
+#[must_use]
 pub fn snapshot_from_web_telemetry(
     expected_id: ProviderId,
     file: &WebTelemetryFile,

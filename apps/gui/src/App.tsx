@@ -67,6 +67,7 @@ import {
   updateUiPreferences,
 } from "./lib/bridge";
 import {
+  effectiveResetsInSecs,
   formatDurationOpt,
   formatFreshness,
   formatWindowLabel,
@@ -1783,8 +1784,18 @@ function App() {
                       type="button"
                       class="pace-header-warning-btn tabular-nums truncate text-[11.5px] font-medium cursor-pointer"
                       aria-label={`Follow ${bottleneck().provider_short} ${formatWindowLabel(bottleneck().window_kind, bottleneck().pool_label, bottleneck().window_secs)} ${bottleneck().used_percent}%${
-                        bottleneck().resets_in_secs !== null
-                          ? `, resets ${formatDurationOpt(bottleneck().resets_in_secs)}`
+                        effectiveResetsInSecs(
+                          bottleneck().resets_in_secs,
+                          bottleneck().resets_at_unix_secs,
+                          nowUnix(),
+                        ) !== null
+                          ? `, resets ${formatDurationOpt(
+                              effectiveResetsInSecs(
+                                bottleneck().resets_in_secs,
+                                bottleneck().resets_at_unix_secs,
+                                nowUnix(),
+                              ),
+                            )}`
                           : ""
                       } ${
                         bottleneck().pace.kind === "burning_hot" ||
@@ -1825,8 +1836,18 @@ function App() {
                           <span aria-hidden="true">× </span>
                         </Show>
                         {bottleneck().provider_short} {bottleneck().used_percent}%
-                        {bottleneck().resets_in_secs !== null
-                          ? ` · ${formatDurationOpt(bottleneck().resets_in_secs)}`
+                        {effectiveResetsInSecs(
+                          bottleneck().resets_in_secs,
+                          bottleneck().resets_at_unix_secs,
+                          nowUnix(),
+                        ) !== null
+                          ? ` · ${formatDurationOpt(
+                              effectiveResetsInSecs(
+                                bottleneck().resets_in_secs,
+                                bottleneck().resets_at_unix_secs,
+                                nowUnix(),
+                              ),
+                            )}`
                           : ""}
                       </span>
                     </button>

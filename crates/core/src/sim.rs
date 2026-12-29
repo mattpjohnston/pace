@@ -638,6 +638,8 @@ mod tests {
             cost_usd: None,
             budget_usd: None,
             resets_at_unix_secs: None,
+            is_local_budget: false,
+            local_budget_live: false,
         };
 
         let make_dash = |first_win: QuotaWindow,

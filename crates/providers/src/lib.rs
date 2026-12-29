@@ -47,4 +47,4 @@ pub use registry::{
     try_trigger_background_refresh,
 };
 pub use spend::{local_tz_offset_secs, probe_fixture_spend, probe_local_spend_cached, probe_spend};
-pub use tier_b_balance::invalidate_tier_b_slot_caches;
+pub use tier_b_balance::{invalidate_tier_b_slot_caches, tier_b_cache_slot_key};

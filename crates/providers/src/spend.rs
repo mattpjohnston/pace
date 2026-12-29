@@ -347,40 +347,7 @@ fn normalize_no_trailing_sep(path: &Path) -> PathBuf {
     }
 }
 
-#[cfg(target_os = "macos")]
-fn is_macos_system_root_symlink(prefix: &Path) -> bool {
-    matches!(prefix.to_str(), Some("/tmp" | "/var" | "/etc"))
-}
-
-#[cfg(not(target_os = "macos"))]
-const fn is_macos_system_root_symlink(_prefix: &Path) -> bool {
-    false
-}
-
-fn path_has_symlink_component(path: &Path) -> bool {
-    let norm = normalize_no_trailing_sep(path);
-    let mut cur = PathBuf::new();
-    for comp in norm.components() {
-        match comp {
-            std::path::Component::RootDir
-            | std::path::Component::Prefix(_)
-            | std::path::Component::CurDir => {
-                cur.push(comp);
-            }
-            _ => {
-                cur.push(comp);
-                match fs::symlink_metadata(&cur) {
-                    Ok(meta) if meta.file_type().is_dir() => {}
-                    Ok(meta)
-                        if meta.file_type().is_symlink() && is_macos_system_root_symlink(&cur) => {}
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
-                    Ok(_) | Err(_) => return true,
-                }
-            }
-        }
-    }
-    false
-}
+use crate::fs_adapter::path_has_symlink_component;
 
 fn is_real_dir_path(path: &Path) -> bool {
     let target = normalize_no_trailing_sep(path);

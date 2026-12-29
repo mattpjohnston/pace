@@ -1,9 +1,9 @@
 use crate::ColorMode;
 use crate::bullet_graph::BulletGraph;
 use crate::format::{
-    display_width, fit_column, format_duration_compact, format_pace_verdict, format_token_split,
-    format_tokens_compact, format_tokens_per_min, format_usd_budget_pair, format_usd_compact,
-    pool_suffix, provider_label, sanitize_terminal_label, spend_model_label,
+    display_width, fit_column, format_duration_compact, format_pace_verdict_with_reset,
+    format_token_split, format_tokens_compact, format_tokens_per_min, format_usd_budget_pair,
+    format_usd_compact, pool_suffix, provider_label, sanitize_terminal_label, spend_model_label,
     truncate_display_width_ellipsis,
 };
 use pace_core::{
@@ -467,6 +467,7 @@ pub fn render_dashboard_with_spend_at(
         state.provider_filter,
         header_syncing,
         state.color_mode,
+        now_unix,
     );
 
     state.scroll_offset = match state.mode {
@@ -536,6 +537,7 @@ fn format_bottleneck_header(
     b: &pace_core::BottleneckSummary,
     available: usize,
     width: usize,
+    now_unix: u64,
 ) -> String {
     let provider = provider_label(
         snapshot,
@@ -544,9 +546,11 @@ fn format_bottleneck_header(
         b.account_label.as_ref(),
     );
     let pool = pool_suffix(b.pool_label.as_ref(), b.provider_short.as_str());
-    let reset = b.resets_in_secs.map_or_else(String::new, |secs| {
-        format!(" · {}", format_duration_compact(secs))
-    });
+    let reset =
+        pace_core::effective_resets_in_secs(b.resets_in_secs, b.resets_at_unix_secs, now_unix)
+            .map_or_else(String::new, |secs| {
+                format!(" · {}", format_duration_compact(secs))
+            });
     let pad = if width < 80 { " " } else { "  " };
     let full = format!(
         "{pad}{provider} {}{} {}%{reset}",
@@ -584,6 +588,38 @@ fn format_bottleneck_header(
     }
 }
 
+fn find_header_balance_summary(
+    snapshot: &DashboardSnapshot,
+    available: usize,
+    width: usize,
+) -> Option<String> {
+    let (p, val) = pace_core::select_headline_credit_balance(&snapshot.providers)?;
+    let pad = if width < 80 { " " } else { "  " };
+    let label = provider_label(
+        snapshot,
+        p.id,
+        p.short_code.as_str(),
+        p.account_label.as_ref(),
+    );
+    let full = format!("{pad}{label} {val}");
+    if display_width(&full) <= available {
+        return Some(full);
+    }
+    let short = format!("{pad}{} {val}", p.short_code);
+    if display_width(&short) <= available {
+        return Some(short);
+    }
+    let val_only = format!("{pad}{val}");
+    if display_width(&val_only) <= available {
+        return Some(val_only);
+    }
+    Some(String::new())
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "2026-12-29: pass explicit render clock so header and row countdowns match"
+)]
 fn render_header(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -592,6 +628,7 @@ fn render_header(
     provider_filter: Option<ProviderId>,
     refreshing: bool,
     color_mode: ColorMode,
+    now_unix: u64,
 ) {
     let mode_tag = match mode {
         UiMode::CompactHud => "[HUD]",
@@ -664,12 +701,22 @@ fn render_header(
     );
     let available = width.saturating_sub(mode_tag.len() + 1 + tail.width() + line.width());
     if let Some(b) = &snapshot.bottleneck {
-        let label = format_bottleneck_header(snapshot, b, available, width);
+        let label = format_bottleneck_header(snapshot, b, available, width, now_unix);
         if !label.is_empty() {
             line.push_span(Span::styled(label, pace_style(&b.pace, color_mode)));
         }
     } else if snapshot.degraded_count == 0 && fresh.attention_count == 0 {
-        line.push_span(Span::styled("  idle", secondary_style(color_mode)));
+        let text = find_header_balance_summary(snapshot, available, width).unwrap_or_else(|| {
+            let idle = if width < 80 { " idle" } else { "  idle" };
+            if display_width(idle) <= available {
+                idle.to_owned()
+            } else {
+                String::new()
+            }
+        });
+        if !text.is_empty() {
+            line.push_span(Span::styled(text, secondary_style(color_mode)));
+        }
     }
     line.spans.extend(tail.spans);
     let (left, right) = split_right(area, mode_tag.len());
@@ -773,6 +820,7 @@ fn render_rows_scrolled(
     desired_start: usize,
     focus_range: Option<(usize, usize)>,
     color_mode: ColorMode,
+    now_unix: u64,
 ) -> usize {
     let cap = usize::from(area.height);
     if cap == 0 || rows.is_empty() {
@@ -819,6 +867,7 @@ fn render_rows_scrolled(
                     *focused,
                     axis_col_width,
                     color_mode,
+                    now_unix,
                 );
             }
             HudRow::Sparkline { data, note } => {
@@ -885,17 +934,9 @@ fn provider_stale_note(
     captured_at: u64,
     now_unix: u64,
 ) -> Option<String> {
-    let obs_ts = windows
-        .iter()
-        .filter_map(|w| w.observed_at_unix_secs)
-        .chain(
-            provider
-                .credit_balances
-                .iter()
-                .filter_map(|b| b.observed_at_unix_secs),
-        )
-        .min()
-        .unwrap_or(captured_at);
+    let obs_ts =
+        pace_core::windows_and_balances_min_observed_ts(windows, &provider.credit_balances)
+            .unwrap_or(captured_at);
     let age_secs = now_unix.saturating_sub(obs_ts);
     if let Some(att) = provider.last_attempt.as_ref().filter(|a| a.is_failure()) {
         return Some(format!(
@@ -969,7 +1010,13 @@ fn push_compact_hud_provider_rows<'a>(
             let stale_note = provider_stale_note(provider, windows, captured_at, now_unix);
             let primary_reset = windows
                 .first()
-                .and_then(|w| w.resets_in_secs)
+                .and_then(|w| {
+                    pace_core::effective_resets_in_secs(
+                        w.resets_in_secs,
+                        w.resets_at_unix_secs,
+                        now_unix,
+                    )
+                })
                 .map_or_else(String::new, |secs| {
                     format!("resets {}", format_duration_compact(secs))
                 });
@@ -1122,6 +1169,7 @@ fn render_compact_hud(
         state.scroll_offset,
         None,
         state.color_mode,
+        now_unix,
     )
 }
 
@@ -1148,21 +1196,27 @@ fn format_tui_credit_balance(entry: &pace_core::CreditBalanceEntry) -> String {
     )
 }
 
+fn format_inspector_balance_evidence_line(
+    provider: &ProviderSnapshot,
+    captured_at: u64,
+    now_unix: u64,
+) -> String {
+    let source = provider.source_health.kebab_slug();
+    let obs_ts = pace_core::provider_min_observed_ts(provider, captured_at);
+    let age = format_age_short(obs_ts, now_unix);
+    let acct = provider
+        .account_label
+        .as_ref()
+        .map_or_else(String::new, |a| format!("acct {a} · "));
+    format!("  {acct}{source} · observed {age}")
+}
+
 fn format_inspector_evidence_line(warning: &ObservedWarning, now_unix: u64) -> String {
     let account = warning
         .account_label
         .as_ref()
         .map_or("unknown", pace_core::NonEmptyLabel::as_str);
-    let source = match warning.source_health {
-        SourceHealth::LiveLocal => "live-local",
-        SourceHealth::LiveApi => "live-api",
-        SourceHealth::WebSession => "web-session",
-        SourceHealth::BrowserExtension => "browser-extension",
-        SourceHealth::SnapshotCache => "snapshot-cache",
-        SourceHealth::DetectedNoApi => "detected-no-api",
-        SourceHealth::Missing => "missing",
-        SourceHealth::ParseError => "parse-error",
-    };
+    let source = warning.source_health.kebab_slug();
     let obs_ts = warning
         .window
         .observed_at_unix_secs
@@ -1180,32 +1234,12 @@ fn format_inspector_evidence_line(warning: &ObservedWarning, now_unix: u64) -> S
     )
 }
 
-fn window_urgency_key(w: &QuotaWindow) -> (u8, u64, u64) {
-    let used_ppm = u64::from(w.used.to_ppm());
-    match w.pace {
-        PaceStatus::Exhausted => (3, w.resets_in_secs.unwrap_or(0), used_ppm),
-        PaceStatus::BurningHot {
-            projected_exhaustion_secs,
-            ..
-        } => (
-            2,
-            u64::MAX.saturating_sub(projected_exhaustion_secs),
-            used_ppm,
-        ),
-        PaceStatus::OnPace { headroom } => (
-            1,
-            u64::MAX.saturating_sub(u64::from(headroom.to_ppm())),
-            used_ppm,
-        ),
-        PaceStatus::Unknown => (0, used_ppm, 0),
-    }
-}
-
 fn find_focused_window_idx(
     provider: &ProviderSnapshot,
     windows: &[QuotaWindow],
     focused_warning: Option<&ObservedWarning>,
     captured_at: u64,
+    now_unix: u64,
 ) -> Option<usize> {
     let fw = focused_warning?;
     let warn_provider = fw.provider_id;
@@ -1253,7 +1287,7 @@ fn find_focused_window_idx(
                 && w.pool_label.as_ref() == target_pool
                 && w.window_secs == fw.window.window_secs
         })
-        .max_by_key(|(_, w)| window_urgency_key(w))
+        .max_by_key(|(_, w)| pace_core::window_urgency_sort_key_at(w, now_unix))
         .map(|(idx, _)| idx)
 }
 
@@ -1444,6 +1478,22 @@ fn title_budget(width: u16) -> usize {
     usize::from(width).saturating_sub(4)
 }
 
+fn format_inspector_right_path(path: Option<&str>, left: &str, width: u16) -> String {
+    path.map_or_else(
+        || "not detected".to_owned(),
+        |path| {
+            let trimmed = path.trim_end_matches(['/', '\\']);
+            if display_width(left) + display_width(path) > title_budget(width)
+                && let Some(index) = trimmed.rfind(['/', '\\'])
+            {
+                format!("…{}", &trimmed[index..])
+            } else {
+                path.to_owned()
+            }
+        },
+    )
+}
+
 fn push_inspector_provider_rows<'a>(
     rows: &mut Vec<HudRow<'a>>,
     provider: &'a ProviderSnapshot,
@@ -1473,19 +1523,7 @@ fn push_inspector_provider_rows<'a>(
         provider.account_label.as_ref(),
     );
     let left = if warn { format!("! {title}") } else { title };
-    let right = provider.detected_path.as_deref().map_or_else(
-        || "not detected".to_owned(),
-        |path| {
-            let trimmed = path.trim_end_matches(['/', '\\']);
-            if display_width(&left) + display_width(path) > title_budget(width)
-                && let Some(index) = trimmed.rfind(['/', '\\'])
-            {
-                format!("…{}", &trimmed[index..])
-            } else {
-                path.to_owned()
-            }
-        },
-    );
+    let right = format_inspector_right_path(provider.detected_path.as_deref(), &left, width);
     rows.push(HudRow::Title {
         left,
         right,
@@ -1511,23 +1549,32 @@ fn push_inspector_provider_rows<'a>(
                 });
             }
             let focused_idx =
-                find_focused_window_idx(provider, windows, focused_warning, captured_at);
-            let mut evidence_line: Option<String> = None;
-            for (win_idx, w) in windows.iter().enumerate() {
+                find_focused_window_idx(provider, windows, focused_warning, captured_at, now_unix);
+            let mut evidence_line = windows.iter().enumerate().fold(None, |acc, (win_idx, w)| {
                 let is_focused = focused_idx == Some(win_idx);
-                if is_focused && let Some(fw) = focused_warning {
-                    evidence_line = Some(format_inspector_evidence_line(fw, now_unix));
-                }
                 rows.push(HudRow::Window {
                     window: w,
                     focused: is_focused,
                 });
-            }
+                if is_focused && let Some(fw) = focused_warning {
+                    Some(format_inspector_evidence_line(fw, now_unix))
+                } else {
+                    acc
+                }
+            });
             for bal in &provider.credit_balances {
                 rows.push(HudRow::Text {
                     text: format!("    {}", format_tui_credit_balance(bal)),
                     warn: false,
                 });
+            }
+            if evidence_line.is_none() && windows.is_empty() && !provider.credit_balances.is_empty()
+            {
+                evidence_line = Some(format_inspector_balance_evidence_line(
+                    provider,
+                    captured_at,
+                    now_unix,
+                ));
             }
             if failed {
                 push_inspector_attempt_row(rows, provider, None);
@@ -1599,6 +1646,7 @@ fn render_inspector(
         state.scroll_offset,
         focus_range,
         state.color_mode,
+        now_unix,
     )
 }
 
@@ -2313,7 +2361,7 @@ fn render_spend_view(
     }
 
     let rows = build_spend_rows(snap, area.width);
-    render_rows_scrolled(frame, area, &rows, state.scroll_offset, None, color_mode)
+    render_rows_scrolled(frame, area, &rows, state.scroll_offset, None, color_mode, 0)
 }
 
 fn render_provider_title_row(
@@ -2386,6 +2434,7 @@ fn render_window_row(
     focused: bool,
     axis_col_width: u16,
     color_mode: ColorMode,
+    now_unix: u64,
 ) {
     let percent_width = 6;
     let reset_width = 9;
@@ -2432,16 +2481,24 @@ fn render_window_row(
         cols[2],
     );
 
-    let reset_str = w.resets_in_secs.map_or_else(
-        || " ".to_owned(),
-        |secs| format!(" {:>7}", format_duration_compact(secs)),
-    );
+    let reset_str =
+        pace_core::effective_resets_in_secs(w.resets_in_secs, w.resets_at_unix_secs, now_unix)
+            .map_or_else(
+                || " ".to_owned(),
+                |secs| format!(" {:>7}", format_duration_compact(secs)),
+            );
     frame.render_widget(
         Paragraph::new(Span::styled(reset_str, secondary_style(color_mode))),
         cols[3],
     );
 
-    let pace = format_pace_verdict(&w.pace, w.used);
+    let pace = format_pace_verdict_with_reset(
+        &w.pace,
+        w.used,
+        pace_core::effective_resets_in_secs(w.resets_in_secs, w.resets_at_unix_secs, now_unix)
+            .is_some()
+            || w.resets_at_unix_secs.is_some(),
+    );
     let verdict = if let (Some(spent), Some(budget)) = (w.cost_usd, w.budget_usd) {
         let cost = format_usd_budget_pair(spent, budget);
         let available = usize::from(cols[4].width).saturating_sub(display_width(&pace));
@@ -2686,6 +2743,7 @@ mod tests {
                         false,
                         16,
                         ColorMode::NoColor,
+                        1_765_000_000,
                     );
                 })?;
                 let buf = terminal.backend().buffer();
@@ -2741,6 +2799,300 @@ mod tests {
             .collect();
         assert!(texts.iter().any(|t| t.contains("$0.00 USD remaining")));
         assert!(texts.iter().any(|t| t.contains("¥50.00 CNY remaining")));
+
+        let dash = pace_core::build_dashboard(now, vec![p]);
+        let mut insp_rows = Vec::new();
+        push_inspector_provider_rows(
+            &mut insp_rows,
+            &dash.providers[0],
+            true,
+            &dash,
+            None,
+            80,
+            now + 30,
+        );
+        let insp_texts: Vec<String> = insp_rows
+            .into_iter()
+            .filter_map(|r| match r {
+                HudRow::Text { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            insp_texts.iter().any(|t| t.contains("acct default")
+                && t.contains("live-api")
+                && t.contains("observed")),
+            "expected balance-only provenance in inspector: {insp_texts:?}"
+        );
+
+        // Full rendered header displays positive balance instead of "idle".
+        let backend = ratatui::backend::TestBackend::new(80, 12);
+        let mut terminal = ratatui::Terminal::new(backend)?;
+        terminal.draw(|frame| {
+            render_header(
+                frame,
+                Rect::new(0, 0, 80, 2),
+                &dash,
+                UiMode::CompactHud,
+                None,
+                false,
+                ColorMode::NoColor,
+                now,
+            );
+        })?;
+        let header: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect();
+        assert!(header.contains("DeepSeek ¥50.00 CNY"), "{header}");
+        assert!(!header.contains("idle"), "{header}");
+        Ok(())
+    }
+
+    #[test]
+    fn tui_timestamp_only_balance_window_shows_countdown_and_pace_unknown()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_765_000_000_u64;
+        // Timestamp-only Balance window renders known 2h countdown alongside "pace unknown".
+        let ts_win = pace_core::make_quota_window(
+            pace_core::WindowKind::Balance,
+            Some(pace_core::NonEmptyLabel::new("Key limit")?),
+            pace_core::Ratio::clamped(0.25)?,
+            None,
+            pace_core::WindowDuration::MONTHLY_30D,
+            Some(now),
+            None,
+            None,
+        )
+        .with_resets_at(Some(now + 7200));
+        let ts_dash = pace_core::build_dashboard(
+            now,
+            vec![ProviderSnapshot {
+                id: ProviderId::OpenRouter,
+                display_name: pace_core::NonEmptyLabel::new("OpenRouter")?,
+                short_code: pace_core::NonEmptyLabel::new("OpenRouter")?,
+                account_label: Some(pace_core::NonEmptyLabel::new("default")?),
+                account_active: None,
+                source_health: SourceHealth::LiveApi,
+                detected_path: None,
+                state: ProviderState::Active {
+                    plan_label: pace_core::NonEmptyLabel::new("OpenRouter")?,
+                    windows: vec![ts_win],
+                    sparkline: Vec::new(),
+                    allowance_history: Vec::new(),
+                    top_attribution: None,
+                },
+                last_attempt: None,
+                reset_tokens: None,
+                quota_model: Some(pace_core::QuotaModel::CreditBalance),
+                credit_balances: Vec::new(),
+            }],
+        );
+        let ts_backend = ratatui::backend::TestBackend::new(100, 12);
+        let mut ts_term = ratatui::Terminal::new(ts_backend)?;
+        ts_term.draw(|frame| {
+            let win = match &ts_dash.providers[0].state {
+                ProviderState::Active { windows, .. } => &windows[0],
+                _ => return,
+            };
+            render_window_row(
+                frame,
+                Rect::new(0, 0, 100, 1),
+                win,
+                false,
+                18,
+                ColorMode::NoColor,
+                now,
+            );
+        })?;
+        let ts_row: String = ts_term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect();
+        assert!(
+            ts_row.contains("2h") && ts_row.contains("pace unknown"),
+            "{ts_row}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tui_balance_only_header_keeps_account_identity_when_wide()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_765_000_000_u64;
+        let mk_ds = |acct: &str, active: bool, amt: f64| ProviderSnapshot {
+            id: ProviderId::DeepSeek,
+            display_name: pace_core::NonEmptyLabel::new("DeepSeek")
+                .unwrap_or_else(|_| unreachable!()),
+            short_code: pace_core::NonEmptyLabel::new("DeepSeek")
+                .unwrap_or_else(|_| unreachable!()),
+            account_label: Some(
+                pace_core::NonEmptyLabel::new(acct).unwrap_or_else(|_| unreachable!()),
+            ),
+            account_active: Some(active),
+            source_health: SourceHealth::LiveApi,
+            detected_path: None,
+            state: ProviderState::Active {
+                plan_label: pace_core::NonEmptyLabel::new("DeepSeek")
+                    .unwrap_or_else(|_| unreachable!()),
+                windows: Vec::new(),
+                sparkline: Vec::new(),
+                allowance_history: Vec::new(),
+                top_attribution: None,
+            },
+            last_attempt: None,
+            reset_tokens: None,
+            quota_model: Some(pace_core::QuotaModel::CreditBalance),
+            credit_balances: pace_core::CreditBalanceEntry::new(
+                "USD",
+                Some(amt),
+                None,
+                None,
+                None,
+                Some(now),
+            )
+            .into_iter()
+            .collect(),
+        };
+        let dash = pace_core::build_dashboard(
+            now,
+            vec![mk_ds("personal", true, 5.0), mk_ds("work", false, 10.0)],
+        );
+        let wide = find_header_balance_summary(&dash, 60, 100).ok_or("missing wide")?;
+        assert!(wide.contains("DeepSeek (personal) $5.00 USD"), "{wide}");
+        let narrow = find_header_balance_summary(&dash, 22, 60).ok_or("missing narrow")?;
+        assert!(narrow.contains("DeepSeek $5.00 USD"), "{narrow}");
+        Ok(())
+    }
+
+    #[test]
+    fn tui_header_and_row_share_live_countdown_clock() -> Result<(), Box<dyn std::error::Error>> {
+        let t0 = 1_765_000_000_u64;
+        let win = pace_core::make_quota_window(
+            pace_core::WindowKind::Balance,
+            Some(pace_core::NonEmptyLabel::new("Key limit")?),
+            pace_core::Ratio::ONE,
+            None,
+            pace_core::WindowDuration::MONTHLY_30D,
+            Some(t0),
+            None,
+            None,
+        )
+        .with_resets_at(Some(t0 + 65));
+        let dash = pace_core::build_dashboard(
+            t0,
+            vec![ProviderSnapshot {
+                id: ProviderId::OpenRouter,
+                display_name: pace_core::NonEmptyLabel::new("OpenRouter")?,
+                short_code: pace_core::NonEmptyLabel::new("OpenRouter")?,
+                account_label: Some(pace_core::NonEmptyLabel::new("default")?),
+                account_active: None,
+                source_health: SourceHealth::LiveApi,
+                detected_path: None,
+                state: ProviderState::Active {
+                    plan_label: pace_core::NonEmptyLabel::new("OpenRouter")?,
+                    windows: vec![win],
+                    sparkline: Vec::new(),
+                    allowance_history: Vec::new(),
+                    top_attribution: None,
+                },
+                last_attempt: None,
+                reset_tokens: None,
+                quota_model: Some(pace_core::QuotaModel::CreditBalance),
+                credit_balances: Vec::new(),
+            }],
+        );
+        let backend = ratatui::backend::TestBackend::new(100, 12);
+        let mut terminal = ratatui::Terminal::new(backend)?;
+        let mut state = TuiState::default();
+        terminal.draw(|frame| {
+            render_dashboard_with_spend_at(frame, &dash, None, &mut state, t0 + 10);
+        })?;
+        let rendered: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect();
+        assert_eq!(rendered.matches("<1m").count(), 3, "{rendered}");
+        assert!(!rendered.contains("· 1m"), "{rendered}");
+        assert!(!rendered.contains("resets 1m"), "{rendered}");
+        assert!(!rendered.contains(" 1m "), "{rendered}");
+        Ok(())
+    }
+
+    #[test]
+    fn tui_narrow_header_never_clips_monetary_balance() -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_765_000_000_u64;
+        let dash = pace_core::build_dashboard(
+            now,
+            vec![ProviderSnapshot {
+                id: ProviderId::DeepSeek,
+                display_name: pace_core::NonEmptyLabel::new("DeepSeek")?,
+                short_code: pace_core::NonEmptyLabel::new("DeepSeek")?,
+                account_label: Some(pace_core::NonEmptyLabel::new("default")?),
+                account_active: None,
+                source_health: SourceHealth::LiveApi,
+                detected_path: None,
+                state: ProviderState::Active {
+                    plan_label: pace_core::NonEmptyLabel::new("DeepSeek")?,
+                    windows: Vec::new(),
+                    sparkline: Vec::new(),
+                    allowance_history: Vec::new(),
+                    top_attribution: None,
+                },
+                last_attempt: None,
+                reset_tokens: None,
+                quota_model: Some(pace_core::QuotaModel::CreditBalance),
+                credit_balances: pace_core::CreditBalanceEntry::new(
+                    "USD",
+                    Some(123.45),
+                    None,
+                    None,
+                    None,
+                    Some(now),
+                )
+                .into_iter()
+                .collect(),
+            }],
+        );
+        for (cols, expect_val) in [(24_u16, true), (20_u16, false)] {
+            let backend = ratatui::backend::TestBackend::new(cols, 6);
+            let mut terminal = ratatui::Terminal::new(backend)?;
+            terminal.draw(|frame| {
+                render_header(
+                    frame,
+                    Rect::new(0, 0, cols, 2),
+                    &dash,
+                    UiMode::CompactHud,
+                    None,
+                    false,
+                    ColorMode::NoColor,
+                    now,
+                );
+            })?;
+            let header: String = terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .take(usize::from(cols))
+                .map(ratatui::buffer::Cell::symbol)
+                .collect();
+            if expect_val {
+                assert!(header.contains("$123.45 USD"), "{header}");
+            } else {
+                assert!(!header.contains("$12"), "{header}");
+                assert!(!header.contains("idle"), "{header}");
+            }
+        }
         Ok(())
     }
 }

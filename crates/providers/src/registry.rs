@@ -93,6 +93,8 @@ struct CachedSnapshotFile {
     budgets_fingerprint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     auth_index_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tier_b_slot_gens: Vec<crate::tier_b_balance::CachedTierBSlotGen>,
 }
 
 /// Shared runtime inputs supplied to each provider adapter during a probe sweep.
@@ -117,6 +119,24 @@ pub struct ProviderProbeContext<'a> {
     pub auth_index: &'a crate::secret_store::AuthIndex,
 }
 
+/// Exact Tier B slot identity resolved during a sweep for mid-sweep pruning and conflict checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TierBProbedSlot {
+    pub(crate) provider: ProviderId,
+    pub(crate) account_label: String,
+    pub(crate) region: Option<crate::secret_store::ApiRegion>,
+    pub(crate) key_scope: Option<crate::secret_store::AuthKeyScope>,
+    pub(crate) revision: u64,
+    pub(crate) cred_fingerprint: Option<String>,
+    pub(crate) slot_epoch: Option<u64>,
+    pub(crate) balance_observed_at: Option<u64>,
+    pub(crate) balance_publish_seq: Option<u64>,
+    pub(crate) pre_unauth_seq: Option<u64>,
+    pub(crate) pre_publish_floor: u64,
+    pub(crate) pre_slot_publish_seq: Option<u64>,
+    pub(crate) aborted_mid_sweep: bool,
+}
+
 /// Raw probe output produced by a [`ProviderAdapter`] before web-telemetry merging.
 pub struct ProviderProbeOutcome {
     /// Primary provider snapshot.
@@ -125,6 +145,8 @@ pub struct ProviderProbeOutcome {
     pub extra_snapshots: Vec<ProviderSnapshot>,
     /// Optional Claude OAuth auth metadata for snapshot cache validation.
     pub(crate) claude_auth: Option<claude_pro::ClaudeSnapshotAuth>,
+    /// Exact Tier B slot `(region, revision)` pairs probed during this adapter call.
+    pub(crate) tier_b_slots: Vec<TierBProbedSlot>,
 }
 
 impl ProviderProbeOutcome {
@@ -135,6 +157,7 @@ impl ProviderProbeOutcome {
             snapshot,
             extra_snapshots: Vec::new(),
             claude_auth: None,
+            tier_b_slots: Vec::new(),
         }
     }
 
@@ -142,6 +165,13 @@ impl ProviderProbeOutcome {
     #[must_use]
     pub fn with_extra_snapshots(mut self, extra_snapshots: Vec<ProviderSnapshot>) -> Self {
         self.extra_snapshots = extra_snapshots;
+        self
+    }
+
+    /// Attaches exact Tier B slot identities probed during this adapter call.
+    #[must_use]
+    pub(crate) fn with_tier_b_slots(mut self, tier_b_slots: Vec<TierBProbedSlot>) -> Self {
+        self.tier_b_slots = tier_b_slots;
         self
     }
 }
@@ -196,6 +226,7 @@ impl ProviderAdapter for ClaudeAdapter {
             snapshot,
             extra_snapshots: Vec::new(),
             claude_auth: Some(auth),
+            tier_b_slots: Vec::new(),
         }
     }
 }
@@ -436,13 +467,30 @@ fn retain_visible_providers(providers: &mut Vec<ProviderSnapshot>) {
     });
 }
 
-fn normalize_account_active(providers: &mut [ProviderSnapshot]) {
+type ConfiguredAccountSet = std::collections::BTreeSet<(ProviderId, String)>;
+
+fn configured_accounts_from_index(fs: &dyn FileSystem) -> ConfiguredAccountSet {
+    load_auth_index_or_empty(fs)
+        .entries
+        .into_iter()
+        .map(|e| (e.provider_id, e.account_label))
+        .collect()
+}
+
+fn configured_accounts_from_slots(probed_slots: &TierBSlotMap) -> ConfiguredAccountSet {
+    probed_slots.keys().cloned().collect()
+}
+
+fn normalize_account_active_with_configured(
+    providers: &mut [ProviderSnapshot],
+    configured_set: &ConfiguredAccountSet,
+) {
     let mut groups: std::collections::BTreeMap<ProviderId, Vec<usize>> =
         std::collections::BTreeMap::new();
     for (idx, p) in providers.iter().enumerate() {
         groups.entry(p.id).or_default().push(idx);
     }
-    for indices in groups.into_values() {
+    for (id, indices) in groups {
         if indices.len() == 1 {
             if let Some(&idx) = indices.first()
                 && let Some(p) = providers.get_mut(idx)
@@ -451,27 +499,70 @@ fn normalize_account_active(providers: &mut [ProviderSnapshot]) {
             }
             continue;
         }
-        let has_active = indices
+        let configured: Vec<usize> = indices
             .iter()
-            .filter_map(|&idx| providers.get(idx))
-            .any(|p| p.account_active == Some(true));
-        if !has_active {
-            let promote = indices
+            .copied()
+            .filter(|&idx| {
+                providers
+                    .get(idx)
+                    .and_then(|p| p.account_label.as_ref())
+                    .is_some_and(|acct| configured_set.contains(&(id, acct.as_str().to_owned())))
+            })
+            .collect();
+        let promote = if configured.is_empty() {
+            indices
                 .iter()
                 .copied()
                 .find(|&idx| {
                     providers
                         .get(idx)
-                        .is_some_and(|p| matches!(p.state, ProviderState::Active { .. }))
+                        .is_some_and(|p| p.account_active == Some(true))
                 })
-                .or_else(|| indices.first().copied());
-            for idx in indices {
-                if let Some(p) = providers.get_mut(idx) {
-                    p.account_active = Some(promote == Some(idx));
-                }
+                .or_else(|| {
+                    indices.iter().copied().find(|&idx| {
+                        providers
+                            .get(idx)
+                            .is_some_and(|p| matches!(p.state, ProviderState::Active { .. }))
+                    })
+                })
+                .or_else(|| indices.first().copied())
+        } else {
+            configured
+                .iter()
+                .copied()
+                .find(|&idx| {
+                    providers.get(idx).is_some_and(|p| {
+                        p.account_active == Some(true)
+                            && matches!(p.state, ProviderState::Active { .. })
+                    })
+                })
+                .or_else(|| {
+                    configured.iter().copied().find(|&idx| {
+                        providers
+                            .get(idx)
+                            .is_some_and(|p| matches!(p.state, ProviderState::Active { .. }))
+                    })
+                })
+                .or_else(|| {
+                    configured.iter().copied().find(|&idx| {
+                        providers
+                            .get(idx)
+                            .is_some_and(|p| p.account_active == Some(true))
+                    })
+                })
+                .or_else(|| configured.first().copied())
+        };
+        for idx in indices {
+            if let Some(p) = providers.get_mut(idx) {
+                p.account_active = Some(promote == Some(idx));
             }
         }
     }
+}
+
+#[cfg(test)]
+fn normalize_account_active(providers: &mut [ProviderSnapshot]) {
+    normalize_account_active_with_configured(providers, &ConfiguredAccountSet::new());
 }
 
 struct CollectedSecondary {
@@ -604,13 +695,28 @@ fn load_auth_index_or_empty(fs: &dyn FileSystem) -> crate::secret_store::AuthInd
     }
 }
 
+type TierBSlotMap = std::collections::BTreeMap<(ProviderId, String), TierBProbedSlot>;
+type PreWebLocalAttempts = std::collections::BTreeMap<ProviderId, pace_core::RefreshAttempt>;
+
+struct ProbeSweepResult {
+    snapshot: DashboardSnapshot,
+    claude_auth: claude_pro::ClaudeSnapshotAuth,
+    tier_b_slots: TierBSlotMap,
+    attached_budgets: crate::budgets::AttachedBudgetsMap,
+    pre_web_local_attempts: PreWebLocalAttempts,
+}
+
+struct ParallelProbeOutput {
+    snapshots: Vec<(ProviderSnapshot, Vec<ProviderSnapshot>, u64)>,
+    claude_auth: claude_pro::ClaudeSnapshotAuth,
+    tier_b_slots: TierBSlotMap,
+    pre_web_local_attempts: PreWebLocalAttempts,
+}
+
 fn run_adapters_parallel(
     registry: &ProviderRegistry,
     ctx_ref: &ProviderProbeContext<'_>,
-) -> (
-    Vec<(ProviderSnapshot, Vec<ProviderSnapshot>, u64)>,
-    claude_pro::ClaudeSnapshotAuth,
-) {
+) -> ParallelProbeOutput {
     let fs = ctx_ref.fs;
     let clock = ctx_ref.clock;
     thread::scope(|s| {
@@ -624,22 +730,32 @@ fn run_adapters_parallel(
                     id,
                     s.spawn(move || {
                         let outcome = adapter_ref.probe(ctx_ref);
+                        let raw_local_attempt = outcome.snapshot.last_attempt.clone();
                         let merged = crate::web_telemetry::merge_with_web_telemetry(
                             fs,
                             clock,
                             outcome.snapshot,
                         );
+                        let is_web_merged = matches!(
+                            merged.source_health,
+                            SourceHealth::WebSession | SourceHealth::BrowserExtension
+                        );
+                        let pre_web_attempt = is_web_merged.then_some(raw_local_attempt).flatten();
                         let auth = outcome.claude_auth.map(|a| {
-                            if matches!(
-                                merged.source_health,
-                                SourceHealth::WebSession | SourceHealth::BrowserExtension
-                            ) {
+                            if is_web_merged {
                                 claude_pro::ClaudeSnapshotAuth::NonOauth
                             } else {
                                 a
                             }
                         });
-                        (merged, outcome.extra_snapshots, clock.now_unix_secs(), auth)
+                        (
+                            merged,
+                            outcome.extra_snapshots,
+                            clock.now_unix_secs(),
+                            auth,
+                            outcome.tier_b_slots,
+                            pre_web_attempt,
+                        )
                     }),
                 )
             })
@@ -647,26 +763,41 @@ fn run_adapters_parallel(
 
         let mut results = Vec::with_capacity(handles.len());
         let mut claude_auth = claude_pro::ClaudeSnapshotAuth::NonOauth;
+        let mut tier_b_slots = TierBSlotMap::new();
+        let mut pre_web_local_attempts = PreWebLocalAttempts::new();
         for (id, handle) in handles {
-            let (snap, extras, ts, auth) = handle
-                .join()
-                .unwrap_or_else(|_| panicked_provider_result(fs, clock, id));
+            let (snap, extras, ts, auth, probed_slots, pre_web_attempt) =
+                handle.join().unwrap_or_else(|_| {
+                    let (s, e, t, a) = panicked_provider_result(fs, clock, id);
+                    (s, e, t, a, Vec::new(), None)
+                });
             if let Some(a) = auth {
                 claude_auth = a;
             }
+            if let Some(att) = pre_web_attempt {
+                pre_web_local_attempts.insert(id, att);
+            }
+            for slot in probed_slots {
+                tier_b_slots.insert((slot.provider, slot.account_label.clone()), slot);
+            }
             results.push((snap, extras, ts));
         }
-        (results, claude_auth)
+        ParallelProbeOutput {
+            snapshots: results,
+            claude_auth,
+            tier_b_slots,
+            pre_web_local_attempts,
+        }
     })
 }
 
-fn probe_all_with_registry(
+fn probe_all_with_registry_detailed(
     registry: &ProviderRegistry,
     fs: &dyn FileSystem,
     cmd: &dyn CommandRunner,
     clock: &dyn Clock,
     opts: &ProbeSweepOpts<'_>,
-) -> (DashboardSnapshot, claude_pro::ClaudeSnapshotAuth) {
+) -> ProbeSweepResult {
     let cache = load_usage_cache(fs);
     let auth_index = load_auth_index_or_empty(fs);
     let ctx = ProviderProbeContext {
@@ -680,7 +811,12 @@ fn probe_all_with_registry(
         secret_store: opts.secret_store,
         auth_index: &auth_index,
     };
-    let (snapshots, mut claude_auth) = run_adapters_parallel(registry, &ctx);
+    let ParallelProbeOutput {
+        snapshots,
+        mut claude_auth,
+        tier_b_slots,
+        pre_web_local_attempts,
+    } = run_adapters_parallel(registry, &ctx);
 
     let dashboard_now = clock.now_unix_secs();
     let mut normalized: Vec<ProviderSnapshot> = Vec::with_capacity(snapshots.len());
@@ -706,8 +842,9 @@ fn probe_all_with_registry(
             .collect();
         push_provider_with_cached_accounts(&mut normalized, primary, extras, &cache, dashboard_now);
     }
-    normalize_account_active(&mut normalized);
-    match crate::budgets::load_budgets(fs) {
+    let configured_set = configured_accounts_from_slots(&tier_b_slots);
+    normalize_account_active_with_configured(&mut normalized, &configured_set);
+    let attached_budgets = match crate::budgets::load_budgets(fs) {
         crate::budgets::BudgetsLoad::Loaded(ref cfg) => {
             let anchor_clock = VirtualClock::new(dashboard_now);
             crate::budgets::attach_local_budgets_with_tz(
@@ -718,15 +855,16 @@ fn probe_all_with_registry(
                 opts.persist_cache_root,
                 cfg,
                 &mut normalized,
-            );
+            )
         }
         crate::budgets::BudgetsLoad::Corrupt(ref err) => {
             tracing::warn!(reason = %err, "ignoring corrupt budgets.json");
+            crate::budgets::AttachedBudgetsMap::new()
         }
-        crate::budgets::BudgetsLoad::Missing => {}
-    }
+        crate::budgets::BudgetsLoad::Missing => crate::budgets::AttachedBudgetsMap::new(),
+    };
     retain_visible_providers(&mut normalized);
-    normalize_account_active(&mut normalized);
+    normalize_account_active_with_configured(&mut normalized, &configured_set);
     assign_quota_models(&mut normalized);
     if !normalized
         .iter()
@@ -735,7 +873,35 @@ fn probe_all_with_registry(
         claude_auth = claude_pro::ClaudeSnapshotAuth::NonOauth;
     }
 
-    (build_dashboard(dashboard_now, normalized), claude_auth)
+    ProbeSweepResult {
+        snapshot: build_dashboard(dashboard_now, normalized),
+        claude_auth,
+        tier_b_slots,
+        attached_budgets,
+        pre_web_local_attempts,
+    }
+}
+
+#[cfg(test)]
+fn probe_all_with_registry(
+    registry: &ProviderRegistry,
+    fs: &dyn FileSystem,
+    cmd: &dyn CommandRunner,
+    clock: &dyn Clock,
+    opts: &ProbeSweepOpts<'_>,
+) -> (DashboardSnapshot, claude_pro::ClaudeSnapshotAuth) {
+    let res = probe_all_with_registry_detailed(registry, fs, cmd, clock, opts);
+    (res.snapshot, res.claude_auth)
+}
+
+fn probe_all_internal_detailed(
+    fs: &dyn FileSystem,
+    cmd: &dyn CommandRunner,
+    clock: &dyn Clock,
+    opts: &ProbeSweepOpts<'_>,
+) -> ProbeSweepResult {
+    let registry = ProviderRegistry::default_builtin();
+    probe_all_with_registry_detailed(&registry, fs, cmd, clock, opts)
 }
 
 fn probe_all_internal(
@@ -744,8 +910,8 @@ fn probe_all_internal(
     clock: &dyn Clock,
     opts: &ProbeSweepOpts<'_>,
 ) -> (DashboardSnapshot, claude_pro::ClaudeSnapshotAuth) {
-    let registry = ProviderRegistry::default_builtin();
-    probe_all_with_registry(&registry, fs, cmd, clock, opts)
+    let res = probe_all_internal_detailed(fs, cmd, clock, opts);
+    (res.snapshot, res.claude_auth)
 }
 
 /// Probes all registered providers in parallel using the injected boundaries and a caller-supplied
@@ -789,7 +955,10 @@ pub fn probe_local_system() -> DashboardSnapshot {
     if let Some(ref cache_dir) = persist_cache {
         crate::watchdog::maybe_sweep_once_for_cache_root(cache_dir);
     }
-    let pre_web_fp = crate::web_telemetry::web_telemetry_state_fingerprint(&fs);
+    let pre_web_by_provider = crate::web_telemetry::web_telemetry_provider_fingerprints(&fs);
+    let pre_web_fp = crate::web_telemetry::aggregate_web_state_fingerprint(&pre_web_by_provider);
+    let pre_auth_index_fp = crate::secret_store::auth_index_state_fingerprint(&fs);
+    let pre_budgets_fp = crate::budgets::budgets_state_fingerprint(&fs);
     let tz = crate::spend::SpendTimeZone::SystemLocal;
     let opts = ProbeSweepOpts {
         persist_cache_root: persist_cache.as_deref(),
@@ -798,19 +967,60 @@ pub fn probe_local_system() -> DashboardSnapshot {
         budget_tz: &tz,
         secret_store: &secret_store,
     };
-    let mut snapshot = probe_all_internal(&fs, &cmd, &clock, &opts).0;
-    let post_web_fp = crate::web_telemetry::web_telemetry_state_fingerprint(&fs);
+    let sweep = probe_all_internal_detailed(&fs, &cmd, &clock, &opts);
+    let post_web_by_provider = crate::web_telemetry::web_telemetry_provider_fingerprints(&fs);
+    let post_web_fp = crate::web_telemetry::aggregate_web_state_fingerprint(&post_web_by_provider);
+    let post_auth_index_fp = crate::secret_store::auth_index_state_fingerprint(&fs);
+    let post_budgets_fp = crate::budgets::budgets_state_fingerprint(&fs);
+    let (mut snapshot, unauth_conflict) = reconcile_pre_lock_sweep(
+        &fs,
+        &clock,
+        sweep.snapshot,
+        &sweep.tier_b_slots,
+        &sweep.attached_budgets,
+        post_auth_index_fp != pre_auth_index_fp,
+        post_budgets_fp != pre_budgets_fp,
+    );
     if let Some(ref cache_dir) = persist_cache {
-        let _ = crate::history::record_and_attach_allowance_history_if_web_unchanged(
+        let fps = SweepFingerprints {
+            pre_web: &pre_web_fp,
+            post_web: &post_web_fp,
+            pre_web_by_provider: &pre_web_by_provider,
+            post_web_by_provider: &post_web_by_provider,
+            pre_auth: &pre_auth_index_fp,
+            post_auth: &post_auth_index_fp,
+            pre_budgets: &pre_budgets_fp,
+            post_budgets: &post_budgets_fp,
+            attached_budgets: &sweep.attached_budgets,
+            pre_web_local_attempts: &sweep.pre_web_local_attempts,
+        };
+        let outcome = recheck_history_and_unauth_conflicts(
+            &fs,
+            &clock,
             cache_dir,
             &mut snapshot,
-            || {
-                post_web_fp == pre_web_fp
-                    && crate::web_telemetry::web_telemetry_state_fingerprint(&fs) == pre_web_fp
-            },
+            &sweep.tier_b_slots,
+            &fps,
+            unauth_conflict,
+            |_, _, _| {},
+        );
+        snapshot = reconcile_post_lock_outcome(
+            &fs,
+            &clock,
+            Some(cache_dir.as_path()),
+            snapshot,
+            &sweep.tier_b_slots,
+            &fps,
+            &outcome,
         );
     }
     snapshot
+}
+
+struct LoadedCachedSnapshot {
+    snapshot: DashboardSnapshot,
+    claude_auth: claude_pro::ClaudeSnapshotAuth,
+    budgets_fingerprint: Option<String>,
 }
 
 fn load_cached_snapshot_at(
@@ -819,11 +1029,11 @@ fn load_cached_snapshot_at(
     clock: &dyn Clock,
     max_age_secs: u64,
     allow_macos_keychain: bool,
-) -> Option<(String, DashboardSnapshot, claude_pro::ClaudeSnapshotAuth)> {
+) -> Option<LoadedCachedSnapshot> {
     let now = clock.now_unix_secs();
-    let cache_path = fs
-        .cache_dir()
-        .map(|dir| join_path(&dir, &["pace", "last-snapshot.json"]))?;
+    let cache_dir = fs.cache_dir()?;
+    let pace_dir = crate::cache::check_real_parent_dir(fs, &cache_dir, &["pace"]).ok()??;
+    let cache_path = join_path(&pace_dir, &["last-snapshot.json"]);
 
     if let Ok((raw, false)) = fs.read_regular_bytes_bounded(&cache_path, MAX_SNAPSHOT_FILE_BYTES)
         && let Ok(cached) = serde_json::from_slice::<CachedSnapshotFile>(&raw)
@@ -841,6 +1051,18 @@ fn load_cached_snapshot_at(
         }
         let current_auth_index_fp = crate::secret_store::auth_index_state_fingerprint(fs);
         if cached.auth_index_fingerprint != current_auth_index_fp {
+            return None;
+        }
+        if crate::tier_b_balance::has_slot_epoch_mismatch_for_snapshot(fs, &cached.tier_b_slot_gens)
+        {
+            return None;
+        }
+        if crate::tier_b_balance::has_invalidated_tier_b_slot_for_snapshot(
+            fs,
+            &cached.snapshot,
+            &cached.tier_b_slot_gens,
+            now,
+        ) {
             return None;
         }
         let claude_is_active = cached.snapshot.providers.iter().any(|p| {
@@ -862,7 +1084,11 @@ fn load_cached_snapshot_at(
                 return None;
             }
         };
-        return Some((cache_path, cached.snapshot, auth));
+        return Some(LoadedCachedSnapshot {
+            snapshot: cached.snapshot,
+            claude_auth: auth,
+            budgets_fingerprint: cached.budgets_fingerprint,
+        });
     }
 
     None
@@ -876,9 +1102,15 @@ pub fn load_cached_snapshot(max_age_secs: u64) -> Option<DashboardSnapshot> {
     let clock = SystemClock;
     let now = clock.now_unix_secs();
     let cache_root = fs.cache_dir().map(PathBuf::from);
+    let configured = configured_accounts_from_index(&fs);
     let snap = load_cached_snapshot_at(&fs, &cmd, &clock, max_age_secs, cfg!(target_os = "macos"))
-        .map(|(_, snap, _)| {
-            advance_cached_snapshot_with_history(snap, now, cache_root.as_deref())
+        .map(|loaded| {
+            advance_cached_snapshot_with_history(
+                loaded.snapshot,
+                now,
+                cache_root.as_deref(),
+                &configured,
+            )
         })?;
     if let Some(ref cache) = cache_root {
         record_observation_in_cache(cache, &snap);
@@ -950,23 +1182,15 @@ fn provider_observed_at(provider: &ProviderSnapshot, fallback: u64) -> Option<u6
     let ProviderState::Active { windows, .. } = &provider.state else {
         return None;
     };
-    let min_win_ts = windows
-        .iter()
-        .filter_map(|w| w.observed_at_unix_secs)
-        .chain(
-            provider
-                .credit_balances
-                .iter()
-                .filter_map(|b| b.observed_at_unix_secs),
-        )
-        .min();
-    min_win_ts.or_else(|| {
-        matches!(
-            provider.source_health,
-            SourceHealth::LiveLocal | SourceHealth::LiveApi
-        )
-        .then_some(fallback)
-    })
+    pace_core::windows_and_balances_min_observed_ts(windows, &provider.credit_balances).or_else(
+        || {
+            matches!(
+                provider.source_health,
+                SourceHealth::LiveLocal | SourceHealth::LiveApi
+            )
+            .then_some(fallback)
+        },
+    )
 }
 
 fn advance_window_clock(
@@ -993,10 +1217,14 @@ fn advance_window_clock(
         if ra <= now_secs {
             return None;
         }
-        let new_rem = ra - now_secs;
-        let total_secs = w.window_secs.as_secs();
-        let elapsed_secs = total_secs.saturating_sub(new_rem);
-        Some(Ratio::from_parts(elapsed_secs, total_secs).unwrap_or(Ratio::ONE))
+        if w.kind == pace_core::WindowKind::Balance {
+            None
+        } else {
+            let new_rem = ra - now_secs;
+            let total_secs = w.window_secs.as_secs();
+            let elapsed_secs = total_secs.saturating_sub(new_rem);
+            Some(Ratio::from_parts(elapsed_secs, total_secs).unwrap_or(Ratio::ONE))
+        }
     } else {
         None
     };
@@ -1013,7 +1241,9 @@ fn advance_window_clock(
             w.cost_usd,
             w.budget_usd,
         )
-        .with_resets_at(resets_at),
+        .with_resets_at(resets_at)
+        .with_local_budget(w.is_local_budget)
+        .with_local_budget_live(w.local_budget_live),
     )
 }
 
@@ -1028,15 +1258,7 @@ fn provider_age_cap_reason(
     let ProviderState::Active { windows, .. } = state else {
         return None;
     };
-    let obs_ts = windows
-        .iter()
-        .filter_map(|w| w.observed_at_unix_secs)
-        .chain(
-            credit_balances
-                .iter()
-                .filter_map(|b| b.observed_at_unix_secs),
-        )
-        .min()
+    let obs_ts = pace_core::windows_and_balances_min_observed_ts(windows, credit_balances)
         .unwrap_or(base_ts);
     match source_health {
         SourceHealth::WebSession | SourceHealth::BrowserExtension
@@ -1100,44 +1322,126 @@ const fn resolve_advanced_source_health(
 }
 
 fn resolve_advanced_last_attempt(
+    source_health: SourceHealth,
     last_attempt: Option<pace_core::RefreshAttempt>,
     policy: AdvanceLivePolicy,
     dropped_any: bool,
     is_aged: bool,
     now_secs: u64,
 ) -> Option<pace_core::RefreshAttempt> {
+    let is_web = matches!(
+        source_health,
+        SourceHealth::WebSession | SourceHealth::BrowserExtension
+    );
     if dropped_any {
-        Some(preserve_failure_or_stale(
-            last_attempt,
-            now_secs,
-            "Shorter window reset since last cached observation",
-        ))
+        let msg = if is_web {
+            "Shorter window reset since last web sync"
+        } else {
+            "Shorter window reset since last cached observation"
+        };
+        Some(preserve_failure_or_stale(last_attempt, now_secs, msg))
     } else if policy == AdvanceLivePolicy::DemoteIfExpiredOrAged && is_aged {
-        Some(preserve_failure_or_stale(
-            last_attempt,
-            now_secs,
-            "Cached observation is older than 10m",
-        ))
+        let msg = if is_web {
+            "Web telemetry observation is older than 10m"
+        } else {
+            "Cached observation is older than 10m"
+        };
+        Some(preserve_failure_or_stale(last_attempt, now_secs, msg))
     } else {
         last_attempt
     }
 }
 
-fn oldest_observed_ts(
-    windows: &[QuotaWindow],
+fn demote_expired_provider(
+    p: ProviderSnapshot,
+    now_secs: u64,
+    expired_hint: &str,
+) -> ProviderSnapshot {
+    let mut unconf = make_unconfigured(
+        p.id,
+        SourceHealth::DetectedNoApi,
+        p.detected_path,
+        expired_hint,
+    )
+    .with_account_active(p.account_active)
+    .with_last_attempt(Some(preserve_failure_or_stale(
+        p.last_attempt,
+        now_secs,
+        expired_hint,
+    )));
+    unconf.account_label = p.account_label;
+    unconf.credit_balances = Vec::new();
+    unconf
+}
+
+fn degraded_for_age_cap(p: ProviderSnapshot, msg: &str, now_secs: u64) -> ProviderSnapshot {
+    let mut degraded = crate::cache::make_degraded(p.id, p.detected_path, msg)
+        .with_account_active(p.account_active)
+        .with_last_attempt(Some(preserve_failure_or_stale(
+            p.last_attempt,
+            now_secs,
+            msg,
+        )));
+    degraded.account_label = p.account_label;
+    degraded
+}
+
+#[derive(Clone, Copy)]
+struct AdvanceWindowTiming {
+    base_ts: u64,
+    now_secs: u64,
+    dropped_any: bool,
+    is_aged: bool,
+}
+
+fn finalize_advanced_health_and_attempt(
+    orig_health: SourceHealth,
+    last_attempt: Option<pace_core::RefreshAttempt>,
+    policy: AdvanceLivePolicy,
+    timing: AdvanceWindowTiming,
+    remaining: &mut [QuotaWindow],
+) -> (SourceHealth, Option<pace_core::RefreshAttempt>) {
+    let source_health =
+        resolve_advanced_source_health(orig_health, policy, timing.dropped_any, timing.is_aged);
+    clear_local_budget_live_if_demoted(policy, timing.base_ts, timing.now_secs, remaining);
+    let attempt = resolve_advanced_last_attempt(
+        orig_health,
+        last_attempt,
+        policy,
+        timing.dropped_any,
+        timing.is_aged,
+        timing.now_secs,
+    );
+    (source_health, attempt)
+}
+
+fn clear_local_budget_live_if_demoted(
+    policy: AdvanceLivePolicy,
+    base_ts: u64,
+    now_secs: u64,
+    windows: &mut [QuotaWindow],
+) {
+    if policy != AdvanceLivePolicy::DemoteIfExpiredOrAged {
+        return;
+    }
+    for w in windows {
+        let win_obs = w.observed_at_unix_secs.unwrap_or(base_ts);
+        if now_secs.saturating_sub(win_obs) >= pace_core::STALE_OBSERVATION_SECS {
+            w.local_budget_live = false;
+        }
+    }
+}
+
+fn keep_credit_only_on_empty_windows(
+    id: ProviderId,
     credit_balances: &[pace_core::CreditBalanceEntry],
-    fallback: u64,
-) -> u64 {
-    windows
-        .iter()
-        .filter_map(|w| w.observed_at_unix_secs)
-        .chain(
-            credit_balances
-                .iter()
-                .filter_map(|b| b.observed_at_unix_secs),
-        )
-        .min()
-        .unwrap_or(fallback)
+    windows: &[QuotaWindow],
+) -> bool {
+    !credit_balances.is_empty()
+        && !windows.is_empty()
+        && windows
+            .iter()
+            .all(|w| pace_core::is_attached_local_budget_window(id, w))
 }
 
 fn advance_provider_to_now(
@@ -1147,14 +1451,13 @@ fn advance_provider_to_now(
     policy: AdvanceLivePolicy,
     expired_hint: &str,
 ) -> ProviderSnapshot {
-    let demote_if_aged = policy == AdvanceLivePolicy::DemoteIfExpiredOrAged;
     let age_cap_reason = provider_age_cap_reason(
         p.source_health,
         &p.state,
         &p.credit_balances,
         base_ts,
         now_secs,
-        demote_if_aged,
+        policy == AdvanceLivePolicy::DemoteIfExpiredOrAged,
     );
     let has_expired_anchor = matches!(
         &p.state,
@@ -1172,18 +1475,10 @@ fn advance_provider_to_now(
     {
         return p;
     }
-    let reset_tokens = active_reset_tokens_at(p.reset_tokens, now_secs);
     if let Some(msg) = age_cap_reason {
-        let mut degraded = crate::cache::make_degraded(p.id, p.detected_path, msg)
-            .with_account_active(p.account_active)
-            .with_last_attempt(Some(preserve_failure_or_stale(
-                p.last_attempt,
-                now_secs,
-                msg,
-            )));
-        degraded.account_label = p.account_label;
-        return degraded;
+        return degraded_for_age_cap(p, msg, now_secs);
     }
+    let reset_tokens = active_reset_tokens_at(p.reset_tokens, now_secs);
     let ProviderState::Active {
         plan_label,
         windows,
@@ -1198,35 +1493,46 @@ fn advance_provider_to_now(
         };
     };
     let orig_len = windows.len();
+    let keep_credit_only = keep_credit_only_on_empty_windows(p.id, &p.credit_balances, &windows);
     let prev_primary = crate::history::primary_history_window_identity(&windows);
-    let remaining: Vec<QuotaWindow> = windows
+    let mut remaining: Vec<QuotaWindow> = windows
         .into_iter()
         .filter_map(|w| advance_window_clock(&w, base_ts, now_secs))
         .collect();
     let next_primary = crate::history::primary_history_window_identity(&remaining);
     let dropped_any = remaining.len() < orig_len;
-    if orig_len > 0 && remaining.is_empty() && p.credit_balances.is_empty() {
-        let mut unconf = make_unconfigured(
-            p.id,
-            SourceHealth::DetectedNoApi,
-            p.detected_path,
-            expired_hint,
-        )
-        .with_account_active(p.account_active)
-        .with_last_attempt(Some(preserve_failure_or_stale(
-            p.last_attempt,
+    if orig_len > 0 && remaining.is_empty() && !keep_credit_only {
+        return demote_expired_provider(
+            ProviderSnapshot {
+                state: ProviderState::Active {
+                    plan_label,
+                    windows: remaining,
+                    sparkline,
+                    allowance_history,
+                    top_attribution,
+                },
+                reset_tokens,
+                ..p
+            },
             now_secs,
             expired_hint,
-        )));
-        unconf.account_label = p.account_label;
-        return unconf;
+        );
     }
-    let obs_ts = oldest_observed_ts(&remaining, &p.credit_balances, base_ts);
+    let obs_ts = pace_core::windows_and_balances_min_observed_ts(&remaining, &p.credit_balances)
+        .unwrap_or(base_ts);
     let is_aged = now_secs.saturating_sub(obs_ts) >= pace_core::STALE_OBSERVATION_SECS;
-    let source_health =
-        resolve_advanced_source_health(p.source_health, policy, dropped_any, is_aged);
-    let last_attempt =
-        resolve_advanced_last_attempt(p.last_attempt, policy, dropped_any, is_aged, now_secs);
+    let (source_health, last_attempt) = finalize_advanced_health_and_attempt(
+        p.source_health,
+        p.last_attempt,
+        policy,
+        AdvanceWindowTiming {
+            base_ts,
+            now_secs,
+            dropped_any,
+            is_aged,
+        },
+        &mut remaining,
+    );
     let allowance_history = if prev_primary == next_primary {
         allowance_history
     } else {
@@ -1251,20 +1557,25 @@ fn advance_cached_snapshot_with_history(
     cached: DashboardSnapshot,
     now_secs: u64,
     cache_root: Option<&Path>,
+    configured: &ConfiguredAccountSet,
 ) -> DashboardSnapshot {
     let origin_sources: std::collections::BTreeMap<String, SourceHealth> = cached
         .providers
         .iter()
         .map(|p| (p.instance_key(), p.source_health))
         .collect();
-    let mut advanced = advance_cached_snapshot(cached, now_secs);
+    let mut advanced = advance_cached_snapshot_with_configured(cached, now_secs, configured);
     if let Some(root) = cache_root {
         crate::history::attach_allowance_history_with_origin(root, &mut advanced, &origin_sources);
     }
     advanced
 }
 
-fn advance_cached_snapshot(cached: DashboardSnapshot, now_secs: u64) -> DashboardSnapshot {
+pub(crate) fn advance_cached_snapshot_with_configured(
+    cached: DashboardSnapshot,
+    now_secs: u64,
+    configured: &ConfiguredAccountSet,
+) -> DashboardSnapshot {
     let orig_captured = cached.captured_at_unix_secs;
     let eval_base = cached.evaluated_at_unix_secs.unwrap_or(orig_captured);
     if now_secs <= eval_base {
@@ -1285,11 +1596,17 @@ fn advance_cached_snapshot(cached: DashboardSnapshot, now_secs: u64) -> Dashboar
         })
         .collect();
     retain_visible_providers(&mut updated_providers);
-    normalize_account_active(&mut updated_providers);
+    normalize_account_active_with_configured(&mut updated_providers, configured);
 
-    let mut advanced = build_dashboard(orig_captured, updated_providers);
-    advanced.evaluated_at_unix_secs = Some(now_secs);
-    advanced
+    pace_core::build_dashboard_evaluated_at(orig_captured, Some(now_secs), updated_providers)
+}
+
+#[cfg(test)]
+pub(crate) fn advance_cached_snapshot(
+    cached: DashboardSnapshot,
+    now_secs: u64,
+) -> DashboardSnapshot {
+    advance_cached_snapshot_with_configured(cached, now_secs, &ConfiguredAccountSet::new())
 }
 
 fn find_matching_prev_for_timeout<'a>(
@@ -1350,7 +1667,7 @@ pub fn preserve_recent_live_on_timeout(
     now_secs: u64,
     grace_secs: u64,
 ) -> DashboardSnapshot {
-    preserve_recent_live_on_timeout_inner(previous, fresh, now_secs, grace_secs).0
+    preserve_recent_live_on_timeout_inner(previous, fresh, now_secs, grace_secs, false).0
 }
 
 fn carry_forward_provider_snapshot(
@@ -1395,11 +1712,20 @@ fn carry_forward_provider_snapshot(
     })
 }
 
+fn advance_carried_window(
+    w: &QuotaWindow,
+    prev_captured: u64,
+    now_secs: u64,
+) -> Option<QuotaWindow> {
+    advance_window_clock(w, prev_captured, now_secs).map(|aw| aw.with_local_budget_live(false))
+}
+
 fn preserve_recent_live_on_timeout_inner(
     previous: Option<&DashboardSnapshot>,
     fresh: DashboardSnapshot,
     now_secs: u64,
     grace_secs: u64,
+    strip_prev_local_budgets: bool,
 ) -> (DashboardSnapshot, bool) {
     let Some(prev) = previous else {
         return (fresh, false);
@@ -1445,15 +1771,22 @@ fn preserve_recent_live_on_timeout_inner(
             && observed_at <= now_secs
             && now_secs.saturating_sub(observed_at) <= grace_secs
         {
-            let had_windows = !windows.is_empty();
-            let prev_primary = crate::history::primary_history_window_identity(windows);
-            let advanced_windows: Vec<QuotaWindow> = windows
+            let kept_windows: Vec<&QuotaWindow> = windows
                 .iter()
-                .filter_map(|w| advance_window_clock(w, prev.captured_at_unix_secs, now_secs))
+                .filter(|w| !strip_prev_local_budgets || !w.is_local_budget)
+                .collect();
+            let had_windows = !windows.is_empty();
+            let had_only_stripped =
+                had_windows && kept_windows.is_empty() && prev_provider.credit_balances.is_empty();
+            let prev_primary = crate::history::primary_history_window_identity(windows);
+            let advanced_windows: Vec<QuotaWindow> = kept_windows
+                .into_iter()
+                .filter_map(|w| advance_carried_window(w, prev.captured_at_unix_secs, now_secs))
                 .collect();
             let next_primary = crate::history::primary_history_window_identity(&advanced_windows);
-            if (!had_windows || !advanced_windows.is_empty())
-                && let Some(carried) = carry_forward_provider_snapshot(
+            if !had_only_stripped
+                && (!had_windows || !advanced_windows.is_empty())
+                && let Some(mut carried) = carry_forward_provider_snapshot(
                     prev_provider,
                     &snap,
                     advanced_windows,
@@ -1465,6 +1798,15 @@ fn preserve_recent_live_on_timeout_inner(
                     now_secs,
                 )
             {
+                if strip_prev_local_budgets
+                    && carried.last_attempt.as_ref().is_some_and(|a| {
+                        a.detail.as_ref().is_some_and(|d| {
+                            crate::budgets::is_local_budget_withheld_message(d.as_str())
+                        })
+                    })
+                {
+                    carried.last_attempt = None;
+                }
                 changed = true;
                 if prev_provider.id == ProviderId::ClaudePro {
                     claude_restored = true;
@@ -1575,12 +1917,18 @@ fn acquire_observations_lock(dir: &Path) -> Option<std::fs::File> {
 /// observation payloads and keeping the newest 32 records within the byte cap.
 pub fn record_warning_in_cache(cache_root: &Path, warning: ObservedWarning) {
     let dir = cache_root.join("pace");
+    if crate::fs_adapter::path_has_symlink_component(&dir) {
+        return;
+    }
     if let Ok(meta) = std::fs::symlink_metadata(&dir)
         && !meta.file_type().is_dir()
     {
         return;
     }
     if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    if !crate::fs_adapter::check_real_dir_no_symlink_ancestors(&dir).unwrap_or(false) {
         return;
     }
     let Some(_lock) = acquire_observations_lock(&dir) else {
@@ -1686,7 +2034,14 @@ pub fn load_retained_observation(
         );
     }
     for path in candidates {
-        let Some(observations) = read_observations_file_nofollow(Path::new(&path)) else {
+        let path_buf = Path::new(&path);
+        if path_buf
+            .parent()
+            .is_some_and(crate::fs_adapter::path_has_symlink_component)
+        {
+            continue;
+        }
+        let Some(observations) = read_observations_file_nofollow(path_buf) else {
             continue;
         };
         if let Some(found) = observations
@@ -1711,6 +2066,13 @@ pub fn load_local_retained_observation(observation_id: &str) -> Option<ObservedW
 /// security control against symlink-redirection writes outside the cache root.
 fn ensure_real_pace_cache_dir(cache_root: &Path) -> Option<PathBuf> {
     let dir = cache_root.join("pace");
+    if crate::fs_adapter::path_has_symlink_component(&dir) {
+        tracing::warn!(
+            dir = %dir.display(),
+            "refusing to use symlinked or non-directory pace cache path; caching disabled"
+        );
+        return None;
+    }
     if let Ok(meta) = std::fs::symlink_metadata(&dir)
         && !meta.file_type().is_dir()
     {
@@ -1721,8 +2083,7 @@ fn ensure_real_pace_cache_dir(cache_root: &Path) -> Option<PathBuf> {
         return None;
     }
     std::fs::create_dir_all(&dir).ok()?;
-    let meta = std::fs::symlink_metadata(&dir).ok()?;
-    if !meta.file_type().is_dir() {
+    if !crate::fs_adapter::check_real_dir_no_symlink_ancestors(&dir).unwrap_or(false) {
         tracing::warn!(
             dir = %dir.display(),
             "refusing to use symlinked or non-directory pace cache path; caching disabled"
@@ -1925,28 +2286,32 @@ pub fn run_locked_background_refresh() -> Option<DashboardSnapshot> {
     Some(snapshot)
 }
 
-fn persist_cached_snapshot_file(
-    cache_path: &str,
-    snapshot: &DashboardSnapshot,
+#[derive(Clone)]
+struct SnapshotCacheMeta {
     claude_auth: claude_pro::ClaudeSnapshotAuth,
     web_state_fingerprint: String,
     budgets_fingerprint: Option<String>,
     auth_index_fingerprint: Option<String>,
+    tier_b_slot_gens: Vec<crate::tier_b_balance::CachedTierBSlotGen>,
+}
+
+fn persist_cached_snapshot_file(
+    cache_path: &str,
+    snapshot: &DashboardSnapshot,
+    meta: SnapshotCacheMeta,
 ) {
     let target = Path::new(cache_path);
-    if let Ok(meta) = std::fs::symlink_metadata(target)
-        && !meta.file_type().is_file()
+    if let Ok(m) = std::fs::symlink_metadata(target)
+        && !m.file_type().is_file()
     {
         return;
     }
     let Some(parent) = target.parent() else {
         return;
     };
-    // Security control: reject symlinked or non-directory cache parents so atomic temp writes
-    // never redirect outside `<cache_root>/pace`.
-    if let Ok(meta) = std::fs::symlink_metadata(parent)
-        && !meta.file_type().is_dir()
-    {
+    // Security control: reject symlinked ancestors or non-directory cache parents so atomic temp
+    // writes never redirect outside `<cache_root>/pace`.
+    if crate::fs_adapter::path_has_symlink_component(parent) {
         tracing::warn!(
             dir = %parent.display(),
             "refusing to persist snapshot under symlinked or non-directory cache path"
@@ -1955,12 +2320,14 @@ fn persist_cached_snapshot_file(
     }
     let envelope = CachedSnapshotFile {
         snapshot: snapshot.clone(),
-        claude_auth: Some(claude_auth),
-        web_state_fingerprint: Some(web_state_fingerprint),
-        budgets_fingerprint,
-        auth_index_fingerprint,
+        claude_auth: Some(meta.claude_auth),
+        web_state_fingerprint: Some(meta.web_state_fingerprint),
+        budgets_fingerprint: meta.budgets_fingerprint,
+        auth_index_fingerprint: meta.auth_index_fingerprint,
+        tier_b_slot_gens: meta.tier_b_slot_gens,
     };
     if std::fs::create_dir_all(parent).is_ok()
+        && !crate::fs_adapter::path_has_symlink_component(parent)
         && std::fs::symlink_metadata(parent).is_ok_and(|meta| meta.file_type().is_dir())
         && let Ok(json) = serde_json::to_string(&envelope)
         && let Ok(mut tmp) = NamedTempFile::new_in(parent)
@@ -1987,15 +2354,1000 @@ struct LiveProbeOpts<'a> {
     secret_store: &'a dyn pace_core::SecretStore,
 }
 
+fn prune_changed_tier_b_slots(
+    fs: &dyn FileSystem,
+    snapshot: DashboardSnapshot,
+    probed_slots: &TierBSlotMap,
+) -> DashboardSnapshot {
+    if probed_slots.is_empty() {
+        return snapshot;
+    }
+    let live_idx = load_auth_index_or_empty(fs);
+    let orig_captured = snapshot.captured_at_unix_secs;
+    let orig_eval = snapshot.evaluated_at_unix_secs;
+    let mut providers: Vec<ProviderSnapshot> = snapshot
+        .providers
+        .into_iter()
+        .filter_map(|p| {
+            let Some(acct) = p.account_label.clone() else {
+                return Some(p);
+            };
+            let Some(slot) = probed_slots.get(&(p.id, acct.as_str().to_owned())) else {
+                return Some(p);
+            };
+            let idx_matches = live_idx.entries.iter().any(|e| {
+                e.provider_id == p.id
+                    && e.account_label == acct.as_str()
+                    && e.region == slot.region
+                    && e.key_scope == slot.key_scope
+                    && e.revision == slot.revision
+            });
+            if !idx_matches {
+                return None;
+            }
+            if let Some(expected_epoch) = slot.slot_epoch
+                && !crate::tier_b_balance::slot_epoch_matches_fs(
+                    fs,
+                    p.id,
+                    acct.as_str(),
+                    slot.region,
+                    expected_epoch,
+                )
+            {
+                let mut deg = make_degraded(
+                    p.id,
+                    p.detected_path,
+                    "API key slot changed during refresh; retry",
+                );
+                deg.account_label = Some(acct);
+                deg.quota_model = p.quota_model;
+                return Some(deg);
+            }
+            Some(p)
+        })
+        .collect();
+    retain_visible_providers(&mut providers);
+    normalize_account_active_with_configured(
+        &mut providers,
+        &configured_accounts_from_slots(probed_slots),
+    );
+    pace_core::build_dashboard_evaluated_at(orig_captured, orig_eval, providers)
+}
+
+fn restore_provider_after_local_budget_strip(
+    p: ProviderSnapshot,
+    kept_attempt: Option<pace_core::RefreshAttempt>,
+) -> Option<ProviderSnapshot> {
+    if p.id.capabilities().always_present {
+        let health = if p.detected_path.is_some() {
+            SourceHealth::DetectedNoApi
+        } else {
+            SourceHealth::Missing
+        };
+        return Some(
+            make_unconfigured(
+                p.id,
+                health,
+                p.detected_path,
+                "Local budget configuration changed; refreshing",
+            )
+            .with_last_attempt(kept_attempt),
+        );
+    }
+    if p.detected_path.is_some() {
+        let mut unconf = make_unconfigured(
+            p.id,
+            SourceHealth::DetectedNoApi,
+            p.detected_path,
+            "Local budget configuration changed; refreshing",
+        )
+        .with_last_attempt(kept_attempt);
+        unconf.quota_model = Some(pace_core::QuotaModel::LocalSessionOnly);
+        return Some(unconf);
+    }
+    None
+}
+
+fn strip_single_local_budget_provider(
+    mut p: ProviderSnapshot,
+    attached_budgets: &crate::budgets::AttachedBudgetsMap,
+) -> Option<ProviderSnapshot> {
+    let clear_withheld = |att: Option<pace_core::RefreshAttempt>| {
+        att.filter(|a| {
+            a.detail
+                .as_ref()
+                .is_none_or(|d| !crate::budgets::is_local_budget_withheld_message(d.as_str()))
+        })
+    };
+    let acct_key = p.account_label.as_ref().map(|l| l.as_str().to_owned());
+    let rec = attached_budgets.get(&(p.id, acct_key));
+    let clear_carried_withheld =
+        rec.is_some_and(|r| r.attached_withheld) || p.source_health == SourceHealth::SnapshotCache;
+    let kept_attempt = if clear_carried_withheld {
+        clear_withheld(p.last_attempt.take())
+    } else {
+        p.last_attempt.take()
+    };
+    if !matches!(p.state, ProviderState::Active { .. }) {
+        if let ProviderState::Degraded { ref reason } = p.state
+            && rec.is_some_and(|r| {
+                r.promoted_or_degraded_from_unconfigured
+                    || (r.attached_withheld
+                        && crate::budgets::is_local_budget_withheld_message(reason.as_str()))
+            })
+        {
+            return restore_provider_after_local_budget_strip(p, kept_attempt);
+        }
+        return Some(ProviderSnapshot {
+            last_attempt: kept_attempt,
+            ..p
+        });
+    }
+    if let ProviderState::Active {
+        windows,
+        allowance_history,
+        ..
+    } = &mut p.state
+    {
+        let prev_primary = crate::history::primary_history_window_identity(windows);
+        let before = windows.len();
+        windows.retain(|w| !w.is_local_budget);
+        if windows.len() != before {
+            if windows.is_empty() && p.credit_balances.is_empty() {
+                return restore_provider_after_local_budget_strip(p, kept_attempt);
+            }
+            if crate::history::primary_history_window_identity(windows) != prev_primary {
+                allowance_history.clear();
+            }
+        }
+    }
+    Some(ProviderSnapshot {
+        last_attempt: kept_attempt,
+        ..p
+    })
+}
+
+fn strip_superseded_local_budgets(
+    snapshot: DashboardSnapshot,
+    probed_slots: &TierBSlotMap,
+    attached_budgets: &crate::budgets::AttachedBudgetsMap,
+) -> DashboardSnapshot {
+    let orig_captured = snapshot.captured_at_unix_secs;
+    let orig_eval = snapshot.evaluated_at_unix_secs;
+    let mut providers: Vec<ProviderSnapshot> = snapshot
+        .providers
+        .into_iter()
+        .filter_map(|p| strip_single_local_budget_provider(p, attached_budgets))
+        .collect();
+    retain_visible_providers(&mut providers);
+    normalize_account_active_with_configured(
+        &mut providers,
+        &configured_accounts_from_slots(probed_slots),
+    );
+    pace_core::build_dashboard_evaluated_at(orig_captured, orig_eval, providers)
+}
+
+fn collect_cached_tier_b_slot_gens(
+    snapshot: &DashboardSnapshot,
+    probed_slots: &TierBSlotMap,
+) -> Vec<crate::tier_b_balance::CachedTierBSlotGen> {
+    snapshot
+        .providers
+        .iter()
+        .filter_map(|p| {
+            if !matches!(p.state, ProviderState::Active { .. }) {
+                return None;
+            }
+            let acct = p.account_label.as_ref()?.as_str();
+            let slot = probed_slots.get(&(p.id, acct.to_owned()))?;
+            let fp = slot.cred_fingerprint.as_ref()?;
+            Some(crate::tier_b_balance::CachedTierBSlotGen {
+                provider_id: p.id,
+                account_label: acct.to_owned(),
+                region: slot.region,
+                cred_fingerprint: fp.clone(),
+                slot_epoch: slot.slot_epoch.unwrap_or(0),
+                fetched_at_unix_secs: slot.balance_observed_at,
+                publish_seq: slot.balance_publish_seq,
+                unauth_seq: slot.pre_unauth_seq,
+                balance_cache_schema: crate::tier_b_balance::TIER_B_BALANCE_CACHE_SCHEMA_VERSION,
+            })
+        })
+        .collect()
+}
+
+fn collect_active_probed_tier_b(
+    snapshot: &DashboardSnapshot,
+    probed_slots: &TierBSlotMap,
+) -> Vec<(ProviderId, String, Option<u64>)> {
+    snapshot
+        .providers
+        .iter()
+        .filter_map(|p| {
+            if !matches!(p.state, ProviderState::Active { .. }) {
+                return None;
+            }
+            let acct = p.account_label.as_ref()?.as_str().to_owned();
+            if !probed_slots.contains_key(&(p.id, acct.clone())) {
+                return None;
+            }
+            let obs_ts = Some(pace_core::provider_min_observed_ts(
+                p,
+                snapshot.captured_at_unix_secs,
+            ));
+            Some((p.id, acct, obs_ts))
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy)]
+struct TierBRecheckFlags {
+    has_rejection: bool,
+    has_superseded: bool,
+}
+
+fn evaluate_active_probed_tier_b(
+    fs: &dyn FileSystem,
+    active_probed: &[(ProviderId, String, Option<u64>)],
+    probed_slots: &TierBSlotMap,
+    now_secs: u64,
+) -> TierBRecheckFlags {
+    let mut has_rejection = false;
+    let mut has_superseded = false;
+    for (id, acct, obs_ts) in active_probed {
+        let Some(slot) = probed_slots.get(&(*id, acct.clone())) else {
+            continue;
+        };
+        let check = crate::tier_b_balance::TierBSlotCheck {
+            provider: *id,
+            account_label: acct,
+            region: slot.region,
+            expected_fp: slot.cred_fingerprint.as_deref(),
+            balance_observed_at: slot.balance_observed_at,
+            balance_publish_seq: slot.balance_publish_seq,
+            pre_unauth_seq: slot.pre_unauth_seq,
+            fallback_obs_ts: obs_ts.unwrap_or(0),
+            now_secs,
+        };
+        match crate::tier_b_balance::validate_tier_b_slot_state(fs, &check) {
+            crate::tier_b_balance::TierBSlotValidity::Valid => {}
+            crate::tier_b_balance::TierBSlotValidity::ActiveUnauth(_, _)
+            | crate::tier_b_balance::TierBSlotValidity::PurgedOrRejected(_) => {
+                has_rejection = true;
+            }
+            crate::tier_b_balance::TierBSlotValidity::SupersededByNewer => {
+                has_superseded = true;
+            }
+        }
+    }
+    TierBRecheckFlags {
+        has_rejection,
+        has_superseded,
+    }
+}
+
+fn tier_b_slots_have_epoch_change(fs: &dyn FileSystem, probed_slots: &TierBSlotMap) -> bool {
+    probed_slots.values().any(|slot| {
+        slot.slot_epoch.is_some_and(|expected| {
+            !crate::tier_b_balance::slot_epoch_matches_fs(
+                fs,
+                slot.provider,
+                &slot.account_label,
+                slot.region,
+                expected,
+            )
+        })
+    })
+}
+
+fn make_degraded_tier_b_slot(
+    p: ProviderSnapshot,
+    acct: pace_core::NonEmptyLabel,
+    attempt: pace_core::RefreshAttempt,
+    reason: &str,
+) -> ProviderSnapshot {
+    let mut deg = make_degraded(p.id, p.detected_path, reason).with_last_attempt(Some(attempt));
+    deg.account_label = Some(acct);
+    deg.quota_model = p.quota_model;
+    deg
+}
+
+fn apply_active_unauth_conflicts(
+    fs: &dyn FileSystem,
+    snapshot: DashboardSnapshot,
+    probed_slots: &TierBSlotMap,
+    now_secs: u64,
+    reconcile_superseded: bool,
+) -> (DashboardSnapshot, bool) {
+    let orig_captured = snapshot.captured_at_unix_secs;
+    let orig_eval = snapshot.evaluated_at_unix_secs;
+    let mut had_conflict = false;
+    let mut mutated = false;
+    let mut providers: Vec<ProviderSnapshot> = snapshot
+        .providers
+        .into_iter()
+        .map(|p| {
+            if matches!(p.state, ProviderState::Active { .. })
+                && let Some(acct) = p.account_label.clone()
+                && let Some(slot) = probed_slots.get(&(p.id, acct.as_str().to_owned()))
+            {
+                let check = crate::tier_b_balance::TierBSlotCheck {
+                    provider: p.id,
+                    account_label: acct.as_str(),
+                    region: slot.region,
+                    expected_fp: slot.cred_fingerprint.as_deref(),
+                    balance_observed_at: slot.balance_observed_at,
+                    balance_publish_seq: slot.balance_publish_seq,
+                    pre_unauth_seq: slot.pre_unauth_seq,
+                    fallback_obs_ts: pace_core::provider_min_observed_ts(&p, orig_captured),
+                    now_secs,
+                };
+                match crate::tier_b_balance::validate_tier_b_slot_state(fs, &check) {
+                    crate::tier_b_balance::TierBSlotValidity::ActiveUnauth(attempt, reason)
+                    | crate::tier_b_balance::TierBSlotValidity::PurgedOrRejected(Some((
+                        attempt,
+                        reason,
+                    ))) => {
+                        had_conflict = true;
+                        mutated = true;
+                        return make_degraded_tier_b_slot(p, acct, attempt, &reason);
+                    }
+                    crate::tier_b_balance::TierBSlotValidity::PurgedOrRejected(None) => {
+                        had_conflict = true;
+                        mutated = true;
+                        let msg = "Balance reading was invalidated during refresh; retry";
+                        let attempt = crate::cache::make_attempt_failure(
+                            pace_core::RefreshAttemptKind::TransientError,
+                            now_secs,
+                            msg,
+                        );
+                        return make_degraded_tier_b_slot(p, acct, attempt, msg);
+                    }
+                    crate::tier_b_balance::TierBSlotValidity::SupersededByNewer
+                        if reconcile_superseded =>
+                    {
+                        mutated = true;
+                        let msg = "Newer balance reading arrived during refresh; retry";
+                        let attempt = crate::cache::make_attempt_failure(
+                            pace_core::RefreshAttemptKind::TransientError,
+                            now_secs,
+                            msg,
+                        );
+                        return make_degraded_tier_b_slot(p, acct, attempt, msg);
+                    }
+                    crate::tier_b_balance::TierBSlotValidity::Valid
+                    | crate::tier_b_balance::TierBSlotValidity::SupersededByNewer => {}
+                }
+            }
+            p
+        })
+        .collect();
+    if !mutated {
+        return (
+            DashboardSnapshot {
+                providers,
+                ..snapshot
+            },
+            false,
+        );
+    }
+    normalize_account_active_with_configured(
+        &mut providers,
+        &configured_accounts_from_slots(probed_slots),
+    );
+    (
+        pace_core::build_dashboard_evaluated_at(orig_captured, orig_eval, providers),
+        had_conflict,
+    )
+}
+
+fn degrade_unverified_tier_b_slots(
+    snapshot: DashboardSnapshot,
+    probed_slots: &TierBSlotMap,
+    now_secs: u64,
+) -> DashboardSnapshot {
+    let orig_captured = snapshot.captured_at_unix_secs;
+    let orig_eval = snapshot.evaluated_at_unix_secs;
+    let mut mutated = false;
+    let msg = "Could not verify API balance cache lock; retry";
+    let mut providers: Vec<ProviderSnapshot> = snapshot
+        .providers
+        .into_iter()
+        .map(|p| {
+            if matches!(p.state, ProviderState::Active { .. })
+                && let Some(acct) = p.account_label.clone()
+                && probed_slots.contains_key(&(p.id, acct.as_str().to_owned()))
+            {
+                mutated = true;
+                let attempt = crate::cache::make_attempt_failure(
+                    pace_core::RefreshAttemptKind::TransientError,
+                    now_secs,
+                    msg,
+                );
+                return make_degraded_tier_b_slot(p, acct, attempt, msg);
+            }
+            p
+        })
+        .collect();
+    if !mutated {
+        return DashboardSnapshot {
+            providers,
+            ..snapshot
+        };
+    }
+    normalize_account_active_with_configured(
+        &mut providers,
+        &configured_accounts_from_slots(probed_slots),
+    );
+    pace_core::build_dashboard_evaluated_at(orig_captured, orig_eval, providers)
+}
+
+struct SweepFingerprints<'a> {
+    pre_web: &'a str,
+    post_web: &'a str,
+    pre_web_by_provider: &'a std::collections::BTreeMap<ProviderId, String>,
+    post_web_by_provider: &'a std::collections::BTreeMap<ProviderId, String>,
+    pre_auth: &'a Option<String>,
+    post_auth: &'a Option<String>,
+    pre_budgets: &'a Option<String>,
+    post_budgets: &'a Option<String>,
+    attached_budgets: &'a crate::budgets::AttachedBudgetsMap,
+    pre_web_local_attempts: &'a PreWebLocalAttempts,
+}
+
+fn account_scoped_budget_window_set(
+    attached_budgets: &crate::budgets::AttachedBudgetsMap,
+) -> std::collections::BTreeSet<crate::history::ScopedBudgetWindowKey> {
+    let mut set = std::collections::BTreeSet::new();
+    for ((id, acct), rec) in attached_budgets {
+        for (kind, pool) in &rec.account_scoped_windows {
+            set.insert((
+                *id,
+                acct.clone(),
+                *kind,
+                pool.as_ref().map(|l| l.as_str().to_owned()),
+            ));
+        }
+    }
+    set
+}
+
+fn is_web_derived_attempt(attempt: &pace_core::RefreshAttempt) -> bool {
+    matches!(
+        attempt.kind,
+        pace_core::RefreshAttemptKind::NeedsAttention
+            | pace_core::RefreshAttemptKind::DisconnectIncomplete
+    ) || (attempt.kind == pace_core::RefreshAttemptKind::Stale
+        && attempt.detail.as_ref().is_some_and(|d| {
+            let lower = d.as_str().to_ascii_lowercase();
+            lower.contains("web sync") || lower.contains("web telemetry")
+        }))
+}
+
+#[derive(Clone)]
+struct LockedRecheckOutcome {
+    recheck: crate::history::HistoryRecheck,
+    auth_changed: bool,
+    budgets_changed: bool,
+    unauth_conflict: bool,
+}
+
+fn unchanged_web_provider_set(
+    pre: &std::collections::BTreeMap<ProviderId, String>,
+    post: &std::collections::BTreeMap<ProviderId, String>,
+    cur: Option<&std::collections::BTreeMap<ProviderId, String>>,
+) -> std::collections::BTreeSet<ProviderId> {
+    pre.iter()
+        .filter_map(|(id, pre_fp)| {
+            let post_ok = post.get(id) == Some(pre_fp);
+            let cur_ok = cur.is_none_or(|m| m.get(id) == Some(pre_fp));
+            (post_ok && cur_ok).then_some(*id)
+        })
+        .collect()
+}
+
+fn should_record_reconciled_observation(
+    snapshot: &DashboardSnapshot,
+    outcome: &LockedRecheckOutcome,
+) -> bool {
+    let Some(b) = snapshot.bottleneck.as_ref() else {
+        return false;
+    };
+    let Some(p) = pace_core::find_bottleneck_provider_idx(&snapshot.providers, b)
+        .and_then(|idx| snapshot.providers.get(idx))
+    else {
+        return false;
+    };
+    let eff_source = b.source_health.unwrap_or(p.source_health);
+    outcome.recheck.web_ok_for(p.id)
+        || !matches!(
+            eff_source,
+            SourceHealth::WebSession | SourceHealth::BrowserExtension
+        )
+}
+
+fn reconcile_pre_lock_sweep(
+    fs: &dyn FileSystem,
+    clock: &dyn Clock,
+    mut snapshot: DashboardSnapshot,
+    tier_b_slots: &TierBSlotMap,
+    attached_budgets: &crate::budgets::AttachedBudgetsMap,
+    auth_changed: bool,
+    budgets_changed: bool,
+) -> (DashboardSnapshot, bool) {
+    let epoch_changed =
+        !tier_b_slots.is_empty() && tier_b_slots_have_epoch_change(fs, tier_b_slots);
+    if auth_changed || epoch_changed {
+        snapshot = prune_changed_tier_b_slots(fs, snapshot, tier_b_slots);
+    }
+    if budgets_changed {
+        snapshot = strip_superseded_local_budgets(snapshot, tier_b_slots, attached_budgets);
+    }
+    if tier_b_slots.is_empty() {
+        (snapshot, false)
+    } else {
+        apply_active_unauth_conflicts(fs, snapshot, tier_b_slots, clock.now_unix_secs(), false)
+    }
+}
+
+fn strip_superseded_web_providers(
+    snapshot: DashboardSnapshot,
+    probed_slots: &TierBSlotMap,
+    attached_budgets: &crate::budgets::AttachedBudgetsMap,
+    recheck: &crate::history::HistoryRecheck,
+    pre_web_local_attempts: &PreWebLocalAttempts,
+) -> DashboardSnapshot {
+    let orig_captured = snapshot.captured_at_unix_secs;
+    let orig_eval = snapshot.evaluated_at_unix_secs;
+    let mut providers: Vec<ProviderSnapshot> = snapshot
+        .providers
+        .into_iter()
+        .filter_map(|mut p| {
+            let is_web = matches!(
+                p.source_health,
+                SourceHealth::WebSession | SourceHealth::BrowserExtension
+            );
+            if !is_web || recheck.web_ok_for(p.id) {
+                return Some(p);
+            }
+            let acct_key = p.account_label.as_ref().map(|l| l.as_str().to_owned());
+            let acct_scoped = attached_budgets
+                .get(&(p.id, acct_key))
+                .map_or(&[][..], |r| r.account_scoped_windows.as_slice());
+            let kept_attempt = p
+                .last_attempt
+                .take()
+                .filter(|a| !is_web_derived_attempt(a))
+                .or_else(|| pre_web_local_attempts.get(&p.id).cloned());
+            if let ProviderState::Active {
+                plan_label,
+                windows,
+                sparkline,
+                allowance_history,
+                top_attribution,
+            } = &mut p.state
+            {
+                windows.retain(|w| {
+                    w.is_local_budget
+                        && !acct_scoped
+                            .iter()
+                            .any(|(k, lbl)| *k == w.kind && lbl == &w.pool_label)
+                });
+                if !windows.is_empty() {
+                    p.source_health = SourceHealth::LiveLocal;
+                    p.quota_model = Some(pace_core::QuotaModel::CreditBalance);
+                    p.account_label = None;
+                    p.account_active = None;
+                    p.reset_tokens = None;
+                    if p.detected_path
+                        .as_deref()
+                        .is_some_and(|s| s.contains("web-telemetry"))
+                    {
+                        p.detected_path = None;
+                    }
+                    p.last_attempt = kept_attempt;
+                    *plan_label = crate::cache::static_label("Local budget");
+                    sparkline.clear();
+                    allowance_history.clear();
+                    *top_attribution = None;
+                    return Some(p);
+                }
+            }
+            if p.id.capabilities().always_present || p.detected_path.is_some() {
+                let health = if p.detected_path.is_some() {
+                    SourceHealth::DetectedNoApi
+                } else {
+                    SourceHealth::Missing
+                };
+                Some(
+                    make_unconfigured(
+                        p.id,
+                        health,
+                        p.detected_path,
+                        "Web session changed; refreshing",
+                    )
+                    .with_last_attempt(kept_attempt),
+                )
+            } else {
+                None
+            }
+        })
+        .collect();
+    retain_visible_providers(&mut providers);
+    normalize_account_active_with_configured(
+        &mut providers,
+        &configured_accounts_from_slots(probed_slots),
+    );
+    pace_core::build_dashboard_evaluated_at(orig_captured, orig_eval, providers)
+}
+
+fn reconcile_post_lock_outcome(
+    fs: &dyn FileSystem,
+    clock: &dyn Clock,
+    cache_root: Option<&Path>,
+    mut snapshot: DashboardSnapshot,
+    tier_b_slots: &TierBSlotMap,
+    fps: &SweepFingerprints<'_>,
+    outcome: &LockedRecheckOutcome,
+) -> DashboardSnapshot {
+    if !outcome.recheck.web_ok {
+        snapshot = strip_superseded_web_providers(
+            snapshot,
+            tier_b_slots,
+            fps.attached_budgets,
+            &outcome.recheck,
+            fps.pre_web_local_attempts,
+        );
+        if let Some(root) = cache_root {
+            crate::history::attach_allowance_history(root, &mut snapshot);
+        }
+    }
+    if outcome.auth_changed {
+        snapshot = prune_changed_tier_b_slots(fs, snapshot, tier_b_slots);
+    }
+    if outcome.budgets_changed {
+        snapshot = strip_superseded_local_budgets(snapshot, tier_b_slots, fps.attached_budgets);
+        if let Some(root) = cache_root {
+            crate::history::attach_allowance_history(root, &mut snapshot);
+        }
+    }
+    if outcome.unauth_conflict || !outcome.recheck.auth_ok() {
+        let (reconciled2, _) =
+            apply_active_unauth_conflicts(fs, snapshot, tier_b_slots, clock.now_unix_secs(), true);
+        snapshot = reconciled2;
+        if outcome.recheck.auth_invalidated() && !outcome.auth_changed && !outcome.unauth_conflict {
+            snapshot =
+                degrade_unverified_tier_b_slots(snapshot, tier_b_slots, clock.now_unix_secs());
+        }
+    }
+    snapshot
+}
+
+struct LockedDiskState {
+    web_fp: String,
+    budgets_fp: Option<String>,
+    auth_fp: Option<String>,
+    now_secs: u64,
+    lock_failed: bool,
+}
+
+struct InactiveTierBSlot {
+    id: ProviderId,
+    acct: String,
+    region: Option<crate::secret_store::ApiRegion>,
+    pre_floor: u64,
+    pre_slot_seq: Option<u64>,
+}
+
+fn collect_inactive_probed_tier_b(
+    snapshot: &DashboardSnapshot,
+    tier_b_slots: &TierBSlotMap,
+) -> Vec<InactiveTierBSlot> {
+    snapshot
+        .providers
+        .iter()
+        .filter_map(|p| {
+            if matches!(p.state, ProviderState::Active { .. }) {
+                return None;
+            }
+            let acct = p.account_label.as_ref()?.as_str().to_owned();
+            let slot = tier_b_slots.get(&(p.id, acct.clone()))?;
+            Some(InactiveTierBSlot {
+                id: p.id,
+                acct,
+                region: slot.region,
+                pre_floor: slot.pre_publish_floor,
+                pre_slot_seq: slot.pre_slot_publish_seq,
+            })
+        })
+        .collect()
+}
+
+fn any_inactive_tier_b_superseded(
+    fs: &dyn FileSystem,
+    inactive_probed: &[InactiveTierBSlot],
+    now_secs: u64,
+) -> bool {
+    inactive_probed.iter().any(|slot| {
+        crate::tier_b_balance::has_newer_valid_balance_published_since(
+            fs,
+            slot.id,
+            &slot.acct,
+            slot.region,
+            slot.pre_floor,
+            slot.pre_slot_seq,
+            now_secs,
+        )
+    })
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "2026-12-29: lock-ordered history recheck and atomic snapshot commit"
+)]
+fn recheck_history_and_unauth_conflicts<FCommit>(
+    fs: &dyn FileSystem,
+    clock: &dyn Clock,
+    cache_root: &Path,
+    snapshot: &mut DashboardSnapshot,
+    tier_b_slots: &TierBSlotMap,
+    fps: &SweepFingerprints<'_>,
+    initial_unauth: bool,
+    commit_fn: FCommit,
+) -> LockedRecheckOutcome
+where
+    FCommit: FnOnce(&DashboardSnapshot, crate::history::HistoryRecheck, &LockedDiskState),
+{
+    let active_probed = collect_active_probed_tier_b(snapshot, tier_b_slots);
+    let inactive_probed = collect_inactive_probed_tier_b(snapshot, tier_b_slots);
+    let mut locked_unauth = false;
+    let mut superseded_tier_b = false;
+    let mut auth_changed = fps.post_auth != fps.pre_auth;
+    let mut budgets_changed = fps.post_budgets != fps.pre_budgets;
+    let locked_disk = std::cell::RefCell::new(None);
+    let recheck = crate::history::record_history_and_commit_locked(
+        cache_root,
+        snapshot,
+        !tier_b_slots.is_empty(),
+        || {
+            let now_secs = clock.now_unix_secs();
+            if !active_probed.is_empty() {
+                let flags =
+                    evaluate_active_probed_tier_b(fs, &active_probed, tier_b_slots, now_secs);
+                locked_unauth = flags.has_rejection;
+                superseded_tier_b = flags.has_superseded;
+            }
+            if !superseded_tier_b {
+                superseded_tier_b = any_inactive_tier_b_superseded(fs, &inactive_probed, now_secs);
+            }
+            let cur_auth = crate::secret_store::auth_index_state_fingerprint(fs);
+            let cur_budgets = crate::budgets::budgets_state_fingerprint(fs);
+            let cur_web_by_provider = crate::web_telemetry::web_telemetry_provider_fingerprints(fs);
+            let cur_web_fp =
+                crate::web_telemetry::aggregate_web_state_fingerprint(&cur_web_by_provider);
+            let unchanged_web = unchanged_web_provider_set(
+                fps.pre_web_by_provider,
+                fps.post_web_by_provider,
+                Some(&cur_web_by_provider),
+            );
+            let epoch_changed =
+                !tier_b_slots.is_empty() && tier_b_slots_have_epoch_change(fs, tier_b_slots);
+            auth_changed =
+                fps.post_auth != fps.pre_auth || &cur_auth != fps.pre_auth || epoch_changed;
+            budgets_changed =
+                fps.post_budgets != fps.pre_budgets || &cur_budgets != fps.pre_budgets;
+            *locked_disk.borrow_mut() = Some(LockedDiskState {
+                web_fp: cur_web_fp.clone(),
+                budgets_fp: cur_budgets,
+                auth_fp: cur_auth,
+                now_secs,
+                lock_failed: false,
+            });
+            let has_aborted_tier_b = tier_b_slots.values().any(|s| s.aborted_mid_sweep);
+            let auth_state = if auth_changed || initial_unauth || locked_unauth {
+                crate::history::AuthRecheckState::Invalidated
+            } else if superseded_tier_b || has_aborted_tier_b {
+                crate::history::AuthRecheckState::SupersededOnly
+            } else {
+                crate::history::AuthRecheckState::Ok
+            };
+            let web_ok = fps.post_web == fps.pre_web && cur_web_fp == fps.pre_web;
+            let account_scoped_budget_windows = if web_ok {
+                std::collections::BTreeSet::new()
+            } else {
+                account_scoped_budget_window_set(fps.attached_budgets)
+            };
+            crate::history::HistoryRecheck {
+                web_ok,
+                unchanged_web_providers: Some(unchanged_web),
+                account_scoped_budget_windows,
+                auth_state,
+                budgets_ok: !budgets_changed,
+                lock_failed: false,
+            }
+        },
+        |snap_ref, recheck| {
+            let mut disk = locked_disk
+                .borrow_mut()
+                .take()
+                .unwrap_or_else(|| LockedDiskState {
+                    web_fp: fps.post_web.to_owned(),
+                    budgets_fp: fps.post_budgets.clone(),
+                    auth_fp: fps.post_auth.clone(),
+                    now_secs: clock.now_unix_secs(),
+                    lock_failed: true,
+                });
+            disk.lock_failed = disk.lock_failed || recheck.lock_failed;
+            commit_fn(snap_ref, recheck, &disk);
+        },
+    );
+    LockedRecheckOutcome {
+        recheck,
+        auth_changed,
+        budgets_changed,
+        unauth_conflict: initial_unauth || locked_unauth,
+    }
+}
+
+fn read_existing_cached_snapshot(path: &str) -> Option<CachedSnapshotFile> {
+    let target = Path::new(path);
+    let (file, _) = open_regular_file_nofollow(target, false)?;
+    let mut raw = Vec::new();
+    std::io::Read::read_to_end(
+        &mut std::io::Read::take(file, (MAX_SNAPSHOT_FILE_BYTES as u64) + 1),
+        &mut raw,
+    )
+    .ok()?;
+    if raw.len() > MAX_SNAPSHOT_FILE_BYTES {
+        return None;
+    }
+    serde_json::from_slice::<CachedSnapshotFile>(&raw).ok()
+}
+
+fn existing_snapshot_is_currently_valid(
+    fs: &dyn FileSystem,
+    existing: &CachedSnapshotFile,
+    disk: &LockedDiskState,
+) -> bool {
+    existing.snapshot.schema_version == pace_core::domain::SNAPSHOT_SCHEMA_VERSION
+        && existing.snapshot.captured_at_unix_secs <= disk.now_secs
+        && existing.web_state_fingerprint.as_deref() == Some(disk.web_fp.as_str())
+        && existing.budgets_fingerprint == disk.budgets_fp
+        && existing.auth_index_fingerprint == disk.auth_fp
+        && !crate::tier_b_balance::has_slot_epoch_mismatch_for_snapshot(
+            fs,
+            &existing.tier_b_slot_gens,
+        )
+        && !crate::tier_b_balance::has_invalidated_tier_b_slot_for_snapshot(
+            fs,
+            &existing.snapshot,
+            &existing.tier_b_slot_gens,
+            disk.now_secs,
+        )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "2026-12-29: encapsulates locked snapshot commit vs valid-existing preservation"
+)]
+fn commit_snapshot_cache_decision(
+    fs: &dyn FileSystem,
+    cache_path: Option<&str>,
+    snapshot: &DashboardSnapshot,
+    tier_b_slots: &TierBSlotMap,
+    persisted_auth: claude_pro::ClaudeSnapshotAuth,
+    fps: &SweepFingerprints<'_>,
+    disk: &LockedDiskState,
+    all_ok: bool,
+) {
+    if disk.lock_failed {
+        return;
+    }
+    let Some(path) = cache_path else {
+        return;
+    };
+    let existing = read_existing_cached_snapshot(path);
+    let existing_valid = existing
+        .as_ref()
+        .is_some_and(|ex| existing_snapshot_is_currently_valid(fs, ex, disk));
+    if all_ok {
+        if existing_valid
+            && existing.as_ref().is_some_and(|ex| {
+                ex.snapshot.captured_at_unix_secs > snapshot.captured_at_unix_secs
+            })
+        {
+            return;
+        }
+        persist_cached_snapshot_file(
+            path,
+            snapshot,
+            SnapshotCacheMeta {
+                claude_auth: persisted_auth,
+                web_state_fingerprint: fps.post_web.to_owned(),
+                budgets_fingerprint: fps.pre_budgets.clone(),
+                auth_index_fingerprint: fps.pre_auth.clone(),
+                tier_b_slot_gens: collect_cached_tier_b_slot_gens(snapshot, tier_b_slots),
+            },
+        );
+    } else if !existing_valid
+        && Path::new(path).parent().is_some_and(|p| {
+            !crate::fs_adapter::path_has_symlink_component(p)
+                && std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_dir())
+        })
+    {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+fn resolve_persisted_claude_auth(
+    snap: &DashboardSnapshot,
+    claude_restored: bool,
+    prev_auth: Option<&claude_pro::ClaudeSnapshotAuth>,
+    fresh_claude_auth: &claude_pro::ClaudeSnapshotAuth,
+) -> claude_pro::ClaudeSnapshotAuth {
+    let active = snap
+        .providers
+        .iter()
+        .any(|p| p.id == ProviderId::ClaudePro && matches!(p.state, ProviderState::Active { .. }));
+    match (claude_restored, active, prev_auth) {
+        (_, false, _) => claude_pro::ClaudeSnapshotAuth::NonOauth,
+        (true, true, Some(a)) => a.clone(),
+        _ => fresh_claude_auth.clone(),
+    }
+}
+
+fn commit_and_outcome_without_cache_root(
+    fs: &dyn FileSystem,
+    tier_b_slots: &TierBSlotMap,
+    fps: &SweepFingerprints<'_>,
+    unauth_conflict: bool,
+) -> LockedRecheckOutcome {
+    let epoch_changed =
+        !tier_b_slots.is_empty() && tier_b_slots_have_epoch_change(fs, tier_b_slots);
+    let auth_changed = fps.post_auth != fps.pre_auth || epoch_changed;
+    let budgets_changed = fps.post_budgets != fps.pre_budgets;
+    let web_ok = fps.post_web == fps.pre_web;
+    let unchanged_web =
+        unchanged_web_provider_set(fps.pre_web_by_provider, fps.post_web_by_provider, None);
+    let has_aborted_tier_b = tier_b_slots.values().any(|s| s.aborted_mid_sweep);
+    let auth_state = if auth_changed || unauth_conflict {
+        crate::history::AuthRecheckState::Invalidated
+    } else if has_aborted_tier_b {
+        crate::history::AuthRecheckState::SupersededOnly
+    } else {
+        crate::history::AuthRecheckState::Ok
+    };
+    let account_scoped_budget_windows = if web_ok {
+        std::collections::BTreeSet::new()
+    } else {
+        account_scoped_budget_window_set(fps.attached_budgets)
+    };
+    let recheck = crate::history::HistoryRecheck {
+        web_ok,
+        unchanged_web_providers: Some(unchanged_web),
+        account_scoped_budget_windows,
+        auth_state,
+        budgets_ok: !budgets_changed,
+        lock_failed: false,
+    };
+    LockedRecheckOutcome {
+        recheck,
+        auth_changed,
+        budgets_changed,
+        unauth_conflict,
+    }
+}
+
 fn probe_live_and_persist(
     fs: &dyn FileSystem,
     cmd: &dyn CommandRunner,
     clock: &dyn Clock,
     cache_path: Option<&str>,
-    previous: Option<(String, DashboardSnapshot, claude_pro::ClaudeSnapshotAuth)>,
+    previous: Option<&LoadedCachedSnapshot>,
     opts: &LiveProbeOpts<'_>,
 ) -> DashboardSnapshot {
-    let pre_web_fp = crate::web_telemetry::web_telemetry_state_fingerprint(fs);
+    let pre_web_by_provider = crate::web_telemetry::web_telemetry_provider_fingerprints(fs);
+    let pre_web_fp = crate::web_telemetry::aggregate_web_state_fingerprint(&pre_web_by_provider);
     let pre_budgets_fp = crate::budgets::budgets_state_fingerprint(fs);
     let pre_auth_index_fp = crate::secret_store::auth_index_state_fingerprint(fs);
     let sweep_opts = ProbeSweepOpts {
@@ -2005,58 +3357,125 @@ fn probe_live_and_persist(
         budget_tz: &opts.budget_tz,
         secret_store: opts.secret_store,
     };
-    let (raw_snapshot, fresh_claude_auth) = probe_all_internal(fs, cmd, clock, &sweep_opts);
-    let snapshot_now = raw_snapshot.captured_at_unix_secs;
-    let post_web_fp = crate::web_telemetry::web_telemetry_state_fingerprint(fs);
-    let (mut snapshot, claude_restored) = preserve_recent_live_on_timeout_inner(
-        previous.as_ref().map(|(_, s, _)| s),
-        raw_snapshot,
+    let sweep = probe_all_internal_detailed(fs, cmd, clock, &sweep_opts);
+    let fresh_claude_auth = sweep.claude_auth;
+    let snapshot_now = sweep.snapshot.captured_at_unix_secs;
+    let post_web_by_provider = crate::web_telemetry::web_telemetry_provider_fingerprints(fs);
+    let post_web_fp = crate::web_telemetry::aggregate_web_state_fingerprint(&post_web_by_provider);
+    let post_budgets_fp = crate::budgets::budgets_state_fingerprint(fs);
+    let post_auth_index_fp = crate::secret_store::auth_index_state_fingerprint(fs);
+    let prev_auth = previous.map(|p| &p.claude_auth);
+    let strip_prev_local_budgets =
+        previous.is_some_and(|p| p.budgets_fingerprint != pre_budgets_fp);
+    let (preserved, claude_restored) = preserve_recent_live_on_timeout_inner(
+        previous.map(|p| &p.snapshot),
+        sweep.snapshot,
         snapshot_now,
         RECENT_LIVE_GRACE_SECS,
+        strip_prev_local_budgets,
     );
-    let web_unchanged = opts.persist_cache_root.map_or_else(
-        || post_web_fp == pre_web_fp,
-        |root| {
-            crate::history::record_and_attach_allowance_history_if_web_unchanged(
-                root,
-                &mut snapshot,
-                || {
-                    post_web_fp == pre_web_fp
-                        && crate::web_telemetry::web_telemetry_state_fingerprint(fs) == pre_web_fp
-                },
-            )
-        },
+    let (mut snapshot, unauth_conflict) = reconcile_pre_lock_sweep(
+        fs,
+        clock,
+        preserved,
+        &sweep.tier_b_slots,
+        &sweep.attached_budgets,
+        post_auth_index_fp != pre_auth_index_fp,
+        post_budgets_fp != pre_budgets_fp,
     );
-    let final_claude_active = snapshot
-        .providers
-        .iter()
-        .any(|p| p.id == ProviderId::ClaudePro && matches!(p.state, ProviderState::Active { .. }));
-    let persisted_auth = match (claude_restored, final_claude_active, previous) {
-        (_, false, _) => claude_pro::ClaudeSnapshotAuth::NonOauth,
-        (true, true, Some((_, _, prev_auth))) => prev_auth,
-        _ => fresh_claude_auth,
+    let fps = SweepFingerprints {
+        pre_web: &pre_web_fp,
+        post_web: &post_web_fp,
+        pre_web_by_provider: &pre_web_by_provider,
+        post_web_by_provider: &post_web_by_provider,
+        pre_auth: &pre_auth_index_fp,
+        post_auth: &post_auth_index_fp,
+        pre_budgets: &pre_budgets_fp,
+        post_budgets: &post_budgets_fp,
+        attached_budgets: &sweep.attached_budgets,
+        pre_web_local_attempts: &sweep.pre_web_local_attempts,
     };
-    if let Some(path) = cache_path {
-        if web_unchanged {
-            persist_cached_snapshot_file(
-                path,
-                &snapshot,
-                persisted_auth,
-                post_web_fp,
-                pre_budgets_fp,
-                pre_auth_index_fp,
-            );
-        } else if Path::new(path)
-            .parent()
-            .is_some_and(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_dir()))
-        {
-            let _ = std::fs::remove_file(path);
-        }
-    }
-    if let Some(root) = opts.persist_cache_root {
+    let outcome = commit_live_probe_outcome(
+        fs,
+        clock,
+        opts.persist_cache_root,
+        cache_path,
+        &mut snapshot,
+        &sweep.tier_b_slots,
+        &fps,
+        claude_restored,
+        prev_auth,
+        &fresh_claude_auth,
+        unauth_conflict,
+    );
+    snapshot = reconcile_post_lock_outcome(
+        fs,
+        clock,
+        opts.persist_cache_root,
+        snapshot,
+        &sweep.tier_b_slots,
+        &fps,
+        &outcome,
+    );
+    if let Some(root) = opts.persist_cache_root
+        && should_record_reconciled_observation(&snapshot, &outcome)
+    {
         record_observation_in_cache(root, &snapshot);
     }
     snapshot
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "2026-12-29: delegates locked vs unlocked snapshot commit decision out of probe_live_and_persist"
+)]
+fn commit_live_probe_outcome(
+    fs: &dyn FileSystem,
+    clock: &dyn Clock,
+    persist_cache_root: Option<&Path>,
+    cache_path: Option<&str>,
+    snapshot: &mut DashboardSnapshot,
+    tier_b_slots: &TierBSlotMap,
+    fps: &SweepFingerprints<'_>,
+    claude_restored: bool,
+    prev_auth: Option<&claude_pro::ClaudeSnapshotAuth>,
+    fresh_claude_auth: &claude_pro::ClaudeSnapshotAuth,
+    unauth_conflict: bool,
+) -> LockedRecheckOutcome {
+    let Some(root) = persist_cache_root else {
+        return commit_and_outcome_without_cache_root(fs, tier_b_slots, fps, unauth_conflict);
+    };
+    let expected_parent = root.join("pace");
+    let locked_cache_path =
+        cache_path.filter(|p| Path::new(p).parent() == Some(expected_parent.as_path()));
+    recheck_history_and_unauth_conflicts(
+        fs,
+        clock,
+        root,
+        snapshot,
+        tier_b_slots,
+        fps,
+        unauth_conflict,
+        |snap_ref, recheck, disk| {
+            let ok = recheck.web_ok && recheck.auth_ok() && recheck.budgets_ok;
+            let auth = resolve_persisted_claude_auth(
+                snap_ref,
+                claude_restored,
+                prev_auth,
+                fresh_claude_auth,
+            );
+            commit_snapshot_cache_decision(
+                fs,
+                locked_cache_path,
+                snap_ref,
+                tier_b_slots,
+                auth,
+                fps,
+                disk,
+                ok,
+            );
+        },
+    )
 }
 
 #[derive(Clone)]
@@ -2076,9 +3495,9 @@ fn probe_system_cached_with(
     opts: ProbeCacheOpts<'_>,
 ) -> DashboardSnapshot {
     let now = clock.now_unix_secs();
-    let cache_path = fs
-        .cache_dir()
-        .map(|dir| join_path(&dir, &["pace", "last-snapshot.json"]));
+    let persist_snap_path = opts
+        .persist_cache_root
+        .map(|root| root.join("pace").join("last-snapshot.json"));
     let previous = load_cached_snapshot_at(
         fs,
         cmd,
@@ -2089,15 +3508,20 @@ fn probe_system_cached_with(
 
     if !opts.force_live
         && opts.ttl_secs > 0
-        && let Some((_, ref prev_snap, _)) = previous
-        && (now.saturating_sub(prev_snap.captured_at_unix_secs)) <= opts.ttl_secs
+        && let Some(ref prev) = previous
+        && (now.saturating_sub(prev.snapshot.captured_at_unix_secs)) <= opts.ttl_secs
     {
         tracing::debug!(
-            age_secs = now - prev_snap.captured_at_unix_secs,
+            age_secs = now - prev.snapshot.captured_at_unix_secs,
             "returning cached snapshot"
         );
-        let advanced =
-            advance_cached_snapshot_with_history(prev_snap.clone(), now, opts.persist_cache_root);
+        let configured = configured_accounts_from_index(fs);
+        let advanced = advance_cached_snapshot_with_history(
+            prev.snapshot.clone(),
+            now,
+            opts.persist_cache_root,
+            &configured,
+        );
         if let Some(root) = opts.persist_cache_root {
             record_observation_in_cache(root, &advanced);
         }
@@ -2113,8 +3537,8 @@ fn probe_system_cached_with(
         fs,
         cmd,
         clock,
-        cache_path.as_deref(),
-        previous,
+        persist_snap_path.as_deref().and_then(Path::to_str),
+        previous.as_ref(),
         &LiveProbeOpts {
             persist_cache_root: opts.persist_cache_root,
             allow_macos_keychain: opts.allow_macos_keychain,
@@ -2149,9 +3573,9 @@ where
     F: FnOnce() -> bool,
 {
     let now = clock.now_unix_secs();
-    let cache_path = fs
-        .cache_dir()
-        .map(|dir| join_path(&dir, &["pace", "last-snapshot.json"]));
+    let persist_snap_path = opts
+        .persist_cache_root
+        .map(|root| root.join("pace").join("last-snapshot.json"));
     let cached = load_cached_snapshot_at(
         fs,
         cmd,
@@ -2159,11 +3583,18 @@ where
         opts.stale_max_age_secs,
         opts.allow_macos_keychain,
     );
-    if let Some((_, snap, _)) = cached {
+    if let Some(loaded) = cached {
+        let snap = loaded.snapshot;
         let age_secs = now.saturating_sub(snap.captured_at_unix_secs);
+        let configured = configured_accounts_from_index(fs);
         if age_secs <= opts.warm_ttl_secs {
             tracing::debug!(age_secs, "returning warm cached ambient snapshot");
-            let advanced = advance_cached_snapshot_with_history(snap, now, opts.persist_cache_root);
+            let advanced = advance_cached_snapshot_with_history(
+                snap,
+                now,
+                opts.persist_cache_root,
+                &configured,
+            );
             if let Some(root) = opts.persist_cache_root {
                 record_observation_in_cache(root, &advanced);
             }
@@ -2178,7 +3609,8 @@ where
             age_secs,
             "returning stale cached ambient snapshot without blocking"
         );
-        let advanced = advance_cached_snapshot_with_history(snap, now, opts.persist_cache_root);
+        let advanced =
+            advance_cached_snapshot_with_history(snap, now, opts.persist_cache_root, &configured);
         if let Some(root) = opts.persist_cache_root {
             record_observation_in_cache(root, &advanced);
         }
@@ -2206,7 +3638,7 @@ where
         fs,
         cmd,
         clock,
-        cache_path.as_deref(),
+        persist_snap_path.as_deref().and_then(Path::to_str),
         None,
         &LiveProbeOpts {
             persist_cache_root: opts.persist_cache_root,
@@ -2232,7 +3664,9 @@ where
 ///   or a window expired (preserving any failing `last_attempt`), returns immediately, and invokes
 ///   `spawn_refresh` at most once per cooldown when `allow_background_refresh` is `true` and
 ///   `persist_cache_root` is `Some`.
-/// - Cold miss or invalidated fingerprint: runs a bounded live probe and persists the cache.
+/// - Cold miss or invalidated fingerprint: runs a bounded live probe and persists or unlinks
+///   `<root>/pace/last-snapshot.json` under `<root>`'s lock only when `persist_cache_root` is
+///   `Some(root)` (never writing or unlinking `fs.cache_dir()` when it differs from `root`).
 #[must_use]
 pub fn probe_ambient_with<F>(
     fs: &dyn FileSystem,
@@ -4433,6 +5867,7 @@ mod tests {
             fresh,
             now,
             super::RECENT_LIVE_GRACE_SECS,
+            false,
         );
         assert!(
             claude_restored,
@@ -4888,40 +6323,47 @@ mod tests {
         .with_resets_at(Some(reset))
     }
 
+    fn test_claude_history_snap(
+        t0: u64,
+        source_health: SourceHealth,
+        windows: Vec<pace_core::QuotaWindow>,
+    ) -> pace_core::DashboardSnapshot {
+        let lbl = |s: &str| NonEmptyLabel::new(s).unwrap_or_else(|_| NonEmptyLabel::fallback());
+        build_dashboard(
+            t0,
+            vec![ProviderSnapshot {
+                id: ProviderId::ClaudePro,
+                display_name: lbl("Claude"),
+                short_code: lbl("Claude"),
+                account_label: None,
+                account_active: None,
+                source_health,
+                detected_path: None,
+                state: ProviderState::Active {
+                    plan_label: lbl("Claude"),
+                    windows,
+                    sparkline: Vec::new(),
+                    allowance_history: Vec::new(),
+                    top_attribution: None,
+                },
+                last_attempt: None,
+                reset_tokens: None,
+                quota_model: None,
+                credit_balances: Vec::new(),
+            }],
+        )
+    }
+
     #[test]
     fn demoted_web_cache_and_expired_5h_window_preserve_history_isolation()
     -> Result<(), Box<dyn std::error::Error>> {
         use super::advance_cached_snapshot_with_history;
-        use pace_core::{NonEmptyLabel, WindowDuration, WindowKind};
+        use pace_core::{WindowDuration, WindowKind};
 
         let tmp = tempfile::TempDir::new()?;
         let t0 = 1_765_000_000_u64;
-        let lbl = |s: &str| NonEmptyLabel::new(s).unwrap_or_else(|_| NonEmptyLabel::fallback());
-        let mk_claude = |source_health, windows| {
-            build_dashboard(
-                t0,
-                vec![ProviderSnapshot {
-                    id: ProviderId::ClaudePro,
-                    display_name: lbl("Claude"),
-                    short_code: lbl("Claude"),
-                    account_label: None,
-                    account_active: None,
-                    source_health,
-                    detected_path: None,
-                    state: ProviderState::Active {
-                        plan_label: lbl("Claude"),
-                        windows,
-                        sparkline: Vec::new(),
-                        allowance_history: Vec::new(),
-                        top_attribution: None,
-                    },
-                    last_attempt: None,
-                    reset_tokens: None,
-                    quota_model: None,
-                    credit_balances: Vec::new(),
-                }],
-            )
-        };
+        let mk_claude =
+            |source_health, windows| test_claude_history_snap(t0, source_health, windows);
 
         let mut local_snap = mk_claude(
             SourceHealth::LiveLocal,
@@ -4956,8 +6398,13 @@ mod tests {
         );
         crate::history::record_and_attach_allowance_history(tmp.path(), &mut web_snap);
 
-        let aged =
-            advance_cached_snapshot_with_history(web_snap.clone(), t0 + 600, Some(tmp.path()));
+        let empty_cfg = super::ConfiguredAccountSet::new();
+        let aged = advance_cached_snapshot_with_history(
+            web_snap.clone(),
+            t0 + 600,
+            Some(tmp.path()),
+            &empty_cfg,
+        );
         assert_eq!(aged.providers[0].source_health, SourceHealth::SnapshotCache);
         let ProviderState::Active {
             allowance_history: aged_hist,
@@ -4969,7 +6416,8 @@ mod tests {
         assert_eq!(aged_hist.len(), 1);
         assert_eq!(aged_hist[0].used_percent, 74);
 
-        let expired_5h = advance_cached_snapshot_with_history(web_snap, t0 + 700, Some(tmp.path()));
+        let expired_5h =
+            advance_cached_snapshot_with_history(web_snap, t0 + 700, Some(tmp.path()), &empty_cfg);
         assert_eq!(
             expired_5h.providers[0].source_health,
             SourceHealth::SnapshotCache
@@ -5200,11 +6648,11 @@ mod tests {
             )],
             25,
         );
-        let prev = Some((
-            String::new(),
-            build_dashboard(may14_end - 60, vec![prev_grok]),
-            crate::claude_pro::ClaudeSnapshotAuth::NonOauth,
-        ));
+        let prev = Some(super::LoadedCachedSnapshot {
+            snapshot: build_dashboard(may14_end - 60, vec![prev_grok]),
+            claude_auth: crate::claude_pro::ClaudeSnapshotAuth::NonOauth,
+            budgets_fingerprint: crate::budgets::budgets_state_fingerprint(&fs),
+        });
 
         let baseline_clock = JumpAfterClock {
             before: may14_end,
@@ -5228,7 +6676,8 @@ mod tests {
             jump_at: probe_calls,
             calls: AtomicUsize::new(0),
         };
-        let snap = super::probe_live_and_persist(&fs, &cmd, &midnight_clock, None, prev, &opts);
+        let snap =
+            super::probe_live_and_persist(&fs, &cmd, &midnight_clock, None, prev.as_ref(), &opts);
         assert_eq!(snap.captured_at_unix_secs, may14_end);
         assert_eq!(midnight_clock.calls.load(Ordering::Relaxed), probe_calls);
         let claude = snap
@@ -5570,6 +7019,7 @@ mod tests {
                 provider_id: ProviderId::OpenRouter,
                 account_label: acct.to_owned(),
                 region: None,
+                key_scope: None,
                 updated_at_unix_secs: 1_765_000_000,
                 revision: 0,
             })?;
@@ -5638,6 +7088,7 @@ mod tests {
             provider_id: ProviderId::DeepSeek,
             account_label: "primary".to_owned(),
             region: None,
+            key_scope: None,
             updated_at_unix_secs: 1_765_000_000,
             revision: 0,
         })?;
@@ -5645,6 +7096,7 @@ mod tests {
             provider_id: ProviderId::OpenRouter,
             account_label: "default".to_owned(),
             region: None,
+            key_scope: None,
             updated_at_unix_secs: 1_765_000_000,
             revision: 0,
         })?;
@@ -5732,11 +7184,12 @@ mod tests {
             provider_id: ProviderId::Kimi,
             account_label: "default".to_owned(),
             region: Some(crate::secret_store::ApiRegion::Global),
+            key_scope: Some(crate::secret_store::AuthKeyScope::Region),
             updated_at_unix_secs: 1_765_000_000,
             revision: 0,
         })?;
         crate::secret_store::save_auth_index_to_dir(&cfg_root, &idx)?;
-        store.insert(ProviderId::Kimi, "default", "sk-ms-budget-test");
+        store.insert(ProviderId::Kimi, "default:global", "sk-ms-budget-test");
         cmd.on_url(
             crate::moonshot_api::MOONSHOT_GLOBAL_BALANCE_URL,
             200,
@@ -5780,7 +7233,22 @@ mod tests {
             .find(|p| p.id == ProviderId::Kimi)
             .ok_or("missing kimi with complete spend")?;
         assert_eq!(k_complete.credit_balances[0].remaining, Some(14.2));
-        assert!(matches!(k_complete.state, ProviderState::Active { .. }));
+        assert!(k_complete.last_attempt.is_none());
+        let ProviderState::Active {
+            windows: k_wins, ..
+        } = &k_complete.state
+        else {
+            return Err("expected active kimi with budget window".into());
+        };
+        assert!(
+            k_wins
+                .iter()
+                .any(|w| w.pool_label.as_ref().map(NonEmptyLabel::as_str) == Some("Monthly budget"))
+        );
+        assert_eq!(
+            complete.bottleneck.as_ref().and_then(|b| b.source_health),
+            Some(SourceHealth::LiveLocal)
+        );
 
         // 3. Unpriced/incomplete spend record: balance stays Active and intact with warning attempt.
         std::fs::write(
@@ -5799,6 +7267,5415 @@ mod tests {
             k_inc.last_attempt.as_ref().map(|a| a.kind),
             Some(pace_core::RefreshAttemptKind::TransientError)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn advance_balance_windows_never_fabricate_elapsed_and_drop_expired_provider_limits()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_765_000_000_u64;
+        // WindowKind::Balance with future reset advances without fabricating 30d elapsed and drops at reset.
+        let bal_win = make_quota_window(
+            WindowKind::Balance,
+            Some(NonEmptyLabel::new("Key limit")?),
+            Ratio::new(0.25)?,
+            None,
+            WindowDuration::MONTHLY_30D,
+            Some(now),
+            pace_core::UsdAmount::new(5.0).ok(),
+            pace_core::UsdAmount::new(20.0).ok(),
+        )
+        .with_resets_at(Some(now + 86_400));
+        let or_snap = build_dashboard(
+            now,
+            vec![ProviderSnapshot {
+                id: ProviderId::OpenRouter,
+                display_name: NonEmptyLabel::new("OpenRouter")?,
+                short_code: NonEmptyLabel::new("OpenRouter")?,
+                account_label: Some(NonEmptyLabel::new("default")?),
+                account_active: None,
+                source_health: SourceHealth::LiveApi,
+                detected_path: Some("/h/.config/pace/auth-index.json".to_owned()),
+                state: ProviderState::Active {
+                    plan_label: NonEmptyLabel::new("OpenRouter")?,
+                    windows: vec![bal_win],
+                    sparkline: Vec::new(),
+                    allowance_history: Vec::new(),
+                    top_attribution: None,
+                },
+                last_attempt: None,
+                reset_tokens: None,
+                quota_model: Some(pace_core::QuotaModel::CreditBalance),
+                credit_balances: pace_core::CreditBalanceEntry::new(
+                    "USD",
+                    Some(15.0),
+                    None,
+                    None,
+                    None,
+                    Some(now),
+                )
+                .into_iter()
+                .collect(),
+            }],
+        );
+        let adv1 = super::advance_cached_snapshot(or_snap.clone(), now + 1);
+        let ProviderState::Active { windows: w1, .. } = &adv1.providers[0].state else {
+            return Err("expected openrouter active after 1s".into());
+        };
+        assert!(w1[0].elapsed.is_none());
+        assert_eq!(w1[0].pace, pace_core::PaceStatus::Unknown);
+
+        // Past reset: expired provider window drops derived credit_balances too and hides optional entry on dashboard.
+        let demoted = super::advance_provider_to_now(
+            or_snap.providers[0].clone(),
+            now,
+            now + 86_401,
+            super::AdvanceLivePolicy::DemoteIfExpiredOrAged,
+            "expired",
+        );
+        assert!(matches!(demoted.state, ProviderState::Unconfigured { .. }));
+        assert_eq!(demoted.credit_balances, []);
+        let adv_exp = super::advance_cached_snapshot(or_snap, now + 86_401);
+        assert_eq!(adv_exp.providers, []);
+        Ok(())
+    }
+
+    #[test]
+    fn kimi_local_budget_expiry_preserves_moonshot_credit_balances()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_765_000_000_u64;
+        let local_win = make_quota_window(
+            WindowKind::DailyApi,
+            Some(NonEmptyLabel::new("Daily budget")?),
+            Ratio::new(0.5)?,
+            Some(Ratio::new(0.5)?),
+            WindowDuration::DAILY_24H,
+            Some(now),
+            pace_core::UsdAmount::new(5.0).ok(),
+            pace_core::UsdAmount::new(10.0).ok(),
+        )
+        .with_resets_at(Some(now + 10))
+        .with_local_budget(true);
+        let kimi_snap = build_dashboard(
+            now,
+            vec![ProviderSnapshot {
+                id: ProviderId::Kimi,
+                display_name: NonEmptyLabel::new("Kimi")?,
+                short_code: NonEmptyLabel::new("Kimi")?,
+                account_label: Some(NonEmptyLabel::new("default")?),
+                account_active: None,
+                source_health: SourceHealth::LiveApi,
+                detected_path: Some("/h/.config/pace/auth-index.json".to_owned()),
+                state: ProviderState::Active {
+                    plan_label: NonEmptyLabel::new("Moonshot (USD)")?,
+                    windows: vec![local_win],
+                    sparkline: Vec::new(),
+                    allowance_history: Vec::new(),
+                    top_attribution: None,
+                },
+                last_attempt: None,
+                reset_tokens: None,
+                quota_model: Some(pace_core::QuotaModel::CreditBalance),
+                credit_balances: pace_core::CreditBalanceEntry::new(
+                    "USD",
+                    Some(14.2),
+                    None,
+                    None,
+                    None,
+                    Some(now),
+                )
+                .into_iter()
+                .collect(),
+            }],
+        );
+        let kimi_adv = super::advance_cached_snapshot(kimi_snap, now + 20);
+        assert!(matches!(
+            kimi_adv.providers[0].state,
+            ProviderState::Active { .. }
+        ));
+        assert_eq!(
+            kimi_adv.providers[0].credit_balances[0].remaining,
+            Some(14.2)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn fixture_never_creates_auth_lock_mid_sweep_delete_prunes_slot_and_history_stays_api()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::TempDir::new()?;
+        let home = tmp.path().to_string_lossy().into_owned();
+        let cfg_root = tmp.path().join(".config");
+        let cache_root = tmp.path().join(".cache");
+        let fs = crate::fs_adapter::RealFileSystem::with_home(&home);
+        let cmd = crate::tier_b_balance::test_support::StubCurlRunner::new();
+        let clock = pace_core::VirtualClock::new(1_765_000_000);
+        let store = crate::tier_b_balance::test_support::MockSecretStore::new();
+
+        let mut idx = crate::secret_store::AuthIndex::default();
+        idx.upsert(crate::secret_store::AuthIndexEntry {
+            provider_id: ProviderId::OpenRouter,
+            account_label: "default".to_owned(),
+            region: None,
+            key_scope: None,
+            updated_at_unix_secs: 1_765_000_000,
+            revision: 0,
+        })?;
+        crate::secret_store::save_auth_index_to_dir(&cfg_root, &idx)?;
+        // Writable fixture with NullSecretStore must NOT create auth-index.lock.
+        let _ = super::probe_fixture_dir(&home, 1_765_000_000);
+        assert!(!cfg_root.join("pace/auth-index.lock").exists());
+
+        // Routine 31s OpenRouter refresh keeps LiveApi & history continuity in `api` scope.
+        store.insert(ProviderId::OpenRouter, "default", "sk-or-hist-key");
+        cmd.on_url(
+            crate::openrouter::OPENROUTER_KEY_URL,
+            200,
+            r#"{"data":{"limit":20.0,"limit_remaining":10.0,"limit_reset":"daily"}}"#,
+        );
+        let opts = super::LiveProbeOpts {
+            persist_cache_root: Some(&cache_root),
+            allow_macos_keychain: false,
+            force_live: false,
+            budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
+            secret_store: &store,
+        };
+        let s1 = super::probe_live_and_persist(&fs, &cmd, &clock, None, None, &opts);
+        let s2 = super::probe_live_and_persist(
+            &fs,
+            &cmd,
+            &pace_core::VirtualClock::new(1_765_000_031),
+            None,
+            Some(&super::LoadedCachedSnapshot {
+                snapshot: s1,
+                claude_auth: crate::claude_pro::ClaudeSnapshotAuth::NonOauth,
+                budgets_fingerprint: crate::budgets::budgets_state_fingerprint(&fs),
+            }),
+            &opts,
+        );
+        let or2 = s2
+            .providers
+            .iter()
+            .find(|p| p.id == ProviderId::OpenRouter)
+            .ok_or("missing openrouter")?;
+        assert_eq!(or2.source_health, SourceHealth::LiveApi);
+        let hist_raw = std::fs::read_to_string(cache_root.join("pace/allowance-history.json"))?;
+        assert!(
+            hist_raw.contains("openrouter|api|"),
+            "expected openrouter|api| scope in history: {hist_raw}"
+        );
+        assert!(!hist_raw.contains("openrouter|local|"));
+
+        // Capped OpenRouter 429 grace keeps history continuity in `api` scope.
+        cmd.on_url(crate::openrouter::OPENROUTER_KEY_URL, 429, "rate limited");
+        let s3 = super::probe_live_and_persist(
+            &fs,
+            &cmd,
+            &pace_core::VirtualClock::new(1_765_000_060),
+            None,
+            None,
+            &super::LiveProbeOpts {
+                force_live: true,
+                ..opts.clone()
+            },
+        );
+        let or3 = s3
+            .providers
+            .iter()
+            .find(|p| p.id == ProviderId::OpenRouter)
+            .ok_or("missing openrouter on 429")?;
+        assert_eq!(or3.source_health, SourceHealth::SnapshotCache);
+        assert!(matches!(
+            &or3.state,
+            ProviderState::Active { allowance_history, .. } if !allowance_history.is_empty()
+        ));
+        let hist_after_429 =
+            std::fs::read_to_string(cache_root.join("pace/allowance-history.json"))?;
+        assert!(
+            hist_after_429.contains("openrouter|api|"),
+            "expected openrouter|api| after 429: {hist_after_429}"
+        );
+        assert!(!hist_after_429.contains("openrouter|local|"));
+        Ok(())
+    }
+
+    struct MidSweepMutator {
+        action: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        status: u16,
+        body: &'static str,
+    }
+
+    impl pace_core::CommandRunner for MidSweepMutator {
+        fn run(
+            &self,
+            p: &str,
+            _a: &[&str],
+            _t: u64,
+        ) -> Result<pace_core::CommandOutput, pace_core::CommandError> {
+            Err(pace_core::CommandError::NotFound(p.to_owned()))
+        }
+
+        fn run_with_stdin(
+            &self,
+            _p: &str,
+            _a: &[&str],
+            _s: &str,
+            _t: u64,
+        ) -> Result<pace_core::CommandOutput, pace_core::CommandError> {
+            if let Ok(mut guard) = self.action.lock()
+                && let Some(f) = guard.take()
+            {
+                f();
+            }
+            Ok(pace_core::CommandOutput {
+                exit_code: 0,
+                stdout: format!(
+                    "{}\n{}{}\n",
+                    self.body,
+                    crate::http_curl::CURL_HTTP_STATUS_MARKER,
+                    self.status
+                ),
+                stderr: String::new(),
+            })
+        }
+    }
+
+    #[test]
+    fn mid_sweep_rotation_legacy_sibling_failed_kimi_budget_history_and_unauth_precedence()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Mid-sweep Kimi Global -> CN rotation drops old USD observation; unrelated auth edit keeps `legacy` usage.json sibling.
+        let tmp = tempfile::TempDir::new()?;
+        let home = tmp.path().to_string_lossy().into_owned();
+        let cfg_root = tmp.path().join(".config");
+        let cache_root = tmp.path().join(".cache");
+        std::fs::create_dir_all(tmp.path().join(".kimi"))?;
+        std::fs::create_dir_all(cache_root.join("pace"))?;
+        std::fs::write(
+            cache_root.join("pace/usage.json"),
+            r#"{"providers":{"openrouter":{"accounts":[{"account_label":"legacy","active":false,"plan":"OpenRouter","windows":[{"kind":"balance","used_ratio":0.2}]}]}}}"#,
+        )?;
+        let mut idx = crate::secret_store::AuthIndex::default();
+        idx.upsert(crate::secret_store::AuthIndexEntry {
+            provider_id: ProviderId::Kimi,
+            account_label: "work".to_owned(),
+            region: Some(crate::secret_store::ApiRegion::Global),
+            key_scope: Some(crate::secret_store::AuthKeyScope::Region),
+            updated_at_unix_secs: 1_765_000_000,
+            revision: 0,
+        })?;
+        crate::secret_store::save_auth_index_to_dir(&cfg_root, &idx)?;
+        let fs = crate::fs_adapter::RealFileSystem::with_home(&home);
+        let clock = pace_core::VirtualClock::new(1_765_000_000);
+        let store = crate::tier_b_balance::test_support::MockSecretStore::new();
+        store.insert(ProviderId::Kimi, "work:global", "fake-ms-global");
+        let mutator_cfg = cfg_root;
+        let cmd_rot = MidSweepMutator {
+            action: std::sync::Mutex::new(Some(Box::new(move || {
+                let mut next = idx;
+                let _ = next.upsert(crate::secret_store::AuthIndexEntry {
+                    provider_id: ProviderId::Kimi,
+                    account_label: "work".to_owned(),
+                    region: Some(crate::secret_store::ApiRegion::Cn),
+                    key_scope: Some(crate::secret_store::AuthKeyScope::Region),
+                    updated_at_unix_secs: 1_765_000_001,
+                    revision: 0,
+                });
+                let _ = crate::secret_store::save_auth_index_to_dir(&mutator_cfg, &next);
+            }))),
+            status: 200,
+            body: r#"{"code":0,"status":true,"data":{"available_balance":12.0}}"#,
+        };
+        let snap_path = cache_root.join("pace/last-snapshot.json");
+        let snap = super::probe_live_and_persist(
+            &fs,
+            &cmd_rot,
+            &clock,
+            Some(snap_path.to_string_lossy().as_ref()),
+            None,
+            &super::LiveProbeOpts {
+                persist_cache_root: Some(&cache_root),
+                allow_macos_keychain: false,
+                force_live: true,
+                budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
+                secret_store: &store,
+            },
+        );
+        assert!(snap.providers.iter().all(|p| {
+            !(p.id == ProviderId::Kimi
+                && p.account_label
+                    .as_ref()
+                    .map(pace_core::NonEmptyLabel::as_str)
+                    == Some("work"))
+        }));
+        assert!(snap.providers.iter().any(|p| {
+            p.id == ProviderId::OpenRouter
+                && p.account_label
+                    .as_ref()
+                    .map(pace_core::NonEmptyLabel::as_str)
+                    == Some("legacy")
+        }));
+        assert!(!snap_path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn failed_kimi_slot_pruned_on_mid_sweep_delete() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::TempDir::new()?;
+        let home = tmp.path().to_string_lossy().into_owned();
+        let cfg_root = tmp.path().join(".config");
+        let cache_root = tmp.path().join(".cache");
+        std::fs::create_dir_all(tmp.path().join(".kimi"))?;
+        let mut idx = crate::secret_store::AuthIndex::default();
+        idx.upsert(crate::secret_store::AuthIndexEntry {
+            provider_id: ProviderId::Kimi,
+            account_label: "work".to_owned(),
+            region: Some(crate::secret_store::ApiRegion::Global),
+            key_scope: Some(crate::secret_store::AuthKeyScope::Region),
+            updated_at_unix_secs: 1_765_000_000,
+            revision: 0,
+        })?;
+        crate::secret_store::save_auth_index_to_dir(&cfg_root, &idx)?;
+        let fs = crate::fs_adapter::RealFileSystem::with_home(&home);
+        let clock = pace_core::VirtualClock::new(1_765_000_000);
+        let store = crate::tier_b_balance::test_support::MockSecretStore::new();
+        store.insert(ProviderId::Kimi, "work:global", "fake-ms-fail");
+        let cfg_pace = cfg_root.join("pace");
+        let del_snap = super::probe_live_and_persist(
+            &fs,
+            &MidSweepMutator {
+                action: std::sync::Mutex::new(Some(Box::new(move || {
+                    let _ = std::fs::remove_file(cfg_pace.join("auth-index.json"));
+                }))),
+                status: 500,
+                body: "err",
+            },
+            &clock,
+            None,
+            None,
+            &super::LiveProbeOpts {
+                persist_cache_root: Some(&cache_root),
+                allow_macos_keychain: false,
+                force_live: true,
+                budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
+                secret_store: &store,
+            },
+        );
+        assert!(del_snap.providers.iter().all(|p| p.id != ProviderId::Kimi));
+        Ok(())
+    }
+
+    #[test]
+    fn ambient_rejects_unauth_cache_and_history_lock_blocks_api()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::TempDir::new()?;
+        let home = tmp.path().to_string_lossy().into_owned();
+        let cfg_root = tmp.path().join(".config");
+        let cache_root = tmp.path().join(".cache");
+        let fs = crate::fs_adapter::RealFileSystem::with_home(&home);
+        let clock = pace_core::VirtualClock::new(1_765_000_000);
+        let store = crate::tier_b_balance::test_support::MockSecretStore::new();
+        let mut or_idx = crate::secret_store::AuthIndex::default();
+        or_idx.upsert(crate::secret_store::AuthIndexEntry {
+            provider_id: ProviderId::OpenRouter,
+            account_label: "default".to_owned(),
+            region: None,
+            key_scope: None,
+            updated_at_unix_secs: 1_765_000_000,
+            revision: 0,
+        })?;
+        crate::secret_store::save_auth_index_to_dir(&cfg_root, &or_idx)?;
+        store.insert(ProviderId::OpenRouter, "default", "fake-or-amb");
+        let cmd = crate::tier_b_balance::test_support::StubCurlRunner::new();
+        cmd.on_url(
+            crate::openrouter::OPENROUTER_KEY_URL,
+            200,
+            r#"{"data":{"limit":20.0,"limit_remaining":10.0,"limit_reset":"daily"}}"#,
+        );
+        let snap_path = cache_root.join("pace/last-snapshot.json");
+        let _ = super::probe_live_and_persist(
+            &fs,
+            &cmd,
+            &clock,
+            Some(snap_path.to_string_lossy().as_ref()),
+            None,
+            &super::LiveProbeOpts {
+                persist_cache_root: Some(&cache_root),
+                allow_macos_keychain: false,
+                force_live: true,
+                budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
+                secret_store: &store,
+            },
+        );
+        // Verify ambient snapshot is readable BEFORE injecting 401 backoff.
+        assert!(super::load_cached_snapshot_at(&fs, &cmd, &clock, 600, false).is_some());
+
+        // History callback returning auth_ok=false skips API history writes on an Active API snapshot;
+        // positive control auth_ok=true persists allowance-history.json.
+        let mut hist_snap = super::build_dashboard(1_765_000_100, Vec::new());
+        hist_snap.providers.push(
+            crate::openrouter::probe_slots(&super::ProviderProbeContext {
+                fs: &fs,
+                cmd: &cmd,
+                clock: &clock,
+                cache: &crate::cache::CacheLoad::Missing,
+                persist_cache_root: None,
+                allow_macos_keychain: false,
+                force_live: true,
+                secret_store: &store,
+                auth_index: &or_idx,
+            })
+            .snapshot,
+        );
+        assert!(matches!(
+            hist_snap.providers[0].state,
+            ProviderState::Active { .. }
+        ));
+        let hist_tmp = tempfile::TempDir::new()?;
+        let ok_false = crate::history::record_and_attach_allowance_history_if_state_unchanged(
+            hist_tmp.path(),
+            &mut hist_snap.clone(),
+            || crate::history::HistoryRecheck {
+                web_ok: true,
+                unchanged_web_providers: None,
+                account_scoped_budget_windows: std::collections::BTreeSet::new(),
+                auth_state: crate::history::AuthRecheckState::Invalidated,
+                budgets_ok: true,
+                lock_failed: false,
+            },
+        );
+        assert!(!ok_false);
+        assert!(!hist_tmp.path().join("pace/allowance-history.json").exists());
+        let ok_true = crate::history::record_and_attach_allowance_history_if_state_unchanged(
+            hist_tmp.path(),
+            &mut hist_snap,
+            || crate::history::HistoryRecheck {
+                web_ok: true,
+                unchanged_web_providers: None,
+                account_scoped_budget_windows: std::collections::BTreeSet::new(),
+                auth_state: crate::history::AuthRecheckState::Ok,
+                budgets_ok: true,
+                lock_failed: false,
+            },
+        );
+        assert!(ok_true);
+        assert!(hist_tmp.path().join("pace/allowance-history.json").exists());
+
+        let fp = crate::http_curl::hash_cred_generation("openrouter", b"fake-or-amb");
+        crate::tier_b_balance::save_slot_backoff_for_test(
+            &cache_root,
+            "openrouter-backoff.json",
+            "default",
+            &fp,
+            1_765_000_000,
+            1_765_000_300,
+        );
+        assert!(super::load_cached_snapshot_at(&fs, &cmd, &clock, 600, false).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn kimi_local_budget_records_local_history_and_mid_sweep_budget_change_strips_window()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use pace_core::{BudgetConfig, BudgetPeriod, BudgetRule, UsdAmount};
+        let now = 1_765_000_000_u64;
+        let tmp = tempfile::TempDir::new()?;
+        let home = tmp.path().to_string_lossy().into_owned();
+        let cfg_root = tmp.path().join(".config");
+        let cache_root = tmp.path().join(".cache");
+        let kimi_sess = tmp.path().join(".kimi/sessions/proj/s1");
+        std::fs::create_dir_all(&kimi_sess)?;
+        std::fs::write(
+            kimi_sess.join("wire.jsonl"),
+            r#"{"timestamp":1765000000,"type":"StatusUpdate","message_id":"m1","model":"kimi-k2","token_usage":{"input_other":1000,"output":500,"input_cache_read":0,"input_cache_creation":0}}"#,
+        )?;
+        let mut idx = crate::secret_store::AuthIndex::default();
+        idx.upsert(crate::secret_store::AuthIndexEntry {
+            provider_id: ProviderId::Kimi,
+            account_label: "default".to_owned(),
+            region: Some(crate::secret_store::ApiRegion::Global),
+            key_scope: Some(crate::secret_store::AuthKeyScope::Region),
+            updated_at_unix_secs: now,
+            revision: 0,
+        })?;
+        crate::secret_store::save_auth_index_to_dir(&cfg_root, &idx)?;
+        let mut bcfg = BudgetConfig::default();
+        bcfg.upsert(BudgetRule::new(
+            ProviderId::Kimi,
+            None,
+            BudgetPeriod::Monthly,
+            UsdAmount::new(10.0)?,
+        )?)?;
+        crate::budgets::save_budgets_to_dir(&cfg_root, &bcfg)?;
+
+        let fs = crate::fs_adapter::RealFileSystem::with_home(&home);
+        let cmd = crate::tier_b_balance::test_support::StubCurlRunner::new();
+        cmd.on_url(
+            crate::moonshot_api::MOONSHOT_GLOBAL_BALANCE_URL,
+            200,
+            r#"{"code":0,"status":true,"data":{"available_balance":14.2}}"#,
+        );
+        let store = crate::tier_b_balance::test_support::MockSecretStore::new();
+        store.insert(ProviderId::Kimi, "default:global", "fake-ms-bud-hist");
+        let clock = pace_core::VirtualClock::new(now);
+        let opts = super::LiveProbeOpts {
+            persist_cache_root: Some(&cache_root),
+            allow_macos_keychain: false,
+            force_live: true,
+            budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
+            secret_store: &store,
+        };
+
+        // 1. Kimi local budget records under `local` scope (never `api`).
+        let snap = super::probe_live_and_persist(&fs, &cmd, &clock, None, None, &opts);
+        let hist_raw = std::fs::read_to_string(cache_root.join("pace/allowance-history.json"))?;
+        assert!(hist_raw.contains("kimi|local|"), "{hist_raw}");
+        assert!(!hist_raw.contains("kimi|api|"), "{hist_raw}");
+
+        // 2. budgets_ok = false blocks local budget history writes.
+        let hist_tmp = tempfile::TempDir::new()?;
+        let mut snap_copy = snap.clone();
+        let ok = crate::history::record_and_attach_allowance_history_if_state_unchanged(
+            hist_tmp.path(),
+            &mut snap_copy,
+            || crate::history::HistoryRecheck {
+                web_ok: true,
+                unchanged_web_providers: None,
+                account_scoped_budget_windows: std::collections::BTreeSet::new(),
+                auth_state: crate::history::AuthRecheckState::Ok,
+                budgets_ok: false,
+                lock_failed: false,
+            },
+        );
+        assert!(!ok);
+        assert!(!hist_tmp.path().join("pace/allowance-history.json").exists());
+
+        // 3. Stripping superseded local budgets drops budget window while preserving credit_balances.
+        let mut attached = crate::budgets::AttachedBudgetsMap::new();
+        if let Some(kp) = snap.providers.iter().find(|p| p.id == ProviderId::Kimi) {
+            let acct_key = kp.account_label.as_ref().map(|l| l.as_str().to_owned());
+            let mut rec = crate::budgets::AttachedBudgetRecord::default();
+            if let ProviderState::Active { windows, .. } = &kp.state {
+                rec.windows = windows
+                    .iter()
+                    .map(|w| (w.kind, w.pool_label.clone()))
+                    .collect();
+            }
+            attached.insert((ProviderId::Kimi, acct_key), rec);
+        }
+        let stripped =
+            super::strip_superseded_local_budgets(snap, &super::TierBSlotMap::new(), &attached);
+        let kimi = stripped
+            .providers
+            .iter()
+            .find(|p| p.id == ProviderId::Kimi)
+            .ok_or("missing kimi")?;
+        assert_ne!(
+            kimi.credit_balances,
+            [] as [pace_core::CreditBalanceEntry; 0]
+        );
+        assert!(matches!(
+            &kimi.state,
+            ProviderState::Active { windows, .. } if windows.is_empty()
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn openrouter_500_grace_keeps_api_history_and_attaches_points()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::TempDir::new()?;
+        let home = tmp.path().to_string_lossy().into_owned();
+        let cfg_root = tmp.path().join(".config");
+        let cache_root = tmp.path().join(".cache");
+        let fs = crate::fs_adapter::RealFileSystem::with_home(&home);
+        let cmd = crate::tier_b_balance::test_support::StubCurlRunner::new();
+        let store = crate::tier_b_balance::test_support::MockSecretStore::new();
+        let mut idx = crate::secret_store::AuthIndex::default();
+        idx.upsert(crate::secret_store::AuthIndexEntry {
+            provider_id: ProviderId::OpenRouter,
+            account_label: "default".to_owned(),
+            region: None,
+            key_scope: None,
+            updated_at_unix_secs: 1_765_000_000,
+            revision: 0,
+        })?;
+        crate::secret_store::save_auth_index_to_dir(&cfg_root, &idx)?;
+        store.insert(ProviderId::OpenRouter, "default", "fake-or-500-hist");
+        cmd.on_url(
+            crate::openrouter::OPENROUTER_KEY_URL,
+            200,
+            r#"{"data":{"limit":20.0,"limit_remaining":10.0,"limit_reset":"daily"}}"#,
+        );
+        let opts = super::LiveProbeOpts {
+            persist_cache_root: Some(&cache_root),
+            allow_macos_keychain: false,
+            force_live: true,
+            budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
+            secret_store: &store,
+        };
+        let _ = super::probe_live_and_persist(
+            &fs,
+            &cmd,
+            &pace_core::VirtualClock::new(1_765_000_000),
+            None,
+            None,
+            &opts,
+        );
+        cmd.on_url(crate::openrouter::OPENROUTER_KEY_URL, 500, "boom");
+        let s500 = super::probe_live_and_persist(
+            &fs,
+            &cmd,
+            &pace_core::VirtualClock::new(1_765_000_060),
+            None,
+            None,
+            &opts,
+        );
+        let or500 = s500
+            .providers
+            .iter()
+            .find(|p| p.id == ProviderId::OpenRouter)
+            .ok_or("missing openrouter on 500")?;
+        assert_eq!(or500.source_health, SourceHealth::SnapshotCache);
+        let ProviderState::Active {
+            allowance_history, ..
+        } = &or500.state
+        else {
+            return Err("expected active grace openrouter on 500".into());
+        };
+        assert_ne!(allowance_history.as_slice(), []);
+        let hist_raw = std::fs::read_to_string(cache_root.join("pace/allowance-history.json"))?;
+        assert!(hist_raw.contains("openrouter|api|"), "{hist_raw}");
+        assert!(!hist_raw.contains("openrouter|local|"), "{hist_raw}");
+        Ok(())
+    }
+
+    #[test]
+    fn mid_sweep_budget_change_strips_window_and_preserves_core_provider()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use pace_core::{BudgetConfig, BudgetPeriod, BudgetRule, UsdAmount};
+        let now = 1_765_000_000_u64;
+        let tmp = tempfile::TempDir::new()?;
+        let home = tmp.path().to_string_lossy().into_owned();
+        let cfg_root = tmp.path().join(".config");
+        let cache_root = tmp.path().join(".cache");
+        let kimi_sess = tmp.path().join(".kimi/sessions/proj/s1");
+        std::fs::create_dir_all(&kimi_sess)?;
+        std::fs::write(
+            kimi_sess.join("wire.jsonl"),
+            r#"{"timestamp":1765000000,"type":"StatusUpdate","message_id":"m1","model":"kimi-k2","token_usage":{"input_other":1000,"output":500,"input_cache_read":0,"input_cache_creation":0}}"#,
+        )?;
+        let mut idx = crate::secret_store::AuthIndex::default();
+        idx.upsert(crate::secret_store::AuthIndexEntry {
+            provider_id: ProviderId::Kimi,
+            account_label: "default".to_owned(),
+            region: Some(crate::secret_store::ApiRegion::Global),
+            key_scope: Some(crate::secret_store::AuthKeyScope::Region),
+            updated_at_unix_secs: now,
+            revision: 0,
+        })?;
+        crate::secret_store::save_auth_index_to_dir(&cfg_root, &idx)?;
+        let mut bcfg = BudgetConfig::default();
+        bcfg.upsert(BudgetRule::new(
+            ProviderId::Kimi,
+            None,
+            BudgetPeriod::Monthly,
+            UsdAmount::new(10.0)?,
+        )?)?;
+        crate::budgets::save_budgets_to_dir(&cfg_root, &bcfg)?;
+        let fs = crate::fs_adapter::RealFileSystem::with_home(&home);
+        let store = crate::tier_b_balance::test_support::MockSecretStore::new();
+        store.insert(ProviderId::Kimi, "default:global", "fake-ms-bud-mut");
+        let mut_cfg = cfg_root;
+        let cmd = MidSweepMutator {
+            action: std::sync::Mutex::new(Some(Box::new(move || {
+                let mut next = BudgetConfig::default();
+                if let Ok(limit) = UsdAmount::new(25.0)
+                    && let Ok(rule) =
+                        BudgetRule::new(ProviderId::Kimi, None, BudgetPeriod::Monthly, limit)
+                {
+                    let _ = next.upsert(rule);
+                }
+                let _ = crate::budgets::save_budgets_to_dir(&mut_cfg, &next);
+            }))),
+            status: 200,
+            body: r#"{"code":0,"status":true,"data":{"available_balance":14.2}}"#,
+        };
+        let snap = super::probe_live_and_persist(
+            &fs,
+            &cmd,
+            &pace_core::VirtualClock::new(now),
+            None,
+            None,
+            &super::LiveProbeOpts {
+                persist_cache_root: Some(&cache_root),
+                allow_macos_keychain: false,
+                force_live: true,
+                budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
+                secret_store: &store,
+            },
+        );
+        let kimi = snap
+            .providers
+            .iter()
+            .find(|p| p.id == ProviderId::Kimi)
+            .ok_or("missing kimi")?;
+        assert_ne!(
+            kimi.credit_balances,
+            [] as [pace_core::CreditBalanceEntry; 0]
+        );
+        assert!(matches!(
+            &kimi.state,
+            ProviderState::Active { windows, .. } if windows.is_empty()
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn core_provider_withheld_local_budget_restores_to_unconfigured()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_765_000_000_u64;
+        // Always-present core provider degraded by withheld local budget message restores to Unconfigured.
+        let core_deg = super::make_degraded(
+            ProviderId::ClaudePro,
+            None,
+            "Local spend scan is incomplete and includes unpriced model usage",
+        );
+        let attached = crate::budgets::AttachedBudgetsMap::from([(
+            (ProviderId::ClaudePro, None),
+            crate::budgets::AttachedBudgetRecord {
+                windows: Vec::new(),
+                account_scoped_windows: Vec::new(),
+                attached_withheld: true,
+                promoted_or_degraded_from_unconfigured: true,
+            },
+        )]);
+        let stripped = super::strip_superseded_local_budgets(
+            build_dashboard(now, vec![core_deg]),
+            &super::TierBSlotMap::new(),
+            &attached,
+        );
+        let claude = stripped
+            .providers
+            .iter()
+            .find(|p| p.id == ProviderId::ClaudePro)
+            .ok_or("core provider must not be dropped")?;
+        assert!(matches!(claude.state, ProviderState::Unconfigured { .. }));
+        assert_eq!(claude.source_health, SourceHealth::Missing);
+        Ok(())
+    }
+
+    #[test]
+    fn kimi_slot2_rotation_during_slot1_http_preserves_cny_observation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        struct RotateSlot2Runner {
+            cfg_root: std::path::PathBuf,
+            rotated: std::sync::atomic::AtomicBool,
+        }
+        impl pace_core::CommandRunner for RotateSlot2Runner {
+            fn run(
+                &self,
+                p: &str,
+                _a: &[&str],
+                _t: u64,
+            ) -> Result<pace_core::CommandOutput, pace_core::CommandError> {
+                Err(pace_core::CommandError::NotFound(p.to_owned()))
+            }
+            fn run_with_stdin(
+                &self,
+                _p: &str,
+                _a: &[&str],
+                stdin: &str,
+                _t: u64,
+            ) -> Result<pace_core::CommandOutput, pace_core::CommandError> {
+                if !self.rotated.swap(true, std::sync::atomic::Ordering::SeqCst)
+                    && let crate::secret_store::AuthIndexLoad::Loaded(mut live) =
+                        crate::secret_store::load_auth_index_from_dir(&self.cfg_root.join("pace"))
+                {
+                    let _ = live.upsert(crate::secret_store::AuthIndexEntry {
+                        provider_id: ProviderId::Kimi,
+                        account_label: "acct2".to_owned(),
+                        region: Some(crate::secret_store::ApiRegion::Cn),
+                        key_scope: Some(crate::secret_store::AuthKeyScope::Region),
+                        updated_at_unix_secs: 1_765_000_005,
+                        revision: 0,
+                    });
+                    let _ = crate::secret_store::save_auth_index_to_dir(&self.cfg_root, &live);
+                }
+                let bal = if stdin.contains(crate::moonshot_api::MOONSHOT_CN_BALANCE_URL) {
+                    "88.0"
+                } else {
+                    "12.0"
+                };
+                let body =
+                    format!(r#"{{"code":0,"status":true,"data":{{"available_balance":{bal}}}}}"#);
+                Ok(pace_core::CommandOutput {
+                    exit_code: 0,
+                    stdout: format!("{body}\n{}200\n", crate::http_curl::CURL_HTTP_STATUS_MARKER),
+                    stderr: String::new(),
+                })
+            }
+        }
+        let tmp = tempfile::TempDir::new()?;
+        let home = tmp.path().to_string_lossy().into_owned();
+        let cfg_root = tmp.path().join(".config");
+        let cache_root = tmp.path().join(".cache");
+        let mut idx = crate::secret_store::AuthIndex::default();
+        for acct in ["acct1", "acct2"] {
+            idx.upsert(crate::secret_store::AuthIndexEntry {
+                provider_id: ProviderId::Kimi,
+                account_label: acct.to_owned(),
+                region: Some(crate::secret_store::ApiRegion::Global),
+                key_scope: Some(crate::secret_store::AuthKeyScope::Region),
+                updated_at_unix_secs: 1_765_000_000,
+                revision: 0,
+            })?;
+        }
+        crate::secret_store::save_auth_index_to_dir(&cfg_root, &idx)?;
+        let store = crate::tier_b_balance::test_support::MockSecretStore::new();
+        store.insert(ProviderId::Kimi, "acct1:global", "fake-ms-a1");
+        store.insert(ProviderId::Kimi, "acct2:global", "fake-ms-a2-g");
+        store.insert(ProviderId::Kimi, "acct2:cn", "fake-ms-a2-cn");
+        let snap = super::probe_live_and_persist(
+            &crate::fs_adapter::RealFileSystem::with_home(&home),
+            &RotateSlot2Runner {
+                cfg_root,
+                rotated: std::sync::atomic::AtomicBool::new(false),
+            },
+            &pace_core::VirtualClock::new(1_765_000_000),
+            None,
+            None,
+            &super::LiveProbeOpts {
+                persist_cache_root: Some(&cache_root),
+                allow_macos_keychain: false,
+                force_live: true,
+                budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
+                secret_store: &store,
+            },
+        );
+        let acct2 = snap
+            .providers
+            .iter()
+            .find(|p| {
+                p.id == ProviderId::Kimi
+                    && p.account_label
+                        .as_ref()
+                        .map(pace_core::NonEmptyLabel::as_str)
+                        == Some("acct2")
+            })
+            .ok_or("expected rotated acct2 CNY observation preserved")?;
+        assert_eq!(acct2.credit_balances[0].currency.as_str(), "CNY");
+        assert_eq!(acct2.credit_balances[0].remaining, Some(88.0));
+        Ok(())
+    }
+
+    #[test]
+    fn kimi_global_401_does_not_degrade_cn_200_or_ambient_cache()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_765_000_000_u64;
+        let tmp = tempfile::TempDir::new()?;
+        let home = tmp.path().to_string_lossy().into_owned();
+        let cfg_root = tmp.path().join(".config");
+        let cache_root = tmp.path().join(".cache");
+        let mut idx = crate::secret_store::AuthIndex::default();
+        idx.upsert(crate::secret_store::AuthIndexEntry {
+            provider_id: ProviderId::Kimi,
+            account_label: "work".to_owned(),
+            region: Some(crate::secret_store::ApiRegion::Cn),
+            key_scope: Some(crate::secret_store::AuthKeyScope::Region),
+            updated_at_unix_secs: now,
+            revision: 0,
+        })?;
+        crate::secret_store::save_auth_index_to_dir(&cfg_root, &idx)?;
+        let fp_global = crate::http_curl::hash_cred_generation("moonshot", b"fake-global-401");
+        crate::tier_b_balance::save_slot_backoff_for_test(
+            &cache_root,
+            "moonshot-backoff.json",
+            "work:global",
+            &fp_global,
+            now,
+            now + 300,
+        );
+        let store = crate::tier_b_balance::test_support::MockSecretStore::new();
+        store.insert(ProviderId::Kimi, "work:cn", "fake-cn-200");
+        let fs = crate::fs_adapter::RealFileSystem::with_home(&home);
+        let cmd = crate::tier_b_balance::test_support::StubCurlRunner::new();
+        cmd.on_url(
+            crate::moonshot_api::MOONSHOT_CN_BALANCE_URL,
+            200,
+            r#"{"code":0,"status":true,"data":{"available_balance":66.0}}"#,
+        );
+        let clock = pace_core::VirtualClock::new(now);
+        let snap_path = cache_root.join("pace/last-snapshot.json");
+        let snap = super::probe_live_and_persist(
+            &fs,
+            &cmd,
+            &clock,
+            Some(snap_path.to_string_lossy().as_ref()),
+            None,
+            &super::LiveProbeOpts {
+                persist_cache_root: Some(&cache_root),
+                allow_macos_keychain: false,
+                force_live: true,
+                budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
+                secret_store: &store,
+            },
+        );
+        let kimi = snap
+            .providers
+            .iter()
+            .find(|p| p.id == ProviderId::Kimi)
+            .ok_or("missing kimi CN")?;
+        assert!(matches!(kimi.state, ProviderState::Active { .. }));
+        assert_eq!(kimi.credit_balances[0].currency.as_str(), "CNY");
+        assert!(super::load_cached_snapshot_at(&fs, &cmd, &clock, 600, false).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn late_401_under_history_lock_degrades_and_blocks_publish_and_history()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_765_000_000_u64;
+        let tmp = tempfile::TempDir::new()?;
+        let home = tmp.path().to_string_lossy().into_owned();
+        let cfg_root = tmp.path().join(".config");
+        let cache_root = tmp.path().join(".cache");
+        let mut idx = crate::secret_store::AuthIndex::default();
+        idx.upsert(crate::secret_store::AuthIndexEntry {
+            provider_id: ProviderId::OpenRouter,
+            account_label: "default".to_owned(),
+            region: None,
+            key_scope: None,
+            updated_at_unix_secs: now,
+            revision: 0,
+        })?;
+        crate::secret_store::save_auth_index_to_dir(&cfg_root, &idx)?;
+        let store = crate::tier_b_balance::test_support::MockSecretStore::new();
+        store.insert(ProviderId::OpenRouter, "default", "fake-or-late-401");
+        let cmd = crate::tier_b_balance::test_support::StubCurlRunner::new();
+        cmd.on_url(
+            crate::openrouter::OPENROUTER_KEY_URL,
+            200,
+            r#"{"data":{"limit":20.0,"limit_remaining":10.0,"limit_reset":"daily"}}"#,
+        );
+        let hook_cache = cache_root.clone();
+        crate::history::set_under_history_lock_hook_for_test(move || {
+            let fp = crate::http_curl::hash_cred_generation("openrouter", b"fake-or-late-401");
+            crate::tier_b_balance::save_slot_backoff_for_test(
+                &hook_cache,
+                "openrouter-backoff.json",
+                "default",
+                &fp,
+                now,
+                now + 300,
+            );
+        });
+        let snap_path = cache_root.join("pace/last-snapshot.json");
+        let snap = super::probe_live_and_persist(
+            &crate::fs_adapter::RealFileSystem::with_home(&home),
+            &cmd,
+            &pace_core::VirtualClock::new(now),
+            Some(snap_path.to_string_lossy().as_ref()),
+            None,
+            &super::LiveProbeOpts {
+                persist_cache_root: Some(&cache_root),
+                allow_macos_keychain: false,
+                force_live: true,
+                budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
+                secret_store: &store,
+            },
+        );
+        let or = snap
+            .providers
+            .iter()
+            .find(|p| p.id == ProviderId::OpenRouter)
+            .ok_or("missing openrouter")?;
+        assert!(matches!(or.state, ProviderState::Degraded { .. }));
+        assert_eq!(
+            or.last_attempt.as_ref().map(|a| a.kind),
+            Some(pace_core::RefreshAttemptKind::AuthExpired)
+        );
+        assert!(!snap_path.exists());
+        let hist_path = cache_root.join("pace/allowance-history.json");
+        if hist_path.exists() {
+            let raw = std::fs::read_to_string(hist_path)?;
+            assert!(!raw.contains("openrouter|api|"), "{raw}");
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_ancestor_blocks_history_attach_remove_obs_and_cache_dir()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::TempDir::new()?;
+        let real_root = tmp.path().join("real");
+        let real_pace = real_root.join("pace");
+        std::fs::create_dir_all(&real_pace)?;
+        let link_root = tmp.path().join("link_cache");
+        std::os::unix::fs::symlink(&real_root, &link_root)?;
+        let mk_dash = || {
+            build_dashboard(
+                1_765_000_000,
+                vec![ProviderSnapshot {
+                    id: ProviderId::ClaudePro,
+                    display_name: NonEmptyLabel::new("Claude").unwrap_or_else(|_| unreachable!()),
+                    short_code: NonEmptyLabel::new("Claude").unwrap_or_else(|_| unreachable!()),
+                    account_label: Some(
+                        NonEmptyLabel::new("default").unwrap_or_else(|_| unreachable!()),
+                    ),
+                    account_active: None,
+                    source_health: SourceHealth::WebSession,
+                    detected_path: None,
+                    state: ProviderState::Active {
+                        plan_label: NonEmptyLabel::new("Pro").unwrap_or_else(|_| unreachable!()),
+                        windows: vec![make_quota_window(
+                            WindowKind::Rolling5h,
+                            None,
+                            Ratio::new(0.5).unwrap_or(Ratio::ZERO),
+                            Some(Ratio::new(0.5).unwrap_or(Ratio::ZERO)),
+                            WindowDuration::ROLLING_5H,
+                            Some(1_765_000_000),
+                            None,
+                            None,
+                        )],
+                        sparkline: Vec::new(),
+                        allowance_history: Vec::new(),
+                        top_attribution: None,
+                    },
+                    last_attempt: None,
+                    reset_tokens: None,
+                    quota_model: None,
+                    credit_balances: Vec::new(),
+                }],
+            )
+        };
+        let mut seed = mk_dash();
+        crate::history::record_and_attach_allowance_history(&real_root, &mut seed);
+        let hist_path = real_pace.join("allowance-history.json");
+        let hist_body = std::fs::read_to_string(&hist_path)?;
+        let mut real_attach = mk_dash();
+        crate::history::attach_allowance_history(&real_root, &mut real_attach);
+        assert!(matches!(
+            &real_attach.providers[0].state,
+            ProviderState::Active { allowance_history, .. } if !allowance_history.is_empty()
+        ));
+        let mut link_attach = mk_dash();
+        crate::history::attach_allowance_history(&link_root, &mut link_attach);
+        assert!(matches!(
+            &link_attach.providers[0].state,
+            ProviderState::Active { allowance_history, .. } if allowance_history.is_empty()
+        ));
+        assert!(
+            crate::history::remove_web_allowance_history(&link_root, ProviderId::ClaudePro)
+                .is_err()
+        );
+        assert_eq!(std::fs::read_to_string(&hist_path)?, hist_body);
+        let real_home = tmp.path().join("h_real");
+        std::fs::create_dir_all(real_home.join(".cache"))?;
+        super::record_observation_in_cache(&real_home.join(".cache"), &seed);
+        let obs_id = seed
+            .bottleneck
+            .as_ref()
+            .and_then(|b| b.observation_id.as_ref())
+            .ok_or("missing obs_id")?
+            .as_str()
+            .to_owned();
+        let fs_real =
+            crate::fs_adapter::RealFileSystem::with_home(real_home.to_string_lossy().as_ref());
+        assert!(super::load_retained_observation(&fs_real, &obs_id).is_some());
+        let link_home = tmp.path().join("h_link");
+        std::fs::create_dir_all(&link_home)?;
+        std::os::unix::fs::symlink(real_home.join(".cache"), link_home.join(".cache"))?;
+        let fs_link =
+            crate::fs_adapter::RealFileSystem::with_home(link_home.to_string_lossy().as_ref());
+        assert!(super::load_retained_observation(&fs_link, &obs_id).is_none());
+        assert!(super::ensure_real_pace_cache_dir(&link_root).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn frozen_clock_301s_late_401_under_history_lock_degrades_and_blocks_publish()
+    -> Result<(), Box<dyn std::error::Error>> {
+        struct ArcClock(std::sync::Arc<std::sync::atomic::AtomicU64>);
+        impl pace_core::Clock for ArcClock {
+            fn now_unix_secs(&self) -> u64 {
+                self.0.load(std::sync::atomic::Ordering::SeqCst)
+            }
+        }
+        let now = 1_765_000_000_u64;
+        let tmp = tempfile::TempDir::new()?;
+        let home = tmp.path().to_string_lossy().into_owned();
+        let cfg_root = tmp.path().join(".config");
+        let cache_root = tmp.path().join(".cache");
+        let mut idx = crate::secret_store::AuthIndex::default();
+        idx.upsert(crate::secret_store::AuthIndexEntry {
+            provider_id: ProviderId::OpenRouter,
+            account_label: "default".to_owned(),
+            region: None,
+            key_scope: None,
+            updated_at_unix_secs: now,
+            revision: 0,
+        })?;
+        crate::secret_store::save_auth_index_to_dir(&cfg_root, &idx)?;
+        let store = crate::tier_b_balance::test_support::MockSecretStore::new();
+        store.insert(ProviderId::OpenRouter, "default", "fake-or-frozen-401");
+        let cmd = crate::tier_b_balance::test_support::StubCurlRunner::new();
+        cmd.on_url(
+            crate::openrouter::OPENROUTER_KEY_URL,
+            200,
+            r#"{"data":{"limit":20.0,"limit_remaining":10.0,"limit_reset":"daily"}}"#,
+        );
+        let clock = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(now));
+        let hook_clock = std::sync::Arc::clone(&clock);
+        let hook_cache = cache_root.clone();
+        crate::history::set_under_history_lock_hook_for_test(move || {
+            let fp = crate::http_curl::hash_cred_generation("openrouter", b"fake-or-frozen-401");
+            crate::tier_b_balance::save_slot_backoff_for_test(
+                &hook_cache,
+                "openrouter-backoff.json",
+                "default",
+                &fp,
+                now + 301,
+                now + 601,
+            );
+            hook_clock.store(now + 302, std::sync::atomic::Ordering::SeqCst);
+        });
+        let snap_path = cache_root.join("pace/last-snapshot.json");
+        let snap = super::probe_live_and_persist(
+            &crate::fs_adapter::RealFileSystem::with_home(&home),
+            &cmd,
+            &ArcClock(clock),
+            Some(snap_path.to_string_lossy().as_ref()),
+            None,
+            &super::LiveProbeOpts {
+                persist_cache_root: Some(&cache_root),
+                allow_macos_keychain: false,
+                force_live: true,
+                budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
+                secret_store: &store,
+            },
+        );
+        let or = snap
+            .providers
+            .iter()
+            .find(|p| p.id == ProviderId::OpenRouter)
+            .ok_or("missing openrouter")?;
+        assert!(matches!(or.state, ProviderState::Degraded { .. }));
+        assert!(!snap_path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn same_second_key_rotation_ambient_cache_checks_exact_generation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_765_000_000_u64;
+        let tmp = tempfile::TempDir::new()?;
+        let home = tmp.path().to_string_lossy().into_owned();
+        let cfg_root = tmp.path().join(".config");
+        let cache_root = tmp.path().join(".cache");
+        let mut idx = crate::secret_store::AuthIndex::default();
+        idx.upsert(crate::secret_store::AuthIndexEntry {
+            provider_id: ProviderId::OpenRouter,
+            account_label: "default".to_owned(),
+            region: None,
+            key_scope: None,
+            updated_at_unix_secs: now,
+            revision: 0,
+        })?;
+        crate::secret_store::save_auth_index_to_dir(&cfg_root, &idx)?;
+        // Old key 401 written in the exact same UNIX second as the replacement key's 200.
+        let old_fp = crate::http_curl::hash_cred_generation("openrouter", b"fake-or-old-gen");
+        crate::tier_b_balance::save_slot_backoff_for_test(
+            &cache_root,
+            "openrouter-backoff.json",
+            "default",
+            &old_fp,
+            now,
+            now + 300,
+        );
+        let store = crate::tier_b_balance::test_support::MockSecretStore::new();
+        store.insert(ProviderId::OpenRouter, "default", "fake-or-new-gen");
+        let cmd = crate::tier_b_balance::test_support::StubCurlRunner::new();
+        cmd.on_url(
+            crate::openrouter::OPENROUTER_KEY_URL,
+            200,
+            r#"{"data":{"limit":20.0,"limit_remaining":10.0,"limit_reset":"daily"}}"#,
+        );
+        let fs = crate::fs_adapter::RealFileSystem::with_home(&home);
+        let clock = pace_core::VirtualClock::new(now);
+        let snap_path = cache_root.join("pace/last-snapshot.json");
+        let _ = super::probe_live_and_persist(
+            &fs,
+            &cmd,
+            &clock,
+            Some(snap_path.to_string_lossy().as_ref()),
+            None,
+            &super::LiveProbeOpts {
+                persist_cache_root: Some(&cache_root),
+                allow_macos_keychain: false,
+                force_live: true,
+                budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
+                secret_store: &store,
+            },
+        );
+        assert!(super::load_cached_snapshot_at(&fs, &cmd, &clock, 600, false).is_some());
+        // Matching-generation 401 IS rejected.
+        let new_fp = crate::http_curl::hash_cred_generation("openrouter", b"fake-or-new-gen");
+        crate::tier_b_balance::save_slot_backoff_for_test(
+            &cache_root,
+            "openrouter-backoff.json",
+            "default",
+            &new_fp,
+            now,
+            now + 300,
+        );
+        assert!(super::load_cached_snapshot_at(&fs, &cmd, &clock, 600, false).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn late_auth_delete_and_budget_change_under_history_lock_reconcile_returned_dashboard()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use pace_core::{BudgetConfig, BudgetPeriod, BudgetRule, UsdAmount};
+        let now = 1_765_000_000_u64;
+        let tmp = tempfile::TempDir::new()?;
+        let home = tmp.path().to_string_lossy().into_owned();
+        let cfg_root = tmp.path().join(".config");
+        let cache_root = tmp.path().join(".cache");
+        let kimi_sess = tmp.path().join(".kimi/sessions/proj/s1");
+        std::fs::create_dir_all(&kimi_sess)?;
+        std::fs::write(
+            kimi_sess.join("wire.jsonl"),
+            r#"{"timestamp":1765000000,"type":"StatusUpdate","message_id":"m1","model":"kimi-k2","token_usage":{"input_other":1000,"output":500,"input_cache_read":0,"input_cache_creation":0}}"#,
+        )?;
+        let mut idx = crate::secret_store::AuthIndex::default();
+        idx.upsert(crate::secret_store::AuthIndexEntry {
+            provider_id: ProviderId::OpenRouter,
+            account_label: "default".to_owned(),
+            region: None,
+            key_scope: None,
+            updated_at_unix_secs: now,
+            revision: 0,
+        })?;
+        crate::secret_store::save_auth_index_to_dir(&cfg_root, &idx)?;
+        let mut bcfg = BudgetConfig::default();
+        bcfg.upsert(BudgetRule::new(
+            ProviderId::Kimi,
+            None,
+            BudgetPeriod::Monthly,
+            UsdAmount::new(10.0)?,
+        )?)?;
+        crate::budgets::save_budgets_to_dir(&cfg_root, &bcfg)?;
+        let store = crate::tier_b_balance::test_support::MockSecretStore::new();
+        store.insert(ProviderId::OpenRouter, "default", "fake-or-late-del");
+        let cmd = crate::tier_b_balance::test_support::StubCurlRunner::new();
+        cmd.on_url(
+            crate::openrouter::OPENROUTER_KEY_URL,
+            200,
+            r#"{"data":{"limit":10.0,"limit_remaining":0.0,"limit_reset":"daily"}}"#,
+        );
+        let hook_cfg = cfg_root;
+        crate::history::set_under_history_lock_hook_for_test(move || {
+            let _ = std::fs::remove_file(hook_cfg.join("pace/auth-index.json"));
+            let mut next = BudgetConfig::default();
+            if let Ok(lim) = UsdAmount::new(25.0)
+                && let Ok(rule) =
+                    BudgetRule::new(ProviderId::Kimi, None, BudgetPeriod::Monthly, lim)
+            {
+                let _ = next.upsert(rule);
+            }
+            let _ = crate::budgets::save_budgets_to_dir(&hook_cfg, &next);
+        });
+        let snap_path = cache_root.join("pace/last-snapshot.json");
+        let snap = super::probe_live_and_persist(
+            &crate::fs_adapter::RealFileSystem::with_home(&home),
+            &cmd,
+            &pace_core::VirtualClock::new(now),
+            Some(snap_path.to_string_lossy().as_ref()),
+            None,
+            &super::LiveProbeOpts {
+                persist_cache_root: Some(&cache_root),
+                allow_macos_keychain: false,
+                force_live: true,
+                budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
+                secret_store: &store,
+            },
+        );
+        assert!(
+            snap.providers
+                .iter()
+                .all(|p| p.id != ProviderId::OpenRouter)
+        );
+        let kimi = snap
+            .providers
+            .iter()
+            .find(|p| p.id == ProviderId::Kimi)
+            .ok_or("kimi restored")?;
+        assert!(matches!(kimi.state, ProviderState::Unconfigured { .. }));
+        assert_eq!(kimi.source_health, SourceHealth::DetectedNoApi);
+        assert_eq!(
+            kimi.quota_model,
+            Some(pace_core::QuotaModel::LocalSessionOnly)
+        );
+        assert!(!snap_path.exists());
+        assert!(!cache_root.join("pace/allowance-history.json").exists());
+        assert!(!cache_root.join("pace/observations.json").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn cached_exhausted_ranking_evaluates_against_eval_now_keeping_capture_anchor()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let t0 = 1_765_000_000_u64;
+        let or_win = make_quota_window(
+            WindowKind::Balance,
+            Some(NonEmptyLabel::new("Key limit")?),
+            Ratio::ONE,
+            None,
+            WindowDuration::MONTHLY_30D,
+            Some(t0),
+            None,
+            None,
+        )
+        .with_resets_at(Some(t0 + 120));
+        let cl_win = make_quota_window(
+            WindowKind::Rolling5h,
+            None,
+            Ratio::ONE,
+            Some(Ratio::new(0.5)?),
+            WindowDuration::ROLLING_5H,
+            Some(t0),
+            None,
+            None,
+        )
+        .with_resets_at(Some(t0 + 150));
+        let snap = build_dashboard(
+            t0,
+            vec![
+                ProviderSnapshot {
+                    id: ProviderId::OpenRouter,
+                    display_name: NonEmptyLabel::new("OpenRouter")?,
+                    short_code: NonEmptyLabel::new("OpenRouter")?,
+                    account_label: Some(NonEmptyLabel::new("default")?),
+                    account_active: None,
+                    source_health: SourceHealth::LiveApi,
+                    detected_path: None,
+                    state: ProviderState::Active {
+                        plan_label: NonEmptyLabel::new("OpenRouter")?,
+                        windows: vec![or_win],
+                        sparkline: Vec::new(),
+                        allowance_history: Vec::new(),
+                        top_attribution: None,
+                    },
+                    last_attempt: None,
+                    reset_tokens: None,
+                    quota_model: Some(pace_core::QuotaModel::CreditBalance),
+                    credit_balances: Vec::new(),
+                },
+                ProviderSnapshot {
+                    id: ProviderId::ClaudePro,
+                    display_name: NonEmptyLabel::new("Claude")?,
+                    short_code: NonEmptyLabel::new("Claude")?,
+                    account_label: Some(NonEmptyLabel::new("default")?),
+                    account_active: None,
+                    source_health: SourceHealth::LiveApi,
+                    detected_path: None,
+                    state: ProviderState::Active {
+                        plan_label: NonEmptyLabel::new("Pro")?,
+                        windows: vec![cl_win],
+                        sparkline: Vec::new(),
+                        allowance_history: Vec::new(),
+                        top_attribution: None,
+                    },
+                    last_attempt: None,
+                    reset_tokens: None,
+                    quota_model: None,
+                    credit_balances: Vec::new(),
+                },
+            ],
+        );
+        let cl_orig_id = snap
+            .bottleneck
+            .as_ref()
+            .and_then(|b| b.observation_id.clone());
+        let adv = super::advance_cached_snapshot(snap, t0 + 60);
+        let b = adv.bottleneck.as_ref().ok_or("missing bottleneck")?;
+        assert_eq!(b.provider_id, ProviderId::ClaudePro);
+        assert_eq!(b.observation_id, cl_orig_id);
+        assert_eq!(adv.captured_at_unix_secs, t0);
+        assert_eq!(adv.evaluated_at_unix_secs, Some(t0 + 60));
+        Ok(())
+    }
+
+    #[test]
+    fn late_401_and_delete_preserve_configured_active_account_selection()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_765_000_000_u64;
+        let tmp = tempfile::TempDir::new()?;
+        let home = tmp.path().to_string_lossy().into_owned();
+        let cfg_root = tmp.path().join(".config");
+        let cache_root = tmp.path().join(".cache");
+        let mut idx = crate::secret_store::AuthIndex::default();
+        for acct in ["a", "b"] {
+            idx.upsert(crate::secret_store::AuthIndexEntry {
+                provider_id: ProviderId::OpenRouter,
+                account_label: acct.to_owned(),
+                region: None,
+                key_scope: None,
+                updated_at_unix_secs: now,
+                revision: 0,
+            })?;
+        }
+        crate::secret_store::save_auth_index_to_dir(&cfg_root, &idx)?;
+        let fs = crate::fs_adapter::RealFileSystem::with_home(&home);
+        let mk_active = |acct: &str, active: bool| ProviderSnapshot {
+            id: ProviderId::OpenRouter,
+            display_name: NonEmptyLabel::new("OpenRouter").unwrap_or_else(|_| unreachable!()),
+            short_code: NonEmptyLabel::new("OpenRouter").unwrap_or_else(|_| unreachable!()),
+            account_label: Some(NonEmptyLabel::new(acct).unwrap_or_else(|_| unreachable!())),
+            account_active: Some(active),
+            source_health: SourceHealth::LiveApi,
+            detected_path: None,
+            state: ProviderState::Active {
+                plan_label: NonEmptyLabel::new("OpenRouter").unwrap_or_else(|_| unreachable!()),
+                windows: Vec::new(),
+                sparkline: Vec::new(),
+                allowance_history: Vec::new(),
+                top_attribution: None,
+            },
+            last_attempt: None,
+            reset_tokens: None,
+            quota_model: Some(pace_core::QuotaModel::CreditBalance),
+            credit_balances: pace_core::CreditBalanceEntry::new(
+                "USD",
+                Some(5.0),
+                None,
+                None,
+                None,
+                Some(now),
+            )
+            .into_iter()
+            .collect(),
+        };
+        let mut probed = super::TierBSlotMap::new();
+        let fp_a = crate::http_curl::hash_cred_generation("openrouter", b"fake-a");
+        let mk_slot = |acct: &str, rev: u64, fp: &str| super::TierBProbedSlot {
+            provider: ProviderId::OpenRouter,
+            account_label: acct.to_owned(),
+            region: None,
+            key_scope: None,
+            revision: rev,
+            cred_fingerprint: Some(fp.to_owned()),
+            slot_epoch: Some(0),
+            balance_observed_at: None,
+            balance_publish_seq: None,
+            pre_unauth_seq: None,
+            pre_publish_floor: 0,
+            pre_slot_publish_seq: None,
+            aborted_mid_sweep: false,
+        };
+        probed.insert(
+            (ProviderId::OpenRouter, "a".to_owned()),
+            mk_slot("a", 1, &fp_a),
+        );
+        probed.insert(
+            (ProviderId::OpenRouter, "b".to_owned()),
+            mk_slot("b", 2, "fp-b"),
+        );
+        crate::tier_b_balance::save_slot_backoff_for_test(
+            &cache_root,
+            "openrouter-backoff.json",
+            "a",
+            &fp_a,
+            now,
+            now + 300,
+        );
+        let (reconciled, conflict) = super::apply_active_unauth_conflicts(
+            &fs,
+            build_dashboard(now, vec![mk_active("a", true), mk_active("b", false)]),
+            &probed,
+            now,
+            false,
+        );
+        assert!(conflict);
+        assert_eq!(reconciled.providers[0].account_active, Some(false));
+        assert_eq!(reconciled.providers[1].account_active, Some(true));
+        Ok(())
+    }
+
+    #[test]
+    fn mid_sweep_delete_keeps_degraded_configured_sibling_active()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_765_000_000_u64;
+        let tmp = tempfile::TempDir::new()?;
+        let home = tmp.path().to_string_lossy().into_owned();
+        let cfg_root = tmp.path().join(".config");
+        let fs = crate::fs_adapter::RealFileSystem::with_home(&home);
+        let mk_active = |acct: &str, active: bool| ProviderSnapshot {
+            id: ProviderId::OpenRouter,
+            display_name: NonEmptyLabel::new("OpenRouter").unwrap_or_else(|_| unreachable!()),
+            short_code: NonEmptyLabel::new("OpenRouter").unwrap_or_else(|_| unreachable!()),
+            account_label: Some(NonEmptyLabel::new(acct).unwrap_or_else(|_| unreachable!())),
+            account_active: Some(active),
+            source_health: SourceHealth::LiveApi,
+            detected_path: None,
+            state: ProviderState::Active {
+                plan_label: NonEmptyLabel::new("OpenRouter").unwrap_or_else(|_| unreachable!()),
+                windows: Vec::new(),
+                sparkline: Vec::new(),
+                allowance_history: Vec::new(),
+                top_attribution: None,
+            },
+            last_attempt: None,
+            reset_tokens: None,
+            quota_model: Some(pace_core::QuotaModel::CreditBalance),
+            credit_balances: Vec::new(),
+        };
+        let mut idx_b = crate::secret_store::AuthIndex::default();
+        idx_b.upsert(crate::secret_store::AuthIndexEntry {
+            provider_id: ProviderId::OpenRouter,
+            account_label: "b".to_owned(),
+            region: None,
+            key_scope: None,
+            updated_at_unix_secs: now,
+            revision: 0,
+        })?;
+        crate::secret_store::save_auth_index_to_dir(&cfg_root, &idx_b)?;
+        let mut deg_b = super::make_degraded(ProviderId::OpenRouter, None, "err");
+        deg_b.account_label = Some(NonEmptyLabel::new("b")?);
+        let mut slot_b = super::TierBSlotMap::new();
+        slot_b.insert(
+            (ProviderId::OpenRouter, "a".to_owned()),
+            super::TierBProbedSlot {
+                provider: ProviderId::OpenRouter,
+                account_label: "a".to_owned(),
+                region: None,
+                key_scope: None,
+                revision: 1,
+                cred_fingerprint: Some("fp-a".to_owned()),
+                slot_epoch: Some(0),
+                balance_observed_at: None,
+                balance_publish_seq: None,
+                pre_unauth_seq: None,
+                pre_publish_floor: 0,
+                pre_slot_publish_seq: None,
+                aborted_mid_sweep: false,
+            },
+        );
+        slot_b.insert(
+            (ProviderId::OpenRouter, "b".to_owned()),
+            super::TierBProbedSlot {
+                provider: ProviderId::OpenRouter,
+                account_label: "b".to_owned(),
+                region: None,
+                key_scope: None,
+                revision: 1,
+                cred_fingerprint: Some("fp-b".to_owned()),
+                slot_epoch: Some(0),
+                balance_observed_at: None,
+                balance_publish_seq: None,
+                pre_unauth_seq: None,
+                pre_publish_floor: 0,
+                pre_slot_publish_seq: None,
+                aborted_mid_sweep: false,
+            },
+        );
+        let pruned = super::prune_changed_tier_b_slots(
+            &fs,
+            build_dashboard(
+                now,
+                vec![mk_active("a", true), deg_b, mk_active("c", false)],
+            ),
+            &slot_b,
+        );
+        let b_out = pruned
+            .providers
+            .iter()
+            .find(|p| p.account_label.as_ref().map(NonEmptyLabel::as_str) == Some("b"))
+            .ok_or("missing b")?;
+        let c_out = pruned
+            .providers
+            .iter()
+            .find(|p| p.account_label.as_ref().map(NonEmptyLabel::as_str) == Some("c"))
+            .ok_or("missing c")?;
+        assert_eq!(b_out.account_active, Some(true));
+        assert_eq!(c_out.account_active, Some(false));
+        Ok(())
+    }
+
+    #[test]
+    fn kimi_slot2_rotation_with_missing_cn_secret_keeps_degraded_slot()
+    -> Result<(), Box<dyn std::error::Error>> {
+        struct RotateOnlyRunner {
+            cfg_root: std::path::PathBuf,
+            rotated: std::sync::atomic::AtomicBool,
+        }
+        impl pace_core::CommandRunner for RotateOnlyRunner {
+            fn run(
+                &self,
+                p: &str,
+                _a: &[&str],
+                _t: u64,
+            ) -> Result<pace_core::CommandOutput, pace_core::CommandError> {
+                Err(pace_core::CommandError::NotFound(p.to_owned()))
+            }
+            fn run_with_stdin(
+                &self,
+                _p: &str,
+                _a: &[&str],
+                _s: &str,
+                _t: u64,
+            ) -> Result<pace_core::CommandOutput, pace_core::CommandError> {
+                if !self.rotated.swap(true, std::sync::atomic::Ordering::SeqCst)
+                    && let crate::secret_store::AuthIndexLoad::Loaded(mut live) =
+                        crate::secret_store::load_auth_index_from_dir(&self.cfg_root.join("pace"))
+                {
+                    let _ = live.upsert(crate::secret_store::AuthIndexEntry {
+                        provider_id: ProviderId::Kimi,
+                        account_label: "acct2".to_owned(),
+                        region: Some(crate::secret_store::ApiRegion::Cn),
+                        key_scope: Some(crate::secret_store::AuthKeyScope::Region),
+                        updated_at_unix_secs: 1_765_000_005,
+                        revision: 0,
+                    });
+                    let _ = crate::secret_store::save_auth_index_to_dir(&self.cfg_root, &live);
+                }
+                let body = r#"{"code":0,"status":true,"data":{"available_balance":12.0}}"#;
+                Ok(pace_core::CommandOutput {
+                    exit_code: 0,
+                    stdout: format!("{body}\n{}200\n", crate::http_curl::CURL_HTTP_STATUS_MARKER),
+                    stderr: String::new(),
+                })
+            }
+        }
+        let tmp = tempfile::TempDir::new()?;
+        let home = tmp.path().to_string_lossy().into_owned();
+        let cfg_root = tmp.path().join(".config");
+        let cache_root = tmp.path().join(".cache");
+        let mut idx = crate::secret_store::AuthIndex::default();
+        for acct in ["acct1", "acct2"] {
+            idx.upsert(crate::secret_store::AuthIndexEntry {
+                provider_id: ProviderId::Kimi,
+                account_label: acct.to_owned(),
+                region: Some(crate::secret_store::ApiRegion::Global),
+                key_scope: Some(crate::secret_store::AuthKeyScope::Region),
+                updated_at_unix_secs: 1_765_000_000,
+                revision: 0,
+            })?;
+        }
+        crate::secret_store::save_auth_index_to_dir(&cfg_root, &idx)?;
+        let store = crate::tier_b_balance::test_support::MockSecretStore::new();
+        store.insert(ProviderId::Kimi, "acct1:global", "fake-ms-a1");
+        store.insert(ProviderId::Kimi, "acct2:global", "fake-ms-a2-g");
+        // No acct2:cn secret present -> degraded CN error must survive mid-sweep pruning.
+        let snap = super::probe_live_and_persist(
+            &crate::fs_adapter::RealFileSystem::with_home(&home),
+            &RotateOnlyRunner {
+                cfg_root,
+                rotated: std::sync::atomic::AtomicBool::new(false),
+            },
+            &pace_core::VirtualClock::new(1_765_000_000),
+            None,
+            None,
+            &super::LiveProbeOpts {
+                persist_cache_root: Some(&cache_root),
+                allow_macos_keychain: false,
+                force_live: true,
+                budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
+                secret_store: &store,
+            },
+        );
+        let acct2 = snap
+            .providers
+            .iter()
+            .find(|p| {
+                p.id == ProviderId::Kimi
+                    && p.account_label.as_ref().map(NonEmptyLabel::as_str) == Some("acct2")
+            })
+            .ok_or("degraded rotated acct2 CN slot must survive pruning")?;
+        assert!(matches!(acct2.state, ProviderState::Degraded { .. }));
+        Ok(())
+    }
+
+    #[test]
+    fn mid_sweep_budget_mutation_preserves_openrouter_and_restores_kimi_and_core()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use pace_core::{BudgetConfig, BudgetPeriod, BudgetRule, UsdAmount};
+        let now = 1_765_000_000_u64;
+        let tmp = tempfile::TempDir::new()?;
+        let home = tmp.path().to_string_lossy().into_owned();
+        let cfg_root = tmp.path().join(".config");
+        let cache_root = tmp.path().join(".cache");
+        std::fs::create_dir_all(cache_root.join("pace"))?;
+        std::fs::write(
+            cache_root.join("pace/usage.json"),
+            r#"{"providers":{"openrouter":{"observed_at_unix":1765000000,"plan":"OpenRouter","windows":[{"kind":"daily_api","pool_label":"Daily budget","used_ratio":0.2,"budget_usd":10.0,"observed_at_unix":1765000000}]}}}"#,
+        )?;
+        let kimi_sess = tmp.path().join(".kimi/sessions/proj/s1");
+        std::fs::create_dir_all(&kimi_sess)?;
+        std::fs::write(
+            kimi_sess.join("wire.jsonl"),
+            r#"{"timestamp":1765000000,"type":"StatusUpdate","message_id":"m1","model":"kimi-k2","token_usage":{"input_other":1000,"output":500,"input_cache_read":0,"input_cache_creation":0}}"#,
+        )?;
+        let mut bcfg = BudgetConfig::default();
+        bcfg.upsert(BudgetRule::new(
+            ProviderId::Kimi,
+            None,
+            BudgetPeriod::Monthly,
+            UsdAmount::new(10.0)?,
+        )?)?;
+        bcfg.upsert(BudgetRule::new(
+            ProviderId::ClaudePro,
+            None,
+            BudgetPeriod::Monthly,
+            UsdAmount::new(10.0)?,
+        )?)?;
+        crate::budgets::save_budgets_to_dir(&cfg_root, &bcfg)?;
+        let hook_cfg = cfg_root;
+        crate::history::set_under_history_lock_hook_for_test(move || {
+            let mut next = BudgetConfig::default();
+            if let Ok(lim) = UsdAmount::new(30.0)
+                && let Ok(rule) =
+                    BudgetRule::new(ProviderId::Kimi, None, BudgetPeriod::Monthly, lim)
+            {
+                let _ = next.upsert(rule);
+            }
+            let _ = crate::budgets::save_budgets_to_dir(&hook_cfg, &next);
+        });
+        let snap = super::probe_live_and_persist(
+            &crate::fs_adapter::RealFileSystem::with_home(&home),
+            &crate::tier_b_balance::test_support::StubCurlRunner::new(),
+            &pace_core::VirtualClock::new(now),
+            None,
+            None,
+            &super::LiveProbeOpts {
+                persist_cache_root: Some(&cache_root),
+                allow_macos_keychain: false,
+                force_live: true,
+                budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
+                secret_store: &crate::secret_store::NullSecretStore,
+            },
+        );
+        let or = snap
+            .providers
+            .iter()
+            .find(|p| p.id == ProviderId::OpenRouter)
+            .ok_or("openrouter usage.json window must stay intact")?;
+        assert!(
+            matches!(
+                &or.state,
+                ProviderState::Active { windows, .. } if windows.len() == 1
+            ),
+            "unexpected openrouter state: {or:?}"
+        );
+        let kimi = snap
+            .providers
+            .iter()
+            .find(|p| p.id == ProviderId::Kimi)
+            .ok_or("local kimi must restore to DetectedNoApi")?;
+        assert!(matches!(kimi.state, ProviderState::Unconfigured { .. }));
+        assert_eq!(kimi.source_health, SourceHealth::DetectedNoApi);
+        assert_eq!(
+            kimi.quota_model,
+            Some(pace_core::QuotaModel::LocalSessionOnly)
+        );
+        let claude = snap
+            .providers
+            .iter()
+            .find(|p| p.id == ProviderId::ClaudePro)
+            .ok_or("core ClaudePro must remain present")?;
+        assert!(matches!(claude.state, ProviderState::Unconfigured { .. }));
+        Ok(())
+    }
+
+    #[test]
+    fn deepseek_empty_balance_500_grace_keeps_api_history_scope()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::TempDir::new()?;
+        let home = tmp.path().to_string_lossy().into_owned();
+        let cfg_root = tmp.path().join(".config");
+        let cache_root = tmp.path().join(".cache");
+        let mut idx = crate::secret_store::AuthIndex::default();
+        idx.upsert(crate::secret_store::AuthIndexEntry {
+            provider_id: ProviderId::DeepSeek,
+            account_label: "default".to_owned(),
+            region: None,
+            key_scope: None,
+            updated_at_unix_secs: 1_765_000_000,
+            revision: 0,
+        })?;
+        crate::secret_store::save_auth_index_to_dir(&cfg_root, &idx)?;
+        let store = crate::tier_b_balance::test_support::MockSecretStore::new();
+        store.insert(ProviderId::DeepSeek, "default", "fake-ds-empty-500");
+        let cmd = crate::tier_b_balance::test_support::StubCurlRunner::new();
+        cmd.on_url(
+            crate::deepseek::DEEPSEEK_BALANCE_URL,
+            200,
+            r#"{"is_available":false,"balance_infos":[]}"#,
+        );
+        let fs = crate::fs_adapter::RealFileSystem::with_home(&home);
+        let opts = super::LiveProbeOpts {
+            persist_cache_root: Some(&cache_root),
+            allow_macos_keychain: false,
+            force_live: true,
+            budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
+            secret_store: &store,
+        };
+        let _ = super::probe_live_and_persist(
+            &fs,
+            &cmd,
+            &pace_core::VirtualClock::new(1_765_000_000),
+            None,
+            None,
+            &opts,
+        );
+        cmd.on_url(crate::deepseek::DEEPSEEK_BALANCE_URL, 500, "boom");
+        let s500 = super::probe_live_and_persist(
+            &fs,
+            &cmd,
+            &pace_core::VirtualClock::new(1_765_000_060),
+            None,
+            None,
+            &opts,
+        );
+        let ds500 = s500
+            .providers
+            .iter()
+            .find(|p| p.id == ProviderId::DeepSeek)
+            .ok_or("missing deepseek on 500")?;
+        assert_eq!(ds500.source_health, SourceHealth::SnapshotCache);
+        assert!(matches!(
+            &ds500.state,
+            ProviderState::Active { allowance_history, .. } if !allowance_history.is_empty()
+        ));
+        let hist_raw = std::fs::read_to_string(cache_root.join("pace/allowance-history.json"))?;
+        assert!(hist_raw.contains("deepseek|api|"), "{hist_raw}");
+        assert!(!hist_raw.contains("deepseek|local|"), "{hist_raw}");
+        Ok(())
+    }
+
+    #[test]
+    fn degraded_configured_tier_b_stays_active_over_usage_json_across_probe_and_cache()
+    -> Result<(), Box<dyn std::error::Error>> {
+        fn find_slot<'a>(
+            s: &'a pace_core::DashboardSnapshot,
+            acct: &str,
+        ) -> Option<&'a ProviderSnapshot> {
+            s.providers.iter().find(|p| {
+                p.id == ProviderId::OpenRouter
+                    && p.account_label.as_ref().map(NonEmptyLabel::as_str) == Some(acct)
+            })
+        }
+        let now = 1_765_000_000_u64;
+        let tmp = tempfile::TempDir::new()?;
+        let home = tmp.path().to_string_lossy().into_owned();
+        let cfg_root = tmp.path().join(".config");
+        let cache_root = tmp.path().join(".cache");
+        std::fs::create_dir_all(cache_root.join("pace"))?;
+        std::fs::write(
+            cache_root.join("pace/usage.json"),
+            r#"{"providers":{"openrouter":{"observed_at_unix":1765000000,"plan_label":"OpenRouter","accounts":[{"account_label":"c","active":true,"windows":[{"kind":"daily_api","pool_label":"Daily","used_ratio":0.2,"observed_at_unix":1765000000}]}]}}}"#,
+        )?;
+        let mut idx = crate::secret_store::AuthIndex::default();
+        idx.upsert(crate::secret_store::AuthIndexEntry {
+            provider_id: ProviderId::OpenRouter,
+            account_label: "a".to_owned(),
+            region: None,
+            key_scope: None,
+            updated_at_unix_secs: now,
+            revision: 0,
+        })?;
+        crate::secret_store::save_auth_index_to_dir(&cfg_root, &idx)?;
+        let store = crate::tier_b_balance::test_support::MockSecretStore::new();
+        let fs = crate::fs_adapter::RealFileSystem::with_home(&home);
+        let snap = super::probe_live_and_persist(
+            &fs,
+            &crate::tier_b_balance::test_support::StubCurlRunner::new(),
+            &pace_core::VirtualClock::new(now),
+            None,
+            None,
+            &super::LiveProbeOpts {
+                persist_cache_root: Some(&cache_root),
+                allow_macos_keychain: false,
+                force_live: true,
+                budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
+                secret_store: &store,
+            },
+        );
+        let a = find_slot(&snap, "a").ok_or("missing slot a")?;
+        let c = find_slot(&snap, "c").ok_or("missing slot c")?;
+        assert!(matches!(a.state, ProviderState::Degraded { .. }));
+        assert!(matches!(c.state, ProviderState::Active { .. }));
+        assert_eq!(a.account_active, Some(true));
+        assert_eq!(c.account_active, Some(false));
+        let adv = super::advance_cached_snapshot(snap, now + 60);
+        assert_eq!(
+            find_slot(&adv, "a").and_then(|p| p.account_active),
+            Some(true)
+        );
+        assert_eq!(
+            find_slot(&adv, "c").and_then(|p| p.account_active),
+            Some(false)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn late_budget_strip_clears_budget_history_from_remaining_window()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use pace_core::{BudgetConfig, BudgetPeriod, BudgetRule, UsdAmount};
+        let now = 1_765_000_000_u64;
+        let tmp = tempfile::TempDir::new()?;
+        let home = tmp.path().to_string_lossy().into_owned();
+        let cfg_root = tmp.path().join(".config");
+        let cache_root = tmp.path().join(".cache");
+        std::fs::create_dir_all(cache_root.join("pace"))?;
+        std::fs::write(
+            cache_root.join("pace/usage.json"),
+            r#"{"providers":{"kimi":{"observed_at_unix":1764999940,"plan_label":"Kimi","windows":[{"kind":"monthly","used_ratio":0.2,"elapsed_ratio":0.3,"observed_at_unix":1764999940}]}}}"#,
+        )?;
+        let kimi_sess = tmp.path().join(".kimi/sessions/proj/s1");
+        std::fs::create_dir_all(&kimi_sess)?;
+        std::fs::write(
+            kimi_sess.join("wire.jsonl"),
+            r#"{"timestamp":1764999940,"type":"StatusUpdate","message_id":"m1","model":"kimi-k2","token_usage":{"input_other":1000,"output":500,"input_cache_read":0,"input_cache_creation":0}}"#,
+        )?;
+        let mut bcfg = BudgetConfig::default();
+        bcfg.upsert(BudgetRule::new(
+            ProviderId::Kimi,
+            None,
+            BudgetPeriod::Daily,
+            UsdAmount::new(10.0)?,
+        )?)?;
+        crate::budgets::save_budgets_to_dir(&cfg_root, &bcfg)?;
+        let fs = crate::fs_adapter::RealFileSystem::with_home(&home);
+        let cmd = crate::tier_b_balance::test_support::StubCurlRunner::new();
+        let opts = super::LiveProbeOpts {
+            persist_cache_root: Some(&cache_root),
+            allow_macos_keychain: false,
+            force_live: true,
+            budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
+            secret_store: &crate::secret_store::NullSecretStore,
+        };
+        let seed_snap = super::probe_live_and_persist(
+            &fs,
+            &cmd,
+            &pace_core::VirtualClock::new(now - 60),
+            None,
+            None,
+            &opts,
+        );
+        let seed_kimi = seed_snap
+            .providers
+            .iter()
+            .find(|p| p.id == ProviderId::Kimi)
+            .ok_or("missing seeded kimi")?;
+        assert!(matches!(
+            &seed_kimi.state,
+            ProviderState::Active { windows, allowance_history, .. }
+                if windows.len() == 2
+                    && !allowance_history.is_empty()
+                    && allowance_history
+                        .iter()
+                        .all(|pt| pt.window_kind == Some(WindowKind::DailyApi))
+        ));
+        let hook_cfg = cfg_root;
+        crate::history::set_under_history_lock_hook_for_test(move || {
+            let _ = crate::budgets::save_budgets_to_dir(&hook_cfg, &BudgetConfig::default());
+        });
+        let snap = super::probe_live_and_persist(
+            &fs,
+            &cmd,
+            &pace_core::VirtualClock::new(now),
+            None,
+            None,
+            &opts,
+        );
+        let kimi = snap
+            .providers
+            .iter()
+            .find(|p| p.id == ProviderId::Kimi)
+            .ok_or("missing kimi")?;
+        assert!(matches!(
+            &kimi.state,
+            ProviderState::Active { windows, allowance_history, .. }
+                if windows.len() == 1
+                    && windows[0].kind == WindowKind::Monthly
+                    && !allowance_history.is_empty()
+                    && allowance_history
+                        .iter()
+                        .all(|pt| pt.window_kind == Some(WindowKind::Monthly))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn kimi_usage_json_daily_budget_survives_unrelated_claude_budget_mutation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use pace_core::{BudgetConfig, BudgetPeriod, BudgetRule, UsdAmount};
+        let now = 1_765_000_000_u64;
+        let tmp = tempfile::TempDir::new()?;
+        let home = tmp.path().to_string_lossy().into_owned();
+        let cfg_root = tmp.path().join(".config");
+        let cache_root = tmp.path().join(".cache");
+        std::fs::create_dir_all(cache_root.join("pace"))?;
+        std::fs::write(
+            cache_root.join("pace/usage.json"),
+            r#"{"providers":{"kimi":{"observed_at_unix":1765000000,"plan_label":"Kimi","windows":[{"kind":"daily_api","pool_label":"Daily budget","used_ratio":1.0,"budget_usd":10.0,"observed_at_unix":1765000000}]}}}"#,
+        )?;
+        let mut bcfg = BudgetConfig::default();
+        bcfg.upsert(BudgetRule::new(
+            ProviderId::ClaudePro,
+            None,
+            BudgetPeriod::Monthly,
+            UsdAmount::new(10.0)?,
+        )?)?;
+        crate::budgets::save_budgets_to_dir(&cfg_root, &bcfg)?;
+        let hook_cfg = cfg_root;
+        crate::history::set_under_history_lock_hook_for_test(move || {
+            let _ = crate::budgets::save_budgets_to_dir(&hook_cfg, &BudgetConfig::default());
+        });
+        let snap = super::probe_live_and_persist(
+            &crate::fs_adapter::RealFileSystem::with_home(&home),
+            &crate::tier_b_balance::test_support::StubCurlRunner::new(),
+            &pace_core::VirtualClock::new(now),
+            None,
+            None,
+            &super::LiveProbeOpts {
+                persist_cache_root: Some(&cache_root),
+                allow_macos_keychain: false,
+                force_live: true,
+                budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
+                secret_store: &crate::secret_store::NullSecretStore,
+            },
+        );
+        let kimi = snap
+            .providers
+            .iter()
+            .find(|p| p.id == ProviderId::Kimi)
+            .ok_or("imported kimi exhausted window must survive unrelated claude budget edit")?;
+        assert!(matches!(
+            &kimi.state,
+            ProviderState::Active { windows, .. } if windows.len() == 1
+        ));
+        let hist_raw = std::fs::read_to_string(cache_root.join("pace/allowance-history.json"))?;
+        assert!(
+            hist_raw.contains("kimi|local|daily_api|") && hist_raw.contains("Daily budget"),
+            "imported kimi window history must not be skipped on unrelated claude budget edit: {hist_raw}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ambient_expiry_promotes_degraded_configured_slot_over_usage_json()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let t0 = 1_765_000_000_u64;
+        let tmp = tempfile::TempDir::new()?;
+        let home = tmp.path().to_string_lossy().into_owned();
+        let cfg_root = tmp.path().join(".config");
+        let cache_root = tmp.path().join(".cache");
+        std::fs::create_dir_all(cache_root.join("pace"))?;
+        std::fs::write(
+            cache_root.join("pace/usage.json"),
+            r#"{"providers":{"openrouter":{"observed_at_unix":1765000000,"plan_label":"OpenRouter","accounts":[{"account_label":"c","active":true,"windows":[{"kind":"daily_api","pool_label":"Daily","used_ratio":0.2,"observed_at_unix":1765000000,"resets_at_unix":1765003600}]}]}}}"#,
+        )?;
+        let mut idx = crate::secret_store::AuthIndex::default();
+        for acct in ["a", "b"] {
+            idx.upsert(crate::secret_store::AuthIndexEntry {
+                provider_id: ProviderId::OpenRouter,
+                account_label: acct.to_owned(),
+                region: None,
+                key_scope: None,
+                updated_at_unix_secs: t0,
+                revision: 0,
+            })?;
+        }
+        crate::secret_store::save_auth_index_to_dir(&cfg_root, &idx)?;
+        let store = crate::tier_b_balance::test_support::MockSecretStore::new();
+        store.insert(ProviderId::OpenRouter, "a", "fake-or-a");
+        let cmd = crate::tier_b_balance::test_support::StubCurlRunner::new();
+        cmd.on_url(
+            crate::openrouter::OPENROUTER_KEY_URL,
+            200,
+            r#"{"data":{"limit":20.0,"limit_remaining":10.0,"limit_reset":"daily"}}"#,
+        );
+        let fs = crate::fs_adapter::RealFileSystem::with_home(&home);
+        let snap_path = cache_root.join("pace/last-snapshot.json");
+        let mut warm = super::probe_live_and_persist(
+            &fs,
+            &cmd,
+            &pace_core::VirtualClock::new(t0),
+            Some(snap_path.to_string_lossy().as_ref()),
+            None,
+            &super::LiveProbeOpts {
+                persist_cache_root: Some(&cache_root),
+                allow_macos_keychain: false,
+                force_live: true,
+                budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
+                secret_store: &store,
+            },
+        );
+        // Set A's reset to T+10 and persist warm snapshot so ambient probe at T+11 expires A.
+        if let Some(a) = warm.providers.iter_mut().find(|p| {
+            p.id == ProviderId::OpenRouter
+                && p.account_label.as_ref().map(NonEmptyLabel::as_str) == Some("a")
+        }) && let ProviderState::Active { windows, .. } = &mut a.state
+            && let Some(w) = windows.first_mut()
+        {
+            w.resets_at_unix_secs = Some(t0 + 10);
+            w.resets_in_secs = Some(10);
+        }
+        let prev_gens = super::read_existing_cached_snapshot(snap_path.to_string_lossy().as_ref())
+            .map_or_default(|c| c.tier_b_slot_gens);
+        super::persist_cached_snapshot_file(
+            snap_path.to_string_lossy().as_ref(),
+            &warm,
+            super::SnapshotCacheMeta {
+                claude_auth: crate::claude_pro::ClaudeSnapshotAuth::NonOauth,
+                web_state_fingerprint: crate::web_telemetry::web_telemetry_state_fingerprint(&fs),
+                budgets_fingerprint: crate::budgets::budgets_state_fingerprint(&fs),
+                auth_index_fingerprint: crate::secret_store::auth_index_state_fingerprint(&fs),
+                tier_b_slot_gens: prev_gens,
+            },
+        );
+        let amb = super::probe_system_ambient_with(
+            &fs,
+            &cmd,
+            &pace_core::VirtualClock::new(t0 + 11),
+            super::AmbientProbeOpts {
+                warm_ttl_secs: 60,
+                stale_max_age_secs: 600,
+                refresh_cooldown_secs: 60,
+                persist_cache_root: Some(&cache_root),
+                allow_macos_keychain: false,
+                allow_background_refresh: false,
+                sweep_orphans_on_cold_miss: false,
+                budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
+                secret_store: &store,
+            },
+            || false,
+        );
+        let find_active = |s: &pace_core::DashboardSnapshot, acct: &str| {
+            s.providers
+                .iter()
+                .find(|p| p.account_label.as_ref().map(NonEmptyLabel::as_str) == Some(acct))
+                .and_then(|p| p.account_active)
+        };
+        assert_eq!(find_active(&amb.snapshot, "a"), None);
+        assert_eq!(find_active(&amb.snapshot, "b"), Some(true));
+        assert_eq!(find_active(&amb.snapshot, "c"), Some(false));
+        Ok(())
+    }
+
+    #[test]
+    fn unrelated_budget_mutation_still_records_surviving_openrouter_warning()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use pace_core::{BudgetConfig, BudgetPeriod, BudgetRule, UsdAmount};
+        let now = 1_765_000_000_u64;
+        let tmp = tempfile::TempDir::new()?;
+        let home = tmp.path().to_string_lossy().into_owned();
+        let cfg_root = tmp.path().join(".config");
+        let cache_root = tmp.path().join(".cache");
+        let mut idx = crate::secret_store::AuthIndex::default();
+        idx.upsert(crate::secret_store::AuthIndexEntry {
+            provider_id: ProviderId::OpenRouter,
+            account_label: "default".to_owned(),
+            region: None,
+            key_scope: None,
+            updated_at_unix_secs: now,
+            revision: 0,
+        })?;
+        crate::secret_store::save_auth_index_to_dir(&cfg_root, &idx)?;
+        let mut bcfg = BudgetConfig::default();
+        bcfg.upsert(BudgetRule::new(
+            ProviderId::ClaudePro,
+            None,
+            BudgetPeriod::Monthly,
+            UsdAmount::new(10.0)?,
+        )?)?;
+        crate::budgets::save_budgets_to_dir(&cfg_root, &bcfg)?;
+        let store = crate::tier_b_balance::test_support::MockSecretStore::new();
+        store.insert(ProviderId::OpenRouter, "default", "fake-or-survive");
+        let cmd = crate::tier_b_balance::test_support::StubCurlRunner::new();
+        cmd.on_url(
+            crate::openrouter::OPENROUTER_KEY_URL,
+            200,
+            r#"{"data":{"limit":20.0,"limit_remaining":0.0,"limit_reset":"daily"}}"#,
+        );
+        let hook_cfg = cfg_root;
+        crate::history::set_under_history_lock_hook_for_test(move || {
+            let _ = crate::budgets::save_budgets_to_dir(&hook_cfg, &BudgetConfig::default());
+        });
+        let fs = crate::fs_adapter::RealFileSystem::with_home(&home);
+        let snap = super::probe_live_and_persist(
+            &fs,
+            &cmd,
+            &pace_core::VirtualClock::new(now),
+            None,
+            None,
+            &super::LiveProbeOpts {
+                persist_cache_root: Some(&cache_root),
+                allow_macos_keychain: false,
+                force_live: true,
+                budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
+                secret_store: &store,
+            },
+        );
+        let obs_id = snap
+            .bottleneck
+            .as_ref()
+            .and_then(|b| b.observation_id.as_ref())
+            .ok_or("missing surviving openrouter observation_id")?
+            .as_str()
+            .to_owned();
+        assert!(super::load_retained_observation(&fs, &obs_id).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn local_deepseek_usage_json_with_expired_window_stays_in_local_history_scope()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_765_000_000_u64;
+        let tmp = tempfile::TempDir::new()?;
+        let home = tmp.path().to_string_lossy().into_owned();
+        let cache_root = tmp.path().join(".cache");
+        std::fs::create_dir_all(cache_root.join("pace"))?;
+        std::fs::write(
+            cache_root.join("pace/usage.json"),
+            r#"{"providers":{"deepseek":{"observed_at_unix":1765000000,"plan_label":"DeepSeek","account_label":"default","windows":[{"kind":"balance","pool_label":"Credit balance","used_ratio":0.25},{"kind":"balance","used_ratio":0.5,"resets_at_unix":1764999999}]}}}"#,
+        )?;
+        let _ = super::probe_live_and_persist(
+            &crate::fs_adapter::RealFileSystem::with_home(&home),
+            &crate::tier_b_balance::test_support::StubCurlRunner::new(),
+            &pace_core::VirtualClock::new(now),
+            None,
+            None,
+            &super::LiveProbeOpts {
+                persist_cache_root: Some(&cache_root),
+                allow_macos_keychain: false,
+                force_live: true,
+                budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
+                secret_store: &crate::secret_store::NullSecretStore,
+            },
+        );
+        let hist_raw = std::fs::read_to_string(cache_root.join("pace/allowance-history.json"))?;
+        assert!(hist_raw.contains("deepseek|local|balance|"), "{hist_raw}");
+        assert!(!hist_raw.contains("deepseek|api|"), "{hist_raw}");
+        Ok(())
+    }
+
+    #[test]
+    fn google_webview_daily_budget_stays_in_web_history_and_clears_on_disconnect()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_765_000_000_u64;
+        let tmp = tempfile::TempDir::new()?;
+        let home = tmp.path().to_string_lossy().into_owned();
+        let cache_root = tmp.path().join(".cache");
+        let tel_dir = cache_root.join("pace/web-telemetry");
+        std::fs::create_dir_all(&tel_dir)?;
+        std::fs::write(
+            tel_dir.join("google-ultra.json"),
+            r#"{"schema_version":1,"provider":"google_ultra","source":"webview","plan_label":"Google AI","captured_at_unix_secs":1765000000,"windows":[{"kind":"daily_api","pool_label":"Daily budget","used_ratio":0.4,"elapsed_ratio":0.5,"window_secs":86400,"cost_usd":4.0,"budget_usd":10.0}]}"#,
+        )?;
+        let _ = super::probe_live_and_persist(
+            &crate::fs_adapter::RealFileSystem::with_home(&home),
+            &crate::tier_b_balance::test_support::StubCurlRunner::new(),
+            &pace_core::VirtualClock::new(now),
+            None,
+            None,
+            &super::LiveProbeOpts {
+                persist_cache_root: Some(&cache_root),
+                allow_macos_keychain: false,
+                force_live: true,
+                budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
+                secret_store: &crate::secret_store::NullSecretStore,
+            },
+        );
+        let hist_path = cache_root.join("pace/allowance-history.json");
+        let before = std::fs::read_to_string(&hist_path)?;
+        assert!(before.contains("google-ultra|web|daily_api|"), "{before}");
+        assert!(!before.contains("google-ultra|local|"), "{before}");
+        let removed =
+            crate::history::remove_web_allowance_history(&cache_root, ProviderId::GoogleUltra)?;
+        assert!(removed);
+        assert!(!hist_path.exists());
+        Ok(())
+    }
+
+    struct UnsetGrokThenTimeoutRunner {
+        cfg_root: std::path::PathBuf,
+    }
+    impl pace_core::CommandRunner for UnsetGrokThenTimeoutRunner {
+        fn run(
+            &self,
+            program: &str,
+            _args: &[&str],
+            _timeout_ms: u64,
+        ) -> Result<pace_core::CommandOutput, pace_core::CommandError> {
+            if program == "grok" {
+                let _ = crate::budgets::save_budgets_to_dir(
+                    &self.cfg_root,
+                    &pace_core::BudgetConfig::default(),
+                );
+                return Err(pace_core::CommandError::TimedOut {
+                    program: program.to_owned(),
+                    timeout_ms: 500,
+                });
+            }
+            Err(pace_core::CommandError::NotFound(program.to_owned()))
+        }
+    }
+
+    #[test]
+    fn grok_timeout_recovery_strips_deleted_local_budget() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use pace_core::{BudgetConfig, BudgetPeriod, BudgetRule, UsdAmount};
+        let now = 1_765_000_000_u64;
+        let tmp = tempfile::TempDir::new()?;
+        let home = tmp.path().to_string_lossy().into_owned();
+        let cfg_root = tmp.path().join(".config");
+        let grok_dir = tmp.path().join(".grok");
+        std::fs::create_dir_all(&grok_dir)?;
+        let mut bcfg = BudgetConfig::default();
+        bcfg.upsert(BudgetRule::new(
+            ProviderId::GrokUltra,
+            None,
+            BudgetPeriod::Daily,
+            UsdAmount::new(10.0)?,
+        )?)?;
+        crate::budgets::save_budgets_to_dir(&cfg_root, &bcfg)?;
+        let prev_live = test_live_provider(
+            ProviderId::GrokUltra,
+            "Grok",
+            "Grok",
+            &grok_dir.to_string_lossy(),
+            "Grok",
+            vec![
+                pace_core::make_quota_window(
+                    WindowKind::Rolling5h,
+                    None,
+                    pace_core::Ratio::new(0.25)?,
+                    Some(pace_core::Ratio::new(0.5)?),
+                    WindowDuration::ROLLING_5H,
+                    Some(now - 60),
+                    None,
+                    None,
+                )
+                .with_resets_at(Some(now + 3_600)),
+                pace_core::make_budget_quota_window(
+                    UsdAmount::new(4.0)?,
+                    UsdAmount::new(10.0)?,
+                    BudgetPeriod::Daily,
+                    None,
+                    now - 60,
+                    0,
+                    Some(now - 60),
+                )?,
+            ],
+            25,
+        );
+        let prev = super::LoadedCachedSnapshot {
+            snapshot: build_dashboard(now - 60, vec![prev_live]),
+            claude_auth: crate::claude_pro::ClaudeSnapshotAuth::NonOauth,
+            budgets_fingerprint: crate::budgets::budgets_state_fingerprint(
+                &crate::fs_adapter::RealFileSystem::with_home(&home),
+            ),
+        };
+        let snap = super::probe_live_and_persist(
+            &crate::fs_adapter::RealFileSystem::with_home(&home),
+            &UnsetGrokThenTimeoutRunner { cfg_root },
+            &pace_core::VirtualClock::new(now),
+            None,
+            Some(&prev),
+            &super::LiveProbeOpts {
+                persist_cache_root: None,
+                allow_macos_keychain: false,
+                force_live: true,
+                budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
+                secret_store: &crate::secret_store::NullSecretStore,
+            },
+        );
+        let grok = snap
+            .providers
+            .iter()
+            .find(|p| p.id == ProviderId::GrokUltra)
+            .ok_or("missing grok")?;
+        let ProviderState::Active { windows, .. } = &grok.state else {
+            return Err("expected grok rolling window retained".into());
+        };
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].kind, WindowKind::Rolling5h);
+        assert!(!windows[0].is_local_budget);
+        assert!(!windows[0].local_budget_live);
+        Ok(())
+    }
+
+    #[test]
+    fn openrouter_credits_exhaustion_preserves_history_continuity()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_765_000_000_u64;
+        let tmp = tempfile::TempDir::new()?;
+        let home = tmp.path().to_string_lossy().into_owned();
+        let cfg_root = tmp.path().join(".config");
+        let cache_root = tmp.path().join(".cache");
+        let mut idx = crate::secret_store::AuthIndex::default();
+        idx.upsert(crate::secret_store::AuthIndexEntry {
+            provider_id: ProviderId::OpenRouter,
+            account_label: "default".to_owned(),
+            region: None,
+            key_scope: None,
+            updated_at_unix_secs: now,
+            revision: 0,
+        })?;
+        crate::secret_store::save_auth_index_to_dir(&cfg_root, &idx)?;
+        let store = crate::tier_b_balance::test_support::MockSecretStore::new();
+        store.insert(ProviderId::OpenRouter, "default", "fake-or-credits-hist");
+        let cmd = crate::tier_b_balance::test_support::StubCurlRunner::new();
+        cmd.on_url(
+            crate::openrouter::OPENROUTER_KEY_URL,
+            200,
+            r#"{"data":{"limit":null}}"#,
+        );
+        let fs = crate::fs_adapter::RealFileSystem::with_home(&home);
+        let opts = super::LiveProbeOpts {
+            persist_cache_root: Some(&cache_root),
+            allow_macos_keychain: false,
+            force_live: true,
+            budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
+            secret_store: &store,
+        };
+        cmd.on_url(
+            crate::openrouter::OPENROUTER_CREDITS_URL,
+            200,
+            r#"{"data":{"total_credits":10.0,"total_usage":9.0}}"#,
+        );
+        let _ = super::probe_live_and_persist(
+            &fs,
+            &cmd,
+            &pace_core::VirtualClock::new(now),
+            None,
+            None,
+            &opts,
+        );
+        cmd.on_url(
+            crate::openrouter::OPENROUTER_CREDITS_URL,
+            200,
+            r#"{"data":{"total_credits":10.0,"total_usage":10.0}}"#,
+        );
+        let exhausted = super::probe_live_and_persist(
+            &fs,
+            &cmd,
+            &pace_core::VirtualClock::new(now + 60),
+            None,
+            None,
+            &opts,
+        );
+        let or_p = exhausted
+            .providers
+            .iter()
+            .find(|p| p.id == ProviderId::OpenRouter)
+            .ok_or("missing openrouter")?;
+        let ProviderState::Active {
+            allowance_history, ..
+        } = &or_p.state
+        else {
+            return Err("expected active exhausted openrouter".into());
+        };
+        let pcts: Vec<u8> = allowance_history.iter().map(|pt| pt.used_percent).collect();
+        assert_eq!(pcts, vec![90, 100]);
+
+        cmd.on_url(
+            crate::openrouter::OPENROUTER_CREDITS_URL,
+            200,
+            r#"{"data":{"total_credits":25.0,"total_usage":25.0}}"#,
+        );
+        let _ = super::probe_live_and_persist(
+            &fs,
+            &cmd,
+            &pace_core::VirtualClock::new(now + 120),
+            None,
+            None,
+            &opts,
+        );
+        let hist_raw = std::fs::read_to_string(cache_root.join("pace/allowance-history.json"))?;
+        assert!(hist_raw.contains("budget:100000"), "{hist_raw}");
+        assert!(hist_raw.contains("budget:250000"), "{hist_raw}");
+        Ok(())
+    }
+
+    #[test]
+    fn unrelated_chatgpt_web_refresh_retains_claude_web_warning_observation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_765_000_000_u64;
+        let claude_json = r#"{"schema_version":1,"provider":"claude_pro","source":"webview","plan_label":"Claude","captured_at_unix_secs":1765000000,"windows":[{"kind":"rolling_5h","used_ratio":1.0,"elapsed_ratio":0.5,"window_secs":18000}]}"#;
+        let chatgpt_v1 = r#"{"schema_version":1,"provider":"chat_gpt_plus","source":"webview","plan_label":"ChatGPT","captured_at_unix_secs":1765000000,"windows":[{"kind":"rolling_5h","used_ratio":0.1,"elapsed_ratio":0.5,"window_secs":18000}]}"#;
+        let chatgpt_v2 = r#"{"schema_version":1,"provider":"chat_gpt_plus","source":"webview","plan_label":"ChatGPT","captured_at_unix_secs":1765000001,"windows":[{"kind":"rolling_5h","used_ratio":0.2,"elapsed_ratio":0.5,"window_secs":18000}]}"#;
+        let claude_v2 = r#"{"schema_version":1,"provider":"claude_pro","source":"webview","plan_label":"Claude","captured_at_unix_secs":1765000001,"windows":[{"kind":"rolling_5h","used_ratio":0.2,"elapsed_ratio":0.5,"window_secs":18000}]}"#;
+        for (same_provider, include_chatgpt) in [(false, true), (true, true), (true, false)] {
+            let tmp = tempfile::TempDir::new()?;
+            let home = tmp.path().to_string_lossy().into_owned();
+            let cache_root = tmp.path().join(".cache");
+            let tel_dir = cache_root.join("pace/web-telemetry");
+            std::fs::create_dir_all(&tel_dir)?;
+            std::fs::write(tel_dir.join("claude-pro.json"), claude_json)?;
+            if include_chatgpt {
+                std::fs::write(tel_dir.join("chatgpt-plus.json"), chatgpt_v1)?;
+            }
+            crate::history::set_under_history_lock_hook_for_test(move || {
+                let _ = if same_provider {
+                    std::fs::write(tel_dir.join("claude-pro.json"), claude_v2)
+                } else {
+                    std::fs::write(tel_dir.join("chatgpt-plus.json"), chatgpt_v2)
+                };
+            });
+            let fs = crate::fs_adapter::RealFileSystem::with_home(&home);
+            let snap = super::probe_live_and_persist(
+                &fs,
+                &crate::tier_b_balance::test_support::StubCurlRunner::new(),
+                &pace_core::VirtualClock::new(now),
+                None,
+                None,
+                &super::LiveProbeOpts {
+                    persist_cache_root: Some(&cache_root),
+                    allow_macos_keychain: false,
+                    force_live: true,
+                    budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
+                    secret_store: &crate::secret_store::NullSecretStore,
+                },
+            );
+            if !same_provider {
+                let b = snap.bottleneck.as_ref().ok_or("expected claude warning")?;
+                assert_eq!(b.provider_id, ProviderId::ClaudePro);
+                let id = b.observation_id.as_ref().ok_or("expected observation_id")?;
+                assert!(super::load_retained_observation(&fs, id.as_str()).is_some());
+            } else if include_chatgpt {
+                let claude = snap
+                    .providers
+                    .iter()
+                    .find(|p| p.id == ProviderId::ClaudePro)
+                    .ok_or("missing claude")?;
+                assert!(matches!(claude.state, ProviderState::Unconfigured { .. }));
+                let b = snap
+                    .bottleneck
+                    .as_ref()
+                    .ok_or("expected chatgpt runner-up")?;
+                assert_eq!(b.provider_id, ProviderId::ChatGptPlus);
+                assert!(matches!(b.pace, pace_core::PaceStatus::OnPace { .. }));
+                let id = b
+                    .observation_id
+                    .as_ref()
+                    .ok_or("expected chatgpt observation_id")?;
+                let obs = super::load_retained_observation(&fs, id.as_str())
+                    .ok_or("expected retained chatgpt observation")?;
+                assert_eq!(obs.provider_id, ProviderId::ChatGptPlus);
+                let obs_raw = std::fs::read_to_string(cache_root.join("pace/observations.json"))?;
+                assert!(!obs_raw.contains("claude"), "{obs_raw}");
+            } else {
+                assert!(snap.bottleneck.is_none());
+                assert!(!cache_root.join("pace/observations.json").exists());
+            }
+        }
+        Ok(())
+    }
+
+    struct SharedMockStore(std::sync::Arc<crate::tier_b_balance::test_support::MockSecretStore>);
+    impl pace_core::SecretStore for SharedMockStore {
+        fn get(
+            &self,
+            provider: ProviderId,
+            account: &str,
+        ) -> Result<Option<String>, pace_core::SecretStoreError> {
+            self.0.get(provider, account)
+        }
+        fn set(
+            &self,
+            provider: ProviderId,
+            account: &str,
+            secret: &str,
+        ) -> Result<(), pace_core::SecretStoreError> {
+            self.0.set(provider, account, secret)
+        }
+        fn delete(
+            &self,
+            provider: ProviderId,
+            account: &str,
+        ) -> Result<bool, pace_core::SecretStoreError> {
+            self.0.delete(provider, account)
+        }
+    }
+
+    struct DeleteThenOkCurl {
+        cache_pace: std::path::PathBuf,
+        store: std::sync::Arc<crate::tier_b_balance::test_support::MockSecretStore>,
+    }
+    impl pace_core::CommandRunner for DeleteThenOkCurl {
+        fn run(
+            &self,
+            program: &str,
+            _args: &[&str],
+            _timeout_ms: u64,
+        ) -> Result<pace_core::CommandOutput, pace_core::CommandError> {
+            Err(pace_core::CommandError::NotFound(program.to_owned()))
+        }
+        fn run_with_stdin(
+            &self,
+            program: &str,
+            _args: &[&str],
+            _stdin: &str,
+            _timeout_ms: u64,
+        ) -> Result<pace_core::CommandOutput, pace_core::CommandError> {
+            if program == "curl" {
+                let _ =
+                    pace_core::SecretStore::delete(&*self.store, ProviderId::OpenRouter, "work");
+                let _ = crate::tier_b_balance::invalidate_tier_b_slot_caches(
+                    &self.cache_pace,
+                    ProviderId::OpenRouter,
+                    &["work"],
+                );
+                return Ok(pace_core::CommandOutput {
+                    exit_code: 0,
+                    stdout: format!(
+                        "{{\"data\":{{\"limit\":20.0,\"limit_remaining\":10.0,\"limit_reset\":\"daily\"}}}}\n{}200\n",
+                        crate::http_curl::CURL_HTTP_STATUS_MARKER
+                    ),
+                    stderr: String::new(),
+                });
+            }
+            Err(pace_core::CommandError::NotFound(program.to_owned()))
+        }
+    }
+
+    #[test]
+    fn cross_root_delete_prevents_stale_snapshot_cache_and_republish()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_765_000_000_u64;
+        let tmp = tempfile::TempDir::new()?;
+        let home = tmp.path().to_string_lossy().into_owned();
+        let cfg_root = tmp.path().join(".config");
+        let cache_root = tmp.path().join(".cache");
+        let snap_path = cache_root.join("pace/last-snapshot.json");
+        let mut idx = crate::secret_store::AuthIndex::default();
+        idx.upsert(crate::secret_store::AuthIndexEntry {
+            provider_id: ProviderId::OpenRouter,
+            account_label: "work".to_owned(),
+            region: None,
+            key_scope: None,
+            updated_at_unix_secs: now,
+            revision: 0,
+        })?;
+        crate::secret_store::save_auth_index_to_dir(&cfg_root, &idx)?;
+        let raw_store =
+            std::sync::Arc::new(crate::tier_b_balance::test_support::MockSecretStore::new());
+        raw_store.insert(ProviderId::OpenRouter, "work", "fake-or-xroot");
+        let store = SharedMockStore(std::sync::Arc::clone(&raw_store));
+        let fs = crate::fs_adapter::RealFileSystem::with_home(&home);
+        let cmd = DeleteThenOkCurl {
+            cache_pace: cache_root.join("pace"),
+            store: raw_store,
+        };
+        let snap = super::probe_live_and_persist(
+            &fs,
+            &cmd,
+            &pace_core::VirtualClock::new(now),
+            Some(snap_path.to_string_lossy().as_ref()),
+            None,
+            &super::LiveProbeOpts {
+                persist_cache_root: Some(&cache_root),
+                allow_macos_keychain: false,
+                force_live: true,
+                budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
+                secret_store: &store,
+            },
+        );
+        let or_p = snap
+            .providers
+            .iter()
+            .find(|p| p.id == ProviderId::OpenRouter)
+            .ok_or("missing openrouter")?;
+        assert!(matches!(or_p.state, ProviderState::Degraded { .. }));
+        assert!(!snap_path.exists());
+        assert!(!cache_root.join("pace/openrouter-balance.json").exists());
+        let amb = super::probe_system_ambient_with(
+            &fs,
+            &cmd,
+            &pace_core::VirtualClock::new(now + 1),
+            super::AmbientProbeOpts {
+                warm_ttl_secs: 60,
+                stale_max_age_secs: 600,
+                refresh_cooldown_secs: 60,
+                persist_cache_root: Some(&cache_root),
+                allow_macos_keychain: false,
+                allow_background_refresh: false,
+                sweep_orphans_on_cold_miss: false,
+                budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
+                secret_store: &store,
+            },
+            || false,
+        );
+        let amb_or = amb
+            .snapshot
+            .providers
+            .iter()
+            .find(|p| p.id == ProviderId::OpenRouter)
+            .ok_or("missing ambient openrouter")?;
+        assert!(matches!(amb_or.state, ProviderState::Degraded { .. }));
+        Ok(())
+    }
+
+    fn make_exhausted_or_snapshot(
+        ts: u64,
+    ) -> Result<pace_core::DashboardSnapshot, Box<dyn std::error::Error>> {
+        let win = pace_core::make_quota_window(
+            WindowKind::DailyApi,
+            Some(NonEmptyLabel::new("Key limit")?),
+            pace_core::Ratio::ONE,
+            None,
+            WindowDuration::DAILY_24H,
+            Some(ts),
+            pace_core::UsdAmount::new(20.0).ok(),
+            pace_core::UsdAmount::new(20.0).ok(),
+        );
+        Ok(build_dashboard(
+            ts,
+            vec![ProviderSnapshot {
+                id: ProviderId::OpenRouter,
+                display_name: NonEmptyLabel::new("OpenRouter")?,
+                short_code: NonEmptyLabel::new("OpenRouter")?,
+                account_label: Some(NonEmptyLabel::new("default")?),
+                account_active: None,
+                source_health: SourceHealth::LiveApi,
+                detected_path: None,
+                state: ProviderState::Active {
+                    plan_label: NonEmptyLabel::new("OpenRouter")?,
+                    windows: vec![win],
+                    sparkline: Vec::new(),
+                    allowance_history: Vec::new(),
+                    top_attribution: None,
+                },
+                last_attempt: None,
+                reset_tokens: None,
+                quota_model: Some(pace_core::QuotaModel::CreditBalance),
+                credit_balances: pace_core::CreditBalanceEntry::new(
+                    "USD",
+                    Some(0.0),
+                    None,
+                    None,
+                    None,
+                    Some(ts),
+                )
+                .into_iter()
+                .collect(),
+            }],
+        ))
+    }
+
+    fn test_or_slot_gen(
+        fp: String,
+        fetched_at: Option<u64>,
+        publish_seq: Option<u64>,
+        unauth_seq: Option<u64>,
+    ) -> crate::tier_b_balance::CachedTierBSlotGen {
+        crate::tier_b_balance::CachedTierBSlotGen {
+            provider_id: ProviderId::OpenRouter,
+            account_label: "default".to_owned(),
+            region: None,
+            cred_fingerprint: fp,
+            slot_epoch: 0,
+            fetched_at_unix_secs: fetched_at,
+            publish_seq,
+            unauth_seq,
+            balance_cache_schema: crate::tier_b_balance::TIER_B_BALANCE_CACHE_SCHEMA_VERSION,
+        }
+    }
+
+    #[test]
+    fn delayed_sweep_does_not_overwrite_newer_snapshot_cache()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (now, tmp) = (1_765_000_000_u64, tempfile::TempDir::new()?);
+        let home = tmp.path().to_string_lossy().into_owned();
+        let (cache_root, snap_path) = (
+            tmp.path().join(".cache"),
+            tmp.path().join(".cache/pace/last-snapshot.json"),
+        );
+        let mut idx = crate::secret_store::AuthIndex::default();
+        idx.upsert(crate::secret_store::AuthIndexEntry {
+            provider_id: ProviderId::OpenRouter,
+            account_label: "default".to_owned(),
+            region: None,
+            key_scope: None,
+            updated_at_unix_secs: now,
+            revision: 0,
+        })?;
+        crate::secret_store::save_auth_index_to_dir(&tmp.path().join(".config"), &idx)?;
+        let store = crate::tier_b_balance::test_support::MockSecretStore::new();
+        store.insert(ProviderId::OpenRouter, "default", "fake-or-order");
+        let cmd = crate::tier_b_balance::test_support::StubCurlRunner::new();
+        cmd.on_url(
+            crate::openrouter::OPENROUTER_KEY_URL,
+            200,
+            r#"{"data":{"limit":20.0,"limit_remaining":18.0,"limit_reset":"daily"}}"#,
+        );
+        let fs = crate::fs_adapter::RealFileSystem::with_home(&home);
+        let fp = crate::http_curl::hash_cred_generation("openrouter", b"fake-or-order");
+        let cache_hook = cache_root.clone();
+        let snap_hook = snap_path.clone();
+        let newer_snap = make_exhausted_or_snapshot(now + 5)?;
+        let (web_fp, bud_fp, auth_fp) = (
+            crate::web_telemetry::web_telemetry_state_fingerprint(&fs),
+            crate::budgets::budgets_state_fingerprint(&fs),
+            crate::secret_store::auth_index_state_fingerprint(&fs),
+        );
+        let clock_val = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(now));
+        let clock_hook = std::sync::Arc::clone(&clock_val);
+        crate::history::set_under_history_lock_hook_for_test(move || {
+            let _ = std::fs::write(
+                cache_hook.join("pace/openrouter-balance.json"),
+                format!(
+                    r#"{{"schema_version":2,"slots":{{"default":{{"fetched_at_unix_secs":{},"cred_fingerprint":"{fp}","payload":{{"limit":20.0,"usage_daily":20.0,"limit_reset":"daily","is_free_tier":false}}}}}}}}"#,
+                    now + 5
+                ),
+            );
+            super::persist_cached_snapshot_file(
+                snap_hook.to_string_lossy().as_ref(),
+                &newer_snap,
+                super::SnapshotCacheMeta {
+                    claude_auth: crate::claude_pro::ClaudeSnapshotAuth::NonOauth,
+                    web_state_fingerprint: web_fp,
+                    budgets_fingerprint: bud_fp,
+                    auth_index_fingerprint: auth_fp,
+                    tier_b_slot_gens: vec![test_or_slot_gen(fp, Some(now + 5), None, None)],
+                },
+            );
+            clock_hook.store(now + 5, std::sync::atomic::Ordering::SeqCst);
+        });
+        let snap_a = super::probe_live_and_persist(
+            &fs,
+            &cmd,
+            &ArcTestClock(clock_val),
+            Some(snap_path.to_string_lossy().as_ref()),
+            None,
+            &super::LiveProbeOpts {
+                persist_cache_root: Some(&cache_root),
+                allow_macos_keychain: false,
+                force_live: true,
+                budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
+                secret_store: &store,
+            },
+        );
+        let or_a = snap_a
+            .providers
+            .iter()
+            .find(|p| p.id == ProviderId::OpenRouter)
+            .ok_or("missing openrouter in snap_a")?;
+        assert!(matches!(or_a.state, ProviderState::Degraded { .. }));
+        assert!(snap_a.bottleneck.is_none());
+        assert!(!cache_root.join("pace/observations.json").exists());
+        let loaded = super::load_cached_snapshot_at(
+            &fs,
+            &cmd,
+            &pace_core::VirtualClock::new(now + 6),
+            600,
+            false,
+        )
+        .ok_or("newer snapshot must remain intact")?;
+        assert_eq!(loaded.snapshot.captured_at_unix_secs, now + 5);
+        assert_eq!(
+            loaded.snapshot.bottleneck.as_ref().map(|b| b.used_percent),
+            Some(100)
+        );
+        Ok(())
+    }
+
+    struct DenyWorkStore {
+        missing: bool,
+    }
+    impl pace_core::SecretStore for DenyWorkStore {
+        fn get(
+            &self,
+            _provider: ProviderId,
+            account: &str,
+        ) -> Result<Option<String>, pace_core::SecretStoreError> {
+            if account == "work" {
+                return if self.missing {
+                    Ok(None)
+                } else {
+                    Err(pace_core::SecretStoreError::PermissionDenied(
+                        "denied".to_owned(),
+                    ))
+                };
+            }
+            Ok(Some("fake-or-personal".to_owned()))
+        }
+        fn set(
+            &self,
+            _p: ProviderId,
+            _a: &str,
+            _s: &str,
+        ) -> Result<(), pace_core::SecretStoreError> {
+            Ok(())
+        }
+        fn delete(&self, _p: ProviderId, _a: &str) -> Result<bool, pace_core::SecretStoreError> {
+            Ok(false)
+        }
+    }
+
+    #[test]
+    fn nonzero_epoch_secret_error_keeps_diagnostic_and_sibling_history()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_765_000_000_u64;
+        for missing in [false, true] {
+            let tmp = tempfile::TempDir::new()?;
+            let home = tmp.path().to_string_lossy().into_owned();
+            let cfg_root = tmp.path().join(".config");
+            let cache_root = tmp.path().join(".cache");
+            let snap_path = cache_root.join("pace/last-snapshot.json");
+            let _ = crate::tier_b_balance::invalidate_tier_b_slot_caches(
+                &cache_root.join("pace"),
+                ProviderId::OpenRouter,
+                &["work"],
+            );
+            let mut idx = crate::secret_store::AuthIndex::default();
+            for acct in ["work", "personal"] {
+                idx.upsert(crate::secret_store::AuthIndexEntry {
+                    provider_id: ProviderId::OpenRouter,
+                    account_label: acct.to_owned(),
+                    region: None,
+                    key_scope: None,
+                    updated_at_unix_secs: now,
+                    revision: 0,
+                })?;
+            }
+            crate::secret_store::save_auth_index_to_dir(&cfg_root, &idx)?;
+            let cmd = crate::tier_b_balance::test_support::StubCurlRunner::new();
+            cmd.on_url(
+                crate::openrouter::OPENROUTER_KEY_URL,
+                200,
+                r#"{"data":{"limit":20.0,"limit_remaining":10.0,"limit_reset":"daily"}}"#,
+            );
+            let fs = crate::fs_adapter::RealFileSystem::with_home(&home);
+            let store = DenyWorkStore { missing };
+            let snap = super::probe_live_and_persist(
+                &fs,
+                &cmd,
+                &pace_core::VirtualClock::new(now),
+                Some(snap_path.to_string_lossy().as_ref()),
+                None,
+                &super::LiveProbeOpts {
+                    persist_cache_root: Some(&cache_root),
+                    allow_macos_keychain: false,
+                    force_live: true,
+                    budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
+                    secret_store: &store,
+                },
+            );
+            let work = snap
+                .providers
+                .iter()
+                .find(|p| p.account_label.as_ref().map(NonEmptyLabel::as_str) == Some("work"))
+                .ok_or("missing work")?;
+            let expected_kind = if missing {
+                pace_core::RefreshAttemptKind::AuthExpired
+            } else {
+                pace_core::RefreshAttemptKind::KeychainDenied
+            };
+            assert_eq!(
+                work.last_attempt.as_ref().map(|a| a.kind),
+                Some(expected_kind)
+            );
+            assert!(snap_path.exists());
+            let hist_raw = std::fs::read_to_string(cache_root.join("pace/allowance-history.json"))?;
+            assert!(hist_raw.contains("personal"), "{hist_raw}");
+        }
+        Ok(())
+    }
+
+    struct ArcTestClock(std::sync::Arc<std::sync::atomic::AtomicU64>);
+    impl pace_core::Clock for ArcTestClock {
+        fn now_unix_secs(&self) -> u64 {
+            self.0.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[test]
+    fn final_recheck_rejects_expired_newer_401_and_purged_balance()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_765_000_000_u64;
+        let tmp = tempfile::TempDir::new()?;
+        let home = tmp.path().to_string_lossy().into_owned();
+        let cfg_root = tmp.path().join(".config");
+        let cache_root = tmp.path().join(".cache");
+        let snap_path = cache_root.join("pace/last-snapshot.json");
+        let mut idx = crate::secret_store::AuthIndex::default();
+        idx.upsert(crate::secret_store::AuthIndexEntry {
+            provider_id: ProviderId::OpenRouter,
+            account_label: "default".to_owned(),
+            region: None,
+            key_scope: None,
+            updated_at_unix_secs: now,
+            revision: 0,
+        })?;
+        crate::secret_store::save_auth_index_to_dir(&cfg_root, &idx)?;
+        let store = crate::tier_b_balance::test_support::MockSecretStore::new();
+        store.insert(ProviderId::OpenRouter, "default", "fake-or-exp401");
+        let cmd = crate::tier_b_balance::test_support::StubCurlRunner::new();
+        cmd.on_url(
+            crate::openrouter::OPENROUTER_KEY_URL,
+            200,
+            r#"{"data":{"limit":20.0,"limit_remaining":10.0,"limit_reset":"daily"}}"#,
+        );
+        let fp = crate::http_curl::hash_cred_generation("openrouter", b"fake-or-exp401");
+        let fs = crate::fs_adapter::RealFileSystem::with_home(&home);
+        super::persist_cached_snapshot_file(
+            snap_path.to_string_lossy().as_ref(),
+            &make_exhausted_or_snapshot(now - 60)?,
+            super::SnapshotCacheMeta {
+                claude_auth: crate::claude_pro::ClaudeSnapshotAuth::NonOauth,
+                web_state_fingerprint: crate::web_telemetry::web_telemetry_state_fingerprint(&fs),
+                budgets_fingerprint: crate::budgets::budgets_state_fingerprint(&fs),
+                auth_index_fingerprint: crate::secret_store::auth_index_state_fingerprint(&fs),
+                tier_b_slot_gens: Vec::new(),
+            },
+        );
+        assert!(snap_path.exists());
+        let cache_hook = cache_root.clone();
+        let clock_val = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(now));
+        let clock_hook = std::sync::Arc::clone(&clock_val);
+        crate::history::set_under_history_lock_hook_for_test(move || {
+            let _ = std::fs::remove_file(cache_hook.join("pace/openrouter-balance.json"));
+            crate::tier_b_balance::save_slot_backoff_for_test(
+                &cache_hook,
+                "openrouter-backoff.json",
+                "default",
+                &fp,
+                now + 1,
+                now + 301,
+            );
+            clock_hook.store(now + 302, std::sync::atomic::Ordering::SeqCst);
+        });
+        let snap = super::probe_live_and_persist(
+            &fs,
+            &cmd,
+            &ArcTestClock(clock_val),
+            Some(snap_path.to_string_lossy().as_ref()),
+            None,
+            &super::LiveProbeOpts {
+                persist_cache_root: Some(&cache_root),
+                allow_macos_keychain: false,
+                force_live: true,
+                budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
+                secret_store: &store,
+            },
+        );
+        let or_p = snap
+            .providers
+            .iter()
+            .find(|p| p.id == ProviderId::OpenRouter)
+            .ok_or("missing openrouter")?;
+        assert!(matches!(or_p.state, ProviderState::Degraded { .. }));
+        assert_eq!(
+            or_p.last_attempt.as_ref().map(|a| a.kind),
+            Some(pace_core::RefreshAttemptKind::AuthExpired)
+        );
+        assert!(!snap_path.exists());
+        assert!(!cache_root.join("pace/allowance-history.json").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn pre_sweep_budget_unset_strips_deleted_budget_on_timeout_recovery()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use pace_core::{BudgetConfig, BudgetPeriod, BudgetRule, UsdAmount};
+        let now = 1_765_000_000_u64;
+        let tmp = tempfile::TempDir::new()?;
+        let home = tmp.path().to_string_lossy().into_owned();
+        let cfg_root = tmp.path().join(".config");
+        let cache_root = tmp.path().join(".cache");
+        let grok_dir = tmp.path().join(".grok");
+        let snap_path = cache_root.join("pace/last-snapshot.json");
+        std::fs::create_dir_all(&grok_dir)?;
+        let mut bcfg = BudgetConfig::default();
+        bcfg.upsert(BudgetRule::new(
+            ProviderId::GrokUltra,
+            None,
+            BudgetPeriod::Daily,
+            UsdAmount::new(10.0)?,
+        )?)?;
+        crate::budgets::save_budgets_to_dir(&cfg_root, &bcfg)?;
+        let fs = crate::fs_adapter::RealFileSystem::with_home(&home);
+        let prev_grok = test_live_provider(
+            ProviderId::GrokUltra,
+            "Grok",
+            "Grok",
+            &grok_dir.to_string_lossy(),
+            "Grok",
+            vec![
+                pace_core::make_quota_window(
+                    WindowKind::Rolling5h,
+                    None,
+                    pace_core::Ratio::new(0.25)?,
+                    Some(pace_core::Ratio::new(0.5)?),
+                    WindowDuration::ROLLING_5H,
+                    Some(now - 60),
+                    None,
+                    None,
+                )
+                .with_resets_at(Some(now + 3_600)),
+                pace_core::make_budget_quota_window(
+                    UsdAmount::new(4.0)?,
+                    UsdAmount::new(10.0)?,
+                    BudgetPeriod::Daily,
+                    None,
+                    now - 60,
+                    0,
+                    Some(now - 60),
+                )?,
+            ],
+            25,
+        );
+        super::persist_cached_snapshot_file(
+            snap_path.to_string_lossy().as_ref(),
+            &build_dashboard(now - 60, vec![prev_grok]),
+            super::SnapshotCacheMeta {
+                claude_auth: crate::claude_pro::ClaudeSnapshotAuth::NonOauth,
+                web_state_fingerprint: crate::web_telemetry::web_telemetry_state_fingerprint(&fs),
+                budgets_fingerprint: crate::budgets::budgets_state_fingerprint(&fs),
+                auth_index_fingerprint: crate::secret_store::auth_index_state_fingerprint(&fs),
+                tier_b_slot_gens: Vec::new(),
+            },
+        );
+        let cmd = GrokTimeoutRunner;
+        let clock = pace_core::VirtualClock::new(now);
+        let previous = super::load_cached_snapshot_at(&fs, &cmd, &clock, 600, false)
+            .ok_or("expected seeded snapshot")?;
+        // Unset budget AFTER load_cached_snapshot_at returned previous, BEFORE probe_live_and_persist.
+        crate::budgets::save_budgets_to_dir(&cfg_root, &BudgetConfig::default())?;
+        let snap = super::probe_live_and_persist(
+            &fs,
+            &cmd,
+            &clock,
+            Some(snap_path.to_string_lossy().as_ref()),
+            Some(&previous),
+            &super::LiveProbeOpts {
+                persist_cache_root: Some(&cache_root),
+                allow_macos_keychain: false,
+                force_live: true,
+                budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
+                secret_store: &crate::secret_store::NullSecretStore,
+            },
+        );
+        let grok = snap
+            .providers
+            .iter()
+            .find(|p| p.id == ProviderId::GrokUltra)
+            .ok_or("missing grok")?;
+        let ProviderState::Active { windows, .. } = &grok.state else {
+            return Err("expected rolling window retained".into());
+        };
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].kind, WindowKind::Rolling5h);
+        assert!(!windows[0].is_local_budget);
+        assert!(!windows[0].local_budget_live);
+        Ok(())
+    }
+
+    #[test]
+    fn timeout_carried_local_budget_reports_snapshot_cache()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use pace_core::{BudgetConfig, BudgetPeriod, BudgetRule, UsdAmount};
+        let now = 1_765_000_000_u64;
+        let tmp = tempfile::TempDir::new()?;
+        let home = tmp.path().to_string_lossy().into_owned();
+        let cfg_root = tmp.path().join(".config");
+        let cache_root = tmp.path().join(".cache");
+        let grok_dir = tmp.path().join(".grok");
+        let snap_path = cache_root.join("pace/last-snapshot.json");
+        std::fs::create_dir_all(&grok_dir)?;
+        let mut bcfg = BudgetConfig::default();
+        bcfg.upsert(BudgetRule::new(
+            ProviderId::GrokUltra,
+            None,
+            BudgetPeriod::Daily,
+            UsdAmount::new(10.0)?,
+        )?)?;
+        crate::budgets::save_budgets_to_dir(&cfg_root, &bcfg)?;
+        let fs = crate::fs_adapter::RealFileSystem::with_home(&home);
+        let prev_grok = test_live_provider(
+            ProviderId::GrokUltra,
+            "Grok",
+            "Grok",
+            &grok_dir.to_string_lossy(),
+            "Grok",
+            vec![pace_core::make_budget_quota_window(
+                UsdAmount::new(8.0)?,
+                UsdAmount::new(10.0)?,
+                BudgetPeriod::Daily,
+                None,
+                now - 60,
+                0,
+                Some(now - 60),
+            )?],
+            80,
+        );
+        super::persist_cached_snapshot_file(
+            snap_path.to_string_lossy().as_ref(),
+            &build_dashboard(now - 60, vec![prev_grok]),
+            super::SnapshotCacheMeta {
+                claude_auth: crate::claude_pro::ClaudeSnapshotAuth::NonOauth,
+                web_state_fingerprint: crate::web_telemetry::web_telemetry_state_fingerprint(&fs),
+                budgets_fingerprint: crate::budgets::budgets_state_fingerprint(&fs),
+                auth_index_fingerprint: crate::secret_store::auth_index_state_fingerprint(&fs),
+                tier_b_slot_gens: Vec::new(),
+            },
+        );
+        let cmd = GrokTimeoutRunner;
+        let clock = pace_core::VirtualClock::new(now);
+        let previous = super::load_cached_snapshot_at(&fs, &cmd, &clock, 600, false)
+            .ok_or("expected seeded snapshot")?;
+        let snap = super::probe_live_and_persist(
+            &fs,
+            &cmd,
+            &clock,
+            Some(snap_path.to_string_lossy().as_ref()),
+            Some(&previous),
+            &super::LiveProbeOpts {
+                persist_cache_root: Some(&cache_root),
+                allow_macos_keychain: false,
+                force_live: true,
+                budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
+                secret_store: &crate::secret_store::NullSecretStore,
+            },
+        );
+        let grok = snap
+            .providers
+            .iter()
+            .find(|p| p.id == ProviderId::GrokUltra)
+            .ok_or("missing grok")?;
+        let ProviderState::Active { windows, .. } = &grok.state else {
+            return Err("expected carried budget window".into());
+        };
+        assert!(windows[0].is_local_budget);
+        assert!(!windows[0].local_budget_live);
+        let b = snap.bottleneck.as_ref().ok_or("expected bottleneck")?;
+        assert_eq!(b.source_health, Some(SourceHealth::SnapshotCache));
+        Ok(())
+    }
+
+    #[test]
+    fn same_second_delayed_sweep_does_not_overwrite_newer_snapshot_cache()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (now, tmp) = (1_765_000_000_u64, tempfile::TempDir::new()?);
+        let home = tmp.path().to_string_lossy().into_owned();
+        let (cache_root, snap_path) = (
+            tmp.path().join(".cache"),
+            tmp.path().join(".cache/pace/last-snapshot.json"),
+        );
+        let mut idx = crate::secret_store::AuthIndex::default();
+        idx.upsert(crate::secret_store::AuthIndexEntry {
+            provider_id: ProviderId::OpenRouter,
+            account_label: "default".to_owned(),
+            region: None,
+            key_scope: None,
+            updated_at_unix_secs: now,
+            revision: 0,
+        })?;
+        crate::secret_store::save_auth_index_to_dir(&tmp.path().join(".config"), &idx)?;
+        let store = crate::tier_b_balance::test_support::MockSecretStore::new();
+        store.insert(ProviderId::OpenRouter, "default", "fake-or-samesec");
+        let cmd = crate::tier_b_balance::test_support::StubCurlRunner::new();
+        cmd.on_url(
+            crate::openrouter::OPENROUTER_KEY_URL,
+            200,
+            r#"{"data":{"limit":20.0,"limit_remaining":18.0,"limit_reset":"daily"}}"#,
+        );
+        let fs = crate::fs_adapter::RealFileSystem::with_home(&home);
+        let fp = crate::http_curl::hash_cred_generation("openrouter", b"fake-or-samesec");
+        let cache_hook = cache_root.clone();
+        let snap_hook = snap_path.clone();
+        let newer_snap = make_exhausted_or_snapshot(now)?;
+        let (web_fp, bud_fp, auth_fp) = (
+            crate::web_telemetry::web_telemetry_state_fingerprint(&fs),
+            crate::budgets::budgets_state_fingerprint(&fs),
+            crate::secret_store::auth_index_state_fingerprint(&fs),
+        );
+        crate::history::set_under_history_lock_hook_for_test(move || {
+            let _ = std::fs::write(
+                cache_hook.join("pace/tier-b-slot-epochs.json"),
+                r#"{"schema_version":1,"slots":{},"publish_seqs":{"openrouter:default":2}}"#,
+            );
+            let _ = std::fs::write(
+                cache_hook.join("pace/openrouter-balance.json"),
+                format!(
+                    r#"{{"schema_version":2,"slots":{{"default":{{"fetched_at_unix_secs":{now},"publish_seq":2,"cred_fingerprint":"{fp}","payload":{{"limit":20.0,"usage_daily":20.0,"limit_reset":"daily","is_free_tier":false}}}}}}}}"#
+                ),
+            );
+            super::persist_cached_snapshot_file(
+                snap_hook.to_string_lossy().as_ref(),
+                &newer_snap,
+                super::SnapshotCacheMeta {
+                    claude_auth: crate::claude_pro::ClaudeSnapshotAuth::NonOauth,
+                    web_state_fingerprint: web_fp,
+                    budgets_fingerprint: bud_fp,
+                    auth_index_fingerprint: auth_fp,
+                    tier_b_slot_gens: vec![test_or_slot_gen(fp, Some(now), Some(2), Some(0))],
+                },
+            );
+        });
+        let snap_a = super::probe_live_and_persist(
+            &fs,
+            &cmd,
+            &pace_core::VirtualClock::new(now),
+            Some(snap_path.to_string_lossy().as_ref()),
+            None,
+            &super::LiveProbeOpts {
+                persist_cache_root: Some(&cache_root),
+                allow_macos_keychain: false,
+                force_live: true,
+                budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
+                secret_store: &store,
+            },
+        );
+        let or_a = snap_a
+            .providers
+            .iter()
+            .find(|p| p.id == ProviderId::OpenRouter)
+            .ok_or("missing openrouter")?;
+        assert!(matches!(or_a.state, ProviderState::Degraded { .. }));
+        let loaded = super::load_cached_snapshot_at(
+            &fs,
+            &cmd,
+            &pace_core::VirtualClock::new(now),
+            600,
+            false,
+        )
+        .ok_or("same-second newer snapshot must remain intact")?;
+        assert_eq!(
+            loaded.snapshot.bottleneck.as_ref().map(|b| b.used_percent),
+            Some(100)
+        );
+        Ok(())
+    }
+
+    fn write_post_rotation_state(
+        cfg_hook: &std::path::Path,
+        cache_hook: &std::path::Path,
+        snap_hook: &std::path::Path,
+        new_fp: &str,
+        now: u64,
+        newer_snap: &pace_core::DashboardSnapshot,
+        web_fp: String,
+    ) {
+        let mut rotated = crate::secret_store::AuthIndex::default();
+        if rotated
+            .upsert(crate::secret_store::AuthIndexEntry {
+                provider_id: ProviderId::OpenRouter,
+                account_label: "default".to_owned(),
+                region: None,
+                key_scope: None,
+                updated_at_unix_secs: now + 5,
+                revision: 1,
+            })
+            .is_ok()
+        {
+            let _ = crate::secret_store::save_auth_index_to_dir(cfg_hook, &rotated);
+        }
+        let _ = std::fs::write(
+            cache_hook.join("pace/tier-b-slot-epochs.json"),
+            r#"{"schema_version":1,"slots":{"openrouter:default":1},"publish_seqs":{"openrouter:default":2}}"#,
+        );
+        let _ = std::fs::write(
+            cache_hook.join("pace/openrouter-balance.json"),
+            format!(
+                r#"{{"schema_version":2,"slots":{{"default":{{"fetched_at_unix_secs":{},"publish_seq":2,"cred_fingerprint":"{new_fp}","payload":{{"limit":20.0,"usage_daily":20.0,"limit_reset":"daily","is_free_tier":false}}}}}}}}"#,
+                now + 5
+            ),
+        );
+        let home_fs = crate::fs_adapter::RealFileSystem::with_home(
+            cfg_hook
+                .parent()
+                .unwrap_or(cfg_hook)
+                .to_string_lossy()
+                .as_ref(),
+        );
+        super::persist_cached_snapshot_file(
+            snap_hook.to_string_lossy().as_ref(),
+            newer_snap,
+            super::SnapshotCacheMeta {
+                claude_auth: crate::claude_pro::ClaudeSnapshotAuth::NonOauth,
+                web_state_fingerprint: web_fp,
+                budgets_fingerprint: crate::budgets::budgets_state_fingerprint(&home_fs),
+                auth_index_fingerprint: crate::secret_store::auth_index_state_fingerprint(&home_fs),
+                tier_b_slot_gens: vec![crate::tier_b_balance::CachedTierBSlotGen {
+                    provider_id: ProviderId::OpenRouter,
+                    account_label: "default".to_owned(),
+                    region: None,
+                    cred_fingerprint: new_fp.to_owned(),
+                    slot_epoch: 1,
+                    fetched_at_unix_secs: Some(now + 5),
+                    publish_seq: Some(2),
+                    unauth_seq: Some(0),
+                    balance_cache_schema:
+                        crate::tier_b_balance::TIER_B_BALANCE_CACHE_SCHEMA_VERSION,
+                }],
+            },
+        );
+    }
+
+    #[test]
+    fn invalidated_older_sweep_preserves_newer_post_rotation_snapshot()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_765_000_000_u64;
+        let tmp = tempfile::TempDir::new()?;
+        let home = tmp.path().to_string_lossy().into_owned();
+        let cfg_root = tmp.path().join(".config");
+        let cache_root = tmp.path().join(".cache");
+        let snap_path = cache_root.join("pace/last-snapshot.json");
+        let mut idx = crate::secret_store::AuthIndex::default();
+        idx.upsert(crate::secret_store::AuthIndexEntry {
+            provider_id: ProviderId::OpenRouter,
+            account_label: "default".to_owned(),
+            region: None,
+            key_scope: None,
+            updated_at_unix_secs: now,
+            revision: 0,
+        })?;
+        crate::secret_store::save_auth_index_to_dir(&cfg_root, &idx)?;
+        let store = crate::tier_b_balance::test_support::MockSecretStore::new();
+        store.insert(ProviderId::OpenRouter, "default", "fake-or-oldkey");
+        let cmd = crate::tier_b_balance::test_support::StubCurlRunner::new();
+        cmd.on_url(
+            crate::openrouter::OPENROUTER_KEY_URL,
+            200,
+            r#"{"data":{"limit":20.0,"limit_remaining":18.0,"limit_reset":"daily"}}"#,
+        );
+        let fs = crate::fs_adapter::RealFileSystem::with_home(&home);
+        let new_fp = crate::http_curl::hash_cred_generation("openrouter", b"fake-or-newkey");
+        let cache_hook = cache_root.clone();
+        let snap_hook = snap_path.clone();
+        let clock_val = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(now));
+        let clock_hook = std::sync::Arc::clone(&clock_val);
+        let newer_snap = make_exhausted_or_snapshot(now + 5)?;
+        let web_fp = crate::web_telemetry::web_telemetry_state_fingerprint(&fs);
+        crate::history::set_under_history_lock_hook_for_test(move || {
+            write_post_rotation_state(
+                &cfg_root,
+                &cache_hook,
+                &snap_hook,
+                &new_fp,
+                now,
+                &newer_snap,
+                web_fp,
+            );
+            clock_hook.store(now + 5, std::sync::atomic::Ordering::SeqCst);
+        });
+        let _ = super::probe_live_and_persist(
+            &fs,
+            &cmd,
+            &ArcTestClock(clock_val),
+            Some(snap_path.to_string_lossy().as_ref()),
+            None,
+            &super::LiveProbeOpts {
+                persist_cache_root: Some(&cache_root),
+                allow_macos_keychain: false,
+                force_live: true,
+                budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
+                secret_store: &store,
+            },
+        );
+        let loaded = super::load_cached_snapshot_at(
+            &fs,
+            &cmd,
+            &pace_core::VirtualClock::new(now + 6),
+            600,
+            false,
+        )
+        .ok_or("post-rotation valid dashboard must be preserved")?;
+        assert_eq!(loaded.snapshot.captured_at_unix_secs, now + 5);
+        assert_eq!(
+            loaded.snapshot.bottleneck.as_ref().map(|b| b.used_percent),
+            Some(100)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn web_refresh_promotes_runner_up_warning() -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_765_000_000_u64;
+        let tmp_a = tempfile::TempDir::new()?;
+        let home_a = tmp_a.path().to_string_lossy().into_owned();
+        let cfg_a = tmp_a.path().join(".config");
+        let cache_a = tmp_a.path().join(".cache");
+        let tel_a = cache_a.join("pace/web-telemetry");
+        std::fs::create_dir_all(&tel_a)?;
+        std::fs::write(
+            tel_a.join("claude-pro.json"),
+            r#"{"schema_version":1,"provider":"claude_pro","source":"webview","plan_label":"Claude","captured_at_unix_secs":1765000000,"windows":[{"kind":"rolling_5h","used_ratio":1.0,"elapsed_ratio":0.5,"window_secs":18000}]}"#,
+        )?;
+        let mut idx = crate::secret_store::AuthIndex::default();
+        idx.upsert(crate::secret_store::AuthIndexEntry {
+            provider_id: ProviderId::OpenRouter,
+            account_label: "default".to_owned(),
+            region: None,
+            key_scope: None,
+            updated_at_unix_secs: now,
+            revision: 0,
+        })?;
+        crate::secret_store::save_auth_index_to_dir(&cfg_a, &idx)?;
+        let store = crate::tier_b_balance::test_support::MockSecretStore::new();
+        store.insert(ProviderId::OpenRouter, "default", "fake-or-runner");
+        let cmd = crate::tier_b_balance::test_support::StubCurlRunner::new();
+        cmd.on_url(
+            crate::openrouter::OPENROUTER_KEY_URL,
+            200,
+            r#"{"data":{"limit":20.0,"limit_remaining":0.0,"limit_reset":"daily"}}"#,
+        );
+        crate::history::set_under_history_lock_hook_for_test(move || {
+            let _ = std::fs::write(
+                tel_a.join("claude-pro.json"),
+                r#"{"schema_version":1,"provider":"claude_pro","source":"webview","plan_label":"Claude","captured_at_unix_secs":1765000001,"windows":[{"kind":"rolling_5h","used_ratio":0.1,"elapsed_ratio":0.5,"window_secs":18000}]}"#,
+            );
+        });
+        let fs_a = crate::fs_adapter::RealFileSystem::with_home(&home_a);
+        let snap_a = super::probe_live_and_persist(
+            &fs_a,
+            &cmd,
+            &pace_core::VirtualClock::new(now),
+            None,
+            None,
+            &super::LiveProbeOpts {
+                persist_cache_root: Some(&cache_a),
+                allow_macos_keychain: false,
+                force_live: true,
+                budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
+                secret_store: &store,
+            },
+        );
+        let b_a = snap_a.bottleneck.as_ref().ok_or("expected runner-up")?;
+        assert_eq!(b_a.provider_id, ProviderId::OpenRouter);
+        let obs_a = b_a.observation_id.as_ref().ok_or("missing obs_id")?;
+        assert!(super::load_retained_observation(&fs_a, obs_a.as_str()).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn local_budget_on_web_provider_stays_live_local_and_retained()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use pace_core::{BudgetConfig, BudgetPeriod, BudgetRule, UsdAmount};
+        let now = 1_765_000_000_u64;
+        let tmp_b = tempfile::TempDir::new()?;
+        let home_b = tmp_b.path().to_string_lossy().into_owned();
+        let cfg_b = tmp_b.path().join(".config");
+        let cache_b = tmp_b.path().join(".cache");
+        let tel_b = cache_b.join("pace/web-telemetry");
+        let proj_b = tmp_b.path().join(".claude/projects/p");
+        std::fs::create_dir_all(&tel_b)?;
+        std::fs::create_dir_all(&proj_b)?;
+        std::fs::write(
+            tel_b.join("claude-pro.json"),
+            r#"{"schema_version":1,"provider":"claude_pro","source":"webview","plan_label":"Claude Web Max","account_label":"web-acct","captured_at_unix_secs":1765000000,"reset_tokens":{"available_count":2,"usable_now":true},"windows":[{"kind":"rolling_5h","used_ratio":0.1,"elapsed_ratio":0.5,"window_secs":18000},{"kind":"weekly_7d","used_ratio":0.5,"window_secs":604800,"resets_at_unix":1764999999}]}"#,
+        )?;
+        std::fs::write(
+            proj_b.join("s.jsonl"),
+            r#"{"type":"assistant","timestamp":"2025-12-06T09:00:00Z","message":{"id":"m1","model":"claude-sonnet-4-20250514","usage":{"input_tokens":1000000,"output_tokens":500000}}}"#,
+        )?;
+        let mut bcfg = BudgetConfig::default();
+        bcfg.upsert(BudgetRule::new(
+            ProviderId::ClaudePro,
+            None,
+            BudgetPeriod::Daily,
+            UsdAmount::new(1.0)?,
+        )?)?;
+        crate::budgets::save_budgets_to_dir(&cfg_b, &bcfg)?;
+        crate::history::set_under_history_lock_hook_for_test(move || {
+            let _ = std::fs::write(
+                tel_b.join("claude-pro.json"),
+                r#"{"schema_version":1,"provider":"claude_pro","source":"webview","plan_label":"Claude Web Max","captured_at_unix_secs":1765000001,"windows":[{"kind":"rolling_5h","used_ratio":0.2,"elapsed_ratio":0.5,"window_secs":18000}]}"#,
+            );
+        });
+        let fs_b = crate::fs_adapter::RealFileSystem::with_home(&home_b);
+        let snap_b = super::probe_live_and_persist(
+            &fs_b,
+            &crate::tier_b_balance::test_support::StubCurlRunner::new(),
+            &pace_core::VirtualClock::new(now),
+            None,
+            None,
+            &super::LiveProbeOpts {
+                persist_cache_root: Some(&cache_b),
+                allow_macos_keychain: false,
+                force_live: true,
+                budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
+                secret_store: &crate::secret_store::NullSecretStore,
+            },
+        );
+        let cp = snap_b
+            .providers
+            .iter()
+            .find(|p| p.id == ProviderId::ClaudePro)
+            .ok_or("missing claude")?;
+        assert_eq!(cp.source_health, SourceHealth::LiveLocal);
+        assert!(cp.account_label.is_none());
+        assert!(cp.reset_tokens.is_none());
+        assert!(cp.last_attempt.is_none());
+        assert!(
+            cp.detected_path
+                .as_deref()
+                .is_none_or(|p| !p.contains("web-telemetry"))
+        );
+        let ProviderState::Active { plan_label, .. } = &cp.state else {
+            return Err("expected active local budget".into());
+        };
+        assert_eq!(plan_label.as_str(), "Local budget");
+        let b_b = snap_b.bottleneck.as_ref().ok_or("expected local budget")?;
+        assert_eq!(b_b.source_health, Some(SourceHealth::LiveLocal));
+        assert!(b_b.account_label.is_none());
+        let obs_b = b_b.observation_id.as_ref().ok_or("missing local obs_id")?;
+        let obs = super::load_retained_observation(&fs_b, obs_b.as_str())
+            .ok_or("expected retained local obs")?;
+        assert_eq!(obs.source_health, SourceHealth::LiveLocal);
+        assert_eq!(obs.plan_label.as_str(), "Local budget");
+        assert!(obs.account_label.is_none());
+        assert!(obs.last_attempt.is_none());
+        let hist_raw = std::fs::read_to_string(cache_b.join("pace/allowance-history.json"))?;
+        assert!(hist_raw.contains("claude-pro|local|"), "{hist_raw}");
+        assert!(!hist_raw.contains("web-acct"), "{hist_raw}");
+        Ok(())
+    }
+
+    struct FileTriggerClock {
+        trigger: std::path::PathBuf,
+        before: u64,
+        after: u64,
+    }
+    impl pace_core::Clock for FileTriggerClock {
+        fn now_unix_secs(&self) -> u64 {
+            if self.trigger.exists() {
+                self.after
+            } else {
+                self.before
+            }
+        }
+    }
+
+    #[test]
+    fn slower_superseded_sweep_preserves_earlier_captured_newer_balance_dashboard()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (now, tmp) = (1_765_000_000_u64, tempfile::TempDir::new()?);
+        let home = tmp.path().to_string_lossy().into_owned();
+        let (cache_root, snap_path) = (
+            tmp.path().join(".cache"),
+            tmp.path().join(".cache/pace/last-snapshot.json"),
+        );
+        let mut idx = crate::secret_store::AuthIndex::default();
+        idx.upsert(crate::secret_store::AuthIndexEntry {
+            provider_id: ProviderId::OpenRouter,
+            account_label: "default".to_owned(),
+            region: None,
+            key_scope: None,
+            updated_at_unix_secs: now,
+            revision: 0,
+        })?;
+        crate::secret_store::save_auth_index_to_dir(&tmp.path().join(".config"), &idx)?;
+        let store = crate::tier_b_balance::test_support::MockSecretStore::new();
+        store.insert(ProviderId::OpenRouter, "default", "fake-or-slow");
+        let cmd = crate::tier_b_balance::test_support::StubCurlRunner::new();
+        cmd.on_url(
+            crate::openrouter::OPENROUTER_KEY_URL,
+            200,
+            r#"{"data":{"limit":20.0,"limit_remaining":18.0,"limit_reset":"daily"}}"#,
+        );
+        let fs = crate::fs_adapter::RealFileSystem::with_home(&home);
+        let fp = crate::http_curl::hash_cred_generation("openrouter", b"fake-or-slow");
+        let cache_hook = cache_root.clone();
+        let snap_hook = snap_path.clone();
+        let clock = FileTriggerClock {
+            trigger: cache_root.join("pace/openrouter-balance.json"),
+            before: now,
+            after: now + 2,
+        };
+        let newer_snap = make_exhausted_or_snapshot(now + 1)?;
+        let (web_fp, bud_fp, auth_fp) = (
+            crate::web_telemetry::web_telemetry_state_fingerprint(&fs),
+            crate::budgets::budgets_state_fingerprint(&fs),
+            crate::secret_store::auth_index_state_fingerprint(&fs),
+        );
+        crate::history::set_under_history_lock_hook_for_test(move || {
+            let _ = std::fs::write(
+                cache_hook.join("pace/tier-b-slot-epochs.json"),
+                r#"{"schema_version":1,"slots":{},"publish_seqs":{"openrouter:default":2}}"#,
+            );
+            let _ = std::fs::write(
+                cache_hook.join("pace/openrouter-balance.json"),
+                format!(
+                    r#"{{"schema_version":2,"slots":{{"default":{{"fetched_at_unix_secs":{},"publish_seq":2,"cred_fingerprint":"{fp}","payload":{{"limit":20.0,"usage_daily":20.0,"limit_reset":"daily","is_free_tier":false}}}}}}}}"#,
+                    now + 1
+                ),
+            );
+            super::persist_cached_snapshot_file(
+                snap_hook.to_string_lossy().as_ref(),
+                &newer_snap,
+                super::SnapshotCacheMeta {
+                    claude_auth: crate::claude_pro::ClaudeSnapshotAuth::NonOauth,
+                    web_state_fingerprint: web_fp,
+                    budgets_fingerprint: bud_fp,
+                    auth_index_fingerprint: auth_fp,
+                    tier_b_slot_gens: vec![test_or_slot_gen(fp, Some(now + 1), Some(2), Some(0))],
+                },
+            );
+        });
+        let snap_a = super::probe_live_and_persist(
+            &fs,
+            &cmd,
+            &clock,
+            Some(snap_path.to_string_lossy().as_ref()),
+            None,
+            &super::LiveProbeOpts {
+                persist_cache_root: Some(&cache_root),
+                allow_macos_keychain: false,
+                force_live: true,
+                budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
+                secret_store: &store,
+            },
+        );
+        assert_eq!(snap_a.captured_at_unix_secs, now + 2);
+        let loaded = super::load_cached_snapshot_at(
+            &fs,
+            &cmd,
+            &pace_core::VirtualClock::new(now + 2),
+            600,
+            false,
+        )
+        .ok_or("valid T+1 dashboard must survive slower T+2 superseded sweep")?;
+        assert_eq!(loaded.snapshot.captured_at_unix_secs, now + 1);
+        assert_eq!(
+            loaded.snapshot.bottleneck.as_ref().map(|b| b.used_percent),
+            Some(100)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn lock_failure_does_not_delete_existing_valid_dashboard()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_765_000_000_u64;
+        let tmp = tempfile::TempDir::new()?;
+        let home = tmp.path().to_string_lossy().into_owned();
+        let cache_root = tmp.path().join(".cache");
+        let pace_dir = cache_root.join("pace");
+        let snap_path = pace_dir.join("last-snapshot.json");
+        let mut idx = crate::secret_store::AuthIndex::default();
+        idx.upsert(crate::secret_store::AuthIndexEntry {
+            provider_id: ProviderId::OpenRouter,
+            account_label: "default".to_owned(),
+            region: None,
+            key_scope: None,
+            updated_at_unix_secs: now,
+            revision: 0,
+        })?;
+        crate::secret_store::save_auth_index_to_dir(&tmp.path().join(".config"), &idx)?;
+        let store = crate::tier_b_balance::test_support::MockSecretStore::new();
+        store.insert(ProviderId::OpenRouter, "default", "fake-or-lockkeep");
+        let cmd = crate::tier_b_balance::test_support::StubCurlRunner::new();
+        cmd.on_url(
+            crate::openrouter::OPENROUTER_KEY_URL,
+            200,
+            r#"{"data":{"limit":20.0,"limit_remaining":10.0,"limit_reset":"daily"}}"#,
+        );
+        let fs = crate::fs_adapter::RealFileSystem::with_home(&home);
+        let valid_snap = make_exhausted_or_snapshot(now)?;
+        super::persist_cached_snapshot_file(
+            snap_path.to_string_lossy().as_ref(),
+            &valid_snap,
+            super::SnapshotCacheMeta {
+                claude_auth: crate::claude_pro::ClaudeSnapshotAuth::NonOauth,
+                web_state_fingerprint: crate::web_telemetry::web_telemetry_state_fingerprint(&fs),
+                budgets_fingerprint: crate::budgets::budgets_state_fingerprint(&fs),
+                auth_index_fingerprint: crate::secret_store::auth_index_state_fingerprint(&fs),
+                tier_b_slot_gens: Vec::new(),
+            },
+        );
+        std::fs::create_dir_all(pace_dir.join("tier-b-cache.lock"))?;
+        let snap = super::probe_live_and_persist(
+            &fs,
+            &cmd,
+            &pace_core::VirtualClock::new(now),
+            Some(snap_path.to_string_lossy().as_ref()),
+            None,
+            &super::LiveProbeOpts {
+                persist_cache_root: Some(&cache_root),
+                allow_macos_keychain: false,
+                force_live: true,
+                budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
+                secret_store: &store,
+            },
+        );
+        let or_p = snap
+            .providers
+            .iter()
+            .find(|p| p.id == ProviderId::OpenRouter)
+            .ok_or("missing openrouter")?;
+        assert!(matches!(or_p.state, ProviderState::Degraded { .. }));
+        assert!(snap_path.exists());
+        Ok(())
+    }
+
+    fn test_support_make_web_claude_with_budget(
+        now: u64,
+    ) -> Result<ProviderSnapshot, Box<dyn std::error::Error>> {
+        Ok(ProviderSnapshot {
+            id: ProviderId::ClaudePro,
+            display_name: NonEmptyLabel::new("Claude Pro")?,
+            short_code: NonEmptyLabel::new("Claude")?,
+            account_label: Some(NonEmptyLabel::new("web-acct")?),
+            account_active: None,
+            source_health: SourceHealth::WebSession,
+            detected_path: Some("/tmp/.cache/pace/web-telemetry/claude-pro.json".to_owned()),
+            state: ProviderState::Active {
+                plan_label: NonEmptyLabel::new("Claude Web Max")?,
+                windows: vec![pace_core::make_budget_quota_window(
+                    pace_core::UsdAmount::new(2.0)?,
+                    pace_core::UsdAmount::new(1.0)?,
+                    pace_core::BudgetPeriod::Daily,
+                    None,
+                    now,
+                    0,
+                    Some(now),
+                )?],
+                sparkline: Vec::new(),
+                allowance_history: Vec::new(),
+                top_attribution: None,
+            },
+            last_attempt: None,
+            reset_tokens: None,
+            quota_model: Some(pace_core::QuotaModel::SubscriptionWindow),
+            credit_balances: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn superseded_web_drops_account_scoped_budget_and_preserves_local_auth_failure()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use pace_core::{BudgetConfig, BudgetPeriod, BudgetRule, UsdAmount};
+        let now = 1_765_000_000_u64;
+        // 1. Account-scoped budget on superseded web provider is dropped and never recorded anonymously.
+        let tmp = tempfile::TempDir::new()?;
+        let home = tmp.path().to_string_lossy().into_owned();
+        let cfg = tmp.path().join(".config");
+        let cache = tmp.path().join(".cache");
+        let tel = cache.join("pace/web-telemetry");
+        let proj = tmp.path().join(".claude/projects/p");
+        std::fs::create_dir_all(&tel)?;
+        std::fs::create_dir_all(&proj)?;
+        std::fs::write(
+            tel.join("claude-pro.json"),
+            r#"{"schema_version":1,"provider":"claude_pro","source":"webview","plan_label":"Claude Web","account_label":"web-acct","captured_at_unix_secs":1765000000,"windows":[{"kind":"rolling_5h","used_ratio":0.1,"elapsed_ratio":0.5,"window_secs":18000}]}"#,
+        )?;
+        std::fs::write(
+            proj.join("s.jsonl"),
+            r#"{"type":"assistant","timestamp":"2025-12-06T09:00:00Z","message":{"id":"m1","model":"claude-sonnet-4-20250514","usage":{"input_tokens":1000000,"output_tokens":500000}}}"#,
+        )?;
+        let mut bcfg = BudgetConfig::default();
+        bcfg.upsert(BudgetRule::new(
+            ProviderId::ClaudePro,
+            Some(NonEmptyLabel::new("web-acct")?),
+            BudgetPeriod::Daily,
+            UsdAmount::new(1.0)?,
+        )?)?;
+        crate::budgets::save_budgets_to_dir(&cfg, &bcfg)?;
+        crate::history::set_under_history_lock_hook_for_test(move || {
+            let _ = std::fs::write(
+                tel.join("claude-pro.json"),
+                r#"{"schema_version":1,"provider":"claude_pro","source":"webview","plan_label":"Claude Web","account_label":"other-acct","captured_at_unix_secs":1765000001,"windows":[{"kind":"rolling_5h","used_ratio":0.2,"elapsed_ratio":0.5,"window_secs":18000}]}"#,
+            );
+        });
+        let fs = crate::fs_adapter::RealFileSystem::with_home(&home);
+        let snap = super::probe_live_and_persist(
+            &fs,
+            &crate::tier_b_balance::test_support::StubCurlRunner::new(),
+            &pace_core::VirtualClock::new(now),
+            None,
+            None,
+            &super::LiveProbeOpts {
+                persist_cache_root: Some(&cache),
+                allow_macos_keychain: false,
+                force_live: true,
+                budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
+                secret_store: &crate::secret_store::NullSecretStore,
+            },
+        );
+        let cp = snap
+            .providers
+            .iter()
+            .find(|p| p.id == ProviderId::ClaudePro)
+            .ok_or("missing claude")?;
+        assert!(matches!(cp.state, ProviderState::Unconfigured { .. }));
+        assert!(!cache.join("pace/allowance-history.json").exists());
+
+        // 2. Local AuthExpired diagnostic survives web sanitization on an unscoped budget provider.
+        let mut web_p = test_support_make_web_claude_with_budget(now)?;
+        web_p.last_attempt = Some(crate::cache::make_attempt_failure(
+            pace_core::RefreshAttemptKind::AuthExpired,
+            now,
+            "Claude OAuth token expired",
+        ));
+        let recheck = crate::history::HistoryRecheck {
+            web_ok: false,
+            unchanged_web_providers: Some(std::collections::BTreeSet::new()),
+            account_scoped_budget_windows: std::collections::BTreeSet::new(),
+            auth_state: crate::history::AuthRecheckState::Ok,
+            budgets_ok: true,
+            lock_failed: false,
+        };
+        let sanitized = super::strip_superseded_web_providers(
+            build_dashboard(now, vec![web_p]),
+            &super::TierBSlotMap::new(),
+            &crate::budgets::AttachedBudgetsMap::new(),
+            &recheck,
+            &super::PreWebLocalAttempts::new(),
+        );
+        let out_cp = sanitized
+            .providers
+            .iter()
+            .find(|p| p.id == ProviderId::ClaudePro)
+            .ok_or("missing sanitized claude")?;
+        assert_eq!(
+            out_cp.last_attempt.as_ref().map(|a| a.kind),
+            Some(pace_core::RefreshAttemptKind::AuthExpired)
+        );
+        let warn = pace_core::extract_observed_warning(&sanitized).ok_or("expected warning")?;
+        assert_eq!(
+            warn.last_attempt.as_ref().map(|a| a.kind),
+            Some(pace_core::RefreshAttemptKind::AuthExpired)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn history_lock_failure_without_tier_b_slots_preserves_dashboard()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_765_000_000_u64;
+        let tmp = tempfile::TempDir::new()?;
+        let home = tmp.path().to_string_lossy().into_owned();
+        let cache_root = tmp.path().join(".cache");
+        let pace_dir = cache_root.join("pace");
+        let snap_path = pace_dir.join("last-snapshot.json");
+        let fs = crate::fs_adapter::RealFileSystem::with_home(&home);
+        let valid_snap = make_exhausted_or_snapshot(now)?;
+        super::persist_cached_snapshot_file(
+            snap_path.to_string_lossy().as_ref(),
+            &valid_snap,
+            super::SnapshotCacheMeta {
+                claude_auth: crate::claude_pro::ClaudeSnapshotAuth::NonOauth,
+                web_state_fingerprint: crate::web_telemetry::web_telemetry_state_fingerprint(&fs),
+                budgets_fingerprint: crate::budgets::budgets_state_fingerprint(&fs),
+                auth_index_fingerprint: crate::secret_store::auth_index_state_fingerprint(&fs),
+                tier_b_slot_gens: Vec::new(),
+            },
+        );
+        let before = std::fs::read(&snap_path)?;
+        std::fs::create_dir_all(pace_dir.join("allowance-history.lock"))?;
+        let _ = super::probe_live_and_persist(
+            &fs,
+            &crate::tier_b_balance::test_support::StubCurlRunner::new(),
+            &pace_core::VirtualClock::new(now + 1),
+            Some(snap_path.to_string_lossy().as_ref()),
+            None,
+            &super::LiveProbeOpts {
+                persist_cache_root: Some(&cache_root),
+                allow_macos_keychain: false,
+                force_live: true,
+                budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
+                secret_store: &crate::secret_store::NullSecretStore,
+            },
+        );
+        assert_eq!(std::fs::read(&snap_path)?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn clock_rollback_prevents_future_skewed_sweep_from_overwriting_corrected_dashboard()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (now, tmp) = (1_765_000_000_u64, tempfile::TempDir::new()?);
+        let home = tmp.path().to_string_lossy().into_owned();
+        let (cache_root, snap_path) = (
+            tmp.path().join(".cache"),
+            tmp.path().join(".cache/pace/last-snapshot.json"),
+        );
+        let mut idx = crate::secret_store::AuthIndex::default();
+        idx.upsert(crate::secret_store::AuthIndexEntry {
+            provider_id: ProviderId::OpenRouter,
+            account_label: "default".to_owned(),
+            region: None,
+            key_scope: None,
+            updated_at_unix_secs: now,
+            revision: 0,
+        })?;
+        crate::secret_store::save_auth_index_to_dir(&tmp.path().join(".config"), &idx)?;
+        let store = crate::tier_b_balance::test_support::MockSecretStore::new();
+        store.insert(ProviderId::OpenRouter, "default", "fake-or-rollback-sweep");
+        let cmd = crate::tier_b_balance::test_support::StubCurlRunner::new();
+        cmd.on_url(
+            crate::openrouter::OPENROUTER_KEY_URL,
+            200,
+            r#"{"data":{"limit":20.0,"limit_remaining":18.0,"limit_reset":"daily"}}"#,
+        );
+        let fs = crate::fs_adapter::RealFileSystem::with_home(&home);
+        let fp = crate::http_curl::hash_cred_generation("openrouter", b"fake-or-rollback-sweep");
+        let cache_hook = cache_root.clone();
+        let snap_hook = snap_path.clone();
+        let clock = FileTriggerClock {
+            trigger: cache_root.join("pace/openrouter-balance.json"),
+            before: now + 3_600,
+            after: now + 1,
+        };
+        let corrected = make_exhausted_or_snapshot(now)?;
+        let (web_fp, bud_fp, auth_fp) = (
+            crate::web_telemetry::web_telemetry_state_fingerprint(&fs),
+            crate::budgets::budgets_state_fingerprint(&fs),
+            crate::secret_store::auth_index_state_fingerprint(&fs),
+        );
+        crate::history::set_under_history_lock_hook_for_test(move || {
+            let _ = std::fs::write(
+                cache_hook.join("pace/tier-b-slot-epochs.json"),
+                r#"{"schema_version":1,"slots":{"openrouter:default":0},"publish_seqs":{"openrouter:default":2},"unauth_seqs":{"openrouter:default":0}}"#,
+            );
+            let _ = std::fs::write(
+                cache_hook.join("pace/openrouter-balance.json"),
+                format!(
+                    r#"{{"schema_version":2,"slots":{{"default":{{"fetched_at_unix_secs":{now},"publish_seq":2,"cred_fingerprint":"{fp}","payload":{{"limit":20.0,"usage_daily":20.0,"limit_reset":"daily","is_free_tier":false}}}}}}}}"#
+                ),
+            );
+            super::persist_cached_snapshot_file(
+                snap_hook.to_string_lossy().as_ref(),
+                &corrected,
+                super::SnapshotCacheMeta {
+                    claude_auth: crate::claude_pro::ClaudeSnapshotAuth::NonOauth,
+                    web_state_fingerprint: web_fp,
+                    budgets_fingerprint: bud_fp,
+                    auth_index_fingerprint: auth_fp,
+                    tier_b_slot_gens: vec![test_or_slot_gen(fp, Some(now), Some(2), Some(0))],
+                },
+            );
+        });
+        let snap_a = super::probe_live_and_persist(
+            &fs,
+            &cmd,
+            &clock,
+            Some(snap_path.to_string_lossy().as_ref()),
+            None,
+            &super::LiveProbeOpts {
+                persist_cache_root: Some(&cache_root),
+                allow_macos_keychain: false,
+                force_live: true,
+                budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
+                secret_store: &store,
+            },
+        );
+        assert_eq!(snap_a.captured_at_unix_secs, now + 1);
+        let loaded = super::load_cached_snapshot_at(
+            &fs,
+            &cmd,
+            &pace_core::VirtualClock::new(now + 1),
+            600,
+            false,
+        )
+        .ok_or("corrected T dashboard must survive future-skewed sweep")?;
+        assert_eq!(loaded.snapshot.captured_at_unix_secs, now);
+        assert_eq!(
+            loaded.snapshot.bottleneck.as_ref().map(|b| b.used_percent),
+            Some(100)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn superseded_web_drops_mid_sweep_window_reset_stale_warning()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_765_000_000_u64;
+        let rolling_win = make_quota_window(
+            WindowKind::Rolling5h,
+            None,
+            Ratio::new(0.1)?,
+            Some(Ratio::new(0.9)?),
+            WindowDuration::ROLLING_5H,
+            Some(now),
+            None,
+            None,
+        )
+        .with_resets_at(Some(now + 5));
+        let weekly_win = make_quota_window(
+            WindowKind::Weekly7d,
+            None,
+            Ratio::new(0.5)?,
+            Some(Ratio::new(0.5)?),
+            WindowDuration::WEEKLY_7D,
+            Some(now),
+            None,
+            None,
+        )
+        .with_resets_at(Some(now + 100_000));
+        let budget_win = make_quota_window(
+            WindowKind::DailyApi,
+            Some(NonEmptyLabel::new("Daily budget")?),
+            Ratio::new(0.4)?,
+            Some(Ratio::new(0.5)?),
+            WindowDuration::DAILY_24H,
+            Some(now),
+            pace_core::UsdAmount::new(4.0).ok(),
+            pace_core::UsdAmount::new(10.0).ok(),
+        )
+        .with_resets_at(Some(now + 43_200))
+        .with_local_budget(true)
+        .with_local_budget_live(true);
+        let web_p = ProviderSnapshot {
+            id: ProviderId::ClaudePro,
+            display_name: NonEmptyLabel::new("Claude")?,
+            short_code: NonEmptyLabel::new("Claude")?,
+            account_label: Some(NonEmptyLabel::new("web-acct")?),
+            account_active: None,
+            source_health: SourceHealth::WebSession,
+            detected_path: None,
+            state: ProviderState::Active {
+                plan_label: NonEmptyLabel::new("Claude Web Max")?,
+                windows: vec![rolling_win, weekly_win, budget_win],
+                sparkline: Vec::new(),
+                allowance_history: Vec::new(),
+                top_attribution: None,
+            },
+            last_attempt: None,
+            reset_tokens: None,
+            quota_model: Some(pace_core::QuotaModel::SubscriptionWindow),
+            credit_balances: Vec::new(),
+        };
+        let advanced = super::advance_provider_to_now(
+            web_p,
+            now,
+            now + 10,
+            super::AdvanceLivePolicy::PreserveLive,
+            "Quota window just reset; refreshing…",
+        );
+        assert_eq!(
+            advanced
+                .last_attempt
+                .as_ref()
+                .and_then(|a| a.detail.as_ref())
+                .map(NonEmptyLabel::as_str),
+            Some("Shorter window reset since last web sync")
+        );
+        let recheck = crate::history::HistoryRecheck {
+            web_ok: false,
+            unchanged_web_providers: Some(std::collections::BTreeSet::new()),
+            account_scoped_budget_windows: std::collections::BTreeSet::new(),
+            auth_state: crate::history::AuthRecheckState::Ok,
+            budgets_ok: true,
+            lock_failed: false,
+        };
+        let sanitized = super::strip_superseded_web_providers(
+            build_dashboard(now + 10, vec![advanced]),
+            &super::TierBSlotMap::new(),
+            &crate::budgets::AttachedBudgetsMap::new(),
+            &recheck,
+            &super::PreWebLocalAttempts::new(),
+        );
+        let cp = sanitized
+            .providers
+            .iter()
+            .find(|p| p.id == ProviderId::ClaudePro)
+            .ok_or("missing claude")?;
+        assert_eq!(cp.source_health, SourceHealth::LiveLocal);
+        assert!(cp.last_attempt.is_none());
+        let warn = pace_core::extract_observed_warning(&sanitized).ok_or("expected warning")?;
+        assert!(warn.last_attempt.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn aged_ambient_cache_rehydration_marks_local_budget_snapshot_cache()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_765_000_000_u64;
+        let local_win = make_quota_window(
+            WindowKind::DailyApi,
+            Some(NonEmptyLabel::new("Daily budget")?),
+            Ratio::new(0.4)?,
+            Some(Ratio::new(0.5)?),
+            WindowDuration::DAILY_24H,
+            Some(now),
+            pace_core::UsdAmount::new(4.0).ok(),
+            pace_core::UsdAmount::new(10.0).ok(),
+        )
+        .with_resets_at(Some(now + 43_200))
+        .with_local_budget(true)
+        .with_local_budget_live(true);
+        let snap = build_dashboard(
+            now,
+            vec![ProviderSnapshot {
+                id: ProviderId::GrokUltra,
+                display_name: NonEmptyLabel::new("Grok")?,
+                short_code: NonEmptyLabel::new("Grok")?,
+                account_label: None,
+                account_active: None,
+                source_health: SourceHealth::LiveLocal,
+                detected_path: None,
+                state: ProviderState::Active {
+                    plan_label: NonEmptyLabel::new("Local budget")?,
+                    windows: vec![local_win],
+                    sparkline: Vec::new(),
+                    allowance_history: Vec::new(),
+                    top_attribution: None,
+                },
+                last_attempt: None,
+                reset_tokens: None,
+                quota_model: Some(pace_core::QuotaModel::CreditBalance),
+                credit_balances: Vec::new(),
+            }],
+        );
+        let aged = super::advance_cached_snapshot_with_configured(
+            snap,
+            now + 660,
+            &super::ConfiguredAccountSet::new(),
+        );
+        let p = aged
+            .providers
+            .iter()
+            .find(|x| x.id == ProviderId::GrokUltra)
+            .ok_or("missing grok")?;
+        assert_eq!(p.source_health, SourceHealth::SnapshotCache);
+        let ProviderState::Active { windows, .. } = &p.state else {
+            return Err("expected active aged provider".into());
+        };
+        assert!(!windows[0].local_budget_live);
+        assert_eq!(
+            aged.bottleneck.as_ref().and_then(|b| b.source_health),
+            Some(SourceHealth::SnapshotCache)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn clock_rollback_before_publish_lock_preserves_corrected_dashboard()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_765_000_000_u64;
+        let tmp = tempfile::TempDir::new()?;
+        let home = tmp.path().to_string_lossy().into_owned();
+        let cache_root = tmp.path().join(".cache");
+        let pace_dir = cache_root.join("pace");
+        let snap_path = pace_dir.join("last-snapshot.json");
+        let mut idx = crate::secret_store::AuthIndex::default();
+        idx.upsert(crate::secret_store::AuthIndexEntry {
+            provider_id: ProviderId::OpenRouter,
+            account_label: "default".to_owned(),
+            region: None,
+            key_scope: None,
+            updated_at_unix_secs: now,
+            revision: 0,
+        })?;
+        crate::secret_store::save_auth_index_to_dir(&tmp.path().join(".config"), &idx)?;
+        let store = crate::tier_b_balance::test_support::MockSecretStore::new();
+        store.insert(ProviderId::OpenRouter, "default", "fake-or-prelock");
+        let inner = crate::tier_b_balance::test_support::StubCurlRunner::new();
+        inner.on_url(
+            crate::openrouter::OPENROUTER_KEY_URL,
+            200,
+            r#"{"data":{"limit":20.0,"limit_remaining":18.0,"limit_reset":"daily"}}"#,
+        );
+        let fs = crate::fs_adapter::RealFileSystem::with_home(&home);
+        let fp = crate::http_curl::hash_cred_generation("openrouter", b"fake-or-prelock");
+        let high_left = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(2));
+        let or_thread = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let rolled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let meta = super::SnapshotCacheMeta {
+            claude_auth: crate::claude_pro::ClaudeSnapshotAuth::NonOauth,
+            web_state_fingerprint: crate::web_telemetry::web_telemetry_state_fingerprint(&fs),
+            budgets_fingerprint: crate::budgets::budgets_state_fingerprint(&fs),
+            auth_index_fingerprint: crate::secret_store::auth_index_state_fingerprint(&fs),
+            tier_b_slot_gens: vec![crate::tier_b_balance::CachedTierBSlotGen {
+                provider_id: ProviderId::OpenRouter,
+                account_label: "default".to_owned(),
+                region: None,
+                cred_fingerprint: fp.clone(),
+                slot_epoch: 0,
+                fetched_at_unix_secs: Some(now),
+                publish_seq: Some(2),
+                unauth_seq: Some(0),
+                balance_cache_schema: crate::tier_b_balance::TIER_B_BALANCE_CACHE_SCHEMA_VERSION,
+            }],
+        };
+        let clock = RollbackCountdownClock {
+            high_left: std::sync::Arc::clone(&high_left),
+            or_thread: std::sync::Arc::clone(&or_thread),
+            high: now + 3_600,
+            low: now + 1,
+        };
+        let cmd = RollbackOnOpenRouterCurl {
+            inner,
+            high_left,
+            or_thread,
+            rolled,
+            pace_dir,
+            snap_path: snap_path.clone(),
+            corrected: make_exhausted_or_snapshot(now)?,
+            meta,
+            fp,
+            now,
+        };
+        let snap_a = super::probe_live_and_persist(
+            &fs,
+            &cmd,
+            &clock,
+            Some(snap_path.to_string_lossy().as_ref()),
+            None,
+            &super::LiveProbeOpts {
+                persist_cache_root: Some(&cache_root),
+                allow_macos_keychain: false,
+                force_live: true,
+                budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
+                secret_store: &store,
+            },
+        );
+        let or_a = snap_a
+            .providers
+            .iter()
+            .find(|p| p.id == ProviderId::OpenRouter)
+            .ok_or("missing openrouter")?;
+        assert!(matches!(or_a.state, ProviderState::Degraded { .. }));
+        assert_eq!(snap_a.captured_at_unix_secs, now + 1);
+        let loaded = super::load_cached_snapshot_at(
+            &fs,
+            &crate::tier_b_balance::test_support::StubCurlRunner::new(),
+            &pace_core::VirtualClock::new(now + 1),
+            600,
+            false,
+        )
+        .ok_or("corrected T dashboard must survive pre-lock rollback abort")?;
+        assert_eq!(loaded.snapshot.captured_at_unix_secs, now);
+        assert_eq!(
+            loaded.snapshot.bottleneck.as_ref().map(|b| b.used_percent),
+            Some(100)
+        );
+        Ok(())
+    }
+
+    struct RollbackCountdownClock {
+        high_left: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        or_thread: std::sync::Arc<std::sync::Mutex<Option<std::thread::ThreadId>>>,
+        high: u64,
+        low: u64,
+    }
+    impl pace_core::Clock for RollbackCountdownClock {
+        fn now_unix_secs(&self) -> u64 {
+            let target = self.or_thread.lock().ok().and_then(|g| *g);
+            let Some(tid) = target else {
+                return self.high;
+            };
+            if std::thread::current().id() != tid {
+                return self.low;
+            }
+            let cur = self.high_left.load(std::sync::atomic::Ordering::SeqCst);
+            if cur > 0 {
+                let _ = self.high_left.compare_exchange(
+                    cur,
+                    cur - 1,
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+                self.high
+            } else {
+                self.low
+            }
+        }
+    }
+
+    struct RollbackOnOpenRouterCurl {
+        inner: crate::tier_b_balance::test_support::StubCurlRunner,
+        high_left: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        or_thread: std::sync::Arc<std::sync::Mutex<Option<std::thread::ThreadId>>>,
+        rolled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        pace_dir: std::path::PathBuf,
+        snap_path: std::path::PathBuf,
+        corrected: pace_core::DashboardSnapshot,
+        meta: super::SnapshotCacheMeta,
+        fp: String,
+        now: u64,
+    }
+    impl pace_core::CommandRunner for RollbackOnOpenRouterCurl {
+        fn run(
+            &self,
+            program: &str,
+            args: &[&str],
+            timeout_ms: u64,
+        ) -> Result<pace_core::CommandOutput, pace_core::CommandError> {
+            self.run_with_stdin(program, args, "", timeout_ms)
+        }
+        fn run_with_stdin(
+            &self,
+            program: &str,
+            args: &[&str],
+            stdin: &str,
+            timeout_ms: u64,
+        ) -> Result<pace_core::CommandOutput, pace_core::CommandError> {
+            let out = self.inner.run_with_stdin(program, args, stdin, timeout_ms);
+            if stdin.contains(crate::openrouter::OPENROUTER_KEY_URL)
+                && !self.rolled.swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                let _ = std::fs::create_dir_all(&self.pace_dir);
+                let _ = std::fs::write(
+                    self.pace_dir.join("openrouter-balance.json"),
+                    format!(
+                        r#"{{"schema_version":2,"slots":{{"default":{{"fetched_at_unix_secs":{},"publish_seq":2,"cred_fingerprint":"{}","payload":{{"limit":20.0,"usage_daily":20.0,"limit_reset":"daily","is_free_tier":false}}}}}}}}"#,
+                        self.now, self.fp
+                    ),
+                );
+                super::persist_cached_snapshot_file(
+                    self.snap_path.to_string_lossy().as_ref(),
+                    &self.corrected,
+                    self.meta.clone(),
+                );
+                self.high_left.store(2, std::sync::atomic::Ordering::SeqCst);
+                if let Ok(mut guard) = self.or_thread.lock() {
+                    *guard = Some(std::thread::current().id());
+                }
+            }
+            out
+        }
+    }
+
+    fn opencode_local_stale_snapshot(
+        now: u64,
+        msg: &str,
+    ) -> Result<ProviderSnapshot, Box<dyn std::error::Error>> {
+        Ok(ProviderSnapshot {
+            id: ProviderId::OpenCodeGo,
+            display_name: NonEmptyLabel::new("OpenCode Go")?,
+            short_code: NonEmptyLabel::new("Go")?,
+            account_label: None,
+            account_active: None,
+            source_health: SourceHealth::SnapshotCache,
+            detected_path: None,
+            state: ProviderState::Active {
+                plan_label: NonEmptyLabel::new("Go")?,
+                windows: vec![make_quota_window(
+                    WindowKind::Weekly7d,
+                    None,
+                    Ratio::new(0.1)?,
+                    Some(Ratio::new(0.5)?),
+                    WindowDuration::WEEKLY_7D,
+                    Some(now - 700),
+                    None,
+                    None,
+                )],
+                sparkline: Vec::new(),
+                allowance_history: Vec::new(),
+                top_attribution: None,
+            },
+            last_attempt: Some(pace_core::RefreshAttempt {
+                kind: pace_core::RefreshAttemptKind::Stale,
+                attempted_at_unix_secs: now,
+                detail: Some(NonEmptyLabel::new(msg)?),
+                retry_after_unix_secs: None,
+            }),
+            reset_tokens: None,
+            quota_model: Some(pace_core::QuotaModel::SubscriptionWindow),
+            credit_balances: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn superseded_web_preserves_local_opencode_stale_diagnostic()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_765_000_000_u64;
+        let tmp = tempfile::TempDir::new()?;
+        let home = tmp.path().to_string_lossy().into_owned();
+        let tel_dir = tmp.path().join(".cache/pace/web-telemetry");
+        std::fs::create_dir_all(&tel_dir)?;
+        std::fs::write(
+            tel_dir.join("opencode-go.json"),
+            format!(
+                r#"{{"schema_version":1,"provider":"opencode_go","source":"webview","plan_label":"Go Web","account_label":"web-acct","captured_at_unix_secs":{},"windows":[{{"kind":"weekly_7d","used_ratio":0.2,"elapsed_ratio":0.5,"window_secs":604800}}]}}"#,
+                now - 660
+            ),
+        )?;
+        let budget_win = make_quota_window(
+            WindowKind::DailyApi,
+            Some(NonEmptyLabel::new("Daily budget")?),
+            Ratio::new(0.4)?,
+            Some(Ratio::new(0.5)?),
+            WindowDuration::DAILY_24H,
+            Some(now),
+            pace_core::UsdAmount::new(4.0).ok(),
+            pace_core::UsdAmount::new(10.0).ok(),
+        )
+        .with_resets_at(Some(now + 43_200))
+        .with_local_budget(true)
+        .with_local_budget_live(true);
+        let msg = "Shorter window reset since last allowance observation";
+        let local_p = opencode_local_stale_snapshot(now, msg)?;
+        let fs = crate::fs_adapter::RealFileSystem::with_home(&home);
+        let mut merged = crate::web_telemetry::merge_with_web_telemetry(
+            &fs,
+            &pace_core::VirtualClock::new(now),
+            local_p,
+        );
+        if let ProviderState::Active { windows, .. } = &mut merged.state {
+            windows.push(budget_win);
+        }
+        let recheck = crate::history::HistoryRecheck {
+            web_ok: false,
+            unchanged_web_providers: Some(std::collections::BTreeSet::new()),
+            account_scoped_budget_windows: std::collections::BTreeSet::new(),
+            auth_state: crate::history::AuthRecheckState::Ok,
+            budgets_ok: true,
+            lock_failed: false,
+        };
+        let sanitized = super::strip_superseded_web_providers(
+            build_dashboard(now, vec![merged]),
+            &super::TierBSlotMap::new(),
+            &crate::budgets::AttachedBudgetsMap::new(),
+            &recheck,
+            &super::PreWebLocalAttempts::new(),
+        );
+        let oc = sanitized
+            .providers
+            .iter()
+            .find(|p| p.id == ProviderId::OpenCodeGo)
+            .ok_or("missing opencode")?;
+        assert_eq!(
+            oc.last_attempt
+                .as_ref()
+                .and_then(|a| a.detail.as_ref())
+                .map(NonEmptyLabel::as_str),
+            Some(msg)
+        );
+        let warn = pace_core::extract_observed_warning(&sanitized).ok_or("expected warning")?;
+        assert_eq!(
+            warn.last_attempt.as_ref().map(|a| a.kind),
+            Some(pace_core::RefreshAttemptKind::Stale)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn superseded_web_preserves_gemini_and_usage_json_local_stale_diagnostics()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_765_000_000_u64;
+        let tmp = tempfile::TempDir::new()?;
+        let home = tmp.path().to_string_lossy().into_owned();
+        let tel_dir = tmp.path().join(".cache/pace/web-telemetry");
+        std::fs::create_dir_all(&tel_dir)?;
+        let fs = crate::fs_adapter::RealFileSystem::with_home(&home);
+        let recheck = crate::history::HistoryRecheck {
+            web_ok: false,
+            unchanged_web_providers: Some(std::collections::BTreeSet::new()),
+            account_scoped_budget_windows: std::collections::BTreeSet::new(),
+            auth_state: crate::history::AuthRecheckState::Ok,
+            budgets_ok: true,
+            lock_failed: false,
+        };
+        let cases = [
+            (
+                ProviderId::GoogleUltra,
+                "google_ultra",
+                "google-ultra.json",
+                "Shorter Gemini window reset since last cached observation",
+            ),
+            (
+                ProviderId::OpenCodeGo,
+                "opencode_go",
+                "opencode-go.json",
+                "Shorter window reset since last cached observation",
+            ),
+        ];
+        for (id, slug, file, msg) in cases {
+            std::fs::write(
+                tel_dir.join(file),
+                format!(
+                    r#"{{"schema_version":1,"provider":"{slug}","source":"webview","plan_label":"Web","account_label":"web-acct","captured_at_unix_secs":{},"windows":[{{"kind":"weekly_7d","used_ratio":0.2,"elapsed_ratio":0.5,"window_secs":604800}}]}}"#,
+                    now - 660
+                ),
+            )?;
+            let mut local_p = opencode_local_stale_snapshot(now, msg)?;
+            local_p.id = id;
+            let mut merged = crate::web_telemetry::merge_with_web_telemetry(
+                &fs,
+                &pace_core::VirtualClock::new(now),
+                local_p,
+            );
+            assert_eq!(merged.source_health, SourceHealth::WebSession);
+            if let ProviderState::Active { windows, .. } = &mut merged.state {
+                windows.push(
+                    make_quota_window(
+                        WindowKind::DailyApi,
+                        Some(NonEmptyLabel::new("Daily budget")?),
+                        Ratio::new(0.4)?,
+                        Some(Ratio::new(0.5)?),
+                        WindowDuration::DAILY_24H,
+                        Some(now),
+                        pace_core::UsdAmount::new(4.0).ok(),
+                        pace_core::UsdAmount::new(10.0).ok(),
+                    )
+                    .with_resets_at(Some(now + 43_200))
+                    .with_local_budget(true)
+                    .with_local_budget_live(true),
+                );
+            }
+            let sanitized = super::strip_superseded_web_providers(
+                build_dashboard(now, vec![merged]),
+                &super::TierBSlotMap::new(),
+                &crate::budgets::AttachedBudgetsMap::new(),
+                &recheck,
+                &super::PreWebLocalAttempts::new(),
+            );
+            let prov = sanitized
+                .providers
+                .iter()
+                .find(|p| p.id == id)
+                .ok_or("missing provider")?;
+            assert_eq!(
+                prov.last_attempt
+                    .as_ref()
+                    .and_then(|a| a.detail.as_ref())
+                    .map(NonEmptyLabel::as_str),
+                Some(msg)
+            );
+            let warn = pace_core::extract_observed_warning(&sanitized).ok_or("expected warning")?;
+            assert_eq!(
+                warn.last_attempt.as_ref().map(|a| a.kind),
+                Some(pace_core::RefreshAttemptKind::Stale)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn warm_cache_preserves_fresh_local_budget_on_grace_provider_until_aged()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_765_000_000_u64;
+        let local_win = make_quota_window(
+            WindowKind::DailyApi,
+            Some(NonEmptyLabel::new("Daily budget")?),
+            Ratio::new(0.4)?,
+            Some(Ratio::new(0.5)?),
+            WindowDuration::DAILY_24H,
+            Some(now - 30),
+            pace_core::UsdAmount::new(4.0).ok(),
+            pace_core::UsdAmount::new(10.0).ok(),
+        )
+        .with_resets_at(Some(now + 43_200))
+        .with_local_budget(true)
+        .with_local_budget_live(true);
+        let grace_credit = pace_core::CreditBalanceEntry::new(
+            "USD",
+            Some(12.5),
+            Some(12.5),
+            Some(0.0),
+            None,
+            Some(now - 700),
+        )
+        .into_iter()
+        .collect();
+        let snap = build_dashboard(
+            now,
+            vec![ProviderSnapshot {
+                id: ProviderId::Kimi,
+                display_name: NonEmptyLabel::new("Kimi")?,
+                short_code: NonEmptyLabel::new("Kimi")?,
+                account_label: Some(NonEmptyLabel::new("default")?),
+                account_active: None,
+                source_health: SourceHealth::SnapshotCache,
+                detected_path: None,
+                state: ProviderState::Active {
+                    plan_label: NonEmptyLabel::new("Moonshot (USD)")?,
+                    windows: vec![local_win],
+                    sparkline: Vec::new(),
+                    allowance_history: Vec::new(),
+                    top_attribution: None,
+                },
+                last_attempt: None,
+                reset_tokens: None,
+                quota_model: Some(pace_core::QuotaModel::CreditBalance),
+                credit_balances: grace_credit,
+            }],
+        );
+        let warm = super::advance_cached_snapshot_with_configured(
+            snap,
+            now + 1,
+            &super::ConfiguredAccountSet::new(),
+        );
+        let warm_p = warm
+            .providers
+            .iter()
+            .find(|x| x.id == ProviderId::Kimi)
+            .ok_or("missing warm kimi")?;
+        let ProviderState::Active { windows: ww, .. } = &warm_p.state else {
+            return Err("expected warm active provider".into());
+        };
+        assert!(ww[0].local_budget_live);
+        assert_eq!(
+            warm.bottleneck.as_ref().and_then(|b| b.source_health),
+            Some(SourceHealth::LiveLocal)
+        );
+        let aged = super::advance_cached_snapshot_with_configured(
+            warm,
+            now + 660,
+            &super::ConfiguredAccountSet::new(),
+        );
+        let aged_p = aged
+            .providers
+            .iter()
+            .find(|x| x.id == ProviderId::Kimi)
+            .ok_or("missing aged kimi")?;
+        let ProviderState::Active { windows: aw, .. } = &aged_p.state else {
+            return Err("expected aged active provider".into());
+        };
+        assert!(!aw[0].local_budget_live);
+        assert_eq!(
+            aged.bottleneck.as_ref().and_then(|b| b.source_health),
+            Some(SourceHealth::SnapshotCache)
+        );
+        Ok(())
+    }
+
+    struct LockedOutSecretStore;
+
+    impl pace_core::SecretStore for LockedOutSecretStore {
+        fn get(
+            &self,
+            _provider: ProviderId,
+            _account: &str,
+        ) -> Result<Option<String>, pace_core::SecretStoreError> {
+            Err(pace_core::SecretStoreError::PermissionDenied(
+                "denied".to_owned(),
+            ))
+        }
+        fn set(
+            &self,
+            _provider: ProviderId,
+            _account: &str,
+            _secret: &str,
+        ) -> Result<(), pace_core::SecretStoreError> {
+            Err(pace_core::SecretStoreError::PermissionDenied(
+                "denied".to_owned(),
+            ))
+        }
+        fn delete(
+            &self,
+            _provider: ProviderId,
+            _account: &str,
+        ) -> Result<bool, pace_core::SecretStoreError> {
+            Err(pace_core::SecretStoreError::PermissionDenied(
+                "denied".to_owned(),
+            ))
+        }
+    }
+
+    #[test]
+    fn slower_keychain_denied_sweep_does_not_overwrite_newer_valid_dashboard()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_765_000_000_u64;
+        let tmp = tempfile::TempDir::new()?;
+        let home = tmp.path().to_string_lossy().into_owned();
+        let cfg_root = tmp.path().join(".config");
+        let cache_root = tmp.path().join(".cache");
+        let pace_dir = cache_root.join("pace");
+        let snap_path = pace_dir.join("last-snapshot.json");
+        std::fs::create_dir_all(&pace_dir)?;
+        let mut idx = crate::secret_store::AuthIndex::default();
+        idx.upsert(crate::secret_store::AuthIndexEntry {
+            provider_id: ProviderId::OpenRouter,
+            account_label: "default".to_owned(),
+            region: None,
+            key_scope: None,
+            updated_at_unix_secs: now,
+            revision: 0,
+        })?;
+        crate::secret_store::save_auth_index_to_dir(&cfg_root, &idx)?;
+        let fs = crate::fs_adapter::RealFileSystem::with_home(&home);
+        let cmd = crate::tier_b_balance::test_support::StubCurlRunner::new();
+        let fp = crate::http_curl::hash_cred_generation("openrouter", b"fake-or-ok");
+        let valid_snap = make_exhausted_or_snapshot(now)?;
+        let (web_fp, bud_fp, auth_fp) = (
+            crate::web_telemetry::web_telemetry_state_fingerprint(&fs),
+            crate::budgets::budgets_state_fingerprint(&fs),
+            crate::secret_store::auth_index_state_fingerprint(&fs),
+        );
+        let pace_hook = pace_dir;
+        let snap_hook = snap_path.clone();
+        crate::history::set_under_history_lock_hook_for_test(move || {
+            let _ = std::fs::write(
+                pace_hook.join("openrouter-balance.json"),
+                format!(
+                    r#"{{"schema_version":2,"slots":{{"default":{{"fetched_at_unix_secs":{now},"publish_seq":1,"unauth_seq":0,"cred_fingerprint":"{fp}","payload":{{"limit":20.0,"usage_daily":20.0,"limit_reset":"daily","is_free_tier":false}}}}}},"slot_publish_seqs":{{"default":1}}}}"#
+                ),
+            );
+            super::persist_cached_snapshot_file(
+                snap_hook.to_string_lossy().as_ref(),
+                &valid_snap,
+                super::SnapshotCacheMeta {
+                    claude_auth: crate::claude_pro::ClaudeSnapshotAuth::NonOauth,
+                    web_state_fingerprint: web_fp,
+                    budgets_fingerprint: bud_fp,
+                    auth_index_fingerprint: auth_fp,
+                    tier_b_slot_gens: vec![crate::tier_b_balance::CachedTierBSlotGen {
+                        provider_id: ProviderId::OpenRouter,
+                        account_label: "default".to_owned(),
+                        region: None,
+                        cred_fingerprint: fp,
+                        slot_epoch: 0,
+                        fetched_at_unix_secs: Some(now),
+                        publish_seq: Some(1),
+                        unauth_seq: Some(0),
+                        balance_cache_schema:
+                            crate::tier_b_balance::TIER_B_BALANCE_CACHE_SCHEMA_VERSION,
+                    }],
+                },
+            );
+        });
+        let _ = super::probe_live_and_persist(
+            &fs,
+            &cmd,
+            &pace_core::VirtualClock::new(now + 2),
+            Some(snap_path.to_string_lossy().as_ref()),
+            None,
+            &super::LiveProbeOpts {
+                persist_cache_root: Some(&cache_root),
+                allow_macos_keychain: false,
+                force_live: true,
+                budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
+                secret_store: &LockedOutSecretStore,
+            },
+        );
+        let loaded = super::load_cached_snapshot_at(
+            &fs,
+            &cmd,
+            &pace_core::VirtualClock::new(now + 2),
+            600,
+            false,
+        )
+        .ok_or("valid dashboard must survive slower degraded sweep")?;
+        assert_eq!(
+            loaded.snapshot.bottleneck.as_ref().map(|b| b.used_percent),
+            Some(100)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn simultaneous_web_and_budget_change_preserves_local_stale_warning()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_765_000_000_u64;
+        let tmp = tempfile::TempDir::new()?;
+        let home = tmp.path().to_string_lossy().into_owned();
+        let tel_dir = tmp.path().join(".cache/pace/web-telemetry");
+        std::fs::create_dir_all(&tel_dir)?;
+        std::fs::write(
+            tel_dir.join("opencode-go.json"),
+            format!(
+                r#"{{"schema_version":1,"provider":"opencode_go","source":"webview","plan_label":"Web","account_label":"web-acct","captured_at_unix_secs":{},"windows":[{{"kind":"weekly_7d","used_ratio":0.2,"elapsed_ratio":0.5,"window_secs":604800}}]}}"#,
+                now - 660
+            ),
+        )?;
+        let msg = "Shorter window reset since last cached observation";
+        let fs = crate::fs_adapter::RealFileSystem::with_home(&home);
+        let mut merged = crate::web_telemetry::merge_with_web_telemetry(
+            &fs,
+            &pace_core::VirtualClock::new(now),
+            opencode_local_stale_snapshot(now, msg)?,
+        );
+        assert_eq!(merged.source_health, SourceHealth::WebSession);
+        if let ProviderState::Active { windows, .. } = &mut merged.state {
+            windows.push(
+                make_quota_window(
+                    WindowKind::DailyApi,
+                    Some(NonEmptyLabel::new("Daily budget")?),
+                    Ratio::new(0.4)?,
+                    Some(Ratio::new(0.5)?),
+                    WindowDuration::DAILY_24H,
+                    Some(now),
+                    pace_core::UsdAmount::new(4.0).ok(),
+                    pace_core::UsdAmount::new(10.0).ok(),
+                )
+                .with_resets_at(Some(now + 43_200))
+                .with_local_budget(true)
+                .with_local_budget_live(true),
+            );
+        }
+        let recheck = crate::history::HistoryRecheck {
+            web_ok: false,
+            unchanged_web_providers: Some(std::collections::BTreeSet::new()),
+            account_scoped_budget_windows: std::collections::BTreeSet::new(),
+            auth_state: crate::history::AuthRecheckState::Ok,
+            budgets_ok: false,
+            lock_failed: false,
+        };
+        let after_web = super::strip_superseded_web_providers(
+            build_dashboard(now, vec![merged]),
+            &super::TierBSlotMap::new(),
+            &crate::budgets::AttachedBudgetsMap::new(),
+            &recheck,
+            &super::PreWebLocalAttempts::new(),
+        );
+        let after_both = super::strip_superseded_local_budgets(
+            after_web,
+            &super::TierBSlotMap::new(),
+            &crate::budgets::AttachedBudgetsMap::new(),
+        );
+        let oc = after_both
+            .providers
+            .iter()
+            .find(|p| p.id == ProviderId::OpenCodeGo)
+            .ok_or("missing opencode")?;
+        assert_eq!(
+            oc.last_attempt
+                .as_ref()
+                .and_then(|a| a.detail.as_ref())
+                .map(NonEmptyLabel::as_str),
+            Some(msg)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn expired_sibling_budget_preserves_fresh_monthly_local_budget_live()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_765_000_000_u64;
+        let daily = make_quota_window(
+            WindowKind::DailyApi,
+            Some(NonEmptyLabel::new("Daily budget")?),
+            Ratio::new(0.2)?,
+            Some(Ratio::new(0.9)?),
+            WindowDuration::DAILY_24H,
+            Some(now),
+            pace_core::UsdAmount::new(2.0).ok(),
+            pace_core::UsdAmount::new(10.0).ok(),
+        )
+        .with_resets_at(Some(now + 1))
+        .with_local_budget(true)
+        .with_local_budget_live(true);
+        let monthly = make_quota_window(
+            WindowKind::Monthly,
+            Some(NonEmptyLabel::new("Monthly budget")?),
+            Ratio::new(0.5)?,
+            Some(Ratio::new(0.5)?),
+            WindowDuration::MONTHLY_30D,
+            Some(now),
+            pace_core::UsdAmount::new(50.0).ok(),
+            pace_core::UsdAmount::new(100.0).ok(),
+        )
+        .with_resets_at(Some(now + 1_000_000))
+        .with_local_budget(true)
+        .with_local_budget_live(true);
+        let snap = build_dashboard(
+            now,
+            vec![ProviderSnapshot {
+                id: ProviderId::GrokUltra,
+                display_name: NonEmptyLabel::new("Grok")?,
+                short_code: NonEmptyLabel::new("Grok")?,
+                account_label: None,
+                account_active: None,
+                source_health: SourceHealth::LiveLocal,
+                detected_path: None,
+                state: ProviderState::Active {
+                    plan_label: NonEmptyLabel::new("Local budget")?,
+                    windows: vec![daily, monthly],
+                    sparkline: Vec::new(),
+                    allowance_history: Vec::new(),
+                    top_attribution: None,
+                },
+                last_attempt: None,
+                reset_tokens: None,
+                quota_model: Some(pace_core::QuotaModel::CreditBalance),
+                credit_balances: Vec::new(),
+            }],
+        );
+        let adv = super::advance_cached_snapshot_with_configured(
+            snap,
+            now + 2,
+            &super::ConfiguredAccountSet::new(),
+        );
+        let g = adv
+            .providers
+            .iter()
+            .find(|p| p.id == ProviderId::GrokUltra)
+            .ok_or("missing grok")?;
+        let ProviderState::Active { windows: aw, .. } = &g.state else {
+            return Err("expected surviving monthly window".into());
+        };
+        assert_eq!(aw.len(), 1);
+        assert_eq!(aw[0].kind, WindowKind::Monthly);
+        assert!(aw[0].local_budget_live);
+        assert_eq!(
+            adv.bottleneck.as_ref().and_then(|b| b.source_health),
+            Some(SourceHealth::LiveLocal)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn probe_ambient_with_none_cache_root_does_not_write_or_unlink_snapshot()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_765_000_000_u64;
+        let tmp = tempfile::TempDir::new()?;
+        let home = tmp.path().to_string_lossy().into_owned();
+        let pace_dir = tmp.path().join(".cache/pace");
+        let snap_path = pace_dir.join("last-snapshot.json");
+        std::fs::create_dir_all(&pace_dir)?;
+        let fs = crate::fs_adapter::RealFileSystem::with_home(&home);
+        let cmd = super::NullCommandRunner;
+        let clock = pace_core::VirtualClock::new(now);
+        let _ = super::probe_ambient_with(&fs, &cmd, &clock, None, false, || false);
+        assert!(!snap_path.exists());
+        std::fs::write(&snap_path, "not-json")?;
+        let _ = super::probe_ambient_with(&fs, &cmd, &clock, None, false, || false);
+        assert_eq!(std::fs::read_to_string(&snap_path)?, "not-json");
+        Ok(())
+    }
+
+    struct SeededFingerprints {
+        web: String,
+        budgets: Option<String>,
+        auth: Option<String>,
+    }
+
+    fn seed_recovered_or_dashboard(
+        pace_dir: &std::path::Path,
+        snap_path: &std::path::Path,
+        fs: &crate::fs_adapter::RealFileSystem,
+        fp: &str,
+        now: u64,
+    ) -> Result<SeededFingerprints, Box<dyn std::error::Error>> {
+        std::fs::write(
+            pace_dir.join("tier-b-slot-epochs.json"),
+            r#"{"schema_version":1,"slots":{"openrouter:default":0},"unauth_seqs":{"openrouter:default":1}}"#,
+        )?;
+        std::fs::write(
+            pace_dir.join("openrouter-balance.json"),
+            format!(
+                r#"{{"schema_version":2,"slots":{{"default":{{"fetched_at_unix_secs":{now},"publish_seq":2,"unauth_seq":1,"cred_fingerprint":"{fp}","payload":{{"limit":20.0,"usage_daily":20.0,"limit_reset":"daily","is_free_tier":false}}}}}},"slot_publish_seqs":{{"default":2}}}}"#
+            ),
+        )?;
+        let (web_fp, bud_fp, auth_fp) = (
+            crate::web_telemetry::web_telemetry_state_fingerprint(fs),
+            crate::budgets::budgets_state_fingerprint(fs),
+            crate::secret_store::auth_index_state_fingerprint(fs),
+        );
+        let recovered = make_exhausted_or_snapshot(now)?;
+        super::persist_cached_snapshot_file(
+            snap_path.to_string_lossy().as_ref(),
+            &recovered,
+            super::SnapshotCacheMeta {
+                claude_auth: crate::claude_pro::ClaudeSnapshotAuth::NonOauth,
+                web_state_fingerprint: web_fp.clone(),
+                budgets_fingerprint: bud_fp.clone(),
+                auth_index_fingerprint: auth_fp.clone(),
+                tier_b_slot_gens: vec![crate::tier_b_balance::CachedTierBSlotGen {
+                    provider_id: ProviderId::OpenRouter,
+                    account_label: "default".to_owned(),
+                    region: None,
+                    cred_fingerprint: fp.to_owned(),
+                    slot_epoch: 0,
+                    fetched_at_unix_secs: Some(now),
+                    publish_seq: Some(2),
+                    unauth_seq: Some(1),
+                    balance_cache_schema:
+                        crate::tier_b_balance::TIER_B_BALANCE_CACHE_SCHEMA_VERSION,
+                }],
+            },
+        );
+        Ok(SeededFingerprints {
+            web: web_fp,
+            budgets: bud_fp,
+            auth: auth_fp,
+        })
+    }
+
+    #[test]
+    fn delayed_auth_expired_sweep_does_not_overwrite_newer_recovery_dashboard()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_765_000_000_u64;
+        let tmp = tempfile::TempDir::new()?;
+        let home = tmp.path().to_string_lossy().into_owned();
+        let cache_root = tmp.path().join(".cache");
+        let pace_dir = cache_root.join("pace");
+        let snap_path = pace_dir.join("last-snapshot.json");
+        std::fs::create_dir_all(&pace_dir)?;
+        let fs = crate::fs_adapter::RealFileSystem::with_home(&home);
+        let cmd = crate::tier_b_balance::test_support::StubCurlRunner::new();
+        let fp = crate::http_curl::hash_cred_generation("openrouter", b"fake-or-rec");
+        let seeded = seed_recovered_or_dashboard(&pace_dir, &snap_path, &fs, &fp, now)?;
+        let (web_fp, bud_fp, auth_fp) = (seeded.web, seeded.budgets, seeded.auth);
+        let mut auth_exp = super::make_degraded(
+            ProviderId::OpenRouter,
+            None,
+            "OpenRouter API key rejected (HTTP 401)",
+        )
+        .with_last_attempt(Some(pace_core::RefreshAttempt {
+            kind: pace_core::RefreshAttemptKind::AuthExpired,
+            attempted_at_unix_secs: now - 1,
+            detail: Some(NonEmptyLabel::new("HTTP 401")?),
+            retry_after_unix_secs: Some(now + 299),
+        }));
+        auth_exp.account_label = Some(NonEmptyLabel::new("default")?);
+        let mut sweep_a = build_dashboard(now + 2, vec![auth_exp]);
+        let mut slots = super::TierBSlotMap::new();
+        slots.insert(
+            (ProviderId::OpenRouter, "default".to_owned()),
+            super::TierBProbedSlot {
+                provider: ProviderId::OpenRouter,
+                account_label: "default".to_owned(),
+                region: None,
+                key_scope: None,
+                revision: 0,
+                cred_fingerprint: Some(fp),
+                slot_epoch: Some(0),
+                balance_observed_at: None,
+                balance_publish_seq: None,
+                pre_unauth_seq: None,
+                pre_publish_floor: 0,
+                pre_slot_publish_seq: None,
+                aborted_mid_sweep: false,
+            },
+        );
+        let (empty_web, empty_budgets, empty_pre) = (
+            std::collections::BTreeMap::new(),
+            crate::budgets::AttachedBudgetsMap::new(),
+            super::PreWebLocalAttempts::new(),
+        );
+        let fps = super::SweepFingerprints {
+            pre_web: &web_fp,
+            post_web: &web_fp,
+            pre_web_by_provider: &empty_web,
+            post_web_by_provider: &empty_web,
+            pre_auth: &auth_fp,
+            post_auth: &auth_fp,
+            pre_budgets: &bud_fp,
+            post_budgets: &bud_fp,
+            attached_budgets: &empty_budgets,
+            pre_web_local_attempts: &empty_pre,
+        };
+        let outcome = super::recheck_history_and_unauth_conflicts(
+            &fs,
+            &pace_core::VirtualClock::new(now + 2),
+            &cache_root,
+            &mut sweep_a,
+            &slots,
+            &fps,
+            false,
+            |snap_ref, recheck, disk| {
+                super::commit_snapshot_cache_decision(
+                    &fs,
+                    Some(snap_path.to_string_lossy().as_ref()),
+                    snap_ref,
+                    &slots,
+                    crate::claude_pro::ClaudeSnapshotAuth::NonOauth,
+                    &fps,
+                    disk,
+                    recheck.web_ok && recheck.auth_ok() && recheck.budgets_ok,
+                );
+            },
+        );
+        assert_eq!(
+            outcome.recheck.auth_state,
+            crate::history::AuthRecheckState::SupersededOnly
+        );
+        let loaded = super::load_cached_snapshot_at(
+            &fs,
+            &cmd,
+            &pace_core::VirtualClock::new(now + 2),
+            600,
+            false,
+        )
+        .ok_or("recovery dashboard must survive delayed AuthExpired sweep")?;
+        assert_eq!(loaded.snapshot.captured_at_unix_secs, now);
+        assert_eq!(
+            loaded.snapshot.bottleneck.as_ref().map(|b| b.used_percent),
+            Some(100)
+        );
+        Ok(())
+    }
+
+    struct LocalStaleOpenCodeAdapter {
+        now: u64,
+        msg: &'static str,
+    }
+
+    impl super::ProviderAdapter for LocalStaleOpenCodeAdapter {
+        fn descriptor(&self) -> super::ProviderDescriptor {
+            ProviderId::OpenCodeGo.descriptor()
+        }
+        fn detect_presence(&self, _fs: &dyn pace_core::FileSystem) -> Option<String> {
+            None
+        }
+        fn probe(&self, _ctx: &super::ProviderProbeContext<'_>) -> super::ProviderProbeOutcome {
+            let snap = opencode_local_stale_snapshot(self.now, self.msg)
+                .unwrap_or_else(|_| super::make_degraded(ProviderId::OpenCodeGo, None, "err"));
+            super::ProviderProbeOutcome::new(snap)
+        }
+    }
+
+    #[test]
+    fn superseded_web_with_competing_web_stale_restores_local_stale_diagnostic()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_765_000_000_u64;
+        let tmp = tempfile::TempDir::new()?;
+        let home = tmp.path().to_string_lossy().into_owned();
+        let tel_dir = tmp.path().join(".cache/pace/web-telemetry");
+        std::fs::create_dir_all(&tel_dir)?;
+        std::fs::write(
+            tel_dir.join("opencode-go.json"),
+            format!(
+                r#"{{"schema_version":1,"provider":"opencode_go","source":"webview","plan_label":"Web","account_label":"web-acct","captured_at_unix_secs":{},"windows":[{{"kind":"rolling_5h","used_ratio":0.1,"resets_at_unix":{},"window_secs":18000}},{{"kind":"weekly_7d","used_ratio":0.2,"resets_at_unix":{},"window_secs":604800}}]}}"#,
+                now - 60,
+                now - 10,
+                now + 86_400
+            ),
+        )?;
+        let msg = "Shorter window reset since last cached observation";
+        let fs = crate::fs_adapter::RealFileSystem::with_home(&home);
+        let cmd = super::NullCommandRunner;
+        let clock = pace_core::VirtualClock::new(now);
+        let idx = crate::secret_store::AuthIndex::default();
+        let ctx = super::ProviderProbeContext {
+            fs: &fs,
+            cmd: &cmd,
+            clock: &clock,
+            cache: &crate::cache::CacheLoad::Missing,
+            persist_cache_root: None,
+            allow_macos_keychain: false,
+            force_live: false,
+            secret_store: &crate::secret_store::NullSecretStore,
+            auth_index: &idx,
+        };
+        let reg =
+            super::ProviderRegistry::new(vec![Box::new(LocalStaleOpenCodeAdapter { now, msg })]);
+        let out = super::run_adapters_parallel(&reg, &ctx);
+        let merged = out.snapshots[0].0.clone();
+        assert_eq!(merged.source_health, SourceHealth::WebSession);
+        assert!(
+            merged
+                .last_attempt
+                .as_ref()
+                .and_then(|a| a.detail.as_ref())
+                .is_some_and(|d| d.as_str().contains("web sync"))
+        );
+        let recheck = crate::history::HistoryRecheck {
+            web_ok: false,
+            unchanged_web_providers: Some(std::collections::BTreeSet::new()),
+            account_scoped_budget_windows: std::collections::BTreeSet::new(),
+            auth_state: crate::history::AuthRecheckState::Ok,
+            budgets_ok: true,
+            lock_failed: false,
+        };
+        let sanitized = super::strip_superseded_web_providers(
+            build_dashboard(now, vec![merged]),
+            &super::TierBSlotMap::new(),
+            &crate::budgets::AttachedBudgetsMap::new(),
+            &recheck,
+            &out.pre_web_local_attempts,
+        );
+        let oc = sanitized
+            .providers
+            .iter()
+            .find(|p| p.id == ProviderId::OpenCodeGo)
+            .ok_or("missing opencode")?;
+        assert_eq!(
+            oc.last_attempt
+                .as_ref()
+                .and_then(|a| a.detail.as_ref())
+                .map(NonEmptyLabel::as_str),
+            Some(msg)
+        );
+        Ok(())
+    }
+
+    struct DistinctCacheFs {
+        inner: crate::fs_adapter::RealFileSystem,
+        cache_dir: String,
+    }
+
+    impl pace_core::FileSystem for DistinctCacheFs {
+        fn home_dir(&self) -> Option<&str> {
+            self.inner.home_dir()
+        }
+        fn cache_dir(&self) -> Option<String> {
+            Some(self.cache_dir.clone())
+        }
+        fn config_dir(&self) -> Option<String> {
+            self.inner.config_dir()
+        }
+        fn data_dir(&self) -> Option<String> {
+            self.inner.data_dir()
+        }
+        fn is_dir(&self, path: &str) -> bool {
+            self.inner.is_dir(path)
+        }
+        fn is_real_dir(&self, path: &str) -> bool {
+            self.inner.is_real_dir(path)
+        }
+        fn check_real_dir(&self, path: &str) -> Result<bool, pace_core::FsError> {
+            self.inner.check_real_dir(path)
+        }
+        fn mtime_unix_secs(&self, path: &str) -> Result<u64, pace_core::FsError> {
+            self.inner.mtime_unix_secs(path)
+        }
+        fn read_to_string(&self, path: &str) -> Result<String, pace_core::FsError> {
+            self.inner.read_to_string(path)
+        }
+        fn read_head(&self, path: &str, max_bytes: usize) -> Result<String, pace_core::FsError> {
+            self.inner.read_head(path, max_bytes)
+        }
+        fn read_bytes_bounded(
+            &self,
+            path: &str,
+            max_bytes: usize,
+        ) -> Result<(Vec<u8>, bool), pace_core::FsError> {
+            self.inner.read_bytes_bounded(path, max_bytes)
+        }
+        fn read_regular_bytes_bounded(
+            &self,
+            path: &str,
+            max_bytes: usize,
+        ) -> Result<(Vec<u8>, bool), pace_core::FsError> {
+            self.inner.read_regular_bytes_bounded(path, max_bytes)
+        }
+        fn read_tail(&self, path: &str, max_bytes: usize) -> Result<String, pace_core::FsError> {
+            self.inner.read_tail(path, max_bytes)
+        }
+        fn read_tail_filtered(
+            &self,
+            path: &str,
+            max_scan_bytes: usize,
+            needle: &str,
+            max_out_bytes: usize,
+        ) -> Result<Vec<String>, pace_core::FsError> {
+            self.inner
+                .read_tail_filtered(path, max_scan_bytes, needle, max_out_bytes)
+        }
+        fn list_dir(&self, dir_path: &str) -> Result<Vec<String>, pace_core::FsError> {
+            self.inner.list_dir(dir_path)
+        }
+    }
+
+    #[test]
+    fn probe_ambient_with_distinct_persist_root_never_writes_or_unlinks_fs_cache_root()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_765_000_000_u64;
+        let tmp = tempfile::TempDir::new()?;
+        let home = tmp.path().to_string_lossy().into_owned();
+        let dir_a = tmp.path().join("cache-a");
+        let dir_b = tmp.path().join("cache-b");
+        let snap_a = dir_a.join("pace/last-snapshot.json");
+        let snap_b = dir_b.join("pace/last-snapshot.json");
+        std::fs::create_dir_all(dir_a.join("pace"))?;
+        std::fs::create_dir_all(dir_b.join("pace"))?;
+        let fs = DistinctCacheFs {
+            inner: crate::fs_adapter::RealFileSystem::with_home(&home),
+            cache_dir: dir_a.to_string_lossy().into_owned(),
+        };
+        let cmd = super::NullCommandRunner;
+        let clock = pace_core::VirtualClock::new(now);
+        let _ = super::probe_ambient_with(&fs, &cmd, &clock, Some(&dir_b), false, || false);
+        assert!(!snap_a.exists());
+        assert!(snap_b.exists());
+        std::fs::write(&snap_a, "not-json")?;
+        let _ = super::probe_ambient_with(&fs, &cmd, &clock, Some(&dir_b), false, || false);
+        assert_eq!(std::fs::read_to_string(&snap_a)?, "not-json");
         Ok(())
     }
 }

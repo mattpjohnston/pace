@@ -1,6 +1,5 @@
 use crate::budgets::{
-    config_state_fingerprint, load_json_config, load_json_from_dir_nofollow,
-    save_json_to_dir_atomic, with_dir_lock,
+    config_state_fingerprint, load_json_from_dir_nofollow, save_json_to_dir_atomic, with_dir_lock,
 };
 use pace_core::{
     CommandError, CommandOutput, CommandRunner, FileSystem, ProviderId, SecretStore,
@@ -174,6 +173,15 @@ impl ApiRegion {
     }
 }
 
+/// Distinguishes region-scoped Kimi keyring entries (`<account>:<region>`) from legacy
+/// pre-migration bare `<account>` entries written by earlier versions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthKeyScope {
+    /// Stored under `<account>:<region>` (`global` when `region` is omitted).
+    Region,
+}
+
 /// Non-secret metadata entry describing one stored API key slot in `auth-index.json`.
 ///
 /// Never stores key material, key prefixes, or key hashes.
@@ -187,6 +195,9 @@ pub struct AuthIndexEntry {
     /// Optional API region (only valid for [`ProviderId::Kimi`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub region: Option<ApiRegion>,
+    /// Keyring naming format for Kimi entries (`None` indicates a legacy bare-account entry).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_scope: Option<AuthKeyScope>,
     /// UNIX timestamp (seconds) when this slot was last updated.
     pub updated_at_unix_secs: u64,
     /// Monotonic non-secret revision bumped on every replacement (including same-second updates).
@@ -195,7 +206,7 @@ pub struct AuthIndexEntry {
 }
 
 /// Persisted zero-secret index of configured OS-secret-store provider slots.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuthIndex {
     /// File schema version (must equal [`AUTH_INDEX_SCHEMA_VERSION`]).
@@ -207,6 +218,17 @@ pub struct AuthIndex {
     /// Deterministically sorted list of configured slots.
     #[serde(default)]
     pub entries: Vec<AuthIndexEntry>,
+    /// Disk directory this index was loaded from (`None` for synthetic in-memory indexes).
+    #[serde(skip)]
+    pub(crate) loaded_from_dir: Option<PathBuf>,
+}
+
+impl PartialEq for AuthIndex {
+    fn eq(&self, other: &Self) -> bool {
+        self.schema_version == other.schema_version
+            && self.next_revision == other.next_revision
+            && self.entries == other.entries
+    }
 }
 
 impl Default for AuthIndex {
@@ -215,6 +237,7 @@ impl Default for AuthIndex {
             schema_version: AUTH_INDEX_SCHEMA_VERSION,
             next_revision: 1,
             entries: Vec::new(),
+            loaded_from_dir: None,
         }
     }
 }
@@ -241,6 +264,9 @@ impl AuthIndex {
                 .to_owned()
         })?;
         validate_region_for_provider(entry.provider_id, entry.region)?;
+        if entry.key_scope.is_some() && entry.provider_id != ProviderId::Kimi {
+            return Err("auth index key_scope is only supported for kimi".to_owned());
+        }
 
         let max_entry_rev = self.entries.iter().map(|e| e.revision).max().unwrap_or(0);
         let min_next = max_entry_rev
@@ -352,6 +378,63 @@ pub fn validate_account_label(raw: &str) -> Result<String, SecretStoreError> {
     }
 }
 
+/// Returns the canonical OS secret-store account key binding Kimi credentials to their region.
+///
+/// Kimi keys are stored as `<account>:global` or `<account>:cn` so an interrupted rotation or
+/// second config root cannot send a CN key to `.ai` or vice versa.
+///
+/// # Errors
+///
+/// Returns [`SecretStoreError::InvalidKey`] when `account` fails validation.
+pub fn secret_store_account_key(
+    provider: ProviderId,
+    account: &str,
+    region: Option<ApiRegion>,
+) -> Result<String, SecretStoreError> {
+    let acct = validate_account_label(account)?;
+    if provider == ProviderId::Kimi {
+        Ok(format!(
+            "{acct}:{}",
+            region.unwrap_or(ApiRegion::Global).as_str()
+        ))
+    } else {
+        Ok(acct)
+    }
+}
+
+/// Resolves the OS secret-store key for an existing `auth-index.json` entry:
+/// region-scoped Kimi entries use `<account>:<region>`, while legacy pre-migration
+/// Kimi entries (`key_scope: None`) use bare `<account>`.
+///
+/// # Errors
+///
+/// Returns [`SecretStoreError::InvalidKey`] when `entry.account_label` fails validation.
+pub fn secret_store_key_for_entry(entry: &AuthIndexEntry) -> Result<String, SecretStoreError> {
+    if entry.provider_id == ProviderId::Kimi && entry.key_scope != Some(AuthKeyScope::Region) {
+        return validate_account_label(&entry.account_label);
+    }
+    secret_store_account_key(entry.provider_id, &entry.account_label, entry.region)
+}
+
+fn validate_secret_store_account(
+    provider: ProviderId,
+    raw: &str,
+) -> Result<String, SecretStoreError> {
+    let normalized = raw.trim().to_ascii_lowercase();
+    if provider == ProviderId::Kimi
+        && let Some((acct, reg)) = normalized.split_once(':')
+    {
+        if !matches!(reg, "global" | "cn") {
+            return Err(SecretStoreError::InvalidKey(
+                "invalid account label".to_owned(),
+            ));
+        }
+        let clean = validate_account_label(acct)?;
+        return Ok(format!("{clean}:{reg}"));
+    }
+    validate_account_label(&normalized)
+}
+
 /// Trims trailing `\r`/`\n` and validates an API key payload.
 ///
 /// Rejects empty values, payloads exceeding [`MAX_API_KEY_BYTES`] (`1024`), and any byte `< 0x21`
@@ -409,6 +492,18 @@ fn normalize_loaded_auth_index(mut index: AuthIndex) -> Result<AuthIndex, String
     Ok(index)
 }
 
+fn sanitize_auth_index_error(err: &str) -> String {
+    if err.contains("byte limit") {
+        format!("{AUTH_INDEX_FILE_NAME} exceeds {MAX_AUTH_INDEX_FILE_BYTES} byte limit")
+    } else if err.contains("not valid UTF-8") {
+        format!("{AUTH_INDEX_FILE_NAME} is not valid UTF-8")
+    } else if err.starts_with("invalid ") {
+        format!("invalid {AUTH_INDEX_FILE_NAME} format")
+    } else {
+        format!("{AUTH_INDEX_FILE_NAME} is unreadable or not a regular file")
+    }
+}
+
 fn decode_auth_index_load(res: Result<Option<AuthIndex>, String>) -> AuthIndexLoad {
     match res {
         Ok(None) => AuthIndexLoad::Missing,
@@ -416,7 +511,7 @@ fn decode_auth_index_load(res: Result<Option<AuthIndex>, String>) -> AuthIndexLo
             Ok(valid) => AuthIndexLoad::Loaded(valid),
             Err(err) => AuthIndexLoad::Corrupt(err),
         },
-        Err(err) => AuthIndexLoad::Corrupt(err),
+        Err(err) => AuthIndexLoad::Corrupt(sanitize_auth_index_error(&err)),
     }
 }
 
@@ -428,16 +523,10 @@ fn decode_auth_index_load(res: Result<Option<AuthIndex>, String>) -> AuthIndexLo
 /// Returns an error describing the first validation violation.
 pub fn validate_auth_index(index: &AuthIndex) -> Result<(), String> {
     if index.schema_version != AUTH_INDEX_SCHEMA_VERSION {
-        return Err(format!(
-            "unsupported auth index schema_version {}, expected {AUTH_INDEX_SCHEMA_VERSION}",
-            index.schema_version
-        ));
+        return Err("unsupported auth index schema version".to_owned());
     }
     if index.entries.len() > MAX_AUTH_INDEX_ENTRIES {
-        return Err(format!(
-            "auth index contains {} entries, max is {MAX_AUTH_INDEX_ENTRIES}",
-            index.entries.len()
-        ));
+        return Err("auth index exceeds maximum entry count".to_owned());
     }
     let max_entry_rev = index.entries.iter().map(|e| e.revision).max().unwrap_or(0);
     if index.next_revision == 0 || index.next_revision <= max_entry_rev {
@@ -445,25 +534,20 @@ pub fn validate_auth_index(index: &AuthIndex) -> Result<(), String> {
     }
     let mut seen: BTreeSet<(&str, &str)> = BTreeSet::new();
     for entry in &index.entries {
-        validate_auth_provider(entry.provider_id).map_err(|_| {
-            format!(
-                "unsupported provider `{}` in auth index",
-                entry.provider_id.cli_slug()
-            )
-        })?;
+        validate_auth_provider(entry.provider_id)
+            .map_err(|_| "unsupported provider in auth index".to_owned())?;
         let canonical = validate_account_label(&entry.account_label)
             .map_err(|_| "invalid account label in auth index".to_owned())?;
         if canonical != entry.account_label {
             return Err("auth index account label must be canonical lowercase".to_owned());
         }
         if !seen.insert((entry.provider_id.cli_slug(), entry.account_label.as_str())) {
-            return Err(format!(
-                "duplicate auth index slot `{}` ({})",
-                entry.provider_id.cli_slug(),
-                entry.account_label
-            ));
+            return Err("duplicate slot in auth index".to_owned());
         }
         validate_region_for_provider(entry.provider_id, entry.region)?;
+        if entry.key_scope.is_some() && entry.provider_id != ProviderId::Kimi {
+            return Err("auth index key_scope is only supported for kimi".to_owned());
+        }
     }
     Ok(())
 }
@@ -471,11 +555,18 @@ pub fn validate_auth_index(index: &AuthIndex) -> Result<(), String> {
 /// Loads `auth-index.json` directly from a verified directory without following symlinks.
 #[must_use]
 pub fn load_auth_index_from_dir(pace_dir: &Path) -> AuthIndexLoad {
-    decode_auth_index_load(load_json_from_dir_nofollow::<AuthIndex>(
+    let loaded = load_json_from_dir_nofollow::<AuthIndex>(
         pace_dir,
         AUTH_INDEX_FILE_NAME,
         MAX_AUTH_INDEX_FILE_BYTES,
-    ))
+    )
+    .map(|opt| {
+        opt.map(|mut idx| {
+            idx.loaded_from_dir = Some(pace_dir.to_path_buf());
+            idx
+        })
+    });
+    decode_auth_index_load(loaded)
 }
 
 /// Holds an exclusive file lock on `<pace_dir>/auth-index.lock` (nofollow) for `op`.
@@ -493,11 +584,18 @@ where
 /// Loads `auth-index.json` using bounded regular-file reads without following symlinks.
 #[must_use]
 pub fn load_auth_index(fs: &dyn FileSystem) -> AuthIndexLoad {
-    decode_auth_index_load(load_json_config::<AuthIndex>(
+    let loaded = crate::budgets::load_json_config_with_dir::<AuthIndex>(
         fs,
         AUTH_INDEX_FILE_NAME,
         MAX_AUTH_INDEX_FILE_BYTES,
-    ))
+    )
+    .map(|opt| {
+        opt.map(|(dir, mut idx)| {
+            idx.loaded_from_dir = Some(dir);
+            idx
+        })
+    });
+    decode_auth_index_load(loaded)
 }
 
 /// Computes a SHA-256 fingerprint of `auth-index.json` candidates (`None` when absent).
@@ -527,6 +625,10 @@ pub fn save_auth_index_to_dir(config_root: &Path, index: &AuthIndex) -> Result<P
 pub struct NullSecretStore;
 
 impl SecretStore for NullSecretStore {
+    fn is_disabled(&self) -> bool {
+        true
+    }
+
     fn get(
         &self,
         _provider: ProviderId,
@@ -835,7 +937,7 @@ impl<'a> OsSecretStore<'a> {
 impl SecretStore for OsSecretStore<'_> {
     fn get(&self, provider: ProviderId, account: &str) -> Result<Option<String>, SecretStoreError> {
         validate_auth_provider(provider)?;
-        let acct = validate_account_label(account)?;
+        let acct = validate_secret_store_account(provider, account)?;
         let spec = build_secret_get_spec(self.platform, provider, &acct);
         let out = run_secret_spec(self.cmd, &spec)?;
         if out.exit_code == 0 {
@@ -858,7 +960,7 @@ impl SecretStore for OsSecretStore<'_> {
         secret: &str,
     ) -> Result<(), SecretStoreError> {
         validate_auth_provider(provider)?;
-        let acct = validate_account_label(account)?;
+        let acct = validate_secret_store_account(provider, account)?;
         let clean = validate_and_normalize_secret(secret)?;
         let spec = build_secret_set_spec(self.platform, provider, &acct, &clean);
         let out = run_secret_spec(self.cmd, &spec)?;
@@ -871,7 +973,7 @@ impl SecretStore for OsSecretStore<'_> {
 
     fn delete(&self, provider: ProviderId, account: &str) -> Result<bool, SecretStoreError> {
         validate_auth_provider(provider)?;
-        let acct = validate_account_label(account)?;
+        let acct = validate_secret_store_account(provider, account)?;
         let spec = build_secret_delete_spec(self.platform, provider, &acct);
         let out = run_secret_spec(self.cmd, &spec)?;
         if out.exit_code == 0 {
@@ -1129,6 +1231,7 @@ mod tests {
                                 } else {
                                     ApiRegion::Cn
                                 }),
+                                key_scope: None,
                                 updated_at_unix_secs: 1_800_000_000 + i,
                                 revision: 0,
                             })?;
@@ -1176,6 +1279,7 @@ mod tests {
             provider_id: ProviderId::DeepSeek,
             account_label: "Work".to_owned(),
             region: None,
+            key_scope: None,
             updated_at_unix_secs: 1_800_000_100,
             revision: 0,
         })?;
@@ -1188,6 +1292,7 @@ mod tests {
             provider_id: ProviderId::DeepSeek,
             account_label: "work".to_owned(),
             region: None,
+            key_scope: None,
             updated_at_unix_secs: 1_800_000_100,
             revision: 0,
         })?;
@@ -1203,6 +1308,7 @@ mod tests {
             provider_id: ProviderId::DeepSeek,
             account_label: "work".to_owned(),
             region: None,
+            key_scope: None,
             updated_at_unix_secs: 1_800_000_100,
             revision: 0,
         })?;
@@ -1219,6 +1325,7 @@ mod tests {
                     provider_id: ProviderId::DeepSeek,
                     account_label: "work".to_owned(),
                     region: None,
+                    key_scope: None,
                     updated_at_unix_secs: 1,
                     revision: 1,
                 },
@@ -1226,10 +1333,12 @@ mod tests {
                     provider_id: ProviderId::DeepSeek,
                     account_label: "work".to_owned(),
                     region: None,
+                    key_scope: None,
                     updated_at_unix_secs: 2,
                     revision: 2,
                 },
             ],
+            loaded_from_dir: None,
         };
         assert!(validate_auth_index(&dup_idx).is_err());
         assert!(save_auth_index_to_dir(&config_root, &dup_idx).is_err());
@@ -1241,9 +1350,11 @@ mod tests {
                 provider_id: ProviderId::DeepSeek,
                 account_label: "Work".to_owned(),
                 region: None,
+                key_scope: None,
                 updated_at_unix_secs: 1,
                 revision: 1,
             }],
+            loaded_from_dir: None,
         };
         assert!(validate_auth_index(&upper_idx).is_err());
         assert!(
@@ -1251,6 +1362,7 @@ mod tests {
                 provider_id: ProviderId::OpenRouter,
                 account_label: "default".to_owned(),
                 region: Some(ApiRegion::Cn),
+                key_scope: None,
                 updated_at_unix_secs: 1,
                 revision: 0,
             })
@@ -1284,6 +1396,7 @@ mod tests {
             provider_id: ProviderId::DeepSeek,
             account_label: "work".to_owned(),
             region: None,
+            key_scope: None,
             updated_at_unix_secs: 1_800_000_000,
             revision: 0,
         })?;
@@ -1316,12 +1429,14 @@ mod tests {
             schema_version: AUTH_INDEX_SCHEMA_VERSION,
             next_revision: u64::MAX,
             entries: Vec::new(),
+            loaded_from_dir: None,
         };
         let err = exhausted
             .upsert(AuthIndexEntry {
                 provider_id: ProviderId::DeepSeek,
                 account_label: "work".to_owned(),
                 region: None,
+                key_scope: None,
                 updated_at_unix_secs: 1_800_000_000,
                 revision: 0,
             })
@@ -1343,6 +1458,7 @@ mod tests {
             provider_id: ProviderId::DeepSeek,
             account_label: "work".to_owned(),
             region: None,
+            key_scope: None,
             updated_at_unix_secs: 1_800_000_100,
             revision: 0,
         })?;

@@ -1205,6 +1205,15 @@ pub struct QuotaWindow {
     /// Immutable UNIX timestamp when this window resets when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resets_at_unix_secs: Option<u64>,
+    /// `true` when Pace synthesized this window from a local `budgets.json` rule rather than
+    /// provider, web, or imported telemetry.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_local_budget: bool,
+    /// `true` when this local-budget window was computed freshly during the current sweep
+    /// (or served from a fresh grace cache hit) rather than carried across a timeout or aged
+    /// ambient snapshot.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_budget_live: bool,
 }
 
 impl QuotaWindow {
@@ -1212,6 +1221,21 @@ impl QuotaWindow {
     #[must_use]
     pub const fn with_resets_at(mut self, resets_at_unix_secs: Option<u64>) -> Self {
         self.resets_at_unix_secs = resets_at_unix_secs;
+        self
+    }
+
+    /// Marks whether this window was synthesized from a local `budgets.json` rule.
+    #[must_use]
+    pub const fn with_local_budget(mut self, is_local_budget: bool) -> Self {
+        self.is_local_budget = is_local_budget;
+        self
+    }
+
+    /// Marks whether this local-budget window is backed by a fresh calculation rather than an
+    /// aged or timeout-carried cached snapshot.
+    #[must_use]
+    pub const fn with_local_budget_live(mut self, local_budget_live: bool) -> Self {
+        self.local_budget_live = local_budget_live;
         self
     }
 }
@@ -1247,6 +1271,23 @@ pub enum SourceHealth {
     Missing,
     /// Local files existed, but telemetry payload could not be parsed cleanly.
     ParseError,
+}
+
+impl SourceHealth {
+    /// Kebab-case identifier for human-readable CLI and TUI provenance lines.
+    #[must_use]
+    pub const fn kebab_slug(self) -> &'static str {
+        match self {
+            Self::LiveLocal => "live-local",
+            Self::LiveApi => "live-api",
+            Self::WebSession => "web-session",
+            Self::BrowserExtension => "browser-extension",
+            Self::SnapshotCache => "snapshot-cache",
+            Self::DetectedNoApi => "detected-no-api",
+            Self::Missing => "missing",
+            Self::ParseError => "parse-error",
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -1762,15 +1803,72 @@ impl ResetTokensSummary {
 
 /// Formats a monetary balance with currency symbol/code, sign, and sub-cent precision.
 #[must_use]
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "2026-12-29: guarded finite non-negative abs < 1e13 fits safely in u64"
+)]
 pub fn format_currency_balance(currency: &str, amount: f64) -> String {
     let sign = if amount < 0.0 { "-" } else { "" };
     let abs = amount.abs();
-    let decimals = if abs > 0.0 && abs < 0.01 { 4 } else { 2 };
-    match currency {
-        "USD" => format!("{sign}${abs:.decimals$} USD"),
-        "CNY" => format!("{sign}¥{abs:.decimals$} CNY"),
-        other => format!("{sign}{other} {abs:.decimals$}"),
+    if abs > 0.0 && abs < 0.0001 {
+        return match currency {
+            "USD" => format!("{sign}<$0.0001 USD"),
+            "CNY" => format!("{sign}<¥0.0001 CNY"),
+            other => format!("{sign}<{other} 0.0001"),
+        };
     }
+    let formatted_num = if abs.is_finite() && abs < 1.0e13 {
+        if (0.0001..0.01).contains(&abs) {
+            let units = abs.mul_add(10_000.0, 0.5).floor() as u64;
+            format!("{}.{:04}", units / 10_000, units % 10_000)
+        } else {
+            let units = abs.mul_add(100.0, 0.5).floor() as u64;
+            format!("{}.{:02}", units / 100, units % 100)
+        }
+    } else {
+        let decimals = if (0.0001..0.01).contains(&abs) { 4 } else { 2 };
+        format!("{abs:.decimals$}")
+    };
+    match currency {
+        "USD" => format!("{sign}${formatted_num} USD"),
+        "CNY" => format!("{sign}¥{formatted_num} CNY"),
+        other => format!("{sign}{other} {formatted_num}"),
+    }
+}
+
+/// Selects one headline active credit balance across all providers: first preferring any positive
+/// monetary balance, then any numeric balance, then a verified-only balance entry.
+#[must_use]
+pub fn select_headline_credit_balance(
+    providers: &[ProviderSnapshot],
+) -> Option<(&ProviderSnapshot, String)> {
+    if let Some((p, b)) = providers.iter().find_map(|p| {
+        matches!(p.state, ProviderState::Active { .. }).then(|| {
+            p.credit_balances
+                .iter()
+                .find(|b| b.remaining.is_some_and(|r| r > 0.0))
+                .map(|b| (p, b))
+        })?
+    }) && let Some(rem) = b.remaining
+    {
+        return Some((p, format_currency_balance(b.currency.as_str(), rem)));
+    }
+    if let Some((p, b)) = providers.iter().find_map(|p| {
+        matches!(p.state, ProviderState::Active { .. }).then(|| {
+            p.credit_balances
+                .iter()
+                .find(|b| b.remaining.is_some())
+                .map(|b| (p, b))
+        })?
+    }) && let Some(rem) = b.remaining
+    {
+        return Some((p, format_currency_balance(b.currency.as_str(), rem)));
+    }
+    providers
+        .iter()
+        .find(|p| matches!(p.state, ProviderState::Active { .. }) && !p.credit_balances.is_empty())
+        .map(|p| (p, "verified".to_owned()))
 }
 
 #[derive(Deserialize)]
@@ -2050,4 +2148,20 @@ pub struct DashboardSnapshot {
     pub bottleneck: Option<BottleneckSummary>,
     /// Ordered list of provider snapshots.
     pub providers: Vec<ProviderSnapshot>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_currency_balance;
+
+    #[test]
+    fn format_currency_balance_preserves_sub_cent_and_tiny_positive_values() {
+        assert_eq!(format_currency_balance("USD", 0.0), "$0.00 USD");
+        assert_eq!(format_currency_balance("USD", 0.001), "$0.0010 USD");
+        assert_eq!(format_currency_balance("USD", 0.00001), "<$0.0001 USD");
+        assert_eq!(format_currency_balance("USD", -0.00001), "-<$0.0001 USD");
+        assert_eq!(format_currency_balance("CNY", 0.00001), "<¥0.0001 CNY");
+        assert_eq!(format_currency_balance("USD", 0.125), "$0.13 USD");
+        assert_eq!(format_currency_balance("USD", -0.125), "-$0.13 USD");
+    }
 }
