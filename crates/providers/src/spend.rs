@@ -15985,7 +15985,9 @@ mod tests {
             needles: &[&str],
             visit: &mut dyn FnMut(&str),
         ) -> Result<(), FsError> {
-            if normalize_test_path(path) == normalize_test_path(&self.fail_path) {
+            if self.fail_probe.is_none()
+                && normalize_test_path(path) == normalize_test_path(&self.fail_path)
+            {
                 return Err(FsError::ReadFailed {
                     path: path.to_owned(),
                     reason: "permission denied".to_owned(),
