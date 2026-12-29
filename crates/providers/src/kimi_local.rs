@@ -1,19 +1,30 @@
-use crate::cache::{CacheLoad, join_path, probe_local_only_with_cache};
+//! Zero-secret local scanner for Kimi CLI session logs.
+//!
+//! Privacy boundary: `visit_lines_matching` scans local `wire.jsonl` files solely to match
+//! `StatusUpdate` records and never extracts, retains, or logs prompt or turn text. Sibling
+//! `state.json`/`metadata.json` reads are bounded (`<= 64 KiB`, symlink-safe) and extract only
+//! `work_dir`/`cwd` basename and `model`. `config.toml` and auth files are never read.
+
+use crate::cache::{CacheLoad, detect_first_home_entry, join_path, probe_local_only_with_cache};
 use crate::spend::{
     CachedSpendEvent, CandidateFile, DateMapper, ParsedCachedFile, is_read_failure,
-    is_real_dir_checked, parse_json_timestamp_unix, path_basename, push_candidate_if_recent,
-    replay_extra_events, resolve_real_dir_under,
+    is_real_dir_checked, parse_json_timestamp_unix, path_basename,
+    push_candidate_with_aux_fingerprint, replay_extra_events, resolve_real_dir_under,
 };
 use pace_core::{
     Clock, CommandRunner, FileSystem, FsError, ProviderId, ProviderSnapshot, TokenCounts,
 };
 use serde::Deserialize;
+use sha2::{Digest as _, Sha256};
 use std::collections::HashMap;
 use std::path::Path;
 
 const KIMI_META_MAX_BYTES: usize = 64 * 1024;
+const KIMI_DIR_SPECS: [&[&str]; 2] = [&[".kimi"], &[".kimi-code"]];
 const KIMI_ROOT_NAMES: [&str; 2] = [".kimi", ".kimi-code"];
-const KIMI_HINT: &str = "Kimi CLI detected; run `pace budget set kimi <usd>/month` to track local spend or `pace auth set kimi` for balance polling.";
+const KIMI_META_FILES: [&str; 2] = ["state.json", "metadata.json"];
+const KIMI_HINT: &str =
+    "Kimi CLI detected; run `pace budget set kimi <usd>/month` to track local spend.";
 
 #[derive(Debug, Default, Deserialize)]
 struct KimiSessionMeta {
@@ -98,20 +109,16 @@ struct KimiMsgAcc {
     ts_unix_secs: u64,
     has_explicit_ts: bool,
     model: Option<String>,
+    project: String,
+    session_id: Option<String>,
+    message_id: Option<String>,
     tokens: TokenCounts,
 }
 
-/// Returns the first detected local Kimi CLI config directory without reading secrets.
+/// Returns the first detected real local Kimi CLI config directory without reading secrets.
 #[must_use]
 pub(crate) fn detect_local_kimi_path(fs: &dyn FileSystem) -> Option<String> {
-    let home = fs.home_dir()?;
-    for root in KIMI_ROOT_NAMES {
-        let path = join_path(home, &[root]);
-        if fs.is_dir(&path) {
-            return Some(path);
-        }
-    }
-    None
+    detect_first_home_entry(fs, &KIMI_DIR_SPECS, &[])
 }
 
 /// Probes local Kimi CLI presence and optional `usage.json` cache fallback.
@@ -131,14 +138,25 @@ pub fn probe_with_cache(
     )
 }
 
-fn kimi_aux_path(fs: &dyn FileSystem, session_dir: &str) -> Option<String> {
-    for name in ["state.json", "metadata.json"] {
+fn kimi_meta_fingerprint(fs: &dyn FileSystem, session_dir: &str) -> (u128, u64) {
+    let mut hasher = Sha256::new();
+    for name in KIMI_META_FILES {
+        hasher.update(name.as_bytes());
         let candidate = join_path(session_dir, &[name]);
-        if fs.file_mtime_nanos(&candidate).is_ok() {
-            return Some(candidate);
+        if let Ok(mtime) = fs.file_mtime_nanos(&candidate) {
+            hasher.update([1]);
+            hasher.update(mtime.to_be_bytes());
+            hasher.update(fs.file_size_bytes(&candidate).unwrap_or(0).to_be_bytes());
+        } else {
+            hasher.update([0]);
         }
     }
-    None
+    let digest = hasher.finalize();
+    let mut hi = [0_u8; 16];
+    let mut lo = [0_u8; 8];
+    hi.copy_from_slice(&digest[0..16]);
+    lo.copy_from_slice(&digest[16..24]);
+    (u128::from_be_bytes(hi), u64::from_be_bytes(lo))
 }
 
 fn kimi_session_dir_from_wire(wire_path: &str) -> Option<String> {
@@ -157,39 +175,68 @@ fn kimi_session_dir_from_wire(wire_path: &str) -> Option<String> {
     Some(session_dir.to_string_lossy().into_owned())
 }
 
+fn kimi_session_key_from_dir(session_dir: &str) -> Option<String> {
+    let path = Path::new(session_dir);
+    let sess = path.file_name()?.to_str()?.trim();
+    if sess.is_empty() {
+        return None;
+    }
+    let hash = path
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(std::ffi::OsStr::to_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    Some(hash.map_or_else(|| sess.to_owned(), |h| format!("{h}/{sess}")))
+}
+
 fn read_kimi_session_meta(
     fs: &dyn FileSystem,
     wire_path: &str,
-) -> (String, Option<String>, bool, bool) {
+) -> (Option<String>, String, Option<String>, bool, bool) {
     let Some(session_dir) = kimi_session_dir_from_wire(wire_path) else {
-        return ("kimi".to_owned(), None, true, false);
+        return (None, "kimi".to_owned(), None, true, false);
     };
-    for name in ["state.json", "metadata.json"] {
+    let session_id = kimi_session_key_from_dir(&session_dir);
+    let mut project: Option<String> = None;
+    let mut model: Option<String> = None;
+    let mut cacheable = true;
+    let mut partial = false;
+    // Merge available fields across both `state.json` and `metadata.json`.
+    for name in KIMI_META_FILES {
         let meta_path = join_path(&session_dir, &[name]);
         match fs.read_regular_bytes_bounded(&meta_path, KIMI_META_MAX_BYTES) {
             Ok((bytes, truncated)) => {
                 if truncated {
-                    return ("kimi".to_owned(), None, true, false);
+                    continue;
                 }
                 if let Ok(meta) = serde_json::from_slice::<KimiSessionMeta>(&bytes) {
-                    let project = meta
-                        .work_dir
-                        .as_deref()
-                        .or(meta.cwd.as_deref())
-                        .and_then(path_basename)
-                        .unwrap_or_else(|| "kimi".to_owned());
-                    let model = meta
-                        .model
-                        .map(|m| m.trim().to_owned())
-                        .filter(|m| !m.is_empty());
-                    return (project, model, true, false);
+                    if project.is_none() {
+                        project = meta
+                            .work_dir
+                            .as_deref()
+                            .or(meta.cwd.as_deref())
+                            .and_then(path_basename);
+                    }
+                    if model.is_none() {
+                        model = clean_non_empty(meta.model);
+                    }
                 }
             }
             Err(FsError::NotFound(_)) => {}
-            Err(err) => return ("kimi".to_owned(), None, false, is_read_failure(&err)),
+            Err(err) => {
+                cacheable = false;
+                partial |= is_read_failure(&err);
+            }
         }
     }
-    ("kimi".to_owned(), None, true, false)
+    (
+        session_id,
+        project.unwrap_or_else(|| "kimi".to_owned()),
+        model,
+        cacheable,
+        partial,
+    )
 }
 
 fn collect_kimi_root_files(
@@ -228,12 +275,12 @@ fn collect_kimi_root_files(
             if !is_real_dir_checked(fs, &sess_dir, partial) {
                 continue;
             }
-            let aux = kimi_aux_path(fs, &sess_dir);
+            let aux_fp = kimi_meta_fingerprint(fs, &sess_dir);
             let direct_wire = join_path(&sess_dir, &["wire.jsonl"]);
-            push_candidate_if_recent(
+            push_candidate_with_aux_fingerprint(
                 fs,
                 direct_wire,
-                aux.as_deref(),
+                aux_fp,
                 cutoff_secs,
                 &mut found,
                 partial,
@@ -243,10 +290,10 @@ fn collect_kimi_root_files(
                 let main_dir = join_path(&agents_dir, &["main"]);
                 if is_real_dir_checked(fs, &main_dir, partial) {
                     let nested_wire = join_path(&main_dir, &["wire.jsonl"]);
-                    push_candidate_if_recent(
+                    push_candidate_with_aux_fingerprint(
                         fs,
                         nested_wire,
-                        aux.as_deref(),
+                        aux_fp,
                         cutoff_secs,
                         &mut found,
                         partial,
@@ -281,6 +328,37 @@ fn clean_non_empty(raw: Option<String>) -> Option<String> {
     raw.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
 }
 
+fn fold_payload_meta(
+    mut p: KimiStatusPayload,
+    mut ts: Option<u64>,
+    mut msg_id: Option<String>,
+    mut model: Option<String>,
+    mut usage: Option<KimiTokenUsage>,
+) -> (
+    Option<u64>,
+    Option<String>,
+    Option<String>,
+    Option<KimiTokenUsage>,
+) {
+    loop {
+        ts = p
+            .timestamp
+            .as_ref()
+            .and_then(parse_json_timestamp_unix)
+            .or(ts);
+        msg_id = clean_non_empty(p.message_id).or(msg_id);
+        model = clean_non_empty(p.model).or(model);
+        if p.token_usage.is_some() {
+            usage = p.token_usage;
+        }
+        match p.payload {
+            Some(next) => p = *next,
+            None => break,
+        }
+    }
+    (ts, msg_id, model, usage)
+}
+
 fn extract_status_update(line: KimiWireLine) -> Option<KimiStatusUpdate> {
     let outer_ts = line.timestamp.as_ref().and_then(parse_json_timestamp_unix);
     let outer_id = clean_non_empty(line.message_id);
@@ -290,38 +368,24 @@ fn extract_status_update(line: KimiWireLine) -> Option<KimiStatusUpdate> {
         || line.method.as_deref() == Some("StatusUpdate");
     let inner = if is_direct {
         line.params.or(line.payload)
+    } else if line.method.as_deref() == Some("event")
+        && let Some(params) = line.params
+        && params.kind.as_deref() == Some("StatusUpdate")
+    {
+        Some(params)
     } else if let Some(msg) = line.message
         && msg.kind.as_deref() == Some("StatusUpdate")
     {
-        if msg.token_usage.is_some() {
-            Some(msg)
-        } else {
-            msg.payload.map(|b| *b)
-        }
+        Some(msg)
     } else {
         return None;
     };
 
-    let (ts, msg_id, model, usage) = match inner {
-        Some(p) => {
-            let inner_ts = p.timestamp.as_ref().and_then(parse_json_timestamp_unix);
-            let inner_id = clean_non_empty(p.message_id);
-            let inner_model = clean_non_empty(p.model);
-            let inner_usage = p
-                .token_usage
-                .or_else(|| p.payload.and_then(|sub| sub.token_usage))
-                .or(line.token_usage)?;
-            (
-                inner_ts.or(outer_ts),
-                inner_id.or(outer_id),
-                inner_model.or(outer_model),
-                inner_usage,
-            )
-        }
-        None => (outer_ts, outer_id, outer_model, line.token_usage?),
+    let (ts, msg_id, model, usage_opt) = match inner {
+        Some(p) => fold_payload_meta(p, outer_ts, outer_id, outer_model, line.token_usage),
+        None => (outer_ts, outer_id, outer_model, line.token_usage),
     };
-
-    let tokens = usage.to_token_counts();
+    let tokens = usage_opt?.to_token_counts();
     (!tokens.is_empty()).then_some(KimiStatusUpdate {
         ts,
         msg_id,
@@ -330,9 +394,8 @@ fn extract_status_update(line: KimiWireLine) -> Option<KimiStatusUpdate> {
     })
 }
 
-fn merge_kimi_message(prev: &mut KimiMsgAcc, incoming: KimiMsgAcc) {
-    let advances = incoming.tokens.output >= prev.tokens.output
-        && incoming.tokens.total() >= prev.tokens.total();
+fn merge_kimi_acc(prev: &mut KimiMsgAcc, incoming: KimiMsgAcc) {
+    let prev_tokens = prev.tokens;
     prev.tokens = TokenCounts {
         input: prev.tokens.input.max(incoming.tokens.input),
         output: prev.tokens.output.max(incoming.tokens.output),
@@ -340,13 +403,94 @@ fn merge_kimi_message(prev: &mut KimiMsgAcc, incoming: KimiMsgAcc) {
         cache_write: prev.tokens.cache_write.max(incoming.tokens.cache_write),
         reasoning: 0,
     };
-    if incoming.has_explicit_ts && (!prev.has_explicit_ts || advances) {
+    let take_incoming_meta = match (prev.has_explicit_ts, incoming.has_explicit_ts) {
+        (false, true) => true,
+        (true, false) => false,
+        (true, true) => match incoming.ts_unix_secs.cmp(&prev.ts_unix_secs) {
+            std::cmp::Ordering::Greater => true,
+            std::cmp::Ordering::Less => false,
+            std::cmp::Ordering::Equal => {
+                (
+                    incoming.tokens.output,
+                    incoming.tokens.total(),
+                    incoming.model.as_deref(),
+                ) > (
+                    prev_tokens.output,
+                    prev_tokens.total(),
+                    prev.model.as_deref(),
+                )
+            }
+        },
+        (false, false) => {
+            (
+                incoming.tokens.output,
+                incoming.tokens.total(),
+                incoming.model.as_deref(),
+            ) > (
+                prev_tokens.output,
+                prev_tokens.total(),
+                prev.model.as_deref(),
+            )
+        }
+    };
+    if take_incoming_meta {
         prev.ts_unix_secs = incoming.ts_unix_secs;
-        prev.has_explicit_ts = true;
+        prev.has_explicit_ts = incoming.has_explicit_ts;
+        if incoming.model.is_some() {
+            prev.model = incoming.model;
+        }
+    } else if prev.model.is_none() && incoming.model.is_some() {
+        prev.model = incoming.model;
     }
-    if let Some(model) = incoming.model {
-        prev.model = Some(model);
+}
+
+fn acc_to_event(rec: KimiMsgAcc, meta_model: Option<&str>) -> CachedSpendEvent {
+    CachedSpendEvent {
+        ts_unix_secs: rec.ts_unix_secs,
+        ts_inferred: !rec.has_explicit_ts,
+        provider: ProviderId::Kimi,
+        model: rec
+            .model
+            .or_else(|| meta_model.map(ToOwned::to_owned))
+            .unwrap_or_else(|| "unknown".to_owned()),
+        project: rec.project,
+        tokens: rec.tokens,
+        session_id: rec.session_id,
+        message_id: rec.message_id,
+        reported_cost_microusd: None,
+        reported_cost_exact: None,
     }
+}
+
+/// Deduplicates Kimi events across direct/nested `wire.jsonl` files and retained cache entries
+/// by `(session_id, message_id)`.
+#[must_use]
+pub(crate) fn reconcile_kimi_events(events: Vec<CachedSpendEvent>) -> Vec<CachedSpendEvent> {
+    let mut keyed: HashMap<(String, String), KimiMsgAcc> = HashMap::new();
+    let mut anonymous: Vec<CachedSpendEvent> = Vec::new();
+    for ev in events {
+        if let (Some(sid), Some(mid)) = (ev.session_id.clone(), ev.message_id.clone()) {
+            let model = (!ev.model.is_empty() && ev.model != "unknown").then_some(ev.model);
+            let rec = KimiMsgAcc {
+                ts_unix_secs: ev.ts_unix_secs,
+                has_explicit_ts: !ev.ts_inferred,
+                model,
+                project: ev.project,
+                session_id: Some(sid.clone()),
+                message_id: Some(mid.clone()),
+                tokens: ev.tokens,
+            };
+            if let Some(prev) = keyed.get_mut(&(sid.clone(), mid.clone())) {
+                merge_kimi_acc(prev, rec);
+            } else {
+                keyed.insert((sid, mid), rec);
+            }
+        } else {
+            anonymous.push(ev);
+        }
+    }
+    anonymous.extend(keyed.into_values().map(|rec| acc_to_event(rec, None)));
+    anonymous
 }
 
 /// Parses one Kimi CLI `wire.jsonl` file using symlink-safe regular file reads.
@@ -356,7 +500,8 @@ pub(crate) fn parse_kimi_file(
     dates: &DateMapper,
 ) -> Result<ParsedCachedFile, FsError> {
     let fallback_ts = fs.mtime_unix_secs(file_path).unwrap_or(0);
-    let (project, meta_model, cacheable, partial) = read_kimi_session_meta(fs, file_path);
+    let (session_id, project, meta_model, cacheable, partial) =
+        read_kimi_session_meta(fs, file_path);
 
     let mut keyed: HashMap<String, KimiMsgAcc> = HashMap::new();
     let mut anonymous: Vec<KimiMsgAcc> = Vec::new();
@@ -372,11 +517,14 @@ pub(crate) fn parse_kimi_file(
             ts_unix_secs: update.ts.unwrap_or(fallback_ts),
             has_explicit_ts: update.ts.is_some(),
             model: update.model,
+            project: project.clone(),
+            session_id: session_id.clone(),
+            message_id: update.msg_id.clone(),
             tokens: update.tokens,
         };
         if let Some(id) = update.msg_id {
             if let Some(prev) = keyed.get_mut(&id) {
-                merge_kimi_message(prev, rec);
+                merge_kimi_acc(prev, rec);
             } else {
                 keyed.insert(id, rec);
             }
@@ -388,18 +536,7 @@ pub(crate) fn parse_kimi_file(
     anonymous.extend(keyed.into_values());
     let extra_events: Vec<CachedSpendEvent> = anonymous
         .into_iter()
-        .map(|rec| CachedSpendEvent {
-            ts_unix_secs: rec.ts_unix_secs,
-            provider: ProviderId::Kimi,
-            model: rec
-                .model
-                .or_else(|| meta_model.clone())
-                .unwrap_or_else(|| "unknown".to_owned()),
-            project: project.clone(),
-            tokens: rec.tokens,
-            reported_cost_microusd: None,
-            reported_cost_exact: None,
-        })
+        .map(|rec| acc_to_event(rec, meta_model.as_deref()))
         .collect();
     let entries = replay_extra_events(dates, &extra_events);
     Ok(ParsedCachedFile::from_extra_events(
@@ -415,32 +552,51 @@ mod tests {
     use super::{detect_local_kimi_path, probe_with_cache};
     use crate::cache::CacheLoad;
     use crate::fs_adapter::{NullCommandRunner, RealFileSystem};
+    use crate::registry::probe_all;
     use crate::spend::probe_spend;
     use pace_core::{ProviderId, ProviderState, QuotaModel, SourceHealth, VirtualClock};
     use std::fs;
     use tempfile::TempDir;
 
     #[test]
-    fn kimi_wire_dedupes_message_ids_reads_meta_and_rejects_symlinks()
+    fn kimi_wire_envelopes_dedupe_cross_file_and_isolate_prompts()
     -> Result<(), Box<dyn std::error::Error>> {
         let tmp = TempDir::new()?;
         let home = tmp.path();
         let sess_dir = home.join(".kimi/sessions/hash1/sess-1");
         let main_dir = sess_dir.join("agents/main");
         fs::create_dir_all(&main_dir)?;
+        let sentinel = "SUPER_SECRET_PROMPT_SENTINEL_9481";
+        // `state.json` supplies work_dir only; fallback `metadata.json` supplies model.
         fs::write(
             sess_dir.join("state.json"),
-            r#"{"work_dir":"/src/my-kimi-app","model":"kimi-k2.5","prompt":"never-read"}"#,
+            format!(r#"{{"work_dir":"/src/my-kimi-app","prompt":"{sentinel}"}}"#),
+        )?;
+        fs::write(sess_dir.join("metadata.json"), r#"{"model":"kimi-k2.5"}"#)?;
+        // Direct + nested `wire.jsonl` share `(hash1/sess-1, m1)` and include reverse-order midnight updates.
+        fs::write(
+            sess_dir.join("wire.jsonl"),
+            format!(
+                concat!(
+                    "not json at all\n",
+                    r#"{{"type":"TurnBegin","prompt":"{0}"}}"#,
+                    "\n",
+                    r#"{{"type":"SteerInput","text":"{0}"}}"#,
+                    "\n",
+                    r#"{{"jsonrpc":"2.0","method":"event","params":{{"type":"StatusUpdate","timestamp":1765000000,"message_id":"m1","payload":{{"token_usage":{{"input_other":2000,"output":400}}}}}}}}"#,
+                    "\n",
+                ),
+                sentinel
+            ),
         )?;
         fs::write(
             main_dir.join("wire.jsonl"),
             concat!(
-                "not json at all\n",
-                r#"{"type":"StatusUpdate","timestamp":1765000000.5,"message_id":"m1","token_usage":{"input_other":1000,"output":200,"input_cache_read":100,"input_cache_creation":50}}"#,
+                r#"{"message":{"type":"StatusUpdate","payload":{"timestamp":"2025-12-06T00:05:00Z","message_id":"m2","model":"kimi-k2-thinking","token_usage":{"input_other":100,"output":50}}}}"#,
                 "\n",
-                r#"{"message":{"type":"StatusUpdate","payload":{"timestamp":1765000010,"message_id":"m1","model":"kimi-k2-thinking","token_usage":{"input_other":1500,"output":500,"input_cache_read":300,"input_cache_creation":50}}}}"#,
+                r#"{"message":{"type":"StatusUpdate","payload":{"timestamp":"2025-12-05T23:55:00Z","message_id":"m2","model":"kimi-k2","token_usage":{"input_other":300,"output":150}}}}"#,
                 "\n",
-                r#"{"jsonrpc":"2.0","method":"StatusUpdate","params":{"timestamp":1765000020,"message_id":"m2","model":"moonshot-v1-8k","token_usage":{"input_other":1000000,"output":1000000}}}"#,
+                r#"{"jsonrpc":"2.0","method":"StatusUpdate","params":{"timestamp":1765000020,"message_id":"m1","model":"moonshot-v1-8k","token_usage":{"input_other":1000000,"output":1000000}}}"#,
                 "\n",
             ),
         )?;
@@ -448,19 +604,18 @@ mod tests {
         #[cfg(unix)]
         {
             let outside = TempDir::new()?;
-            let secret_target = outside.path().join("wire.jsonl");
+            let target = outside.path().join("wire.jsonl");
             fs::write(
-                &secret_target,
+                &target,
                 r#"{"type":"StatusUpdate","timestamp":1765000020,"message_id":"sym","model":"kimi-k2","token_usage":{"input_other":999999,"output":999999}}"#,
             )?;
             let sym_sess = home.join(".kimi-code/sessions/h2/s2");
             fs::create_dir_all(&sym_sess)?;
-            std::os::unix::fs::symlink(&secret_target, sym_sess.join("wire.jsonl"))?;
+            std::os::unix::fs::symlink(&target, sym_sess.join("wire.jsonl"))?;
         }
 
         let fs_handle = RealFileSystem::with_home(home.to_string_lossy().into_owned());
-        let detected = detect_local_kimi_path(&fs_handle);
-        assert!(detected.is_some());
+        assert!(detect_local_kimi_path(&fs_handle).is_some());
 
         let clock = VirtualClock::new(1_765_000_100);
         let snap = probe_with_cache(&fs_handle, &NullCommandRunner, &clock, &CacheLoad::Missing);
@@ -468,25 +623,117 @@ mod tests {
         assert_eq!(snap.quota_model, Some(QuotaModel::LocalSessionOnly));
         assert!(matches!(
             snap.state,
-            ProviderState::Unconfigured { ref hint } if hint.as_str().contains("pace budget set kimi")
+            ProviderState::Unconfigured { ref hint }
+                if hint.as_str().contains("pace budget set kimi")
+                    && !hint.as_str().contains("pace auth")
         ));
 
+        let dash_json = serde_json::to_string(&probe_all(&fs_handle, &NullCommandRunner, &clock))?;
+        assert!(!dash_json.contains(sentinel));
+
         let spend = probe_spend(&fs_handle, &NullCommandRunner, &clock, 0, 7, None, true);
+        let spend_json = serde_json::to_string(&spend)?;
+        assert!(!spend_json.contains(sentinel));
         let kimi = spend
             .by_provider
             .iter()
             .find(|p| p.provider_id == ProviderId::Kimi)
             .ok_or("missing kimi spend")?;
-        // m1 deduped (1500+500+300+50 = 2350) + m2 (2_000_000) = 2_002_350; symlink ignored.
-        assert_eq!(kimi.today_tokens, 2_002_350);
+        // m1 reconciled across direct+nested = 2_000_000 (moonshot-v1-8k); m2 max(100,300)+max(50,150)=450 on 2025-12-06.
+        assert_eq!(kimi.today_tokens, 2_000_450);
         assert_eq!(
             kimi.top_project
                 .as_ref()
                 .map(pace_core::NonEmptyLabel::as_str),
             Some("my-kimi-app")
         );
-        // m2 moonshot-v1-8k: $0.20 + $2.00 = $2.20; m1 kimi-k2-thinking: small positive cost.
-        assert!(kimi.today_cost_usd > 2.20 && kimi.today_cost_usd < 2.21);
+        let m2_row = spend
+            .by_model
+            .iter()
+            .find(|m| m.provider_id == ProviderId::Kimi && m.model.as_str() == "kimi-k2-thinking")
+            .ok_or("expected newer kimi-k2-thinking model to win reverse-order dedupe")?;
+        assert_eq!(m2_row.total_tokens, 450);
+        Ok(())
+    }
+
+    #[test]
+    fn kimi_metadata_fallback_handles_empty_malformed_oversized_and_cache_invalidation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let home = tmp.path();
+        let cache_dir = home.join(".cache");
+        let sess_dir = home.join(".kimi/sessions/h1/s1");
+        fs::create_dir_all(&sess_dir)?;
+        fs::write(
+            sess_dir.join("wire.jsonl"),
+            r#"{"type":"StatusUpdate","timestamp":1765000000,"message_id":"m1","token_usage":{"input_other":100,"output":50}}"#,
+        )?;
+        let fs_handle = RealFileSystem::with_home(home.to_string_lossy().into_owned());
+        let clock = VirtualClock::new(1_765_000_060);
+
+        // Oversized `state.json` (> 64 KiB) falls through cleanly to `metadata.json`.
+        fs::write(sess_dir.join("state.json"), vec![b'x'; 70 * 1024])?;
+        fs::write(sess_dir.join("metadata.json"), r#"{"model":"kimi-k2"}"#)?;
+        let s1 = probe_spend(
+            &fs_handle,
+            &NullCommandRunner,
+            &clock,
+            0,
+            7,
+            Some(&cache_dir),
+            false,
+        );
+        assert_eq!(
+            s1.by_provider[0]
+                .top_model
+                .as_ref()
+                .map(pace_core::NonEmptyLabel::as_str),
+            Some("kimi-k2")
+        );
+
+        // Updating fallback `metadata.json` invalidates the cached ledger via combined aux fingerprint.
+        fs::write(sess_dir.join("state.json"), "{bad json")?;
+        fs::write(
+            sess_dir.join("metadata.json"),
+            r#"{"work_dir":"/src/updated","model":"kimi-k2.5"}"#,
+        )?;
+        let s2 = probe_spend(
+            &fs_handle,
+            &NullCommandRunner,
+            &clock,
+            0,
+            7,
+            Some(&cache_dir),
+            false,
+        );
+        assert_eq!(
+            s2.by_provider[0]
+                .top_model
+                .as_ref()
+                .map(pace_core::NonEmptyLabel::as_str),
+            Some("kimi-k2.5")
+        );
+        assert_eq!(
+            s2.by_provider[0]
+                .top_project
+                .as_ref()
+                .map(pace_core::NonEmptyLabel::as_str),
+            Some("updated")
+        );
+
+        // Empty `state.json` + empty `metadata.json` stay safe with fallback labels.
+        fs::write(sess_dir.join("state.json"), "")?;
+        fs::write(sess_dir.join("metadata.json"), "")?;
+        let s3 = probe_spend(
+            &fs_handle,
+            &NullCommandRunner,
+            &clock,
+            0,
+            7,
+            Some(&cache_dir),
+            true,
+        );
+        assert_eq!(s3.today.total_tokens, 150);
         Ok(())
     }
 }

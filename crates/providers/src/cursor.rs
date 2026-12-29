@@ -1,4 +1,4 @@
-use crate::cache::{CacheLoad, join_path, probe_local_only_with_cache};
+use crate::cache::{CacheLoad, detect_first_home_entry, probe_local_only_with_cache};
 use crate::spend::{
     CachedSpendEvent, CandidateFile, DateMapper, ParsedCachedFile, collect_single_file_roots,
     optional_cost_fields, parse_json_timestamp_unix, parse_nonneg_cost_raw, replay_extra_events,
@@ -15,9 +15,10 @@ const CURSOR_DIR_SPECS: [&[&str]; 3] = [
     &[".config", "Cursor"],
     &["Library", "Application Support", "Cursor"],
 ];
+// Canonical precedence: explicit Pace export wins over third-party tracker log.
 const CURSOR_FILE_SPECS: [(&[&str], &str); 2] = [
-    (&[".cursor-usage-tracker", "logs"], "usage-tokens.jsonl"),
     (&[".cache", "pace"], "cursor-usage.jsonl"),
+    (&[".cursor-usage-tracker", "logs"], "usage-tokens.jsonl"),
 ];
 const CURSOR_HINT: &str = "Cursor detected; Pace intentionally does not read Cursor's credential-bearing database. Run `pace budget set cursor <usd>/month` with a non-secret usage export (~/.cache/pace/cursor-usage.jsonl) or usage.json.";
 
@@ -39,31 +40,11 @@ struct CursorExportLine {
     cost_usd: Option<Box<RawValue>>,
 }
 
-/// Returns the first detected Cursor directory or non-secret usage export path.
+/// Returns the first detected real Cursor directory or non-secret usage export path.
 /// Never reads Cursor's credential-bearing local database or `storage.json`.
 #[must_use]
 pub(crate) fn detect_local_cursor_path(fs: &dyn FileSystem) -> Option<String> {
-    let home = fs.home_dir()?;
-    for dirs in CURSOR_DIR_SPECS {
-        let mut path = home.to_owned();
-        for seg in dirs {
-            path = join_path(&path, &[seg]);
-        }
-        if fs.is_dir(&path) {
-            return Some(path);
-        }
-    }
-    for (dirs, file) in CURSOR_FILE_SPECS {
-        let mut path = home.to_owned();
-        for seg in dirs {
-            path = join_path(&path, &[seg]);
-        }
-        let full = join_path(&path, &[file]);
-        if fs.file_mtime_nanos(&full).is_ok() {
-            return Some(full);
-        }
-    }
-    None
+    detect_first_home_entry(fs, &CURSOR_DIR_SPECS, &CURSOR_FILE_SPECS)
 }
 
 /// Probes local Cursor presence and optional `usage.json` cache fallback.
@@ -105,7 +86,13 @@ pub(crate) fn parse_cursor_file(
 
     fs.visit_lines_matching(
         file_path,
-        &["\"input_tokens\"", "\"output_tokens\"", "\"cost_usd\""],
+        &[
+            "\"input_tokens\"",
+            "\"output_tokens\"",
+            "\"cache_read_tokens\"",
+            "\"cache_creation_tokens\"",
+            "\"cost_usd\"",
+        ],
         &mut |raw| {
             let Ok(line) = serde_json::from_str::<CursorExportLine>(raw) else {
                 return;
@@ -124,11 +111,7 @@ pub(crate) fn parse_cursor_file(
             if tokens.is_empty() && cost.as_ref().is_none_or(ExactMicroDecimal::is_zero) {
                 return;
             }
-            let ts_unix_secs = line
-                .timestamp
-                .as_ref()
-                .and_then(parse_json_timestamp_unix)
-                .unwrap_or(fallback_ts);
+            let parsed_ts = line.timestamp.as_ref().and_then(parse_json_timestamp_unix);
             let model = line
                 .model
                 .map(|m| m.trim().to_owned())
@@ -136,11 +119,14 @@ pub(crate) fn parse_cursor_file(
                 .unwrap_or_else(|| "unknown".to_owned());
             let (reported_cost_microusd, reported_cost_exact) = optional_cost_fields(cost);
             extra_events.push(CachedSpendEvent {
-                ts_unix_secs,
+                ts_unix_secs: parsed_ts.unwrap_or(fallback_ts),
+                ts_inferred: parsed_ts.is_none(),
                 provider: ProviderId::Cursor,
                 model,
                 project: "cursor".to_owned(),
                 tokens,
+                session_id: None,
+                message_id: None,
                 reported_cost_microusd,
                 reported_cost_exact,
             });
@@ -274,7 +260,7 @@ mod tests {
     }
 
     #[test]
-    fn cursor_detects_presence_scans_export_and_never_touches_forbidden_files()
+    fn cursor_allowlist_cache_only_tokens_and_precedence_hold()
     -> Result<(), Box<dyn std::error::Error>> {
         let tmp = TempDir::new()?;
         let home = tmp.path();
@@ -285,15 +271,25 @@ mod tests {
         )?;
         let export_dir = home.join(".cache/pace");
         fs::create_dir_all(&export_dir)?;
+        // Includes cache-only lines (no input_tokens / output_tokens / cost_usd keys).
         fs::write(
             export_dir.join("cursor-usage.jsonl"),
             concat!(
                 "invalid json\n",
-                r#"{"timestamp":"2025-12-06T12:00:00Z","model":"gpt-4o","input_tokens":1000000,"output_tokens":0,"cache_read_tokens":0,"cache_creation_tokens":0}"#,
+                r#"{"timestamp":"2025-12-06T12:00:00Z","model":"gpt-4o","input_tokens":1000000,"output_tokens":0}"#,
                 "\n",
-                r#"{"timestamp":1765022400,"model":"custom","input_tokens":500,"output_tokens":250,"cost_usd":1.25}"#,
+                r#"{"timestamp":1765022400,"model":"claude-sonnet-4","cache_read_tokens":1000000}"#,
+                "\n",
+                r#"{"timestamp":1765022460,"model":"claude-sonnet-4","cache_creation_tokens":1000000}"#,
                 "\n",
             ),
+        )?;
+        // Secondary tracker export must NOT be summed when canonical export exists.
+        let secondary_dir = home.join(".cursor-usage-tracker/logs");
+        fs::create_dir_all(&secondary_dir)?;
+        fs::write(
+            secondary_dir.join("usage-tokens.jsonl"),
+            r#"{"timestamp":1765022400,"model":"gpt-4o","input_tokens":555555,"cost_usd":9.99}"#,
         )?;
 
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -320,17 +316,63 @@ mod tests {
             .iter()
             .find(|p| p.provider_id == ProviderId::Cursor)
             .ok_or("missing cursor spend")?;
-        assert_eq!(cursor.today_tokens, 1_000_750);
-        // gpt-4o 1M input = $2.50 + reported $1.25 = $3.75
-        assert!((cursor.today_cost_usd - 3.75).abs() < 1e-6);
+        assert_eq!(cursor.today_tokens, 3_000_000);
+        // gpt-4o 1M in ($2.50) + sonnet-4 1M cache read ($0.30) + sonnet-4 1M cache write ($3.75) = $6.55.
+        assert!((cursor.today_cost_usd - 6.55).abs() < 1e-6);
+        assert_eq!(spend.recent_tokens_per_min, Some(600_000));
 
+        // Strict allowlist: only expected root/config/export paths may be inspected.
+        let allowed_suffixes = [
+            "",
+            "/.cursor",
+            "/.config",
+            "/.config/Cursor",
+            "/.cache",
+            "/.cache/pace",
+            "/.cache/pace/cursor-usage.jsonl",
+            "/.cursor-usage-tracker",
+            "/.cursor-usage-tracker/logs",
+            "/.cursor-usage-tracker/logs/usage-tokens.jsonl",
+            "/.claude",
+            "/.codex",
+            "/.gemini",
+            "/.grok",
+            "/.copilot",
+            "/.kimi",
+            "/.kimi-code",
+            "/.aider",
+            "/.config/aider",
+        ];
+        let home_str = home.to_string_lossy().into_owned();
         let paths = seen.lock().map_err(|_| "mutex poisoned")?.clone();
-        assert!(
-            paths
-                .iter()
-                .all(|p| !p.contains("storage.json") && !p.contains("globalStorage")),
-            "unexpected forbidden path access: {paths:?}"
-        );
+        for p in &paths {
+            let rel = p.strip_prefix(&home_str).unwrap_or(p.as_str());
+            assert!(
+                allowed_suffixes.contains(&rel),
+                "unexpected path accessed outside allowlist: {rel}"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cursor_rejects_symlinked_export_parent_and_file() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let outside = TempDir::new()?;
+        let home = tmp.path();
+        fs::write(
+            outside.path().join("cursor-usage.jsonl"),
+            r#"{"timestamp":1765022400,"model":"gpt-4o","input_tokens":100000}"#,
+        )?;
+        fs::create_dir_all(home.join(".cache"))?;
+        std::os::unix::fs::symlink(outside.path(), home.join(".cache/pace"))?;
+
+        let fs_handle = RealFileSystem::with_home(home.to_string_lossy().into_owned());
+        assert_eq!(detect_local_cursor_path(&fs_handle), None);
+        let clock = VirtualClock::new(1_765_022_500);
+        let spend = probe_spend(&fs_handle, &NullCommandRunner, &clock, 0, 7, None, true);
+        assert_eq!(spend.today.total_tokens, 0);
         Ok(())
     }
 }

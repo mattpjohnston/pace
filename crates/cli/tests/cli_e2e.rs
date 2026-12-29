@@ -2348,5 +2348,29 @@ fn cli_budget_rejects_unsupported_optional_and_custom_set_but_allows_list_and_un
     assert!(after.status.success());
     let after_cfg: pace_core::BudgetConfig = serde_json::from_slice(&after.stdout)?;
     assert_eq!(after_cfg.rules, [] as [pace_core::BudgetRule; 0]);
+
+    // Tier A local adapters now accept `pace budget set`.
+    for (prov, spec) in [
+        ("kimi", "20/month"),
+        ("aider", "15/month"),
+        ("cursor", "10/month"),
+    ] {
+        let set_out = run_budget_isolated(
+            fake_home.path(),
+            &["budget", "set", prov, spec, "--fixture-dir", &fixture_str],
+        )?;
+        assert!(
+            set_out.status.success(),
+            "budget set {prov} {spec} failed: {}",
+            String::from_utf8_lossy(&set_out.stderr)
+        );
+    }
+    let tier_a_list = run_budget_isolated(
+        fake_home.path(),
+        &["budget", "list", "--json", "--fixture-dir", &fixture_str],
+    )?;
+    assert!(tier_a_list.status.success());
+    let tier_a_cfg: pace_core::BudgetConfig = serde_json::from_slice(&tier_a_list.stdout)?;
+    assert_eq!(tier_a_cfg.rules.len(), 3);
     Ok(())
 }

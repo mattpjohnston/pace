@@ -1,4 +1,4 @@
-use crate::cache::{CacheLoad, join_path, probe_local_only_with_cache};
+use crate::cache::{CacheLoad, detect_first_home_entry, probe_local_only_with_cache};
 use crate::spend::{
     CachedSpendEvent, CandidateFile, DateMapper, ParsedCachedFile, collect_single_file_roots,
     optional_cost_fields, parse_json_timestamp_unix, parse_nonneg_cost_raw, replay_extra_events,
@@ -10,11 +10,13 @@ use pace_core::{
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
+const AIDER_DIR_SPECS: [&[&str]; 1] = [&[".aider"]];
+// Canonical precedence: `~/.aider/analytics.jsonl` wins over `~/.config/aider/analytics.jsonl`.
 const AIDER_FILE_SPECS: [(&[&str], &str); 2] = [
     (&[".aider"], "analytics.jsonl"),
     (&[".config", "aider"], "analytics.jsonl"),
 ];
-const AIDER_HINT: &str = "Aider detected; run `pace budget set aider <usd>/month` to track local spend from analytics.jsonl.";
+const AIDER_HINT: &str = "Aider detected; enable `--analytics-log ~/.aider/analytics.jsonl` and run `pace budget set aider <usd>/month` to track local spend.";
 
 #[derive(Debug, Deserialize)]
 struct AiderLine {
@@ -38,25 +40,10 @@ struct AiderProperties {
     cost: Option<Box<RawValue>>,
 }
 
-/// Returns the first detected local Aider directory or `analytics.jsonl` without reading secrets.
+/// Returns the first detected real local Aider directory or `analytics.jsonl` without reading secrets.
 #[must_use]
 pub(crate) fn detect_local_aider_path(fs: &dyn FileSystem) -> Option<String> {
-    let home = fs.home_dir()?;
-    let dot_aider = join_path(home, &[".aider"]);
-    if fs.is_dir(&dot_aider) {
-        return Some(dot_aider);
-    }
-    for (dirs, file) in AIDER_FILE_SPECS {
-        let mut path = home.to_owned();
-        for seg in dirs {
-            path = join_path(&path, &[seg]);
-        }
-        let full = join_path(&path, &[file]);
-        if fs.file_mtime_nanos(&full).is_ok() {
-            return Some(full);
-        }
-    }
-    None
+    detect_first_home_entry(fs, &AIDER_DIR_SPECS, &AIDER_FILE_SPECS)
 }
 
 /// Probes local Aider presence and optional `usage.json` cache fallback.
@@ -120,11 +107,7 @@ pub(crate) fn parse_aider_file(
         if tokens.is_empty() && cost.as_ref().is_none_or(ExactMicroDecimal::is_zero) {
             return;
         }
-        let ts_unix_secs = line
-            .time
-            .as_ref()
-            .and_then(parse_json_timestamp_unix)
-            .unwrap_or(fallback_ts);
+        let parsed_ts = line.time.as_ref().and_then(parse_json_timestamp_unix);
         let model = props
             .main_model
             .map(|m| m.trim().to_owned())
@@ -132,11 +115,14 @@ pub(crate) fn parse_aider_file(
             .unwrap_or_else(|| "unknown".to_owned());
         let (reported_cost_microusd, reported_cost_exact) = optional_cost_fields(cost);
         extra_events.push(CachedSpendEvent {
-            ts_unix_secs,
+            ts_unix_secs: parsed_ts.unwrap_or(fallback_ts),
+            ts_inferred: parsed_ts.is_none(),
             provider: ProviderId::Aider,
             model,
             project: "aider".to_owned(),
             tokens,
+            session_id: None,
+            message_id: None,
             reported_cost_microusd,
             reported_cost_exact,
         });
@@ -162,7 +148,7 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
-    fn aider_analytics_handles_reported_priced_unpriced_and_malformed_lines()
+    fn aider_analytics_handles_reported_priced_unpriced_and_canonical_precedence()
     -> Result<(), Box<dyn std::error::Error>> {
         let tmp = TempDir::new()?;
         let home = tmp.path();
@@ -176,11 +162,11 @@ mod tests {
                 "\n",
                 r#"{"event":"message_send","time":1765000000,"properties":{"main_model":"claude-sonnet-4","prompt_tokens":1000,"completion_tokens":500,"total_tokens":1500,"cost":0.25}}"#,
                 "\n",
-                r#"{"event":"message_send","time":1765000005,"properties":{"main_model":"deepseek-chat","prompt_tokens":1000000,"completion_tokens":1000000,"total_tokens":2000000}}"#,
+                r#"{"event":"message_send","time":1765000005,"properties":{"main_model":"deepseek-v3","prompt_tokens":1000000,"completion_tokens":1000000,"total_tokens":2000000}}"#,
                 "\n",
                 r#"{"event":"message_send","time":1765000010,"properties":{"main_model":"local-mystery-model","prompt_tokens":500,"completion_tokens":100,"cost":-5.0}}"#,
                 "\n",
-                r#"{"event":"message_send","time":1765000015,"properties":{"main_model":"free-model","prompt_tokens":200,"completion_tokens":50,"cost":0.0}}"#,
+                r#"{"event":"message_send","time":1765000015,"properties":{"main_model":"free-model","prompt_tokens":200,"completion_tokens":50,"cost":-0.0}}"#,
                 "\n",
             ),
         )?;
@@ -194,7 +180,9 @@ mod tests {
         assert_eq!(snap.quota_model, Some(QuotaModel::LocalSessionOnly));
         assert!(matches!(
             snap.state,
-            ProviderState::Unconfigured { ref hint } if hint.as_str().contains("pace budget set aider")
+            ProviderState::Unconfigured { ref hint }
+                if hint.as_str().contains("--analytics-log")
+                    && hint.as_str().contains("pace budget set aider")
         ));
 
         let spend = probe_spend(&fs_handle, &NullCommandRunner, &clock, 0, 7, None, true);
@@ -205,9 +193,24 @@ mod tests {
             .ok_or("missing aider spend")?;
         // 1500 + 2_000_000 + 600 + 250 = 2_002_350
         assert_eq!(aider.today_tokens, 2_002_350);
-        // reported 0.25 + deepseek-chat (0.28 + 0.42 = 0.70) + unpriced 0 + free 0 = 0.95
-        assert!((aider.today_cost_usd - 0.95).abs() < 1e-6);
+        // reported 0.25 + deepseek-v3 (0.27 + 1.10 = 1.37) + unpriced 0 + `-0.0` free 0 = 1.62
+        assert!((aider.today_cost_usd - 1.62).abs() < 1e-6);
         assert!(aider.has_unpriced);
+
+        // When canonical `~/.aider/analytics.jsonl` also exists, secondary log is NOT summed.
+        fs::create_dir_all(home.join(".aider"))?;
+        fs::write(
+            home.join(".aider/analytics.jsonl"),
+            r#"{"event":"message_send","time":1765000020,"properties":{"main_model":"gpt-4o","prompt_tokens":100,"completion_tokens":50,"cost":0.10}}"#,
+        )?;
+        let deduped = probe_spend(&fs_handle, &NullCommandRunner, &clock, 0, 7, None, true);
+        let aider_only = deduped
+            .by_provider
+            .iter()
+            .find(|p| p.provider_id == ProviderId::Aider)
+            .ok_or("missing canonical aider spend")?;
+        assert_eq!(aider_only.today_tokens, 150);
+        assert!((aider_only.today_cost_usd - 0.10).abs() < 1e-6);
         Ok(())
     }
 }
