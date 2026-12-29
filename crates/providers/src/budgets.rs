@@ -551,12 +551,12 @@ fn build_budget_windows(
     let mut new_windows: Vec<QuotaWindow> = Vec::with_capacity(applicable.len());
 
     for rule in applicable {
-        if !has_collector {
-            withheld_unavailable = true;
-            continue;
-        }
         if is_partial {
             withheld_partial = true;
+            continue;
+        }
+        if !has_collector {
+            withheld_unavailable = true;
             continue;
         }
         let is_unpriced = match rule.period {
@@ -677,10 +677,12 @@ pub(crate) fn attach_local_budgets_with_tz(
     if targets.is_empty() {
         return;
     }
-    let (spend, anchor_tz_offset) =
+    let (spend, anchor_tz_offset, opencode_collected) =
         crate::spend::probe_spend_for_budgets(fs, cmd, clock, tz, 31, persist_cache_root);
     let mut totals = summarize_spend_for_budgets(&spend, anchor_tz_offset);
-    totals.collected_providers.insert(ProviderId::OpenCodeGo);
+    if opencode_collected {
+        totals.collected_providers.insert(ProviderId::OpenCodeGo);
+    }
     if fs.home_dir().is_some() {
         for id in [
             ProviderId::ClaudePro,
@@ -1033,20 +1035,74 @@ mod tests {
         assert_eq!(s_wins.len(), 1);
 
         assert!(matches!(providers[2].state, ProviderState::Degraded { .. }));
-        assert_eq!(providers[3].source_health, SourceHealth::LiveLocal);
-        assert_eq!(providers[3].quota_model, Some(QuotaModel::CreditBalance));
+        // Absent `opencode` with no cache must NOT fabricate $0 or promote to LiveLocal.
+        assert_eq!(providers[3].source_health, SourceHealth::ParseError);
+        assert!(matches!(
+            &providers[3].state,
+            ProviderState::Degraded { reason } if reason.as_str().contains("unavailable")
+        ));
+        Ok(())
+    }
+
+    struct ZeroOpenCodeCmd;
+    impl pace_core::CommandRunner for ZeroOpenCodeCmd {
+        fn run(
+            &self,
+            program: &str,
+            _args: &[&str],
+            _timeout_ms: u64,
+        ) -> Result<pace_core::CommandOutput, pace_core::CommandError> {
+            if program == "opencode" {
+                return Ok(pace_core::CommandOutput {
+                    exit_code: 0,
+                    stdout: r#"{"cost":0}"#.to_owned(),
+                    stderr: String::new(),
+                });
+            }
+            Err(pace_core::CommandError::NotFound(program.to_owned()))
+        }
+    }
+
+    #[test]
+    fn opencode_zero_spend_promotes_honestly_when_stats_succeeds()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let clock = VirtualClock::new(1_747_310_400);
+        let mut cfg = BudgetConfig::default();
+        cfg.upsert(BudgetRule::new(
+            ProviderId::OpenCodeGo,
+            None,
+            BudgetPeriod::Daily,
+            UsdAmount::new(10.0)?,
+        )?)?;
+        let mut providers = vec![make_unconfigured(
+            ProviderId::OpenCodeGo,
+            SourceHealth::Missing,
+            None,
+            "not installed",
+        )];
+        attach_local_budgets(
+            &NoHomeFs,
+            &ZeroOpenCodeCmd,
+            &clock,
+            0,
+            None,
+            &cfg,
+            &mut providers,
+        );
+        assert_eq!(providers[0].source_health, SourceHealth::LiveLocal);
+        assert_eq!(providers[0].quota_model, Some(QuotaModel::CreditBalance));
         let ProviderState::Active {
             plan_label,
-            windows: o_wins,
+            windows,
             ..
-        } = &providers[3].state
+        } = &providers[0].state
         else {
-            return Err("expected promoted unconfigured provider".into());
+            return Err("expected promoted OpenCode budget on zero-spend success".into());
         };
         assert_eq!(plan_label.as_str(), "Local budget");
-        assert_eq!(o_wins.len(), 1);
-        assert_eq!(o_wins[0].cost_usd, Some(UsdAmount::ZERO));
-        assert_eq!(o_wins[0].budget_usd, Some(UsdAmount::new(10.0)?));
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].cost_usd, Some(UsdAmount::ZERO));
+        assert_eq!(windows[0].budget_usd, Some(UsdAmount::new(10.0)?));
         Ok(())
     }
 

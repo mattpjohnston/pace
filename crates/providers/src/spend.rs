@@ -7423,6 +7423,12 @@ fn opencode_cache_key(fs: &dyn FileSystem, window_days: u16) -> String {
     format!("{window_days}|{}|{home}|{}|{data}", home.len(), data.len())
 }
 
+struct OpenCodeCollectResult {
+    entries: Vec<SpendRollupEntry>,
+    partial: bool,
+    collected: bool,
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "1-day OpenCode probe coordinates timezone key, cache fallback, and merge updates"
@@ -7436,7 +7442,7 @@ fn collect_opencode_one_day(
     cache: &TokenLedgerCacheFile,
     updates: &mut LedgerUpdates,
     force: bool,
-) -> (Vec<SpendRollupEntry>, bool) {
+) -> OpenCodeCollectResult {
     let today_res = run_opencode_stats(cmd, "0");
     let week_res = run_opencode_stats(cmd, "7");
     let any_failed = today_res.is_failed() || week_res.is_failed();
@@ -7445,14 +7451,20 @@ fn collect_opencode_one_day(
     let Some(today_stats) = today_stats else {
         if let Some(week) = week_stats {
             updates.opencode_remove = Some(cache_key.to_owned());
-            return (
-                collect_opencode_partial_inner(None, Some(week), today_date),
-                true,
-            );
+            return OpenCodeCollectResult {
+                entries: collect_opencode_partial_inner(None, Some(week), today_date),
+                partial: true,
+                collected: true,
+            };
         }
         let fallback = opencode_stale_fallback(cache, cache_key, zone_key, now_unix_secs, force);
-        let partial = any_failed || !fallback.is_empty();
-        return (fallback, partial);
+        let collected = !fallback.is_empty();
+        let partial = any_failed || collected;
+        return OpenCodeCollectResult {
+            entries: fallback,
+            partial,
+            collected,
+        };
     };
     let today_totals = aggregate_opencode_payload(today_stats);
     let today_day = ymd_to_days_since_epoch(today_date).unwrap_or(0);
@@ -7495,7 +7507,11 @@ fn collect_opencode_one_day(
     } else {
         updates.opencode_remove = Some(cache_key.to_owned());
     }
-    (entries, partial)
+    OpenCodeCollectResult {
+        entries,
+        partial,
+        collected: true,
+    }
 }
 
 fn opencode_stale_fallback(
@@ -7564,7 +7580,7 @@ fn collect_opencode_entries(
     cache: &TokenLedgerCacheFile,
     updates: &mut LedgerUpdates,
     force: bool,
-) -> (Vec<SpendRollupEntry>, bool) {
+) -> OpenCodeCollectResult {
     if !force
         && let Some(cached) = cache.opencode_caches.get(cache_key)
         && cached.zone_key == zone_key
@@ -7572,7 +7588,11 @@ fn collect_opencode_entries(
             .checked_sub(cached.captured_at_unix_secs)
             .is_some_and(|age| age < OPENCODE_STATS_TTL_SECS)
     {
-        return (cached.entries.clone(), false);
+        return OpenCodeCollectResult {
+            entries: cached.entries.clone(),
+            partial: false,
+            collected: true,
+        };
     }
 
     if window_days <= 1 {
@@ -7617,14 +7637,20 @@ fn collect_opencode_entries(
     let Some(period) = period_opt else {
         if today_payload.is_some() || week_payload.is_some() {
             updates.opencode_remove = Some(cache_key.to_owned());
-            return (
-                collect_opencode_partial_inner(today_payload, week_payload, today_date),
-                true,
-            );
+            return OpenCodeCollectResult {
+                entries: collect_opencode_partial_inner(today_payload, week_payload, today_date),
+                partial: true,
+                collected: true,
+            };
         }
         let fallback = opencode_stale_fallback(cache, cache_key, zone_key, now_unix_secs, force);
-        let partial = any_failed || !fallback.is_empty();
-        return (fallback, partial);
+        let collected = !fallback.is_empty();
+        let partial = any_failed || collected;
+        return OpenCodeCollectResult {
+            entries: fallback,
+            partial,
+            collected,
+        };
     };
 
     let probe_partial =
@@ -7644,7 +7670,11 @@ fn collect_opencode_entries(
     } else {
         updates.opencode_remove = Some(cache_key.to_owned());
     }
-    (entries, partial)
+    OpenCodeCollectResult {
+        entries,
+        partial,
+        collected: true,
+    }
 }
 
 /// Resolves the host system's current UTC offset in seconds for `now_unix_secs`.
@@ -7665,7 +7695,8 @@ pub(crate) enum SpendTimeZone {
     Named(jiff::tz::TimeZone),
 }
 
-/// Scans local spend logs using DST-accurate calendar attribution and returns `(snapshot, today_tz_offset)`.
+/// Scans local spend logs using DST-accurate calendar attribution and returns
+/// `(snapshot, today_tz_offset, opencode_collected)`.
 #[must_use]
 pub(crate) fn probe_spend_for_budgets(
     fs: &dyn FileSystem,
@@ -7674,16 +7705,17 @@ pub(crate) fn probe_spend_for_budgets(
     tz: &SpendTimeZone,
     window_days: u16,
     cache_root: Option<&Path>,
-) -> (SpendSnapshot, i32) {
+) -> (SpendSnapshot, i32, bool) {
     let dates = match tz {
         SpendTimeZone::SystemLocal => DateMapper::system_local(),
         SpendTimeZone::FixedOffset(off) => DateMapper::FixedOffset(*off),
         #[cfg(test)]
         SpendTimeZone::Named(zone) => DateMapper::SystemLocal(zone.clone()),
     };
-    let snapshot = probe_spend_inner(fs, cmd, clock, &dates, window_days, cache_root, false, true);
+    let (snapshot, opencode_collected) =
+        probe_spend_inner(fs, cmd, clock, &dates, window_days, cache_root, false, true);
     let today_tz_offset = dates.offset_at(snapshot.captured_at_unix_secs);
-    (snapshot, today_tz_offset)
+    (snapshot, today_tz_offset, opencode_collected)
 }
 
 /// Scans all 5 Tier-1 local provider session logs incrementally and aggregates a [`SpendSnapshot`].
@@ -7702,7 +7734,7 @@ pub fn probe_spend(
     force: bool,
 ) -> SpendSnapshot {
     let dates = DateMapper::FixedOffset(tz_offset_secs);
-    probe_spend_inner(fs, cmd, clock, &dates, window_days, cache_root, force, true)
+    probe_spend_inner(fs, cmd, clock, &dates, window_days, cache_root, force, true).0
 }
 
 #[allow(
@@ -7944,7 +7976,7 @@ fn probe_spend_inner(
     cache_root: Option<&Path>,
     force: bool,
     apply_mtime_cutoff: bool,
-) -> SpendSnapshot {
+) -> (SpendSnapshot, bool) {
     let now_secs = clock.now_unix_secs();
     let clamped_days = window_days.clamp(1, pace_core::MAX_SPEND_WINDOW_DAYS);
     let today_date = dates.to_ymd(now_secs);
@@ -7997,7 +8029,7 @@ fn probe_spend_inner(
     });
 
     let oc_cache_key = opencode_cache_key(fs, clamped_days);
-    let (opencode_entries, opencode_partial) = collect_opencode_entries(
+    let opencode = collect_opencode_entries(
         cmd,
         &today_date,
         &zone_key,
@@ -8008,8 +8040,8 @@ fn probe_spend_inner(
         &mut updates,
         force,
     );
-    entries.extend(opencode_entries);
-    if opencode_partial {
+    entries.extend(opencode.entries);
+    if opencode.partial {
         partial_providers.insert(ProviderId::OpenCodeGo);
     }
 
@@ -8033,14 +8065,15 @@ fn probe_spend_inner(
     );
 
     let partial_vec: Vec<ProviderId> = partial_providers.into_iter().collect();
-    build_spend_snapshot_with_coverage(
+    let snapshot = build_spend_snapshot_with_coverage(
         now_secs,
         today_tz_offset,
         clamped_days,
         &entries,
         &partial_vec,
     )
-    .with_recent_tokens_per_min(tokens_per_min_over_recent_window(recent_tokens))
+    .with_recent_tokens_per_min(tokens_per_min_over_recent_window(recent_tokens));
+    (snapshot, opencode.collected)
 }
 
 /// Probes the local workstation's 6 providers using DST-accurate system local time and incremental cache.
@@ -8061,6 +8094,7 @@ pub fn probe_local_spend_cached(window_days: u16, force: bool) -> SpendSnapshot 
         force,
         true,
     )
+    .0
 }
 
 /// Deterministic fixture-dir spend probe (UTC, zero external commands, no cache mutation).
@@ -8074,7 +8108,7 @@ pub fn probe_fixture_spend(
     let cmd = NullCommandRunner;
     let clock = VirtualClock::new(now_unix_secs);
     let dates = DateMapper::FixedOffset(0);
-    probe_spend_inner(&fs, &cmd, &clock, &dates, window_days, None, true, false)
+    probe_spend_inner(&fs, &cmd, &clock, &dates, window_days, None, true, false).0
 }
 
 #[cfg(test)]
