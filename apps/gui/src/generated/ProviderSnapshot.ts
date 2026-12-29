@@ -8,11 +8,11 @@ import type { ResetTokensSummary } from "./ResetTokensSummary";
 import type { SourceHealth } from "./SourceHealth";
 
 /**
- * Complete status snapshot for one Tier-1 provider.
+ * Complete status snapshot for one built-in or custom provider account.
  */
 export type ProviderSnapshot = {
 /**
- * Closed provider identifier.
+ * Built-in or custom provider identifier (`custom:<slug>` for custom providers).
  */
 id: ProviderId,
 /**

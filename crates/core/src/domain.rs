@@ -1,6 +1,7 @@
 use core::fmt;
 use core::num::NonZeroU64;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::borrow::Cow;
 use thiserror::Error;
 use ts_rs::TS;
 
@@ -47,6 +48,9 @@ pub enum DomainError {
     /// Monetary budget limit was zero.
     #[error("budget limit must be greater than zero USD")]
     ZeroBudget,
+    /// Provider identifier or custom slug failed validation.
+    #[error("invalid provider identifier: {0}")]
+    InvalidProviderId(String),
 }
 
 fn u64_to_f64_exact(value: u64) -> f64 {
@@ -592,30 +596,144 @@ pub struct ProviderCapabilities {
     pub supports_local_budget: bool,
 }
 
-/// Static metadata descriptor for a built-in provider.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Static metadata descriptor for a built-in or custom provider.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderDescriptor {
-    /// Closed provider identifier.
+    /// Provider identifier.
     pub id: ProviderId,
     /// Human-readable tier-neutral provider name.
-    pub display_name: &'static str,
+    pub display_name: Cow<'static, str>,
     /// Compact identifier used in Layer 0 statusbar output.
-    pub short_code: &'static str,
-    /// Canonical kebab-case CLI slug and cache key.
-    pub cli_slug: &'static str,
+    pub short_code: Cow<'static, str>,
+    /// Canonical kebab-case CLI slug (or `"custom:<slug>"`) and cache key.
+    pub cli_slug: Cow<'static, str>,
     /// Neutral aliases accepted alongside `cli_slug` and serde `snake_case`.
     pub aliases: &'static [&'static str],
     /// Static capability flags.
     pub capabilities: ProviderCapabilities,
 }
 
-/// Closed set of Tier-1 AI providers tracked by `pace`.
+const CUSTOM_PROVIDER_PREFIX: &str = "custom:";
+const CUSTOM_SLUG_MIN_LEN: usize = 2;
+const CUSTOM_SLUG_MAX_LEN: usize = 32;
+const CUSTOM_WIRE_MAX_LEN: usize = CUSTOM_PROVIDER_PREFIX.len() + CUSTOM_SLUG_MAX_LEN;
+
+/// Stack-allocated validated custom provider identifier storing `"custom:<slug>"`.
 ///
-/// Variant names and serde `snake_case` values are stable `schema_version: 2` wire identifiers
-/// covering all subscription tiers for each provider. Deserialization also accepts canonical CLI
-/// slugs and neutral aliases via [`ProviderId::from_cli_slug_or_alias`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, TS)]
-#[serde(rename_all = "snake_case")]
+/// `<slug>` must match ASCII `[a-z0-9][a-z0-9_-]{1,31}` (2..=32 bytes, no leading `-`/`_`,
+/// no uppercase, whitespace, or path characters).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CustomProviderId {
+    len: u8,
+    bytes: [u8; CUSTOM_WIRE_MAX_LEN],
+}
+
+impl CustomProviderId {
+    /// Validates a custom provider slug (`[a-z0-9][a-z0-9_-]{1,31}`) and stores `"custom:<slug>"`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError::InvalidProviderId`] when `slug` violates length or ASCII rules.
+    pub fn new(slug: &str) -> Result<Self, DomainError> {
+        let raw = slug.as_bytes();
+        if raw.len() < CUSTOM_SLUG_MIN_LEN || raw.len() > CUSTOM_SLUG_MAX_LEN {
+            return Err(DomainError::InvalidProviderId(slug.to_owned()));
+        }
+        let Some((&first, rest)) = raw.split_first() else {
+            return Err(DomainError::InvalidProviderId(slug.to_owned()));
+        };
+        if !first.is_ascii_lowercase() && !first.is_ascii_digit() {
+            return Err(DomainError::InvalidProviderId(slug.to_owned()));
+        }
+        if !rest
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-' || *b == b'_')
+        {
+            return Err(DomainError::InvalidProviderId(slug.to_owned()));
+        }
+        let mut bytes = [0u8; CUSTOM_WIRE_MAX_LEN];
+        let prefix = CUSTOM_PROVIDER_PREFIX.as_bytes();
+        let total = prefix.len() + raw.len();
+        let Some(prefix_dst) = bytes.get_mut(..prefix.len()) else {
+            return Err(DomainError::InvalidProviderId(slug.to_owned()));
+        };
+        prefix_dst.copy_from_slice(prefix);
+        let Some(slug_dst) = bytes.get_mut(prefix.len()..total) else {
+            return Err(DomainError::InvalidProviderId(slug.to_owned()));
+        };
+        slug_dst.copy_from_slice(raw);
+        let len =
+            u8::try_from(total).map_err(|_| DomainError::InvalidProviderId(slug.to_owned()))?;
+        Ok(Self { len, bytes })
+    }
+
+    /// Validates a wire identifier of the form `"custom:<slug>"`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError::InvalidProviderId`] when `raw` lacks the `"custom:"` prefix or has an invalid slug.
+    pub fn from_wire(raw: &str) -> Result<Self, DomainError> {
+        let slug = raw
+            .strip_prefix(CUSTOM_PROVIDER_PREFIX)
+            .ok_or_else(|| DomainError::InvalidProviderId(raw.to_owned()))?;
+        Self::new(slug)
+    }
+
+    /// Returns the validated wire identifier (`"custom:<slug>"`).
+    #[must_use]
+    pub fn wire_id(&self) -> &str {
+        let end = usize::from(self.len).min(self.bytes.len());
+        self.bytes
+            .get(..end)
+            .and_then(|slice| core::str::from_utf8(slice).ok())
+            .unwrap_or(CUSTOM_PROVIDER_PREFIX)
+    }
+
+    /// Returns the validated slug without the `"custom:"` prefix.
+    #[must_use]
+    pub fn slug(&self) -> &str {
+        let wire = self.wire_id();
+        wire.strip_prefix(CUSTOM_PROVIDER_PREFIX).unwrap_or(wire)
+    }
+}
+
+impl fmt::Debug for CustomProviderId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("CustomProviderId")
+            .field(&self.wire_id())
+            .finish()
+    }
+}
+
+impl fmt::Display for CustomProviderId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.wire_id())
+    }
+}
+
+impl Serialize for CustomProviderId {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.wire_id())
+    }
+}
+
+impl<'de> Deserialize<'de> for CustomProviderId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::from_wire(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Extensible identifier for built-in and custom AI providers tracked by `pace`.
+///
+/// The 6 core wire strings are stable `schema_version: 2` identifiers covering all subscription
+/// tiers for each provider. Optional built-ins use lowercase slugs and custom providers use
+/// `"custom:<slug>"`. Deserialization accepts canonical wire IDs, CLI slugs, and neutral aliases
+/// via [`ProviderId::from_cli_slug_or_alias`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, TS)]
+#[ts(
+    type = "\"google_ultra\" | \"chat_gpt_plus\" | \"claude_pro\" | \"open_code_go\" | \"grok_ultra\" | \"git_hub_copilot\" | \"openrouter\" | \"kimi\" | \"deepseek\" | \"cursor\" | \"aider\" | `custom:${string}`"
+)]
 pub enum ProviderId {
     /// Google AI (Antigravity / Gemini CLI); wire ID covers all Google AI tiers.
     GoogleUltra,
@@ -629,6 +747,24 @@ pub enum ProviderId {
     GrokUltra,
     /// GitHub Copilot monthly premium requests and local CLI/app telemetry.
     GitHubCopilot,
+    /// `OpenRouter` credit balance and optional API usage.
+    OpenRouter,
+    /// Kimi / Moonshot credit balance and API usage.
+    Kimi,
+    /// `DeepSeek` credit balance and API usage.
+    DeepSeek,
+    /// Cursor local session activity.
+    Cursor,
+    /// Aider local session activity.
+    Aider,
+    /// User-defined custom provider (`"custom:<slug>"`).
+    Custom(CustomProviderId),
+}
+
+impl Serialize for ProviderId {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.wire_id())
+    }
 }
 
 impl<'de> Deserialize<'de> for ProviderId {
@@ -639,9 +775,38 @@ impl<'de> Deserialize<'de> for ProviderId {
     }
 }
 
+const CAP_SUB_WEB: ProviderCapabilities = ProviderCapabilities {
+    quota_model: QuotaModel::SubscriptionWindow,
+    always_present: true,
+    supports_web_connector: true,
+    supports_multi_account: true,
+    supports_local_budget: true,
+};
+const CAP_SUB_NO_WEB: ProviderCapabilities = ProviderCapabilities {
+    quota_model: QuotaModel::SubscriptionWindow,
+    always_present: true,
+    supports_web_connector: false,
+    supports_multi_account: true,
+    supports_local_budget: true,
+};
+const CAP_OPT_CREDIT: ProviderCapabilities = ProviderCapabilities {
+    quota_model: QuotaModel::CreditBalance,
+    always_present: false,
+    supports_web_connector: false,
+    supports_multi_account: true,
+    supports_local_budget: false,
+};
+const CAP_OPT_LOCAL_SESSION: ProviderCapabilities = ProviderCapabilities {
+    quota_model: QuotaModel::LocalSessionOnly,
+    always_present: false,
+    supports_web_connector: false,
+    supports_multi_account: true,
+    supports_local_budget: false,
+};
+
 impl ProviderId {
-    /// Canonical ordered list of all Tier-1 providers.
-    pub const ALL: [Self; 6] = [
+    /// Canonical ordered list of the 6 always-present core Tier-1 providers.
+    pub const CORE: [Self; 6] = [
         Self::ClaudePro,
         Self::GoogleUltra,
         Self::ChatGptPlus,
@@ -650,78 +815,160 @@ impl ProviderId {
         Self::GitHubCopilot,
     ];
 
-    /// Canonical static descriptor table entry for this provider.
+    /// Backwards-compatible alias for [`Self::CORE`].
+    pub const ALL: [Self; 6] = Self::CORE;
+
+    /// Optional built-in providers omitted when unconfigured locally.
+    pub const OPTIONAL_BUILTIN: [Self; 5] = [
+        Self::OpenRouter,
+        Self::Kimi,
+        Self::DeepSeek,
+        Self::Cursor,
+        Self::Aider,
+    ];
+
+    /// All 11 built-in providers (`CORE` followed by `OPTIONAL_BUILTIN`).
+    pub const BUILTIN: [Self; 11] = [
+        Self::ClaudePro,
+        Self::GoogleUltra,
+        Self::ChatGptPlus,
+        Self::OpenCodeGo,
+        Self::GrokUltra,
+        Self::GitHubCopilot,
+        Self::OpenRouter,
+        Self::Kimi,
+        Self::DeepSeek,
+        Self::Cursor,
+        Self::Aider,
+    ];
+
+    const fn builtin_meta(
+        self,
+    ) -> Option<(
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static [&'static str],
+        ProviderCapabilities,
+    )> {
+        Some(match self {
+            Self::GoogleUltra => (
+                "Google AI",
+                "Gemini",
+                "google-ultra",
+                &["google", "gemini", "google-ultra"],
+                CAP_SUB_WEB,
+            ),
+            Self::ChatGptPlus => (
+                "ChatGPT",
+                "Codex",
+                "chatgpt-plus",
+                &["chatgpt", "codex", "chatgpt-plus", "chatgpt_plus"],
+                CAP_SUB_WEB,
+            ),
+            Self::ClaudePro => (
+                "Claude",
+                "Claude",
+                "claude-pro",
+                &["claude", "claude-pro"],
+                CAP_SUB_WEB,
+            ),
+            Self::OpenCodeGo => (
+                "OpenCode",
+                "OpenCode",
+                "opencode-go",
+                &["opencode", "opencode-go", "opencode_go"],
+                CAP_SUB_WEB,
+            ),
+            Self::GrokUltra => (
+                "Grok",
+                "Grok",
+                "grok-ultra",
+                &["grok", "grok-ultra"],
+                CAP_SUB_WEB,
+            ),
+            Self::GitHubCopilot => (
+                "GitHub Copilot",
+                "Copilot",
+                "github-copilot",
+                &["copilot", "github-copilot", "github_copilot"],
+                CAP_SUB_NO_WEB,
+            ),
+            Self::OpenRouter => (
+                "OpenRouter",
+                "OpenRouter",
+                "openrouter",
+                &["openrouter", "open-router"],
+                CAP_OPT_CREDIT,
+            ),
+            Self::Kimi => (
+                "Kimi",
+                "Kimi",
+                "kimi",
+                &["kimi", "kimi-code", "moonshot"],
+                CAP_OPT_CREDIT,
+            ),
+            Self::DeepSeek => (
+                "DeepSeek",
+                "DeepSeek",
+                "deepseek",
+                &["deepseek", "deep-seek"],
+                CAP_OPT_CREDIT,
+            ),
+            Self::Cursor => (
+                "Cursor",
+                "Cursor",
+                "cursor",
+                &["cursor"],
+                CAP_OPT_LOCAL_SESSION,
+            ),
+            Self::Aider => ("Aider", "Aider", "aider", &["aider"], CAP_OPT_LOCAL_SESSION),
+            Self::Custom(_) => return None,
+        })
+    }
+
+    /// Static capability flags for this provider without heap allocation.
     #[must_use]
-    pub const fn descriptor(self) -> ProviderDescriptor {
-        const SUB_WEB: ProviderCapabilities = ProviderCapabilities {
-            quota_model: QuotaModel::SubscriptionWindow,
-            always_present: true,
-            supports_web_connector: true,
-            supports_multi_account: true,
-            supports_local_budget: true,
-        };
-        const SUB_NO_WEB: ProviderCapabilities = ProviderCapabilities {
-            quota_model: QuotaModel::SubscriptionWindow,
-            always_present: true,
-            supports_web_connector: false,
-            supports_multi_account: true,
-            supports_local_budget: true,
-        };
-        match self {
-            Self::GoogleUltra => ProviderDescriptor {
-                id: Self::GoogleUltra,
-                display_name: "Google AI",
-                short_code: "Gemini",
-                cli_slug: "google-ultra",
-                aliases: &["google", "gemini", "google-ultra"],
-                capabilities: SUB_WEB,
-            },
-            Self::ChatGptPlus => ProviderDescriptor {
-                id: Self::ChatGptPlus,
-                display_name: "ChatGPT",
-                short_code: "Codex",
-                cli_slug: "chatgpt-plus",
-                aliases: &["chatgpt", "codex", "chatgpt-plus", "chatgpt_plus"],
-                capabilities: SUB_WEB,
-            },
-            Self::ClaudePro => ProviderDescriptor {
-                id: Self::ClaudePro,
-                display_name: "Claude",
-                short_code: "Claude",
-                cli_slug: "claude-pro",
-                aliases: &["claude", "claude-pro"],
-                capabilities: SUB_WEB,
-            },
-            Self::OpenCodeGo => ProviderDescriptor {
-                id: Self::OpenCodeGo,
-                display_name: "OpenCode",
-                short_code: "OpenCode",
-                cli_slug: "opencode-go",
-                aliases: &["opencode", "opencode-go", "opencode_go"],
-                capabilities: SUB_WEB,
-            },
-            Self::GrokUltra => ProviderDescriptor {
-                id: Self::GrokUltra,
-                display_name: "Grok",
-                short_code: "Grok",
-                cli_slug: "grok-ultra",
-                aliases: &["grok", "grok-ultra"],
-                capabilities: SUB_WEB,
-            },
-            Self::GitHubCopilot => ProviderDescriptor {
-                id: Self::GitHubCopilot,
-                display_name: "GitHub Copilot",
-                short_code: "Copilot",
-                cli_slug: "github-copilot",
-                aliases: &["copilot", "github-copilot", "github_copilot"],
-                capabilities: SUB_NO_WEB,
-            },
+    pub const fn capabilities(self) -> ProviderCapabilities {
+        match self.builtin_meta() {
+            Some((_, _, _, _, capabilities)) => capabilities,
+            None => CAP_OPT_CREDIT,
         }
     }
 
-    /// Resolves a provider by canonical CLI slug, serde `snake_case` wire ID, or neutral alias.
+    /// Canonical descriptor table entry for this provider.
+    #[must_use]
+    pub fn descriptor(self) -> ProviderDescriptor {
+        if let Some((display_name, short_code, cli_slug, aliases, capabilities)) =
+            self.builtin_meta()
+        {
+            return ProviderDescriptor {
+                id: self,
+                display_name: Cow::Borrowed(display_name),
+                short_code: Cow::Borrowed(short_code),
+                cli_slug: Cow::Borrowed(cli_slug),
+                aliases,
+                capabilities,
+            };
+        }
+        let slug = self.display_name().to_owned();
+        let wire = self.wire_id().to_owned();
+        ProviderDescriptor {
+            id: self,
+            display_name: Cow::Owned(slug.clone()),
+            short_code: Cow::Owned(slug),
+            cli_slug: Cow::Owned(wire),
+            aliases: &[],
+            capabilities: CAP_OPT_CREDIT,
+        }
+    }
+
+    /// Resolves a provider by canonical wire ID, CLI slug, neutral alias, or exact `"custom:<slug>"`.
     #[must_use]
     pub fn from_cli_slug_or_alias(raw: &str) -> Option<Self> {
+        if raw.starts_with(CUSTOM_PROVIDER_PREFIX) {
+            return CustomProviderId::from_wire(raw).ok().map(Self::Custom);
+        }
         let needle = raw.trim().to_ascii_lowercase();
         match needle.as_str() {
             "google_ultra" | "google-ultra" | "google" | "gemini" => Some(Self::GoogleUltra),
@@ -734,26 +981,59 @@ impl ProviderId {
             "git_hub_copilot" | "github-copilot" | "github_copilot" | "copilot" => {
                 Some(Self::GitHubCopilot)
             }
+            "openrouter" | "open-router" => Some(Self::OpenRouter),
+            "kimi" | "kimi-code" | "moonshot" => Some(Self::Kimi),
+            "deepseek" | "deep-seek" => Some(Self::DeepSeek),
+            "cursor" => Some(Self::Cursor),
+            "aider" => Some(Self::Aider),
             _ => None,
+        }
+    }
+
+    /// Stable serialized wire identifier (unchanged for all 6 core providers).
+    #[must_use]
+    pub fn wire_id(&self) -> &str {
+        match self {
+            Self::GoogleUltra => "google_ultra",
+            Self::ChatGptPlus => "chat_gpt_plus",
+            Self::ClaudePro => "claude_pro",
+            Self::OpenCodeGo => "open_code_go",
+            Self::GrokUltra => "grok_ultra",
+            Self::GitHubCopilot => "git_hub_copilot",
+            Self::OpenRouter => "openrouter",
+            Self::Kimi => "kimi",
+            Self::DeepSeek => "deepseek",
+            Self::Cursor => "cursor",
+            Self::Aider => "aider",
+            Self::Custom(id) => id.wire_id(),
         }
     }
 
     /// Human-readable tier-neutral provider name.
     #[must_use]
-    pub const fn display_name(self) -> &'static str {
-        self.descriptor().display_name
+    pub fn display_name(&self) -> &str {
+        match self {
+            Self::Custom(id) => id.slug(),
+            other => other.builtin_meta().map_or("", |m| m.0),
+        }
     }
 
     /// Compact identifier used in Layer 0 statusbar / tmux / Waybar output.
     #[must_use]
-    pub const fn short_code(self) -> &'static str {
-        self.descriptor().short_code
+    pub fn short_code(&self) -> &str {
+        match self {
+            Self::Custom(id) => id.slug(),
+            other => other.builtin_meta().map_or("", |m| m.1),
+        }
     }
 
-    /// Kebab-case slug for CLI flags and cache keys.
+    /// Kebab-case slug for CLI flags and cache keys (`"custom:<slug>"` for custom providers).
     #[must_use]
-    pub const fn cli_slug(self) -> &'static str {
-        self.descriptor().cli_slug
+    pub fn cli_slug(&self) -> &str {
+        match self {
+            Self::Custom(id) => id.wire_id(),
+            other => other.builtin_meta().map_or("", |m| m.2),
+        }
     }
 }
 
@@ -1465,10 +1745,10 @@ impl ResetTokensSummary {
     }
 }
 
-/// Complete status snapshot for one Tier-1 provider.
+/// Complete status snapshot for one built-in or custom provider account.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct ProviderSnapshot {
-    /// Closed provider identifier.
+    /// Built-in or custom provider identifier (`custom:<slug>` for custom providers).
     pub id: ProviderId,
     /// Human-readable display name.
     pub display_name: NonEmptyLabel,

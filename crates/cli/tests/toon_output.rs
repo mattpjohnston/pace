@@ -1456,3 +1456,57 @@ fn toon_multi_account_rows_expose_account_active_flag() -> Result<(), Box<dyn Er
     assert_eq!(prov.rows[2][5], ToonVal::Null);
     Ok(())
 }
+
+#[test]
+fn toon_quotes_custom_provider_wire_ids_with_colons() -> Result<(), Box<dyn Error>> {
+    let now = 1_765_000_000;
+    let custom_id = ProviderId::Custom(pace_core::CustomProviderId::new("my-tool")?);
+    let provider = ProviderSnapshot {
+        id: custom_id,
+        display_name: NonEmptyLabel::new(custom_id.display_name())?,
+        short_code: NonEmptyLabel::new(custom_id.short_code())?,
+        account_label: None,
+        account_active: None,
+        source_health: SourceHealth::LiveLocal,
+        detected_path: None,
+        state: ProviderState::Active {
+            plan_label: NonEmptyLabel::new("API")?,
+            windows: vec![make_quota_window(
+                WindowKind::Monthly,
+                None,
+                Ratio::new(0.65)?,
+                Some(Ratio::new(0.5)?),
+                WindowDuration::MONTHLY_30D,
+                Some(now),
+                None,
+                None,
+            )],
+            sparkline: vec![10, 65],
+            allowance_history: Vec::new(),
+            top_attribution: None,
+        },
+        last_attempt: None,
+        reset_tokens: None,
+        quota_model: Some(pace_core::QuotaModel::CreditBalance),
+    };
+    let snap = build_dashboard(now, vec![provider]);
+    let toon = render_status(&snap, OutputFormat::Toon)?;
+    assert!(toon.contains("  provider: \"custom:my-tool\""), "{toon}");
+    let parsed = parse_toon_doc(&toon)?;
+    let bottleneck = parsed.bottleneck.as_ref().ok_or("missing bottleneck")?;
+    assert_eq!(
+        bottleneck.get("provider"),
+        Some(&ToonVal::Str("custom:my-tool".to_owned()))
+    );
+    let prov = parsed
+        .tables
+        .get("providers")
+        .ok_or("missing providers table")?;
+    assert_eq!(prov.rows[0][0], ToonVal::Str("custom:my-tool".to_owned()));
+    let wins = parsed
+        .tables
+        .get("windows")
+        .ok_or("missing windows table")?;
+    assert_eq!(wins.rows[0][0], ToonVal::Str("custom:my-tool".to_owned()));
+    Ok(())
+}

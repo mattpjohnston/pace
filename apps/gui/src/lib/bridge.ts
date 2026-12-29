@@ -1538,15 +1538,7 @@ export function sanitizeMenuBarRules(raw: unknown): MenuBarLayoutRule[] {
 }
 export type TrayColorMode = "template" | "dark_bar" | "light_bar";
 export type EffectivePlatformTheme = "macos" | "windows" | "linux";
-export type TrayFocus =
-  | "auto"
-  | "overall"
-  | "claude_pro"
-  | "google_ultra"
-  | "chat_gpt_plus"
-  | "open_code_go"
-  | "grok_ultra"
-  | "git_hub_copilot";
+export type TrayFocus = "auto" | "overall" | ProviderId;
 export type ColorScheme = "auto" | "light" | "dark";
 export type UiPalette = "slate" | "stone";
 export type RowDensity = "comfortable" | "compact";

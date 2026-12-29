@@ -596,6 +596,7 @@ fn scan_no_secret_files_str(rel_path: &str, source: &str) -> Result<(), String> 
         "auth.json",
         "oauth_creds.json",
         "credentials.json",
+        "state.vscdb",
         "\".env\"",
         "/.env",
         "\\.env",
@@ -1127,6 +1128,13 @@ fn eval_arch_and_allow_controls() -> Result<usize, String> {
                 .is_err()
             },
         ),
+        ("cursor state.vscdb rejected", || {
+            scan_no_secret_files_str(
+                "crates/providers/src/cursor.rs",
+                "let p = \"globalStorage/state.vscdb\";",
+            )
+            .is_err()
+        }),
         ("unjustified frontend @ts-ignore", || {
             scan_gui_suppressions_str("apps/gui/src/App.tsx", "// @ts-ignore\nconst x = 1;")
                 .is_err()
@@ -1451,5 +1459,22 @@ fn main() -> ExitCode {
             eprintln!("xtask error: {err}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::scan_no_secret_files_str;
+
+    #[test]
+    fn secret_file_scan_rejects_cursor_state_vscdb() {
+        let res = scan_no_secret_files_str(
+            "crates/providers/src/cursor.rs",
+            "let db = home.join(\".config/Cursor/User/globalStorage/state.vscdb\");",
+        );
+        assert!(
+            matches!(res, Err(ref msg) if msg.contains("state.vscdb")),
+            "expected state.vscdb rejection, got {res:?}"
+        );
     }
 }

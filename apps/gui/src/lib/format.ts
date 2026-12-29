@@ -6,6 +6,7 @@ import type {
   MenuBarPredicate,
   MenuBarToken,
   PaceStatus,
+  ProviderId,
   ProviderSnapshot,
   QuotaWindow,
   RefreshAttempt,
@@ -13,6 +14,36 @@ import type {
   TokenCounts,
   WindowKind,
 } from "../generated";
+
+/** Short display name for a built-in or custom provider identifier. */
+export function providerShortName(id: ProviderId): string {
+  switch (id) {
+    case "google_ultra":
+      return "Gemini";
+    case "chat_gpt_plus":
+      return "Codex";
+    case "claude_pro":
+      return "Claude";
+    case "open_code_go":
+      return "OpenCode";
+    case "grok_ultra":
+      return "Grok";
+    case "git_hub_copilot":
+      return "Copilot";
+    case "openrouter":
+      return "OpenRouter";
+    case "kimi":
+      return "Kimi";
+    case "deepseek":
+      return "DeepSeek";
+    case "cursor":
+      return "Cursor";
+    case "aider":
+      return "Aider";
+    default:
+      return id.startsWith("custom:") ? id.slice("custom:".length) : id;
+  }
+}
 
 /** Mirrors `pace_core::Ratio::clamped` parts-per-million conversion (`0..=1_000_000`). */
 export function ratioToPpm(value: number): number {

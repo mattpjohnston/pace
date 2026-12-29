@@ -5697,15 +5697,27 @@ mod tests {
             "Claude 72% · 3h00m !"
         );
         assert_eq!(
-            format_tray_title(&snapshot, MenuBarDisplay::Percent, TrayFocus::ClaudePro),
+            format_tray_title(
+                &snapshot,
+                MenuBarDisplay::Percent,
+                TrayFocus::Provider(ProviderId::ClaudePro)
+            ),
             "72% !"
         );
         assert_eq!(
-            format_tray_title(&snapshot, MenuBarDisplay::Full, TrayFocus::ChatGptPlus),
+            format_tray_title(
+                &snapshot,
+                MenuBarDisplay::Full,
+                TrayFocus::Provider(ProviderId::ChatGptPlus)
+            ),
             "Codex"
         );
         assert_eq!(
-            format_tray_title(&snapshot, MenuBarDisplay::Percent, TrayFocus::ChatGptPlus),
+            format_tray_title(
+                &snapshot,
+                MenuBarDisplay::Percent,
+                TrayFocus::Provider(ProviderId::ChatGptPlus)
+            ),
             ""
         );
 
@@ -5748,7 +5760,12 @@ mod tests {
         assert!(title.contains('~'), "{title}");
         assert!(tooltip.contains("[needs-attention]"), "{tooltip}");
         assert!(
-            format_tray_title(&snap, MenuBarDisplay::Percent, TrayFocus::ClaudePro).contains('~')
+            format_tray_title(
+                &snap,
+                MenuBarDisplay::Percent,
+                TrayFocus::Provider(ProviderId::ClaudePro)
+            )
+            .contains('~')
         );
 
         let auth_failed = build_dashboard(
@@ -5785,11 +5802,19 @@ mod tests {
             "~1"
         );
         assert_eq!(
-            format_tray_title(&auth_failed, MenuBarDisplay::Full, TrayFocus::ClaudePro),
+            format_tray_title(
+                &auth_failed,
+                MenuBarDisplay::Full,
+                TrayFocus::Provider(ProviderId::ClaudePro)
+            ),
             "Claude ~"
         );
         assert_eq!(
-            format_tray_title(&auth_failed, MenuBarDisplay::Percent, TrayFocus::ClaudePro),
+            format_tray_title(
+                &auth_failed,
+                MenuBarDisplay::Percent,
+                TrayFocus::Provider(ProviderId::ClaudePro)
+            ),
             "~1"
         );
     }
@@ -5838,15 +5863,27 @@ mod tests {
         };
         let snapshot = build_dashboard(now, vec![claude]);
         assert_eq!(
-            format_tray_title(&snapshot, MenuBarDisplay::Percent, TrayFocus::ClaudePro),
+            format_tray_title(
+                &snapshot,
+                MenuBarDisplay::Percent,
+                TrayFocus::Provider(ProviderId::ClaudePro)
+            ),
             format_tray_title(&snapshot, MenuBarDisplay::Percent, TrayFocus::Auto),
         );
         assert_eq!(
-            format_tray_title(&snapshot, MenuBarDisplay::Full, TrayFocus::ClaudePro),
+            format_tray_title(
+                &snapshot,
+                MenuBarDisplay::Full,
+                TrayFocus::Provider(ProviderId::ClaudePro)
+            ),
             format_tray_title(&snapshot, MenuBarDisplay::Full, TrayFocus::Auto),
         );
         assert_eq!(
-            format_tray_title(&snapshot, MenuBarDisplay::Percent, TrayFocus::ClaudePro),
+            format_tray_title(
+                &snapshot,
+                MenuBarDisplay::Percent,
+                TrayFocus::Provider(ProviderId::ClaudePro)
+            ),
             "60% !"
         );
     }
@@ -7885,7 +7922,7 @@ mod tests {
             ],
         );
         let (pinned_payload, pinned_warning) =
-            focus_warning_for_snapshot(&mixed, TrayFocus::ClaudePro)
+            focus_warning_for_snapshot(&mixed, TrayFocus::Provider(ProviderId::ClaudePro))
                 .ok_or("expected pinned Claude warning")?;
         assert_eq!(pinned_payload.provider_id, ProviderId::ClaudePro);
         assert_eq!(pinned_payload.used_percent, 82);
@@ -7924,6 +7961,8 @@ mod tests {
         use crate::ui_prefs::TrayFocus;
 
         let now = 1_765_000_000;
+        let claude = TrayFocus::Provider(ProviderId::ClaudePro);
+        let lbl = |s| NonEmptyLabel::new(s).unwrap_or_else(|_| NonEmptyLabel::fallback());
         let claude_healthy = build_dashboard(
             now,
             vec![
@@ -7945,24 +7984,21 @@ mod tests {
                 ),
             ],
         );
-        assert!(focus_warning_for_snapshot(&claude_healthy, TrayFocus::ClaudePro).is_none());
+        assert!(focus_warning_for_snapshot(&claude_healthy, claude).is_none());
 
         let claude_degraded = build_dashboard(
             now,
             vec![
                 ProviderSnapshot {
                     id: ProviderId::ClaudePro,
-                    display_name: NonEmptyLabel::new("Claude Pro")
-                        .unwrap_or_else(|_| NonEmptyLabel::fallback()),
-                    short_code: NonEmptyLabel::new("Claude")
-                        .unwrap_or_else(|_| NonEmptyLabel::fallback()),
+                    display_name: lbl("Claude Pro"),
+                    short_code: lbl("Claude"),
                     account_label: None,
                     account_active: None,
                     source_health: SourceHealth::ParseError,
                     detected_path: None,
                     state: ProviderState::Degraded {
-                        reason: NonEmptyLabel::new("offline")
-                            .unwrap_or_else(|_| NonEmptyLabel::fallback()),
+                        reason: lbl("offline"),
                     },
                     last_attempt: None,
                     reset_tokens: None,
@@ -7978,33 +8014,27 @@ mod tests {
                 ),
             ],
         );
-        assert!(focus_warning_for_snapshot(&claude_degraded, TrayFocus::ClaudePro).is_none());
+        assert!(focus_warning_for_snapshot(&claude_degraded, claude).is_none());
 
         let disconnect_degraded = build_dashboard(
             now,
             vec![ProviderSnapshot {
                 id: ProviderId::ClaudePro,
-                display_name: NonEmptyLabel::new("Claude Pro")
-                    .unwrap_or_else(|_| NonEmptyLabel::fallback()),
-                short_code: NonEmptyLabel::new("Claude")
-                    .unwrap_or_else(|_| NonEmptyLabel::fallback()),
+                display_name: lbl("Claude Pro"),
+                short_code: lbl("Claude"),
                 account_label: None,
                 account_active: None,
                 source_health: SourceHealth::WebSession,
                 detected_path: None,
                 state: ProviderState::Degraded {
-                    reason: NonEmptyLabel::new("Web telemetry expired — sign in again")
-                        .unwrap_or_else(|_| NonEmptyLabel::fallback()),
+                    reason: lbl("Web telemetry expired — sign in again"),
                 },
                 last_attempt: Some(pace_core::RefreshAttempt {
                     kind: pace_core::RefreshAttemptKind::DisconnectIncomplete,
                     attempted_at_unix_secs: now - 60,
-                    detail: Some(
-                        NonEmptyLabel::new(
-                            "Session cleanup incomplete — click Disconnect to retry",
-                        )
-                        .unwrap_or_else(|_| NonEmptyLabel::fallback()),
-                    ),
+                    detail: Some(lbl(
+                        "Session cleanup incomplete — click Disconnect to retry",
+                    )),
                     retry_after_unix_secs: None,
                 }),
                 reset_tokens: None,
@@ -8012,8 +8042,7 @@ mod tests {
             }],
         );
         let (_, auto_tip) = format_tray_text(&disconnect_degraded);
-        let (_, pinned_tip) =
-            super::format_tray_text_for_focus(&disconnect_degraded, TrayFocus::ClaudePro);
+        let (_, pinned_tip) = super::format_tray_text_for_focus(&disconnect_degraded, claude);
         assert!(auto_tip.contains("disconnect-incomplete"), "{auto_tip}");
         assert!(!auto_tip.contains("sign in again"), "{auto_tip}");
         assert!(pinned_tip.contains("disconnect-incomplete"), "{pinned_tip}");
@@ -8329,7 +8358,12 @@ mod tests {
             "72% ! · 18.4M tok"
         );
         assert_eq!(
-            title(full, TrayFocus::ClaudePro, true, Some(&spend)),
+            title(
+                full,
+                TrayFocus::Provider(ProviderId::ClaudePro),
+                true,
+                Some(&spend)
+            ),
             "Claude 72% · 3h00m ! · 10.6M tok"
         );
         assert_eq!(title(pct, TrayFocus::Auto, true, None), "72% !");
@@ -8640,7 +8674,7 @@ mod tests {
         );
         let win_single = super::format_tray_tooltip_for_focus(
             &dash_long_single,
-            TrayFocus::ClaudePro,
+            TrayFocus::Provider(ProviderId::ClaudePro),
             Some(&spend),
             Some(super::WINDOWS_TRAY_TOOLTIP_MAX_UTF16),
         );
@@ -8861,7 +8895,7 @@ mod tests {
         let with_spend = super::format_tray_title_with_spend_and_offset(
             &dash,
             MenuBarDisplay::Custom,
-            TrayFocus::ClaudePro,
+            TrayFocus::Provider(ProviderId::ClaudePro),
             &rules,
             true,
             Some(&spend),
@@ -8972,9 +9006,14 @@ mod tests {
         )?;
         let dash = build_dashboard(now, vec![personal, work]);
 
-        let pct_title = format_tray_title(&dash, MenuBarDisplay::Percent, TrayFocus::ClaudePro);
+        let pct_title = format_tray_title(
+            &dash,
+            MenuBarDisplay::Percent,
+            TrayFocus::Provider(ProviderId::ClaudePro),
+        );
         assert!(pct_title.starts_with("92% ! ~"), "got: {pct_title}");
-        let (full_title, tooltip) = format_tray_text_for_focus(&dash, TrayFocus::ClaudePro);
+        let (full_title, tooltip) =
+            format_tray_text_for_focus(&dash, TrayFocus::Provider(ProviderId::ClaudePro));
         assert!(full_title.starts_with("Claude 92%"), "got: {full_title}");
         assert!(tooltip.contains("Claude (Work) 5h: 92%"), "got: {tooltip}");
         assert!(
@@ -8989,7 +9028,7 @@ mod tests {
         let custom_title = format_tray_title_with_spend_and_offset(
             &dash,
             MenuBarDisplay::Custom,
-            TrayFocus::ClaudePro,
+            TrayFocus::Provider(ProviderId::ClaudePro),
             &rules,
             false,
             None,
@@ -8998,7 +9037,8 @@ mod tests {
         assert!(custom_title.starts_with("92% ▲ ~"), "got: {custom_title}");
 
         let (payload, warning) =
-            focus_warning_for_snapshot(&dash, TrayFocus::ClaudePro).ok_or("missing warning")?;
+            focus_warning_for_snapshot(&dash, TrayFocus::Provider(ProviderId::ClaudePro))
+                .ok_or("missing warning")?;
         assert_eq!(payload.account_label.as_deref(), Some("Work"));
         assert_eq!(payload.used_percent, 92);
         assert_eq!(
@@ -9134,7 +9174,7 @@ mod tests {
 
         let win_tip = format_tray_tooltip_for_focus(
             &dash,
-            TrayFocus::ClaudePro,
+            TrayFocus::Provider(ProviderId::ClaudePro),
             None,
             Some(WINDOWS_TRAY_TOOLTIP_MAX_UTF16),
         );

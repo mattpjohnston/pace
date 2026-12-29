@@ -1,5 +1,5 @@
 use pace_core::{MenuBarLayoutRule, MenuBarToken, ProviderId};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -19,18 +19,35 @@ pub(super) enum MenuBarDisplay {
     Custom,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub(super) enum TrayFocus {
     #[default]
     Auto,
     Overall,
-    ClaudePro,
-    GoogleUltra,
-    ChatGptPlus,
-    OpenCodeGo,
-    GrokUltra,
-    GitHubCopilot,
+    Provider(ProviderId),
+}
+
+impl Serialize for TrayFocus {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Auto => serializer.serialize_str("auto"),
+            Self::Overall => serializer.serialize_str("overall"),
+            Self::Provider(id) => serializer.serialize_str(id.wire_id()),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for TrayFocus {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        match raw.as_str() {
+            "auto" => Ok(Self::Auto),
+            "overall" => Ok(Self::Overall),
+            _ => ProviderId::from_cli_slug_or_alias(&raw)
+                .map(Self::Provider)
+                .ok_or_else(|| serde::de::Error::custom(format!("unknown tray focus `{raw}`"))),
+        }
+    }
 }
 
 impl TrayFocus {
@@ -38,12 +55,7 @@ impl TrayFocus {
     pub(super) const fn pinned_provider(self) -> Option<ProviderId> {
         match self {
             Self::Auto | Self::Overall => None,
-            Self::ClaudePro => Some(ProviderId::ClaudePro),
-            Self::GoogleUltra => Some(ProviderId::GoogleUltra),
-            Self::ChatGptPlus => Some(ProviderId::ChatGptPlus),
-            Self::OpenCodeGo => Some(ProviderId::OpenCodeGo),
-            Self::GrokUltra => Some(ProviderId::GrokUltra),
-            Self::GitHubCopilot => Some(ProviderId::GitHubCopilot),
+            Self::Provider(id) => Some(id),
         }
     }
 }
@@ -535,10 +547,13 @@ mod tests {
         assert!(updated.revision > 1);
 
         let focused = mgr.apply_patch(UiPreferencesPatch {
-            tray_focus: Some(TrayFocus::ChatGptPlus),
+            tray_focus: Some(TrayFocus::Provider(pace_core::ProviderId::ChatGptPlus)),
             ..UiPreferencesPatch::default()
         })?;
-        assert_eq!(focused.tray_focus, TrayFocus::ChatGptPlus);
+        assert_eq!(
+            focused.tray_focus,
+            TrayFocus::Provider(pace_core::ProviderId::ChatGptPlus)
+        );
         assert!(focused.revision > updated.revision);
 
         let theme_patch = UiPreferencesPatch {
@@ -563,7 +578,10 @@ mod tests {
         let reloaded = UiPrefsManager::load_or_default(tmp.path());
         let snap = reloaded.appearance();
         assert_eq!(snap.menu_bar_display, MenuBarDisplay::Percent);
-        assert_eq!(snap.tray_focus, TrayFocus::ChatGptPlus);
+        assert_eq!(
+            snap.tray_focus,
+            TrayFocus::Provider(pace_core::ProviderId::ChatGptPlus)
+        );
         assert_eq!(snap.palette, UiPalette::Stone);
         assert_eq!(snap.density, RowDensity::Compact);
         assert_eq!(snap.default_layout, PopoverLayout::Single);
@@ -627,7 +645,10 @@ mod tests {
                 },
             }]
         );
-        assert_eq!(loaded.tray_focus, TrayFocus::ClaudePro);
+        assert_eq!(
+            loaded.tray_focus,
+            TrayFocus::Provider(pace_core::ProviderId::ClaudePro)
+        );
         assert!(loaded.show_popover_spend);
         assert!(loaded.show_tray_tokens);
         assert!(!loaded.notify_on_reset);
@@ -648,7 +669,10 @@ mod tests {
         assert_eq!(patched.palette, UiPalette::Slate);
         assert_eq!(patched.color_scheme, ColorScheme::Dark);
         assert_eq!(patched.density, RowDensity::Compact);
-        assert_eq!(patched.tray_focus, TrayFocus::ClaudePro);
+        assert_eq!(
+            patched.tray_focus,
+            TrayFocus::Provider(pace_core::ProviderId::ClaudePro)
+        );
         assert!(patched.show_popover_spend);
         assert!(patched.show_tray_tokens);
         assert!(!patched.notify_on_reset);
@@ -716,6 +740,36 @@ mod tests {
         assert_eq!(recovered.effective_theme, host_platform());
         assert_eq!(recovered.tray_focus, TrayFocus::Auto);
         assert!(recovered.notify_on_reset);
+        Ok(())
+    }
+
+    #[test]
+    fn tray_focus_roundtrips_all_builtins_and_distinct_custom_ids()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use pace_core::{CustomProviderId, ProviderId};
+
+        let tmp = tempfile::TempDir::new()?;
+        let mgr = UiPrefsManager::load_or_default(tmp.path());
+        let mut ids: Vec<ProviderId> = ProviderId::BUILTIN.to_vec();
+        ids.push(ProviderId::Custom(CustomProviderId::new("claude")?));
+        ids.push(ProviderId::Custom(CustomProviderId::new("my-tool")?));
+        ids.push(ProviderId::Custom(CustomProviderId::new("my_tool")?));
+
+        let mut serialized = std::collections::BTreeSet::new();
+        for id in ids {
+            let focus = TrayFocus::Provider(id);
+            let json = serde_json::to_string(&focus)?;
+            assert_eq!(json, format!("\"{}\"", id.wire_id()));
+            assert!(serialized.insert(json.clone()), "duplicate wire id {json}");
+            assert_eq!(serde_json::from_str::<TrayFocus>(&json)?, focus);
+
+            let _ = mgr.apply_patch(UiPreferencesPatch {
+                tray_focus: Some(focus),
+                ..UiPreferencesPatch::default()
+            })?;
+            let reloaded = UiPrefsManager::load_or_default(tmp.path());
+            assert_eq!(reloaded.tray_focus(), focus);
+        }
         Ok(())
     }
 

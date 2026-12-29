@@ -62,9 +62,9 @@ Each element of `providers` describes one provider account entry, keyed uniquely
 
 | Field | Type | Presence | Description |
 | --- | --- | --- | --- |
-| `id` | `ProviderId` string | required | Closed provider identifier. |
-| `display_name` | string | required | Human-readable provider name. |
-| `short_code` | string | required | Compact name used in status bars (`"Claude"`, `"Gemini"`, `"Codex"`, `"OpenCode"`, `"Grok"`, `"Copilot"`). |
+| `id` | `ProviderId` string | required | Built-in or custom provider identifier (`custom:<slug>` for custom providers). |
+| `display_name` | string | required | Human-readable provider name (`<slug>` for custom providers). |
+| `short_code` | string | required | Compact name used in status bars (for example `"Claude"`, `"Gemini"`, `"Codex"`, `"OpenCode"`, `"Grok"`, `"Copilot"`, `"OpenRouter"`, `"Kimi"`, `"DeepSeek"`, `"Cursor"`, `"Aider"`, or `<slug>`). |
 | `account_label` | string | omitted when absent | Non-secret account or workspace scope label when known. |
 | `account_active` | boolean | omitted when absent | Whether this entry is the active local account (`true`) or a read-only sibling (`false`) in a multi-account fleet. Omitted for single-account providers. |
 | `source_health` | `SourceHealth` string | required | Underlying data source reliability. |
@@ -82,7 +82,13 @@ Each element of `providers` describes one provider account entry, keyed uniquely
 
 ### `ProviderId` values
 
-`ProviderId` uses serde `snake_case` serialization. Three identifiers contain extra underscores compared with CLI slugs. Display names are tier-neutral across all plans. JSON `id` values and CLI slugs remain unchanged for `schema_version: 2` compatibility. Deserialization and CLI provider arguments also accept neutral aliases via `ProviderId::from_cli_slug_or_alias` (case-insensitive, trimmed).
+`ProviderId` serializes to its canonical `wire_id()` string so all six core `schema_version: 2` identifiers remain unchanged. Three core identifiers contain extra underscores compared with CLI slugs. Display names are tier-neutral across all plans.
+
+The default `ProviderRegistry::default_builtin()` sweep registers the 6 always-present core adapters below (`always_present: true`, `supports_local_budget: true`). Five optional built-in IDs and arbitrary validated custom IDs are part of the `ProviderId` wire contract (`always_present: false`, `supports_web_connector: false`, `supports_multi_account: true`, `supports_local_budget: false` until their adapters and spend collectors ship). Optional built-in and custom entries are omitted from fresh, cached, and cold-presence snapshots while `state.status == "unconfigured"`.
+
+For built-in identifiers, `ProviderId::from_cli_slug_or_alias` (used by deserialization and CLI provider arguments) trims surrounding whitespace and matches ASCII case-insensitively across wire IDs, CLI slugs, and neutral aliases. For custom identifiers, `raw` must start with the exact lowercase `"custom:"` prefix with no leading or trailing whitespace, and `<slug>` must strictly match ASCII `[a-z0-9][a-z0-9_-]{1,31}` (2 to 32 bytes, no leading `-` or `_`, no uppercase, whitespace, or path characters).
+
+#### Core built-in providers (`always_present: true`)
 
 | JSON `id` | CLI slug | Neutral aliases | `display_name` | `short_code` |
 | --- | --- | --- | --- | --- |
@@ -92,6 +98,17 @@ Each element of `providers` describes one provider account entry, keyed uniquely
 | `"open_code_go"` | `opencode-go` | `opencode`, `opencode-go`, `opencode_go` | `"OpenCode"` | `"OpenCode"` |
 | `"grok_ultra"` | `grok-ultra` | `grok`, `grok-ultra` | `"Grok"` | `"Grok"` |
 | `"git_hub_copilot"` | `github-copilot` | `copilot`, `github-copilot`, `github_copilot` | `"GitHub Copilot"` | `"Copilot"` |
+
+#### Optional built-in and custom providers (`always_present: false`)
+
+| JSON `id` | CLI slug | Neutral aliases | `display_name` | `short_code` | Default `quota_model` |
+| --- | --- | --- | --- | --- | --- |
+| `"openrouter"` | `openrouter` | `openrouter`, `open-router` | `"OpenRouter"` | `"OpenRouter"` | `"credit_balance"` |
+| `"kimi"` | `kimi` | `kimi`, `kimi-code`, `moonshot` | `"Kimi"` | `"Kimi"` | `"credit_balance"` |
+| `"deepseek"` | `deepseek` | `deepseek`, `deep-seek` | `"DeepSeek"` | `"DeepSeek"` | `"credit_balance"` |
+| `"cursor"` | `cursor` | `cursor` | `"Cursor"` | `"Cursor"` | `"local_session_only"` |
+| `"aider"` | `aider` | `aider` | `"Aider"` | `"Aider"` | `"local_session_only"` |
+| `"custom:<slug>"` | `custom:<slug>` | exact match only (no aliases, no trimming, lowercase only) | `"<slug>"` | `"<slug>"` | `"credit_balance"` |
 
 ### `SourceHealth` values
 

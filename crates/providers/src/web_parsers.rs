@@ -28,7 +28,7 @@ pub const MAX_WEB_PAYLOAD_BYTES: usize = 16_384;
 #[derive(Debug, Clone, PartialEq)]
 pub enum ParsedWebPayload {
     /// Normalized non-secret telemetry record ready to persist atomically.
-    Telemetry(WebTelemetryFile),
+    Telemetry(Box<WebTelemetryFile>),
     /// Session is unauthenticated; interactive login is required.
     AuthRequired(String),
     /// Provider returned an anti-bot/verification challenge gate.
@@ -910,12 +910,15 @@ pub fn parse_web_provider_payload(
         ProviderId::GrokUltra => parse_grok_payload(raw_json, now_secs, unsupported)?,
         ProviderId::GoogleUltra => parse_gemini_payload(raw_json, now_secs, unsupported)?,
         ProviderId::OpenCodeGo => parse_opencode_payload(raw_json, now_secs, unsupported)?,
-        ProviderId::GitHubCopilot => {
-            return Err("GitHub Copilot does not use web-session extraction".to_owned());
+        _ => {
+            return Err(format!(
+                "provider `{}` does not use web-session extraction",
+                provider.cli_slug()
+            ));
         }
     };
 
-    Ok(ParsedWebPayload::Telemetry(file))
+    Ok(ParsedWebPayload::Telemetry(Box::new(file)))
 }
 
 #[cfg(test)]

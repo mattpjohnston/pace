@@ -1,3 +1,5 @@
+use crate::domain::ProviderId;
+use core::fmt;
 use thiserror::Error;
 
 /// Errors produced by filesystem boundary implementations.
@@ -233,5 +235,114 @@ pub trait CommandRunner: Send + Sync {
     ) -> Result<CommandOutput, CommandError> {
         let _ = (args, stdin_payload, stop_predicate, timeout_ms);
         Err(CommandError::NotFound(program.to_owned()))
+    }
+}
+
+/// Errors produced by OS keychain or platform secret-store operations.
+///
+/// Inner backend detail strings are redacted in both [`fmt::Display`] and [`fmt::Debug`] so
+/// upstream credential material can never leak into logs or diagnostics.
+#[derive(Clone, PartialEq, Eq)]
+pub enum SecretStoreError {
+    /// Requested secret entry does not exist.
+    NotFound,
+    /// Secret store backend is unavailable on this host or session.
+    Unavailable(String),
+    /// Access to the secret store was denied by OS permissions or policy.
+    PermissionDenied(String),
+    /// Provider or account lookup key failed validation.
+    InvalidKey(String),
+    /// Underlying secret store I/O failure.
+    Io(String),
+}
+
+impl SecretStoreError {
+    const fn label(&self) -> &'static str {
+        match self {
+            Self::NotFound => "NotFound",
+            Self::Unavailable(_) => "Unavailable",
+            Self::PermissionDenied(_) => "PermissionDenied",
+            Self::InvalidKey(_) => "InvalidKey",
+            Self::Io(_) => "Io",
+        }
+    }
+
+    const fn message(&self) -> &'static str {
+        match self {
+            Self::NotFound => "secret not found",
+            Self::Unavailable(_) => "secret store unavailable (<redacted>)",
+            Self::PermissionDenied(_) => "secret store permission denied (<redacted>)",
+            Self::InvalidKey(_) => "invalid secret store key (<redacted>)",
+            Self::Io(_) => "secret store I/O error (<redacted>)",
+        }
+    }
+}
+
+impl fmt::Debug for SecretStoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotFound => f.write_str("SecretStoreError::NotFound"),
+            _ => write!(f, "SecretStoreError::{}(<redacted>)", self.label()),
+        }
+    }
+}
+
+impl fmt::Display for SecretStoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+impl std::error::Error for SecretStoreError {}
+
+/// Pure boundary for reading and writing provider credentials in a platform secret store.
+pub trait SecretStore: Send + Sync {
+    /// Reads the secret stored for `(provider, account)`, returning `Ok(None)` when absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SecretStoreError`] if the backend is unavailable, denied, rejects the key, or fails I/O.
+    fn get(&self, provider: ProviderId, account: &str) -> Result<Option<String>, SecretStoreError>;
+
+    /// Stores or replaces the secret for `(provider, account)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SecretStoreError`] if the backend is unavailable, denied, rejects the key, or fails I/O.
+    fn set(
+        &self,
+        provider: ProviderId,
+        account: &str,
+        secret: &str,
+    ) -> Result<(), SecretStoreError>;
+
+    /// Deletes the secret for `(provider, account)`, returning `Ok(true)` if an entry existed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SecretStoreError`] if the backend is unavailable, denied, rejects the key, or fails I/O.
+    fn delete(&self, provider: ProviderId, account: &str) -> Result<bool, SecretStoreError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SecretStoreError;
+
+    #[test]
+    fn secret_store_error_redacts_payloads_in_display_and_debug() {
+        let sentinel = "sk-sentinel-SECRET-value-999";
+        let errors = [
+            SecretStoreError::NotFound,
+            SecretStoreError::Unavailable(sentinel.to_owned()),
+            SecretStoreError::PermissionDenied(sentinel.to_owned()),
+            SecretStoreError::InvalidKey(sentinel.to_owned()),
+            SecretStoreError::Io(sentinel.to_owned()),
+        ];
+        for err in errors {
+            let disp = format!("{err}");
+            let dbg = format!("{err:?}");
+            assert!(!disp.contains(sentinel), "Display leaked secret: {disp}");
+            assert!(!dbg.contains(sentinel), "Debug leaked secret: {dbg}");
+        }
     }
 }

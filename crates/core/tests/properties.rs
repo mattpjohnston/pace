@@ -2,13 +2,13 @@ use pace_core::{
     ALLOWANCE_HISTORY_FUTURE_SKEW_SECS, ALLOWANCE_HISTORY_OFFLINE_GAP_SECS,
     ALLOWANCE_HISTORY_RESET_DROP_PCT, ALLOWANCE_HISTORY_RESET_JITTER_SECS, AllowanceHistoryPoint,
     AllowanceHistoryRing, AllowanceObservation, BUDGET_CONFIG_SCHEMA_VERSION, BudgetConfig,
-    BudgetPeriod, BudgetRule, Clock, DashboardSnapshot, DomainError, MAX_ALLOWANCE_HISTORY_POINTS,
-    MAX_BUDGET_RULES, NonEmptyLabel, PaceStatus, ProviderId, ProviderSnapshot, ProviderState,
-    QuotaModel, QuotaWindow, Ratio, SimConfig, SourceHealth, SpendRollupEntry, SpendSnapshot,
-    TokenCounts, UsdAmount, VirtualClock, WindowDuration, WindowKind, budget_used_ratio,
-    build_dashboard, build_spend_snapshot, calendar_day_window, calendar_month_window,
-    days_since_epoch_to_ymd, evaluate_pace, make_budget_quota_window, remaining_secs,
-    run_simulation, select_bottleneck, unix_secs_to_ymd, ymd_to_days_since_epoch,
+    BudgetPeriod, BudgetRule, Clock, CustomProviderId, DashboardSnapshot, DomainError,
+    MAX_ALLOWANCE_HISTORY_POINTS, MAX_BUDGET_RULES, NonEmptyLabel, PaceStatus, ProviderId,
+    ProviderSnapshot, ProviderState, QuotaModel, QuotaWindow, Ratio, SimConfig, SourceHealth,
+    SpendRollupEntry, SpendSnapshot, TokenCounts, UsdAmount, VirtualClock, WindowDuration,
+    WindowKind, budget_used_ratio, build_dashboard, build_spend_snapshot, calendar_day_window,
+    calendar_month_window, days_since_epoch_to_ymd, evaluate_pace, make_budget_quota_window,
+    remaining_secs, run_simulation, select_bottleneck, unix_secs_to_ymd, ymd_to_days_since_epoch,
 };
 use proptest::prelude::*;
 
@@ -1496,7 +1496,179 @@ fn provider_aliases_and_descriptors_preserve_wire_ids() -> Result<(), Box<dyn st
         );
     }
     assert_eq!(ProviderId::from_cli_slug_or_alias("unknown"), None);
+    assert_eq!(ProviderId::CORE, ProviderId::ALL);
+    assert_eq!(ProviderId::BUILTIN.len(), 11);
+    assert_eq!(ProviderId::OPTIONAL_BUILTIN.len(), 5);
+    assert_eq!(&ProviderId::BUILTIN[..6], ProviderId::CORE.as_slice());
+    assert_eq!(
+        &ProviderId::BUILTIN[6..],
+        ProviderId::OPTIONAL_BUILTIN.as_slice()
+    );
     Ok(())
+}
+
+#[test]
+fn optional_builtin_provider_ids_roundtrip_and_enforce_capabilities()
+-> Result<(), Box<dyn std::error::Error>> {
+    let optional_cases = [
+        (
+            ProviderId::OpenRouter,
+            "openrouter",
+            "OpenRouter",
+            QuotaModel::CreditBalance,
+            &["openrouter", "open-router"][..],
+        ),
+        (
+            ProviderId::Kimi,
+            "kimi",
+            "Kimi",
+            QuotaModel::CreditBalance,
+            &["kimi", "kimi-code", "moonshot"][..],
+        ),
+        (
+            ProviderId::DeepSeek,
+            "deepseek",
+            "DeepSeek",
+            QuotaModel::CreditBalance,
+            &["deepseek", "deep-seek"][..],
+        ),
+        (
+            ProviderId::Cursor,
+            "cursor",
+            "Cursor",
+            QuotaModel::LocalSessionOnly,
+            &["cursor"][..],
+        ),
+        (
+            ProviderId::Aider,
+            "aider",
+            "Aider",
+            QuotaModel::LocalSessionOnly,
+            &["aider"][..],
+        ),
+    ];
+    for (id, wire, display, model, aliases) in optional_cases {
+        assert_eq!(id.wire_id(), wire);
+        assert_eq!(id.cli_slug(), wire);
+        assert_eq!(id.display_name(), display);
+        assert_eq!(id.short_code(), display);
+        assert_eq!(serde_json::to_string(&id)?, format!("\"{wire}\""));
+        assert_eq!(
+            serde_json::from_str::<ProviderId>(&format!("\"{wire}\""))?,
+            id
+        );
+        for alias in aliases {
+            assert_eq!(ProviderId::from_cli_slug_or_alias(alias), Some(id));
+        }
+        let desc = id.descriptor();
+        assert_eq!(desc.capabilities, id.capabilities());
+        assert_eq!(desc.capabilities.quota_model, model);
+        assert!(!desc.capabilities.always_present);
+        assert!(!desc.capabilities.supports_web_connector);
+        assert!(desc.capabilities.supports_multi_account);
+        assert!(!desc.capabilities.supports_local_budget);
+    }
+    Ok(())
+}
+
+#[test]
+fn custom_provider_id_validates_roundtrips_and_rejects_bad_inputs()
+-> Result<(), Box<dyn std::error::Error>> {
+    let custom = CustomProviderId::new("my-api_2")?;
+    assert_eq!(custom.slug(), "my-api_2");
+    assert_eq!(custom.wire_id(), "custom:my-api_2");
+    assert_eq!(custom.to_string(), "custom:my-api_2");
+    assert_eq!(CustomProviderId::from_wire("custom:my-api_2")?, custom);
+    assert_eq!(serde_json::to_string(&custom)?, "\"custom:my-api_2\"");
+    assert_eq!(
+        serde_json::from_str::<CustomProviderId>("\"custom:my-api_2\"")?,
+        custom
+    );
+    let custom_id = ProviderId::Custom(custom);
+    let copied = custom_id;
+    assert_eq!(copied, custom_id);
+    assert_eq!(custom_id.wire_id(), "custom:my-api_2");
+    assert_eq!(custom_id.cli_slug(), "custom:my-api_2");
+    assert_eq!(custom_id.display_name(), "my-api_2");
+    assert_eq!(custom_id.short_code(), "my-api_2");
+    assert_eq!(serde_json::to_string(&custom_id)?, "\"custom:my-api_2\"");
+    assert_eq!(
+        serde_json::from_str::<ProviderId>("\"custom:my-api_2\"")?,
+        custom_id
+    );
+    assert_eq!(
+        ProviderId::from_cli_slug_or_alias("custom:my-api_2"),
+        Some(custom_id)
+    );
+    let custom_desc = custom_id.descriptor();
+    assert_eq!(custom_desc.capabilities, custom_id.capabilities());
+    assert_eq!(
+        custom_desc.capabilities.quota_model,
+        QuotaModel::CreditBalance
+    );
+    assert!(!custom_desc.capabilities.always_present);
+    assert!(!custom_desc.capabilities.supports_web_connector);
+    assert!(custom_desc.capabilities.supports_multi_account);
+    assert!(!custom_desc.capabilities.supports_local_budget);
+    assert_eq!(custom_desc.display_name.as_ref(), "my-api_2");
+    assert_eq!(custom_desc.short_code.as_ref(), "my-api_2");
+    assert_eq!(custom_desc.cli_slug.as_ref(), "custom:my-api_2");
+
+    let bad_slugs = [
+        "",
+        "a",
+        "-bad",
+        "_bad",
+        "Bad",
+        "foo bar",
+        "foo/bar",
+        "../etc",
+        "foo\\bar",
+        "foo:bar",
+        "foo.bar",
+        "custom:nested",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        " my-api",
+        "my-api ",
+    ];
+    for bad in bad_slugs {
+        assert!(
+            matches!(
+                CustomProviderId::new(bad),
+                Err(DomainError::InvalidProviderId(_))
+            ),
+            "expected slug `{bad}` to be rejected"
+        );
+        let wire = format!("custom:{bad}");
+        assert!(
+            matches!(
+                CustomProviderId::from_wire(&wire),
+                Err(DomainError::InvalidProviderId(_))
+            ),
+            "expected wire `{wire}` to be rejected"
+        );
+        assert_eq!(ProviderId::from_cli_slug_or_alias(&wire), None);
+        assert!(serde_json::from_str::<ProviderId>(&format!("\"{wire}\"")).is_err());
+    }
+    assert!(CustomProviderId::from_wire("my-api").is_err());
+    assert!(ProviderId::from_cli_slug_or_alias(" custom:my-api ").is_none());
+    assert!(ProviderId::from_cli_slug_or_alias("CUSTOM:my-api").is_none());
+    Ok(())
+}
+
+proptest! {
+    #[test]
+    fn custom_provider_id_accepts_valid_ascii_slugs(slug in "[a-z0-9][a-z0-9_-]{1,31}") {
+        let parsed = CustomProviderId::new(&slug);
+        prop_assert!(parsed.is_ok());
+        if let Ok(id) = parsed {
+            let expected_wire = format!("custom:{slug}");
+            prop_assert_eq!(id.slug(), slug.as_str());
+            prop_assert_eq!(id.wire_id(), expected_wire.as_str());
+            prop_assert_eq!(CustomProviderId::from_wire(&expected_wire), Ok(id));
+            prop_assert_eq!(ProviderId::from_cli_slug_or_alias(&expected_wire), Some(ProviderId::Custom(id)));
+        }
+    }
 }
 
 #[test]

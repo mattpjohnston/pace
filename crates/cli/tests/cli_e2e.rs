@@ -1971,15 +1971,28 @@ fn assert_budget_status_and_doctor(
         .iter()
         .find(|p| p["id"].as_str() == Some("open_code_go"))
         .ok_or("missing open_code_go")?;
-    assert_eq!(oc["quota_model"].as_str(), Some("credit_balance"));
-    assert_eq!(oc["state"]["status"].as_str(), Some("active"));
-    let oc_win = &oc["state"]["windows"][0];
-    assert_eq!(oc_win["kind"].as_str(), Some("daily_api"));
-    assert_eq!(oc_win["pool_label"].as_str(), Some("Daily budget"));
-    assert!(oc_win["elapsed"].as_f64().is_some());
-    assert_eq!(oc_win["cost_usd"].as_f64(), Some(0.0));
-    assert_eq!(oc_win["budget_usd"].as_f64(), Some(10.0));
-    assert_eq!(oc_win["pace"]["kind"].as_str(), Some("on_pace"));
+    assert_eq!(oc["state"]["status"].as_str(), Some("degraded"));
+    assert!(
+        oc["state"]["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("unavailable"))
+    );
+
+    let codex = status_json["providers"]
+        .as_array()
+        .ok_or("missing providers")?
+        .iter()
+        .find(|p| p["id"].as_str() == Some("chat_gpt_plus"))
+        .ok_or("missing chat_gpt_plus")?;
+    assert_eq!(codex["quota_model"].as_str(), Some("credit_balance"));
+    assert_eq!(codex["state"]["status"].as_str(), Some("active"));
+    let codex_win = &codex["state"]["windows"][0];
+    assert_eq!(codex_win["kind"].as_str(), Some("daily_api"));
+    assert_eq!(codex_win["pool_label"].as_str(), Some("Daily budget"));
+    assert!(codex_win["elapsed"].as_f64().is_some());
+    assert_eq!(codex_win["cost_usd"].as_f64(), Some(0.0));
+    assert_eq!(codex_win["budget_usd"].as_f64(), Some(10.0));
+    assert_eq!(codex_win["pace"]["kind"].as_str(), Some("on_pace"));
 
     let doctor_out = run_budget_isolated(
         fake_home,
@@ -1993,6 +2006,52 @@ fn assert_budget_status_and_doctor(
     )?;
     assert!(doctor_out.status.success());
     assert!(String::from_utf8(doctor_out.stdout)?.contains("model=credit_balance"));
+    Ok(())
+}
+
+fn seed_budget_rules(
+    fake_home: &std::path::Path,
+    fixture_str: &str,
+    cache_snap: &std::path::Path,
+) -> Result<(), Box<dyn Error>> {
+    let cases: [(&str, &str, Option<&str>, Option<&str>); 4] = [
+        (
+            "opencode",
+            "10/day",
+            None,
+            Some("(all accounts) day budget to $10"),
+        ),
+        ("claude", "2.50/month", Some("Work"), None),
+        (
+            "opencode",
+            "20/month",
+            Some("default"),
+            Some("(default) month budget to $20"),
+        ),
+        ("codex", "10/day", None, None),
+    ];
+    for (idx, (prov, spec, acct, expect)) in cases.into_iter().enumerate() {
+        let mut args = vec!["budget", "set", prov, spec];
+        if let Some(label) = acct {
+            args.extend(["--account", label]);
+        }
+        args.extend(["--fixture-dir", fixture_str]);
+        let out = run_budget_isolated(fake_home, &args)?;
+        assert!(
+            out.status.success(),
+            "budget set {prov} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        if idx == 0 {
+            assert!(
+                !cache_snap.exists(),
+                "expected last-snapshot.json invalidation"
+            );
+        }
+        if let Some(needle) = expect {
+            assert!(String::from_utf8(out.stdout)?.contains(needle));
+        }
+    }
     Ok(())
 }
 
@@ -2011,59 +2070,7 @@ fn cli_budget_lifecycle_attaches_promotes_and_isolates_home() -> Result<(), Box<
     )?;
     assert!(empty_list.status.success());
     assert!(String::from_utf8(empty_list.stdout)?.contains("No local spend budgets configured"));
-
-    let set_out = run_budget_isolated(
-        fake_home.path(),
-        &[
-            "budget",
-            "set",
-            "opencode",
-            "10/day",
-            "--fixture-dir",
-            &fixture_str,
-        ],
-    )?;
-    assert!(
-        set_out.status.success(),
-        "budget set failed: {}",
-        String::from_utf8_lossy(&set_out.stderr)
-    );
-    assert!(String::from_utf8(set_out.stdout)?.contains("(all accounts) day budget to $10"));
-    assert!(
-        !cache_snap.exists(),
-        "expected last-snapshot.json invalidation"
-    );
-
-    let set_frac = run_budget_isolated(
-        fake_home.path(),
-        &[
-            "budget",
-            "set",
-            "claude",
-            "2.50/month",
-            "--account",
-            "Work",
-            "--fixture-dir",
-            &fixture_str,
-        ],
-    )?;
-    assert!(set_frac.status.success());
-
-    let set_default_acct = run_budget_isolated(
-        fake_home.path(),
-        &[
-            "budget",
-            "set",
-            "opencode",
-            "20/month",
-            "--account",
-            "default",
-            "--fixture-dir",
-            &fixture_str,
-        ],
-    )?;
-    assert!(set_default_acct.status.success());
-    assert!(String::from_utf8(set_default_acct.stdout)?.contains("(default) month budget to $20"));
+    seed_budget_rules(fake_home.path(), &fixture_str, &cache_snap)?;
 
     let list_json = run_budget_isolated(
         fake_home.path(),
@@ -2071,7 +2078,7 @@ fn cli_budget_lifecycle_attaches_promotes_and_isolates_home() -> Result<(), Box<
     )?;
     assert!(list_json.status.success());
     let cfg: pace_core::BudgetConfig = serde_json::from_slice(&list_json.stdout)?;
-    assert_eq!(cfg.rules.len(), 3);
+    assert_eq!(cfg.rules.len(), 4);
     assert_eq!(cfg.rules[0].provider_id, pace_core::ProviderId::OpenCodeGo);
     assert_eq!(cfg.rules[0].period, pace_core::BudgetPeriod::Daily);
     assert_eq!(cfg.rules[0].limit_usd, pace_core::UsdAmount::new(10.0)?);
@@ -2123,7 +2130,7 @@ fn assert_budget_unset_and_isolation(
         &["budget", "list", "--json", "--fixture-dir", fixture_str],
     )?;
     let remain_cfg: pace_core::BudgetConfig = serde_json::from_slice(&remain_json.stdout)?;
-    assert_eq!(remain_cfg.rules.len(), 2);
+    assert_eq!(remain_cfg.rules.len(), 3);
 
     let unset_miss = run_budget_isolated(
         fake_home,
@@ -2268,5 +2275,85 @@ fn cli_budget_concurrent_sets_preserve_all_six_rules() -> Result<(), Box<dyn Err
         "expected all 6 concurrent rules to persist, got: {:?}",
         cfg.rules
     );
+    Ok(())
+}
+
+#[test]
+fn cli_budget_rejects_unsupported_optional_and_custom_set_but_allows_list_and_unset()
+-> Result<(), Box<dyn Error>> {
+    let fake_home = tempfile::TempDir::new()?;
+    let fixture = tempfile::TempDir::new()?;
+    let fixture_str = fixture.path().to_string_lossy().into_owned();
+
+    for unsupported in [
+        "openrouter",
+        "kimi",
+        "deepseek",
+        "cursor",
+        "aider",
+        "custom:my-tool",
+    ] {
+        let out = run_budget_isolated(
+            fake_home.path(),
+            &[
+                "budget",
+                "set",
+                unsupported,
+                "10/day",
+                "--fixture-dir",
+                &fixture_str,
+            ],
+        )?;
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit 2 for budget set {unsupported}"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("not yet supported") && stderr.contains("claude-pro"),
+            "unexpected stderr for {unsupported}: {stderr}"
+        );
+    }
+
+    // Pre-existing rules for optional/custom providers remain readable and removable.
+    let cfg_dir = fixture.path().join(".config").join("pace");
+    std::fs::create_dir_all(&cfg_dir)?;
+    std::fs::write(
+        cfg_dir.join("budgets.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "schema_version": 1,
+            "rules": [
+                { "provider_id": "openrouter", "period": "daily", "limit_usd": 10.0 },
+                { "provider_id": "custom:my-tool", "period": "monthly", "limit_usd": 25.0 }
+            ]
+        }))?,
+    )?;
+    let list = run_budget_isolated(
+        fake_home.path(),
+        &["budget", "list", "--json", "--fixture-dir", &fixture_str],
+    )?;
+    assert!(list.status.success());
+    let parsed: pace_core::BudgetConfig = serde_json::from_slice(&list.stdout)?;
+    assert_eq!(parsed.rules.len(), 2);
+
+    for prov in ["openrouter", "custom:my-tool"] {
+        let unset = run_budget_isolated(
+            fake_home.path(),
+            &["budget", "unset", prov, "--fixture-dir", &fixture_str],
+        )?;
+        assert!(
+            unset.status.success(),
+            "budget unset {prov} failed: {}",
+            String::from_utf8_lossy(&unset.stderr)
+        );
+    }
+    let after = run_budget_isolated(
+        fake_home.path(),
+        &["budget", "list", "--json", "--fixture-dir", &fixture_str],
+    )?;
+    assert!(after.status.success());
+    let after_cfg: pace_core::BudgetConfig = serde_json::from_slice(&after.stdout)?;
+    assert_eq!(after_cfg.rules, [] as [pace_core::BudgetRule; 0]);
     Ok(())
 }

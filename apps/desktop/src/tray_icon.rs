@@ -801,7 +801,8 @@ mod tests {
         assert_eq!(state.bottom.severity, PillSeverity::Normal);
 
         // Pinned single-window provider stays isolated without borrowing unrelated providers' pills.
-        let pinned_grok = extract_tray_meter_state(&cross_provider, TrayFocus::GrokUltra);
+        let pinned_grok =
+            extract_tray_meter_state(&cross_provider, TrayFocus::Provider(ProviderId::GrokUltra));
         assert!(pinned_grok.top.remaining.is_some_and(|v| v <= 0.01));
         assert_eq!(pinned_grok.top.severity, PillSeverity::Exhausted);
         assert_eq!(pinned_grok.bottom, PillMeter::EMPTY);
@@ -816,7 +817,10 @@ mod tests {
             60.0,
         );
         let copilot_dash = build_dashboard(1_765_000_000, vec![copilot_active]);
-        let pinned_copilot = extract_tray_meter_state(&copilot_dash, TrayFocus::GitHubCopilot);
+        let pinned_copilot = extract_tray_meter_state(
+            &copilot_dash,
+            TrayFocus::Provider(ProviderId::GitHubCopilot),
+        );
         assert!(
             pinned_copilot
                 .top
@@ -855,7 +859,8 @@ mod tests {
             quota_model: None,
         };
         let deg_dash = build_dashboard(1_765_000_000, vec![degraded_codex]);
-        let pinned_deg = extract_tray_meter_state(&deg_dash, TrayFocus::ChatGptPlus);
+        let pinned_deg =
+            extract_tray_meter_state(&deg_dash, TrayFocus::Provider(ProviderId::ChatGptPlus));
         assert_eq!(pinned_deg.top, PillMeter::EMPTY);
         assert_eq!(pinned_deg.bottom, PillMeter::EMPTY);
         assert_eq!(pinned_deg.degraded_count, 1);
@@ -1074,7 +1079,8 @@ mod tests {
             1
         );
         assert_eq!(
-            extract_tray_meter_state(&auth_failed, TrayFocus::ClaudePro).degraded_count,
+            extract_tray_meter_state(&auth_failed, TrayFocus::Provider(ProviderId::ClaudePro))
+                .degraded_count,
             1
         );
     }
@@ -1108,7 +1114,7 @@ mod tests {
         let dash = build_dashboard(now, vec![personal, work]);
 
         // Pinned Claude aggregates across both accounts -> picks Work's 90% BurningHot (10% rem) + 1 stale count.
-        let pinned = extract_tray_meter_state(&dash, TrayFocus::ClaudePro);
+        let pinned = extract_tray_meter_state(&dash, TrayFocus::Provider(ProviderId::ClaudePro));
         assert!(
             pinned
                 .top

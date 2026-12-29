@@ -255,7 +255,7 @@ const fn spec_for_provider(provider: ProviderId) -> Option<&'static WebConnector
         ProviderId::GrokUltra => Some(&GROK_SPEC),
         ProviderId::GoogleUltra => Some(&GEMINI_SPEC),
         ProviderId::OpenCodeGo => Some(&OPENCODE_SPEC),
-        ProviderId::GitHubCopilot => None,
+        _ => None,
     }
 }
 
@@ -743,8 +743,15 @@ impl WebConnectorManager {
             root, provider,
         ))
         .ok()
+        .filter(|raw| raw.len() <= pace_providers::web_telemetry::MAX_WEB_TELEMETRY_FILE_BYTES)
         .and_then(|raw| {
             serde_json::from_str::<pace_providers::web_telemetry::WebTelemetryFile>(&raw).ok()
+        })
+        .filter(|file| {
+            pace_providers::web_telemetry::supports_web_connector(provider)
+                && file.schema_version
+                    == pace_providers::web_telemetry::WEB_TELEMETRY_SCHEMA_VERSION
+                && file.provider == provider
         });
         let telemetry_newer = telemetry_file
             .as_ref()
@@ -1273,7 +1280,7 @@ impl WebConnectorManager {
                 nonce,
                 expected_epoch,
                 was_visible,
-                file,
+                *file,
             ),
             ParsedWebPayload::AuthRequired(reason)
             | ParsedWebPayload::ChallengeRequired(reason) => {
@@ -1668,7 +1675,7 @@ fn build_extractor_script(provider: ProviderId, nonce: &str) -> Option<String> {
         ProviderId::GrokUltra => grok_extractor_body(),
         ProviderId::GoogleUltra => gemini_extractor_body(),
         ProviderId::OpenCodeGo => opencode_extractor_body(),
-        ProviderId::GitHubCopilot => return None,
+        _ => return None,
     };
     Some(format!(
         r#"(function(){{
@@ -2777,6 +2784,15 @@ mod tests {
         }
         assert!(build_extractor_script(ProviderId::GitHubCopilot, nonce).is_none());
         assert!(spec_for_provider(ProviderId::GitHubCopilot).is_none());
+        for optional in ProviderId::OPTIONAL_BUILTIN {
+            assert!(build_extractor_script(optional, nonce).is_none());
+            assert!(spec_for_provider(optional).is_none());
+        }
+        if let Ok(custom) = pace_core::CustomProviderId::new("my-api") {
+            let id = ProviderId::Custom(custom);
+            assert!(build_extractor_script(id, nonce).is_none());
+            assert!(spec_for_provider(id).is_none());
+        }
     }
 
     #[test]
@@ -4190,5 +4206,41 @@ mod tests {
         assert!(!grok.contains("x.id"));
         assert!(!grok.contains("token_id"));
         assert!(!grok.contains("reset_id"));
+    }
+
+    #[test]
+    fn reconcile_rejects_mismatched_provider_telemetry_file()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::TempDir::new()?;
+        let root = tmp.path();
+        let telemetry_path =
+            pace_providers::web_telemetry::web_telemetry_path(root, ProviderId::ClaudePro);
+        if let Some(parent) = telemetry_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(
+            &telemetry_path,
+            serde_json::to_string(&serde_json::json!({
+                "schema_version": pace_providers::web_telemetry::WEB_TELEMETRY_SCHEMA_VERSION,
+                "provider": "custom:claude",
+                "source": "webview",
+                "plan_label": "Spoofed",
+                "captured_at_unix_secs": 2_000_000_000_u64,
+                "windows": []
+            }))?,
+        )?;
+        let mut rt = super::ProviderRuntime::default();
+        rt.disk.connected = true;
+        rt.disk.last_sync_unix = Some(1_765_000_000);
+        rt.disk.needs_attention = Some("Session expired".to_owned());
+        rt.disk.needs_attention_kind = Some(super::WebAttentionKind::SessionExpired);
+        rt.disk.needs_attention_at_unix = Some(1_765_000_100);
+
+        let cleared =
+            WebConnectorManager::reconcile_provider_attention(root, ProviderId::ClaudePro, &mut rt);
+        assert!(!cleared);
+        assert_eq!(rt.disk.needs_attention.as_deref(), Some("Session expired"));
+        assert_eq!(rt.disk.last_sync_unix, Some(1_765_000_000));
+        Ok(())
     }
 }

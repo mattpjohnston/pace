@@ -832,10 +832,11 @@ pub fn render_doctor(snapshot: &DashboardSnapshot) -> String {
     lines.join("\n")
 }
 
-/// Lists valid CLI slugs and neutral aliases for error messages.
-#[must_use]
-pub fn valid_provider_slugs_help() -> String {
-    ProviderId::ALL
+fn format_provider_slugs_help(
+    ids: impl IntoIterator<Item = ProviderId>,
+    include_custom: bool,
+) -> String {
+    let mut parts: Vec<String> = ids
         .into_iter()
         .map(|id| {
             let desc = id.descriptor();
@@ -846,13 +847,33 @@ pub fn valid_provider_slugs_help() -> String {
                 .filter(|alias| *alias != desc.cli_slug)
                 .collect();
             if extras.is_empty() {
-                desc.cli_slug.to_owned()
+                desc.cli_slug.into_owned()
             } else {
                 format!("{} ({})", desc.cli_slug, extras.join(", "))
             }
         })
-        .collect::<Vec<_>>()
-        .join(", ")
+        .collect();
+    if include_custom {
+        parts.push("custom:<slug>".to_owned());
+    }
+    parts.join(", ")
+}
+
+/// Lists all valid provider CLI slugs, neutral aliases, and `custom:<slug>` syntax.
+#[must_use]
+pub fn valid_provider_slugs_help() -> String {
+    format_provider_slugs_help(ProviderId::BUILTIN, true)
+}
+
+/// Lists provider slugs that currently support local spend budgets (`budget set`).
+#[must_use]
+pub fn supported_budget_provider_slugs_help() -> String {
+    format_provider_slugs_help(
+        ProviderId::BUILTIN
+            .into_iter()
+            .filter(|id| id.capabilities().supports_local_budget),
+        false,
+    )
 }
 
 /// Renders configured local spend budgets as JSON or a trimmed human table.

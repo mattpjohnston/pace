@@ -10,11 +10,11 @@ pub use domain::{
     ALLOWANCE_HISTORY_FUTURE_SKEW_SECS, ALLOWANCE_HISTORY_OFFLINE_GAP_SECS,
     ALLOWANCE_HISTORY_RESET_DROP_PCT, ALLOWANCE_HISTORY_RESET_JITTER_SECS, AllowanceHistoryPoint,
     AllowanceHistoryRing, AllowanceObservation, AttributionSummary, BUDGET_CONFIG_SCHEMA_VERSION,
-    BottleneckSummary, BudgetConfig, BudgetPeriod, BudgetRule, DashboardSnapshot, DomainError,
-    MAX_ALLOWANCE_HISTORY_POINTS, MAX_BUDGET_RULES, NonEmptyLabel, ObservedWarning, PaceStatus,
-    ProviderCapabilities, ProviderDescriptor, ProviderId, ProviderSnapshot, ProviderState,
-    QuotaModel, QuotaWindow, Ratio, RefreshAttempt, RefreshAttemptKind, ResetTokensSummary,
-    SourceHealth, UsdAmount, WindowDuration, WindowKind,
+    BottleneckSummary, BudgetConfig, BudgetPeriod, BudgetRule, CustomProviderId, DashboardSnapshot,
+    DomainError, MAX_ALLOWANCE_HISTORY_POINTS, MAX_BUDGET_RULES, NonEmptyLabel, ObservedWarning,
+    PaceStatus, ProviderCapabilities, ProviderDescriptor, ProviderId, ProviderSnapshot,
+    ProviderState, QuotaModel, QuotaWindow, Ratio, RefreshAttempt, RefreshAttemptKind,
+    ResetTokensSummary, SourceHealth, UsdAmount, WindowDuration, WindowKind,
 };
 pub use menubar::{
     MAX_MENU_BAR_RULES, MenuBarEvalInput, MenuBarLayoutRule, MenuBarPredicate, MenuBarSeverity,
@@ -34,7 +34,10 @@ pub use pacing::{
     provider_freshness_tag, remaining_secs, select_bottleneck, select_bottleneck_at,
     snapshot_ref_now, summarize_snapshot_freshness,
 };
-pub use ports::{Clock, CommandError, CommandOutput, CommandRunner, FileSystem, FsError};
+pub use ports::{
+    Clock, CommandError, CommandOutput, CommandRunner, FileSystem, FsError, SecretStore,
+    SecretStoreError,
+};
 pub use sim::{SimConfig, SimReport, SimViolation, VirtualClock, run_simulation};
 pub use spend::{
     DEFAULT_SPEND_WINDOW_DAYS, DailySpendBucket, ExactMicroDecimal, ExactMicroDelta,
