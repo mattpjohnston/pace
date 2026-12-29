@@ -171,6 +171,7 @@ impl SimProviderState {
                 last_attempt: None,
                 reset_tokens: None,
                 quota_model: None,
+                credit_balances: Vec::new(),
             });
         }
 
@@ -234,6 +235,7 @@ impl SimProviderState {
             last_attempt: None,
             reset_tokens: None,
             quota_model: None,
+            credit_balances: Vec::new(),
         })
     }
 }
@@ -636,6 +638,8 @@ mod tests {
             cost_usd: None,
             budget_usd: None,
             resets_at_unix_secs: None,
+            is_local_budget: false,
+            local_budget_live: false,
         };
 
         let make_dash = |first_win: QuotaWindow,
@@ -674,6 +678,7 @@ mod tests {
                     last_attempt: None,
                     reset_tokens: None,
                     quota_model: None,
+                    credit_balances: Vec::new(),
                 });
             }
             Ok(build_dashboard(1_765_000_000, providers))

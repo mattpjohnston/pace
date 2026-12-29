@@ -283,6 +283,20 @@ pub(crate) fn resolve_window_with_anchor(
     }
 }
 
+/// Resolves a `WindowKind::Balance` window without fabricating elapsed time, reset dates, or
+/// turning exhausted balances into `0%` used. Drops expired balance windows (`resets_at <= now`).
+#[must_use]
+pub(crate) fn resolve_balance_window_anchor(
+    raw_used: Ratio,
+    reset_ts: Option<u64>,
+    now_secs: u64,
+) -> Option<(Ratio, Option<u64>)> {
+    if reset_ts.is_some_and(|ts| ts <= now_secs) {
+        return None;
+    }
+    Some((raw_used, reset_ts))
+}
+
 /// Computes elapsed fraction in `(0.0..=1.0)` from a future `resets_at_unix` timestamp, or `None` if expired or skewed beyond `duration`.
 #[must_use]
 pub fn elapsed_from_reset(
@@ -315,7 +329,7 @@ pub const fn default_duration_for_kind(kind: WindowKind) -> WindowDuration {
     match kind {
         WindowKind::Rolling5h => WindowDuration::ROLLING_5H,
         WindowKind::Weekly7d => WindowDuration::WEEKLY_7D,
-        WindowKind::Monthly => WindowDuration::MONTHLY_30D,
+        WindowKind::Monthly | WindowKind::Balance => WindowDuration::MONTHLY_30D,
         WindowKind::DailyApi => WindowDuration::DAILY_24H,
     }
 }
@@ -505,6 +519,25 @@ fn build_cached_window(
         .resets_at_unix
         .or_else(|| cw.resets_at_iso.as_deref().and_then(parse_rfc3339_unix));
     let explicit_elapsed = cw.elapsed_ratio.and_then(|r| Ratio::clamped(r).ok());
+    if cw.kind == WindowKind::Balance {
+        let Some((eff_used, anchored_reset)) = resolve_balance_window_anchor(used, reset_ts, now)
+        else {
+            return Ok(None);
+        };
+        return Ok(Some(
+            make_quota_window(
+                WindowKind::Balance,
+                pool_label,
+                eff_used,
+                None,
+                duration,
+                observed_at,
+                cost_usd,
+                budget_usd,
+            )
+            .with_resets_at(anchored_reset),
+        ));
+    }
     let resolved =
         resolve_window_with_anchor(used, reset_ts, explicit_elapsed, duration, observed_at, now);
     if resolved.unobserved_since_reset {
@@ -708,6 +741,7 @@ pub fn snapshot_from_cache(
         last_attempt,
         reset_tokens,
         quota_model: None,
+        credit_balances: Vec::new(),
     }
 }
 
@@ -815,6 +849,7 @@ pub fn snapshot_from_cached_account(
         last_attempt,
         reset_tokens,
         quota_model: None,
+        credit_balances: Vec::new(),
     })
 }
 
@@ -840,6 +875,7 @@ pub fn make_unconfigured(
         last_attempt: None,
         reset_tokens: None,
         quota_model: None,
+        credit_balances: Vec::new(),
     }
 }
 
@@ -888,6 +924,7 @@ pub fn make_degraded(
         last_attempt: None,
         reset_tokens: None,
         quota_model: None,
+        credit_balances: Vec::new(),
     }
 }
 
@@ -3047,6 +3084,57 @@ mod tests {
             super::load_usage_cache(&fs_big),
             CacheLoad::Corrupt(msg) if msg.contains("byte limit")
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn cached_balance_window_never_fabricates_reset_or_clears_exhausted()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_765_000_000_u64;
+        for elapsed_ratio in [0.5_f64, 1.0_f64] {
+            let cw = CachedWindow {
+                kind: WindowKind::Balance,
+                pool_label: Some("Credits".to_owned()),
+                used_ratio: 1.0,
+                elapsed_ratio: Some(elapsed_ratio),
+                window_secs: None,
+                resets_at_unix: None,
+                resets_at_iso: None,
+                cost_usd: None,
+                budget_usd: None,
+            };
+            let w = build_cached_window(&cw, Some(now), now)?
+                .ok_or("expected balance window preserved")?;
+            assert_eq!(w.used, Ratio::ONE);
+            assert!(w.elapsed.is_none());
+            assert!(w.resets_at_unix_secs.is_none());
+            assert_eq!(w.pace, pace_core::PaceStatus::Exhausted);
+        }
+
+        // Genuine future reset beyond 30 days is preserved without dropping.
+        let future_45d = now + 45 * 86_400;
+        let cw_far = CachedWindow {
+            kind: WindowKind::Balance,
+            pool_label: Some("Key limit".to_owned()),
+            used_ratio: 0.25,
+            elapsed_ratio: Some(0.5),
+            window_secs: None,
+            resets_at_unix: Some(future_45d),
+            resets_at_iso: None,
+            cost_usd: None,
+            budget_usd: None,
+        };
+        let w_far = build_cached_window(&cw_far, Some(now), now)?
+            .ok_or("expected 45d balance window preserved")?;
+        assert!(w_far.elapsed.is_none());
+        assert_eq!(w_far.resets_at_unix_secs, Some(future_45d));
+
+        // Expired balance reset drops the window.
+        let cw_exp = CachedWindow {
+            resets_at_unix: Some(now - 1),
+            ..cw_far
+        };
+        assert!(build_cached_window(&cw_exp, Some(now), now)?.is_none());
         Ok(())
     }
 }

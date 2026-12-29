@@ -8,9 +8,9 @@ pub use toon::{encode_toon_scalar, render_toon};
 
 use clap::ValueEnum;
 use pace_core::{
-    BudgetConfig, DashboardSnapshot, ObservedWarning, PaceStatus, ProviderId, ProviderState,
-    QuotaModel, SourceHealth, SpendSnapshot, provider_freshness_tag, snapshot_ref_now,
-    summarize_snapshot_freshness,
+    BudgetConfig, CreditBalanceEntry, DashboardSnapshot, ObservedWarning, PaceStatus, ProviderId,
+    ProviderState, QuotaModel, SourceHealth, SpendSnapshot, format_currency_balance,
+    provider_freshness_tag, snapshot_ref_now, summarize_snapshot_freshness,
 };
 use pace_tui::format::{
     display_width, fit_column, format_usd_budget_limit, format_usd_budget_pair, pool_suffix,
@@ -87,6 +87,45 @@ const fn pace_css_class(
     }
 }
 
+fn format_credit_balance_entry(entry: &CreditBalanceEntry) -> String {
+    entry.remaining.map_or_else(
+        || {
+            entry.note.as_ref().map_or_else(
+                || format!("{} connected", entry.currency),
+                ToString::to_string,
+            )
+        },
+        |remaining| {
+            let amt = format_currency_balance(entry.currency.as_str(), remaining);
+            let breakdown = match (entry.cash_balance, entry.voucher_balance) {
+                (Some(cash), Some(voucher)) => format!(
+                    " (cash {}, voucher {})",
+                    format_currency_balance(entry.currency.as_str(), cash),
+                    format_currency_balance(entry.currency.as_str(), voucher)
+                ),
+                _ => String::new(),
+            };
+            let note = entry
+                .note
+                .as_ref()
+                .map_or_else(String::new, |n| format!(" ({n})"));
+            format!("{amt} remaining{breakdown}{note}")
+        },
+    )
+}
+
+fn summarize_active_credit_balances(snapshot: &DashboardSnapshot) -> Option<String> {
+    // Layer 0 emits a single limiting balance signal (never an account list or multi-word note).
+    let (chosen, val) = pace_core::select_headline_credit_balance(&snapshot.providers)?;
+    let label = provider_label(
+        snapshot,
+        chosen.id,
+        chosen.short_code.as_str(),
+        chosen.account_label.as_ref(),
+    );
+    Some(format!("{label} {val}"))
+}
+
 fn build_tooltip_lines(snapshot: &DashboardSnapshot) -> String {
     let ref_now = snapshot_ref_now(snapshot);
     let mut lines = Vec::new();
@@ -104,7 +143,11 @@ fn build_tooltip_lines(snapshot: &DashboardSnapshot) -> String {
                         .map_or_else(String::new, |tag| format!(" [{tag}]"));
                 for w in windows {
                     let pool = pool_suffix(w.pool_label.as_ref(), p.short_code.as_str());
-                    let reset = format_duration_opt(w.resets_in_secs);
+                    let reset = format_duration_opt(pace_core::effective_resets_in_secs(
+                        w.resets_in_secs,
+                        w.resets_at_unix_secs,
+                        ref_now,
+                    ));
                     let marker = match w.pace {
                         PaceStatus::BurningHot { .. } => " !",
                         PaceStatus::Exhausted => " x",
@@ -117,6 +160,17 @@ fn build_tooltip_lines(snapshot: &DashboardSnapshot) -> String {
                         reset,
                         marker,
                         stale_suffix
+                    ));
+                }
+                if !p.credit_balances.is_empty() {
+                    let formatted: Vec<String> = p
+                        .credit_balances
+                        .iter()
+                        .map(format_credit_balance_entry)
+                        .collect();
+                    lines.push(format!(
+                        "{label} balance: {}{stale_suffix}",
+                        formatted.join(", ")
                     ));
                 }
             }
@@ -187,6 +241,8 @@ fn render_text(snapshot: &DashboardSnapshot) -> String {
                     "stale"
                 };
                 format!("pace: ! {} {label}", fresh.attention_count)
+            } else if let Some(bal_summary) = summarize_active_credit_balances(snapshot) {
+                bal_summary
             } else {
                 format!(
                     "pace: idle ({}/{} active)",
@@ -195,7 +251,11 @@ fn render_text(snapshot: &DashboardSnapshot) -> String {
             }
         },
         |b| {
-            let reset = format_duration_opt(b.resets_in_secs);
+            let reset = format_duration_opt(pace_core::effective_resets_in_secs(
+                b.resets_in_secs,
+                b.resets_at_unix_secs,
+                snapshot_ref_now(snapshot),
+            ));
             let flag = match b.pace {
                 PaceStatus::BurningHot { .. } => " [HOT]",
                 PaceStatus::Exhausted => " [EXHAUSTED]",
@@ -275,6 +335,8 @@ fn render_waybar(snapshot: &DashboardSnapshot) -> Result<String, serde_json::Err
                     "stale"
                 };
                 (format!("! {} {label}", fresh.attention_count), "stale")
+            } else if let Some(bal_summary) = summarize_active_credit_balances(snapshot) {
+                (bal_summary, "balance")
             } else {
                 ("AI idle".to_owned(), "idle")
             };
@@ -286,7 +348,11 @@ fn render_waybar(snapshot: &DashboardSnapshot) -> Result<String, serde_json::Err
             }
         },
         |b| {
-            let reset = format_duration_opt(b.resets_in_secs);
+            let reset = format_duration_opt(pace_core::effective_resets_in_secs(
+                b.resets_in_secs,
+                b.resets_at_unix_secs,
+                snapshot_ref_now(snapshot),
+            ));
             let marker = match b.pace {
                 PaceStatus::BurningHot { .. } => " !",
                 PaceStatus::Exhausted => " x",
@@ -356,12 +422,18 @@ fn render_tmux(snapshot: &DashboardSnapshot, color_mode: ColorMode) -> String {
                     "#[fg=colour214,bold]",
                     format!("! {} {label}", fresh.attention_count),
                 )
+            } else if let Some(bal_summary) = summarize_active_credit_balances(snapshot) {
+                ("#[fg=colour249]", bal_summary)
             } else {
                 ("#[fg=colour244]", "AI idle".to_owned())
             }
         },
         |b| {
-            let reset = format_duration_opt(b.resets_in_secs);
+            let reset = format_duration_opt(pace_core::effective_resets_in_secs(
+                b.resets_in_secs,
+                b.resets_at_unix_secs,
+                snapshot_ref_now(snapshot),
+            ));
             let stale_marker = if fresh.bottleneck_tag.is_some() {
                 " ~"
             } else {
@@ -439,12 +511,18 @@ fn render_starship(snapshot: &DashboardSnapshot) -> String {
                 format!("ai:!{}{stale_note}", snapshot.degraded_count)
             } else if fresh.attention_count > 0 {
                 format!("ai:~{}", fresh.attention_count)
+            } else if let Some(bal_summary) = summarize_active_credit_balances(snapshot) {
+                bal_summary
             } else {
                 "ai:idle".to_owned()
             }
         },
         |b| {
-            let reset = format_duration_opt(b.resets_in_secs);
+            let reset = format_duration_opt(pace_core::effective_resets_in_secs(
+                b.resets_in_secs,
+                b.resets_at_unix_secs,
+                snapshot_ref_now(snapshot),
+            ));
             let badge = match b.pace {
                 PaceStatus::BurningHot { .. } => "!",
                 PaceStatus::Exhausted => " x",
@@ -515,18 +593,6 @@ pub fn render_status_with_color(
     }
 }
 
-const fn source_health_slug(health: SourceHealth) -> &'static str {
-    match health {
-        SourceHealth::LiveLocal => "live-local",
-        SourceHealth::WebSession => "web-session",
-        SourceHealth::BrowserExtension => "browser-extension",
-        SourceHealth::SnapshotCache => "snapshot-cache",
-        SourceHealth::DetectedNoApi => "detected-no-api",
-        SourceHealth::Missing => "missing",
-        SourceHealth::ParseError => "parse-error",
-    }
-}
-
 const fn quota_model_slug(model: QuotaModel) -> &'static str {
     match model {
         QuotaModel::SubscriptionWindow => "subscription_window",
@@ -541,7 +607,17 @@ fn format_inspect_timing(
     basis: &str,
     now_unix_secs: u64,
 ) -> String {
-    let reset = format_duration_opt(warning.window.resets_in_secs);
+    let reset = format_duration_opt(pace_core::effective_resets_in_secs(
+        warning.window.resets_in_secs,
+        warning.window.resets_at_unix_secs,
+        evaluated_at,
+    ));
+    let reset_anchor = warning.window.resets_at_unix_secs.or_else(|| {
+        warning
+            .window
+            .resets_in_secs
+            .map(|r| evaluated_at.saturating_add(r))
+    });
     let verdict = match warning.window.pace {
         PaceStatus::OnPace { .. } => "on pace".to_owned(),
         PaceStatus::BurningHot {
@@ -555,17 +631,13 @@ fn format_inspect_timing(
         PaceStatus::Unknown => {
             if warning.window.used.to_ppm() == 0 {
                 "idle".to_owned()
+            } else if reset_anchor.is_some() {
+                "pace unknown".to_owned()
             } else {
                 "reset unknown".to_owned()
             }
         }
     };
-    let reset_anchor = warning.window.resets_at_unix_secs.or_else(|| {
-        warning
-            .window
-            .resets_in_secs
-            .map(|r| evaluated_at.saturating_add(r))
-    });
     match reset_anchor {
         Some(reset_at) if now_unix_secs >= reset_at => {
             let elapsed_since_reset = now_unix_secs.saturating_sub(reset_at);
@@ -705,7 +777,7 @@ pub fn render_inspect(
         ),
         format!(
             "  Source:   {}{stale_note} (observed {observed_at}, {} ago{eval_note})",
-            source_health_slug(warning.source_health),
+            warning.source_health.kebab_slug(),
             format_duration_opt(Some(age_secs))
         ),
     ];
@@ -716,14 +788,12 @@ pub fn render_inspect(
 fn format_doctor_active_detail(
     plan_label: &str,
     windows: &[pace_core::QuotaWindow],
+    credit_balances: &[CreditBalanceEntry],
     captured_at: u64,
     ref_now: u64,
     reset_tokens: Option<&pace_core::ResetTokensSummary>,
 ) -> String {
-    let obs_ts = windows
-        .iter()
-        .filter_map(|w| w.observed_at_unix_secs)
-        .min()
+    let obs_ts = pace_core::windows_and_balances_min_observed_ts(windows, credit_balances)
         .unwrap_or(captured_at);
     let age_secs = ref_now.saturating_sub(obs_ts);
     let age_note = if age_secs >= 15 {
@@ -747,8 +817,20 @@ fn format_doctor_active_detail(
     } else {
         "windows"
     };
+    let bal_note = if credit_balances.is_empty() {
+        String::new()
+    } else {
+        let joined: Vec<String> = credit_balances
+            .iter()
+            .map(format_credit_balance_entry)
+            .collect();
+        format!(", {}", joined.join(", "))
+    };
+    if windows.is_empty() && !credit_balances.is_empty() {
+        return format!("{plan_label} ({}{age_note}{reset_note})", &bal_note[2..]);
+    }
     format!(
-        "{plan_label} ({} {noun}{age_note}{reset_note})",
+        "{plan_label} ({} {noun}{bal_note}{age_note}{reset_note})",
         windows.len()
     )
 }
@@ -779,7 +861,7 @@ pub fn render_doctor(snapshot: &DashboardSnapshot) -> String {
         .unwrap_or_default()
         .max(14);
     for (p, slug) in snapshot.providers.iter().zip(slugs) {
-        let health = source_health_slug(p.source_health);
+        let health = p.source_health.kebab_slug();
         let path = p.detected_path.as_deref().unwrap_or("-");
         let disconnect_detail = p
             .last_attempt
@@ -798,6 +880,7 @@ pub fn render_doctor(snapshot: &DashboardSnapshot) -> String {
             } => format_doctor_active_detail(
                 plan_label.as_str(),
                 windows,
+                &p.credit_balances,
                 snapshot.captured_at_unix_secs,
                 ref_now,
                 p.reset_tokens.as_ref(),
@@ -1374,6 +1457,7 @@ mod tests {
                 last_attempt: None,
                 reset_tokens: None,
                 quota_model: None,
+                credit_balances: Vec::new(),
             }],
         );
         let status_text = super::render_status(&dash_1h, super::OutputFormat::Text)?;
@@ -1417,6 +1501,7 @@ mod tests {
             last_attempt: Some(att),
             reset_tokens: None,
             quota_model: None,
+            credit_balances: Vec::new(),
         })
     }
 
@@ -1605,6 +1690,7 @@ mod tests {
                 last_attempt: None,
                 reset_tokens: None,
                 quota_model: None,
+                credit_balances: Vec::new(),
             }],
         );
         stale_dash.evaluated_at_unix_secs = Some(now);
@@ -1648,6 +1734,7 @@ mod tests {
                 }),
                 reset_tokens: None,
                 quota_model: None,
+                credit_balances: Vec::new(),
             }],
         );
         let waybar_attn = render_status(&attn_dash, OutputFormat::Waybar)?;
@@ -1686,6 +1773,7 @@ mod tests {
                 }),
                 reset_tokens: None,
                 quota_model: None,
+                credit_balances: Vec::new(),
             }],
         );
         let waybar_auth = render_status(&auth_dash, OutputFormat::Waybar)?;
@@ -1734,6 +1822,7 @@ mod tests {
             }),
             reset_tokens: None,
             quota_model: None,
+            credit_balances: Vec::new(),
         };
         let active_plus_auth = build_dashboard(
             now,
@@ -1756,6 +1845,7 @@ mod tests {
                     last_attempt: None,
                     reset_tokens: None,
                     quota_model: None,
+                    credit_balances: Vec::new(),
                 },
                 auth_claude.clone(),
             ],
@@ -1781,6 +1871,7 @@ mod tests {
                     last_attempt: None,
                     reset_tokens: None,
                     quota_model: None,
+                    credit_balances: Vec::new(),
                 },
                 auth_claude,
             ],
@@ -1821,6 +1912,7 @@ mod tests {
                 }),
                 reset_tokens: None,
                 quota_model: None,
+                credit_balances: Vec::new(),
             }],
         );
         let waybar_disconnect = render_status(&degraded_disconnect, OutputFormat::Waybar)?;
@@ -1874,6 +1966,7 @@ mod tests {
                 }),
                 reset_tokens: None,
                 quota_model: None,
+                credit_balances: Vec::new(),
             }],
         );
         let doctor_unconf = crate::render_doctor(&unconfigured_disconnect);
@@ -2023,6 +2116,7 @@ mod tests {
                 redeem_hint: Some(NonEmptyLabel::new("Redeem in Claude Settings")?),
             }),
             quota_model: None,
+            credit_balances: Vec::new(),
         };
         let codex = ProviderSnapshot {
             id: ProviderId::ChatGptPlus,
@@ -2058,6 +2152,7 @@ mod tests {
                 redeem_hint: None,
             }),
             quota_model: None,
+            credit_balances: Vec::new(),
         };
         let snap = build_dashboard(now, vec![claude, codex]);
         let doctor = render_doctor(&snap);
@@ -2114,6 +2209,7 @@ mod tests {
             last_attempt: None,
             reset_tokens: None,
             quota_model: None,
+            credit_balances: Vec::new(),
         };
         let degraded = ProviderSnapshot {
             id: ProviderId::GrokUltra,
@@ -2129,6 +2225,7 @@ mod tests {
             last_attempt: None,
             reset_tokens: None,
             quota_model: None,
+            credit_balances: Vec::new(),
         };
         let snap = build_dashboard(now, vec![gemini, degraded]);
         let waybar = render_status(&snap, OutputFormat::Waybar)?;
@@ -2141,6 +2238,50 @@ mod tests {
             "{tooltip}"
         );
         Ok(())
+    }
+
+    fn make_grok_multi_account_fixture(
+        now: u64,
+    ) -> Result<[pace_core::ProviderSnapshot; 2], Box<dyn std::error::Error>> {
+        use pace_core::{ProviderSnapshot, ProviderState, RefreshAttempt};
+        let grok_degraded_a = ProviderSnapshot {
+            id: ProviderId::GrokUltra,
+            display_name: NonEmptyLabel::new("Grok Ultra")?,
+            short_code: NonEmptyLabel::new("Grok")?,
+            account_label: Some(NonEmptyLabel::new("Alpha")?),
+            account_active: Some(true),
+            source_health: SourceHealth::ParseError,
+            detected_path: None,
+            state: ProviderState::Degraded {
+                reason: NonEmptyLabel::new("timeout")?,
+            },
+            last_attempt: None,
+            reset_tokens: None,
+            quota_model: None,
+            credit_balances: Vec::new(),
+        };
+        let grok_unconf_b = ProviderSnapshot {
+            id: ProviderId::GrokUltra,
+            display_name: NonEmptyLabel::new("Grok Ultra")?,
+            short_code: NonEmptyLabel::new("Grok")?,
+            account_label: Some(NonEmptyLabel::new("Beta")?),
+            account_active: Some(false),
+            source_health: SourceHealth::DetectedNoApi,
+            detected_path: None,
+            state: ProviderState::Unconfigured {
+                hint: NonEmptyLabel::new("login required")?,
+            },
+            last_attempt: Some(RefreshAttempt {
+                kind: pace_core::RefreshAttemptKind::NeedsAttention,
+                attempted_at_unix_secs: now,
+                detail: Some(NonEmptyLabel::new("login required")?),
+                retry_after_unix_secs: None,
+            }),
+            reset_tokens: None,
+            quota_model: None,
+            credit_balances: Vec::new(),
+        };
+        Ok([grok_degraded_a, grok_unconf_b])
     }
 
     fn make_multi_account_fixture(
@@ -2174,6 +2315,7 @@ mod tests {
             last_attempt: None,
             reset_tokens: None,
             quota_model: None,
+            credit_balances: Vec::new(),
         };
         let work = ProviderSnapshot {
             id: ProviderId::ClaudePro,
@@ -2207,42 +2349,9 @@ mod tests {
             }),
             reset_tokens: None,
             quota_model: None,
+            credit_balances: Vec::new(),
         };
-        let grok_degraded_a = ProviderSnapshot {
-            id: ProviderId::GrokUltra,
-            display_name: NonEmptyLabel::new("Grok Ultra")?,
-            short_code: NonEmptyLabel::new("Grok")?,
-            account_label: Some(NonEmptyLabel::new("Alpha")?),
-            account_active: Some(true),
-            source_health: SourceHealth::ParseError,
-            detected_path: None,
-            state: ProviderState::Degraded {
-                reason: NonEmptyLabel::new("timeout")?,
-            },
-            last_attempt: None,
-            reset_tokens: None,
-            quota_model: None,
-        };
-        let grok_unconf_b = ProviderSnapshot {
-            id: ProviderId::GrokUltra,
-            display_name: NonEmptyLabel::new("Grok Ultra")?,
-            short_code: NonEmptyLabel::new("Grok")?,
-            account_label: Some(NonEmptyLabel::new("Beta")?),
-            account_active: Some(false),
-            source_health: SourceHealth::DetectedNoApi,
-            detected_path: None,
-            state: ProviderState::Unconfigured {
-                hint: NonEmptyLabel::new("login required")?,
-            },
-            last_attempt: Some(RefreshAttempt {
-                kind: pace_core::RefreshAttemptKind::NeedsAttention,
-                attempted_at_unix_secs: now,
-                detail: Some(NonEmptyLabel::new("login required")?),
-                retry_after_unix_secs: None,
-            }),
-            reset_tokens: None,
-            quota_model: None,
-        };
+        let [grok_degraded_a, grok_unconf_b] = make_grok_multi_account_fixture(now)?;
         Ok(vec![personal, work, grok_degraded_a, grok_unconf_b])
     }
 
@@ -2363,6 +2472,7 @@ mod tests {
                 last_attempt: None,
                 reset_tokens: None,
                 quota_model: None,
+                credit_balances: Vec::new(),
             }],
         ))
     }
@@ -2399,6 +2509,7 @@ mod tests {
                 last_attempt: None,
                 reset_tokens: None,
                 quota_model: None,
+                credit_balances: Vec::new(),
             }],
         );
         let attention = build_dashboard(
@@ -2422,6 +2533,7 @@ mod tests {
                 }),
                 reset_tokens: None,
                 quota_model: None,
+                credit_balances: Vec::new(),
             }],
         );
 
@@ -2535,6 +2647,7 @@ mod tests {
                     last_attempt: None,
                     reset_tokens: None,
                     quota_model: Some(QuotaModel::CreditBalance),
+                    credit_balances: Vec::new(),
                 }],
             );
             let doctor = super::render_doctor(&snap);
@@ -2549,6 +2662,155 @@ mod tests {
                 "inspect missing {expected}: {inspect}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn layer0_and_doctor_render_connected_credit_balances_without_idle()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use pace_core::{
+            CreditBalanceEntry, NonEmptyLabel, ProviderSnapshot, ProviderState, QuotaModel,
+            build_dashboard,
+        };
+
+        let now = 1_765_000_000_u64;
+        let bal_usd = CreditBalanceEntry::new("USD", Some(0.0), None, None, None, Some(now))?;
+        let bal_cny = CreditBalanceEntry::new("CNY", Some(50.0), None, None, None, Some(now))?;
+        let or_verified = ProviderSnapshot {
+            id: ProviderId::OpenRouter,
+            display_name: NonEmptyLabel::new("OpenRouter")?,
+            short_code: NonEmptyLabel::new("OpenRouter")?,
+            account_label: Some(NonEmptyLabel::new("default")?),
+            account_active: None,
+            source_health: SourceHealth::LiveApi,
+            detected_path: None,
+            state: ProviderState::Active {
+                plan_label: NonEmptyLabel::new("OpenRouter")?,
+                windows: Vec::new(),
+                sparkline: Vec::new(),
+                allowance_history: Vec::new(),
+                top_attribution: None,
+            },
+            last_attempt: None,
+            reset_tokens: None,
+            quota_model: Some(QuotaModel::CreditBalance),
+            credit_balances: vec![CreditBalanceEntry::new(
+                "USD",
+                None,
+                None,
+                None,
+                Some(NonEmptyLabel::new(
+                    "Key verified; set a key limit for a quota meter",
+                )?),
+                Some(now),
+            )?],
+        };
+        let snap = build_dashboard(
+            now,
+            vec![
+                or_verified,
+                ProviderSnapshot {
+                    id: ProviderId::DeepSeek,
+                    display_name: NonEmptyLabel::new("DeepSeek")?,
+                    short_code: NonEmptyLabel::new("DeepSeek")?,
+                    account_label: Some(NonEmptyLabel::new("default")?),
+                    account_active: None,
+                    source_health: SourceHealth::LiveApi,
+                    detected_path: None,
+                    state: ProviderState::Active {
+                        plan_label: NonEmptyLabel::new("DeepSeek")?,
+                        windows: Vec::new(),
+                        sparkline: Vec::new(),
+                        allowance_history: Vec::new(),
+                        top_attribution: None,
+                    },
+                    last_attempt: None,
+                    reset_tokens: None,
+                    quota_model: Some(QuotaModel::CreditBalance),
+                    credit_balances: vec![bal_usd, bal_cny],
+                },
+            ],
+        );
+        let text = super::render_text(&snap);
+        assert_eq!(text, "DeepSeek ¥50.00 CNY");
+        assert!(!text.contains("idle"));
+        let waybar = super::render_waybar(&snap)?;
+        let waybar_json: serde_json::Value = serde_json::from_str(&waybar)?;
+        assert_eq!(waybar_json["class"], "balance");
+        assert_eq!(waybar_json["text"], "DeepSeek ¥50.00 CNY");
+        assert!(
+            waybar_json["tooltip"]
+                .as_str()
+                .is_some_and(|t| t.contains("$0.00 USD remaining")
+                    && t.contains("¥50.00 CNY remaining")
+                    && t.contains("set a key limit"))
+        );
+        let starship = super::render_starship(&snap);
+        assert_eq!(starship, "DeepSeek ¥50.00 CNY");
+        let tmux = super::render_tmux(&snap, super::ColorMode::NoColor);
+        assert_eq!(tmux, "DeepSeek ¥50.00 CNY");
+        let doctor = super::render_doctor(&snap);
+        assert!(doctor.contains("[live-api"));
+        assert!(doctor.contains("$0.00 USD remaining") && doctor.contains("¥50.00 CNY remaining"));
+        assert_eq!(
+            WindowKind::Balance.duration_label(Some(2_592_000)),
+            "Balance"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cli_timestamp_only_balance_window_shows_countdown_and_pace_unknown()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use pace_core::{ProviderSnapshot, ProviderState, QuotaModel, build_dashboard};
+        let now = 1_765_000_000_u64;
+        // Timestamp-only Balance window derives known countdown and prints "pace unknown".
+        let ts_win = pace_core::make_quota_window(
+            WindowKind::Balance,
+            Some(NonEmptyLabel::new("Key limit")?),
+            pace_core::Ratio::clamped(0.25)?,
+            None,
+            pace_core::WindowDuration::MONTHLY_30D,
+            Some(now),
+            None,
+            None,
+        )
+        .with_resets_at(Some(now + 7200));
+        let ts_snap = build_dashboard(
+            now,
+            vec![ProviderSnapshot {
+                id: ProviderId::OpenRouter,
+                display_name: NonEmptyLabel::new("OpenRouter")?,
+                short_code: NonEmptyLabel::new("OpenRouter")?,
+                account_label: Some(NonEmptyLabel::new("default")?),
+                account_active: None,
+                source_health: SourceHealth::LiveApi,
+                detected_path: None,
+                state: ProviderState::Active {
+                    plan_label: NonEmptyLabel::new("OpenRouter")?,
+                    windows: vec![ts_win],
+                    sparkline: Vec::new(),
+                    allowance_history: Vec::new(),
+                    top_attribution: None,
+                },
+                last_attempt: None,
+                reset_tokens: None,
+                quota_model: Some(QuotaModel::CreditBalance),
+                credit_balances: Vec::new(),
+            }],
+        );
+        let ts_text = super::render_text(&ts_snap);
+        assert!(ts_text.contains("2h"), "{ts_text}");
+        let ts_warn = pace_core::extract_observed_warning_for_bottleneck(
+            &ts_snap,
+            ts_snap.bottleneck.as_ref().ok_or("missing bottleneck")?,
+        )
+        .ok_or("missing warning")?;
+        let ts_inspect = super::format_inspect_timing(&ts_warn, now, "live", now);
+        assert!(
+            ts_inspect.contains("2h") && ts_inspect.contains("pace unknown"),
+            "{ts_inspect}"
+        );
         Ok(())
     }
 }

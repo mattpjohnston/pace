@@ -58,22 +58,6 @@
       "note": "full_active_fixture_dir"
     },
     {
-      "hash": "7af267860ec8e40d3335bde0a1475d525253cfb314a97e968869ceca6d38c69c",
-      "files": {
-        "crates/providers/src/github_copilot.rs": 1,
-        "crates/providers/src/spend.rs": 1
-      },
-      "note": "path_has_symlink_component"
-    },
-    {
-      "hash": "dc8a050bdcf9d9ea064a63041770f2925bf0d63bdba3bdee0acd68ff45bfe0b5",
-      "files": {
-        "crates/core/src/pacing.rs": 1,
-        "crates/tui/src/ui.rs": 1
-      },
-      "note": "bottleneck_sort_key / window_urgency_key"
-    },
-    {
       "hash": "f383b9eb8a94542ca58c8a452e316b873fb9f5b61f5140c0affc138a32adced5",
       "files": {
         "crates/core/src/menubar.rs": 1,

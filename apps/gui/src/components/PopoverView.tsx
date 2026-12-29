@@ -1,6 +1,7 @@
 import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js";
 import type {
   AllowanceHistoryPoint,
+  CreditBalanceEntry,
   DashboardSnapshot,
   ProviderId,
   ProviderSnapshot,
@@ -15,6 +16,10 @@ import type {
 } from "../generated";
 import type { FocusWarningTarget, PopoverLayout, SettingsTab, UiAppearance } from "../lib/bridge";
 import {
+  effectiveResetsInSecs,
+  effectiveWindowSourceHealth,
+  formatCreditBalance,
+  formatCurrencyBalance,
   formatDurationCompact,
   formatHistoryReadout,
   formatHistoryTimestamp,
@@ -93,6 +98,8 @@ function sourceNoteLabel(health: SourceHealth): string {
   switch (health) {
     case "live_local":
       return "Live via local CLI";
+    case "live_api":
+      return "Live via API";
     case "browser_extension":
       return "Synced from browser";
     case "web_session":
@@ -134,11 +141,15 @@ function windowMatches(
   );
 }
 
-function windowUrgencyTuple(win: QuotaWindow): readonly [number, number, number] {
+function windowUrgencyTuple(win: QuotaWindow, refNow: number): readonly [number, number, number] {
   const used = win.used;
   switch (win.pace.kind) {
     case "exhausted":
-      return [3, win.resets_in_secs ?? 0, used];
+      return [
+        3,
+        effectiveResetsInSecs(win.resets_in_secs, win.resets_at_unix_secs, refNow) ?? 0,
+        used,
+      ];
     case "burning_hot":
       return [2, -win.pace.projected_exhaustion_secs, used];
     case "on_pace":
@@ -148,9 +159,9 @@ function windowUrgencyTuple(win: QuotaWindow): readonly [number, number, number]
   }
 }
 
-function isMoreUrgentWindow(candidate: QuotaWindow, current: QuotaWindow): boolean {
-  const a = windowUrgencyTuple(candidate);
-  const b = windowUrgencyTuple(current);
+function isMoreUrgentWindow(candidate: QuotaWindow, current: QuotaWindow, refNow: number): boolean {
+  const a = windowUrgencyTuple(candidate, refNow);
+  const b = windowUrgencyTuple(current, refNow);
   if (a[0] !== b[0]) return a[0] > b[0];
   if (a[1] !== b[1]) return a[1] > b[1];
   return a[2] > b[2];
@@ -161,13 +172,14 @@ function pickMatchingWindow(
   kind: QuotaWindow["kind"],
   poolLabel: string | null,
   windowSecs: number | null = null,
+  refNow = 0,
 ): QuotaWindow | null {
   let best: QuotaWindow | null = null;
   for (const w of windows) {
     if (!windowMatches(w, kind, poolLabel, windowSecs)) {
       continue;
     }
-    if (!best || isMoreUrgentWindow(w, best)) {
+    if (!best || isMoreUrgentWindow(w, best, refNow)) {
       best = w;
     }
   }
@@ -227,7 +239,7 @@ function pickAnchoredOrUrgentWindow(
       return w;
     }
   }
-  return pickMatchingWindow(windows, kind, poolLabel, anchor.window_secs);
+  return pickMatchingWindow(windows, kind, poolLabel, anchor.window_secs, capturedAt);
 }
 
 function activeResetTokens(
@@ -269,6 +281,7 @@ function formatResetTokensDrawerStatus(rt: ResetTokensSummary): string {
 }
 
 function ProviderTraceDrawer(props: {
+  providerId: ProviderId;
   displayName: string;
   accountLabel: string | null;
   samples: readonly number[];
@@ -282,6 +295,7 @@ function ProviderTraceDrawer(props: {
   lastAttempt: RefreshAttempt | null;
   resetTokens: ResetTokensSummary | null;
   observedWindow: QuotaWindow | null;
+  creditBalances?: readonly CreditBalanceEntry[] | undefined;
   capturedAtUnix: number;
   nowUnix: number;
   observationId: string | null;
@@ -360,7 +374,26 @@ function ProviderTraceDrawer(props: {
   const observedReading = () => {
     const win = props.observedWindow;
     if (!win) {
-      return null;
+      const balances = props.creditBalances ?? [];
+      if (balances.length === 0) {
+        return null;
+      }
+      const timestamps = balances
+        .map((b) => b.observed_at_unix_secs)
+        .filter((ts): ts is number => ts !== null && ts !== undefined);
+      const oldestTs = timestamps.length > 0 ? Math.min(...timestamps) : null;
+      const age = formatObservedAge(oldestTs, props.capturedAtUnix, props.nowUnix);
+      const stale = isStaleObservation(
+        props.sourceHealth,
+        oldestTs,
+        props.capturedAtUnix,
+        props.nowUnix,
+      );
+      return {
+        windowLabel: "Credit balance",
+        readingText: `observed ${age}`,
+        stale,
+      };
     }
     const age = formatObservedAge(win.observed_at_unix_secs, props.capturedAtUnix, props.nowUnix);
     const stale = isStaleObservation(
@@ -631,7 +664,15 @@ function ProviderTraceDrawer(props: {
             </code>
           )}
         </Show>
-        <span class="shrink-0 whitespace-nowrap">{sourceNoteLabel(props.sourceHealth)}</span>
+        <span class="shrink-0 whitespace-nowrap">
+          {sourceNoteLabel(
+            effectiveWindowSourceHealth(
+              props.providerId,
+              props.sourceHealth,
+              props.observedWindow ?? null,
+            ),
+          )}
+        </span>
       </div>
     </div>
   );
@@ -1416,11 +1457,46 @@ export function PopoverView(props: PopoverViewProps) {
                         providerName={accessibleScope()}
                         window={win}
                         highlighted={isHighlighted()}
+                        nowUnix={effectiveNow()}
                       />
                     );
                   }}
                 </For>
               </div>
+
+              <Show when={(getProvider().credit_balances?.length ?? 0) > 0}>
+                <div
+                  class="flex flex-col gap-0.5 text-[11px]"
+                  data-provider-credit-balances={inFleetGroup() ? instanceKey() : getProvider().id}
+                >
+                  <For each={getProvider().credit_balances ?? []}>
+                    {(bal) => {
+                      const rem = () => bal.remaining;
+                      return (
+                        <div class="flex min-w-0 items-baseline justify-between gap-2">
+                          <span
+                            class="min-w-0 flex-1 truncate"
+                            style={{ color: "var(--muted)" }}
+                            title={formatCreditBalance(bal)}
+                          >
+                            {rem() !== null && rem() !== undefined
+                              ? `${bal.currency} balance`
+                              : (bal.note ?? `${bal.currency} connected`)}
+                          </span>
+                          <Show when={rem() !== null && rem() !== undefined}>
+                            <span
+                              class="tabular-nums shrink-0 font-mono text-[11.5px] font-medium whitespace-nowrap"
+                              style={{ color: "var(--ink)" }}
+                            >
+                              {formatCurrencyBalance(bal.currency, rem() ?? 0)}
+                            </span>
+                          </Show>
+                        </div>
+                      );
+                    }}
+                  </For>
+                </div>
+              </Show>
 
               <Show when={activeResetTokens(getProvider().reset_tokens, effectiveNow())}>
                 {(rt) => (
@@ -1552,6 +1628,7 @@ export function PopoverView(props: PopoverViewProps) {
               <div id={drawerId()} hidden={!isExpanded()}>
                 <Show when={isExpanded()}>
                   <ProviderTraceDrawer
+                    providerId={getProvider().id}
                     displayName={accessibleScope()}
                     accountLabel={getProvider().account_label ?? null}
                     samples={active().sparkline}
@@ -1565,6 +1642,7 @@ export function PopoverView(props: PopoverViewProps) {
                     lastAttempt={getProvider().last_attempt ?? null}
                     resetTokens={activeResetTokens(getProvider().reset_tokens, effectiveNow())}
                     observedWindow={focusedWinForProvider()}
+                    creditBalances={getProvider().credit_balances ?? []}
                     capturedAtUnix={props.snapshot.captured_at_unix_secs}
                     nowUnix={effectiveNow()}
                     observationId={drawerObservationId()}

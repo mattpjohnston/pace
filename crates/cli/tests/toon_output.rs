@@ -464,6 +464,7 @@ fn build_active_edge_providers(now: u64) -> Result<Vec<ProviderSnapshot>, Box<dy
                 redeem_hint: None,
             }),
             quota_model: None,
+            credit_balances: Vec::new(),
         },
         ProviderSnapshot {
             id: ProviderId::ChatGptPlus,
@@ -495,6 +496,7 @@ fn build_active_edge_providers(now: u64) -> Result<Vec<ProviderSnapshot>, Box<dy
                 redeem_hint: None,
             }),
             quota_model: None,
+            credit_balances: Vec::new(),
         },
     ])
 }
@@ -520,6 +522,7 @@ fn build_edge_case_snapshot(now: u64) -> Result<DashboardSnapshot, Box<dyn Error
         }),
         reset_tokens: None,
         quota_model: None,
+        credit_balances: Vec::new(),
     });
     providers.push(ProviderSnapshot {
         id: ProviderId::OpenCodeGo,
@@ -540,6 +543,7 @@ fn build_edge_case_snapshot(now: u64) -> Result<DashboardSnapshot, Box<dyn Error
         }),
         reset_tokens: None,
         quota_model: None,
+        credit_balances: Vec::new(),
     });
     Ok(build_dashboard(now, providers))
 }
@@ -768,6 +772,7 @@ fn build_all_enum_variants_snapshot(now: u64) -> Result<DashboardSnapshot, Box<d
             }),
             reset_tokens: None,
             quota_model: None,
+            credit_balances: Vec::new(),
         });
     }
     Ok(build_dashboard(now, providers))
@@ -872,6 +877,7 @@ fn toon_empty_windows_and_null_bottleneck_without_evaluated_at() -> Result<(), B
                 last_attempt: None,
                 reset_tokens: None,
                 quota_model: None,
+                credit_balances: Vec::new(),
             },
             ProviderSnapshot {
                 id: ProviderId::GitHubCopilot,
@@ -887,6 +893,7 @@ fn toon_empty_windows_and_null_bottleneck_without_evaluated_at() -> Result<(), B
                 last_attempt: None,
                 reset_tokens: None,
                 quota_model: None,
+                credit_balances: Vec::new(),
             },
         ],
     );
@@ -992,6 +999,7 @@ fn toon_populated_bottleneck_and_evaluated_at_header() -> Result<(), Box<dyn Err
             last_attempt: None,
             reset_tokens: None,
             quota_model: None,
+            credit_balances: Vec::new(),
         }],
     );
     active_snap.evaluated_at_unix_secs = Some(now + 120);
@@ -1128,6 +1136,7 @@ fn toon_degraded_disconnect_incomplete_prefers_attempt_detail_over_reason()
                 }),
                 reset_tokens: None,
                 quota_model: None,
+                credit_balances: Vec::new(),
             },
             ProviderSnapshot {
                 id: ProviderId::GrokUltra,
@@ -1148,6 +1157,7 @@ fn toon_degraded_disconnect_incomplete_prefers_attempt_detail_over_reason()
                 }),
                 reset_tokens: None,
                 quota_model: None,
+                credit_balances: Vec::new(),
             },
         ],
     );
@@ -1209,6 +1219,7 @@ fn toon_reset_tokens_expire_against_evaluated_at() -> Result<(), Box<dyn Error>>
                     redeem_hint: None,
                 }),
                 quota_model: None,
+                credit_balances: Vec::new(),
             })
         };
 
@@ -1404,6 +1415,7 @@ fn toon_multi_account_rows_expose_account_active_flag() -> Result<(), Box<dyn Er
         last_attempt: None,
         reset_tokens: None,
         quota_model: None,
+        credit_balances: Vec::new(),
     };
     let readonly_sibling = ProviderSnapshot {
         id: ProviderId::ClaudePro,
@@ -1423,6 +1435,7 @@ fn toon_multi_account_rows_expose_account_active_flag() -> Result<(), Box<dyn Er
         last_attempt: None,
         reset_tokens: None,
         quota_model: None,
+        credit_balances: Vec::new(),
     };
     let single = ProviderSnapshot {
         id: ProviderId::GrokUltra,
@@ -1438,6 +1451,7 @@ fn toon_multi_account_rows_expose_account_active_flag() -> Result<(), Box<dyn Er
         last_attempt: None,
         reset_tokens: None,
         quota_model: None,
+        credit_balances: Vec::new(),
     };
     let snap = build_dashboard(now, vec![active_primary, readonly_sibling, single]);
     let toon = render_status(&snap, OutputFormat::Toon)?;
@@ -1488,6 +1502,7 @@ fn toon_quotes_custom_provider_wire_ids_with_colons() -> Result<(), Box<dyn Erro
         last_attempt: None,
         reset_tokens: None,
         quota_model: Some(pace_core::QuotaModel::CreditBalance),
+        credit_balances: Vec::new(),
     };
     let snap = build_dashboard(now, vec![provider]);
     let toon = render_status(&snap, OutputFormat::Toon)?;
@@ -1508,5 +1523,48 @@ fn toon_quotes_custom_provider_wire_ids_with_colons() -> Result<(), Box<dyn Erro
         .get("windows")
         .ok_or("missing windows table")?;
     assert_eq!(wins.rows[0][0], ToonVal::Str("custom:my-tool".to_owned()));
+    Ok(())
+}
+
+#[test]
+fn toon_renders_credit_balances_table_distinguishing_amounts() -> Result<(), Box<dyn Error>> {
+    let now = 1_765_000_000_u64;
+    let render_amount = |amount: f64| -> Result<String, Box<dyn Error>> {
+        let bal =
+            pace_core::CreditBalanceEntry::new("USD", Some(amount), None, None, None, Some(now))?;
+        let provider = ProviderSnapshot {
+            id: ProviderId::DeepSeek,
+            display_name: NonEmptyLabel::new("DeepSeek")?,
+            short_code: NonEmptyLabel::new("DeepSeek")?,
+            account_label: Some(NonEmptyLabel::new("default")?),
+            account_active: None,
+            source_health: SourceHealth::LiveApi,
+            detected_path: None,
+            state: ProviderState::Active {
+                plan_label: NonEmptyLabel::new("DeepSeek")?,
+                windows: Vec::new(),
+                sparkline: Vec::new(),
+                allowance_history: Vec::new(),
+                top_attribution: None,
+            },
+            last_attempt: None,
+            reset_tokens: None,
+            quota_model: Some(pace_core::QuotaModel::CreditBalance),
+            credit_balances: vec![bal],
+        };
+        Ok(render_status(
+            &build_dashboard(now, vec![provider]),
+            OutputFormat::Toon,
+        )?)
+    };
+    let toon_1 = render_amount(1.0)?;
+    let toon_100 = render_amount(100.0)?;
+    assert_ne!(toon_1, toon_100);
+    assert!(
+        toon_1
+            .contains("credit_balances[1]{provider,account,currency,remaining,note,observed_at}:")
+    );
+    assert!(toon_1.contains("$1.00 USD"), "{toon_1}");
+    assert!(toon_100.contains("$100.00 USD"), "{toon_100}");
     Ok(())
 }

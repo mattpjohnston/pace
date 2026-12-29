@@ -1135,7 +1135,7 @@ fn build_oauth_snapshot(
             WindowKind::Rolling5h => WindowDuration::ROLLING_5H,
             WindowKind::Weekly7d => WindowDuration::WEEKLY_7D,
             WindowKind::DailyApi => WindowDuration::DAILY_24H,
-            WindowKind::Monthly => WindowDuration::MONTHLY_30D,
+            WindowKind::Monthly | WindowKind::Balance => WindowDuration::MONTHLY_30D,
         });
         let pool_label = w
             .pool_label
@@ -1198,6 +1198,7 @@ fn build_oauth_snapshot(
             .clone()
             .filter(|rt| rt.is_active_at(now_secs)),
         quota_model: None,
+        credit_balances: Vec::new(),
     })
 }
 
@@ -1263,6 +1264,7 @@ fn build_statusline_snapshot(
         last_attempt,
         reset_tokens: None,
         quota_model: None,
+        credit_balances: Vec::new(),
     })
 }
 

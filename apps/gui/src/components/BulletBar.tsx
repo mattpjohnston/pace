@@ -1,6 +1,7 @@
 import { Show } from "solid-js";
 import type { QuotaWindow } from "../generated";
 import {
+  effectiveResetsInSecs as computeEffectiveResetsInSecs,
   formatDurationOpt,
   formatPaceVerdict,
   formatWindowLabel,
@@ -11,6 +12,7 @@ export interface BulletBarProps {
   providerName: string;
   window: QuotaWindow;
   highlighted?: boolean;
+  nowUnix?: number | undefined;
 }
 
 function formatUsdBudgetSpent(usd: number): string {
@@ -40,8 +42,20 @@ export function BulletBar(props: BulletBarProps) {
   const baseLabel = () => formatWindowLabel(props.window.kind, null, props.window.window_secs);
   const fullLabel = () =>
     formatWindowLabel(props.window.kind, props.window.pool_label, props.window.window_secs);
-  const resetText = () => formatDurationOpt(props.window.resets_in_secs);
-  const paceVerdict = () => formatPaceVerdict(props.window.pace, props.window.used);
+  const effectiveResetsInSecs = () =>
+    props.nowUnix !== undefined
+      ? computeEffectiveResetsInSecs(
+          props.window.resets_in_secs,
+          props.window.resets_at_unix_secs,
+          props.nowUnix,
+        )
+      : props.window.resets_in_secs;
+  const hasKnownReset = () =>
+    effectiveResetsInSecs() !== null ||
+    (props.window.resets_at_unix_secs !== null && props.window.resets_at_unix_secs !== undefined);
+  const resetText = () => formatDurationOpt(effectiveResetsInSecs());
+  const paceVerdict = () =>
+    formatPaceVerdict(props.window.pace, props.window.used, hasKnownReset());
 
   const ariaVerdict = () => {
     const w = props.window;
@@ -121,9 +135,9 @@ export function BulletBar(props: BulletBarProps) {
           </strong>
           <span
             class="pace-reading-reset"
-            aria-hidden={props.window.resets_in_secs === null ? "true" : undefined}
+            aria-hidden={effectiveResetsInSecs() === null ? "true" : undefined}
           >
-            {props.window.resets_in_secs !== null ? `· ${resetText()}` : ""}
+            {effectiveResetsInSecs() !== null ? `· ${resetText()}` : ""}
           </span>
         </span>
       </div>
@@ -135,7 +149,7 @@ export function BulletBar(props: BulletBarProps) {
         aria-valuemax={100}
         aria-valuenow={usedPct()}
         aria-valuetext={
-          props.window.resets_in_secs === null
+          effectiveResetsInSecs() === null
             ? `${usedPct()}% used, ${ariaVerdict()}`
             : `${usedPct()}% used, resets ${resetText()}, ${ariaVerdict()}`
         }

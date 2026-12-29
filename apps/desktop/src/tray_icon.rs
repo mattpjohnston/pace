@@ -94,7 +94,7 @@ fn bucket_windows(windows: &[QuotaWindow]) -> (Option<PillMeter>, Option<PillMet
             WindowKind::Rolling5h | WindowKind::DailyApi => {
                 short = Some(tighter_meter(short, candidate));
             }
-            WindowKind::Weekly7d | WindowKind::Monthly => {
+            WindowKind::Weekly7d | WindowKind::Monthly | WindowKind::Balance => {
                 long = Some(tighter_meter(long, candidate));
             }
         }
@@ -711,6 +711,7 @@ mod tests {
             last_attempt: None,
             reset_tokens: None,
             quota_model: None,
+            credit_balances: Vec::new(),
         };
         let dual = build_dashboard(1_765_000_000, vec![claude]);
         let dual_state = extract_tray_meter_state(&dual, TrayFocus::Auto);
@@ -737,7 +738,7 @@ mod tests {
         let duration = match kind {
             WindowKind::Rolling5h => WindowDuration::ROLLING_5H,
             WindowKind::Weekly7d => WindowDuration::WEEKLY_7D,
-            WindowKind::Monthly => WindowDuration::MONTHLY_30D,
+            WindowKind::Monthly | WindowKind::Balance => WindowDuration::MONTHLY_30D,
             WindowKind::DailyApi => WindowDuration::DAILY_24H,
         };
         ProviderSnapshot {
@@ -767,6 +768,7 @@ mod tests {
             last_attempt: None,
             reset_tokens: None,
             quota_model: None,
+            credit_balances: Vec::new(),
         }
     }
 
@@ -857,6 +859,7 @@ mod tests {
             last_attempt: None,
             reset_tokens: None,
             quota_model: None,
+            credit_balances: Vec::new(),
         };
         let deg_dash = build_dashboard(1_765_000_000, vec![degraded_codex]);
         let pinned_deg =
@@ -1072,6 +1075,7 @@ mod tests {
                 }),
                 reset_tokens: None,
                 quota_model: None,
+                credit_balances: Vec::new(),
             }],
         );
         assert_eq!(

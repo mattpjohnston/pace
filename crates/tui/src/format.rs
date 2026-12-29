@@ -149,6 +149,18 @@ pub fn format_pace_verdict(pace: &PaceStatus, used: Ratio) -> String {
     }
 }
 
+#[must_use]
+pub fn format_pace_verdict_with_reset(
+    pace: &PaceStatus,
+    used: Ratio,
+    has_known_reset: bool,
+) -> String {
+    match pace {
+        PaceStatus::Unknown if used.to_ppm() > 0 && has_known_reset => "pace unknown".to_owned(),
+        _ => format_pace_verdict(pace, used),
+    }
+}
+
 /// Formats a non-negative USD figure compactly (`$0.00`, `<$0.01`, `$14.20`, `$1,240`).
 #[must_use]
 #[allow(

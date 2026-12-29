@@ -53,4 +53,15 @@ budget_usd: UsdAmount | null,
 /**
  * Immutable UNIX timestamp when this window resets when known.
  */
-resets_at_unix_secs?: number | null, };
+resets_at_unix_secs?: number | null,
+/**
+ * `true` when Pace synthesized this window from a local `budgets.json` rule rather than
+ * provider, web, or imported telemetry.
+ */
+is_local_budget?: boolean,
+/**
+ * `true` when this local-budget window was computed freshly during the current sweep
+ * (or served from a fresh grace cache hit) rather than carried across a timeout or aged
+ * ambient snapshot.
+ */
+local_budget_live?: boolean, };

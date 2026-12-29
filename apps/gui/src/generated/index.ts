@@ -7,6 +7,7 @@ export type * from "./BudgetPeriod";
 export type * from "./BudgetRule";
 export type * from "./ClaudeHookStatus";
 export type * from "./CliLinkStatus";
+export type * from "./CreditBalanceEntry";
 export type * from "./DailySpendBucket";
 export type * from "./DashboardSnapshot";
 export type * from "./MenuBarLayoutRule";

@@ -1,11 +1,13 @@
 use pace_core::{
-    BottleneckSummary, DashboardSnapshot, NonEmptyLabel, PaceStatus, ProviderId, ProviderState,
-    QuotaWindow, RefreshAttemptKind, SourceHealth, WindowKind, snapshot_ref_now,
+    BottleneckSummary, CreditBalanceEntry, DashboardSnapshot, NonEmptyLabel, PaceStatus,
+    ProviderId, ProviderState, QuotaWindow, RefreshAttemptKind, SourceHealth, WindowKind,
+    format_currency_balance, snapshot_ref_now,
 };
 
 const fn source_health_slug(health: SourceHealth) -> &'static str {
     match health {
         SourceHealth::LiveLocal => "live_local",
+        SourceHealth::LiveApi => "live_api",
         SourceHealth::WebSession => "web_session",
         SourceHealth::BrowserExtension => "browser_extension",
         SourceHealth::SnapshotCache => "snapshot_cache",
@@ -21,6 +23,7 @@ const fn window_kind_slug(kind: WindowKind) -> &'static str {
         WindowKind::Weekly7d => "weekly_7d",
         WindowKind::Monthly => "monthly",
         WindowKind::DailyApi => "daily_api",
+        WindowKind::Balance => "balance",
     }
 }
 
@@ -193,6 +196,33 @@ fn push_bottleneck(lines: &mut Vec<String>, bottleneck: Option<&BottleneckSummar
     ));
 }
 
+fn push_credit_balances_table(
+    lines: &mut Vec<String>,
+    active_balances: &[(ProviderId, Option<&NonEmptyLabel>, &CreditBalanceEntry)],
+) {
+    if active_balances.is_empty() {
+        return;
+    }
+    lines.push(format!(
+        "credit_balances[{}]{{provider,account,currency,remaining,note,observed_at}}:",
+        active_balances.len()
+    ));
+    for (provider_id, account, bal) in active_balances {
+        let remaining = bal
+            .remaining
+            .map(|r| format_currency_balance(bal.currency.as_str(), r));
+        lines.push(format!(
+            "  {},{},{},{},{},{}",
+            encode_toon_scalar(provider_id.wire_id()),
+            format_opt_label(*account),
+            encode_toon_scalar(bal.currency.as_str()),
+            format_opt_str(remaining.as_deref()),
+            format_opt_label(bal.note.as_ref()),
+            format_opt_u64(bal.observed_at_unix_secs),
+        ));
+    }
+}
+
 /// Renders a [`DashboardSnapshot`] in Token-Oriented Object Notation (`TOON`).
 #[must_use]
 pub fn render_toon(snapshot: &DashboardSnapshot) -> String {
@@ -215,6 +245,8 @@ pub fn render_toon(snapshot: &DashboardSnapshot) -> String {
         snapshot.providers.len()
     ));
     let mut active_windows: Vec<(ProviderId, Option<&NonEmptyLabel>, &QuotaWindow)> = Vec::new();
+    let mut active_balances: Vec<(ProviderId, Option<&NonEmptyLabel>, &CreditBalanceEntry)> =
+        Vec::new();
     for p in &snapshot.providers {
         let plan = match &p.state {
             ProviderState::Active {
@@ -224,6 +256,9 @@ pub fn render_toon(snapshot: &DashboardSnapshot) -> String {
             } => {
                 for w in windows {
                     active_windows.push((p.id, p.account_label.as_ref(), w));
+                }
+                for b in &p.credit_balances {
+                    active_balances.push((p.id, p.account_label.as_ref(), b));
                 }
                 Some(plan_label.as_str())
             }
@@ -286,6 +321,8 @@ pub fn render_toon(snapshot: &DashboardSnapshot) -> String {
             format_opt_u64(win.observed_at_unix_secs),
         ));
     }
+
+    push_credit_balances_table(&mut lines, &active_balances);
 
     lines.join("\n")
 }

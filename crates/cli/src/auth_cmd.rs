@@ -2,13 +2,12 @@ use pace_core::{ProviderId, SecretStore};
 use pace_providers::budgets::ensure_real_subdirs;
 use pace_providers::secret_store::{
     AUTH_INDEX_FILE_NAME, AUTH_SUPPORTED_PROVIDERS, ApiRegion, AuthIndex, AuthIndexEntry,
-    AuthIndexLoad, MAX_API_KEY_BYTES, MAX_AUTH_INDEX_FILE_BYTES, load_auth_index_from_dir,
-    provider_balance_cache_files, save_auth_index_to_dir, validate_account_label,
-    validate_and_normalize_secret, validate_auth_provider, validate_region_for_provider,
-    with_auth_index_lock,
+    AuthIndexLoad, AuthKeyScope, MAX_API_KEY_BYTES, MAX_AUTH_INDEX_FILE_BYTES,
+    load_auth_index_from_dir, save_auth_index_to_dir, secret_store_account_key,
+    secret_store_key_for_entry, validate_account_label, validate_and_normalize_secret,
+    validate_auth_provider, validate_region_for_provider, with_auth_index_lock,
 };
 use pace_tui::format::{display_width, fit_column};
-use std::fs;
 use std::io::{IsTerminal as _, Read, Write as _};
 use std::path::{Path, PathBuf};
 
@@ -307,27 +306,20 @@ struct CleanupReport {
     failed: Vec<String>,
 }
 
-fn cleanup_provider_caches(cache_pace_dir: Option<&Path>, provider: ProviderId) -> CleanupReport {
-    let mut report = CleanupReport {
-        removed: Vec::new(),
-        failed: Vec::new(),
-    };
+fn cleanup_provider_caches(
+    cache_pace_dir: Option<&Path>,
+    provider: ProviderId,
+    slot_keys: &[String],
+) -> CleanupReport {
     let Some(dir) = cache_pace_dir else {
-        return report;
+        return CleanupReport {
+            removed: Vec::new(),
+            failed: Vec::new(),
+        };
     };
-    let mut targets: Vec<&'static str> = vec!["last-snapshot.json"];
-    if let Some(pair) = provider_balance_cache_files(provider) {
-        targets.extend_from_slice(&pair);
-    }
-    for name in targets {
-        let path = dir.join(name);
-        match fs::remove_file(&path) {
-            Ok(()) => report.removed.push(name),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => report.failed.push(format!("{name}: {err}")),
-        }
-    }
-    report
+    let refs: Vec<&str> = slot_keys.iter().map(String::as_str).collect();
+    let (removed, failed) = pace_providers::invalidate_tier_b_slot_caches(dir, provider, &refs);
+    CleanupReport { removed, failed }
 }
 
 fn format_incomplete_cleanup(prefix: &str, report: &CleanupReport) -> String {
@@ -345,7 +337,6 @@ fn format_incomplete_cleanup(prefix: &str, report: &CleanupReport) -> String {
 enum PriorSecret {
     Absent,
     Existing(String),
-    Unknown,
 }
 
 fn format_save_failure_with_cleanup(msg: &str, report: &CleanupReport) -> String {
@@ -364,7 +355,7 @@ fn recover_after_set_save_failure(
     prior: PriorSecret,
     save_err: &str,
 ) -> String {
-    let report = cleanup_provider_caches(cache_pace_dir, provider);
+    let report = cleanup_provider_caches(cache_pace_dir, provider, &[account.to_owned()]);
     let msg = match prior {
         PriorSecret::Absent => match store.delete(provider, account) {
             Ok(_) => format!(
@@ -382,15 +373,57 @@ fn recover_after_set_save_failure(
                 "updated OS secret-store entry, failed to update {AUTH_INDEX_FILE_NAME} ({save_err}), and failed to restore previous entry"
             ),
         },
-        PriorSecret::Unknown => format!(
-            "updated OS secret-store entry, but failed to update {AUTH_INDEX_FILE_NAME} ({save_err}); prior keyring state was unreadable so existing entry was not deleted"
-        ),
     };
     format_save_failure_with_cleanup(&msg, &report)
 }
 
+fn delete_stale_kimi_keys(
+    store: &dyn SecretStore,
+    account: &str,
+    effective_region: Option<ApiRegion>,
+    prior_entry: Option<&AuthIndexEntry>,
+) -> Vec<String> {
+    let Some(prev) = prior_entry else {
+        return Vec::new();
+    };
+    let keep = secret_store_account_key(ProviderId::Kimi, account, effective_region).ok();
+    let old_key = secret_store_key_for_entry(prev).ok();
+    let mut failures = Vec::new();
+    if let Some(old_key) = old_key
+        && Some(&old_key) != keep.as_ref()
+    {
+        match store.delete(ProviderId::Kimi, &old_key) {
+            Ok(_) | Err(pace_core::SecretStoreError::NotFound) => {}
+            Err(_) => failures.push(format!(
+                "failed to remove stale OS secret-store key ({old_key})"
+            )),
+        }
+    }
+    failures
+}
+
+fn delete_provider_secret_keys(
+    store: &dyn SecretStore,
+    provider: ProviderId,
+    account: &str,
+    prior_entry: Option<&AuthIndexEntry>,
+) -> Result<bool, String> {
+    if provider != ProviderId::Kimi {
+        return store.delete(provider, account).map_err(|e| e.to_string());
+    }
+    let Some(prev) = prior_entry else {
+        return Ok(false);
+    };
+    let key = secret_store_key_for_entry(prev).map_err(|e| e.to_string())?;
+    match store.delete(provider, &key) {
+        Ok(deleted) => Ok(deleted),
+        Err(pace_core::SecretStoreError::NotFound) => Ok(false),
+        Err(err) => Err(err.to_string()),
+    }
+}
+
 /// Validates and prepares the index, acquires `auth-index.lock` BEFORE mutating `store`, restores
-/// or deletes keyring state if saving `auth-index.json` fails, and clears all provider caches.
+/// or deletes keyring state if saving `auth-index.json` fails, and clears slot caches.
 ///
 /// # Errors
 ///
@@ -427,14 +460,27 @@ pub fn execute_auth_set(
         .ok_or_else(|| "invalid auth config directory".to_owned())?;
     with_auth_index_lock(&pace_dir, || {
         let mut index = load_editable_auth_index_in_dir(&pace_dir)?;
+        let prior_entry = index
+            .entries
+            .iter()
+            .find(|e| e.provider_id == provider && e.account_label == account)
+            .cloned();
+        let prior_region = prior_entry.as_ref().and_then(|e| e.region);
+        let effective_region = if provider == ProviderId::Kimi && region.is_none() {
+            prior_region
+        } else {
+            region
+        };
+        let store_key = secret_store_account_key(provider, &account, effective_region)
+            .map_err(|e| format!("{e}"))?;
         index.upsert(AuthIndexEntry {
             provider_id: provider,
             account_label: account.clone(),
-            region,
+            region: effective_region,
+            key_scope: (provider == ProviderId::Kimi).then_some(AuthKeyScope::Region),
             updated_at_unix_secs: now_secs,
             revision: 0,
         })?;
-        // Preflight serialized size before mutating the OS secret store.
         let encoded = serde_json::to_string_pretty(&index)
             .map_err(|err| format!("failed to serialize {AUTH_INDEX_FILE_NAME}: {err}"))?;
         if encoded.len() + 1 > MAX_AUTH_INDEX_FILE_BYTES {
@@ -443,29 +489,55 @@ pub fn execute_auth_set(
             ));
         }
 
-        // Determine real prior keyring state strictly in memory (never logged or printed) so an
-        // unindexed existing credential is restored rather than deleted if index saving fails.
-        let prior = match store.get(provider, &account) {
+        // Read prior keyring state for this exact region-scoped key strictly in memory before
+        // overwriting so a failed read aborts safely and a failed index write can restore it.
+        let prior = match store.get(provider, &store_key) {
             Ok(Some(existing)) => PriorSecret::Existing(existing),
             Ok(None) | Err(pace_core::SecretStoreError::NotFound) => PriorSecret::Absent,
-            Err(_) => PriorSecret::Unknown,
+            Err(err) => {
+                return Err(format!(
+                    "failed to read existing OS secret-store entry before update ({err}); aborting so existing key is preserved"
+                ));
+            }
         };
 
         store
-            .set(provider, &account, &secret)
+            .set(provider, &store_key, &secret)
             .map_err(|err| err.to_string())?;
         let path = save_auth_index_to_dir(config_root, &index).map_err(|save_err| {
             recover_after_set_save_failure(
                 store,
                 cache_pace_dir,
                 provider,
-                &account,
+                &store_key,
                 prior,
                 &save_err,
             )
         })?;
 
-        let report = cleanup_provider_caches(cache_pace_dir, provider);
+        let stale_failures = if provider == ProviderId::Kimi {
+            delete_stale_kimi_keys(store, &account, effective_region, prior_entry.as_ref())
+        } else {
+            Vec::new()
+        };
+
+        let mut slot_keys = vec![pace_providers::tier_b_cache_slot_key(
+            provider,
+            &account,
+            effective_region,
+        )];
+        if provider == ProviderId::Kimi
+            && let Some(prev) = prior_entry.as_ref()
+            && prev.key_scope == Some(AuthKeyScope::Region)
+        {
+            let prev_key =
+                pace_providers::tier_b_cache_slot_key(ProviderId::Kimi, &account, prev.region);
+            if !slot_keys.contains(&prev_key) {
+                slot_keys.push(prev_key);
+            }
+        }
+        let mut report = cleanup_provider_caches(cache_pace_dir, provider, &slot_keys);
+        report.failed.extend(stale_failures);
         if !report.failed.is_empty() {
             return Err(format_incomplete_cleanup(
                 "stored API key and updated auth-index.json",
@@ -505,18 +577,35 @@ pub fn execute_auth_delete(
         .ok_or_else(|| "invalid auth config directory".to_owned())?;
     with_auth_index_lock(&pace_dir, || {
         let mut index = load_editable_auth_index_in_dir(&pace_dir)?;
+        let prior_entry = index
+            .entries
+            .iter()
+            .find(|e| e.provider_id == provider && e.account_label == account)
+            .cloned();
         let removed_entry = index.remove(provider, &account);
-        let deleted_secret = store
-            .delete(provider, &account)
-            .map_err(|err| err.to_string())?;
+        let deleted_secret =
+            delete_provider_secret_keys(store, provider, &account, prior_entry.as_ref())?;
+        let slot_keys: Vec<String> = match (provider, prior_entry.as_ref()) {
+            (ProviderId::Kimi, Some(prev)) if prev.key_scope == Some(AuthKeyScope::Region) => {
+                vec![pace_providers::tier_b_cache_slot_key(
+                    ProviderId::Kimi,
+                    &account,
+                    prev.region,
+                )]
+            }
+            (ProviderId::Kimi, _) => Vec::new(),
+            _ => vec![pace_providers::tier_b_cache_slot_key(
+                provider, &account, None,
+            )],
+        };
         if removed_entry && let Err(save_err) = save_auth_index_to_dir(config_root, &index) {
-            let report = cleanup_provider_caches(cache_pace_dir, provider);
+            let report = cleanup_provider_caches(cache_pace_dir, provider, &slot_keys);
             let msg = format!(
                 "deleted OS secret-store entry (existed: {deleted_secret}), but failed to update {AUTH_INDEX_FILE_NAME}: {save_err}"
             );
             return Err(format_save_failure_with_cleanup(&msg, &report));
         }
-        let report = cleanup_provider_caches(cache_pace_dir, provider);
+        let report = cleanup_provider_caches(cache_pace_dir, provider, &slot_keys);
         if !report.failed.is_empty() {
             return Err(format_incomplete_cleanup(
                 &format!(
@@ -597,6 +686,7 @@ mod tests {
     #[derive(Default)]
     struct FakeSecretStore {
         items: Mutex<BTreeMap<(ProviderId, String), String>>,
+        fail_get: bool,
         fail_set: bool,
         fail_delete: bool,
     }
@@ -607,6 +697,9 @@ mod tests {
             provider: ProviderId,
             account: &str,
         ) -> Result<Option<String>, SecretStoreError> {
+            if self.fail_get {
+                return Err(SecretStoreError::PermissionDenied("denied".to_owned()));
+            }
             Ok(self
                 .items
                 .lock()
@@ -668,15 +761,51 @@ mod tests {
         Ok(())
     }
 
+    fn seed_moonshot_caches(
+        cache_pace: &std::path::Path,
+        backoff_json: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        fs::write(cache_pace.join("last-snapshot.json"), "{}")?;
+        fs::write(
+            cache_pace.join("moonshot-balance.json"),
+            r#"{"schema_version":2,"slots":{"work:cn":{"fetched_at_unix_secs":1800000000,"cred_fingerprint":"fpw","payload":{"x":1}},"default:global":{"fetched_at_unix_secs":1800000000,"cred_fingerprint":"fpd","payload":{"x":2}}}}"#,
+        )?;
+        fs::write(cache_pace.join("moonshot-backoff.json"), backoff_json)?;
+        Ok(())
+    }
+
+    fn assert_moonshot_slot_cleaned_preserving_siblings(
+        cache_pace: &std::path::Path,
+        expect_backoff_exists: bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        assert!(!cache_pace.join("last-snapshot.json").exists());
+        let bal = fs::read_to_string(cache_pace.join("moonshot-balance.json"))?;
+        assert!(!bal.contains("work:cn") && bal.contains("default:global"));
+        if expect_backoff_exists {
+            let bo = fs::read_to_string(cache_pace.join("moonshot-backoff.json"))?;
+            assert!(!bo.contains("work:cn") && bo.contains("default:global"));
+        } else {
+            assert!(!cache_pace.join("moonshot-backoff.json").exists());
+        }
+        assert!(cache_pace.join("curl-missing-backoff.json").exists());
+        assert!(cache_pace.join("deepseek-balance.json").exists());
+        Ok(())
+    }
+
     #[test]
     fn execute_auth_set_list_and_delete_manage_index_and_caches_without_leaking_secret()
     -> Result<(), Box<dyn std::error::Error>> {
         let tmp = TempDir::new()?;
         let cache_pace = tmp.path().join(".cache/pace");
         fs::create_dir_all(&cache_pace)?;
-        fs::write(cache_pace.join("last-snapshot.json"), "{}")?;
-        fs::write(cache_pace.join("moonshot-balance.json"), "{}")?;
-        fs::write(cache_pace.join("moonshot-backoff.json"), "{}")?;
+        seed_moonshot_caches(
+            &cache_pace,
+            r#"{"schema_version":1,"slots":{"work:cn":{"retry_after_unix":1800000300,"written_at_unix":1800000000,"cred_fingerprint":"fpw","reason":"rate_limited"},"default:global":{"retry_after_unix":1800000300,"written_at_unix":1800000000,"cred_fingerprint":"fpd","reason":"rate_limited"}}}"#,
+        )?;
+        fs::write(
+            cache_pace.join("curl-missing-backoff.json"),
+            r#"{"retry_after_unix":1800001800,"written_at_unix":1800000000,"cred_fingerprint":null,"reason":"curl_missing"}"#,
+        )?;
         fs::write(cache_pace.join("deepseek-balance.json"), "{}")?;
 
         let store = FakeSecretStore::default();
@@ -698,35 +827,57 @@ mod tests {
             &secret,
             1_800_000_001,
         )?;
-        // `set` clears snapshot, balance, and backoff caches for that provider only.
-        assert!(!cache_pace.join("last-snapshot.json").exists());
-        assert!(!cache_pace.join("moonshot-balance.json").exists());
-        assert!(!cache_pace.join("moonshot-backoff.json").exists());
-        assert!(cache_pace.join("deepseek-balance.json").exists());
+        let AuthIndexLoad::Loaded(idx_init) =
+            load_auth_index_from_dir(&tmp.path().join(".config/pace"))
+        else {
+            return Err("expected loaded auth index after initial set".into());
+        };
+        assert_eq!(idx_init.entries[0].revision, 1);
+        assert_eq!(idx_init.entries[0].region, Some(ApiRegion::Cn));
         assert_eq!(
-            store.get(ProviderId::Kimi, "work")?.as_deref(),
+            store.get(ProviderId::Kimi, "work:cn")?.as_deref(),
             Some("sk-kimi-SECRET-987")
         );
-        let raw_idx = fs::read_to_string(&path)?;
-        assert!(!raw_idx.contains("SECRET"));
-        assert!(!raw_idx.contains("sk-kimi"));
+        assert_moonshot_slot_cleaned_preserving_siblings(&cache_pace, true)?;
 
-        let config_pace = tmp.path().join(".config/pace");
-        let AuthIndexLoad::Loaded(idx) = load_auth_index_from_dir(&config_pace) else {
-            return Err("expected loaded auth index".into());
+        let _ = execute_auth_set(
+            &store,
+            tmp.path(),
+            &[".config", "pace"],
+            Some(&cache_pace),
+            provider,
+            "work",
+            None,
+            "sk-kimi-ROTATED-111",
+            1_800_000_002,
+        )?;
+        let AuthIndexLoad::Loaded(idx) = load_auth_index_from_dir(&tmp.path().join(".config/pace"))
+        else {
+            return Err("expected loaded auth index after rotation".into());
         };
+        assert_eq!(idx.entries[0].region, Some(ApiRegion::Cn));
         assert_eq!(idx.entries[0].account_label, "work");
-        assert_eq!(idx.entries[0].revision, 1);
+        assert_eq!(idx.entries[0].revision, 2);
+        assert_eq!(
+            store.get(ProviderId::Kimi, "work:cn")?.as_deref(),
+            Some("sk-kimi-ROTATED-111")
+        );
+        let raw_idx = fs::read_to_string(&path)?;
+        assert!(
+            !raw_idx.contains("SECRET")
+                && !raw_idx.contains("ROTATED")
+                && !raw_idx.contains("sk-kimi")
+        );
         let table = render_auth_list(&idx, false)?;
         let json = render_auth_list(&idx, true)?;
         assert!(table.contains("kimi") && table.contains("work") && table.contains("cn"));
         assert!(!table.contains("SECRET") && !json.contains("SECRET"));
-        let roundtrip: AuthIndex = serde_json::from_str(&json)?;
-        assert_eq!(roundtrip, idx);
+        assert_eq!(serde_json::from_str::<AuthIndex>(&json)?, idx);
 
-        fs::write(cache_pace.join("last-snapshot.json"), "{}")?;
-        fs::write(cache_pace.join("moonshot-balance.json"), "{}")?;
-        fs::write(cache_pace.join("moonshot-backoff.json"), "{}")?;
+        seed_moonshot_caches(
+            &cache_pace,
+            r#"{"schema_version":1,"slots":{"work:cn":{"retry_after_unix":1800000300,"written_at_unix":1800000000,"cred_fingerprint":"fpw","reason":"rate_limited"}}}"#,
+        )?;
         let (deleted_secret, removed_entry) = execute_auth_delete(
             &store,
             tmp.path(),
@@ -736,11 +887,8 @@ mod tests {
             "work",
         )?;
         assert!(deleted_secret && removed_entry);
-        assert_eq!(store.get(ProviderId::Kimi, "work")?, None);
-        assert!(!cache_pace.join("last-snapshot.json").exists());
-        assert!(!cache_pace.join("moonshot-balance.json").exists());
-        assert!(!cache_pace.join("moonshot-backoff.json").exists());
-        assert!(cache_pace.join("deepseek-balance.json").exists());
+        assert_eq!(store.get(ProviderId::Kimi, "work:cn")?, None);
+        assert_moonshot_slot_cleaned_preserving_siblings(&cache_pace, false)?;
         Ok(())
     }
 
@@ -768,8 +916,15 @@ mod tests {
         )?;
         let raw_idx = fs::read_to_string(&path)?;
 
-        // Corrupt index blocks keyring mutations on both set and delete.
-        fs::write(config_pace.join("auth-index.json"), "{corrupt")?;
+        // Corrupt index blocks keyring mutations on both set and delete without echoing raw text.
+        fs::write(
+            config_pace.join("auth-index.json"),
+            r#"{"schema_version":1,"SENTINEL":true}"#,
+        )?;
+        let AuthIndexLoad::Corrupt(corrupt_msg) = load_auth_index_from_dir(&config_pace) else {
+            return Err("expected corrupt auth index".into());
+        };
+        assert!(!corrupt_msg.contains("SENTINEL"), "{corrupt_msg}");
         let cfg = &[".config", "pace"];
         let c = Some(cache_pace.as_path());
         assert!(
@@ -786,10 +941,10 @@ mod tests {
             )
             .is_err()
         );
-        assert_eq!(store.get(ProviderId::Kimi, "other")?, None);
+        assert_eq!(store.get(ProviderId::Kimi, "other:cn")?, None);
         assert!(execute_auth_delete(&store, tmp.path(), cfg, c, provider, "work").is_err());
         assert_eq!(
-            store.get(ProviderId::Kimi, "work")?.as_deref(),
+            store.get(ProviderId::Kimi, "work:cn")?.as_deref(),
             Some("sk-kimi-SECRET-987")
         );
 
@@ -832,7 +987,83 @@ mod tests {
         assert!(!cache_pace.join("moonshot-balance.json").exists());
         assert!(!cache_pace.join("moonshot-backoff.json").exists());
         assert!(cache_pace.join("deepseek-balance.json").exists());
-        assert_eq!(store.get(ProviderId::Kimi, "work")?, None);
+        assert_eq!(store.get(ProviderId::Kimi, "work:cn")?, None);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kimi_region_switch_preserves_old_key_on_save_failure_and_deletes_after_commit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        struct RestoreMode(std::path::PathBuf);
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+            }
+        }
+
+        let tmp = TempDir::new()?;
+        let config_pace = tmp.path().join(".config/pace");
+        let store = FakeSecretStore::default();
+        execute_auth_set(
+            &store,
+            tmp.path(),
+            &[".config", "pace"],
+            None,
+            ProviderId::Kimi,
+            "work",
+            Some(ApiRegion::Global),
+            "sk-global-1",
+            1_800_000_001,
+        )?;
+        assert_eq!(
+            store.get(ProviderId::Kimi, "work:global")?.as_deref(),
+            Some("sk-global-1")
+        );
+
+        fs::set_permissions(&config_pace, fs::Permissions::from_mode(0o555))?;
+        let restore = RestoreMode(config_pace);
+        assert!(
+            execute_auth_set(
+                &store,
+                tmp.path(),
+                &[".config", "pace"],
+                None,
+                ProviderId::Kimi,
+                "work",
+                Some(ApiRegion::Cn),
+                "sk-cn-2",
+                1_800_000_002,
+            )
+            .is_err()
+        );
+        // Old region key stays untouched and new region key is rolled back on index save failure.
+        assert_eq!(
+            store.get(ProviderId::Kimi, "work:global")?.as_deref(),
+            Some("sk-global-1")
+        );
+        assert_eq!(store.get(ProviderId::Kimi, "work:cn")?, None);
+        drop(restore);
+
+        // Once writable, switching to CN commits index and deletes stale global key.
+        execute_auth_set(
+            &store,
+            tmp.path(),
+            &[".config", "pace"],
+            None,
+            ProviderId::Kimi,
+            "work",
+            Some(ApiRegion::Cn),
+            "sk-cn-2",
+            1_800_000_003,
+        )?;
+        assert_eq!(store.get(ProviderId::Kimi, "work:global")?, None);
+        assert_eq!(
+            store.get(ProviderId::Kimi, "work:cn")?.as_deref(),
+            Some("sk-cn-2")
+        );
         Ok(())
     }
 
@@ -983,6 +1214,334 @@ mod tests {
         };
         let secret_present = store.get(ProviderId::DeepSeek, "shared")?.is_some();
         assert_eq!(idx_present, secret_present);
+        Ok(())
+    }
+
+    #[test]
+    fn independent_roots_preserve_other_kimi_region_and_fail_safe_on_get_or_stale_delete()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root_a = TempDir::new()?;
+        let root_b = TempDir::new()?;
+        let store = FakeSecretStore::default();
+        let cfg = &[".config", "pace"];
+
+        // Root A owns work:global; Root B owns work:cn on the same shared OS secret store.
+        execute_auth_set(
+            &store,
+            root_a.path(),
+            cfg,
+            None,
+            ProviderId::Kimi,
+            "work",
+            Some(ApiRegion::Global),
+            "sk-root-a-global",
+            1_800_000_001,
+        )?;
+        execute_auth_set(
+            &store,
+            root_b.path(),
+            cfg,
+            None,
+            ProviderId::Kimi,
+            "work",
+            Some(ApiRegion::Cn),
+            "sk-root-b-cn",
+            1_800_000_002,
+        )?;
+        assert_eq!(
+            store.get(ProviderId::Kimi, "work:global")?.as_deref(),
+            Some("sk-root-a-global")
+        );
+        assert_eq!(
+            store.get(ProviderId::Kimi, "work:cn")?.as_deref(),
+            Some("sk-root-b-cn")
+        );
+
+        // Deleting root A's global entry leaves root B's CN key intact.
+        execute_auth_delete(&store, root_a.path(), cfg, None, ProviderId::Kimi, "work")?;
+        assert_eq!(store.get(ProviderId::Kimi, "work:global")?, None);
+        assert_eq!(
+            store.get(ProviderId::Kimi, "work:cn")?.as_deref(),
+            Some("sk-root-b-cn")
+        );
+
+        // Prior secret read error aborts before calling set(), keeping the existing key untouched.
+        let fail_get = FakeSecretStore {
+            fail_get: true,
+            ..FakeSecretStore::default()
+        };
+        let err = execute_auth_set(
+            &fail_get,
+            root_b.path(),
+            cfg,
+            None,
+            ProviderId::Kimi,
+            "work",
+            Some(ApiRegion::Cn),
+            "sk-should-not-write",
+            1_800_000_003,
+        )
+        .err()
+        .ok_or("expected prior read failure to abort")?;
+        assert!(err.contains("aborting"));
+        assert!(fail_get.items.lock().map_err(|_| "poisoned")?.is_empty());
+
+        // Stale-region delete failure after switching regions surfaces an error instead of dropping it.
+        let fail_del = FakeSecretStore {
+            fail_delete: true,
+            ..FakeSecretStore::default()
+        };
+        fail_del.set(ProviderId::Kimi, "work:cn", "sk-old-cn")?;
+        let stale_err = execute_auth_set(
+            &fail_del,
+            root_b.path(),
+            cfg,
+            None,
+            ProviderId::Kimi,
+            "work",
+            Some(ApiRegion::Global),
+            "sk-new-global",
+            1_800_000_004,
+        )
+        .err()
+        .ok_or("expected stale key delete failure")?;
+        assert!(stale_err.contains("work:cn"));
+        Ok(())
+    }
+
+    #[test]
+    fn kimi_omitted_region_rotation_and_legacy_bare_account_cleanup()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let store = FakeSecretStore::default();
+        let cfg = &[".config", "pace"];
+
+        // 1. Setting Kimi with region: None stores work:global and marks key_scope = Region;
+        //    rotating to CN deletes work:global and deleting CN leaves no orphan.
+        execute_auth_set(
+            &store,
+            tmp.path(),
+            cfg,
+            None,
+            ProviderId::Kimi,
+            "work",
+            None,
+            "fake-implicit-global",
+            1_800_000_001,
+        )?;
+        assert_eq!(
+            store.get(ProviderId::Kimi, "work:global")?.as_deref(),
+            Some("fake-implicit-global")
+        );
+        execute_auth_set(
+            &store,
+            tmp.path(),
+            cfg,
+            None,
+            ProviderId::Kimi,
+            "work",
+            Some(ApiRegion::Cn),
+            "fake-explicit-cn",
+            1_800_000_002,
+        )?;
+        assert_eq!(store.get(ProviderId::Kimi, "work:global")?, None);
+        assert_eq!(
+            store.get(ProviderId::Kimi, "work:cn")?.as_deref(),
+            Some("fake-explicit-cn")
+        );
+        execute_auth_delete(&store, tmp.path(), cfg, None, ProviderId::Kimi, "work")?;
+        assert_eq!(store.get(ProviderId::Kimi, "work:cn")?, None);
+
+        // 2. Legacy pre-migration entry (region: Some(Cn), no key_scope) stored under bare "work"
+        //    is cleaned up by both delete and re-set migration.
+        let pace_dir = tmp.path().join(".config/pace");
+        fs::write(
+            pace_dir.join("auth-index.json"),
+            r#"{"schema_version":1,"next_revision":2,"entries":[{"provider_id":"kimi","account_label":"work","region":"cn","updated_at_unix_secs":1800000000,"revision":1}]}"#,
+        )?;
+        store.set(ProviderId::Kimi, "work", "fake-legacy-bare")?;
+        let (deleted, removed) =
+            execute_auth_delete(&store, tmp.path(), cfg, None, ProviderId::Kimi, "work")?;
+        assert!(deleted && removed);
+        assert_eq!(store.get(ProviderId::Kimi, "work")?, None);
+
+        // Re-set migration also removes bare "work".
+        fs::write(
+            pace_dir.join("auth-index.json"),
+            r#"{"schema_version":1,"next_revision":2,"entries":[{"provider_id":"kimi","account_label":"work","region":"cn","updated_at_unix_secs":1800000000,"revision":1}]}"#,
+        )?;
+        store.set(ProviderId::Kimi, "work", "fake-legacy-bare-2")?;
+        execute_auth_set(
+            &store,
+            tmp.path(),
+            cfg,
+            None,
+            ProviderId::Kimi,
+            "work",
+            Some(ApiRegion::Cn),
+            "fake-migrated-cn",
+            1_800_000_005,
+        )?;
+        assert_eq!(store.get(ProviderId::Kimi, "work")?, None);
+        assert_eq!(
+            store.get(ProviderId::Kimi, "work:cn")?.as_deref(),
+            Some("fake-migrated-cn")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cross_root_kimi_cache_invalidation_and_unindexed_delete_preserve_other_region()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root_a = TempDir::new()?;
+        let root_b = TempDir::new()?;
+        let empty_root = TempDir::new()?;
+        let shared_cache = TempDir::new()?;
+        let cache_pace = shared_cache.path().join("pace");
+        fs::create_dir_all(&cache_pace)?;
+        let store = FakeSecretStore::default();
+        let cfg = &[".config", "pace"];
+        execute_auth_set(
+            &store,
+            root_a.path(),
+            cfg,
+            Some(&cache_pace),
+            ProviderId::Kimi,
+            "work",
+            Some(ApiRegion::Global),
+            "fake-a-global",
+            1_800_000_001,
+        )?;
+        let bal_path = cache_pace.join("moonshot-balance.json");
+        let bo_path = cache_pace.join("moonshot-backoff.json");
+        fs::write(
+            &bal_path,
+            r#"{"schema_version":2,"slots":{"work:global":{"fetched_at_unix_secs":1800000001,"cred_fingerprint":"fpg","payload":{"x":1}},"work:cn":{"fetched_at_unix_secs":1800000001,"cred_fingerprint":"fpc","payload":{"x":2}}}}"#,
+        )?;
+        fs::write(
+            &bo_path,
+            r#"{"schema_version":1,"slots":{"work:global":{"retry_after_unix":1800000300,"written_at_unix":1800000001,"cred_fingerprint":"fpg","reason":"unauthorized"},"work:cn":{"retry_after_unix":1800000300,"written_at_unix":1800000001,"cred_fingerprint":"fpc","reason":"unauthorized"}}}"#,
+        )?;
+        // Setting and deleting CN in root B must leave root A's work:global balance + 401 intact.
+        execute_auth_set(
+            &store,
+            root_b.path(),
+            cfg,
+            Some(&cache_pace),
+            ProviderId::Kimi,
+            "work",
+            Some(ApiRegion::Cn),
+            "fake-b-cn",
+            1_800_000_002,
+        )?;
+        assert!(fs::read_to_string(&bal_path)?.contains("work:global"));
+        assert!(fs::read_to_string(&bo_path)?.contains("work:global"));
+        execute_auth_delete(
+            &store,
+            root_b.path(),
+            cfg,
+            Some(&cache_pace),
+            ProviderId::Kimi,
+            "work",
+        )?;
+        let bal_after = fs::read_to_string(&bal_path)?;
+        let bo_after = fs::read_to_string(&bo_path)?;
+        assert!(bal_after.contains("work:global") && !bal_after.contains("work:cn"));
+        assert!(bo_after.contains("work:global") && !bo_after.contains("work:cn"));
+
+        // Deleting unindexed Kimi `work` from empty root leaves legacy bare secret + global cache untouched.
+        store.set(ProviderId::Kimi, "work", "fake-legacy-other-root")?;
+        let (deleted, removed) = execute_auth_delete(
+            &store,
+            empty_root.path(),
+            cfg,
+            Some(&cache_pace),
+            ProviderId::Kimi,
+            "work",
+        )?;
+        assert!(!deleted && !removed);
+        assert_eq!(
+            store.get(ProviderId::Kimi, "work")?.as_deref(),
+            Some("fake-legacy-other-root")
+        );
+        assert!(fs::read_to_string(&bal_path)?.contains("work:global"));
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_kimi_migration_and_delete_preserve_other_root_global_cache()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root_a = TempDir::new()?;
+        let root_b = TempDir::new()?;
+        let root_c = TempDir::new()?;
+        let shared_cache = TempDir::new()?;
+        let cache_pace = shared_cache.path().join("pace");
+        fs::create_dir_all(&cache_pace)?;
+        let store = FakeSecretStore::default();
+        let cfg = &[".config", "pace"];
+        execute_auth_set(
+            &store,
+            root_a.path(),
+            cfg,
+            Some(&cache_pace),
+            ProviderId::Kimi,
+            "work",
+            Some(ApiRegion::Global),
+            "fake-scoped-global",
+            1_800_000_001,
+        )?;
+        let b_pace = root_b.path().join(".config/pace");
+        let c_pace = root_c.path().join(".config/pace");
+        fs::create_dir_all(&b_pace)?;
+        fs::create_dir_all(&c_pace)?;
+        fs::write(
+            b_pace.join("auth-index.json"),
+            r#"{"schema_version":1,"next_revision":1,"entries":[{"provider_id":"kimi","account_label":"work","updated_at_unix_secs":1800000000,"revision":0}]}"#,
+        )?;
+        fs::write(
+            c_pace.join("auth-index.json"),
+            r#"{"schema_version":1,"next_revision":1,"entries":[{"provider_id":"kimi","account_label":"work","region":"global","updated_at_unix_secs":1800000000,"revision":0}]}"#,
+        )?;
+        let bal_path = cache_pace.join("moonshot-balance.json");
+        let bo_path = cache_pace.join("moonshot-backoff.json");
+        fs::write(
+            &bal_path,
+            r#"{"schema_version":2,"slots":{"work:global":{"fetched_at_unix_secs":1800000001,"cred_fingerprint":"fpg","payload":{"x":1}}}}"#,
+        )?;
+        fs::write(
+            &bo_path,
+            r#"{"schema_version":1,"slots":{"work:global":{"retry_after_unix":1800000300,"written_at_unix":1800000001,"cred_fingerprint":"fpg","reason":"unauthorized"}}}"#,
+        )?;
+        store.set(ProviderId::Kimi, "work", "fake-legacy-bare")?;
+        execute_auth_set(
+            &store,
+            root_b.path(),
+            cfg,
+            Some(&cache_pace),
+            ProviderId::Kimi,
+            "work",
+            Some(ApiRegion::Cn),
+            "fake-migrated-cn",
+            1_800_000_005,
+        )?;
+        assert!(fs::read_to_string(&bal_path)?.contains("work:global"));
+        assert!(fs::read_to_string(&bo_path)?.contains("work:global"));
+        store.set(ProviderId::Kimi, "work", "fake-legacy-bare-c")?;
+        let (deleted, removed) = execute_auth_delete(
+            &store,
+            root_c.path(),
+            cfg,
+            Some(&cache_pace),
+            ProviderId::Kimi,
+            "work",
+        )?;
+        assert!(deleted && removed);
+        assert!(fs::read_to_string(&bal_path)?.contains("work:global"));
+        assert!(fs::read_to_string(&bo_path)?.contains("work:global"));
+        assert_eq!(
+            store.get(ProviderId::Kimi, "work:global")?.as_deref(),
+            Some("fake-scoped-global")
+        );
         Ok(())
     }
 }

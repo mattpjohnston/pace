@@ -303,6 +303,7 @@ fn build_live_claude(ts: u64) -> Result<ProviderSnapshot, Box<dyn Error>> {
         last_attempt: None,
         reset_tokens: None,
         quota_model: None,
+        credit_balances: Vec::new(),
     })
 }
 
@@ -337,6 +338,7 @@ fn build_live_google(ts: u64) -> Result<ProviderSnapshot, Box<dyn Error>> {
         last_attempt: None,
         reset_tokens: None,
         quota_model: None,
+        credit_balances: Vec::new(),
     })
 }
 
@@ -360,6 +362,7 @@ fn build_timed_out_google(ts: u64) -> Result<ProviderSnapshot, Box<dyn Error>> {
         }),
         reset_tokens: None,
         quota_model: None,
+        credit_balances: Vec::new(),
     })
 }
 
@@ -378,6 +381,7 @@ fn build_unconfigured_grok() -> Result<ProviderSnapshot, Box<dyn Error>> {
         last_attempt: None,
         reset_tokens: None,
         quota_model: None,
+        credit_balances: Vec::new(),
     })
 }
 

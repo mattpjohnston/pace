@@ -36,6 +36,92 @@ pub fn local_utc_offset_secs() -> i32 {
         .seconds()
 }
 
+#[cfg(target_os = "macos")]
+fn is_macos_system_root_symlink(prefix: &Path) -> bool {
+    matches!(prefix.to_str(), Some("/tmp" | "/var" | "/etc"))
+}
+
+#[cfg(not(target_os = "macos"))]
+const fn is_macos_system_root_symlink(_prefix: &Path) -> bool {
+    false
+}
+
+/// Checks normalized components of `path` and returns `true` if any existing component is a
+/// symlink or non-directory (allowing macOS `/tmp`, `/var`, `/etc` system roots) or fails to stat
+/// with a non-`NotFound` error.
+pub(crate) fn path_has_symlink_component(path: &Path) -> bool {
+    let norm: PathBuf = path.components().collect();
+    let target = if norm.as_os_str().is_empty() {
+        path
+    } else {
+        norm.as_path()
+    };
+    let mut cur = PathBuf::new();
+    for comp in target.components() {
+        match comp {
+            std::path::Component::RootDir
+            | std::path::Component::Prefix(_)
+            | std::path::Component::CurDir => {
+                cur.push(comp);
+            }
+            _ => {
+                cur.push(comp);
+                match fs::symlink_metadata(&cur) {
+                    Ok(meta) if meta.file_type().is_dir() => {}
+                    Ok(meta)
+                        if meta.file_type().is_symlink() && is_macos_system_root_symlink(&cur) => {}
+                    Err(err) if err.kind() == ErrorKind::NotFound => break,
+                    Ok(_) | Err(_) => return true,
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Checks that `path` and every existing ancestor component (allowing macOS `/tmp`, `/var`,
+/// `/etc` system roots) is a real directory, returning `Ok(false)` on missing or symlinked paths
+/// and preserving `Err` for permission or I/O failures.
+pub(crate) fn check_real_dir_no_symlink_ancestors(path: &Path) -> std::io::Result<bool> {
+    let norm: PathBuf = path.components().collect();
+    let target = if norm.as_os_str().is_empty() {
+        path
+    } else {
+        norm.as_path()
+    };
+    let mut cur = PathBuf::new();
+    let mut saw_named = false;
+    for comp in target.components() {
+        match comp {
+            std::path::Component::RootDir
+            | std::path::Component::Prefix(_)
+            | std::path::Component::CurDir => {
+                cur.push(comp);
+            }
+            _ => {
+                saw_named = true;
+                cur.push(comp);
+                match fs::symlink_metadata(&cur) {
+                    Ok(meta) if meta.file_type().is_dir() => {}
+                    Ok(meta)
+                        if meta.file_type().is_symlink() && is_macos_system_root_symlink(&cur) => {}
+                    Ok(_) => return Ok(false),
+                    Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+    }
+    if !saw_named {
+        return match fs::symlink_metadata(target) {
+            Ok(meta) => Ok(meta.file_type().is_dir()),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(err),
+        };
+    }
+    Ok(true)
+}
+
 /// Opens an existing regular file without following symlinks or blocking on FIFOs/devices.
 ///
 /// Checks `symlink_metadata` before `open()` so special files such as FIFOs are rejected
@@ -427,18 +513,7 @@ impl FileSystem for RealFileSystem {
     }
 
     fn check_real_dir(&self, path: &str) -> Result<bool, FsError> {
-        let p = Path::new(path);
-        let norm: PathBuf = p.components().collect();
-        let target = if norm.as_os_str().is_empty() {
-            p
-        } else {
-            norm.as_path()
-        };
-        match fs::symlink_metadata(target) {
-            Ok(meta) => Ok(meta.file_type().is_dir()),
-            Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
-            Err(err) => Err(map_io_err(path, &err)),
-        }
+        check_real_dir_no_symlink_ancestors(Path::new(path)).map_err(|err| map_io_err(path, &err))
     }
 
     fn mtime_unix_secs(&self, path: &str) -> Result<u64, FsError> {
