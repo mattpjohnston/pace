@@ -414,7 +414,7 @@ fn set_unix_dir_owner_only(dir: &Path) -> Result<(), String> {
     clippy::unnecessary_wraps,
     reason = "2026-12-14: signature matches Unix helper without conditional callsites"
 )]
-fn set_unix_dir_owner_only(_dir: &Path) -> Result<(), String> {
+const fn set_unix_dir_owner_only(_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
@@ -431,7 +431,7 @@ fn set_unix_file_owner_only(file: &fs::File) -> Result<(), String> {
     clippy::unnecessary_wraps,
     reason = "2026-12-14: signature matches Unix helper without conditional callsites"
 )]
-fn set_unix_file_owner_only(_file: &fs::File) -> Result<(), String> {
+const fn set_unix_file_owner_only(_file: &fs::File) -> Result<(), String> {
     Ok(())
 }
 

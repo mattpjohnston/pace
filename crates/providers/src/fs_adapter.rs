@@ -12,6 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_CMD_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
+const MAX_BOUNDED_STDERR_BYTES: usize = 16 * 1024;
 const PIPE_CHUNK_BYTES: usize = 8 * 1024;
 const PIPE_DRAIN_GRACE: Duration = Duration::from_millis(250);
 pub(crate) const CLEANUP_HELPER_TIMEOUT: Duration = Duration::from_secs(2);
@@ -703,6 +704,85 @@ pub(crate) fn terminate_child(mut child: Child) {
     wait_for_cleanup_helper(child, Duration::from_millis(250));
 }
 
+enum BoundedPipeEvent {
+    Chunk(Vec<u8>),
+    Overflow,
+}
+
+fn spawn_bounded_pipe_reader<R: Read + Send + 'static>(
+    pipe: Option<R>,
+    max_bytes: usize,
+) -> mpsc::Receiver<BoundedPipeEvent> {
+    let (tx, rx) = mpsc::channel();
+    let Some(mut reader) = pipe else {
+        return rx;
+    };
+    drop(thread::spawn(move || {
+        let mut buf = vec![0_u8; PIPE_CHUNK_BYTES];
+        let mut total = 0_usize;
+        while total <= max_bytes {
+            let max_read = (max_bytes - total).saturating_add(1).min(buf.len());
+            match reader.read(&mut buf[..max_read]) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if total.saturating_add(n) > max_bytes {
+                        let _ = tx.send(BoundedPipeEvent::Overflow);
+                        break;
+                    }
+                    total += n;
+                    if tx.send(BoundedPipeEvent::Chunk(buf[..n].to_vec())).is_err() {
+                        break;
+                    }
+                }
+                Err(err) if err.kind() == ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+    }));
+    rx
+}
+
+fn drain_bounded_pipe_nonblocking(
+    rx: &mpsc::Receiver<BoundedPipeEvent>,
+    out: &mut Vec<u8>,
+) -> bool {
+    loop {
+        match rx.try_recv() {
+            Ok(BoundedPipeEvent::Chunk(chunk)) => out.extend_from_slice(&chunk),
+            Ok(BoundedPipeEvent::Overflow) => return true,
+            Err(mpsc::TryRecvError::Empty | mpsc::TryRecvError::Disconnected) => return false,
+        }
+    }
+}
+
+fn drain_bounded_pipe_until(
+    rx: &mpsc::Receiver<BoundedPipeEvent>,
+    out: &mut Vec<u8>,
+    deadline: Instant,
+) -> bool {
+    loop {
+        let wait = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(wait) {
+            Ok(BoundedPipeEvent::Chunk(chunk)) => out.extend_from_slice(&chunk),
+            Ok(BoundedPipeEvent::Overflow) => return true,
+            Err(mpsc::RecvTimeoutError::Timeout | mpsc::RecvTimeoutError::Disconnected) => {
+                return false;
+            }
+        }
+    }
+}
+
+/// Returns `true` when `path` targets a Windows `.bat` or `.cmd` batch script
+/// (ignoring trailing dots/spaces per Win32 path normalization rules).
+#[must_use]
+pub(crate) fn is_windows_batch_path(path: &str) -> bool {
+    let trimmed = path.trim_end_matches([' ', '.']);
+    let leaf = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    Path::new(leaf)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("bat") || ext.eq_ignore_ascii_case("cmd"))
+}
+
 fn spawn_pipe_reader<R: Read + Send + 'static>(pipe: Option<R>) -> mpsc::Receiver<Vec<u8>> {
     let (tx, rx) = mpsc::channel();
     let Some(mut reader) = pipe else {
@@ -901,13 +981,12 @@ fn push_unique_candidate(
     }
 }
 
-/// Resolves all deduplicated executable candidates across `PATH` and common bin directories.
-#[must_use]
-pub fn resolve_program_candidates(
+fn resolve_program_candidates_filtered(
     program: &str,
     existing_path: Option<&OsStr>,
     home: Option<&str>,
     os: &str,
+    allow_windows_batch: bool,
 ) -> Vec<OsString> {
     if program.contains('/') || program.contains('\\') {
         return vec![OsString::from(program)];
@@ -923,11 +1002,18 @@ pub fn resolve_program_candidates(
     let mut seen = HashSet::new();
     for dir in env::split_paths(&search) {
         let direct = dir.join(program);
-        if is_executable_file(&direct) {
+        if is_executable_file(&direct)
+            && (allow_windows_batch || os != "windows" || !is_windows_batch_path(program))
+        {
             push_unique_candidate(&mut candidates, &mut seen, direct);
         }
         if os == "windows" && !has_ext {
-            for ext in ["exe", "cmd", "bat"] {
+            let exts: &[&str] = if allow_windows_batch {
+                &["exe", "cmd", "bat"]
+            } else {
+                &["exe"]
+            };
+            for ext in exts {
                 let candidate = dir.join(format!("{program}.{ext}"));
                 if is_executable_file(&candidate) {
                     push_unique_candidate(&mut candidates, &mut seen, candidate);
@@ -940,6 +1026,17 @@ pub fn resolve_program_candidates(
         candidates.push(OsString::from(program));
     }
     candidates
+}
+
+/// Resolves all deduplicated executable candidates across `PATH` and common bin directories.
+#[must_use]
+pub fn resolve_program_candidates(
+    program: &str,
+    existing_path: Option<&OsStr>,
+    home: Option<&str>,
+    os: &str,
+) -> Vec<OsString> {
+    resolve_program_candidates_filtered(program, existing_path, home, os, true)
 }
 
 /// Resolves a CLI program name across `PATH` and standard user/Homebrew bin directories.
@@ -962,10 +1059,22 @@ fn spawn_first_working_candidate(
     candidates: &[OsString],
     search_path: &OsStr,
     piped_stdin: bool,
+    extra_env: &[(&str, &OsStr)],
+    reject_windows_batch: bool,
 ) -> Result<Child, CommandError> {
     let mut permission_err: Option<std::io::Error> = None;
 
     for executable in candidates {
+        if reject_windows_batch
+            && cfg!(windows)
+            && is_windows_batch_path(&executable.to_string_lossy())
+        {
+            return Err(CommandError::ExecutionFailed {
+                program: program.to_owned(),
+                reason: "batch scripts (.bat/.cmd) are not allowed for direct plugin execution"
+                    .to_owned(),
+            });
+        }
         let mut cmd = Command::new(executable);
         cmd.args(args)
             .env("PATH", search_path)
@@ -976,6 +1085,9 @@ fn spawn_first_working_candidate(
             })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        for &(key, val) in extra_env {
+            cmd.env(key, val);
+        }
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt as _;
@@ -1016,6 +1128,8 @@ struct CommandEnv<'a> {
     path_var: Option<&'a OsStr>,
     home: Option<&'a str>,
     registry_root: Option<&'a Path>,
+    extra_env: &'a [(&'a str, &'a OsStr)],
+    reject_windows_batch: bool,
 }
 
 fn default_registry_root_for(fs: &RealFileSystem, path_var: Option<&OsStr>) -> Option<PathBuf> {
@@ -1052,6 +1166,8 @@ impl RealCommandRunner {
             path_var: path_var.as_deref(),
             home: home.as_deref(),
             registry_root,
+            extra_env: &[],
+            reject_windows_batch: false,
         };
         Self::run_with_env_and_registry(program, args, None, timeout_ms, &env_cfg)
     }
@@ -1070,6 +1186,8 @@ impl RealCommandRunner {
             path_var: path_var.as_deref(),
             home: home.as_deref(),
             registry_root,
+            extra_env: &[],
+            reject_windows_batch: false,
         };
         Self::run_with_env_and_registry(program, args, Some(stdin_payload), timeout_ms, &env_cfg)
     }
@@ -1089,6 +1207,8 @@ impl RealCommandRunner {
             path_var: path_var.as_deref(),
             home: home.as_deref(),
             registry_root,
+            extra_env: &[],
+            reject_windows_batch: false,
         };
         Self::run_stdin_until_with_env_and_registry(
             program,
@@ -1113,8 +1233,93 @@ impl RealCommandRunner {
             path_var,
             home,
             registry_root: None,
+            extra_env: &[],
+            reject_windows_batch: false,
         };
         Self::run_with_env_and_registry(program, args, stdin_payload, timeout_ms, &env_cfg)
+    }
+
+    fn run_bounded_with_env(
+        program: &str,
+        args: &[&str],
+        timeout_ms: u64,
+        max_stdout_bytes: usize,
+        env_cfg: &CommandEnv<'_>,
+    ) -> Result<CommandOutput, CommandError> {
+        if env_cfg.reject_windows_batch && cfg!(windows) && is_windows_batch_path(program) {
+            return Err(CommandError::ExecutionFailed {
+                program: program.to_owned(),
+                reason: "batch scripts (.bat/.cmd) are not allowed for direct plugin execution"
+                    .to_owned(),
+            });
+        }
+        let search_path = augmented_search_path(env_cfg.path_var, env_cfg.home, env::consts::OS);
+        let candidates = resolve_program_candidates_filtered(
+            program,
+            env_cfg.path_var,
+            env_cfg.home,
+            env::consts::OS,
+            !env_cfg.reject_windows_batch,
+        );
+        let child = spawn_first_working_candidate(
+            program,
+            args,
+            &candidates,
+            &search_path,
+            false,
+            env_cfg.extra_env,
+            env_cfg.reject_windows_batch,
+        )?;
+        let registry = env_cfg
+            .registry_root
+            .map(|root| crate::watchdog::ProbeRegistry::for_cache_root(root.to_path_buf()));
+        let mut guarded = crate::watchdog::GuardedChild::new(
+            child,
+            program,
+            timeout_ms,
+            registry.as_ref(),
+            SystemClock.now_unix_secs(),
+        );
+        let (stdout_pipe, stderr_pipe) = guarded
+            .child_mut()
+            .map_or((None, None), |c| (c.stdout.take(), c.stderr.take()));
+        let out_rx = spawn_bounded_pipe_reader(stdout_pipe, max_stdout_bytes);
+        let err_rx = spawn_bounded_pipe_reader(stderr_pipe, MAX_BOUNDED_STDERR_BYTES);
+        let tracker = crate::watchdog::DeadlineTracker::new(timeout_ms.max(50));
+        let mut stdout_bytes = Vec::new();
+        let mut stderr_bytes = Vec::new();
+        let status = wait_for_bounded_exit(
+            program,
+            &mut guarded,
+            &out_rx,
+            &err_rx,
+            &mut stdout_bytes,
+            &mut stderr_bytes,
+            max_stdout_bytes,
+            timeout_ms,
+            &tracker,
+        )?;
+        let drain_deadline = Instant::now() + PIPE_DRAIN_GRACE;
+        if drain_bounded_pipe_until(&out_rx, &mut stdout_bytes, drain_deadline)
+            || stdout_bytes.len() > max_stdout_bytes
+        {
+            guarded.terminate_now();
+            return Err(CommandError::ExecutionFailed {
+                program: program.to_owned(),
+                reason: format!("stdout exceeded {max_stdout_bytes} byte limit"),
+            });
+        }
+        let _ = drain_bounded_pipe_until(&err_rx, &mut stderr_bytes, drain_deadline);
+        let stdout =
+            String::from_utf8(stdout_bytes).map_err(|_| CommandError::ExecutionFailed {
+                program: program.to_owned(),
+                reason: "stdout is not valid UTF-8".to_owned(),
+            })?;
+        Ok(CommandOutput {
+            exit_code: status.code().unwrap_or(-1),
+            stdout,
+            stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
+        })
     }
 
     fn run_with_env_and_registry(
@@ -1125,14 +1330,21 @@ impl RealCommandRunner {
         env_cfg: &CommandEnv<'_>,
     ) -> Result<CommandOutput, CommandError> {
         let search_path = augmented_search_path(env_cfg.path_var, env_cfg.home, env::consts::OS);
-        let candidates =
-            resolve_program_candidates(program, env_cfg.path_var, env_cfg.home, env::consts::OS);
+        let candidates = resolve_program_candidates_filtered(
+            program,
+            env_cfg.path_var,
+            env_cfg.home,
+            env::consts::OS,
+            !env_cfg.reject_windows_batch,
+        );
         let child = spawn_first_working_candidate(
             program,
             args,
             &candidates,
             &search_path,
             stdin_payload.is_some(),
+            env_cfg.extra_env,
+            env_cfg.reject_windows_batch,
         )?;
 
         let registry = env_cfg
@@ -1201,9 +1413,22 @@ impl RealCommandRunner {
         env_cfg: &CommandEnv<'_>,
     ) -> Result<CommandOutput, CommandError> {
         let search_path = augmented_search_path(env_cfg.path_var, env_cfg.home, env::consts::OS);
-        let candidates =
-            resolve_program_candidates(program, env_cfg.path_var, env_cfg.home, env::consts::OS);
-        let child = spawn_first_working_candidate(program, args, &candidates, &search_path, true)?;
+        let candidates = resolve_program_candidates_filtered(
+            program,
+            env_cfg.path_var,
+            env_cfg.home,
+            env::consts::OS,
+            !env_cfg.reject_windows_batch,
+        );
+        let child = spawn_first_working_candidate(
+            program,
+            args,
+            &candidates,
+            &search_path,
+            true,
+            env_cfg.extra_env,
+            env_cfg.reject_windows_batch,
+        )?;
 
         let registry = env_cfg
             .registry_root
@@ -1326,6 +1551,64 @@ fn spawn_stdin_writer(stdin: Option<std::process::ChildStdin>, payload: &str) ->
     StdinWriter {
         close_tx: Some(close_tx),
         err_rx,
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "2026-12-29: internal bounded exit poll carries pipe receivers and buffers directly"
+)]
+fn wait_for_bounded_exit(
+    program: &str,
+    guarded: &mut crate::watchdog::GuardedChild<'_>,
+    out_rx: &mpsc::Receiver<BoundedPipeEvent>,
+    err_rx: &mpsc::Receiver<BoundedPipeEvent>,
+    stdout_bytes: &mut Vec<u8>,
+    stderr_bytes: &mut Vec<u8>,
+    max_stdout_bytes: usize,
+    timeout_ms: u64,
+    tracker: &crate::watchdog::DeadlineTracker,
+) -> Result<std::process::ExitStatus, CommandError> {
+    loop {
+        if drain_bounded_pipe_nonblocking(out_rx, stdout_bytes)
+            || stdout_bytes.len() > max_stdout_bytes
+        {
+            guarded.terminate_now();
+            return Err(CommandError::ExecutionFailed {
+                program: program.to_owned(),
+                reason: format!("stdout exceeded {max_stdout_bytes} byte limit"),
+            });
+        }
+        let _ = drain_bounded_pipe_nonblocking(err_rx, stderr_bytes);
+        let Some(child_handle) = guarded.child_mut() else {
+            return Err(CommandError::ExecutionFailed {
+                program: program.to_owned(),
+                reason: "child handle unavailable".to_owned(),
+            });
+        };
+        match child_handle.try_wait() {
+            Ok(Some(status)) => {
+                guarded.disarm_exited();
+                return Ok(status);
+            }
+            Ok(None) => {
+                if tracker.check().is_some() {
+                    guarded.terminate_now();
+                    return Err(CommandError::TimedOut {
+                        program: program.to_owned(),
+                        timeout_ms,
+                    });
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => {
+                guarded.terminate_now();
+                return Err(CommandError::ExecutionFailed {
+                    program: program.to_owned(),
+                    reason: err.kind().to_string(),
+                });
+            }
+        }
     }
 }
 
@@ -1482,8 +1765,30 @@ impl CommandRunner for RealCommandRunner {
             path_var: path_var.as_deref(),
             home: home.as_deref(),
             registry_root: registry_root.as_deref(),
+            extra_env: &[],
+            reject_windows_batch: false,
         };
         Self::run_with_env_and_registry(program, args, None, timeout_ms, &env_cfg)
+    }
+
+    fn run_bounded(
+        &self,
+        program: &str,
+        args: &[&str],
+        timeout_ms: u64,
+        max_stdout_bytes: usize,
+    ) -> Result<CommandOutput, CommandError> {
+        let path_var = env::var_os("PATH");
+        let home = env_home();
+        let registry_root = default_registry_root(path_var.as_deref());
+        let env_cfg = CommandEnv {
+            path_var: path_var.as_deref(),
+            home: home.as_deref(),
+            registry_root: registry_root.as_deref(),
+            extra_env: &[],
+            reject_windows_batch: true,
+        };
+        Self::run_bounded_with_env(program, args, timeout_ms, max_stdout_bytes, &env_cfg)
     }
 
     fn run_with_stdin(
@@ -1500,6 +1805,8 @@ impl CommandRunner for RealCommandRunner {
             path_var: path_var.as_deref(),
             home: home.as_deref(),
             registry_root: registry_root.as_deref(),
+            extra_env: &[],
+            reject_windows_batch: false,
         };
         Self::run_with_env_and_registry(program, args, Some(stdin_payload), timeout_ms, &env_cfg)
     }
@@ -1519,6 +1826,8 @@ impl CommandRunner for RealCommandRunner {
             path_var: path_var.as_deref(),
             home: home.as_deref(),
             registry_root: registry_root.as_deref(),
+            extra_env: &[],
+            reject_windows_batch: false,
         };
         Self::run_stdin_until_with_env_and_registry(
             program,
@@ -1526,6 +1835,85 @@ impl CommandRunner for RealCommandRunner {
             stdin_payload,
             stop_predicate,
             timeout_ms,
+            &env_cfg,
+        )
+    }
+}
+
+/// Subprocess runner scoped to a synthetic fixture home, XDG directories, and watchdog cache root.
+#[derive(Debug, Clone)]
+pub struct ScopedCommandRunner {
+    home: PathBuf,
+    config_dir: PathBuf,
+    cache_dir: PathBuf,
+    data_dir: PathBuf,
+    path_var: Option<OsString>,
+}
+
+impl ScopedCommandRunner {
+    /// Creates a runner rooted at `fixture_home` so child commands and watchdog leases never touch host dirs.
+    #[must_use]
+    pub fn for_fixture(fixture_home: &Path) -> Self {
+        Self {
+            home: fixture_home.to_path_buf(),
+            config_dir: fixture_home.join(".config"),
+            cache_dir: fixture_home.join(".cache"),
+            data_dir: fixture_home.join(".local").join("share"),
+            path_var: env::var_os("PATH"),
+        }
+    }
+
+    fn scoped_env(&self) -> (String, Vec<(&str, &OsStr)>) {
+        let home_str = self.home.to_string_lossy().into_owned();
+        let vars = vec![
+            ("HOME", self.home.as_os_str()),
+            ("USERPROFILE", self.home.as_os_str()),
+            ("XDG_CONFIG_HOME", self.config_dir.as_os_str()),
+            ("XDG_CACHE_HOME", self.cache_dir.as_os_str()),
+            ("XDG_DATA_HOME", self.data_dir.as_os_str()),
+        ];
+        (home_str, vars)
+    }
+}
+
+impl CommandRunner for ScopedCommandRunner {
+    fn run(
+        &self,
+        program: &str,
+        args: &[&str],
+        timeout_ms: u64,
+    ) -> Result<CommandOutput, CommandError> {
+        let (home_str, vars) = self.scoped_env();
+        let env_cfg = CommandEnv {
+            path_var: self.path_var.as_deref(),
+            home: Some(&home_str),
+            registry_root: Some(&self.cache_dir),
+            extra_env: &vars,
+            reject_windows_batch: false,
+        };
+        RealCommandRunner::run_with_env_and_registry(program, args, None, timeout_ms, &env_cfg)
+    }
+
+    fn run_bounded(
+        &self,
+        program: &str,
+        args: &[&str],
+        timeout_ms: u64,
+        max_stdout_bytes: usize,
+    ) -> Result<CommandOutput, CommandError> {
+        let (home_str, vars) = self.scoped_env();
+        let env_cfg = CommandEnv {
+            path_var: self.path_var.as_deref(),
+            home: Some(&home_str),
+            registry_root: Some(&self.cache_dir),
+            extra_env: &vars,
+            reject_windows_batch: true,
+        };
+        RealCommandRunner::run_bounded_with_env(
+            program,
+            args,
+            timeout_ms,
+            max_stdout_bytes,
             &env_cfg,
         )
     }
@@ -2039,6 +2427,81 @@ mod tests {
             timeout_err,
             Err(pace_core::CommandError::TimedOut { .. })
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn run_bounded_enforces_exact_stdout_cap_utf8_timeout_and_batch_detection()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::{ScopedCommandRunner, is_windows_batch_path};
+        use pace_core::CommandRunner as _;
+
+        assert!(is_windows_batch_path("plugin.BAT"));
+        assert!(is_windows_batch_path(r"C:\bin\plugin.cmd. "));
+        assert!(!is_windows_batch_path(r"C:\bin\plugin.exe"));
+
+        let runner = RealCommandRunner;
+        let exact = runner.run_bounded(
+            "sh",
+            &[
+                "-c",
+                "awk 'BEGIN { for (i = 0; i < 65536; i++) printf \"a\" }'",
+            ],
+            3_000,
+            65_536,
+        )?;
+        assert_eq!(exact.stdout.len(), 65_536);
+
+        let started = Instant::now();
+        let over = runner.run_bounded(
+            "sh",
+            &[
+                "-c",
+                "awk 'BEGIN { for (i = 0; i < 65537; i++) printf \"a\" }'; sleep 10",
+            ],
+            5_000,
+            65_536,
+        );
+        assert!(matches!(
+            over,
+            Err(pace_core::CommandError::ExecutionFailed { ref reason, .. })
+                if reason.contains("65536")
+        ));
+        assert!(started.elapsed() < Duration::from_secs(3));
+
+        let bad_utf8 = runner.run_bounded("sh", &["-c", "printf '\\377\\376'"], 3_000, 65_536);
+        assert!(matches!(
+            bad_utf8,
+            Err(pace_core::CommandError::ExecutionFailed { ref reason, .. })
+                if reason.contains("UTF-8")
+        ));
+
+        let timed_out = runner.run_bounded("sh", &["-c", "sleep 10"], 150, 65_536);
+        assert!(matches!(
+            timed_out,
+            Err(pace_core::CommandError::TimedOut { .. })
+        ));
+
+        let tmp = tempfile::TempDir::new()?;
+        let scoped = ScopedCommandRunner::for_fixture(tmp.path());
+        let env_out = scoped.run_bounded(
+            "sh",
+            &[
+                "-c",
+                "printf '%s|%s|%s' \"$HOME\" \"$XDG_CONFIG_HOME\" \"$XDG_CACHE_HOME\"",
+            ],
+            3_000,
+            65_536,
+        )?;
+        assert_eq!(
+            env_out.stdout,
+            format!(
+                "{}|{}|{}",
+                tmp.path().display(),
+                tmp.path().join(".config").display(),
+                tmp.path().join(".cache").display()
+            )
+        );
         Ok(())
     }
 }

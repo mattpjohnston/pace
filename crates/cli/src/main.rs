@@ -30,11 +30,11 @@ use pace_providers::setup::{
 };
 use pace_providers::update::{UPDATE_CHECK_TTL_SECS, check_latest_release_cached};
 use pace_providers::{
-    RealCommandRunner, RealFileSystem, SystemClock, load_local_retained_observation,
-    load_retained_observation, probe_fixture_dir, probe_fixture_spend, probe_local_instant,
-    probe_local_spend_cached, probe_local_system_ambient_with_refresh, probe_local_system_cached,
-    probe_local_system_fresh, record_observation_in_cache, run_locked_background_refresh,
-    spawn_detached_refresh_executable,
+    RealCommandRunner, RealFileSystem, ScopedCommandRunner, SystemClock,
+    load_local_retained_observation, load_retained_observation, probe_fixture_dir,
+    probe_fixture_spend, probe_local_instant, probe_local_spend_cached,
+    probe_local_system_ambient_with_refresh, probe_local_system_cached, probe_local_system_fresh,
+    record_observation_in_cache, run_locked_background_refresh, spawn_detached_refresh_executable,
 };
 use std::fs;
 use std::io::{IsTerminal, Read, Write as _};
@@ -1606,16 +1606,16 @@ fn run_providers_test_command(
             entry.custom_id.wire_id()
         );
     }
+    let scoped_runner = fixture_dir.map(|dir| ScopedCommandRunner::for_fixture(Path::new(dir)));
+    let runner: &dyn pace_core::CommandRunner = match scoped_runner.as_ref() {
+        Some(scoped) => scoped,
+        None => &RealCommandRunner,
+    };
     let snapshot = if let Some(ts) = now {
         let clock = VirtualClock::new(ts);
-        execute_custom_plugin(entry, Some(&cfg.config_path), &RealCommandRunner, &clock)
+        execute_custom_plugin(entry, Some(&cfg.config_path), runner, &clock)
     } else {
-        execute_custom_plugin(
-            entry,
-            Some(&cfg.config_path),
-            &RealCommandRunner,
-            &SystemClock,
-        )
+        execute_custom_plugin(entry, Some(&cfg.config_path), runner, &SystemClock)
     };
     let is_degraded = matches!(snapshot.state, ProviderState::Degraded { .. });
     match render_provider_test_result(&snapshot, json) {

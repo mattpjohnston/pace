@@ -24,16 +24,18 @@ pub use budgets::{
 pub use custom_plugins::{
     CUSTOM_PROVIDER_CONTRACT, CUSTOM_PROVIDER_SCHEMA_VERSION, CustomPluginEntry,
     CustomProviderListRow, CustomProvidersConfig, CustomProvidersListReport,
-    DEFAULT_PLUGIN_TIMEOUT_MS, MAX_ENABLED_CUSTOM_PLUGINS, MAX_PLUGIN_HINT_CHARS,
-    MAX_PLUGIN_LABEL_CHARS, MAX_PLUGIN_STDOUT_BYTES, MAX_PLUGIN_TIMEOUT_MS, MAX_PLUGIN_WINDOWS,
-    MAX_PROVIDERS_CONFIG_BYTES, MIN_PLUGIN_TIMEOUT_MS, PROVIDERS_CONFIG_FILE_NAME,
-    PluginsConfigLoad, build_list_report, execute_custom_plugin, load_providers_config,
-    make_config_error_snapshot, parse_custom_provider_arg, parse_plugin_payload,
-    parse_providers_config_str, providers_config_path, providers_config_state_fingerprint,
+    DEFAULT_PLUGIN_TIMEOUT_MS, MAX_ENABLED_CUSTOM_PLUGINS, MAX_PLUGIN_DEGRADED_HINT_CHARS,
+    MAX_PLUGIN_HINT_CHARS, MAX_PLUGIN_LABEL_CHARS, MAX_PLUGIN_STDOUT_BYTES, MAX_PLUGIN_TIMEOUT_MS,
+    MAX_PLUGIN_WINDOWS, MAX_PROVIDERS_CONFIG_BYTES, MIN_PLUGIN_TIMEOUT_MS,
+    PROVIDERS_CONFIG_FILE_NAME, PluginsConfigLoad, build_list_report, execute_custom_plugin,
+    execute_custom_plugin_with_timeout_flag, load_providers_config,
+    load_providers_config_with_fingerprint, make_config_error_snapshot, parse_custom_provider_arg,
+    parse_plugin_payload, parse_providers_config_str, providers_config_path,
+    providers_config_state_fingerprint,
 };
 pub use fs_adapter::{
-    NullCommandRunner, RealCommandRunner, RealFileSystem, SystemClock, augmented_search_path,
-    local_utc_offset_secs, resolve_program_path,
+    NullCommandRunner, RealCommandRunner, RealFileSystem, ScopedCommandRunner, SystemClock,
+    augmented_search_path, local_utc_offset_secs, resolve_program_path,
 };
 pub use registry::{
     AMBIENT_STALE_MAX_AGE_SECS, AMBIENT_WARM_TTL_SECS, AmbientCacheOutcome, AmbientProbeResult,

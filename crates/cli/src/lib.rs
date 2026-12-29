@@ -958,24 +958,33 @@ pub fn render_providers_list(
             report.config_path
         ));
     }
-    let id_w = report
+    let sanitized_rows: Vec<_> = report
         .providers
         .iter()
-        .map(|r| display_width(&r.id))
+        .map(|r| {
+            (
+                r,
+                sanitize_terminal_label(&r.id),
+                sanitize_terminal_label(&r.display_name),
+                sanitize_terminal_label(&r.command_program),
+            )
+        })
+        .collect();
+    let id_w = sanitized_rows
+        .iter()
+        .map(|(_, id, _, _)| display_width(id))
         .max()
         .unwrap_or(0)
         .max("ID".len());
-    let name_w = report
-        .providers
+    let name_w = sanitized_rows
         .iter()
-        .map(|r| display_width(&r.display_name))
+        .map(|(_, _, name, _)| display_width(name))
         .max()
         .unwrap_or(0)
         .max("DISPLAY NAME".len());
-    let prog_w = report
-        .providers
+    let prog_w = sanitized_rows
         .iter()
-        .map(|r| display_width(&r.command_program))
+        .map(|(_, _, _, prog)| display_width(prog))
         .max()
         .unwrap_or(0)
         .max("COMMAND".len());
@@ -985,13 +994,13 @@ pub fn render_providers_list(
         fit_column("DISPLAY NAME", name_w),
         fit_column("COMMAND", prog_w),
     )];
-    for row in &report.providers {
+    for (row, id, name, prog) in sanitized_rows {
         let enabled = if row.enabled { "yes" } else { "no" };
         lines.push(format!(
             "{}  {}  {enabled:<7}  {}  {:>5}ms  {}",
-            fit_column(&row.id, id_w),
-            fit_column(&row.display_name, name_w),
-            fit_column(&row.command_program, prog_w),
+            fit_column(&id, id_w),
+            fit_column(&name, name_w),
+            fit_column(&prog, prog_w),
             row.timeout_ms,
             row.status,
         ));

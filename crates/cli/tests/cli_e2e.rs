@@ -2502,3 +2502,44 @@ fn cli_providers_list_test_and_status_with_disposable_script() -> Result<(), Box
     );
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn cli_providers_test_fixture_dir_scopes_child_env() -> Result<(), Box<dyn Error>> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let fake_home = tempfile::TempDir::new()?;
+    let fixture = tempfile::TempDir::new()?;
+    let fixture_str = fixture.path().to_string_lossy().into_owned();
+    let cfg_path = seed_disposable_plugin_fixture(fixture.path())?;
+    let script = format!(
+        "if [ \"$HOME\" != \"{}\" ] || [ \"$XDG_CACHE_HOME\" != \"{}\" ]; then exit 9; fi; printf '%s\\n' '{{\"contract\":\"pace_provider_v1\",\"status\":\"detected_no_api\",\"hint\":\"env-ok\"}}'",
+        fixture.path().display(),
+        fixture.path().join(".cache").display()
+    );
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "schema_version = 1\n\n[[providers]]\nid = \"env-check\"\ndisplay_name = \"Env Check\"\nenabled = true\ncommand = [\"/bin/sh\", \"-c\", {}]\n",
+            serde_json::to_string(&script)?
+        ),
+    )?;
+    std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o600))?;
+    let env_test = run_budget_isolated(
+        fake_home.path(),
+        &[
+            "providers",
+            "test",
+            "env-check",
+            "--fixture-dir",
+            &fixture_str,
+        ],
+    )?;
+    assert!(
+        env_test.status.success(),
+        "env-check failed: {}",
+        String::from_utf8_lossy(&env_test.stderr)
+    );
+    assert!(String::from_utf8_lossy(&env_test.stdout).contains("env-ok"));
+    Ok(())
+}

@@ -629,6 +629,15 @@ pub struct CustomProviderId {
 }
 
 impl CustomProviderId {
+    /// Reserved validated identifier (`"custom:plugins"`) for `providers.toml` configuration diagnostics.
+    pub const PLUGINS_CONFIG_ERROR: Self = Self {
+        len: 14,
+        bytes: [
+            b'c', b'u', b's', b't', b'o', b'm', b':', b'p', b'l', b'u', b'g', b'i', b'n', b's', 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ],
+    };
+
     /// Validates a custom provider slug (`[a-z0-9][a-z0-9_-]{1,31}`) and stores `"custom:<slug>"`.
     ///
     /// # Errors

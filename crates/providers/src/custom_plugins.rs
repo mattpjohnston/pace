@@ -3,16 +3,18 @@ use crate::cache::{
     classify_cli_exit_failure, default_duration_for_kind, elapsed_from_reset, make_attempt_failure,
     make_degraded, redact_secrets, sanitize_cli_diagnostic, static_label, strip_ansi_and_controls,
 };
-use crate::fs_adapter::open_regular_file_nofollow;
+use crate::fs_adapter::{is_windows_batch_path, open_regular_file_nofollow};
+use crate::history::history_window_duration_key;
 use pace_core::{
     Clock, CommandError, CommandRunner, CustomProviderId, FileSystem, NonEmptyLabel, ProviderId,
     ProviderSnapshot, ProviderState, QuotaModel, Ratio, RefreshAttemptKind, SourceHealth,
     UsdAmount, WindowDuration, WindowKind, pacing::make_quota_window,
 };
-use serde::{Deserialize, Serialize};
+use serde::de::{self, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::collections::BTreeSet;
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 use std::fs::File;
 use std::io::{ErrorKind, Read as _};
 use std::path::{Path, PathBuf};
@@ -50,8 +52,11 @@ pub const MAX_PLUGIN_WINDOWS: usize = 8;
 /// Maximum character length for plugin display names, short codes, window labels, plan, and account labels.
 pub const MAX_PLUGIN_LABEL_CHARS: usize = 64;
 
-/// Maximum character length for optional plugin `hint` strings.
+/// Maximum character length for optional plugin `hint` strings on `active` and `detected_no_api` payloads.
 pub const MAX_PLUGIN_HINT_CHARS: usize = 240;
+
+/// Maximum character length for `hint` on `degraded` payloads (matching `sanitize_cli_diagnostic`).
+pub const MAX_PLUGIN_DEGRADED_HINT_CHARS: usize = 160;
 
 const CONFIG_ERROR_SLUG: &str = "plugins";
 const CONFIG_ERROR_DISPLAY_NAME: &str = "Custom plugins";
@@ -176,23 +181,6 @@ struct RawCustomProviderEntry {
     timeout_ms: u64,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawPluginPayload {
-    contract: String,
-    status: RawPluginStatus,
-    #[serde(default)]
-    plan_label: Option<String>,
-    #[serde(default)]
-    account_label: Option<String>,
-    #[serde(default)]
-    quota_model: Option<QuotaModel>,
-    #[serde(default)]
-    windows: Vec<RawPluginWindow>,
-    #[serde(default)]
-    hint: Option<String>,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum RawPluginStatus {
@@ -201,20 +189,168 @@ enum RawPluginStatus {
     Degraded,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone)]
+struct RawPluginPayload {
+    contract: String,
+    status: RawPluginStatus,
+    plan_label: Option<String>,
+    account_label: Option<String>,
+    quota_model: Option<QuotaModel>,
+    windows: Vec<RawPluginWindow>,
+    hint: Option<String>,
+}
+
+#[derive(Debug, Clone)]
 struct RawPluginWindow {
     label: String,
     kind: WindowKind,
     used_percent: f64,
-    #[serde(default)]
     resets_at_unix_secs: Option<u64>,
-    #[serde(default)]
     duration_secs: Option<u64>,
-    #[serde(default)]
     cost_usd: Option<f64>,
-    #[serde(default)]
     budget_usd: Option<f64>,
+}
+
+fn assign_unique_field<T, E: de::Error>(
+    slot: &mut Option<T>,
+    value: T,
+    field: &str,
+) -> Result<(), E> {
+    if slot.is_some() {
+        return Err(E::custom(format!("duplicate field `{field}`")));
+    }
+    *slot = Some(value);
+    Ok(())
+}
+
+impl<'de> Deserialize<'de> for RawPluginWindow {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct WindowVisitor;
+        impl<'de> Visitor<'de> for WindowVisitor {
+            type Value = RawPluginWindow;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON object for plugin window")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut label = None;
+                let mut kind = None;
+                let mut used_percent = None;
+                let mut resets_at_unix_secs = None;
+                let mut duration_secs = None;
+                let mut cost_usd = None;
+                let mut budget_usd = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "label" => assign_unique_field(&mut label, map.next_value()?, "label")?,
+                        "kind" => assign_unique_field(&mut kind, map.next_value()?, "kind")?,
+                        "used_percent" => {
+                            assign_unique_field(
+                                &mut used_percent,
+                                map.next_value()?,
+                                "used_percent",
+                            )?;
+                        }
+                        "resets_at_unix_secs" => assign_unique_field(
+                            &mut resets_at_unix_secs,
+                            map.next_value::<Option<u64>>()?,
+                            "resets_at_unix_secs",
+                        )?,
+                        "duration_secs" => assign_unique_field(
+                            &mut duration_secs,
+                            map.next_value::<Option<u64>>()?,
+                            "duration_secs",
+                        )?,
+                        "cost_usd" => assign_unique_field(
+                            &mut cost_usd,
+                            map.next_value::<Option<f64>>()?,
+                            "cost_usd",
+                        )?,
+                        "budget_usd" => assign_unique_field(
+                            &mut budget_usd,
+                            map.next_value::<Option<f64>>()?,
+                            "budget_usd",
+                        )?,
+                        _ => return Err(de::Error::custom("unknown window field")),
+                    }
+                }
+                Ok(RawPluginWindow {
+                    label: label.ok_or_else(|| de::Error::missing_field("label"))?,
+                    kind: kind.ok_or_else(|| de::Error::missing_field("kind"))?,
+                    used_percent: used_percent
+                        .ok_or_else(|| de::Error::missing_field("used_percent"))?,
+                    resets_at_unix_secs: resets_at_unix_secs.flatten(),
+                    duration_secs: duration_secs.flatten(),
+                    cost_usd: cost_usd.flatten(),
+                    budget_usd: budget_usd.flatten(),
+                })
+            }
+        }
+        // Strict object-only deserialization rejects positional JSON arrays and duplicate keys.
+        deserializer.deserialize_map(WindowVisitor)
+    }
+}
+
+impl<'de> Deserialize<'de> for RawPluginPayload {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct PayloadVisitor;
+        impl<'de> Visitor<'de> for PayloadVisitor {
+            type Value = RawPluginPayload;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON object for pace_provider_v1 payload")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut contract = None;
+                let mut status = None;
+                let mut plan_label = None;
+                let mut account_label = None;
+                let mut quota_model = None;
+                let mut windows = None;
+                let mut hint = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "contract" => {
+                            assign_unique_field(&mut contract, map.next_value()?, "contract")?;
+                        }
+                        "status" => assign_unique_field(&mut status, map.next_value()?, "status")?,
+                        "plan_label" => assign_unique_field(
+                            &mut plan_label,
+                            map.next_value::<Option<String>>()?,
+                            "plan_label",
+                        )?,
+                        "account_label" => assign_unique_field(
+                            &mut account_label,
+                            map.next_value::<Option<String>>()?,
+                            "account_label",
+                        )?,
+                        "quota_model" => assign_unique_field(
+                            &mut quota_model,
+                            map.next_value::<Option<QuotaModel>>()?,
+                            "quota_model",
+                        )?,
+                        "windows" => {
+                            assign_unique_field(&mut windows, map.next_value()?, "windows")?;
+                        }
+                        "hint" => assign_unique_field(
+                            &mut hint,
+                            map.next_value::<Option<String>>()?,
+                            "hint",
+                        )?,
+                        _ => return Err(de::Error::custom("unknown payload field")),
+                    }
+                }
+                Ok(RawPluginPayload {
+                    contract: contract.ok_or_else(|| de::Error::missing_field("contract"))?,
+                    status: status.ok_or_else(|| de::Error::missing_field("status"))?,
+                    plan_label: plan_label.flatten(),
+                    account_label: account_label.flatten(),
+                    quota_model: quota_model.flatten(),
+                    windows: windows.unwrap_or_default(),
+                    hint: hint.flatten(),
+                })
+            }
+        }
+        deserializer.deserialize_map(PayloadVisitor)
+    }
 }
 
 /// Returns the canonical config path `<config_root>/pace/providers.toml`.
@@ -226,10 +362,12 @@ pub fn providers_config_path(config_root: &Path) -> PathBuf {
 /// Builds a sanitized `Degraded` snapshot carrying a `providers.toml` error diagnostic.
 #[must_use]
 pub fn make_config_error_snapshot(config_path: Option<&Path>, reason: &str) -> ProviderSnapshot {
-    let custom_id = CustomProviderId::new(CONFIG_ERROR_SLUG);
-    let id = custom_id.map_or(ProviderId::OpenRouter, ProviderId::Custom);
     let detected = config_path.map(|p| p.to_string_lossy().into_owned());
-    let mut snap = make_degraded(id, detected, reason);
+    let mut snap = make_degraded(
+        ProviderId::Custom(CustomProviderId::PLUGINS_CONFIG_ERROR),
+        detected,
+        reason,
+    );
     snap.display_name = static_label(CONFIG_ERROR_DISPLAY_NAME);
     snap.short_code = static_label(CONFIG_ERROR_SHORT_CODE);
     snap
@@ -301,6 +439,9 @@ fn validate_command(command: &[String]) -> Result<Vec<String>, String> {
     if command[0].trim().is_empty() {
         return Err("command[0] executable must not be empty".to_owned());
     }
+    if cfg!(windows) && is_windows_batch_path(&command[0]) {
+        return Err("batch scripts (.bat/.cmd) are not allowed in command[0]".to_owned());
+    }
     Ok(command.to_vec())
 }
 
@@ -326,6 +467,11 @@ fn validate_providers_config(
                 sanitize_cli_diagnostic(&entry.id)
             )
         })?;
+        if custom_id.slug() == CONFIG_ERROR_SLUG {
+            return Err(format!(
+                "custom provider id `{CONFIG_ERROR_SLUG}` is reserved for configuration diagnostics"
+            ));
+        }
         if !seen_ids.insert(custom_id) {
             return Err(format!(
                 "duplicate custom provider id `{}` in {PROVIDERS_CONFIG_FILE_NAME}",
@@ -370,128 +516,61 @@ fn validate_providers_config(
     })
 }
 
+fn byte_offset_to_line_col(raw: &str, offset: usize) -> (usize, usize) {
+    let clamped = offset.min(raw.len());
+    let mut line = 1_usize;
+    let mut col = 1_usize;
+    for (idx, ch) in raw.char_indices() {
+        if idx >= clamped {
+            break;
+        }
+        if ch == '\n' {
+            line += 1;
+            col = 1;
+        } else {
+            col += 1;
+        }
+    }
+    (line, col)
+}
+
+fn format_toml_parse_error(raw: &str, err: &toml::de::Error) -> String {
+    err.span().map_or_else(
+        || format!("invalid {PROVIDERS_CONFIG_FILE_NAME}: syntax or schema error"),
+        |span| {
+            let (line, col) = byte_offset_to_line_col(raw, span.start);
+            format!("invalid {PROVIDERS_CONFIG_FILE_NAME}: syntax or schema error at line {line}, column {col}")
+        },
+    )
+}
+
+fn format_json_parse_error(wire_id: &str, err: &serde_json::Error) -> String {
+    let category = match err.classify() {
+        serde_json::error::Category::Io => "io error",
+        serde_json::error::Category::Syntax => "syntax error",
+        serde_json::error::Category::Data => "schema error",
+        serde_json::error::Category::Eof => "unexpected EOF",
+    };
+    format!(
+        "`{wire_id}` emitted invalid {CUSTOM_PROVIDER_CONTRACT} JSON ({category} at line {}, column {})",
+        err.line(),
+        err.column()
+    )
+}
+
 /// Parses and validates `providers.toml` content without touching the filesystem.
 ///
 /// # Errors
 ///
-/// Returns a sanitized error message if TOML syntax, schema version, fields, IDs, commands,
-/// or enabled plugin count fail validation.
+/// Returns an allowlisted error message if TOML syntax, schema version, fields, IDs, commands,
+/// or enabled plugin count fail validation (never echoing raw TOML source values).
 pub fn parse_providers_config_str(
     raw: &str,
     config_path: PathBuf,
 ) -> Result<CustomProvidersConfig, String> {
-    let parsed: RawProvidersConfig = toml::from_str(raw).map_err(|err| {
-        sanitize_cli_diagnostic(&format!("invalid {PROVIDERS_CONFIG_FILE_NAME}: {err}"))
-    })?;
+    let parsed: RawProvidersConfig =
+        toml::from_str(raw).map_err(|err| format_toml_parse_error(raw, &err))?;
     validate_providers_config(parsed, config_path)
-}
-
-#[cfg(unix)]
-fn check_unix_not_group_or_world_writable(
-    meta: &std::fs::Metadata,
-    label: &str,
-) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt as _;
-
-    let mode = meta.permissions().mode() & 0o777;
-    if (mode & WRITABLE_BY_GROUP_OR_OTHER) != 0 {
-        let fix = if meta.file_type().is_dir() {
-            "chmod 700"
-        } else {
-            "chmod 600"
-        };
-        return Err(format!(
-            "{label} is group- or world-writable (mode {mode:04o}); run {fix}"
-        ));
-    }
-    Ok(())
-}
-
-fn open_verified_providers_file(pace_dir: &Path) -> Result<Option<(File, PathBuf)>, String> {
-    let target = pace_dir.join(PROVIDERS_CONFIG_FILE_NAME);
-    let file = match open_regular_file_nofollow(&target) {
-        Ok(file) => file,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(err) => {
-            return Err(sanitize_cli_diagnostic(&format!(
-                "refusing to read {PROVIDERS_CONFIG_FILE_NAME}: {err}"
-            )));
-        }
-    };
-    #[cfg(unix)]
-    {
-        let dir_meta = std::fs::symlink_metadata(pace_dir)
-            .map_err(|err| format!("failed to stat pace config dir: {err}"))?;
-        if !dir_meta.file_type().is_dir() {
-            return Err("pace config directory is not a regular directory".to_owned());
-        }
-        check_unix_not_group_or_world_writable(&dir_meta, "pace config directory")?;
-        let file_meta = file
-            .metadata()
-            .map_err(|err| format!("failed to stat {PROVIDERS_CONFIG_FILE_NAME}: {err}"))?;
-        check_unix_not_group_or_world_writable(&file_meta, PROVIDERS_CONFIG_FILE_NAME)?;
-    }
-    Ok(Some((file, target)))
-}
-
-fn read_bounded_utf8(file: File) -> Result<String, String> {
-    let limit = u64::try_from(MAX_PROVIDERS_CONFIG_BYTES.saturating_add(1)).unwrap_or(u64::MAX);
-    let mut bytes = Vec::new();
-    file.take(limit)
-        .read_to_end(&mut bytes)
-        .map_err(|err| format!("failed to read {PROVIDERS_CONFIG_FILE_NAME}: {err}"))?;
-    if bytes.len() > MAX_PROVIDERS_CONFIG_BYTES {
-        return Err(format!(
-            "{PROVIDERS_CONFIG_FILE_NAME} exceeds {MAX_PROVIDERS_CONFIG_BYTES} byte limit"
-        ));
-    }
-    String::from_utf8(bytes).map_err(|_| format!("{PROVIDERS_CONFIG_FILE_NAME} is not valid UTF-8"))
-}
-
-/// Loads and validates `<config_dir>/pace/providers.toml` with symlink, permission, and size checks.
-#[must_use]
-pub fn load_providers_config(fs: &dyn FileSystem) -> PluginsConfigLoad {
-    let Some(config_dir) = fs.config_dir() else {
-        return PluginsConfigLoad::Missing;
-    };
-    let config_root = Path::new(&config_dir);
-    let default_path = providers_config_path(config_root);
-    let pace_dir = match verify_real_subdirs_existing(config_root, &["pace"]) {
-        Ok(Some(dir)) => dir,
-        Ok(None) => return PluginsConfigLoad::Missing,
-        Err(reason) => {
-            return PluginsConfigLoad::Error {
-                config_path: Some(default_path),
-                reason: sanitize_cli_diagnostic(&reason),
-            };
-        }
-    };
-    let (file, target) = match open_verified_providers_file(&pace_dir) {
-        Ok(Some(pair)) => pair,
-        Ok(None) => return PluginsConfigLoad::Missing,
-        Err(reason) => {
-            return PluginsConfigLoad::Error {
-                config_path: Some(default_path),
-                reason,
-            };
-        }
-    };
-    let raw = match read_bounded_utf8(file) {
-        Ok(raw) => raw,
-        Err(reason) => {
-            return PluginsConfigLoad::Error {
-                config_path: Some(target),
-                reason,
-            };
-        }
-    };
-    match parse_providers_config_str(&raw, target.clone()) {
-        Ok(cfg) => PluginsConfigLoad::Loaded(cfg),
-        Err(reason) => PluginsConfigLoad::Error {
-            config_path: Some(target),
-            reason,
-        },
-    }
 }
 
 fn digest_to_hex(hasher: Sha256) -> String {
@@ -503,56 +582,190 @@ fn digest_to_hex(hasher: Sha256) -> String {
     hex
 }
 
-/// Computes a SHA-256 fingerprint of `providers.toml` (including Unix directory/file mode bits),
-/// returning `None` when absent so warm caches created without `providers.toml` remain valid.
-#[must_use]
-pub fn providers_config_state_fingerprint(fs: &dyn FileSystem) -> Option<String> {
-    let config_dir = fs.config_dir()?;
-    let config_root = Path::new(&config_dir);
+fn hash_bytes_with_modes(dir_mode: u32, file_mode: u32, bytes: &[u8], truncated: bool) -> String {
     let mut hasher = Sha256::new();
-    let pace_dir = match verify_real_subdirs_existing(config_root, &["pace"]) {
-        Ok(Some(dir)) => dir,
-        Ok(None) => return None,
-        Err(_) => {
-            hasher.update(b"bad-dir");
-            return Some(digest_to_hex(hasher));
-        }
-    };
-    let target = pace_dir.join(PROVIDERS_CONFIG_FILE_NAME);
-    let file = match open_regular_file_nofollow(&target) {
-        Ok(file) => file,
-        Err(err) if err.kind() == ErrorKind::NotFound => return None,
-        Err(_) => {
-            hasher.update(b"bad-file");
-            return Some(digest_to_hex(hasher));
-        }
-    };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-
-        let dir_mode =
-            std::fs::symlink_metadata(&pace_dir).map_or(0_u32, |m| m.permissions().mode() & 0o777);
-        let file_mode = file
-            .metadata()
-            .map_or(0_u32, |m| m.permissions().mode() & 0o777);
-        hasher.update(dir_mode.to_be_bytes());
-        hasher.update(file_mode.to_be_bytes());
-    }
-    let limit = u64::try_from(MAX_PROVIDERS_CONFIG_BYTES.saturating_add(1)).unwrap_or(u64::MAX);
-    let mut bytes = Vec::new();
-    if file.take(limit).read_to_end(&mut bytes).is_err() {
-        hasher.update(b"read-err");
-        return Some(digest_to_hex(hasher));
-    }
-    hasher.update(if bytes.len() > MAX_PROVIDERS_CONFIG_BYTES {
+    hasher.update(dir_mode.to_be_bytes());
+    hasher.update(file_mode.to_be_bytes());
+    hasher.update(if truncated {
         b"trunc:".as_slice()
     } else {
         b"ok:".as_slice()
     });
     hasher.update(bytes.len().to_be_bytes());
-    hasher.update(&bytes);
-    Some(digest_to_hex(hasher))
+    hasher.update(bytes);
+    digest_to_hex(hasher)
+}
+
+fn tag_fingerprint(tag: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(tag);
+    digest_to_hex(hasher)
+}
+
+fn inspect_providers_file(pace_dir: &Path) -> Result<Option<(File, PathBuf, u32, u32)>, String> {
+    let target = pace_dir.join(PROVIDERS_CONFIG_FILE_NAME);
+    let file = match open_regular_file_nofollow(&target) {
+        Ok(file) => file,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(sanitize_cli_diagnostic(&format!(
+                "refusing to read {PROVIDERS_CONFIG_FILE_NAME}: {err}"
+            )));
+        }
+    };
+    #[cfg(unix)]
+    let (dir_mode, file_mode) = {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir_meta = std::fs::symlink_metadata(pace_dir)
+            .map_err(|err| format!("failed to stat pace config dir: {err}"))?;
+        if !dir_meta.file_type().is_dir() {
+            return Err("pace config directory is not a regular directory".to_owned());
+        }
+        let file_meta = file
+            .metadata()
+            .map_err(|err| format!("failed to stat {PROVIDERS_CONFIG_FILE_NAME}: {err}"))?;
+        (
+            dir_meta.permissions().mode() & 0o777,
+            file_meta.permissions().mode() & 0o777,
+        )
+    };
+    #[cfg(not(unix))]
+    let (dir_mode, file_mode) = (0_u32, 0_u32);
+    Ok(Some((file, target, dir_mode, file_mode)))
+}
+
+fn read_bounded_bytes(file: File) -> Result<(Vec<u8>, bool), String> {
+    let limit = u64::try_from(MAX_PROVIDERS_CONFIG_BYTES.saturating_add(1)).unwrap_or(u64::MAX);
+    let mut bytes = Vec::new();
+    file.take(limit)
+        .read_to_end(&mut bytes)
+        .map_err(|err| format!("failed to read {PROVIDERS_CONFIG_FILE_NAME}: {err}"))?;
+    let truncated = bytes.len() > MAX_PROVIDERS_CONFIG_BYTES;
+    if truncated {
+        bytes.truncate(MAX_PROVIDERS_CONFIG_BYTES);
+    }
+    Ok((bytes, truncated))
+}
+
+/// Loads and validates `<config_dir>/pace/providers.toml` and returns its SHA-256 fingerprint
+/// derived from the exact same bounded read (including Unix directory/file mode bits).
+#[must_use]
+pub fn load_providers_config_with_fingerprint(
+    fs: &dyn FileSystem,
+) -> (PluginsConfigLoad, Option<String>) {
+    let Some(config_dir) = fs.config_dir() else {
+        return (PluginsConfigLoad::Missing, None);
+    };
+    let config_root = Path::new(&config_dir);
+    let default_path = providers_config_path(config_root);
+    let pace_dir = match verify_real_subdirs_existing(config_root, &["pace"]) {
+        Ok(Some(dir)) => dir,
+        Ok(None) => return (PluginsConfigLoad::Missing, None),
+        Err(reason) => {
+            return (
+                PluginsConfigLoad::Error {
+                    config_path: Some(default_path),
+                    reason: sanitize_cli_diagnostic(&reason),
+                },
+                Some(tag_fingerprint(b"bad-dir")),
+            );
+        }
+    };
+    let (file, target, dir_mode, file_mode) = match inspect_providers_file(&pace_dir) {
+        Ok(Some(tuple)) => tuple,
+        Ok(None) => return (PluginsConfigLoad::Missing, None),
+        Err(reason) => {
+            return (
+                PluginsConfigLoad::Error {
+                    config_path: Some(default_path),
+                    reason,
+                },
+                Some(tag_fingerprint(b"bad-file")),
+            );
+        }
+    };
+    let (bytes, truncated) = match read_bounded_bytes(file) {
+        Ok(res) => res,
+        Err(reason) => {
+            return (
+                PluginsConfigLoad::Error {
+                    config_path: Some(target),
+                    reason,
+                },
+                Some(tag_fingerprint(b"read-err")),
+            );
+        }
+    };
+    let fp = Some(hash_bytes_with_modes(
+        dir_mode, file_mode, &bytes, truncated,
+    ));
+    #[cfg(unix)]
+    {
+        if (dir_mode & WRITABLE_BY_GROUP_OR_OTHER) != 0 {
+            return (
+                PluginsConfigLoad::Error {
+                    config_path: Some(target),
+                    reason: format!(
+                        "pace config directory is group- or world-writable (mode {dir_mode:04o}); run chmod 700"
+                    ),
+                },
+                fp,
+            );
+        }
+        if (file_mode & WRITABLE_BY_GROUP_OR_OTHER) != 0 {
+            return (
+                PluginsConfigLoad::Error {
+                    config_path: Some(target),
+                    reason: format!(
+                        "{PROVIDERS_CONFIG_FILE_NAME} is group- or world-writable (mode {file_mode:04o}); run chmod 600"
+                    ),
+                },
+                fp,
+            );
+        }
+    }
+    if truncated {
+        return (
+            PluginsConfigLoad::Error {
+                config_path: Some(target),
+                reason: format!(
+                    "{PROVIDERS_CONFIG_FILE_NAME} exceeds {MAX_PROVIDERS_CONFIG_BYTES} byte limit"
+                ),
+            },
+            fp,
+        );
+    }
+    let Ok(raw) = std::str::from_utf8(&bytes) else {
+        return (
+            PluginsConfigLoad::Error {
+                config_path: Some(target),
+                reason: format!("{PROVIDERS_CONFIG_FILE_NAME} is not valid UTF-8"),
+            },
+            fp,
+        );
+    };
+    let load = match parse_providers_config_str(raw, target.clone()) {
+        Ok(cfg) => PluginsConfigLoad::Loaded(cfg),
+        Err(reason) => PluginsConfigLoad::Error {
+            config_path: Some(target),
+            reason,
+        },
+    };
+    (load, fp)
+}
+
+/// Loads and validates `<config_dir>/pace/providers.toml` with symlink, permission, and size checks.
+#[must_use]
+pub fn load_providers_config(fs: &dyn FileSystem) -> PluginsConfigLoad {
+    load_providers_config_with_fingerprint(fs).0
+}
+
+/// Computes a SHA-256 fingerprint of `providers.toml` (including Unix directory/file mode bits),
+/// returning `None` when absent so warm caches created without `providers.toml` remain valid.
+#[must_use]
+pub fn providers_config_state_fingerprint(fs: &dyn FileSystem) -> Option<String> {
+    load_providers_config_with_fingerprint(fs).1
 }
 
 fn plugin_degraded(
@@ -569,6 +782,28 @@ fn plugin_degraded(
     snap.display_name = entry.display_name.clone();
     snap.short_code = entry.short_code.clone();
     snap
+}
+
+fn resolve_plugin_window_timing(
+    resets_at_unix_secs: Option<u64>,
+    duration: WindowDuration,
+    now_secs: u64,
+) -> Result<(Option<Ratio>, Option<u64>), String> {
+    let Some(ts) = resets_at_unix_secs else {
+        return Ok((None, None));
+    };
+    if ts <= now_secs {
+        return Err("window resets_at_unix_secs is in the past".to_owned());
+    }
+    let total = duration.as_secs();
+    let remaining = ts - now_secs;
+    let elapsed = match remaining.cmp(&total) {
+        std::cmp::Ordering::Equal => Some(Ratio::ZERO),
+        // Keep the future reset anchor without fabricating elapsed progress for longer cycles.
+        std::cmp::Ordering::Greater => None,
+        std::cmp::Ordering::Less => elapsed_from_reset(ts, duration, now_secs),
+    };
+    Ok((elapsed, Some(ts)))
 }
 
 fn build_plugin_window(
@@ -594,16 +829,8 @@ fn build_plugin_window(
         .budget_usd
         .map(|v| UsdAmount::new(v).map_err(|_| "window budget_usd must be finite and non-negative"))
         .transpose()?;
-    let (elapsed, anchored_reset) = match raw.resets_at_unix_secs {
-        Some(ts) if ts <= now_secs => {
-            return Err("window resets_at_unix_secs is in the past".to_owned());
-        }
-        Some(ts) => {
-            let e = elapsed_from_reset(ts, duration, now_secs);
-            (e, e.is_some().then_some(ts))
-        }
-        None => (None, None),
-    };
+    let (elapsed, anchored_reset) =
+        resolve_plugin_window_timing(raw.resets_at_unix_secs, duration, now_secs)?;
     Ok(make_quota_window(
         raw.kind,
         Some(pool_label),
@@ -635,17 +862,28 @@ fn build_active_plugin_snapshot(
         None => entry.display_name.clone(),
     };
     let mut windows = Vec::with_capacity(payload.windows.len());
+    let mut seen_identities = BTreeSet::new();
     for raw_win in &payload.windows {
-        windows.push(build_plugin_window(raw_win, now_secs)?);
+        let win = build_plugin_window(raw_win, now_secs)?;
+        let identity = (
+            win.kind,
+            history_window_duration_key(win.kind, win.window_secs.as_secs()),
+            win.pool_label
+                .as_ref()
+                .map_or_default(|l| l.as_str().to_owned()),
+            win.budget_usd.map(UsdAmount::to_tenth_cents),
+        );
+        if !seen_identities.insert(identity) {
+            return Err(format!(
+                "`{}` active payload contains duplicate normalized window identity",
+                entry.custom_id.wire_id()
+            ));
+        }
+        windows.push(win);
     }
-    let all_budgeted = windows.iter().all(|w| w.budget_usd.is_some());
-    let quota_model = payload.quota_model.or_else(|| {
-        Some(if all_budgeted {
-            QuotaModel::CreditBalance
-        } else {
-            entry.provider_id().capabilities().quota_model
-        })
-    });
+    let quota_model = payload
+        .quota_model
+        .unwrap_or_else(|| entry.provider_id().capabilities().quota_model);
     Ok(ProviderSnapshot {
         id: entry.provider_id(),
         display_name: entry.display_name.clone(),
@@ -663,7 +901,7 @@ fn build_active_plugin_snapshot(
         },
         last_attempt: None,
         reset_tokens: None,
-        quota_model,
+        quota_model: Some(quota_model),
     })
 }
 
@@ -671,8 +909,8 @@ fn build_active_plugin_snapshot(
 ///
 /// # Errors
 ///
-/// Returns a sanitized error message if JSON syntax, contract tag, schema fields, labels,
-/// window count, numeric bounds, or reset timestamps fail validation.
+/// Returns an allowlisted error message if JSON syntax, contract tag, schema fields, labels,
+/// window count/uniqueness, numeric bounds, or reset timestamps fail validation.
 pub fn parse_plugin_payload(
     entry: &CustomPluginEntry,
     config_path: Option<&Path>,
@@ -685,17 +923,12 @@ pub fn parse_plugin_payload(
             entry.custom_id.wire_id()
         ));
     }
-    let payload: RawPluginPayload = serde_json::from_str(stdout).map_err(|err| {
-        sanitize_cli_diagnostic(&format!(
-            "`{}` emitted invalid {CUSTOM_PROVIDER_CONTRACT} JSON: {err}",
-            entry.custom_id.wire_id()
-        ))
-    })?;
+    let payload: RawPluginPayload = serde_json::from_str(stdout)
+        .map_err(|err| format_json_parse_error(entry.custom_id.wire_id(), &err))?;
     if payload.contract != CUSTOM_PROVIDER_CONTRACT {
         return Err(format!(
-            "`{}` returned unsupported contract `{}` (expected {CUSTOM_PROVIDER_CONTRACT})",
-            entry.custom_id.wire_id(),
-            sanitize_cli_diagnostic(&payload.contract)
+            "`{}` returned unsupported contract (expected {CUSTOM_PROVIDER_CONTRACT})",
+            entry.custom_id.wire_id()
         ));
     }
     let account_label = payload
@@ -703,10 +936,15 @@ pub fn parse_plugin_payload(
         .as_deref()
         .map(|s| sanitize_bounded_plugin_text(s, MAX_PLUGIN_LABEL_CHARS, "account_label"))
         .transpose()?;
+    let hint_max = if payload.status == RawPluginStatus::Degraded {
+        MAX_PLUGIN_DEGRADED_HINT_CHARS
+    } else {
+        MAX_PLUGIN_HINT_CHARS
+    };
     let hint = payload
         .hint
         .as_deref()
-        .map(|s| sanitize_bounded_plugin_text(s, MAX_PLUGIN_HINT_CHARS, "hint"))
+        .map(|s| sanitize_bounded_plugin_text(s, hint_max, "hint"))
         .transpose()?;
     let detected_path = config_path.map(|p| p.to_string_lossy().into_owned());
 
@@ -714,87 +952,128 @@ pub fn parse_plugin_payload(
         RawPluginStatus::Active => {
             build_active_plugin_snapshot(entry, &payload, account_label, detected_path, now_secs)
         }
-        RawPluginStatus::DetectedNoApi => {
-            let hint_label = hint.unwrap_or_else(|| {
-                static_label("Configured custom provider has no active quota reading.")
-            });
-            Ok(ProviderSnapshot {
-                id: entry.provider_id(),
-                display_name: entry.display_name.clone(),
-                short_code: entry.short_code.clone(),
-                account_label,
-                account_active: None,
-                source_health: SourceHealth::DetectedNoApi,
-                detected_path,
-                state: ProviderState::Unconfigured { hint: hint_label },
-                last_attempt: None,
-                reset_tokens: None,
-                quota_model: payload.quota_model,
-            })
-        }
-        RawPluginStatus::Degraded => {
-            let reason = hint.map_or_else(
-                || "Custom plugin reported degraded state".to_owned(),
-                |h| h.to_string(),
-            );
-            let mut snap = plugin_degraded(
-                entry,
-                config_path,
-                now_secs,
-                RefreshAttemptKind::TransientError,
-                &reason,
-            );
-            snap.account_label = account_label;
-            snap.quota_model = payload.quota_model;
-            Ok(snap)
+        RawPluginStatus::DetectedNoApi | RawPluginStatus::Degraded => {
+            if !payload.windows.is_empty() {
+                return Err(format!(
+                    "`{}` must omit windows when status is not active",
+                    entry.custom_id.wire_id()
+                ));
+            }
+            if payload.plan_label.is_some() {
+                return Err(format!(
+                    "`{}` must omit plan_label when status is not active",
+                    entry.custom_id.wire_id()
+                ));
+            }
+            if payload.status == RawPluginStatus::DetectedNoApi {
+                let hint_label = hint.unwrap_or_else(|| {
+                    static_label("Configured custom provider has no active quota reading.")
+                });
+                Ok(ProviderSnapshot {
+                    id: entry.provider_id(),
+                    display_name: entry.display_name.clone(),
+                    short_code: entry.short_code.clone(),
+                    account_label,
+                    account_active: None,
+                    source_health: SourceHealth::DetectedNoApi,
+                    detected_path,
+                    state: ProviderState::Unconfigured { hint: hint_label },
+                    last_attempt: None,
+                    reset_tokens: None,
+                    quota_model: payload.quota_model,
+                })
+            } else {
+                let reason = hint.map_or_else(
+                    || "Custom plugin reported degraded state".to_owned(),
+                    |h| h.to_string(),
+                );
+                let mut snap = plugin_degraded(
+                    entry,
+                    config_path,
+                    now_secs,
+                    RefreshAttemptKind::TransientError,
+                    &reason,
+                );
+                snap.account_label = account_label;
+                snap.quota_model = payload.quota_model;
+                Ok(snap)
+            }
         }
     }
 }
 
-/// Executes a single custom plugin directly via `cmd.run` (never through a shell) and validates output.
+/// Executes a single custom plugin directly via `cmd.run_bounded` (never through a shell),
+/// returning `(snapshot, execution_timed_out)`.
 #[must_use]
-pub fn execute_custom_plugin(
+pub fn execute_custom_plugin_with_timeout_flag(
     entry: &CustomPluginEntry,
     config_path: Option<&Path>,
     cmd: &dyn CommandRunner,
     clock: &dyn Clock,
-) -> ProviderSnapshot {
-    let now_secs = clock.now_unix_secs();
+) -> (ProviderSnapshot, bool) {
     let program = entry.program();
-    let args: Vec<&str> = entry.command.iter().skip(1).map(String::as_str).collect();
-    let output = match cmd.run(program, &args, entry.timeout_ms) {
-        Ok(out) => out,
-        Err(CommandError::NotFound(_)) => {
-            return plugin_degraded(
+    if cfg!(windows) && is_windows_batch_path(program) {
+        let now_secs = clock.now_unix_secs();
+        return (
+            plugin_degraded(
                 entry,
                 config_path,
                 now_secs,
                 RefreshAttemptKind::TransientError,
-                &format!("`{}` command not found", entry.custom_id.wire_id()),
+                &format!(
+                    "`{}` batch scripts (.bat/.cmd) are not allowed",
+                    entry.custom_id.wire_id()
+                ),
+            ),
+            false,
+        );
+    }
+    let args: Vec<&str> = entry.command.iter().skip(1).map(String::as_str).collect();
+    let run_res = cmd.run_bounded(program, &args, entry.timeout_ms, MAX_PLUGIN_STDOUT_BYTES);
+    // Sample clock after execution finishes so resets and observed_at reflect completion time.
+    let now_secs = clock.now_unix_secs();
+    let output = match run_res {
+        Ok(out) => out,
+        Err(CommandError::NotFound(_)) => {
+            return (
+                plugin_degraded(
+                    entry,
+                    config_path,
+                    now_secs,
+                    RefreshAttemptKind::TransientError,
+                    &format!("`{}` command not found", entry.custom_id.wire_id()),
+                ),
+                false,
             );
         }
         Err(CommandError::TimedOut { timeout_ms, .. }) => {
-            return plugin_degraded(
-                entry,
-                config_path,
-                now_secs,
-                RefreshAttemptKind::TransientError,
-                &format!(
-                    "`{}` timed out after {timeout_ms}ms",
-                    entry.custom_id.wire_id()
+            return (
+                plugin_degraded(
+                    entry,
+                    config_path,
+                    now_secs,
+                    RefreshAttemptKind::TransientError,
+                    &format!(
+                        "`{}` timed out after {timeout_ms}ms",
+                        entry.custom_id.wire_id()
+                    ),
                 ),
+                true,
             );
         }
         Err(CommandError::ExecutionFailed { reason, .. }) => {
-            return plugin_degraded(
-                entry,
-                config_path,
-                now_secs,
-                RefreshAttemptKind::TransientError,
-                &format!(
-                    "`{}` failed to execute: {reason}",
-                    entry.custom_id.wire_id()
+            return (
+                plugin_degraded(
+                    entry,
+                    config_path,
+                    now_secs,
+                    RefreshAttemptKind::TransientError,
+                    &format!(
+                        "`{}` failed to execute: {reason}",
+                        entry.custom_id.wire_id()
+                    ),
                 ),
+                false,
             );
         }
     };
@@ -805,30 +1084,48 @@ pub fn execute_custom_plugin(
             &output.stdout,
             &output.stderr,
         );
-        return plugin_degraded(entry, config_path, now_secs, kind, &msg);
+        return (
+            plugin_degraded(entry, config_path, now_secs, kind, &msg),
+            false,
+        );
     }
     match parse_plugin_payload(entry, config_path, &output.stdout, now_secs) {
-        Ok(snapshot) => snapshot,
-        Err(reason) => plugin_degraded(
-            entry,
-            config_path,
-            now_secs,
-            RefreshAttemptKind::TransientError,
-            &reason,
+        Ok(snapshot) => (snapshot, false),
+        Err(reason) => (
+            plugin_degraded(
+                entry,
+                config_path,
+                now_secs,
+                RefreshAttemptKind::TransientError,
+                &reason,
+            ),
+            false,
         ),
     }
+}
+
+/// Executes a single custom plugin directly via `cmd.run_bounded` (never through a shell).
+#[must_use]
+pub fn execute_custom_plugin(
+    entry: &CustomPluginEntry,
+    config_path: Option<&Path>,
+    cmd: &dyn CommandRunner,
+    clock: &dyn Clock,
+) -> ProviderSnapshot {
+    execute_custom_plugin_with_timeout_flag(entry, config_path, cmd, clock).0
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fs_adapter::RealFileSystem;
     use pace_core::{CommandOutput, PaceStatus, VirtualClock};
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     struct StubCmd {
         response: Mutex<Option<Result<CommandOutput, CommandError>>>,
         seen: Mutex<Option<(String, Vec<String>, u64)>>,
+        bump_clock: Option<std::sync::Arc<AtomicU64>>,
     }
 
     impl StubCmd {
@@ -840,6 +1137,7 @@ mod tests {
                     stderr: String::new(),
                 }))),
                 seen: Mutex::new(None),
+                bump_clock: None,
             }
         }
 
@@ -847,6 +1145,7 @@ mod tests {
             Self {
                 response: Mutex::new(Some(Err(err))),
                 seen: Mutex::new(None),
+                bump_clock: None,
             }
         }
     }
@@ -858,6 +1157,9 @@ mod tests {
             args: &[&str],
             timeout_ms: u64,
         ) -> Result<CommandOutput, CommandError> {
+            if let Some(ref clock) = self.bump_clock {
+                clock.fetch_add(100, Ordering::SeqCst);
+            }
             if let Ok(mut seen) = self.seen.lock() {
                 *seen = Some((
                     program.to_owned(),
@@ -873,17 +1175,23 @@ mod tests {
         }
     }
 
+    struct SteppingClock(std::sync::Arc<AtomicU64>);
+    impl Clock for SteppingClock {
+        fn now_unix_secs(&self) -> u64 {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    #[cfg(unix)]
     fn write_secure_config(root: &Path, body: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt as _;
+
         let dir = root.join(".config").join("pace");
         std::fs::create_dir_all(&dir)?;
         let path = dir.join(PROVIDERS_CONFIG_FILE_NAME);
         std::fs::write(&path, body)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-        }
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
         Ok(path)
     }
 
@@ -910,7 +1218,7 @@ timeout_ms = 2500
     }
 
     #[test]
-    fn toml_schema_validates_defaults_clamps_and_rejects_bad_configs()
+    fn toml_schema_validates_defaults_clamps_reserved_id_and_redacts_parse_errors()
     -> Result<(), Box<dyn std::error::Error>> {
         let valid = parse_providers_config_str(
             r#"
@@ -939,9 +1247,18 @@ timeout_ms = 10
         assert_eq!(valid.providers[1].short_code.as_str(), "LT");
         assert_eq!(valid.providers[1].timeout_ms, MIN_PLUGIN_TIMEOUT_MS);
 
+        let secret_err = parse_providers_config_str(
+            "schema_version = 1\nSUPER_SECRET_SENTINEL = 123\n",
+            PathBuf::from("/cfg/providers.toml"),
+        )
+        .err()
+        .ok_or("expected parse error")?;
+        assert!(!secret_err.contains("SUPER_SECRET_SENTINEL"));
+        assert!(secret_err.contains("line 2"));
+
         let bad_cases = [
             "schema_version = 2\n",
-            "schema_version = 1\nextra = true\n",
+            "schema_version = 1\n[[providers]]\nid = \"plugins\"\ndisplay_name = \"A\"\nenabled = false\ncommand = [\"/bin/x\"]\n",
             "schema_version = 1\n[[providers]]\nid = \"my-proxy\"\ndisplay_name = \"A\"\ncommand = [\"x\"]\nunknown = 1\n",
             "schema_version = 1\n[[providers]]\nid = \"custom:my-proxy\"\ndisplay_name = \"A\"\ncommand = [\"x\"]\n",
             "schema_version = 1\n[[providers]]\nid = \"my-proxy\"\ndisplay_name = \"A\"\ncommand = []\n",
@@ -971,8 +1288,9 @@ timeout_ms = 10
 
     #[cfg(unix)]
     #[test]
-    fn load_rejects_symlinks_and_group_or_world_writable_paths()
+    fn load_rejects_symlinks_permissions_and_tracks_content_only_fingerprint()
     -> Result<(), Box<dyn std::error::Error>> {
+        use crate::fs_adapter::RealFileSystem;
         use std::os::unix::fs::{PermissionsExt as _, symlink};
 
         let tmp = tempfile::TempDir::new()?;
@@ -988,26 +1306,28 @@ command = ["/bin/true"]
         let path = write_secure_config(tmp.path(), cfg_body)?;
         let pace_dir = path.parent().ok_or("parent")?;
         let fs = RealFileSystem::with_home(tmp.path().to_string_lossy().as_ref());
-        assert!(matches!(
-            load_providers_config(&fs),
-            PluginsConfigLoad::Loaded(_)
-        ));
-        let fp_secure = providers_config_state_fingerprint(&fs).ok_or("missing secure fp")?;
+        let (loaded, fp_secure) = load_providers_config_with_fingerprint(&fs);
+        assert!(matches!(loaded, PluginsConfigLoad::Loaded(_)));
+        let fp_secure = fp_secure.ok_or("missing secure fp")?;
+
+        // Content-only edit at identical 0o600 mode must invalidate fingerprint.
+        std::fs::write(&path, cfg_body.replace("My Proxy", "My Proxy V2"))?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        let fp_edited = providers_config_state_fingerprint(&fs).ok_or("missing edited fp")?;
+        assert_ne!(fp_secure, fp_edited);
 
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666))?;
-        let err_file = load_providers_config(&fs);
+        let (err_file, fp_insecure) = load_providers_config_with_fingerprint(&fs);
         assert!(matches!(
             err_file,
             PluginsConfigLoad::Error { ref reason, .. } if reason.contains("writable")
         ));
-        let fp_insecure = providers_config_state_fingerprint(&fs).ok_or("missing insecure fp")?;
-        assert_ne!(fp_secure, fp_insecure);
+        assert_ne!(fp_edited, fp_insecure.ok_or("missing insecure fp")?);
 
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
         std::fs::set_permissions(pace_dir, std::fs::Permissions::from_mode(0o775))?;
-        let err_dir = load_providers_config(&fs);
         assert!(matches!(
-            err_dir,
+            load_providers_config(&fs),
             PluginsConfigLoad::Error { ref reason, .. } if reason.contains("directory")
         ));
 
@@ -1027,12 +1347,12 @@ command = ["/bin/true"]
     }
 
     #[test]
-    fn payload_validation_handles_all_statuses_unknown_exhausted_and_sanitization()
+    fn payload_validation_handles_statuses_reset_anchors_dupes_arrays_and_redaction()
     -> Result<(), Box<dyn std::error::Error>> {
         let entry = sample_entry(true)?;
         let now = 1_765_000_000;
 
-        let active_unknown = parse_plugin_payload(
+        let active_snap = parse_plugin_payload(
             &entry,
             Some(Path::new("/cfg/providers.toml")),
             r#"{
@@ -1040,63 +1360,56 @@ command = ["/bin/true"]
                 "status": "active",
                 "plan_label": "Proxy\u0007 Plan",
                 "account_label": "Team\nA",
-                "quota_model": "credit_balance",
                 "windows": [
-                    { "label": "Monthly", "kind": "monthly", "used_percent": 42.5, "cost_usd": 4.25, "budget_usd": 10.0 },
-                    { "label": "Daily", "kind": "daily_api", "used_percent": 100.0 }
+                    { "label": "Start", "kind": "daily_api", "used_percent": 10.0, "resets_at_unix_secs": 1765086400 },
+                    { "label": "LongMonth", "kind": "monthly", "used_percent": 20.0, "resets_at_unix_secs": 1767678400 },
+                    { "label": "Full", "kind": "daily_api", "used_percent": 100.0 }
                 ]
             }"#,
             now,
         )?;
-        assert_eq!(active_unknown.display_name.as_str(), "My Proxy");
-        assert_eq!(active_unknown.short_code.as_str(), "my-proxy");
-        assert_eq!(
-            active_unknown
-                .account_label
-                .as_ref()
-                .map(NonEmptyLabel::as_str),
-            Some("Team A")
-        );
         let ProviderState::Active {
             plan_label,
             windows,
             ..
-        } = &active_unknown.state
+        } = &active_snap.state
         else {
             return Err("expected active state".into());
         };
         assert_eq!(plan_label.as_str(), "Proxy Plan");
-        assert_eq!(windows[0].pace, PaceStatus::Unknown);
-        assert_eq!(windows[1].pace, PaceStatus::Exhausted);
+        assert_eq!(windows[0].elapsed, Some(Ratio::ZERO));
+        assert_eq!(windows[0].resets_at_unix_secs, Some(now + 86_400));
+        assert_eq!(windows[1].elapsed, None);
+        assert_eq!(windows[1].resets_at_unix_secs, Some(now + 31 * 86_400));
+        assert_eq!(windows[2].pace, PaceStatus::Exhausted);
 
-        let detected = parse_plugin_payload(
+        let secret_json_err = parse_plugin_payload(
             &entry,
             None,
-            r#"{"contract":"pace_provider_v1","status":"detected_no_api","hint":"Run\u001b[31m setup"}"#,
+            r#"{"contract":"pace_provider_v1","status":"detected_no_api","SECRET_FIELD":"sk-12345"}"#,
             now,
-        )?;
-        assert!(matches!(
-            detected.state,
-            ProviderState::Unconfigured { ref hint } if hint.as_str() == "Run setup"
-        ));
+        )
+        .err()
+        .ok_or("expected json error")?;
+        assert!(!secret_json_err.contains("SECRET_FIELD"));
+        assert!(!secret_json_err.contains("sk-12345"));
 
-        let degraded = parse_plugin_payload(
-            &entry,
-            None,
-            r#"{"contract":"pace_provider_v1","status":"degraded","hint":"Upstream unavailable"}"#,
-            now,
-        )?;
-        assert!(matches!(
-            degraded.state,
-            ProviderState::Degraded { ref reason } if reason.as_str() == "Upstream unavailable"
-        ));
-
+        let degraded_hint_161 = format!(
+            r#"{{"contract":"pace_provider_v1","status":"degraded","hint":"{}"}}"#,
+            "x".repeat(MAX_PLUGIN_DEGRADED_HINT_CHARS + 1)
+        );
         let bad_payloads = [
+            r#"["pace_provider_v1","detected_no_api"]"#,
+            r#"{"contract":"pace_provider_v1","status":"active","windows":[["M","monthly",10.0]]}"#,
+            r#"{"contract":"pace_provider_v1","contract":"pace_provider_v1","status":"detected_no_api"}"#,
             r#"{"contract":"wrong","status":"detected_no_api"}"#,
             r#"{"contract":"pace_provider_v1","status":"active","windows":[]}"#,
-            r#"{"contract":"pace_provider_v1","status":"detected_no_api","extra":1}"#,
+            r#"{"contract":"pace_provider_v1","status":"detected_no_api","plan_label":"X"}"#,
+            r#"{"contract":"pace_provider_v1","status":"degraded","windows":[{"label":"M","kind":"monthly","used_percent":1.0}]}"#,
+            r#"{"contract":"pace_provider_v1","status":"active","windows":[{"label":"M","kind":"monthly","used_percent":10.0},{"label":"M","kind":"monthly","used_percent":20.0,"duration_secs":2678400}]}"#,
             r#"{"contract":"pace_provider_v1","status":"active","windows":[{"label":"M","kind":"monthly","used_percent":101.0}]}"#,
             r#"{"contract":"pace_provider_v1","status":"active","windows":[{"label":"M","kind":"monthly","used_percent":10.0,"resets_at_unix_secs":1000}]}"#,
+            &degraded_hint_161,
         ];
         for bad in bad_payloads {
             assert!(
@@ -1104,49 +1417,50 @@ command = ["/bin/true"]
                 "expected error for payload: {bad}"
             );
         }
-
-        let big = "a".repeat(MAX_PLUGIN_STDOUT_BYTES + 1);
-        assert!(parse_plugin_payload(&entry, None, &big, now).is_err());
         Ok(())
     }
 
     #[test]
-    fn execute_passes_direct_argv_and_degrades_on_timeout_and_oversized_stdout()
+    fn execute_samples_clock_after_run_and_separates_timeout_flag()
     -> Result<(), Box<dyn std::error::Error>> {
         let entry = sample_entry(true)?;
-        let clock = VirtualClock::new(1_765_000_000);
-        let ok_cmd = StubCmd::ok(
-            r#"{"contract":"pace_provider_v1","status":"active","windows":[{"label":"Credits","kind":"monthly","used_percent":25.0,"resets_at_unix_secs":1765500000}]}"#
+        let clock_val = std::sync::Arc::new(AtomicU64::new(1_765_000_000));
+        let stepping = SteppingClock(std::sync::Arc::clone(&clock_val));
+        let mut step_cmd = StubCmd::ok(
+            r#"{"contract":"pace_provider_v1","status":"active","windows":[{"label":"C","kind":"monthly","used_percent":10.0,"resets_at_unix_secs":1765000050}]}"#
                 .to_owned(),
         );
-        let snap = execute_custom_plugin(&entry, None, &ok_cmd, &clock);
-        assert!(matches!(snap.state, ProviderState::Active { .. }));
-        assert_eq!(
-            ok_cmd
-                .seen
-                .lock()
-                .map_err(|_| "seen lock poisoned")?
-                .clone(),
-            Some((
-                "/usr/bin/my-pace-plugin".to_owned(),
-                vec!["--json".to_owned()],
-                2500
-            ))
-        );
+        step_cmd.bump_clock = Some(clock_val);
+        let (stale_reset, timed_out_flag) =
+            execute_custom_plugin_with_timeout_flag(&entry, None, &step_cmd, &stepping);
+        assert!(!timed_out_flag);
+        assert!(matches!(
+            stale_reset.state,
+            ProviderState::Degraded { ref reason } if reason.as_str().contains("past")
+        ));
 
-        let timeout_cmd = StubCmd::err(CommandError::TimedOut {
+        let clock = VirtualClock::new(1_765_000_000);
+        let degraded_timed_out_text = StubCmd::ok(
+            r#"{"contract":"pace_provider_v1","status":"degraded","hint":"upstream request timed out"}"#
+                .to_owned(),
+        );
+        let (deg_snap, deg_flag) =
+            execute_custom_plugin_with_timeout_flag(&entry, None, &degraded_timed_out_text, &clock);
+        assert!(!deg_flag);
+        assert!(matches!(deg_snap.state, ProviderState::Degraded { .. }));
+
+        let real_timeout = StubCmd::err(CommandError::TimedOut {
             program: "/usr/bin/my-pace-plugin".to_owned(),
             timeout_ms: 2500,
         });
-        let timed_out = execute_custom_plugin(&entry, None, &timeout_cmd, &clock);
-        assert!(matches!(
-            timed_out.state,
-            ProviderState::Degraded { ref reason } if reason.as_str().contains("timed out")
-        ));
+        let (_snap, flag) =
+            execute_custom_plugin_with_timeout_flag(&entry, None, &real_timeout, &clock);
+        assert!(flag);
 
-        let big_stdout = "x".repeat(MAX_PLUGIN_STDOUT_BYTES + 10);
-        let big_cmd = StubCmd::ok(big_stdout);
-        let capped = execute_custom_plugin(&entry, None, &big_cmd, &clock);
+        let big_cmd = StubCmd::ok("x".repeat(MAX_PLUGIN_STDOUT_BYTES + 10));
+        let (capped, capped_flag) =
+            execute_custom_plugin_with_timeout_flag(&entry, None, &big_cmd, &clock);
+        assert!(!capped_flag);
         assert!(matches!(
             capped.state,
             ProviderState::Degraded { ref reason } if reason.as_str().contains("65536")
@@ -1159,6 +1473,7 @@ command = ["/bin/true"]
                 stderr: "RAW_STDERR_LEAK_LINE".to_owned(),
             }))),
             seen: Mutex::new(None),
+            bump_clock: None,
         };
         let failed = execute_custom_plugin(&entry, None, &exit_cmd, &clock);
         let ProviderState::Degraded { reason } = failed.state else {

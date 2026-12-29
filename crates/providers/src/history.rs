@@ -63,7 +63,10 @@ const fn window_kind_slug(kind: pace_core::WindowKind) -> &'static str {
     }
 }
 
-const fn history_window_duration_key(window_kind: pace_core::WindowKind, window_secs: u64) -> u64 {
+pub(crate) const fn history_window_duration_key(
+    window_kind: pace_core::WindowKind,
+    window_secs: u64,
+) -> u64 {
     match window_kind {
         // Calendar monthly windows vary across 28/29/30/31-day months (for example GitHub Copilot);
         // normalize them to one canonical duration key so monthly history stays continuous across
