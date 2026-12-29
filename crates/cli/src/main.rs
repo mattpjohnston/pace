@@ -1,7 +1,7 @@
 use clap::{ColorChoice, CommandFactory as _, FromArgMatches as _, Parser, Subcommand};
 use pace_cli::auth_cmd::{
-    execute_auth_delete, execute_auth_set, parse_auth_provider, parse_auth_region,
-    read_secret_interactive_or_stdin, render_auth_list,
+    SecretInputError, execute_auth_delete, execute_auth_set, parse_auth_account,
+    parse_auth_provider, parse_auth_region, read_secret_interactive_or_stdin, render_auth_list,
 };
 use pace_cli::setup::{
     DesktopLaunchTarget, has_linux_graphical_session, resolve_desktop_launcher, starship_snippet,
@@ -1556,6 +1556,13 @@ fn run_auth_set_command(
             return ExitCode::from(2);
         }
     };
+    let account_label = match parse_auth_account(account) {
+        Ok(a) => a,
+        Err(err) => {
+            eprintln!("pace auth: {err}");
+            return ExitCode::from(2);
+        }
+    };
     let parsed_region = match parse_auth_region(provider_id, region) {
         Ok(r) => r,
         Err(err) => {
@@ -1563,9 +1570,10 @@ fn run_auth_set_command(
             return ExitCode::from(2);
         }
     };
-    let secret = match read_secret_interactive_or_stdin(provider_id, account) {
+    let secret = match read_secret_interactive_or_stdin(provider_id, &account_label) {
         Ok(s) => s,
-        Err(err) => {
+        Err(SecretInputError::Cancelled) => return ExitCode::from(130),
+        Err(SecretInputError::Failed(err)) => {
             eprintln!("pace auth: {err}");
             return ExitCode::from(2);
         }
@@ -1583,7 +1591,7 @@ fn run_auth_set_command(
             &config_refs,
             cache_dir.as_deref(),
             provider_id,
-            account,
+            &account_label,
             parsed_region,
             &secret,
             now,
@@ -1592,7 +1600,7 @@ fn run_auth_set_command(
     match result {
         Ok(path) => {
             println!(
-                "Stored {} ({account}) API key in OS secret store; updated {}",
+                "Stored {} ({account_label}) API key in OS secret store; updated {}",
                 provider_id.cli_slug(),
                 path.display()
             );
@@ -1643,32 +1651,39 @@ fn run_auth_delete_command(provider: &str, account: &str, fixture_dir: Option<&s
             return ExitCode::from(2);
         }
     };
+    let account_label = match parse_auth_account(account) {
+        Ok(a) => a,
+        Err(err) => {
+            eprintln!("pace auth: {err}");
+            return ExitCode::from(2);
+        }
+    };
     let result = (|| -> Result<(bool, bool), String> {
         let (config_target, cache_target) = resolve_budget_targets(None)?;
         let cache_dir = verify_cache_target(cache_target.as_ref())?;
         let config_refs = config_target.subdir_refs();
-        let config_dir = verify_real_subdirs_existing(&config_target.base, &config_refs)?;
         let cmd = RealCommandRunner;
         let store = OsSecretStore::new(&cmd);
         execute_auth_delete(
             &store,
-            config_dir.as_deref(),
+            &config_target.base,
+            &config_refs,
             cache_dir.as_deref(),
             provider_id,
-            account,
+            &account_label,
         )
     })();
     match result {
         Ok((false, false)) => {
             println!(
-                "No API key slot found for {} ({account}).",
+                "No API key slot found for {} ({account_label}).",
                 provider_id.cli_slug()
             );
             ExitCode::SUCCESS
         }
         Ok(_) => {
             println!(
-                "Deleted {} ({account}) API key and cleared local balance cache.",
+                "Deleted {} ({account_label}) API key and cleared local balance cache.",
                 provider_id.cli_slug()
             );
             ExitCode::SUCCESS

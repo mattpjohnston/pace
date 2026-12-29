@@ -40,6 +40,7 @@ const OAUTH_AUTH_BACKOFF_SECS: u64 = 300;
 const OAUTH_MISSING_CURL_BACKOFF_SECS: u64 = 1_800;
 const OAUTH_KEYCHAIN_DENIED_BACKOFF_SECS: u64 = 21_600;
 const MAX_CREDENTIALS_FILE_BYTES: usize = 128 * 1024;
+const MAX_OAUTH_CACHE_FILE_BYTES: usize = 64 * 1024;
 const MAX_OAUTH_TOKEN_BYTES: usize = 4096;
 const OAUTH_CURL_TIMEOUT_MS: u64 = 6_000;
 const KEYCHAIN_METADATA_TIMEOUT_MS: u64 = 2_000;
@@ -634,24 +635,6 @@ fn map_claude_oauth_plan_label(
     crate::cache::map_claude_plan_label(subscription_type, rate_limit_tier).to_owned()
 }
 
-#[cfg(test)]
-fn build_curl_oauth_config(token: &str) -> Option<String> {
-    if !is_valid_oauth_token(token) {
-        return None;
-    }
-    let auth_header = format!("Bearer {token}");
-    crate::http_curl::build_curl_get_config(
-        CLAUDE_OAUTH_USAGE_URL,
-        &[
-            ("Authorization", &auth_header),
-            ("Accept", "application/json"),
-            ("anthropic-beta", CLAUDE_OAUTH_BETA_HEADER),
-            ("User-Agent", CLAUDE_OAUTH_USER_AGENT),
-        ],
-    )
-    .ok()
-}
-
 fn push_oauth_window(
     out: &mut Vec<ClaudeOauthCachedWindow>,
     raw: Option<&ClaudeOauthUsageWindow>,
@@ -734,10 +717,6 @@ fn parse_oauth_usage_response(
     })
 }
 
-fn oauth_cache_candidates(fs: &dyn FileSystem, home: &str, filename: &str) -> Vec<String> {
-    pace_cache_candidates(fs, home, filename)
-}
-
 fn cache_window_is_live(w: &ClaudeOauthCachedWindow, now_secs: u64) -> bool {
     w.resets_at.is_none_or(|ts| ts > now_secs)
 }
@@ -753,11 +732,15 @@ fn load_oauth_usage_cache(
     // Require a concrete non-empty generation fingerprint so unavailable metadata (`None`)
     // never matches another unkeyed cache entry across account changes.
     let expected = current_fingerprint?;
-    for path in oauth_cache_candidates(fs, home, "claude-oauth-usage.json") {
-        let Ok(raw) = fs.read_to_string(&path) else {
+    for path in pace_cache_candidates(fs, home, "claude-oauth-usage.json") {
+        let Ok((bytes, false)) = fs.read_regular_bytes_bounded(&path, MAX_OAUTH_CACHE_FILE_BYTES)
+        else {
             continue;
         };
-        let Ok(parsed) = serde_json::from_str::<ClaudeOauthUsageCache>(&raw) else {
+        let Ok(raw) = std::str::from_utf8(&bytes) else {
+            continue;
+        };
+        let Ok(parsed) = serde_json::from_str::<ClaudeOauthUsageCache>(raw) else {
             continue;
         };
         if parsed.cred_fingerprint.as_deref() != Some(expected) {
@@ -824,19 +807,9 @@ fn notify_test_lock_would_block() {
 }
 
 fn acquire_oauth_refresh_lock(cache_root: &Path) -> Option<fs::File> {
-    let dir = cache_root.join("pace");
-    if fs::create_dir_all(&dir).is_err() {
-        return None;
-    }
+    let dir = crate::budgets::ensure_real_subdirs(cache_root, &["pace"]).ok()?;
     let lock_path = dir.join("claude-oauth.lock");
-    let mut opts = fs::OpenOptions::new();
-    opts.create(true).read(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.mode(0o600);
-    }
-    let file = opts.open(&lock_path).ok()?;
+    let file = crate::fs_adapter::open_lock_file_nofollow(&lock_path).ok()?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(OAUTH_LOCK_WAIT_MS);
     loop {
         match file.try_lock() {
@@ -974,7 +947,7 @@ fn load_claude_oauth_credentials(
     allow_macos_keychain: bool,
 ) -> LoadedOauthCreds {
     let cred_path = join_path(claude_dir, &[".credentials.json"]);
-    match fs.read_bytes_bounded(&cred_path, MAX_CREDENTIALS_FILE_BYTES) {
+    match fs.read_regular_bytes_bounded(&cred_path, MAX_CREDENTIALS_FILE_BYTES) {
         Ok((bytes, false)) if !bytes.is_empty() => {
             // Derive file fingerprint and request credentials from the exact same bounded read
             // so an A -> B -> A file swap can never bind B's usage response to A's fingerprint.
@@ -1435,7 +1408,7 @@ fn resolve_credential_generation(
         return CredentialGeneration::Absent;
     }
     let cred_path = join_path(ctx.claude_dir, &[".credentials.json"]);
-    match fs.read_bytes_bounded(&cred_path, MAX_CREDENTIALS_FILE_BYTES) {
+    match fs.read_regular_bytes_bounded(&cred_path, MAX_CREDENTIALS_FILE_BYTES) {
         Ok((bytes, false)) if !bytes.is_empty() => {
             return CredentialGeneration::Present {
                 cred_fingerprint: Some(hash_cred_generation("file", &bytes)),
@@ -2125,9 +2098,8 @@ pub(crate) fn test_credentials_path(claude_dir: &Path) -> std::path::PathBuf {
 #[cfg(test)]
 mod tests {
     use super::{
-        CLAUDE_OAUTH_HTTP_MARKER, build_curl_oauth_config, clear_oauth_backoff_if_older,
-        decode_claude_credentials_payload, hash_cred_generation, keychain_metadata_fingerprint,
-        probe_with_cache_and_options,
+        CLAUDE_OAUTH_HTTP_MARKER, clear_oauth_backoff_if_older, decode_claude_credentials_payload,
+        hash_cred_generation, keychain_metadata_fingerprint, probe_with_cache_and_options,
     };
     use crate::RealFileSystem;
     use crate::cache::CacheLoad;
@@ -2269,7 +2241,8 @@ attributes:
     }
 
     #[test]
-    fn oauth_credentials_decode_plain_and_hex_and_reject_unsafe_tokens() {
+    fn oauth_credentials_decode_plain_and_hex_and_reject_unsafe_tokens()
+    -> Result<(), Box<dyn std::error::Error>> {
         let plain = r#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-test","expiresAt":1900000000000,"subscriptionType":"max"}}"#;
         let decoded_plain = decode_claude_credentials_payload(plain);
         assert_eq!(
@@ -2288,10 +2261,79 @@ attributes:
             Some("max")
         );
 
-        assert!(build_curl_oauth_config("sk-ant-oat01-valid_token-123").is_some());
-        assert!(build_curl_oauth_config("bad\"quote").is_none());
-        assert!(build_curl_oauth_config("bad\nnewline").is_none());
-        assert!(build_curl_oauth_config("").is_none());
+        // Verify production fetch path enforces token validation and preserves 4096-byte OAuth cap.
+        for (len, expect_curl) in [(4089, true), (4090, true), (4096, true), (4097, false)] {
+            let tok_tmp = TempDir::new()?;
+            let tok_claude = tok_tmp.path().join(".claude");
+            fs::create_dir_all(&tok_claude)?;
+            let tok = "a".repeat(len);
+            fs::write(
+                tok_claude.join(".credentials.json"),
+                format!(
+                    r#"{{"claudeAiOauth":{{"accessToken":"{tok}","expiresAt":1800000000000,"subscriptionType":"pro"}}}}"#
+                ),
+            )?;
+            let tok_fs = RealFileSystem::with_home(tok_tmp.path().to_string_lossy().into_owned());
+            let tok_cmd = FakeCmd::new(
+                None,
+                Some(Ok(CommandOutput {
+                    exit_code: 0,
+                    stdout: format!(
+                        "{{\"five_hour\":{{\"utilization\":10.0,\"resets_at\":\"2026-12-18T20:00:00Z\"}}}}\n{CLAUDE_OAUTH_HTTP_MARKER}200\n"
+                    ),
+                    stderr: String::new(),
+                })),
+            );
+            let _ = super::fetch_claude_oauth_usage(
+                &tok_fs,
+                &tok_cmd,
+                &tok_claude.to_string_lossy(),
+                None,
+                &VirtualClock::new(1_797_600_000),
+                false,
+            );
+            assert_eq!(
+                tok_cmd.call_count("curl"),
+                usize::from(expect_curl),
+                "len={len}"
+            );
+            if expect_curl {
+                let calls = tok_cmd.calls.lock().map_err(|_| "lock poisoned")?;
+                let first_is_disable =
+                    calls[0].args.first().map(String::as_str) == Some("--disable");
+                let has_auth = calls[0]
+                    .stdin
+                    .as_deref()
+                    .is_some_and(|s| s.contains(&format!("Authorization: Bearer {tok}")));
+                drop(calls);
+                assert!(first_is_disable);
+                assert!(has_auth);
+            }
+        }
+        for bad_tok in ["bad\"quote", "bad\nnewline", ""] {
+            let bad_tmp = TempDir::new()?;
+            let bad_claude = bad_tmp.path().join(".claude");
+            fs::create_dir_all(&bad_claude)?;
+            let escaped = bad_tok.replace('"', "\\\"").replace('\n', "\\n");
+            fs::write(
+                bad_claude.join(".credentials.json"),
+                format!(
+                    r#"{{"claudeAiOauth":{{"accessToken":"{escaped}","expiresAt":1800000000000,"subscriptionType":"pro"}}}}"#
+                ),
+            )?;
+            let bad_fs = RealFileSystem::with_home(bad_tmp.path().to_string_lossy().into_owned());
+            let bad_cmd = FakeCmd::new(None, None);
+            let (out, _) = super::fetch_claude_oauth_usage(
+                &bad_fs,
+                &bad_cmd,
+                &bad_claude.to_string_lossy(),
+                None,
+                &VirtualClock::new(1_797_600_000),
+                false,
+            );
+            assert!(matches!(out, super::OauthFetchOutcome::NoCredentials));
+        }
+        Ok(())
     }
 
     #[test]
@@ -3616,9 +3658,6 @@ attributes:
             "https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1"
         );
         assert_eq!(CLAUDE_OAUTH_USER_AGENT, "claude-code/2.1.357");
-        let cfg = build_curl_oauth_config("sk-ant-oat01-live").ok_or("missing curl cfg")?;
-        assert!(cfg.contains(CLAUDE_OAUTH_USAGE_URL));
-        assert!(cfg.contains("User-Agent: claude-code/2.1.357"));
 
         let tmp = TempDir::new()?;
         let claude_dir = tmp.path().join(".claude");

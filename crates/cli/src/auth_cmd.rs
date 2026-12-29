@@ -2,14 +2,33 @@ use pace_core::{ProviderId, SecretStore};
 use pace_providers::budgets::ensure_real_subdirs;
 use pace_providers::secret_store::{
     AUTH_INDEX_FILE_NAME, AUTH_SUPPORTED_PROVIDERS, ApiRegion, AuthIndex, AuthIndexEntry,
-    AuthIndexLoad, MAX_SECRET_BYTES, load_auth_index_from_dir, provider_balance_cache_files,
-    save_auth_index_to_dir, validate_account_label, validate_and_normalize_secret,
-    validate_auth_provider, validate_region_for_provider, with_auth_index_lock,
+    AuthIndexLoad, MAX_API_KEY_BYTES, MAX_AUTH_INDEX_FILE_BYTES, load_auth_index_from_dir,
+    provider_balance_cache_files, save_auth_index_to_dir, validate_account_label,
+    validate_and_normalize_secret, validate_auth_provider, validate_region_for_provider,
+    with_auth_index_lock,
 };
 use pace_tui::format::{display_width, fit_column};
 use std::fs;
 use std::io::{IsTerminal as _, Read, Write as _};
 use std::path::{Path, PathBuf};
+
+const INVALID_ACCOUNT_MSG: &str =
+    "invalid account label (expected 1..=64 chars matching [a-z0-9][a-z0-9._@-]*)";
+
+fn invalid_api_key_msg() -> String {
+    format!(
+        "invalid API key (must be 1..={MAX_API_KEY_BYTES} printable non-whitespace ASCII chars)"
+    )
+}
+
+/// Error returned while reading an API key from stdin or an interactive terminal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SecretInputError {
+    /// User pressed Ctrl-C during interactive TTY entry (maps to exit code `130`).
+    Cancelled,
+    /// Input could not be read or failed validation (redacted message).
+    Failed(String),
+}
 
 /// Returns the comma-separated list of provider slugs supporting OS-secret-store API keys.
 #[must_use]
@@ -43,6 +62,15 @@ pub fn parse_auth_provider(raw: &str) -> Result<ProviderId, String> {
     Ok(provider)
 }
 
+/// Normalizes and validates an account label for `pace auth`.
+///
+/// # Errors
+///
+/// Returns an error if `raw` is empty, oversized, starts with a non-alphanumeric, or has invalid chars.
+pub fn parse_auth_account(raw: &str) -> Result<String, String> {
+    validate_account_label(raw).map_err(|_| INVALID_ACCOUNT_MSG.to_owned())
+}
+
 /// Parses an optional `--region` flag and enforces that it is only used with `kimi`.
 ///
 /// # Errors
@@ -67,97 +95,140 @@ pub fn parse_auth_region(
 ///
 /// # Errors
 ///
-/// Returns a redacted error if reading fails, payload exceeds the size limit, UTF-8 is invalid,
-/// or the key fails validation.
+/// Returns a redacted error if reading fails, payload exceeds [`MAX_API_KEY_BYTES`], UTF-8 is
+/// invalid, or the key fails validation.
 pub fn read_secret_from_reader<R: Read>(reader: R) -> Result<String, String> {
-    let max_read = MAX_SECRET_BYTES.saturating_add(16);
+    let max_read = MAX_API_KEY_BYTES.saturating_add(2);
     let mut buf = Vec::new();
     reader
         .take(u64::try_from(max_read.saturating_add(1)).unwrap_or(u64::MAX))
         .read_to_end(&mut buf)
         .map_err(|_| "failed to read API key from input".to_owned())?;
     if buf.len() > max_read {
-        return Err(format!("API key input exceeds {MAX_SECRET_BYTES} bytes"));
+        return Err(format!("API key input exceeds {MAX_API_KEY_BYTES} bytes"));
     }
     let raw =
         std::str::from_utf8(&buf).map_err(|_| "API key input is not valid UTF-8".to_owned())?;
-    validate_and_normalize_secret(raw).map_err(|_| {
-        format!(
-            "invalid API key (must be 1..={MAX_SECRET_BYTES} printable non-whitespace ASCII chars)"
-        )
-    })
+    validate_and_normalize_secret(raw).map_err(|_| invalid_api_key_msg())
 }
 
 #[cfg(unix)]
-struct SttyEchoGuard {
-    active: bool,
+struct TermiosGuard<'a> {
+    stdin: &'a std::io::Stdin,
+    original: rustix::termios::Termios,
 }
 
 #[cfg(unix)]
-impl Drop for SttyEchoGuard {
+impl Drop for TermiosGuard<'_> {
     fn drop(&mut self) {
-        if self.active {
-            let _ = std::process::Command::new("stty")
-                .arg("echo")
-                .stdin(std::process::Stdio::inherit())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
-        }
+        let _ = rustix::termios::tcsetattr(
+            self.stdin,
+            rustix::termios::OptionalActions::Now,
+            &self.original,
+        );
     }
 }
 
 #[cfg(unix)]
-fn read_secret_from_tty(provider: ProviderId, account: &str) -> Result<String, String> {
+fn read_secret_from_tty(provider: ProviderId, account: &str) -> Result<String, SecretInputError> {
+    use rustix::termios::{LocalModes, OptionalActions, SpecialCodeIndex, tcgetattr, tcsetattr};
+    use std::os::fd::AsFd as _;
+
+    let stdin = std::io::stdin();
+    let original = tcgetattr(&stdin).map_err(|_| {
+        SecretInputError::Failed(
+            "unable to inspect terminal mode; pipe key via stdin instead".to_owned(),
+        )
+    })?;
+    let mut raw_mode = original.clone();
+    // Disable ECHO, ICANON, and ISIG so keys never echo, long lines are not truncated by canonical
+    // tty limits, and Ctrl-C arrives as byte 0x03 for guaranteed exact Termios restoration.
+    raw_mode.local_modes -= LocalModes::ECHO | LocalModes::ICANON | LocalModes::ISIG;
+    raw_mode.special_codes[SpecialCodeIndex::VMIN] = 1;
+    raw_mode.special_codes[SpecialCodeIndex::VTIME] = 0;
+
+    tcsetattr(&stdin, OptionalActions::Now, &raw_mode).map_err(|_| {
+        SecretInputError::Failed(
+            "unable to disable terminal echo; pipe key via stdin instead".to_owned(),
+        )
+    })?;
+    let guard = TermiosGuard {
+        stdin: &stdin,
+        original,
+    };
+
     eprint!("Enter API key for {} ({account}): ", provider.cli_slug());
     let _ = std::io::stderr().flush();
-    let status = std::process::Command::new("stty")
-        .arg("-echo")
-        .stdin(std::process::Stdio::inherit())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map_err(|_| "unable to disable terminal echo; pipe key via stdin instead".to_owned())?;
-    if !status.success() {
-        return Err("unable to disable terminal echo; pipe key via stdin instead".to_owned());
+
+    let mut bytes = Vec::with_capacity(MAX_API_KEY_BYTES.min(128));
+    let mut too_long = false;
+    let mut one = [0_u8; 1];
+    loop {
+        match rustix::io::read(stdin.as_fd(), &mut one) {
+            Ok(0) => break,
+            Ok(_) => match one[0] {
+                0x03 => {
+                    eprintln!();
+                    drop(guard);
+                    return Err(SecretInputError::Cancelled);
+                }
+                0x04 | b'\r' | b'\n' => break,
+                0x7f | 0x08 => {
+                    if !too_long {
+                        bytes.pop();
+                    }
+                }
+                byte => {
+                    if bytes.len() >= MAX_API_KEY_BYTES {
+                        too_long = true;
+                    } else {
+                        bytes.push(byte);
+                    }
+                }
+            },
+            Err(rustix::io::Errno::INTR) => {}
+            Err(_) => {
+                eprintln!();
+                drop(guard);
+                return Err(SecretInputError::Failed(
+                    "failed to read API key from terminal".to_owned(),
+                ));
+            }
+        }
     }
-    let _guard = SttyEchoGuard { active: true };
-    let max_read = MAX_SECRET_BYTES.saturating_add(16);
-    let mut line = String::new();
-    let read_res = {
-        use std::io::BufRead as _;
-        std::io::stdin()
-            .lock()
-            .take(u64::try_from(max_read.saturating_add(1)).unwrap_or(u64::MAX))
-            .read_line(&mut line)
-    };
     eprintln!();
-    read_res.map_err(|_| "failed to read API key from terminal".to_owned())?;
-    if line.len() > max_read {
-        return Err(format!("API key input exceeds {MAX_SECRET_BYTES} bytes"));
+    drop(guard);
+
+    if too_long {
+        return Err(SecretInputError::Failed(format!(
+            "API key input exceeds {MAX_API_KEY_BYTES} bytes"
+        )));
     }
-    validate_and_normalize_secret(&line).map_err(|_| {
-        format!(
-            "invalid API key (must be 1..={MAX_SECRET_BYTES} printable non-whitespace ASCII chars)"
-        )
-    })
+    let raw = std::str::from_utf8(&bytes)
+        .map_err(|_| SecretInputError::Failed("API key input is not valid UTF-8".to_owned()))?;
+    validate_and_normalize_secret(raw).map_err(|_| SecretInputError::Failed(invalid_api_key_msg()))
 }
 
 #[cfg(windows)]
-fn read_secret_from_tty(provider: ProviderId, account: &str) -> Result<String, String> {
-    const READ_KEY_SCRIPT: &str = r"
+fn read_secret_from_tty(provider: ProviderId, account: &str) -> Result<String, SecretInputError> {
+    const READ_KEY_SCRIPT: &str = r#"
 $chars = New-Object System.Collections.Generic.List[char]
+$tooLong = $false
 while ($true) {
     $k = [Console]::ReadKey($true)
+    if ($k.Key -eq [ConsoleKey]::C -and ($k.Modifiers -band [ConsoleModifiers]::Control)) { exit 130 }
     if ($k.Key -eq [ConsoleKey]::Enter) { break }
     if ($k.Key -eq [ConsoleKey]::Backspace) {
-        if ($chars.Count -gt 0) { $chars.RemoveAt($chars.Count - 1) }
+        if (-not $tooLong -and $chars.Count -gt 0) { $chars.RemoveAt($chars.Count - 1) }
         continue
     }
-    if ($k.KeyChar -ne [char]0) { $chars.Add($k.KeyChar) }
+    if ($k.KeyChar -ne [char]0) {
+        if ($chars.Count -ge 1024) { $tooLong = $true } else { $chars.Add($k.KeyChar) }
+    }
 }
+if ($tooLong) { exit 3 }
 [Console]::Out.Write((-join $chars))
-";
+"#;
     eprint!("Enter API key for {} ({account}): ", provider.cli_slug());
     let _ = std::io::stderr().flush();
     let out = std::process::Command::new("powershell.exe")
@@ -166,38 +237,51 @@ while ($true) {
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .output()
-        .map_err(|_| "unable to read hidden TTY input; pipe key via stdin instead".to_owned())?;
+        .map_err(|_| {
+            SecretInputError::Failed(
+                "unable to read hidden TTY input; pipe key via stdin instead".to_owned(),
+            )
+        })?;
     eprintln!();
+    if out.status.code() == Some(130) {
+        return Err(SecretInputError::Cancelled);
+    }
+    if out.status.code() == Some(3) {
+        return Err(SecretInputError::Failed(format!(
+            "API key input exceeds {MAX_API_KEY_BYTES} bytes"
+        )));
+    }
     if !out.status.success() {
-        return Err("unable to read hidden TTY input; pipe key via stdin instead".to_owned());
+        return Err(SecretInputError::Failed(
+            "unable to read hidden TTY input; pipe key via stdin instead".to_owned(),
+        ));
     }
     let raw = std::str::from_utf8(&out.stdout)
-        .map_err(|_| "API key input is not valid UTF-8".to_owned())?;
-    validate_and_normalize_secret(raw).map_err(|_| {
-        format!(
-            "invalid API key (must be 1..={MAX_SECRET_BYTES} printable non-whitespace ASCII chars)"
-        )
-    })
+        .map_err(|_| SecretInputError::Failed("API key input is not valid UTF-8".to_owned()))?;
+    validate_and_normalize_secret(raw).map_err(|_| SecretInputError::Failed(invalid_api_key_msg()))
 }
 
 #[cfg(not(any(unix, windows)))]
-fn read_secret_from_tty(_provider: ProviderId, _account: &str) -> Result<String, String> {
-    Err("hidden TTY input is unavailable on this platform; pipe key via stdin instead".to_owned())
+fn read_secret_from_tty(_provider: ProviderId, _account: &str) -> Result<String, SecretInputError> {
+    Err(SecretInputError::Failed(
+        "hidden TTY input is unavailable on this platform; pipe key via stdin instead".to_owned(),
+    ))
 }
 
 /// Reads an API key from piped stdin or a no-echo TTY prompt. Never accepts CLI argument secrets.
 ///
 /// # Errors
 ///
-/// Returns a redacted error if reading fails or validation rejects the secret.
+/// Returns [`SecretInputError::Cancelled`] on Ctrl-C or [`SecretInputError::Failed`] on read or
+/// validation errors.
 pub fn read_secret_interactive_or_stdin(
     provider: ProviderId,
     account: &str,
-) -> Result<String, String> {
+) -> Result<String, SecretInputError> {
     if std::io::stdin().is_terminal() {
         read_secret_from_tty(provider, account)
     } else {
-        read_secret_from_reader(std::io::stdin().lock())
+        read_secret_from_reader(std::io::stdin().lock()).map_err(SecretInputError::Failed)
     }
 }
 
@@ -212,25 +296,53 @@ fn load_editable_auth_index_in_dir(pace_dir: &Path) -> Result<AuthIndex, String>
     }
 }
 
-fn remove_files_in_dir(dir: &Path, filenames: &[&str]) -> Result<(), String> {
-    for name in filenames {
-        let path = dir.join(name);
-        match fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(format!("failed to remove {}: {err}", path.display())),
-        }
-    }
-    Ok(())
+struct CleanupReport {
+    removed: Vec<&'static str>,
+    failed: Vec<String>,
 }
 
-/// Stores a validated API key in `store`, updates `auth-index.json` under lock, and invalidates
-/// `last-snapshot.json`.
+fn cleanup_provider_caches(cache_pace_dir: Option<&Path>, provider: ProviderId) -> CleanupReport {
+    let mut report = CleanupReport {
+        removed: Vec::new(),
+        failed: Vec::new(),
+    };
+    let Some(dir) = cache_pace_dir else {
+        return report;
+    };
+    let mut targets: Vec<&'static str> = vec!["last-snapshot.json"];
+    if let Some(pair) = provider_balance_cache_files(provider) {
+        targets.extend_from_slice(&pair);
+    }
+    for name in targets {
+        let path = dir.join(name);
+        match fs::remove_file(&path) {
+            Ok(()) => report.removed.push(name),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => report.failed.push(format!("{name}: {err}")),
+        }
+    }
+    report
+}
+
+fn format_incomplete_cleanup(prefix: &str, report: &CleanupReport) -> String {
+    let removed = if report.removed.is_empty() {
+        "none".to_owned()
+    } else {
+        report.removed.join(", ")
+    };
+    format!(
+        "{prefix}, but cache cleanup was incomplete (removed: {removed}; failed: {})",
+        report.failed.join("; ")
+    )
+}
+
+/// Validates and prepares the index, acquires `auth-index.lock` BEFORE mutating `store`, rolls
+/// back new keyring entries if saving `auth-index.json` fails, and clears all provider caches.
 ///
 /// # Errors
 ///
 /// Returns an error if validation fails, `config_base`/`subdirs` is symlinked, `auth-index.json`
-/// is corrupt, the secret store fails, or disk persistence fails.
+/// is corrupt, the secret store fails, saving fails, or cache cleanup is incomplete.
 #[allow(
     clippy::too_many_arguments,
     reason = "2026-12-29: explicit DI boundaries for isolated CLI unit testing"
@@ -252,15 +364,9 @@ pub fn execute_auth_set(
             provider.cli_slug()
         )
     })?;
-    let account = validate_account_label(account_raw).map_err(|_| {
-        "invalid account label (expected 1..=64 chars of [a-zA-Z0-9._@-])".to_owned()
-    })?;
+    let account = parse_auth_account(account_raw)?;
     validate_region_for_provider(provider, region)?;
-    let secret = validate_and_normalize_secret(secret_raw).map_err(|_| {
-        format!(
-            "invalid API key (must be 1..={MAX_SECRET_BYTES} printable non-whitespace ASCII chars)"
-        )
-    })?;
+    let secret = validate_and_normalize_secret(secret_raw).map_err(|_| invalid_api_key_msg())?;
 
     let pace_dir = ensure_real_subdirs(config_base, config_subdirs)?;
     let config_root = pace_dir
@@ -268,33 +374,70 @@ pub fn execute_auth_set(
         .ok_or_else(|| "invalid auth config directory".to_owned())?;
     with_auth_index_lock(&pace_dir, || {
         let mut index = load_editable_auth_index_in_dir(&pace_dir)?;
+        let had_existing = index
+            .entries
+            .iter()
+            .any(|e| e.provider_id == provider && e.account_label == account);
         index.upsert(AuthIndexEntry {
             provider_id: provider,
             account_label: account.clone(),
             region,
             updated_at_unix_secs: now_secs,
+            revision: 0,
         })?;
+        // Preflight serialized size before mutating the OS secret store.
+        let encoded = serde_json::to_string_pretty(&index)
+            .map_err(|err| format!("failed to serialize {AUTH_INDEX_FILE_NAME}: {err}"))?;
+        if encoded.len() + 1 > MAX_AUTH_INDEX_FILE_BYTES {
+            return Err(format!(
+                "serialized {AUTH_INDEX_FILE_NAME} exceeds {MAX_AUTH_INDEX_FILE_BYTES} byte limit"
+            ));
+        }
+
         store
             .set(provider, &account, &secret)
             .map_err(|err| err.to_string())?;
-        let path = save_auth_index_to_dir(config_root, &index)?;
-        if let Some(cache_dir) = cache_pace_dir {
-            remove_files_in_dir(cache_dir, &["last-snapshot.json"])?;
+        let path = match save_auth_index_to_dir(config_root, &index) {
+            Ok(p) => p,
+            Err(save_err) => {
+                if !had_existing {
+                    return match store.delete(provider, &account) {
+                        Ok(_) => Err(format!(
+                            "failed to update {AUTH_INDEX_FILE_NAME} ({save_err}); rolled back new OS secret-store entry"
+                        )),
+                        Err(_) => Err(format!(
+                            "failed to update {AUTH_INDEX_FILE_NAME} ({save_err}); rollback failed and OS secret-store entry may remain"
+                        )),
+                    };
+                }
+                return Err(format!(
+                    "updated OS secret-store entry, but failed to update {AUTH_INDEX_FILE_NAME}: {save_err}"
+                ));
+            }
+        };
+
+        let report = cleanup_provider_caches(cache_pace_dir, provider);
+        if !report.failed.is_empty() {
+            return Err(format_incomplete_cleanup(
+                "stored API key and updated auth-index.json",
+                &report,
+            ));
         }
         Ok(path)
     })
 }
 
-/// Deletes an API key from `store`, removes its slot from `auth-index.json`, removes provider
-/// balance/backoff caches, and invalidates `last-snapshot.json`.
+/// Acquires `auth-index.lock` BEFORE deleting from `store`, validates `auth-index.json` first,
+/// updates the index if present, and attempts all independent cache cleanup steps.
 ///
 /// # Errors
 ///
 /// Returns an error if validation fails, `auth-index.json` is corrupt or symlinked, the secret
-/// store fails, or cache cleanup fails.
+/// store fails, saving fails, or cache cleanup is incomplete.
 pub fn execute_auth_delete(
     store: &dyn SecretStore,
-    config_pace_dir: Option<&Path>,
+    config_base: &Path,
+    config_subdirs: &[&str],
     cache_pace_dir: Option<&Path>,
     provider: ProviderId,
     account_raw: &str,
@@ -305,37 +448,34 @@ pub fn execute_auth_delete(
             provider.cli_slug()
         )
     })?;
-    let account = validate_account_label(account_raw).map_err(|_| {
-        "invalid account label (expected 1..=64 chars of [a-zA-Z0-9._@-])".to_owned()
-    })?;
+    let account = parse_auth_account(account_raw)?;
 
-    let deleted_secret = store
-        .delete(provider, &account)
-        .map_err(|err| err.to_string())?;
-    let removed_entry = if let Some(pace_dir) = config_pace_dir {
-        let config_root = pace_dir
-            .parent()
-            .ok_or_else(|| "invalid auth config directory".to_owned())?;
-        with_auth_index_lock(pace_dir, || {
-            let mut index = load_editable_auth_index_in_dir(pace_dir)?;
-            let removed = index.remove(provider, &account);
-            if removed {
-                save_auth_index_to_dir(config_root, &index)?;
-            }
-            Ok(removed)
-        })?
-    } else {
-        false
-    };
-
-    if let Some(cache_dir) = cache_pace_dir {
-        let mut files: Vec<&str> = vec!["last-snapshot.json"];
-        if let Some(pair) = provider_balance_cache_files(provider) {
-            files.extend_from_slice(&pair);
+    let pace_dir = ensure_real_subdirs(config_base, config_subdirs)?;
+    let config_root = pace_dir
+        .parent()
+        .ok_or_else(|| "invalid auth config directory".to_owned())?;
+    with_auth_index_lock(&pace_dir, || {
+        let mut index = load_editable_auth_index_in_dir(&pace_dir)?;
+        let removed_entry = index.remove(provider, &account);
+        let deleted_secret = store
+            .delete(provider, &account)
+            .map_err(|err| err.to_string())?;
+        if removed_entry && let Err(save_err) = save_auth_index_to_dir(config_root, &index) {
+            return Err(format!(
+                "deleted OS secret-store entry (existed: {deleted_secret}), but failed to update {AUTH_INDEX_FILE_NAME}: {save_err}"
+            ));
         }
-        remove_files_in_dir(cache_dir, &files)?;
-    }
-    Ok((deleted_secret, removed_entry))
+        let report = cleanup_provider_caches(cache_pace_dir, provider);
+        if !report.failed.is_empty() {
+            return Err(format_incomplete_cleanup(
+                &format!(
+                    "removed API key slot (secret deleted: {deleted_secret}, index removed: {removed_entry})"
+                ),
+                &report,
+            ));
+        }
+        Ok((deleted_secret, removed_entry))
+    })
 }
 
 /// Renders configured non-secret API key slots as JSON or a compact human table.
@@ -391,21 +531,23 @@ pub fn render_auth_list(index: &AuthIndex, json: bool) -> Result<String, serde_j
 #[cfg(test)]
 mod tests {
     use super::{
-        execute_auth_delete, execute_auth_set, parse_auth_provider, parse_auth_region,
-        read_secret_from_reader, render_auth_list,
+        execute_auth_delete, execute_auth_set, parse_auth_account, parse_auth_provider,
+        parse_auth_region, read_secret_from_reader, render_auth_list,
     };
     use pace_core::{ProviderId, SecretStore, SecretStoreError};
     use pace_providers::secret_store::{
-        ApiRegion, AuthIndex, AuthIndexLoad, load_auth_index_from_dir,
+        ApiRegion, AuthIndex, AuthIndexLoad, MAX_API_KEY_BYTES, load_auth_index_from_dir,
     };
     use std::collections::BTreeMap;
     use std::fs;
-    use std::sync::Mutex;
+    use std::sync::{Arc, Barrier, Mutex};
     use tempfile::TempDir;
 
     #[derive(Default)]
     struct FakeSecretStore {
         items: Mutex<BTreeMap<(ProviderId, String), String>>,
+        fail_set: bool,
+        fail_delete: bool,
     }
 
     impl SecretStore for FakeSecretStore {
@@ -428,6 +570,9 @@ mod tests {
             account: &str,
             secret: &str,
         ) -> Result<(), SecretStoreError> {
+            if self.fail_set {
+                return Err(SecretStoreError::PermissionDenied("denied".to_owned()));
+            }
             self.items
                 .lock()
                 .map_err(|_| SecretStoreError::Io("poisoned".to_owned()))?
@@ -436,6 +581,9 @@ mod tests {
         }
 
         fn delete(&self, provider: ProviderId, account: &str) -> Result<bool, SecretStoreError> {
+            if self.fail_delete {
+                return Err(SecretStoreError::PermissionDenied("denied".to_owned()));
+            }
             Ok(self
                 .items
                 .lock()
@@ -446,16 +594,26 @@ mod tests {
     }
 
     #[test]
-    fn read_secret_from_reader_validates_and_strips_trailing_crlf()
+    fn read_secret_from_reader_validates_portable_1024_boundary()
     -> Result<(), Box<dyn std::error::Error>> {
         assert_eq!(
             read_secret_from_reader(b"sk-test-123\r\n".as_slice())?,
             "sk-test-123"
         );
+        assert_eq!(
+            read_secret_from_reader(format!("{}\n", "k".repeat(MAX_API_KEY_BYTES)).as_bytes())?
+                .len(),
+            MAX_API_KEY_BYTES
+        );
+        assert!(
+            read_secret_from_reader(format!("{}\n", "k".repeat(MAX_API_KEY_BYTES + 1)).as_bytes())
+                .is_err()
+        );
         assert!(read_secret_from_reader(b"".as_slice()).is_err());
         assert!(read_secret_from_reader(b"sk-bad\x00key\n".as_slice()).is_err());
         assert!(read_secret_from_reader(b"sk-bad space\n".as_slice()).is_err());
-        assert!(read_secret_from_reader(vec![b'a'; 4100].as_slice()).is_err());
+        assert_eq!(parse_auth_account(" Work ")?, "work");
+        assert!(parse_auth_account("-work").is_err());
         Ok(())
     }
 
@@ -484,12 +642,16 @@ mod tests {
             &[".config", "pace"],
             Some(&cache_pace),
             provider,
-            "work",
+            "Work",
             region,
             &secret,
             1_800_000_001,
         )?;
+        // `set` clears snapshot, balance, and backoff caches for that provider only.
         assert!(!cache_pace.join("last-snapshot.json").exists());
+        assert!(!cache_pace.join("moonshot-balance.json").exists());
+        assert!(!cache_pace.join("moonshot-backoff.json").exists());
+        assert!(cache_pace.join("deepseek-balance.json").exists());
         assert_eq!(
             store.get(ProviderId::Kimi, "work")?.as_deref(),
             Some("sk-kimi-SECRET-987")
@@ -502,28 +664,169 @@ mod tests {
         let AuthIndexLoad::Loaded(idx) = load_auth_index_from_dir(&config_pace) else {
             return Err("expected loaded auth index".into());
         };
+        assert_eq!(idx.entries[0].account_label, "work");
+        assert_eq!(idx.entries[0].revision, 1);
         let table = render_auth_list(&idx, false)?;
         let json = render_auth_list(&idx, true)?;
         assert!(table.contains("kimi") && table.contains("work") && table.contains("cn"));
         assert!(!table.contains("SECRET") && !json.contains("SECRET"));
         let roundtrip: AuthIndex = serde_json::from_str(&json)?;
         assert_eq!(roundtrip, idx);
+        Ok(())
+    }
 
-        fs::write(cache_pace.join("last-snapshot.json"), "{}")?;
-        let (deleted_secret, removed_entry) = execute_auth_delete(
+    #[test]
+    fn auth_index_corrupt_backend_failure_and_partial_cleanup()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let cache_pace = tmp.path().join(".cache/pace");
+        let config_pace = tmp.path().join(".config/pace");
+        fs::create_dir_all(&cache_pace)?;
+        let store = FakeSecretStore::default();
+        let secret = read_secret_from_reader(b"sk-kimi-SECRET-987\n".as_slice())?;
+        let provider = ProviderId::Kimi;
+        let region = Some(ApiRegion::Cn);
+        let path = execute_auth_set(
             &store,
-            Some(&config_pace),
+            tmp.path(),
+            &[".config", "pace"],
             Some(&cache_pace),
-            ProviderId::Kimi,
-            "work",
+            provider,
+            "Work",
+            region,
+            &secret,
+            1_800_000_001,
         )?;
-        assert!(deleted_secret && removed_entry);
-        assert_eq!(store.get(ProviderId::Kimi, "work")?, None);
+        let raw_idx = fs::read_to_string(&path)?;
+
+        // Corrupt index blocks keyring mutations on both set and delete.
+        fs::write(config_pace.join("auth-index.json"), "{corrupt")?;
+        let cfg = &[".config", "pace"];
+        let c = Some(cache_pace.as_path());
+        assert!(
+            execute_auth_set(
+                &store,
+                tmp.path(),
+                cfg,
+                c,
+                provider,
+                "other",
+                region,
+                &secret,
+                1_800_000_002
+            )
+            .is_err()
+        );
+        assert_eq!(store.get(ProviderId::Kimi, "other")?, None);
+        assert!(execute_auth_delete(&store, tmp.path(), cfg, c, provider, "work").is_err());
+        assert_eq!(
+            store.get(ProviderId::Kimi, "work")?.as_deref(),
+            Some("sk-kimi-SECRET-987")
+        );
+
+        // Failed keyring ops leave index intact.
+        fs::write(&path, raw_idx)?;
+        let fail_store = FakeSecretStore {
+            fail_set: true,
+            fail_delete: true,
+            ..FakeSecretStore::default()
+        };
+        assert!(
+            execute_auth_set(
+                &fail_store,
+                tmp.path(),
+                cfg,
+                c,
+                provider,
+                "newslot",
+                region,
+                &secret,
+                1_800_000_003
+            )
+            .is_err()
+        );
+        assert!(execute_auth_delete(&fail_store, tmp.path(), cfg, c, provider, "work").is_err());
+        let AuthIndexLoad::Loaded(still_there) = load_auth_index_from_dir(&config_pace) else {
+            return Err("expected index preserved after backend error".into());
+        };
+        assert_eq!(still_there.entries.len(), 1);
+
+        // Complete cleanup: failing unlink on one file still deletes sibling provider caches.
+        fs::create_dir_all(cache_pace.join("last-snapshot.json"))?;
+        fs::write(cache_pace.join("moonshot-balance.json"), "{}")?;
+        fs::write(cache_pace.join("moonshot-backoff.json"), "{}")?;
+        fs::write(cache_pace.join("deepseek-balance.json"), "{}")?;
+        let err = execute_auth_delete(&store, tmp.path(), cfg, c, provider, "work")
+            .err()
+            .ok_or("expected partial cleanup error")?;
+        assert!(err.contains("incomplete"));
         assert!(!cache_pace.join("moonshot-balance.json").exists());
         assert!(!cache_pace.join("moonshot-backoff.json").exists());
-        assert!(!cache_pace.join("last-snapshot.json").exists());
-        // Unrelated provider cache stays intact.
         assert!(cache_pace.join("deepseek-balance.json").exists());
+        assert_eq!(store.get(ProviderId::Kimi, "work")?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_set_and_delete_stay_consistent_under_auth_index_lock()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let store = Arc::new(FakeSecretStore::default());
+        let barrier = Arc::new(Barrier::new(2));
+        let root = tmp.path().to_path_buf();
+
+        let h_set = {
+            let s = Arc::clone(&store);
+            let b = Arc::clone(&barrier);
+            let r = root.clone();
+            std::thread::spawn(move || -> Result<(), String> {
+                b.wait();
+                for i in 0_u64..10 {
+                    execute_auth_set(
+                        s.as_ref(),
+                        &r,
+                        &[".config", "pace"],
+                        None,
+                        ProviderId::DeepSeek,
+                        "shared",
+                        None,
+                        &format!("sk-val-{i}"),
+                        1_800_000_000 + i,
+                    )?;
+                }
+                Ok(())
+            })
+        };
+        let h_del = {
+            let s = Arc::clone(&store);
+            let b = Arc::clone(&barrier);
+            let r = root.clone();
+            std::thread::spawn(move || -> Result<(), String> {
+                b.wait();
+                for _ in 0..10 {
+                    let _ = execute_auth_delete(
+                        s.as_ref(),
+                        &r,
+                        &[".config", "pace"],
+                        None,
+                        ProviderId::DeepSeek,
+                        "shared",
+                    )?;
+                }
+                Ok(())
+            })
+        };
+
+        h_set.join().map_err(|_| "set thread panicked")??;
+        h_del.join().map_err(|_| "del thread panicked")??;
+
+        let idx_present = match load_auth_index_from_dir(&root.join(".config/pace")) {
+            AuthIndexLoad::Missing => false,
+            AuthIndexLoad::Loaded(idx) => !idx.entries.is_empty(),
+            AuthIndexLoad::Corrupt(err) => return Err(err.into()),
+        };
+        let secret_present = store.get(ProviderId::DeepSeek, "shared")?.is_some();
+        assert_eq!(idx_present, secret_present);
         Ok(())
     }
 }

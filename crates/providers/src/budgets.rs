@@ -233,13 +233,14 @@ where
 
 pub(crate) fn config_file_candidates(fs: &dyn FileSystem, file_name: &str) -> Vec<String> {
     let mut candidates = Vec::new();
+    // Match CLI target resolution: treat `fs.config_dir()` as the single authoritative root
+    // whenever present, falling back to `~/.config` only when no config dir is reported.
     if let Some(config_dir) = fs.config_dir() {
         push_unique_path(
             &mut candidates,
             join_path(&config_dir, &["pace", file_name]),
         );
-    }
-    if let Some(home) = fs.home_dir() {
+    } else if let Some(home) = fs.home_dir() {
         push_unique_path(
             &mut candidates,
             join_path(home, &[".config", "pace", file_name]),

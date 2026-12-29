@@ -7,6 +7,8 @@ use pace_core::{
     SecretStoreError,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::fmt;
 use std::path::{Path, PathBuf};
 
 /// Providers currently permitted to store opt-in API keys in the OS secret store.
@@ -37,8 +39,8 @@ pub const MAX_AUTH_INDEX_ENTRIES: usize = 64;
 /// Default account slot label when `--account` is omitted.
 pub const DEFAULT_ACCOUNT_LABEL: &str = "default";
 
-/// Maximum API key byte length accepted after trimming trailing line endings.
-pub const MAX_SECRET_BYTES: usize = 4096;
+/// Maximum API key byte length accepted across Linux, macOS `security -i`, and Windows `CREDENTIALW`.
+pub const MAX_API_KEY_BYTES: usize = 1024;
 
 /// Maximum account label length in ASCII bytes.
 pub const MAX_ACCOUNT_LEN: usize = 64;
@@ -104,7 +106,7 @@ switch ($action) {
         } finally { [PaceCred]::CredFree($ptr) }
     }
     'set' {
-        if ([string]::IsNullOrEmpty($secret)) { exit 2 }
+        if ([string]::IsNullOrEmpty($secret) -or $secret.Length -gt 1024) { exit 2 }
         $bytes = [Text.Encoding]::Unicode.GetBytes($secret)
         $blob = [Runtime.InteropServices.Marshal]::AllocCoTaskMem($bytes.Length)
         try {
@@ -180,13 +182,16 @@ impl ApiRegion {
 pub struct AuthIndexEntry {
     /// Provider owning this credential slot.
     pub provider_id: ProviderId,
-    /// Validated account slot label (e.g. `"default"`, `"work"`).
+    /// Validated canonical lowercase account slot label (e.g. `"default"`, `"work"`).
     pub account_label: String,
     /// Optional API region (only valid for [`ProviderId::Kimi`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub region: Option<ApiRegion>,
     /// UNIX timestamp (seconds) when this slot was last updated.
     pub updated_at_unix_secs: u64,
+    /// Monotonic non-secret revision bumped on every replacement (including same-second updates).
+    #[serde(default)]
+    pub revision: u64,
 }
 
 /// Persisted zero-secret index of configured OS-secret-store provider slots.
@@ -212,6 +217,9 @@ impl Default for AuthIndex {
 impl AuthIndex {
     /// Inserts or updates a validated slot entry in deterministic sorted order.
     ///
+    /// Normalizes `account_label` to lowercase ASCII and bumps `revision` monotonically even when
+    /// replaced within the same second.
+    ///
     /// # Errors
     ///
     /// Returns an error if the provider is unsupported, account label or region is invalid,
@@ -224,7 +232,8 @@ impl AuthIndex {
             )
         })?;
         entry.account_label = validate_account_label(&entry.account_label).map_err(|_| {
-            "invalid account label (expected 1..=64 chars of [a-zA-Z0-9._@-])".to_owned()
+            "invalid account label (expected 1..=64 chars matching [a-z0-9][a-z0-9._@-]*)"
+                .to_owned()
         })?;
         validate_region_for_provider(entry.provider_id, entry.region)?;
 
@@ -233,6 +242,7 @@ impl AuthIndex {
             .iter_mut()
             .find(|e| e.provider_id == entry.provider_id && e.account_label == entry.account_label)
         {
+            entry.revision = existing.revision.max(entry.revision).saturating_add(1);
             *existing = entry;
         } else {
             if self.entries.len() >= MAX_AUTH_INDEX_ENTRIES {
@@ -240,6 +250,7 @@ impl AuthIndex {
                     "auth index contains {MAX_AUTH_INDEX_ENTRIES} entries (limit reached)"
                 ));
             }
+            entry.revision = entry.revision.max(1);
             self.entries.push(entry);
         }
         self.entries.sort_by(|a, b| {
@@ -253,9 +264,10 @@ impl AuthIndex {
 
     /// Removes the entry matching `(provider_id, account_label)`, returning `true` if removed.
     pub fn remove(&mut self, provider_id: ProviderId, account_label: &str) -> bool {
+        let canonical = account_label.trim().to_ascii_lowercase();
         let before = self.entries.len();
         self.entries
-            .retain(|e| !(e.provider_id == provider_id && e.account_label == account_label));
+            .retain(|e| !(e.provider_id == provider_id && e.account_label == canonical));
         self.entries.len() != before
     }
 }
@@ -297,21 +309,26 @@ pub fn validate_auth_provider(provider: ProviderId) -> Result<(), SecretStoreErr
     }
 }
 
-/// Trims surrounding whitespace and validates an account label (`1..=64` ASCII `[a-zA-Z0-9._@-]`).
+/// Trims whitespace, lowercases ASCII, and validates an account label (`[a-z0-9][a-z0-9._@-]{0,63}`).
+///
+/// Lowercasing avoids case-insensitive slot collisions on Windows Credential Manager, and
+/// requiring a leading alphanumeric avoids leading-hyphen option parsing across CLI tools.
 ///
 /// # Errors
 ///
-/// Returns [`SecretStoreError::InvalidKey`] when the trimmed label is empty, too long, or
+/// Returns [`SecretStoreError::InvalidKey`] when the normalized label is empty, too long, or
 /// contains disallowed characters.
 pub fn validate_account_label(raw: &str) -> Result<String, SecretStoreError> {
-    let trimmed = raw.trim();
-    let valid = !trimmed.is_empty()
-        && trimmed.len() <= MAX_ACCOUNT_LEN
-        && trimmed
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'@' | b'-'));
+    let normalized = raw.trim().to_ascii_lowercase();
+    let bytes = normalized.as_bytes();
+    let valid = !bytes.is_empty()
+        && bytes.len() <= MAX_ACCOUNT_LEN
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes[1..]
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'@' | b'-'));
     if valid {
-        Ok(trimmed.to_owned())
+        Ok(normalized)
     } else {
         Err(SecretStoreError::InvalidKey(
             "invalid account label".to_owned(),
@@ -321,8 +338,8 @@ pub fn validate_account_label(raw: &str) -> Result<String, SecretStoreError> {
 
 /// Trims trailing `\r`/`\n` and validates an API key payload.
 ///
-/// Rejects empty values, payloads exceeding `4096` bytes, and any byte `< 0x21` or `>= 0x7f`
-/// (blocking all whitespace, NUL, CR, LF, and control characters).
+/// Rejects empty values, payloads exceeding [`MAX_API_KEY_BYTES`] (`1024`), and any byte `< 0x21`
+/// or `>= 0x7f` (blocking all whitespace, NUL, CR, LF, and control characters).
 ///
 /// # Errors
 ///
@@ -330,7 +347,7 @@ pub fn validate_account_label(raw: &str) -> Result<String, SecretStoreError> {
 pub fn validate_and_normalize_secret(raw: &str) -> Result<String, SecretStoreError> {
     let trimmed = raw.trim_end_matches(['\r', '\n']);
     let valid = !trimmed.is_empty()
-        && trimmed.len() <= MAX_SECRET_BYTES
+        && trimmed.len() <= MAX_API_KEY_BYTES
         && trimmed.bytes().all(|b| (0x21..0x7f).contains(&b));
     if valid {
         Ok(trimmed.to_owned())
@@ -365,7 +382,13 @@ pub fn auth_index_path(config_root: &Path) -> PathBuf {
     config_root.join("pace").join(AUTH_INDEX_FILE_NAME)
 }
 
-fn validate_loaded_auth_index(index: AuthIndex) -> Result<AuthIndex, String> {
+/// Validates schema version, entry count, canonical lowercase labels, slot uniqueness, supported
+/// providers, and Kimi-only regions. Shared by both load and save paths.
+///
+/// # Errors
+///
+/// Returns an error describing the first validation violation.
+pub fn validate_auth_index(index: &AuthIndex) -> Result<(), String> {
     if index.schema_version != AUTH_INDEX_SCHEMA_VERSION {
         return Err(format!(
             "unsupported auth index schema_version {}, expected {AUTH_INDEX_SCHEMA_VERSION}",
@@ -378,6 +401,7 @@ fn validate_loaded_auth_index(index: AuthIndex) -> Result<AuthIndex, String> {
             index.entries.len()
         ));
     }
+    let mut seen: BTreeSet<(&str, &str)> = BTreeSet::new();
     for entry in &index.entries {
         validate_auth_provider(entry.provider_id).map_err(|_| {
             format!(
@@ -385,11 +409,21 @@ fn validate_loaded_auth_index(index: AuthIndex) -> Result<AuthIndex, String> {
                 entry.provider_id.cli_slug()
             )
         })?;
-        validate_account_label(&entry.account_label)
+        let canonical = validate_account_label(&entry.account_label)
             .map_err(|_| "invalid account label in auth index".to_owned())?;
+        if canonical != entry.account_label {
+            return Err("auth index account label must be canonical lowercase".to_owned());
+        }
+        if !seen.insert((entry.provider_id.cli_slug(), entry.account_label.as_str())) {
+            return Err(format!(
+                "duplicate auth index slot `{}` ({})",
+                entry.provider_id.cli_slug(),
+                entry.account_label
+            ));
+        }
         validate_region_for_provider(entry.provider_id, entry.region)?;
     }
-    Ok(index)
+    Ok(())
 }
 
 /// Loads `auth-index.json` directly from a verified directory without following symlinks.
@@ -401,8 +435,8 @@ pub fn load_auth_index_from_dir(pace_dir: &Path) -> AuthIndexLoad {
         MAX_AUTH_INDEX_FILE_BYTES,
     ) {
         Ok(None) => AuthIndexLoad::Missing,
-        Ok(Some(idx)) => match validate_loaded_auth_index(idx) {
-            Ok(valid) => AuthIndexLoad::Loaded(valid),
+        Ok(Some(idx)) => match validate_auth_index(&idx) {
+            Ok(()) => AuthIndexLoad::Loaded(idx),
             Err(err) => AuthIndexLoad::Corrupt(err),
         },
         Err(err) => AuthIndexLoad::Corrupt(err),
@@ -426,8 +460,8 @@ where
 pub fn load_auth_index(fs: &dyn FileSystem) -> AuthIndexLoad {
     match load_json_config::<AuthIndex>(fs, AUTH_INDEX_FILE_NAME, MAX_AUTH_INDEX_FILE_BYTES) {
         Ok(None) => AuthIndexLoad::Missing,
-        Ok(Some(idx)) => match validate_loaded_auth_index(idx) {
-            Ok(valid) => AuthIndexLoad::Loaded(valid),
+        Ok(Some(idx)) => match validate_auth_index(&idx) {
+            Ok(()) => AuthIndexLoad::Loaded(idx),
             Err(err) => AuthIndexLoad::Corrupt(err),
         },
         Err(err) => AuthIndexLoad::Corrupt(err),
@@ -447,18 +481,7 @@ pub fn auth_index_state_fingerprint(fs: &dyn FileSystem) -> Option<String> {
 /// Returns an error if validation fails, the config directory or target is a symlink, the
 /// serialized payload exceeds [`MAX_AUTH_INDEX_FILE_BYTES`], or disk persistence fails.
 pub fn save_auth_index_to_dir(config_root: &Path, index: &AuthIndex) -> Result<PathBuf, String> {
-    if index.schema_version != AUTH_INDEX_SCHEMA_VERSION {
-        return Err(format!(
-            "unsupported auth index schema_version {}, expected {AUTH_INDEX_SCHEMA_VERSION}",
-            index.schema_version
-        ));
-    }
-    if index.entries.len() > MAX_AUTH_INDEX_ENTRIES {
-        return Err(format!(
-            "auth index contains {} entries, max is {MAX_AUTH_INDEX_ENTRIES}",
-            index.entries.len()
-        ));
-    }
+    validate_auth_index(index)?;
     save_json_to_dir_atomic(
         config_root,
         AUTH_INDEX_FILE_NAME,
@@ -529,11 +552,21 @@ impl SecretStorePlatform {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct SecretCommandSpec {
     program: &'static str,
     args: Vec<String>,
     stdin: Option<String>,
+}
+
+impl fmt::Debug for SecretCommandSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SecretCommandSpec")
+            .field("program", &self.program)
+            .field("arg_count", &self.args.len())
+            .field("has_stdin", &self.stdin.is_some())
+            .finish()
+    }
 }
 
 fn escape_security_interactive_arg(raw: &str) -> String {
@@ -548,6 +581,19 @@ fn escape_security_interactive_arg(raw: &str) -> String {
     out
 }
 
+fn windows_cred_spec(stdin: String) -> SecretCommandSpec {
+    SecretCommandSpec {
+        program: "powershell.exe",
+        args: vec![
+            "-NoProfile".to_owned(),
+            "-NonInteractive".to_owned(),
+            "-Command".to_owned(),
+            WINDOWS_CRED_PS_SCRIPT.to_owned(),
+        ],
+        stdin: Some(stdin),
+    }
+}
+
 fn build_secret_get_spec(
     platform: SecretStorePlatform,
     provider: ProviderId,
@@ -559,6 +605,7 @@ fn build_secret_get_spec(
             program: "secret-tool",
             args: vec![
                 "lookup".to_owned(),
+                "--".to_owned(),
                 "service".to_owned(),
                 SECRET_STORE_SERVICE_NAME.to_owned(),
                 "provider".to_owned(),
@@ -580,18 +627,9 @@ fn build_secret_get_spec(
             ],
             stdin: None,
         },
-        SecretStorePlatform::Windows => SecretCommandSpec {
-            program: "powershell.exe",
-            args: vec![
-                "-NoProfile".to_owned(),
-                "-NonInteractive".to_owned(),
-                "-Command".to_owned(),
-                WINDOWS_CRED_PS_SCRIPT.to_owned(),
-            ],
-            stdin: Some(format!(
-                "get\n{SECRET_STORE_SERVICE_NAME}:{slug}:{account}\n"
-            )),
-        },
+        SecretStorePlatform::Windows => windows_cred_spec(format!(
+            "get\n{SECRET_STORE_SERVICE_NAME}:{slug}:{account}\n"
+        )),
     }
 }
 
@@ -608,6 +646,7 @@ fn build_secret_set_spec(
             args: vec![
                 "store".to_owned(),
                 format!("--label=pace {slug} ({account})"),
+                "--".to_owned(),
                 "service".to_owned(),
                 SECRET_STORE_SERVICE_NAME.to_owned(),
                 "provider".to_owned(),
@@ -627,18 +666,9 @@ fn build_secret_set_spec(
                 )),
             }
         }
-        SecretStorePlatform::Windows => SecretCommandSpec {
-            program: "powershell.exe",
-            args: vec![
-                "-NoProfile".to_owned(),
-                "-NonInteractive".to_owned(),
-                "-Command".to_owned(),
-                WINDOWS_CRED_PS_SCRIPT.to_owned(),
-            ],
-            stdin: Some(format!(
-                "set\n{SECRET_STORE_SERVICE_NAME}:{slug}:{account}\n{secret}\n"
-            )),
-        },
+        SecretStorePlatform::Windows => windows_cred_spec(format!(
+            "set\n{SECRET_STORE_SERVICE_NAME}:{slug}:{account}\n{secret}\n"
+        )),
     }
 }
 
@@ -653,6 +683,7 @@ fn build_secret_delete_spec(
             program: "secret-tool",
             args: vec![
                 "clear".to_owned(),
+                "--".to_owned(),
                 "service".to_owned(),
                 SECRET_STORE_SERVICE_NAME.to_owned(),
                 "provider".to_owned(),
@@ -673,18 +704,9 @@ fn build_secret_delete_spec(
             ],
             stdin: None,
         },
-        SecretStorePlatform::Windows => SecretCommandSpec {
-            program: "powershell.exe",
-            args: vec![
-                "-NoProfile".to_owned(),
-                "-NonInteractive".to_owned(),
-                "-Command".to_owned(),
-                WINDOWS_CRED_PS_SCRIPT.to_owned(),
-            ],
-            stdin: Some(format!(
-                "delete\n{SECRET_STORE_SERVICE_NAME}:{slug}:{account}\n"
-            )),
-        },
+        SecretStorePlatform::Windows => windows_cred_spec(format!(
+            "delete\n{SECRET_STORE_SERVICE_NAME}:{slug}:{account}\n"
+        )),
     }
 }
 
@@ -786,11 +808,10 @@ impl SecretStore for OsSecretStore<'_> {
         let out = run_secret_spec(self.cmd, &spec)?;
         if out.exit_code == 0 {
             let trimmed = out.stdout.trim_end_matches(['\r', '\n']);
-            return if trimmed.is_empty() {
-                Ok(None)
-            } else {
-                Ok(Some(trimmed.to_owned()))
-            };
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            return validate_and_normalize_secret(trimmed).map(Some);
         }
         if is_not_found_output(self.platform, &out) {
             return Ok(None);
@@ -835,10 +856,11 @@ impl SecretStore for OsSecretStore<'_> {
 mod tests {
     use super::{
         AUTH_INDEX_SCHEMA_VERSION, ApiRegion, AuthIndex, AuthIndexEntry, AuthIndexLoad,
-        NullSecretStore, OsSecretStore, SecretStorePlatform, auth_index_state_fingerprint,
-        build_secret_delete_spec, build_secret_get_spec, build_secret_set_spec, load_auth_index,
-        load_auth_index_from_dir, save_auth_index_to_dir, validate_account_label,
-        validate_and_normalize_secret, validate_auth_provider, with_auth_index_lock,
+        MAX_API_KEY_BYTES, NullSecretStore, OsSecretStore, SecretStorePlatform,
+        auth_index_state_fingerprint, build_secret_delete_spec, build_secret_get_spec,
+        build_secret_set_spec, load_auth_index, load_auth_index_from_dir, save_auth_index_to_dir,
+        validate_account_label, validate_and_normalize_secret, validate_auth_index,
+        validate_auth_provider, with_auth_index_lock,
     };
     use crate::fs_adapter::RealFileSystem;
     use pace_core::{
@@ -909,7 +931,7 @@ mod tests {
     }
 
     #[test]
-    fn command_builders_never_place_secret_in_argv_across_all_three_platforms() {
+    fn command_builders_never_place_secret_in_argv_and_redact_debug() {
         let secret = r#"sk-or-v1-SECRET"$'\`999"#;
         for platform in [
             SecretStorePlatform::Linux,
@@ -924,6 +946,10 @@ mod tests {
                     .any(|a| a.contains(secret) || a.contains("SECRET")),
                 "secret leaked in args for {platform:?}"
             );
+            assert!(!format!("{set_spec:?}").contains("SECRET"));
+            if platform == SecretStorePlatform::Linux {
+                assert!(set_spec.args.iter().any(|a| a == "--"));
+            }
             let stdin = set_spec.stdin.as_deref().unwrap_or("");
             if platform == SecretStorePlatform::MacOs {
                 assert!(stdin.contains(r#"sk-or-v1-SECRET\"$'\\`999"#));
@@ -945,10 +971,12 @@ mod tests {
         assert!(validate_auth_provider(ProviderId::ClaudePro).is_err());
 
         assert_eq!(
-            validate_account_label(" work@co._-1 ").ok().as_deref(),
+            validate_account_label(" Work@CO._-1 ").ok().as_deref(),
             Some("work@co._-1")
         );
         assert!(validate_account_label("").is_err());
+        assert!(validate_account_label("-work").is_err());
+        assert!(validate_account_label(".work").is_err());
         assert!(validate_account_label("bad space").is_err());
         assert!(validate_account_label("a/b").is_err());
         assert!(validate_account_label(&"a".repeat(65)).is_err());
@@ -965,7 +993,8 @@ mod tests {
         assert!(validate_and_normalize_secret("sk-bad\0nul").is_err());
         assert!(validate_and_normalize_secret("sk-bad\x1fctl").is_err());
         assert!(validate_and_normalize_secret("sk-bad\x7fdel").is_err());
-        assert!(validate_and_normalize_secret(&"x".repeat(4097)).is_err());
+        assert!(validate_and_normalize_secret(&"x".repeat(MAX_API_KEY_BYTES)).is_ok());
+        assert!(validate_and_normalize_secret(&"x".repeat(MAX_API_KEY_BYTES + 1)).is_err());
         assert_eq!(
             validate_and_normalize_secret("sk-valid-123\r\n")
                 .ok()
@@ -975,7 +1004,7 @@ mod tests {
     }
 
     #[test]
-    fn os_secret_store_handles_all_platforms_and_null_store_is_isolated()
+    fn os_secret_store_handles_all_platforms_invalid_reads_and_null_store()
     -> Result<(), Box<dyn std::error::Error>> {
         let null = NullSecretStore;
         assert_eq!(null.get(ProviderId::OpenRouter, "default")?, None);
@@ -990,7 +1019,7 @@ mod tests {
             SecretStorePlatform::Windows,
         ] {
             let store = OsSecretStore::with_platform(&runner, platform);
-            store.set(ProviderId::DeepSeek, "acct1", secret)?;
+            store.set(ProviderId::DeepSeek, "Acct1", secret)?;
             let args = runner.last_args.lock().map_err(|_| "lock poisoned")?;
             assert!(!args.iter().any(|a| a.contains(secret)));
             drop(args);
@@ -1000,6 +1029,20 @@ mod tests {
             );
             assert!(store.delete(ProviderId::DeepSeek, "acct1")?);
         }
+
+        // Backend returning control characters or oversized payload is rejected.
+        let bad_read = CaptureRunner::new(0, "sk-bad\x07bell\n", "");
+        assert!(matches!(
+            OsSecretStore::with_platform(&bad_read, SecretStorePlatform::Linux)
+                .get(ProviderId::Kimi, "default"),
+            Err(SecretStoreError::InvalidKey(_))
+        ));
+        let huge_read = CaptureRunner::new(0, &"x".repeat(MAX_API_KEY_BYTES + 1), "");
+        assert!(matches!(
+            OsSecretStore::with_platform(&huge_read, SecretStorePlatform::Linux)
+                .get(ProviderId::Kimi, "default"),
+            Err(SecretStoreError::InvalidKey(_))
+        ));
 
         let missing_linux = CaptureRunner::new(1, "", "");
         assert_eq!(
@@ -1022,7 +1065,7 @@ mod tests {
     }
 
     #[test]
-    fn auth_index_concurrent_writes_symlink_rejection_and_zero_secret_json()
+    fn auth_index_revision_uniqueness_permissions_and_symlink_rejection()
     -> Result<(), Box<dyn std::error::Error>> {
         let tmp = TempDir::new()?;
         let config_root = tmp.path().join(".config");
@@ -1048,13 +1091,14 @@ mod tests {
                             };
                             idx.upsert(AuthIndexEntry {
                                 provider_id: ProviderId::Kimi,
-                                account_label: format!("acct-{i}"),
+                                account_label: format!("Acct-{i}"),
                                 region: Some(if i % 2 == 0 {
                                     ApiRegion::Global
                                 } else {
                                     ApiRegion::Cn
                                 }),
                                 updated_at_unix_secs: 1_800_000_000 + i,
+                                revision: 0,
                             })?;
                             let _ = save_auth_index_to_dir(root_ref, &idx)?;
                             Ok(())
@@ -1073,37 +1117,109 @@ mod tests {
         let parsed: AuthIndex = serde_json::from_str(&raw)?;
         assert_eq!(parsed.schema_version, AUTH_INDEX_SCHEMA_VERSION);
         assert_eq!(parsed.entries.len(), 6);
+        assert!(
+            parsed
+                .entries
+                .iter()
+                .all(|e| e.account_label.starts_with("acct-"))
+        );
         for forbidden in ["secret", "token", "api_key", "hash", "prefix"] {
             assert!(!raw.to_ascii_lowercase().contains(forbidden));
         }
+        Ok(())
+    }
 
-        // Unknown fields and region on non-Kimi are rejected.
+    #[test]
+    fn auth_index_revision_uniqueness_permissions_and_symlinks()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let config_root = tmp.path().join(".config");
+        let pace_dir = config_root.join("pace");
+        fs::create_dir_all(&pace_dir)?;
+        let fs_handle = RealFileSystem::with_home(tmp.path().to_string_lossy().into_owned());
+
+        // Case-insensitive `Work` / `work` collapse to one slot and bump revision even at same timestamp.
         let mut idx = AuthIndex::default();
+        idx.upsert(AuthIndexEntry {
+            provider_id: ProviderId::DeepSeek,
+            account_label: "Work".to_owned(),
+            region: None,
+            updated_at_unix_secs: 1_800_000_100,
+            revision: 0,
+        })?;
+        save_auth_index_to_dir(&config_root, &idx)?;
+        let fp1 = auth_index_state_fingerprint(&fs_handle);
+        assert_eq!(idx.entries[0].account_label, "work");
+        assert_eq!(idx.entries[0].revision, 1);
+
+        idx.upsert(AuthIndexEntry {
+            provider_id: ProviderId::DeepSeek,
+            account_label: "work".to_owned(),
+            region: None,
+            updated_at_unix_secs: 1_800_000_100,
+            revision: 0,
+        })?;
+        assert_eq!(idx.entries.len(), 1);
+        assert_eq!(idx.entries[0].revision, 2);
+        save_auth_index_to_dir(&config_root, &idx)?;
+        assert_ne!(auth_index_state_fingerprint(&fs_handle), fp1);
+
+        // Duplicate slots, uppercase labels, unknown fields, and region on non-Kimi are rejected.
+        let dup_idx = AuthIndex {
+            schema_version: AUTH_INDEX_SCHEMA_VERSION,
+            entries: vec![
+                AuthIndexEntry {
+                    provider_id: ProviderId::DeepSeek,
+                    account_label: "work".to_owned(),
+                    region: None,
+                    updated_at_unix_secs: 1,
+                    revision: 1,
+                },
+                AuthIndexEntry {
+                    provider_id: ProviderId::DeepSeek,
+                    account_label: "work".to_owned(),
+                    region: None,
+                    updated_at_unix_secs: 2,
+                    revision: 2,
+                },
+            ],
+        };
+        assert!(validate_auth_index(&dup_idx).is_err());
+        assert!(save_auth_index_to_dir(&config_root, &dup_idx).is_err());
+
+        let upper_idx = AuthIndex {
+            schema_version: AUTH_INDEX_SCHEMA_VERSION,
+            entries: vec![AuthIndexEntry {
+                provider_id: ProviderId::DeepSeek,
+                account_label: "Work".to_owned(),
+                region: None,
+                updated_at_unix_secs: 1,
+                revision: 1,
+            }],
+        };
+        assert!(validate_auth_index(&upper_idx).is_err());
         assert!(
             idx.upsert(AuthIndexEntry {
                 provider_id: ProviderId::OpenRouter,
                 account_label: "default".to_owned(),
                 region: Some(ApiRegion::Cn),
                 updated_at_unix_secs: 1,
+                revision: 0,
             })
             .is_err()
         );
         let unknown_json = r#"{"schema_version":1,"entries":[],"api_key":"sk-nope"}"#;
         assert!(serde_json::from_str::<AuthIndex>(unknown_json).is_err());
 
-        let fp1 = auth_index_state_fingerprint(&fs_handle);
-        assert!(fp1.is_some());
-        idx.upsert(AuthIndexEntry {
-            provider_id: ProviderId::DeepSeek,
-            account_label: "default".to_owned(),
-            region: None,
-            updated_at_unix_secs: 2,
-        })?;
-        save_auth_index_to_dir(&config_root, &idx)?;
-        assert_ne!(auth_index_state_fingerprint(&fs_handle), fp1);
-
         #[cfg(unix)]
         {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(pace_dir.join("auth-index.json"))?
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+
             let sym_tmp = TempDir::new()?;
             let real_dir = sym_tmp.path().join("real");
             fs::create_dir_all(&real_dir)?;

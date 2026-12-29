@@ -17,7 +17,8 @@ pub const CURL_HTTP_STATUS_MARKER: &str = "__PACE_HTTP_STATUS__:";
 pub const DEFAULT_CURL_MAX_BYTES: usize = 65_536;
 
 const MAX_CURL_HEADER_NAME_BYTES: usize = 128;
-const MAX_CURL_HEADER_VALUE_BYTES: usize = 4096;
+// Fits a 4096-byte Bearer OAuth token (`"Bearer "` + 4096 bytes) without relaxing per-adapter caps.
+const MAX_CURL_HEADER_VALUE_BYTES: usize = 4096 + "Bearer ".len();
 const MAX_BACKOFF_FILE_BYTES: usize = 16 * 1024;
 
 /// Sanitized error returned by [`curl_get_json_with_headers`] and [`build_curl_get_config`].
@@ -70,8 +71,8 @@ pub fn hash_cred_generation(tag: &str, material: &[u8]) -> String {
 
 /// Validates and escapes a `curl --config` header value for double-quoted transport.
 ///
-/// Rejects empty strings, values exceeding `4096` bytes, NUL/CR/LF, and ASCII control bytes
-/// (`< 0x20` or `0x7f`). Escapes `\` and `"`.
+/// Rejects empty strings, values exceeding `4103` bytes (`"Bearer "` + 4096-byte token),
+/// NUL/CR/LF, and ASCII control bytes (`< 0x20` or `0x7f`). Escapes `\` and `"`.
 #[must_use]
 pub fn validate_and_escape_curl_header_value(raw: &str) -> Option<String> {
     if raw.is_empty() || raw.len() > MAX_CURL_HEADER_VALUE_BYTES {
@@ -134,13 +135,24 @@ pub fn build_curl_get_config(url: &str, headers: &[(&str, &str)]) -> Result<Stri
 }
 
 /// Splits `curl --write-out` stdout into `(body, http_status)`.
+///
+/// Requires an exact trailing marker line `\n__PACE_HTTP_STATUS__:<3-digit status>\n` (or without
+/// final newline) and a numeric HTTP status in `100..=599`.
 #[must_use]
 pub fn parse_curl_http_output(stdout: &str) -> Option<(&str, u16)> {
     let idx = stdout.rfind(CURL_HTTP_STATUS_MARKER)?;
-    let body = stdout[..idx].trim_end();
+    let raw_body = &stdout[..idx];
+    let body = raw_body.strip_suffix('\n').unwrap_or(raw_body);
     let status_tail = &stdout[idx + CURL_HTTP_STATUS_MARKER.len()..];
-    let code_str = status_tail.lines().next()?.trim();
+    let code_str = status_tail.strip_suffix('\n').unwrap_or(status_tail);
+    let code_str = code_str.strip_suffix('\r').unwrap_or(code_str);
+    if code_str.len() != 3 || !code_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
     let code = code_str.parse::<u16>().ok()?;
+    if !(100..=599).contains(&code) {
+        return None;
+    }
     Some((body, code))
 }
 
@@ -194,11 +206,13 @@ pub fn curl_get_json_with_headers(
         }
     };
 
-    let (body, status) = parse_curl_http_output(&out.stdout).ok_or(CurlHttpError::InvalidOutput)?;
-    if body.len() > max_bytes {
+    let (raw_body, status) =
+        parse_curl_http_output(&out.stdout).ok_or(CurlHttpError::InvalidOutput)?;
+    // Enforce cap against the raw body before trimming trailing whitespace.
+    if raw_body.len() > max_bytes {
         return Err(CurlHttpError::InvalidOutput);
     }
-    Ok((status, body.to_owned()))
+    Ok((status, raw_body.trim_end().to_owned()))
 }
 
 pub(crate) fn pace_cache_candidates(
@@ -257,10 +271,14 @@ pub fn load_active_backoff(
     is_credential_sensitive: impl Fn(&str) -> bool,
 ) -> Option<ApiBackoffState> {
     for path in pace_cache_candidates(fs, home, filename) {
-        let Ok(raw) = fs.read_to_string(&path) else {
+        let Ok((bytes, false)) = fs.read_regular_bytes_bounded(&path, MAX_BACKOFF_FILE_BYTES)
+        else {
             continue;
         };
-        let Ok(parsed) = serde_json::from_str::<ApiBackoffState>(&raw) else {
+        let Ok(raw) = std::str::from_utf8(&bytes) else {
+            continue;
+        };
+        let Ok(parsed) = serde_json::from_str::<ApiBackoffState>(raw) else {
             continue;
         };
         if parsed.retry_after_unix <= now_secs {
@@ -321,6 +339,7 @@ mod tests {
     };
     use crate::fs_adapter::RealFileSystem;
     use pace_core::{CommandError, CommandOutput, CommandRunner};
+    #[cfg(unix)]
     use std::fs;
     use std::sync::Mutex;
     use tempfile::TempDir;
@@ -387,8 +406,8 @@ mod tests {
         assert!(validate_and_escape_curl_header_value("bad\0val").is_none());
         assert!(validate_and_escape_curl_header_value("bad\x1fval").is_none());
         assert!(validate_and_escape_curl_header_value("bad\x7fval").is_none());
-        assert!(validate_and_escape_curl_header_value(&"a".repeat(4097)).is_none());
-        assert!(validate_and_escape_curl_header_value(&"a".repeat(4096)).is_some());
+        assert!(validate_and_escape_curl_header_value(&"a".repeat(4104)).is_none());
+        assert!(validate_and_escape_curl_header_value(&"a".repeat(4103)).is_some());
     }
 
     #[test]
@@ -454,7 +473,18 @@ mod tests {
             curl_get_json_with_headers(&huge, "https://api.example.com/v1", &[], 2_000, 64),
             Err(CurlHttpError::InvalidOutput)
         );
+        // Trailing whitespace counts toward the raw byte limit before trimming.
+        let padded = StubCurlRunner::ok(&format!("ok{}", " ".repeat(70)), 200);
+        assert_eq!(
+            curl_get_json_with_headers(&padded, "https://api.example.com/v1", &[], 2_000, 64),
+            Err(CurlHttpError::InvalidOutput)
+        );
         assert!(parse_curl_http_output("no marker here").is_none());
+        assert!(parse_curl_http_output(&format!("ok\n{CURL_HTTP_STATUS_MARKER}99\n")).is_none());
+        assert!(parse_curl_http_output(&format!("ok\n{CURL_HTTP_STATUS_MARKER}600\n")).is_none());
+        assert!(
+            parse_curl_http_output(&format!("ok\n{CURL_HTTP_STATUS_MARKER}200\nextra\n")).is_none()
+        );
         assert_eq!(
             parse_curl_http_output(&format!("ok\n{CURL_HTTP_STATUS_MARKER}429\n")),
             Some(("ok", 429))
@@ -480,6 +510,15 @@ mod tests {
             reason: "unauthorized".to_owned(),
         };
         persist_pace_cache_json(&cache_dir, "test-backoff.json", &backoff);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(cache_dir.join("pace/test-backoff.json"))?
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
 
         let fs_handle = RealFileSystem::with_home(tmp.path().to_string_lossy().into_owned());
         let home = tmp.path().to_string_lossy();
