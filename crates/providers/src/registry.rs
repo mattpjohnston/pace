@@ -91,6 +91,8 @@ struct CachedSnapshotFile {
     web_state_fingerprint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     budgets_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auth_index_fingerprint: Option<String>,
 }
 
 /// Shared runtime inputs supplied to each provider adapter during a probe sweep.
@@ -726,6 +728,10 @@ fn load_cached_snapshot_at(
         }
         let current_budgets_fp = crate::budgets::budgets_state_fingerprint(fs);
         if cached.budgets_fingerprint != current_budgets_fp {
+            return None;
+        }
+        let current_auth_index_fp = crate::secret_store::auth_index_state_fingerprint(fs);
+        if cached.auth_index_fingerprint != current_auth_index_fp {
             return None;
         }
         let claude_is_active = cached.snapshot.providers.iter().any(|p| {
@@ -1727,6 +1733,7 @@ fn persist_cached_snapshot_file(
     claude_auth: claude_pro::ClaudeSnapshotAuth,
     web_state_fingerprint: String,
     budgets_fingerprint: Option<String>,
+    auth_index_fingerprint: Option<String>,
 ) {
     let target = Path::new(cache_path);
     if let Ok(meta) = std::fs::symlink_metadata(target)
@@ -1753,6 +1760,7 @@ fn persist_cached_snapshot_file(
         claude_auth: Some(claude_auth),
         web_state_fingerprint: Some(web_state_fingerprint),
         budgets_fingerprint,
+        auth_index_fingerprint,
     };
     if std::fs::create_dir_all(parent).is_ok()
         && std::fs::symlink_metadata(parent).is_ok_and(|meta| meta.file_type().is_dir())
@@ -1790,6 +1798,7 @@ fn probe_live_and_persist(
 ) -> DashboardSnapshot {
     let pre_web_fp = crate::web_telemetry::web_telemetry_state_fingerprint(fs);
     let pre_budgets_fp = crate::budgets::budgets_state_fingerprint(fs);
+    let pre_auth_index_fp = crate::secret_store::auth_index_state_fingerprint(fs);
     let (raw_snapshot, fresh_claude_auth) = probe_all_internal(
         fs,
         cmd,
@@ -1837,6 +1846,7 @@ fn probe_live_and_persist(
                 persisted_auth,
                 post_web_fp,
                 pre_budgets_fp,
+                pre_auth_index_fp,
             );
         } else if Path::new(path)
             .parent()

@@ -410,6 +410,7 @@ dependencies = [
  "crossterm_winapi",
  "derive_more",
  "document-features",
+ "filedescriptor",
  "mio",
  "parking_lot",
  "rustix",
@@ -1125,6 +1126,7 @@ name = "pace-cli"
 version = "1.6.0"
 dependencies = [
  "clap",
+ "filedescriptor",
  "insta",
  "pace-core",
  "pace-providers",
