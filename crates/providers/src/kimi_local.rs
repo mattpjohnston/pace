@@ -474,9 +474,7 @@ pub(crate) fn reconcile_kimi_events(events: Vec<CachedSpendEvent>) -> Vec<Cached
             let rec = KimiMsgAcc {
                 ts_unix_secs: ev.ts_unix_secs,
                 has_explicit_ts: !ev.ts_inferred,
-                model_ts: ev.model_ts_unix_secs.or_else(|| {
-                    (ev.model_is_explicit && !ev.ts_inferred).then_some(ev.ts_unix_secs)
-                }),
+                model_ts: ev.model_ts_unix_secs,
                 model_is_explicit: model.is_some() && ev.model_is_explicit,
                 model,
                 project: ev.project,
@@ -803,8 +801,7 @@ mod tests {
         );
         assert_top(&s1, "kimi-k2", None);
 
-        // Updating `metadata.json` ALONE (leaving `state.json` untouched) invalidates cache.
-        fs::write(sess_dir.join("state.json"), "{bad json")?;
+        // Updating `metadata.json` ALONE (leaving oversized `state.json` untouched) invalidates cache.
         let state_before = fs::read_to_string(sess_dir.join("state.json"))?;
         fs::write(
             sess_dir.join("metadata.json"),
@@ -859,6 +856,92 @@ mod tests {
             true,
         );
         assert_eq!(s3.today.total_tokens, 150);
+        Ok(())
+    }
+
+    #[test]
+    fn kimi_cross_file_reconcile_preserves_missing_model_ts() {
+        let mut undated_merged = super::KimiMsgAcc {
+            ts_unix_secs: 300,
+            has_explicit_ts: true,
+            model_ts: None,
+            model_is_explicit: false,
+            model: None,
+            project: "p".to_owned(),
+            session_id: Some("h/s".to_owned()),
+            message_id: Some("m_cross".to_owned()),
+            tokens: pace_core::TokenCounts::default(),
+        };
+        super::merge_kimi_acc(
+            &mut undated_merged,
+            super::KimiMsgAcc {
+                ts_unix_secs: 100,
+                has_explicit_ts: false,
+                model_ts: None,
+                model_is_explicit: true,
+                model: Some("kimi-k2".to_owned()),
+                project: "p".to_owned(),
+                session_id: Some("h/s".to_owned()),
+                message_id: Some("m_cross".to_owned()),
+                tokens: pace_core::TokenCounts::default(),
+            },
+        );
+        let undated_ev = super::acc_to_event(undated_merged, None);
+        assert_eq!(undated_ev.ts_unix_secs, 300);
+        assert_eq!(undated_ev.model_ts_unix_secs, None);
+        let dated_ev = super::CachedSpendEvent {
+            ts_unix_secs: 200,
+            ts_inferred: false,
+            provider: ProviderId::Kimi,
+            model: "kimi-k2.5".to_owned(),
+            model_is_explicit: true,
+            model_ts_unix_secs: Some(200),
+            project: "p".to_owned(),
+            tokens: pace_core::TokenCounts::default(),
+            session_id: Some("h/s".to_owned()),
+            message_id: Some("m_cross".to_owned()),
+            reported_cost_microusd: None,
+            reported_cost_exact: None,
+        };
+        let reconciled = super::reconcile_kimi_events(vec![undated_ev, dated_ev]);
+        assert_eq!(reconciled.len(), 1);
+        assert_eq!(reconciled[0].ts_unix_secs, 300);
+        assert_eq!(reconciled[0].model, "kimi-k2.5");
+        assert_eq!(reconciled[0].model_ts_unix_secs, Some(200));
+    }
+
+    #[test]
+    fn kimi_malformed_state_falls_back_to_metadata() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let home = tmp.path();
+        let sess_dir = home.join(".kimi/sessions/h1/s1");
+        fs::create_dir_all(&sess_dir)?;
+        fs::write(
+            sess_dir.join("wire.jsonl"),
+            r#"{"type":"StatusUpdate","timestamp":1765000000,"message_id":"m1","token_usage":{"input_other":100,"output":50}}"#,
+        )?;
+        fs::write(sess_dir.join("state.json"), "{bad json")?;
+        fs::write(
+            sess_dir.join("metadata.json"),
+            r#"{"work_dir":"/src/updated","model":"kimi-k2.5"}"#,
+        )?;
+        let fs_handle = RealFileSystem::with_home(home.to_string_lossy().into_owned());
+        let clock = VirtualClock::new(1_765_000_060);
+        let snap = probe_spend(&fs_handle, &NullCommandRunner, &clock, 0, 7, None, true);
+        assert_eq!(
+            snap.by_provider[0]
+                .top_model
+                .as_ref()
+                .map(pace_core::NonEmptyLabel::as_str),
+            Some("kimi-k2.5")
+        );
+        assert_eq!(
+            snap.by_provider[0]
+                .top_project
+                .as_ref()
+                .map(pace_core::NonEmptyLabel::as_str),
+            Some("updated")
+        );
         Ok(())
     }
 }

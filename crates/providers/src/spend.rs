@@ -8203,17 +8203,13 @@ fn load_or_parse_extra_events(
         && cached.aux_mtime_nanos == file.aux_mtime_nanos
         && cached.aux_size_bytes == file.aux_size_bytes
     {
-        // Re-check readability on warm hits so `chmod 000` (unchanged mtime/size) cannot stay collected.
-        match ctx.fs.read_regular_bytes_bounded(&file.path, 0) {
-            Ok(_) => return cached.extra_events.clone(),
-            Err(err) => {
-                if is_read_failure(&err) {
-                    *partial = true;
-                }
-                updates.files_remove.insert(file.path);
-                return Vec::new();
-            }
+        // Re-check readability on warm hits so `chmod 000`, vanish, or symlink swaps cannot silently drop spend.
+        if ctx.fs.read_regular_bytes_bounded(&file.path, 0).is_ok() {
+            return cached.extra_events.clone();
         }
+        *partial = true;
+        updates.files_remove.insert(file.path);
+        return Vec::new();
     }
     let parsed = match parse_fn(ctx.fs, &file.path, ctx.dates) {
         Ok(p) => p,
@@ -15896,9 +15892,16 @@ mod tests {
         Ok(())
     }
 
+    #[derive(Clone, Copy)]
+    enum WarmProbeFail {
+        NotFound,
+        NonRegular,
+    }
+
     struct FailingFileFs {
         inner: RealFileSystem,
         fail_path: String,
+        fail_probe: Option<WarmProbeFail>,
     }
 
     impl FileSystem for FailingFileFs {
@@ -15950,6 +15953,17 @@ mod tests {
             path: &str,
             max_bytes: usize,
         ) -> Result<(Vec<u8>, bool), FsError> {
+            if let Some(kind) = self.fail_probe
+                && normalize_test_path(path) == normalize_test_path(&self.fail_path)
+            {
+                return Err(match kind {
+                    WarmProbeFail::NotFound => FsError::NotFound(path.to_owned()),
+                    WarmProbeFail::NonRegular => FsError::ReadFailed {
+                        path: path.to_owned(),
+                        reason: "not a regular file".to_owned(),
+                    },
+                });
+            }
             self.inner.read_regular_bytes_bounded(path, max_bytes)
         }
         fn read_tail(&self, path: &str, max_bytes: usize) -> Result<String, FsError> {
@@ -16019,6 +16033,7 @@ mod tests {
         let failing_fs = FailingFileFs {
             inner: RealFileSystem::with_home(tmp.path().to_string_lossy().into_owned()),
             fail_path: bad_claude.to_string_lossy().into_owned(),
+            fail_probe: None,
         };
         let snap = probe_spend(&failing_fs, &NullCommandRunner, &clock, 0, 7, None, true);
         assert!(snap.has_partial_coverage);
@@ -17917,6 +17932,65 @@ mod tests {
             .find(|p| p.provider_id == ProviderId::Aider)
             .ok_or("missing live secondary aider")?;
         assert_eq!(aider_sec.today_tokens, 250);
+        Ok(())
+    }
+
+    #[test]
+    fn tier_a_warm_cache_probe_not_found_and_nonregular_mark_partial()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for kind in [WarmProbeFail::NotFound, WarmProbeFail::NonRegular] {
+            let tmp = TempDir::new()?;
+            let home = tmp.path();
+            let cache_dir = home.join(".cache");
+            let aider_dir = home.join(".aider");
+            fs::create_dir_all(&aider_dir)?;
+            let log_path = aider_dir.join("analytics.jsonl");
+            let ts = 1_765_065_000_u64;
+            fs::write(
+                &log_path,
+                format!(
+                    r#"{{"event":"message_send","time":{ts},"properties":{{"main_model":"gpt-4o","prompt_tokens":1000,"completion_tokens":500,"cost":0.5}}}}"#
+                ),
+            )?;
+            let real_fs = RealFileSystem::with_home(home.to_string_lossy().into_owned());
+            let clock = VirtualClock::new(ts + 301);
+            let seeded = probe_spend(
+                &real_fs,
+                &NullCommandRunner,
+                &clock,
+                0,
+                7,
+                Some(&cache_dir),
+                false,
+            );
+            assert!(!seeded.partial_providers.contains(&ProviderId::Aider));
+            let race_fs = FailingFileFs {
+                inner: real_fs,
+                fail_path: log_path.to_string_lossy().into_owned(),
+                fail_probe: Some(kind),
+            };
+            let probed = probe_spend(
+                &race_fs,
+                &NullCommandRunner,
+                &clock,
+                0,
+                7,
+                Some(&cache_dir),
+                false,
+            );
+            assert!(
+                probed.partial_providers.contains(&ProviderId::Aider),
+                "expected partial coverage when warm-cache readability probe fails"
+            );
+            assert!(probed.has_partial_coverage);
+            assert!(
+                !probed
+                    .by_provider
+                    .iter()
+                    .any(|p| p.provider_id == ProviderId::Aider),
+                "dropped warm-cache events must not report complete zero spend"
+            );
+        }
         Ok(())
     }
 }
