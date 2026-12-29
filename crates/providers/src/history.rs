@@ -49,6 +49,7 @@ const fn history_source_class(source_health: SourceHealth) -> Option<&'static st
     match source_health {
         SourceHealth::WebSession => Some("web"),
         SourceHealth::BrowserExtension => Some("ext"),
+        SourceHealth::LiveApi => Some("api"),
         SourceHealth::LiveLocal | SourceHealth::SnapshotCache => Some("local"),
         SourceHealth::DetectedNoApi | SourceHealth::Missing | SourceHealth::ParseError => None,
     }
@@ -60,6 +61,7 @@ const fn window_kind_slug(kind: pace_core::WindowKind) -> &'static str {
         pace_core::WindowKind::Weekly7d => "weekly_7d",
         pace_core::WindowKind::Monthly => "monthly",
         pace_core::WindowKind::DailyApi => "daily_api",
+        pace_core::WindowKind::Balance => "balance",
     }
 }
 
@@ -68,7 +70,9 @@ const fn history_window_duration_key(window_kind: pace_core::WindowKind, window_
         // Calendar monthly windows vary across 28/29/30/31-day months (for example GitHub Copilot);
         // normalize them to one canonical duration key so monthly history stays continuous across
         // month rollovers while distinct Rolling5h/Weekly7d/DailyApi durations remain isolated.
-        pace_core::WindowKind::Monthly => pace_core::WindowDuration::MONTHLY_30D.as_secs(),
+        pace_core::WindowKind::Monthly | pace_core::WindowKind::Balance => {
+            pace_core::WindowDuration::MONTHLY_30D.as_secs()
+        }
         pace_core::WindowKind::Rolling5h
         | pace_core::WindowKind::Weekly7d
         | pace_core::WindowKind::DailyApi => window_secs,
@@ -635,6 +639,7 @@ mod tests {
             last_attempt: None,
             reset_tokens: None,
             quota_model: None,
+            credit_balances: Vec::new(),
         }
     }
 
@@ -793,6 +798,7 @@ mod tests {
             last_attempt: None,
             reset_tokens: None,
             quota_model: None,
+            credit_balances: Vec::new(),
         }
     }
 
@@ -1418,6 +1424,7 @@ mod tests {
                         last_attempt: None,
                         reset_tokens: None,
                         quota_model: Some(pace_core::QuotaModel::CreditBalance),
+                        credit_balances: Vec::new(),
                     }],
                 ))
             };

@@ -1155,6 +1155,9 @@ function unifiedProviderSubtitle(
     if (connector.state.note) {
       return { text: `${connector.site_label} · ${connector.state.note}`, warn: false };
     }
+    if (provider.state.status === "active" && provider.source_health === "live_api") {
+      return { text: "Live via API", warn: false };
+    }
     if (provider.state.status === "active" && provider.source_health === "live_local") {
       return { text: "Live via local CLI", warn: false };
     }
@@ -1170,6 +1173,9 @@ function unifiedProviderSubtitle(
     if (provider.source_health === "browser_extension") {
       return { text: "Synced from browser", warn: false };
     }
+    if (provider.source_health === "live_api") {
+      return { text: "Live via API", warn: false };
+    }
     return { text: "Live via local CLI", warn: false };
   }
   return {
@@ -1179,6 +1185,10 @@ function unifiedProviderSubtitle(
 }
 
 type ProviderBudgetKind = "local_budget" | "credit_balance" | null;
+
+function providerSupportsLocalBudget(id: ProviderId): boolean {
+  return id !== "openrouter" && id !== "deepseek" && !id.startsWith("custom:");
+}
 
 function providerBudgetKind(accounts: readonly ProviderSnapshot[]): ProviderBudgetKind {
   const hasLocalBudgetWindow = accounts.some(
@@ -2528,7 +2538,10 @@ export function SettingsWindow(props: SettingsWindowProps) {
                         const budgetKind = () => providerBudgetKind(g().accounts);
                         const isActiveLocalCli = () => {
                           const p = provider();
-                          return p.state.status === "active" && p.source_health === "live_local";
+                          return (
+                            p.state.status === "active" &&
+                            (p.source_health === "live_local" || p.source_health === "live_api")
+                          );
                         };
                         return (
                           <div class="pace-s-row" data-settings-provider-row={providerId}>
@@ -2599,7 +2612,13 @@ export function SettingsWindow(props: SettingsWindowProps) {
                                     class="pace-s-sub block"
                                     style={{ color: "var(--muted-soft)" }}
                                   >
-                                    <InlineCodeText text="Provider-reported budget window. Use `pace budget set` to track an extra local daily or monthly cap." />
+                                    <InlineCodeText
+                                      text={
+                                        providerSupportsLocalBudget(providerId)
+                                          ? "Provider-reported budget window. Use `pace budget set` to track an extra local daily or monthly cap."
+                                          : "Provider-reported credit balance."
+                                      }
+                                    />
                                   </span>
                                 </Show>
                               </div>

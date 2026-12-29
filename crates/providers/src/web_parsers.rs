@@ -422,7 +422,7 @@ fn map_chatgpt_window(
     let default_secs = match default_kind {
         WindowKind::Rolling5h => WindowDuration::ROLLING_5H.as_secs(),
         WindowKind::Weekly7d => WindowDuration::WEEKLY_7D.as_secs(),
-        WindowKind::Monthly => WindowDuration::MONTHLY_30D.as_secs(),
+        WindowKind::Monthly | WindowKind::Balance => WindowDuration::MONTHLY_30D.as_secs(),
         WindowKind::DailyApi => WindowDuration::DAILY_24H.as_secs(),
     };
     let secs = metric

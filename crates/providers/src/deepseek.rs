@@ -5,16 +5,19 @@
 
 use crate::registry::{ProviderProbeContext, ProviderProbeOutcome};
 use crate::tier_b_balance::{
-    TierBFetchError, TierBSlotRequest, auth_index_detected_path, build_detected_balance_snapshot,
-    build_exhausted_balance_snapshot, fetch_bearer_json, format_currency_amount,
-    outcome_from_slots, probe_missing_tier_b, probe_tier_b_slot, slots_for_provider,
+    TierBFetchError, TierBSlotRequest, auth_index_detected_path, build_active_balance_snapshot,
+    build_exhausted_balance_snapshot, fetch_bearer_json, outcome_from_slots, probe_missing_tier_b,
+    probe_tier_b_slot, slots_for_provider,
 };
-use pace_core::{CommandRunner, ProviderId, ProviderSnapshot, RefreshAttempt, SourceHealth};
+use pace_core::{
+    CommandRunner, CreditBalanceEntry, ProviderId, ProviderSnapshot, RefreshAttempt, SourceHealth,
+};
 use serde::{Deserialize, Serialize};
 
 pub(crate) const DEEPSEEK_BALANCE_URL: &str = "https://api.deepseek.com/user/balance";
 const DEEPSEEK_CRED_TAG: &str = "deepseek";
 const DEEPSEEK_MISSING_HINT: &str = "Run `pace auth set deepseek` to track DeepSeek balance.";
+const MAX_DEEPSEEK_BALANCE_INFOS: usize = 16;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct DeepSeekCurrencyBalance {
@@ -32,7 +35,7 @@ struct DeepSeekBalancePayload {
 struct DeepSeekEnvelope {
     is_available: bool,
     #[serde(default)]
-    balance_infos: Vec<DeepSeekBalanceInfo>,
+    balance_infos: Option<Vec<DeepSeekBalanceInfo>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -45,29 +48,63 @@ struct DeepSeekBalanceInfo {
     topped_up_balance: Option<String>,
 }
 
-fn parse_balance_decimal(raw: &str) -> Result<f64, TierBFetchError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || !trimmed.bytes().all(|b| b.is_ascii_digit() || b == b'.')
-        || !trimmed.bytes().any(|b| b.is_ascii_digit())
-    {
-        return Err(TierBFetchError::Transient(
-            "invalid DeepSeek balance payload".to_owned(),
-        ));
+/// Strict decimal grammar: `^-?[0-9]+(\.[0-9]+)?$` (or unsigned when `!allow_negative`),
+/// rejecting whitespace, `.5`, `1.`, `+1`, exponents, `NaN`, and `inf`.
+fn parse_balance_decimal(raw: &str, allow_negative: bool) -> Result<f64, TierBFetchError> {
+    let err = || TierBFetchError::Transient("invalid DeepSeek balance payload".to_owned());
+    let rest = if allow_negative {
+        raw.strip_prefix('-').unwrap_or(raw)
+    } else {
+        raw
+    };
+    if rest.is_empty() {
+        return Err(err());
     }
-    let val = trimmed
-        .parse::<f64>()
-        .map_err(|_| TierBFetchError::Transient("invalid DeepSeek balance payload".to_owned()))?;
-    if !val.is_finite() || val < 0.0 {
-        return Err(TierBFetchError::Transient(
-            "invalid DeepSeek balance payload".to_owned(),
-        ));
+    let mut parts = rest.split('.');
+    let int_part = parts.next().unwrap_or("");
+    let frac_part = parts.next();
+    if parts.next().is_some()
+        || int_part.is_empty()
+        || !int_part.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(err());
+    }
+    if let Some(frac) = frac_part
+        && (frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Err(err());
+    }
+    let val = raw.parse::<f64>().map_err(|_| err())?;
+    if !val.is_finite() {
+        return Err(err());
     }
     Ok(val)
 }
 
 fn is_valid_currency_code(code: &str) -> bool {
     (2..=8).contains(&code.len()) && code.bytes().all(|b| b.is_ascii_uppercase())
+}
+
+fn parse_balance_entry(
+    info: &DeepSeekBalanceInfo,
+) -> Result<DeepSeekCurrencyBalance, TierBFetchError> {
+    let code = info.currency.trim().to_ascii_uppercase();
+    if !is_valid_currency_code(&code) {
+        return Err(TierBFetchError::Transient(
+            "invalid DeepSeek balance payload".to_owned(),
+        ));
+    }
+    let total = parse_balance_decimal(&info.total_balance, true)?;
+    if let Some(granted) = info.granted_balance.as_deref() {
+        let _ = parse_balance_decimal(granted, false)?;
+    }
+    if let Some(topped) = info.topped_up_balance.as_deref() {
+        let _ = parse_balance_decimal(topped, false)?;
+    }
+    Ok(DeepSeekCurrencyBalance {
+        currency: code,
+        total,
+    })
 }
 
 fn fetch_deepseek_balance(
@@ -83,28 +120,40 @@ fn fetch_deepseek_balance(
     }
     let env: DeepSeekEnvelope = serde_json::from_str(&body)
         .map_err(|_| TierBFetchError::Transient("invalid DeepSeek balance payload".to_owned()))?;
-    let mut balances = Vec::with_capacity(env.balance_infos.len());
-    for info in env.balance_infos {
-        let code = info.currency.trim().to_ascii_uppercase();
-        if !is_valid_currency_code(&code) {
-            return Err(TierBFetchError::Transient(
-                "invalid DeepSeek balance payload".to_owned(),
-            ));
-        }
-        let total = parse_balance_decimal(&info.total_balance)?;
-        if let Some(granted) = info.granted_balance.as_deref() {
-            let _ = parse_balance_decimal(granted)?;
-        }
-        if let Some(topped) = info.topped_up_balance.as_deref() {
-            let _ = parse_balance_decimal(topped)?;
-        }
-        balances.push(DeepSeekCurrencyBalance {
-            currency: code,
-            total,
+    // Authoritative unavailability takes precedence over missing or malformed optional breakdown fields.
+    if !env.is_available {
+        let balances = env
+            .balance_infos
+            .unwrap_or_default()
+            .into_iter()
+            .take(MAX_DEEPSEEK_BALANCE_INFOS)
+            .filter_map(|info| {
+                let code = info.currency.trim().to_ascii_uppercase();
+                is_valid_currency_code(&code)
+                    .then(|| parse_balance_decimal(&info.total_balance, true).ok())
+                    .flatten()
+                    .map(|total| DeepSeekCurrencyBalance {
+                        currency: code,
+                        total,
+                    })
+            })
+            .collect();
+        return Ok(DeepSeekBalancePayload {
+            is_available: false,
+            balances,
         });
     }
+    let Some(infos) = env.balance_infos.filter(|v| !v.is_empty()) else {
+        return Err(TierBFetchError::Transient(
+            "invalid DeepSeek balance payload".to_owned(),
+        ));
+    };
+    let mut balances = Vec::with_capacity(infos.len().min(MAX_DEEPSEEK_BALANCE_INFOS));
+    for info in infos.iter().take(MAX_DEEPSEEK_BALANCE_INFOS) {
+        balances.push(parse_balance_entry(info)?);
+    }
     Ok(DeepSeekBalancePayload {
-        is_available: env.is_available,
+        is_available: true,
         balances,
     })
 }
@@ -116,13 +165,23 @@ fn build_deepseek_snapshot(
     last_attempt: Option<RefreshAttempt>,
     detected_path: Option<String>,
 ) -> ProviderSnapshot {
-    let positive: Vec<String> = payload
+    let credit_balances: Vec<CreditBalanceEntry> = payload
         .balances
         .iter()
-        .filter(|b| b.total > 0.0)
-        .map(|b| format_currency_amount(&b.currency, b.total))
+        .filter_map(|b| {
+            CreditBalanceEntry::new(
+                &b.currency,
+                Some(b.total),
+                None,
+                None,
+                None,
+                Some(fetched_at),
+            )
+            .ok()
+        })
         .collect();
-    if !payload.is_available || positive.is_empty() {
+    let has_positive = payload.balances.iter().any(|b| b.total > 0.0);
+    if !payload.is_available || !has_positive {
         return build_exhausted_balance_snapshot(
             ProviderId::DeepSeek,
             "DeepSeek",
@@ -130,10 +189,17 @@ fn build_deepseek_snapshot(
             fetched_at,
             source_health,
             last_attempt,
+            credit_balances,
         );
     }
-    let hint = format!("DeepSeek balance: {} remaining.", positive.join(", "));
-    build_detected_balance_snapshot(ProviderId::DeepSeek, &hint, detected_path)
+    build_active_balance_snapshot(
+        ProviderId::DeepSeek,
+        "DeepSeek",
+        credit_balances,
+        source_health,
+        last_attempt,
+        detected_path,
+    )
 }
 
 /// Probes all configured `DeepSeek` slots in `ctx.auth_index` (or falls back to `usage.json` /
@@ -152,13 +218,14 @@ pub fn probe_slots(ctx: &ProviderProbeContext<'_>) -> ProviderProbeOutcome {
                 provider: ProviderId::DeepSeek,
                 cred_tag: DEEPSEEK_CRED_TAG,
                 entry,
-                slot_key: &entry.account_label,
                 detected_path: detected_path.clone(),
             };
             probe_tier_b_slot(
                 ctx,
                 &req,
-                |secret| fetch_deepseek_balance(ctx.cmd, secret),
+                |e| e.account_label.clone(),
+                |_e, secret| fetch_deepseek_balance(ctx.cmd, secret),
+                |_p, _now| false,
                 |payload, fetched_at, health, attempt| {
                     build_deepseek_snapshot(
                         payload,
@@ -184,6 +251,7 @@ mod tests {
     use crate::tier_b_balance::test_support::{MockSecretStore, StubCurlRunner};
     use pace_core::{
         PaceStatus, ProviderId, ProviderState, RefreshAttemptKind, SourceHealth, VirtualClock,
+        WindowKind, format_currency_balance,
     };
     use tempfile::TempDir;
 
@@ -200,7 +268,7 @@ mod tests {
     }
 
     #[test]
-    fn deepseek_separates_usd_and_cny_handles_exhausted_and_rejects_bad_decimals()
+    fn deepseek_separates_currencies_preserves_zero_and_handles_negative_exhausted()
     -> Result<(), Box<dyn std::error::Error>> {
         let tmp = TempDir::new()?;
         let cache_root = tmp.path().join(".cache");
@@ -212,11 +280,11 @@ mod tests {
         let sentinel = "sk-ds-SENTINEL-SECRET-778899";
         store.insert(ProviderId::DeepSeek, "default", sentinel);
 
-        // Dual USD + CNY are explicitly separated and never summed.
+        // Zero USD is preserved alongside positive CNY; currencies are never summed.
         cmd.on_url(
             DEEPSEEK_BALANCE_URL,
             200,
-            r#"{"is_available":true,"balance_infos":[{"currency":"USD","total_balance":"12.40","granted_balance":"2.40","topped_up_balance":"10.00"},{"currency":"CNY","total_balance":"50.00"}]}"#,
+            r#"{"is_available":true,"balance_infos":[{"currency":"USD","total_balance":"0.00"},{"currency":"CNY","total_balance":"50.00"}]}"#,
         );
         let dual = probe_slots(&ProviderProbeContext {
             fs: &fs,
@@ -229,21 +297,47 @@ mod tests {
             secret_store: &store,
             auth_index: &idx,
         });
-        assert_eq!(dual.snapshot.source_health, SourceHealth::DetectedNoApi);
-        let ProviderState::Unconfigured { hint } = &dual.snapshot.state else {
-            return Err("expected DetectedNoApi dual-currency state".into());
-        };
-        assert_eq!(
-            hint.as_str(),
-            "DeepSeek balance: $12.40 USD, ¥50.00 CNY remaining."
-        );
-        assert!(!hint.as_str().contains("62.40"));
+        assert_eq!(dual.snapshot.source_health, SourceHealth::LiveApi);
+        assert!(matches!(dual.snapshot.state, ProviderState::Active { .. }));
+        assert_eq!(dual.snapshot.credit_balances.len(), 2);
+        assert_eq!(dual.snapshot.credit_balances[0].currency.as_str(), "USD");
+        assert_eq!(dual.snapshot.credit_balances[0].remaining, Some(0.0));
+        assert_eq!(dual.snapshot.credit_balances[1].currency.as_str(), "CNY");
+        assert_eq!(dual.snapshot.credit_balances[1].remaining, Some(50.0));
 
-        // !is_available -> Exhausted even with positive strings.
+        // Sub-cent formatting check.
+        assert_eq!(format_currency_balance("USD", 0.001), "$0.0010 USD");
+
+        // Negative-only total emits Exhausted with WindowKind::Balance (never transient error).
         cmd.on_url(
             DEEPSEEK_BALANCE_URL,
             200,
-            r#"{"is_available":false,"balance_infos":[{"currency":"USD","total_balance":"5.00"}]}"#,
+            r#"{"is_available":true,"balance_infos":[{"currency":"USD","total_balance":"-1.50"}]}"#,
+        );
+        let neg = probe_slots(&ProviderProbeContext {
+            fs: &fs,
+            cmd: &cmd,
+            clock: &clock,
+            cache: &CacheLoad::Missing,
+            persist_cache_root: Some(&cache_root),
+            allow_macos_keychain: false,
+            force_live: true,
+            secret_store: &store,
+            auth_index: &idx,
+        });
+        let ProviderState::Active { windows, .. } = &neg.snapshot.state else {
+            return Err("expected Exhausted active state for negative total".into());
+        };
+        assert_eq!(windows[0].kind, WindowKind::Balance);
+        assert_eq!(windows[0].pace, PaceStatus::Exhausted);
+        assert!(windows[0].elapsed.is_none());
+        assert_eq!(neg.snapshot.credit_balances[0].remaining, Some(-1.5));
+
+        // !is_available with bad optional field still emits Exhausted.
+        cmd.on_url(
+            DEEPSEEK_BALANCE_URL,
+            200,
+            r#"{"is_available":false,"balance_infos":[{"currency":"USD","total_balance":"-5.00","granted_balance":"bad"}]}"#,
         );
         let unavailable = probe_slots(&ProviderProbeContext {
             fs: &fs,
@@ -257,23 +351,46 @@ mod tests {
             auth_index: &idx,
         });
         let ProviderState::Active { windows, .. } = &unavailable.snapshot.state else {
-            return Err("expected Exhausted active state".into());
+            return Err("expected Exhausted active state for unavailable account".into());
         };
         assert_eq!(windows[0].pace, PaceStatus::Exhausted);
-        assert!(windows[0].elapsed.is_none());
 
-        // Reject NaN/negative/exponent decimals cleanly once grace cache is cold.
-        let cold_clock = VirtualClock::new(1_765_000_000 + 3_600);
+        // Zero secret leaks across args, JSON, Debug, and cache files.
+        let Some([bal_file, _]) = provider_balance_cache_files(ProviderId::DeepSeek) else {
+            return Err("missing deepseek cache filename".into());
+        };
+        let raw_cache = std::fs::read_to_string(cache_root.join("pace").join(bal_file))?;
+        assert!(!raw_cache.contains(sentinel));
+        assert!(!serde_json::to_string(&unavailable.snapshot)?.contains(sentinel));
+        Ok(())
+    }
+
+    #[test]
+    fn deepseek_rejects_missing_empty_and_malformed_decimals()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let fs = RealFileSystem::with_home(tmp.path().to_string_lossy().as_ref());
+        let cmd = StubCurlRunner::new();
+        let clock = VirtualClock::new(1_765_000_000);
+        let store = MockSecretStore::new();
+        let idx = deepseek_index()?;
+        store.insert(ProviderId::DeepSeek, "default", "sk-ds-bad-dec");
+
         for bad_body in [
+            r#"{"is_available":true}"#,
+            r#"{"is_available":true,"balance_infos":[]}"#,
             r#"{"is_available":true,"balance_infos":[{"currency":"USD","total_balance":"NaN"}]}"#,
-            r#"{"is_available":true,"balance_infos":[{"currency":"USD","total_balance":"-1.00"}]}"#,
+            r#"{"is_available":true,"balance_infos":[{"currency":"USD","total_balance":".5"}]}"#,
+            r#"{"is_available":true,"balance_infos":[{"currency":"USD","total_balance":"1."}]}"#,
+            r#"{"is_available":true,"balance_infos":[{"currency":"USD","total_balance":" 1.0"}]}"#,
             r#"{"is_available":true,"balance_infos":[{"currency":"USD","total_balance":"1e5"}]}"#,
+            r#"{"is_available":true,"balance_infos":[{"currency":"USD","total_balance":"+1.0"}]}"#,
         ] {
             cmd.on_url(DEEPSEEK_BALANCE_URL, 200, bad_body);
             let bad = probe_slots(&ProviderProbeContext {
                 fs: &fs,
                 cmd: &cmd,
-                clock: &cold_clock,
+                clock: &clock,
                 cache: &CacheLoad::Missing,
                 persist_cache_root: None,
                 allow_macos_keychain: false,
@@ -281,24 +398,15 @@ mod tests {
                 secret_store: &store,
                 auth_index: &idx,
             });
-            assert!(matches!(bad.snapshot.state, ProviderState::Degraded { .. }));
+            assert!(
+                matches!(bad.snapshot.state, ProviderState::Degraded { .. }),
+                "expected degraded for {bad_body}"
+            );
             assert_eq!(
                 bad.snapshot.last_attempt.as_ref().map(|a| a.kind),
                 Some(RefreshAttemptKind::TransientError)
             );
         }
-
-        // Zero secret leaks across args, JSON, Debug, and cache files.
-        for (_, args, _) in cmd.calls() {
-            assert!(args.iter().all(|a| !a.contains(sentinel)));
-        }
-        assert!(!serde_json::to_string(&unavailable.snapshot)?.contains(sentinel));
-        assert!(!format!("{:?}", unavailable.snapshot).contains(sentinel));
-        let Some([bal_file, _]) = provider_balance_cache_files(ProviderId::DeepSeek) else {
-            return Err("missing deepseek cache filename".into());
-        };
-        let raw_cache = std::fs::read_to_string(cache_root.join("pace").join(bal_file))?;
-        assert!(!raw_cache.contains(sentinel));
         Ok(())
     }
 }

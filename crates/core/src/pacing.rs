@@ -583,6 +583,11 @@ pub fn provider_freshness_tag(
         let oldest = windows
             .iter()
             .filter_map(|w| w.observed_at_unix_secs)
+            .chain(
+                p.credit_balances
+                    .iter()
+                    .filter_map(|b| b.observed_at_unix_secs),
+            )
             .min()
             .unwrap_or(captured_at);
         if ref_now.saturating_sub(oldest) >= STALE_OBSERVATION_SECS {
@@ -710,6 +715,7 @@ mod tests {
             last_attempt: None,
             reset_tokens: None,
             quota_model: None,
+            credit_balances: Vec::new(),
         })
     }
 
@@ -820,6 +826,7 @@ mod tests {
             last_attempt: None,
             reset_tokens: None,
             quota_model: None,
+            credit_balances: Vec::new(),
         };
         let mut snapshot = build_dashboard(now, vec![personal]);
         let work_bottleneck = crate::domain::BottleneckSummary {

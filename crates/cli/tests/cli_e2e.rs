@@ -221,6 +221,7 @@ fn layer0_surfaces_include_degraded_count_alongside_bottleneck() -> Result<(), B
                 last_attempt: None,
                 reset_tokens: None,
                 quota_model: None,
+                credit_balances: Vec::new(),
             },
             ProviderSnapshot {
                 id: ProviderId::GrokUltra,
@@ -236,6 +237,7 @@ fn layer0_surfaces_include_degraded_count_alongside_bottleneck() -> Result<(), B
                 last_attempt: None,
                 reset_tokens: None,
                 quota_model: None,
+                credit_balances: Vec::new(),
             },
         ],
     );

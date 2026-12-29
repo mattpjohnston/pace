@@ -315,7 +315,7 @@ pub const fn default_duration_for_kind(kind: WindowKind) -> WindowDuration {
     match kind {
         WindowKind::Rolling5h => WindowDuration::ROLLING_5H,
         WindowKind::Weekly7d => WindowDuration::WEEKLY_7D,
-        WindowKind::Monthly => WindowDuration::MONTHLY_30D,
+        WindowKind::Monthly | WindowKind::Balance => WindowDuration::MONTHLY_30D,
         WindowKind::DailyApi => WindowDuration::DAILY_24H,
     }
 }
@@ -708,6 +708,7 @@ pub fn snapshot_from_cache(
         last_attempt,
         reset_tokens,
         quota_model: None,
+        credit_balances: Vec::new(),
     }
 }
 
@@ -815,6 +816,7 @@ pub fn snapshot_from_cached_account(
         last_attempt,
         reset_tokens,
         quota_model: None,
+        credit_balances: Vec::new(),
     })
 }
 
@@ -840,6 +842,7 @@ pub fn make_unconfigured(
         last_attempt: None,
         reset_tokens: None,
         quota_model: None,
+        credit_balances: Vec::new(),
     }
 }
 
@@ -888,6 +891,7 @@ pub fn make_degraded(
         last_attempt: None,
         reset_tokens: None,
         quota_model: None,
+        credit_balances: Vec::new(),
     }
 }
 

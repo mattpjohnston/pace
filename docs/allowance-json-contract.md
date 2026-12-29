@@ -58,7 +58,7 @@ When `bottleneck` is non-null, it carries these fields.
 
 ## `providers[]` (`ProviderSnapshot`) fields
 
-Each element of `providers` describes one provider account entry, keyed uniquely by `(id, account_label)`. Single-account providers omit `account_active`. Multi-account providers place the active local account (`account_active: true`) alongside read-only cached siblings (`account_active: false`) in canonical provider order.
+Each element of `providers` describes one provider account entry, keyed uniquely by `(id, account_label)`. Single-account providers omit `account_active`. Multi-account providers place the active local account (`account_active: true`) alongside read-only cached siblings (`account_active: false`) in canonical provider order. When configured Tier B API-key slots (`auth-index.json`) exist alongside distinct `usage.json` siblings, one configured slot (preferring the first `active` configured slot) receives `account_active: true` and all other configured slots and `usage.json` siblings receive `account_active: false`; a named configured slot is never replaced by a cached sibling.
 
 | Field | Type | Presence | Description |
 | --- | --- | --- | --- |
@@ -73,6 +73,7 @@ Each element of `providers` describes one provider account entry, keyed uniquely
 | `last_attempt` | `RefreshAttempt` object | omitted when absent | Outcome metadata for the most recent refresh attempt when recorded. |
 | `reset_tokens` | `ResetTokensSummary` object | omitted when absent | Non-secret summary of redeemable quota-reset tokens when `available_count >= 1`. |
 | `quota_model` | `QuotaModel` string | omitted when absent | Optional billing or allowance model: `"subscription_window"`, `"credit_balance"`, or `"local_session_only"`. |
+| `credit_balances` | array of `CreditBalanceEntry` | omitted when empty | Optional provider-reported monetary credit balance observations (`currency`, nullable `remaining`, optional `cash_balance`, `voucher_balance`, `note`, `observed_at_unix_secs`), kept independent of percentage windows and local spend budgets. |
 
 ### `QuotaModel` values
 
@@ -121,6 +122,7 @@ For built-in identifiers, `ProviderId::from_cli_slug_or_alias` (used by deserial
 ### `SourceHealth` values
 
 - `"live_local"` means parsed directly from a live provider CLI, status-line hook, or session telemetry.
+- `"live_api"` means fetched directly from an opt-in read-only provider HTTPS balance API (OpenRouter, Moonshot/Kimi, or DeepSeek) using an OS secret-store key.
 - `"web_session"` means captured from `pace`'s isolated in-app web session telemetry sink.
 - `"browser_extension"` means captured from the optional companion browser extension sink.
 - `"snapshot_cache"` means loaded from a non-secret local cache file or retained across a transient timeout.
@@ -132,7 +134,7 @@ For built-in identifiers, `ProviderId::from_cli_slug_or_alias` (used by deserial
 
 `state` is a tagged object keyed on `status`.
 
-- `status == "active"` includes `plan_label` (non-empty string), `windows` (array of `QuotaWindow`), `sparkline` (array of integers in `0..=100`), optional `allowance_history` (array of `AllowanceHistoryPoint`, omitted when empty), and `top_attribution` (`AttributionSummary` with `top_project`, `top_model`, and nullable `cache_hit_ratio`, or `null`).
+- `status == "active"` includes `plan_label` (non-empty string), `windows` (array of `QuotaWindow`, which may be empty for connected uncapped monetary-balance or verified-key accounts reporting `credit_balances`), `sparkline` (array of integers in `0..=100`), optional `allowance_history` (array of `AllowanceHistoryPoint`, omitted when empty), and `top_attribution` (`AttributionSummary` with `top_project`, `top_model`, and nullable `cache_hit_ratio`, or `null`).
 - `status == "unconfigured"` includes `hint` (short non-empty setup hint). No `windows` field exists.
 - `status == "degraded"` includes `reason` (sanitized non-empty explanation free of secrets). No `windows` field exists.
 
@@ -178,7 +180,7 @@ Each item in `state.windows` represents one quota meter.
 
 | Field | Type | Presence | Description |
 | --- | --- | --- | --- |
-| `kind` | `WindowKind` string | required | One of `"rolling_5h"`, `"weekly_7d"`, `"monthly"`, `"daily_api"`. |
+| `kind` | `WindowKind` string | required | One of `"rolling_5h"`, `"weekly_7d"`, `"monthly"`, `"daily_api"`, `"balance"` (`"balance"` renders `"Balance"`, never `"30d"`, and never fabricates elapsed time). |
 | `pool_label` | string or `null` | nullable | Optional sub-pool label (for example `"Gemini"`, `"Claude & GPT"`, `"Premium"`). |
 | `used` | number (`f64`) | required | Fraction of quota consumed in `0.0..=1.0`, quantized internally to integer parts per million (`0..=1_000_000`). |
 | `elapsed` | number (`f64`) or `null` | nullable | Fraction of window time elapsed in `0.0..=1.0` when reset timing is known, or `null` when unknown. |
@@ -208,7 +210,7 @@ ref_now = evaluated_at_unix_secs ?? captured_at_unix_secs
 age_secs = max(0, ref_now - (window.observed_at_unix_secs ?? captured_at_unix_secs))
 ```
 
-For an active provider with multiple windows, `provider_freshness_tag` computes provider age from the oldest (`min`) non-null `observed_at_unix_secs` across `state.windows`, falling back to `captured_at_unix_secs`.
+For an active provider with multiple windows or `credit_balances`, `provider_freshness_tag` computes provider age from the oldest (`min`) non-null `observed_at_unix_secs` across both `state.windows` and `credit_balances`, falling back to `captured_at_unix_secs`.
 
 Two 600 second constants govern freshness and timeout retention in the codebase.
 

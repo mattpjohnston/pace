@@ -6,6 +6,7 @@ use pace_core::{
 const fn source_health_slug(health: SourceHealth) -> &'static str {
     match health {
         SourceHealth::LiveLocal => "live_local",
+        SourceHealth::LiveApi => "live_api",
         SourceHealth::WebSession => "web_session",
         SourceHealth::BrowserExtension => "browser_extension",
         SourceHealth::SnapshotCache => "snapshot_cache",
@@ -21,6 +22,7 @@ const fn window_kind_slug(kind: WindowKind) -> &'static str {
         WindowKind::Weekly7d => "weekly_7d",
         WindowKind::Monthly => "monthly",
         WindowKind::DailyApi => "daily_api",
+        WindowKind::Balance => "balance",
     }
 }
 

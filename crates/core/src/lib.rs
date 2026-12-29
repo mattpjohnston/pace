@@ -10,11 +10,12 @@ pub use domain::{
     ALLOWANCE_HISTORY_FUTURE_SKEW_SECS, ALLOWANCE_HISTORY_OFFLINE_GAP_SECS,
     ALLOWANCE_HISTORY_RESET_DROP_PCT, ALLOWANCE_HISTORY_RESET_JITTER_SECS, AllowanceHistoryPoint,
     AllowanceHistoryRing, AllowanceObservation, AttributionSummary, BUDGET_CONFIG_SCHEMA_VERSION,
-    BottleneckSummary, BudgetConfig, BudgetPeriod, BudgetRule, CustomProviderId, DashboardSnapshot,
-    DomainError, MAX_ALLOWANCE_HISTORY_POINTS, MAX_BUDGET_RULES, NonEmptyLabel, ObservedWarning,
-    PaceStatus, ProviderCapabilities, ProviderDescriptor, ProviderId, ProviderSnapshot,
-    ProviderState, QuotaModel, QuotaWindow, Ratio, RefreshAttempt, RefreshAttemptKind,
-    ResetTokensSummary, SourceHealth, UsdAmount, WindowDuration, WindowKind,
+    BottleneckSummary, BudgetConfig, BudgetPeriod, BudgetRule, CreditBalanceEntry,
+    CustomProviderId, DashboardSnapshot, DomainError, MAX_ALLOWANCE_HISTORY_POINTS,
+    MAX_BUDGET_RULES, NonEmptyLabel, ObservedWarning, PaceStatus, ProviderCapabilities,
+    ProviderDescriptor, ProviderId, ProviderSnapshot, ProviderState, QuotaModel, QuotaWindow,
+    Ratio, RefreshAttempt, RefreshAttemptKind, ResetTokensSummary, SourceHealth, UsdAmount,
+    WindowDuration, WindowKind, format_currency_balance,
 };
 pub use menubar::{
     MAX_MENU_BAR_RULES, MenuBarEvalInput, MenuBarLayoutRule, MenuBarPredicate, MenuBarSeverity,

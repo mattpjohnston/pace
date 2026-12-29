@@ -40,6 +40,7 @@ fn sample_grok_unconfigured() -> ProviderSnapshot {
         last_attempt: None,
         reset_tokens: None,
         quota_model: None,
+        credit_balances: Vec::new(),
     }
 }
 
@@ -71,6 +72,7 @@ fn sample_opencode_active() -> ProviderSnapshot {
         last_attempt: None,
         reset_tokens: None,
         quota_model: None,
+        credit_balances: Vec::new(),
     }
 }
 
@@ -119,6 +121,7 @@ fn sample_snapshot() -> pace_core::DashboardSnapshot {
             last_attempt: None,
             reset_tokens: None,
             quota_model: None,
+            credit_balances: Vec::new(),
         },
         ProviderSnapshot {
             id: ProviderId::GoogleUltra,
@@ -151,6 +154,7 @@ fn sample_snapshot() -> pace_core::DashboardSnapshot {
             last_attempt: None,
             reset_tokens: None,
             quota_model: None,
+            credit_balances: Vec::new(),
         },
         sample_opencode_active(),
         sample_grok_unconfigured(),
@@ -310,6 +314,7 @@ fn idle_windows_and_refreshing_header_omit_placeholder_noise() -> Result<(), Box
         last_attempt: None,
         reset_tokens: None,
         quota_model: None,
+        credit_balances: Vec::new(),
     };
     let snap = build_dashboard(1_765_000_000, vec![codex]);
 
@@ -535,6 +540,7 @@ fn stale_cached_warning_reports_real_age_and_keeps_longer_lockout_focused()
             last_attempt: None,
             reset_tokens: None,
             quota_model: None,
+            credit_balances: Vec::new(),
         }],
     );
     if let Some(b) = snap.bottleneck.as_mut() {
@@ -620,6 +626,7 @@ fn nonstandard_duration_shows_1h_and_removal_clears_focus_without_binding_5h_sib
             last_attempt: None,
             reset_tokens: None,
             quota_model: None,
+            credit_balances: Vec::new(),
         }],
     );
 
@@ -664,6 +671,7 @@ fn nonstandard_duration_shows_1h_and_removal_clears_focus_without_binding_5h_sib
         last_attempt: None,
         reset_tokens: None,
         quota_model: None,
+        credit_balances: Vec::new(),
     }];
     state.sync_selection(&only_5h_providers);
     assert!(state.focused_warning.is_none());
@@ -722,6 +730,7 @@ fn stale_and_needs_attention_render_in_compact_hud_and_inspector()
             }),
             reset_tokens: None,
             quota_model: None,
+            credit_balances: Vec::new(),
         }],
     );
 
@@ -777,6 +786,7 @@ fn auth_expired_unconfigured_header_and_footer_show_attention_not_idle()
             }),
             reset_tokens: None,
             quota_model: None,
+            credit_balances: Vec::new(),
         }],
     );
     let mut hud_state = TuiState::default();
@@ -816,6 +826,7 @@ fn mixed_auth_expired_and_degraded_header_omits_idle_and_shows_both() -> Result<
                 }),
                 reset_tokens: None,
                 quota_model: None,
+                credit_balances: Vec::new(),
             },
             ProviderSnapshot {
                 id: ProviderId::GrokUltra,
@@ -831,6 +842,7 @@ fn mixed_auth_expired_and_degraded_header_omits_idle_and_shows_both() -> Result<
                 last_attempt: None,
                 reset_tokens: None,
                 quota_model: None,
+                credit_balances: Vec::new(),
             },
         ],
     );
@@ -875,6 +887,7 @@ fn degraded_disconnect_incomplete_prioritizes_cleanup_warning_in_compact_hud()
             }),
             reset_tokens: None,
             quota_model: None,
+            credit_balances: Vec::new(),
         }],
     );
     let mut hud_state = TuiState::default();
@@ -928,6 +941,7 @@ fn degraded_disconnect_incomplete_prioritizes_cleanup_warning_in_compact_hud()
             }),
             reset_tokens: None,
             quota_model: None,
+            credit_balances: Vec::new(),
         }],
     );
     let mut unconf_state = TuiState::default();
@@ -1511,6 +1525,7 @@ fn tui_renders_github_copilot_quota_and_spend() -> Result<(), Box<dyn std::error
         last_attempt: None,
         reset_tokens: None,
         quota_model: None,
+        credit_balances: Vec::new(),
     };
     let snapshot = build_dashboard(1_798_048_800, vec![copilot]);
     let mut state = TuiState::default();
@@ -1596,6 +1611,7 @@ fn tui_renders_reset_tokens_and_hides_expired() -> Result<(), Box<dyn std::error
             last_attempt: None,
             reset_tokens: Some(reset_tokens),
             quota_model: None,
+            credit_balances: Vec::new(),
         })
     };
     let claude = mk_active(
@@ -1855,6 +1871,7 @@ fn make_claude_acct_fixture(
         last_attempt: None,
         reset_tokens: None,
         quota_model: None,
+        credit_balances: Vec::new(),
     }
 }
 
@@ -2015,6 +2032,7 @@ fn rich_anomaly_snapshot(now: u64) -> pace_core::DashboardSnapshot {
             last_attempt: None,
             reset_tokens: None,
             quota_model: None,
+            credit_balances: Vec::new(),
         },
         ProviderSnapshot {
             id: ProviderId::ChatGptPlus,
@@ -2048,6 +2066,7 @@ fn rich_anomaly_snapshot(now: u64) -> pace_core::DashboardSnapshot {
             }),
             reset_tokens: None,
             quota_model: None,
+            credit_balances: Vec::new(),
         },
         ProviderSnapshot {
             id: ProviderId::GrokUltra,
@@ -2063,6 +2082,7 @@ fn rich_anomaly_snapshot(now: u64) -> pace_core::DashboardSnapshot {
             last_attempt: None,
             reset_tokens: None,
             quota_model: None,
+            credit_balances: Vec::new(),
         },
         sample_grok_unconfigured(),
     ];

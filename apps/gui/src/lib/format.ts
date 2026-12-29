@@ -1,6 +1,7 @@
 import type {
   AllowanceHistoryPoint,
   BottleneckSummary,
+  CreditBalanceEntry,
   DashboardSnapshot,
   MenuBarLayoutRule,
   MenuBarPredicate,
@@ -99,6 +100,7 @@ function defaultWindowDurationSecs(kind: WindowKind): number {
     case "weekly_7d":
       return 604_800;
     case "monthly":
+    case "balance":
       return 2_592_000;
     case "daily_api":
       return 86_400;
@@ -138,6 +140,9 @@ export function formatWindowLabel(
   poolLabel: string | null,
   windowSecs?: number | null,
 ): string {
+  if (kind === "balance") {
+    return poolLabel ?? "Balance";
+  }
   const base =
     windowSecs !== undefined &&
     windowSecs !== null &&
@@ -157,6 +162,36 @@ export function formatWindowLabel(
           }
         })();
   return poolLabel ? `${base}·${poolLabel}` : base;
+}
+
+/** Formats a monetary credit balance preserving sign and sub-cent precision. */
+export function formatCurrencyBalance(currency: string, amount: number): string {
+  const sign = amount < 0 ? "-" : "";
+  const abs = Math.abs(amount);
+  const decimals = abs > 0 && abs < 0.01 ? 4 : 2;
+  if (currency === "USD") {
+    return `${sign}$${abs.toFixed(decimals)} USD`;
+  }
+  if (currency === "CNY") {
+    return `${sign}¥${abs.toFixed(decimals)} CNY`;
+  }
+  return `${sign}${currency} ${abs.toFixed(decimals)}`;
+}
+
+/** Formats a single `CreditBalanceEntry` without fabricating percentage denominators. */
+export function formatCreditBalance(entry: CreditBalanceEntry): string {
+  if (entry.remaining !== null && entry.remaining !== undefined) {
+    const base = formatCurrencyBalance(entry.currency, entry.remaining);
+    const cash = entry.cash_balance;
+    const voucher = entry.voucher_balance;
+    const breakdown =
+      cash !== null && cash !== undefined && voucher !== null && voucher !== undefined
+        ? ` (cash ${formatCurrencyBalance(entry.currency, cash)}, voucher ${formatCurrencyBalance(entry.currency, voucher)})`
+        : "";
+    const note = entry.note ? ` · ${entry.note}` : "";
+    return `${base} remaining${breakdown}${note}`;
+  }
+  return entry.note ?? `${entry.currency} connected`;
 }
 
 export function formatPaceVerdict(pace: PaceStatus, usedRatio?: number): string {
@@ -867,6 +902,12 @@ export function providerOldestObservedAt(
   let oldest: number | null = null;
   for (const win of provider.state.windows) {
     const ts = win.observed_at_unix_secs ?? capturedAtUnix;
+    if (oldest === null || ts < oldest) {
+      oldest = ts;
+    }
+  }
+  for (const bal of provider.credit_balances ?? []) {
+    const ts = bal.observed_at_unix_secs ?? capturedAtUnix;
     if (oldest === null || ts < oldest) {
       oldest = ts;
     }

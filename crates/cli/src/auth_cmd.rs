@@ -3,12 +3,10 @@ use pace_providers::budgets::ensure_real_subdirs;
 use pace_providers::secret_store::{
     AUTH_INDEX_FILE_NAME, AUTH_SUPPORTED_PROVIDERS, ApiRegion, AuthIndex, AuthIndexEntry,
     AuthIndexLoad, MAX_API_KEY_BYTES, MAX_AUTH_INDEX_FILE_BYTES, load_auth_index_from_dir,
-    provider_balance_cache_files, save_auth_index_to_dir, validate_account_label,
-    validate_and_normalize_secret, validate_auth_provider, validate_region_for_provider,
-    with_auth_index_lock,
+    save_auth_index_to_dir, validate_account_label, validate_and_normalize_secret,
+    validate_auth_provider, validate_region_for_provider, with_auth_index_lock,
 };
 use pace_tui::format::{display_width, fit_column};
-use std::fs;
 use std::io::{IsTerminal as _, Read, Write as _};
 use std::path::{Path, PathBuf};
 
@@ -307,27 +305,19 @@ struct CleanupReport {
     failed: Vec<String>,
 }
 
-fn cleanup_provider_caches(cache_pace_dir: Option<&Path>, provider: ProviderId) -> CleanupReport {
-    let mut report = CleanupReport {
-        removed: Vec::new(),
-        failed: Vec::new(),
-    };
+fn cleanup_provider_caches(
+    cache_pace_dir: Option<&Path>,
+    provider: ProviderId,
+    account: &str,
+) -> CleanupReport {
     let Some(dir) = cache_pace_dir else {
-        return report;
+        return CleanupReport {
+            removed: Vec::new(),
+            failed: Vec::new(),
+        };
     };
-    let mut targets: Vec<&'static str> = vec!["last-snapshot.json"];
-    if let Some(pair) = provider_balance_cache_files(provider) {
-        targets.extend_from_slice(&pair);
-    }
-    for name in targets {
-        let path = dir.join(name);
-        match fs::remove_file(&path) {
-            Ok(()) => report.removed.push(name),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => report.failed.push(format!("{name}: {err}")),
-        }
-    }
-    report
+    let (removed, failed) = pace_providers::invalidate_tier_b_slot_caches(dir, provider, account);
+    CleanupReport { removed, failed }
 }
 
 fn format_incomplete_cleanup(prefix: &str, report: &CleanupReport) -> String {
@@ -364,7 +354,7 @@ fn recover_after_set_save_failure(
     prior: PriorSecret,
     save_err: &str,
 ) -> String {
-    let report = cleanup_provider_caches(cache_pace_dir, provider);
+    let report = cleanup_provider_caches(cache_pace_dir, provider, account);
     let msg = match prior {
         PriorSecret::Absent => match store.delete(provider, account) {
             Ok(_) => format!(
@@ -427,10 +417,19 @@ pub fn execute_auth_set(
         .ok_or_else(|| "invalid auth config directory".to_owned())?;
     with_auth_index_lock(&pace_dir, || {
         let mut index = load_editable_auth_index_in_dir(&pace_dir)?;
+        let effective_region = if provider == ProviderId::Kimi && region.is_none() {
+            index
+                .entries
+                .iter()
+                .find(|e| e.provider_id == provider && e.account_label == account)
+                .and_then(|e| e.region)
+        } else {
+            region
+        };
         index.upsert(AuthIndexEntry {
             provider_id: provider,
             account_label: account.clone(),
-            region,
+            region: effective_region,
             updated_at_unix_secs: now_secs,
             revision: 0,
         })?;
@@ -465,7 +464,7 @@ pub fn execute_auth_set(
             )
         })?;
 
-        let report = cleanup_provider_caches(cache_pace_dir, provider);
+        let report = cleanup_provider_caches(cache_pace_dir, provider, &account);
         if !report.failed.is_empty() {
             return Err(format_incomplete_cleanup(
                 "stored API key and updated auth-index.json",
@@ -510,13 +509,13 @@ pub fn execute_auth_delete(
             .delete(provider, &account)
             .map_err(|err| err.to_string())?;
         if removed_entry && let Err(save_err) = save_auth_index_to_dir(config_root, &index) {
-            let report = cleanup_provider_caches(cache_pace_dir, provider);
+            let report = cleanup_provider_caches(cache_pace_dir, provider, &account);
             let msg = format!(
                 "deleted OS secret-store entry (existed: {deleted_secret}), but failed to update {AUTH_INDEX_FILE_NAME}: {save_err}"
             );
             return Err(format_save_failure_with_cleanup(&msg, &report));
         }
-        let report = cleanup_provider_caches(cache_pace_dir, provider);
+        let report = cleanup_provider_caches(cache_pace_dir, provider, &account);
         if !report.failed.is_empty() {
             return Err(format_incomplete_cleanup(
                 &format!(
@@ -668,15 +667,33 @@ mod tests {
         Ok(())
     }
 
+    fn seed_moonshot_caches(
+        cache_pace: &std::path::Path,
+        backoff_json: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        fs::write(cache_pace.join("last-snapshot.json"), "{}")?;
+        fs::write(
+            cache_pace.join("moonshot-balance.json"),
+            r#"{"schema_version":1,"slots":{"work:cn":{"fetched_at_unix_secs":1800000000,"cred_fingerprint":"fpw","payload":{"x":1}},"default:global":{"fetched_at_unix_secs":1800000000,"cred_fingerprint":"fpd","payload":{"x":2}}}}"#,
+        )?;
+        fs::write(cache_pace.join("moonshot-backoff.json"), backoff_json)?;
+        Ok(())
+    }
+
     #[test]
     fn execute_auth_set_list_and_delete_manage_index_and_caches_without_leaking_secret()
     -> Result<(), Box<dyn std::error::Error>> {
         let tmp = TempDir::new()?;
         let cache_pace = tmp.path().join(".cache/pace");
         fs::create_dir_all(&cache_pace)?;
-        fs::write(cache_pace.join("last-snapshot.json"), "{}")?;
-        fs::write(cache_pace.join("moonshot-balance.json"), "{}")?;
-        fs::write(cache_pace.join("moonshot-backoff.json"), "{}")?;
+        seed_moonshot_caches(
+            &cache_pace,
+            r#"{"schema_version":1,"slots":{"work:cn":{"retry_after_unix":1800000300,"written_at_unix":1800000000,"cred_fingerprint":"fpw","reason":"rate_limited"},"default:global":{"retry_after_unix":1800000300,"written_at_unix":1800000000,"cred_fingerprint":"fpd","reason":"rate_limited"}}}"#,
+        )?;
+        fs::write(
+            cache_pace.join("curl-missing-backoff.json"),
+            r#"{"retry_after_unix":1800001800,"written_at_unix":1800000000,"cred_fingerprint":null,"reason":"curl_missing"}"#,
+        )?;
         fs::write(cache_pace.join("deepseek-balance.json"), "{}")?;
 
         let store = FakeSecretStore::default();
@@ -698,25 +715,42 @@ mod tests {
             &secret,
             1_800_000_001,
         )?;
-        // `set` clears snapshot, balance, and backoff caches for that provider only.
+        // `set` clears snapshot and only the rotated slot, preserving sibling accounts and host curl_missing backoff.
         assert!(!cache_pace.join("last-snapshot.json").exists());
-        assert!(!cache_pace.join("moonshot-balance.json").exists());
-        assert!(!cache_pace.join("moonshot-backoff.json").exists());
+        let bal_after_set = fs::read_to_string(cache_pace.join("moonshot-balance.json"))?;
+        assert!(!bal_after_set.contains("work:cn") && bal_after_set.contains("default:global"));
+        let bo_after_set = fs::read_to_string(cache_pace.join("moonshot-backoff.json"))?;
+        assert!(!bo_after_set.contains("work:cn") && bo_after_set.contains("default:global"));
+        assert!(cache_pace.join("curl-missing-backoff.json").exists());
         assert!(cache_pace.join("deepseek-balance.json").exists());
+
+        // Rotating without explicit `--region` preserves the existing Kimi CN region.
+        let _ = execute_auth_set(
+            &store,
+            tmp.path(),
+            &[".config", "pace"],
+            Some(&cache_pace),
+            provider,
+            "work",
+            None,
+            "sk-kimi-ROTATED-111",
+            1_800_000_002,
+        )?;
+        let AuthIndexLoad::Loaded(idx) = load_auth_index_from_dir(&tmp.path().join(".config/pace"))
+        else {
+            return Err("expected loaded auth index after rotation".into());
+        };
+        assert_eq!(idx.entries[0].region, Some(ApiRegion::Cn));
+        assert_eq!(idx.entries[0].account_label, "work");
+        assert_eq!(idx.entries[0].revision, 2);
         assert_eq!(
             store.get(ProviderId::Kimi, "work")?.as_deref(),
-            Some("sk-kimi-SECRET-987")
+            Some("sk-kimi-ROTATED-111")
         );
         let raw_idx = fs::read_to_string(&path)?;
-        assert!(!raw_idx.contains("SECRET"));
+        assert!(!raw_idx.contains("SECRET") && !raw_idx.contains("ROTATED"));
         assert!(!raw_idx.contains("sk-kimi"));
 
-        let config_pace = tmp.path().join(".config/pace");
-        let AuthIndexLoad::Loaded(idx) = load_auth_index_from_dir(&config_pace) else {
-            return Err("expected loaded auth index".into());
-        };
-        assert_eq!(idx.entries[0].account_label, "work");
-        assert_eq!(idx.entries[0].revision, 1);
         let table = render_auth_list(&idx, false)?;
         let json = render_auth_list(&idx, true)?;
         assert!(table.contains("kimi") && table.contains("work") && table.contains("cn"));
@@ -724,9 +758,10 @@ mod tests {
         let roundtrip: AuthIndex = serde_json::from_str(&json)?;
         assert_eq!(roundtrip, idx);
 
-        fs::write(cache_pace.join("last-snapshot.json"), "{}")?;
-        fs::write(cache_pace.join("moonshot-balance.json"), "{}")?;
-        fs::write(cache_pace.join("moonshot-backoff.json"), "{}")?;
+        seed_moonshot_caches(
+            &cache_pace,
+            r#"{"schema_version":1,"slots":{"work:cn":{"retry_after_unix":1800000300,"written_at_unix":1800000000,"cred_fingerprint":"fpw","reason":"rate_limited"}}}"#,
+        )?;
         let (deleted_secret, removed_entry) = execute_auth_delete(
             &store,
             tmp.path(),
@@ -738,8 +773,10 @@ mod tests {
         assert!(deleted_secret && removed_entry);
         assert_eq!(store.get(ProviderId::Kimi, "work")?, None);
         assert!(!cache_pace.join("last-snapshot.json").exists());
-        assert!(!cache_pace.join("moonshot-balance.json").exists());
+        let bal_after_del = fs::read_to_string(cache_pace.join("moonshot-balance.json"))?;
+        assert!(!bal_after_del.contains("work:cn") && bal_after_del.contains("default:global"));
         assert!(!cache_pace.join("moonshot-backoff.json").exists());
+        assert!(cache_pace.join("curl-missing-backoff.json").exists());
         assert!(cache_pace.join("deepseek-balance.json").exists());
         Ok(())
     }

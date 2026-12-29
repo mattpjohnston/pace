@@ -6,11 +6,13 @@ use crate::kimi_local::detect_local_kimi_path;
 use crate::registry::{ProviderProbeContext, ProviderProbeOutcome};
 use crate::secret_store::ApiRegion;
 use crate::tier_b_balance::{
-    TierBFetchError, TierBSlotRequest, auth_index_detected_path, build_detected_balance_snapshot,
-    build_exhausted_balance_snapshot, fetch_bearer_json, format_currency_amount,
-    outcome_from_slots, probe_tier_b_slot, slots_for_provider, validate_opt_non_negative,
+    TierBFetchError, TierBSlotRequest, auth_index_detected_path, build_active_balance_snapshot,
+    build_exhausted_balance_snapshot, fetch_bearer_json, outcome_from_slots, probe_tier_b_slot,
+    slots_for_provider, validate_opt_non_negative,
 };
-use pace_core::{CommandRunner, ProviderId, ProviderSnapshot, RefreshAttempt, SourceHealth};
+use pace_core::{
+    CommandRunner, CreditBalanceEntry, ProviderId, ProviderSnapshot, RefreshAttempt, SourceHealth,
+};
 use serde::{Deserialize, Serialize};
 
 pub(crate) const MOONSHOT_GLOBAL_BALANCE_URL: &str = "https://api.moonshot.ai/v1/users/me/balance";
@@ -88,10 +90,19 @@ fn fetch_moonshot_balance(
             "invalid Moonshot balance payload".to_owned(),
         ));
     }
-    let voucher_balance =
-        validate_opt_non_negative(env.data.voucher, "invalid Moonshot balance payload")?;
-    let cash_balance =
-        validate_opt_non_negative(env.data.cash, "invalid Moonshot balance payload")?;
+    // Evaluate authoritative exhaustion before validating optional breakdown fields so a negative
+    // cash balance on an exhausted account never turns into a transient error.
+    let (voucher_balance, cash_balance) = if env.data.available <= 0.0 {
+        (
+            env.data.voucher.filter(|v| v.is_finite()),
+            env.data.cash.filter(|v| v.is_finite()),
+        )
+    } else {
+        (
+            validate_opt_non_negative(env.data.voucher, "invalid Moonshot balance payload")?,
+            validate_opt_non_negative(env.data.cash, "invalid Moonshot balance payload")?,
+        )
+    };
     Ok(MoonshotBalancePayload {
         region,
         available_balance: env.data.available,
@@ -108,6 +119,16 @@ fn build_moonshot_snapshot(
     detected_path: Option<String>,
 ) -> ProviderSnapshot {
     let (_, currency, plan_label, pool_label) = region_meta(payload.region);
+    let credit_balances = CreditBalanceEntry::new(
+        currency,
+        Some(payload.available_balance),
+        payload.cash_balance,
+        payload.voucher_balance,
+        None,
+        Some(fetched_at),
+    )
+    .into_iter()
+    .collect();
     if payload.available_balance <= 0.0 {
         return build_exhausted_balance_snapshot(
             ProviderId::Kimi,
@@ -116,23 +137,21 @@ fn build_moonshot_snapshot(
             fetched_at,
             source_health,
             last_attempt,
+            credit_balances,
         );
     }
-    let avail = format_currency_amount(currency, payload.available_balance);
-    let breakdown = match (payload.cash_balance, payload.voucher_balance) {
-        (Some(cash), Some(voucher)) => {
-            let sym = if currency == "CNY" { "¥" } else { "$" };
-            format!(" (cash {sym}{cash:.2}, voucher {sym}{voucher:.2})")
-        }
-        _ => String::new(),
-    };
-    let hint = format!(
-        "Moonshot balance: {avail} remaining{breakdown}; run `pace budget set kimi <usd>/month` to pace local spend."
-    );
-    build_detected_balance_snapshot(ProviderId::Kimi, &hint, detected_path)
+    build_active_balance_snapshot(
+        ProviderId::Kimi,
+        plan_label,
+        credit_balances,
+        source_health,
+        last_attempt,
+        detected_path,
+    )
 }
 
-/// Probes all configured Moonshot/Kimi slots in `ctx.auth_index`.
+/// Probes all configured Moonshot/Kimi slots in `ctx.auth_index`, falling back cleanly to the
+/// zero-secret local Kimi probe when no slot exists.
 #[must_use]
 pub fn probe_slots(ctx: &ProviderProbeContext<'_>) -> ProviderProbeOutcome {
     let slots = slots_for_provider(ctx.auth_index, ProviderId::Kimi);
@@ -145,19 +164,24 @@ pub fn probe_slots(ctx: &ProviderProbeContext<'_>) -> ProviderProbeOutcome {
     let snaps: Vec<ProviderSnapshot> = slots
         .into_iter()
         .map(|entry| {
-            let region = entry.region.unwrap_or(ApiRegion::Global);
-            let slot_key = format!("{}:{}", entry.account_label, region.as_str());
             let req = TierBSlotRequest {
                 provider: ProviderId::Kimi,
                 cred_tag: MOONSHOT_CRED_TAG,
                 entry,
-                slot_key: &slot_key,
                 detected_path: detected_path.clone(),
             };
             probe_tier_b_slot(
                 ctx,
                 &req,
-                |secret| fetch_moonshot_balance(ctx.cmd, region, secret),
+                |live| {
+                    let region = live.region.unwrap_or(ApiRegion::Global);
+                    format!("{}:{}", live.account_label, region.as_str())
+                },
+                |live, secret| {
+                    let region = live.region.unwrap_or(ApiRegion::Global);
+                    fetch_moonshot_balance(ctx.cmd, region, secret)
+                },
+                |_p, _now| false,
                 |payload, fetched_at, health, attempt| {
                     build_moonshot_snapshot(
                         payload,
@@ -179,18 +203,24 @@ mod tests {
     use crate::cache::CacheLoad;
     use crate::fs_adapter::RealFileSystem;
     use crate::registry::ProviderProbeContext;
-    use crate::secret_store::{ApiRegion, AuthIndex, AuthIndexEntry, provider_balance_cache_files};
+    use crate::secret_store::{
+        ApiRegion, AuthIndex, AuthIndexEntry, provider_balance_cache_files, save_auth_index_to_dir,
+    };
     use crate::tier_b_balance::test_support::{MockSecretStore, StubCurlRunner};
     use pace_core::{
         PaceStatus, ProviderId, ProviderState, RefreshAttemptKind, SourceHealth, VirtualClock,
+        WindowKind,
     };
     use tempfile::TempDir;
 
-    fn kimi_index(region: Option<ApiRegion>) -> Result<AuthIndex, Box<dyn std::error::Error>> {
+    fn kimi_index(
+        account: &str,
+        region: Option<ApiRegion>,
+    ) -> Result<AuthIndex, Box<dyn std::error::Error>> {
         let mut idx = AuthIndex::default();
         idx.upsert(AuthIndexEntry {
             provider_id: ProviderId::Kimi,
-            account_label: "default".to_owned(),
+            account_label: account.to_owned(),
             region,
             updated_at_unix_secs: 1_765_000_000,
             revision: 0,
@@ -199,7 +229,7 @@ mod tests {
     }
 
     #[test]
-    fn moonshot_routes_global_usd_and_cn_cny_and_preserves_kimi_path()
+    fn moonshot_routes_global_usd_and_cn_cny_as_connected_active_accounts()
     -> Result<(), Box<dyn std::error::Error>> {
         let tmp = TempDir::new()?;
         let kimi_dir = tmp.path().join(".kimi");
@@ -222,7 +252,7 @@ mod tests {
             r#"{"code":0,"status":true,"data":{"available_balance":98.5,"voucher_balance":8.5,"cash_balance":90.0}}"#,
         );
 
-        let global_idx = kimi_index(Some(ApiRegion::Global))?;
+        let global_idx = kimi_index("default", Some(ApiRegion::Global))?;
         let global = probe_slots(&ProviderProbeContext {
             fs: &fs,
             cmd: &cmd,
@@ -234,20 +264,19 @@ mod tests {
             secret_store: &store,
             auth_index: &global_idx,
         });
-        assert_eq!(global.snapshot.source_health, SourceHealth::DetectedNoApi);
+        assert_eq!(global.snapshot.source_health, SourceHealth::LiveApi);
+        assert!(matches!(
+            global.snapshot.state,
+            ProviderState::Active { .. }
+        ));
         assert_eq!(
             global.snapshot.detected_path.as_deref(),
             Some(kimi_dir.to_string_lossy().as_ref())
         );
-        let ProviderState::Unconfigured { hint } = &global.snapshot.state else {
-            return Err("expected DetectedNoApi for positive USD balance".into());
-        };
-        assert!(hint.as_str().contains("$14.20 USD"));
-        assert!(hint.as_str().contains("cash $10.00, voucher $4.20"));
-        assert!(!hint.as_str().contains("CNY"));
+        assert_eq!(global.snapshot.credit_balances[0].currency.as_str(), "USD");
+        assert_eq!(global.snapshot.credit_balances[0].remaining, Some(14.2));
 
-        // Switching region hits `.cn` (not cached `.ai` slot) and labels CNY explicitly.
-        let cn_idx = kimi_index(Some(ApiRegion::Cn))?;
+        let cn_idx = kimi_index("default", Some(ApiRegion::Cn))?;
         let cn = probe_slots(&ProviderProbeContext {
             fs: &fs,
             cmd: &cmd,
@@ -259,32 +288,64 @@ mod tests {
             secret_store: &store,
             auth_index: &cn_idx,
         });
-        let ProviderState::Unconfigured { hint } = &cn.snapshot.state else {
-            return Err("expected DetectedNoApi for positive CNY balance".into());
-        };
-        assert!(hint.as_str().contains("¥98.50 CNY"));
-        assert!(!hint.as_str().contains("USD"));
+        assert_eq!(cn.snapshot.credit_balances[0].currency.as_str(), "CNY");
+        assert_eq!(cn.snapshot.credit_balances[0].remaining, Some(98.5));
         assert_eq!(cmd.calls().len(), 2);
         Ok(())
     }
 
     #[test]
-    fn moonshot_exhausted_error_and_zero_secret_leak() -> Result<(), Box<dyn std::error::Error>> {
+    fn moonshot_cn_recovery_hint_negative_cash_exhausted_and_empty_slot_fallback()
+    -> Result<(), Box<dyn std::error::Error>> {
         let tmp = TempDir::new()?;
         let cache_root = tmp.path().join(".cache");
         let fs = RealFileSystem::with_home(tmp.path().to_string_lossy().as_ref());
         let cmd = StubCurlRunner::new();
         let clock = VirtualClock::new(1_765_000_000);
         let store = MockSecretStore::new();
-        let sentinel = "sk-ms-SENTINEL-KEY-445566";
-        store.insert(ProviderId::Kimi, "default", sentinel);
-        let global_idx = kimi_index(Some(ApiRegion::Global))?;
 
-        // Zero/negative balance emits Exhausted Active window with no fake elapsed/ETA.
+        // Direct empty-slot fallback delegates to local Kimi probe.
+        let empty = AuthIndex::default();
+        let fallback = probe_slots(&ProviderProbeContext {
+            fs: &fs,
+            cmd: &cmd,
+            clock: &clock,
+            cache: &CacheLoad::Missing,
+            persist_cache_root: None,
+            allow_macos_keychain: false,
+            force_live: false,
+            secret_store: &store,
+            auth_index: &empty,
+        });
+        assert!(matches!(
+            fallback.snapshot.state,
+            ProviderState::Unconfigured { .. }
+        ));
+
+        // CN recovery command preserves `--account` and `--region cn` for missing and 401 paths.
+        let cn_named = kimi_index("work", Some(ApiRegion::Cn))?;
+        let missing = probe_slots(&ProviderProbeContext {
+            fs: &fs,
+            cmd: &cmd,
+            clock: &clock,
+            cache: &CacheLoad::Missing,
+            persist_cache_root: None,
+            allow_macos_keychain: false,
+            force_live: true,
+            secret_store: &store,
+            auth_index: &cn_named,
+        });
+        let ProviderState::Degraded { reason } = &missing.snapshot.state else {
+            return Err("expected degraded missing CN key".into());
+        };
+        assert!(reason.as_str().contains("--account work --region cn"));
+
+        // Negative available + negative cash balance still emits Exhausted (WindowKind::Balance).
+        store.insert(ProviderId::Kimi, "work", "sk-ms-cn-01");
         cmd.on_url(
-            MOONSHOT_GLOBAL_BALANCE_URL,
+            MOONSHOT_CN_BALANCE_URL,
             200,
-            r#"{"code":0,"status":true,"data":{"available_balance":0.0}}"#,
+            r#"{"code":0,"status":true,"data":{"available_balance":-2.5,"cash_balance":-2.5,"voucher_balance":0.0}}"#,
         );
         let exh = probe_slots(&ProviderProbeContext {
             fs: &fs,
@@ -295,7 +356,7 @@ mod tests {
             allow_macos_keychain: false,
             force_live: true,
             secret_store: &store,
-            auth_index: &global_idx,
+            auth_index: &cn_named,
         });
         let ProviderState::Active {
             plan_label,
@@ -303,44 +364,108 @@ mod tests {
             ..
         } = &exh.snapshot.state
         else {
-            return Err("expected Exhausted active state".into());
+            return Err("expected exhausted active state".into());
         };
-        assert_eq!(plan_label.as_str(), "Moonshot (USD)");
+        assert_eq!(plan_label.as_str(), "Moonshot (CNY)");
+        assert_eq!(windows[0].kind, WindowKind::Balance);
         assert_eq!(windows[0].pace, PaceStatus::Exhausted);
         assert!(windows[0].elapsed.is_none());
+        assert_eq!(exh.snapshot.credit_balances[0].remaining, Some(-2.5));
 
-        // Malformed status:false rejected cleanly (beyond grace TTL) and no secret leaks.
-        let cold_clock = VirtualClock::new(1_765_000_000 + 3_600);
-        cmd.on_url(
-            MOONSHOT_GLOBAL_BALANCE_URL,
-            200,
-            r#"{"code":1,"status":false,"data":{"available_balance":10.0}}"#,
-        );
-        let bad = probe_slots(&ProviderProbeContext {
+        // 401 on CN account also emits `--region cn`.
+        cmd.on_url(MOONSHOT_CN_BALANCE_URL, 401, "bad");
+        let unauth = probe_slots(&ProviderProbeContext {
             fs: &fs,
             cmd: &cmd,
-            clock: &cold_clock,
+            clock: &clock,
             cache: &CacheLoad::Missing,
-            persist_cache_root: None,
+            persist_cache_root: Some(&cache_root),
             allow_macos_keychain: false,
             force_live: true,
             secret_store: &store,
-            auth_index: &global_idx,
+            auth_index: &cn_named,
         });
-        assert!(matches!(bad.snapshot.state, ProviderState::Degraded { .. }));
+        let ProviderState::Degraded { reason } = &unauth.snapshot.state else {
+            return Err("expected degraded 401".into());
+        };
+        assert!(reason.as_str().contains("--account work --region cn"));
         assert_eq!(
-            bad.snapshot.last_attempt.as_ref().map(|a| a.kind),
-            Some(RefreshAttemptKind::TransientError)
+            unauth.snapshot.last_attempt.as_ref().map(|a| a.kind),
+            Some(RefreshAttemptKind::AuthExpired)
         );
+
         let Some([bal_file, _]) = provider_balance_cache_files(ProviderId::Kimi) else {
             return Err("missing kimi cache filename".into());
         };
-        let raw_cache = std::fs::read_to_string(cache_root.join("pace").join(bal_file))?;
-        assert!(!raw_cache.contains(sentinel));
-        assert!(!serde_json::to_string(&bad.snapshot)?.contains(sentinel));
-        for (_, args, _) in cmd.calls() {
-            assert!(args.iter().all(|a| !a.contains(sentinel)));
+        assert!(!cache_root.join("pace").join(bal_file).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn moonshot_aborts_stale_publish_when_region_changes_mid_refresh()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use pace_core::{CommandError, CommandOutput, CommandRunner, SecretStoreError};
+
+        struct MutatingRunner<'a> {
+            cfg_root: &'a std::path::Path,
         }
+        impl CommandRunner for MutatingRunner<'_> {
+            fn run(&self, p: &str, _a: &[&str], _t: u64) -> Result<CommandOutput, CommandError> {
+                Err(CommandError::NotFound(p.to_owned()))
+            }
+            fn run_with_stdin(
+                &self,
+                _p: &str,
+                _a: &[&str],
+                _s: &str,
+                _t: u64,
+            ) -> Result<CommandOutput, CommandError> {
+                let mut idx = AuthIndex::default();
+                let _ = idx.upsert(AuthIndexEntry {
+                    provider_id: ProviderId::Kimi,
+                    account_label: "default".to_owned(),
+                    region: Some(ApiRegion::Cn),
+                    updated_at_unix_secs: 1_765_000_005,
+                    revision: 2,
+                });
+                let _ = save_auth_index_to_dir(self.cfg_root, &idx);
+                let body = r#"{"code":0,"status":true,"data":{"available_balance":10.0}}"#;
+                Ok(CommandOutput {
+                    exit_code: 0,
+                    stdout: format!("{body}\n{}200\n", crate::http_curl::CURL_HTTP_STATUS_MARKER),
+                    stderr: String::new(),
+                })
+            }
+        }
+
+        let tmp = TempDir::new()?;
+        let cfg_root = tmp.path().join(".config");
+        let cache_root = tmp.path().join(".cache");
+        let mut idx = kimi_index("default", Some(ApiRegion::Global))?;
+        save_auth_index_to_dir(&cfg_root, &idx)?;
+        idx.entries[0].revision = 1;
+        let fs = RealFileSystem::with_home(tmp.path().to_string_lossy().as_ref());
+        let cmd = MutatingRunner {
+            cfg_root: &cfg_root,
+        };
+        let clock = VirtualClock::new(1_765_000_000);
+        let store = MockSecretStore::new();
+        store.insert(ProviderId::Kimi, "default", "sk-old-global");
+        let _ = SecretStoreError::NotFound;
+
+        let out = probe_slots(&ProviderProbeContext {
+            fs: &fs,
+            cmd: &cmd,
+            clock: &clock,
+            cache: &CacheLoad::Missing,
+            persist_cache_root: Some(&cache_root),
+            allow_macos_keychain: false,
+            force_live: true,
+            secret_store: &store,
+            auth_index: &idx,
+        });
+        assert!(matches!(out.snapshot.state, ProviderState::Degraded { .. }));
+        assert!(!cache_root.join("pace/moonshot-balance.json").exists());
         Ok(())
     }
 

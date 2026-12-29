@@ -5,7 +5,7 @@ import App from "./App";
 import { AllowanceCompareCard } from "./components/AllowanceCompareCard";
 import { BurnScrubber } from "./components/BurnScrubber";
 import { PopoverView } from "./components/PopoverView";
-import { computeTrayPreview } from "./components/SettingsWindow";
+import { computeTrayPreview, SettingsWindow } from "./components/SettingsWindow";
 import { SpendPanel } from "./components/SpendPanel";
 import type { AllowanceHistoryPoint, DashboardSnapshot, ProviderSnapshot } from "./generated";
 import * as bridge from "./lib/bridge";
@@ -10710,5 +10710,108 @@ describe("App progressive disclosure & native settings", () => {
     );
     const slider = screen.getByRole("slider", { name: "Compare 7d allowance history" });
     expect(slider.getAttribute("aria-valuetext")).toContain(`Latest, ${expectedEnd}`);
+  });
+
+  test("renders connected zero and positive credit balances, Live via API, Balance label, and gates budget hints", () => {
+    const now = 1_765_000_000;
+    const balanceSnap: DashboardSnapshot = {
+      schema_version: 2,
+      captured_at_unix_secs: now,
+      evaluated_at_unix_secs: now,
+      active_count: 2,
+      degraded_count: 0,
+      total_providers: 2,
+      bottleneck: null,
+      providers: [
+        {
+          id: "deepseek",
+          display_name: "DeepSeek",
+          short_code: "DeepSeek",
+          account_label: "default",
+          account_active: null,
+          source_health: "live_api",
+          detected_path: null,
+          state: {
+            status: "active",
+            plan_label: "DeepSeek",
+            windows: [
+              {
+                kind: "balance",
+                pool_label: "Credit balance",
+                used: 1,
+                elapsed: null,
+                window_secs: 2_592_000,
+                resets_in_secs: null,
+                pace: { kind: "exhausted" },
+                observed_at_unix_secs: now,
+                cost_usd: null,
+                budget_usd: null,
+              },
+            ],
+            sparkline: [],
+            top_attribution: null,
+          },
+          last_attempt: null,
+          reset_tokens: null,
+          quota_model: "credit_balance",
+          credit_balances: [
+            { currency: "USD", remaining: 0, observed_at_unix_secs: now },
+            { currency: "CNY", remaining: 50, observed_at_unix_secs: now },
+          ],
+        },
+        {
+          id: "kimi",
+          display_name: "Kimi",
+          short_code: "Kimi",
+          account_label: "default",
+          account_active: null,
+          source_health: "live_api",
+          detected_path: null,
+          state: {
+            status: "active",
+            plan_label: "Moonshot (USD)",
+            windows: [],
+            sparkline: [],
+            top_attribution: null,
+          },
+          last_attempt: null,
+          reset_tokens: null,
+          quota_model: "credit_balance",
+          credit_balances: [{ currency: "USD", remaining: 14.2, observed_at_unix_secs: now }],
+        },
+      ],
+    };
+
+    const { unmount } = render(() => (
+      <PopoverView
+        snapshot={balanceSnap}
+        uiAppearance={makeAppearance()}
+        refreshing={false}
+        onOpenSettings={() => {}}
+      />
+    ));
+    expect(screen.getByText("$0.00 USD")).toBeTruthy();
+    expect(screen.getByText("¥50.00 CNY")).toBeTruthy();
+    expect(screen.getByText("$14.20 USD")).toBeTruthy();
+    expect(screen.getByText(/Credit balance/)).toBeTruthy();
+    expect(screen.queryByText(/30d/)).toBeNull();
+    unmount();
+
+    render(() => (
+      <SettingsWindow
+        snapshot={balanceSnap}
+        activeTab="providers"
+        onChangeTab={() => {}}
+        uiAppearance={makeAppearance()}
+        onUpdatePreferences={async () => true}
+        onEditMenuBarRules={() => {}}
+      />
+    ));
+    const dsRow = screen.getByText("DeepSeek").closest("[data-settings-provider-row]");
+    const kimiRow = screen.getByText("Kimi").closest("[data-settings-provider-row]");
+    expect(dsRow?.textContent).toContain("Live via API");
+    expect(dsRow?.textContent).not.toContain("pace budget set");
+    expect(kimiRow?.textContent).toContain("Live via API");
+    expect(kimiRow?.textContent).toContain("pace budget set");
   });
 });

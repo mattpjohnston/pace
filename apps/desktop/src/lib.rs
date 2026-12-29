@@ -5615,6 +5615,7 @@ mod tests {
                     last_attempt: None,
                     reset_tokens: None,
                     quota_model: None,
+                    credit_balances: Vec::new(),
                 },
                 ProviderSnapshot {
                     id: ProviderId::GrokUltra,
@@ -5632,6 +5633,7 @@ mod tests {
                     last_attempt: None,
                     reset_tokens: None,
                     quota_model: None,
+                    credit_balances: Vec::new(),
                 },
             ],
         );
@@ -5674,6 +5676,7 @@ mod tests {
             last_attempt: None,
             reset_tokens: None,
             quota_model: None,
+            credit_balances: Vec::new(),
         }
     }
 
@@ -5792,6 +5795,7 @@ mod tests {
                 }),
                 reset_tokens: None,
                 quota_model: None,
+                credit_balances: Vec::new(),
             }],
         );
         let (auto_title, auto_tip) = format_tray_text(&auth_failed);
@@ -5860,6 +5864,7 @@ mod tests {
             last_attempt: None,
             reset_tokens: None,
             quota_model: None,
+            credit_balances: Vec::new(),
         };
         let snapshot = build_dashboard(now, vec![claude]);
         assert_eq!(
@@ -5918,6 +5923,7 @@ mod tests {
             last_attempt: None,
             reset_tokens: None,
             quota_model: None,
+            credit_balances: Vec::new(),
         };
         let snapshot = build_dashboard(1_765_000_000, vec![codex]);
         let (title, tooltip) = format_tray_text(&snapshot);
@@ -5957,6 +5963,7 @@ mod tests {
             last_attempt: None,
             reset_tokens: None,
             quota_model: None,
+            credit_balances: Vec::new(),
         };
         let exhausted_snap = build_dashboard(1_765_000_000, vec![codex_exhausted]);
         assert_eq!(format_tray_text(&exhausted_snap).0, "Codex 100% x");
@@ -5989,6 +5996,7 @@ mod tests {
             last_attempt: None,
             reset_tokens: None,
             quota_model: None,
+            credit_balances: Vec::new(),
         };
         let grok_degraded = ProviderSnapshot {
             id: ProviderId::GrokUltra,
@@ -6004,6 +6012,7 @@ mod tests {
             last_attempt: None,
             reset_tokens: None,
             quota_model: None,
+            credit_balances: Vec::new(),
         };
         let degraded_snap = build_dashboard(1_765_000_000, vec![codex_idle, grok_degraded]);
         assert_eq!(format_tray_text(&degraded_snap).0, "Codex 0% !1");
@@ -7799,6 +7808,7 @@ mod tests {
                 last_attempt: None,
                 reset_tokens: None,
                 quota_model: None,
+                credit_balances: Vec::new(),
             }
         };
         let make_snap = |used: f64, elapsed: Option<f64>| {
@@ -7890,6 +7900,7 @@ mod tests {
             last_attempt: None,
             reset_tokens: None,
             quota_model: None,
+            credit_balances: Vec::new(),
         }
     }
 
@@ -8003,6 +8014,7 @@ mod tests {
                     last_attempt: None,
                     reset_tokens: None,
                     quota_model: None,
+                    credit_balances: Vec::new(),
                 },
                 test_active_provider(
                     ProviderId::ChatGptPlus,
@@ -8039,6 +8051,7 @@ mod tests {
                 }),
                 reset_tokens: None,
                 quota_model: None,
+                credit_balances: Vec::new(),
             }],
         );
         let (_, auto_tip) = format_tray_text(&disconnect_degraded);
@@ -8317,6 +8330,7 @@ mod tests {
                 last_attempt: None,
                 reset_tokens: None,
                 quota_model: None,
+                credit_balances: Vec::new(),
             }],
         );
         let spend_entries = [
@@ -8518,6 +8532,7 @@ mod tests {
             last_attempt: None,
             reset_tokens: None,
             quota_model: None,
+            credit_balances: Vec::new(),
         })
     }
 
@@ -8624,6 +8639,7 @@ mod tests {
             last_attempt: None,
             reset_tokens: None,
             quota_model: None,
+            credit_balances: Vec::new(),
         };
         let dash_with_degraded =
             pace_core::build_dashboard(now, vec![claude, codex, opencode_degraded, grok_exhausted]);
@@ -8670,6 +8686,7 @@ mod tests {
                 last_attempt: None,
                 reset_tokens: None,
                 quota_model: None,
+                credit_balances: Vec::new(),
             }],
         );
         let win_single = super::format_tray_tooltip_for_focus(
@@ -8845,6 +8862,7 @@ mod tests {
             last_attempt: None,
             reset_tokens: None,
             quota_model: None,
+            credit_balances: Vec::new(),
         };
         let dash = pace_core::build_dashboard(now, vec![claude]);
 
@@ -8951,6 +8969,7 @@ mod tests {
             last_attempt: None,
             reset_tokens: None,
             quota_model: None,
+            credit_balances: Vec::new(),
         })
     }
 
@@ -9227,6 +9246,7 @@ mod tests {
             last_attempt: None,
             reset_tokens: None,
             quota_model: None,
+            credit_balances: Vec::new(),
         };
         let dash = build_dashboard(now, vec![personal, degraded_work]);
         let pinned = build_pinned_tooltip_sections(&dash, ProviderId::ClaudePro);

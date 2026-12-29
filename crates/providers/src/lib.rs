@@ -19,7 +19,7 @@ pub mod registry;
 pub mod secret_store;
 pub mod setup;
 pub mod spend;
-pub mod tier_b_balance;
+mod tier_b_balance;
 pub mod update;
 pub mod watchdog;
 pub mod web_parsers;
@@ -47,3 +47,4 @@ pub use registry::{
     try_trigger_background_refresh,
 };
 pub use spend::{local_tz_offset_secs, probe_fixture_spend, probe_local_spend_cached, probe_spend};
+pub use tier_b_balance::invalidate_tier_b_slot_caches;

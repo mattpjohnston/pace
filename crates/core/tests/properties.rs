@@ -343,6 +343,7 @@ fn bottleneck_prefers_exhausted_longest_lockout_and_smallest_eta()
             last_attempt: None,
             reset_tokens: None,
             quota_model: None,
+            credit_balances: Vec::new(),
         },
         ProviderSnapshot {
             id: ProviderId::ClaudePro,
@@ -362,6 +363,7 @@ fn bottleneck_prefers_exhausted_longest_lockout_and_smallest_eta()
             last_attempt: None,
             reset_tokens: None,
             quota_model: None,
+            credit_balances: Vec::new(),
         },
     ];
 
@@ -424,6 +426,7 @@ fn bottleneck_exhausted_prefers_longest_lockout() -> Result<(), Box<dyn std::err
         last_attempt: None,
         reset_tokens: None,
         quota_model: None,
+        credit_balances: Vec::new(),
     }]);
     assert_eq!(ex_pick.map(|b| b.window_kind), Some(WindowKind::Weekly7d));
     Ok(())
@@ -465,6 +468,7 @@ fn bottleneck_tie_break_preserves_first_provider() -> Result<(), Box<dyn std::er
             last_attempt: None,
             reset_tokens: None,
             quota_model: None,
+            credit_balances: Vec::new(),
         },
         ProviderSnapshot {
             id: ProviderId::ChatGptPlus,
@@ -484,6 +488,7 @@ fn bottleneck_tie_break_preserves_first_provider() -> Result<(), Box<dyn std::er
             last_attempt: None,
             reset_tokens: None,
             quota_model: None,
+            credit_balances: Vec::new(),
         },
     ];
     assert_eq!(
@@ -508,6 +513,7 @@ fn sample_grok_degraded_for_obs() -> ProviderSnapshot {
         last_attempt: None,
         reset_tokens: None,
         quota_model: None,
+        credit_balances: Vec::new(),
     }
 }
 
@@ -587,6 +593,7 @@ fn observation_id_and_extracted_warning_bind_account_and_window()
                 last_attempt: None,
                 reset_tokens: None,
                 quota_model: None,
+                credit_balances: Vec::new(),
             },
             sample_grok_degraded_for_obs(),
         ],
@@ -658,6 +665,7 @@ fn extract_observed_warning_picks_exhausted_among_duplicate_windows()
             last_attempt: None,
             reset_tokens: None,
             quota_model: None,
+            credit_balances: Vec::new(),
         }],
     );
     let dup_warning =
@@ -728,6 +736,7 @@ fn extract_observed_warning_distinguishes_duplicate_exhausted_lockouts()
             last_attempt: None,
             reset_tokens: None,
             quota_model: None,
+            credit_balances: Vec::new(),
         }],
     );
     let lockout_warn =
@@ -857,6 +866,7 @@ proptest! {
                 last_attempt: None,
                 reset_tokens: None,
                 quota_model: None,
+                credit_balances: Vec::new(),
             }],
         );
         let encoded = serde_json::to_string(&snapshot).unwrap_or_default();
@@ -992,6 +1002,7 @@ fn elapsed_only_window_anchors_to_observed_at_across_captures()
         last_attempt: None,
         reset_tokens: None,
         quota_model: None,
+        credit_balances: Vec::new(),
     };
     let s1 = build_dashboard(obs_ts, vec![provider()]);
     let s2 = build_dashboard(obs_ts + 60, vec![provider()]);

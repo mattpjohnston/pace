@@ -15,6 +15,8 @@ import type {
 } from "../generated";
 import type { FocusWarningTarget, PopoverLayout, SettingsTab, UiAppearance } from "../lib/bridge";
 import {
+  formatCreditBalance,
+  formatCurrencyBalance,
   formatDurationCompact,
   formatHistoryReadout,
   formatHistoryTimestamp,
@@ -93,6 +95,8 @@ function sourceNoteLabel(health: SourceHealth): string {
   switch (health) {
     case "live_local":
       return "Live via local CLI";
+    case "live_api":
+      return "Live via API";
     case "browser_extension":
       return "Synced from browser";
     case "web_session":
@@ -1421,6 +1425,40 @@ export function PopoverView(props: PopoverViewProps) {
                   }}
                 </For>
               </div>
+
+              <Show when={(getProvider().credit_balances?.length ?? 0) > 0}>
+                <div
+                  class="flex flex-col gap-0.5 text-[11px]"
+                  data-provider-credit-balances={inFleetGroup() ? instanceKey() : getProvider().id}
+                >
+                  <For each={getProvider().credit_balances ?? []}>
+                    {(bal) => {
+                      const rem = () => bal.remaining;
+                      return (
+                        <div class="flex min-w-0 items-baseline justify-between gap-2">
+                          <span
+                            class="min-w-0 flex-1 truncate"
+                            style={{ color: "var(--muted)" }}
+                            title={formatCreditBalance(bal)}
+                          >
+                            {rem() !== null && rem() !== undefined
+                              ? `${bal.currency} balance`
+                              : (bal.note ?? `${bal.currency} connected`)}
+                          </span>
+                          <Show when={rem() !== null && rem() !== undefined}>
+                            <span
+                              class="tabular-nums shrink-0 font-mono text-[11.5px] font-medium whitespace-nowrap"
+                              style={{ color: "var(--ink)" }}
+                            >
+                              {formatCurrencyBalance(bal.currency, rem() ?? 0)}
+                            </span>
+                          </Show>
+                        </div>
+                      );
+                    }}
+                  </For>
+                </div>
+              </Show>
 
               <Show when={activeResetTokens(getProvider().reset_tokens, effectiveNow())}>
                 {(rt) => (

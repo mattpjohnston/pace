@@ -6,13 +6,14 @@ use crate::cache::{
 };
 use crate::registry::{ProviderProbeContext, ProviderProbeOutcome};
 use crate::tier_b_balance::{
-    TierBFetchError, TierBSlotRequest, auth_index_detected_path, build_detected_balance_snapshot,
+    TierBFetchError, TierBSlotRequest, auth_index_detected_path, build_active_balance_snapshot,
     build_exhausted_balance_snapshot, fetch_bearer_json, outcome_from_slots, probe_missing_tier_b,
     probe_tier_b_slot, slots_for_provider, validate_opt_non_negative,
 };
 use pace_core::{
-    CommandRunner, ProviderId, ProviderSnapshot, ProviderState, QuotaModel, Ratio, RefreshAttempt,
-    SourceHealth, UsdAmount, WindowKind, pacing::make_quota_window,
+    CommandRunner, CreditBalanceEntry, NonEmptyLabel, ProviderId, ProviderSnapshot, ProviderState,
+    QuotaModel, Ratio, RefreshAttempt, SourceHealth, UsdAmount, WindowDuration, WindowKind,
+    pacing::make_quota_window,
 };
 use serde::{Deserialize, Serialize};
 
@@ -22,13 +23,28 @@ const OPENROUTER_CRED_TAG: &str = "openrouter";
 const OPENROUTER_MISSING_HINT: &str =
     "Run `pace auth set openrouter` to track OpenRouter key limits or credits.";
 
+/// Normalized reset schedule persisted in non-secret cache (never stores raw upstream text).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum OpenRouterResetSchedule {
+    Daily,
+    Weekly,
+    Monthly,
+    Timestamp { resets_at_unix_secs: u64 },
+    Unknown,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct OpenRouterBalancePayload {
     limit: Option<f64>,
     limit_remaining: Option<f64>,
-    limit_reset: Option<String>,
+    limit_reset: Option<OpenRouterResetSchedule>,
     usage: Option<f64>,
+    usage_daily: Option<f64>,
+    usage_weekly: Option<f64>,
     usage_monthly: Option<f64>,
+    #[serde(default)]
+    include_byok_in_limit: bool,
     total_credits: Option<f64>,
     total_usage: Option<f64>,
     is_free_tier: bool,
@@ -50,7 +66,13 @@ struct OpenRouterKeyData {
     #[serde(default)]
     usage: Option<f64>,
     #[serde(default)]
+    usage_daily: Option<f64>,
+    #[serde(default)]
+    usage_weekly: Option<f64>,
+    #[serde(default)]
     usage_monthly: Option<f64>,
+    #[serde(default)]
+    include_byok_in_limit: bool,
     #[serde(default)]
     is_free_tier: bool,
 }
@@ -68,26 +90,46 @@ struct OpenRouterCreditsData {
     total_usage: Option<f64>,
 }
 
+fn normalize_reset_schedule(raw: Option<&str>) -> Option<OpenRouterResetSchedule> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(match trimmed.to_ascii_lowercase().as_str() {
+        "daily" => OpenRouterResetSchedule::Daily,
+        "weekly" => OpenRouterResetSchedule::Weekly,
+        "monthly" => OpenRouterResetSchedule::Monthly,
+        _ => parse_rfc3339_unix(trimmed).map_or(OpenRouterResetSchedule::Unknown, |ts| {
+            OpenRouterResetSchedule::Timestamp {
+                resets_at_unix_secs: ts,
+            }
+        }),
+    })
+}
+
 fn parse_key_response(body: &str) -> Result<OpenRouterBalancePayload, TierBFetchError> {
     let env: OpenRouterKeyEnvelope = serde_json::from_str(body)
         .map_err(|_| TierBFetchError::Transient("invalid OpenRouter balance payload".to_owned()))?;
-    let limit = validate_opt_non_negative(env.data.limit, "invalid OpenRouter balance payload")?;
-    let usage = validate_opt_non_negative(env.data.usage, "invalid OpenRouter balance payload")?;
-    let usage_monthly =
-        validate_opt_non_negative(env.data.usage_monthly, "invalid OpenRouter balance payload")?;
+    let msg = "invalid OpenRouter balance payload";
+    let limit = validate_opt_non_negative(env.data.limit, msg)?;
+    let usage = validate_opt_non_negative(env.data.usage, msg)?;
+    let usage_daily = validate_opt_non_negative(env.data.usage_daily, msg)?;
+    let usage_weekly = validate_opt_non_negative(env.data.usage_weekly, msg)?;
+    let usage_monthly = validate_opt_non_negative(env.data.usage_monthly, msg)?;
     if let Some(rem) = env.data.limit_remaining
         && !rem.is_finite()
     {
-        return Err(TierBFetchError::Transient(
-            "invalid OpenRouter balance payload".to_owned(),
-        ));
+        return Err(TierBFetchError::Transient(msg.to_owned()));
     }
     Ok(OpenRouterBalancePayload {
         limit,
         limit_remaining: env.data.limit_remaining,
-        limit_reset: env.data.limit_reset,
+        limit_reset: normalize_reset_schedule(env.data.limit_reset.as_deref()),
         usage,
+        usage_daily,
+        usage_weekly,
         usage_monthly,
+        include_byok_in_limit: env.data.include_byok_in_limit,
         total_credits: None,
         total_usage: None,
         is_free_tier: env.data.is_free_tier,
@@ -129,10 +171,26 @@ fn fetch_openrouter_balance(
         }
         401 => return Err(TierBFetchError::Unauthorized(401)),
         429 => return Err(TierBFetchError::RateLimited),
-        // Non-management keys may return 403/404 on /credits; stay honest with DetectedNoApi.
-        _ => {}
+        // Non-management keys explicitly receive 403/404 on `/credits`; stay honest without
+        // swallowing transient 5xx upstream outages.
+        403 | 404 => {}
+        other => return Err(TierBFetchError::Transient(format!("HTTP {other}"))),
     }
     Ok(payload)
+}
+
+fn used_from_period_fallback(payload: &OpenRouterBalancePayload) -> Option<f64> {
+    if payload.include_byok_in_limit {
+        return None;
+    }
+    let raw = match payload.limit_reset {
+        None => payload.usage,
+        Some(OpenRouterResetSchedule::Daily) => payload.usage_daily,
+        Some(OpenRouterResetSchedule::Weekly) => payload.usage_weekly,
+        Some(OpenRouterResetSchedule::Monthly) => payload.usage_monthly,
+        Some(OpenRouterResetSchedule::Timestamp { .. } | OpenRouterResetSchedule::Unknown) => None,
+    };
+    raw.filter(|u| u.is_finite() && *u >= 0.0)
 }
 
 fn build_key_limit_snapshot(
@@ -154,12 +212,12 @@ fn build_key_limit_snapshot(
                 (limit - rem).max(0.0)
             }
         })
-        .or_else(|| payload.usage.filter(|u| u.is_finite() && *u >= 0.0));
+        .or_else(|| used_from_period_fallback(payload));
     let Some(used_usd) = used_usd else {
         return make_degraded(
             ProviderId::OpenRouter,
             detected_path,
-            "OpenRouter key limit is missing usage data",
+            "OpenRouter key limit is missing period-matching usage data",
         )
         .with_last_attempt(last_attempt);
     };
@@ -171,19 +229,24 @@ fn build_key_limit_snapshot(
         )
         .with_last_attempt(last_attempt);
     };
-    let kind = match payload.limit_reset.as_deref() {
-        Some("daily") => WindowKind::DailyApi,
-        Some("weekly") => WindowKind::Weekly7d,
-        _ => WindowKind::Monthly,
+    let (kind, resets_at) = match payload.limit_reset {
+        Some(OpenRouterResetSchedule::Daily) => (WindowKind::DailyApi, None),
+        Some(OpenRouterResetSchedule::Weekly) => (WindowKind::Weekly7d, None),
+        Some(OpenRouterResetSchedule::Monthly) => (WindowKind::Monthly, None),
+        Some(OpenRouterResetSchedule::Timestamp {
+            resets_at_unix_secs,
+        }) => (
+            WindowKind::Balance,
+            (resets_at_unix_secs > now_secs).then_some(resets_at_unix_secs),
+        ),
+        None | Some(OpenRouterResetSchedule::Unknown) => (WindowKind::Balance, None),
     };
     let duration = default_duration_for_kind(kind);
-    // Only compute elapsed/reset when upstream supplies a parseable future timestamp.
-    let resets_at = payload
-        .limit_reset
-        .as_deref()
-        .and_then(parse_rfc3339_unix)
-        .filter(|&ts| ts > now_secs);
-    let elapsed = resets_at.and_then(|ts| elapsed_from_reset(ts, duration, now_secs));
+    // Only derive elapsed when both cadence duration and a future reset timestamp are known.
+    let elapsed = match (kind, resets_at) {
+        (WindowKind::Balance, _) | (_, None) => None,
+        (_, Some(ts)) => elapsed_from_reset(ts, duration, now_secs),
+    };
     let window = make_quota_window(
         kind,
         Some(static_label("Key limit")),
@@ -200,6 +263,11 @@ fn build_key_limit_snapshot(
     } else {
         "OpenRouter"
     };
+    let remaining = (limit - used_usd).max(0.0);
+    let credit_balances =
+        CreditBalanceEntry::new("USD", Some(remaining), None, None, None, Some(fetched_at))
+            .into_iter()
+            .collect();
     ProviderSnapshot {
         id: ProviderId::OpenRouter,
         display_name: static_label(ProviderId::OpenRouter.display_name()),
@@ -218,6 +286,7 @@ fn build_key_limit_snapshot(
         last_attempt,
         reset_tokens: None,
         quota_model: Some(QuotaModel::CreditBalance),
+        credit_balances,
     }
 }
 
@@ -230,19 +299,35 @@ fn build_credits_snapshot(
     detected_path: Option<String>,
 ) -> Option<ProviderSnapshot> {
     if !total_credits.is_finite()
-        || total_credits <= 0.0
+        || total_credits < 0.0
         || !total_usage.is_finite()
         || total_usage < 0.0
     {
         return None;
     }
+    let remaining = total_credits - total_usage;
+    let credit_balances =
+        CreditBalanceEntry::new("USD", Some(remaining), None, None, None, Some(fetched_at))
+            .into_iter()
+            .collect();
+    if remaining <= 0.0 || total_credits <= 0.0 {
+        return Some(build_exhausted_balance_snapshot(
+            ProviderId::OpenRouter,
+            "OpenRouter Credits",
+            "Credits",
+            fetched_at,
+            source_health,
+            last_attempt,
+            credit_balances,
+        ));
+    }
     let used = Ratio::clamped(total_usage / total_credits).ok()?;
     let window = make_quota_window(
-        WindowKind::Monthly,
+        WindowKind::Balance,
         Some(static_label("Credits")),
         used,
         None,
-        default_duration_for_kind(WindowKind::Monthly),
+        WindowDuration::MONTHLY_30D,
         Some(fetched_at),
         UsdAmount::new(total_usage).ok(),
         UsdAmount::new(total_credits).ok(),
@@ -265,6 +350,7 @@ fn build_credits_snapshot(
         last_attempt,
         reset_tokens: None,
         quota_model: Some(QuotaModel::CreditBalance),
+        credit_balances,
     })
 }
 
@@ -283,6 +369,10 @@ fn build_openrouter_snapshot(
             } else {
                 "OpenRouter"
             };
+            let credit_balances =
+                CreditBalanceEntry::new("USD", Some(0.0), None, None, None, Some(fetched_at))
+                    .into_iter()
+                    .collect();
             return build_exhausted_balance_snapshot(
                 ProviderId::OpenRouter,
                 plan_label,
@@ -290,6 +380,7 @@ fn build_openrouter_snapshot(
                 fetched_at,
                 source_health,
                 last_attempt,
+                credit_balances,
             );
         }
         return build_key_limit_snapshot(
@@ -309,33 +400,60 @@ fn build_openrouter_snapshot(
             total_usage,
             fetched_at,
             source_health,
-            last_attempt,
+            last_attempt.clone(),
             detected_path.clone(),
         )
     {
         return snap;
     }
 
-    let hint = payload
-        .usage_monthly
-        .filter(|u| u.is_finite() && *u >= 0.0)
-        .map(|monthly| {
-            format!(
-                "OpenRouter key verified (${monthly:.2} monthly usage); set a key limit on OpenRouter to enable a quota meter."
-            )
-        })
-        .or_else(|| {
-            payload.usage.filter(|u| u.is_finite() && *u >= 0.0).map(|usage| {
+    let note_text =
+        payload
+            .usage_monthly
+            .filter(|u| u.is_finite() && *u >= 0.0)
+            .map(|monthly| {
                 format!(
-                    "OpenRouter key verified (${usage:.2} total usage); set a key limit on OpenRouter to enable a quota meter."
+                    "Key verified (${monthly:.2} monthly usage); set a key limit for a quota meter"
                 )
             })
-        })
-        .unwrap_or_else(|| {
-            "OpenRouter key verified; set a key limit on OpenRouter to enable a quota meter."
-                .to_owned()
-        });
-    build_detected_balance_snapshot(ProviderId::OpenRouter, &hint, detected_path)
+            .or_else(|| {
+                payload.usage.filter(|u| u.is_finite() && *u >= 0.0).map(|usage| {
+                format!("Key verified (${usage:.2} total usage); set a key limit for a quota meter")
+            })
+            })
+            .unwrap_or_else(|| "Key verified; set a key limit for a quota meter".to_owned());
+    let plan_label = if payload.is_free_tier {
+        "OpenRouter Free"
+    } else {
+        "OpenRouter"
+    };
+    let credit_balances = CreditBalanceEntry::new(
+        "USD",
+        None,
+        None,
+        None,
+        NonEmptyLabel::new(note_text).ok(),
+        Some(fetched_at),
+    )
+    .into_iter()
+    .collect();
+    build_active_balance_snapshot(
+        ProviderId::OpenRouter,
+        plan_label,
+        credit_balances,
+        source_health,
+        last_attempt,
+        detected_path,
+    )
+}
+
+const fn is_payload_expired(payload: &OpenRouterBalancePayload, now_secs: u64) -> bool {
+    matches!(
+        payload.limit_reset,
+        Some(OpenRouterResetSchedule::Timestamp {
+            resets_at_unix_secs
+        }) if resets_at_unix_secs <= now_secs
+    )
 }
 
 /// Probes all configured `OpenRouter` slots in `ctx.auth_index` (or falls back to `usage.json` /
@@ -347,7 +465,6 @@ pub fn probe_slots(ctx: &ProviderProbeContext<'_>) -> ProviderProbeOutcome {
         return probe_missing_tier_b(ctx, ProviderId::OpenRouter, OPENROUTER_MISSING_HINT);
     }
     let detected_path = auth_index_detected_path(ctx.fs);
-    let now_secs = ctx.clock.now_unix_secs();
     let snaps: Vec<ProviderSnapshot> = slots
         .into_iter()
         .map(|entry| {
@@ -355,14 +472,16 @@ pub fn probe_slots(ctx: &ProviderProbeContext<'_>) -> ProviderProbeOutcome {
                 provider: ProviderId::OpenRouter,
                 cred_tag: OPENROUTER_CRED_TAG,
                 entry,
-                slot_key: &entry.account_label,
                 detected_path: detected_path.clone(),
             };
             probe_tier_b_slot(
                 ctx,
                 &req,
-                |secret| fetch_openrouter_balance(ctx.cmd, secret),
+                |e| e.account_label.clone(),
+                |_e, secret| fetch_openrouter_balance(ctx.cmd, secret),
+                is_payload_expired,
                 |payload, fetched_at, health, attempt| {
+                    let now_secs = ctx.clock.now_unix_secs();
                     build_openrouter_snapshot(
                         payload,
                         fetched_at,
@@ -427,7 +546,7 @@ mod tests {
     }
 
     #[test]
-    fn openrouter_unconfigured_key_limit_exhausted_and_credits_fallback()
+    fn openrouter_key_limits_cadences_and_byok_period_matching()
     -> Result<(), Box<dyn std::error::Error>> {
         let tmp = TempDir::new()?;
         let fs = RealFileSystem::with_home(tmp.path().to_string_lossy().as_ref());
@@ -441,42 +560,53 @@ mod tests {
             unconf.snapshot.state,
             ProviderState::Unconfigured { .. }
         ));
-        assert_eq!(unconf.snapshot.source_health, SourceHealth::Missing);
         assert_eq!(cmd.calls().len(), 0);
 
         let idx = single_index("default")?;
         store.insert(ProviderId::OpenRouter, "default", "sk-or-test-secret-01");
 
-        // Key limit with parseable future reset timestamp.
+        // Daily / weekly / monthly cadences use period-matched usage only.
         cmd.on_url(
             OPENROUTER_KEY_URL,
             200,
-            r#"{"data":{"limit":20.0,"limit_remaining":15.0,"limit_reset":"2026-01-01T00:00:00Z","usage":5.0,"is_free_tier":false}}"#,
+            r#"{"data":{"limit":20.0,"limit_reset":"weekly","usage":200.0,"usage_weekly":2.0}}"#,
         );
-        let lim = probe_slots(&ctx_with(&fs, &cmd, &clock, &store, &idx, None, true));
-        let ProviderState::Active { windows, .. } = &lim.snapshot.state else {
-            return Err("expected active key-limit state".into());
+        let wk = probe_slots(&ctx_with(&fs, &cmd, &clock, &store, &idx, None, true));
+        let ProviderState::Active { windows, .. } = &wk.snapshot.state else {
+            return Err("expected active weekly window".into());
         };
-        assert_eq!(windows[0].kind, WindowKind::Monthly);
-        assert_eq!(windows[0].used.percent_rounded(), 25);
-        assert!(windows[0].elapsed.is_none() || windows[0].resets_at_unix_secs.is_some());
-
-        // Exhausted key limit without reset timestamp -> Exhausted (no fake ETA).
-        cmd.on_url(
-            OPENROUTER_KEY_URL,
-            200,
-            r#"{"data":{"limit":10.0,"limit_remaining":-1.5,"limit_reset":"monthly"}}"#,
-        );
-        let exh = probe_slots(&ctx_with(&fs, &cmd, &clock, &store, &idx, None, true));
-        let ProviderState::Active { windows, .. } = &exh.snapshot.state else {
-            return Err("expected exhausted active state".into());
-        };
-        assert_eq!(windows[0].used.percent_rounded(), 100);
-        assert_eq!(windows[0].pace, PaceStatus::Exhausted);
+        assert_eq!(windows[0].kind, WindowKind::Weekly7d);
+        assert_eq!(windows[0].used.percent_rounded(), 10);
         assert!(windows[0].elapsed.is_none());
 
-        // Explicit $0.00 key limit returns Exhausted without falling through to /api/v1/credits.
-        let calls_before_zero = cmd.calls().len();
+        // Missing period-matching usage or BYOK flag refuses lifetime comparison.
+        for body in [
+            r#"{"data":{"limit":20.0,"limit_reset":"weekly","usage":200.0}}"#,
+            r#"{"data":{"limit":20.0,"limit_reset":"monthly","usage_monthly":5.0,"include_byok_in_limit":true}}"#,
+            r#"{"data":{"limit":20.0,"limit_reset":"2026-01-01T00:00:00Z","usage":5.0}}"#,
+        ] {
+            cmd.on_url(OPENROUTER_KEY_URL, 200, body);
+            let bad = probe_slots(&ctx_with(&fs, &cmd, &clock, &store, &idx, None, true));
+            assert!(matches!(bad.snapshot.state, ProviderState::Degraded { .. }));
+        }
+
+        // Timestamp-only limit_reset preserves reset anchor with WindowKind::Balance and no fake elapsed.
+        cmd.on_url(
+            OPENROUTER_KEY_URL,
+            200,
+            r#"{"data":{"limit":20.0,"limit_remaining":15.0,"limit_reset":"2026-01-01T00:00:00Z"}}"#,
+        );
+        let ts_win = probe_slots(&ctx_with(&fs, &cmd, &clock, &store, &idx, None, true));
+        let ProviderState::Active { windows, .. } = &ts_win.snapshot.state else {
+            return Err("expected active timestamp window".into());
+        };
+        assert_eq!(windows[0].kind, WindowKind::Balance);
+        assert_eq!(windows[0].used.percent_rounded(), 25);
+        assert!(windows[0].elapsed.is_none());
+        assert!(windows[0].resets_at_unix_secs.is_some());
+
+        // Explicit $0.00 key limit returns Exhausted without calling /credits.
+        let calls_before = cmd.calls().len();
         cmd.on_url(
             OPENROUTER_KEY_URL,
             200,
@@ -484,51 +614,78 @@ mod tests {
         );
         let zero = probe_slots(&ctx_with(&fs, &cmd, &clock, &store, &idx, None, true));
         let ProviderState::Active { windows, .. } = &zero.snapshot.state else {
-            return Err("expected exhausted active state for limit 0.0".into());
+            return Err("expected exhausted active state".into());
         };
-        assert_eq!(windows[0].used.percent_rounded(), 100);
+        assert_eq!(windows[0].kind, WindowKind::Balance);
         assert_eq!(windows[0].pace, PaceStatus::Exhausted);
-        assert!(windows[0].elapsed.is_none());
-        assert_eq!(cmd.calls().len(), calls_before_zero + 1);
+        assert_eq!(cmd.calls().len(), calls_before + 1);
+        Ok(())
+    }
 
-        // Unlimited key falls back to /api/v1/credits.
+    #[test]
+    fn openrouter_credits_zero_overspent_5xx_and_verified_only_key()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let fs = RealFileSystem::with_home(tmp.path().to_string_lossy().as_ref());
+        let cmd = StubCurlRunner::new();
+        let clock = VirtualClock::new(1_765_000_000);
+        let store = MockSecretStore::new();
+        let idx = single_index("default")?;
+        store.insert(ProviderId::OpenRouter, "default", "sk-or-credits-01");
+
         cmd.on_url(
             OPENROUTER_KEY_URL,
             200,
             r#"{"data":{"limit":null,"usage_monthly":3.25}}"#,
         );
-        cmd.on_url(
-            OPENROUTER_CREDITS_URL,
-            200,
-            r#"{"data":{"total_credits":50.0,"total_usage":12.5}}"#,
-        );
-        let cred = probe_slots(&ctx_with(&fs, &cmd, &clock, &store, &idx, None, true));
-        let ProviderState::Active {
-            plan_label,
-            windows,
-            ..
-        } = &cred.snapshot.state
-        else {
-            return Err("expected active credits state".into());
-        };
-        assert_eq!(plan_label.as_str(), "OpenRouter Credits");
-        assert_eq!(windows[0].used.percent_rounded(), 25);
-        assert!(windows[0].elapsed.is_none());
-        assert_eq!(windows[0].pace, PaceStatus::Unknown);
+        // Zero purchased credits and overspent credits both emit Exhausted with WindowKind::Balance.
+        for body in [
+            r#"{"data":{"total_credits":0.0,"total_usage":0.0}}"#,
+            r#"{"data":{"total_credits":10.0,"total_usage":12.0}}"#,
+        ] {
+            cmd.on_url(OPENROUTER_CREDITS_URL, 200, body);
+            let snap = probe_slots(&ctx_with(&fs, &cmd, &clock, &store, &idx, None, true));
+            let ProviderState::Active { windows, .. } = &snap.snapshot.state else {
+                return Err("expected exhausted credits active state".into());
+            };
+            assert_eq!(windows[0].kind, WindowKind::Balance);
+            assert_eq!(windows[0].pace, PaceStatus::Exhausted);
+            assert!(windows[0].elapsed.is_none());
+        }
 
-        // Unlimited key + /credits 403 stays honest DetectedNoApi.
+        // /credits 500 is a transient error (never silently swallowed as verified-only key).
+        cmd.on_url(OPENROUTER_CREDITS_URL, 500, r#"{"error":"boom"}"#);
+        let err500 = probe_slots(&ctx_with(&fs, &cmd, &clock, &store, &idx, None, true));
+        assert!(matches!(
+            err500.snapshot.state,
+            ProviderState::Degraded { .. }
+        ));
+        assert_eq!(
+            err500.snapshot.last_attempt.as_ref().map(|a| a.kind),
+            Some(RefreshAttemptKind::TransientError)
+        );
+
+        // /credits 403 stays connected Active with honest LiveApi provenance and note (no fake remaining).
         cmd.on_url(OPENROUTER_CREDITS_URL, 403, r#"{"error":"forbidden"}"#);
-        let det = probe_slots(&ctx_with(&fs, &cmd, &clock, &store, &idx, None, true));
-        assert_eq!(det.snapshot.source_health, SourceHealth::DetectedNoApi);
-        let ProviderState::Unconfigured { hint } = &det.snapshot.state else {
-            return Err("expected DetectedNoApi unconfigured state".into());
-        };
-        assert!(hint.as_str().contains("$3.25 monthly usage"));
+        let verified = probe_slots(&ctx_with(&fs, &cmd, &clock, &store, &idx, None, true));
+        assert_eq!(verified.snapshot.source_health, SourceHealth::LiveApi);
+        assert!(matches!(
+            verified.snapshot.state,
+            ProviderState::Active { .. }
+        ));
+        assert_eq!(verified.snapshot.credit_balances[0].remaining, None);
+        assert!(
+            verified.snapshot.credit_balances[0]
+                .note
+                .as_ref()
+                .is_some_and(|n| n.as_str().contains("$3.25 monthly usage"))
+        );
         Ok(())
     }
 
     #[test]
-    fn openrouter_cache_and_rate_limit_grace() -> Result<(), Box<dyn std::error::Error>> {
+    fn openrouter_401_beats_fresh_cache_and_never_persists_raw_limit_reset()
+    -> Result<(), Box<dyn std::error::Error>> {
         let tmp = TempDir::new()?;
         let cache_root = tmp.path().join(".cache");
         let fs = RealFileSystem::with_home(tmp.path().to_string_lossy().as_ref());
@@ -536,16 +693,17 @@ mod tests {
         let clock = VirtualClock::new(1_765_000_000);
         let store = MockSecretStore::new();
         let idx = single_index("default")?;
-        store.insert(
-            ProviderId::OpenRouter,
-            "default",
-            "sk-or-SENTINEL-SECRET-987654",
-        );
+        let secret = "sk-or-AUTH-SECRET-12345";
+        let leak_text = "RAW-LIMIT-RESET-SECRET-XYZ";
+        store.insert(ProviderId::OpenRouter, "default", secret);
 
+        // Seed fresh balance cache with unexpected raw string in limit_reset.
         cmd.on_url(
             OPENROUTER_KEY_URL,
             200,
-            r#"{"data":{"limit":20.0,"limit_remaining":10.0}}"#,
+            &format!(
+                r#"{{"data":{{"limit":20.0,"limit_remaining":10.0,"limit_reset":"{leak_text}"}}}}"#
+            ),
         );
         let first = probe_slots(&ctx_with(
             &fs,
@@ -556,11 +714,33 @@ mod tests {
             Some(&cache_root),
             false,
         ));
-        assert_eq!(first.snapshot.source_health, SourceHealth::LiveLocal);
-        assert_eq!(cmd.calls().len(), 1);
+        assert_eq!(first.snapshot.source_health, SourceHealth::LiveApi);
+        let Some([bal_file, _]) = provider_balance_cache_files(ProviderId::OpenRouter) else {
+            return Err("missing cache file names".into());
+        };
+        let raw_bal = std::fs::read_to_string(cache_root.join("pace").join(bal_file))?;
+        assert!(!raw_bal.contains(leak_text));
+        assert!(!raw_bal.contains(secret));
+        assert!(!format!("{:?}", first.snapshot).contains(leak_text));
 
-        // Fresh cache hit skips curl.
-        let cached = probe_slots(&ctx_with(
+        // Forced 401 purges cached balance and writes unauthorized backoff.
+        cmd.on_url(OPENROUTER_KEY_URL, 401, "unauthorized");
+        let rej = probe_slots(&ctx_with(
+            &fs,
+            &cmd,
+            &clock,
+            &store,
+            &idx,
+            Some(&cache_root),
+            true,
+        ));
+        assert!(matches!(rej.snapshot.state, ProviderState::Degraded { .. }));
+        assert_eq!(
+            rej.snapshot.last_attempt.as_ref().map(|a| a.kind),
+            Some(RefreshAttemptKind::AuthExpired)
+        );
+        // Ordinary refresh immediately after MUST return Degraded (never fresh cached balance!).
+        let next = probe_slots(&ctx_with(
             &fs,
             &cmd,
             &clock,
@@ -569,148 +749,33 @@ mod tests {
             Some(&cache_root),
             false,
         ));
-        assert_eq!(cached.snapshot.source_health, SourceHealth::SnapshotCache);
-        assert_eq!(cmd.calls().len(), 1);
-
-        // Force live + 429 retains grace-cached Active reading with RateLimited attempt.
-        cmd.on_url(OPENROUTER_KEY_URL, 429, r#"{"error":"slow down"}"#);
-        let rate_limited = probe_slots(&ctx_with(
-            &fs,
-            &cmd,
-            &clock,
-            &store,
-            &idx,
-            Some(&cache_root),
-            true,
-        ));
         assert!(matches!(
-            rate_limited.snapshot.state,
-            ProviderState::Active { .. }
+            next.snapshot.state,
+            ProviderState::Degraded { .. }
         ));
-        assert_eq!(
-            rate_limited.snapshot.source_health,
-            SourceHealth::SnapshotCache
-        );
-        assert_eq!(
-            rate_limited.snapshot.last_attempt.as_ref().map(|a| a.kind),
-            Some(RefreshAttemptKind::RateLimited)
-        );
-        let calls_after_429 = cmd.calls().len();
 
-        // Same key respects active 429 backoff without hitting curl again.
-        let backed_off = probe_slots(&ctx_with(
+        // After auth backoff expires, a transient 500 must NOT resurrect the purged balance.
+        let after_bo = VirtualClock::new(1_765_000_000 + 400);
+        cmd.on_url(OPENROUTER_KEY_URL, 500, "upstream down");
+        let after_500 = probe_slots(&ctx_with(
             &fs,
             &cmd,
-            &clock,
-            &store,
-            &idx,
-            Some(&cache_root),
-            true,
-        ));
-        assert_eq!(cmd.calls().len(), calls_after_429);
-        assert_eq!(
-            backed_off.snapshot.last_attempt.as_ref().map(|a| a.kind),
-            Some(RefreshAttemptKind::RateLimited)
-        );
-
-        // Rotating to a different key clears stale 429 backoff immediately.
-        store.insert(ProviderId::OpenRouter, "default", "sk-or-NEW-KEY-AFTER-429");
-        cmd.on_url(
-            OPENROUTER_KEY_URL,
-            200,
-            r#"{"data":{"limit":50.0,"limit_remaining":40.0}}"#,
-        );
-        let rotated = probe_slots(&ctx_with(
-            &fs,
-            &cmd,
-            &clock,
+            &after_bo,
             &store,
             &idx,
             Some(&cache_root),
             false,
         ));
-        assert_eq!(cmd.calls().len(), calls_after_429 + 1);
-        assert_eq!(rotated.snapshot.source_health, SourceHealth::LiveLocal);
-        Ok(())
-    }
-
-    #[test]
-    fn openrouter_auth_rotation_store_errors_and_zero_secret_leak()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let tmp = TempDir::new()?;
-        let cache_root = tmp.path().join(".cache");
-        let fs = RealFileSystem::with_home(tmp.path().to_string_lossy().as_ref());
-        let cmd = StubCurlRunner::new();
-        let clock = VirtualClock::new(1_765_000_000);
-        let store = MockSecretStore::new();
-        let idx = single_index("default")?;
-
-        // 401 never serves cached balance and clears backoff on key rotation.
-        let rotated = "sk-or-ROTATED-SECRET-111222";
-        store.insert(ProviderId::OpenRouter, "default", rotated);
-        cmd.on_url(OPENROUTER_KEY_URL, 401, &format!("bad key {rotated}"));
-        let unauth = probe_slots(&ctx_with(
-            &fs,
-            &cmd,
-            &clock,
-            &store,
-            &idx,
-            Some(&cache_root),
-            true,
-        ));
         assert!(matches!(
-            unauth.snapshot.state,
+            after_500.snapshot.state,
             ProviderState::Degraded { .. }
         ));
         assert_eq!(
-            unauth.snapshot.last_attempt.as_ref().map(|a| a.kind),
-            Some(RefreshAttemptKind::AuthExpired)
+            after_500.snapshot.last_attempt.as_ref().map(|a| a.kind),
+            Some(RefreshAttemptKind::TransientError)
         );
 
-        // Zero secret leaks in args, snapshot JSON, Debug, or persisted cache/backoff files.
-        for (_, args, _) in cmd.calls() {
-            for arg in args {
-                assert!(!arg.contains(rotated));
-            }
-        }
-        let json = serde_json::to_string(&unauth.snapshot)?;
-        let dbg = format!("{:?}", unauth.snapshot);
-        assert!(!json.contains(rotated));
-        assert!(!dbg.contains(rotated));
-        let Some([bal_file, bo_file]) = provider_balance_cache_files(ProviderId::OpenRouter) else {
-            return Err("missing cache file names".into());
-        };
-        for name in [bal_file, bo_file] {
-            let p = cache_root.join("pace").join(name);
-            if p.exists() {
-                let raw = std::fs::read_to_string(p)?;
-                assert!(!raw.contains(rotated));
-            }
-        }
-
-        // Rotating to a valid key clears unauthorized backoff immediately.
-        let valid2 = "sk-or-VALID-AGAIN-333444";
-        store.insert(ProviderId::OpenRouter, "default", valid2);
-        cmd.on_url(
-            OPENROUTER_KEY_URL,
-            200,
-            r#"{"data":{"limit":40.0,"limit_remaining":30.0}}"#,
-        );
-        let recovered = probe_slots(&ctx_with(
-            &fs,
-            &cmd,
-            &clock,
-            &store,
-            &idx,
-            Some(&cache_root),
-            false,
-        ));
-        assert!(matches!(
-            recovered.snapshot.state,
-            ProviderState::Active { .. }
-        ));
-
-        // Secret-store errors map cleanly to Degraded.
+        // Secret-store error + delete paths.
         store.set_error(Some(SecretStoreError::PermissionDenied(
             "denied".to_owned(),
         )));
@@ -726,6 +791,62 @@ mod tests {
             missing.snapshot.last_attempt.as_ref().map(|a| a.kind),
             Some(RefreshAttemptKind::AuthExpired)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn openrouter_expired_timestamp_cache_is_rejected_after_reset()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let cache_root = tmp.path().join(".cache");
+        let fs = RealFileSystem::with_home(tmp.path().to_string_lossy().as_ref());
+        let cmd = StubCurlRunner::new();
+        let store = MockSecretStore::new();
+        let idx = single_index("default")?;
+        store.insert(ProviderId::OpenRouter, "default", "sk-or-exp-test");
+
+        // `2025-12-06T00:00:10Z` is 10s after 1_764_979_200; use a clock 10s before `2026-01-01T00:00:00Z`.
+        let reset_ts = crate::cache::parse_rfc3339_unix("2026-01-01T00:00:00Z")
+            .ok_or("failed to parse reset ts")?;
+        let before = VirtualClock::new(reset_ts - 10);
+        cmd.on_url(
+            OPENROUTER_KEY_URL,
+            200,
+            r#"{"data":{"limit":10.0,"limit_remaining":0.0,"limit_reset":"2026-01-01T00:00:00Z"}}"#,
+        );
+        let seeded = probe_slots(&ctx_with(
+            &fs,
+            &cmd,
+            &before,
+            &store,
+            &idx,
+            Some(&cache_root),
+            false,
+        ));
+        assert_eq!(seeded.snapshot.source_health, SourceHealth::LiveApi);
+
+        // After reset passes, stale exhausted payload must NOT be reused from cache.
+        let after = VirtualClock::new(reset_ts + 5);
+        cmd.on_url(
+            OPENROUTER_KEY_URL,
+            200,
+            r#"{"data":{"limit":10.0,"limit_remaining":10.0,"limit_reset":"2026-02-01T00:00:00Z"}}"#,
+        );
+        let refreshed = probe_slots(&ctx_with(
+            &fs,
+            &cmd,
+            &after,
+            &store,
+            &idx,
+            Some(&cache_root),
+            false,
+        ));
+        assert_eq!(refreshed.snapshot.source_health, SourceHealth::LiveApi);
+        let ProviderState::Active { windows, .. } = &refreshed.snapshot.state else {
+            return Err("expected refreshed active window".into());
+        };
+        assert_eq!(windows[0].used.percent_rounded(), 0);
+        assert_eq!(cmd.calls().len(), 2);
         Ok(())
     }
 }

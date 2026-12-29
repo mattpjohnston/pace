@@ -888,6 +888,12 @@ fn provider_stale_note(
     let obs_ts = windows
         .iter()
         .filter_map(|w| w.observed_at_unix_secs)
+        .chain(
+            provider
+                .credit_balances
+                .iter()
+                .filter_map(|b| b.observed_at_unix_secs),
+        )
         .min()
         .unwrap_or(captured_at);
     let age_secs = now_unix.saturating_sub(obs_ts);
@@ -981,6 +987,13 @@ fn push_compact_hud_provider_rows<'a>(
                 rows.push(HudRow::Window {
                     window: w,
                     focused: false,
+                });
+            }
+            for bal in &provider.credit_balances {
+                let text = format_tui_credit_balance(bal);
+                rows.push(HudRow::Text {
+                    text: format!("    {text}"),
+                    warn: false,
                 });
             }
             if let Some(rt) = provider
@@ -1112,6 +1125,29 @@ fn render_compact_hud(
     )
 }
 
+fn format_tui_credit_balance(entry: &pace_core::CreditBalanceEntry) -> String {
+    entry.remaining.map_or_else(
+        || {
+            entry.note.as_ref().map_or_else(
+                || format!("{} connected", entry.currency),
+                ToString::to_string,
+            )
+        },
+        |remaining| {
+            let amt = pace_core::format_currency_balance(entry.currency.as_str(), remaining);
+            let breakdown = match (entry.cash_balance, entry.voucher_balance) {
+                (Some(cash), Some(voucher)) => format!(
+                    " (cash {}, voucher {})",
+                    pace_core::format_currency_balance(entry.currency.as_str(), cash),
+                    pace_core::format_currency_balance(entry.currency.as_str(), voucher)
+                ),
+                _ => String::new(),
+            };
+            format!("{amt} remaining{breakdown}")
+        },
+    )
+}
+
 fn format_inspector_evidence_line(warning: &ObservedWarning, now_unix: u64) -> String {
     let account = warning
         .account_label
@@ -1119,6 +1155,7 @@ fn format_inspector_evidence_line(warning: &ObservedWarning, now_unix: u64) -> S
         .map_or("unknown", pace_core::NonEmptyLabel::as_str);
     let source = match warning.source_health {
         SourceHealth::LiveLocal => "live-local",
+        SourceHealth::LiveApi => "live-api",
         SourceHealth::WebSession => "web-session",
         SourceHealth::BrowserExtension => "browser-extension",
         SourceHealth::SnapshotCache => "snapshot-cache",
@@ -1484,6 +1521,12 @@ fn push_inspector_provider_rows<'a>(
                 rows.push(HudRow::Window {
                     window: w,
                     focused: is_focused,
+                });
+            }
+            for bal in &provider.credit_balances {
+                rows.push(HudRow::Text {
+                    text: format!("    {}", format_tui_credit_balance(bal)),
+                    warn: false,
                 });
             }
             if failed {
@@ -2657,6 +2700,47 @@ mod tests {
         assert!(whole.contains("$5.00/$10 · on pace"), "got: {whole:?}");
         let frac = render_verdict(1.25, 2.5)?;
         assert!(frac.contains("$1.25/$2.50 · on pace"), "got: {frac:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn tui_hud_renders_connected_credit_balances_and_live_api_provenance()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_765_000_000_u64;
+        let p = ProviderSnapshot {
+            id: ProviderId::DeepSeek,
+            display_name: NonEmptyLabel::new("DeepSeek")?,
+            short_code: NonEmptyLabel::new("DeepSeek")?,
+            account_label: Some(NonEmptyLabel::new("default")?),
+            account_active: None,
+            source_health: SourceHealth::LiveApi,
+            detected_path: None,
+            state: ProviderState::Active {
+                plan_label: NonEmptyLabel::new("DeepSeek")?,
+                windows: Vec::new(),
+                sparkline: Vec::new(),
+                allowance_history: Vec::new(),
+                top_attribution: None,
+            },
+            last_attempt: None,
+            reset_tokens: None,
+            quota_model: Some(pace_core::QuotaModel::CreditBalance),
+            credit_balances: vec![
+                pace_core::CreditBalanceEntry::new("USD", Some(0.0), None, None, None, Some(now))?,
+                pace_core::CreditBalanceEntry::new("CNY", Some(50.0), None, None, None, Some(now))?,
+            ],
+        };
+        let mut rows = Vec::new();
+        push_compact_hud_provider_rows(&mut rows, &p, "DeepSeek".to_owned(), now, now);
+        let texts: Vec<String> = rows
+            .into_iter()
+            .filter_map(|r| match r {
+                HudRow::Text { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.iter().any(|t| t.contains("$0.00 USD remaining")));
+        assert!(texts.iter().any(|t| t.contains("¥50.00 CNY remaining")));
         Ok(())
     }
 }

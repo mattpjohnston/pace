@@ -1,4 +1,4 @@
-use crate::cache::{join_path, push_unique_path, static_label};
+use crate::cache::{join_path, static_label};
 use pace_core::{
     BUDGET_CONFIG_SCHEMA_VERSION, BudgetConfig, BudgetPeriod, Clock, CommandRunner, FileSystem,
     FsError, MAX_BUDGET_RULES, NonEmptyLabel, ProviderId, ProviderSnapshot, ProviderState,
@@ -232,22 +232,25 @@ where
     with_dir_lock(pace_dir, BUDGETS_LOCK_FILE_NAME, op)
 }
 
-pub(crate) fn config_file_candidates(fs: &dyn FileSystem, file_name: &str) -> Vec<String> {
-    let mut candidates = Vec::new();
+pub(crate) fn config_dir_specs(fs: &dyn FileSystem) -> Vec<(String, Vec<&'static str>)> {
+    let mut specs = Vec::new();
     // Strict XDG single-directory resolution: `fs.config_dir()` is authoritative whenever present,
     // falling back to `~/.config` only when `fs.config_dir()` returns `None`.
     if let Some(config_dir) = fs.config_dir() {
-        push_unique_path(
-            &mut candidates,
-            join_path(&config_dir, &["pace", file_name]),
-        );
+        specs.push((config_dir, vec!["pace"]));
     } else if let Some(home) = fs.home_dir() {
-        push_unique_path(
-            &mut candidates,
-            join_path(home, &[".config", "pace", file_name]),
-        );
+        specs.push((home.to_owned(), vec![".config", "pace"]));
     }
-    candidates
+    specs
+}
+
+pub(crate) fn config_pace_dir_for_fs(fs: &dyn FileSystem) -> Option<PathBuf> {
+    for (base, subdirs) in config_dir_specs(fs) {
+        if let Ok(Some(dir)) = crate::cache::check_real_parent_dir(fs, &base, &subdirs) {
+            return Some(PathBuf::from(dir));
+        }
+    }
+    None
 }
 
 pub(crate) fn load_json_config<T: serde::de::DeserializeOwned>(
@@ -255,7 +258,13 @@ pub(crate) fn load_json_config<T: serde::de::DeserializeOwned>(
     file_name: &str,
     max_bytes: usize,
 ) -> Result<Option<T>, String> {
-    for path in config_file_candidates(fs, file_name) {
+    for (base, subdirs) in config_dir_specs(fs) {
+        let dir = match crate::cache::check_real_parent_dir(fs, &base, &subdirs) {
+            Ok(Some(dir)) => dir,
+            Ok(None) => continue,
+            Err(err) => return Err(err.to_string()),
+        };
+        let path = join_path(&dir, &[file_name]);
         match fs.read_regular_bytes_bounded(&path, max_bytes) {
             Ok((_, true)) => {
                 return Err(format!("{file_name} exceeds {max_bytes} byte limit"));
@@ -292,10 +301,23 @@ pub(crate) fn config_state_fingerprint(
     use sha2::{Digest as _, Sha256};
     use std::fmt::Write as _;
 
-    let candidates = config_file_candidates(fs, file_name);
+    let specs = config_dir_specs(fs);
     let mut found_any = false;
     let mut hasher = Sha256::new();
-    for path in candidates {
+    for (base, subdirs) in specs {
+        let dir = match crate::cache::check_real_parent_dir(fs, &base, &subdirs) {
+            Ok(Some(dir)) => dir,
+            Ok(None) => {
+                hasher.update(b"missing");
+                continue;
+            }
+            Err(_) => {
+                found_any = true;
+                hasher.update(b"err");
+                continue;
+            }
+        };
+        let path = join_path(&dir, &[file_name]);
         match fs.read_regular_bytes_bounded(&path, max_bytes) {
             Ok((bytes, truncated)) => {
                 found_any = true;
@@ -1003,6 +1025,7 @@ mod tests {
             last_attempt: None,
             reset_tokens: None,
             quota_model: None,
+            credit_balances: Vec::new(),
         };
         let mut sibling_claude = active_claude.clone();
         sibling_claude.account_label = Some(NonEmptyLabel::new("Work")?);
@@ -1362,6 +1385,7 @@ mod tests {
                 last_attempt: None,
                 reset_tokens: None,
                 quota_model: None,
+                credit_balances: Vec::new(),
             },
         ];
         attach_local_budgets(&fs, &cmd, &clock, 0, None, &cfg, &mut providers);
