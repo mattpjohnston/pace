@@ -26,8 +26,10 @@ Pace only contacts upstream endpoints when the corresponding feature is enabled 
    - Tauri updater requires `requireSignedVersion = true` and a valid minisign `PACE_UPDATER_PUBKEY` (verified in CI overlay checks); release artifacts publish `SHA256SUMS.txt`.
 4. **Architecture and supply-chain gates:**
    - Strict `pace-core` dependency allowlist and purity scan, reasoned lint suppressions (`cargo xtask arch` requires a reason of at least 6 characters), workspace `clippy::pedantic = "deny"`, `deny.toml` (`cargo deny check` on root and `apps/desktop`), `cargo machete`, `pnpm audit --audit-level=high`, `knip`, and `gitleaks`.
-5. **Custom adapters and optional future browser extension:**
-   - Custom command adapters require explicit opt-in security review before addition. An optional future MV3 browser extension (`#7`) requires explicit account scoping, source precedence, and revocation controls.
+5. **Tier C custom local command plugins (`crates/providers/src/custom_plugins.rs`) and optional future browser extension:**
+   - Custom plugins require explicit opt-in in `<config_dir>/pace/providers.toml` (`schema_version = 1`, `enabled = true`, default `false`). Missing config runs zero external commands.
+   - Config loading rejects symlinks and non-regular files via `verify_real_subdirs_existing` and `open_regular_file_nofollow`, rejects Unix group- or world-writable `<config_dir>/pace` or `providers.toml` (`mode & 0o022 != 0`), enforces `64 KiB` config and stdout caps, clamps timeouts to `100..=15_000ms`, caps enabled plugins at `16`, rejects unknown fields on both TOML and `pace_provider_v1` JSON (`#[serde(deny_unknown_fields)]`), runs `command` strictly as an argv vector (never through a shell), sanitizes diagnostics without dumping raw stdout/stderr, and fingerprints file content plus Unix mode bits for `last-snapshot.json` invalidation. See [docs/custom-providers.md](custom-providers.md).
+   - An optional future MV3 browser extension (`#7`) requires explicit account scoping, source precedence, and revocation controls.
 
 ## Out of scope
 

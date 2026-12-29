@@ -26,6 +26,7 @@ This roadmap carries no release dates. Items move forward once their checks pass
 - Exited the dashboard cleanly on Unix terminal disconnect before initialization and after render (`#70`, closes `#62`).
 - Added Layer 2 shared-scale allowance history comparison in Settings -> Providers across accounts sharing the same known window cadence, preserving reset boundaries, offline gaps, and primary-pool status and labels with synchronized timestamp scrubbing (`#74`).
 - Completed Issue `#3` Phase 1: typed provider registry (`ProviderRegistry`, neutral `ProviderId` aliases, `quota_model`), `DailyBudget` and `MonthlyBudget` bullet-graph pacing with Z3 8/8 integer-ppm theorems, local zero-secret `budgets.json` loading and invalidation, `pace budget <set|list|unset>` CLI, fractional USD budget formatting across CLI/TUI/GUI, `quota_model` in `pace doctor`, and Settings -> Providers local-budget hints (`#77`, `#78`, Issue `#3`).
+- Completed Issue `#3` Phase 2 Tier C: opt-in custom local command plugins via `<config_dir>/pace/providers.toml` with symlink/Unix-mode (`0o022`) enforcement, direct argv execution without a shell, `64 KiB` config/stdout caps, `pace_provider_v1` strict JSON validation, `plugins_fingerprint` cache invalidation, `pace providers <list|test>`, and documentation (`docs/custom-providers.md`).
 
 ## Shipped in v1.6.0
 
@@ -57,7 +58,7 @@ This roadmap carries no release dates. Items move forward once their checks pass
 
 ### Capability-driven providers and browser sync (Issues `#2`, `#3`, `#7`)
 
-- Issue `#3` Phase 2/3 (planned): add zero-secret Tier A local adapters (Cursor, Kimi CLI, Aider), evaluate opt-in Tier B credit-balance adapters under strict credential review, and require explicit opt-in security review before adding Tier C `providers.toml` custom command adapters.
+- Issue `#3` Phase 2 remaining (planned): add zero-secret Tier A local adapters (Cursor, Kimi CLI, Aider) and evaluate opt-in Tier B credit-balance adapters under strict credential review. (Tier C `providers.toml` custom plugins shipped above.)
 - Track upstream OpenCode Go allowance telemetry (`#2`).
 - Gate any companion MV3 browser extension (`#7`) on the account-scoped observation contract, clear source precedence, revocation controls, and one proven browser and provider pair before generalizing.
 - Keep isolated WebView sign-in expansion frozen while CLI and account-scoped observation contracts stabilize.

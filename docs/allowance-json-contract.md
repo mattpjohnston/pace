@@ -62,9 +62,9 @@ Each element of `providers` describes one provider account entry, keyed uniquely
 
 | Field | Type | Presence | Description |
 | --- | --- | --- | --- |
-| `id` | `ProviderId` string | required | Built-in or custom provider identifier (`custom:<slug>` for custom providers). |
-| `display_name` | string | required | Human-readable provider name (`<slug>` for custom providers). |
-| `short_code` | string | required | Compact name used in status bars (for example `"Claude"`, `"Gemini"`, `"Codex"`, `"OpenCode"`, `"Grok"`, `"Copilot"`, `"OpenRouter"`, `"Kimi"`, `"DeepSeek"`, `"Cursor"`, `"Aider"`, or `<slug>`). |
+| `id` | `ProviderId` string | required | Built-in or custom provider identifier (`custom:<slug>` for custom plugins, including `custom:plugins` when `providers.toml` fails validation). |
+| `display_name` | string | required | Human-readable provider name (configured `display_name` for enabled custom plugins, or `<slug>` fallback). |
+| `short_code` | string | required | Compact name used in status bars (for example `"Claude"`, `"Gemini"`, `"Codex"`, `"OpenCode"`, `"Grok"`, `"Copilot"`, `"OpenRouter"`, `"Kimi"`, `"DeepSeek"`, `"Cursor"`, `"Aider"`, or configured custom `short_code` / `<slug>`). |
 | `account_label` | string | omitted when absent | Non-secret account or workspace scope label when known. |
 | `account_active` | boolean | omitted when absent | Whether this entry is the active local account (`true`) or a read-only sibling (`false`) in a multi-account fleet. Omitted for single-account providers. |
 | `source_health` | `SourceHealth` string | required | Underlying data source reliability. |
@@ -109,6 +109,8 @@ For built-in identifiers, `ProviderId::from_cli_slug_or_alias` (used by deserial
 | `"cursor"` | `cursor` | `cursor` | `"Cursor"` | `"Cursor"` | `"local_session_only"` |
 | `"aider"` | `aider` | `aider` | `"Aider"` | `"Aider"` | `"local_session_only"` |
 | `"custom:<slug>"` | `custom:<slug>` | exact match only (no aliases, no trimming, lowercase only) | `"<slug>"` | `"<slug>"` | `"credit_balance"` |
+
+See [docs/custom-providers.md](custom-providers.md) for the opt-in Tier C `providers.toml` configuration, Unix permission and symlink security model, `pace_provider_v1` plugin output schema, and `pace providers <list|test>` commands. Enabled custom plugins returning `"status": "detected_no_api"` (with `source_health: "detected_no_api"`) or failing validation/execution remain visible in `providers[]`; `providers.toml` load/permission errors surface as a sanitized degraded `custom:plugins` entry.
 
 ### `SourceHealth` values
 

@@ -88,6 +88,8 @@ struct CachedSnapshotFile {
     web_state_fingerprint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     budgets_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    plugins_fingerprint: Option<String>,
 }
 
 /// Shared runtime inputs supplied to each provider adapter during a probe sweep.
@@ -150,6 +152,31 @@ struct ChatGptAdapter;
 struct OpenCodeAdapter;
 struct GrokAdapter;
 struct CopilotAdapter;
+
+struct CustomPluginAdapter {
+    entry: crate::custom_plugins::CustomPluginEntry,
+    config_path: PathBuf,
+}
+
+impl ProviderAdapter for CustomPluginAdapter {
+    fn descriptor(&self) -> ProviderDescriptor {
+        let mut desc = self.entry.provider_id().descriptor();
+        desc.display_name = std::borrow::Cow::Owned(self.entry.display_name.to_string());
+        desc.short_code = std::borrow::Cow::Owned(self.entry.short_code.to_string());
+        desc
+    }
+    fn detect_presence(&self, _fs: &dyn FileSystem) -> Option<String> {
+        Some(self.config_path.to_string_lossy().into_owned())
+    }
+    fn probe(&self, ctx: &ProviderProbeContext<'_>) -> ProviderProbeOutcome {
+        ProviderProbeOutcome::new(crate::custom_plugins::execute_custom_plugin(
+            &self.entry,
+            Some(&self.config_path),
+            ctx.cmd,
+            ctx.clock,
+        ))
+    }
+}
 
 fn detect_home_subdir(fs: &dyn FileSystem, rel: &[&str]) -> Option<String> {
     fs.home_dir()
@@ -331,7 +358,10 @@ fn assign_quota_models(providers: &mut [ProviderSnapshot]) {
 
 fn retain_visible_providers(providers: &mut Vec<ProviderSnapshot>) {
     providers.retain(|p| {
-        p.id.capabilities().always_present || !matches!(p.state, ProviderState::Unconfigured { .. })
+        p.id.capabilities().always_present
+            || !matches!(p.state, ProviderState::Unconfigured { .. })
+            || (matches!(p.id, ProviderId::Custom(_))
+                && p.source_health == SourceHealth::DetectedNoApi)
     });
 }
 
@@ -463,6 +493,7 @@ struct ProbeSweepOpts<'a> {
     allow_macos_keychain: bool,
     force_live: bool,
     budget_tz: &'a crate::spend::SpendTimeZone,
+    extra_snapshots: &'a [ProviderSnapshot],
 }
 
 fn probe_all_with_registry(
@@ -542,6 +573,7 @@ fn probe_all_with_registry(
         );
         push_provider_with_cached_accounts(&mut normalized, primary, &cache, dashboard_now);
     }
+    normalized.extend(opts.extra_snapshots.iter().cloned());
     match crate::budgets::load_budgets(fs) {
         crate::budgets::BudgetsLoad::Loaded(ref cfg) => {
             let anchor_clock = VirtualClock::new(dashboard_now);
@@ -582,12 +614,35 @@ fn probe_all_internal(
     force_live: bool,
     budget_tz: &crate::spend::SpendTimeZone,
 ) -> (DashboardSnapshot, claude_pro::ClaudeSnapshotAuth) {
-    let registry = ProviderRegistry::default_builtin();
+    let mut registry = ProviderRegistry::default_builtin();
+    let mut extra_snapshots = Vec::new();
+    match crate::custom_plugins::load_providers_config(fs) {
+        crate::custom_plugins::PluginsConfigLoad::Missing => {}
+        crate::custom_plugins::PluginsConfigLoad::Loaded(cfg) => {
+            let config_path = cfg.config_path;
+            for entry in cfg.providers.into_iter().filter(|e| e.enabled) {
+                registry.adapters.push(Box::new(CustomPluginAdapter {
+                    entry,
+                    config_path: config_path.clone(),
+                }));
+            }
+        }
+        crate::custom_plugins::PluginsConfigLoad::Error {
+            config_path,
+            reason,
+        } => {
+            extra_snapshots.push(crate::custom_plugins::make_config_error_snapshot(
+                config_path.as_deref(),
+                &reason,
+            ));
+        }
+    }
     let opts = ProbeSweepOpts {
         persist_cache_root,
         allow_macos_keychain,
         force_live,
         budget_tz,
+        extra_snapshots: &extra_snapshots,
     };
     probe_all_with_registry(&registry, fs, cmd, clock, &opts)
 }
@@ -670,6 +725,10 @@ fn load_cached_snapshot_at(
         }
         let current_budgets_fp = crate::budgets::budgets_state_fingerprint(fs);
         if cached.budgets_fingerprint != current_budgets_fp {
+            return None;
+        }
+        let current_plugins_fp = crate::custom_plugins::providers_config_state_fingerprint(fs);
+        if cached.plugins_fingerprint != current_plugins_fp {
             return None;
         }
         let claude_is_active = cached.snapshot.providers.iter().any(|p| {
@@ -943,6 +1002,8 @@ fn advance_provider_to_now(
                 now_secs,
                 msg,
             )));
+        degraded.display_name = p.display_name;
+        degraded.short_code = p.short_code;
         degraded.account_label = p.account_label;
         return degraded;
     }
@@ -980,6 +1041,8 @@ fn advance_provider_to_now(
             now_secs,
             expired_hint,
         )));
+        unconf.display_name = p.display_name;
+        unconf.short_code = p.short_code;
         unconf.account_label = p.account_label;
         return unconf;
     }
@@ -1671,6 +1734,7 @@ fn persist_cached_snapshot_file(
     claude_auth: claude_pro::ClaudeSnapshotAuth,
     web_state_fingerprint: String,
     budgets_fingerprint: Option<String>,
+    plugins_fingerprint: Option<String>,
 ) {
     let target = Path::new(cache_path);
     if let Ok(meta) = std::fs::symlink_metadata(target)
@@ -1697,6 +1761,7 @@ fn persist_cached_snapshot_file(
         claude_auth: Some(claude_auth),
         web_state_fingerprint: Some(web_state_fingerprint),
         budgets_fingerprint,
+        plugins_fingerprint,
     };
     if std::fs::create_dir_all(parent).is_ok()
         && std::fs::symlink_metadata(parent).is_ok_and(|meta| meta.file_type().is_dir())
@@ -1734,6 +1799,7 @@ fn probe_live_and_persist(
 ) -> DashboardSnapshot {
     let pre_web_fp = crate::web_telemetry::web_telemetry_state_fingerprint(fs);
     let pre_budgets_fp = crate::budgets::budgets_state_fingerprint(fs);
+    let pre_plugins_fp = crate::custom_plugins::providers_config_state_fingerprint(fs);
     let (raw_snapshot, fresh_claude_auth) = probe_all_internal(
         fs,
         cmd,
@@ -1781,6 +1847,7 @@ fn probe_live_and_persist(
                 persisted_auth,
                 post_web_fp,
                 pre_budgets_fp,
+                pre_plugins_fp,
             );
         } else if Path::new(path)
             .parent()
@@ -5030,6 +5097,7 @@ mod tests {
             allow_macos_keychain: false,
             force_live: false,
             budget_tz: &tz,
+            extra_snapshots: &[],
         };
         let (snap, _) = super::probe_all_with_registry(&registry, &fs, &cmd, &clock, &opts);
         let ids: Vec<ProviderId> = snap.providers.iter().map(|p| p.id).collect();
@@ -5225,6 +5293,149 @@ mod tests {
             providers[4].quota_model,
             Some(pace_core::QuotaModel::SubscriptionWindow)
         );
+        Ok(())
+    }
+
+    struct RecordingCmd {
+        calls: std::sync::atomic::AtomicUsize,
+        stdout: &'static str,
+    }
+
+    impl pace_core::CommandRunner for RecordingCmd {
+        fn run(
+            &self,
+            program: &str,
+            _args: &[&str],
+            _timeout_ms: u64,
+        ) -> Result<pace_core::CommandOutput, pace_core::CommandError> {
+            if program != "/usr/bin/my-pace-plugin" {
+                return Err(pace_core::CommandError::NotFound(program.to_owned()));
+            }
+            self.calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(pace_core::CommandOutput {
+                exit_code: 0,
+                stdout: self.stdout.to_owned(),
+                stderr: String::new(),
+            })
+        }
+    }
+
+    fn write_test_providers_toml(
+        home: &std::path::Path,
+    ) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+        let pace_dir = home.join(".config").join("pace");
+        std::fs::create_dir_all(&pace_dir)?;
+        let cfg_path = pace_dir.join(crate::custom_plugins::PROVIDERS_CONFIG_FILE_NAME);
+        std::fs::write(
+            &cfg_path,
+            "schema_version = 1\n\n[[providers]]\nid = \"my-proxy\"\ndisplay_name = \"My Proxy\"\nshort_code = \"Proxy\"\nenabled = true\ncommand = [\"/usr/bin/my-pace-plugin\", \"--json\"]\n\n[[providers]]\nid = \"disabled-one\"\ndisplay_name = \"Disabled\"\nenabled = false\ncommand = [\"/usr/bin/disabled\"]\n",
+        )?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&pace_dir, std::fs::Permissions::from_mode(0o700))?;
+            std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o600))?;
+        }
+        Ok(cfg_path)
+    }
+
+    #[test]
+    fn custom_plugins_integrate_with_probe_all_and_invalidate_ambient_cache()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let tmp = tempfile::TempDir::new()?;
+        let fs = super::RealFileSystem::with_home(tmp.path().to_string_lossy().as_ref());
+        let cache_root = tmp.path().join(".cache");
+        let t0 = 1_765_000_000;
+        let cmd_none = RecordingCmd {
+            calls: AtomicUsize::new(0),
+            stdout: "",
+        };
+        let initial = super::probe_ambient_with(
+            &fs,
+            &cmd_none,
+            &pace_core::VirtualClock::new(t0),
+            Some(&cache_root),
+            false,
+            || false,
+        );
+        assert_eq!(initial.outcome, super::AmbientCacheOutcome::ColdMiss);
+        assert_eq!(initial.snapshot.total_providers, 6);
+
+        let cfg_path = write_test_providers_toml(tmp.path())?;
+        let cmd_active = RecordingCmd {
+            calls: AtomicUsize::new(0),
+            stdout: r#"{"contract":"pace_provider_v1","status":"detected_no_api","hint":"Waiting for balance"}"#,
+        };
+        let added = super::probe_ambient_with(
+            &fs,
+            &cmd_active,
+            &pace_core::VirtualClock::new(t0 + 5),
+            Some(&cache_root),
+            false,
+            || false,
+        );
+        assert_eq!(added.outcome, super::AmbientCacheOutcome::ColdMiss);
+        assert_eq!(cmd_active.calls.load(Ordering::Relaxed), 1);
+        assert_eq!(added.snapshot.total_providers, 7);
+        let custom = added
+            .snapshot
+            .providers
+            .iter()
+            .find(|p| p.id.wire_id() == "custom:my-proxy")
+            .ok_or("missing custom:my-proxy")?;
+        assert_eq!(custom.display_name.as_str(), "My Proxy");
+        assert_eq!(custom.short_code.as_str(), "Proxy");
+        assert_eq!(custom.source_health, SourceHealth::DetectedNoApi);
+        assert!(
+            !added
+                .snapshot
+                .providers
+                .iter()
+                .any(|p| p.id.wire_id() == "custom:disabled-one")
+        );
+
+        let warm = super::probe_ambient_with(
+            &fs,
+            &cmd_active,
+            &pace_core::VirtualClock::new(t0 + 10),
+            Some(&cache_root),
+            false,
+            || false,
+        );
+        assert_eq!(warm.outcome, super::AmbientCacheOutcome::WarmHit);
+        assert_eq!(cmd_active.calls.load(Ordering::Relaxed), 1);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o666))?;
+            let cmd_blocked = RecordingCmd {
+                calls: AtomicUsize::new(0),
+                stdout: r#"{"contract":"pace_provider_v1","status":"detected_no_api"}"#,
+            };
+            let insecure = super::probe_ambient_with(
+                &fs,
+                &cmd_blocked,
+                &pace_core::VirtualClock::new(t0 + 12),
+                Some(&cache_root),
+                false,
+                || false,
+            );
+            assert_eq!(insecure.outcome, super::AmbientCacheOutcome::ColdMiss);
+            assert_eq!(cmd_blocked.calls.load(Ordering::Relaxed), 0);
+            assert_eq!(insecure.snapshot.total_providers, 7);
+            assert_eq!(insecure.snapshot.degraded_count, 1);
+            let err_snap = insecure
+                .snapshot
+                .providers
+                .iter()
+                .find(|p| p.id.wire_id() == "custom:plugins")
+                .ok_or("missing custom:plugins diagnostic")?;
+            assert!(matches!(err_snap.state, ProviderState::Degraded { .. }));
+        }
         Ok(())
     }
 }

@@ -6,18 +6,23 @@ use pace_cli::setup::{
 use pace_cli::update_cmd::run_update;
 use pace_cli::{
     ColorMode, OutputFormat, SpendGroupBy, render_budget_list, render_doctor, render_inspect,
-    render_spend, render_status_with_color, supported_budget_provider_slugs_help,
-    valid_provider_slugs_help,
+    render_provider_test_result, render_providers_list, render_spend, render_status_with_color,
+    supported_budget_provider_slugs_help, valid_provider_slugs_help,
 };
 use pace_core::Clock;
 use pace_core::{
     BudgetConfig, BudgetPeriod, BudgetRule, DEFAULT_SPEND_WINDOW_DAYS, DashboardSnapshot,
-    FileSystem, NonEmptyLabel, ProviderId, SimConfig, SpendSnapshot, extract_observed_warning,
-    run_simulation,
+    FileSystem, NonEmptyLabel, ProviderId, ProviderState, SimConfig, SpendSnapshot, VirtualClock,
+    extract_observed_warning, run_simulation,
 };
 use pace_providers::budgets::{
     BUDGETS_FILE_NAME, BudgetsLoad, ensure_real_subdirs, load_budgets_from_dir, parse_budget_spec,
     save_budgets_to_dir, verify_real_subdirs_existing, with_budgets_lock,
+};
+use pace_providers::custom_plugins::{
+    CUSTOM_PROVIDER_SCHEMA_VERSION, CustomProvidersListReport, PluginsConfigLoad,
+    build_list_report, execute_custom_plugin, load_providers_config, parse_custom_provider_arg,
+    providers_config_path,
 };
 use pace_providers::setup::{
     CLAUDE_STATUSLINE_COMMAND, ClaudeHookInstallMode, ClaudeHookInstallResult,
@@ -25,10 +30,11 @@ use pace_providers::setup::{
 };
 use pace_providers::update::{UPDATE_CHECK_TTL_SECS, check_latest_release_cached};
 use pace_providers::{
-    RealFileSystem, SystemClock, load_local_retained_observation, load_retained_observation,
-    probe_fixture_dir, probe_fixture_spend, probe_local_instant, probe_local_spend_cached,
-    probe_local_system_ambient_with_refresh, probe_local_system_cached, probe_local_system_fresh,
-    record_observation_in_cache, run_locked_background_refresh, spawn_detached_refresh_executable,
+    RealCommandRunner, RealFileSystem, SystemClock, load_local_retained_observation,
+    load_retained_observation, probe_fixture_dir, probe_fixture_spend, probe_local_instant,
+    probe_local_spend_cached, probe_local_system_ambient_with_refresh, probe_local_system_cached,
+    probe_local_system_fresh, record_observation_in_cache, run_locked_background_refresh,
+    spawn_detached_refresh_executable,
 };
 use std::fs;
 use std::io::{IsTerminal, Read, Write as _};
@@ -148,6 +154,11 @@ enum Command {
         #[command(subcommand)]
         budget: BudgetCommand,
     },
+    /// Inspect and test opt-in custom local command plugins (`providers.toml`).
+    Providers {
+        #[command(subcommand)]
+        providers: ProvidersCommand,
+    },
     /// Launch the desktop tray & popover GUI (`pace-desktop`).
     Gui,
     /// Detect local AI tools and configure optional shell/bar/Claude Code integrations.
@@ -238,6 +249,33 @@ enum BudgetCommand {
         /// Optional synthetic home directory for isolated testing (`<dir>/.config/pace`).
         #[arg(long)]
         fixture_dir: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ProvidersCommand {
+    /// List configured custom plugins from `providers.toml`.
+    List {
+        /// Emit structured JSON listing all configured entries.
+        #[arg(long)]
+        json: bool,
+        /// Optional synthetic home directory for isolated testing (`<dir>/.config/pace`).
+        #[arg(long)]
+        fixture_dir: Option<String>,
+    },
+    /// Run a configured custom plugin once and validate its `pace_provider_v1` JSON output.
+    Test {
+        /// Custom provider slug (`my-proxy`) or wire ID (`custom:my-proxy`).
+        id: String,
+        /// Emit the resulting `ProviderSnapshot` as JSON.
+        #[arg(long)]
+        json: bool,
+        /// Optional synthetic home directory for isolated testing (`<dir>/.config/pace`).
+        #[arg(long)]
+        fixture_dir: Option<String>,
+        /// Deterministic UNIX timestamp used for evaluating reset countdowns.
+        #[arg(long)]
+        now: Option<u64>,
     },
 }
 
@@ -1488,6 +1526,134 @@ fn run_budget_unset_command(
     }
 }
 
+fn run_providers_list_command(json: bool, fixture_dir: Option<&str>) -> ExitCode {
+    let fs_handle = fixture_dir.map_or_else(RealFileSystem::from_env, RealFileSystem::with_home);
+    let report = match load_providers_config(&fs_handle) {
+        PluginsConfigLoad::Missing => {
+            let path = fs_handle.config_dir().map_or_else(
+                || "providers.toml".to_owned(),
+                |dir| {
+                    providers_config_path(Path::new(&dir))
+                        .to_string_lossy()
+                        .into_owned()
+                },
+            );
+            CustomProvidersListReport {
+                schema_version: CUSTOM_PROVIDER_SCHEMA_VERSION,
+                config_path: path,
+                providers: Vec::new(),
+            }
+        }
+        PluginsConfigLoad::Loaded(cfg) => build_list_report(&cfg),
+        PluginsConfigLoad::Error { reason, .. } => {
+            eprintln!("pace providers error: {reason}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match render_providers_list(&report, json) {
+        Ok(out) => {
+            println!("{out}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("pace providers error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_providers_test_command(
+    id_raw: &str,
+    json: bool,
+    fixture_dir: Option<&str>,
+    now: Option<u64>,
+) -> ExitCode {
+    let custom_id = match parse_custom_provider_arg(id_raw) {
+        Ok(id) => id,
+        Err(err) => {
+            eprintln!("pace providers: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let fs_handle = fixture_dir.map_or_else(RealFileSystem::from_env, RealFileSystem::with_home);
+    let cfg = match load_providers_config(&fs_handle) {
+        PluginsConfigLoad::Missing => {
+            eprintln!("pace providers error: providers.toml not found");
+            return ExitCode::FAILURE;
+        }
+        PluginsConfigLoad::Error { reason, .. } => {
+            eprintln!("pace providers error: {reason}");
+            return ExitCode::FAILURE;
+        }
+        PluginsConfigLoad::Loaded(cfg) => cfg,
+    };
+    let Some(entry) = cfg.providers.iter().find(|p| p.custom_id == custom_id) else {
+        let configured: Vec<&str> = cfg.providers.iter().map(|p| p.custom_id.slug()).collect();
+        let hint = if configured.is_empty() {
+            "none configured".to_owned()
+        } else {
+            format!("configured: {}", configured.join(", "))
+        };
+        eprintln!(
+            "pace providers: `{}` not found in providers.toml ({hint})",
+            custom_id.wire_id()
+        );
+        return ExitCode::FAILURE;
+    };
+    if !entry.enabled {
+        eprintln!(
+            "note: `{}` is disabled (enabled = false) in providers.toml",
+            entry.custom_id.wire_id()
+        );
+    }
+    let snapshot = if let Some(ts) = now {
+        let clock = VirtualClock::new(ts);
+        execute_custom_plugin(entry, Some(&cfg.config_path), &RealCommandRunner, &clock)
+    } else {
+        execute_custom_plugin(
+            entry,
+            Some(&cfg.config_path),
+            &RealCommandRunner,
+            &SystemClock,
+        )
+    };
+    let is_degraded = matches!(snapshot.state, ProviderState::Degraded { .. });
+    match render_provider_test_result(&snapshot, json) {
+        Ok(out) => {
+            if is_degraded {
+                if json {
+                    println!("{out}");
+                }
+                if let ProviderState::Degraded { reason } = &snapshot.state {
+                    eprintln!("pace providers error: {reason}");
+                }
+                ExitCode::FAILURE
+            } else {
+                println!("{out}");
+                ExitCode::SUCCESS
+            }
+        }
+        Err(err) => {
+            eprintln!("pace providers error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_providers_command(providers: ProvidersCommand) -> ExitCode {
+    match providers {
+        ProvidersCommand::List { json, fixture_dir } => {
+            run_providers_list_command(json, fixture_dir.as_deref())
+        }
+        ProvidersCommand::Test {
+            id,
+            json,
+            fixture_dir,
+            now,
+        } => run_providers_test_command(&id, json, fixture_dir.as_deref(), now),
+    }
+}
+
 fn run_budget_command(budget: BudgetCommand) -> ExitCode {
     match budget {
         BudgetCommand::Set {
@@ -1727,6 +1893,7 @@ fn dispatch_command(cmd: Command, color_mode: ColorMode) -> ExitCode {
             }
         },
         Command::Budget { budget } => run_budget_command(budget),
+        Command::Providers { providers } => run_providers_command(providers),
         Command::Gui => match run_gui() {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {

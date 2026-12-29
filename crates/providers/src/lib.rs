@@ -2,6 +2,7 @@ pub mod budgets;
 pub mod cache;
 pub mod chatgpt_plus;
 pub mod claude_pro;
+pub mod custom_plugins;
 pub mod fs_adapter;
 pub mod github_copilot;
 pub mod google_ultra;
@@ -19,6 +20,16 @@ pub mod web_telemetry;
 pub use budgets::{
     BUDGETS_FILE_NAME, BudgetsLoad, MAX_BUDGETS_FILE_BYTES, attach_local_budgets, budgets_path,
     budgets_state_fingerprint, load_budgets, parse_budget_spec, save_budgets_to_dir,
+};
+pub use custom_plugins::{
+    CUSTOM_PROVIDER_CONTRACT, CUSTOM_PROVIDER_SCHEMA_VERSION, CustomPluginEntry,
+    CustomProviderListRow, CustomProvidersConfig, CustomProvidersListReport,
+    DEFAULT_PLUGIN_TIMEOUT_MS, MAX_ENABLED_CUSTOM_PLUGINS, MAX_PLUGIN_HINT_CHARS,
+    MAX_PLUGIN_LABEL_CHARS, MAX_PLUGIN_STDOUT_BYTES, MAX_PLUGIN_TIMEOUT_MS, MAX_PLUGIN_WINDOWS,
+    MAX_PROVIDERS_CONFIG_BYTES, MIN_PLUGIN_TIMEOUT_MS, PROVIDERS_CONFIG_FILE_NAME,
+    PluginsConfigLoad, build_list_report, execute_custom_plugin, load_providers_config,
+    make_config_error_snapshot, parse_custom_provider_arg, parse_plugin_payload,
+    parse_providers_config_str, providers_config_path, providers_config_state_fingerprint,
 };
 pub use fs_adapter::{
     NullCommandRunner, RealCommandRunner, RealFileSystem, SystemClock, augmented_search_path,

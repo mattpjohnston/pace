@@ -940,6 +940,125 @@ pub fn render_budget_list(config: &BudgetConfig, json: bool) -> Result<String, s
     Ok(lines.join("\n"))
 }
 
+/// Renders configured custom plugins from `providers.toml` as JSON or a human table.
+///
+/// # Errors
+///
+/// Returns [`serde_json::Error`] if JSON serialization fails.
+pub fn render_providers_list(
+    report: &pace_providers::CustomProvidersListReport,
+    json: bool,
+) -> Result<String, serde_json::Error> {
+    if json {
+        return serde_json::to_string_pretty(report);
+    }
+    if report.providers.is_empty() {
+        return Ok(format!(
+            "No custom providers configured in {}.",
+            report.config_path
+        ));
+    }
+    let id_w = report
+        .providers
+        .iter()
+        .map(|r| display_width(&r.id))
+        .max()
+        .unwrap_or(0)
+        .max("ID".len());
+    let name_w = report
+        .providers
+        .iter()
+        .map(|r| display_width(&r.display_name))
+        .max()
+        .unwrap_or(0)
+        .max("DISPLAY NAME".len());
+    let prog_w = report
+        .providers
+        .iter()
+        .map(|r| display_width(&r.command_program))
+        .max()
+        .unwrap_or(0)
+        .max("COMMAND".len());
+    let mut lines = vec![format!(
+        "{}  {}  ENABLED  {}  TIMEOUT  STATUS",
+        fit_column("ID", id_w),
+        fit_column("DISPLAY NAME", name_w),
+        fit_column("COMMAND", prog_w),
+    )];
+    for row in &report.providers {
+        let enabled = if row.enabled { "yes" } else { "no" };
+        lines.push(format!(
+            "{}  {}  {enabled:<7}  {}  {:>5}ms  {}",
+            fit_column(&row.id, id_w),
+            fit_column(&row.display_name, name_w),
+            fit_column(&row.command_program, prog_w),
+            row.timeout_ms,
+            row.status,
+        ));
+    }
+    Ok(lines.join("\n"))
+}
+
+fn format_test_window_line(win: &pace_core::QuotaWindow) -> String {
+    let fallback = match win.kind {
+        pace_core::WindowKind::Rolling5h => "rolling_5h",
+        pace_core::WindowKind::Weekly7d => "weekly_7d",
+        pace_core::WindowKind::Monthly => "monthly",
+        pace_core::WindowKind::DailyApi => "daily_api",
+    };
+    let label = win
+        .pool_label
+        .as_ref()
+        .map_or(fallback, pace_core::NonEmptyLabel::as_str);
+    let pct = win.used.percent_rounded();
+    let pace = match win.pace {
+        pace_core::PaceStatus::OnPace { .. } => "on_pace",
+        pace_core::PaceStatus::BurningHot { .. } => "burning_hot",
+        pace_core::PaceStatus::Exhausted => "exhausted",
+        pace_core::PaceStatus::Unknown => "unknown",
+    };
+    format!("  - {label}: {pct}% ({pace})")
+}
+
+/// Renders a single custom provider test probe result as JSON or concise text.
+///
+/// # Errors
+///
+/// Returns [`serde_json::Error`] if JSON serialization fails.
+pub fn render_provider_test_result(
+    snapshot: &pace_core::ProviderSnapshot,
+    json: bool,
+) -> Result<String, serde_json::Error> {
+    if json {
+        return serde_json::to_string_pretty(snapshot);
+    }
+    let health = source_health_slug(snapshot.source_health);
+    let mut lines = vec![format!(
+        "{} ({}) [{health}]",
+        snapshot.id.wire_id(),
+        snapshot.display_name
+    )];
+    match &snapshot.state {
+        ProviderState::Active {
+            plan_label,
+            windows,
+            ..
+        } => {
+            lines.push(format!("  status: active ({plan_label})"));
+            for win in windows {
+                lines.push(format_test_window_line(win));
+            }
+        }
+        ProviderState::Unconfigured { hint } => {
+            lines.push(format!("  status: detected_no_api ({hint})"));
+        }
+        ProviderState::Degraded { reason } => {
+            lines.push(format!("  status: degraded ({reason})"));
+        }
+    }
+    Ok(lines.join("\n"))
+}
+
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
