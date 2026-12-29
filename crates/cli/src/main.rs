@@ -1598,8 +1598,12 @@ fn watch_dev_tty_eof_macos(input: &std::os::fd::OwnedFd, stop: &std::sync::atomi
 
     let mut eof_since: Option<Instant> = None;
     while !stop.load(Ordering::Acquire) {
-        if rustix::termios::tcgetattr(input).is_err_and(is_disconnect_errno) {
-            std::process::exit(0);
+        match rustix::termios::tcgetattr(input) {
+            Err(err) if is_disconnect_errno(err) => std::process::exit(0),
+            Err(_) => {
+                eof_since = None;
+            }
+            Ok(_) => {}
         }
         let mut pfds = [filedescriptor::pollfd {
             fd: input.as_raw_fd(),
