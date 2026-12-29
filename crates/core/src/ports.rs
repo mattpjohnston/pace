@@ -202,6 +202,29 @@ pub trait CommandRunner: Send + Sync {
         timeout_ms: u64,
     ) -> Result<CommandOutput, CommandError>;
 
+    /// Executes `program` with `args` under `timeout_ms`, rejecting stdout beyond
+    /// `max_stdout_bytes` and (in OS runners) invalid UTF-8 or Windows batch scripts.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CommandError`] if execution fails, times out, or exceeds `max_stdout_bytes`.
+    fn run_bounded(
+        &self,
+        program: &str,
+        args: &[&str],
+        timeout_ms: u64,
+        max_stdout_bytes: usize,
+    ) -> Result<CommandOutput, CommandError> {
+        let out = self.run(program, args, timeout_ms)?;
+        if out.stdout.len() > max_stdout_bytes {
+            return Err(CommandError::ExecutionFailed {
+                program: program.to_owned(),
+                reason: format!("stdout exceeded {max_stdout_bytes} byte limit"),
+            });
+        }
+        Ok(out)
+    }
+
     /// Executes `program` with `args`, writes `stdin_payload` then closes stdin (EOF),
     /// and waits for process exit under a strict `timeout_ms` deadline.
     ///

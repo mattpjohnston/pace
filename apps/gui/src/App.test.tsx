@@ -8168,6 +8168,55 @@ describe("App progressive disclosure & native settings", () => {
     expect(claudeRow.querySelector("[data-credit-balance-indicator]")).toBeNull();
   });
 
+  test("settings does not show local budget badge or pace budget set for custom plugins", async () => {
+    const snap = structuredClone(bridge.PREVIEW_SNAPSHOT);
+    snap.providers.push({
+      id: "custom:my-proxy",
+      display_name: "My Proxy",
+      short_code: "Proxy",
+      source_health: "live_local",
+      detected_path: "/cfg/providers.toml",
+      quota_model: "credit_balance",
+      state: {
+        status: "active",
+        plan_label: "Proxy Plan",
+        sparkline: [],
+        top_attribution: null,
+        windows: [
+          {
+            kind: "daily_api",
+            pool_label: "Daily budget",
+            used: 0.3,
+            elapsed: 0.5,
+            window_secs: 86_400,
+            resets_in_secs: 43_200,
+            observed_at_unix_secs: 1_765_000_000,
+            cost_usd: 3,
+            budget_usd: 10,
+            pace: { kind: "on_pace", headroom: 0.2 },
+          },
+        ],
+      },
+    });
+    snap.total_providers = snap.providers.length;
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(snap);
+    vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue(bridge.PREVIEW_SETUP_STATUS);
+    vi.spyOn(bridge, "fetchUiAppearance").mockResolvedValue(makeAppearance());
+    window.history.replaceState({}, "", "/?window=settings&tab=providers");
+    render(() => <App />);
+
+    await waitFor(() => {
+      expect(document.querySelector('[data-settings-provider-row="custom:my-proxy"]')).toBeTruthy();
+    });
+    const customRow = document.querySelector<HTMLElement>(
+      '[data-settings-provider-row="custom:my-proxy"]',
+    )!;
+    expect(customRow.querySelector("[data-local-budget-indicator]")).toBeNull();
+    expect(within(customRow).getByText("Credit balance")).toBeTruthy();
+    expect(within(customRow).queryByText(/pace budget set/)).toBeNull();
+    expect(within(customRow).getByText(/Custom plugin-reported credit balance\./)).toBeTruthy();
+  });
+
   test("app quit waits for queued menu bar rule edits and still quits on save failure", async () => {
     let triggerQuit: (() => void) | undefined;
     vi.spyOn(bridge, "subscribeSettingsQuitRequested").mockImplementation(async (handler) => {

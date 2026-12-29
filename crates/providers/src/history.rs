@@ -97,6 +97,13 @@ pub(crate) enum AuthRecheckState {
     Invalidated,
 }
 
+/// Custom plugin config recheck disposition under `allowance-history.lock`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PluginsRecheckState {
+    Ok,
+    Changed,
+}
+
 pub(crate) type ScopedBudgetWindowKey = (
     pace_core::ProviderId,
     Option<String>,
@@ -112,6 +119,7 @@ pub(crate) struct HistoryRecheck {
     pub(crate) account_scoped_budget_windows: BTreeSet<ScopedBudgetWindowKey>,
     pub(crate) auth_state: AuthRecheckState,
     pub(crate) budgets_ok: bool,
+    pub(crate) plugins_state: PluginsRecheckState,
     pub(crate) lock_failed: bool,
 }
 
@@ -124,8 +132,12 @@ impl HistoryRecheck {
         matches!(self.auth_state, AuthRecheckState::Invalidated)
     }
 
+    pub(crate) const fn plugins_ok(&self) -> bool {
+        matches!(self.plugins_state, PluginsRecheckState::Ok)
+    }
+
     const fn all_ok(&self) -> bool {
-        self.web_ok && self.auth_ok() && self.budgets_ok
+        self.web_ok && self.auth_ok() && self.budgets_ok && self.plugins_ok()
     }
 
     pub(crate) fn web_ok_for(&self, id: pace_core::ProviderId) -> bool {
@@ -155,7 +167,10 @@ const fn window_kind_slug(kind: pace_core::WindowKind) -> &'static str {
     }
 }
 
-const fn history_window_duration_key(window_kind: pace_core::WindowKind, window_secs: u64) -> u64 {
+pub(crate) const fn history_window_duration_key(
+    window_kind: pace_core::WindowKind,
+    window_secs: u64,
+) -> u64 {
     match window_kind {
         // Calendar monthly windows vary across 28/29/30/31-day months (for example GitHub Copilot);
         // normalize them to one canonical duration key so monthly history stays continuous across
@@ -484,6 +499,11 @@ where
                 AuthRecheckState::Invalidated
             },
             budgets_ok: ok,
+            plugins_state: if ok {
+                PluginsRecheckState::Ok
+            } else {
+                PluginsRecheckState::Changed
+            },
             lock_failed: false,
         }
     })
@@ -533,6 +553,8 @@ fn record_and_attach_under_history_lock(
                                 | pace_core::ProviderId::Kimi
                         )))
                 || (!recheck.budgets_ok && is_budget)
+                || (!recheck.plugins_ok()
+                    && matches!(provider.id, pace_core::ProviderId::Custom(_)))
             {
                 continue;
             }
@@ -647,6 +669,7 @@ where
                 account_scoped_budget_windows: BTreeSet::new(),
                 auth_state: AuthRecheckState::Invalidated,
                 budgets_ok: false,
+                plugins_state: PluginsRecheckState::Changed,
                 lock_failed: true,
             },
             |f| f(),

@@ -934,7 +934,7 @@ pub fn static_label(text: &str) -> NonEmptyLabel {
     NonEmptyLabel::new(text).unwrap_or_else(|_| NonEmptyLabel::fallback())
 }
 
-fn strip_ansi_and_controls(raw: &str) -> String {
+pub(crate) fn strip_ansi_and_controls(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut chars = raw.chars().peekable();
     while let Some(ch) = chars.next() {
@@ -1223,7 +1223,7 @@ fn try_redact_credential_prefix(rest: &str, out: &mut String) -> Option<usize> {
     None
 }
 
-fn redact_secrets(collapsed: &str) -> String {
+pub(crate) fn redact_secrets(collapsed: &str) -> String {
     let mut out = String::with_capacity(collapsed.len());
     let mut idx = 0;
     while idx < collapsed.len() {

@@ -9,7 +9,7 @@ pub use toon::{encode_toon_scalar, render_toon};
 use clap::ValueEnum;
 use pace_core::{
     BudgetConfig, CreditBalanceEntry, DashboardSnapshot, ObservedWarning, PaceStatus, ProviderId,
-    ProviderState, QuotaModel, SourceHealth, SpendSnapshot, format_currency_balance,
+    ProviderState, QuotaModel, SourceHealth, SpendSnapshot, WindowKind, format_currency_balance,
     provider_freshness_tag, snapshot_ref_now, summarize_snapshot_freshness,
 };
 use pace_tui::format::{
@@ -1020,6 +1020,156 @@ pub fn render_budget_list(config: &BudgetConfig, json: bool) -> Result<String, s
             fit_column(acct, a_w),
             fit_column(period, per_w),
         ));
+    }
+    Ok(lines.join("\n"))
+}
+
+/// Renders configured custom plugins from `providers.toml` as JSON or a human table.
+///
+/// # Errors
+///
+/// Returns [`serde_json::Error`] if JSON serialization fails.
+pub fn render_providers_list(
+    report: &pace_providers::CustomProvidersListReport,
+    json: bool,
+) -> Result<String, serde_json::Error> {
+    if json {
+        return serde_json::to_string_pretty(report);
+    }
+    if report.providers.is_empty() {
+        return Ok(format!(
+            "No custom providers configured in {}.",
+            report.config_path
+        ));
+    }
+    let sanitized_rows: Vec<_> = report
+        .providers
+        .iter()
+        .map(|r| {
+            (
+                r,
+                sanitize_terminal_label(&r.id),
+                sanitize_terminal_label(&r.display_name),
+                sanitize_terminal_label(&r.command_program),
+            )
+        })
+        .collect();
+    let id_w = sanitized_rows
+        .iter()
+        .map(|(_, id, _, _)| display_width(id))
+        .max()
+        .unwrap_or(0)
+        .max("ID".len());
+    let name_w = sanitized_rows
+        .iter()
+        .map(|(_, _, name, _)| display_width(name))
+        .max()
+        .unwrap_or(0)
+        .max("DISPLAY NAME".len());
+    let prog_w = sanitized_rows
+        .iter()
+        .map(|(_, _, _, prog)| display_width(prog))
+        .max()
+        .unwrap_or(0)
+        .max("COMMAND".len());
+    let mut lines = vec![format!(
+        "{}  {}  ENABLED  {}  TIMEOUT  STATUS",
+        fit_column("ID", id_w),
+        fit_column("DISPLAY NAME", name_w),
+        fit_column("COMMAND", prog_w),
+    )];
+    for (row, id, name, prog) in sanitized_rows {
+        let enabled = if row.enabled { "yes" } else { "no" };
+        lines.push(format!(
+            "{}  {}  {enabled:<7}  {}  {:>5}ms  {}",
+            fit_column(&id, id_w),
+            fit_column(&name, name_w),
+            fit_column(&prog, prog_w),
+            row.timeout_ms,
+            row.status,
+        ));
+    }
+    Ok(lines.join("\n"))
+}
+
+pub(crate) const fn source_health_slug(health: SourceHealth) -> &'static str {
+    match health {
+        SourceHealth::LiveLocal => "live_local",
+        SourceHealth::LiveApi => "live_api",
+        SourceHealth::WebSession => "web_session",
+        SourceHealth::BrowserExtension => "browser_extension",
+        SourceHealth::SnapshotCache => "snapshot_cache",
+        SourceHealth::DetectedNoApi => "detected_no_api",
+        SourceHealth::Missing => "missing",
+        SourceHealth::ParseError => "parse_error",
+    }
+}
+
+pub(crate) const fn window_kind_slug(kind: WindowKind) -> &'static str {
+    match kind {
+        WindowKind::Rolling5h => "rolling_5h",
+        WindowKind::Weekly7d => "weekly_7d",
+        WindowKind::Monthly => "monthly",
+        WindowKind::DailyApi => "daily_api",
+        WindowKind::Balance => "balance",
+    }
+}
+
+pub(crate) const fn pace_slug(pace: PaceStatus) -> &'static str {
+    match pace {
+        PaceStatus::OnPace { .. } => "on_pace",
+        PaceStatus::BurningHot { .. } => "burning_hot",
+        PaceStatus::Exhausted => "exhausted",
+        PaceStatus::Unknown => "unknown",
+    }
+}
+
+fn format_test_window_line(win: &pace_core::QuotaWindow) -> String {
+    let fallback = window_kind_slug(win.kind);
+    let label = win
+        .pool_label
+        .as_ref()
+        .map_or(fallback, pace_core::NonEmptyLabel::as_str);
+    let pct = win.used.percent_rounded();
+    let pace = pace_slug(win.pace);
+    format!("  - {label}: {pct}% ({pace})")
+}
+
+/// Renders a single custom provider test probe result as JSON or concise text.
+///
+/// # Errors
+///
+/// Returns [`serde_json::Error`] if JSON serialization fails.
+pub fn render_provider_test_result(
+    snapshot: &pace_core::ProviderSnapshot,
+    json: bool,
+) -> Result<String, serde_json::Error> {
+    if json {
+        return serde_json::to_string_pretty(snapshot);
+    }
+    let health = source_health_slug(snapshot.source_health);
+    let mut lines = vec![format!(
+        "{} ({}) [{health}]",
+        snapshot.id.wire_id(),
+        snapshot.display_name
+    )];
+    match &snapshot.state {
+        ProviderState::Active {
+            plan_label,
+            windows,
+            ..
+        } => {
+            lines.push(format!("  status: active ({plan_label})"));
+            for win in windows {
+                lines.push(format_test_window_line(win));
+            }
+        }
+        ProviderState::Unconfigured { hint } => {
+            lines.push(format!("  status: detected_no_api ({hint})"));
+        }
+        ProviderState::Degraded { reason } => {
+            lines.push(format!("  status: degraded ({reason})"));
+        }
     }
     Ok(lines.join("\n"))
 }

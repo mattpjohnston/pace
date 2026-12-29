@@ -1207,19 +1207,25 @@ function unifiedProviderSubtitle(
   };
 }
 
-type ProviderBudgetKind = "local_budget" | "credit_balance" | null;
+type ProviderBudgetKind = "local_budget" | "credit_balance" | "custom_credit_balance" | null;
 
-function providerBudgetKind(accounts: readonly ProviderSnapshot[]): ProviderBudgetKind {
-  const hasLocalBudgetWindow = accounts.some(
-    (provider) =>
-      provider.state.status === "active" &&
-      provider.state.windows.some((w) => isLocalBudgetWindow(provider.id, w)),
-  );
-  if (hasLocalBudgetWindow) {
-    return "local_budget";
+function providerBudgetKind(
+  providerId: ProviderId,
+  accounts: readonly ProviderSnapshot[],
+): ProviderBudgetKind {
+  const isCustom = providerId.startsWith("custom:");
+  if (!isCustom) {
+    const hasLocalBudgetWindow = accounts.some(
+      (provider) =>
+        provider.state.status === "active" &&
+        provider.state.windows.some((w) => isLocalBudgetWindow(provider.id, w)),
+    );
+    if (hasLocalBudgetWindow) {
+      return "local_budget";
+    }
   }
   if (accounts.some((provider) => provider.quota_model === "credit_balance")) {
-    return "credit_balance";
+    return isCustom ? "custom_credit_balance" : "credit_balance";
   }
   return null;
 }
@@ -2642,7 +2648,7 @@ export function SettingsWindow(props: SettingsWindowProps) {
                           return base;
                         };
                         const connKind = () => connector()?.state.kind ?? "disconnected";
-                        const budgetKind = () => providerBudgetKind(g().accounts);
+                        const budgetKind = () => providerBudgetKind(providerId, g().accounts);
                         const isActiveLocalCli = () => {
                           const p = provider();
                           return (
@@ -2684,7 +2690,12 @@ export function SettingsWindow(props: SettingsWindowProps) {
                                       Local budget
                                     </span>
                                   </Show>
-                                  <Show when={budgetKind() === "credit_balance"}>
+                                  <Show
+                                    when={
+                                      budgetKind() === "credit_balance" ||
+                                      budgetKind() === "custom_credit_balance"
+                                    }
+                                  >
                                     <span
                                       data-credit-balance-indicator="true"
                                       class="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap"
@@ -2722,6 +2733,14 @@ export function SettingsWindow(props: SettingsWindowProps) {
                                     <InlineCodeText
                                       text={providerCreditHint(providerId, g().accounts)}
                                     />
+                                  </span>
+                                </Show>
+                                <Show when={budgetKind() === "custom_credit_balance"}>
+                                  <span
+                                    class="pace-s-sub block"
+                                    style={{ color: "var(--muted-soft)" }}
+                                  >
+                                    <InlineCodeText text="Custom plugin-reported credit balance." />
                                   </span>
                                 </Show>
                               </div>

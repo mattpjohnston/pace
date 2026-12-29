@@ -228,6 +228,48 @@ class VerifyPaceBudgetFixtureArgsTests(unittest.TestCase):
         )
         self.assertEqual(
             self.mod.append_fixture_args(
+                ["providers", "list", "--json"], "/tmp/fix", 1765000123, 1765000000
+            ),
+            ["providers", "list", "--json", "--fixture-dir", "/tmp/fix"],
+        )
+        self.assertEqual(
+            self.mod.append_fixture_args(
+                ["providers", "list", "--json"], "/tmp/fix", None, 1765000000
+            ),
+            ["providers", "list", "--json", "--fixture-dir", "/tmp/fix"],
+        )
+        self.assertEqual(
+            self.mod.append_fixture_args(
+                ["auth", "list", "--json"], "/tmp/fix", 1765000123, 1765000000
+            ),
+            ["auth", "list", "--json", "--fixture-dir", "/tmp/fix"],
+        )
+        self.assertEqual(
+            self.mod.append_fixture_args(
+                ["auth", "list", "--json"], "/tmp/fix", None, 1765000000
+            ),
+            ["auth", "list", "--json", "--fixture-dir", "/tmp/fix"],
+        )
+        self.assertEqual(
+            self.mod.append_fixture_args(
+                ["providers", "test", "my-proxy", "--json"],
+                "/tmp/fix",
+                None,
+                1765000000,
+            ),
+            [
+                "providers",
+                "test",
+                "my-proxy",
+                "--json",
+                "--fixture-dir",
+                "/tmp/fix",
+                "--now",
+                "1765000000",
+            ],
+        )
+        self.assertEqual(
+            self.mod.append_fixture_args(
                 ["status", "--format", "json"], "/tmp/fix", None, 1765000000
             ),
             [

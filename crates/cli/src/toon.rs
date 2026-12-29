@@ -1,40 +1,8 @@
+use crate::{pace_slug, source_health_slug, window_kind_slug};
 use pace_core::{
-    BottleneckSummary, CreditBalanceEntry, DashboardSnapshot, NonEmptyLabel, PaceStatus,
-    ProviderId, ProviderState, QuotaWindow, RefreshAttemptKind, SourceHealth, WindowKind,
-    format_currency_balance, snapshot_ref_now,
+    BottleneckSummary, CreditBalanceEntry, DashboardSnapshot, NonEmptyLabel, ProviderId,
+    ProviderState, QuotaWindow, RefreshAttemptKind, format_currency_balance, snapshot_ref_now,
 };
-
-const fn source_health_slug(health: SourceHealth) -> &'static str {
-    match health {
-        SourceHealth::LiveLocal => "live_local",
-        SourceHealth::LiveApi => "live_api",
-        SourceHealth::WebSession => "web_session",
-        SourceHealth::BrowserExtension => "browser_extension",
-        SourceHealth::SnapshotCache => "snapshot_cache",
-        SourceHealth::DetectedNoApi => "detected_no_api",
-        SourceHealth::Missing => "missing",
-        SourceHealth::ParseError => "parse_error",
-    }
-}
-
-const fn window_kind_slug(kind: WindowKind) -> &'static str {
-    match kind {
-        WindowKind::Rolling5h => "rolling_5h",
-        WindowKind::Weekly7d => "weekly_7d",
-        WindowKind::Monthly => "monthly",
-        WindowKind::DailyApi => "daily_api",
-        WindowKind::Balance => "balance",
-    }
-}
-
-const fn pace_slug(pace: PaceStatus) -> &'static str {
-    match pace {
-        PaceStatus::OnPace { .. } => "on_pace",
-        PaceStatus::BurningHot { .. } => "burning_hot",
-        PaceStatus::Exhausted => "exhausted",
-        PaceStatus::Unknown => "unknown",
-    }
-}
 
 const fn provider_status_slug(state: &ProviderState) -> &'static str {
     match state {

@@ -2447,3 +2447,189 @@ fn cli_auth_list_sanitizes_corrupt_index_stderr_and_rejects_symlink_ancestor()
     );
     Ok(())
 }
+
+#[cfg(unix)]
+fn seed_disposable_plugin_fixture(
+    fixture: &std::path::Path,
+) -> Result<std::path::PathBuf, Box<dyn Error>> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let plugin = fixture.join("my-pace-plugin");
+    std::fs::write(
+        &plugin,
+        "#!/bin/sh\nprintf '%s\\n' '{\"contract\":\"pace_provider_v1\",\"status\":\"active\",\"plan_label\":\"Proxy Plan\",\"quota_model\":\"credit_balance\",\"windows\":[{\"label\":\"Monthly credits\",\"kind\":\"monthly\",\"used_percent\":35.0,\"cost_usd\":3.5,\"budget_usd\":10.0}]}'\n",
+    )?;
+    std::fs::set_permissions(&plugin, std::fs::Permissions::from_mode(0o700))?;
+    let pace_dir = fixture.join(".config").join("pace");
+    std::fs::create_dir_all(&pace_dir)?;
+    std::fs::set_permissions(&pace_dir, std::fs::Permissions::from_mode(0o700))?;
+    let cfg_path = pace_dir.join("providers.toml");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "schema_version = 1\n\n[[providers]]\nid = \"my-proxy\"\ndisplay_name = \"My Proxy\"\nshort_code = \"Proxy\"\nenabled = true\ncommand = [\"{}\"]\ntimeout_ms = 5000\n\n[[providers]]\nid = \"off-proxy\"\ndisplay_name = \"Off Proxy\"\nenabled = false\ncommand = [\"{}\", \"--secret-flag\"]\n",
+            plugin.display(),
+            plugin.display()
+        ),
+    )?;
+    std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(cfg_path)
+}
+
+#[cfg(unix)]
+fn run_status_empty_path(
+    fixture: &std::path::Path,
+) -> Result<pace_core::DashboardSnapshot, Box<dyn Error>> {
+    let out = Command::new(env!("CARGO_BIN_EXE_pace"))
+        .args(["status", "--format", "json", "--fresh"])
+        .env("HOME", fixture)
+        .env("XDG_CONFIG_HOME", fixture.join(".config"))
+        .env("XDG_CACHE_HOME", fixture.join(".cache"))
+        .env("PATH", "")
+        .output()?;
+    assert!(out.status.success());
+    Ok(serde_json::from_slice(&out.stdout)?)
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_providers_list_test_and_status_with_disposable_script() -> Result<(), Box<dyn Error>> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let fake_home = tempfile::TempDir::new()?;
+    let fixture = tempfile::TempDir::new()?;
+    let fixture_str = fixture.path().to_string_lossy().into_owned();
+    let cfg_path = seed_disposable_plugin_fixture(fixture.path())?;
+
+    let list_json = run_budget_isolated(
+        fake_home.path(),
+        &["providers", "list", "--json", "--fixture-dir", &fixture_str],
+    )?;
+    assert!(list_json.status.success());
+    let list_val: serde_json::Value = serde_json::from_slice(&list_json.stdout)?;
+    assert_eq!(list_val["providers"].as_array().map(Vec::len), Some(2));
+    assert_eq!(list_val["providers"][0]["id"], "custom:my-proxy");
+    assert_eq!(list_val["providers"][1]["enabled"], false);
+    assert!(!String::from_utf8_lossy(&list_json.stdout).contains("--secret-flag"));
+
+    let test_slug = run_budget_isolated(
+        fake_home.path(),
+        &[
+            "providers",
+            "test",
+            "my-proxy",
+            "--json",
+            "--fixture-dir",
+            &fixture_str,
+            "--now",
+            "1765000000",
+        ],
+    )?;
+    assert!(test_slug.status.success());
+    let snap: pace_core::ProviderSnapshot = serde_json::from_slice(&test_slug.stdout)?;
+    assert_eq!(snap.id.wire_id(), "custom:my-proxy");
+    assert_eq!(snap.display_name.as_str(), "My Proxy");
+    assert_eq!(snap.short_code.as_str(), "Proxy");
+    let pace_core::ProviderState::Active { windows, .. } = &snap.state else {
+        return Err("expected active plugin snapshot".into());
+    };
+    assert_eq!(windows[0].pace, pace_core::PaceStatus::Unknown);
+
+    let test_disabled = run_budget_isolated(
+        fake_home.path(),
+        &[
+            "providers",
+            "test",
+            "custom:off-proxy",
+            "--fixture-dir",
+            &fixture_str,
+            "--now",
+            "1765000000",
+        ],
+    )?;
+    assert!(test_disabled.status.success());
+    assert!(String::from_utf8_lossy(&test_disabled.stderr).contains("disabled (enabled = false)"));
+
+    let dash_ok = run_status_empty_path(fixture.path())?;
+    assert_eq!(dash_ok.total_providers, 7);
+    assert_eq!(dash_ok.active_count, 1);
+    assert!(
+        dash_ok
+            .providers
+            .iter()
+            .any(|p| p.id.wire_id() == "custom:my-proxy")
+    );
+
+    std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o666))?;
+    let list_bad = run_budget_isolated(
+        fake_home.path(),
+        &["providers", "list", "--fixture-dir", &fixture_str],
+    )?;
+    assert!(!list_bad.status.success());
+    assert!(String::from_utf8_lossy(&list_bad.stderr).contains("writable"));
+    let test_bad = run_budget_isolated(
+        fake_home.path(),
+        &[
+            "providers",
+            "test",
+            "my-proxy",
+            "--fixture-dir",
+            &fixture_str,
+        ],
+    )?;
+    assert!(!test_bad.status.success());
+    assert!(String::from_utf8_lossy(&test_bad.stderr).contains("writable"));
+
+    let dash_bad = run_status_empty_path(fixture.path())?;
+    assert_eq!(dash_bad.total_providers, 7);
+    assert_eq!(dash_bad.degraded_count, 1);
+    assert!(
+        dash_bad
+            .providers
+            .iter()
+            .any(|p| p.id.wire_id() == "custom:plugins"
+                && matches!(p.state, pace_core::ProviderState::Degraded { .. }))
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_providers_test_fixture_dir_scopes_child_env() -> Result<(), Box<dyn Error>> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let fake_home = tempfile::TempDir::new()?;
+    let fixture = tempfile::TempDir::new()?;
+    let fixture_str = fixture.path().to_string_lossy().into_owned();
+    let cfg_path = seed_disposable_plugin_fixture(fixture.path())?;
+    let script = format!(
+        "if [ \"$HOME\" != \"{}\" ] || [ \"$XDG_CACHE_HOME\" != \"{}\" ]; then exit 9; fi; printf '%s\\n' '{{\"contract\":\"pace_provider_v1\",\"status\":\"detected_no_api\",\"hint\":\"env-ok\"}}'",
+        fixture.path().display(),
+        fixture.path().join(".cache").display()
+    );
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "schema_version = 1\n\n[[providers]]\nid = \"env-check\"\ndisplay_name = \"Env Check\"\nenabled = true\ncommand = [\"/bin/sh\", \"-c\", {}]\n",
+            serde_json::to_string(&script)?
+        ),
+    )?;
+    std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o600))?;
+    let env_test = run_budget_isolated(
+        fake_home.path(),
+        &[
+            "providers",
+            "test",
+            "env-check",
+            "--fixture-dir",
+            &fixture_str,
+        ],
+    )?;
+    assert!(
+        env_test.status.success(),
+        "env-check failed: {}",
+        String::from_utf8_lossy(&env_test.stderr)
+    );
+    assert!(String::from_utf8_lossy(&env_test.stdout).contains("env-ok"));
+    Ok(())
+}
