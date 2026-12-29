@@ -327,25 +327,93 @@ pub fn push_unique_path(paths: &mut Vec<String>, candidate: String) {
     }
 }
 
-/// Loads `pace/usage.json` once from `<cache_dir>/pace/usage.json` or `~/.pace/usage.json`.
+const MAX_USAGE_CACHE_BYTES: usize = 1024 * 1024;
+
+pub(crate) fn check_real_parent_dir(
+    fs: &dyn FileSystem,
+    base: &str,
+    subdirs: &[&str],
+) -> Result<Option<String>, FsError> {
+    if !fs.check_real_dir(base)? {
+        return Ok(None);
+    }
+    let mut cur = base.to_owned();
+    for seg in subdirs {
+        cur = join_path(&cur, &[seg]);
+        if !fs.check_real_dir(&cur)? {
+            return Ok(None);
+        }
+    }
+    Ok(Some(cur))
+}
+
+/// Returns the first existing real home subdirectory or regular file (rejecting symlinked parents).
+#[must_use]
+pub(crate) fn detect_first_home_entry(
+    fs: &dyn FileSystem,
+    dir_specs: &[&[&str]],
+    file_specs: &[(&[&str], &str)],
+) -> Option<String> {
+    let home = fs.home_dir()?;
+    for segs in dir_specs {
+        if let Ok(Some(dir)) = check_real_parent_dir(fs, home, segs) {
+            return Some(dir);
+        }
+    }
+    for &(segs, file) in file_specs {
+        if let Ok(Some(dir)) = check_real_parent_dir(fs, home, segs) {
+            let full = join_path(&dir, &[file]);
+            if fs.file_mtime_nanos(&full).is_ok() {
+                return Some(full);
+            }
+        }
+    }
+    None
+}
+
+/// Loads `pace/usage.json` once from `<cache_dir>/pace/usage.json` or `~/.pace/usage.json`,
+/// verifying real (non-symlink) parent directories and bounded regular-file reads.
 #[must_use]
 pub fn load_usage_cache(fs: &dyn FileSystem) -> CacheLoad {
-    let mut candidates = Vec::new();
+    let mut candidates: Vec<(String, Vec<&'static str>, &'static str)> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    let mut push = |base: String, subdirs: Vec<&'static str>, file: &'static str| {
+        let mut full = base.clone();
+        for seg in &subdirs {
+            full = join_path(&full, &[seg]);
+        }
+        full = join_path(&full, &[file]);
+        if !seen.contains(&full) {
+            seen.push(full);
+            candidates.push((base, subdirs, file));
+        }
+    };
     if let Some(cache) = fs.cache_dir() {
-        push_unique_path(&mut candidates, join_path(&cache, &["pace", "usage.json"]));
+        push(cache, vec!["pace"], "usage.json");
     }
     if let Some(home) = fs.home_dir() {
-        push_unique_path(
-            &mut candidates,
-            join_path(home, &[".cache", "pace", "usage.json"]),
-        );
-        push_unique_path(&mut candidates, join_path(home, &[".pace", "usage.json"]));
+        push(home.to_owned(), vec![".cache", "pace"], "usage.json");
+        push(home.to_owned(), vec![".pace"], "usage.json");
     }
 
-    for path in candidates {
-        match fs.read_to_string(&path) {
-            Ok(raw) => {
-                return match serde_json::from_str::<UsageCacheFile>(&raw) {
+    for (base, subdirs, file) in candidates {
+        let dir = match check_real_parent_dir(fs, &base, &subdirs) {
+            Ok(Some(dir)) => dir,
+            Ok(None) => continue,
+            Err(err) => return CacheLoad::Corrupt(err.to_string()),
+        };
+        let path = join_path(&dir, &[file]);
+        match fs.read_regular_bytes_bounded(&path, MAX_USAGE_CACHE_BYTES) {
+            Ok((_, true)) => {
+                return CacheLoad::Corrupt(format!(
+                    "usage.json exceeds {MAX_USAGE_CACHE_BYTES} byte limit"
+                ));
+            }
+            Ok((bytes, false)) => {
+                let Ok(raw) = std::str::from_utf8(&bytes) else {
+                    return CacheLoad::Corrupt("usage.json is not valid UTF-8".to_owned());
+                };
+                return match serde_json::from_str::<UsageCacheFile>(raw) {
                     Ok(mut parsed) => {
                         parsed.file_mtime_unix = fs.mtime_unix_secs(&path).ok();
                         CacheLoad::Loaded(parsed)
@@ -773,6 +841,28 @@ pub fn make_unconfigured(
         reset_tokens: None,
         quota_model: None,
     }
+}
+
+/// Shared probe helper for zero-secret local-session adapters (Tier A).
+#[must_use]
+pub(crate) fn probe_local_only_with_cache(
+    id: ProviderId,
+    detected_path: Option<String>,
+    hint: &str,
+    clock: &dyn Clock,
+    cache: &CacheLoad,
+) -> ProviderSnapshot {
+    if (detected_path.is_some() || matches!(cache, CacheLoad::Loaded(_)))
+        && let Some(cached) = resolve_cache_fallback(id, cache, detected_path.as_deref(), clock)
+    {
+        return cached;
+    }
+    if let Some(path) = detected_path {
+        let mut snap = make_unconfigured(id, SourceHealth::DetectedNoApi, Some(path), hint);
+        snap.quota_model = Some(pace_core::QuotaModel::LocalSessionOnly);
+        return snap;
+    }
+    make_unconfigured(id, SourceHealth::Missing, None, hint)
 }
 
 /// Builds a standardized `Degraded` snapshot.
@@ -2926,6 +3016,37 @@ mod tests {
             )
             .is_none()
         );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_usage_cache_rejects_symlinked_parent_and_oversized_file()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::TempDir::new()?;
+        let outside = tempfile::TempDir::new()?;
+        std::fs::write(outside.path().join("usage.json"), r#"{"providers":{}}"#)?;
+        let cache_dir = tmp.path().join(".cache");
+        std::fs::create_dir_all(&cache_dir)?;
+        std::os::unix::fs::symlink(outside.path(), cache_dir.join("pace"))?;
+        let fs_sym = crate::fs_adapter::RealFileSystem::with_home(tmp.path().to_string_lossy());
+        assert!(matches!(
+            super::load_usage_cache(&fs_sym),
+            CacheLoad::Missing
+        ));
+
+        let big_tmp = tempfile::TempDir::new()?;
+        let pace_dir = big_tmp.path().join(".cache/pace");
+        std::fs::create_dir_all(&pace_dir)?;
+        std::fs::write(
+            pace_dir.join("usage.json"),
+            vec![b' '; super::MAX_USAGE_CACHE_BYTES + 1],
+        )?;
+        let fs_big = crate::fs_adapter::RealFileSystem::with_home(big_tmp.path().to_string_lossy());
+        assert!(matches!(
+            super::load_usage_cache(&fs_big),
+            CacheLoad::Corrupt(msg) if msg.contains("byte limit")
+        ));
         Ok(())
     }
 }

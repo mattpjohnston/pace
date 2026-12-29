@@ -796,12 +796,19 @@ const CAP_OPT_CREDIT: ProviderCapabilities = ProviderCapabilities {
     supports_multi_account: true,
     supports_local_budget: false,
 };
+const CAP_OPT_CREDIT_BUDGET: ProviderCapabilities = ProviderCapabilities {
+    quota_model: QuotaModel::CreditBalance,
+    always_present: false,
+    supports_web_connector: false,
+    supports_multi_account: true,
+    supports_local_budget: true,
+};
 const CAP_OPT_LOCAL_SESSION: ProviderCapabilities = ProviderCapabilities {
     quota_model: QuotaModel::LocalSessionOnly,
     always_present: false,
     supports_web_connector: false,
     supports_multi_account: true,
-    supports_local_budget: false,
+    supports_local_budget: true,
 };
 
 impl ProviderId {
@@ -906,7 +913,7 @@ impl ProviderId {
                 "Kimi",
                 "kimi",
                 &["kimi", "kimi-code", "moonshot"],
-                CAP_OPT_CREDIT,
+                CAP_OPT_CREDIT_BUDGET,
             ),
             Self::DeepSeek => (
                 "DeepSeek",

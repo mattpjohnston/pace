@@ -65,7 +65,12 @@ impl FileSystem for InMemoryFs {
 
     fn is_dir(&self, path: &str) -> bool {
         let key = Self::normalize(path);
-        self.dirs.contains_key(&key)
+        if self.dirs.contains_key(&key) {
+            return true;
+        }
+        let prefix = format!("{}/", key.trim_end_matches('/'));
+        self.dirs.keys().any(|d| d.starts_with(&prefix))
+            || self.files.keys().any(|f| f.starts_with(&prefix))
     }
 
     fn mtime_unix_secs(&self, path: &str) -> Result<u64, FsError> {

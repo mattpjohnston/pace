@@ -3,7 +3,10 @@ use crate::cache::{
     snapshot_from_cached_account,
 };
 use crate::fs_adapter::{NullCommandRunner, RealCommandRunner, RealFileSystem, SystemClock};
-use crate::{chatgpt_plus, claude_pro, github_copilot, google_ultra, grok_ultra, opencode_go};
+use crate::{
+    aider, chatgpt_plus, claude_pro, cursor, github_copilot, google_ultra, grok_ultra, kimi_local,
+    opencode_go,
+};
 use pace_core::{
     Clock, CommandRunner, DashboardSnapshot, FileSystem, ObservedWarning, ProviderDescriptor,
     ProviderId, ProviderSnapshot, ProviderState, QuotaModel, QuotaWindow, Ratio, SourceHealth,
@@ -257,6 +260,52 @@ impl ProviderAdapter for CopilotAdapter {
     }
 }
 
+struct KimiAdapter;
+struct CursorAdapter;
+struct AiderAdapter;
+
+impl ProviderAdapter for KimiAdapter {
+    fn descriptor(&self) -> ProviderDescriptor {
+        ProviderId::Kimi.descriptor()
+    }
+    fn detect_presence(&self, fs: &dyn FileSystem) -> Option<String> {
+        kimi_local::detect_local_kimi_path(fs)
+    }
+    fn probe(&self, ctx: &ProviderProbeContext<'_>) -> ProviderProbeOutcome {
+        ProviderProbeOutcome::new(kimi_local::probe_with_cache(
+            ctx.fs, ctx.cmd, ctx.clock, ctx.cache,
+        ))
+    }
+}
+
+impl ProviderAdapter for CursorAdapter {
+    fn descriptor(&self) -> ProviderDescriptor {
+        ProviderId::Cursor.descriptor()
+    }
+    fn detect_presence(&self, fs: &dyn FileSystem) -> Option<String> {
+        cursor::detect_local_cursor_path(fs)
+    }
+    fn probe(&self, ctx: &ProviderProbeContext<'_>) -> ProviderProbeOutcome {
+        ProviderProbeOutcome::new(cursor::probe_with_cache(
+            ctx.fs, ctx.cmd, ctx.clock, ctx.cache,
+        ))
+    }
+}
+
+impl ProviderAdapter for AiderAdapter {
+    fn descriptor(&self) -> ProviderDescriptor {
+        ProviderId::Aider.descriptor()
+    }
+    fn detect_presence(&self, fs: &dyn FileSystem) -> Option<String> {
+        aider::detect_local_aider_path(fs)
+    }
+    fn probe(&self, ctx: &ProviderProbeContext<'_>) -> ProviderProbeOutcome {
+        ProviderProbeOutcome::new(aider::probe_with_cache(
+            ctx.fs, ctx.cmd, ctx.clock, ctx.cache,
+        ))
+    }
+}
+
 impl ProviderRegistry {
     /// Creates a registry from an ordered list of adapters.
     #[must_use]
@@ -264,7 +313,7 @@ impl ProviderRegistry {
         Self { adapters }
     }
 
-    /// Returns the default registry containing all 6 built-in Tier-1 providers.
+    /// Returns the default registry containing the 6 core providers plus 3 optional Tier A local adapters.
     #[must_use]
     pub fn default_builtin() -> Self {
         Self::new(vec![
@@ -274,6 +323,9 @@ impl ProviderRegistry {
             Box::new(OpenCodeAdapter),
             Box::new(GrokAdapter),
             Box::new(CopilotAdapter),
+            Box::new(KimiAdapter),
+            Box::new(CursorAdapter),
+            Box::new(AiderAdapter),
         ])
     }
 
@@ -333,7 +385,11 @@ fn assign_quota_models(providers: &mut [ProviderSnapshot]) {
 
 fn retain_visible_providers(providers: &mut Vec<ProviderSnapshot>) {
     providers.retain(|p| {
-        p.id.capabilities().always_present || !matches!(p.state, ProviderState::Unconfigured { .. })
+        p.id.capabilities().always_present
+            || !matches!(p.state, ProviderState::Unconfigured { .. })
+            || (p.source_health == SourceHealth::DetectedNoApi
+                && p.detected_path.is_some()
+                && p.last_attempt.is_none())
     });
 }
 
@@ -4708,16 +4764,18 @@ mod tests {
     }
 
     #[test]
-    fn default_registry_covers_six_providers_and_sets_quota_models()
+    fn default_registry_covers_core_and_tier_a_adapters_and_sets_quota_models()
     -> Result<(), Box<dyn std::error::Error>> {
         let registry = super::ProviderRegistry::default_builtin();
-        assert_eq!(registry.len(), 6);
+        assert_eq!(registry.len(), 9);
         let ids: Vec<ProviderId> = registry
             .adapters()
             .iter()
             .map(|a| a.descriptor().id)
             .collect();
-        assert_eq!(ids, ProviderId::ALL);
+        let mut expected = ProviderId::ALL.to_vec();
+        expected.extend([ProviderId::Kimi, ProviderId::Cursor, ProviderId::Aider]);
+        assert_eq!(ids, expected);
 
         let tmp = tempfile::TempDir::new()?;
         let home = tmp.path().to_string_lossy().into_owned();
@@ -4741,6 +4799,22 @@ mod tests {
             .find(|p| p.id == ProviderId::GrokUltra)
             .ok_or("missing grok")?;
         assert_eq!(grok.quota_model, Some(pace_core::QuotaModel::CreditBalance));
+
+        // Detected Tier A directories surface as DetectedNoApi with LocalSessionOnly hints.
+        std::fs::create_dir_all(tmp.path().join(".kimi"))?;
+        std::fs::create_dir_all(tmp.path().join(".aider"))?;
+        std::fs::create_dir_all(tmp.path().join(".cursor"))?;
+        let detected_snap = super::probe_all(&fs, &cmd, &clock);
+        assert_eq!(detected_snap.total_providers, 9);
+        for id in [ProviderId::Kimi, ProviderId::Cursor, ProviderId::Aider] {
+            let p = detected_snap
+                .providers
+                .iter()
+                .find(|p| p.id == id)
+                .ok_or_else(|| format!("missing detected {id:?}"))?;
+            assert_eq!(p.source_health, SourceHealth::DetectedNoApi);
+            assert_eq!(p.quota_model, Some(pace_core::QuotaModel::LocalSessionOnly));
+        }
         Ok(())
     }
 

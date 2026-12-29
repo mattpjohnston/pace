@@ -701,8 +701,7 @@ export function SpendPanel(props: SpendPanelProps) {
                       class="mt-1 text-[10.5px]"
                       style={{ color: "var(--muted)" }}
                     >
-                      Historical OpenCode daily bars are step-weighted estimates from aggregate
-                      windows.
+                      Historical daily bars include step-weighted estimates or inferred file dates.
                     </p>
                   </Show>
                 </div>

@@ -493,6 +493,7 @@ struct SpendTotalsByProvider {
     daily_unpriced: BTreeSet<ProviderId>,
     monthly_unpriced: BTreeSet<ProviderId>,
     partial_providers: BTreeSet<ProviderId>,
+    undated_providers: BTreeSet<ProviderId>,
     collected_providers: BTreeSet<ProviderId>,
     anchor_now: u64,
     anchor_tz_offset: i32,
@@ -510,6 +511,7 @@ fn summarize_spend_for_budgets(
         daily_unpriced: BTreeSet::new(),
         monthly_unpriced: BTreeSet::new(),
         partial_providers: spend.partial_providers.iter().copied().collect(),
+        undated_providers: BTreeSet::new(),
         collected_providers: BTreeSet::new(),
         anchor_now: spend.captured_at_unix_secs,
         anchor_tz_offset,
@@ -574,15 +576,22 @@ fn select_budget_targets(
     targets
 }
 
-const fn withheld_reason(
-    withheld_unavailable: bool,
-    withheld_partial: bool,
-    withheld_unpriced: bool,
-) -> &'static str {
-    if withheld_unavailable {
+const WITHHELD_UNAVAILABLE: u8 = 1 << 0;
+const WITHHELD_PARTIAL: u8 = 1 << 1;
+const WITHHELD_UNDATED: u8 = 1 << 2;
+const WITHHELD_UNPRICED: u8 = 1 << 3;
+
+const fn withheld_reason(flags: u8) -> &'static str {
+    if flags & WITHHELD_UNAVAILABLE != 0 {
         return "Local spend data unavailable; local budget withheld";
     }
-    match (withheld_partial, withheld_unpriced) {
+    if flags & WITHHELD_UNDATED != 0 {
+        return "Local spend contains undated records; local budget withheld";
+    }
+    match (
+        flags & WITHHELD_PARTIAL != 0,
+        flags & WITHHELD_UNPRICED != 0,
+    ) {
         (true, true) => "Local spend scan is incomplete and includes unpriced model usage",
         (true, false) => "Local spend scan is incomplete; local budget withheld",
         (false, true) => "Local spend includes unpriced model usage; local budget withheld",
@@ -597,18 +606,21 @@ fn build_budget_windows(
 ) -> (Vec<QuotaWindow>, &'static str) {
     let has_collector = totals.collected_providers.contains(&provider_id);
     let is_partial = totals.partial_providers.contains(&provider_id);
-    let mut withheld_unavailable = false;
-    let mut withheld_partial = false;
-    let mut withheld_unpriced = false;
+    let is_undated = totals.undated_providers.contains(&provider_id);
+    let mut flags = 0_u8;
     let mut new_windows: Vec<QuotaWindow> = Vec::with_capacity(applicable.len());
 
     for rule in applicable {
         if is_partial {
-            withheld_partial = true;
+            flags |= WITHHELD_PARTIAL;
             continue;
         }
         if !has_collector {
-            withheld_unavailable = true;
+            flags |= WITHHELD_UNAVAILABLE;
+            continue;
+        }
+        if is_undated {
+            flags |= WITHHELD_UNDATED;
             continue;
         }
         let is_unpriced = match rule.period {
@@ -616,7 +628,7 @@ fn build_budget_windows(
             BudgetPeriod::Monthly => totals.monthly_unpriced.contains(&provider_id),
         };
         if is_unpriced {
-            withheld_unpriced = true;
+            flags |= WITHHELD_UNPRICED;
             continue;
         }
         let spent_micro = match rule.period {
@@ -636,10 +648,7 @@ fn build_budget_windows(
         }
     }
 
-    (
-        new_windows,
-        withheld_reason(withheld_unavailable, withheld_partial, withheld_unpriced),
-    )
+    (new_windows, withheld_reason(flags))
 }
 
 fn apply_budget_to_provider(
@@ -729,12 +738,10 @@ pub(crate) fn attach_local_budgets_with_tz(
     if targets.is_empty() {
         return;
     }
-    let (spend, anchor_tz_offset, opencode_collected) =
-        crate::spend::probe_spend_for_budgets(fs, cmd, clock, tz, 31, persist_cache_root);
-    let mut totals = summarize_spend_for_budgets(&spend, anchor_tz_offset);
-    if opencode_collected {
-        totals.collected_providers.insert(ProviderId::OpenCodeGo);
-    }
+    let probe = crate::spend::probe_spend_for_budgets(fs, cmd, clock, tz, 31, persist_cache_root);
+    let mut totals = summarize_spend_for_budgets(&probe.snapshot, probe.anchor_tz_offset);
+    totals.collected_providers.extend(probe.collected_providers);
+    totals.undated_providers.extend(probe.undated_providers);
     if fs.home_dir().is_some() {
         for id in [
             ProviderId::ClaudePro,
@@ -1477,6 +1484,205 @@ mod tests {
             providers[2].state,
             ProviderState::Unconfigured { .. }
         ));
+        Ok(())
+    }
+
+    fn tier_a_budget_cfg_and_providers()
+    -> Result<(BudgetConfig, Vec<ProviderSnapshot>), Box<dyn std::error::Error>> {
+        let mut cfg = BudgetConfig::default();
+        for id in [ProviderId::Kimi, ProviderId::Aider, ProviderId::Cursor] {
+            cfg.upsert(BudgetRule::new(
+                id,
+                None,
+                BudgetPeriod::Monthly,
+                UsdAmount::new(20.0)?,
+            )?)?;
+        }
+        let providers = vec![
+            make_unconfigured(ProviderId::Kimi, SourceHealth::DetectedNoApi, None, "kimi"),
+            make_unconfigured(
+                ProviderId::Aider,
+                SourceHealth::DetectedNoApi,
+                None,
+                "aider",
+            ),
+            make_unconfigured(
+                ProviderId::Cursor,
+                SourceHealth::DetectedNoApi,
+                None,
+                "cursor",
+            ),
+        ];
+        Ok((cfg, providers))
+    }
+
+    #[test]
+    fn tier_a_local_budgets_promote_honestly_and_withhold_missing_or_undated()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let home = tmp.path();
+        std::fs::create_dir_all(home.join(".kimi/sessions/h1/s1"))?;
+        std::fs::write(
+            home.join(".kimi/sessions/h1/s1/wire.jsonl"),
+            r#"{"type":"StatusUpdate","timestamp":1747310000,"message_id":"k1","model":"moonshot-v1-32k","token_usage":{"input_other":1000000,"output":1000000}}"#,
+        )?;
+        std::fs::create_dir_all(home.join(".aider"))?;
+        std::fs::write(
+            home.join(".aider/analytics.jsonl"),
+            r#"{"event":"message_send","time":1747310000,"properties":{"main_model":"deepseek-v3","prompt_tokens":1000,"completion_tokens":500,"cost":2.5}}"#,
+        )?;
+        std::fs::create_dir_all(home.join(".cursor"))?;
+
+        let clock = VirtualClock::new(1_747_310_400);
+        let fs = RealFileSystem::with_home(home.to_string_lossy().into_owned());
+        let (cfg, mut with_home) = tier_a_budget_cfg_and_providers()?;
+        attach_local_budgets(
+            &fs,
+            &NullCommandRunner,
+            &clock,
+            0,
+            None,
+            &cfg,
+            &mut with_home,
+        );
+        for (prov, expected_usd) in [(&with_home[0], 4.0), (&with_home[1], 2.5)] {
+            assert_eq!(prov.source_health, SourceHealth::LiveLocal);
+            assert_eq!(prov.quota_model, Some(QuotaModel::CreditBalance));
+            let ProviderState::Active { windows, .. } = &prov.state else {
+                return Err(format!("expected active budget for {:?}", prov.id).into());
+            };
+            assert_eq!(windows[0].cost_usd, Some(UsdAmount::new(expected_usd)?));
+            assert_eq!(windows[0].budget_usd, Some(UsdAmount::new(20.0)?));
+        }
+        assert!(matches!(
+            &with_home[2].state,
+            ProviderState::Degraded { reason } if reason.as_str().contains("unavailable")
+        ));
+
+        let (_, mut without_home) = tier_a_budget_cfg_and_providers()?;
+        attach_local_budgets(
+            &NoHomeFs,
+            &NullCommandRunner,
+            &clock,
+            0,
+            None,
+            &cfg,
+            &mut without_home,
+        );
+        for prov in &without_home {
+            assert_eq!(prov.source_health, SourceHealth::ParseError);
+            assert!(matches!(
+                &prov.state,
+                ProviderState::Degraded { reason } if reason.as_str().contains("unavailable")
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tier_a_local_budgets_handle_empty_undated_missing_and_unreadable_sources()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let home = tmp.path();
+        std::fs::create_dir_all(home.join(".cache/pace"))?;
+        std::fs::create_dir_all(home.join(".aider"))?;
+        let clock = VirtualClock::new(1_747_310_400);
+        let fs = RealFileSystem::with_home(home.to_string_lossy().into_owned());
+        let (cfg, mut with_empty) = tier_a_budget_cfg_and_providers()?;
+
+        std::fs::write(home.join(".cache/pace/cursor-usage.jsonl"), "")?;
+        attach_local_budgets(
+            &fs,
+            &NullCommandRunner,
+            &clock,
+            0,
+            None,
+            &cfg,
+            &mut with_empty,
+        );
+        let ProviderState::Active { windows, .. } = &with_empty[2].state else {
+            return Err("expected active cursor for empty readable export".into());
+        };
+        assert_eq!(windows[0].cost_usd, Some(UsdAmount::ZERO));
+        assert!(matches!(
+            &with_empty[1].state,
+            ProviderState::Degraded { reason } if reason.as_str().contains("unavailable")
+        ));
+
+        std::fs::write(
+            home.join(".cache/pace/cursor-usage.jsonl"),
+            r#"{"model":"gpt-4o","input_tokens":1000,"output_tokens":100}"#,
+        )?;
+        let (_, mut with_undated) = tier_a_budget_cfg_and_providers()?;
+        attach_local_budgets(
+            &fs,
+            &NullCommandRunner,
+            &clock,
+            0,
+            None,
+            &cfg,
+            &mut with_undated,
+        );
+        assert!(matches!(
+            &with_undated[2].state,
+            ProviderState::Degraded { reason } if reason.as_str().contains("undated")
+        ));
+
+        std::fs::write(home.join(".aider/analytics.jsonl"), "")?;
+        let (_, mut aider_empty) = tier_a_budget_cfg_and_providers()?;
+        attach_local_budgets(
+            &fs,
+            &NullCommandRunner,
+            &clock,
+            0,
+            None,
+            &cfg,
+            &mut aider_empty,
+        );
+        let ProviderState::Active { windows, .. } = &aider_empty[1].state else {
+            return Err("expected active aider for empty readable analytics.jsonl".into());
+        };
+        assert_eq!(windows[0].cost_usd, Some(UsdAmount::ZERO));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let p = home.join(".aider/analytics.jsonl");
+            let cache_dir = home.join(".cache");
+            // Seed a warm cache entry first, then `chmod 000` (unchanged mtime/size).
+            let (_, mut warm) = tier_a_budget_cfg_and_providers()?;
+            attach_local_budgets(
+                &fs,
+                &NullCommandRunner,
+                &clock,
+                0,
+                Some(&cache_dir),
+                &cfg,
+                &mut warm,
+            );
+            assert_eq!(warm[1].source_health, SourceHealth::LiveLocal);
+            let orig = std::fs::metadata(&p)?.permissions();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o000))?;
+            let can_read = std::fs::File::open(&p).is_ok();
+            let (_, mut aider_unreadable) = tier_a_budget_cfg_and_providers()?;
+            attach_local_budgets(
+                &fs,
+                &NullCommandRunner,
+                &clock,
+                0,
+                Some(&cache_dir),
+                &cfg,
+                &mut aider_unreadable,
+            );
+            if !can_read {
+                assert_ne!(aider_unreadable[1].source_health, SourceHealth::LiveLocal);
+                assert!(matches!(
+                    &aider_unreadable[1].state,
+                    ProviderState::Degraded { reason } if reason.as_str().contains("incomplete")
+                ));
+            }
+            let _ = std::fs::set_permissions(&p, orig);
+        }
         Ok(())
     }
 

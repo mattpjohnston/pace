@@ -1,13 +1,16 @@
+pub mod aider;
 pub mod budgets;
 pub mod cache;
 pub mod chatgpt_plus;
 pub mod claude_pro;
+pub mod cursor;
 pub mod fs_adapter;
 pub mod github_copilot;
 pub mod google_ultra;
 pub mod grok_ultra;
 pub mod history;
 pub mod http_curl;
+pub mod kimi_local;
 pub mod opencode_go;
 pub mod registry;
 pub mod secret_store;

@@ -257,10 +257,10 @@ impl ExactMicroDecimal {
             if place >= 0 {
                 let p = u32::try_from(place).unwrap_or(16);
                 let term = u128::from(d).saturating_mul(10_u128.saturating_pow(p));
-                out.micro_int = out
-                    .micro_int
-                    .saturating_add(term)
-                    .min(u128::from(MAX_OPENCODE_MICROUSD));
+                out.micro_int = out.micro_int.saturating_add(term);
+                if out.micro_int >= u128::from(MAX_OPENCODE_MICROUSD) {
+                    return Some(Self::saturated());
+                }
             } else {
                 let pos_u128 = place.unsigned_abs().saturating_sub(1);
                 if let Ok(pos) = u64::try_from(pos_u128) {
@@ -438,7 +438,9 @@ impl ExactMicroDelta {
         if pos_half.compare_tail_from(&self.neg, 0) == std::cmp::Ordering::Less {
             diff = diff.saturating_sub(1);
         }
-        u64::try_from(diff).unwrap_or(u64::MAX)
+        u64::try_from(diff)
+            .unwrap_or(MAX_OPENCODE_MICROUSD)
+            .min(MAX_OPENCODE_MICROUSD)
     }
 }
 
@@ -677,6 +679,13 @@ fn matches_model_base(m: &str, base: &str) -> bool {
     m == base || m.strip_prefix(base).is_some_and(is_known_suffix)
 }
 
+fn matches_moonshot_v1(m: &str, base: &str) -> bool {
+    matches!(
+        m.strip_prefix(base),
+        Some("" | "-0430" | "-vision-preview" | "-auto")
+    )
+}
+
 fn matches_any(m: &str, bases: &[&str]) -> bool {
     bases.iter().any(|&b| matches_model_base(m, b))
 }
@@ -900,24 +909,43 @@ fn lookup_other_pricing(m: &str) -> Option<ModelPricing> {
     if matches_any(m, &["grok-4.7", "grok-4", "grok-3", "grok-2"]) {
         return Some(ModelPricing::millidollars(3_000, 15_000, 750, 3_000));
     }
+    // Official DeepSeek V3 published rate (api-docs.deepseek.com): $0.27 in / $1.10 out / $0.07 cache hit.
+    if matches_any(m, &["deepseek-v3"]) {
+        return Some(ModelPricing::millidollars(270, 1_100, 70, 270));
+    }
+    // DeepSeek V3.1/V3.2 and V4 explicit versioned IDs. Moving aliases (`deepseek-chat`,
+    // `deepseek-reasoner`) intentionally stay unpriced (`None`) so rates are never guessed.
     if matches_any(
         m,
         &[
             "deepseek-v4.1-flash",
             "deepseek-v4-pro",
-            "deepseek-v3",
             "deepseek-v3.1",
             "deepseek-v3.2",
-            "deepseek-chat",
         ],
     ) {
         return Some(ModelPricing::millidollars(280, 420, 28, 280));
     }
-    if matches_any(m, &["deepseek-r1", "deepseek-reasoner"]) {
+    // Official DeepSeek R1 published rate (api-docs.deepseek.com): $0.55 in / $2.19 out / $0.14 cache hit.
+    if matches_any(m, &["deepseek-r1"]) {
         return Some(ModelPricing::millidollars(550, 2_190, 140, 550));
     }
-    if matches_any(m, &["kimi-k2", "kimi-k2.5", "kimi-k3.1-pro"]) {
+    // Official Moonshot Kimi K2.5 published rate (platform.moonshot.ai): $0.60 in / $3.00 out / $0.10 cache hit.
+    if matches_any(m, &["kimi-k2.5"]) {
+        return Some(ModelPricing::millidollars(600, 3_000, 100, 600));
+    }
+    if matches_any(m, &["kimi-k2", "kimi-k3.1-pro"]) {
         return Some(ModelPricing::millidollars(600, 2_500, 150, 600));
+    }
+    // Official Moonshot v1 rates (platform.moonshot.ai): 8k $0.20/$2.00, 32k $1.00/$3.00, 128k $2.00/$5.00.
+    if matches_moonshot_v1(m, "moonshot-v1-8k") {
+        return Some(ModelPricing::millidollars(200, 2_000, 200, 200));
+    }
+    if matches_moonshot_v1(m, "moonshot-v1-32k") {
+        return Some(ModelPricing::millidollars(1_000, 3_000, 1_000, 1_000));
+    }
+    if matches_moonshot_v1(m, "moonshot-v1-128k") {
+        return Some(ModelPricing::millidollars(2_000, 5_000, 2_000, 2_000));
     }
     if matches_any(m, &["qwen2.5", "qwen3", "qwen-3", "qwen4-max"]) {
         return Some(ModelPricing::millidollars(400, 1_200, 100, 400));
@@ -1698,7 +1726,7 @@ pub fn build_spend_snapshot_with_coverage(
         qualifiers.push("incomplete provider coverage due to failed spend probe");
     }
     if acc.has_estimated_daily {
-        qualifiers.push("historical OpenCode daily split is step-weighted");
+        qualifiers.push("historical daily split is step-weighted or uses inferred file dates");
     }
     let pricing_note = if qualifiers.is_empty() {
         "API-equivalent estimate from local session logs".to_owned()
@@ -1969,6 +1997,72 @@ mod tests {
         Ok(())
     }
 
+    fn assert_pricing_cases(
+        cases: &[(&str, u64, u64, u64)],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        for &(model, inp, out, cache_read) in cases {
+            let p =
+                lookup_model_pricing(model).ok_or_else(|| format!("missing pricing: {model}"))?;
+            assert_eq!(p.input_per_1m, inp, "input mismatch for {model}");
+            assert_eq!(p.output_per_1m, out, "output mismatch for {model}");
+            assert_eq!(
+                p.cache_read_per_1m, cache_read,
+                "cache_read mismatch for {model}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn kimi_moonshot_and_deepseek_pricing_variants_hold() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let cases: &[(&str, u64, u64, u64)] = &[
+            ("deepseek-v3", 270_000, 1_100_000, 70_000),
+            ("deepseek-v3.2", 280_000, 420_000, 28_000),
+            ("deepseek-r1", 550_000, 2_190_000, 140_000),
+            ("kimi-k2", 600_000, 2_500_000, 150_000),
+            ("kimi-k2-0711-preview", 600_000, 2_500_000, 150_000),
+            ("kimi-k2-0905-preview", 600_000, 2_500_000, 150_000),
+            ("kimi-k2-thinking", 600_000, 2_500_000, 150_000),
+            ("kimi-k2.5", 600_000, 3_000_000, 100_000),
+            ("moonshot-v1-8k", 200_000, 2_000_000, 200_000),
+            ("moonshot-v1-8k-0430", 200_000, 2_000_000, 200_000),
+            ("moonshot-v1-8k-vision-preview", 200_000, 2_000_000, 200_000),
+            ("moonshot-v1-32k", 1_000_000, 3_000_000, 1_000_000),
+            ("moonshot-v1-128k", 2_000_000, 5_000_000, 2_000_000),
+            ("moonshot-v1-128k-auto", 2_000_000, 5_000_000, 2_000_000),
+        ];
+        assert_pricing_cases(cases)?;
+        for unknown in [
+            "deepseek-chat",
+            "deepseek-reasoner",
+            "moonshot-v1-8k-preview",
+            "moonshot-v1-8k-9999",
+            "moonshot-v1-8k-9999-preview",
+            "moonshot-v1-8k-codex",
+            "moonshot-v1-32k-turbo",
+            "moonshot-v1-128k-free",
+            "kimi-unknown-local",
+            "moonshot-v9-mystery",
+        ] {
+            assert!(
+                lookup_model_pricing(unknown).is_none(),
+                "custom model unexpectedly priced: {unknown}"
+            );
+        }
+        // Complete decimal (integer + fraction) saturates at MAX_OPENCODE_MICROUSD before rounding.
+        let sat = ExactMicroDecimal::parse_positive_json_number("9000000000.999999")
+            .ok_or("parse sat")?;
+        assert_eq!(
+            ExactMicroDelta::from_decimal(sat).to_microusd(),
+            super::MAX_OPENCODE_MICROUSD
+        );
+        let summed = ExactMicroDelta::from_microusd(super::MAX_OPENCODE_MICROUSD)
+            .plus(&ExactMicroDelta::from_microusd(5));
+        assert_eq!(summed.to_microusd(), super::MAX_OPENCODE_MICROUSD);
+        Ok(())
+    }
+
     #[test]
     fn pricing_variants_and_short_window_unpriced_warnings_hold()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -2004,16 +2098,7 @@ mod tests {
             ("qwen4-max", 400_000, 1_200_000, 100_000),
             ("glm-5.4", 500_000, 2_000_000, 100_000),
         ];
-        for &(model, inp, out, cache_read) in cases {
-            let p =
-                lookup_model_pricing(model).ok_or_else(|| format!("missing pricing: {model}"))?;
-            assert_eq!(p.input_per_1m, inp, "input mismatch for {model}");
-            assert_eq!(p.output_per_1m, out, "output mismatch for {model}");
-            assert_eq!(
-                p.cache_read_per_1m, cache_read,
-                "cache_read mismatch for {model}"
-            );
-        }
+        assert_pricing_cases(cases)?;
         // Broad prefix/substring matching and arbitrary colon tags must NOT fabricate prices.
         for custom in [
             "gpt-5-local-gguf",
