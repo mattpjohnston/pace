@@ -390,7 +390,9 @@ def run_dual_pty_disconnect():
             fcntl.ioctl(slave_a, termios.TIOCSCTTY, 0)
             os.close(master_a)
             os.close(master_b)
-            os.close(slave_a)
+            # Keep slave_a inherited across execve so macOS XNU keeps the
+            # controlling terminal attached for open('/dev/tty').
+            os.set_inheritable(slave_a, True)
             exec_target(slave_b, None, redirect_stdin=True, ignore_hup=True, nofile=None, close_stdout=False)
         except BaseException:
             os._exit(127)

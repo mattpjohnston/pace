@@ -803,12 +803,16 @@ mod tests {
     #[test]
     fn quiet_drop_backend_returns_show_cursor_error_without_drop_panic() {
         use std::sync::Arc;
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-        struct ToggleWriter(Arc<AtomicBool>);
+        struct ToggleWriter {
+            fail: Arc<AtomicBool>,
+            failed_writes: Arc<AtomicUsize>,
+        }
         impl std::io::Write for ToggleWriter {
             fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                if self.0.load(Ordering::Acquire) {
+                if self.fail.load(Ordering::Acquire) {
+                    self.failed_writes.fetch_add(1, Ordering::Relaxed);
                     Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
                 } else {
                     Ok(buf.len())
@@ -816,7 +820,7 @@ mod tests {
             }
 
             fn flush(&mut self) -> std::io::Result<()> {
-                if self.0.load(Ordering::Acquire) {
+                if self.fail.load(Ordering::Acquire) {
                     Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
                 } else {
                     Ok(())
@@ -825,10 +829,14 @@ mod tests {
         }
 
         let fail = Arc::new(AtomicBool::new(false));
+        let failed_writes = Arc::new(AtomicUsize::new(0));
         let options = ratatui::TerminalOptions {
             viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 80, 24)),
         };
-        let backend = super::QuietDropBackend::new(ToggleWriter(Arc::clone(&fail)));
+        let backend = super::QuietDropBackend::new(ToggleWriter {
+            fail: Arc::clone(&fail),
+            failed_writes: Arc::clone(&failed_writes),
+        });
         let terminal = ratatui::Terminal::with_options(backend, options);
         assert!(
             terminal.is_ok(),
@@ -842,6 +850,7 @@ mod tests {
                 err.err().map(|e| e.kind()),
                 Some(std::io::ErrorKind::BrokenPipe)
             );
+            assert_eq!(failed_writes.load(Ordering::Relaxed), 1);
         }
     }
 }
