@@ -791,19 +791,25 @@ fn drain_bounded_pipe_nonblocking(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BoundedPipeDrain {
+    Eof,
+    Overflow,
+    TimedOut,
+}
+
 fn drain_bounded_pipe_until(
     rx: &mpsc::Receiver<BoundedPipeEvent>,
     out: &mut Vec<u8>,
     deadline: Instant,
-) -> bool {
+) -> BoundedPipeDrain {
     loop {
         let wait = deadline.saturating_duration_since(Instant::now());
         match rx.recv_timeout(wait) {
             Ok(BoundedPipeEvent::Chunk(chunk)) => out.extend_from_slice(&chunk),
-            Ok(BoundedPipeEvent::Overflow) => return true,
-            Err(mpsc::RecvTimeoutError::Timeout | mpsc::RecvTimeoutError::Disconnected) => {
-                return false;
-            }
+            Ok(BoundedPipeEvent::Overflow) => return BoundedPipeDrain::Overflow,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return BoundedPipeDrain::Eof,
+            Err(mpsc::RecvTimeoutError::Timeout) => return BoundedPipeDrain::TimedOut,
         }
     }
 }
@@ -1348,7 +1354,8 @@ impl RealCommandRunner {
             &tracker,
         )?;
         let drain_deadline = Instant::now() + PIPE_DRAIN_GRACE;
-        if drain_bounded_pipe_until(&out_rx, &mut stdout_bytes, drain_deadline)
+        let out_outcome = drain_bounded_pipe_until(&out_rx, &mut stdout_bytes, drain_deadline);
+        if matches!(out_outcome, BoundedPipeDrain::Overflow)
             || stdout_bytes.len() > max_stdout_bytes
         {
             guarded.terminate_now();
@@ -1357,7 +1364,15 @@ impl RealCommandRunner {
                 reason: format!("stdout exceeded {max_stdout_bytes} byte limit"),
             });
         }
-        let _ = drain_bounded_pipe_until(&err_rx, &mut stderr_bytes, drain_deadline);
+        let err_outcome = drain_bounded_pipe_until(&err_rx, &mut stderr_bytes, drain_deadline);
+        // Terminate surviving same-group grandchildren holding pipes open past grace so reader threads see EOF.
+        if matches!(out_outcome, BoundedPipeDrain::TimedOut)
+            || matches!(err_outcome, BoundedPipeDrain::TimedOut)
+        {
+            guarded.terminate_now();
+        } else {
+            guarded.disarm_exited();
+        }
         let stdout =
             String::from_utf8(stdout_bytes).map_err(|_| CommandError::ExecutionFailed {
                 program: program.to_owned(),
@@ -1636,7 +1651,7 @@ fn wait_for_bounded_exit(
         };
         match child_handle.try_wait() {
             Ok(Some(status)) => {
-                guarded.disarm_exited();
+                // Keep `guarded` armed until `run_bounded_with_env` drains pipes (or kills surviving grandchildren).
                 return Ok(status);
             }
             Ok(None) => {
@@ -2565,6 +2580,69 @@ mod tests {
                 tmp.path().join(".config").display(),
                 tmp.path().join(".cache").display()
             )
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_bounded_terminates_silent_stderr_grandchild_past_grace()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use pace_core::CommandRunner as _;
+        use std::path::Path;
+        use std::process::{Command, Stdio};
+        use std::thread;
+
+        let tmp = tempfile::TempDir::new()?;
+        let pidfile = tmp.path().join("grandchild.pid");
+        let pidfile_str = pidfile.to_string_lossy();
+        let runner = RealCommandRunner;
+        let started = Instant::now();
+        let out = runner.run_bounded(
+            "sh",
+            &[
+                "-c",
+                "awk 'BEGIN { for (i = 0; i < 20000; i++) printf \"e\" }' >&2 && { sleep 30 </dev/null >/dev/null & echo $! > \"$1\"; } && printf '%s' '{\"ok\":true}'",
+                "_",
+                pidfile_str.as_ref(),
+            ],
+            3_000,
+            65_536,
+        )?;
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert_eq!(out.exit_code, 0);
+        assert_eq!(out.stdout, "{\"ok\":true}");
+        assert_eq!(out.stderr.len(), super::MAX_BOUNDED_STDERR_BYTES);
+
+        let pid = std::fs::read_to_string(&pidfile)?.trim().to_owned();
+        let kill_bin = if Path::new("/bin/kill").exists() {
+            "/bin/kill"
+        } else {
+            "kill"
+        };
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let mut alive = true;
+        while Instant::now() < deadline {
+            let status = Command::new(kill_bin)
+                .args(["-0", pid.as_str()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()?;
+            if !status.success() {
+                alive = false;
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        if alive {
+            let _ = Command::new(kill_bin)
+                .args(["-s", "KILL", pid.as_str()])
+                .status();
+        }
+        assert!(
+            !alive,
+            "silent stderr grandchild pid {pid} survived past grace"
         );
         Ok(())
     }
