@@ -196,6 +196,71 @@ fn compact_hud_snapshot_matches_golden_layout() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn compact_hud_keeps_usage_aligned_when_reset_becomes_unknown() -> Result<(), Box<dyn Error>> {
+    let known = sample_snapshot();
+    let mut providers = known.providers.clone();
+    let ProviderState::Active { windows, .. } = &mut providers[0].state else {
+        return Err("expected an active Claude allowance".into());
+    };
+    windows[0] = make_quota_window(
+        WindowKind::Rolling5h,
+        None,
+        ratio(0.72),
+        None,
+        WindowDuration::ROLLING_5H,
+        Some(known.captured_at_unix_secs),
+        None,
+        None,
+    );
+    let unknown = build_dashboard(known.captured_at_unix_secs, providers);
+
+    let mut terminal = Terminal::new(TestBackend::new(80, 24))?;
+    let mut state = TuiState {
+        color_mode: ColorMode::NoColor,
+        ..TuiState::default()
+    };
+    let mut render_reading = |snapshot: &pace_core::DashboardSnapshot| {
+        terminal.draw(|frame| render_dashboard(frame, snapshot, &mut state))?;
+        let screen = buffer_to_string(&terminal);
+        screen
+            .lines()
+            .find(|line| line.trim_start().starts_with("5h ") && line.contains("72%"))
+            .map(str::to_owned)
+            .ok_or_else(|| -> Box<dyn Error> {
+                format!("missing Claude quota row:\n{screen}").into()
+            })
+    };
+    let hot = render_reading(&known)?;
+    let no_reset = render_reading(&unknown)?;
+
+    assert!(
+        hot.contains("3h 00m") && hot.ends_with("out in ~46m !"),
+        "{hot}"
+    );
+    let (_, beyond_tick) = hot.split_once('│').ok_or("missing elapsed tick")?;
+    assert!(beyond_tick.starts_with('█'), "{hot}");
+    assert!(
+        !no_reset.contains('│')
+            && no_reset
+                .split_once("72%")
+                .map(|(_, verdict)| verdict.trim())
+                == Some("reset unknown"),
+        "{no_reset}"
+    );
+    assert_eq!(
+        hot.chars().position(|c| c == '░'),
+        no_reset.chars().position(|c| c == '░'),
+        "quota fill moved:\n{hot}\n{no_reset}"
+    );
+    assert_eq!(
+        hot.chars().position(|c| c == '%'),
+        no_reset.chars().position(|c| c == '%'),
+        "percentage column moved:\n{hot}\n{no_reset}"
+    );
+    Ok(())
+}
+
+#[test]
 fn inspector_snapshot_matches_golden_layout() -> Result<(), Box<dyn Error>> {
     let snapshot = sample_snapshot();
     let mut state = TuiState {
