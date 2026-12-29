@@ -690,6 +690,9 @@ pub(crate) fn attach_local_budgets_with_tz(
             ProviderId::GoogleUltra,
             ProviderId::GrokUltra,
             ProviderId::GitHubCopilot,
+            ProviderId::Kimi,
+            ProviderId::Aider,
+            ProviderId::Cursor,
         ] {
             totals.collected_providers.insert(id);
         }
@@ -1425,6 +1428,97 @@ mod tests {
             providers[2].state,
             ProviderState::Unconfigured { .. }
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn tier_a_local_budgets_promote_honestly_and_respect_missing_home()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let home = tmp.path();
+        std::fs::create_dir_all(home.join(".kimi/sessions/h1/s1"))?;
+        std::fs::write(
+            home.join(".kimi/sessions/h1/s1/wire.jsonl"),
+            r#"{"type":"StatusUpdate","timestamp":1747310000,"message_id":"k1","model":"moonshot-v1-32k","token_usage":{"input_other":1000000,"output":1000000}}"#,
+        )?;
+        std::fs::create_dir_all(home.join(".aider"))?;
+        std::fs::write(
+            home.join(".aider/analytics.jsonl"),
+            r#"{"event":"message_send","time":1747310000,"properties":{"main_model":"deepseek-chat","prompt_tokens":1000,"completion_tokens":500,"cost":2.5}}"#,
+        )?;
+        // Existing Cursor directory with zero export records -> honest $0 only when home exists.
+        std::fs::create_dir_all(home.join(".cursor"))?;
+
+        let clock = VirtualClock::new(1_747_310_400);
+        let mut cfg = BudgetConfig::default();
+        for id in [ProviderId::Kimi, ProviderId::Aider, ProviderId::Cursor] {
+            cfg.upsert(BudgetRule::new(
+                id,
+                None,
+                BudgetPeriod::Monthly,
+                UsdAmount::new(20.0)?,
+            )?)?;
+        }
+        let mk_providers = || {
+            vec![
+                make_unconfigured(ProviderId::Kimi, SourceHealth::DetectedNoApi, None, "kimi"),
+                make_unconfigured(
+                    ProviderId::Aider,
+                    SourceHealth::DetectedNoApi,
+                    None,
+                    "aider",
+                ),
+                make_unconfigured(
+                    ProviderId::Cursor,
+                    SourceHealth::DetectedNoApi,
+                    None,
+                    "cursor",
+                ),
+            ]
+        };
+
+        let mut with_home = mk_providers();
+        let fs = RealFileSystem::with_home(home.to_string_lossy().into_owned());
+        attach_local_budgets(
+            &fs,
+            &NullCommandRunner,
+            &clock,
+            0,
+            None,
+            &cfg,
+            &mut with_home,
+        );
+        for (prov, expected_usd) in [
+            (&with_home[0], 4.0), // moonshot-v1-32k: $1 input + $3 output
+            (&with_home[1], 2.5), // aider reported $2.50
+            (&with_home[2], 0.0), // cursor local dir with zero spend records
+        ] {
+            assert_eq!(prov.source_health, SourceHealth::LiveLocal);
+            assert_eq!(prov.quota_model, Some(QuotaModel::CreditBalance));
+            let ProviderState::Active { windows, .. } = &prov.state else {
+                return Err(format!("expected active budget for {:?}", prov.id).into());
+            };
+            assert_eq!(windows[0].cost_usd, Some(UsdAmount::new(expected_usd)?));
+            assert_eq!(windows[0].budget_usd, Some(UsdAmount::new(20.0)?));
+        }
+
+        let mut without_home = mk_providers();
+        attach_local_budgets(
+            &NoHomeFs,
+            &NullCommandRunner,
+            &clock,
+            0,
+            None,
+            &cfg,
+            &mut without_home,
+        );
+        for prov in &without_home {
+            assert_eq!(prov.source_health, SourceHealth::ParseError);
+            assert!(matches!(
+                &prov.state,
+                ProviderState::Degraded { reason } if reason.as_str().contains("unavailable")
+            ));
+        }
         Ok(())
     }
 }

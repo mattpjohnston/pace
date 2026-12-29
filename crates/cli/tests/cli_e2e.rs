@@ -2285,14 +2285,7 @@ fn cli_budget_rejects_unsupported_optional_and_custom_set_but_allows_list_and_un
     let fixture = tempfile::TempDir::new()?;
     let fixture_str = fixture.path().to_string_lossy().into_owned();
 
-    for unsupported in [
-        "openrouter",
-        "kimi",
-        "deepseek",
-        "cursor",
-        "aider",
-        "custom:my-tool",
-    ] {
+    for unsupported in ["openrouter", "deepseek", "custom:my-tool"] {
         let out = run_budget_isolated(
             fake_home.path(),
             &[

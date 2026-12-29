@@ -919,6 +919,15 @@ fn lookup_other_pricing(m: &str) -> Option<ModelPricing> {
     if matches_any(m, &["kimi-k2", "kimi-k2.5", "kimi-k3.1-pro"]) {
         return Some(ModelPricing::millidollars(600, 2_500, 150, 600));
     }
+    if matches_any(m, &["moonshot-v1-8k"]) {
+        return Some(ModelPricing::millidollars(200, 2_000, 200, 200));
+    }
+    if matches_any(m, &["moonshot-v1-32k"]) {
+        return Some(ModelPricing::millidollars(1_000, 3_000, 1_000, 1_000));
+    }
+    if matches_any(m, &["moonshot-v1-128k"]) {
+        return Some(ModelPricing::millidollars(2_000, 5_000, 2_000, 2_000));
+    }
     if matches_any(m, &["qwen2.5", "qwen3", "qwen-3", "qwen4-max"]) {
         return Some(ModelPricing::millidollars(400, 1_200, 100, 400));
     }
@@ -1969,6 +1978,49 @@ mod tests {
         Ok(())
     }
 
+    fn assert_pricing_cases(
+        cases: &[(&str, u64, u64, u64)],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        for &(model, inp, out, cache_read) in cases {
+            let p =
+                lookup_model_pricing(model).ok_or_else(|| format!("missing pricing: {model}"))?;
+            assert_eq!(p.input_per_1m, inp, "input mismatch for {model}");
+            assert_eq!(p.output_per_1m, out, "output mismatch for {model}");
+            assert_eq!(
+                p.cache_read_per_1m, cache_read,
+                "cache_read mismatch for {model}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn kimi_moonshot_and_deepseek_pricing_variants_hold() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let cases: &[(&str, u64, u64, u64)] = &[
+            ("deepseek-chat", 280_000, 420_000, 28_000),
+            ("deepseek-v3", 280_000, 420_000, 28_000),
+            ("deepseek-reasoner", 550_000, 2_190_000, 140_000),
+            ("deepseek-r1", 550_000, 2_190_000, 140_000),
+            ("kimi-k2", 600_000, 2_500_000, 150_000),
+            ("kimi-k2-0711-preview", 600_000, 2_500_000, 150_000),
+            ("kimi-k2-0905-preview", 600_000, 2_500_000, 150_000),
+            ("kimi-k2-thinking", 600_000, 2_500_000, 150_000),
+            ("kimi-k2.5", 600_000, 2_500_000, 150_000),
+            ("moonshot-v1-8k", 200_000, 2_000_000, 200_000),
+            ("moonshot-v1-32k", 1_000_000, 3_000_000, 1_000_000),
+            ("moonshot-v1-128k", 2_000_000, 5_000_000, 2_000_000),
+        ];
+        assert_pricing_cases(cases)?;
+        for unknown in ["kimi-unknown-local", "moonshot-v9-mystery"] {
+            assert!(
+                lookup_model_pricing(unknown).is_none(),
+                "custom model unexpectedly priced: {unknown}"
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn pricing_variants_and_short_window_unpriced_warnings_hold()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -2004,16 +2056,7 @@ mod tests {
             ("qwen4-max", 400_000, 1_200_000, 100_000),
             ("glm-5.4", 500_000, 2_000_000, 100_000),
         ];
-        for &(model, inp, out, cache_read) in cases {
-            let p =
-                lookup_model_pricing(model).ok_or_else(|| format!("missing pricing: {model}"))?;
-            assert_eq!(p.input_per_1m, inp, "input mismatch for {model}");
-            assert_eq!(p.output_per_1m, out, "output mismatch for {model}");
-            assert_eq!(
-                p.cache_read_per_1m, cache_read,
-                "cache_read mismatch for {model}"
-            );
-        }
+        assert_pricing_cases(cases)?;
         // Broad prefix/substring matching and arbitrary colon tags must NOT fabricate prices.
         for custom in [
             "gpt-5-local-gguf",

@@ -775,6 +775,28 @@ pub fn make_unconfigured(
     }
 }
 
+/// Shared probe helper for zero-secret local-session adapters (Tier A).
+#[must_use]
+pub(crate) fn probe_local_only_with_cache(
+    id: ProviderId,
+    detected_path: Option<String>,
+    hint: &str,
+    clock: &dyn Clock,
+    cache: &CacheLoad,
+) -> ProviderSnapshot {
+    if (detected_path.is_some() || matches!(cache, CacheLoad::Loaded(_)))
+        && let Some(cached) = resolve_cache_fallback(id, cache, detected_path.as_deref(), clock)
+    {
+        return cached;
+    }
+    if let Some(path) = detected_path {
+        let mut snap = make_unconfigured(id, SourceHealth::DetectedNoApi, Some(path), hint);
+        snap.quota_model = Some(pace_core::QuotaModel::LocalSessionOnly);
+        return snap;
+    }
+    make_unconfigured(id, SourceHealth::Missing, None, hint)
+}
+
 /// Builds a standardized `Degraded` snapshot.
 #[must_use]
 pub fn make_degraded(

@@ -17,7 +17,7 @@ use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 
-const LEDGER_CACHE_VERSION: u32 = 22;
+const LEDGER_CACHE_VERSION: u32 = 23;
 const LEDGER_CACHE_MIGRATABLE_VERSION: u32 = 21;
 const LEDGER_CACHE_FILE: &str = "token-ledger-v2.json";
 const LEDGER_LOCK_FILE: &str = "token-ledger.lock";
@@ -68,6 +68,13 @@ fn recent_tokens_from_agy_and_grok(
     total
 }
 
+fn recent_tokens_from_extra_events(events: &[CachedSpendEvent], now_secs: u64) -> u64 {
+    events
+        .iter()
+        .filter(|ev| is_in_recent_window(ev.ts_unix_secs, now_secs))
+        .fold(0_u64, |acc, ev| acc.saturating_add(ev.tokens.total()))
+}
+
 fn recent_tokens_from_cached_file(cached: &CachedFileRollup, now_secs: u64) -> u64 {
     recent_tokens_from_agy_and_grok(
         &cached.agy_events,
@@ -78,10 +85,14 @@ fn recent_tokens_from_cached_file(cached: &CachedFileRollup, now_secs: u64) -> u
         &cached.grok_events,
         now_secs,
     )
+    .saturating_add(recent_tokens_from_extra_events(
+        &cached.extra_events,
+        now_secs,
+    ))
 }
 
 #[derive(Clone)]
-enum DateMapper {
+pub(crate) enum DateMapper {
     SystemLocal(jiff::tz::TimeZone),
     FixedOffset(i32),
 }
@@ -192,6 +203,19 @@ struct CachedCopilotEvent {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct CachedSpendEvent {
+    pub(crate) ts_unix_secs: u64,
+    pub(crate) provider: ProviderId,
+    pub(crate) model: String,
+    pub(crate) project: String,
+    pub(crate) tokens: TokenCounts,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) reported_cost_microusd: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) reported_cost_exact: Option<ExactMicroDelta>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct CachedFileRollup {
     mtime_nanos: u128,
     file_size_bytes: u64,
@@ -219,6 +243,8 @@ struct CachedFileRollup {
     copilot_project: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     copilot_events: Vec<CachedCopilotEvent>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    extra_events: Vec<CachedSpendEvent>,
     entries: Vec<SpendRollupEntry>,
 }
 
@@ -244,14 +270,14 @@ struct LedgerUpdates {
     active_codex_sids: HashSet<String>,
 }
 
-fn is_read_failure(err: &FsError) -> bool {
+pub(crate) fn is_read_failure(err: &FsError) -> bool {
     match err {
         FsError::NotFound(_) => false,
         FsError::ReadFailed { reason, .. } => reason != "not a regular file",
     }
 }
 
-fn is_real_dir_checked(fs: &dyn FileSystem, path: &str, partial: &mut bool) -> bool {
+pub(crate) fn is_real_dir_checked(fs: &dyn FileSystem, path: &str, partial: &mut bool) -> bool {
     match fs.check_real_dir(path) {
         Ok(is_dir) => is_dir,
         Err(err) => {
@@ -398,7 +424,7 @@ fn load_ledger_cache(cache_root: Option<&Path>, zone_key: &str) -> TokenLedgerCa
                 LEDGER_CACHE_MIGRATABLE_VERSION..=LEDGER_CACHE_VERSION
             ) =>
         {
-            // Preserve retained history from v21 ledgers on upgrade; new Copilot fields default empty.
+            // Preserve retained history from v21/v22 ledgers on upgrade; new fields default empty.
             parsed.version = LEDGER_CACHE_VERSION;
             // Backfill per-entry zone_key from legacy ledger-level zone_key so timezone changes
             // invalidate live files while preserving pruned history across time zones.
@@ -654,7 +680,7 @@ fn safe_label(raw: &str, fallback: &str) -> NonEmptyLabel {
         .unwrap_or_else(|_| NonEmptyLabel::fallback())
 }
 
-fn path_basename(raw: &str) -> Option<String> {
+pub(crate) fn path_basename(raw: &str) -> Option<String> {
     raw.rsplit(['/', '\\'])
         .map(str::trim)
         .find(|s| !s.is_empty())
@@ -766,16 +792,119 @@ impl RollupBag {
     }
 }
 
-struct CandidateFile {
+pub(crate) fn parse_nonneg_cost_raw(raw: &str) -> Option<ExactMicroDecimal> {
+    let trimmed = raw.trim();
+    if let Some(pos) = ExactMicroDecimal::parse_positive_json_number(trimmed) {
+        return Some(pos);
+    }
+    let (mantissa, exp) = match trimmed.split_once(['e', 'E']) {
+        Some((m, e)) => (m, e),
+        None => (trimmed, "0"),
+    };
+    let exp_digits = exp.strip_prefix(['+', '-']).unwrap_or(exp);
+    if exp_digits.is_empty() || !exp_digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let (int_part, frac_part) = match mantissa.split_once('.') {
+        Some((i, f)) => {
+            if f.is_empty() {
+                return None;
+            }
+            (i, f)
+        }
+        None => (mantissa, ""),
+    };
+    (int_part == "0" && frac_part.bytes().all(|b| b == b'0')).then(ExactMicroDecimal::default)
+}
+
+pub(crate) fn optional_cost_fields(
+    cost: Option<ExactMicroDecimal>,
+) -> (Option<u64>, Option<ExactMicroDelta>) {
+    cost.map_or((None, None), |dec| {
+        let delta = ExactMicroDelta::from_decimal(dec);
+        let micro = delta.to_microusd();
+        let exact = (!delta.is_whole_microusd()).then_some(delta);
+        (Some(micro), exact)
+    })
+}
+
+pub(crate) fn parse_json_timestamp_unix(val: &serde_json::Value) -> Option<u64> {
+    match val {
+        serde_json::Value::Number(n) => {
+            if let Some(u) = n.as_u64() {
+                return Some(u);
+            }
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "2026-12-29: finite non-negative Unix timestamp bounded to 0..=4102444800"
+            )]
+            n.as_f64()
+                .filter(|f| f.is_finite() && *f >= 0.0 && *f <= 4_102_444_800.0)
+                .map(|f| f as u64)
+        }
+        serde_json::Value::String(s) => parse_rfc3339_unix(s.trim()),
+        _ => None,
+    }
+}
+
+pub(crate) fn replay_extra_events(
+    dates: &DateMapper,
+    events: &[CachedSpendEvent],
+) -> Vec<SpendRollupEntry> {
+    let mut bags: BTreeMap<ProviderId, RollupBag> = BTreeMap::new();
+    for ev in events {
+        let cost = ev.reported_cost_exact.clone().or_else(|| {
+            ev.reported_cost_microusd
+                .map(ExactMicroDelta::from_microusd)
+        });
+        bags.entry(ev.provider).or_default().add(
+            dates.to_ymd(ev.ts_unix_secs),
+            ev.model.clone(),
+            ev.project.clone(),
+            ev.tokens,
+            0,
+            cost,
+        );
+    }
+    bags.into_iter()
+        .flat_map(|(provider, bag)| bag.into_entries(provider))
+        .collect()
+}
+
+pub(crate) fn collect_single_file_roots(
+    fs: &dyn FileSystem,
+    home: &str,
+    specs: &[(&[&str], &str)],
+    cutoff_secs: u64,
+    partial: &mut bool,
+) -> Vec<(String, Vec<CandidateFile>)> {
+    let mut roots = Vec::with_capacity(specs.len());
+    for &(segs, filename) in specs {
+        let Some(root_seg) = segs.first() else {
+            continue;
+        };
+        let root_path = join_path(home, &[root_seg]);
+        let mut found = Vec::new();
+        if let Some(dir) = resolve_real_dir_under(fs, home, segs, partial) {
+            let full = join_path(&dir, &[filename]);
+            push_candidate_if_recent(fs, full, None, cutoff_secs, &mut found, partial);
+        }
+        roots.push((root_path, found));
+    }
+    roots
+}
+
+pub(crate) struct CandidateFile {
     path: String,
-    mtime_secs: u64,
+    pub(crate) mtime_secs: u64,
     mtime_nanos: u128,
     file_size_bytes: u64,
     aux_mtime_nanos: u128,
     aux_size_bytes: u64,
 }
 
-fn push_candidate_if_recent(
+pub(crate) fn push_candidate_if_recent(
     fs: &dyn FileSystem,
     path: String,
     aux_path: Option<&str>,
@@ -821,7 +950,7 @@ fn push_candidate_if_recent(
     });
 }
 
-struct ParsedCachedFile {
+pub(crate) struct ParsedCachedFile {
     entries: Vec<SpendRollupEntry>,
     cacheable: bool,
     partial: bool,
@@ -830,6 +959,28 @@ struct ParsedCachedFile {
     grok_events: Vec<CachedGrokEvent>,
     copilot_project: Option<String>,
     copilot_events: Vec<CachedCopilotEvent>,
+    extra_events: Vec<CachedSpendEvent>,
+}
+
+impl ParsedCachedFile {
+    pub(crate) const fn from_extra_events(
+        entries: Vec<SpendRollupEntry>,
+        extra_events: Vec<CachedSpendEvent>,
+        cacheable: bool,
+        partial: bool,
+    ) -> Self {
+        Self {
+            entries,
+            cacheable,
+            partial,
+            agy_events: Vec::new(),
+            grok_project: None,
+            grok_events: Vec::new(),
+            copilot_project: None,
+            copilot_events: Vec::new(),
+            extra_events,
+        }
+    }
 }
 
 #[allow(
@@ -883,15 +1034,20 @@ where
             }
         };
         all.extend(parsed.entries.iter().cloned());
-        *recent_tokens = recent_tokens.saturating_add(recent_tokens_from_agy_and_grok(
-            &parsed.agy_events,
-            parsed
-                .grok_project
-                .as_deref()
-                .unwrap_or(UNATTRIBUTED_PROJECT),
-            &parsed.grok_events,
-            now_secs,
-        ));
+        *recent_tokens = recent_tokens
+            .saturating_add(recent_tokens_from_agy_and_grok(
+                &parsed.agy_events,
+                parsed
+                    .grok_project
+                    .as_deref()
+                    .unwrap_or(UNATTRIBUTED_PROJECT),
+                &parsed.grok_events,
+                now_secs,
+            ))
+            .saturating_add(recent_tokens_from_extra_events(
+                &parsed.extra_events,
+                now_secs,
+            ));
         *partial |= parsed.partial;
         if parsed.cacheable {
             updates.files_put.insert(
@@ -911,6 +1067,7 @@ where
                     grok_events: parsed.grok_events,
                     copilot_project: parsed.copilot_project,
                     copilot_events: parsed.copilot_events,
+                    extra_events: parsed.extra_events,
                     entries: parsed.entries,
                 },
             );
@@ -930,35 +1087,40 @@ where
         }
         *recent_tokens =
             recent_tokens.saturating_add(recent_tokens_from_cached_file(cached, now_secs));
-        if cached.zone_key != zone_key {
-            if !cached.agy_events.is_empty() {
-                all.extend(replay_antigravity_events(dates, &cached.agy_events));
-                continue;
-            }
-            if !cached.grok_events.is_empty() {
-                let project = cached
-                    .grok_project
-                    .as_deref()
-                    .unwrap_or(UNATTRIBUTED_PROJECT);
-                all.extend(replay_grok_events(dates, project, &cached.grok_events));
-                continue;
-            }
-            if !cached.copilot_events.is_empty() {
-                let project = cached
-                    .copilot_project
-                    .as_deref()
-                    .unwrap_or(UNATTRIBUTED_PROJECT);
-                all.extend(replay_copilot_events(
-                    dates,
-                    project,
-                    &cached.copilot_events,
-                ));
-                continue;
-            }
+        if cached.zone_key == zone_key {
+            all.extend(cached.entries.iter().cloned());
+        } else {
+            all.extend(replay_cached_rollup_for_zone(dates, cached));
         }
-        all.extend(cached.entries.iter().cloned());
     }
     all
+}
+
+fn replay_cached_rollup_for_zone(
+    dates: &DateMapper,
+    cached: &CachedFileRollup,
+) -> Vec<SpendRollupEntry> {
+    if !cached.agy_events.is_empty() {
+        return replay_antigravity_events(dates, &cached.agy_events);
+    }
+    if !cached.grok_events.is_empty() {
+        let project = cached
+            .grok_project
+            .as_deref()
+            .unwrap_or(UNATTRIBUTED_PROJECT);
+        return replay_grok_events(dates, project, &cached.grok_events);
+    }
+    if !cached.copilot_events.is_empty() {
+        let project = cached
+            .copilot_project
+            .as_deref()
+            .unwrap_or(UNATTRIBUTED_PROJECT);
+        return replay_copilot_events(dates, project, &cached.copilot_events);
+    }
+    if !cached.extra_events.is_empty() {
+        return replay_extra_events(dates, &cached.extra_events);
+    }
+    cached.entries.clone()
 }
 
 // --- 1. Claude Code (`~/.claude/projects/*/*.jsonl` + `*/subagents/*.jsonl`) ---
@@ -1003,7 +1165,7 @@ struct ClaudeUsage {
     cache_creation: Option<ClaudeCacheCreation>,
 }
 
-fn resolve_real_dir_under(
+pub(crate) fn resolve_real_dir_under(
     fs: &dyn FileSystem,
     home: &str,
     segments: &[&str],
@@ -2140,6 +2302,7 @@ fn load_codex_candidate(
                 grok_events: Vec::new(),
                 copilot_project: None,
                 copilot_events: Vec::new(),
+                extra_events: Vec::new(),
                 entries: parsed.entries.clone(),
             },
         );
@@ -2665,6 +2828,7 @@ fn parse_antigravity_file(
         grok_events: Vec::new(),
         copilot_project: None,
         copilot_events: Vec::new(),
+        extra_events: Vec::new(),
     })
 }
 
@@ -4242,6 +4406,7 @@ fn parse_grok_file(
         grok_events: events,
         copilot_project: None,
         copilot_events: Vec::new(),
+        extra_events: Vec::new(),
     })
 }
 
@@ -4921,6 +5086,7 @@ fn parse_copilot_session_file(
         grok_events: Vec::new(),
         copilot_project: Some(project),
         copilot_events: events,
+        extra_events: Vec::new(),
     })
 }
 
@@ -5262,6 +5428,7 @@ fn parse_copilot_otel_file(
         grok_events: Vec::new(),
         copilot_project: Some(UNATTRIBUTED_PROJECT.to_owned()),
         copilot_events: events,
+        extra_events: Vec::new(),
     })
 }
 
@@ -5297,6 +5464,7 @@ fn make_copilot_cached_rollup(
         grok_events: Vec::new(),
         copilot_project: parsed.copilot_project,
         copilot_events: parsed.copilot_events,
+        extra_events: Vec::new(),
         entries: parsed.entries,
     }
 }
@@ -7959,6 +8127,71 @@ fn scan_home_spend_logs(
     ));
     if copilot_partial {
         partial_providers.insert(ProviderId::GitHubCopilot);
+    }
+
+    entries.extend(scan_tier_a_spend_logs(
+        &ctx,
+        updates,
+        seen_keys,
+        partial_providers,
+        recent_tokens,
+    ));
+    entries
+}
+
+type TierARoots = Vec<(String, Vec<CandidateFile>)>;
+type TierAParser = fn(&dyn FileSystem, &str, &DateMapper) -> Result<ParsedCachedFile, FsError>;
+type TierACollector = fn(&dyn FileSystem, &str, u64, &mut bool) -> TierARoots;
+
+fn scan_tier_a_spend_logs(
+    ctx: &CopilotScanCtx<'_>,
+    updates: &mut LedgerUpdates,
+    seen_keys: &mut HashSet<String>,
+    partial_providers: &mut BTreeSet<ProviderId>,
+    recent_tokens: &mut u64,
+) -> Vec<SpendRollupEntry> {
+    let specs: [(ProviderId, TierACollector, TierAParser); 3] = [
+        (
+            ProviderId::Kimi,
+            crate::kimi_local::collect_kimi_roots,
+            crate::kimi_local::parse_kimi_file,
+        ),
+        (
+            ProviderId::Aider,
+            crate::aider::collect_aider_roots,
+            crate::aider::parse_aider_file,
+        ),
+        (
+            ProviderId::Cursor,
+            crate::cursor::collect_cursor_roots,
+            crate::cursor::parse_cursor_file,
+        ),
+    ];
+    let mut entries = Vec::new();
+    for (id, collect, parse_fn) in specs {
+        let mut prov_partial = false;
+        let roots = collect(ctx.fs, ctx.home, ctx.cutoff_secs, &mut prov_partial);
+        for (pruned_root, files) in roots {
+            entries.extend(scan_cached_files(
+                ctx.fs,
+                &pruned_root,
+                ctx.zone_key,
+                ctx.now_secs,
+                ctx.max_retention_cutoff,
+                files,
+                ctx.dates,
+                ctx.cache,
+                updates,
+                seen_keys,
+                ctx.force,
+                &mut prov_partial,
+                recent_tokens,
+                |p| parse_fn(ctx.fs, p, ctx.dates),
+            ));
+        }
+        if prov_partial {
+            partial_providers.insert(id);
+        }
     }
     entries
 }
@@ -11196,6 +11429,7 @@ mod tests {
                     grok_events: Vec::new(),
                     copilot_project: None,
                     copilot_events: Vec::new(),
+                    extra_events: Vec::new(),
                     entries: Vec::new(),
                 },
             );

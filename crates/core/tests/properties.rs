@@ -1566,7 +1566,14 @@ fn optional_builtin_provider_ids_roundtrip_and_enforce_capabilities()
         assert!(!desc.capabilities.always_present);
         assert!(!desc.capabilities.supports_web_connector);
         assert!(desc.capabilities.supports_multi_account);
-        assert!(!desc.capabilities.supports_local_budget);
+        let expects_local_budget = matches!(
+            id,
+            ProviderId::Kimi | ProviderId::Cursor | ProviderId::Aider
+        );
+        assert_eq!(
+            desc.capabilities.supports_local_budget,
+            expects_local_budget
+        );
     }
     Ok(())
 }
