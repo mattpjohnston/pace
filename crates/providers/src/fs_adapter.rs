@@ -712,6 +712,7 @@ enum BoundedPipeEvent {
 fn spawn_bounded_pipe_reader<R: Read + Send + 'static>(
     pipe: Option<R>,
     max_bytes: usize,
+    fail_on_overflow: bool,
 ) -> mpsc::Receiver<BoundedPipeEvent> {
     let (tx, rx) = mpsc::channel();
     let Some(mut reader) = pipe else {
@@ -720,14 +721,33 @@ fn spawn_bounded_pipe_reader<R: Read + Send + 'static>(
     drop(thread::spawn(move || {
         let mut buf = vec![0_u8; PIPE_CHUNK_BYTES];
         let mut total = 0_usize;
-        while total <= max_bytes {
-            let max_read = (max_bytes - total).saturating_add(1).min(buf.len());
+        let mut discarding = false;
+        loop {
+            let max_read = if discarding || !fail_on_overflow {
+                buf.len()
+            } else {
+                (max_bytes.saturating_sub(total))
+                    .saturating_add(1)
+                    .min(buf.len())
+            };
             match reader.read(&mut buf[..max_read]) {
                 Ok(0) => break,
                 Ok(n) => {
+                    if discarding {
+                        continue;
+                    }
                     if total.saturating_add(n) > max_bytes {
-                        let _ = tx.send(BoundedPipeEvent::Overflow);
-                        break;
+                        if fail_on_overflow {
+                            let _ = tx.send(BoundedPipeEvent::Overflow);
+                            break;
+                        }
+                        let keep = max_bytes.saturating_sub(total);
+                        if keep > 0 {
+                            let _ = tx.send(BoundedPipeEvent::Chunk(buf[..keep].to_vec()));
+                        }
+                        total = max_bytes;
+                        discarding = true;
+                        continue;
                     }
                     total += n;
                     if tx.send(BoundedPipeEvent::Chunk(buf[..n].to_vec())).is_err() {
@@ -1283,8 +1303,8 @@ impl RealCommandRunner {
         let (stdout_pipe, stderr_pipe) = guarded
             .child_mut()
             .map_or((None, None), |c| (c.stdout.take(), c.stderr.take()));
-        let out_rx = spawn_bounded_pipe_reader(stdout_pipe, max_stdout_bytes);
-        let err_rx = spawn_bounded_pipe_reader(stderr_pipe, MAX_BOUNDED_STDERR_BYTES);
+        let out_rx = spawn_bounded_pipe_reader(stdout_pipe, max_stdout_bytes, true);
+        let err_rx = spawn_bounded_pipe_reader(stderr_pipe, MAX_BOUNDED_STDERR_BYTES, false);
         let tracker = crate::watchdog::DeadlineTracker::new(timeout_ms.max(50));
         let mut stdout_bytes = Vec::new();
         let mut stderr_bytes = Vec::new();
@@ -1851,7 +1871,8 @@ pub struct ScopedCommandRunner {
 }
 
 impl ScopedCommandRunner {
-    /// Creates a runner rooted at `fixture_home` so child commands and watchdog leases never touch host dirs.
+    /// Creates a runner scoping `HOME`, `USERPROFILE`, `XDG_*`, and watchdog `registry_root` to
+    /// `fixture_home`. Other environment variables, `PATH`, and cwd remain inherited.
     #[must_use]
     pub fn for_fixture(fixture_home: &Path) -> Self {
         Self {
@@ -2475,6 +2496,19 @@ mod tests {
             Err(pace_core::CommandError::ExecutionFailed { ref reason, .. })
                 if reason.contains("UTF-8")
         ));
+
+        let noisy_stderr = runner.run_bounded(
+            "sh",
+            &[
+                "-c",
+                "awk 'BEGIN { for (i = 0; i < 20000; i++) printf \"e\" }' >&2; printf '%s' '{\"ok\":true}'",
+            ],
+            3_000,
+            65_536,
+        )?;
+        assert_eq!(noisy_stderr.exit_code, 0);
+        assert_eq!(noisy_stderr.stdout, "{\"ok\":true}");
+        assert!(noisy_stderr.stderr.len() <= 16_384);
 
         let timed_out = runner.run_bounded("sh", &["-c", "sleep 10"], 150, 65_536);
         assert!(matches!(

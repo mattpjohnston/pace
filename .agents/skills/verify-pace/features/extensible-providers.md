@@ -36,8 +36,9 @@ Preconditions:
     -- providers list --json
   ```
   Both exit `0` with `total_providers == 6` and an empty `providers` array.
-- **Create disposable plugin and `providers.toml`, then list and test.** After the baseline passes, create `$PLUGIN` (`chmod 0700`) using shell-builtin `printf` emitting `pace_provider_v1` JSON with `used_percent: 35.0` and no `resets_at_unix_secs`, create `$RUN_DIR/fixture/.config/pace` (`mkdir -p` followed by `chmod 0700`), and write `providers.toml` (`chmod 0600`) enabling `id = "my-proxy"` with `command = ["$PLUGIN"]`:
+- **Create disposable plugin and `providers.toml`, then list and test.** After the baseline passes, define `$PLUGIN`, create the executable (`chmod 0700`) using shell-builtin `printf` emitting `pace_provider_v1` JSON with `used_percent: 35.0` and no `resets_at_unix_secs`, create `$RUN_DIR/fixture/.config/pace` (`mkdir -p` followed by `chmod 0700`), and write `providers.toml` (`chmod 0600`) enabling `id = "my-proxy"` with `command = ["$PLUGIN"]`:
   ```sh
+  PLUGIN="$RUN_DIR/my-pace-plugin"
   cat > "$PLUGIN" <<'EOF'
   #!/bin/sh
   printf '%s\n' '{"contract":"pace_provider_v1","status":"active","plan_label":"Proxy Plan","quota_model":"credit_balance","windows":[{"label":"Monthly credits","kind":"monthly","used_percent":35.0,"cost_usd":3.5,"budget_usd":10.0}]}'
@@ -45,6 +46,18 @@ Preconditions:
   chmod 0700 "$PLUGIN"
   mkdir -p "$RUN_DIR/fixture/.config/pace"
   chmod 0700 "$RUN_DIR/fixture/.config/pace"
+  cat > "$RUN_DIR/fixture/.config/pace/providers.toml" <<EOF
+  schema_version = 1
+
+  [[providers]]
+  id = "my-proxy"
+  display_name = "My Proxy"
+  short_code = "Proxy"
+  enabled = true
+  command = ["$PLUGIN"]
+  timeout_ms = 5000
+  EOF
+  chmod 0600 "$RUN_DIR/fixture/.config/pace/providers.toml"
   ```
   Then run:
   ```sh

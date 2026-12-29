@@ -211,6 +211,61 @@ struct RawPluginWindow {
     budget_usd: Option<f64>,
 }
 
+fn deserialize_strict_status<'de, D: Deserializer<'de>>(d: D) -> Result<RawPluginStatus, D::Error> {
+    let s = String::deserialize(d)?;
+    match s.as_str() {
+        "active" => Ok(RawPluginStatus::Active),
+        "detected_no_api" => Ok(RawPluginStatus::DetectedNoApi),
+        "degraded" => Ok(RawPluginStatus::Degraded),
+        _ => Err(de::Error::custom("invalid plugin status")),
+    }
+}
+
+fn deserialize_strict_window_kind<'de, D: Deserializer<'de>>(d: D) -> Result<WindowKind, D::Error> {
+    let s = String::deserialize(d)?;
+    match s.as_str() {
+        "rolling_5h" => Ok(WindowKind::Rolling5h),
+        "weekly_7d" => Ok(WindowKind::Weekly7d),
+        "monthly" => Ok(WindowKind::Monthly),
+        "daily_api" => Ok(WindowKind::DailyApi),
+        _ => Err(de::Error::custom("invalid window kind")),
+    }
+}
+
+fn deserialize_strict_opt_quota_model<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<Option<QuotaModel>, D::Error> {
+    let s: Option<String> = Option::deserialize(d)?;
+    s.map(|val| match val.as_str() {
+        "subscription_window" => Ok(QuotaModel::SubscriptionWindow),
+        "credit_balance" => Ok(QuotaModel::CreditBalance),
+        "local_session_only" => Ok(QuotaModel::LocalSessionOnly),
+        _ => Err(de::Error::custom("invalid quota_model")),
+    })
+    .transpose()
+}
+
+struct StrictStatus(RawPluginStatus);
+impl<'de> Deserialize<'de> for StrictStatus {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        deserialize_strict_status(d).map(Self)
+    }
+}
+
+struct StrictWindowKind(WindowKind);
+impl<'de> Deserialize<'de> for StrictWindowKind {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        deserialize_strict_window_kind(d).map(Self)
+    }
+}
+
+struct StrictOptQuotaModel(Option<QuotaModel>);
+impl<'de> Deserialize<'de> for StrictOptQuotaModel {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        deserialize_strict_opt_quota_model(d).map(Self)
+    }
+}
+
 fn assign_unique_field<T, E: de::Error>(
     slot: &mut Option<T>,
     value: T,
@@ -242,7 +297,11 @@ impl<'de> Deserialize<'de> for RawPluginWindow {
                 while let Some(key) = map.next_key::<String>()? {
                     match key.as_str() {
                         "label" => assign_unique_field(&mut label, map.next_value()?, "label")?,
-                        "kind" => assign_unique_field(&mut kind, map.next_value()?, "kind")?,
+                        "kind" => assign_unique_field(
+                            &mut kind,
+                            map.next_value::<StrictWindowKind>()?.0,
+                            "kind",
+                        )?,
                         "used_percent" => {
                             assign_unique_field(
                                 &mut used_percent,
@@ -311,7 +370,11 @@ impl<'de> Deserialize<'de> for RawPluginPayload {
                         "contract" => {
                             assign_unique_field(&mut contract, map.next_value()?, "contract")?;
                         }
-                        "status" => assign_unique_field(&mut status, map.next_value()?, "status")?,
+                        "status" => assign_unique_field(
+                            &mut status,
+                            map.next_value::<StrictStatus>()?.0,
+                            "status",
+                        )?,
                         "plan_label" => assign_unique_field(
                             &mut plan_label,
                             map.next_value::<Option<String>>()?,
@@ -324,7 +387,7 @@ impl<'de> Deserialize<'de> for RawPluginPayload {
                         )?,
                         "quota_model" => assign_unique_field(
                             &mut quota_model,
-                            map.next_value::<Option<QuotaModel>>()?,
+                            map.next_value::<StrictOptQuotaModel>()?.0,
                             "quota_model",
                         )?,
                         "windows" => {
@@ -451,8 +514,7 @@ fn validate_providers_config(
 ) -> Result<CustomProvidersConfig, String> {
     if raw.schema_version != CUSTOM_PROVIDER_SCHEMA_VERSION {
         return Err(format!(
-            "unsupported {PROVIDERS_CONFIG_FILE_NAME} schema_version {}, expected {CUSTOM_PROVIDER_SCHEMA_VERSION}",
-            raw.schema_version
+            "{PROVIDERS_CONFIG_FILE_NAME} has an unsupported schema_version (expected {CUSTOM_PROVIDER_SCHEMA_VERSION})"
         ));
     }
 
@@ -461,12 +523,8 @@ fn validate_providers_config(
     let mut providers = Vec::with_capacity(raw.providers.len());
 
     for entry in raw.providers {
-        let custom_id = CustomProviderId::new(&entry.id).map_err(|_| {
-            format!(
-                "invalid custom provider id `{}` (expected [a-z0-9][a-z0-9_-]{{1,31}})",
-                sanitize_cli_diagnostic(&entry.id)
-            )
-        })?;
+        let custom_id = CustomProviderId::new(&entry.id)
+            .map_err(|_| format!("{PROVIDERS_CONFIG_FILE_NAME} contains an invalid plugin id"))?;
         if custom_id.slug() == CONFIG_ERROR_SLUG {
             return Err(format!(
                 "custom provider id `{CONFIG_ERROR_SLUG}` is reserved for configuration diagnostics"
@@ -474,8 +532,7 @@ fn validate_providers_config(
         }
         if !seen_ids.insert(custom_id) {
             return Err(format!(
-                "duplicate custom provider id `{}` in {PROVIDERS_CONFIG_FILE_NAME}",
-                custom_id.slug()
+                "{PROVIDERS_CONFIG_FILE_NAME} contains a duplicate plugin id"
             ));
         }
         let display_name = sanitize_bounded_plugin_text(
@@ -1256,6 +1313,28 @@ timeout_ms = 10
         assert!(!secret_err.contains("SUPER_SECRET_SENTINEL"));
         assert!(secret_err.contains("line 2"));
 
+        let bad_schema_err = parse_providers_config_str(
+            "schema_version = 987654\n",
+            PathBuf::from("/cfg/providers.toml"),
+        )
+        .err()
+        .ok_or("expected schema_version error")?;
+        assert!(!bad_schema_err.contains("987654"));
+        let bad_id_err = parse_providers_config_str(
+            "schema_version = 1\n[[providers]]\nid = \"BAD_ID_SENTINEL\"\ndisplay_name = \"A\"\ncommand = [\"/bin/x\"]\n",
+            PathBuf::from("/cfg/providers.toml"),
+        )
+        .err()
+        .ok_or("expected invalid id error")?;
+        assert!(!bad_id_err.contains("BAD_ID_SENTINEL"));
+        let dup_id_err = parse_providers_config_str(
+            "schema_version = 1\n[[providers]]\nid = \"dup-secret\"\ndisplay_name = \"A\"\ncommand = [\"/bin/a\"]\n[[providers]]\nid = \"dup-secret\"\ndisplay_name = \"B\"\ncommand = [\"/bin/b\"]\n",
+            PathBuf::from("/cfg/providers.toml"),
+        )
+        .err()
+        .ok_or("expected duplicate id error")?;
+        assert!(!dup_id_err.contains("dup-secret"));
+
         let bad_cases = [
             "schema_version = 2\n",
             "schema_version = 1\n[[providers]]\nid = \"plugins\"\ndisplay_name = \"A\"\nenabled = false\ncommand = [\"/bin/x\"]\n",
@@ -1400,6 +1479,9 @@ command = ["/bin/true"]
         );
         let bad_payloads = [
             r#"["pace_provider_v1","detected_no_api"]"#,
+            r#"{"contract":"pace_provider_v1","status":{"active":null}}"#,
+            r#"{"contract":"pace_provider_v1","status":"active","windows":[{"label":"M","kind":{"monthly":null},"used_percent":10.0}]}"#,
+            r#"{"contract":"pace_provider_v1","status":"detected_no_api","quota_model":{"credit_balance":null}}"#,
             r#"{"contract":"pace_provider_v1","status":"active","windows":[["M","monthly",10.0]]}"#,
             r#"{"contract":"pace_provider_v1","contract":"pace_provider_v1","status":"detected_no_api"}"#,
             r#"{"contract":"wrong","status":"detected_no_api"}"#,
@@ -1448,6 +1530,18 @@ command = ["/bin/true"]
             execute_custom_plugin_with_timeout_flag(&entry, None, &degraded_timed_out_text, &clock);
         assert!(!deg_flag);
         assert!(matches!(deg_snap.state, ProviderState::Degraded { .. }));
+        assert_eq!(
+            degraded_timed_out_text
+                .seen
+                .lock()
+                .map_err(|_| "seen lock poisoned")?
+                .clone(),
+            Some((
+                "/usr/bin/my-pace-plugin".to_owned(),
+                vec!["--json".to_owned()],
+                2500
+            ))
+        );
 
         let real_timeout = StubCmd::err(CommandError::TimedOut {
             program: "/usr/bin/my-pace-plugin".to_owned(),

@@ -784,13 +784,19 @@ pub fn probe_local_system() -> DashboardSnapshot {
     snapshot
 }
 
-fn load_cached_snapshot_at(
+fn load_cached_snapshot_with_plugins_fp(
     fs: &dyn FileSystem,
     cmd: &dyn CommandRunner,
     clock: &dyn Clock,
     max_age_secs: u64,
     allow_macos_keychain: bool,
-) -> Option<(String, DashboardSnapshot, claude_pro::ClaudeSnapshotAuth)> {
+    precomputed_plugins_fp: Option<&Option<String>>,
+) -> Option<(
+    String,
+    DashboardSnapshot,
+    claude_pro::ClaudeSnapshotAuth,
+    Option<String>,
+)> {
     let now = clock.now_unix_secs();
     let cache_path = fs
         .cache_dir()
@@ -810,8 +816,14 @@ fn load_cached_snapshot_at(
         if cached.budgets_fingerprint != current_budgets_fp {
             return None;
         }
-        let current_plugins_fp = crate::custom_plugins::providers_config_state_fingerprint(fs);
-        if cached.plugins_fingerprint != current_plugins_fp {
+        let fp_matches = precomputed_plugins_fp.map_or_else(
+            || {
+                cached.plugins_fingerprint
+                    == crate::custom_plugins::providers_config_state_fingerprint(fs)
+            },
+            |fp| cached.plugins_fingerprint == *fp,
+        );
+        if !fp_matches {
             return None;
         }
         let claude_is_active = cached.snapshot.providers.iter().any(|p| {
@@ -833,10 +845,26 @@ fn load_cached_snapshot_at(
                 return None;
             }
         };
-        return Some((cache_path, cached.snapshot, auth));
+        return Some((
+            cache_path,
+            cached.snapshot,
+            auth,
+            cached.plugins_fingerprint,
+        ));
     }
 
     None
+}
+
+fn load_cached_snapshot_at(
+    fs: &dyn FileSystem,
+    cmd: &dyn CommandRunner,
+    clock: &dyn Clock,
+    max_age_secs: u64,
+    allow_macos_keychain: bool,
+) -> Option<(String, DashboardSnapshot, claude_pro::ClaudeSnapshotAuth)> {
+    load_cached_snapshot_with_plugins_fp(fs, cmd, clock, max_age_secs, allow_macos_keychain, None)
+        .map(|(path, snap, auth, _)| (path, snap, auth))
 }
 
 /// Loads the persisted snapshot from `~/.cache/pace/last-snapshot.json` when younger than `max_age_secs`.
@@ -931,8 +959,13 @@ fn advance_window_clock(
         }
         let new_rem = ra - now_secs;
         let total_secs = w.window_secs.as_secs();
-        let elapsed_secs = total_secs.saturating_sub(new_rem);
-        Some(Ratio::from_parts(elapsed_secs, total_secs).unwrap_or(Ratio::ONE))
+        if new_rem > total_secs {
+            // Preserve unknown elapsed for future resets beyond the nominal duration (e.g. 31d month).
+            None
+        } else {
+            let elapsed_secs = total_secs - new_rem;
+            Some(Ratio::from_parts(elapsed_secs, total_secs).unwrap_or(Ratio::ONE))
+        }
     } else {
         None
     };
@@ -1884,25 +1917,40 @@ struct LiveProbeOpts<'a> {
     budget_tz: crate::spend::SpendTimeZone,
 }
 
-fn probe_live_and_persist(
+type LoadedCacheWithPlugins = (
+    String,
+    DashboardSnapshot,
+    claude_pro::ClaudeSnapshotAuth,
+    Option<String>,
+);
+
+fn probe_live_and_persist_with_plugins(
     fs: &dyn FileSystem,
     cmd: &dyn CommandRunner,
     clock: &dyn Clock,
     cache_path: Option<&str>,
-    previous: Option<(String, DashboardSnapshot, claude_pro::ClaudeSnapshotAuth)>,
+    previous: Option<LoadedCacheWithPlugins>,
+    plugins_state: (crate::custom_plugins::PluginsConfigLoad, Option<String>),
     opts: &LiveProbeOpts<'_>,
 ) -> DashboardSnapshot {
     let pre_web_fp = crate::web_telemetry::web_telemetry_state_fingerprint(fs);
     let pre_budgets_fp = crate::budgets::budgets_state_fingerprint(fs);
-    let (plugins_load, pre_plugins_fp) =
-        crate::custom_plugins::load_providers_config_with_fingerprint(fs);
+    let (plugins_load, pre_plugins_fp) = plugins_state;
     let (raw_snapshot, fresh_claude_auth, timeout_overrides) =
         probe_all_internal_with_plugins(fs, cmd, clock, opts, plugins_load);
     let snapshot_now = raw_snapshot.captured_at_unix_secs;
     let post_web_fp = crate::web_telemetry::web_telemetry_state_fingerprint(fs);
     let post_plugins_fp = crate::custom_plugins::providers_config_state_fingerprint(fs);
+    // Only retain prior snapshots across timeouts when they belong to the same plugins config.
+    let prior_matches_plugins = previous
+        .as_ref()
+        .is_some_and(|(_, _, _, prev_fp)| *prev_fp == pre_plugins_fp);
+    let prior_snapshot = previous
+        .as_ref()
+        .filter(|_| prior_matches_plugins)
+        .map(|(_, s, _, _)| s);
     let (mut snapshot, claude_restored) = preserve_recent_live_on_timeout_inner(
-        previous.as_ref().map(|(_, s, _)| s),
+        prior_snapshot,
         raw_snapshot,
         snapshot_now,
         RECENT_LIVE_GRACE_SECS,
@@ -1928,7 +1976,7 @@ fn probe_live_and_persist(
         .any(|p| p.id == ProviderId::ClaudePro && matches!(p.state, ProviderState::Active { .. }));
     let persisted_auth = match (claude_restored, final_claude_active, previous) {
         (_, false, _) => claude_pro::ClaudeSnapshotAuth::NonOauth,
-        (true, true, Some((_, _, prev_auth))) => prev_auth,
+        (true, true, Some((_, _, prev_auth, _))) if prior_matches_plugins => prev_auth,
         _ => fresh_claude_auth,
     };
     if let Some(path) = cache_path {
@@ -1954,6 +2002,28 @@ fn probe_live_and_persist(
     snapshot
 }
 
+#[cfg(test)]
+fn probe_live_and_persist(
+    fs: &dyn FileSystem,
+    cmd: &dyn CommandRunner,
+    clock: &dyn Clock,
+    cache_path: Option<&str>,
+    previous: Option<(String, DashboardSnapshot, claude_pro::ClaudeSnapshotAuth)>,
+    opts: &LiveProbeOpts<'_>,
+) -> DashboardSnapshot {
+    let plugins_state = crate::custom_plugins::load_providers_config_with_fingerprint(fs);
+    let prev_with_fp = previous.map(|(p, s, a)| (p, s, a, plugins_state.1.clone()));
+    probe_live_and_persist_with_plugins(
+        fs,
+        cmd,
+        clock,
+        cache_path,
+        prev_with_fp,
+        plugins_state,
+        opts,
+    )
+}
+
 #[derive(Clone)]
 struct ProbeCacheOpts<'a> {
     ttl_secs: u64,
@@ -1973,17 +2043,19 @@ fn probe_system_cached_with(
     let cache_path = fs
         .cache_dir()
         .map(|dir| join_path(&dir, &["pace", "last-snapshot.json"]));
-    let previous = load_cached_snapshot_at(
+    let plugins_state = crate::custom_plugins::load_providers_config_with_fingerprint(fs);
+    let previous = load_cached_snapshot_with_plugins_fp(
         fs,
         cmd,
         clock,
         RECENT_LIVE_GRACE_SECS,
         opts.allow_macos_keychain,
+        Some(&plugins_state.1),
     );
 
     if !opts.force_live
         && opts.ttl_secs > 0
-        && let Some((_, ref prev_snap, _)) = previous
+        && let Some((_, ref prev_snap, _, _)) = previous
         && (now.saturating_sub(prev_snap.captured_at_unix_secs)) <= opts.ttl_secs
     {
         tracing::debug!(
@@ -2003,12 +2075,13 @@ fn probe_system_cached_with(
         force_live = opts.force_live,
         "probing live local providers"
     );
-    probe_live_and_persist(
+    probe_live_and_persist_with_plugins(
         fs,
         cmd,
         clock,
         cache_path.as_deref(),
         previous,
+        plugins_state,
         &LiveProbeOpts {
             persist_cache_root: opts.persist_cache_root,
             allow_macos_keychain: opts.allow_macos_keychain,
@@ -2044,14 +2117,16 @@ where
     let cache_path = fs
         .cache_dir()
         .map(|dir| join_path(&dir, &["pace", "last-snapshot.json"]));
-    let cached = load_cached_snapshot_at(
+    let plugins_state = crate::custom_plugins::load_providers_config_with_fingerprint(fs);
+    let cached = load_cached_snapshot_with_plugins_fp(
         fs,
         cmd,
         clock,
         opts.stale_max_age_secs,
         opts.allow_macos_keychain,
+        Some(&plugins_state.1),
     );
-    if let Some((_, snap, _)) = cached {
+    if let Some((_, snap, _, _)) = cached {
         let age_secs = now.saturating_sub(snap.captured_at_unix_secs);
         if age_secs <= opts.warm_ttl_secs {
             tracing::debug!(age_secs, "returning warm cached ambient snapshot");
@@ -2094,12 +2169,13 @@ where
     {
         crate::watchdog::maybe_sweep_once_for_cache_root(root);
     }
-    let snapshot = probe_live_and_persist(
+    let snapshot = probe_live_and_persist_with_plugins(
         fs,
         cmd,
         clock,
         cache_path.as_deref(),
         None,
+        plugins_state,
         &LiveProbeOpts {
             persist_cache_root: opts.persist_cache_root,
             allow_macos_keychain: opts.allow_macos_keychain,
@@ -5624,6 +5700,101 @@ mod tests {
         assert!(matches!(out_act[0].state, ProviderState::Active { .. }));
         assert_eq!(out_act[1].display_name.as_str(), "My Proxy");
         assert_eq!(out_act[1].short_code.as_str(), "Proxy");
+        Ok(())
+    }
+
+    #[test]
+    fn advance_window_clock_preserves_unknown_elapsed_for_31d_reset_and_rejects_mismatched_plugin_fp()
+    -> Result<(), Box<dyn std::error::Error>> {
+        struct TimeoutCmd;
+        impl pace_core::CommandRunner for TimeoutCmd {
+            fn run(
+                &self,
+                program: &str,
+                _args: &[&str],
+                timeout_ms: u64,
+            ) -> Result<pace_core::CommandOutput, pace_core::CommandError> {
+                Err(pace_core::CommandError::TimedOut {
+                    program: program.to_owned(),
+                    timeout_ms,
+                })
+            }
+        }
+
+        let now = 1_765_000_000;
+        let reset_31d = now + 31 * 86_400;
+        let long_win = make_quota_window(
+            pace_core::WindowKind::Monthly,
+            Some(crate::cache::static_label("Credits")),
+            Ratio::new(0.25).unwrap_or(Ratio::ZERO),
+            None,
+            pace_core::WindowDuration::MONTHLY_30D,
+            Some(now),
+            None,
+            None,
+        )
+        .with_resets_at(Some(reset_31d));
+        let advanced = super::advance_window_clock(&long_win, now, now + 60)
+            .ok_or("expected surviving 31d window")?;
+        assert!(advanced.elapsed.is_none());
+        assert_eq!(advanced.resets_at_unix_secs, Some(reset_31d));
+        assert_eq!(advanced.pace, pace_core::PaceStatus::Unknown);
+
+        // Changing providers.toml before live probe + timeout must never retain old plugin snapshot.
+        let tmp = tempfile::TempDir::new()?;
+        let fs = super::RealFileSystem::with_home(tmp.path().to_string_lossy().as_ref());
+        let cfg_path = write_test_providers_toml(tmp.path())?;
+        let custom_id = ProviderId::Custom(pace_core::CustomProviderId::new("my-proxy")?);
+        let prior_snap = build_dashboard(
+            now,
+            vec![ProviderSnapshot {
+                id: custom_id,
+                display_name: crate::cache::static_label("Old Proxy"),
+                short_code: crate::cache::static_label("Old"),
+                account_label: None,
+                account_active: None,
+                source_health: SourceHealth::LiveLocal,
+                detected_path: Some(cfg_path.to_string_lossy().into_owned()),
+                state: ProviderState::Active {
+                    plan_label: crate::cache::static_label("Old"),
+                    windows: vec![long_win],
+                    sparkline: Vec::new(),
+                    allowance_history: Vec::new(),
+                    top_attribution: None,
+                },
+                last_attempt: None,
+                reset_tokens: None,
+                quota_model: Some(pace_core::QuotaModel::CreditBalance),
+            }],
+        );
+        let plugins_state = crate::custom_plugins::load_providers_config_with_fingerprint(&fs);
+        let prev = Some((
+            String::new(),
+            prior_snap,
+            crate::claude_pro::ClaudeSnapshotAuth::NonOauth,
+            Some("stale-plugins-fingerprint".to_owned()),
+        ));
+        let opts = super::LiveProbeOpts {
+            persist_cache_root: None,
+            allow_macos_keychain: false,
+            force_live: true,
+            budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
+        };
+        let result = super::probe_live_and_persist_with_plugins(
+            &fs,
+            &TimeoutCmd,
+            &pace_core::VirtualClock::new(now + 10),
+            None,
+            prev,
+            plugins_state,
+            &opts,
+        );
+        let custom = result
+            .providers
+            .iter()
+            .find(|p| p.id == custom_id)
+            .ok_or("missing timed-out custom:my-proxy")?;
+        assert!(matches!(custom.state, ProviderState::Degraded { .. }));
         Ok(())
     }
 }
