@@ -1563,6 +1563,12 @@ fn init_tracing(verbose: bool, color_mode: ColorMode) {
         .try_init();
 }
 
+#[cfg(unix)]
+const fn is_disconnect_errno(err: rustix::io::Errno) -> bool {
+    use rustix::io::Errno;
+    matches!(err, Errno::IO | Errno::NXIO | Errno::NOTTY | Errno::BADF)
+}
+
 #[cfg(target_os = "macos")]
 fn dev_tty_eof_now_macos(fd: std::os::fd::BorrowedFd<'_>) -> bool {
     use std::os::fd::AsRawFd as _;
@@ -1576,18 +1582,23 @@ fn dev_tty_eof_now_macos(fd: std::os::fd::BorrowedFd<'_>) -> bool {
         && n > 0
         && (pfds[0].revents & filedescriptor::POLLIN) != 0
     {
-        return matches!(rustix::io::ioctl_fionread(fd), Err(_) | Ok(0));
+        return match rustix::io::ioctl_fionread(fd) {
+            Ok(0) => true,
+            Ok(_) => false,
+            Err(err) => is_disconnect_errno(err),
+        };
     }
     false
 }
 
 #[cfg(target_os = "macos")]
 fn watch_dev_tty_eof_macos(input: &std::os::fd::OwnedFd, stop: &std::sync::atomic::AtomicBool) {
-    use std::os::fd::{AsFd as _, AsRawFd as _};
+    use std::os::fd::AsRawFd as _;
     use std::sync::atomic::Ordering;
 
+    let mut eof_since: Option<Instant> = None;
     while !stop.load(Ordering::Acquire) {
-        if rustix::termios::tcgetattr(input).is_err() {
+        if rustix::termios::tcgetattr(input).is_err_and(is_disconnect_errno) {
             std::process::exit(0);
         }
         let mut pfds = [filedescriptor::pollfd {
@@ -1595,25 +1606,41 @@ fn watch_dev_tty_eof_macos(input: &std::os::fd::OwnedFd, stop: &std::sync::atomi
             events: filedescriptor::POLLIN,
             revents: 0,
         }];
-        match filedescriptor::poll(&mut pfds, Some(Duration::from_millis(100))) {
-            Ok(n) if n > 0 && (pfds[0].revents & filedescriptor::POLLIN) != 0 => {
+        let poll_timeout = if eof_since.is_some() {
+            Duration::from_millis(20)
+        } else {
+            Duration::from_millis(100)
+        };
+        match filedescriptor::poll(&mut pfds, Some(poll_timeout)) {
+            Ok(0) => {
+                eof_since = None;
+            }
+            Ok(_) if (pfds[0].revents & filedescriptor::POLLIN) != 0 => {
                 match rustix::io::ioctl_fionread(input) {
-                    Err(_) => std::process::exit(0),
+                    Err(err) if is_disconnect_errno(err) => std::process::exit(0),
                     Ok(0) => {
-                        // Confirm persistent EOF rather than a keystroke drained by crossterm.
-                        std::thread::sleep(Duration::from_millis(20));
-                        if stop.load(Ordering::Acquire) {
-                            return;
-                        }
-                        if dev_tty_eof_now_macos(input.as_fd()) {
+                        // Require 250ms of uninterrupted EOF so rapid keystrokes drained
+                        // between select() and FIONREAD cannot trigger a false exit.
+                        let start = *eof_since.get_or_insert_with(Instant::now);
+                        if start.elapsed() >= Duration::from_millis(250) {
                             std::process::exit(0);
                         }
+                        std::thread::sleep(Duration::from_millis(20));
                     }
-                    Ok(_) => std::thread::sleep(Duration::from_millis(20)),
+                    Ok(_) | Err(_) => {
+                        eof_since = None;
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
                 }
             }
-            Ok(_) => {}
-            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+            Ok(_) => {
+                eof_since = None;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => {
+                eof_since = None;
+                std::thread::sleep(Duration::from_millis(100));
+            }
         }
     }
 }
@@ -1636,10 +1663,11 @@ fn is_fd_hung_up(fd: std::os::fd::BorrowedFd<'_>) -> bool {
         }
         #[cfg(target_os = "macos")]
         if revents.contains(PollFlags::NVAL) {
-            return rustix::termios::tcgetattr(fd).is_err() || dev_tty_eof_now_macos(fd);
+            return rustix::termios::tcgetattr(fd).is_err_and(is_disconnect_errno)
+                || dev_tty_eof_now_macos(fd);
         }
     }
-    rustix::termios::tcgetattr(fd).is_err()
+    rustix::termios::tcgetattr(fd).is_err_and(is_disconnect_errno)
 }
 
 #[cfg(unix)]
@@ -1756,13 +1784,13 @@ fn watch_terminal_disconnect() -> std::io::Result<TerminalWatchGuard> {
                 }
                 match poll(&mut fds, Some(&timeout)) {
                     Ok(0) => {
-                        if rustix::termios::tcgetattr(&input).is_err() {
+                        if rustix::termios::tcgetattr(&input).is_err_and(is_disconnect_errno) {
                             std::process::exit(0);
                         }
                     }
                     Err(Errno::INTR) => {}
                     Err(_) => {
-                        if rustix::termios::tcgetattr(&input).is_err() {
+                        if rustix::termios::tcgetattr(&input).is_err_and(is_disconnect_errno) {
                             std::process::exit(0);
                         }
                         std::thread::sleep(Duration::from_millis(100));
@@ -1780,7 +1808,7 @@ fn watch_terminal_disconnect() -> std::io::Result<TerminalWatchGuard> {
                             watch_dev_tty_eof_macos(&input, &thread_stop);
                             break;
                         }
-                        if rustix::termios::tcgetattr(&input).is_err() {
+                        if rustix::termios::tcgetattr(&input).is_err_and(is_disconnect_errno) {
                             std::process::exit(0);
                         }
                         std::thread::sleep(Duration::from_millis(100));
