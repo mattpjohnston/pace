@@ -702,6 +702,32 @@ fn read_bounded_bytes(file: File) -> Result<(Vec<u8>, bool), String> {
     Ok((bytes, truncated))
 }
 
+fn providers_file_reachable(path: &Path) -> bool {
+    !matches!(
+        std::fs::symlink_metadata(path),
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            )
+    )
+}
+
+#[cfg(unix)]
+fn check_unix_providers_modes(dir_mode: u32, file_mode: u32) -> Option<String> {
+    if (dir_mode & WRITABLE_BY_GROUP_OR_OTHER) != 0 {
+        return Some(format!(
+            "pace config directory is group- or world-writable (mode {dir_mode:04o}); run chmod 700"
+        ));
+    }
+    if (file_mode & WRITABLE_BY_GROUP_OR_OTHER) != 0 {
+        return Some(format!(
+            "{PROVIDERS_CONFIG_FILE_NAME} is group- or world-writable (mode {file_mode:04o}); run chmod 600"
+        ));
+    }
+    None
+}
+
 /// Loads and validates `<config_dir>/pace/providers.toml` and returns its SHA-256 fingerprint
 /// derived from the exact same bounded read (including Unix directory/file mode bits).
 #[must_use]
@@ -716,6 +742,9 @@ pub fn load_providers_config_with_fingerprint(
     let pace_dir = match verify_real_subdirs_existing(config_root, &["pace"]) {
         Ok(Some(dir)) => dir,
         Ok(None) => return (PluginsConfigLoad::Missing, None),
+        Err(_) if !providers_file_reachable(&default_path) => {
+            return (PluginsConfigLoad::Missing, None);
+        }
         Err(reason) => {
             return (
                 PluginsConfigLoad::Error {
@@ -755,29 +784,14 @@ pub fn load_providers_config_with_fingerprint(
         dir_mode, file_mode, &bytes, truncated,
     ));
     #[cfg(unix)]
-    {
-        if (dir_mode & WRITABLE_BY_GROUP_OR_OTHER) != 0 {
-            return (
-                PluginsConfigLoad::Error {
-                    config_path: Some(target),
-                    reason: format!(
-                        "pace config directory is group- or world-writable (mode {dir_mode:04o}); run chmod 700"
-                    ),
-                },
-                fp,
-            );
-        }
-        if (file_mode & WRITABLE_BY_GROUP_OR_OTHER) != 0 {
-            return (
-                PluginsConfigLoad::Error {
-                    config_path: Some(target),
-                    reason: format!(
-                        "{PROVIDERS_CONFIG_FILE_NAME} is group- or world-writable (mode {file_mode:04o}); run chmod 600"
-                    ),
-                },
-                fp,
-            );
-        }
+    if let Some(reason) = check_unix_providers_modes(dir_mode, file_mode) {
+        return (
+            PluginsConfigLoad::Error {
+                config_path: Some(target),
+                reason,
+            },
+            fp,
+        );
     }
     if truncated {
         return (
@@ -1583,6 +1597,60 @@ command = ["/bin/true"]
         };
         assert!(!reason.as_str().contains("RAW_STDERR_LEAK_LINE"));
         assert!(!reason.as_str().contains("RAW_STDOUT_SECRET_TOKEN"));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_config_dirs_report_missing_without_file_and_error_with_file()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::fs_adapter::RealFileSystem;
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        // 1. Symlinked `~/.config` without `providers.toml` -> Missing; with file -> Error.
+        let tmp_cfg = tempfile::TempDir::new()?;
+        let real_cfg_dir = tmp_cfg.path().join("dotfiles").join("config");
+        let real_pace_dir = real_cfg_dir.join("pace");
+        std::fs::create_dir_all(&real_pace_dir)?;
+        std::fs::set_permissions(&real_pace_dir, std::fs::Permissions::from_mode(0o700))?;
+        let home_cfg = tmp_cfg.path().join("home");
+        std::fs::create_dir_all(&home_cfg)?;
+        symlink(&real_cfg_dir, home_cfg.join(".config"))?;
+        let fs_cfg = RealFileSystem::with_home(home_cfg.to_string_lossy().as_ref());
+        assert_eq!(
+            load_providers_config_with_fingerprint(&fs_cfg),
+            (PluginsConfigLoad::Missing, None)
+        );
+
+        std::fs::write(
+            real_pace_dir.join(PROVIDERS_CONFIG_FILE_NAME),
+            "schema_version = 1\n",
+        )?;
+        let (cfg_err, cfg_fp) = load_providers_config_with_fingerprint(&fs_cfg);
+        assert!(matches!(cfg_err, PluginsConfigLoad::Error { .. }));
+        assert!(cfg_fp.is_some());
+
+        // 2. Symlinked `~/.config/pace` without `providers.toml` -> Missing; with file -> Error.
+        let tmp_pace = tempfile::TempDir::new()?;
+        let target_pace_dir = tmp_pace.path().join("dotfiles").join("pace");
+        std::fs::create_dir_all(&target_pace_dir)?;
+        std::fs::set_permissions(&target_pace_dir, std::fs::Permissions::from_mode(0o700))?;
+        let home_pace = tmp_pace.path().join("home");
+        std::fs::create_dir_all(home_pace.join(".config"))?;
+        symlink(&target_pace_dir, home_pace.join(".config").join("pace"))?;
+        let fs_pace = RealFileSystem::with_home(home_pace.to_string_lossy().as_ref());
+        assert_eq!(
+            load_providers_config_with_fingerprint(&fs_pace),
+            (PluginsConfigLoad::Missing, None)
+        );
+
+        std::fs::write(
+            target_pace_dir.join(PROVIDERS_CONFIG_FILE_NAME),
+            "schema_version = 1\n",
+        )?;
+        let (pace_err, pace_fp) = load_providers_config_with_fingerprint(&fs_pace);
+        assert!(matches!(pace_err, PluginsConfigLoad::Error { .. }));
+        assert!(pace_fp.is_some());
         Ok(())
     }
 }
