@@ -156,34 +156,66 @@ pub fn ensure_real_subdirs(base_root: &Path, subdirs: &[&str]) -> Result<PathBuf
     Ok(cur)
 }
 
+pub(crate) fn load_json_from_dir_nofollow<T: serde::de::DeserializeOwned>(
+    pace_dir: &Path,
+    file_name: &str,
+    max_bytes: usize,
+) -> Result<Option<T>, String> {
+    use std::io::Read as _;
+
+    let path = pace_dir.join(file_name);
+    let file = match crate::fs_adapter::open_regular_file_nofollow(&path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.to_string()),
+    };
+    let limit = u64::try_from(max_bytes.saturating_add(1)).unwrap_or(u64::MAX);
+    let mut bytes = Vec::new();
+    file.take(limit)
+        .read_to_end(&mut bytes)
+        .map_err(|err| err.to_string())?;
+    if bytes.len() > max_bytes {
+        return Err(format!("{file_name} exceeds {max_bytes} byte limit"));
+    }
+    let raw = std::str::from_utf8(&bytes).map_err(|_| format!("{file_name} is not valid UTF-8"))?;
+    serde_json::from_str::<T>(raw)
+        .map(Some)
+        .map_err(|err| format!("invalid {file_name}: {err}"))
+}
+
 /// Loads `budgets.json` directly from a verified directory without following symlinks.
 #[must_use]
 pub fn load_budgets_from_dir(pace_dir: &Path) -> BudgetsLoad {
-    use std::io::Read as _;
-
-    let path = pace_dir.join(BUDGETS_FILE_NAME);
-    let file = match crate::fs_adapter::open_regular_file_nofollow(&path) {
-        Ok(file) => file,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return BudgetsLoad::Missing,
-        Err(err) => return BudgetsLoad::Corrupt(err.to_string()),
-    };
-    let limit = u64::try_from(MAX_BUDGETS_FILE_BYTES.saturating_add(1)).unwrap_or(u64::MAX);
-    let mut bytes = Vec::new();
-    if let Err(err) = file.take(limit).read_to_end(&mut bytes) {
-        return BudgetsLoad::Corrupt(err.to_string());
+    match load_json_from_dir_nofollow::<BudgetConfig>(
+        pace_dir,
+        BUDGETS_FILE_NAME,
+        MAX_BUDGETS_FILE_BYTES,
+    ) {
+        Ok(None) => BudgetsLoad::Missing,
+        Ok(Some(cfg)) => BudgetsLoad::Loaded(cfg),
+        Err(err) => BudgetsLoad::Corrupt(err),
     }
-    if bytes.len() > MAX_BUDGETS_FILE_BYTES {
-        return BudgetsLoad::Corrupt(format!(
-            "{BUDGETS_FILE_NAME} exceeds {MAX_BUDGETS_FILE_BYTES} byte limit"
+}
+
+pub(crate) fn with_dir_lock<T, F>(pace_dir: &Path, lock_file_name: &str, op: F) -> Result<T, String>
+where
+    F: FnOnce() -> Result<T, String>,
+{
+    let meta = std::fs::symlink_metadata(pace_dir)
+        .map_err(|err| format!("failed to stat {}: {err}", pace_dir.display()))?;
+    if !meta.file_type().is_dir() {
+        return Err(format!(
+            "refusing to lock {lock_file_name} under symlink or non-directory path {}",
+            pace_dir.display()
         ));
     }
-    let Ok(raw) = std::str::from_utf8(&bytes) else {
-        return BudgetsLoad::Corrupt(format!("{BUDGETS_FILE_NAME} is not valid UTF-8"));
-    };
-    match serde_json::from_str::<BudgetConfig>(raw) {
-        Ok(cfg) => BudgetsLoad::Loaded(cfg),
-        Err(err) => BudgetsLoad::Corrupt(format!("invalid {BUDGETS_FILE_NAME}: {err}")),
-    }
+    let lock_path = pace_dir.join(lock_file_name);
+    let lock_file = crate::fs_adapter::open_lock_file_nofollow(&lock_path)
+        .map_err(|err| format!("failed to open {lock_file_name}: {err}"))?;
+    lock_file
+        .lock()
+        .map_err(|err| format!("failed to lock {lock_file_name}: {err}"))?;
+    op()
 }
 
 /// Holds an exclusive file lock on `<pace_dir>/budgets.lock` (nofollow) for `op`.
@@ -196,78 +228,73 @@ pub fn with_budgets_lock<T, F>(pace_dir: &Path, op: F) -> Result<T, String>
 where
     F: FnOnce() -> Result<T, String>,
 {
-    let meta = std::fs::symlink_metadata(pace_dir)
-        .map_err(|err| format!("failed to stat {}: {err}", pace_dir.display()))?;
-    if !meta.file_type().is_dir() {
-        return Err(format!(
-            "refusing to lock budgets under symlink or non-directory path {}",
-            pace_dir.display()
-        ));
-    }
-    let lock_path = pace_dir.join(BUDGETS_LOCK_FILE_NAME);
-    let lock_file = crate::fs_adapter::open_lock_file_nofollow(&lock_path)
-        .map_err(|err| format!("failed to open {BUDGETS_LOCK_FILE_NAME}: {err}"))?;
-    lock_file
-        .lock()
-        .map_err(|err| format!("failed to lock {BUDGETS_LOCK_FILE_NAME}: {err}"))?;
-    op()
+    with_dir_lock(pace_dir, BUDGETS_LOCK_FILE_NAME, op)
 }
 
-fn budgets_candidates(fs: &dyn FileSystem) -> Vec<String> {
+pub(crate) fn config_file_candidates(fs: &dyn FileSystem, file_name: &str) -> Vec<String> {
     let mut candidates = Vec::new();
     if let Some(config_dir) = fs.config_dir() {
         push_unique_path(
             &mut candidates,
-            join_path(&config_dir, &["pace", BUDGETS_FILE_NAME]),
+            join_path(&config_dir, &["pace", file_name]),
         );
     }
     if let Some(home) = fs.home_dir() {
         push_unique_path(
             &mut candidates,
-            join_path(home, &[".config", "pace", BUDGETS_FILE_NAME]),
+            join_path(home, &[".config", "pace", file_name]),
         );
     }
     candidates
 }
 
+pub(crate) fn load_json_config<T: serde::de::DeserializeOwned>(
+    fs: &dyn FileSystem,
+    file_name: &str,
+    max_bytes: usize,
+) -> Result<Option<T>, String> {
+    for path in config_file_candidates(fs, file_name) {
+        match fs.read_regular_bytes_bounded(&path, max_bytes) {
+            Ok((_, true)) => {
+                return Err(format!("{file_name} exceeds {max_bytes} byte limit"));
+            }
+            Ok((bytes, false)) => {
+                let raw = std::str::from_utf8(&bytes)
+                    .map_err(|_| format!("{file_name} is not valid UTF-8"))?;
+                return serde_json::from_str::<T>(raw)
+                    .map(Some)
+                    .map_err(|err| format!("invalid {file_name}: {err}"));
+            }
+            Err(FsError::NotFound(_)) => {}
+            Err(err) => return Err(err.to_string()),
+        }
+    }
+    Ok(None)
+}
+
 /// Loads zero-secret local spend budget rules using bounded regular-file reads (no symlinks).
 #[must_use]
 pub fn load_budgets(fs: &dyn FileSystem) -> BudgetsLoad {
-    for path in budgets_candidates(fs) {
-        match fs.read_regular_bytes_bounded(&path, MAX_BUDGETS_FILE_BYTES) {
-            Ok((_, true)) => {
-                return BudgetsLoad::Corrupt(format!(
-                    "{BUDGETS_FILE_NAME} exceeds {MAX_BUDGETS_FILE_BYTES} byte limit"
-                ));
-            }
-            Ok((bytes, false)) => {
-                let Ok(raw) = std::str::from_utf8(&bytes) else {
-                    return BudgetsLoad::Corrupt(format!("{BUDGETS_FILE_NAME} is not valid UTF-8"));
-                };
-                return match serde_json::from_str::<BudgetConfig>(raw) {
-                    Ok(cfg) => BudgetsLoad::Loaded(cfg),
-                    Err(err) => BudgetsLoad::Corrupt(format!("invalid {BUDGETS_FILE_NAME}: {err}")),
-                };
-            }
-            Err(FsError::NotFound(_)) => {}
-            Err(err) => return BudgetsLoad::Corrupt(err.to_string()),
-        }
+    match load_json_config::<BudgetConfig>(fs, BUDGETS_FILE_NAME, MAX_BUDGETS_FILE_BYTES) {
+        Ok(None) => BudgetsLoad::Missing,
+        Ok(Some(cfg)) => BudgetsLoad::Loaded(cfg),
+        Err(err) => BudgetsLoad::Corrupt(err),
     }
-    BudgetsLoad::Missing
 }
 
-/// Computes a SHA-256 fingerprint of `budgets.json` candidates, returning `None` when absent
-/// so warm caches created without `budgets.json` remain valid.
-#[must_use]
-pub fn budgets_state_fingerprint(fs: &dyn FileSystem) -> Option<String> {
+pub(crate) fn config_state_fingerprint(
+    fs: &dyn FileSystem,
+    file_name: &str,
+    max_bytes: usize,
+) -> Option<String> {
     use sha2::{Digest as _, Sha256};
     use std::fmt::Write as _;
 
-    let candidates = budgets_candidates(fs);
+    let candidates = config_file_candidates(fs, file_name);
     let mut found_any = false;
     let mut hasher = Sha256::new();
     for path in candidates {
-        match fs.read_regular_bytes_bounded(&path, MAX_BUDGETS_FILE_BYTES) {
+        match fs.read_regular_bytes_bounded(&path, max_bytes) {
             Ok((bytes, truncated)) => {
                 found_any = true;
                 hasher.update(if truncated {
@@ -299,6 +326,54 @@ pub fn budgets_state_fingerprint(fs: &dyn FileSystem) -> Option<String> {
     Some(hex)
 }
 
+/// Computes a SHA-256 fingerprint of `budgets.json` candidates, returning `None` when absent
+/// so warm caches created without `budgets.json` remain valid.
+#[must_use]
+pub fn budgets_state_fingerprint(fs: &dyn FileSystem) -> Option<String> {
+    config_state_fingerprint(fs, BUDGETS_FILE_NAME, MAX_BUDGETS_FILE_BYTES)
+}
+
+pub(crate) fn save_json_to_dir_atomic<T: serde::Serialize>(
+    config_root: &Path,
+    file_name: &str,
+    max_bytes: usize,
+    value: &T,
+) -> Result<PathBuf, String> {
+    let dir = ensure_real_subdirs(config_root, &["pace"])?;
+    let target = dir.join(file_name);
+    if let Ok(meta) = std::fs::symlink_metadata(&target)
+        && !meta.file_type().is_file()
+    {
+        return Err(format!(
+            "refusing to overwrite symlink or non-regular {file_name}"
+        ));
+    }
+
+    let mut json = serde_json::to_string_pretty(value)
+        .map_err(|err| format!("failed to serialize {file_name}: {err}"))?;
+    json.push('\n');
+    if json.len() > max_bytes {
+        return Err(format!(
+            "serialized {file_name} exceeds {max_bytes} byte limit"
+        ));
+    }
+
+    let mut tmp =
+        NamedTempFile::new_in(&dir).map_err(|err| format!("failed to create temp file: {err}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = tmp
+            .as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o600));
+    }
+    tmp.write_all(json.as_bytes())
+        .map_err(|err| format!("failed to write temp {file_name}: {err}"))?;
+    tmp.persist(&target)
+        .map_err(|err| format!("failed to persist {file_name}: {}", err.error))?;
+    Ok(target)
+}
+
 /// Atomically writes validated `config` to `<config_root>/pace/budgets.json` rejecting symlinks.
 ///
 /// # Errors
@@ -318,37 +393,12 @@ pub fn save_budgets_to_dir(config_root: &Path, config: &BudgetConfig) -> Result<
             config.rules.len()
         ));
     }
-    let dir = ensure_real_subdirs(config_root, &["pace"])?;
-    let target = dir.join(BUDGETS_FILE_NAME);
-    if let Ok(meta) = std::fs::symlink_metadata(&target)
-        && !meta.file_type().is_file()
-    {
-        return Err("refusing to overwrite symlink or non-regular budgets.json".to_owned());
-    }
-
-    let mut json = serde_json::to_string_pretty(config)
-        .map_err(|err| format!("failed to serialize budgets config: {err}"))?;
-    json.push('\n');
-    if json.len() > MAX_BUDGETS_FILE_BYTES {
-        return Err(format!(
-            "serialized {BUDGETS_FILE_NAME} exceeds {MAX_BUDGETS_FILE_BYTES} byte limit"
-        ));
-    }
-
-    let mut tmp =
-        NamedTempFile::new_in(&dir).map_err(|err| format!("failed to create temp file: {err}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let _ = tmp
-            .as_file()
-            .set_permissions(std::fs::Permissions::from_mode(0o600));
-    }
-    tmp.write_all(json.as_bytes())
-        .map_err(|err| format!("failed to write temp budgets file: {err}"))?;
-    tmp.persist(&target)
-        .map_err(|err| format!("failed to persist {BUDGETS_FILE_NAME}: {}", err.error))?;
-    Ok(target)
+    save_json_to_dir_atomic(
+        config_root,
+        BUDGETS_FILE_NAME,
+        MAX_BUDGETS_FILE_BYTES,
+        config,
+    )
 }
 
 /// Parses a budget spec such as `"$10/day"`, `"10.50/d"`, `"25/month"`, `"25/mo"`, or `"25/m"`.

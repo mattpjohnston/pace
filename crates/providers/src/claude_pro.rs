@@ -2,6 +2,13 @@ use crate::cache::{
     CacheLoad, elapsed_from_reset, join_path, make_degraded, make_stale_attempt, make_unconfigured,
     parse_rfc3339_unix, push_unique_path, resolve_cache_fallback, static_label,
 };
+#[cfg(test)]
+use crate::http_curl::CURL_HTTP_STATUS_MARKER as CLAUDE_OAUTH_HTTP_MARKER;
+use crate::http_curl::{
+    ApiBackoffState, CurlHttpError, DEFAULT_CURL_MAX_BYTES, clear_backoff_if_older,
+    curl_get_json_with_headers, hash_cred_generation, load_active_backoff, pace_cache_candidates,
+    persist_pace_cache_json,
+};
 use pace_core::{
     AttributionSummary, Clock, CommandError, CommandRunner, FileSystem, FsError, NonEmptyLabel,
     ProviderId, ProviderSnapshot, ProviderState, QuotaWindow, Ratio, RefreshAttempt,
@@ -9,12 +16,9 @@ use pace_core::{
     pacing::make_quota_window,
 };
 use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::io::Write as _;
 use std::path::Path;
-use tempfile::NamedTempFile;
 
 const MAX_RECENT_CLAUDE_FILES: usize = 12;
 const CLAUDE_SCAN_BYTES: usize = 4 * 1024 * 1024;
@@ -27,7 +31,6 @@ const CLAUDE_OAUTH_USAGE_URL: &str =
 const CLAUDE_OAUTH_BETA_HEADER: &str = "oauth-2025-04-20";
 const CLAUDE_OAUTH_USER_AGENT: &str = "claude-code/2.1.357";
 const CLAUDE_KEYCHAIN_SERVICE: &str = "Claude Code-credentials";
-const CLAUDE_OAUTH_HTTP_MARKER: &str = "__PACE_HTTP_STATUS__:";
 const OAUTH_FRESH_TTL_SECS: u64 = 300;
 const OAUTH_STATUSLINE_RESET_TTL_SECS: u64 = 900;
 const OAUTH_GRACE_TTL_SECS: u64 = 1_800;
@@ -540,16 +543,7 @@ struct ClaudeOauthCachedWindow {
     window_secs: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct ClaudeOauthBackoff {
-    retry_after_unix: u64,
-    #[serde(default)]
-    written_at_unix: u64,
-    #[serde(default)]
-    cred_fingerprint: Option<String>,
-    #[serde(default)]
-    reason: String,
-}
+type ClaudeOauthBackoff = ApiBackoffState;
 
 enum KeychainMetaOutcome {
     Found { cred_fingerprint: Option<String> },
@@ -640,26 +634,22 @@ fn map_claude_oauth_plan_label(
     crate::cache::map_claude_plan_label(subscription_type, rate_limit_tier).to_owned()
 }
 
+#[cfg(test)]
 fn build_curl_oauth_config(token: &str) -> Option<String> {
     if !is_valid_oauth_token(token) {
         return None;
     }
-    Some(format!(
-        "url = \"{CLAUDE_OAUTH_USAGE_URL}\"\n\
-         header = \"Authorization: Bearer {token}\"\n\
-         header = \"Accept: application/json\"\n\
-         header = \"anthropic-beta: {CLAUDE_OAUTH_BETA_HEADER}\"\n\
-         header = \"User-Agent: {CLAUDE_OAUTH_USER_AGENT}\"\n"
-    ))
-}
-
-fn parse_curl_http_output(stdout: &str) -> Option<(&str, u16)> {
-    let idx = stdout.rfind(CLAUDE_OAUTH_HTTP_MARKER)?;
-    let body = stdout[..idx].trim_end();
-    let status_tail = &stdout[idx + CLAUDE_OAUTH_HTTP_MARKER.len()..];
-    let code_str = status_tail.lines().next()?.trim();
-    let code = code_str.parse::<u16>().ok()?;
-    Some((body, code))
+    let auth_header = format!("Bearer {token}");
+    crate::http_curl::build_curl_get_config(
+        CLAUDE_OAUTH_USAGE_URL,
+        &[
+            ("Authorization", &auth_header),
+            ("Accept", "application/json"),
+            ("anthropic-beta", CLAUDE_OAUTH_BETA_HEADER),
+            ("User-Agent", CLAUDE_OAUTH_USER_AGENT),
+        ],
+    )
+    .ok()
 }
 
 fn push_oauth_window(
@@ -744,28 +734,8 @@ fn parse_oauth_usage_response(
     })
 }
 
-fn hash_cred_generation(tag: &str, material: &[u8]) -> String {
-    use std::fmt::Write as _;
-    let mut hasher = Sha256::new();
-    hasher.update(b"pace-claude-cred-gen-v1:");
-    hasher.update(tag.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(material);
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(64);
-    for byte in digest {
-        let _ = write!(hex, "{byte:02x}");
-    }
-    hex
-}
-
 fn oauth_cache_candidates(fs: &dyn FileSystem, home: &str, filename: &str) -> Vec<String> {
-    let mut paths = Vec::new();
-    if let Some(cache) = fs.cache_dir() {
-        push_unique_path(&mut paths, join_path(&cache, &["pace", filename]));
-    }
-    push_unique_path(&mut paths, join_path(home, &[".cache", "pace", filename]));
-    paths
+    pace_cache_candidates(fs, home, filename)
 }
 
 fn cache_window_is_live(w: &ClaudeOauthCachedWindow, now_secs: u64) -> bool {
@@ -826,53 +796,16 @@ fn load_active_oauth_backoff(
     now_secs: u64,
     current_fingerprint: Option<&str>,
 ) -> Option<ClaudeOauthBackoff> {
-    for path in oauth_cache_candidates(fs, home, "claude-oauth-backoff.json") {
-        let Ok(raw) = fs.read_to_string(&path) else {
-            continue;
-        };
-        let Ok(parsed) = serde_json::from_str::<ClaudeOauthBackoff>(&raw) else {
-            continue;
-        };
-        if parsed.retry_after_unix <= now_secs {
-            continue;
-        }
-        // Only credential-sensitive backoffs invalidate when credential generation changes;
-        // rate-limit (429), missing-curl, and transient network backoffs stay active until expiry.
-        if is_credential_sensitive_backoff(&parsed.reason) {
-            let matches_current = matches!(
-                (parsed.cred_fingerprint.as_deref(), current_fingerprint),
-                (Some(prev), Some(curr)) if prev == curr
-            );
-            if !matches_current {
-                continue;
-            }
-        }
-        return Some(parsed);
-    }
-    None
-}
-
-fn persist_pace_cache_json<T: Serialize>(cache_root: &Path, filename: &str, value: &T) {
-    let dir = cache_root.join("pace");
-    if fs::create_dir_all(&dir).is_err() {
-        return;
-    }
-    let Ok(encoded) = serde_json::to_string(value) else {
-        return;
-    };
-    let Ok(mut tmp) = NamedTempFile::new_in(&dir) else {
-        return;
-    };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let _ = tmp
-            .as_file()
-            .set_permissions(fs::Permissions::from_mode(0o600));
-    }
-    if tmp.write_all(encoded.as_bytes()).is_ok() && tmp.flush().is_ok() {
-        let _ = tmp.persist(dir.join(filename));
-    }
+    // Only credential-sensitive backoffs invalidate when credential generation changes;
+    // rate-limit (429), missing-curl, and transient network backoffs stay active until expiry.
+    load_active_backoff(
+        fs,
+        home,
+        "claude-oauth-backoff.json",
+        now_secs,
+        current_fingerprint,
+        is_credential_sensitive_backoff,
+    )
 }
 
 #[cfg(test)]
@@ -922,15 +855,12 @@ fn acquire_oauth_refresh_lock(cache_root: &Path) -> Option<fs::File> {
 }
 
 fn clear_oauth_backoff_if_older(cache_root: &Path, fetch_started_at: u64, now_secs: u64) {
-    let path = cache_root.join("pace").join("claude-oauth-backoff.json");
-    if let Ok(raw) = fs::read_to_string(&path)
-        && let Ok(existing) = serde_json::from_str::<ClaudeOauthBackoff>(&raw)
-        && existing.retry_after_unix > now_secs
-        && existing.written_at_unix > fetch_started_at
-    {
-        return;
-    }
-    let _ = fs::remove_file(path);
+    clear_backoff_if_older(
+        cache_root,
+        "claude-oauth-backoff.json",
+        fetch_started_at,
+        now_secs,
+    );
 }
 
 fn parse_keychain_mdat_unix(stdout: &str) -> Option<u64> {
@@ -1087,18 +1017,13 @@ fn load_claude_oauth_credentials(
     }
 }
 
-fn classify_oauth_http_response(
-    stdout: &str,
+fn classify_oauth_status_response(
+    http_status: u16,
+    body: &str,
     plan_label: String,
     cred_fingerprint: Option<String>,
     now_secs: u64,
 ) -> OauthFetchOutcome {
-    let Some((body, http_status)) = parse_curl_http_output(stdout) else {
-        return OauthFetchOutcome::Backoff {
-            secs: OAUTH_TRANSIENT_BACKOFF_SECS,
-            reason: "invalid_http_output",
-        };
-    };
     match http_status {
         200 => parse_oauth_usage_response(body, plan_label, cred_fingerprint, now_secs).map_or(
             OauthFetchOutcome::Backoff {
@@ -1158,44 +1083,28 @@ fn fetch_claude_oauth_usage(
             cred_fingerprint,
         );
     }
-    let Some(curl_cfg) = build_curl_oauth_config(token) else {
+    if !is_valid_oauth_token(token) {
         return (OauthFetchOutcome::NoCredentials, cred_fingerprint);
-    };
+    }
     let plan_label = map_claude_oauth_plan_label(
         oauth.subscription_type.as_deref(),
         oauth.rate_limit_tier.as_deref(),
     );
-
-    let out = match cmd.run_with_stdin(
-        "curl",
+    let auth_header = format!("Bearer {token}");
+    let (http_status, body) = match curl_get_json_with_headers(
+        cmd,
+        CLAUDE_OAUTH_USAGE_URL,
         &[
-            // `--disable` MUST be the first argument so curl never loads user `~/.curlrc`.
-            "--disable",
-            "--silent",
-            "--show-error",
-            "--max-time",
-            "5",
-            "--max-filesize",
-            "65536",
-            "--write-out",
-            "\n__PACE_HTTP_STATUS__:%{http_code}\n",
-            "--config",
-            "-",
+            ("Authorization", &auth_header),
+            ("Accept", "application/json"),
+            ("anthropic-beta", CLAUDE_OAUTH_BETA_HEADER),
+            ("User-Agent", CLAUDE_OAUTH_USER_AGENT),
         ],
-        &curl_cfg,
         OAUTH_CURL_TIMEOUT_MS,
+        DEFAULT_CURL_MAX_BYTES,
     ) {
-        Ok(out) if out.exit_code == 0 => out,
-        Ok(_) | Err(CommandError::TimedOut { .. } | CommandError::ExecutionFailed { .. }) => {
-            return (
-                OauthFetchOutcome::Backoff {
-                    secs: OAUTH_TRANSIENT_BACKOFF_SECS,
-                    reason: "network_error",
-                },
-                cred_fingerprint,
-            );
-        }
-        Err(CommandError::NotFound(_)) => {
+        Ok(res) => res,
+        Err(CurlHttpError::CurlNotFound) => {
             return (
                 OauthFetchOutcome::Backoff {
                     secs: OAUTH_MISSING_CURL_BACKOFF_SECS,
@@ -1204,11 +1113,33 @@ fn fetch_claude_oauth_usage(
                 cred_fingerprint,
             );
         }
+        Err(CurlHttpError::InvalidOutput) => {
+            return (
+                OauthFetchOutcome::Backoff {
+                    secs: OAUTH_TRANSIENT_BACKOFF_SECS,
+                    reason: "invalid_http_output",
+                },
+                cred_fingerprint,
+            );
+        }
+        Err(CurlHttpError::InvalidUrl | CurlHttpError::InvalidHeader) => {
+            return (OauthFetchOutcome::NoCredentials, cred_fingerprint);
+        }
+        Err(CurlHttpError::NetworkError) => {
+            return (
+                OauthFetchOutcome::Backoff {
+                    secs: OAUTH_TRANSIENT_BACKOFF_SECS,
+                    reason: "network_error",
+                },
+                cred_fingerprint,
+            );
+        }
     };
 
     let completed_at = clock.now_unix_secs();
-    let outcome = classify_oauth_http_response(
-        &out.stdout,
+    let outcome = classify_oauth_status_response(
+        http_status,
+        &body,
         plan_label,
         cred_fingerprint.clone(),
         completed_at,
