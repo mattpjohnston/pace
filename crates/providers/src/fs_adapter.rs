@@ -723,12 +723,15 @@ fn spawn_bounded_pipe_reader<R: Read + Send + 'static>(
     max_bytes: usize,
     fail_on_overflow: bool,
     done: Arc<AtomicBool>,
-) -> mpsc::Receiver<BoundedPipeEvent> {
+) -> (
+    mpsc::Receiver<BoundedPipeEvent>,
+    Option<thread::JoinHandle<()>>,
+) {
     let (tx, rx) = mpsc::channel();
     let Some(mut reader) = pipe else {
-        return rx;
+        return (rx, None);
     };
-    drop(thread::spawn(move || {
+    let handle = thread::spawn(move || {
         let mut buf = vec![0_u8; PIPE_CHUNK_BYTES];
         let mut total = 0_usize;
         let mut discarding = false;
@@ -774,8 +777,8 @@ fn spawn_bounded_pipe_reader<R: Read + Send + 'static>(
                 Err(_) => break,
             }
         }
-    }));
-    rx
+    });
+    (rx, Some(handle))
 }
 
 fn drain_bounded_pipe_nonblocking(
@@ -789,6 +792,67 @@ fn drain_bounded_pipe_nonblocking(
             Err(mpsc::TryRecvError::Empty | mpsc::TryRecvError::Disconnected) => return false,
         }
     }
+}
+
+struct BoundedRunOutcome {
+    result: Result<CommandOutput, CommandError>,
+    #[cfg(all(test, unix))]
+    out_handle: Option<thread::JoinHandle<()>>,
+    #[cfg(all(test, unix))]
+    err_handle: Option<thread::JoinHandle<()>>,
+}
+
+fn finish_bounded_child(
+    program: &str,
+    guarded: &mut crate::watchdog::GuardedChild<'_>,
+    out_rx: &mpsc::Receiver<BoundedPipeEvent>,
+    err_rx: &mpsc::Receiver<BoundedPipeEvent>,
+    reader_done: Arc<AtomicBool>,
+    max_stdout_bytes: usize,
+    timeout_ms: u64,
+) -> Result<CommandOutput, CommandError> {
+    let _reader_done_guard = SetOnDrop(reader_done);
+    let tracker = crate::watchdog::DeadlineTracker::new(timeout_ms.max(50));
+    let mut stdout_bytes = Vec::new();
+    let mut stderr_bytes = Vec::new();
+    let status = wait_for_bounded_exit(
+        program,
+        guarded,
+        out_rx,
+        err_rx,
+        &mut stdout_bytes,
+        &mut stderr_bytes,
+        max_stdout_bytes,
+        timeout_ms,
+        &tracker,
+    )?;
+    let drain_deadline = Instant::now() + PIPE_DRAIN_GRACE;
+    let out_outcome = drain_bounded_pipe_until(out_rx, &mut stdout_bytes, drain_deadline);
+    if matches!(out_outcome, BoundedPipeDrain::Overflow) || stdout_bytes.len() > max_stdout_bytes {
+        guarded.terminate_now();
+        return Err(CommandError::ExecutionFailed {
+            program: program.to_owned(),
+            reason: format!("stdout exceeded {max_stdout_bytes} byte limit"),
+        });
+    }
+    let err_outcome = drain_bounded_pipe_until(err_rx, &mut stderr_bytes, drain_deadline);
+    // Terminate surviving same-group grandchildren holding pipes open past grace so reader threads see EOF.
+    if matches!(out_outcome, BoundedPipeDrain::TimedOut)
+        || matches!(err_outcome, BoundedPipeDrain::TimedOut)
+    {
+        guarded.terminate_now();
+    } else {
+        guarded.disarm_exited();
+    }
+    let stdout = String::from_utf8(stdout_bytes).map_err(|_| CommandError::ExecutionFailed {
+        program: program.to_owned(),
+        reason: "stdout is not valid UTF-8".to_owned(),
+    })?;
+    Ok(CommandOutput {
+        exit_code: status.code().unwrap_or(-1),
+        stdout,
+        stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1288,12 +1352,29 @@ impl RealCommandRunner {
         max_stdout_bytes: usize,
         env_cfg: &CommandEnv<'_>,
     ) -> Result<CommandOutput, CommandError> {
+        Self::run_bounded_with_env_handles(program, args, timeout_ms, max_stdout_bytes, env_cfg)
+            .result
+    }
+
+    fn run_bounded_with_env_handles(
+        program: &str,
+        args: &[&str],
+        timeout_ms: u64,
+        max_stdout_bytes: usize,
+        env_cfg: &CommandEnv<'_>,
+    ) -> BoundedRunOutcome {
         if env_cfg.reject_windows_batch && cfg!(windows) && is_windows_batch_path(program) {
-            return Err(CommandError::ExecutionFailed {
-                program: program.to_owned(),
-                reason: "batch scripts (.bat/.cmd) are not allowed for direct plugin execution"
-                    .to_owned(),
-            });
+            return BoundedRunOutcome {
+                result: Err(CommandError::ExecutionFailed {
+                    program: program.to_owned(),
+                    reason: "batch scripts (.bat/.cmd) are not allowed for direct plugin execution"
+                        .to_owned(),
+                }),
+                #[cfg(all(test, unix))]
+                out_handle: None,
+                #[cfg(all(test, unix))]
+                err_handle: None,
+            };
         }
         let search_path = augmented_search_path(env_cfg.path_var, env_cfg.home, env::consts::OS);
         let candidates = resolve_program_candidates_filtered(
@@ -1303,7 +1384,7 @@ impl RealCommandRunner {
             env::consts::OS,
             !env_cfg.reject_windows_batch,
         );
-        let child = spawn_first_working_candidate(
+        let child = match spawn_first_working_candidate(
             program,
             args,
             &candidates,
@@ -1311,7 +1392,18 @@ impl RealCommandRunner {
             false,
             env_cfg.extra_env,
             env_cfg.reject_windows_batch,
-        )?;
+        ) {
+            Ok(child) => child,
+            Err(err) => {
+                return BoundedRunOutcome {
+                    result: Err(err),
+                    #[cfg(all(test, unix))]
+                    out_handle: None,
+                    #[cfg(all(test, unix))]
+                    err_handle: None,
+                };
+            }
+        };
         let registry = env_cfg
             .registry_root
             .map(|root| crate::watchdog::ProbeRegistry::for_cache_root(root.to_path_buf()));
@@ -1326,63 +1418,36 @@ impl RealCommandRunner {
             .child_mut()
             .map_or((None, None), |c| (c.stdout.take(), c.stderr.take()));
         let reader_done = Arc::new(AtomicBool::new(false));
-        let _reader_done_guard = SetOnDrop(Arc::clone(&reader_done));
-        let out_rx = spawn_bounded_pipe_reader(
+        let (out_rx, out_handle) = spawn_bounded_pipe_reader(
             stdout_pipe,
             max_stdout_bytes,
             true,
             Arc::clone(&reader_done),
         );
-        let err_rx = spawn_bounded_pipe_reader(
+        let (err_rx, err_handle) = spawn_bounded_pipe_reader(
             stderr_pipe,
             MAX_BOUNDED_STDERR_BYTES,
             false,
             Arc::clone(&reader_done),
         );
-        let tracker = crate::watchdog::DeadlineTracker::new(timeout_ms.max(50));
-        let mut stdout_bytes = Vec::new();
-        let mut stderr_bytes = Vec::new();
-        let status = wait_for_bounded_exit(
+        let result = finish_bounded_child(
             program,
             &mut guarded,
             &out_rx,
             &err_rx,
-            &mut stdout_bytes,
-            &mut stderr_bytes,
+            reader_done,
             max_stdout_bytes,
             timeout_ms,
-            &tracker,
-        )?;
-        let drain_deadline = Instant::now() + PIPE_DRAIN_GRACE;
-        let out_outcome = drain_bounded_pipe_until(&out_rx, &mut stdout_bytes, drain_deadline);
-        if matches!(out_outcome, BoundedPipeDrain::Overflow)
-            || stdout_bytes.len() > max_stdout_bytes
-        {
-            guarded.terminate_now();
-            return Err(CommandError::ExecutionFailed {
-                program: program.to_owned(),
-                reason: format!("stdout exceeded {max_stdout_bytes} byte limit"),
-            });
+        );
+        #[cfg(not(all(test, unix)))]
+        let _ = (out_handle, err_handle);
+        BoundedRunOutcome {
+            result,
+            #[cfg(all(test, unix))]
+            out_handle,
+            #[cfg(all(test, unix))]
+            err_handle,
         }
-        let err_outcome = drain_bounded_pipe_until(&err_rx, &mut stderr_bytes, drain_deadline);
-        // Terminate surviving same-group grandchildren holding pipes open past grace so reader threads see EOF.
-        if matches!(out_outcome, BoundedPipeDrain::TimedOut)
-            || matches!(err_outcome, BoundedPipeDrain::TimedOut)
-        {
-            guarded.terminate_now();
-        } else {
-            guarded.disarm_exited();
-        }
-        let stdout =
-            String::from_utf8(stdout_bytes).map_err(|_| CommandError::ExecutionFailed {
-                program: program.to_owned(),
-                reason: "stdout is not valid UTF-8".to_owned(),
-            })?;
-        Ok(CommandOutput {
-            exit_code: status.code().unwrap_or(-1),
-            stdout,
-            stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
-        })
     }
 
     fn run_with_env_and_registry(
@@ -2588,17 +2653,29 @@ mod tests {
     #[test]
     fn run_bounded_terminates_silent_stderr_grandchild_past_grace()
     -> Result<(), Box<dyn std::error::Error>> {
-        use pace_core::CommandRunner as _;
+        use crate::watchdog::{OsProcessInspector, ProcessInspector as _};
         use std::path::Path;
-        use std::process::{Command, Stdio};
+        use std::process::Command;
         use std::thread;
 
         let tmp = tempfile::TempDir::new()?;
         let pidfile = tmp.path().join("grandchild.pid");
         let pidfile_str = pidfile.to_string_lossy();
-        let runner = RealCommandRunner;
+        let path_var = std::env::var_os("PATH");
+        let home = super::env_home();
+        let env_cfg = super::CommandEnv {
+            path_var: path_var.as_deref(),
+            home: home.as_deref(),
+            registry_root: None,
+            extra_env: &[],
+            reject_windows_batch: false,
+        };
         let started = Instant::now();
-        let out = runner.run_bounded(
+        let super::BoundedRunOutcome {
+            result,
+            out_handle,
+            err_handle,
+        } = RealCommandRunner::run_bounded_with_env_handles(
             "sh",
             &[
                 "-c",
@@ -2608,42 +2685,60 @@ mod tests {
             ],
             3_000,
             65_536,
-        )?;
-        assert!(started.elapsed() < Duration::from_secs(3));
+            &env_cfg,
+        );
+        let out = result?;
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= super::PIPE_DRAIN_GRACE,
+            "expected at least PIPE_DRAIN_GRACE ({:?}), got {elapsed:?}",
+            super::PIPE_DRAIN_GRACE
+        );
+        assert!(elapsed < Duration::from_secs(3));
         assert_eq!(out.exit_code, 0);
         assert_eq!(out.stdout, "{\"ok\":true}");
         assert_eq!(out.stderr.len(), super::MAX_BOUNDED_STDERR_BYTES);
 
-        let pid = std::fs::read_to_string(&pidfile)?.trim().to_owned();
-        let kill_bin = if Path::new("/bin/kill").exists() {
-            "/bin/kill"
-        } else {
-            "kill"
-        };
+        let pid_str = std::fs::read_to_string(&pidfile)?.trim().to_owned();
+        let pid: u32 = pid_str.parse()?;
         let deadline = Instant::now() + Duration::from_millis(500);
         let mut alive = true;
         while Instant::now() < deadline {
-            let status = Command::new(kill_bin)
-                .args(["-0", pid.as_str()])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()?;
-            if !status.success() {
+            if !OsProcessInspector.is_pid_alive(pid) {
                 alive = false;
                 break;
             }
             thread::sleep(Duration::from_millis(10));
         }
         if alive {
+            let kill_bin = if Path::new("/bin/kill").exists() {
+                "/bin/kill"
+            } else {
+                "kill"
+            };
             let _ = Command::new(kill_bin)
-                .args(["-s", "KILL", pid.as_str()])
+                .args(["-s", "KILL", pid_str.as_str()])
                 .status();
         }
         assert!(
             !alive,
             "silent stderr grandchild pid {pid} survived past grace"
         );
+
+        let reader_deadline = Instant::now() + Duration::from_millis(500);
+        for (name, handle_opt) in [("stdout", out_handle), ("stderr", err_handle)] {
+            let handle = handle_opt.ok_or_else(|| format!("missing {name} reader handle"))?;
+            while !handle.is_finished() && Instant::now() < reader_deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(
+                handle.is_finished(),
+                "{name} reader thread did not exit within 500ms after child termination"
+            );
+            handle
+                .join()
+                .map_err(|_| format!("{name} reader thread panicked"))?;
+        }
         Ok(())
     }
 }
