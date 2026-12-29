@@ -1563,6 +1563,61 @@ fn init_tracing(verbose: bool, color_mode: ColorMode) {
         .try_init();
 }
 
+#[cfg(target_os = "macos")]
+fn dev_tty_eof_now_macos(fd: std::os::fd::BorrowedFd<'_>) -> bool {
+    use std::os::fd::AsRawFd as _;
+
+    let mut pfds = [filedescriptor::pollfd {
+        fd: fd.as_raw_fd(),
+        events: filedescriptor::POLLIN,
+        revents: 0,
+    }];
+    if let Ok(n) = filedescriptor::poll(&mut pfds, Some(Duration::ZERO))
+        && n > 0
+        && (pfds[0].revents & filedescriptor::POLLIN) != 0
+    {
+        return matches!(rustix::io::ioctl_fionread(fd), Err(_) | Ok(0));
+    }
+    false
+}
+
+#[cfg(target_os = "macos")]
+fn watch_dev_tty_eof_macos(input: &std::os::fd::OwnedFd, stop: &std::sync::atomic::AtomicBool) {
+    use std::os::fd::{AsFd as _, AsRawFd as _};
+    use std::sync::atomic::Ordering;
+
+    while !stop.load(Ordering::Acquire) {
+        if rustix::termios::tcgetattr(input).is_err() {
+            std::process::exit(0);
+        }
+        let mut pfds = [filedescriptor::pollfd {
+            fd: input.as_raw_fd(),
+            events: filedescriptor::POLLIN,
+            revents: 0,
+        }];
+        match filedescriptor::poll(&mut pfds, Some(Duration::from_millis(100))) {
+            Ok(n) if n > 0 && (pfds[0].revents & filedescriptor::POLLIN) != 0 => {
+                match rustix::io::ioctl_fionread(input) {
+                    Err(_) => std::process::exit(0),
+                    Ok(0) => {
+                        // Confirm persistent EOF rather than a keystroke drained by crossterm.
+                        std::thread::sleep(Duration::from_millis(20));
+                        if stop.load(Ordering::Acquire) {
+                            return;
+                        }
+                        if dev_tty_eof_now_macos(input.as_fd()) {
+                            std::process::exit(0);
+                        }
+                    }
+                    Ok(_) => std::thread::sleep(Duration::from_millis(20)),
+                }
+            }
+            Ok(_) => {}
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+        }
+    }
+}
+
 #[cfg(unix)]
 fn is_fd_hung_up(fd: std::os::fd::BorrowedFd<'_>) -> bool {
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -1578,6 +1633,10 @@ fn is_fd_hung_up(fd: std::os::fd::BorrowedFd<'_>) -> bool {
         if !revents.contains(PollFlags::NVAL) && revents.intersects(PollFlags::HUP | PollFlags::ERR)
         {
             return true;
+        }
+        #[cfg(target_os = "macos")]
+        if revents.contains(PollFlags::NVAL) {
+            return rustix::termios::tcgetattr(fd).is_err() || dev_tty_eof_now_macos(fd);
         }
     }
     rustix::termios::tcgetattr(fd).is_err()
@@ -1715,6 +1774,11 @@ fn watch_terminal_disconnect() -> std::io::Result<TerminalWatchGuard> {
                             && events.intersects(PollFlags::HUP | PollFlags::ERR)
                         {
                             std::process::exit(0);
+                        }
+                        #[cfg(target_os = "macos")]
+                        if events.contains(PollFlags::NVAL) {
+                            watch_dev_tty_eof_macos(&input, &thread_stop);
+                            break;
                         }
                         if rustix::termios::tcgetattr(&input).is_err() {
                             std::process::exit(0);
