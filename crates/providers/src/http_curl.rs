@@ -136,8 +136,8 @@ pub fn build_curl_get_config(url: &str, headers: &[(&str, &str)]) -> Result<Stri
 
 /// Splits `curl --write-out` stdout into `(body, http_status)`.
 ///
-/// Requires an exact trailing marker line `\n__PACE_HTTP_STATUS__:<3-digit status>\n` (or without
-/// final newline) and a numeric HTTP status in `100..=599`.
+/// Requires an exact trailing marker line `\n__PACE_HTTP_STATUS__:<3-digit status>` terminated by
+/// `\n` or `\r\n`, and a numeric HTTP status in `100..=599`.
 #[must_use]
 pub fn parse_curl_http_output(stdout: &str) -> Option<(&str, u16)> {
     let idx = stdout.rfind(CURL_HTTP_STATUS_MARKER)?;

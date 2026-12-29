@@ -21,7 +21,8 @@ pub const MAX_BUDGETS_FILE_BYTES: usize = 64 * 1024;
 
 const MAX_MICROUSD: f64 = 1_000_000_000_000_000.0;
 
-/// Result of reading `<config_dir>/pace/budgets.json` (fallback `~/.config/pace/budgets.json`).
+/// Result of reading `<config_dir>/pace/budgets.json` (`~/.config/pace/budgets.json` only when
+/// no config directory is reported).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BudgetsLoad {
     /// No `budgets.json` file exists.
@@ -233,13 +234,14 @@ where
 
 pub(crate) fn config_file_candidates(fs: &dyn FileSystem, file_name: &str) -> Vec<String> {
     let mut candidates = Vec::new();
+    // Strict XDG single-directory resolution: `fs.config_dir()` is authoritative whenever present,
+    // falling back to `~/.config` only when `fs.config_dir()` returns `None`.
     if let Some(config_dir) = fs.config_dir() {
         push_unique_path(
             &mut candidates,
             join_path(&config_dir, &["pace", file_name]),
         );
-    }
-    if let Some(home) = fs.home_dir() {
+    } else if let Some(home) = fs.home_dir() {
         push_unique_path(
             &mut candidates,
             join_path(home, &[".config", "pace", file_name]),
@@ -1480,7 +1482,7 @@ mod tests {
 
     struct SplitConfigFs {
         inner: RealFileSystem,
-        xdg_config: String,
+        xdg_config: Option<String>,
     }
 
     impl FileSystem for SplitConfigFs {
@@ -1491,7 +1493,7 @@ mod tests {
             self.inner.cache_dir()
         }
         fn config_dir(&self) -> Option<String> {
-            Some(self.xdg_config.clone())
+            self.xdg_config.clone()
         }
         fn data_dir(&self) -> Option<String> {
             self.inner.data_dir()
@@ -1534,7 +1536,7 @@ mod tests {
     }
 
     #[test]
-    fn load_budgets_falls_back_to_home_dot_config_when_xdg_config_is_empty()
+    fn explicit_config_dir_does_not_fall_back_and_none_uses_home_dot_config()
     -> Result<(), Box<dyn std::error::Error>> {
         let tmp = TempDir::new()?;
         let empty_xdg = tmp.path().join("empty-xdg");
@@ -1548,11 +1550,17 @@ mod tests {
         )?)?;
         save_budgets_to_dir(&tmp.path().join(".config"), &cfg)?;
 
-        let fs_handle = SplitConfigFs {
+        let explicit_xdg_fs = SplitConfigFs {
             inner: RealFileSystem::with_home(tmp.path().to_string_lossy().into_owned()),
-            xdg_config: empty_xdg.to_string_lossy().into_owned(),
+            xdg_config: Some(empty_xdg.to_string_lossy().into_owned()),
         };
-        assert_eq!(load_budgets(&fs_handle), BudgetsLoad::Loaded(cfg));
+        assert_eq!(load_budgets(&explicit_xdg_fs), BudgetsLoad::Missing);
+
+        let no_config_dir_fs = SplitConfigFs {
+            inner: RealFileSystem::with_home(tmp.path().to_string_lossy().into_owned()),
+            xdg_config: None,
+        };
+        assert_eq!(load_budgets(&no_config_dir_fs), BudgetsLoad::Loaded(cfg));
         Ok(())
     }
 }

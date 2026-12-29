@@ -194,10 +194,6 @@ pub struct AuthIndexEntry {
     pub revision: u64,
 }
 
-const fn default_next_revision() -> u64 {
-    1
-}
-
 /// Persisted zero-secret index of configured OS-secret-store provider slots.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -205,7 +201,8 @@ pub struct AuthIndex {
     /// File schema version (must equal [`AUTH_INDEX_SCHEMA_VERSION`]).
     pub schema_version: u32,
     /// Monotonic counter ensuring delete+recreate never repeats a prior slot revision.
-    #[serde(default = "default_next_revision")]
+    /// Deserializes as `0` when omitted from legacy files so load normalizes from `max + 1`.
+    #[serde(default)]
     pub next_revision: u64,
     /// Deterministically sorted list of configured slots.
     #[serde(default)]
@@ -246,12 +243,15 @@ impl AuthIndex {
         validate_region_for_provider(entry.provider_id, entry.region)?;
 
         let max_entry_rev = self.entries.iter().map(|e| e.revision).max().unwrap_or(0);
-        let assigned_rev = self
-            .next_revision
-            .max(max_entry_rev.saturating_add(1))
-            .max(1);
+        let min_next = max_entry_rev
+            .checked_add(1)
+            .ok_or_else(|| "auth index revision counter exhausted".to_owned())?;
+        let assigned_rev = self.next_revision.max(min_next).max(1);
+        let next_rev = assigned_rev
+            .checked_add(1)
+            .ok_or_else(|| "auth index revision counter exhausted".to_owned())?;
         entry.revision = assigned_rev;
-        self.next_revision = assigned_rev.saturating_add(1);
+        self.next_revision = next_rev;
 
         if let Some(existing) = self
             .entries
@@ -278,6 +278,8 @@ impl AuthIndex {
 
     /// Removes the entry matching `(provider_id, account_label)`, returning `true` if removed.
     pub fn remove(&mut self, provider_id: ProviderId, account_label: &str) -> bool {
+        let max_entry_rev = self.entries.iter().map(|e| e.revision).max().unwrap_or(0);
+        self.next_revision = self.next_revision.max(max_entry_rev.saturating_add(1));
         let canonical = account_label.trim().to_ascii_lowercase();
         let before = self.entries.len();
         self.entries
@@ -396,8 +398,30 @@ pub fn auth_index_path(config_root: &Path) -> PathBuf {
     config_root.join("pace").join(AUTH_INDEX_FILE_NAME)
 }
 
-/// Validates schema version, entry count, canonical lowercase labels, slot uniqueness, supported
-/// providers, and Kimi-only regions. Shared by both load and save paths.
+fn normalize_loaded_auth_index(mut index: AuthIndex) -> Result<AuthIndex, String> {
+    let max_entry_rev = index.entries.iter().map(|e| e.revision).max().unwrap_or(0);
+    if index.next_revision == 0 {
+        index.next_revision = max_entry_rev
+            .checked_add(1)
+            .ok_or_else(|| "auth index revision counter exhausted".to_owned())?;
+    }
+    validate_auth_index(&index)?;
+    Ok(index)
+}
+
+fn decode_auth_index_load(res: Result<Option<AuthIndex>, String>) -> AuthIndexLoad {
+    match res {
+        Ok(None) => AuthIndexLoad::Missing,
+        Ok(Some(idx)) => match normalize_loaded_auth_index(idx) {
+            Ok(valid) => AuthIndexLoad::Loaded(valid),
+            Err(err) => AuthIndexLoad::Corrupt(err),
+        },
+        Err(err) => AuthIndexLoad::Corrupt(err),
+    }
+}
+
+/// Validates schema version, entry count, canonical lowercase labels, slot uniqueness, monotonic
+/// `next_revision`, supported providers, and Kimi-only regions. Shared by both load and save paths.
 ///
 /// # Errors
 ///
@@ -414,6 +438,10 @@ pub fn validate_auth_index(index: &AuthIndex) -> Result<(), String> {
             "auth index contains {} entries, max is {MAX_AUTH_INDEX_ENTRIES}",
             index.entries.len()
         ));
+    }
+    let max_entry_rev = index.entries.iter().map(|e| e.revision).max().unwrap_or(0);
+    if index.next_revision == 0 || index.next_revision <= max_entry_rev {
+        return Err("auth index next_revision must exceed all entry revisions".to_owned());
     }
     let mut seen: BTreeSet<(&str, &str)> = BTreeSet::new();
     for entry in &index.entries {
@@ -443,18 +471,11 @@ pub fn validate_auth_index(index: &AuthIndex) -> Result<(), String> {
 /// Loads `auth-index.json` directly from a verified directory without following symlinks.
 #[must_use]
 pub fn load_auth_index_from_dir(pace_dir: &Path) -> AuthIndexLoad {
-    match load_json_from_dir_nofollow::<AuthIndex>(
+    decode_auth_index_load(load_json_from_dir_nofollow::<AuthIndex>(
         pace_dir,
         AUTH_INDEX_FILE_NAME,
         MAX_AUTH_INDEX_FILE_BYTES,
-    ) {
-        Ok(None) => AuthIndexLoad::Missing,
-        Ok(Some(idx)) => match validate_auth_index(&idx) {
-            Ok(()) => AuthIndexLoad::Loaded(idx),
-            Err(err) => AuthIndexLoad::Corrupt(err),
-        },
-        Err(err) => AuthIndexLoad::Corrupt(err),
-    }
+    ))
 }
 
 /// Holds an exclusive file lock on `<pace_dir>/auth-index.lock` (nofollow) for `op`.
@@ -472,14 +493,11 @@ where
 /// Loads `auth-index.json` using bounded regular-file reads without following symlinks.
 #[must_use]
 pub fn load_auth_index(fs: &dyn FileSystem) -> AuthIndexLoad {
-    match load_json_config::<AuthIndex>(fs, AUTH_INDEX_FILE_NAME, MAX_AUTH_INDEX_FILE_BYTES) {
-        Ok(None) => AuthIndexLoad::Missing,
-        Ok(Some(idx)) => match validate_auth_index(&idx) {
-            Ok(()) => AuthIndexLoad::Loaded(idx),
-            Err(err) => AuthIndexLoad::Corrupt(err),
-        },
-        Err(err) => AuthIndexLoad::Corrupt(err),
-    }
+    decode_auth_index_load(load_json_config::<AuthIndex>(
+        fs,
+        AUTH_INDEX_FILE_NAME,
+        MAX_AUTH_INDEX_FILE_BYTES,
+    ))
 }
 
 /// Computes a SHA-256 fingerprint of `auth-index.json` candidates (`None` when absent).
@@ -1240,6 +1258,76 @@ mod tests {
         );
         let unknown_json = r#"{"schema_version":1,"entries":[],"api_key":"sk-nope"}"#;
         assert!(serde_json::from_str::<AuthIndex>(unknown_json).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn auth_index_normalizes_legacy_revision_and_rejects_lagging_or_exhausted()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let pace_dir = tmp.path().join(".config/pace");
+        fs::create_dir_all(&pace_dir)?;
+        let idx_path = pace_dir.join("auth-index.json");
+
+        // (a) Legacy JSON omitting `next_revision` with entry at revision 7 normalizes to 8.
+        fs::write(
+            &idx_path,
+            r#"{"schema_version":1,"entries":[{"provider_id":"deepseek","account_label":"work","updated_at_unix_secs":1800000000,"revision":7}]}"#,
+        )?;
+        let AuthIndexLoad::Loaded(mut legacy) = load_auth_index_from_dir(&pace_dir) else {
+            return Err("expected legacy index loaded".into());
+        };
+        assert_eq!(legacy.next_revision, 8);
+        assert!(legacy.remove(ProviderId::DeepSeek, "work"));
+        assert_eq!(legacy.next_revision, 8);
+        legacy.upsert(AuthIndexEntry {
+            provider_id: ProviderId::DeepSeek,
+            account_label: "work".to_owned(),
+            region: None,
+            updated_at_unix_secs: 1_800_000_000,
+            revision: 0,
+        })?;
+        assert_eq!(legacy.entries[0].revision, 8);
+        assert_eq!(legacy.next_revision, 9);
+
+        // (b) Explicit lagging `next_revision: 1` with entry at revision 7 is rejected as corrupt.
+        fs::write(
+            &idx_path,
+            r#"{"schema_version":1,"next_revision":1,"entries":[{"provider_id":"deepseek","account_label":"work","updated_at_unix_secs":1800000000,"revision":7}]}"#,
+        )?;
+        assert!(matches!(
+            load_auth_index_from_dir(&pace_dir),
+            AuthIndexLoad::Corrupt(_)
+        ));
+
+        // (c) `u64::MAX` revision counter is rejected on both load and upsert.
+        fs::write(
+            &idx_path,
+            format!(
+                r#"{{"schema_version":1,"entries":[{{"provider_id":"deepseek","account_label":"work","updated_at_unix_secs":1800000000,"revision":{}}}]}}"#,
+                u64::MAX
+            ),
+        )?;
+        assert!(matches!(
+            load_auth_index_from_dir(&pace_dir),
+            AuthIndexLoad::Corrupt(_)
+        ));
+        let mut exhausted = AuthIndex {
+            schema_version: AUTH_INDEX_SCHEMA_VERSION,
+            next_revision: u64::MAX,
+            entries: Vec::new(),
+        };
+        let err = exhausted
+            .upsert(AuthIndexEntry {
+                provider_id: ProviderId::DeepSeek,
+                account_label: "work".to_owned(),
+                region: None,
+                updated_at_unix_secs: 1_800_000_000,
+                revision: 0,
+            })
+            .err()
+            .ok_or("expected revision exhaustion error")?;
+        assert!(err.contains("exhausted"));
         Ok(())
     }
 

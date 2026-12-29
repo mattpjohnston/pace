@@ -1616,30 +1616,15 @@ fn run_auth_set_command(
 fn run_auth_list_command(json: bool, fixture_dir: Option<&str>) -> ExitCode {
     let result = (|| -> Result<String, String> {
         let (config_target, _) = resolve_budget_targets(fixture_dir)?;
-        let mut targets = vec![config_target];
-        if fixture_dir.is_none()
-            && let Some(home) = RealFileSystem::from_env().home_dir()
-        {
-            let fallback =
-                BudgetDirTarget::from_root(Some(home), &format!("{home}/.config"), "pace");
-            if fallback.base != targets[0].base || fallback.subdirs != targets[0].subdirs {
-                targets.push(fallback);
-            }
-        }
-        let mut index = AuthIndex::default();
-        for target in &targets {
-            let refs = target.subdir_refs();
-            if let Some(pace_dir) = verify_real_subdirs_existing(&target.base, &refs)? {
-                match load_auth_index_from_dir(&pace_dir) {
-                    AuthIndexLoad::Missing => {}
-                    AuthIndexLoad::Loaded(idx) => {
-                        index = idx;
-                        break;
-                    }
-                    AuthIndexLoad::Corrupt(err) => return Err(err),
-                }
-            }
-        }
+        let config_refs = config_target.subdir_refs();
+        let index = match verify_real_subdirs_existing(&config_target.base, &config_refs)? {
+            None => AuthIndex::default(),
+            Some(pace_dir) => match load_auth_index_from_dir(&pace_dir) {
+                AuthIndexLoad::Missing => AuthIndex::default(),
+                AuthIndexLoad::Loaded(idx) => idx,
+                AuthIndexLoad::Corrupt(err) => return Err(err),
+            },
+        };
         render_auth_list(&index, json).map_err(|err| err.to_string())
     })();
     match result {
