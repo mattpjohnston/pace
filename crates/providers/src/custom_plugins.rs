@@ -232,17 +232,14 @@ fn deserialize_strict_window_kind<'de, D: Deserializer<'de>>(d: D) -> Result<Win
     }
 }
 
-fn deserialize_strict_opt_quota_model<'de, D: Deserializer<'de>>(
-    d: D,
-) -> Result<Option<QuotaModel>, D::Error> {
-    let s: Option<String> = Option::deserialize(d)?;
-    s.map(|val| match val.as_str() {
+fn deserialize_strict_quota_model<'de, D: Deserializer<'de>>(d: D) -> Result<QuotaModel, D::Error> {
+    let s = String::deserialize(d)?;
+    match s.as_str() {
         "subscription_window" => Ok(QuotaModel::SubscriptionWindow),
         "credit_balance" => Ok(QuotaModel::CreditBalance),
         "local_session_only" => Ok(QuotaModel::LocalSessionOnly),
         _ => Err(de::Error::custom("invalid quota_model")),
-    })
-    .transpose()
+    }
 }
 
 struct StrictStatus(RawPluginStatus);
@@ -259,10 +256,10 @@ impl<'de> Deserialize<'de> for StrictWindowKind {
     }
 }
 
-struct StrictOptQuotaModel(Option<QuotaModel>);
-impl<'de> Deserialize<'de> for StrictOptQuotaModel {
+struct StrictQuotaModel(QuotaModel);
+impl<'de> Deserialize<'de> for StrictQuotaModel {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        deserialize_strict_opt_quota_model(d).map(Self)
+        deserialize_strict_quota_model(d).map(Self)
     }
 }
 
@@ -387,7 +384,7 @@ impl<'de> Deserialize<'de> for RawPluginPayload {
                         )?,
                         "quota_model" => assign_unique_field(
                             &mut quota_model,
-                            map.next_value::<StrictOptQuotaModel>()?.0,
+                            map.next_value::<StrictQuotaModel>()?.0,
                             "quota_model",
                         )?,
                         "windows" => {
@@ -406,7 +403,7 @@ impl<'de> Deserialize<'de> for RawPluginPayload {
                     status: status.ok_or_else(|| de::Error::missing_field("status"))?,
                     plan_label: plan_label.flatten(),
                     account_label: account_label.flatten(),
-                    quota_model: quota_model.flatten(),
+                    quota_model,
                     windows: windows.unwrap_or_default(),
                     hint: hint.flatten(),
                 })
@@ -1473,15 +1470,24 @@ command = ["/bin/true"]
         assert!(!secret_json_err.contains("SECRET_FIELD"));
         assert!(!secret_json_err.contains("sk-12345"));
 
+        let omitted_quota_model = parse_plugin_payload(
+            &entry,
+            None,
+            r#"{"contract":"pace_provider_v1","status":"detected_no_api"}"#,
+            now,
+        )?;
+        assert_eq!(omitted_quota_model.quota_model, None);
+
         let degraded_hint_161 = format!(
             r#"{{"contract":"pace_provider_v1","status":"degraded","hint":"{}"}}"#,
             "x".repeat(MAX_PLUGIN_DEGRADED_HINT_CHARS + 1)
         );
         let bad_payloads = [
             r#"["pace_provider_v1","detected_no_api"]"#,
-            r#"{"contract":"pace_provider_v1","status":{"active":null}}"#,
+            r#"{"contract":"pace_provider_v1","status":{"active":null},"windows":[{"label":"M","kind":"monthly","used_percent":10.0}]}"#,
             r#"{"contract":"pace_provider_v1","status":"active","windows":[{"label":"M","kind":{"monthly":null},"used_percent":10.0}]}"#,
             r#"{"contract":"pace_provider_v1","status":"detected_no_api","quota_model":{"credit_balance":null}}"#,
+            r#"{"contract":"pace_provider_v1","status":"detected_no_api","quota_model":null}"#,
             r#"{"contract":"pace_provider_v1","status":"active","windows":[["M","monthly",10.0]]}"#,
             r#"{"contract":"pace_provider_v1","contract":"pace_provider_v1","status":"detected_no_api"}"#,
             r#"{"contract":"wrong","status":"detected_no_api"}"#,

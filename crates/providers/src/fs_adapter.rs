@@ -7,7 +7,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -709,10 +710,19 @@ enum BoundedPipeEvent {
     Overflow,
 }
 
+struct SetOnDrop(Arc<AtomicBool>);
+
+impl Drop for SetOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 fn spawn_bounded_pipe_reader<R: Read + Send + 'static>(
     pipe: Option<R>,
     max_bytes: usize,
     fail_on_overflow: bool,
+    done: Arc<AtomicBool>,
 ) -> mpsc::Receiver<BoundedPipeEvent> {
     let (tx, rx) = mpsc::channel();
     let Some(mut reader) = pipe else {
@@ -723,6 +733,9 @@ fn spawn_bounded_pipe_reader<R: Read + Send + 'static>(
         let mut total = 0_usize;
         let mut discarding = false;
         loop {
+            if done.load(Ordering::Acquire) {
+                break;
+            }
             let max_read = if discarding || !fail_on_overflow {
                 buf.len()
             } else {
@@ -734,6 +747,9 @@ fn spawn_bounded_pipe_reader<R: Read + Send + 'static>(
                 Ok(0) => break,
                 Ok(n) => {
                     if discarding {
+                        if done.load(Ordering::Acquire) {
+                            break;
+                        }
                         continue;
                     }
                     if total.saturating_add(n) > max_bytes {
@@ -1303,8 +1319,20 @@ impl RealCommandRunner {
         let (stdout_pipe, stderr_pipe) = guarded
             .child_mut()
             .map_or((None, None), |c| (c.stdout.take(), c.stderr.take()));
-        let out_rx = spawn_bounded_pipe_reader(stdout_pipe, max_stdout_bytes, true);
-        let err_rx = spawn_bounded_pipe_reader(stderr_pipe, MAX_BOUNDED_STDERR_BYTES, false);
+        let reader_done = Arc::new(AtomicBool::new(false));
+        let _reader_done_guard = SetOnDrop(Arc::clone(&reader_done));
+        let out_rx = spawn_bounded_pipe_reader(
+            stdout_pipe,
+            max_stdout_bytes,
+            true,
+            Arc::clone(&reader_done),
+        );
+        let err_rx = spawn_bounded_pipe_reader(
+            stderr_pipe,
+            MAX_BOUNDED_STDERR_BYTES,
+            false,
+            Arc::clone(&reader_done),
+        );
         let tracker = crate::watchdog::DeadlineTracker::new(timeout_ms.max(50));
         let mut stdout_bytes = Vec::new();
         let mut stderr_bytes = Vec::new();
@@ -1871,8 +1899,10 @@ pub struct ScopedCommandRunner {
 }
 
 impl ScopedCommandRunner {
-    /// Creates a runner scoping `HOME`, `USERPROFILE`, `XDG_*`, and watchdog `registry_root` to
-    /// `fixture_home`. Other environment variables, `PATH`, and cwd remain inherited.
+    /// Creates a runner scoping `HOME`, `USERPROFILE`, `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`,
+    /// `XDG_DATA_HOME`, and watchdog `registry_root` to `fixture_home`. `PATH` is inherited and
+    /// augmented with standard CLI search directories; other environment variables and cwd remain
+    /// inherited.
     #[must_use]
     pub fn for_fixture(fixture_home: &Path) -> Self {
         Self {
@@ -2501,14 +2531,14 @@ mod tests {
             "sh",
             &[
                 "-c",
-                "awk 'BEGIN { for (i = 0; i < 20000; i++) printf \"e\" }' >&2; printf '%s' '{\"ok\":true}'",
+                "awk 'BEGIN { for (i = 0; i < 20000; i++) printf \"e\" }' >&2 && printf '%s' '{\"ok\":true}'",
             ],
             3_000,
             65_536,
         )?;
         assert_eq!(noisy_stderr.exit_code, 0);
         assert_eq!(noisy_stderr.stdout, "{\"ok\":true}");
-        assert!(noisy_stderr.stderr.len() <= 16_384);
+        assert_eq!(noisy_stderr.stderr.len(), super::MAX_BOUNDED_STDERR_BYTES);
 
         let timed_out = runner.run_bounded("sh", &["-c", "sleep 10"], 150, 65_536);
         assert!(matches!(
