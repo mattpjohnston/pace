@@ -1,4 +1,8 @@
 use clap::{ColorChoice, CommandFactory as _, FromArgMatches as _, Parser, Subcommand};
+use pace_cli::auth_cmd::{
+    SecretInputError, execute_auth_delete, execute_auth_set, parse_auth_account,
+    parse_auth_provider, parse_auth_region, read_secret_interactive_or_stdin, render_auth_list,
+};
 use pace_cli::setup::{
     DesktopLaunchTarget, has_linux_graphical_session, resolve_desktop_launcher, starship_snippet,
     systemd_service_unit, tmux_snippet, waybar_snippet,
@@ -19,16 +23,20 @@ use pace_providers::budgets::{
     BUDGETS_FILE_NAME, BudgetsLoad, ensure_real_subdirs, load_budgets_from_dir, parse_budget_spec,
     save_budgets_to_dir, verify_real_subdirs_existing, with_budgets_lock,
 };
+use pace_providers::secret_store::{
+    AuthIndex, AuthIndexLoad, DEFAULT_ACCOUNT_LABEL, OsSecretStore, load_auth_index_from_dir,
+};
 use pace_providers::setup::{
     CLAUDE_STATUSLINE_COMMAND, ClaudeHookInstallMode, ClaudeHookInstallResult,
     configure_claude_statusline_with_mode, decode_chain_hex,
 };
 use pace_providers::update::{UPDATE_CHECK_TTL_SECS, check_latest_release_cached};
 use pace_providers::{
-    RealFileSystem, SystemClock, load_local_retained_observation, load_retained_observation,
-    probe_fixture_dir, probe_fixture_spend, probe_local_instant, probe_local_spend_cached,
-    probe_local_system_ambient_with_refresh, probe_local_system_cached, probe_local_system_fresh,
-    record_observation_in_cache, run_locked_background_refresh, spawn_detached_refresh_executable,
+    RealCommandRunner, RealFileSystem, SystemClock, load_local_retained_observation,
+    load_retained_observation, probe_fixture_dir, probe_fixture_spend, probe_local_instant,
+    probe_local_spend_cached, probe_local_system_ambient_with_refresh, probe_local_system_cached,
+    probe_local_system_fresh, record_observation_in_cache, run_locked_background_refresh,
+    spawn_detached_refresh_executable,
 };
 use std::fs;
 use std::io::{IsTerminal, Read, Write as _};
@@ -148,6 +156,11 @@ enum Command {
         #[command(subcommand)]
         budget: BudgetCommand,
     },
+    /// Manage opt-in API keys in the OS secret store (`openrouter`, `kimi`, `deepseek`).
+    Auth {
+        #[command(subcommand)]
+        auth: AuthCommand,
+    },
     /// Launch the desktop tray & popover GUI (`pace-desktop`).
     Gui,
     /// Detect local AI tools and configure optional shell/bar/Claude Code integrations.
@@ -198,6 +211,44 @@ enum HookCommand {
         /// Hex-encoded `statusLine` shell command (used on Windows for shell-agnostic transport).
         #[arg(long, conflicts_with = "chain")]
         chain_hex: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum AuthCommand {
+    /// Store or replace an API key read from piped stdin or a hidden TTY prompt (never argv).
+    Set {
+        /// Provider slug (`openrouter`, `kimi`, `deepseek`).
+        provider: String,
+        /// Optional account slot label (defaults to `default`).
+        #[arg(long, default_value = DEFAULT_ACCOUNT_LABEL)]
+        account: String,
+        /// Optional API region for `kimi` (`global` or `cn`).
+        #[arg(long)]
+        region: Option<String>,
+        /// Rejected for mutating keyring commands so fixtures never alter host credentials.
+        #[arg(long)]
+        fixture_dir: Option<String>,
+    },
+    /// List configured non-secret API key slots from `auth-index.json`.
+    List {
+        /// Emit structured `AuthIndex` JSON.
+        #[arg(long)]
+        json: bool,
+        /// Optional synthetic home directory for isolated testing (`<dir>/.config/pace`).
+        #[arg(long)]
+        fixture_dir: Option<String>,
+    },
+    /// Delete an API key from the OS secret store and clear matching local balance caches.
+    Delete {
+        /// Provider slug (`openrouter`, `kimi`, `deepseek`).
+        provider: String,
+        /// Account slot label to remove (defaults to `default`).
+        #[arg(long, default_value = DEFAULT_ACCOUNT_LABEL)]
+        account: String,
+        /// Rejected for mutating keyring commands so fixtures never alter host credentials.
+        #[arg(long)]
+        fixture_dir: Option<String>,
     },
 }
 
@@ -1488,6 +1539,186 @@ fn run_budget_unset_command(
     }
 }
 
+fn run_auth_set_command(
+    provider: &str,
+    account: &str,
+    region: Option<&str>,
+    fixture_dir: Option<&str>,
+) -> ExitCode {
+    if fixture_dir.is_some() {
+        eprintln!("pace auth: --fixture-dir cannot modify the host OS secret store");
+        return ExitCode::from(2);
+    }
+    let provider_id = match parse_auth_provider(provider) {
+        Ok(id) => id,
+        Err(err) => {
+            eprintln!("pace auth: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let account_label = match parse_auth_account(account) {
+        Ok(a) => a,
+        Err(err) => {
+            eprintln!("pace auth: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let parsed_region = match parse_auth_region(provider_id, region) {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("pace auth: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let secret = match read_secret_interactive_or_stdin(provider_id, &account_label) {
+        Ok(s) => s,
+        Err(SecretInputError::Cancelled) => return ExitCode::from(130),
+        Err(SecretInputError::Failed(err)) => {
+            eprintln!("pace auth: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let result = (|| -> Result<PathBuf, String> {
+        let (config_target, cache_target) = resolve_budget_targets(None)?;
+        let cache_dir = verify_cache_target(cache_target.as_ref())?;
+        let config_refs = config_target.subdir_refs();
+        let cmd = RealCommandRunner;
+        let store = OsSecretStore::new(&cmd);
+        let now = SystemClock.now_unix_secs();
+        execute_auth_set(
+            &store,
+            &config_target.base,
+            &config_refs,
+            cache_dir.as_deref(),
+            provider_id,
+            &account_label,
+            parsed_region,
+            &secret,
+            now,
+        )
+    })();
+    match result {
+        Ok(path) => {
+            println!(
+                "Stored {} ({account_label}) API key in OS secret store; updated {}",
+                provider_id.cli_slug(),
+                path.display()
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("pace auth error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_auth_list_command(json: bool, fixture_dir: Option<&str>) -> ExitCode {
+    let result = (|| -> Result<String, String> {
+        let (config_target, _) = resolve_budget_targets(fixture_dir)?;
+        let config_refs = config_target.subdir_refs();
+        let index = match verify_real_subdirs_existing(&config_target.base, &config_refs)? {
+            None => AuthIndex::default(),
+            Some(pace_dir) => match load_auth_index_from_dir(&pace_dir) {
+                AuthIndexLoad::Missing => AuthIndex::default(),
+                AuthIndexLoad::Loaded(idx) => idx,
+                AuthIndexLoad::Corrupt(err) => return Err(err),
+            },
+        };
+        render_auth_list(&index, json).map_err(|err| err.to_string())
+    })();
+    match result {
+        Ok(out) => {
+            println!("{out}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("pace auth error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_auth_delete_command(provider: &str, account: &str, fixture_dir: Option<&str>) -> ExitCode {
+    if fixture_dir.is_some() {
+        eprintln!("pace auth: --fixture-dir cannot modify the host OS secret store");
+        return ExitCode::from(2);
+    }
+    let provider_id = match parse_auth_provider(provider) {
+        Ok(id) => id,
+        Err(err) => {
+            eprintln!("pace auth: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let account_label = match parse_auth_account(account) {
+        Ok(a) => a,
+        Err(err) => {
+            eprintln!("pace auth: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let result = (|| -> Result<(bool, bool), String> {
+        let (config_target, cache_target) = resolve_budget_targets(None)?;
+        let cache_dir = verify_cache_target(cache_target.as_ref())?;
+        let config_refs = config_target.subdir_refs();
+        let cmd = RealCommandRunner;
+        let store = OsSecretStore::new(&cmd);
+        execute_auth_delete(
+            &store,
+            &config_target.base,
+            &config_refs,
+            cache_dir.as_deref(),
+            provider_id,
+            &account_label,
+        )
+    })();
+    match result {
+        Ok((false, false)) => {
+            println!(
+                "No API key slot found for {} ({account_label}).",
+                provider_id.cli_slug()
+            );
+            ExitCode::SUCCESS
+        }
+        Ok(_) => {
+            println!(
+                "Deleted {} ({account_label}) API key and cleared local balance cache.",
+                provider_id.cli_slug()
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("pace auth error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_auth_command(auth: AuthCommand) -> ExitCode {
+    match auth {
+        AuthCommand::Set {
+            provider,
+            account,
+            region,
+            fixture_dir,
+        } => run_auth_set_command(
+            &provider,
+            &account,
+            region.as_deref(),
+            fixture_dir.as_deref(),
+        ),
+        AuthCommand::List { json, fixture_dir } => {
+            run_auth_list_command(json, fixture_dir.as_deref())
+        }
+        AuthCommand::Delete {
+            provider,
+            account,
+            fixture_dir,
+        } => run_auth_delete_command(&provider, &account, fixture_dir.as_deref()),
+    }
+}
+
 fn run_budget_command(budget: BudgetCommand) -> ExitCode {
     match budget {
         BudgetCommand::Set {
@@ -1987,6 +2218,7 @@ fn dispatch_command(cmd: Command, color_mode: ColorMode) -> ExitCode {
             }
         },
         Command::Budget { budget } => run_budget_command(budget),
+        Command::Auth { auth } => run_auth_command(auth),
         Command::Gui => match run_gui() {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
@@ -2170,6 +2402,25 @@ mod tests {
 
         let default_cmd = cli_command(ColorMode::Color);
         assert_eq!(default_cmd.get_color(), ColorChoice::Auto);
+    }
+
+    #[test]
+    fn cli_auth_rejects_key_flag_and_parses_list_fixture_dir() {
+        assert!(
+            Cli::try_parse_from(["pace", "auth", "set", "openrouter", "--key", "sk-nope"]).is_err()
+        );
+        assert!(Cli::try_parse_from(["pace", "auth", "set", "openrouter", "sk-nope"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "pace",
+                "auth",
+                "list",
+                "--json",
+                "--fixture-dir",
+                "/tmp/pace-fixture"
+            ])
+            .is_ok()
+        );
     }
 
     #[cfg(unix)]

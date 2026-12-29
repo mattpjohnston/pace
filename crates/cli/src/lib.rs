@@ -1,3 +1,4 @@
+pub mod auth_cmd;
 pub mod setup;
 mod toon;
 pub mod update_cmd;
