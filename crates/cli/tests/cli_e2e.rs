@@ -2270,3 +2270,83 @@ fn cli_budget_concurrent_sets_preserve_all_six_rules() -> Result<(), Box<dyn Err
     );
     Ok(())
 }
+
+#[test]
+fn cli_budget_rejects_unsupported_optional_and_custom_set_but_allows_list_and_unset()
+-> Result<(), Box<dyn Error>> {
+    let fake_home = tempfile::TempDir::new()?;
+    let fixture = tempfile::TempDir::new()?;
+    let fixture_str = fixture.path().to_string_lossy().into_owned();
+
+    for unsupported in [
+        "openrouter",
+        "kimi",
+        "deepseek",
+        "cursor",
+        "aider",
+        "custom:my-tool",
+    ] {
+        let out = run_budget_isolated(
+            fake_home.path(),
+            &[
+                "budget",
+                "set",
+                unsupported,
+                "10/day",
+                "--fixture-dir",
+                &fixture_str,
+            ],
+        )?;
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit 2 for budget set {unsupported}"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("not yet supported") && stderr.contains("claude-pro"),
+            "unexpected stderr for {unsupported}: {stderr}"
+        );
+    }
+
+    // Pre-existing rules for optional/custom providers remain readable and removable.
+    let cfg_dir = fixture.path().join(".config").join("pace");
+    std::fs::create_dir_all(&cfg_dir)?;
+    std::fs::write(
+        cfg_dir.join("budgets.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "schema_version": 1,
+            "rules": [
+                { "provider_id": "openrouter", "period": "daily", "limit_usd": 10.0 },
+                { "provider_id": "custom:my-tool", "period": "monthly", "limit_usd": 25.0 }
+            ]
+        }))?,
+    )?;
+    let list = run_budget_isolated(
+        fake_home.path(),
+        &["budget", "list", "--json", "--fixture-dir", &fixture_str],
+    )?;
+    assert!(list.status.success());
+    let parsed: pace_core::BudgetConfig = serde_json::from_slice(&list.stdout)?;
+    assert_eq!(parsed.rules.len(), 2);
+
+    for prov in ["openrouter", "custom:my-tool"] {
+        let unset = run_budget_isolated(
+            fake_home.path(),
+            &["budget", "unset", prov, "--fixture-dir", &fixture_str],
+        )?;
+        assert!(
+            unset.status.success(),
+            "budget unset {prov} failed: {}",
+            String::from_utf8_lossy(&unset.stderr)
+        );
+    }
+    let after = run_budget_isolated(
+        fake_home.path(),
+        &["budget", "list", "--json", "--fixture-dir", &fixture_str],
+    )?;
+    assert!(after.status.success());
+    let after_cfg: pace_core::BudgetConfig = serde_json::from_slice(&after.stdout)?;
+    assert_eq!(after_cfg.rules, [] as [pace_core::BudgetRule; 0]);
+    Ok(())
+}

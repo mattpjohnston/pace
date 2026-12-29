@@ -1561,11 +1561,12 @@ fn optional_builtin_provider_ids_roundtrip_and_enforce_capabilities()
             assert_eq!(ProviderId::from_cli_slug_or_alias(alias), Some(id));
         }
         let desc = id.descriptor();
+        assert_eq!(desc.capabilities, id.capabilities());
         assert_eq!(desc.capabilities.quota_model, model);
         assert!(!desc.capabilities.always_present);
         assert!(!desc.capabilities.supports_web_connector);
         assert!(desc.capabilities.supports_multi_account);
-        assert!(desc.capabilities.supports_local_budget);
+        assert!(!desc.capabilities.supports_local_budget);
     }
     Ok(())
 }
@@ -1600,6 +1601,7 @@ fn custom_provider_id_validates_roundtrips_and_rejects_bad_inputs()
         Some(custom_id)
     );
     let custom_desc = custom_id.descriptor();
+    assert_eq!(custom_desc.capabilities, custom_id.capabilities());
     assert_eq!(
         custom_desc.capabilities.quota_model,
         QuotaModel::CreditBalance
@@ -1607,7 +1609,7 @@ fn custom_provider_id_validates_roundtrips_and_rejects_bad_inputs()
     assert!(!custom_desc.capabilities.always_present);
     assert!(!custom_desc.capabilities.supports_web_connector);
     assert!(custom_desc.capabilities.supports_multi_account);
-    assert!(custom_desc.capabilities.supports_local_budget);
+    assert!(!custom_desc.capabilities.supports_local_budget);
     assert_eq!(custom_desc.display_name.as_ref(), "my-api_2");
     assert_eq!(custom_desc.short_code.as_ref(), "my-api_2");
     assert_eq!(custom_desc.cli_slug.as_ref(), "custom:my-api_2");

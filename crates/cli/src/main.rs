@@ -6,7 +6,8 @@ use pace_cli::setup::{
 use pace_cli::update_cmd::run_update;
 use pace_cli::{
     ColorMode, OutputFormat, SpendGroupBy, render_budget_list, render_doctor, render_inspect,
-    render_spend, render_status_with_color, valid_provider_slugs_help,
+    render_spend, render_status_with_color, supported_budget_provider_slugs_help,
+    valid_provider_slugs_help,
 };
 use pace_core::Clock;
 use pace_core::{
@@ -1312,6 +1313,14 @@ fn run_budget_set_command(
             return ExitCode::from(2);
         }
     };
+    if !provider_id.capabilities().supports_local_budget {
+        eprintln!(
+            "pace budget: local budgets are not yet supported for `{}` (supported: {})",
+            provider_id.cli_slug(),
+            supported_budget_provider_slugs_help()
+        );
+        return ExitCode::from(2);
+    }
     let (limit_usd, period) = match parse_budget_spec(spec_raw) {
         Ok(parsed) => parsed,
         Err(err) => {

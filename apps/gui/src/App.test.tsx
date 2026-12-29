@@ -1199,6 +1199,97 @@ describe("App progressive disclosure & native settings", () => {
     });
   });
 
+  test("Settings Menu Bar preserves absent custom tray_focus while another provider is active", async () => {
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(bridge.PREVIEW_SNAPSHOT);
+    vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue(bridge.PREVIEW_SETUP_STATUS);
+    vi.spyOn(bridge, "fetchUiAppearance").mockResolvedValue(
+      makeAppearance({
+        tray_focus: "custom:my-tool",
+        revision: 1,
+      }),
+    );
+    vi.spyOn(bridge, "subscribeUiAppearance").mockResolvedValue(() => {});
+
+    window.history.replaceState({}, "", "/?window=settings&tab=menubar");
+    render(() => <App />);
+    const focusGroup = await screen.findByRole("radiogroup", { name: "Tray icon focus" });
+    expect(
+      within(focusGroup).getByRole("radio", { name: "my-tool" }).getAttribute("aria-checked"),
+    ).toBe("true");
+    expect(within(focusGroup).getByRole("radio", { name: "Claude" })).toBeTruthy();
+  });
+
+  test("Popover uses collision-free drawer IDs for custom:acme account 0 and custom:acme-0", async () => {
+    const mkCustom = (
+      id: ProviderSnapshot["id"],
+      account_label: string | null,
+      account_active: boolean | null,
+    ): ProviderSnapshot => ({
+      id,
+      display_name: id.slice("custom:".length),
+      short_code: id.slice("custom:".length),
+      account_label,
+      account_active,
+      source_health: "live_local",
+      detected_path: null,
+      state: {
+        status: "active",
+        plan_label: id.slice("custom:".length),
+        windows: [
+          {
+            kind: "monthly",
+            pool_label: null,
+            used: 0.3,
+            elapsed: 0.5,
+            window_secs: 2_592_000,
+            resets_in_secs: 1_296_000,
+            pace: { kind: "on_pace", headroom: 0.2 },
+            observed_at_unix_secs: 1_765_000_000,
+            cost_usd: null,
+            budget_usd: null,
+          },
+        ],
+        sparkline: [10, 30],
+        allowance_history: [],
+        top_attribution: null,
+      },
+    });
+    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue({
+      schema_version: 2,
+      captured_at_unix_secs: 1_765_000_000,
+      active_count: 3,
+      degraded_count: 0,
+      total_providers: 3,
+      bottleneck: null,
+      providers: [
+        mkCustom("custom:acme", "Personal", true),
+        mkCustom("custom:acme", "Work", false),
+        mkCustom("custom:acme-0", null, null),
+      ],
+    });
+    vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue(bridge.PREVIEW_SETUP_STATUS);
+    vi.spyOn(bridge, "fetchUiAppearance").mockResolvedValue(makeAppearance());
+    vi.spyOn(bridge, "subscribeUiAppearance").mockResolvedValue(() => {});
+
+    window.history.replaceState({}, "", "/");
+    render(() => <App />);
+    const acme0 = await waitFor(() => {
+      const btn = document.querySelector<HTMLButtonElement>(
+        '[data-provider-account-disclosure="custom:acme::Personal"]',
+      );
+      expect(btn).not.toBeNull();
+      return btn as HTMLButtonElement;
+    });
+    const acmeHyphen = document.querySelector<HTMLButtonElement>(
+      '[data-provider-account-disclosure="custom:acme-0::"]',
+    );
+    expect(acmeHyphen).not.toBeNull();
+    expect(acme0.getAttribute("aria-controls")).toBe("provider-drawer-custom:acme::account:0");
+    expect(acmeHyphen?.getAttribute("aria-controls")).toBe("provider-drawer-custom:acme-0");
+    expect(document.getElementById("provider-drawer-custom:acme::account:0")).not.toBeNull();
+    expect(document.getElementById("provider-drawer-custom:acme-0")).not.toBeNull();
+  });
+
   test("renders offline diagonal slash in Menu Bar preview only when no live meters exist", async () => {
     vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue({
       ...bridge.PREVIEW_SNAPSHOT,

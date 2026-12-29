@@ -323,8 +323,52 @@ fn assign_quota_models(providers: &mut [ProviderSnapshot]) {
             provider.quota_model = Some(if all_budgeted {
                 QuotaModel::CreditBalance
             } else {
-                QuotaModel::SubscriptionWindow
+                provider.id.capabilities().quota_model
             });
+        }
+    }
+}
+
+fn retain_visible_providers(providers: &mut Vec<ProviderSnapshot>) {
+    providers.retain(|p| {
+        p.id.capabilities().always_present || !matches!(p.state, ProviderState::Unconfigured { .. })
+    });
+}
+
+fn normalize_account_active(providers: &mut [ProviderSnapshot]) {
+    let mut groups: std::collections::BTreeMap<ProviderId, Vec<usize>> =
+        std::collections::BTreeMap::new();
+    for (idx, p) in providers.iter().enumerate() {
+        groups.entry(p.id).or_default().push(idx);
+    }
+    for indices in groups.into_values() {
+        if indices.len() == 1 {
+            if let Some(&idx) = indices.first()
+                && let Some(p) = providers.get_mut(idx)
+            {
+                p.account_active = None;
+            }
+            continue;
+        }
+        let has_active = indices
+            .iter()
+            .filter_map(|&idx| providers.get(idx))
+            .any(|p| p.account_active == Some(true));
+        if !has_active {
+            let promote = indices
+                .iter()
+                .copied()
+                .find(|&idx| {
+                    providers
+                        .get(idx)
+                        .is_some_and(|p| matches!(p.state, ProviderState::Active { .. }))
+                })
+                .or_else(|| indices.first().copied());
+            for idx in indices {
+                if let Some(p) = providers.get_mut(idx) {
+                    p.account_active = Some(promote == Some(idx));
+                }
+            }
         }
     }
 }
@@ -516,11 +560,8 @@ fn probe_all_with_registry(
         }
         crate::budgets::BudgetsLoad::Missing => {}
     }
-    // Omit optional built-in and custom providers when unconfigured so default snapshots stay scoped.
-    normalized.retain(|p| {
-        p.id.descriptor().capabilities.always_present
-            || !matches!(p.state, ProviderState::Unconfigured { .. })
-    });
+    retain_visible_providers(&mut normalized);
+    normalize_account_active(&mut normalized);
     assign_quota_models(&mut normalized);
     if !normalized
         .iter()
@@ -683,8 +724,16 @@ pub fn probe_local_presence() -> DashboardSnapshot {
 }
 
 fn probe_presence_with_fs(fs: &dyn FileSystem, clock: &dyn Clock) -> DashboardSnapshot {
-    let now = clock.now_unix_secs();
     let registry = ProviderRegistry::default_builtin();
+    probe_presence_with_registry(&registry, fs, clock)
+}
+
+fn probe_presence_with_registry(
+    registry: &ProviderRegistry,
+    fs: &dyn FileSystem,
+    clock: &dyn Clock,
+) -> DashboardSnapshot {
+    let now = clock.now_unix_secs();
     let mut providers = Vec::with_capacity(registry.len());
     for adapter in registry.adapters() {
         let id = adapter.descriptor().id;
@@ -696,6 +745,7 @@ fn probe_presence_with_fs(fs: &dyn FileSystem, clock: &dyn Clock) -> DashboardSn
         };
         providers.push(make_unconfigured(id, source_health, detected_path, hint));
     }
+    retain_visible_providers(&mut providers);
     build_dashboard(now, providers)
 }
 
@@ -987,7 +1037,7 @@ fn advance_cached_snapshot(cached: DashboardSnapshot, now_secs: u64) -> Dashboar
         return cached;
     }
 
-    let updated_providers = cached
+    let mut updated_providers: Vec<ProviderSnapshot> = cached
         .providers
         .into_iter()
         .map(|p| {
@@ -1000,6 +1050,8 @@ fn advance_cached_snapshot(cached: DashboardSnapshot, now_secs: u64) -> Dashboar
             )
         })
         .collect();
+    retain_visible_providers(&mut updated_providers);
+    normalize_account_active(&mut updated_providers);
 
     let mut advanced = build_dashboard(orig_captured, updated_providers);
     advanced.evaluated_at_unix_secs = Some(now_secs);
@@ -4993,6 +5045,186 @@ mod tests {
         assert_eq!(snap.total_providers, 4);
         assert_eq!(snap.active_count, 2);
         assert_eq!(snap.degraded_count, 1);
+
+        // Cold-presence path omits optional unconfigured adapters as well.
+        let presence = super::probe_presence_with_registry(&registry, &fs, &clock);
+        let presence_ids: Vec<ProviderId> = presence.providers.iter().map(|p| p.id).collect();
+        assert_eq!(presence_ids, vec![ProviderId::ClaudePro]);
+        Ok(())
+    }
+
+    #[test]
+    fn optional_provider_omitted_on_cached_expiry_and_siblings_normalized()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_765_000_000;
+        let opt = ProviderId::OpenRouter;
+        let expiring = ProviderSnapshot {
+            id: opt,
+            display_name: crate::cache::static_label(opt.display_name()),
+            short_code: crate::cache::static_label(opt.short_code()),
+            account_label: None,
+            account_active: None,
+            source_health: SourceHealth::LiveLocal,
+            detected_path: None,
+            state: ProviderState::Active {
+                plan_label: crate::cache::static_label("OpenRouter"),
+                windows: vec![
+                    make_quota_window(
+                        WindowKind::Rolling5h,
+                        None,
+                        Ratio::new(0.4)?,
+                        Some(Ratio::new(0.5)?),
+                        WindowDuration::ROLLING_5H,
+                        Some(now - 60),
+                        None,
+                        None,
+                    )
+                    .with_resets_at(Some(now + 10)),
+                ],
+                sparkline: Vec::new(),
+                allowance_history: Vec::new(),
+                top_attribution: None,
+            },
+            last_attempt: None,
+            reset_tokens: None,
+            quota_model: None,
+        };
+        let cached = build_dashboard(now, vec![expiring]);
+        let advanced = super::advance_cached_snapshot(cached, now + 20);
+        assert_eq!(advanced.providers, [] as [ProviderSnapshot; 0]);
+        assert_eq!(advanced.total_providers, 0);
+
+        let r20 = Ratio::new(0.2)?;
+        let r50 = Ratio::new(0.5)?;
+        let mk_sibling = |label: &str, active: Option<bool>| {
+            let mut s = ProviderSnapshot {
+                id: opt,
+                display_name: crate::cache::static_label(opt.display_name()),
+                short_code: crate::cache::static_label(opt.short_code()),
+                account_label: pace_core::NonEmptyLabel::new(label).ok(),
+                account_active: active,
+                source_health: SourceHealth::SnapshotCache,
+                detected_path: None,
+                state: ProviderState::Active {
+                    plan_label: crate::cache::static_label("OpenRouter"),
+                    windows: vec![make_quota_window(
+                        WindowKind::Monthly,
+                        None,
+                        r20,
+                        Some(r50),
+                        WindowDuration::MONTHLY_30D,
+                        Some(now),
+                        None,
+                        None,
+                    )],
+                    sparkline: Vec::new(),
+                    allowance_history: Vec::new(),
+                    top_attribution: None,
+                },
+                last_attempt: None,
+                reset_tokens: None,
+                quota_model: None,
+            };
+            s.account_active = active;
+            s
+        };
+        let mut primary = crate::cache::make_unconfigured(opt, SourceHealth::Missing, None, "miss")
+            .with_account_active(Some(true))
+            .with_last_attempt(Some(crate::cache::make_stale_attempt(now, "stale")));
+        primary.account_label = None;
+
+        let mut single = vec![primary.clone(), mk_sibling("Work", Some(false))];
+        super::retain_visible_providers(&mut single);
+        super::normalize_account_active(&mut single);
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].account_active, None);
+
+        let mut multi = vec![
+            primary,
+            mk_sibling("Personal", Some(false)),
+            mk_sibling("Work", Some(false)),
+        ];
+        super::retain_visible_providers(&mut multi);
+        super::normalize_account_active(&mut multi);
+        assert_eq!(multi.len(), 2);
+        assert_eq!(multi[0].account_active, Some(true));
+        assert_eq!(multi[1].account_active, Some(false));
+        Ok(())
+    }
+
+    #[test]
+    fn assign_quota_models_uses_provider_capabilities_fallback()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_765_000_000;
+        let r25 = Ratio::new(0.25)?;
+        let mk_active = |id: ProviderId,
+                         budgeted: bool,
+                         explicit: Option<pace_core::QuotaModel>| {
+            ProviderSnapshot {
+                id,
+                display_name: crate::cache::static_label(id.display_name()),
+                short_code: crate::cache::static_label(id.short_code()),
+                account_label: None,
+                account_active: None,
+                source_health: SourceHealth::LiveLocal,
+                detected_path: None,
+                state: ProviderState::Active {
+                    plan_label: crate::cache::static_label(id.display_name()),
+                    windows: vec![make_quota_window(
+                        WindowKind::Monthly,
+                        None,
+                        r25,
+                        None,
+                        WindowDuration::MONTHLY_30D,
+                        Some(now),
+                        budgeted.then_some(
+                            pace_core::UsdAmount::new(2.5).unwrap_or(pace_core::UsdAmount::ZERO),
+                        ),
+                        budgeted.then_some(
+                            pace_core::UsdAmount::new(10.0).unwrap_or(pace_core::UsdAmount::ZERO),
+                        ),
+                    )],
+                    sparkline: Vec::new(),
+                    allowance_history: Vec::new(),
+                    top_attribution: None,
+                },
+                last_attempt: None,
+                reset_tokens: None,
+                quota_model: explicit,
+            }
+        };
+        let mut providers = vec![
+            mk_active(ProviderId::Cursor, false, None),
+            mk_active(ProviderId::OpenRouter, false, None),
+            mk_active(ProviderId::ClaudePro, false, None),
+            mk_active(ProviderId::ClaudePro, true, None),
+            mk_active(
+                ProviderId::Cursor,
+                false,
+                Some(pace_core::QuotaModel::SubscriptionWindow),
+            ),
+        ];
+        super::assign_quota_models(&mut providers);
+        assert_eq!(
+            providers[0].quota_model,
+            Some(pace_core::QuotaModel::LocalSessionOnly)
+        );
+        assert_eq!(
+            providers[1].quota_model,
+            Some(pace_core::QuotaModel::CreditBalance)
+        );
+        assert_eq!(
+            providers[2].quota_model,
+            Some(pace_core::QuotaModel::SubscriptionWindow)
+        );
+        assert_eq!(
+            providers[3].quota_model,
+            Some(pace_core::QuotaModel::CreditBalance)
+        );
+        assert_eq!(
+            providers[4].quota_model,
+            Some(pace_core::QuotaModel::SubscriptionWindow)
+        );
         Ok(())
     }
 }

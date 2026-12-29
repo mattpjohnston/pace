@@ -744,6 +744,36 @@ mod tests {
     }
 
     #[test]
+    fn tray_focus_roundtrips_all_builtins_and_distinct_custom_ids()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use pace_core::{CustomProviderId, ProviderId};
+
+        let tmp = tempfile::TempDir::new()?;
+        let mgr = UiPrefsManager::load_or_default(tmp.path());
+        let mut ids: Vec<ProviderId> = ProviderId::BUILTIN.to_vec();
+        ids.push(ProviderId::Custom(CustomProviderId::new("claude")?));
+        ids.push(ProviderId::Custom(CustomProviderId::new("my-tool")?));
+        ids.push(ProviderId::Custom(CustomProviderId::new("my_tool")?));
+
+        let mut serialized = std::collections::BTreeSet::new();
+        for id in ids {
+            let focus = TrayFocus::Provider(id);
+            let json = serde_json::to_string(&focus)?;
+            assert_eq!(json, format!("\"{}\"", id.wire_id()));
+            assert!(serialized.insert(json.clone()), "duplicate wire id {json}");
+            assert_eq!(serde_json::from_str::<TrayFocus>(&json)?, focus);
+
+            let _ = mgr.apply_patch(UiPreferencesPatch {
+                tray_focus: Some(focus),
+                ..UiPreferencesPatch::default()
+            })?;
+            let reloaded = UiPrefsManager::load_or_default(tmp.path());
+            assert_eq!(reloaded.tray_focus(), focus);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn ui_prefs_show_tray_tokens_defaults_off_affects_tray_and_persists()
     -> Result<(), Box<dyn std::error::Error>> {
         let tmp = tempfile::TempDir::new()?;

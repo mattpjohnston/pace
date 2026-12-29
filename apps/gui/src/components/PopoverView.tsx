@@ -1224,7 +1224,7 @@ export function PopoverView(props: PopoverViewProps) {
 
           const drawerId = () =>
             inFleetGroup()
-              ? `provider-drawer-${getProvider().id}-${accountIndex()}`
+              ? `provider-drawer-${getProvider().id}::account:${accountIndex()}`
               : `provider-drawer-${getProvider().id}`;
           const bottleneckMatchesProvider = () => {
             const p = getProvider();

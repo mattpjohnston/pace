@@ -441,6 +441,7 @@ struct SpendTotalsByProvider {
     daily_unpriced: BTreeSet<ProviderId>,
     monthly_unpriced: BTreeSet<ProviderId>,
     partial_providers: BTreeSet<ProviderId>,
+    collected_providers: BTreeSet<ProviderId>,
     anchor_now: u64,
     anchor_tz_offset: i32,
 }
@@ -457,6 +458,7 @@ fn summarize_spend_for_budgets(
         daily_unpriced: BTreeSet::new(),
         monthly_unpriced: BTreeSet::new(),
         partial_providers: spend.partial_providers.iter().copied().collect(),
+        collected_providers: BTreeSet::new(),
         anchor_now: spend.captured_at_unix_secs,
         anchor_tz_offset,
     };
@@ -493,7 +495,7 @@ fn select_budget_targets(
     // priority 2 = exact-scoped rule match, 1 = account_active == Some(true), 0 = first entry.
     let mut targets: BTreeMap<ProviderId, (usize, u8)> = BTreeMap::new();
     for (idx, provider) in providers.iter().enumerate() {
-        if !provider.id.descriptor().capabilities.supports_local_budget {
+        if !provider.id.capabilities().supports_local_budget {
             continue;
         }
         if provider.account_active == Some(false) {
@@ -520,7 +522,14 @@ fn select_budget_targets(
     targets
 }
 
-const fn withheld_reason(withheld_partial: bool, withheld_unpriced: bool) -> &'static str {
+const fn withheld_reason(
+    withheld_unavailable: bool,
+    withheld_partial: bool,
+    withheld_unpriced: bool,
+) -> &'static str {
+    if withheld_unavailable {
+        return "Local spend data unavailable; local budget withheld";
+    }
     match (withheld_partial, withheld_unpriced) {
         (true, true) => "Local spend scan is incomplete and includes unpriced model usage",
         (true, false) => "Local spend scan is incomplete; local budget withheld",
@@ -529,44 +538,41 @@ const fn withheld_reason(withheld_partial: bool, withheld_unpriced: bool) -> &'s
     }
 }
 
-fn apply_budget_to_provider(
-    provider: &mut ProviderSnapshot,
-    budgets: &BudgetConfig,
+fn build_budget_windows(
+    provider_id: ProviderId,
+    applicable: &[&pace_core::BudgetRule],
     totals: &SpendTotalsByProvider,
-) {
-    if matches!(provider.state, ProviderState::Degraded { .. }) {
-        return;
-    }
-    let acct = provider.account_label.as_ref().map(NonEmptyLabel::as_str);
-    let applicable = budgets.rules_for_provider(provider.id, acct);
-    if applicable.is_empty() {
-        return;
-    }
-    let is_partial = totals.partial_providers.contains(&provider.id);
+) -> (Vec<QuotaWindow>, &'static str) {
+    let has_collector = totals.collected_providers.contains(&provider_id);
+    let is_partial = totals.partial_providers.contains(&provider_id);
+    let mut withheld_unavailable = false;
     let mut withheld_partial = false;
     let mut withheld_unpriced = false;
     let mut new_windows: Vec<QuotaWindow> = Vec::with_capacity(applicable.len());
 
     for rule in applicable {
+        if !has_collector {
+            withheld_unavailable = true;
+            continue;
+        }
         if is_partial {
             withheld_partial = true;
             continue;
         }
         let is_unpriced = match rule.period {
-            BudgetPeriod::Daily => totals.daily_unpriced.contains(&provider.id),
-            BudgetPeriod::Monthly => totals.monthly_unpriced.contains(&provider.id),
+            BudgetPeriod::Daily => totals.daily_unpriced.contains(&provider_id),
+            BudgetPeriod::Monthly => totals.monthly_unpriced.contains(&provider_id),
         };
         if is_unpriced {
             withheld_unpriced = true;
             continue;
         }
         let spent_micro = match rule.period {
-            BudgetPeriod::Daily => totals.daily_micro.get(&provider.id).copied().unwrap_or(0),
-            BudgetPeriod::Monthly => totals.monthly_micro.get(&provider.id).copied().unwrap_or(0),
+            BudgetPeriod::Daily => totals.daily_micro.get(&provider_id).copied().unwrap_or(0),
+            BudgetPeriod::Monthly => totals.monthly_micro.get(&provider_id).copied().unwrap_or(0),
         };
-        let used_usd = microusd_to_usd_amount(spent_micro);
         if let Ok(win) = make_budget_quota_window(
-            used_usd,
+            microusd_to_usd_amount(spent_micro),
             rule.limit_usd,
             rule.period,
             None,
@@ -578,7 +584,28 @@ fn apply_budget_to_provider(
         }
     }
 
-    let reason = withheld_reason(withheld_partial, withheld_unpriced);
+    (
+        new_windows,
+        withheld_reason(withheld_unavailable, withheld_partial, withheld_unpriced),
+    )
+}
+
+fn apply_budget_to_provider(
+    provider: &mut ProviderSnapshot,
+    budgets: &BudgetConfig,
+    totals: &SpendTotalsByProvider,
+) {
+    if matches!(provider.state, ProviderState::Degraded { .. })
+        || !provider.id.capabilities().supports_local_budget
+    {
+        return;
+    }
+    let acct = provider.account_label.as_ref().map(NonEmptyLabel::as_str);
+    let applicable = budgets.rules_for_provider(provider.id, acct);
+    if applicable.is_empty() {
+        return;
+    }
+    let (new_windows, reason) = build_budget_windows(provider.id, &applicable, totals);
     let withheld_attempt = (!reason.is_empty()
         && provider
             .last_attempt
@@ -652,7 +679,19 @@ pub(crate) fn attach_local_budgets_with_tz(
     }
     let (spend, anchor_tz_offset) =
         crate::spend::probe_spend_for_budgets(fs, cmd, clock, tz, 31, persist_cache_root);
-    let totals = summarize_spend_for_budgets(&spend, anchor_tz_offset);
+    let mut totals = summarize_spend_for_budgets(&spend, anchor_tz_offset);
+    totals.collected_providers.insert(ProviderId::OpenCodeGo);
+    if fs.home_dir().is_some() {
+        for id in [
+            ProviderId::ClaudePro,
+            ProviderId::ChatGptPlus,
+            ProviderId::GoogleUltra,
+            ProviderId::GrokUltra,
+            ProviderId::GitHubCopilot,
+        ] {
+            totals.collected_providers.insert(id);
+        }
+    }
     let mut attached_providers: BTreeSet<ProviderId> = BTreeSet::new();
     for (id, (idx, _)) in targets {
         if attached_providers.insert(id)
@@ -1236,6 +1275,100 @@ mod tests {
                 .as_ref()
                 .is_some_and(|d| d.as_str().contains("incomplete"))
         );
+        Ok(())
+    }
+
+    struct NoHomeFs;
+    impl FileSystem for NoHomeFs {
+        fn home_dir(&self) -> Option<&str> {
+            None
+        }
+        fn cache_dir(&self) -> Option<String> {
+            None
+        }
+        fn config_dir(&self) -> Option<String> {
+            None
+        }
+        fn data_dir(&self) -> Option<String> {
+            None
+        }
+        fn is_dir(&self, _path: &str) -> bool {
+            false
+        }
+        fn mtime_unix_secs(&self, path: &str) -> Result<u64, pace_core::FsError> {
+            Err(pace_core::FsError::NotFound(path.to_owned()))
+        }
+        fn read_to_string(&self, path: &str) -> Result<String, pace_core::FsError> {
+            Err(pace_core::FsError::NotFound(path.to_owned()))
+        }
+        fn read_head(&self, path: &str, _max_bytes: usize) -> Result<String, pace_core::FsError> {
+            Err(pace_core::FsError::NotFound(path.to_owned()))
+        }
+        fn read_bytes_bounded(
+            &self,
+            path: &str,
+            _max_bytes: usize,
+        ) -> Result<(Vec<u8>, bool), pace_core::FsError> {
+            Err(pace_core::FsError::NotFound(path.to_owned()))
+        }
+        fn read_tail(&self, path: &str, _max_bytes: usize) -> Result<String, pace_core::FsError> {
+            Err(pace_core::FsError::NotFound(path.to_owned()))
+        }
+        fn read_tail_filtered(
+            &self,
+            path: &str,
+            _max_scan_bytes: usize,
+            _needle: &str,
+            _max_out_bytes: usize,
+        ) -> Result<Vec<String>, pace_core::FsError> {
+            Err(pace_core::FsError::NotFound(path.to_owned()))
+        }
+        fn list_dir(&self, path: &str) -> Result<Vec<String>, pace_core::FsError> {
+            Err(pace_core::FsError::NotFound(path.to_owned()))
+        }
+    }
+
+    #[test]
+    fn unavailable_spend_collector_and_unsupported_providers_never_fabricate_zero()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let clock = VirtualClock::new(1_747_310_400);
+        let custom = ProviderId::Custom(pace_core::CustomProviderId::new("my-api")?);
+        let mut cfg = BudgetConfig::default();
+        for id in [ProviderId::ClaudePro, ProviderId::OpenRouter, custom] {
+            cfg.upsert(BudgetRule::new(
+                id,
+                None,
+                BudgetPeriod::Daily,
+                UsdAmount::new(10.0)?,
+            )?)?;
+        }
+        let mut providers = vec![
+            make_unconfigured(ProviderId::ClaudePro, SourceHealth::Missing, None, "miss"),
+            make_unconfigured(ProviderId::OpenRouter, SourceHealth::Missing, None, "miss"),
+            make_unconfigured(custom, SourceHealth::Missing, None, "miss"),
+        ];
+        attach_local_budgets(
+            &NoHomeFs,
+            &NullCommandRunner,
+            &clock,
+            0,
+            None,
+            &cfg,
+            &mut providers,
+        );
+        assert_eq!(providers[0].source_health, SourceHealth::ParseError);
+        assert!(matches!(
+            &providers[0].state,
+            ProviderState::Degraded { reason } if reason.as_str().contains("unavailable")
+        ));
+        assert!(matches!(
+            providers[1].state,
+            ProviderState::Unconfigured { .. }
+        ));
+        assert!(matches!(
+            providers[2].state,
+            ProviderState::Unconfigured { .. }
+        ));
         Ok(())
     }
 }

@@ -167,7 +167,10 @@ fn push_bottleneck(lines: &mut Vec<String>, bottleneck: Option<&BottleneckSummar
         return;
     };
     lines.push("bottleneck:".to_owned());
-    lines.push(format!("  provider: {}", b.provider_id.wire_id()));
+    lines.push(format!(
+        "  provider: {}",
+        encode_toon_scalar(b.provider_id.wire_id())
+    ));
     lines.push(format!(
         "  pool: {}",
         format_opt_label(b.pool_label.as_ref())
@@ -252,7 +255,7 @@ pub fn render_toon(snapshot: &DashboardSnapshot) -> String {
         };
         lines.push(format!(
             "  {},{},{},{},{},{},{},{},{}",
-            p.id.wire_id(),
+            encode_toon_scalar(p.id.wire_id()),
             provider_status_slug(&p.state),
             source_health_slug(p.source_health),
             format_opt_str(plan),
@@ -271,7 +274,7 @@ pub fn render_toon(snapshot: &DashboardSnapshot) -> String {
     for (provider_id, account, win) in active_windows {
         lines.push(format!(
             "  {},{},{},{},{},{},{},{},{},{}",
-            provider_id.wire_id(),
+            encode_toon_scalar(provider_id.wire_id()),
             format_opt_label(account),
             window_kind_slug(win.kind),
             format_opt_label(win.pool_label.as_ref()),

@@ -794,14 +794,14 @@ const CAP_OPT_CREDIT: ProviderCapabilities = ProviderCapabilities {
     always_present: false,
     supports_web_connector: false,
     supports_multi_account: true,
-    supports_local_budget: true,
+    supports_local_budget: false,
 };
 const CAP_OPT_LOCAL_SESSION: ProviderCapabilities = ProviderCapabilities {
     quota_model: QuotaModel::LocalSessionOnly,
     always_present: false,
     supports_web_connector: false,
     supports_multi_account: true,
-    supports_local_budget: true,
+    supports_local_budget: false,
 };
 
 impl ProviderId {
@@ -927,6 +927,15 @@ impl ProviderId {
         })
     }
 
+    /// Static capability flags for this provider without heap allocation.
+    #[must_use]
+    pub const fn capabilities(self) -> ProviderCapabilities {
+        match self.builtin_meta() {
+            Some((_, _, _, _, capabilities)) => capabilities,
+            None => CAP_OPT_CREDIT,
+        }
+    }
+
     /// Canonical descriptor table entry for this provider.
     #[must_use]
     pub fn descriptor(self) -> ProviderDescriptor {
@@ -954,14 +963,10 @@ impl ProviderId {
         }
     }
 
-    /// Resolves a provider by canonical wire ID, CLI slug, neutral alias, or `"custom:<slug>"`.
+    /// Resolves a provider by canonical wire ID, CLI slug, neutral alias, or exact `"custom:<slug>"`.
     #[must_use]
     pub fn from_cli_slug_or_alias(raw: &str) -> Option<Self> {
-        if raw
-            .trim()
-            .to_ascii_lowercase()
-            .starts_with(CUSTOM_PROVIDER_PREFIX)
-        {
+        if raw.starts_with(CUSTOM_PROVIDER_PREFIX) {
             return CustomProviderId::from_wire(raw).ok().map(Self::Custom);
         }
         let needle = raw.trim().to_ascii_lowercase();
@@ -1740,10 +1745,10 @@ impl ResetTokensSummary {
     }
 }
 
-/// Complete status snapshot for one Tier-1 provider.
+/// Complete status snapshot for one built-in or custom provider account.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct ProviderSnapshot {
-    /// Closed provider identifier.
+    /// Built-in or custom provider identifier (`custom:<slug>` for custom providers).
     pub id: ProviderId,
     /// Human-readable display name.
     pub display_name: NonEmptyLabel,
