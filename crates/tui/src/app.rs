@@ -1,10 +1,17 @@
 use crate::ColorMode;
 use crate::ui::{TuiState, UiMode, filtered_providers, render_dashboard_with_spend_at};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::execute;
+use crossterm::terminal::{
+    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+};
 use pace_core::{DashboardSnapshot, SpendSnapshot};
-use ratatui::DefaultTerminal;
+use ratatui::Terminal;
+use ratatui::backend::{Backend, ClearType, CrosstermBackend, WindowSize};
+use ratatui::buffer::Cell;
+use ratatui::layout::{Position, Size};
 use std::io;
-use std::sync::mpsc;
+use std::sync::{Once, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -88,19 +95,202 @@ where
     F: FnMut(bool) -> DashboardSnapshot + Send + 'static,
     S: FnMut(u16, bool) -> Option<SpendSnapshot> + Send + 'static,
 {
-    let mut terminal = ratatui::init();
-    let _ = terminal.clear();
-    let result = run_loop(
-        &mut terminal,
+    run_tui_with_spend_color_and_before_restore(
         initial,
         initial_spend,
         auto_refresh,
         color_mode,
         load_snapshot,
         load_spend,
+        || {},
+    )
+}
+
+struct QuietDropBackend<W: io::Write> {
+    inner: CrosstermBackend<W>,
+    quiet_drop: bool,
+}
+
+impl<W: io::Write> QuietDropBackend<W> {
+    const fn new(writer: W) -> Self {
+        Self {
+            inner: CrosstermBackend::new(writer),
+            quiet_drop: false,
+        }
+    }
+}
+
+impl<W: io::Write> Backend for QuietDropBackend<W> {
+    type Error = io::Error;
+
+    fn draw<'a, I>(&mut self, content: I) -> Result<(), Self::Error>
+    where
+        I: Iterator<Item = (u16, u16, &'a Cell)>,
+    {
+        self.inner.draw(content)
+    }
+
+    fn append_lines(&mut self, n: u16) -> Result<(), Self::Error> {
+        self.inner.append_lines(n)
+    }
+
+    fn hide_cursor(&mut self) -> Result<(), Self::Error> {
+        self.inner.hide_cursor()
+    }
+
+    fn show_cursor(&mut self) -> Result<(), Self::Error> {
+        if self.quiet_drop || std::thread::panicking() {
+            Ok(())
+        } else {
+            self.inner.show_cursor()
+        }
+    }
+
+    fn get_cursor_position(&mut self) -> Result<Position, Self::Error> {
+        self.inner.get_cursor_position()
+    }
+
+    fn set_cursor_position<P: Into<Position>>(&mut self, position: P) -> Result<(), Self::Error> {
+        self.inner.set_cursor_position(position)
+    }
+
+    fn clear(&mut self) -> Result<(), Self::Error> {
+        self.inner.clear()
+    }
+
+    fn clear_region(&mut self, clear_type: ClearType) -> Result<(), Self::Error> {
+        self.inner.clear_region(clear_type)
+    }
+
+    fn size(&self) -> Result<Size, Self::Error> {
+        self.inner.size()
+    }
+
+    fn window_size(&mut self) -> Result<WindowSize, Self::Error> {
+        self.inner.window_size()
+    }
+
+    fn flush(&mut self) -> Result<(), Self::Error> {
+        self.inner.flush()
+    }
+}
+
+fn finish_terminal<W: io::Write>(mut terminal: Terminal<QuietDropBackend<W>>) -> io::Result<()> {
+    let show_cursor_result = terminal.show_cursor();
+    // Suppress Terminal::drop's implicit show_cursor() (which prints failures via eprintln!).
+    terminal.backend_mut().quiet_drop = true;
+    drop(terminal);
+    show_cursor_result
+}
+
+fn combine_io_errors(first: io::Result<()>, second: io::Result<()>) -> io::Result<()> {
+    match (first, second) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(err), Ok(())) | (Ok(()), Err(err)) => Err(err),
+        (Err(first_err), Err(second_err)) => Err(io::Error::new(
+            first_err.kind(),
+            format!("{first_err}; {second_err}"),
+        )),
+    }
+}
+
+fn install_quiet_panic_hook() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            // Never emit diagnostics to stderr here: a closed PTY can trigger a double panic.
+            let _ = disable_raw_mode();
+            let _ = execute!(io::stdout(), crossterm::cursor::Show, LeaveAlternateScreen);
+            prev(info);
+        }));
+    });
+}
+
+/// Launches the interactive TUI with explicit [`ColorMode`] and a cleanup hook invoked before
+/// restoring terminal state.
+///
+/// Running `before_restore` prior to restoring raw mode lets callers release any auxiliary
+/// `/dev/tty` descriptor so restoration succeeds even under tight file-descriptor limits.
+///
+/// # Errors
+///
+/// Returns any terminal I/O error encountered while initializing, clearing, running the event
+/// loop, or restoring the terminal.
+pub fn run_tui_with_spend_color_and_before_restore<F, S, C>(
+    initial: DashboardSnapshot,
+    initial_spend: Option<SpendSnapshot>,
+    auto_refresh: bool,
+    color_mode: ColorMode,
+    load_snapshot: F,
+    load_spend: S,
+    before_restore: C,
+) -> io::Result<()>
+where
+    F: FnMut(bool) -> DashboardSnapshot + Send + 'static,
+    S: FnMut(u16, bool) -> Option<SpendSnapshot> + Send + 'static,
+    C: FnOnce(),
+{
+    install_quiet_panic_hook();
+    let mut alt_screen = false;
+    let (raw_enabled, result, show_cursor_result) = if let Err(err) = enable_raw_mode() {
+        (false, Err(err), Ok(()))
+    } else {
+        let mut cursor_err = Ok(());
+        let res = (|| {
+            execute!(io::stdout(), EnterAlternateScreen)?;
+            alt_screen = true;
+            let backend = QuietDropBackend::new(io::stdout());
+            let mut terminal = Terminal::new(backend)?;
+            // Clear via the backend directly instead of `terminal.clear()`, which queries
+            // cursor position (`\x1b[6n`) and can stall or fail on redirected/truncated streams.
+            let loop_res = (|| {
+                terminal.backend_mut().clear_region(ClearType::All)?;
+                terminal
+                    .backend_mut()
+                    .set_cursor_position(Position::ORIGIN)?;
+                run_loop(
+                    &mut terminal,
+                    initial,
+                    initial_spend,
+                    auto_refresh,
+                    color_mode,
+                    load_snapshot,
+                    load_spend,
+                )
+            })();
+            cursor_err = finish_terminal(terminal);
+            loop_res
+        })();
+        (true, res, cursor_err)
+    };
+    before_restore();
+    let raw_restore = if raw_enabled {
+        disable_raw_mode()
+    } else {
+        Ok(())
+    };
+    let alt_restore = if alt_screen {
+        execute!(io::stdout(), LeaveAlternateScreen)
+    } else {
+        Ok(())
+    };
+    let restore_result = combine_io_errors(
+        show_cursor_result,
+        combine_io_errors(raw_restore, alt_restore),
     );
-    ratatui::restore();
-    result
+    match (result, restore_result) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Ok(()), Err(restore_err)) => Err(io::Error::new(
+            restore_err.kind(),
+            format!("failed to restore terminal: {restore_err}"),
+        )),
+        (Err(loop_err), Ok(())) => Err(loop_err),
+        (Err(loop_err), Err(restore_err)) => Err(io::Error::new(
+            loop_err.kind(),
+            format!("{loop_err}; failed to restore terminal: {restore_err}"),
+        )),
+    }
 }
 
 #[derive(Debug, Default)]
@@ -297,8 +487,8 @@ fn queue_refresh(
     state.spend_refreshing = spend_tracker.in_flight;
 }
 
-fn run_loop<F, S>(
-    terminal: &mut DefaultTerminal,
+fn run_loop<B, F, S>(
+    terminal: &mut Terminal<B>,
     initial: DashboardSnapshot,
     initial_spend: Option<SpendSnapshot>,
     auto_refresh: bool,
@@ -307,6 +497,7 @@ fn run_loop<F, S>(
     load_spend: S,
 ) -> io::Result<()>
 where
+    B: Backend<Error = io::Error>,
     F: FnMut(bool) -> DashboardSnapshot + Send + 'static,
     S: FnMut(u16, bool) -> Option<SpendSnapshot> + Send + 'static,
 {
@@ -607,5 +798,59 @@ mod tests {
         state.sync_filter(&without_gemini);
         assert_eq!(state.provider_filter, None);
         Ok(())
+    }
+
+    #[test]
+    fn quiet_drop_backend_returns_show_cursor_error_without_drop_panic() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct ToggleWriter {
+            fail: Arc<AtomicBool>,
+            failed_writes: Arc<AtomicUsize>,
+        }
+        impl std::io::Write for ToggleWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if self.fail.load(Ordering::Acquire) {
+                    self.failed_writes.fetch_add(1, Ordering::Relaxed);
+                    Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+                } else {
+                    Ok(buf.len())
+                }
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                if self.fail.load(Ordering::Acquire) {
+                    Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        let fail = Arc::new(AtomicBool::new(false));
+        let failed_writes = Arc::new(AtomicUsize::new(0));
+        let options = ratatui::TerminalOptions {
+            viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 80, 24)),
+        };
+        let backend = super::QuietDropBackend::new(ToggleWriter {
+            fail: Arc::clone(&fail),
+            failed_writes: Arc::clone(&failed_writes),
+        });
+        let terminal = ratatui::Terminal::with_options(backend, options);
+        assert!(
+            terminal.is_ok(),
+            "fixed viewport init must not touch writer"
+        );
+        if let Ok(mut terminal) = terminal {
+            assert!(terminal.hide_cursor().is_ok());
+            fail.store(true, Ordering::Release);
+            let err = super::finish_terminal(terminal);
+            assert_eq!(
+                err.err().map(|e| e.kind()),
+                Some(std::io::ErrorKind::BrokenPipe)
+            );
+            assert_eq!(failed_writes.load(Ordering::Relaxed), 1);
+        }
     }
 }

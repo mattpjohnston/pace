@@ -3,7 +3,10 @@ pub mod bullet_graph;
 pub mod format;
 pub mod ui;
 
-pub use app::{run_tui, run_tui_with_initial, run_tui_with_spend, run_tui_with_spend_and_color};
+pub use app::{
+    run_tui, run_tui_with_initial, run_tui_with_spend, run_tui_with_spend_and_color,
+    run_tui_with_spend_color_and_before_restore,
+};
 pub use format::{
     format_duration_compact, format_duration_opt, format_pace_verdict, format_token_split,
     format_tokens_compact, format_tokens_per_min, format_usd_compact,
