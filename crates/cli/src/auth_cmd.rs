@@ -212,22 +212,28 @@ fn read_secret_from_tty(provider: ProviderId, account: &str) -> Result<String, S
 #[cfg(windows)]
 fn read_secret_from_tty(provider: ProviderId, account: &str) -> Result<String, SecretInputError> {
     const READ_KEY_SCRIPT: &str = r#"
-$chars = New-Object System.Collections.Generic.List[char]
-$tooLong = $false
-while ($true) {
-    $k = [Console]::ReadKey($true)
-    if ($k.Key -eq [ConsoleKey]::C -and ($k.Modifiers -band [ConsoleModifiers]::Control)) { exit 130 }
-    if ($k.Key -eq [ConsoleKey]::Enter) { break }
-    if ($k.Key -eq [ConsoleKey]::Backspace) {
-        if (-not $tooLong -and $chars.Count -gt 0) { $chars.RemoveAt($chars.Count - 1) }
-        continue
+$orig = [Console]::TreatControlCAsInput
+[Console]::TreatControlCAsInput = $true
+try {
+    $chars = New-Object System.Collections.Generic.List[char]
+    $tooLong = $false
+    while ($true) {
+        $k = [Console]::ReadKey($true)
+        if ($k.KeyChar -eq [char]3 -or ($k.Key -eq [ConsoleKey]::C -and ($k.Modifiers -band [ConsoleModifiers]::Control))) { exit 130 }
+        if ($k.Key -eq [ConsoleKey]::Enter) { break }
+        if ($k.Key -eq [ConsoleKey]::Backspace) {
+            if (-not $tooLong -and $chars.Count -gt 0) { $chars.RemoveAt($chars.Count - 1) }
+            continue
+        }
+        if ($k.KeyChar -ne [char]0) {
+            if ($chars.Count -ge 1024) { $tooLong = $true } else { $chars.Add($k.KeyChar) }
+        }
     }
-    if ($k.KeyChar -ne [char]0) {
-        if ($chars.Count -ge 1024) { $tooLong = $true } else { $chars.Add($k.KeyChar) }
-    }
+    if ($tooLong) { exit 3 }
+    [Console]::Out.Write((-join $chars))
+} finally {
+    [Console]::TreatControlCAsInput = $orig
 }
-if ($tooLong) { exit 3 }
-[Console]::Out.Write((-join $chars))
 "#;
     eprint!("Enter API key for {} ({account}): ", provider.cli_slug());
     let _ = std::io::stderr().flush();
@@ -336,8 +342,55 @@ fn format_incomplete_cleanup(prefix: &str, report: &CleanupReport) -> String {
     )
 }
 
-/// Validates and prepares the index, acquires `auth-index.lock` BEFORE mutating `store`, rolls
-/// back new keyring entries if saving `auth-index.json` fails, and clears all provider caches.
+enum PriorSecret {
+    Absent,
+    Existing(String),
+    Unknown,
+}
+
+fn format_save_failure_with_cleanup(msg: &str, report: &CleanupReport) -> String {
+    if report.failed.is_empty() {
+        msg.to_owned()
+    } else {
+        format_incomplete_cleanup(msg, report)
+    }
+}
+
+fn recover_after_set_save_failure(
+    store: &dyn SecretStore,
+    cache_pace_dir: Option<&Path>,
+    provider: ProviderId,
+    account: &str,
+    prior: PriorSecret,
+    save_err: &str,
+) -> String {
+    let report = cleanup_provider_caches(cache_pace_dir, provider);
+    let msg = match prior {
+        PriorSecret::Absent => match store.delete(provider, account) {
+            Ok(_) => format!(
+                "failed to update {AUTH_INDEX_FILE_NAME} ({save_err}); rolled back new OS secret-store entry"
+            ),
+            Err(_) => format!(
+                "failed to update {AUTH_INDEX_FILE_NAME} ({save_err}); rollback failed and OS secret-store entry may remain"
+            ),
+        },
+        PriorSecret::Existing(prev) => match store.set(provider, account, &prev) {
+            Ok(()) => format!(
+                "failed to update {AUTH_INDEX_FILE_NAME} ({save_err}); restored previous OS secret-store entry"
+            ),
+            Err(_) => format!(
+                "updated OS secret-store entry, failed to update {AUTH_INDEX_FILE_NAME} ({save_err}), and failed to restore previous entry"
+            ),
+        },
+        PriorSecret::Unknown => format!(
+            "updated OS secret-store entry, but failed to update {AUTH_INDEX_FILE_NAME} ({save_err}); prior keyring state was unreadable so existing entry was not deleted"
+        ),
+    };
+    format_save_failure_with_cleanup(&msg, &report)
+}
+
+/// Validates and prepares the index, acquires `auth-index.lock` BEFORE mutating `store`, restores
+/// or deletes keyring state if saving `auth-index.json` fails, and clears all provider caches.
 ///
 /// # Errors
 ///
@@ -374,10 +427,6 @@ pub fn execute_auth_set(
         .ok_or_else(|| "invalid auth config directory".to_owned())?;
     with_auth_index_lock(&pace_dir, || {
         let mut index = load_editable_auth_index_in_dir(&pace_dir)?;
-        let had_existing = index
-            .entries
-            .iter()
-            .any(|e| e.provider_id == provider && e.account_label == account);
         index.upsert(AuthIndexEntry {
             provider_id: provider,
             account_label: account.clone(),
@@ -394,27 +443,27 @@ pub fn execute_auth_set(
             ));
         }
 
+        // Determine real prior keyring state strictly in memory (never logged or printed) so an
+        // unindexed existing credential is restored rather than deleted if index saving fails.
+        let prior = match store.get(provider, &account) {
+            Ok(Some(existing)) => PriorSecret::Existing(existing),
+            Ok(None) | Err(pace_core::SecretStoreError::NotFound) => PriorSecret::Absent,
+            Err(_) => PriorSecret::Unknown,
+        };
+
         store
             .set(provider, &account, &secret)
             .map_err(|err| err.to_string())?;
-        let path = match save_auth_index_to_dir(config_root, &index) {
-            Ok(p) => p,
-            Err(save_err) => {
-                if !had_existing {
-                    return match store.delete(provider, &account) {
-                        Ok(_) => Err(format!(
-                            "failed to update {AUTH_INDEX_FILE_NAME} ({save_err}); rolled back new OS secret-store entry"
-                        )),
-                        Err(_) => Err(format!(
-                            "failed to update {AUTH_INDEX_FILE_NAME} ({save_err}); rollback failed and OS secret-store entry may remain"
-                        )),
-                    };
-                }
-                return Err(format!(
-                    "updated OS secret-store entry, but failed to update {AUTH_INDEX_FILE_NAME}: {save_err}"
-                ));
-            }
-        };
+        let path = save_auth_index_to_dir(config_root, &index).map_err(|save_err| {
+            recover_after_set_save_failure(
+                store,
+                cache_pace_dir,
+                provider,
+                &account,
+                prior,
+                &save_err,
+            )
+        })?;
 
         let report = cleanup_provider_caches(cache_pace_dir, provider);
         if !report.failed.is_empty() {
@@ -461,9 +510,11 @@ pub fn execute_auth_delete(
             .delete(provider, &account)
             .map_err(|err| err.to_string())?;
         if removed_entry && let Err(save_err) = save_auth_index_to_dir(config_root, &index) {
-            return Err(format!(
+            let report = cleanup_provider_caches(cache_pace_dir, provider);
+            let msg = format!(
                 "deleted OS secret-store entry (existed: {deleted_secret}), but failed to update {AUTH_INDEX_FILE_NAME}: {save_err}"
-            ));
+            );
+            return Err(format_save_failure_with_cleanup(&msg, &report));
         }
         let report = cleanup_provider_caches(cache_pace_dir, provider);
         if !report.failed.is_empty() {
@@ -672,6 +723,24 @@ mod tests {
         assert!(!table.contains("SECRET") && !json.contains("SECRET"));
         let roundtrip: AuthIndex = serde_json::from_str(&json)?;
         assert_eq!(roundtrip, idx);
+
+        fs::write(cache_pace.join("last-snapshot.json"), "{}")?;
+        fs::write(cache_pace.join("moonshot-balance.json"), "{}")?;
+        fs::write(cache_pace.join("moonshot-backoff.json"), "{}")?;
+        let (deleted_secret, removed_entry) = execute_auth_delete(
+            &store,
+            tmp.path(),
+            &[".config", "pace"],
+            Some(&cache_pace),
+            provider,
+            "work",
+        )?;
+        assert!(deleted_secret && removed_entry);
+        assert_eq!(store.get(ProviderId::Kimi, "work")?, None);
+        assert!(!cache_pace.join("last-snapshot.json").exists());
+        assert!(!cache_pace.join("moonshot-balance.json").exists());
+        assert!(!cache_pace.join("moonshot-backoff.json").exists());
+        assert!(cache_pace.join("deepseek-balance.json").exists());
         Ok(())
     }
 
@@ -764,6 +833,93 @@ mod tests {
         assert!(!cache_pace.join("moonshot-backoff.json").exists());
         assert!(cache_pace.join("deepseek-balance.json").exists());
         assert_eq!(store.get(ProviderId::Kimi, "work")?, None);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_failure_restores_unindexed_keyring_entry_and_cleans_caches()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        struct RestoreMode(std::path::PathBuf);
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+            }
+        }
+
+        let tmp = TempDir::new()?;
+        let config_pace = tmp.path().join(".config/pace");
+        let cache_pace = tmp.path().join(".cache/pace");
+        fs::create_dir_all(&config_pace)?;
+        fs::create_dir_all(&cache_pace)?;
+        // Pre-create lock file so locking succeeds while temp creation in `config_pace` fails.
+        fs::write(config_pace.join("auth-index.lock"), "")?;
+
+        let store = FakeSecretStore::default();
+        store.set(ProviderId::OpenRouter, "default", "sk-existing-KEY-1")?;
+        fs::write(cache_pace.join("last-snapshot.json"), "{}")?;
+        fs::write(cache_pace.join("openrouter-balance.json"), "{}")?;
+        fs::write(cache_pace.join("openrouter-backoff.json"), "{}")?;
+
+        fs::set_permissions(&config_pace, fs::Permissions::from_mode(0o555))?;
+        let restore = RestoreMode(config_pace.clone());
+        let err = execute_auth_set(
+            &store,
+            tmp.path(),
+            &[".config", "pace"],
+            Some(&cache_pace),
+            ProviderId::OpenRouter,
+            "default",
+            None,
+            "sk-replacement-KEY-2",
+            1_800_000_010,
+        )
+        .err()
+        .ok_or("expected save failure")?;
+        assert!(err.contains("restored previous"));
+        assert_eq!(
+            store.get(ProviderId::OpenRouter, "default")?.as_deref(),
+            Some("sk-existing-KEY-1")
+        );
+        assert!(!cache_pace.join("last-snapshot.json").exists());
+        assert!(!cache_pace.join("openrouter-balance.json").exists());
+        assert!(!cache_pace.join("openrouter-backoff.json").exists());
+        drop(restore);
+
+        // Delete save failure also cleans caches after deleting keyring entry.
+        execute_auth_set(
+            &store,
+            tmp.path(),
+            &[".config", "pace"],
+            Some(&cache_pace),
+            ProviderId::OpenRouter,
+            "default",
+            None,
+            "sk-existing-KEY-1",
+            1_800_000_011,
+        )?;
+        fs::write(cache_pace.join("last-snapshot.json"), "{}")?;
+        fs::write(cache_pace.join("openrouter-balance.json"), "{}")?;
+        fs::write(cache_pace.join("openrouter-backoff.json"), "{}")?;
+        fs::set_permissions(&config_pace, fs::Permissions::from_mode(0o555))?;
+        let _restore_del = RestoreMode(config_pace);
+        let del_err = execute_auth_delete(
+            &store,
+            tmp.path(),
+            &[".config", "pace"],
+            Some(&cache_pace),
+            ProviderId::OpenRouter,
+            "default",
+        )
+        .err()
+        .ok_or("expected delete save failure")?;
+        assert!(del_err.contains("failed to update auth-index.json"));
+        assert_eq!(store.get(ProviderId::OpenRouter, "default")?, None);
+        assert!(!cache_pace.join("last-snapshot.json").exists());
+        assert!(!cache_pace.join("openrouter-balance.json").exists());
+        assert!(!cache_pace.join("openrouter-backoff.json").exists());
         Ok(())
     }
 

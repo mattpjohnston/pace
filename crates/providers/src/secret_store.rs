@@ -194,12 +194,19 @@ pub struct AuthIndexEntry {
     pub revision: u64,
 }
 
+const fn default_next_revision() -> u64 {
+    1
+}
+
 /// Persisted zero-secret index of configured OS-secret-store provider slots.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuthIndex {
     /// File schema version (must equal [`AUTH_INDEX_SCHEMA_VERSION`]).
     pub schema_version: u32,
+    /// Monotonic counter ensuring delete+recreate never repeats a prior slot revision.
+    #[serde(default = "default_next_revision")]
+    pub next_revision: u64,
     /// Deterministically sorted list of configured slots.
     #[serde(default)]
     pub entries: Vec<AuthIndexEntry>,
@@ -209,6 +216,7 @@ impl Default for AuthIndex {
     fn default() -> Self {
         Self {
             schema_version: AUTH_INDEX_SCHEMA_VERSION,
+            next_revision: 1,
             entries: Vec::new(),
         }
     }
@@ -237,12 +245,19 @@ impl AuthIndex {
         })?;
         validate_region_for_provider(entry.provider_id, entry.region)?;
 
+        let max_entry_rev = self.entries.iter().map(|e| e.revision).max().unwrap_or(0);
+        let assigned_rev = self
+            .next_revision
+            .max(max_entry_rev.saturating_add(1))
+            .max(1);
+        entry.revision = assigned_rev;
+        self.next_revision = assigned_rev.saturating_add(1);
+
         if let Some(existing) = self
             .entries
             .iter_mut()
             .find(|e| e.provider_id == entry.provider_id && e.account_label == entry.account_label)
         {
-            entry.revision = existing.revision.max(entry.revision).saturating_add(1);
             *existing = entry;
         } else {
             if self.entries.len() >= MAX_AUTH_INDEX_ENTRIES {
@@ -250,7 +265,6 @@ impl AuthIndex {
                     "auth index contains {MAX_AUTH_INDEX_ENTRIES} entries (limit reached)"
                 ));
             }
-            entry.revision = entry.revision.max(1);
             self.entries.push(entry);
         }
         self.entries.sort_by(|a, b| {
@@ -1162,11 +1176,26 @@ mod tests {
         assert_eq!(idx.entries.len(), 1);
         assert_eq!(idx.entries[0].revision, 2);
         save_auth_index_to_dir(&config_root, &idx)?;
-        assert_ne!(auth_index_state_fingerprint(&fs_handle), fp1);
+        let fp2 = auth_index_state_fingerprint(&fs_handle);
+        assert_ne!(fp2, fp1);
+
+        // Delete + recreate within the same second still gets a strictly higher revision.
+        assert!(idx.remove(ProviderId::DeepSeek, "work"));
+        idx.upsert(AuthIndexEntry {
+            provider_id: ProviderId::DeepSeek,
+            account_label: "work".to_owned(),
+            region: None,
+            updated_at_unix_secs: 1_800_000_100,
+            revision: 0,
+        })?;
+        assert_eq!(idx.entries[0].revision, 3);
+        save_auth_index_to_dir(&config_root, &idx)?;
+        assert_ne!(auth_index_state_fingerprint(&fs_handle), fp2);
 
         // Duplicate slots, uppercase labels, unknown fields, and region on non-Kimi are rejected.
         let dup_idx = AuthIndex {
             schema_version: AUTH_INDEX_SCHEMA_VERSION,
+            next_revision: 3,
             entries: vec![
                 AuthIndexEntry {
                     provider_id: ProviderId::DeepSeek,
@@ -1189,6 +1218,7 @@ mod tests {
 
         let upper_idx = AuthIndex {
             schema_version: AUTH_INDEX_SCHEMA_VERSION,
+            next_revision: 2,
             entries: vec![AuthIndexEntry {
                 provider_id: ProviderId::DeepSeek,
                 account_label: "Work".to_owned(),
@@ -1210,8 +1240,25 @@ mod tests {
         );
         let unknown_json = r#"{"schema_version":1,"entries":[],"api_key":"sk-nope"}"#;
         assert!(serde_json::from_str::<AuthIndex>(unknown_json).is_err());
+        Ok(())
+    }
 
-        #[cfg(unix)]
+    #[cfg(unix)]
+    #[test]
+    fn auth_index_permissions_and_symlinks() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let config_root = tmp.path().join(".config");
+        let pace_dir = config_root.join("pace");
+        fs::create_dir_all(&pace_dir)?;
+        let mut idx = AuthIndex::default();
+        idx.upsert(AuthIndexEntry {
+            provider_id: ProviderId::DeepSeek,
+            account_label: "work".to_owned(),
+            region: None,
+            updated_at_unix_secs: 1_800_000_100,
+            revision: 0,
+        })?;
+        save_auth_index_to_dir(&config_root, &idx)?;
         {
             use std::os::unix::fs::PermissionsExt as _;
             let mode = fs::metadata(pace_dir.join("auth-index.json"))?

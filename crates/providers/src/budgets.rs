@@ -233,14 +233,13 @@ where
 
 pub(crate) fn config_file_candidates(fs: &dyn FileSystem, file_name: &str) -> Vec<String> {
     let mut candidates = Vec::new();
-    // Match CLI target resolution: treat `fs.config_dir()` as the single authoritative root
-    // whenever present, falling back to `~/.config` only when no config dir is reported.
     if let Some(config_dir) = fs.config_dir() {
         push_unique_path(
             &mut candidates,
             join_path(&config_dir, &["pace", file_name]),
         );
-    } else if let Some(home) = fs.home_dir() {
+    }
+    if let Some(home) = fs.home_dir() {
         push_unique_path(
             &mut candidates,
             join_path(home, &[".config", "pace", file_name]),
@@ -1476,6 +1475,84 @@ mod tests {
             providers[2].state,
             ProviderState::Unconfigured { .. }
         ));
+        Ok(())
+    }
+
+    struct SplitConfigFs {
+        inner: RealFileSystem,
+        xdg_config: String,
+    }
+
+    impl FileSystem for SplitConfigFs {
+        fn home_dir(&self) -> Option<&str> {
+            self.inner.home_dir()
+        }
+        fn cache_dir(&self) -> Option<String> {
+            self.inner.cache_dir()
+        }
+        fn config_dir(&self) -> Option<String> {
+            Some(self.xdg_config.clone())
+        }
+        fn data_dir(&self) -> Option<String> {
+            self.inner.data_dir()
+        }
+        fn is_dir(&self, path: &str) -> bool {
+            self.inner.is_dir(path)
+        }
+        fn mtime_unix_secs(&self, path: &str) -> Result<u64, pace_core::FsError> {
+            self.inner.mtime_unix_secs(path)
+        }
+        fn read_to_string(&self, path: &str) -> Result<String, pace_core::FsError> {
+            self.inner.read_to_string(path)
+        }
+        fn read_head(&self, path: &str, max_bytes: usize) -> Result<String, pace_core::FsError> {
+            self.inner.read_head(path, max_bytes)
+        }
+        fn read_bytes_bounded(
+            &self,
+            path: &str,
+            max_bytes: usize,
+        ) -> Result<(Vec<u8>, bool), pace_core::FsError> {
+            self.inner.read_bytes_bounded(path, max_bytes)
+        }
+        fn read_tail(&self, path: &str, max_bytes: usize) -> Result<String, pace_core::FsError> {
+            self.inner.read_tail(path, max_bytes)
+        }
+        fn read_tail_filtered(
+            &self,
+            path: &str,
+            max_scan_bytes: usize,
+            needle: &str,
+            max_out_bytes: usize,
+        ) -> Result<Vec<String>, pace_core::FsError> {
+            self.inner
+                .read_tail_filtered(path, max_scan_bytes, needle, max_out_bytes)
+        }
+        fn list_dir(&self, path: &str) -> Result<Vec<String>, pace_core::FsError> {
+            self.inner.list_dir(path)
+        }
+    }
+
+    #[test]
+    fn load_budgets_falls_back_to_home_dot_config_when_xdg_config_is_empty()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let empty_xdg = tmp.path().join("empty-xdg");
+        std::fs::create_dir_all(&empty_xdg)?;
+        let mut cfg = BudgetConfig::default();
+        cfg.upsert(BudgetRule::new(
+            ProviderId::ClaudePro,
+            None,
+            BudgetPeriod::Daily,
+            UsdAmount::new(12.0)?,
+        )?)?;
+        save_budgets_to_dir(&tmp.path().join(".config"), &cfg)?;
+
+        let fs_handle = SplitConfigFs {
+            inner: RealFileSystem::with_home(tmp.path().to_string_lossy().into_owned()),
+            xdg_config: empty_xdg.to_string_lossy().into_owned(),
+        };
+        assert_eq!(load_budgets(&fs_handle), BudgetsLoad::Loaded(cfg));
         Ok(())
     }
 }

@@ -141,11 +141,12 @@ pub fn build_curl_get_config(url: &str, headers: &[(&str, &str)]) -> Result<Stri
 #[must_use]
 pub fn parse_curl_http_output(stdout: &str) -> Option<(&str, u16)> {
     let idx = stdout.rfind(CURL_HTTP_STATUS_MARKER)?;
-    let raw_body = &stdout[..idx];
-    let body = raw_body.strip_suffix('\n').unwrap_or(raw_body);
+    // Require exact `\n` before the marker and `\n` or `\r\n` after the 3-digit status.
+    let body = stdout[..idx].strip_suffix('\n')?;
     let status_tail = &stdout[idx + CURL_HTTP_STATUS_MARKER.len()..];
-    let code_str = status_tail.strip_suffix('\n').unwrap_or(status_tail);
-    let code_str = code_str.strip_suffix('\r').unwrap_or(code_str);
+    let code_str = status_tail
+        .strip_suffix("\r\n")
+        .or_else(|| status_tail.strip_suffix('\n'))?;
     if code_str.len() != 3 || !code_str.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
@@ -480,10 +481,17 @@ mod tests {
             Err(CurlHttpError::InvalidOutput)
         );
         assert!(parse_curl_http_output("no marker here").is_none());
+        assert!(parse_curl_http_output(&format!("ok{CURL_HTTP_STATUS_MARKER}200\n")).is_none());
+        assert!(parse_curl_http_output(&format!("ok\n{CURL_HTTP_STATUS_MARKER}200")).is_none());
+        assert!(parse_curl_http_output(&format!("ok\n{CURL_HTTP_STATUS_MARKER}200\r")).is_none());
         assert!(parse_curl_http_output(&format!("ok\n{CURL_HTTP_STATUS_MARKER}99\n")).is_none());
         assert!(parse_curl_http_output(&format!("ok\n{CURL_HTTP_STATUS_MARKER}600\n")).is_none());
         assert!(
             parse_curl_http_output(&format!("ok\n{CURL_HTTP_STATUS_MARKER}200\nextra\n")).is_none()
+        );
+        assert_eq!(
+            parse_curl_http_output(&format!("ok\n{CURL_HTTP_STATUS_MARKER}200\r\n")),
+            Some(("ok", 200))
         );
         assert_eq!(
             parse_curl_http_output(&format!("ok\n{CURL_HTTP_STATUS_MARKER}429\n")),
