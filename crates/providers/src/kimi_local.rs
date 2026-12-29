@@ -23,8 +23,7 @@ const KIMI_META_MAX_BYTES: usize = 64 * 1024;
 const KIMI_DIR_SPECS: [&[&str]; 2] = [&[".kimi"], &[".kimi-code"]];
 const KIMI_ROOT_NAMES: [&str; 2] = [".kimi", ".kimi-code"];
 const KIMI_META_FILES: [&str; 2] = ["state.json", "metadata.json"];
-const KIMI_HINT: &str =
-    "Kimi CLI detected; run `pace budget set kimi <usd>/month` to track local spend.";
+pub(crate) const KIMI_HINT: &str = "Kimi CLI detected; run `pace auth set kimi` for live balance or `pace budget set kimi <usd>/month` to track local spend.";
 
 #[derive(Debug, Default, Deserialize)]
 struct KimiSessionMeta {
@@ -631,7 +630,7 @@ mod tests {
             snap.state,
             ProviderState::Unconfigured { ref hint }
                 if hint.as_str().contains("pace budget set kimi")
-                    && !hint.as_str().contains("pace auth")
+                    && hint.as_str().contains("pace auth set kimi")
         ));
 
         let dash_json = serde_json::to_string(&probe_all(&fs_handle, &NullCommandRunner, &clock))?;

@@ -111,24 +111,38 @@ pub struct ProviderProbeContext<'a> {
     pub allow_macos_keychain: bool,
     /// Whether per-provider fresh caches should be bypassed.
     pub force_live: bool,
+    /// OS or fixture secret store for opt-in Tier B API-key adapters.
+    pub secret_store: &'a dyn pace_core::SecretStore,
+    /// Preloaded non-secret slot index from `auth-index.json`.
+    pub auth_index: &'a crate::secret_store::AuthIndex,
 }
 
 /// Raw probe output produced by a [`ProviderAdapter`] before web-telemetry merging.
 pub struct ProviderProbeOutcome {
-    /// Raw provider snapshot.
+    /// Primary provider snapshot.
     pub snapshot: ProviderSnapshot,
+    /// Additional named-account snapshots emitted by multi-slot adapters.
+    pub extra_snapshots: Vec<ProviderSnapshot>,
     /// Optional Claude OAuth auth metadata for snapshot cache validation.
     pub(crate) claude_auth: Option<claude_pro::ClaudeSnapshotAuth>,
 }
 
 impl ProviderProbeOutcome {
-    /// Constructs a probe outcome with no Claude OAuth cache-key metadata.
+    /// Constructs a probe outcome with no Claude OAuth cache-key metadata or extra accounts.
     #[must_use]
     pub const fn new(snapshot: ProviderSnapshot) -> Self {
         Self {
             snapshot,
+            extra_snapshots: Vec::new(),
             claude_auth: None,
         }
+    }
+
+    /// Attaches additional named-account snapshots produced by a multi-slot adapter.
+    #[must_use]
+    pub fn with_extra_snapshots(mut self, extra_snapshots: Vec<ProviderSnapshot>) -> Self {
+        self.extra_snapshots = extra_snapshots;
+        self
     }
 }
 
@@ -180,6 +194,7 @@ impl ProviderAdapter for ClaudeAdapter {
         );
         ProviderProbeOutcome {
             snapshot,
+            extra_snapshots: Vec::new(),
             claude_auth: Some(auth),
         }
     }
@@ -263,6 +278,8 @@ impl ProviderAdapter for CopilotAdapter {
 struct KimiAdapter;
 struct CursorAdapter;
 struct AiderAdapter;
+struct OpenRouterAdapter;
+struct DeepSeekAdapter;
 
 impl ProviderAdapter for KimiAdapter {
     fn descriptor(&self) -> ProviderDescriptor {
@@ -270,11 +287,21 @@ impl ProviderAdapter for KimiAdapter {
     }
     fn detect_presence(&self, fs: &dyn FileSystem) -> Option<String> {
         kimi_local::detect_local_kimi_path(fs)
+            .or_else(|| crate::tier_b_balance::auth_index_path_for_provider(fs, ProviderId::Kimi))
     }
     fn probe(&self, ctx: &ProviderProbeContext<'_>) -> ProviderProbeOutcome {
-        ProviderProbeOutcome::new(kimi_local::probe_with_cache(
-            ctx.fs, ctx.cmd, ctx.clock, ctx.cache,
-        ))
+        if ctx
+            .auth_index
+            .entries
+            .iter()
+            .any(|e| e.provider_id == ProviderId::Kimi)
+        {
+            crate::moonshot_api::probe_slots(ctx)
+        } else {
+            ProviderProbeOutcome::new(kimi_local::probe_with_cache(
+                ctx.fs, ctx.cmd, ctx.clock, ctx.cache,
+            ))
+        }
     }
 }
 
@@ -306,6 +333,30 @@ impl ProviderAdapter for AiderAdapter {
     }
 }
 
+impl ProviderAdapter for OpenRouterAdapter {
+    fn descriptor(&self) -> ProviderDescriptor {
+        ProviderId::OpenRouter.descriptor()
+    }
+    fn detect_presence(&self, fs: &dyn FileSystem) -> Option<String> {
+        crate::tier_b_balance::auth_index_path_for_provider(fs, ProviderId::OpenRouter)
+    }
+    fn probe(&self, ctx: &ProviderProbeContext<'_>) -> ProviderProbeOutcome {
+        crate::openrouter::probe_slots(ctx)
+    }
+}
+
+impl ProviderAdapter for DeepSeekAdapter {
+    fn descriptor(&self) -> ProviderDescriptor {
+        ProviderId::DeepSeek.descriptor()
+    }
+    fn detect_presence(&self, fs: &dyn FileSystem) -> Option<String> {
+        crate::tier_b_balance::auth_index_path_for_provider(fs, ProviderId::DeepSeek)
+    }
+    fn probe(&self, ctx: &ProviderProbeContext<'_>) -> ProviderProbeOutcome {
+        crate::deepseek::probe_slots(ctx)
+    }
+}
+
 impl ProviderRegistry {
     /// Creates a registry from an ordered list of adapters.
     #[must_use]
@@ -313,7 +364,8 @@ impl ProviderRegistry {
         Self { adapters }
     }
 
-    /// Returns the default registry containing the 6 core providers plus 3 optional Tier A local adapters.
+    /// Returns the default registry containing the 6 core providers, 3 optional Tier A local
+    /// adapters, and 2 optional Tier B balance adapters (`Kimi` handles both tiers).
     #[must_use]
     pub fn default_builtin() -> Self {
         Self::new(vec![
@@ -326,6 +378,8 @@ impl ProviderRegistry {
             Box::new(KimiAdapter),
             Box::new(CursorAdapter),
             Box::new(AiderAdapter),
+            Box::new(OpenRouterAdapter),
+            Box::new(DeepSeekAdapter),
         ])
     }
 
@@ -354,6 +408,7 @@ fn panicked_provider_result(
     id: ProviderId,
 ) -> (
     ProviderSnapshot,
+    Vec<ProviderSnapshot>,
     u64,
     Option<claude_pro::ClaudeSnapshotAuth>,
 ) {
@@ -363,7 +418,7 @@ fn panicked_provider_result(
         clock,
         make_degraded(id, None, "provider probe thread panicked"),
     );
-    (merged, clock.now_unix_secs(), None)
+    (merged, Vec::new(), clock.now_unix_secs(), None)
 }
 
 fn assign_quota_models(providers: &mut [ProviderSnapshot]) {
@@ -438,6 +493,7 @@ struct CollectedSecondary {
 
 fn collect_secondary_accounts(
     primary: &ProviderSnapshot,
+    extras: &[ProviderSnapshot],
     cache: &CacheLoad,
     dashboard_now: u64,
 ) -> Vec<CollectedSecondary> {
@@ -454,6 +510,11 @@ fn collect_secondary_accounts(
     let mut seen_labels: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     if let Some(primary_label) = primary.account_label.as_ref() {
         seen_labels.insert(primary_label.as_str().to_owned());
+    }
+    for extra in extras {
+        if let Some(lbl) = extra.account_label.as_ref() {
+            seen_labels.insert(lbl.as_str().to_owned());
+        }
     }
     for acct in &entry.accounts {
         let Some(secondary) = snapshot_from_cached_account(
@@ -486,11 +547,13 @@ fn collect_secondary_accounts(
 fn push_provider_with_cached_accounts(
     normalized: &mut Vec<ProviderSnapshot>,
     mut primary: ProviderSnapshot,
+    extras: Vec<ProviderSnapshot>,
     cache: &CacheLoad,
     dashboard_now: u64,
 ) {
-    let secondary_accounts = collect_secondary_accounts(&primary, cache, dashboard_now);
-    if matches!(primary.state, ProviderState::Unconfigured { .. })
+    let secondary_accounts = collect_secondary_accounts(&primary, &extras, cache, dashboard_now);
+    if extras.is_empty()
+        && matches!(primary.state, ProviderState::Unconfigured { .. })
         && primary.last_attempt.is_none()
         && !secondary_accounts.is_empty()
     {
@@ -509,10 +572,11 @@ fn push_provider_with_cached_accounts(
         }
         return;
     }
-    if !secondary_accounts.is_empty() {
+    if extras.is_empty() && !secondary_accounts.is_empty() {
         primary = primary.with_account_active(Some(true));
     }
     normalized.push(primary);
+    normalized.extend(extras);
     normalized.extend(secondary_accounts.into_iter().map(|item| item.snapshot));
 }
 
@@ -521,28 +585,30 @@ struct ProbeSweepOpts<'a> {
     allow_macos_keychain: bool,
     force_live: bool,
     budget_tz: &'a crate::spend::SpendTimeZone,
+    secret_store: &'a dyn pace_core::SecretStore,
 }
 
-fn probe_all_with_registry(
-    registry: &ProviderRegistry,
-    fs: &dyn FileSystem,
-    cmd: &dyn CommandRunner,
-    clock: &dyn Clock,
-    opts: &ProbeSweepOpts<'_>,
-) -> (DashboardSnapshot, claude_pro::ClaudeSnapshotAuth) {
-    let cache = load_usage_cache(fs);
-    let ctx = ProviderProbeContext {
-        fs,
-        cmd,
-        clock,
-        cache: &cache,
-        persist_cache_root: opts.persist_cache_root,
-        allow_macos_keychain: opts.allow_macos_keychain,
-        force_live: opts.force_live,
-    };
-    let ctx_ref = &ctx;
+fn load_auth_index_or_empty(fs: &dyn FileSystem) -> crate::secret_store::AuthIndex {
+    match crate::secret_store::load_auth_index(fs) {
+        crate::secret_store::AuthIndexLoad::Loaded(idx) => idx,
+        crate::secret_store::AuthIndexLoad::Corrupt(err) => {
+            tracing::warn!(reason = %err, "ignoring corrupt auth-index.json");
+            crate::secret_store::AuthIndex::default()
+        }
+        crate::secret_store::AuthIndexLoad::Missing => crate::secret_store::AuthIndex::default(),
+    }
+}
 
-    let (snapshots, mut claude_auth) = thread::scope(|s| {
+fn run_adapters_parallel(
+    registry: &ProviderRegistry,
+    ctx_ref: &ProviderProbeContext<'_>,
+) -> (
+    Vec<(ProviderSnapshot, Vec<ProviderSnapshot>, u64)>,
+    claude_pro::ClaudeSnapshotAuth,
+) {
+    let fs = ctx_ref.fs;
+    let clock = ctx_ref.clock;
+    thread::scope(|s| {
         let handles: Vec<_> = registry
             .adapters()
             .iter()
@@ -568,7 +634,7 @@ fn probe_all_with_registry(
                                 a
                             }
                         });
-                        (merged, clock.now_unix_secs(), auth)
+                        (merged, outcome.extra_snapshots, clock.now_unix_secs(), auth)
                     }),
                 )
             })
@@ -577,20 +643,43 @@ fn probe_all_with_registry(
         let mut results = Vec::with_capacity(handles.len());
         let mut claude_auth = claude_pro::ClaudeSnapshotAuth::NonOauth;
         for (id, handle) in handles {
-            let (snap, ts, auth) = handle
+            let (snap, extras, ts, auth) = handle
                 .join()
                 .unwrap_or_else(|_| panicked_provider_result(fs, clock, id));
             if let Some(a) = auth {
                 claude_auth = a;
             }
-            results.push((snap, ts));
+            results.push((snap, extras, ts));
         }
         (results, claude_auth)
-    });
+    })
+}
+
+fn probe_all_with_registry(
+    registry: &ProviderRegistry,
+    fs: &dyn FileSystem,
+    cmd: &dyn CommandRunner,
+    clock: &dyn Clock,
+    opts: &ProbeSweepOpts<'_>,
+) -> (DashboardSnapshot, claude_pro::ClaudeSnapshotAuth) {
+    let cache = load_usage_cache(fs);
+    let auth_index = load_auth_index_or_empty(fs);
+    let ctx = ProviderProbeContext {
+        fs,
+        cmd,
+        clock,
+        cache: &cache,
+        persist_cache_root: opts.persist_cache_root,
+        allow_macos_keychain: opts.allow_macos_keychain,
+        force_live: opts.force_live,
+        secret_store: opts.secret_store,
+        auth_index: &auth_index,
+    };
+    let (snapshots, mut claude_auth) = run_adapters_parallel(registry, &ctx);
 
     let dashboard_now = clock.now_unix_secs();
     let mut normalized: Vec<ProviderSnapshot> = Vec::with_capacity(snapshots.len());
-    for (snap, provider_now) in snapshots {
+    for (snap, raw_extras, provider_now) in snapshots {
         let primary = advance_provider_to_now(
             snap,
             provider_now,
@@ -598,7 +687,19 @@ fn probe_all_with_registry(
             AdvanceLivePolicy::PreserveLive,
             "Quota window just reset; refreshing…",
         );
-        push_provider_with_cached_accounts(&mut normalized, primary, &cache, dashboard_now);
+        let extras: Vec<ProviderSnapshot> = raw_extras
+            .into_iter()
+            .map(|extra| {
+                advance_provider_to_now(
+                    extra,
+                    provider_now,
+                    dashboard_now,
+                    AdvanceLivePolicy::PreserveLive,
+                    "Quota window just reset; refreshing…",
+                )
+            })
+            .collect();
+        push_provider_with_cached_accounts(&mut normalized, primary, extras, &cache, dashboard_now);
     }
     match crate::budgets::load_budgets(fs) {
         crate::budgets::BudgetsLoad::Loaded(ref cfg) => {
@@ -635,38 +736,40 @@ fn probe_all_internal(
     fs: &dyn FileSystem,
     cmd: &dyn CommandRunner,
     clock: &dyn Clock,
-    persist_cache_root: Option<&Path>,
-    allow_macos_keychain: bool,
-    force_live: bool,
-    budget_tz: &crate::spend::SpendTimeZone,
+    opts: &ProbeSweepOpts<'_>,
 ) -> (DashboardSnapshot, claude_pro::ClaudeSnapshotAuth) {
     let registry = ProviderRegistry::default_builtin();
-    let opts = ProbeSweepOpts {
-        persist_cache_root,
-        allow_macos_keychain,
-        force_live,
-        budget_tz,
-    };
-    probe_all_with_registry(&registry, fs, cmd, clock, &opts)
+    probe_all_with_registry(&registry, fs, cmd, clock, opts)
 }
 
-/// Probes all 6 Tier-1 providers in parallel using the injected boundaries and a single cache load.
+/// Probes all registered providers in parallel using the injected boundaries and a caller-supplied
+/// [`pace_core::SecretStore`].
+#[must_use]
+pub fn probe_all_with_secret_store(
+    fs: &dyn FileSystem,
+    cmd: &dyn CommandRunner,
+    clock: &dyn Clock,
+    secret_store: &dyn pace_core::SecretStore,
+) -> DashboardSnapshot {
+    let tz = crate::spend::SpendTimeZone::FixedOffset(0);
+    let opts = ProbeSweepOpts {
+        persist_cache_root: None,
+        allow_macos_keychain: false,
+        force_live: false,
+        budget_tz: &tz,
+        secret_store,
+    };
+    probe_all_internal(fs, cmd, clock, &opts).0
+}
+
+/// Probes all registered providers in parallel using [`crate::secret_store::NullSecretStore`].
 #[must_use]
 pub fn probe_all(
     fs: &dyn FileSystem,
     cmd: &dyn CommandRunner,
     clock: &dyn Clock,
 ) -> DashboardSnapshot {
-    probe_all_internal(
-        fs,
-        cmd,
-        clock,
-        None,
-        false,
-        false,
-        &crate::spend::SpendTimeZone::FixedOffset(0),
-    )
-    .0
+    probe_all_with_secret_store(fs, cmd, clock, &crate::secret_store::NullSecretStore)
 }
 
 /// Probes the real host user environment (`$HOME` / XDG + real CLI subprocess probes).
@@ -674,22 +777,22 @@ pub fn probe_all(
 pub fn probe_local_system() -> DashboardSnapshot {
     let fs = RealFileSystem::from_env();
     let cmd = RealCommandRunner;
+    let secret_store = crate::secret_store::OsSecretStore::new(&cmd);
     let clock = SystemClock;
     let persist_cache = fs.cache_dir().map(std::path::PathBuf::from);
     if let Some(ref cache_dir) = persist_cache {
         crate::watchdog::maybe_sweep_once_for_cache_root(cache_dir);
     }
     let pre_web_fp = crate::web_telemetry::web_telemetry_state_fingerprint(&fs);
-    let mut snapshot = probe_all_internal(
-        &fs,
-        &cmd,
-        &clock,
-        persist_cache.as_deref(),
-        cfg!(target_os = "macos"),
-        true,
-        &crate::spend::SpendTimeZone::SystemLocal,
-    )
-    .0;
+    let tz = crate::spend::SpendTimeZone::SystemLocal;
+    let opts = ProbeSweepOpts {
+        persist_cache_root: persist_cache.as_deref(),
+        allow_macos_keychain: cfg!(target_os = "macos"),
+        force_live: true,
+        budget_tz: &tz,
+        secret_store: &secret_store,
+    };
+    let mut snapshot = probe_all_internal(&fs, &cmd, &clock, &opts).0;
     let post_web_fp = crate::web_telemetry::web_telemetry_state_fingerprint(&fs);
     if let Some(ref cache_dir) = persist_cache {
         let _ = crate::history::record_and_attach_allowance_history_if_web_unchanged(
@@ -1709,6 +1812,7 @@ pub fn run_locked_background_refresh() -> Option<DashboardSnapshot> {
     let cache_root = fs.cache_dir().map(PathBuf::from)?;
     let lock = acquire_background_refresh_run_lock(&cache_root)?;
     let cmd = RealCommandRunner;
+    let secret_store = crate::secret_store::OsSecretStore::new(&cmd);
     let clock = SystemClock;
     crate::watchdog::maybe_sweep_once_for_cache_root(&cache_root);
     let snapshot = probe_system_cached_with(
@@ -1721,6 +1825,7 @@ pub fn run_locked_background_refresh() -> Option<DashboardSnapshot> {
             allow_macos_keychain: cfg!(target_os = "macos"),
             force_live: false,
             budget_tz: crate::spend::SpendTimeZone::SystemLocal,
+            secret_store: &secret_store,
         },
     );
     drop(lock);
@@ -1786,6 +1891,7 @@ struct LiveProbeOpts<'a> {
     allow_macos_keychain: bool,
     force_live: bool,
     budget_tz: crate::spend::SpendTimeZone,
+    secret_store: &'a dyn pace_core::SecretStore,
 }
 
 fn probe_live_and_persist(
@@ -1799,15 +1905,14 @@ fn probe_live_and_persist(
     let pre_web_fp = crate::web_telemetry::web_telemetry_state_fingerprint(fs);
     let pre_budgets_fp = crate::budgets::budgets_state_fingerprint(fs);
     let pre_auth_index_fp = crate::secret_store::auth_index_state_fingerprint(fs);
-    let (raw_snapshot, fresh_claude_auth) = probe_all_internal(
-        fs,
-        cmd,
-        clock,
-        opts.persist_cache_root,
-        opts.allow_macos_keychain,
-        opts.force_live,
-        &opts.budget_tz,
-    );
+    let sweep_opts = ProbeSweepOpts {
+        persist_cache_root: opts.persist_cache_root,
+        allow_macos_keychain: opts.allow_macos_keychain,
+        force_live: opts.force_live,
+        budget_tz: &opts.budget_tz,
+        secret_store: opts.secret_store,
+    };
+    let (raw_snapshot, fresh_claude_auth) = probe_all_internal(fs, cmd, clock, &sweep_opts);
     let snapshot_now = raw_snapshot.captured_at_unix_secs;
     let post_web_fp = crate::web_telemetry::web_telemetry_state_fingerprint(fs);
     let (mut snapshot, claude_restored) = preserve_recent_live_on_timeout_inner(
@@ -1868,6 +1973,7 @@ struct ProbeCacheOpts<'a> {
     allow_macos_keychain: bool,
     force_live: bool,
     budget_tz: crate::spend::SpendTimeZone,
+    secret_store: &'a dyn pace_core::SecretStore,
 }
 
 fn probe_system_cached_with(
@@ -1921,6 +2027,7 @@ fn probe_system_cached_with(
             allow_macos_keychain: opts.allow_macos_keychain,
             force_live: opts.force_live,
             budget_tz: opts.budget_tz,
+            secret_store: opts.secret_store,
         },
     )
 }
@@ -1935,6 +2042,7 @@ struct AmbientProbeOpts<'a> {
     allow_background_refresh: bool,
     sweep_orphans_on_cold_miss: bool,
     budget_tz: crate::spend::SpendTimeZone,
+    secret_store: &'a dyn pace_core::SecretStore,
 }
 
 fn probe_system_ambient_with<F>(
@@ -2012,6 +2120,7 @@ where
             allow_macos_keychain: opts.allow_macos_keychain,
             force_live: false,
             budget_tz: opts.budget_tz,
+            secret_store: opts.secret_store,
         },
     );
     AmbientProbeResult {
@@ -2056,6 +2165,7 @@ where
             allow_background_refresh,
             sweep_orphans_on_cold_miss: false,
             budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
+            secret_store: &crate::secret_store::NullSecretStore,
         },
         spawn_refresh,
     )
@@ -2070,6 +2180,7 @@ where
 {
     let fs = RealFileSystem::from_env();
     let cmd = RealCommandRunner;
+    let secret_store = crate::secret_store::OsSecretStore::new(&cmd);
     let clock = SystemClock;
     let persist_cache = fs.cache_dir().map(PathBuf::from);
     probe_system_ambient_with(
@@ -2085,6 +2196,7 @@ where
             allow_background_refresh: !is_background_refresh_disabled(),
             sweep_orphans_on_cold_miss: true,
             budget_tz: crate::spend::SpendTimeZone::SystemLocal,
+            secret_store: &secret_store,
         },
         spawn_refresh,
     )
@@ -2102,6 +2214,7 @@ pub fn probe_local_system_ambient() -> DashboardSnapshot {
 pub fn probe_local_system_cached(ttl_secs: u64) -> DashboardSnapshot {
     let fs = RealFileSystem::from_env();
     let cmd = RealCommandRunner;
+    let secret_store = crate::secret_store::OsSecretStore::new(&cmd);
     let clock = SystemClock;
     let persist_cache = fs.cache_dir().map(std::path::PathBuf::from);
     if let Some(ref cache_dir) = persist_cache {
@@ -2117,6 +2230,7 @@ pub fn probe_local_system_cached(ttl_secs: u64) -> DashboardSnapshot {
             allow_macos_keychain: cfg!(target_os = "macos"),
             force_live: false,
             budget_tz: crate::spend::SpendTimeZone::SystemLocal,
+            secret_store: &secret_store,
         },
     )
 }
@@ -2127,6 +2241,7 @@ pub fn probe_local_system_cached(ttl_secs: u64) -> DashboardSnapshot {
 pub fn probe_local_system_fresh() -> DashboardSnapshot {
     let fs = RealFileSystem::from_env();
     let cmd = RealCommandRunner;
+    let secret_store = crate::secret_store::OsSecretStore::new(&cmd);
     let clock = SystemClock;
     let persist_cache = fs.cache_dir().map(std::path::PathBuf::from);
     if let Some(ref cache_dir) = persist_cache {
@@ -2142,6 +2257,7 @@ pub fn probe_local_system_fresh() -> DashboardSnapshot {
             allow_macos_keychain: cfg!(target_os = "macos"),
             force_live: true,
             budget_tz: crate::spend::SpendTimeZone::SystemLocal,
+            secret_store: &secret_store,
         },
     )
 }
@@ -2796,6 +2912,7 @@ mod tests {
                 allow_macos_keychain: false,
                 force_live: false,
                 budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
+                secret_store: &crate::secret_store::NullSecretStore,
             },
         );
         assert_eq!(cmd_a.curl_calls.load(Ordering::Acquire), 1);
@@ -2812,6 +2929,7 @@ mod tests {
                 allow_macos_keychain: false,
                 force_live: false,
                 budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
+                secret_store: &crate::secret_store::NullSecretStore,
             },
         );
         assert_eq!(cmd_a.curl_calls.load(Ordering::Acquire), 1);
@@ -2839,6 +2957,7 @@ mod tests {
                 allow_macos_keychain: false,
                 force_live: false,
                 budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
+                secret_store: &crate::secret_store::NullSecretStore,
             },
         );
         assert_eq!(cmd_b.curl_calls.load(Ordering::Acquire), 1);
@@ -3446,6 +3565,7 @@ mod tests {
                 allow_macos_keychain: false,
                 force_live: false,
                 budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
+                secret_store: &crate::secret_store::NullSecretStore,
             },
         );
         // Because Claude's attention file changed while `grok` ran, stale cache must not be written.
@@ -3464,6 +3584,7 @@ mod tests {
                 allow_macos_keychain: false,
                 force_live: false,
                 budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
+                secret_store: &crate::secret_store::NullSecretStore,
             },
         );
         let claude = second
@@ -3566,6 +3687,7 @@ mod tests {
             allow_macos_keychain: false,
             force_live,
             budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
+            secret_store: &crate::secret_store::NullSecretStore,
         }
     }
 
@@ -4588,6 +4710,7 @@ mod tests {
             allow_macos_keychain: false,
             force_live: true,
             budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
+            secret_store: &crate::secret_store::NullSecretStore,
         };
 
         let t0 = 1_765_000_000_u64;
@@ -4612,6 +4735,7 @@ mod tests {
             allow_macos_keychain: false,
             force_live: false,
             budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
+            secret_store: &crate::secret_store::NullSecretStore,
         };
         let cached = probe_system_cached_with(&fs, &cmd, &VirtualClock::new(t2 + 10), opts_cached);
 
@@ -4767,14 +4891,20 @@ mod tests {
     fn default_registry_covers_core_and_tier_a_adapters_and_sets_quota_models()
     -> Result<(), Box<dyn std::error::Error>> {
         let registry = super::ProviderRegistry::default_builtin();
-        assert_eq!(registry.len(), 9);
+        assert_eq!(registry.len(), 11);
         let ids: Vec<ProviderId> = registry
             .adapters()
             .iter()
             .map(|a| a.descriptor().id)
             .collect();
         let mut expected = ProviderId::ALL.to_vec();
-        expected.extend([ProviderId::Kimi, ProviderId::Cursor, ProviderId::Aider]);
+        expected.extend([
+            ProviderId::Kimi,
+            ProviderId::Cursor,
+            ProviderId::Aider,
+            ProviderId::OpenRouter,
+            ProviderId::DeepSeek,
+        ]);
         assert_eq!(ids, expected);
 
         let tmp = tempfile::TempDir::new()?;
@@ -4947,6 +5077,7 @@ mod tests {
             allow_macos_keychain: false,
             force_live: true,
             budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
+            secret_store: &crate::secret_store::NullSecretStore,
         };
         let prev_grok = test_live_provider(
             ProviderId::GrokUltra,
@@ -4978,15 +5109,14 @@ mod tests {
             jump_at: usize::MAX,
             calls: AtomicUsize::new(0),
         };
-        let _ = super::probe_all_internal(
-            &fs,
-            &cmd,
-            &baseline_clock,
-            opts.persist_cache_root,
-            opts.allow_macos_keychain,
-            opts.force_live,
-            &opts.budget_tz,
-        );
+        let sweep_opts = super::ProbeSweepOpts {
+            persist_cache_root: opts.persist_cache_root,
+            allow_macos_keychain: opts.allow_macos_keychain,
+            force_live: opts.force_live,
+            budget_tz: &opts.budget_tz,
+            secret_store: opts.secret_store,
+        };
+        let _ = super::probe_all_internal(&fs, &cmd, &baseline_clock, &sweep_opts);
         let probe_calls = baseline_clock.calls.load(Ordering::Relaxed);
 
         let midnight_clock = JumpAfterClock {
@@ -5114,6 +5244,7 @@ mod tests {
             allow_macos_keychain: false,
             force_live: false,
             budget_tz: &tz,
+            secret_store: &crate::secret_store::NullSecretStore,
         };
         let (snap, _) = super::probe_all_with_registry(&registry, &fs, &cmd, &clock, &opts);
         let ids: Vec<ProviderId> = snap.providers.iter().map(|p| p.id).collect();
@@ -5309,6 +5440,93 @@ mod tests {
             providers[4].quota_model,
             Some(pace_core::QuotaModel::SubscriptionWindow)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn tier_b_multi_account_corrupt_auth_index_and_fingerprint_invalidation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::TempDir::new()?;
+        let home = tmp.path().to_string_lossy().into_owned();
+        let cache_root = tmp.path().join(".cache");
+        let cfg_root = tmp.path().join(".config");
+        let fs = crate::fs_adapter::RealFileSystem::with_home(&home);
+        let cmd = crate::tier_b_balance::test_support::StubCurlRunner::new();
+        let clock = pace_core::VirtualClock::new(1_765_000_000);
+        let store = crate::tier_b_balance::test_support::MockSecretStore::new();
+
+        // Multi-account OpenRouter (`default` + `work`) deduplicates matching `usage.json` sibling.
+        let mut idx = crate::secret_store::AuthIndex::default();
+        for acct in ["default", "work"] {
+            idx.upsert(crate::secret_store::AuthIndexEntry {
+                provider_id: ProviderId::OpenRouter,
+                account_label: acct.to_owned(),
+                region: None,
+                updated_at_unix_secs: 1_765_000_000,
+                revision: 0,
+            })?;
+        }
+        crate::secret_store::save_auth_index_to_dir(&cfg_root, &idx)?;
+        store.insert(ProviderId::OpenRouter, "default", "sk-or-default-123");
+        store.insert(ProviderId::OpenRouter, "work", "sk-or-work-456");
+        std::fs::create_dir_all(cache_root.join("pace"))?;
+        std::fs::write(
+            cache_root.join("pace/usage.json"),
+            r#"{"providers":{"openrouter":{"accounts":[{"account_label":"work","windows":[{"kind":"monthly","used_ratio":0.9}]}]}}}"#,
+        )?;
+        cmd.on_url(
+            crate::openrouter::OPENROUTER_KEY_URL,
+            200,
+            r#"{"data":{"limit":20.0,"limit_remaining":10.0}}"#,
+        );
+        let snap = super::probe_all_with_secret_store(&fs, &cmd, &clock, &store);
+        let or_snaps: Vec<&ProviderSnapshot> = snap
+            .providers
+            .iter()
+            .filter(|p| p.id == ProviderId::OpenRouter)
+            .collect();
+        assert_eq!(or_snaps.len(), 2);
+        assert_eq!(
+            or_snaps
+                .iter()
+                .filter(|p| p.account_active == Some(true))
+                .count(),
+            1
+        );
+        assert_eq!(
+            or_snaps
+                .iter()
+                .filter(|p| p.account_active == Some(false))
+                .count(),
+            1
+        );
+
+        // Ambient snapshot cache invalidates when `auth-index.json` changes.
+        let r1 = super::probe_ambient_with(&fs, &cmd, &clock, Some(&cache_root), false, || false);
+        assert_eq!(r1.outcome, super::AmbientCacheOutcome::ColdMiss);
+        let r2 = super::probe_ambient_with(&fs, &cmd, &clock, Some(&cache_root), false, || false);
+        assert_eq!(r2.outcome, super::AmbientCacheOutcome::WarmHit);
+        idx.upsert(crate::secret_store::AuthIndexEntry {
+            provider_id: ProviderId::DeepSeek,
+            account_label: "default".to_owned(),
+            region: None,
+            updated_at_unix_secs: 1_765_000_001,
+            revision: 0,
+        })?;
+        crate::secret_store::save_auth_index_to_dir(&cfg_root, &idx)?;
+        let r3 = super::probe_ambient_with(&fs, &cmd, &clock, Some(&cache_root), false, || false);
+        assert_eq!(r3.outcome, super::AmbientCacheOutcome::ColdMiss);
+
+        // Corrupt `auth-index.json` falls back gracefully to empty index without panicking.
+        // Without `usage.json`, only the 6 core providers remain visible.
+        std::fs::write(cfg_root.join("pace/auth-index.json"), "{corrupt")?;
+        std::fs::remove_file(cache_root.join("pace/usage.json"))?;
+        let corrupt_snap = super::probe_all_with_secret_store(&fs, &cmd, &clock, &store);
+        assert_eq!(corrupt_snap.total_providers, 6);
+
+        // `probe_fixture_dir` uses `NullSecretStore` and never touches host keyring.
+        let fix_snap = super::probe_fixture_dir(&home, 1_765_000_000);
+        assert_eq!(fix_snap.total_providers, 6);
         Ok(())
     }
 }
