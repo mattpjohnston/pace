@@ -1,7 +1,7 @@
 use crate::cache::{CacheLoad, detect_first_home_entry, probe_local_only_with_cache};
 use crate::spend::{
-    CachedSpendEvent, CandidateFile, DateMapper, ParsedCachedFile, collect_single_file_roots,
-    optional_cost_fields, parse_json_timestamp_unix, parse_nonneg_cost_raw, replay_extra_events,
+    CachedSpendEvent, DateMapper, ParsedCachedFile, optional_cost_fields,
+    parse_json_timestamp_unix, parse_nonneg_cost_raw, replay_extra_events,
 };
 use pace_core::{
     Clock, CommandRunner, ExactMicroDecimal, FileSystem, FsError, ProviderId, ProviderSnapshot,
@@ -16,7 +16,7 @@ const CURSOR_DIR_SPECS: [&[&str]; 3] = [
     &["Library", "Application Support", "Cursor"],
 ];
 // Canonical precedence: explicit Pace export wins over third-party tracker log.
-const CURSOR_FILE_SPECS: [(&[&str], &str); 2] = [
+pub(crate) const CURSOR_FILE_SPECS: [(&[&str], &str); 2] = [
     (&[".cache", "pace"], "cursor-usage.jsonl"),
     (&[".cursor-usage-tracker", "logs"], "usage-tokens.jsonl"),
 ];
@@ -62,17 +62,6 @@ pub fn probe_with_cache(
         clock,
         cache,
     )
-}
-
-/// Collects optional strictly non-secret Cursor usage export JSONL files.
-#[must_use]
-pub(crate) fn collect_cursor_roots(
-    fs: &dyn FileSystem,
-    home: &str,
-    cutoff_secs: u64,
-    partial: &mut bool,
-) -> Vec<(String, Vec<CandidateFile>)> {
-    collect_single_file_roots(fs, home, &CURSOR_FILE_SPECS, cutoff_secs, partial)
 }
 
 /// Parses one non-secret Cursor usage export JSONL file using symlink-safe reads.
@@ -123,6 +112,8 @@ pub(crate) fn parse_cursor_file(
                 ts_inferred: parsed_ts.is_none(),
                 provider: ProviderId::Cursor,
                 model,
+                model_is_explicit: true,
+                model_ts_unix_secs: parsed_ts,
                 project: "cursor".to_owned(),
                 tokens,
                 session_id: None,
@@ -343,10 +334,11 @@ mod tests {
             "/.aider",
             "/.config/aider",
         ];
-        let home_str = home.to_string_lossy().into_owned();
+        let home_norm = home.to_string_lossy().replace('\\', "/");
         let paths = seen.lock().map_err(|_| "mutex poisoned")?.clone();
         for p in &paths {
-            let rel = p.strip_prefix(&home_str).unwrap_or(p.as_str());
+            let p_norm = p.replace('\\', "/");
+            let rel = p_norm.strip_prefix(&home_norm).unwrap_or(p_norm.as_str());
             assert!(
                 allowed_suffixes.contains(&rel),
                 "unexpected path accessed outside allowlist: {rel}"
@@ -373,6 +365,17 @@ mod tests {
         let clock = VirtualClock::new(1_765_022_500);
         let spend = probe_spend(&fs_handle, &NullCommandRunner, &clock, 0, 7, None, true);
         assert_eq!(spend.today.total_tokens, 0);
+
+        // Also test a symlinked export file directly inside a real `~/.cache/pace` directory.
+        fs::remove_file(home.join(".cache/pace"))?;
+        fs::create_dir_all(home.join(".cache/pace"))?;
+        std::os::unix::fs::symlink(
+            outside.path().join("cursor-usage.jsonl"),
+            home.join(".cache/pace/cursor-usage.jsonl"),
+        )?;
+        assert_eq!(detect_local_cursor_path(&fs_handle), None);
+        let spend_file_sym = probe_spend(&fs_handle, &NullCommandRunner, &clock, 0, 7, None, true);
+        assert_eq!(spend_file_sym.today.total_tokens, 0);
         Ok(())
     }
 }

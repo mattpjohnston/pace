@@ -1596,25 +1596,40 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt as _;
             let p = home.join(".aider/analytics.jsonl");
+            let cache_dir = home.join(".cache");
+            // Seed a warm cache entry first, then `chmod 000` (unchanged mtime/size).
+            let (_, mut warm) = tier_a_budget_cfg_and_providers()?;
+            attach_local_budgets(
+                &fs,
+                &NullCommandRunner,
+                &clock,
+                0,
+                Some(&cache_dir),
+                &cfg,
+                &mut warm,
+            );
+            assert_eq!(warm[1].source_health, SourceHealth::LiveLocal);
             let orig = std::fs::metadata(&p)?.permissions();
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o000))?;
+            let can_read = std::fs::File::open(&p).is_ok();
             let (_, mut aider_unreadable) = tier_a_budget_cfg_and_providers()?;
             attach_local_budgets(
                 &fs,
                 &NullCommandRunner,
                 &clock,
                 0,
-                None,
+                Some(&cache_dir),
                 &cfg,
                 &mut aider_unreadable,
             );
-            let _ = std::fs::set_permissions(&p, orig);
-            if matches!(&aider_unreadable[1].state, ProviderState::Degraded { .. }) {
+            if !can_read {
+                assert_ne!(aider_unreadable[1].source_health, SourceHealth::LiveLocal);
                 assert!(matches!(
                     &aider_unreadable[1].state,
                     ProviderState::Degraded { reason } if reason.as_str().contains("incomplete")
                 ));
             }
+            let _ = std::fs::set_permissions(&p, orig);
         }
         Ok(())
     }

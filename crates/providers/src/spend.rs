@@ -17,7 +17,7 @@ use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 
-const LEDGER_CACHE_VERSION: u32 = 23;
+const LEDGER_CACHE_VERSION: u32 = 24;
 const LEDGER_CACHE_MIGRATABLE_VERSION: u32 = 21;
 const LEDGER_CACHE_FILE: &str = "token-ledger-v2.json";
 const LEDGER_LOCK_FILE: &str = "token-ledger.lock";
@@ -209,6 +209,10 @@ pub(crate) struct CachedSpendEvent {
     pub(crate) ts_inferred: bool,
     pub(crate) provider: ProviderId,
     pub(crate) model: String,
+    #[serde(default)]
+    pub(crate) model_is_explicit: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) model_ts_unix_secs: Option<u64>,
     pub(crate) project: String,
     pub(crate) tokens: TokenCounts,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -427,10 +431,11 @@ fn load_ledger_cache(cache_root: Option<&Path>, zone_key: &str) -> TokenLedgerCa
         Ok(mut parsed)
             if matches!(
                 parsed.version,
-                LEDGER_CACHE_MIGRATABLE_VERSION..=LEDGER_CACHE_VERSION
+                LEDGER_CACHE_MIGRATABLE_VERSION..=22 | LEDGER_CACHE_VERSION
             ) =>
         {
-            // Preserve retained history from v21/v22 ledgers on upgrade; new fields default empty.
+            // Migrate v21/v22 ledgers cleanly, while forcing v23 ledgers written before
+            // `ts_inferred` and the Cursor cache-only prefilter to rebuild from disk.
             parsed.version = LEDGER_CACHE_VERSION;
             // Backfill per-entry zone_key from legacy ledger-level zone_key so timezone changes
             // invalidate live files while preserving pruned history across time zones.
@@ -924,29 +929,6 @@ pub(crate) fn push_candidate_with_aux_fingerprint(
         aux_mtime_nanos: aux_fingerprint.0,
         aux_size_bytes: aux_fingerprint.1,
     });
-}
-
-pub(crate) fn collect_single_file_roots(
-    fs: &dyn FileSystem,
-    home: &str,
-    specs: &[(&[&str], &str)],
-    cutoff_secs: u64,
-    partial: &mut bool,
-) -> Vec<(String, Vec<CandidateFile>)> {
-    let mut roots = Vec::with_capacity(specs.len());
-    for &(segs, filename) in specs {
-        let Some(root_seg) = segs.first() else {
-            continue;
-        };
-        let root_path = join_path(home, &[root_seg]);
-        let mut found = Vec::new();
-        if let Some(dir) = resolve_real_dir_under(fs, home, segs, partial) {
-            let full = join_path(&dir, &[filename]);
-            push_candidate_if_recent(fs, full, None, cutoff_secs, &mut found, partial);
-        }
-        roots.push((root_path, found));
-    }
-    roots
 }
 
 pub(crate) struct CandidateFile {
@@ -8221,7 +8203,17 @@ fn load_or_parse_extra_events(
         && cached.aux_mtime_nanos == file.aux_mtime_nanos
         && cached.aux_size_bytes == file.aux_size_bytes
     {
-        return cached.extra_events.clone();
+        // Re-check readability on warm hits so `chmod 000` (unchanged mtime/size) cannot stay collected.
+        match ctx.fs.read_regular_bytes_bounded(&file.path, 0) {
+            Ok(_) => return cached.extra_events.clone(),
+            Err(err) => {
+                if is_read_failure(&err) {
+                    *partial = true;
+                }
+                updates.files_remove.insert(file.path);
+                return Vec::new();
+            }
+        }
     }
     let parsed = match parse_fn(ctx.fs, &file.path, ctx.dates) {
         Ok(p) => p,
@@ -8262,12 +8254,18 @@ fn load_or_parse_extra_events(
     events
 }
 
+#[derive(Default)]
+struct PrunedTierA {
+    events: Vec<CachedSpendEvent>,
+    fallback_entries: Vec<SpendRollupEntry>,
+}
+
 fn collect_pruned_extra_events(
     ctx: &CopilotScanCtx<'_>,
     pruned_root: &str,
     seen_keys: &HashSet<String>,
-) -> Vec<CachedSpendEvent> {
-    let mut out = Vec::new();
+) -> PrunedTierA {
+    let mut out = PrunedTierA::default();
     for (path, cached) in &ctx.cache.files {
         if seen_keys.contains(path) || !path_under_dir(path, pruned_root) {
             continue;
@@ -8276,7 +8274,11 @@ fn collect_pruned_extra_events(
         if mtime_secs < ctx.max_retention_cutoff || !is_missing_on_disk(ctx.fs, path) {
             continue;
         }
-        out.extend(cached.extra_events.iter().cloned());
+        if cached.extra_events.is_empty() {
+            out.fallback_entries.extend(cached.entries.iter().cloned());
+        } else {
+            out.events.extend(cached.extra_events.iter().cloned());
+        }
     }
     out
 }
@@ -8295,6 +8297,7 @@ fn scan_kimi_spend_logs(
         crate::kimi_local::collect_kimi_roots(ctx.fs, ctx.home, ctx.cutoff_secs, &mut prov_partial);
     let mut found_any = false;
     let mut all_events = Vec::new();
+    let mut fallback_entries = Vec::new();
     for (pruned_root, files) in roots {
         if !files.is_empty() {
             found_any = true;
@@ -8309,7 +8312,9 @@ fn scan_kimi_spend_logs(
                 crate::kimi_local::parse_kimi_file,
             ));
         }
-        all_events.extend(collect_pruned_extra_events(ctx, &pruned_root, seen_keys));
+        let pruned = collect_pruned_extra_events(ctx, &pruned_root, seen_keys);
+        all_events.extend(pruned.events);
+        fallback_entries.extend(pruned.fallback_entries);
     }
     let reconciled = crate::kimi_local::reconcile_kimi_events(all_events);
     if reconciled.iter().any(|ev| ev.ts_inferred) {
@@ -8322,7 +8327,9 @@ fn scan_kimi_spend_logs(
     } else if found_any {
         collected_tier_a.insert(ProviderId::Kimi);
     }
-    replay_extra_events(ctx.dates, &reconciled)
+    let mut out = replay_extra_events(ctx.dates, &reconciled);
+    out.extend(fallback_entries);
+    out
 }
 
 #[allow(
@@ -8331,64 +8338,90 @@ fn scan_kimi_spend_logs(
 )]
 fn scan_canonical_tier_a_provider(
     id: ProviderId,
-    roots: &[(String, Vec<CandidateFile>)],
+    specs: &[(&[&str], &str)],
     parse_fn: TierAParser,
     ctx: &CopilotScanCtx<'_>,
     updates: &mut LedgerUpdates,
     seen_keys: &mut HashSet<String>,
-    prov_partial: &mut bool,
     partial_providers: &mut BTreeSet<ProviderId>,
     collected_tier_a: &mut BTreeSet<ProviderId>,
     undated_tier_a: &mut BTreeSet<ProviderId>,
     recent_tokens: &mut u64,
 ) -> Vec<SpendRollupEntry> {
+    let mut prov_partial = false;
     let mut winning_events: Option<Vec<CachedSpendEvent>> = None;
+    let mut winning_fallback: Vec<SpendRollupEntry> = Vec::new();
     let mut found_live = false;
-    for (pruned_root, files) in roots {
-        if winning_events.is_some() || *prov_partial {
-            // Keep canonical source precedence: ignore secondary files once primary wins or fails.
+    let mut pruned_roots = Vec::with_capacity(specs.len());
+
+    // Pass 1: prefer a live file in canonical order, isolating discovery errors per root so
+    // an inaccessible secondary directory never marks a healthy live primary as partial.
+    for &(segs, filename) in specs {
+        let Some(root_seg) = segs.first() else {
+            continue;
+        };
+        let root_path = join_path(ctx.home, &[root_seg]);
+        pruned_roots.push(root_path);
+        let mut root_partial = false;
+        let mut files = Vec::new();
+        if let Some(dir) = resolve_real_dir_under(ctx.fs, ctx.home, segs, &mut root_partial) {
+            let full = join_path(&dir, &[filename]);
+            push_candidate_if_recent(
+                ctx.fs,
+                full,
+                None,
+                ctx.cutoff_secs,
+                &mut files,
+                &mut root_partial,
+            );
+        }
+        if found_live || prov_partial {
             for file in files {
-                seen_keys.insert(file.path.clone());
+                seen_keys.insert(file.path);
             }
             continue;
         }
-        if let Some(first) = files.iter().next() {
+        if let Some(first) = files.into_iter().next() {
             found_live = true;
-            let file = CandidateFile {
-                path: first.path.clone(),
-                mtime_secs: first.mtime_secs,
-                mtime_nanos: first.mtime_nanos,
-                file_size_bytes: first.file_size_bytes,
-                aux_mtime_nanos: first.aux_mtime_nanos,
-                aux_size_bytes: first.aux_size_bytes,
-            };
             winning_events = Some(load_or_parse_extra_events(
                 ctx,
-                file,
+                first,
                 updates,
                 seen_keys,
-                prov_partial,
+                &mut prov_partial,
                 parse_fn,
             ));
-        } else {
+        } else if root_partial {
+            prov_partial = true;
+        }
+    }
+
+    // Pass 2: fall back to retained cache only when no live file was found or errored.
+    if winning_events.is_none() && !prov_partial {
+        for pruned_root in &pruned_roots {
             let pruned = collect_pruned_extra_events(ctx, pruned_root, seen_keys);
-            if !pruned.is_empty() {
-                winning_events = Some(pruned);
+            if !pruned.events.is_empty() || !pruned.fallback_entries.is_empty() {
+                winning_events = Some(pruned.events);
+                winning_fallback = pruned.fallback_entries;
+                break;
             }
         }
     }
+
     let events = winning_events.unwrap_or_default();
     if events.iter().any(|ev| ev.ts_inferred) {
         undated_tier_a.insert(id);
     }
     *recent_tokens =
         recent_tokens.saturating_add(recent_tokens_from_extra_events(&events, ctx.now_secs));
-    if *prov_partial {
+    if prov_partial {
         partial_providers.insert(id);
     } else if found_live {
         collected_tier_a.insert(id);
     }
-    replay_extra_events(ctx.dates, &events)
+    let mut out = replay_extra_events(ctx.dates, &events);
+    out.extend(winning_fallback);
+    out
 }
 
 fn scan_tier_a_spend_logs(
@@ -8409,33 +8442,25 @@ fn scan_tier_a_spend_logs(
         undated_tier_a,
         recent_tokens,
     );
-    let mut aider_partial = false;
-    let aider_roots =
-        crate::aider::collect_aider_roots(ctx.fs, ctx.home, ctx.cutoff_secs, &mut aider_partial);
     entries.extend(scan_canonical_tier_a_provider(
         ProviderId::Aider,
-        &aider_roots,
+        &crate::aider::AIDER_FILE_SPECS,
         crate::aider::parse_aider_file,
         ctx,
         updates,
         seen_keys,
-        &mut aider_partial,
         partial_providers,
         collected_tier_a,
         undated_tier_a,
         recent_tokens,
     ));
-    let mut cursor_partial = false;
-    let cursor_roots =
-        crate::cursor::collect_cursor_roots(ctx.fs, ctx.home, ctx.cutoff_secs, &mut cursor_partial);
     entries.extend(scan_canonical_tier_a_provider(
         ProviderId::Cursor,
-        &cursor_roots,
+        &crate::cursor::CURSOR_FILE_SPECS,
         crate::cursor::parse_cursor_file,
         ctx,
         updates,
         seen_keys,
-        &mut cursor_partial,
         partial_providers,
         collected_tier_a,
         undated_tier_a,
@@ -17703,7 +17728,8 @@ mod tests {
         );
         assert_eq!(active.recent_tokens_per_min, Some(300));
 
-        // Rewrite ledger to version 22 stripping new Tier A fields and verify clean upgrade.
+        // Genuine retained-cache v22 migration: prune live file, strip `extra_events`,
+        // rewrite version to 22, and confirm retained `entries` survive upgrade to v24.
         let mut ledger_val: serde_json::Value = serde_json::from_slice(&fs::read(&ledger_path)?)?;
         let obj = ledger_val.as_object_mut().ok_or("ledger obj")?;
         obj.insert("version".to_owned(), serde_json::Value::from(22));
@@ -17718,10 +17744,59 @@ mod tests {
                 entry.remove("extra_events");
             }
         }
+        fs::remove_file(export_dir.join("analytics.jsonl"))?;
         fs::write(&ledger_path, serde_json::to_vec(&ledger_val)?)?;
-
-        // Reproject cached event across UTC+2 midnight (23:50Z -> 2025-12-07 01:50+02) and verify 5m expiry.
         let clock_expired = VirtualClock::new(ts + 301);
+        let migrated = probe_spend(
+            &fs_handle,
+            &NullCommandRunner,
+            &clock_expired,
+            0,
+            7,
+            Some(&cache_dir),
+            false,
+        );
+        assert_eq!(migrated.today.total_tokens, 1_500);
+        assert_eq!(migrated.recent_tokens_per_min, None);
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&ledger_path)?)?;
+        assert_eq!(
+            saved.get("version").and_then(serde_json::Value::as_u64),
+            Some(u64::from(super::LEDGER_CACHE_VERSION))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tier_a_retained_tz_v23_rebuild_and_live_secondary_precedence_hold()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let home = tmp.path();
+        let cache_dir = home.join(".cache");
+        let ledger_path = cache_dir.join("pace").join(super::LEDGER_CACHE_FILE);
+        let export_dir = home.join(".aider");
+        fs::create_dir_all(&export_dir)?;
+        let ts = 1_765_065_000_u64; // 2025-12-06T23:50:00Z
+        let fs_handle = RealFileSystem::with_home(home.to_string_lossy().into_owned());
+        let clock_active = VirtualClock::new(ts + 60);
+        let clock_expired = VirtualClock::new(ts + 301);
+
+        // Genuine retained-cache Tier A timezone reprojection (live file deleted after v24 seed).
+        fs::write(
+            export_dir.join("analytics.jsonl"),
+            format!(
+                r#"{{"event":"message_send","time":{ts},"properties":{{"main_model":"gpt-4o","prompt_tokens":1000,"completion_tokens":500,"cost":0.5}}}}"#
+            ),
+        )?;
+        let _ = probe_spend(
+            &fs_handle,
+            &NullCommandRunner,
+            &clock_active,
+            0,
+            7,
+            Some(&cache_dir),
+            false,
+        );
+        fs::remove_file(export_dir.join("analytics.jsonl"))?;
         let tz_plus2 = probe_spend(
             &fs_handle,
             &NullCommandRunner,
@@ -17734,11 +17809,114 @@ mod tests {
         assert_eq!(tz_plus2.recent_tokens_per_min, None);
         assert_eq!(tz_plus2.today_date, "2025-12-07");
         assert_eq!(tz_plus2.today.total_tokens, 1_500);
-        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&ledger_path)?)?;
-        assert_eq!(
-            saved.get("version").and_then(serde_json::Value::as_u64),
-            Some(u64::from(super::LEDGER_CACHE_VERSION))
+
+        // Stale v23 cache MUST rebuild from disk (even when mtime+size match cached Cursor entry).
+        let cursor_dir = cache_dir.join("pace");
+        fs::create_dir_all(&cursor_dir)?;
+        let cursor_file = cursor_dir.join("cursor-usage.jsonl");
+        fs::write(
+            &cursor_file,
+            format!(r#"{{"timestamp":{ts},"model":"claude-sonnet-4","cache_read_tokens":4000}}"#),
+        )?;
+        let _ = probe_spend(
+            &fs_handle,
+            &NullCommandRunner,
+            &clock_expired,
+            7_200,
+            7,
+            Some(&cache_dir),
+            false,
         );
+        let mut stale_v23: serde_json::Value = serde_json::from_slice(&fs::read(&ledger_path)?)?;
+        let stale_obj = stale_v23.as_object_mut().ok_or("v23 obj")?;
+        stale_obj.insert("version".to_owned(), serde_json::Value::from(23));
+        if let Some(files) = stale_obj
+            .get_mut("files")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            for (k, entry) in files {
+                if k.ends_with("cursor-usage.jsonl")
+                    && let Some(evs) = entry
+                        .get_mut("extra_events")
+                        .and_then(serde_json::Value::as_array_mut)
+                    && let Some(toks) = evs
+                        .first_mut()
+                        .and_then(|e| e.get_mut("tokens"))
+                        .and_then(serde_json::Value::as_object_mut)
+                {
+                    toks.insert("cache_read".to_owned(), serde_json::Value::from(999_999));
+                }
+            }
+        }
+        fs::write(&ledger_path, serde_json::to_vec(&stale_v23)?)?;
+        let rebuilt = probe_spend(
+            &fs_handle,
+            &NullCommandRunner,
+            &clock_expired,
+            7_200,
+            7,
+            Some(&cache_dir),
+            false,
+        );
+        let cursor_rebuilt = rebuilt
+            .by_provider
+            .iter()
+            .find(|p| p.provider_id == ProviderId::Cursor)
+            .ok_or("missing rebuilt cursor")?;
+        assert_eq!(cursor_rebuilt.today_tokens, 4_000);
+        Ok(())
+    }
+
+    #[test]
+    fn tier_a_live_secondary_beats_pruned_primary_cache() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let tmp = TempDir::new()?;
+        let home = tmp.path();
+        let cache_dir = home.join(".cache");
+        let export_dir = home.join(".aider");
+        let secondary_dir = home.join(".config/aider");
+        fs::create_dir_all(&export_dir)?;
+        fs::create_dir_all(&secondary_dir)?;
+        let ts = 1_765_065_000_u64;
+        fs::write(
+            export_dir.join("analytics.jsonl"),
+            format!(
+                r#"{{"event":"message_send","time":{ts},"properties":{{"main_model":"gpt-4o","prompt_tokens":1000,"completion_tokens":500,"cost":0.5}}}}"#
+            ),
+        )?;
+        let fs_handle = RealFileSystem::with_home(home.to_string_lossy().into_owned());
+        let clock = VirtualClock::new(ts + 301);
+        let _ = probe_spend(
+            &fs_handle,
+            &NullCommandRunner,
+            &clock,
+            0,
+            7,
+            Some(&cache_dir),
+            false,
+        );
+        fs::remove_file(export_dir.join("analytics.jsonl"))?;
+        fs::write(
+            secondary_dir.join("analytics.jsonl"),
+            format!(
+                r#"{{"event":"message_send","time":{ts},"properties":{{"main_model":"gpt-4o","prompt_tokens":200,"completion_tokens":50,"cost":0.05}}}}"#
+            ),
+        )?;
+        let live_secondary = probe_spend(
+            &fs_handle,
+            &NullCommandRunner,
+            &clock,
+            0,
+            7,
+            Some(&cache_dir),
+            false,
+        );
+        let aider_sec = live_secondary
+            .by_provider
+            .iter()
+            .find(|p| p.provider_id == ProviderId::Aider)
+            .ok_or("missing live secondary aider")?;
+        assert_eq!(aider_sec.today_tokens, 250);
         Ok(())
     }
 }

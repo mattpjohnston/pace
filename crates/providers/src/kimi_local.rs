@@ -109,6 +109,8 @@ struct KimiMsgAcc {
     ts_unix_secs: u64,
     has_explicit_ts: bool,
     model: Option<String>,
+    model_ts: Option<u64>,
+    model_is_explicit: bool,
     project: String,
     session_id: Option<String>,
     message_id: Option<String>,
@@ -394,8 +396,24 @@ fn extract_status_update(line: KimiWireLine) -> Option<KimiStatusUpdate> {
     })
 }
 
+fn should_replace_kimi_model(prev: &KimiMsgAcc, incoming: &KimiMsgAcc) -> bool {
+    let Some(in_model) = incoming.model.as_deref() else {
+        return false;
+    };
+    let Some(prev_model) = prev.model.as_deref() else {
+        return true;
+    };
+    match (prev.model_is_explicit, incoming.model_is_explicit) {
+        (false, true) => true,
+        (true, false) => false,
+        _ => {
+            (incoming.model_ts.is_some(), incoming.model_ts, in_model)
+                > (prev.model_ts.is_some(), prev.model_ts, prev_model)
+        }
+    }
+}
+
 fn merge_kimi_acc(prev: &mut KimiMsgAcc, incoming: KimiMsgAcc) {
-    let prev_tokens = prev.tokens;
     prev.tokens = TokenCounts {
         input: prev.tokens.input.max(incoming.tokens.input),
         output: prev.tokens.output.max(incoming.tokens.output),
@@ -403,56 +421,38 @@ fn merge_kimi_acc(prev: &mut KimiMsgAcc, incoming: KimiMsgAcc) {
         cache_write: prev.tokens.cache_write.max(incoming.tokens.cache_write),
         reasoning: 0,
     };
-    let take_incoming_meta = match (prev.has_explicit_ts, incoming.has_explicit_ts) {
+    let take_ts = match (prev.has_explicit_ts, incoming.has_explicit_ts) {
         (false, true) => true,
         (true, false) => false,
-        (true, true) => match incoming.ts_unix_secs.cmp(&prev.ts_unix_secs) {
-            std::cmp::Ordering::Greater => true,
-            std::cmp::Ordering::Less => false,
-            std::cmp::Ordering::Equal => {
-                (
-                    incoming.tokens.output,
-                    incoming.tokens.total(),
-                    incoming.model.as_deref(),
-                ) > (
-                    prev_tokens.output,
-                    prev_tokens.total(),
-                    prev.model.as_deref(),
-                )
-            }
-        },
-        (false, false) => {
-            (
-                incoming.tokens.output,
-                incoming.tokens.total(),
-                incoming.model.as_deref(),
-            ) > (
-                prev_tokens.output,
-                prev_tokens.total(),
-                prev.model.as_deref(),
-            )
-        }
+        (true, true) | (false, false) => incoming.ts_unix_secs > prev.ts_unix_secs,
     };
-    if take_incoming_meta {
+    if take_ts {
         prev.ts_unix_secs = incoming.ts_unix_secs;
         prev.has_explicit_ts = incoming.has_explicit_ts;
-        if incoming.model.is_some() {
-            prev.model = incoming.model;
-        }
-    } else if prev.model.is_none() && incoming.model.is_some() {
+    }
+    if should_replace_kimi_model(prev, &incoming) {
         prev.model = incoming.model;
+        prev.model_ts = incoming.model_ts;
+        prev.model_is_explicit = incoming.model_is_explicit;
     }
 }
 
 fn acc_to_event(rec: KimiMsgAcc, meta_model: Option<&str>) -> CachedSpendEvent {
+    let (model, model_is_explicit, model_ts_unix_secs) = match rec.model {
+        Some(m) => (m, rec.model_is_explicit, rec.model_ts),
+        None => (
+            meta_model.map_or_else(|| "unknown".to_owned(), ToOwned::to_owned),
+            false,
+            None,
+        ),
+    };
     CachedSpendEvent {
         ts_unix_secs: rec.ts_unix_secs,
         ts_inferred: !rec.has_explicit_ts,
         provider: ProviderId::Kimi,
-        model: rec
-            .model
-            .or_else(|| meta_model.map(ToOwned::to_owned))
-            .unwrap_or_else(|| "unknown".to_owned()),
+        model,
+        model_is_explicit,
+        model_ts_unix_secs,
         project: rec.project,
         tokens: rec.tokens,
         session_id: rec.session_id,
@@ -474,6 +474,10 @@ pub(crate) fn reconcile_kimi_events(events: Vec<CachedSpendEvent>) -> Vec<Cached
             let rec = KimiMsgAcc {
                 ts_unix_secs: ev.ts_unix_secs,
                 has_explicit_ts: !ev.ts_inferred,
+                model_ts: ev.model_ts_unix_secs.or_else(|| {
+                    (ev.model_is_explicit && !ev.ts_inferred).then_some(ev.ts_unix_secs)
+                }),
+                model_is_explicit: model.is_some() && ev.model_is_explicit,
                 model,
                 project: ev.project,
                 session_id: Some(sid.clone()),
@@ -516,6 +520,8 @@ pub(crate) fn parse_kimi_file(
         let rec = KimiMsgAcc {
             ts_unix_secs: update.ts.unwrap_or(fallback_ts),
             has_explicit_ts: update.ts.is_some(),
+            model_ts: update.model.as_ref().and(update.ts),
+            model_is_explicit: update.model.is_some(),
             model: update.model,
             project: project.clone(),
             session_id: session_id.clone(),
@@ -583,6 +589,8 @@ mod tests {
                     "\n",
                     r#"{{"type":"SteerInput","text":"{0}"}}"#,
                     "\n",
+                    r#"{{"jsonrpc":"2.0","method":"event","params":{{"type":"StatusUpdate","timestamp":1765000000,"message_id":"m_event","payload":{{"token_usage":{{"input_other":1000,"output":200}}}}}}}}"#,
+                    "\n",
                     r#"{{"jsonrpc":"2.0","method":"event","params":{{"type":"StatusUpdate","timestamp":1765000000,"message_id":"m1","payload":{{"token_usage":{{"input_other":2000,"output":400}}}}}}}}"#,
                     "\n",
                 ),
@@ -639,20 +647,111 @@ mod tests {
             .iter()
             .find(|p| p.provider_id == ProviderId::Kimi)
             .ok_or("missing kimi spend")?;
-        // m1 reconciled across direct+nested = 2_000_000 (moonshot-v1-8k); m2 max(100,300)+max(50,150)=450 on 2025-12-06.
-        assert_eq!(kimi.today_tokens, 2_000_450);
+        // m1 reconciled across direct+nested = 2_000_000 (moonshot-v1-8k)
+        // m_event from documented `method == "event"` envelope = 1_200 (fallback kimi-k2.5)
+        // m2 max(100,300)+max(50,150) = 450 on 2025-12-06 (kimi-k2-thinking).
+        assert_eq!(kimi.today_tokens, 2_001_650);
         assert_eq!(
             kimi.top_project
                 .as_ref()
                 .map(pace_core::NonEmptyLabel::as_str),
             Some("my-kimi-app")
         );
+        let m_ev_row = spend
+            .by_model
+            .iter()
+            .find(|m| m.provider_id == ProviderId::Kimi && m.model.as_str() == "kimi-k2.5")
+            .ok_or("expected documented method=event record to be retained")?;
+        assert_eq!(m_ev_row.total_tokens, 1_200);
         let m2_row = spend
             .by_model
             .iter()
             .find(|m| m.provider_id == ProviderId::Kimi && m.model.as_str() == "kimi-k2-thinking")
             .ok_or("expected newer kimi-k2-thinking model to win reverse-order dedupe")?;
         assert_eq!(m2_row.total_tokens, 450);
+        Ok(())
+    }
+
+    #[test]
+    fn kimi_model_precedence_and_retained_cache_dedupe_hold()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Model precedence: `(t3, None), (t1, kimi-k2), (t2, kimi-k2.5)` yields `kimi-k2.5` at `t3` in both orders.
+        let mk = |ts: u64, model: Option<&str>| super::KimiMsgAcc {
+            ts_unix_secs: ts,
+            has_explicit_ts: true,
+            model_ts: model.map(|_| ts),
+            model_is_explicit: model.is_some(),
+            model: model.map(ToOwned::to_owned),
+            project: "p".to_owned(),
+            session_id: Some("h/s".to_owned()),
+            message_id: Some("m".to_owned()),
+            tokens: pace_core::TokenCounts::default(),
+        };
+        let mut order_a = mk(300, None);
+        super::merge_kimi_acc(&mut order_a, mk(100, Some("kimi-k2")));
+        super::merge_kimi_acc(&mut order_a, mk(200, Some("kimi-k2.5")));
+        assert_eq!(order_a.ts_unix_secs, 300);
+        assert_eq!(order_a.model.as_deref(), Some("kimi-k2.5"));
+        let mut order_b = mk(200, Some("kimi-k2.5"));
+        super::merge_kimi_acc(&mut order_b, mk(100, Some("kimi-k2")));
+        super::merge_kimi_acc(&mut order_b, mk(300, None));
+        assert_eq!(order_b.ts_unix_secs, 300);
+        assert_eq!(order_b.model.as_deref(), Some("kimi-k2.5"));
+
+        // Explicit model beats session-default model regardless of merge order.
+        let mut def = mk(400, Some("kimi-k2"));
+        def.model_is_explicit = false;
+        let exp = mk(100, Some("kimi-k2.5"));
+        super::merge_kimi_acc(&mut def, exp);
+        assert_eq!(def.model.as_deref(), Some("kimi-k2.5"));
+
+        // Retained-cache deduplication across pruned direct `wire.jsonl` and live nested `wire.jsonl`.
+        let tmp = TempDir::new()?;
+        let home = tmp.path();
+        let sess_dir = home.join(".kimi/sessions/hash1/sess-1");
+        let main_dir = sess_dir.join("agents/main");
+        fs::create_dir_all(&main_dir)?;
+        fs::write(
+            sess_dir.join("wire.jsonl"),
+            concat!(
+                r#"{"jsonrpc":"2.0","method":"event","params":{"type":"StatusUpdate","timestamp":1765000000,"message_id":"m_event","payload":{"token_usage":{"input_other":1000,"output":200}}}}"#,
+                "\n",
+                r#"{"type":"StatusUpdate","timestamp":1765000000,"message_id":"m1","model":"moonshot-v1-8k","token_usage":{"input_other":2000,"output":400}}"#,
+                "\n",
+            ),
+        )?;
+        let fs_handle = RealFileSystem::with_home(home.to_string_lossy().into_owned());
+        let clock = VirtualClock::new(1_765_000_100);
+        let cache_dir = home.join(".cache");
+        let _ = probe_spend(
+            &fs_handle,
+            &NullCommandRunner,
+            &clock,
+            0,
+            7,
+            Some(&cache_dir),
+            false,
+        );
+        fs::remove_file(sess_dir.join("wire.jsonl"))?;
+        fs::write(
+            main_dir.join("wire.jsonl"),
+            r#"{"jsonrpc":"2.0","method":"StatusUpdate","params":{"timestamp":1765000030,"message_id":"m1","model":"moonshot-v1-8k","token_usage":{"input_other":1000500,"output":1000000}}}"#,
+        )?;
+        let retained_dedup = probe_spend(
+            &fs_handle,
+            &NullCommandRunner,
+            &clock,
+            0,
+            7,
+            Some(&cache_dir),
+            false,
+        );
+        let kimi_ret = retained_dedup
+            .by_provider
+            .iter()
+            .find(|p| p.provider_id == ProviderId::Kimi)
+            .ok_or("missing retained kimi")?;
+        assert_eq!(kimi_ret.today_tokens, 2_001_700);
         Ok(())
     }
 
@@ -671,6 +770,25 @@ mod tests {
         let fs_handle = RealFileSystem::with_home(home.to_string_lossy().into_owned());
         let clock = VirtualClock::new(1_765_000_060);
 
+        let assert_top = |snap: &pace_core::SpendSnapshot, model: &str, project: Option<&str>| {
+            assert_eq!(
+                snap.by_provider[0]
+                    .top_model
+                    .as_ref()
+                    .map(pace_core::NonEmptyLabel::as_str),
+                Some(model)
+            );
+            if let Some(proj) = project {
+                assert_eq!(
+                    snap.by_provider[0]
+                        .top_project
+                        .as_ref()
+                        .map(pace_core::NonEmptyLabel::as_str),
+                    Some(proj)
+                );
+            }
+        };
+
         // Oversized `state.json` (> 64 KiB) falls through cleanly to `metadata.json`.
         fs::write(sess_dir.join("state.json"), vec![b'x'; 70 * 1024])?;
         fs::write(sess_dir.join("metadata.json"), r#"{"model":"kimi-k2"}"#)?;
@@ -683,20 +801,19 @@ mod tests {
             Some(&cache_dir),
             false,
         );
-        assert_eq!(
-            s1.by_provider[0]
-                .top_model
-                .as_ref()
-                .map(pace_core::NonEmptyLabel::as_str),
-            Some("kimi-k2")
-        );
+        assert_top(&s1, "kimi-k2", None);
 
-        // Updating fallback `metadata.json` invalidates the cached ledger via combined aux fingerprint.
+        // Updating `metadata.json` ALONE (leaving `state.json` untouched) invalidates cache.
         fs::write(sess_dir.join("state.json"), "{bad json")?;
+        let state_before = fs::read_to_string(sess_dir.join("state.json"))?;
         fs::write(
             sess_dir.join("metadata.json"),
             r#"{"work_dir":"/src/updated","model":"kimi-k2.5"}"#,
         )?;
+        assert_eq!(
+            fs::read_to_string(sess_dir.join("state.json"))?,
+            state_before
+        );
         let s2 = probe_spend(
             &fs_handle,
             &NullCommandRunner,
@@ -706,20 +823,28 @@ mod tests {
             Some(&cache_dir),
             false,
         );
+        assert_top(&s2, "kimi-k2.5", Some("updated"));
+
+        // Updating `state.json` ALONE (leaving `metadata.json` untouched) invalidates cache.
+        let meta_before = fs::read_to_string(sess_dir.join("metadata.json"))?;
+        fs::write(
+            sess_dir.join("state.json"),
+            r#"{"work_dir":"/src/state-only","model":"kimi-k2"}"#,
+        )?;
         assert_eq!(
-            s2.by_provider[0]
-                .top_model
-                .as_ref()
-                .map(pace_core::NonEmptyLabel::as_str),
-            Some("kimi-k2.5")
+            fs::read_to_string(sess_dir.join("metadata.json"))?,
+            meta_before
         );
-        assert_eq!(
-            s2.by_provider[0]
-                .top_project
-                .as_ref()
-                .map(pace_core::NonEmptyLabel::as_str),
-            Some("updated")
+        let s_state = probe_spend(
+            &fs_handle,
+            &NullCommandRunner,
+            &clock,
+            0,
+            7,
+            Some(&cache_dir),
+            false,
         );
+        assert_top(&s_state, "kimi-k2", Some("state-only"));
 
         // Empty `state.json` + empty `metadata.json` stay safe with fallback labels.
         fs::write(sess_dir.join("state.json"), "")?;

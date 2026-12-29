@@ -680,21 +680,10 @@ fn matches_model_base(m: &str, base: &str) -> bool {
 }
 
 fn matches_moonshot_v1(m: &str, base: &str) -> bool {
-    let Some(rest) = m.strip_prefix(base) else {
-        return false;
-    };
-    if rest.is_empty() {
-        return true;
-    }
-    let Some(tail) = rest.strip_prefix('-') else {
-        return false;
-    };
-    // Documented Moonshot v1 variants only: exact, `-MMDD` snapshot, `-auto`, or `-vision-preview`.
-    matches!(tail, "auto" | "vision-preview" | "preview")
-        || (tail.len() == 4 && tail.bytes().all(|b| b.is_ascii_digit()))
-        || tail.strip_suffix("-preview").is_some_and(|pre| {
-            pre == "vision" || (pre.len() == 4 && pre.bytes().all(|b| b.is_ascii_digit()))
-        })
+    matches!(
+        m.strip_prefix(base),
+        Some("" | "-0430" | "-vision-preview" | "-auto")
+    )
 }
 
 fn matches_any(m: &str, bases: &[&str]) -> bool {
@@ -1737,7 +1726,7 @@ pub fn build_spend_snapshot_with_coverage(
         qualifiers.push("incomplete provider coverage due to failed spend probe");
     }
     if acc.has_estimated_daily {
-        qualifiers.push("historical OpenCode daily split is step-weighted");
+        qualifiers.push("historical daily split is step-weighted or uses inferred file dates");
     }
     let pricing_note = if qualifiers.is_empty() {
         "API-equivalent estimate from local session logs".to_owned()
@@ -2047,6 +2036,9 @@ mod tests {
         for unknown in [
             "deepseek-chat",
             "deepseek-reasoner",
+            "moonshot-v1-8k-preview",
+            "moonshot-v1-8k-9999",
+            "moonshot-v1-8k-9999-preview",
             "moonshot-v1-8k-codex",
             "moonshot-v1-32k-turbo",
             "moonshot-v1-128k-free",

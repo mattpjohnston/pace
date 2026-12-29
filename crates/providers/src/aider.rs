@@ -1,7 +1,7 @@
 use crate::cache::{CacheLoad, detect_first_home_entry, probe_local_only_with_cache};
 use crate::spend::{
-    CachedSpendEvent, CandidateFile, DateMapper, ParsedCachedFile, collect_single_file_roots,
-    optional_cost_fields, parse_json_timestamp_unix, parse_nonneg_cost_raw, replay_extra_events,
+    CachedSpendEvent, DateMapper, ParsedCachedFile, optional_cost_fields,
+    parse_json_timestamp_unix, parse_nonneg_cost_raw, replay_extra_events,
 };
 use pace_core::{
     Clock, CommandRunner, ExactMicroDecimal, FileSystem, FsError, ProviderId, ProviderSnapshot,
@@ -12,7 +12,7 @@ use serde_json::value::RawValue;
 
 const AIDER_DIR_SPECS: [&[&str]; 1] = [&[".aider"]];
 // Canonical precedence: `~/.aider/analytics.jsonl` wins over `~/.config/aider/analytics.jsonl`.
-const AIDER_FILE_SPECS: [(&[&str], &str); 2] = [
+pub(crate) const AIDER_FILE_SPECS: [(&[&str], &str); 2] = [
     (&[".aider"], "analytics.jsonl"),
     (&[".config", "aider"], "analytics.jsonl"),
 ];
@@ -63,17 +63,6 @@ pub fn probe_with_cache(
     )
 }
 
-/// Collects non-secret `analytics.jsonl` files under `~/.aider` and `~/.config/aider`.
-#[must_use]
-pub(crate) fn collect_aider_roots(
-    fs: &dyn FileSystem,
-    home: &str,
-    cutoff_secs: u64,
-    partial: &mut bool,
-) -> Vec<(String, Vec<CandidateFile>)> {
-    collect_single_file_roots(fs, home, &AIDER_FILE_SPECS, cutoff_secs, partial)
-}
-
 /// Parses one Aider `analytics.jsonl` file using symlink-safe regular file reads.
 pub(crate) fn parse_aider_file(
     fs: &dyn FileSystem,
@@ -119,6 +108,8 @@ pub(crate) fn parse_aider_file(
             ts_inferred: parsed_ts.is_none(),
             provider: ProviderId::Aider,
             model,
+            model_is_explicit: true,
+            model_ts_unix_secs: parsed_ts,
             project: "aider".to_owned(),
             tokens,
             session_id: None,
