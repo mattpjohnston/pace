@@ -29,6 +29,7 @@ This roadmap carries no release dates. Items move forward once their checks pass
 - Completed Issue `#3` Phase 2: shipped zero-secret Tier A local adapters (`Cursor`, `Kimi`, `Aider`, `#83`), opt-in OS secret-store Tier B balance adapters (`auth-index.json`, `pace auth`, `OpenRouter`, `DeepSeek`, `Kimi` Moonshot API, `#82`, `#85`), and opt-in Tier C local command plugins (`<config_dir>/pace/providers.toml`, `pace_provider_v1`, `pace providers <list|test>`, `docs/custom-providers.md`, `#84`, closes `#3`).
 - Closed Tier C follow-ups: mid-sweep config/timeout retention tests, explicit `hint` docs/tests, configured `short_code` in custom reset notifications, and symlink regression assertions (`#95`, closes `#87`).
 - Completed pacing precision and Layer 0 ranking (`#96`, `#97`, closes `#89`): canonical `WindowUrgencyKey` ranking (`0%/0%` rollover, projected-lockout `BurningHot` order, `account_active == Some(false)` exclusion, hard vs `is_local_budget`, fresh vs `SnapshotCache`), unified Rust/TS ranking with a shared parity fixture, fixed early-window warm-up guards (`EarlyBurst`, `50%` override, no sticky reset-notification arming), honest `elapsed == 0` burst rendering, `BulletBar` `≥10×` overrun display, `OnPace` headroom (`on pace (+N%)`), conservative integer-ppm sustainable burn rates (`%/hr` or `%/d`), Z3 QF_NIA Theorems 9-14 (`17/17 unsat`), and expanded fleet simulation coverage.
+- Hardened signal accuracy and local log deduplication (`#99`, Issue `#90`): Unix `(dev, ino)` hardlink deduplication with persisted ledger `file_id` across warm-cache unlink/prepend transitions, cross-root Kimi and pre-truncation Copilot OTel dedup, consistent `ts_inferred` propagation and explicit-over-inferred timestamp precedence across all 5 core scanners, Codex `parent_thread_id` / subagent prefix absorption, OpenCode mixed-provider `pricing_note` qualification, bounded `claude-statusline.json` reads with legacy `rex-quota/` fallback, `<synthetic>` attribution filtering, `cred_fingerprint` scoping for statusline-to-OAuth enrichment, Antigravity epoch-0 reset and unknown group-label guards, and optional Cursor export ID deduplication.
 
 ## Shipped in v1.6.0
 
@@ -41,12 +42,6 @@ This roadmap carries no release dates. Items move forward once their checks pass
 - Non-secret redeemable reset-token availability across Claude, ChatGPT/Codex, Google AI Ultra/Antigravity, and Grok, plus the renamed `Claude & GPT` Gemini pool label and Pango escaping for Waybar tooltips (`#23`).
 
 ## Next
-
-### Signal accuracy and local log deduplication (Issue `#90`)
-
-- Deduplicate hardlinked log files by `(dev, ino)` in `spend.rs` and propagate `ts_inferred: true` on `mtime` fallback consistently across all 5 core scanners.
-- Harden `claude-statusline.json` reads (bounded read, `rex-quota/` fallback, `<synthetic>` attribution filter, no cross-account OAuth overlay), guard `google_ultra.rs` against epoch-0 resets and unknown group labels, and label `opencode stats` honestly as covering all configured OpenCode providers.
-- Run a read-only aggregate local log audit to scope optional follow-ups (Codex `parent_thread_id` / compaction reset / `limit_id`, optional ID dedup on Cursor/Aider/Antigravity, Copilot OTel alias/lag reconciliation, local/web `account_label` continuity).
 
 ### CLI-first agent ergonomics, handoff parity, and wake resilience (Issue `#91`)
 

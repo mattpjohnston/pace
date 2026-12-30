@@ -379,10 +379,18 @@ fn cache_claude_statusline_rate_limits(stdin_buf: &str) -> Result<(), String> {
     let out_dir = PathBuf::from(cache_root).join("pace");
     fs::create_dir_all(&out_dir).map_err(|err| err.to_string())?;
 
-    let wrapper = serde_json::json!({
+    let cred_fingerprint = pace_providers::claude_pro::current_oauth_fingerprint(
+        &fs_handle,
+        &RealCommandRunner,
+        cfg!(target_os = "macos"),
+    );
+    let mut wrapper = serde_json::json!({
         "observed_at": SystemClock.now_unix_secs(),
         "rate_limits": rate_limits,
     });
+    if let (Some(obj), Some(fp)) = (wrapper.as_object_mut(), cred_fingerprint) {
+        obj.insert("cred_fingerprint".to_owned(), serde_json::Value::String(fp));
+    }
     let encoded = serde_json::to_string(&wrapper).map_err(|err| err.to_string())?;
     let target = out_dir.join("claude-statusline.json");
     let mut tmp = NamedTempFile::new_in(&out_dir).map_err(|err| err.to_string())?;

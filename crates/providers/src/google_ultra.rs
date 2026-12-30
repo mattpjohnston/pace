@@ -92,12 +92,41 @@ struct GeminiUsageCache {
     banked_resets: Option<serde_json::Value>,
 }
 
-fn pool_short_name(group_name: &str) -> &'static str {
-    if group_name.to_ascii_lowercase().contains("gemini") {
-        "Gemini"
-    } else {
-        "Claude & GPT"
+fn strip_models_suffix(name: &str) -> &str {
+    for suffix in [" models", " model"] {
+        if name.len() >= suffix.len() {
+            let cut = name.len() - suffix.len();
+            if name.is_char_boundary(cut) && name[cut..].eq_ignore_ascii_case(suffix) {
+                let prefix = name[..cut].trim_end();
+                if !prefix.is_empty() {
+                    return prefix;
+                }
+            }
+        }
     }
+    name
+}
+
+fn pool_short_name(group_name: &str) -> Option<String> {
+    let cleaned: String = group_name
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    let lower = collapsed.to_ascii_lowercase();
+    if lower.contains("gemini") {
+        return Some("Gemini".to_owned());
+    }
+    if lower.contains("claude") && lower.contains("gpt") {
+        return Some("Claude & GPT".to_owned());
+    }
+    let trimmed = strip_models_suffix(&collapsed);
+    let capped: String = trimmed.chars().take(32).collect();
+    let out = capped.trim_end().to_owned();
+    (!out.is_empty()).then_some(out)
 }
 
 fn parse_agy_usage_json(
@@ -121,7 +150,7 @@ fn parse_agy_usage_json(
     let mut windows = Vec::new();
 
     for group in data.groups {
-        let pool = NonEmptyLabel::new(pool_short_name(&group.name)).ok();
+        let pool = pool_short_name(&group.name).and_then(|s| NonEmptyLabel::new(s).ok());
         let mut group_windows = Vec::new();
         for bucket in group.buckets {
             if bucket.disabled {
@@ -136,7 +165,11 @@ fn parse_agy_usage_json(
                 "weekly" => (WindowKind::Weekly7d, WindowDuration::WEEKLY_7D),
                 _ => continue,
             };
-            let reset_ts = bucket.reset_time.as_deref().and_then(parse_rfc3339_unix);
+            let reset_ts = bucket
+                .reset_time
+                .as_deref()
+                .and_then(parse_rfc3339_unix)
+                .filter(|&ts| ts > 0);
             let (used, elapsed) =
                 resolve_used_and_elapsed(raw_used, reset_ts, None, duration, now_secs);
 
@@ -251,7 +284,7 @@ fn build_gemini_cache_snapshot(
         if let Some(pct) = pct_opt {
             let raw_used = Ratio::clamped(pct / 100.0).unwrap_or(Ratio::ZERO);
             let explicit_elapsed = elapsed_opt.and_then(|r| Ratio::clamped(r).ok());
-            let reset_ts = reset_iso.and_then(parse_rfc3339_unix);
+            let reset_ts = reset_iso.and_then(parse_rfc3339_unix).filter(|&ts| ts > 0);
             let resolved = resolve_window_with_anchor(
                 raw_used,
                 reset_ts,
@@ -832,6 +865,75 @@ mod tests {
         }))?;
         let cache_snap = super::build_gemini_cache_snapshot(None, cache_entry, Some(now), now);
         assert_eq!(extract_plan(cache_snap)?, "Google AI");
+        Ok(())
+    }
+
+    #[test]
+    fn agy_epoch_zero_reset_preserves_usage_and_unknown_group_is_not_claude_gpt()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use pace_core::PaceStatus;
+
+        let now = 1_797_650_000_u64;
+        let raw = r#"{
+          "status": "SUCCESS",
+          "command": {
+            "data": {
+              "groups": [
+                {
+                  "name": "Veo Models",
+                  "buckets": [
+                    {"window": "5h", "remaining_fraction": 0.5, "reset_time": "1970-01-01T00:00:00Z"},
+                    {"window": "weekly", "remaining_fraction": 0.0, "reset_time": "1970-01-01T00:00:00Z"}
+                  ]
+                },
+                {
+                  "name": "Frontier Pool",
+                  "buckets": [
+                    {"window": "5h", "remaining_fraction": 0.8}
+                  ]
+                },
+                {
+                  "name": "",
+                  "buckets": [
+                    {"window": "5h", "remaining_fraction": 0.9}
+                  ]
+                }
+              ]
+            }
+          }
+        }"#;
+        let snap = parse_agy_usage_json(raw, None, now)?.ok_or("expected snapshot")?;
+        let ProviderState::Active { windows, .. } = snap.state else {
+            return Err("expected Active state".into());
+        };
+        assert_eq!(windows.len(), 4);
+        assert_eq!(
+            windows[0]
+                .pool_label
+                .as_ref()
+                .map(pace_core::NonEmptyLabel::as_str),
+            Some("Veo")
+        );
+        assert_eq!(windows[0].used.percent_rounded(), 50);
+        assert!(windows[0].elapsed.is_none());
+        assert!(windows[0].resets_at_unix_secs.is_none());
+        assert_eq!(windows[0].pace, PaceStatus::Unknown);
+
+        assert_eq!(windows[1].used.percent_rounded(), 100);
+        assert!(windows[1].elapsed.is_none());
+        assert_eq!(windows[1].pace, PaceStatus::Exhausted);
+
+        assert_eq!(
+            windows[2]
+                .pool_label
+                .as_ref()
+                .map(pace_core::NonEmptyLabel::as_str),
+            Some("Frontier Pool")
+        );
+        assert!(windows[3].pool_label.is_none());
+        assert!(windows.iter().all(
+            |w| w.pool_label.as_ref().map(pace_core::NonEmptyLabel::as_str) != Some("Claude & GPT")
+        ));
         Ok(())
     }
 }
