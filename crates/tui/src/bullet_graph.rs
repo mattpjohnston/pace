@@ -41,7 +41,7 @@ impl BulletGraph {
 
     const fn fill_color(self) -> Color {
         match self.pace {
-            PaceStatus::OnPace { .. } | PaceStatus::Unknown => Color::Gray,
+            PaceStatus::OnPace { .. } | PaceStatus::EarlyBurst | PaceStatus::Unknown => Color::Gray,
             PaceStatus::BurningHot { .. } => Color::Yellow,
             PaceStatus::Exhausted => Color::Red,
         }
@@ -75,7 +75,7 @@ impl BulletGraph {
                 PaceStatus::BurningHot { .. } | PaceStatus::Exhausted => {
                     base.add_modifier(Modifier::BOLD)
                 }
-                PaceStatus::OnPace { .. } | PaceStatus::Unknown => base,
+                PaceStatus::OnPace { .. } | PaceStatus::EarlyBurst | PaceStatus::Unknown => base,
             }
         } else {
             Style::new().fg(self.fill_color())
@@ -163,8 +163,8 @@ mod tests {
         let elapsed_r = Ratio::clamped(elapsed).unwrap_or(Ratio::ZERO);
         let pace = if used_r.to_ppm() > elapsed_r.to_ppm() {
             PaceStatus::BurningHot {
-                overrun_ratio: 1.1,
-                projected_exhaustion_secs: 600,
+                overrun_ratio: Some(1.1),
+                projected_exhaustion_secs: Some(600),
             }
         } else {
             PaceStatus::OnPace {
@@ -205,8 +205,8 @@ mod tests {
                 0.72,
                 Some(0.40),
                 PaceStatus::BurningHot {
-                    overrun_ratio: 1.8,
-                    projected_exhaustion_secs: 1800,
+                    overrun_ratio: Some(1.8),
+                    projected_exhaustion_secs: Some(1800),
                 },
             ),
             (1.0, Some(0.50), PaceStatus::Exhausted),
@@ -251,8 +251,8 @@ mod tests {
             Ratio::clamped(0.75).unwrap_or(Ratio::ZERO),
             Some(Ratio::clamped(0.40).unwrap_or(Ratio::ZERO)),
             PaceStatus::BurningHot {
-                overrun_ratio: 1.8,
-                projected_exhaustion_secs: 1800,
+                overrun_ratio: Some(1.8),
+                projected_exhaustion_secs: Some(1800),
             },
         )
         .with_color_mode(ColorMode::NoColor)

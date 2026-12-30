@@ -20,7 +20,25 @@
       (let ((raw (raw-eta u e w)))
         (ite (< raw cap) raw cap)))))
 
-; Theorem 1: Integer partition completeness & mutual exclusion (Exhausted, OnPace, BurningHot).
+; Fixed warm-up duration in seconds matching pacing::warmup_secs_for_window.
+(define-fun warmup-secs ((w Int)) Int
+  (ite (>= w 2419200) 86400
+    (ite (>= w 604800) 21600
+      (ite (>= w 18000) 900
+        (div w 20)))))
+
+(define-fun in-warmup ((u Int) (e Int) (w Int)) Bool
+  (and (< u 500000) (or (= e 0) (< (* e w) (* (warmup-secs w) 1000000)))))
+
+(define-fun raw-overrun-bps ((u Int) (e Int)) Int
+  (div (+ (* u 10000) (div e 2)) e))
+
+(define-fun overrun-bps ((u Int) (e Int)) Int
+  (let ((raw (raw-overrun-bps u e)))
+    (ite (< raw 10001) 10001
+      (ite (> raw 999900) 999900 raw))))
+
+; Theorem 1: Integer partition completeness & mutual exclusion (Exhausted, OnPace, EarlyBurst, BurningHot).
 (push)
 (declare-const u1 Int)
 (declare-const e1 Int)
@@ -28,12 +46,16 @@
 (assert (valid-inputs u1 e1 w1))
 (define-fun is-ex () Bool (>= u1 1000000))
 (define-fun is-on () Bool (and (< u1 1000000) (<= u1 e1)))
-(define-fun is-hot () Bool (and (< u1 1000000) (> u1 e1)))
+(define-fun is-early () Bool (and (< u1 1000000) (> u1 e1) (in-warmup u1 e1 w1)))
+(define-fun is-hot () Bool (and (< u1 1000000) (> u1 e1) (not (in-warmup u1 e1 w1))))
 (assert (or
-  (not (or is-ex is-on is-hot))
+  (not (or is-ex is-on is-early is-hot))
   (and is-ex is-on)
+  (and is-ex is-early)
   (and is-ex is-hot)
-  (and is-on is-hot)))
+  (and is-on is-early)
+  (and is-on is-hot)
+  (and is-early is-hot)))
 (check-sat)
 (pop)
 
@@ -54,7 +76,8 @@
 (check-sat)
 (pop)
 
-; Theorem 3: Instant burst at window start (e == 0, 0 < u < 1_000_000) yields resets > 0 and ETA == 0 < resets.
+; Theorem 3: At window start (e == 0, 0 < u < 1_000_000), u < 500_000 stays EarlyBurst
+; and u >= 500_000 escalates to BurningHot with no fabricated multiplier/ETA while resets >= 1.
 (push)
 (declare-const u3 Int)
 (declare-const w3 Int)
@@ -63,7 +86,7 @@
 (assert (< u3 1000000))
 (assert (not (and
   (>= (resets-secs 0 w3) 1)
-  (< 0 (resets-secs 0 w3)))))
+  (= (in-warmup u3 0 w3) (< u3 500000)))))
 (check-sat)
 (pop)
 
@@ -233,5 +256,98 @@
   (and (> ta tb) (not (rank-gt ta ha fa pa sa qa tb hb fb pb sb qb)))
   (and (= ta tb) (> ha hb) (not (rank-gt ta ha fa pa sa qa tb hb fb pb sb qb)))
   (and (= ta tb) (= ha hb) (> fa fb) (not (rank-gt ta ha fa pa sa qa tb hb fb pb sb qb)))))
+(check-sat)
+(pop)
+
+; Theorem 11: Warm-up guard soundness & monotonicity in u and e (never regresses severity).
+(push)
+(declare-const u11a Int)
+(declare-const u11b Int)
+(declare-const e11a Int)
+(declare-const e11b Int)
+(declare-const w11 Int)
+(assert (valid-inputs u11a e11a w11))
+(assert (valid-inputs u11b e11a w11))
+(assert (valid-inputs u11a e11b w11))
+(assert (or
+  (< (warmup-secs w11) 0)
+  (> (warmup-secs w11) (div w11 20))
+  (and (< u11a u11b) (not (in-warmup u11a e11a w11)) (in-warmup u11b e11a w11))
+  (and (< e11a e11b) (not (in-warmup u11a e11a w11)) (in-warmup u11a e11b w11))))
+(check-sat)
+(pop)
+
+; Theorem 12a: overrun-bps stays within [10001, 999900] for 0 < e < u < 1_000_000.
+(push)
+(declare-const u12a Int)
+(declare-const e12a Int)
+(declare-const w12a Int)
+(assert (valid-inputs u12a e12a w12a))
+(assert (> e12a 0))
+(assert (< e12a u12a))
+(assert (< u12a 1000000))
+(assert (let ((b (overrun-bps u12a e12a)))
+  (not (and (>= b 10001) (<= b 999900)))))
+(check-sat)
+(pop)
+
+; Theorem 12b: overrun-bps is non-decreasing in u (fixed e) and non-increasing in e (fixed u).
+(push)
+(declare-const u12ba Int)
+(declare-const u12bb Int)
+(declare-const e12ba Int)
+(declare-const e12bb Int)
+(assert (<= 1 e12ba)) (assert (<= e12ba 1000000))
+(assert (<= 1 e12bb)) (assert (<= e12bb 1000000))
+(assert (<= 0 u12ba)) (assert (<= u12ba 999999))
+(assert (<= 0 u12bb)) (assert (<= u12bb 999999))
+(assert (or
+  (and (< e12ba u12ba) (< u12ba u12bb) (< (overrun-bps u12bb e12ba) (overrun-bps u12ba e12ba)))
+  (and (< e12ba e12bb) (< e12bb u12ba) (> (overrun-bps u12ba e12bb) (overrun-bps u12ba e12ba)))))
+(check-sat)
+(pop)
+
+; Encodes WindowUrgencyKey (tier, primary, secondary, tertiary) matching urgency_key_with_freshness.
+(define-fun key-tier ((u Int) (e Int) (w Int)) Int
+  (ite (>= u 1000000) 4
+    (ite (= u 0) 0
+      (ite (<= u e) 2
+        (ite (in-warmup u e w) 2 3)))))
+
+(define-fun key-primary ((u Int) (e Int) (w Int)) Int
+  (let ((t (key-tier u e w)))
+    (ite (= t 4) (resets-secs e w)
+      (ite (= t 0) 0
+        (ite (= t 2) u
+          (ite (= e 0) 0 (lockout-secs u e w)))))))
+
+; Secondary uses a symbolic upper bound eta_cap > w so (- eta_cap eta) matches (u64::MAX - eta).
+(define-fun key-secondary ((u Int) (e Int) (w Int)) Int
+  (let ((t (key-tier u e w)))
+    (ite (= t 4) u
+      (ite (= t 0) 0
+        (ite (= t 2)
+          (ite (<= u e) (- 1000000 (- e u)) 1000000)
+          (ite (= e 0) 0 (- (+ w 1) (clamped-eta u e w))))))))
+
+(define-fun key-tertiary ((u Int) (e Int) (w Int)) Int
+  (ite (= (key-tier u e w) 3) u 0))
+
+; Theorem 13: Global WindowUrgencyKey is strictly increasing in u at fixed (e, w, hardness, freshness).
+(push)
+(declare-const u13a Int)
+(declare-const u13b Int)
+(declare-const e13 Int)
+(declare-const w13 Int)
+(declare-const h13 Int)
+(declare-const f13 Int)
+(assert (valid-inputs u13a e13 w13))
+(assert (valid-inputs u13b e13 w13))
+(assert (<= 0 h13)) (assert (<= h13 1))
+(assert (<= 0 f13)) (assert (<= f13 1))
+(assert (< u13a u13b))
+(assert (not (rank-gt
+  (key-tier u13b e13 w13) h13 f13 (key-primary u13b e13 w13) (key-secondary u13b e13 w13) (key-tertiary u13b e13 w13)
+  (key-tier u13a e13 w13) h13 f13 (key-primary u13a e13 w13) (key-secondary u13a e13 w13) (key-tertiary u13a e13 w13))))
 (check-sat)
 (pop)

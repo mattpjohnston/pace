@@ -14,7 +14,8 @@ Pace keeps one quiet, rectilinear visual language across Layer 0 (tray, Waybar, 
 - Layer 1 fits on one screen (`<= 376px` wide), at most 4 chunks per active provider (`plan`, `quota bar`, `% + reset`, `verdict`) in a continuous scrollable list. Quiet semantic dot in the header; colorful app mark reserved for app icon, Settings, and About. Compact filter rail shows connected providers only; unconfigured providers live in Settings.
 - Rectilinear quota track against a subtle elapsed-time band and flush interior pace rule when reset timing is known; never fabricate elapsed bands when reset time is missing.
 - Layer 2 holds interactive burn scrubbing, local project/model attribution, observation provenance (`account_label`, age, source, `observation_id`, `Copy ref`), setup hints, and appearance preferences.
-- Planned design targets (not yet shipped): neutral early-window burst cues (no amber alarm below `50%` during warm-up), no synthetic multipliers at `elapsed == 0`, and sustainable pace/headroom inside the 4-chunk Layer 1 budget (`#89`); guarded recent burn slopes in Layer 2 that never interpolate across offline gaps or reset boundaries (`#92`).
+- Early-window bursts below `50%` usage during warm-up stay neutral (`EarlyBurst`, no amber alarm), and `elapsed == 0` bursts at or above `50%` omit synthetic multipliers and zero-second ETAs.
+- Planned design targets (not yet shipped): sustainable pace/headroom inside the 4-chunk Layer 1 budget (`#89`); guarded recent burn slopes in Layer 2 that never interpolate across offline gaps or reset boundaries (`#92`).
 - Preserve open drawers, highlighted windows, scrubbed buckets, and focus across background refreshes.
 
 ## Unacceptable friction

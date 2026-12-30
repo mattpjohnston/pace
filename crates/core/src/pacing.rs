@@ -79,6 +79,24 @@ pub fn remaining_secs(elapsed: Ratio, window: WindowDuration) -> u64 {
     u64::try_from(w.saturating_sub(elapsed_secs)).unwrap_or(u64::MAX)
 }
 
+/// Consumed-quota threshold (`50%`, in ppm) above which warm-up suppression is overridden.
+pub const WARMUP_OVERRIDE_USED_PPM: u32 = 500_000;
+
+/// Returns the fixed warm-up duration in seconds before low-usage bursts escalate to `BurningHot`.
+#[must_use]
+pub const fn warmup_secs_for_window(window: WindowDuration) -> u64 {
+    let w = window.as_secs();
+    if w >= 28 * 86_400 {
+        86_400
+    } else if w >= 7 * 86_400 {
+        21_600
+    } else if w >= 18_000 {
+        900
+    } else {
+        w / 20
+    }
+}
+
 /// Evaluates Stephen Few bullet-graph pacing status by comparing `used` quota against `elapsed` time.
 ///
 /// Uses integer ppm representation (`0..=1_000_000`) aligned with `formal/pacing_invariants.smt2`.
@@ -91,29 +109,31 @@ pub fn evaluate_pace(used: Ratio, elapsed: Ratio, window: WindowDuration) -> Pac
         return PaceStatus::Exhausted;
     }
 
-    if e == 0 {
-        if u == 0 {
-            return PaceStatus::OnPace {
-                headroom: Ratio::ZERO,
-            };
-        }
-        // Immediate burst at window start (`elapsed == 0`, `0 < used < 1`).
-        // (u / 1_000_000) * 100 * 10_000 bps == u identically.
-        return PaceStatus::BurningHot {
-            overrun_ratio: overrun_from_bps(u128::from(u)),
-            projected_exhaustion_secs: 0,
-        };
-    }
-
     if u <= e {
         let headroom = Ratio::from_parts(e - u, 1_000_000).unwrap_or(Ratio::ZERO);
         return PaceStatus::OnPace { headroom };
     }
 
+    let w = u128::from(window.as_secs());
+    let warmup_secs = u128::from(warmup_secs_for_window(window));
+    let in_warmup =
+        e == 0 || u128::from(e).saturating_mul(w) < warmup_secs.saturating_mul(1_000_000);
+    if u < u64::from(WARMUP_OVERRIDE_USED_PPM) && in_warmup {
+        return PaceStatus::EarlyBurst;
+    }
+
+    if e == 0 {
+        // High burst (>= 50%) right at window reset: never fabricate a multiplier or zero ETA.
+        return PaceStatus::BurningHot {
+            overrun_ratio: None,
+            projected_exhaustion_secs: None,
+        };
+    }
+
     let resets = remaining_secs(elapsed, window);
     let num = u128::from(1_000_000_u64 - u)
         .saturating_mul(u128::from(e))
-        .saturating_mul(u128::from(window.as_secs()));
+        .saturating_mul(w);
     let den = u128::from(u).saturating_mul(1_000_000_u128);
     let exact_eta = u64::try_from(num / den).unwrap_or(u64::MAX);
     let max_eta = resets.saturating_sub(1);
@@ -121,8 +141,8 @@ pub fn evaluate_pace(used: Ratio, elapsed: Ratio, window: WindowDuration) -> Pac
     let bps = (u128::from(u).saturating_mul(10_000) + u128::from(e) / 2) / u128::from(e);
 
     PaceStatus::BurningHot {
-        overrun_ratio: overrun_from_bps(bps),
-        projected_exhaustion_secs,
+        overrun_ratio: Some(overrun_from_bps(bps)),
+        projected_exhaustion_secs: Some(projected_exhaustion_secs),
     }
 }
 
@@ -363,7 +383,7 @@ pub const fn is_attached_local_budget_window(
 /// Canonical lexicographic urgency key for Layer 0/1 window ranking (higher wins).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct WindowUrgencyKey {
-    /// Severity tier (`4` Exhausted, `3` `BurningHot`, `2` active `OnPace`, `1` active Unknown, `0` idle).
+    /// Severity tier (`4` Exhausted, `3` `BurningHot`, `2` active `OnPace`/`EarlyBurst`, `1` active Unknown, `0` idle).
     pub tier: u8,
     /// `1` for hard provider limits, `0` for soft local spend budget windows.
     pub hardness: u8,
@@ -371,7 +391,7 @@ pub struct WindowUrgencyKey {
     pub freshness: u8,
     /// Primary integer metric within `(tier, hardness, freshness)`.
     pub primary: u64,
-    /// Secondary integer tie-breaker (inverted ETA on equal lockout, otherwise `used_ppm` or `0`).
+    /// Secondary integer tie-breaker (inverted ETA on equal lockout, otherwise `1_000_000 - headroom` or `used_ppm`).
     pub secondary: u64,
     /// Tertiary integer tie-breaker (`used_ppm` for `BurningHot`, otherwise `0`).
     pub tertiary: u64,
@@ -385,7 +405,8 @@ fn urgency_key_with_freshness(
     // Higher tuple value = higher urgency bottleneck:
     // Tier 4: Exhausted -> longest lockout remaining (unreset Balance stays 0), then used_ppm
     // Tier 3: BurningHot -> longest projected lockout (resets - eta), smaller eta, used_ppm
-    // Tier 2: Active OnPace (used > 0) -> smallest headroom, then used_ppm
+    //         (unprojected burst at elapsed == 0 uses primary=0, secondary=0, tertiary=used_ppm)
+    // Tier 2: Active OnPace / EarlyBurst (used > 0) -> highest used_ppm, then smallest headroom
     // Tier 1: Active Unknown (used > 0) -> highest used_ppm
     // Tier 0: Idle (used == 0) -> never outranks any non-zero usage window
     let used_ppm = u64::from(window.used.to_ppm());
@@ -405,7 +426,7 @@ fn urgency_key_with_freshness(
             tertiary: 0,
         },
         PaceStatus::BurningHot {
-            projected_exhaustion_secs,
+            projected_exhaustion_secs: Some(eta),
             ..
         } => {
             let lockout = effective_resets_in_secs(
@@ -413,22 +434,41 @@ fn urgency_key_with_freshness(
                 window.resets_at_unix_secs,
                 ref_now,
             )
-            .map_or(0, |r| r.saturating_sub(projected_exhaustion_secs));
+            .map_or(0, |r| r.saturating_sub(eta));
             WindowUrgencyKey {
                 tier: 3,
                 hardness,
                 freshness,
                 primary: lockout,
-                secondary: u64::MAX.saturating_sub(projected_exhaustion_secs),
+                secondary: u64::MAX.saturating_sub(eta),
                 tertiary: used_ppm,
             }
         }
+        PaceStatus::BurningHot {
+            projected_exhaustion_secs: None,
+            ..
+        } => WindowUrgencyKey {
+            tier: 3,
+            hardness,
+            freshness,
+            primary: 0,
+            secondary: 0,
+            tertiary: used_ppm,
+        },
+        PaceStatus::EarlyBurst if used_ppm > 0 => WindowUrgencyKey {
+            tier: 2,
+            hardness,
+            freshness,
+            primary: used_ppm,
+            secondary: 1_000_000,
+            tertiary: 0,
+        },
         PaceStatus::OnPace { headroom } if used_ppm > 0 => WindowUrgencyKey {
             tier: 2,
             hardness,
             freshness,
-            primary: 1_000_000_u64.saturating_sub(u64::from(headroom.to_ppm())),
-            secondary: used_ppm,
+            primary: used_ppm,
+            secondary: 1_000_000_u64.saturating_sub(u64::from(headroom.to_ppm())),
             tertiary: 0,
         },
         PaceStatus::Unknown if used_ppm > 0 => WindowUrgencyKey {
@@ -439,14 +479,16 @@ fn urgency_key_with_freshness(
             secondary: 0,
             tertiary: 0,
         },
-        PaceStatus::OnPace { .. } | PaceStatus::Unknown => WindowUrgencyKey {
-            tier: 0,
-            hardness,
-            freshness,
-            primary: 0,
-            secondary: 0,
-            tertiary: 0,
-        },
+        PaceStatus::EarlyBurst | PaceStatus::OnPace { .. } | PaceStatus::Unknown => {
+            WindowUrgencyKey {
+                tier: 0,
+                hardness,
+                freshness,
+                primary: 0,
+                secondary: 0,
+                tertiary: 0,
+            }
+        }
     }
 }
 
@@ -1049,8 +1091,8 @@ mod tests {
             used_percent: 92,
             resets_in_secs: Some(12_600),
             pace: crate::domain::PaceStatus::BurningHot {
-                overrun_ratio: 3.0,
-                projected_exhaustion_secs: 600,
+                overrun_ratio: Some(3.0),
+                projected_exhaustion_secs: Some(600),
             },
             plan_label: Some(lbl("Claude Max")),
             account_label: Some(lbl("Work")),

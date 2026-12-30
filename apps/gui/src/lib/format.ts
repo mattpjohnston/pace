@@ -244,8 +244,12 @@ export function formatPaceVerdict(
   switch (pace.kind) {
     case "on_pace":
       return "on pace";
+    case "early_burst":
+      return "early burst";
     case "burning_hot":
-      return `out in ~${formatDurationCompact(pace.projected_exhaustion_secs)}`;
+      return pace.projected_exhaustion_secs === null || pace.projected_exhaustion_secs === undefined
+        ? "burst at reset"
+        : `out in ~${formatDurationCompact(pace.projected_exhaustion_secs)}`;
     case "exhausted":
       return "exhausted";
     case "unknown":
@@ -1408,6 +1412,7 @@ function renderMenuBarPaceMarker(pace: PaceStatus): string {
     case "unknown":
       return " ?";
     case "on_pace":
+    case "early_burst":
       return "";
   }
 }

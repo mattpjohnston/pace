@@ -35,8 +35,18 @@ function urgencyKeyWithFreshness(
         tertiary: 0,
       };
     case "burning_hot": {
-      const rem = effectiveResetsInSecs(win.resets_in_secs, win.resets_at_unix_secs, refNow);
       const eta = win.pace.projected_exhaustion_secs;
+      if (eta === null || eta === undefined) {
+        return {
+          tier: 3,
+          hardness,
+          freshness,
+          primary: 0,
+          secondary: -Number.MAX_SAFE_INTEGER,
+          tertiary: usedPpm,
+        };
+      }
+      const rem = effectiveResetsInSecs(win.resets_in_secs, win.resets_at_unix_secs, refNow);
       const lockout = rem === null ? 0 : Math.max(0, rem - eta);
       return {
         tier: 3,
@@ -48,14 +58,26 @@ function urgencyKeyWithFreshness(
         tertiary: usedPpm,
       };
     }
+    case "early_burst":
+      if (usedPpm > 0) {
+        return {
+          tier: 2,
+          hardness,
+          freshness,
+          primary: usedPpm,
+          secondary: 1_000_000,
+          tertiary: 0,
+        };
+      }
+      return { tier: 0, hardness, freshness, primary: 0, secondary: 0, tertiary: 0 };
     case "on_pace":
       if (usedPpm > 0) {
         return {
           tier: 2,
           hardness,
           freshness,
-          primary: Math.max(0, 1_000_000 - ratioToPpm(win.pace.headroom)),
-          secondary: usedPpm,
+          primary: usedPpm,
+          secondary: Math.max(0, 1_000_000 - ratioToPpm(win.pace.headroom)),
           tertiary: 0,
         };
       }

@@ -8,12 +8,12 @@ export type PaceStatus = { "kind": "on_pace",
 /**
  * Normalized headroom (`elapsed - used`).
  */
-headroom: Ratio, } | { "kind": "burning_hot",
+headroom: Ratio, } | { "kind": "early_burst" } | { "kind": "burning_hot",
 /**
- * Multiplier over neutral pace (`used / elapsed`, capped at `99.99`).
+ * Multiplier over neutral pace (`used / elapsed`, capped at `99.99`), omitted at `elapsed == 0`.
  */
-overrun_ratio: number,
+overrun_ratio?: number | null,
 /**
- * Projected seconds until 100% exhaustion at the current burn rate.
+ * Projected seconds until 100% exhaustion at the current burn rate, omitted at `elapsed == 0`.
  */
-projected_exhaustion_secs: number, } | { "kind": "exhausted" } | { "kind": "unknown" };
+projected_exhaustion_secs?: number | null, } | { "kind": "exhausted" } | { "kind": "unknown" };

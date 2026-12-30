@@ -914,7 +914,7 @@ const fn pace_marker(pace: &PaceStatus) -> &'static str {
     match pace {
         PaceStatus::BurningHot { .. } => " !",
         PaceStatus::Exhausted => " x",
-        PaceStatus::OnPace { .. } | PaceStatus::Unknown => "",
+        PaceStatus::OnPace { .. } | PaceStatus::EarlyBurst | PaceStatus::Unknown => "",
     }
 }
 
@@ -5095,6 +5095,7 @@ struct FocusWarningPayload {
 const fn pace_kind_slug(pace: &PaceStatus) -> &'static str {
     match pace {
         PaceStatus::OnPace { .. } => "on_pace",
+        PaceStatus::EarlyBurst => "early_burst",
         PaceStatus::BurningHot { .. } => "burning_hot",
         PaceStatus::Exhausted => "exhausted",
         PaceStatus::Unknown => "unknown",

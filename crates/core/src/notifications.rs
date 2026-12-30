@@ -1154,4 +1154,62 @@ mod tests {
         assert_eq!(fresh_events[0].title, "Proxy limit reset");
         Ok(())
     }
+
+    #[test]
+    fn early_burst_does_not_arm_sticky_reset_notification() {
+        let mut state = ResetNotificationState::default();
+        // 10% used at 1% elapsed (3m into 5h) -> EarlyBurst (< 50% during 15m warm-up).
+        let burst = snapshot_at(
+            1_000,
+            vec![active_provider(
+                ProviderId::ClaudePro,
+                None,
+                vec![active_window(
+                    WindowKind::Rolling5h,
+                    None,
+                    0.10,
+                    0.01,
+                    18_820,
+                    1_000,
+                )],
+            )],
+        );
+        assert!(matches!(
+            &burst.providers[0].state,
+            ProviderState::Active { windows, .. } if windows[0].pace == PaceStatus::EarlyBurst
+        ));
+        assert_eq!(
+            evaluate_reset_notifications(&mut state, &burst, 1_000),
+            Vec::new()
+        );
+        assert_eq!(state.tracked.len(), 1);
+        assert!(!state.tracked[0].was_constrained);
+    }
+
+    #[test]
+    fn high_usage_overriding_warmup_still_arms_reset_notification() {
+        let mut state = ResetNotificationState::default();
+        // 50% used at 1% elapsed (3m into 5h) overrides warm-up -> BurningHot -> constrained.
+        let hot = snapshot_at(
+            1_000,
+            vec![active_provider(
+                ProviderId::ClaudePro,
+                None,
+                vec![active_window(
+                    WindowKind::Rolling5h,
+                    None,
+                    0.50,
+                    0.01,
+                    18_820,
+                    1_000,
+                )],
+            )],
+        );
+        assert_eq!(
+            evaluate_reset_notifications(&mut state, &hot, 1_000),
+            Vec::new()
+        );
+        assert_eq!(state.tracked.len(), 1);
+        assert!(state.tracked[0].was_constrained);
+    }
 }

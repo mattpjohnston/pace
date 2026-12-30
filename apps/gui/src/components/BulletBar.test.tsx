@@ -120,14 +120,12 @@ describe("BulletBar", () => {
     const winZero: QuotaWindow = {
       kind: "rolling_5h",
       pool_label: "Gemini",
-      used: 0.12,
+      used: 0.6,
       elapsed: 0.0,
       window_secs: 18_000,
       resets_in_secs: 18_000,
       pace: {
         kind: "burning_hot",
-        overrun_ratio: 12.0,
-        projected_exhaustion_secs: 0,
       },
       observed_at_unix_secs: 1_765_000_000,
       cost_usd: null,
@@ -139,6 +137,7 @@ describe("BulletBar", () => {
     expect(tick.parentElement?.classList.contains("pace-meter-clip")).toBe(true);
     expect(tick.style.getPropertyValue("--tick-pct")).toBe("0%");
     expect(tick.getAttribute("data-over-fill")).toBe("true");
+    expect(screen.getByText("burst at reset")).toBeTruthy();
 
     const winFull: QuotaWindow = {
       ...winZero,
@@ -211,5 +210,54 @@ describe("BulletBar", () => {
     render(() => <BulletBar providerName="Claude Pro" window={winOneHour} />);
     expect(screen.getByRole("meter", { name: "Claude Pro 1h quota" })).toBeTruthy();
     expect(screen.getByText("1h")).toBeTruthy();
+  });
+
+  test("renders early_burst neutrally and formats >=10x overrun and omitted burst metrics", () => {
+    const earlyWin: QuotaWindow = {
+      kind: "rolling_5h",
+      pool_label: null,
+      used: 0.12,
+      elapsed: 0.01,
+      window_secs: 18_000,
+      resets_in_secs: 17_820,
+      pace: { kind: "early_burst" },
+      observed_at_unix_secs: 1_765_000_000,
+      cost_usd: null,
+      budget_usd: null,
+    };
+
+    render(() => <BulletBar providerName="Claude Pro" window={earlyWin} />);
+    expect(screen.getByText("early burst")).toBeTruthy();
+    expect(screen.queryByText("▲")).toBeNull();
+    const earlyFill = screen.getByTestId("bullet-fill");
+    expect(earlyFill.style.backgroundColor).toBe("var(--bar-neutral)");
+
+    const highOverrunWin: QuotaWindow = {
+      ...earlyWin,
+      used: 0.65,
+      elapsed: 0.052,
+      resets_in_secs: 17_064,
+      pace: {
+        kind: "burning_hot",
+        overrun_ratio: 12.5,
+        projected_exhaustion_secs: 600,
+      },
+    };
+    render(() => <BulletBar providerName="Codex" window={highOverrunWin} />);
+    expect(screen.getByText(">10× pace · out in ~10m")).toBeTruthy();
+
+    const nullBurstWin: QuotaWindow = {
+      ...earlyWin,
+      used: 0.6,
+      elapsed: 0,
+      resets_in_secs: 18_000,
+      pace: {
+        kind: "burning_hot",
+        overrun_ratio: null,
+        projected_exhaustion_secs: null,
+      },
+    };
+    render(() => <BulletBar providerName="Google Ultra" window={nullBurstWin} />);
+    expect(screen.getByText("burst at reset")).toBeTruthy();
   });
 });
