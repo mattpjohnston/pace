@@ -1,15 +1,15 @@
 use pace_cli::{OutputFormat, encode_toon_scalar, render_status};
 use pace_core::{
-    DashboardSnapshot, NonEmptyLabel, ProviderId, ProviderSnapshot, ProviderState, Ratio,
-    RefreshAttempt, RefreshAttemptKind, ResetTokensSummary, SourceHealth, WindowDuration,
-    WindowKind, build_dashboard, pacing::make_quota_window,
+    DashboardSnapshot, NonEmptyLabel, ProviderId, ProviderSnapshot, ProviderState, QuotaModel,
+    Ratio, RefreshAttempt, RefreshAttemptKind, ResetTokensSummary, SourceHealth, UsdAmount,
+    WindowDuration, WindowKind, build_dashboard, pacing::make_quota_window,
 };
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::path::PathBuf;
 use std::process::Command;
 
-const PROVIDER_COLUMNS: [&str; 9] = [
+const PROVIDER_COLUMNS: [&str; 10] = [
     "id",
     "status",
     "health",
@@ -19,9 +19,10 @@ const PROVIDER_COLUMNS: [&str; 9] = [
     "attempt",
     "resets_avail",
     "note",
+    "quota_model",
 ];
 
-const WINDOW_COLUMNS: [&str; 10] = [
+const WINDOW_COLUMNS: [&str; 13] = [
     "provider",
     "account",
     "kind",
@@ -32,6 +33,9 @@ const WINDOW_COLUMNS: [&str; 10] = [
     "resets_at",
     "pace",
     "observed_at",
+    "cost_usd",
+    "budget_usd",
+    "is_local_budget",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,6 +43,7 @@ enum ToonVal {
     Null,
     Bool(bool),
     Int(i64),
+    Decimal(String),
     Str(String),
 }
 
@@ -66,6 +71,16 @@ fn is_canonical_uint(raw: &str) -> bool {
             .first()
             .is_some_and(|b| matches!(b, b'1'..=b'9'))
             && raw.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn is_canonical_udecimal(raw: &str) -> bool {
+    let Some((int_part, frac_part)) = raw.split_once('.') else {
+        return false;
+    };
+    is_canonical_uint(int_part)
+        && !frac_part.is_empty()
+        && frac_part.bytes().all(|b| b.is_ascii_digit())
+        && !frac_part.ends_with('0')
 }
 
 fn is_ascii_numeric_literal(value: &str) -> bool {
@@ -158,6 +173,9 @@ fn parse_toon_scalar(raw: &str) -> Result<ToonVal, String> {
             .parse::<i64>()
             .map(ToonVal::Int)
             .map_err(|e| format!("integer overflow in TOON scalar {raw:?}: {e}"));
+    }
+    if is_canonical_udecimal(raw) {
+        return Ok(ToonVal::Decimal(raw.to_owned()));
     }
     if raw.starts_with('-') || raw.starts_with('#') {
         return Err(format!(
@@ -581,7 +599,13 @@ fn toon_scalar_quoting_and_escaping_round_trip() -> Result<(), Box<dyn Error>> {
         "0",
         "-7",
         "05",
-        "3.14",
+        "3.140",
+        "03.14",
+        ".5",
+        "5.",
+        "0.0",
+        "-3.14",
+        "+3.14",
         "1e5",
         "1e999",
         "a,b",
@@ -605,6 +629,10 @@ fn toon_scalar_quoting_and_escaping_round_trip() -> Result<(), Box<dyn Error>> {
             "encoded scalar must stay single-line: {encoded:?}"
         );
         assert_eq!(parse_toon_scalar(&encoded)?, ToonVal::Str(raw.to_owned()));
+    }
+
+    for raw in ["3.14", "0.0025", "4.2", "0.000001"] {
+        assert_eq!(parse_toon_scalar(raw)?, ToonVal::Decimal(raw.to_owned()));
     }
 
     let sanitized_esc = encode_toon_scalar("esc\x1b[31m");
@@ -637,7 +665,13 @@ fn toon_test_parser_rejects_malformed_scalars_and_documents() {
         "#",
         "#comment",
         "05",
-        "3.14",
+        "3.140",
+        "03.14",
+        ".5",
+        "5.",
+        "0.0",
+        "-3.14",
+        "+3.14",
         "1e5",
         "1e999",
         "a,b",
@@ -857,10 +891,8 @@ fn toon_enum_slugs_match_json_serialization() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-#[test]
-fn toon_empty_windows_and_null_bottleneck_without_evaluated_at() -> Result<(), Box<dyn Error>> {
-    let now = 1_765_000_000_u64;
-    let empty_snap = build_dashboard(
+fn build_empty_windows_snapshot(now: u64) -> Result<DashboardSnapshot, Box<dyn Error>> {
+    Ok(build_dashboard(
         now,
         vec![
             ProviderSnapshot {
@@ -896,16 +928,21 @@ fn toon_empty_windows_and_null_bottleneck_without_evaluated_at() -> Result<(), B
                 credit_balances: Vec::new(),
             },
         ],
-    );
+    ))
+}
+
+#[test]
+fn toon_empty_windows_and_null_bottleneck_without_evaluated_at() -> Result<(), Box<dyn Error>> {
+    let empty_snap = build_empty_windows_snapshot(1_765_000_000_u64)?;
 
     let toon = render_status(&empty_snap, OutputFormat::Toon)?;
     assert!(!toon.contains("evaluated_at:"));
     assert!(toon.contains("bottleneck: null"));
     assert!(toon.contains(
-        "providers[2]{id,status,health,plan,account,account_active,attempt,resets_avail,note}:"
+        "providers[2]{id,status,health,plan,account,account_active,attempt,resets_avail,note,quota_model}:"
     ));
     assert!(toon.contains(
-        "windows[0]{provider,account,kind,pool,window_secs,used_pct,resets_in,resets_at,pace,observed_at}:"
+        "windows[0]{provider,account,kind,pool,window_secs,used_pct,resets_in,resets_at,pace,observed_at,cost_usd,budget_usd,is_local_budget}:"
     ));
 
     let parsed = parse_toon_doc(&toon)?;
@@ -940,6 +977,7 @@ fn toon_empty_windows_and_null_bottleneck_without_evaluated_at() -> Result<(), B
             ToonVal::Null,
             ToonVal::Int(0),
             ToonVal::Str("malformed json".to_owned()),
+            ToonVal::Null,
         ]
     );
     assert_eq!(
@@ -953,6 +991,7 @@ fn toon_empty_windows_and_null_bottleneck_without_evaluated_at() -> Result<(), B
             ToonVal::Null,
             ToonVal::Null,
             ToonVal::Int(0),
+            ToonVal::Null,
             ToonVal::Null,
         ]
     );
@@ -1037,6 +1076,7 @@ fn toon_populated_bottleneck_and_evaluated_at_header() -> Result<(), Box<dyn Err
     );
     assert!(matches!(b.get("obs_id"), Some(ToonVal::Str(s)) if s.starts_with("obs-")));
     assert_eq!(b.get("account"), Some(&ToonVal::Str("Work".to_owned())));
+    assert_eq!(b.get("observed_at"), Some(&ToonVal::Int(1_764_999_970)));
     Ok(())
 }
 
@@ -1063,6 +1103,7 @@ fn toon_provider_rows_attempts_reset_tokens_and_escaping() -> Result<(), Box<dyn
             ToonVal::Str("stale".to_owned()),
             ToonVal::Int(3),
             ToonVal::Str("cached: 45m, \"stale\"\nretry".to_owned()),
+            ToonVal::Null,
         ]
     );
     assert_eq!(
@@ -1076,6 +1117,7 @@ fn toon_provider_rows_attempts_reset_tokens_and_escaping() -> Result<(), Box<dyn
             ToonVal::Null,
             ToonVal::Str("ok".to_owned()),
             ToonVal::Int(0),
+            ToonVal::Null,
             ToonVal::Null,
         ]
     );
@@ -1091,6 +1133,7 @@ fn toon_provider_rows_attempts_reset_tokens_and_escaping() -> Result<(), Box<dyn
             ToonVal::Str("transient_error".to_owned()),
             ToonVal::Int(0),
             ToonVal::Str("err\\path\t[timeout]: -1".to_owned()),
+            ToonVal::Null,
         ]
     );
     assert_eq!(
@@ -1105,6 +1148,7 @@ fn toon_provider_rows_attempts_reset_tokens_and_escaping() -> Result<(), Box<dyn
             ToonVal::Str("disconnect_incomplete".to_owned()),
             ToonVal::Int(0),
             ToonVal::Str("true".to_owned()),
+            ToonVal::Null,
         ]
     );
     Ok(())
@@ -1270,6 +1314,9 @@ fn toon_window_rows_escaping_and_pace_states() -> Result<(), Box<dyn Error>> {
             ToonVal::Int(1_765_009_000),
             ToonVal::Str("burning_hot".to_owned()),
             ToonVal::Int(1_764_999_940),
+            ToonVal::Null,
+            ToonVal::Null,
+            ToonVal::Bool(false),
         ]
     );
     assert_eq!(
@@ -1285,6 +1332,9 @@ fn toon_window_rows_escaping_and_pace_states() -> Result<(), Box<dyn Error>> {
             ToonVal::Null,
             ToonVal::Str("unknown".to_owned()),
             ToonVal::Null,
+            ToonVal::Null,
+            ToonVal::Null,
+            ToonVal::Bool(false),
         ]
     );
     assert_eq!(
@@ -1300,6 +1350,9 @@ fn toon_window_rows_escaping_and_pace_states() -> Result<(), Box<dyn Error>> {
             ToonVal::Null,
             ToonVal::Str("exhausted".to_owned()),
             ToonVal::Int(1_765_000_000),
+            ToonVal::Null,
+            ToonVal::Null,
+            ToonVal::Bool(false),
         ]
     );
     Ok(())
@@ -1378,20 +1431,66 @@ fn cli_e2e_status_toon_and_byte_size_savings_vs_json() -> Result<(), Box<dyn Err
     assert!(expected_window_count > 0);
     assert_eq!(wins.columns, WINDOW_COLUMNS);
 
-    let json_bytes = json_out.len();
-    let toon_bytes = toon_out.len();
-    let reduction_tenths_pct =
-        json_bytes.saturating_sub(toon_bytes).saturating_mul(1_000) / json_bytes.max(1);
+    let compact_json = serde_json::to_string(&json_snap)?;
+    let pretty_bytes = json_out.trim_end_matches('\n').len();
+    let compact_bytes = compact_json.len();
+    let toon_bytes = toon_out.trim_end_matches('\n').len();
+    let pretty_tok = count_token_proxy(&json_out);
+    let compact_tok = count_token_proxy(&compact_json);
+    let toon_tok = count_token_proxy(&toon_out);
     eprintln!(
-        "full_active byte comparison: json={json_bytes} bytes, toon={toon_bytes} bytes ({}.{}% reduction)",
-        reduction_tenths_pct / 10,
-        reduction_tenths_pct % 10
+        "status full_active: pretty_json={pretty_bytes}B ({pretty_tok} tok), compact_json={compact_bytes}B ({compact_tok} tok), toon={toon_bytes}B ({toon_tok} tok) | vs pretty: {}B / {} tok | vs compact: {}B / {} tok",
+        format_pct_delta(pretty_bytes, toon_bytes),
+        format_pct_delta(pretty_tok, toon_tok),
+        format_pct_delta(compact_bytes, toon_bytes),
+        format_pct_delta(compact_tok, toon_tok),
     );
     assert!(
-        toon_bytes * 100 <= json_bytes * 60,
-        "expected TOON ({toon_bytes} B) to be at least 40% smaller than JSON ({json_bytes} B)"
+        toon_bytes * 100 <= pretty_bytes * 60,
+        "expected TOON ({toon_bytes} B) to stay <= 60% of pretty JSON ({pretty_bytes} B)"
     );
     Ok(())
+}
+
+fn count_token_proxy(text: &str) -> usize {
+    let mut chars = text.chars().peekable();
+    let mut count = 0_usize;
+    while let Some(ch) = chars.next() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        count += 1;
+        if ch.is_ascii_digit() {
+            while chars.peek().is_some_and(char::is_ascii_digit) {
+                let _ = chars.next();
+            }
+        } else if ch.is_ascii_alphabetic() {
+            while chars.peek().is_some_and(char::is_ascii_alphabetic) {
+                let _ = chars.next();
+            }
+        } else if ch.is_alphanumeric() {
+            while chars
+                .peek()
+                .is_some_and(|c| !c.is_ascii() && c.is_alphanumeric())
+            {
+                let _ = chars.next();
+            }
+        }
+    }
+    count
+}
+
+fn format_pct_delta(baseline: usize, candidate: usize) -> String {
+    if baseline == 0 {
+        return "0.0%".to_owned();
+    }
+    if candidate <= baseline {
+        let tenths = (baseline - candidate).saturating_mul(1_000) / baseline;
+        format!("-{}.{}%", tenths / 10, tenths % 10)
+    } else {
+        let tenths = (candidate - baseline).saturating_mul(1_000) / baseline;
+        format!("+{}.{}%", tenths / 10, tenths % 10)
+    }
 }
 
 #[test]
@@ -1518,6 +1617,7 @@ fn toon_quotes_custom_provider_wire_ids_with_colons() -> Result<(), Box<dyn Erro
         .get("providers")
         .ok_or("missing providers table")?;
     assert_eq!(prov.rows[0][0], ToonVal::Str("custom:my-tool".to_owned()));
+    assert_eq!(prov.rows[0][9], ToonVal::Str("credit_balance".to_owned()));
     let wins = parsed
         .tables
         .get("windows")
@@ -1566,5 +1666,189 @@ fn toon_renders_credit_balances_table_distinguishing_amounts() -> Result<(), Box
     );
     assert!(toon_1.contains("$1.00 USD"), "{toon_1}");
     assert!(toon_100.contains("$100.00 USD"), "{toon_100}");
+    Ok(())
+}
+
+fn build_decision_parity_snapshot(now: u64) -> Result<DashboardSnapshot, Box<dyn Error>> {
+    let win_pool = make_quota_window(
+        WindowKind::Monthly,
+        Some(NonEmptyLabel::new("Pool")?),
+        Ratio::new(0.42)?,
+        Some(Ratio::new(0.50)?),
+        WindowDuration::MONTHLY_30D,
+        Some(now - 90),
+        Some(UsdAmount::new(4.2)?),
+        Some(UsdAmount::new(10.0)?),
+    );
+    let win_local = make_quota_window(
+        WindowKind::DailyApi,
+        Some(NonEmptyLabel::new("Daily budget")?),
+        Ratio::new(0.01)?,
+        Some(Ratio::new(0.20)?),
+        WindowDuration::DAILY_24H,
+        Some(now - 15),
+        Some(UsdAmount::new(0.0025)?),
+        Some(UsdAmount::new(10.0)?),
+    )
+    .with_local_budget(true);
+    let win_zero = make_quota_window(
+        WindowKind::Rolling5h,
+        None,
+        Ratio::ZERO,
+        Some(Ratio::new(0.10)?),
+        WindowDuration::ROLLING_5H,
+        None,
+        Some(UsdAmount::ZERO),
+        None,
+    );
+    let win_none = make_quota_window(
+        WindowKind::Weekly7d,
+        None,
+        Ratio::new(0.80)?,
+        Some(Ratio::new(0.40)?),
+        WindowDuration::WEEKLY_7D,
+        None,
+        None,
+        None,
+    );
+
+    let active_provider = |id: ProviderId,
+                           plan: &str,
+                           model: Option<QuotaModel>,
+                           windows|
+     -> Result<ProviderSnapshot, Box<dyn Error>> {
+        Ok(ProviderSnapshot {
+            id,
+            display_name: NonEmptyLabel::new(id.display_name())?,
+            short_code: NonEmptyLabel::new(id.short_code())?,
+            account_label: None,
+            account_active: None,
+            source_health: SourceHealth::LiveLocal,
+            detected_path: None,
+            state: ProviderState::Active {
+                plan_label: NonEmptyLabel::new(plan)?,
+                windows,
+                sparkline: Vec::new(),
+                allowance_history: Vec::new(),
+                top_attribution: None,
+            },
+            last_attempt: None,
+            reset_tokens: None,
+            quota_model: model,
+            credit_balances: Vec::new(),
+        })
+    };
+
+    Ok(build_dashboard(
+        now,
+        vec![
+            active_provider(
+                ProviderId::ClaudePro,
+                "Claude Pro",
+                Some(QuotaModel::SubscriptionWindow),
+                vec![win_none, win_zero],
+            )?,
+            active_provider(
+                ProviderId::OpenCodeGo,
+                "OpenCode Go",
+                Some(QuotaModel::CreditBalance),
+                vec![win_pool, win_local],
+            )?,
+            active_provider(
+                ProviderId::Cursor,
+                "Cursor",
+                Some(QuotaModel::LocalSessionOnly),
+                vec![],
+            )?,
+            active_provider(ProviderId::GrokUltra, "Grok", None, vec![])?,
+        ],
+    ))
+}
+
+#[test]
+fn toon_status_decision_fields_round_trip() -> Result<(), Box<dyn Error>> {
+    let now = 1_765_000_000_u64;
+    let snap = build_decision_parity_snapshot(now)?;
+    let json_val: serde_json::Value =
+        serde_json::from_str(&render_status(&snap, OutputFormat::Json)?)?;
+    let parsed = parse_toon_doc(&render_status(&snap, OutputFormat::Toon)?)?;
+
+    // Bottleneck is ClaudePro's 80% burning_hot win_none, whose observed_at is None.
+    let b = parsed.bottleneck.as_ref().ok_or("missing bottleneck")?;
+    assert_eq!(
+        b.get("provider"),
+        Some(&ToonVal::Str("claude_pro".to_owned()))
+    );
+    assert_eq!(b.get("observed_at"), Some(&ToonVal::Null));
+    assert!(
+        json_val["bottleneck"]
+            .get("observed_at_unix_secs")
+            .is_none()
+    );
+
+    // Verify present bottleneck.observed_at too.
+    let mut with_obs_snap = build_dashboard(now, vec![snap.providers[1].clone()]);
+    with_obs_snap.evaluated_at_unix_secs = Some(now + 10);
+    let with_obs_json: serde_json::Value =
+        serde_json::from_str(&render_status(&with_obs_snap, OutputFormat::Json)?)?;
+    let with_obs_parsed = parse_toon_doc(&render_status(&with_obs_snap, OutputFormat::Toon)?)?;
+    let b_obs = with_obs_parsed
+        .bottleneck
+        .as_ref()
+        .ok_or("missing bottleneck")?;
+    let expected_ts = with_obs_json["bottleneck"]["observed_at_unix_secs"]
+        .as_i64()
+        .ok_or("missing json bottleneck observed_at_unix_secs")?;
+    assert_eq!(b_obs.get("observed_at"), Some(&ToonVal::Int(expected_ts)));
+
+    let prov = parsed.tables.get("providers").ok_or("missing providers")?;
+    assert_eq!(prov.columns, PROVIDER_COLUMNS);
+    for (idx, expected_model) in [
+        ToonVal::Str("subscription_window".to_owned()),
+        ToonVal::Str("credit_balance".to_owned()),
+        ToonVal::Str("local_session_only".to_owned()),
+        ToonVal::Null,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(prov.rows[idx][9], expected_model);
+        let json_model = json_val["providers"][idx]
+            .get("quota_model")
+            .and_then(serde_json::Value::as_str);
+        match expected_model {
+            ToonVal::Str(s) => assert_eq!(json_model, Some(s.as_str())),
+            ToonVal::Null => assert_eq!(json_model, None),
+            other => return Err(format!("unexpected quota_model val: {other:?}").into()),
+        }
+    }
+
+    let wins = parsed.tables.get("windows").ok_or("missing windows")?;
+    assert_eq!(wins.columns, WINDOW_COLUMNS);
+    assert_eq!(wins.rows.len(), 4);
+    assert_eq!(
+        &wins.rows[0][10..=12],
+        &[ToonVal::Null, ToonVal::Null, ToonVal::Bool(false)]
+    );
+    assert_eq!(
+        &wins.rows[1][10..=12],
+        &[ToonVal::Int(0), ToonVal::Null, ToonVal::Bool(false)]
+    );
+    assert_eq!(
+        &wins.rows[2][10..=12],
+        &[
+            ToonVal::Decimal("4.2".to_owned()),
+            ToonVal::Int(10),
+            ToonVal::Bool(false),
+        ]
+    );
+    assert_eq!(
+        &wins.rows[3][10..=12],
+        &[
+            ToonVal::Decimal("0.0025".to_owned()),
+            ToonVal::Int(10),
+            ToonVal::Bool(true),
+        ]
+    );
     Ok(())
 }

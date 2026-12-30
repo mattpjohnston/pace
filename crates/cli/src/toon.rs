@@ -1,7 +1,8 @@
-use crate::{pace_slug, source_health_slug, window_kind_slug};
+use crate::{pace_slug, quota_model_slug, source_health_slug, window_kind_slug};
 use pace_core::{
     BottleneckSummary, CreditBalanceEntry, DashboardSnapshot, NonEmptyLabel, ProviderId,
-    ProviderState, QuotaWindow, RefreshAttemptKind, format_currency_balance, snapshot_ref_now,
+    ProviderState, QuotaWindow, RefreshAttemptKind, UsdAmount, format_currency_balance,
+    snapshot_ref_now,
 };
 
 const fn provider_status_slug(state: &ProviderState) -> &'static str {
@@ -124,12 +125,31 @@ fn format_opt_u64(value: Option<u64>) -> String {
     value.map_or_else(|| "null".to_owned(), |v| v.to_string())
 }
 
+const fn format_bool(value: bool) -> &'static str {
+    if value { "true" } else { "false" }
+}
+
 const fn format_opt_bool(value: Option<bool>) -> &'static str {
     match value {
-        Some(true) => "true",
-        Some(false) => "false",
+        Some(v) => format_bool(v),
         None => "null",
     }
+}
+
+fn format_usd_amount(amount: UsdAmount) -> String {
+    let units = amount.to_tenth_cents();
+    let whole = units / 10_000;
+    let frac = units % 10_000;
+    if frac == 0 {
+        return whole.to_string();
+    }
+    let frac_padded = format!("{frac:04}");
+    let frac_trimmed = frac_padded.trim_end_matches('0');
+    format!("{whole}.{frac_trimmed}")
+}
+
+fn format_opt_usd_amount(value: Option<UsdAmount>) -> String {
+    value.map_or_else(|| "null".to_owned(), format_usd_amount)
 }
 
 fn push_bottleneck(lines: &mut Vec<String>, bottleneck: Option<&BottleneckSummary>) {
@@ -162,6 +182,10 @@ fn push_bottleneck(lines: &mut Vec<String>, bottleneck: Option<&BottleneckSummar
         "  account: {}",
         format_opt_label(b.account_label.as_ref())
     ));
+    lines.push(format!(
+        "  observed_at: {}",
+        format_opt_u64(b.observed_at_unix_secs)
+    ));
 }
 
 fn push_credit_balances_table(
@@ -191,30 +215,24 @@ fn push_credit_balances_table(
     }
 }
 
-/// Renders a [`DashboardSnapshot`] in Token-Oriented Object Notation (`TOON`).
-#[must_use]
-pub fn render_toon(snapshot: &DashboardSnapshot) -> String {
-    let ref_now = snapshot_ref_now(snapshot);
-    let mut lines = Vec::new();
+type ActiveWindowRow<'a> = (ProviderId, Option<&'a NonEmptyLabel>, &'a QuotaWindow);
+type ActiveBalanceRow<'a> = (
+    ProviderId,
+    Option<&'a NonEmptyLabel>,
+    &'a CreditBalanceEntry,
+);
 
-    lines.push(format!("schema_version: {}", snapshot.schema_version));
-    lines.push(format!("captured_at: {}", snapshot.captured_at_unix_secs));
-    if let Some(evaluated_at) = snapshot.evaluated_at_unix_secs {
-        lines.push(format!("evaluated_at: {evaluated_at}"));
-    }
-    lines.push(format!("active: {}", snapshot.active_count));
-    lines.push(format!("degraded: {}", snapshot.degraded_count));
-    lines.push(format!("total: {}", snapshot.total_providers));
-
-    push_bottleneck(&mut lines, snapshot.bottleneck.as_ref());
-
+fn push_providers_table<'a>(
+    lines: &mut Vec<String>,
+    snapshot: &'a DashboardSnapshot,
+    ref_now: u64,
+) -> (Vec<ActiveWindowRow<'a>>, Vec<ActiveBalanceRow<'a>>) {
     lines.push(format!(
-        "providers[{}]{{id,status,health,plan,account,account_active,attempt,resets_avail,note}}:",
+        "providers[{}]{{id,status,health,plan,account,account_active,attempt,resets_avail,note,quota_model}}:",
         snapshot.providers.len()
     ));
-    let mut active_windows: Vec<(ProviderId, Option<&NonEmptyLabel>, &QuotaWindow)> = Vec::new();
-    let mut active_balances: Vec<(ProviderId, Option<&NonEmptyLabel>, &CreditBalanceEntry)> =
-        Vec::new();
+    let mut active_windows = Vec::new();
+    let mut active_balances = Vec::new();
     for p in &snapshot.providers {
         let plan = match &p.state {
             ProviderState::Active {
@@ -256,8 +274,9 @@ pub fn render_toon(snapshot: &DashboardSnapshot) -> String {
                 .and_then(|att| att.detail.as_ref())
                 .map(NonEmptyLabel::as_str),
         };
+        let quota_model = p.quota_model.map_or("null", quota_model_slug);
         lines.push(format!(
-            "  {},{},{},{},{},{},{},{},{}",
+            "  {},{},{},{},{},{},{},{},{},{}",
             encode_toon_scalar(p.id.wire_id()),
             provider_status_slug(&p.state),
             source_health_slug(p.source_health),
@@ -267,16 +286,20 @@ pub fn render_toon(snapshot: &DashboardSnapshot) -> String {
             format_opt_str(attempt),
             resets_avail,
             format_opt_str(note),
+            quota_model,
         ));
     }
+    (active_windows, active_balances)
+}
 
+fn push_windows_table(lines: &mut Vec<String>, active_windows: &[ActiveWindowRow<'_>]) {
     lines.push(format!(
-        "windows[{}]{{provider,account,kind,pool,window_secs,used_pct,resets_in,resets_at,pace,observed_at}}:",
+        "windows[{}]{{provider,account,kind,pool,window_secs,used_pct,resets_in,resets_at,pace,observed_at,cost_usd,budget_usd,is_local_budget}}:",
         active_windows.len()
     ));
-    for (provider_id, account, win) in active_windows {
+    for &(provider_id, account, win) in active_windows {
         lines.push(format!(
-            "  {},{},{},{},{},{},{},{},{},{}",
+            "  {},{},{},{},{},{},{},{},{},{},{},{},{}",
             encode_toon_scalar(provider_id.wire_id()),
             format_opt_label(account),
             window_kind_slug(win.kind),
@@ -287,9 +310,32 @@ pub fn render_toon(snapshot: &DashboardSnapshot) -> String {
             format_opt_u64(win.resets_at_unix_secs),
             pace_slug(win.pace),
             format_opt_u64(win.observed_at_unix_secs),
+            format_opt_usd_amount(win.cost_usd),
+            format_opt_usd_amount(win.budget_usd),
+            format_bool(win.is_local_budget),
         ));
     }
+}
 
+/// Renders a [`DashboardSnapshot`] in Token-Oriented Object Notation (`TOON`).
+#[must_use]
+pub fn render_toon(snapshot: &DashboardSnapshot) -> String {
+    let ref_now = snapshot_ref_now(snapshot);
+    let mut lines = Vec::new();
+
+    lines.push(format!("schema_version: {}", snapshot.schema_version));
+    lines.push(format!("captured_at: {}", snapshot.captured_at_unix_secs));
+    if let Some(evaluated_at) = snapshot.evaluated_at_unix_secs {
+        lines.push(format!("evaluated_at: {evaluated_at}"));
+    }
+    lines.push(format!("active: {}", snapshot.active_count));
+    lines.push(format!("degraded: {}", snapshot.degraded_count));
+    lines.push(format!("total: {}", snapshot.total_providers));
+
+    push_bottleneck(&mut lines, snapshot.bottleneck.as_ref());
+
+    let (active_windows, active_balances) = push_providers_table(&mut lines, snapshot, ref_now);
+    push_windows_table(&mut lines, &active_windows);
     push_credit_balances_table(&mut lines, &active_balances);
 
     lines.join("\n")

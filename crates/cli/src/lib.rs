@@ -600,7 +600,7 @@ pub fn render_status_with_color(
     }
 }
 
-const fn quota_model_slug(model: QuotaModel) -> &'static str {
+pub(crate) const fn quota_model_slug(model: QuotaModel) -> &'static str {
     match model {
         QuotaModel::SubscriptionWindow => "subscription_window",
         QuotaModel::CreditBalance => "credit_balance",
