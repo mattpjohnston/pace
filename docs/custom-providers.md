@@ -95,7 +95,7 @@ Top-level fields:
 | `account_label` | string | no | Optional non-secret account label (`<= 64` chars). |
 | `quota_model` | string | no | One of `"subscription_window"`, `"credit_balance"`, or `"local_session_only"`. Defaults to `"credit_balance"` when `"active"` and omitted when `"detected_no_api"` or `"degraded"`. |
 | `windows` | array of objects | when `active` | Must contain `1..=8` window objects with unique normalized `(kind, duration, label, budget_usd)` identities when `status == "active"`; must be omitted (or empty) on `"detected_no_api"` and `"degraded"`. |
-| `hint` | string | no | Optional note with ANSI/control chars stripped and secrets redacted. Max `160` chars when `status == "degraded"` (matching `sanitize_cli_diagnostic`); max `240` chars otherwise. |
+| `hint` | string | no | Optional note with ANSI/control chars stripped and secrets redacted. Applies to `"detected_no_api"` and `"degraded"` statuses (validated and ignored on `"active"`). Max `160` chars when `status == "degraded"` (matching `sanitize_cli_diagnostic`); max `240` chars otherwise. |
 
 Window fields:
 
@@ -139,3 +139,66 @@ printf '%s\n' '{"contract":"pace_provider_v1","status":"active","plan_label":"Pr
 ```
 
 Save it with `chmod 700 /path/to/my-pace-plugin`, register it in `providers.toml` (`chmod 600`), and verify with `pace providers test my-proxy --json`.
+
+## Starter template: LiteLLM Proxy (`GET /key/info`)
+
+Never put API keys or bearer tokens inside `command` arguments in `providers.toml` (process arguments are visible via `ps`). Read credentials from your plugin's own runtime environment or OS keyring lookup instead. Using `/key/info` requires only the virtual key itself (no admin or master key).
+
+```sh
+#!/bin/sh
+# Reads LITELLM_BASE_URL and LITELLM_API_KEY from the runtime environment
+# (or replace the lookup with your OS secret-store command).
+set -eu
+: "${LITELLM_BASE_URL:?set LITELLM_BASE_URL}"
+: "${LITELLM_API_KEY:?set LITELLM_API_KEY}"
+
+# Reject characters that would break or inject curl -K header quoting.
+case "$LITELLM_API_KEY" in
+  *\"*|*\\*|*'
+'*|*'	'*) printf '%s\n' '{"contract":"pace_provider_v1","status":"degraded","hint":"invalid characters in LITELLM_API_KEY"}'; exit 0 ;;
+esac
+
+# Pass the Authorization header over stdin and pipe JSON directly to python3
+# so neither the key nor the response body appears in process argv.
+printf 'header = "Authorization: Bearer %s"\n' "$LITELLM_API_KEY" \
+  | curl --disable -fsS --max-time 4 -K - "${LITELLM_BASE_URL%/}/key/info" \
+  | python3 -c '
+import json, sys
+data = json.load(sys.stdin)
+info = data.get("info") if isinstance(data, dict) else None
+if not isinstance(info, dict):
+    print(json.dumps({
+        "contract": "pace_provider_v1",
+        "status": "degraded",
+        "hint": "unexpected /key/info response shape",
+    }))
+    raise SystemExit(0)
+spend = float(info.get("spend") or 0.0)
+max_budget = info.get("max_budget")
+if max_budget is None or float(max_budget) <= 0.0:
+    print(json.dumps({
+        "contract": "pace_provider_v1",
+        "status": "detected_no_api",
+        "hint": "LiteLLM key has no max_budget configured",
+    }))
+    raise SystemExit(0)
+budget = float(max_budget)
+pct = min(100.0, max(0.0, (spend / budget) * 100.0))
+# Adjust "kind" (e.g. "daily_api", "weekly_7d", "monthly") to match budget_duration.
+print(json.dumps({
+    "contract": "pace_provider_v1",
+    "status": "active",
+    "plan_label": "LiteLLM Proxy",
+    "quota_model": "credit_balance",
+    "windows": [{
+        "label": "Proxy budget",
+        "kind": "monthly",
+        "used_percent": round(pct, 2),
+        "cost_usd": round(spend, 4),
+        "budget_usd": round(budget, 4),
+    }],
+}))
+'
+```
+
+Register with `timeout_ms = 5000` in `providers.toml` and test with `pace providers test litellm --json`.
