@@ -10,9 +10,10 @@ use pace_cli::setup::{
 use pace_cli::update_cmd::run_update;
 use pace_cli::{
     ColorMode, FailOnCondition, OutputFormat, PREFLIGHT_TRIPPED_EXIT_CODE, SpendGroupBy,
-    StatusPreflightPolicy, evaluate_status_preflight, render_budget_list, render_doctor,
-    render_inspect, render_provider_test_result, render_providers_list, render_spend,
-    render_status_with_color, supported_budget_provider_slugs_help, valid_provider_slugs_help,
+    SpendOutputFormat, StatusPreflightPolicy, evaluate_status_preflight, render_budget_list,
+    render_doctor, render_inspect, render_provider_test_result, render_providers_list,
+    render_spend, render_status_with_color, supported_budget_provider_slugs_help,
+    valid_provider_slugs_help,
 };
 use pace_core::Clock;
 use pace_core::{
@@ -104,10 +105,13 @@ enum Command {
         /// Rolling lookback window in days (1..=90).
         #[arg(long, default_value_t = DEFAULT_SPEND_WINDOW_DAYS, value_parser = clap::value_parser!(u16).range(1..=90))]
         days: u16,
-        /// Emit the full structured `SpendSnapshot` JSON.
-        #[arg(long)]
+        /// Output format (`text`, `json`, or `toon`). `--format toon` emits a compact projection containing all breakdown groups.
+        #[arg(long, value_enum, default_value_t = SpendOutputFormat::Text)]
+        format: SpendOutputFormat,
+        /// Shorthand for `--format json` emitting the full structured `SpendSnapshot` JSON.
+        #[arg(long, conflicts_with = "format")]
         json: bool,
-        /// Breakdown dimension for table output.
+        /// Breakdown dimension for text table output (`--format json` emits the full `SpendSnapshot`; `--format toon` emits a compact projection containing all breakdown groups).
         #[arg(long, value_enum, default_value_t = SpendGroupBy::Provider)]
         by: SpendGroupBy,
         /// Force a fresh external CLI stats probe (bypassing the 5-minute `OpenCode` cache).
@@ -1164,15 +1168,15 @@ fn run_status_command(
 
 fn run_spend_command(
     days: u16,
-    json: bool,
+    format: SpendOutputFormat,
     by: SpendGroupBy,
     fresh: bool,
     fixture_dir: Option<&str>,
     now: u64,
 ) -> ExitCode {
-    tracing::info!(days, json, ?by, fresh, "running pace spend");
+    tracing::info!(days, ?format, ?by, fresh, "running pace spend");
     let snapshot = load_spend_snapshot(fixture_dir, now, days, fresh);
-    match render_spend(&snapshot, by, json) {
+    match render_spend(&snapshot, by, format) {
         Ok(out) => {
             println!("{out}");
             ExitCode::SUCCESS
@@ -2369,6 +2373,27 @@ fn default_command() -> Command {
     }
 }
 
+const fn resolve_spend_format(format: SpendOutputFormat, json: bool) -> SpendOutputFormat {
+    if json {
+        SpendOutputFormat::Json
+    } else {
+        format
+    }
+}
+
+fn run_update_command(check: bool, version: Option<&str>) -> ExitCode {
+    match run_update(check, version) {
+        Ok(msg) => {
+            println!("{msg}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("pace update error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn dispatch_command(cmd: Command, color_mode: ColorMode) -> ExitCode {
     match cmd {
         Command::Tui { fixture_dir, now } => {
@@ -2394,12 +2419,20 @@ fn dispatch_command(cmd: Command, color_mode: ColorMode) -> ExitCode {
         ),
         Command::Spend {
             days,
+            format,
             json,
             by,
             fresh,
             fixture_dir,
             now,
-        } => run_spend_command(days, json, by, fresh, fixture_dir.as_deref(), now),
+        } => run_spend_command(
+            days,
+            resolve_spend_format(format, json),
+            by,
+            fresh,
+            fixture_dir.as_deref(),
+            now,
+        ),
         Command::Inspect {
             observation_id,
             json,
@@ -2453,16 +2486,7 @@ fn dispatch_command(cmd: Command, color_mode: ColorMode) -> ExitCode {
             let mode = resolve_claude_hook_mode(chain, force);
             run_setup_command(claude, mode, &snippets)
         }
-        Command::Update { check, version } => match run_update(check, version.as_deref()) {
-            Ok(msg) => {
-                println!("{msg}");
-                ExitCode::SUCCESS
-            }
-            Err(err) => {
-                eprintln!("pace update error: {err}");
-                ExitCode::FAILURE
-            }
-        },
+        Command::Update { check, version } => run_update_command(check, version.as_deref()),
         Command::Refresh => {
             let _ = run_locked_background_refresh();
             ExitCode::SUCCESS

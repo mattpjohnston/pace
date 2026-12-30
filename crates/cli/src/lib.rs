@@ -9,7 +9,7 @@ pub use preflight::{
     FailOnCondition, PREFLIGHT_TRIPPED_EXIT_CODE, PreflightTripReason, StatusPreflightPolicy,
     evaluate_status_preflight,
 };
-pub use toon::{encode_toon_scalar, render_toon};
+pub use toon::{encode_toon_scalar, render_spend_toon, render_toon};
 
 use clap::ValueEnum;
 use pace_core::{
@@ -27,7 +27,7 @@ use pace_tui::{
 };
 use serde::Serialize;
 
-/// Supported breakdown dimensions for `pace spend`.
+/// Supported breakdown dimensions for `pace spend` text tables.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum SpendGroupBy {
     /// Group by AI provider.
@@ -36,6 +36,17 @@ pub enum SpendGroupBy {
     Model,
     /// Group by local workspace/project basename.
     Project,
+}
+
+/// Supported output formats for `pace spend` (`pace usage`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SpendOutputFormat {
+    /// Human-readable summary and breakdown table.
+    Text,
+    /// Full structured `SpendSnapshot` JSON.
+    Json,
+    /// Token-Oriented Object Notation (`TOON`) compact structured spend snapshot.
+    Toon,
 }
 
 /// Supported output formats for `pace status`.
@@ -600,7 +611,7 @@ pub fn render_status_with_color(
     }
 }
 
-const fn quota_model_slug(model: QuotaModel) -> &'static str {
+pub(crate) const fn quota_model_slug(model: QuotaModel) -> &'static str {
     match model {
         QuotaModel::SubscriptionWindow => "subscription_window",
         QuotaModel::CreditBalance => "credit_balance",
@@ -1373,20 +1384,7 @@ fn push_spend_table(lines: &mut Vec<String>, snapshot: &SpendSnapshot, by: Spend
     }
 }
 
-/// Renders local-first daily token usage and API-equivalent spend (`pace spend`).
-///
-/// # Errors
-///
-/// Returns [`serde_json::Error`] if JSON serialization fails.
-pub fn render_spend(
-    snapshot: &SpendSnapshot,
-    by: SpendGroupBy,
-    json: bool,
-) -> Result<String, serde_json::Error> {
-    if json {
-        return serde_json::to_string_pretty(snapshot);
-    }
-
+fn render_spend_text(snapshot: &SpendSnapshot, by: SpendGroupBy) -> String {
     let partial_tag = if snapshot.has_partial_coverage {
         " [partial coverage]"
     } else {
@@ -1407,7 +1405,7 @@ pub fn render_spend(
     {
         lines.push("  No local token usage logs found in this window.".to_owned());
         lines.push(format!("  {}", snapshot.pricing_note));
-        return Ok(lines.join("\n"));
+        return lines.join("\n");
     }
 
     let today_has_unpriced = snapshot
@@ -1478,7 +1476,24 @@ pub fn render_spend(
     lines.push(String::new());
     lines.push(format!("  Note: {}", snapshot.pricing_note));
 
-    Ok(lines.join("\n"))
+    lines.join("\n")
+}
+
+/// Renders local-first daily token usage and API-equivalent spend (`pace spend`).
+///
+/// # Errors
+///
+/// Returns [`serde_json::Error`] if JSON serialization fails.
+pub fn render_spend(
+    snapshot: &SpendSnapshot,
+    by: SpendGroupBy,
+    format: SpendOutputFormat,
+) -> Result<String, serde_json::Error> {
+    match format {
+        SpendOutputFormat::Json => serde_json::to_string_pretty(snapshot),
+        SpendOutputFormat::Toon => Ok(toon::render_spend_toon(snapshot)),
+        SpendOutputFormat::Text => Ok(render_spend_text(snapshot, by)),
+    }
 }
 
 #[cfg(test)]
@@ -2171,6 +2186,7 @@ mod tests {
     #[test]
     fn render_spend_surfaces_partial_coverage_and_estimated_daily_qualifiers()
     -> Result<(), Box<dyn std::error::Error>> {
+        use super::{SpendGroupBy, SpendOutputFormat, render_spend};
         let entries = vec![pace_core::SpendRollupEntry {
             date: "2025-12-05".to_owned(),
             provider: ProviderId::OpenCodeGo,
@@ -2195,7 +2211,7 @@ mod tests {
             &entries,
             &[ProviderId::OpenCodeGo],
         );
-        let text = super::render_spend(&snap, super::SpendGroupBy::Provider, false)?;
+        let text = render_spend(&snap, SpendGroupBy::Provider, SpendOutputFormat::Text)?;
         assert!(text.contains("[partial coverage]"), "{text}");
         assert!(text.contains("incomplete provider coverage"), "{text}");
         assert!(text.contains("step-weighted"), "{text}");
@@ -2205,7 +2221,7 @@ mod tests {
         // `--days 7` must not duplicate the `7d` horizon.
         let week_snap =
             pace_core::build_spend_snapshot_with_coverage(1_765_000_000, 0, 7, &entries, &[]);
-        let week_text = super::render_spend(&week_snap, super::SpendGroupBy::Provider, false)?;
+        let week_text = render_spend(&week_snap, SpendGroupBy::Provider, SpendOutputFormat::Text)?;
         assert_eq!(week_text.matches("7d  ").count(), 1, "{week_text}");
 
         // `--days 3` with fully priced recent usage and an unpriced model 5d ago must qualify
@@ -2248,7 +2264,8 @@ mod tests {
         ];
         let short_snap =
             pace_core::build_spend_snapshot_with_coverage(1_765_000_000, 0, 3, &short_entries, &[]);
-        let short_text = super::render_spend(&short_snap, super::SpendGroupBy::Provider, false)?;
+        let short_text =
+            render_spend(&short_snap, SpendGroupBy::Provider, SpendOutputFormat::Text)?;
         assert!(
             short_text.contains("7d  1.5M (est. $1.25+)"),
             "{short_text}"

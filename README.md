@@ -95,6 +95,8 @@ pace setup --systemd    # ~/.config/systemd/user/pace.service
 
 Supported `pace status --format <FMT>` outputs are `text`, `waybar`, `tmux`, `starship`, `json`, and `toon`.
 
+For local token usage and API-equivalent spend, `pace spend` (and its `pace usage` alias) accepts `--format <text|json|toon>` (with `--json` as shorthand for `--format json`). See [docs/allowance-json-contract.md](docs/allowance-json-contract.md#compact-toon-contract) for both TOON schemas.
+
 For scriptable preflight checks, `pace status` also accepts optional `--fail-on <exhausted|hot|degraded|stale>` and `--max-used-pct <1..=100>`, returning exit code `3` when tripped while still printing stdout intact (see [docs/allowance-json-contract.md](docs/allowance-json-contract.md#preflight-exit-codes)).
 
 ### Environment variables

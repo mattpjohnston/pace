@@ -379,6 +379,45 @@ For multi-account providers, pace and `--max-used-pct` checks skip read-only sib
 
 Scope reminder: `pace` reports allowances and exits only. It never switches models, proxies traffic, or throttles requests.
 
+## Compact TOON contract
+
+Token-Oriented Object Notation (`TOON`) provides compact structured output for CLI and agent consumers without repeating JSON keys across tabular rows. Both `pace status --format toon` and `pace spend --format toon` (or `pace usage --format toon`) quote only ambiguous or special strings (empty strings, leading `-` or `#`, surrounding whitespace, numeric or boolean/`null` lookalikes, and strings containing `,`, `:`, `"`, `\`, `[`, `]`, `{`, `}`, or control characters). Numeric USD values emit canonical integers or non-trailing-zero decimals (`10`, `4.2`, `0.0025`, `0`) with no scientific notation.
+
+### `pace status --format toon`
+
+Emits top-level scalars (`schema_version`, `captured_at`, optional `evaluated_at`, `active`, `degraded`, `total`), `bottleneck` (`null` or an indented object with `provider`, `pool`, `window`, `used_pct`, `resets_in`, `pace`, `health`, `obs_id`, `account`, and `observed_at`), and tabular sections:
+
+- `providers[N]{id,status,health,plan,account,account_active,attempt,resets_avail,note,quota_model}`
+- `windows[N]{provider,account,kind,pool,window_secs,used_pct,resets_in,resets_at,pace,observed_at,cost_usd,budget_usd,is_local_budget}`
+- `credit_balances[N]{provider,account,currency,remaining,note,observed_at}` (omitted when no active credit balances exist)
+
+To keep payloads small, status TOON projects out non-decision display fields (`display_name`, `short_code`, `detected_path`, `sparkline`, `allowance_history`, and `top_attribution`).
+
+### `pace spend --format toon`
+
+`pace spend` and its `pace usage` alias accept `--format <text|json|toon>` (default `text`). Passing `--json` is shorthand for `--format json`. Combining `--json` with `--format <any>` fails with exit code `2` and empty stdout. `--format json` emits the full `SpendSnapshot`, while `--format toon` emits a compact projection containing all breakdown groups regardless of `--by`.
+
+Spend TOON emits top-level scalars (`schema_version`, `captured_at`, `today_date`, `window_days`, `has_unpriced_models`, `has_partial_coverage`, `has_estimated_daily`, `recent_tokens_per_min`, `pricing_note`) followed by tabular sections:
+
+- `totals[3]{horizon,tokens,cost_usd,cache_savings_usd,cache_hit_pct,input,output,cache_read,cache_write,reasoning}` (`today`, `last_7d`, `period`)
+- `daily[N]{date,tokens,cost_usd,input,output,cache_read,cache_write,reasoning,has_unpriced,has_estimated}`
+- `by_provider[N]{provider,today_tokens,today_cost_usd,period_tokens,period_cost_usd,cache_savings_usd,cache_hit_pct,top_model,top_project,has_unpriced,today_has_unpriced,has_partial}`
+- `by_model[N]{provider,model,tokens,cost_usd,cache_hit_pct,priced,has_unpriced}`
+- `by_project[N]{project,tokens,cost_usd,providers,has_unpriced}` (`providers` joins `ProviderId::wire_id()` values with `|`, or `null` when empty)
+- `partial_providers[N]{provider}` (omitted when `partial_providers` is empty)
+
+Spend TOON omits nested per-day `daily[].by_provider[]` arrays, `by_provider[].display_name`, `by_provider[].short_code`, and per-category `tokens` objects on `by_provider[]` and `by_model[]`, and rounds `cache_hit_ratio` to whole-percentage `cache_hit_pct`. `totals` and `daily` keep full token category splits.
+
+### Measured size and token-proxy deltas
+
+Measured deterministically by `cargo test -p pace-cli --test toon_output -- --nocapture` against `full_active` (`--now 1765000000`) and a synthetic dense 30-day `SpendSnapshot` (30 active days, 5 providers, 8 models, 6 projects). Token-proxy counts split non-whitespace text into contiguous ASCII letter runs, contiguous ASCII digit runs, and single punctuation characters. The `status` JSON byte baseline includes the checkout's absolute fixture path in `detected_path` (measured in `/var/tmp/pace-worktrees/toon-parity-spend-91`).
+
+| Payload | Pretty JSON | Compact JSON | TOON | Delta vs pretty JSON | Delta vs compact JSON | Primary TOON size limiter |
+| --- | --- | --- | --- | --- | --- | --- |
+| `status` (`full_active`, 6 providers, 10 windows) | `9,024 B` (`2,418` tok) | `5,531 B` (`2,418` tok) | `2,007 B` (`643` tok) | `-77.7%` B / `-73.4%` tok | `-63.7%` B / `-73.4%` tok | `windows` table (`1,110 B`, `55.3%` of TOON bytes) plus fixed table headers and `providers` (`612 B`) |
+| `spend --days 30` (`full_active`, 1 active day, 29 zero days) | `12,770 B` (`3,881` tok) | `8,177 B` (`3,881` tok) | `2,427 B` (`1,118` tok) | `-80.9%` B / `-71.1%` tok | `-70.3%` B / `-71.1%` tok | `daily` table (`1,303 B`, `53.7%` of TOON bytes), dominated by 29 zero-usage calendar rows |
+| `spend --days 30` (dense 30d, 30 active days, 5 providers, 8 models, 6 projects) | `43,682 B` (`11,634` tok) | `27,170 B` (`11,634` tok) | `4,669 B` (`1,544` tok) | `-89.3%` B / `-86.7%` tok | `-82.8%` B / `-86.7%` tok | `daily` table (`2,445 B`, `52.4%` of TOON bytes). JSON also includes 150 nested `daily[].by_provider[]` objects omitted in TOON. |
+
 ## Verified live v1.6.0 Antigravity timeout result
 
 Measured on `2026-12-24` at `v1.6.0` commit `8a4a1a0` during an upstream `agy` CLI stall.

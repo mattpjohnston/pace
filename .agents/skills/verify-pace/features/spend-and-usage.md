@@ -4,14 +4,14 @@ Usage and spend analytics aggregate local session logs into token counts, cache 
 
 ## Sub-features
 
-- `spend-cli-groupings` summarizes token totals, cache hit rate, and daily activity by `provider`, `model`, or `project`, plus structured `--json` output and the `pace usage` alias.
+- `spend-cli-groupings` summarizes token totals, cache hit rate, and daily activity by `provider`, `model`, or `project`, plus structured `--format json` (`--json`), `--format toon`, and the `pace usage` alias.
 - `spend-gui-chart` opens `Usage & Spend`, displays token-first KPIs in Paper Mono and active burn rate, and scrubs individual days on the `Daily spend activity chart` via keyboard.
 - `spend-gui-periods-and-breakdowns` switches lookback periods (`7d`, `30d`, `90d`) and breakdown groupings (`Providers`, `Models`, `Projects`).
 - `spend-popover-strip` enables the opt-in `Show today's spend in popover` switch and displays the `Today` spend strip in the `376px` popover.
 
 ## How to get to it (user POV)
 
-- Run `pace spend [--days 7|30|90] [--by provider|model|project] [--json]` or `pace usage` in a terminal.
+- Run `pace spend [--days 7|30|90] [--by provider|model|project] [--format text|json|toon | --json]` or `pace usage` in a terminal.
 - In the GUI popover, expand a provider trace drawer and click `Usage ›`, or open Settings and choose the `Usage & Spend` tab (`/?window=settings&tab=spend`).
 - Toggle `Show today's spend in popover` inside `Usage & Spend` (or `Appearance`) to display the compact footer strip on the popover.
 
@@ -37,8 +37,22 @@ Preconditions:
     --run-dir "$RUN_DIR" --with-fixture --evidence spend-json \
     --expect-json-eq window_days=30 --expect-json-eq today.total_tokens=221600 \
     -- spend --days 30 --json
+
+  .agents/skills/verify-pace/scripts/verify-pace cli \
+    --run-dir "$RUN_DIR" --with-fixture --evidence spend-toon \
+    --expect-contains "window_days: 30" --expect-contains "today,221600,0.221675" --expect-contains "claude_pro,claude-sonnet-4-6,201700" \
+    -- spend --days 30 --format toon
+
+  .agents/skills/verify-pace/scripts/verify-pace cli \
+    --run-dir "$RUN_DIR" --with-fixture --evidence usage-toon \
+    --expect-contains "window_days: 30" --expect-contains "today,221600,0.221675" \
+    -- usage --days 30 --format toon
+
+  .agents/skills/verify-pace/scripts/verify-pace cli \
+    --run-dir "$RUN_DIR" --with-fixture --expect-exit 2 --evidence spend-format-conflict \
+    -- spend --days 30 --json --format toon
   ```
-  All three exit `0`, confirming `pace spend` and `pace usage` agree on totals and model attribution.
+  The text, JSON, and TOON commands exit `0` and agree on totals and model attribution, while combining `--json` with `--format toon` fails with exit `2`.
 - **GUI Usage & Spend chart, periods, breakdowns, and opt-in popover strip.** Navigate from the popover trace drawer (`Usage ›`) into `Usage & Spend`, scrub the daily chart via keyboard (`End`, `ArrowLeft`), switch lookback periods (`7d`, `90d`, `30d`) and breakdown tabs (`Models`, `Projects`), enable `Show today's spend in popover`, and return to the `376px` popover to confirm the strip appears. Run:
   ```sh
   .agents/skills/verify-pace/scripts/verify-pace browser \
