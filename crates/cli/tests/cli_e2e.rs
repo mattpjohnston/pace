@@ -2716,6 +2716,7 @@ fn run_pace_raw(args: &[&str]) -> Result<std::process::Output, Box<dyn Error>> {
         .args(args)
         .env("PATH", "")
         .env_remove("NO_COLOR")
+        .env_remove("PACE_LOG")
         .output()?)
 }
 
