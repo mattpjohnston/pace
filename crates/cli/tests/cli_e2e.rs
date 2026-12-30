@@ -2694,7 +2694,8 @@ fn cli_hook_claude_statusline_stamps_cred_fingerprint_only_when_claude_present()
     let fp = val_present["cred_fingerprint"]
         .as_str()
         .ok_or("expected cred_fingerprint")?;
-    assert!(fp.starts_with("sha256:") || fp.len() >= 16);
+    assert_eq!(fp.len(), 64);
+    assert!(fp.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
     assert!(!fp.contains("sk-ant-oat01"));
     Ok(())
 }

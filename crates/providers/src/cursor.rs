@@ -25,14 +25,16 @@ const CURSOR_HINT: &str = "Cursor detected; Pace intentionally does not read Cur
 
 #[derive(Debug, Default, Deserialize)]
 struct CursorExportLine {
-    #[serde(
-        default,
-        alias = "request_id",
-        alias = "requestId",
-        alias = "event_id",
-        alias = "eventId"
-    )]
-    id: Option<String>,
+    #[serde(default)]
+    id: Option<serde_json::Value>,
+    #[serde(default)]
+    request_id: Option<serde_json::Value>,
+    #[serde(default, rename = "requestId")]
+    request_id_camel: Option<serde_json::Value>,
+    #[serde(default)]
+    event_id: Option<serde_json::Value>,
+    #[serde(default, rename = "eventId")]
+    event_id_camel: Option<serde_json::Value>,
     #[serde(default)]
     timestamp: Option<serde_json::Value>,
     #[serde(default)]
@@ -47,6 +49,29 @@ struct CursorExportLine {
     cache_creation_tokens: u64,
     #[serde(default)]
     cost_usd: Option<Box<RawValue>>,
+}
+
+fn extract_cursor_line_id(line: &CursorExportLine) -> Option<String> {
+    let candidates = [
+        &line.id,
+        &line.request_id,
+        &line.request_id_camel,
+        &line.event_id,
+        &line.event_id_camel,
+    ];
+    for val in candidates.into_iter().flatten() {
+        match val {
+            serde_json::Value::String(s) => {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_owned());
+                }
+            }
+            serde_json::Value::Number(n) => return Some(n.to_string()),
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Returns the first detected real Cursor directory or non-secret usage export path.
@@ -110,6 +135,7 @@ pub(crate) fn parse_cursor_file(
             if tokens.is_empty() && cost.as_ref().is_none_or(ExactMicroDecimal::is_zero) {
                 return;
             }
+            let clean_id = extract_cursor_line_id(&line);
             let parsed_ts = line.timestamp.as_ref().and_then(parse_json_timestamp_unix);
             let model = line
                 .model
@@ -117,10 +143,6 @@ pub(crate) fn parse_cursor_file(
                 .filter(|m| !m.is_empty())
                 .unwrap_or_else(|| "unknown".to_owned());
             let (reported_cost_microusd, reported_cost_exact) = optional_cost_fields(cost);
-            let clean_id = line
-                .id
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty());
             let event = CachedSpendEvent {
                 ts_unix_secs: parsed_ts.unwrap_or(fallback_ts),
                 ts_inferred: parsed_ts.is_none(),
@@ -141,9 +163,11 @@ pub(crate) fn parse_cursor_file(
                     if (
                         event.tokens.total(),
                         event.reported_cost_microusd.unwrap_or(0),
+                        !event.ts_inferred,
                     ) > (
                         prev.tokens.total(),
                         prev.reported_cost_microusd.unwrap_or(0),
+                        !prev.ts_inferred,
                     ) {
                         extra_events[idx] = event;
                     }
@@ -443,6 +467,49 @@ mod tests {
             .ok_or("missing cursor spend")?;
         // evt-1: 120, req-2 (richer): 300, two idless rows: 50 + 50 = 100 => total 520.
         assert_eq!(cursor.today_tokens, 520);
+        Ok(())
+    }
+
+    #[test]
+    fn cursor_handles_multiple_id_keys_and_non_string_ids_losslessly()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let export_dir = tmp.path().join(".cache/pace");
+        fs::create_dir_all(&export_dir)?;
+        let log_path = export_dir.join("cursor-usage.jsonl");
+        fs::write(
+            &log_path,
+            concat!(
+                r#"{"id":"evt-1","request_id":"req-9","timestamp":1765022400,"model":"gpt-4o","input_tokens":100,"output_tokens":0}"#,
+                "\n",
+                r#"{"id":"evt-1","timestamp":1765022400,"model":"gpt-4o","input_tokens":100,"output_tokens":0}"#,
+                "\n",
+                r#"{"request_id":"r-2","requestId":"r-2","timestamp":1765022400,"model":"gpt-4o","input_tokens":70,"output_tokens":0}"#,
+                "\n",
+                r#"{"id":12345,"timestamp":1765022400,"model":"gpt-4o","input_tokens":50,"output_tokens":0}"#,
+                "\n",
+                r#"{"id":12345,"timestamp":1765022400,"model":"gpt-4o","input_tokens":50,"output_tokens":0}"#,
+                "\n",
+                r#"{"id":{"nested":1},"timestamp":1765022400,"model":"gpt-4o","input_tokens":30,"output_tokens":0}"#,
+                "\n",
+                r#"{"id":"tie-ts","model":"gpt-4o","input_tokens":40,"output_tokens":0}"#,
+                "\n",
+                r#"{"id":"tie-ts","timestamp":1765022400,"model":"gpt-4o","input_tokens":40,"output_tokens":0}"#,
+                "\n",
+            ),
+        )?;
+        let fs_handle = RealFileSystem::with_home(tmp.path().to_string_lossy().into_owned());
+        let clock = VirtualClock::new(1_765_022_500);
+        let spend = probe_spend(&fs_handle, &NullCommandRunner, &clock, 0, 7, None, true);
+        let cursor = spend
+            .by_provider
+            .iter()
+            .find(|p| p.provider_id == ProviderId::Cursor)
+            .ok_or("missing cursor spend")?;
+        // evt-1: 100, r-2: 70, 12345: 50, nested obj (idless): 30, tie-ts: 40 => 290.
+        assert_eq!(cursor.today_tokens, 290);
+        // tie-ts explicit timestamp must beat the earlier inferred-mtime duplicate.
+        assert!(!spend.has_estimated_daily);
         Ok(())
     }
 }
