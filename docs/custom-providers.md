@@ -140,9 +140,9 @@ printf '%s\n' '{"contract":"pace_provider_v1","status":"active","plan_label":"Pr
 
 Save it with `chmod 700 /path/to/my-pace-plugin`, register it in `providers.toml` (`chmod 600`), and verify with `pace providers test my-proxy --json`.
 
-## Starter template: LiteLLM Proxy (`GET /user/info`)
+## Starter template: LiteLLM Proxy (`GET /key/info`)
 
-Never put API keys or bearer tokens inside `command` arguments in `providers.toml` (process arguments are visible via `ps`). Read credentials from your plugin's own runtime environment or OS keyring lookup instead.
+Never put API keys or bearer tokens inside `command` arguments in `providers.toml` (process arguments are visible via `ps`). Read credentials from your plugin's own runtime environment or OS keyring lookup instead. Using `/key/info` requires only the virtual key itself (no admin or master key).
 
 ```sh
 #!/bin/sh
@@ -152,14 +152,27 @@ set -eu
 : "${LITELLM_BASE_URL:?set LITELLM_BASE_URL}"
 : "${LITELLM_API_KEY:?set LITELLM_API_KEY}"
 
+# Reject characters that would break or inject curl -K header quoting.
+case "$LITELLM_API_KEY" in
+  *\"*|*\\*|*'
+'*|*'	'*) printf '%s\n' '{"contract":"pace_provider_v1","status":"degraded","hint":"invalid characters in LITELLM_API_KEY"}'; exit 0 ;;
+esac
+
 # Pass the Authorization header over stdin and pipe JSON directly to python3
 # so neither the key nor the response body appears in process argv.
 printf 'header = "Authorization: Bearer %s"\n' "$LITELLM_API_KEY" \
-  | curl --disable -fsS --max-time 4 -K - "${LITELLM_BASE_URL%/}/user/info" \
+  | curl --disable -fsS --max-time 4 -K - "${LITELLM_BASE_URL%/}/key/info" \
   | python3 -c '
 import json, sys
 data = json.load(sys.stdin)
-info = data.get("info", data)
+info = data.get("info") if isinstance(data, dict) else None
+if not isinstance(info, dict):
+    print(json.dumps({
+        "contract": "pace_provider_v1",
+        "status": "degraded",
+        "hint": "unexpected /key/info response shape",
+    }))
+    raise SystemExit(0)
 spend = float(info.get("spend") or 0.0)
 max_budget = info.get("max_budget")
 if max_budget is None or float(max_budget) <= 0.0:
@@ -171,6 +184,7 @@ if max_budget is None or float(max_budget) <= 0.0:
     raise SystemExit(0)
 budget = float(max_budget)
 pct = min(100.0, max(0.0, (spend / budget) * 100.0))
+# Adjust "kind" (e.g. "daily_api", "weekly_7d", "monthly") to match budget_duration.
 print(json.dumps({
     "contract": "pace_provider_v1",
     "status": "active",
