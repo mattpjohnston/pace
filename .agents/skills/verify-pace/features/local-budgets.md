@@ -50,27 +50,35 @@ Preconditions:
     -- budget list --json
   ```
   Each exits `0`; `$RUN_DIR/fixture/.config/pace/budgets.json` holds both rules and real `$HOME` stays untouched.
-- **Verify status promotion and doctor `quota_model` (`empty_home`).** Read `pace status --format json` and `pace doctor` against the same isolated `empty_home` copy. Run:
+- **Verify budget coverage (`empty_home`).** Add a Codex budget to the same fixture. Codex can report zero spend. OpenCode has no spend data, so Pace must withhold its budget.
   ```sh
+  .agents/skills/verify-pace/scripts/verify-pace cli \
+    --run-dir "$RUN_DIR" --with-fixture --evidence budget-set-codex \
+    --expect-contains 'Set chatgpt-plus (all accounts) day budget to $10' \
+    -- budget set codex 10/day
+
   .agents/skills/verify-pace/scripts/verify-pace cli \
     --run-dir "$RUN_DIR" --with-fixture --evidence budget-status-json \
     --expect-json-eq active_count=1 \
+    --expect-json-eq providers.2.id=chat_gpt_plus \
+    --expect-json-eq providers.2.quota_model=credit_balance \
+    --expect-json-eq providers.2.state.windows.0.kind=daily_api \
+    --expect-json-eq 'providers.2.state.windows.0.pool_label=Daily budget' \
+    --expect-json-eq providers.2.state.windows.0.cost_usd=0 \
+    --expect-json-eq providers.2.state.windows.0.budget_usd=10 \
+    --expect-json-eq providers.2.state.windows.0.pace.kind=on_pace \
     --expect-json-eq providers.3.id=open_code_go \
-    --expect-json-eq providers.3.quota_model=credit_balance \
-    --expect-json-eq providers.3.state.windows.0.kind=daily_api \
-    --expect-json-eq 'providers.3.state.windows.0.pool_label=Daily budget' \
-    --expect-json-eq providers.3.state.windows.0.cost_usd=0 \
-    --expect-json-eq providers.3.state.windows.0.budget_usd=10 \
-    --expect-json-eq providers.3.state.windows.0.pace.kind=on_pace \
+    --expect-json-eq providers.3.state.status=degraded \
+    --expect-contains 'local budget withheld' \
     -- status --format json
 
   .agents/skills/verify-pace/scripts/verify-pace cli \
     --run-dir "$RUN_DIR" --with-fixture --evidence budget-doctor \
     --expect-contains "model=credit_balance" \
+    --expect-contains 'local budget withheld' \
     -- doctor
   ```
-  Exit code `0` confirms `open_code_go` is promoted to `credit_balance` with a `daily_api` bullet window at index `0` and `pace doctor` reports `model=credit_balance`.
-- **Verify attachment onto an active subscription provider (`full_active`).** Launch a separate disposable run with `--fixture full_active --no-gui`, attach `opencode 10/day`, and verify all 5 active providers remain active, `open_code_go` stays `subscription_window`, and the new `Daily budget` window appends at index `3` after the existing `rolling_5h`, `weekly_7d`, and `monthly` windows. Run:
+- **Verify active subscriptions (`full_active`).** Codex gains a daily window after its two subscription windows. OpenCode keeps its three windows and reports the missing spend data.
   ```sh
   .agents/skills/verify-pace/scripts/verify-pace cli \
     --run-dir "$FULL_RUN" --with-fixture --evidence full-budget-set \
@@ -78,23 +86,35 @@ Preconditions:
     -- budget set opencode 10/day
 
   .agents/skills/verify-pace/scripts/verify-pace cli \
+    --run-dir "$FULL_RUN" --with-fixture --evidence full-budget-set-codex \
+    --expect-contains 'Set chatgpt-plus (all accounts) day budget to $10' \
+    -- budget set codex 10/day
+
+  .agents/skills/verify-pace/scripts/verify-pace cli \
     --run-dir "$FULL_RUN" --with-fixture --evidence full-budget-status \
     --expect-json-eq active_count=5 \
+    --expect-json-eq providers.2.id=chat_gpt_plus \
+    --expect-json-eq providers.2.quota_model=subscription_window \
+    --expect-json-eq providers.2.state.windows.0.kind=rolling_5h \
+    --expect-json-eq providers.2.state.windows.1.kind=weekly_7d \
+    --expect-json-eq providers.2.state.windows.2.kind=daily_api \
+    --expect-json-eq 'providers.2.state.windows.2.pool_label=Daily budget' \
+    --expect-json-eq providers.2.state.windows.2.cost_usd=0 \
+    --expect-json-eq providers.2.state.windows.2.budget_usd=10 \
+    --expect-json-eq providers.2.state.windows.2.pace.kind=on_pace \
     --expect-json-eq providers.3.id=open_code_go \
     --expect-json-eq providers.3.quota_model=subscription_window \
-    --expect-json-eq providers.3.state.windows.3.kind=daily_api \
-    --expect-json-eq 'providers.3.state.windows.3.pool_label=Daily budget' \
-    --expect-json-eq providers.3.state.windows.3.cost_usd=0 \
-    --expect-json-eq providers.3.state.windows.3.budget_usd=10 \
-    --expect-json-eq providers.3.state.windows.3.pace.kind=on_pace \
+    --expect-json-eq providers.3.state.windows.2.kind=monthly \
+    --expect-json-eq providers.3.last_attempt.kind=transient_error \
+    --expect-contains 'local budget withheld' \
     -- status --format json
 
   .agents/skills/verify-pace/scripts/verify-pace cli \
     --run-dir "$FULL_RUN" --with-fixture --evidence full-budget-doctor \
     --expect-contains "model=subscription_window" \
+    --expect-contains "OpenCode Go (3 windows" \
     -- doctor
   ```
-  Exit code `0` confirms `open_code_go` keeps its 3 existing windows plus the attached `Daily budget` window at index `3`.
 - **Unset and reject invalid inputs (`empty_home`).** Reject an unknown provider and malformed spec with exit code `2`, then remove `opencode` and verify the repeat unset reports no matching rule. Run:
   ```sh
   .agents/skills/verify-pace/scripts/verify-pace cli \

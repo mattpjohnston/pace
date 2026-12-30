@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+./scripts/check-arch
+./scripts/test-check-arch
+cargo xtask check
+pnpm --dir apps/gui run knip
+./scripts/check-bundle-size
+PACE_E2E_PREBUILT=1 pnpm --dir apps/gui e2e
+git diff --check

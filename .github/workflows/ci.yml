@@ -137,7 +137,7 @@ jobs:
             printf '  %s\n' "$file"
             case "$file" in
               # Safe non-cross-OS / non-desktop exclusions (still fully checked by `verify`):
-              README.md|ROADMAP.md|AGENTS.md|CLAUDE.md|docs/*|LICENSE|.editorconfig|.gitignore|rustfmt.toml|mutants.toml|.githooks/*|formal/*|packaging/systemd/*|packaging/homebrew/pace.rb|packaging/homebrew/Formula/*|packaging/homebrew/test_render_tap.py|scripts/check-arch|scripts/test-check-arch|scripts/check-arch-dup-baseline.json)
+              README.md|ROADMAP.md|AGENTS.md|CLAUDE.md|docs/*|LICENSE|.editorconfig|.gitignore|rustfmt.toml|mutants.toml|.githooks/*|formal/*|packaging/systemd/*|packaging/homebrew/pace.rb|packaging/homebrew/Formula/*|packaging/homebrew/test_render_tap.py|scripts/check|scripts/test-fast|scripts/check-arch|scripts/test-check-arch|scripts/check-arch-dup-baseline.json)
                 ;;
               # Root & shared desktop-dependency manifests/lockfiles:
               Cargo.toml|Cargo.lock|crates/core/Cargo.toml|crates/providers/Cargo.toml)
