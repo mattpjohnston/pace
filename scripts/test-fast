@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+PROPTEST_RNG_SEED=42 cargo test --locked -p pace-core --test properties
+pnpm --dir apps/gui test src/components/BulletBar.test.tsx

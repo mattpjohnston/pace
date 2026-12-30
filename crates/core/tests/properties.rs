@@ -183,6 +183,34 @@ fn domain_accessors_and_virtual_clock_match_canonical_names()
 }
 
 #[test]
+fn missing_reset_timing_only_reports_exhaustion_at_the_limit()
+-> Result<(), Box<dyn std::error::Error>> {
+    let limit = 1_000_000;
+    for used in [0, 1, limit - 1, limit, limit + 1] {
+        let window = pace_core::make_quota_window(
+            WindowKind::Rolling5h,
+            None,
+            Ratio::from_parts(used, limit)?,
+            None,
+            WindowDuration::ROLLING_5H,
+            Some(1_765_000_000),
+            None,
+            None,
+        );
+        let expected = if used < limit {
+            PaceStatus::Unknown
+        } else {
+            PaceStatus::Exhausted
+        };
+        assert_eq!(window.pace, expected, "used {used}/{limit}");
+        assert_eq!(window.elapsed, None);
+        assert_eq!(window.resets_in_secs, None);
+        assert_eq!(window.resets_at_unix_secs, None);
+    }
+    Ok(())
+}
+
+#[test]
 fn edge_cases_for_zero_elapsed_one_sec_window_and_subsecond_eta() {
     // e == 0, u > 0 -> BurningHot with exact overrun_ratio and eta == 0
     let burst = evaluate_pace(

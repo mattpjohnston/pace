@@ -163,10 +163,9 @@ Enable the repository Git hooks once after cloning.
 git config core.hooksPath .githooks
 ```
 
-Run the verification suite.
+The pre-push hook runs `cargo xtask check`. Before review, run the full suite, including browser tests, and the online audit:
 
 ```sh
-cargo xtask check
-pnpm --dir apps/gui e2e
+./scripts/check
 pnpm --dir apps/gui audit --audit-level=high
 ```
