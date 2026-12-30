@@ -17,6 +17,6 @@ Answer which provider allowance needs attention right now, how fast it is burnin
 
 - Keep `pace-core` pure and deterministic (enforced by `cargo xtask arch` and Z3 proofs in `formal/pacing_invariants.smt2`).
 - Keep Pace CLI-first over durable plain-file contracts (`--format json`, `--format toon`, and explicit exit codes) rather than mandatory daemons, hosted backends, or default MCP servers.
-- Target ranking contract (`#89`, planned): keep inactive account siblings and soft local spend budgets distinct from active hard provider lockouts when surfacing the primary Layer 0 bottleneck.
+- Ranking contract (`#89` Part 1 shipped in `crates/core/src/pacing.rs`; warm-up guard, `e == 0` burst honesty, and sustainable burn rate remain planned): keep inactive account siblings, soft local spend budgets, stale/cached readings, and idle `0%` rollovers distinct from active hard provider lockouts when surfacing the primary Layer 0 bottleneck.
 - Distinguish stale data, degraded anomalies, unknown resets, and missing plan tiers explicitly (use neutral fallback labels when local CLIs omit tier info).
 - Verify GUI, TUI, CLI, and JSON continuity across `cargo xtask check` and Playwright popover E2E before shipping.

@@ -5111,7 +5111,7 @@ fn tray_bottleneck_for_focus(
     let matching: Vec<pace_core::ProviderSnapshot> = snapshot
         .providers
         .iter()
-        .filter(|p| p.id == pinned_id && matches!(p.state, ProviderState::Active { .. }))
+        .filter(|p| p.id == pinned_id)
         .cloned()
         .collect();
     pace_core::select_bottleneck_evaluated_at(
@@ -9234,6 +9234,69 @@ mod tests {
             Some("Personal")
         );
         assert_eq!(warning.plan_label.as_str(), "Claude Pro");
+        Ok(())
+    }
+
+    #[test]
+    fn pinned_tray_degraded_active_excludes_exhausted_inactive_sibling()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::{
+            aggregate_pinned_provider, focus_warning_for_snapshot, tray_bottleneck_for_focus,
+        };
+        use crate::tray_icon::{PillMeter, extract_tray_meter_state};
+        use crate::ui_prefs::TrayFocus;
+        use pace_core::{
+            NonEmptyLabel, ProviderId, ProviderSnapshot, ProviderState, Ratio, SourceHealth,
+            WindowDuration, WindowKind, build_dashboard, make_quota_window,
+        };
+
+        let now = 1_765_000_000_u64;
+        let degraded_personal = ProviderSnapshot {
+            id: ProviderId::ClaudePro,
+            display_name: NonEmptyLabel::new("Claude Pro")?,
+            short_code: NonEmptyLabel::new("Claude")?,
+            account_label: Some(NonEmptyLabel::new("Personal")?),
+            account_active: Some(true),
+            source_health: SourceHealth::ParseError,
+            detected_path: None,
+            state: ProviderState::Degraded {
+                reason: NonEmptyLabel::new("probe failed")?,
+            },
+            last_attempt: None,
+            reset_tokens: None,
+            quota_model: None,
+            credit_balances: Vec::new(),
+        };
+        let exhausted_work = make_claude_sibling_snap(
+            "Claude Pro",
+            "Work",
+            "Claude Max",
+            false,
+            SourceHealth::SnapshotCache,
+            vec![make_quota_window(
+                WindowKind::Rolling5h,
+                None,
+                Ratio::ONE,
+                Some(Ratio::new(0.40)?),
+                WindowDuration::ROLLING_5H,
+                Some(now),
+                None,
+                None,
+            )],
+            vec![80, 100],
+        )?;
+        let dash = build_dashboard(now, vec![degraded_personal, exhausted_work]);
+        let focus = TrayFocus::Provider(ProviderId::ClaudePro);
+        let agg =
+            aggregate_pinned_provider(&dash, ProviderId::ClaudePro, now).ok_or("missing agg")?;
+        assert!(agg.bottleneck.is_none());
+        assert_eq!(agg.degraded_count, 1);
+        let meter = extract_tray_meter_state(&dash, focus);
+        assert_eq!(meter.top, PillMeter::EMPTY);
+        assert_eq!(meter.bottom, PillMeter::EMPTY);
+        assert!(tray_bottleneck_for_focus(&dash, focus).is_none());
+        assert!(focus_warning_for_snapshot(&dash, focus).is_none());
+        assert!(dash.bottleneck.is_none());
         Ok(())
     }
 
