@@ -663,6 +663,7 @@ fn toon_scalar_quoting_and_escaping_round_trip() -> Result<(), Box<dyn Error>> {
         "0",
         "-7",
         "05",
+        "3.14",
         "3.140",
         "03.14",
         ".5",

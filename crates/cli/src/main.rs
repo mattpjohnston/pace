@@ -105,13 +105,13 @@ enum Command {
         /// Rolling lookback window in days (1..=90).
         #[arg(long, default_value_t = DEFAULT_SPEND_WINDOW_DAYS, value_parser = clap::value_parser!(u16).range(1..=90))]
         days: u16,
-        /// Output format (`text`, `json`, or `toon`). `--format toon` emits the full `SpendSnapshot`.
+        /// Output format (`text`, `json`, or `toon`). `--format toon` emits a compact projection containing all breakdown groups.
         #[arg(long, value_enum, default_value_t = SpendOutputFormat::Text)]
         format: SpendOutputFormat,
         /// Shorthand for `--format json` emitting the full structured `SpendSnapshot` JSON.
         #[arg(long, conflicts_with = "format")]
         json: bool,
-        /// Breakdown dimension for text table output (`--format json` and `--format toon` emit the full `SpendSnapshot`).
+        /// Breakdown dimension for text table output (`--format json` emits the full `SpendSnapshot`; `--format toon` emits a compact projection containing all breakdown groups).
         #[arg(long, value_enum, default_value_t = SpendGroupBy::Provider)]
         by: SpendGroupBy,
         /// Force a fresh external CLI stats probe (bypassing the 5-minute `OpenCode` cache).

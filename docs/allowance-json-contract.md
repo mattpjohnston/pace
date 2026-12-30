@@ -395,7 +395,7 @@ To keep payloads small, status TOON projects out non-decision display fields (`d
 
 ### `pace spend --format toon`
 
-`pace spend` and its `pace usage` alias accept `--format <text|json|toon>` (default `text`). Passing `--json` is shorthand for `--format json`. Combining `--json` with `--format <any>` fails with exit code `2` and empty stdout. Both `--format json` and `--format toon` emit the full `SpendSnapshot` regardless of `--by`.
+`pace spend` and its `pace usage` alias accept `--format <text|json|toon>` (default `text`). Passing `--json` is shorthand for `--format json`. Combining `--json` with `--format <any>` fails with exit code `2` and empty stdout. `--format json` emits the full `SpendSnapshot`, while `--format toon` emits a compact projection containing all breakdown groups regardless of `--by`.
 
 Spend TOON emits top-level scalars (`schema_version`, `captured_at`, `today_date`, `window_days`, `has_unpriced_models`, `has_partial_coverage`, `has_estimated_daily`, `recent_tokens_per_min`, `pricing_note`) followed by tabular sections:
 
@@ -406,11 +406,11 @@ Spend TOON emits top-level scalars (`schema_version`, `captured_at`, `today_date
 - `by_project[N]{project,tokens,cost_usd,providers,has_unpriced}` (`providers` joins `ProviderId::wire_id()` values with `|`, or `null` when empty)
 - `partial_providers[N]{provider}` (omitted when `partial_providers` is empty)
 
-Spend TOON omits nested per-day `daily[].by_provider[]` arrays and per-category `tokens` objects on `by_provider[]` and `by_model[]`, while `totals` and `daily` keep full token category splits.
+Spend TOON omits nested per-day `daily[].by_provider[]` arrays, `by_provider[].display_name`, `by_provider[].short_code`, and per-category `tokens` objects on `by_provider[]` and `by_model[]`, and rounds `cache_hit_ratio` to whole-percentage `cache_hit_pct`. `totals` and `daily` keep full token category splits.
 
 ### Measured size and token-proxy deltas
 
-Measured deterministically by `cargo test -p pace-cli --test toon_output -- --nocapture` against `full_active` (`--now 1765000000`) and a synthetic dense 30-day `SpendSnapshot` (30 active days, 5 providers, 8 models, 6 projects). Token-proxy counts split non-whitespace text into contiguous ASCII letter runs, contiguous ASCII digit runs, and single punctuation characters.
+Measured deterministically by `cargo test -p pace-cli --test toon_output -- --nocapture` against `full_active` (`--now 1765000000`) and a synthetic dense 30-day `SpendSnapshot` (30 active days, 5 providers, 8 models, 6 projects). Token-proxy counts split non-whitespace text into contiguous ASCII letter runs, contiguous ASCII digit runs, and single punctuation characters. The `status` JSON byte baseline includes the checkout's absolute fixture path in `detected_path` (measured in `/var/tmp/pace-worktrees/toon-parity-spend-91`).
 
 | Payload | Pretty JSON | Compact JSON | TOON | Delta vs pretty JSON | Delta vs compact JSON | Primary TOON size limiter |
 | --- | --- | --- | --- | --- | --- | --- |
