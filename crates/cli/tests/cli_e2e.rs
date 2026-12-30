@@ -2632,3 +2632,69 @@ fn cli_providers_test_fixture_dir_scopes_child_env() -> Result<(), Box<dyn Error
     assert!(String::from_utf8_lossy(&env_test.stdout).contains("env-ok"));
     Ok(())
 }
+
+#[test]
+fn cli_hook_claude_statusline_stamps_cred_fingerprint_only_when_claude_present()
+-> Result<(), Box<dyn Error>> {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let bin = env!("CARGO_BIN_EXE_pace");
+    let future_reset = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs()
+        .saturating_add(10_000);
+    let payload = format!(
+        r#"{{"rate_limits":{{"five_hour":{{"used_percentage":21.0,"resets_at":{future_reset}}}}}}}"#
+    );
+
+    let run_hook = |home: &std::path::Path,
+                    cache: &std::path::Path|
+     -> Result<serde_json::Value, Box<dyn Error>> {
+        let mut child = Command::new(bin)
+            .args(["hook", "claude-statusline"])
+            .env("HOME", home)
+            .env("USERPROFILE", home)
+            .env("XDG_CACHE_HOME", cache)
+            .env("PATH", "")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(payload.as_bytes())?;
+        }
+        let out = child.wait_with_output()?;
+        assert!(
+            out.status.success(),
+            "hook failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let raw = std::fs::read_to_string(cache.join("pace/claude-statusline.json"))?;
+        Ok(serde_json::from_str(&raw)?)
+    };
+
+    // 1. Without ~/.claude, cred_fingerprint is omitted.
+    let tmp_no_claude = tempfile::TempDir::new()?;
+    let cache_no_claude = tmp_no_claude.path().join(".cache");
+    let val_absent = run_hook(tmp_no_claude.path(), &cache_no_claude)?;
+    assert!(val_absent.get("cred_fingerprint").is_none());
+
+    // 2. With ~/.claude and credentials, cred_fingerprint is stamped as a sha256 digest (no token).
+    let tmp_with = tempfile::TempDir::new()?;
+    let claude_dir = tmp_with.path().join(".claude");
+    let cache_with = tmp_with.path().join(".cache");
+    std::fs::create_dir_all(&claude_dir)?;
+    let creds = format!(
+        r#"{{"claudeAiOauth":{{"accessToken":"sk-ant-oat01-hook-test","expiresAt":{},"subscriptionType":"pro"}}}}"#,
+        future_reset * 1000
+    );
+    std::fs::write(claude_dir.join(".credentials.json"), creds)?;
+    let val_present = run_hook(tmp_with.path(), &cache_with)?;
+    let fp = val_present["cred_fingerprint"]
+        .as_str()
+        .ok_or("expected cred_fingerprint")?;
+    assert!(fp.starts_with("sha256:") || fp.len() >= 16);
+    assert!(!fp.contains("sk-ant-oat01"));
+    Ok(())
+}

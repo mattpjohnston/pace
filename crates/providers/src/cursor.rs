@@ -9,6 +9,7 @@ use pace_core::{
 };
 use serde::Deserialize;
 use serde_json::value::RawValue;
+use std::collections::HashMap;
 
 const CURSOR_DIR_SPECS: [&[&str]; 3] = [
     &[".cursor"],
@@ -24,6 +25,14 @@ const CURSOR_HINT: &str = "Cursor detected; Pace intentionally does not read Cur
 
 #[derive(Debug, Default, Deserialize)]
 struct CursorExportLine {
+    #[serde(
+        default,
+        alias = "request_id",
+        alias = "requestId",
+        alias = "event_id",
+        alias = "eventId"
+    )]
+    id: Option<String>,
     #[serde(default)]
     timestamp: Option<serde_json::Value>,
     #[serde(default)]
@@ -72,6 +81,7 @@ pub(crate) fn parse_cursor_file(
 ) -> Result<ParsedCachedFile, FsError> {
     let fallback_ts = fs.mtime_unix_secs(file_path).unwrap_or(0);
     let mut extra_events: Vec<CachedSpendEvent> = Vec::new();
+    let mut seen_by_id: HashMap<String, usize> = HashMap::new();
 
     fs.visit_lines_matching(
         file_path,
@@ -107,7 +117,11 @@ pub(crate) fn parse_cursor_file(
                 .filter(|m| !m.is_empty())
                 .unwrap_or_else(|| "unknown".to_owned());
             let (reported_cost_microusd, reported_cost_exact) = optional_cost_fields(cost);
-            extra_events.push(CachedSpendEvent {
+            let clean_id = line
+                .id
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            let event = CachedSpendEvent {
                 ts_unix_secs: parsed_ts.unwrap_or(fallback_ts),
                 ts_inferred: parsed_ts.is_none(),
                 provider: ProviderId::Cursor,
@@ -117,10 +131,27 @@ pub(crate) fn parse_cursor_file(
                 project: "cursor".to_owned(),
                 tokens,
                 session_id: None,
-                message_id: None,
+                message_id: clean_id.clone(),
                 reported_cost_microusd,
                 reported_cost_exact,
-            });
+            };
+            if let Some(id) = clean_id {
+                if let Some(&idx) = seen_by_id.get(&id) {
+                    let prev = &extra_events[idx];
+                    if (
+                        event.tokens.total(),
+                        event.reported_cost_microusd.unwrap_or(0),
+                    ) > (
+                        prev.tokens.total(),
+                        prev.reported_cost_microusd.unwrap_or(0),
+                    ) {
+                        extra_events[idx] = event;
+                    }
+                    return;
+                }
+                seen_by_id.insert(id, extra_events.len());
+            }
+            extra_events.push(event);
         },
     )?;
 
@@ -376,6 +407,42 @@ mod tests {
         assert_eq!(detect_local_cursor_path(&fs_handle), None);
         let spend_file_sym = probe_spend(&fs_handle, &NullCommandRunner, &clock, 0, 7, None, true);
         assert_eq!(spend_file_sym.today.total_tokens, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn cursor_deduplicates_optional_ids_and_preserves_idless_rows()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let export_dir = tmp.path().join(".cache/pace");
+        fs::create_dir_all(&export_dir)?;
+        fs::write(
+            export_dir.join("cursor-usage.jsonl"),
+            concat!(
+                r#"{"id":"evt-1","timestamp":1765022400,"model":"gpt-4o","input_tokens":100,"output_tokens":20}"#,
+                "\n",
+                r#"{"id":"evt-1","timestamp":1765022400,"model":"gpt-4o","input_tokens":100,"output_tokens":20}"#,
+                "\n",
+                r#"{"request_id":"req-2","timestamp":1765022410,"model":"gpt-4o","input_tokens":200,"output_tokens":10}"#,
+                "\n",
+                r#"{"requestId":"req-2","timestamp":1765022410,"model":"gpt-4o","input_tokens":250,"output_tokens":50}"#,
+                "\n",
+                r#"{"timestamp":1765022420,"model":"gpt-4o","input_tokens":40,"output_tokens":10}"#,
+                "\n",
+                r#"{"timestamp":1765022420,"model":"gpt-4o","input_tokens":40,"output_tokens":10}"#,
+                "\n",
+            ),
+        )?;
+        let fs_handle = RealFileSystem::with_home(tmp.path().to_string_lossy().into_owned());
+        let clock = VirtualClock::new(1_765_022_500);
+        let spend = probe_spend(&fs_handle, &NullCommandRunner, &clock, 0, 7, None, true);
+        let cursor = spend
+            .by_provider
+            .iter()
+            .find(|p| p.provider_id == ProviderId::Cursor)
+            .ok_or("missing cursor spend")?;
+        // evt-1: 120, req-2 (richer): 300, two idless rows: 50 + 50 = 100 => total 520.
+        assert_eq!(cursor.today_tokens, 520);
         Ok(())
     }
 }

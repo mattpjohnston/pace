@@ -40,6 +40,7 @@ const OAUTH_AUTH_BACKOFF_SECS: u64 = 300;
 const OAUTH_MISSING_CURL_BACKOFF_SECS: u64 = 1_800;
 const OAUTH_KEYCHAIN_DENIED_BACKOFF_SECS: u64 = 21_600;
 const MAX_CREDENTIALS_FILE_BYTES: usize = 128 * 1024;
+const MAX_STATUSLINE_CACHE_FILE_BYTES: usize = 64 * 1024;
 const MAX_OAUTH_CACHE_FILE_BYTES: usize = 64 * 1024;
 const MAX_OAUTH_TOKEN_BYTES: usize = 4096;
 const OAUTH_CURL_TIMEOUT_MS: u64 = 6_000;
@@ -58,6 +59,7 @@ const OAUTH_LOCK_POLL_MS: u64 = 5;
 struct ParsedLineSample {
     msg_id: Option<String>,
     timestamp_secs: u64,
+    output: u64,
     weighted_tokens: u64,
     input: u64,
     cache_read: u64,
@@ -70,6 +72,8 @@ struct ParsedLineSample {
 struct ClaudeStatuslineCache {
     #[serde(default)]
     observed_at: u64,
+    #[serde(default)]
+    cred_fingerprint: Option<String>,
     #[serde(default)]
     rate_limits: Option<ClaudeStatuslineLimits>,
 }
@@ -123,6 +127,7 @@ struct ClaudeTokenUsage {
 
 #[derive(Debug, Clone)]
 struct DedupedMessageSample {
+    output: u64,
     weighted_tokens: u64,
     input: u64,
     cache_read: u64,
@@ -315,6 +320,14 @@ fn parse_claude_file_samples(fs: &dyn FileSystem, file_path: &str) -> Vec<Parsed
         let Some(usage) = msg.usage else {
             continue;
         };
+        if msg
+            .model
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|m| m.eq_ignore_ascii_case("<synthetic>"))
+        {
+            continue;
+        }
 
         let weighted_tokens = usage
             .input
@@ -325,6 +338,7 @@ fn parse_claude_file_samples(fs: &dyn FileSystem, file_path: &str) -> Vec<Parsed
         samples.push(ParsedLineSample {
             msg_id: msg.id.filter(|id| !id.trim().is_empty()),
             timestamp_secs,
+            output: usage.output,
             weighted_tokens,
             input: usage.input,
             cache_read: usage.cache_read_input,
@@ -366,6 +380,7 @@ fn parse_claude_attribution(
                 format!("anon-{seq}")
             });
             let sample = DedupedMessageSample {
+                output: raw_sample.output,
                 weighted_tokens: raw_sample.weighted_tokens,
                 input: raw_sample.input,
                 cache_read: raw_sample.cache_read,
@@ -375,9 +390,13 @@ fn parse_claude_attribution(
                 age_secs,
             };
 
-            let replace = deduped
-                .get(&key)
-                .is_none_or(|prev| sample.weighted_tokens >= prev.weighted_tokens);
+            let replace = deduped.get(&key).is_none_or(|prev| {
+                (
+                    sample.output,
+                    sample.weighted_tokens,
+                    sample.model.is_some(),
+                ) > (prev.output, prev.weighted_tokens, prev.model.is_some())
+            });
             if replace {
                 deduped.insert(key, sample);
             }
@@ -461,11 +480,34 @@ fn load_statusline_cache(
         join_path(home, &[".cache", "rex-quota", "claude-statusline.json"]),
     );
 
+    let mut first_err: Option<String> = None;
+    let mut saw_valid_file = false;
+    let mut record_err = |saw_valid: bool, msg: String| {
+        if !saw_valid && first_err.is_none() {
+            first_err = Some(msg);
+        }
+    };
     for path in paths {
-        match fs.read_to_string(&path) {
-            Ok(raw) => {
-                let parsed: ClaudeStatuslineCache = serde_json::from_str(&raw)
-                    .map_err(|err| format!("Invalid claude-statusline.json: {err}"))?;
+        match fs.read_regular_bytes_bounded(&path, MAX_STATUSLINE_CACHE_FILE_BYTES) {
+            Ok((bytes, false)) => {
+                let Ok(raw) = std::str::from_utf8(&bytes) else {
+                    record_err(
+                        saw_valid_file,
+                        "Invalid claude-statusline.json: non-UTF-8 content".to_owned(),
+                    );
+                    continue;
+                };
+                let parsed: ClaudeStatuslineCache = match serde_json::from_str(raw) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        record_err(
+                            saw_valid_file,
+                            format!("Invalid claude-statusline.json: {err}"),
+                        );
+                        continue;
+                    }
+                };
+                saw_valid_file = true;
                 if parsed.observed_at > 0
                     && parsed.observed_at <= now_secs.saturating_add(300)
                     && now_secs.saturating_sub(parsed.observed_at) <= STATUSLINE_STALE_SECS
@@ -473,11 +515,21 @@ fn load_statusline_cache(
                     return Ok(Some(parsed));
                 }
             }
+            Ok((_, true)) => {
+                record_err(
+                    saw_valid_file,
+                    format!(
+                        "claude-statusline.json exceeds {MAX_STATUSLINE_CACHE_FILE_BYTES} byte limit"
+                    ),
+                );
+            }
             Err(FsError::NotFound(_)) => {}
-            Err(err) => return Err(err.to_string()),
+            Err(err) => {
+                record_err(saw_valid_file, err.to_string());
+            }
         }
     }
-    Ok(None)
+    first_err.map_or(Ok(None), Err)
 }
 
 #[derive(Debug, Deserialize)]
@@ -1367,7 +1419,10 @@ pub(crate) enum ClaudeSnapshotAuth {
     OauthUnkeyed,
 }
 
-pub(crate) fn current_oauth_fingerprint(
+/// Returns the current Claude OAuth credential generation fingerprint (SHA-256 digest),
+/// or `None` when no credentials are available. Never returns token material.
+#[must_use]
+pub fn current_oauth_fingerprint(
     fs: &dyn FileSystem,
     cmd: &dyn CommandRunner,
     allow_macos_keychain: bool,
@@ -1655,11 +1710,12 @@ fn resolve_oauth_usage_entry(
     fs: &dyn FileSystem,
     cmd: &dyn CommandRunner,
     ctx: &OauthResolveCtx<'_>,
+    cred_gen: CredentialGeneration,
 ) -> OauthResolution {
     let CredentialGeneration::Present {
         cred_fingerprint,
         can_live_fetch,
-    } = resolve_credential_generation(fs, cmd, ctx)
+    } = cred_gen
     else {
         if let Some(root) = ctx.persist_cache_root
             && let Some(_lock) = acquire_oauth_refresh_lock(root)
@@ -1785,12 +1841,38 @@ fn statusline_has_any_live_limit(sl: &ClaudeStatuslineCache, now_secs: u64) -> b
     })
 }
 
+fn clean_fingerprint(opt: Option<&str>) -> Option<&str> {
+    opt.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn statusline_cred_fingerprint(sl: &ClaudeStatuslineCache) -> Option<&str> {
+    clean_fingerprint(sl.cred_fingerprint.as_deref())
+}
+
+fn statusline_matches_oauth(sl: &ClaudeStatuslineCache, oauth: &ResolvedOauthEntry) -> bool {
+    matches!(
+        (
+            statusline_cred_fingerprint(sl),
+            clean_fingerprint(oauth.cache.cred_fingerprint.as_deref()),
+        ),
+        (Some(a), Some(b)) if a == b
+    )
+}
+
+fn statusline_mismatches_fingerprint(sl: &ClaudeStatuslineCache, current_fp: Option<&str>) -> bool {
+    matches!(
+        (statusline_cred_fingerprint(sl), clean_fingerprint(current_fp)),
+        (Some(a), Some(b)) if a != b
+    )
+}
+
 fn enrich_statusline_with_oauth_metadata(
     mut snap: ProviderSnapshot,
+    sl: &ClaudeStatuslineCache,
     oauth_entry: Option<&ResolvedOauthEntry>,
     now_secs: u64,
 ) -> (ProviderSnapshot, ClaudeSnapshotAuth) {
-    let Some(oauth) = oauth_entry else {
+    let Some(oauth) = oauth_entry.filter(|o| statusline_matches_oauth(sl, o)) else {
         return (snap, ClaudeSnapshotAuth::NonOauth);
     };
     let active_rt = oauth
@@ -1849,12 +1931,18 @@ fn select_live_claude_snapshot(
     {
         return Some(enrich_statusline_with_oauth_metadata(
             snap,
+            sl,
             oauth_entry,
             now_secs,
         ));
     }
 
-    let valid_statusline = statusline.filter(|sl| statusline_has_limits(sl));
+    let valid_statusline = statusline.filter(|sl| {
+        statusline_has_limits(sl)
+            && !oauth_entry.is_some_and(|oauth| {
+                statusline_mismatches_fingerprint(sl, oauth.cache.cred_fingerprint.as_deref())
+            })
+    });
     let prefer_statusline_over_oauth = match (oauth_entry, valid_statusline) {
         (Some(oauth), Some(sl)) => sl.observed_at > oauth.cache.observed_at,
         (None, Some(_)) => true,
@@ -1874,6 +1962,7 @@ fn select_live_claude_snapshot(
     {
         return Some(enrich_statusline_with_oauth_metadata(
             snap,
+            sl,
             oauth_entry,
             now_secs,
         ));
@@ -1900,18 +1989,22 @@ fn select_live_claude_snapshot(
                 });
         return Some((snap, auth));
     }
-    valid_statusline
-        .and_then(|sl| {
-            build_statusline_snapshot(
-                sl,
-                SourceHealth::SnapshotCache,
-                detected_path,
-                now_secs,
-                sparkline,
-                attribution,
-            )
-        })
-        .map(|snap| enrich_statusline_with_oauth_metadata(snap, oauth_entry, now_secs))
+    valid_statusline.and_then(|sl| {
+        let snap = build_statusline_snapshot(
+            sl,
+            SourceHealth::SnapshotCache,
+            detected_path,
+            now_secs,
+            sparkline,
+            attribution,
+        )?;
+        Some(enrich_statusline_with_oauth_metadata(
+            snap,
+            sl,
+            oauth_entry,
+            now_secs,
+        ))
+    })
 }
 
 /// Probes Claude with optional real-disk OAuth cache persistence and macOS Keychain lookup.
@@ -1933,6 +2026,29 @@ pub fn probe_with_cache_and_options(
         allow_macos_keychain,
     )
     .0
+}
+
+fn oauth_refresh_mode_for_statusline(fresh: Option<&ClaudeStatuslineCache>) -> OauthRefreshMode {
+    fresh.map_or(OauthRefreshMode::Live, |sl| {
+        if statusline_cred_fingerprint(sl).is_some() {
+            OauthRefreshMode::BackgroundResetOnly
+        } else {
+            OauthRefreshMode::Skip
+        }
+    })
+}
+
+fn filter_statusline_for_gen(
+    statusline: Option<ClaudeStatuslineCache>,
+    cred_gen: &CredentialGeneration,
+) -> Option<ClaudeStatuslineCache> {
+    let current_fp = match cred_gen {
+        CredentialGeneration::Present {
+            cred_fingerprint, ..
+        } => cred_fingerprint.as_deref(),
+        CredentialGeneration::Absent => None,
+    };
+    statusline.filter(|sl| !statusline_mismatches_fingerprint(sl, current_fp))
 }
 
 pub(crate) fn probe_with_auth_and_options(
@@ -1969,26 +2085,30 @@ pub(crate) fn probe_with_auth_and_options(
             );
         }
     };
+    let gen_ctx = OauthResolveCtx {
+        home,
+        claude_dir: &claude_dir,
+        claude_exists,
+        clock,
+        refresh_mode: OauthRefreshMode::Skip,
+        persist_cache_root,
+        allow_macos_keychain,
+    };
+    let cred_gen = resolve_credential_generation(fs, cmd, &gen_ctx);
+    let statusline = filter_statusline_for_gen(statusline, &cred_gen);
     let fresh_statusline = statusline.as_ref().filter(|sl| {
         statusline_all_limits_live(sl, now_secs)
             && now_secs.saturating_sub(sl.observed_at) <= STATUSLINE_LIVE_PREFER_SECS
     });
+    let refresh_mode = oauth_refresh_mode_for_statusline(fresh_statusline);
     let oauth_res = resolve_oauth_usage_entry(
         fs,
         cmd,
         &OauthResolveCtx {
-            home,
-            claude_dir: &claude_dir,
-            claude_exists,
-            clock,
-            refresh_mode: if fresh_statusline.is_some() {
-                OauthRefreshMode::BackgroundResetOnly
-            } else {
-                OauthRefreshMode::Live
-            },
-            persist_cache_root,
-            allow_macos_keychain,
+            refresh_mode,
+            ..gen_ctx
         },
+        cred_gen,
     );
     // Re-read wall clock after potentially slow OAuth fetch so countdowns match post-request time.
     let post_now_secs = clock.now_unix_secs();
@@ -3794,6 +3914,7 @@ attributes:
         fs::write(cache_dir.join("pace/claude-oauth-usage.json"), cache_json)?;
         let sl_json = serde_json::json!({
             "observed_at": now - 10,
+            "cred_fingerprint": fp,
             "rate_limits": { "five_hour": { "used_percentage": 55.0, "resets_at": now + 3_600 } }
         });
         fs::write(
@@ -3865,6 +3986,7 @@ attributes:
         let fp = hash_cred_generation("file", cred_bytes.as_bytes());
         let sl = serde_json::json!({
             "observed_at": now - 10,
+            "cred_fingerprint": fp,
             "rate_limits": { "five_hour": { "used_percentage": 55.0, "resets_at": now + 3_600 } }
         });
         fs::write(
@@ -3982,6 +4104,13 @@ attributes:
         );
         fs::write(claude_dir.join(".credentials.json"), cred_a.as_bytes())?;
         let fp_a = hash_cred_generation("file", cred_a.as_bytes());
+        fs::write(
+            pace_cache.join("claude-statusline.json"),
+            format!(
+                r#"{{"observed_at":{now},"cred_fingerprint":"{fp_a}","rate_limits":{{"five_hour":{{"used_percentage":15.0,"resets_at":{}}}}}}}"#,
+                now + 7_200
+            ),
+        )?;
         let oauth_entry = ClaudeOauthUsageCache {
             observed_at: now - 30,
             cred_fingerprint: Some(fp_a.clone()),
@@ -4031,6 +4160,198 @@ attributes:
             return Err("expected Active snapshot after signout".into());
         };
         assert_eq!(plan_label.as_str(), "Claude");
+        Ok(())
+    }
+
+    #[test]
+    fn corrupt_or_oversized_primary_statusline_falls_back_to_legacy_rex_quota()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::load_statusline_cache;
+        let now = 1_797_700_000_u64;
+        let tmp = tempfile::TempDir::new()?;
+        let cache_dir = tmp.path().join(".cache");
+        let pace_dir = cache_dir.join("pace");
+        let legacy_dir = cache_dir.join("rex-quota");
+        fs::create_dir_all(&pace_dir)?;
+        fs::create_dir_all(&legacy_dir)?;
+        let primary = pace_dir.join("claude-statusline.json");
+        let legacy = legacy_dir.join("claude-statusline.json");
+        let fs_handle = RealFileSystem::with_home(tmp.path().to_string_lossy().into_owned());
+
+        // Corrupt primary with no fallback returns error.
+        fs::write(&primary, "{not-json")?;
+        assert!(load_statusline_cache(&fs_handle, &tmp.path().to_string_lossy(), now).is_err());
+
+        // Valid fresh legacy fallback recovers from corrupt primary.
+        let valid_legacy = format!(
+            r#"{{"observed_at":{now},"rate_limits":{{"five_hour":{{"used_percentage":33.0,"resets_at":{}}}}}}}"#,
+            now + 3_600
+        );
+        fs::write(&legacy, &valid_legacy)?;
+        let loaded = load_statusline_cache(&fs_handle, &tmp.path().to_string_lossy(), now)?
+            .ok_or("expected legacy fallback")?;
+        assert_eq!(loaded.observed_at, now);
+
+        // Oversized primary (> 64 KiB) also falls back to legacy.
+        let big = format!(r#"{{"observed_at":{now},"pad":"{}"}}"#, "x".repeat(70_000));
+        fs::write(&primary, big)?;
+        let loaded_big = load_statusline_cache(&fs_handle, &tmp.path().to_string_lossy(), now)?
+            .ok_or("expected legacy fallback for oversized primary")?;
+        assert_eq!(loaded_big.observed_at, now);
+
+        // Unix symlink primary falls back to legacy.
+        #[cfg(unix)]
+        {
+            fs::remove_file(&primary)?;
+            std::os::unix::fs::symlink(&legacy, &primary)?;
+            let loaded_sym = load_statusline_cache(&fs_handle, &tmp.path().to_string_lossy(), now)?
+                .ok_or("expected legacy fallback for symlink primary")?;
+            assert_eq!(loaded_sym.observed_at, now);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn attribution_filters_synthetic_model_and_breaks_ties_strictly()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::parse_claude_attribution;
+        let now = 1_797_702_200_u64;
+        let tmp = tempfile::TempDir::new()?;
+        let proj = tmp.path().join(".claude/projects/-src-pace");
+        fs::create_dir_all(&proj)?;
+        let body = concat!(
+            r#"{"timestamp":"2026-12-19T17:40:00Z","cwd":"/src/fake","message":{"id":"syn-1","model":"<synthetic>","usage":{"input_tokens":999999,"output_tokens":999999}}}"#,
+            "\n",
+            r#"{"timestamp":"2026-12-19T17:41:00Z","cwd":"/src/alpha","message":{"id":"m-1","model":"claude-sonnet-4-6","usage":{"input_tokens":100,"output_tokens":50}}}"#,
+            "\n",
+            r#"{"timestamp":"2026-12-19T17:42:00Z","cwd":"/src/beta","message":{"id":"m-1","model":"claude-opus-4-6","usage":{"input_tokens":100,"output_tokens":50}}}"#,
+            "\n",
+        );
+        fs::write(proj.join("s1.jsonl"), body)?;
+        let fs_handle = RealFileSystem::with_home(tmp.path().to_string_lossy().into_owned());
+        let (attr, spark) = parse_claude_attribution(
+            &fs_handle,
+            &tmp.path().join(".claude").to_string_lossy(),
+            now,
+        );
+        let attr = attr.ok_or("expected attribution")?;
+        assert_eq!(attr.top_model.as_str(), "claude-sonnet-4-6");
+        assert_eq!(attr.top_project.as_str(), "alpha");
+        assert_ne!(spark, [] as [u8; 0]);
+        Ok(())
+    }
+
+    #[test]
+    fn unlabelled_and_mismatched_statusline_never_inherit_oauth_metadata()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::{
+            CLAUDE_OAUTH_HTTP_MARKER, ClaudeOauthCachedWindow, ClaudeOauthUsageCache,
+            ClaudeSnapshotAuth, hash_cred_generation, probe_with_auth_and_options,
+        };
+        use pace_core::WindowDuration;
+
+        let now = 1_797_700_000_u64;
+        let tmp = tempfile::TempDir::new()?;
+        let (claude_dir, cache_dir) = (tmp.path().join(".claude"), tmp.path().join(".cache"));
+        let pace_cache = cache_dir.join("pace");
+        fs::create_dir_all(&claude_dir)?;
+        fs::create_dir_all(&pace_cache)?;
+        let cred_b = format!(
+            r#"{{"claudeAiOauth":{{"accessToken":"sk-ant-oat01-acct-b","expiresAt":{},"subscriptionType":"max"}}}}"#,
+            (now + 3_600) * 1000
+        );
+        fs::write(claude_dir.join(".credentials.json"), cred_b.as_bytes())?;
+        let fp_b = hash_cred_generation("file", cred_b.as_bytes());
+        let oauth_b = ClaudeOauthUsageCache {
+            observed_at: now - 30,
+            cred_fingerprint: Some(fp_b.clone()),
+            plan_label: "Claude Max".to_owned(),
+            windows: vec![ClaudeOauthCachedWindow {
+                kind: WindowKind::Rolling5h,
+                pool_label: None,
+                used_percentage: 81.0,
+                resets_at: Some(now + 7_200),
+                window_secs: WindowDuration::ROLLING_5H.as_secs(),
+            }],
+            reset_tokens: Some(pace_core::ResetTokensSummary {
+                available_count: 2,
+                usable_now: true,
+                requires_limit: false,
+                earliest_expires_at_unix_secs: Some(now + 7_200),
+                scope_label: None,
+                redeem_hint: None,
+            }),
+        };
+        fs::write(
+            pace_cache.join("claude-oauth-usage.json"),
+            serde_json::to_string(&oauth_b)?,
+        )?;
+        let fs_handle = RealFileSystem::with_home(tmp.path().to_string_lossy().into_owned());
+        let cmd = FakeCmd::new(
+            None,
+            Some(Ok(CommandOutput {
+                exit_code: 0,
+                stdout: format!("\n{CLAUDE_OAUTH_HTTP_MARKER}500\n"),
+                stderr: String::new(),
+            })),
+        );
+
+        // 1. Fresh unlabelled statusline stays neutral, inherits no OAuth metadata, and skips curl.
+        fs::write(
+            pace_cache.join("claude-statusline.json"),
+            format!(
+                r#"{{"observed_at":{now},"rate_limits":{{"five_hour":{{"used_percentage":12.0,"resets_at":{}}}}}}}"#,
+                now + 7_200
+            ),
+        )?;
+        let (unlab_snap, unlab_auth) = probe_with_auth_and_options(
+            &fs_handle,
+            &cmd,
+            &VirtualClock::new(now),
+            &CacheLoad::Missing,
+            Some(&cache_dir),
+            false,
+        );
+        assert_eq!(unlab_auth, ClaudeSnapshotAuth::NonOauth);
+        assert!(unlab_snap.reset_tokens.is_none());
+        assert_eq!(cmd.call_count("curl"), 0);
+        assert_active_plan_and_pct(&unlab_snap, "Claude", 12)?;
+
+        // 2. Statusline stamped with Account A yields completely to Account B's OAuth snapshot.
+        fs::write(
+            pace_cache.join("claude-statusline.json"),
+            format!(
+                r#"{{"observed_at":{now},"cred_fingerprint":"sha256:acct-a","rate_limits":{{"five_hour":{{"used_percentage":12.0,"resets_at":{}}}}}}}"#,
+                now + 7_200
+            ),
+        )?;
+        let (b_snap, b_auth) = probe_with_auth_and_options(
+            &fs_handle,
+            &cmd,
+            &VirtualClock::new(now),
+            &CacheLoad::Missing,
+            Some(&cache_dir),
+            false,
+        );
+        assert_eq!(b_auth, ClaudeSnapshotAuth::OauthKeyed { fingerprint: fp_b });
+        assert_active_plan_and_pct(&b_snap, "Claude Max", 81)
+    }
+
+    fn assert_active_plan_and_pct(
+        snap: &pace_core::ProviderSnapshot,
+        expected_plan: &str,
+        expected_pct: u8,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let ProviderState::Active {
+            plan_label,
+            windows,
+            ..
+        } = &snap.state
+        else {
+            return Err("expected Active snapshot".into());
+        };
+        assert_eq!(plan_label.as_str(), expected_plan);
+        assert_eq!(windows[0].used.percent_rounded(), expected_pct);
         Ok(())
     }
 }

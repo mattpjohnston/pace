@@ -168,6 +168,8 @@ struct ClaudeMessageRollup {
 struct CachedClaudeFile {
     mtime_nanos: u128,
     file_size_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    file_id: Option<(u64, u64)>,
     #[serde(default)]
     zone_key: String,
     messages: Vec<ClaudeMessageRollup>,
@@ -240,6 +242,8 @@ pub(crate) struct CachedSpendEvent {
 struct CachedFileRollup {
     mtime_nanos: u128,
     file_size_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    file_id: Option<(u64, u64)>,
     #[serde(default)]
     aux_mtime_nanos: u128,
     #[serde(default)]
@@ -1030,6 +1034,34 @@ impl ParsedCachedFile {
     }
 }
 
+#[derive(Default)]
+struct SeenLedgerKeys {
+    claude: HashSet<String>,
+    files: HashSet<String>,
+    codex_sids: HashSet<String>,
+    file_ids: HashSet<(u64, u64)>,
+}
+
+impl SeenLedgerKeys {
+    fn record_claude(&mut self, file: &CandidateFile) {
+        self.claude.insert(file.path.clone());
+        if let Some(fid) = file.file_id {
+            self.file_ids.insert(fid);
+        }
+    }
+
+    fn record_file(&mut self, file: &CandidateFile) {
+        self.files.insert(file.path.clone());
+        if let Some(fid) = file.file_id {
+            self.file_ids.insert(fid);
+        }
+    }
+
+    fn is_live_file_id(&self, file_id: Option<(u64, u64)>) -> bool {
+        file_id.is_some_and(|fid| self.file_ids.contains(&fid))
+    }
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "incremental file scanner includes zone, timezone reprojection, and coverage tracking"
@@ -1044,7 +1076,7 @@ fn scan_cached_files<F>(
     dates: &DateMapper,
     cache: &TokenLedgerCacheFile,
     updates: &mut LedgerUpdates,
-    seen_keys: &mut HashSet<String>,
+    seen: &mut SeenLedgerKeys,
     force: bool,
     partial: &mut bool,
     recent_tokens: &mut u64,
@@ -1055,7 +1087,7 @@ where
 {
     let mut all = Vec::new();
     for file in candidates {
-        seen_keys.insert(file.path.clone());
+        seen.record_file(&file);
         if !force
             && let Some(cached) = cache.files.get(&file.path)
             && cached.zone_key == zone_key
@@ -1064,6 +1096,11 @@ where
             && cached.aux_mtime_nanos == file.aux_mtime_nanos
             && cached.aux_size_bytes == file.aux_size_bytes
         {
+            if file.file_id.is_some() && cached.file_id != file.file_id {
+                let mut backfilled = cached.clone();
+                backfilled.file_id = file.file_id;
+                updates.files_put.insert(file.path, backfilled);
+            }
             all.extend(cached.entries.iter().cloned());
             *recent_tokens =
                 recent_tokens.saturating_add(recent_tokens_from_cached_file(cached, now_secs));
@@ -1102,6 +1139,7 @@ where
                 CachedFileRollup {
                     mtime_nanos: file.mtime_nanos,
                     file_size_bytes: file.file_size_bytes,
+                    file_id: file.file_id,
                     aux_mtime_nanos: file.aux_mtime_nanos,
                     aux_size_bytes: file.aux_size_bytes,
                     zone_key: zone_key.to_owned(),
@@ -1125,7 +1163,10 @@ where
     // Preserve cached history for upstream session logs pruned from disk within retention,
     // re-projecting stored timestamped events when the active timezone changes.
     for (path, cached) in &cache.files {
-        if seen_keys.contains(path) || !path_under_dir(path, pruned_root) {
+        if seen.files.contains(path)
+            || seen.is_live_file_id(cached.file_id)
+            || !path_under_dir(path, pruned_root)
+        {
             continue;
         }
         let mtime_secs = u64::try_from(cached.mtime_nanos / 1_000_000_000).unwrap_or(0);
@@ -1473,7 +1514,7 @@ fn scan_claude_files(
     dates: &DateMapper,
     cache: &TokenLedgerCacheFile,
     updates: &mut LedgerUpdates,
-    seen_claude_keys: &mut HashSet<String>,
+    seen: &mut SeenLedgerKeys,
     force: bool,
     partial: &mut bool,
     recent_tokens: &mut u64,
@@ -1482,13 +1523,18 @@ fn scan_claude_files(
     let mut anonymous: Vec<ClaudeMessageRollup> = Vec::new();
 
     for file in candidates {
-        seen_claude_keys.insert(file.path.clone());
+        seen.record_claude(&file);
         let messages = if !force
             && let Some(cached) = cache.claude_files.get(&file.path)
             && cached.zone_key == zone_key
             && cached.mtime_nanos == file.mtime_nanos
             && cached.file_size_bytes == file.file_size_bytes
         {
+            if file.file_id.is_some() && cached.file_id != file.file_id {
+                let mut backfilled = cached.clone();
+                backfilled.file_id = file.file_id;
+                updates.claude_put.insert(file.path, backfilled);
+            }
             cached.messages.clone()
         } else {
             let parsed = match parse_claude_file(fs, &file.path, dates) {
@@ -1505,6 +1551,7 @@ fn scan_claude_files(
                 CachedClaudeFile {
                     mtime_nanos: file.mtime_nanos,
                     file_size_bytes: file.file_size_bytes,
+                    file_id: file.file_id,
                     zone_key: zone_key.to_owned(),
                     messages: parsed.clone(),
                 },
@@ -1525,7 +1572,10 @@ fn scan_claude_files(
     // into the current timezone so timezone changes never erase or misattribute pruned history.
     let claude_root = join_path(home, &[".claude", "projects"]);
     for (path, cached) in &cache.claude_files {
-        if seen_claude_keys.contains(path) || !path_under_dir(path, &claude_root) {
+        if seen.claude.contains(path)
+            || seen.is_live_file_id(cached.file_id)
+            || !path_under_dir(path, &claude_root)
+        {
             continue;
         }
         let mtime_secs = u64::try_from(cached.mtime_nanos / 1_000_000_000).unwrap_or(0);
@@ -2330,17 +2380,22 @@ fn load_codex_candidate(
     dates: &DateMapper,
     cache: &TokenLedgerCacheFile,
     updates: &mut LedgerUpdates,
-    seen_keys: &mut HashSet<String>,
+    seen: &mut SeenLedgerKeys,
     force: bool,
     partial: &mut bool,
 ) -> Option<CodexScannedFile> {
-    seen_keys.insert(file.path.clone());
+    seen.record_file(&file);
     let (session_id, has_session_meta, fork_cutoff_nanos, codex_items, entries) = if !force
         && let Some(cached) = cache.files.get(&file.path)
         && cached.zone_key == zone_key
         && cached.mtime_nanos == file.mtime_nanos
         && cached.file_size_bytes == file.file_size_bytes
     {
+        if file.file_id.is_some() && cached.file_id != file.file_id {
+            let mut backfilled = cached.clone();
+            backfilled.file_id = file.file_id;
+            updates.files_put.insert(file.path.clone(), backfilled);
+        }
         (
             cached.session_id.clone(),
             cached.has_session_meta,
@@ -2363,6 +2418,7 @@ fn load_codex_candidate(
             CachedFileRollup {
                 mtime_nanos: file.mtime_nanos,
                 file_size_bytes: file.file_size_bytes,
+                file_id: file.file_id,
                 aux_mtime_nanos: 0,
                 aux_size_bytes: 0,
                 zone_key: zone_key.to_owned(),
@@ -2481,8 +2537,7 @@ fn expand_older_codex_siblings(
     dates: &DateMapper,
     cache: &TokenLedgerCacheFile,
     updates: &mut LedgerUpdates,
-    seen_keys: &mut HashSet<String>,
-    seen_codex_sid_keys: &mut HashSet<String>,
+    seen: &mut SeenLedgerKeys,
     force: bool,
     partial: &mut bool,
     scanned: &mut Vec<CodexScannedFile>,
@@ -2509,7 +2564,7 @@ fn expand_older_codex_siblings(
                         &file,
                         cache,
                         updates,
-                        seen_codex_sid_keys,
+                        &mut seen.codex_sids,
                         force,
                         partial,
                     )
@@ -2520,7 +2575,7 @@ fn expand_older_codex_siblings(
             };
             if matches_base || matches_sid {
                 if let Some(item) = load_codex_candidate(
-                    fs, file, zone_key, dates, cache, updates, seen_keys, force, partial,
+                    fs, file, zone_key, dates, cache, updates, seen, force, partial,
                 ) {
                     if let Some(base) = item.basename.clone() {
                         known_basenames.insert(base);
@@ -2551,13 +2606,14 @@ fn rehydrate_pruned_codex_files(
     codex_root: &str,
     zone_key: &str,
     cache: &TokenLedgerCacheFile,
-    seen_keys: &HashSet<String>,
+    seen: &SeenLedgerKeys,
     rehydrated: &mut HashSet<String>,
     scanned: &mut Vec<CodexScannedFile>,
     predicate: impl Fn(&str, &CachedFileRollup) -> bool,
 ) {
     for (path, cached) in &cache.files {
-        if seen_keys.contains(path)
+        if seen.files.contains(path)
+            || seen.is_live_file_id(cached.file_id)
             || rehydrated.contains(path)
             || !path_under_dir(path, codex_root)
             || !predicate(path, cached)
@@ -2596,8 +2652,7 @@ fn scan_codex_files(
     dates: &DateMapper,
     cache: &TokenLedgerCacheFile,
     updates: &mut LedgerUpdates,
-    seen_keys: &mut HashSet<String>,
-    seen_codex_sid_keys: &mut HashSet<String>,
+    seen: &mut SeenLedgerKeys,
     force: bool,
     partial: &mut bool,
     recent_tokens: &mut u64,
@@ -2608,7 +2663,7 @@ fn scan_codex_files(
     let mut scanned = Vec::new();
     for file in recent {
         if let Some(item) = load_codex_candidate(
-            fs, file, zone_key, dates, cache, updates, seen_keys, force, partial,
+            fs, file, zone_key, dates, cache, updates, seen, force, partial,
         ) {
             scanned.push(item);
         }
@@ -2623,7 +2678,7 @@ fn scan_codex_files(
         &codex_root,
         zone_key,
         cache,
-        seen_keys,
+        seen,
         &mut rehydrated,
         &mut scanned,
         |_, cached| {
@@ -2639,8 +2694,7 @@ fn scan_codex_files(
             dates,
             cache,
             updates,
-            seen_keys,
-            seen_codex_sid_keys,
+            seen,
             force,
             partial,
             &mut scanned,
@@ -2660,7 +2714,7 @@ fn scan_codex_files(
         &codex_root,
         zone_key,
         cache,
-        seen_keys,
+        seen,
         &mut rehydrated,
         &mut scanned,
         |path, cached| {
@@ -5573,6 +5627,7 @@ fn make_copilot_cached_rollup(
     CachedFileRollup {
         mtime_nanos: file.mtime_nanos,
         file_size_bytes: file.file_size_bytes,
+        file_id: file.file_id,
         aux_mtime_nanos: file.aux_mtime_nanos,
         aux_size_bytes: file.aux_size_bytes,
         zone_key: zone_key.to_owned(),
@@ -5729,7 +5784,7 @@ impl CopilotSessionCoverage {
 fn scan_copilot_session_state(
     ctx: &CopilotScanCtx<'_>,
     updates: &mut LedgerUpdates,
-    seen_keys: &mut HashSet<String>,
+    seen: &mut SeenLedgerKeys,
     partial: &mut bool,
     recent_tokens: &mut u64,
 ) -> (Vec<SpendRollupEntry>, CopilotSessionCoverage) {
@@ -5739,7 +5794,7 @@ fn scan_copilot_session_state(
     let sess_files = collect_copilot_session_files(ctx.fs, ctx.home, ctx.cutoff_secs, partial);
 
     for file in sess_files {
-        seen_keys.insert(file.path.clone());
+        seen.record_file(&file);
         if !ctx.force
             && let Some(cached) = ctx.cache.files.get(&file.path)
             && cached.zone_key == ctx.zone_key
@@ -5748,6 +5803,11 @@ fn scan_copilot_session_state(
             && cached.aux_mtime_nanos == file.aux_mtime_nanos
             && cached.aux_size_bytes == file.aux_size_bytes
         {
+            if file.file_id.is_some() && cached.file_id != file.file_id {
+                let mut backfilled = cached.clone();
+                backfilled.file_id = file.file_id;
+                updates.files_put.insert(file.path, backfilled);
+            }
             let proj = cached
                 .copilot_project
                 .as_deref()
@@ -5794,7 +5854,10 @@ fn scan_copilot_session_state(
         }
     }
     for (path, cached) in &ctx.cache.files {
-        if seen_keys.contains(path) || !path_under_dir(path, &sess_root) {
+        if seen.files.contains(path)
+            || seen.is_live_file_id(cached.file_id)
+            || !path_under_dir(path, &sess_root)
+        {
             continue;
         }
         let mtime_secs = u64::try_from(cached.mtime_nanos / 1_000_000_000).unwrap_or(0);
@@ -5981,7 +6044,7 @@ fn deduct_otel_from_shutdown_residuals(
 fn collect_deduped_copilot_otel_events(
     ctx: &CopilotScanCtx<'_>,
     updates: &mut LedgerUpdates,
-    seen_keys: &mut HashSet<String>,
+    seen: &mut SeenLedgerKeys,
     partial: &mut bool,
 ) -> Vec<CachedCopilotEvent> {
     let otel_root = join_path(ctx.home, &[".copilot", "otel"]);
@@ -5990,13 +6053,18 @@ fn collect_deduped_copilot_otel_events(
     let mut anon: Vec<CachedCopilotEvent> = Vec::new();
 
     for file in otel_files {
-        seen_keys.insert(file.path.clone());
+        seen.record_file(&file);
         if !ctx.force
             && let Some(cached) = ctx.cache.files.get(&file.path)
             && cached.zone_key == ctx.zone_key
             && cached.mtime_nanos == file.mtime_nanos
             && cached.file_size_bytes == file.file_size_bytes
         {
+            if file.file_id.is_some() && cached.file_id != file.file_id {
+                let mut backfilled = cached.clone();
+                backfilled.file_id = file.file_id;
+                updates.files_put.insert(file.path, backfilled);
+            }
             for ev in &cached.copilot_events {
                 insert_deduped_otel_event(ev.clone(), &mut keyed, &mut anon);
             }
@@ -6021,7 +6089,10 @@ fn collect_deduped_copilot_otel_events(
         );
     }
     for (path, cached) in &ctx.cache.files {
-        if seen_keys.contains(path) || !path_under_dir(path, &otel_root) {
+        if seen.files.contains(path)
+            || seen.is_live_file_id(cached.file_id)
+            || !path_under_dir(path, &otel_root)
+        {
             continue;
         }
         let mtime_secs = u64::try_from(cached.mtime_nanos / 1_000_000_000).unwrap_or(0);
@@ -6050,12 +6121,12 @@ fn collect_deduped_copilot_otel_events(
 fn scan_copilot_otel(
     ctx: &CopilotScanCtx<'_>,
     updates: &mut LedgerUpdates,
-    seen_keys: &mut HashSet<String>,
+    seen: &mut SeenLedgerKeys,
     mut coverage: CopilotSessionCoverage,
     partial: &mut bool,
     recent_tokens: &mut u64,
 ) -> Vec<SpendRollupEntry> {
-    let all_events = collect_deduped_copilot_otel_events(ctx, updates, seen_keys, partial);
+    let all_events = collect_deduped_copilot_otel_events(ctx, updates, seen, partial);
 
     let mut bag = RollupBag::default();
     for ev in all_events {
@@ -6119,16 +6190,16 @@ fn scan_copilot_otel(
 fn scan_copilot_spend_logs(
     ctx: &CopilotScanCtx<'_>,
     updates: &mut LedgerUpdates,
-    seen_keys: &mut HashSet<String>,
+    seen: &mut SeenLedgerKeys,
     partial: &mut bool,
     recent_tokens: &mut u64,
 ) -> Vec<SpendRollupEntry> {
     let (mut entries, coverage) =
-        scan_copilot_session_state(ctx, updates, seen_keys, partial, recent_tokens);
+        scan_copilot_session_state(ctx, updates, seen, partial, recent_tokens);
     entries.extend(scan_copilot_otel(
         ctx,
         updates,
-        seen_keys,
+        seen,
         coverage,
         partial,
         recent_tokens,
@@ -8052,9 +8123,7 @@ fn collect_invalidated_ledger_keys(
     fs: &dyn FileSystem,
     cache: &TokenLedgerCacheFile,
     updates: &mut LedgerUpdates,
-    seen_claude_keys: &HashSet<String>,
-    seen_keys: &HashSet<String>,
-    seen_codex_sid_keys: &HashSet<String>,
+    seen: &SeenLedgerKeys,
     cutoff_secs: u64,
     max_retention_cutoff: u64,
     apply_mtime_cutoff: bool,
@@ -8062,8 +8131,8 @@ fn collect_invalidated_ledger_keys(
     let Some(home) = fs.home_dir() else {
         return;
     };
-    let should_evict = |seen: &HashSet<String>, key: &str, mtime_nanos: u128| {
-        if seen.contains(key) || !path_under_dir(key, home) {
+    let should_evict = |seen_paths: &HashSet<String>, key: &str, mtime_nanos: u128| {
+        if seen_paths.contains(key) || !path_under_dir(key, home) {
             return false;
         }
         let mtime_secs = u64::try_from(mtime_nanos / 1_000_000_000).unwrap_or(0);
@@ -8077,7 +8146,9 @@ fn collect_invalidated_ledger_keys(
         !is_missing_on_disk(fs, key)
     };
     for (k, v) in &cache.claude_files {
-        if should_evict(seen_claude_keys, k, v.mtime_nanos) {
+        let aliased_by_live =
+            !seen.claude.contains(k) && path_under_dir(k, home) && seen.is_live_file_id(v.file_id);
+        if aliased_by_live || should_evict(&seen.claude, k, v.mtime_nanos) {
             updates.claude_remove.insert(k.clone());
         }
     }
@@ -8099,17 +8170,18 @@ fn collect_invalidated_ledger_keys(
         }
     }
     for (k, v) in &cache.files {
+        let aliased_by_live =
+            !seen.files.contains(k) && path_under_dir(k, home) && seen.is_live_file_id(v.file_id);
         let protected = v
             .session_id
             .as_deref()
             .is_some_and(|sid| protected_sids.contains(sid));
-        if !protected && should_evict(seen_keys, k, v.mtime_nanos) {
+        if aliased_by_live || (!protected && should_evict(&seen.files, k, v.mtime_nanos)) {
             updates.files_remove.insert(k.clone());
         }
     }
     for k in cache.codex_sids.keys() {
-        if !seen_codex_sid_keys.contains(k) && path_under_dir(k, home) && is_missing_on_disk(fs, k)
-        {
+        if !seen.codex_sids.contains(k) && path_under_dir(k, home) && is_missing_on_disk(fs, k) {
             updates.codex_sids_remove.insert(k.clone());
         }
     }
@@ -8118,7 +8190,7 @@ fn collect_invalidated_ledger_keys(
 fn scan_agy_and_grok(
     ctx: &CopilotScanCtx<'_>,
     updates: &mut LedgerUpdates,
-    seen_keys: &mut HashSet<String>,
+    seen: &mut SeenLedgerKeys,
     partial_providers: &mut BTreeSet<ProviderId>,
     recent_tokens: &mut u64,
 ) -> Vec<SpendRollupEntry> {
@@ -8136,7 +8208,7 @@ fn scan_agy_and_grok(
         ctx.dates,
         ctx.cache,
         updates,
-        seen_keys,
+        seen,
         ctx.force,
         &mut agy_partial,
         recent_tokens,
@@ -8159,7 +8231,7 @@ fn scan_agy_and_grok(
         ctx.dates,
         ctx.cache,
         updates,
-        seen_keys,
+        seen,
         ctx.force,
         &mut grok_partial,
         recent_tokens,
@@ -8185,9 +8257,7 @@ fn scan_home_spend_logs(
     dates: &DateMapper,
     cache: &TokenLedgerCacheFile,
     updates: &mut LedgerUpdates,
-    seen_claude_keys: &mut HashSet<String>,
-    seen_keys: &mut HashSet<String>,
-    seen_codex_sid_keys: &mut HashSet<String>,
+    seen: &mut SeenLedgerKeys,
     force: bool,
     partial_providers: &mut BTreeSet<ProviderId>,
     collected_tier_a: &mut BTreeSet<ProviderId>,
@@ -8207,7 +8277,7 @@ fn scan_home_spend_logs(
         dates,
         cache,
         updates,
-        seen_claude_keys,
+        seen,
         force,
         &mut claude_partial,
         recent_tokens,
@@ -8229,8 +8299,7 @@ fn scan_home_spend_logs(
         dates,
         cache,
         updates,
-        seen_keys,
-        seen_codex_sid_keys,
+        seen,
         force,
         &mut codex_partial,
         recent_tokens,
@@ -8253,7 +8322,7 @@ fn scan_home_spend_logs(
     entries.extend(scan_agy_and_grok(
         &ctx,
         updates,
-        seen_keys,
+        seen,
         partial_providers,
         recent_tokens,
     ));
@@ -8262,7 +8331,7 @@ fn scan_home_spend_logs(
     entries.extend(scan_copilot_spend_logs(
         &ctx,
         updates,
-        seen_keys,
+        seen,
         &mut copilot_partial,
         recent_tokens,
     ));
@@ -8273,7 +8342,7 @@ fn scan_home_spend_logs(
     entries.extend(scan_tier_a_spend_logs(
         &ctx,
         updates,
-        seen_keys,
+        seen,
         partial_providers,
         collected_tier_a,
         undated_tier_a,
@@ -8295,11 +8364,11 @@ fn load_or_parse_extra_events(
     ctx: &CopilotScanCtx<'_>,
     file: CandidateFile,
     updates: &mut LedgerUpdates,
-    seen_keys: &mut HashSet<String>,
+    seen: &mut SeenLedgerKeys,
     partial: &mut bool,
     parse_fn: TierAParser,
 ) -> Vec<CachedSpendEvent> {
-    seen_keys.insert(file.path.clone());
+    seen.record_file(&file);
     if !ctx.force
         && let Some(cached) = ctx.cache.files.get(&file.path)
         && cached.zone_key == ctx.zone_key
@@ -8310,6 +8379,11 @@ fn load_or_parse_extra_events(
     {
         // Re-check readability on warm hits so `chmod 000`, vanish, or symlink swaps cannot silently drop spend.
         if ctx.fs.read_regular_bytes_bounded(&file.path, 0).is_ok() {
+            if file.file_id.is_some() && cached.file_id != file.file_id {
+                let mut backfilled = cached.clone();
+                backfilled.file_id = file.file_id;
+                updates.files_put.insert(file.path, backfilled);
+            }
             return cached.extra_events.clone();
         }
         *partial = true;
@@ -8333,6 +8407,7 @@ fn load_or_parse_extra_events(
             CachedFileRollup {
                 mtime_nanos: file.mtime_nanos,
                 file_size_bytes: file.file_size_bytes,
+                file_id: file.file_id,
                 aux_mtime_nanos: file.aux_mtime_nanos,
                 aux_size_bytes: file.aux_size_bytes,
                 zone_key: ctx.zone_key.to_owned(),
@@ -8364,11 +8439,14 @@ struct PrunedTierA {
 fn collect_pruned_extra_events(
     ctx: &CopilotScanCtx<'_>,
     pruned_root: &str,
-    seen_keys: &HashSet<String>,
+    seen: &SeenLedgerKeys,
 ) -> PrunedTierA {
     let mut out = PrunedTierA::default();
     for (path, cached) in &ctx.cache.files {
-        if seen_keys.contains(path) || !path_under_dir(path, pruned_root) {
+        if seen.files.contains(path)
+            || seen.is_live_file_id(cached.file_id)
+            || !path_under_dir(path, pruned_root)
+        {
             continue;
         }
         let mtime_secs = u64::try_from(cached.mtime_nanos / 1_000_000_000).unwrap_or(0);
@@ -8387,7 +8465,7 @@ fn collect_pruned_extra_events(
 fn scan_kimi_spend_logs(
     ctx: &CopilotScanCtx<'_>,
     updates: &mut LedgerUpdates,
-    seen_keys: &mut HashSet<String>,
+    seen: &mut SeenLedgerKeys,
     partial_providers: &mut BTreeSet<ProviderId>,
     collected_tier_a: &mut BTreeSet<ProviderId>,
     undated_tier_a: &mut BTreeSet<ProviderId>,
@@ -8410,13 +8488,13 @@ fn scan_kimi_spend_logs(
             ctx,
             file,
             updates,
-            seen_keys,
+            seen,
             &mut prov_partial,
             crate::kimi_local::parse_kimi_file,
         ));
     }
     for pruned_root in &pruned_roots {
-        let pruned = collect_pruned_extra_events(ctx, pruned_root, seen_keys);
+        let pruned = collect_pruned_extra_events(ctx, pruned_root, seen);
         all_events.extend(pruned.events);
         fallback_entries.extend(pruned.fallback_entries);
     }
@@ -8446,7 +8524,7 @@ fn scan_canonical_tier_a_provider(
     parse_fn: TierAParser,
     ctx: &CopilotScanCtx<'_>,
     updates: &mut LedgerUpdates,
-    seen_keys: &mut HashSet<String>,
+    seen: &mut SeenLedgerKeys,
     partial_providers: &mut BTreeSet<ProviderId>,
     collected_tier_a: &mut BTreeSet<ProviderId>,
     undated_tier_a: &mut BTreeSet<ProviderId>,
@@ -8481,7 +8559,7 @@ fn scan_canonical_tier_a_provider(
         }
         if found_live || prov_partial {
             for file in files {
-                seen_keys.insert(file.path);
+                seen.record_file(&file);
             }
             continue;
         }
@@ -8491,7 +8569,7 @@ fn scan_canonical_tier_a_provider(
                 ctx,
                 first,
                 updates,
-                seen_keys,
+                seen,
                 &mut prov_partial,
                 parse_fn,
             ));
@@ -8503,7 +8581,7 @@ fn scan_canonical_tier_a_provider(
     // Pass 2: fall back to retained cache only when no live file was found or errored.
     if winning_events.is_none() && !prov_partial {
         for pruned_root in &pruned_roots {
-            let pruned = collect_pruned_extra_events(ctx, pruned_root, seen_keys);
+            let pruned = collect_pruned_extra_events(ctx, pruned_root, seen);
             if !pruned.events.is_empty() || !pruned.fallback_entries.is_empty() {
                 winning_events = Some(pruned.events);
                 winning_fallback = pruned.fallback_entries;
@@ -8531,7 +8609,7 @@ fn scan_canonical_tier_a_provider(
 fn scan_tier_a_spend_logs(
     ctx: &CopilotScanCtx<'_>,
     updates: &mut LedgerUpdates,
-    seen_keys: &mut HashSet<String>,
+    seen: &mut SeenLedgerKeys,
     partial_providers: &mut BTreeSet<ProviderId>,
     collected_tier_a: &mut BTreeSet<ProviderId>,
     undated_tier_a: &mut BTreeSet<ProviderId>,
@@ -8540,7 +8618,7 @@ fn scan_tier_a_spend_logs(
     let mut entries = scan_kimi_spend_logs(
         ctx,
         updates,
-        seen_keys,
+        seen,
         partial_providers,
         collected_tier_a,
         undated_tier_a,
@@ -8552,7 +8630,7 @@ fn scan_tier_a_spend_logs(
         crate::aider::parse_aider_file,
         ctx,
         updates,
-        seen_keys,
+        seen,
         partial_providers,
         collected_tier_a,
         undated_tier_a,
@@ -8564,7 +8642,7 @@ fn scan_tier_a_spend_logs(
         crate::cursor::parse_cursor_file,
         ctx,
         updates,
-        seen_keys,
+        seen,
         partial_providers,
         collected_tier_a,
         undated_tier_a,
@@ -8613,9 +8691,7 @@ fn probe_spend_inner(
             .collect(),
         ..LedgerUpdates::default()
     };
-    let mut seen_claude_keys: HashSet<String> = HashSet::new();
-    let mut seen_keys: HashSet<String> = HashSet::new();
-    let mut seen_codex_sid_keys: HashSet<String> = HashSet::new();
+    let mut seen = SeenLedgerKeys::default();
     let mut partial_providers: BTreeSet<ProviderId> = BTreeSet::new();
     let mut collected_providers: BTreeSet<ProviderId> = BTreeSet::new();
     let mut undated_providers: BTreeSet<ProviderId> = BTreeSet::new();
@@ -8631,9 +8707,7 @@ fn probe_spend_inner(
             dates,
             &cache,
             &mut updates,
-            &mut seen_claude_keys,
-            &mut seen_keys,
-            &mut seen_codex_sid_keys,
+            &mut seen,
             force,
             &mut partial_providers,
             &mut collected_providers,
@@ -8661,9 +8735,7 @@ fn probe_spend_inner(
         fs,
         &cache,
         &mut updates,
-        &seen_claude_keys,
-        &seen_keys,
-        &seen_codex_sid_keys,
+        &seen,
         cutoff_secs,
         max_retention_cutoff,
         apply_mtime_cutoff,
@@ -11846,6 +11918,7 @@ mod tests {
                 super::CachedFileRollup {
                     mtime_nanos: 1_000 + i,
                     file_size_bytes: 128,
+                    file_id: None,
                     aux_mtime_nanos: 0,
                     aux_size_bytes: 0,
                     zone_key: "UTC".to_owned(),
@@ -18346,6 +18419,138 @@ mod tests {
         assert_eq!(merged_rev.ts_unix_secs, Some(1_797_760_800));
         assert_eq!(merged_rev.tokens.input, 300);
         assert_eq!(merged_rev.tokens.output, 90);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn warm_cache_hardlink_unlink_and_prepend_never_double_count()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let log_line = r#"{"created_at":"2026-12-20T10:00:00Z","model":"gemini-4-neon","input_tokens":100,"output_tokens":50,"cache_read_tokens":0}"#;
+        let clock = VirtualClock::new(1_797_760_860);
+        let run = |home: &Path, cache: &Path| {
+            let fs_handle = RealFileSystem::with_home(home.to_string_lossy().into_owned());
+            probe_spend(
+                &fs_handle,
+                &NullCommandRunner,
+                &clock,
+                0,
+                7,
+                Some(cache),
+                false,
+            )
+        };
+        let agy_tok = |snap: &pace_core::SpendSnapshot| {
+            snap.by_provider
+                .iter()
+                .find(|p| p.provider_id == ProviderId::GoogleUltra)
+                .map_or(0, |p| p.today_tokens)
+        };
+
+        // Sequence 1: cache hardlinked A+B (A wins), unlink A, second probe counts B once.
+        let tmp1 = TempDir::new()?;
+        let (h1, c1) = (tmp1.path(), tmp1.path().join(".cache"));
+        let dir_a = h1.join(".gemini/antigravity-cli/brain/conv-a/.system_generated/logs");
+        let dir_b = h1.join(".gemini/antigravity-cli/brain/conv-b/.system_generated/logs");
+        fs::create_dir_all(&dir_a)?;
+        fs::create_dir_all(&dir_b)?;
+        let (a1, b1) = (
+            dir_a.join("transcript.jsonl"),
+            dir_b.join("transcript.jsonl"),
+        );
+        fs::write(&a1, log_line)?;
+        fs::hard_link(&a1, &b1)?;
+        assert_eq!(agy_tok(&run(h1, &c1)), 150);
+        fs::remove_file(&a1)?;
+        assert_eq!(agy_tok(&run(h1, &c1)), 150);
+
+        // Sequence 2: cache B alone, hardlink A (< B), second probe counts once.
+        let tmp2 = TempDir::new()?;
+        let (h2, c2) = (tmp2.path(), tmp2.path().join(".cache"));
+        let first_dir = h2.join(".gemini/antigravity-cli/brain/conv-a/.system_generated/logs");
+        let second_dir = h2.join(".gemini/antigravity-cli/brain/conv-b/.system_generated/logs");
+        fs::create_dir_all(&first_dir)?;
+        fs::create_dir_all(&second_dir)?;
+        let (first_log, second_log) = (
+            first_dir.join("transcript.jsonl"),
+            second_dir.join("transcript.jsonl"),
+        );
+        fs::write(&second_log, log_line)?;
+        assert_eq!(agy_tok(&run(h2, &c2)), 150);
+        fs::hard_link(&second_log, &first_log)?;
+        assert_eq!(agy_tok(&run(h2, &c2)), 150);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kimi_cross_root_hardlinked_wire_logs_count_once() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let home = tmp.path();
+        let cache = home.join(".cache");
+        let root_a = home.join(".kimi/sessions/h1/s1");
+        let root_b = home.join(".kimi-code/sessions/h1/s1");
+        fs::create_dir_all(&root_a)?;
+        fs::create_dir_all(&root_b)?;
+        let wire_a = root_a.join("wire.jsonl");
+        let wire_b = root_b.join("wire.jsonl");
+        fs::write(
+            &wire_a,
+            r#"{"type":"StatusUpdate","timestamp":"2026-12-20T10:00:00Z","model":"kimi-k2","token_usage":{"input_other":200,"output":40}}"#,
+        )?;
+        fs::hard_link(&wire_a, &wire_b)?;
+        let fs_handle = RealFileSystem::with_home(home.to_string_lossy().into_owned());
+        let clock = VirtualClock::new(1_797_760_860);
+        let snap = probe_spend(
+            &fs_handle,
+            &NullCommandRunner,
+            &clock,
+            0,
+            7,
+            Some(&cache),
+            false,
+        );
+        let kimi = snap
+            .by_provider
+            .iter()
+            .find(|p| p.provider_id == ProviderId::Kimi)
+            .ok_or("missing Kimi")?;
+        assert_eq!(kimi.today_tokens, 240);
+        Ok(())
+    }
+
+    #[test]
+    fn copilot_shutdown_explicit_timestamp_beats_higher_inferred_mtime()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let explicit_ts = 1_797_760_800_u64;
+        let explicit_line = r#"{"type":"session.shutdown","timestamp":"2026-12-20T10:00:00Z","data":{"modelMetrics":{"gpt-4o":{"usage":{"inputTokens":100,"outputTokens":20}}}}}"#;
+        let inferred_line = r#"{"type":"session.shutdown","data":{"modelMetrics":{"gpt-4o":{"usage":{"inputTokens":100,"outputTokens":20}}}}}"#;
+        let dates = super::DateMapper::FixedOffset(0);
+        for (label, body) in [
+            (
+                "explicit-then-inferred",
+                format!("{explicit_line}\n{inferred_line}\n"),
+            ),
+            (
+                "inferred-then-explicit",
+                format!("{inferred_line}\n{explicit_line}\n"),
+            ),
+        ] {
+            let tmp = TempDir::new()?;
+            let sess = tmp.path().join(".copilot/session-state/s1");
+            fs::create_dir_all(&sess)?;
+            let ev_path = sess.join("events.jsonl");
+            fs::write(&ev_path, body)?;
+            let fs_handle = RealFileSystem::with_home(tmp.path().to_string_lossy().into_owned());
+            let parsed =
+                super::parse_copilot_session_file(&fs_handle, &ev_path.to_string_lossy(), &dates)?;
+            let ev = parsed
+                .copilot_events
+                .first()
+                .ok_or("missing copilot event")?;
+            assert!(!ev.ts_inferred, "{label}");
+            assert_eq!(ev.ts_unix_secs, explicit_ts, "{label}");
+        }
         Ok(())
     }
 }
