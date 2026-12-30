@@ -7562,6 +7562,277 @@ mod tests {
         Ok(())
     }
 
+    fn make_active_custom_plugin_dashboard(
+        now: u64,
+        cfg_path: &std::path::Path,
+    ) -> Result<pace_core::DashboardSnapshot, Box<dyn std::error::Error>> {
+        let custom_id = ProviderId::Custom(pace_core::CustomProviderId::new("my-proxy")?);
+        let win = make_quota_window(
+            pace_core::WindowKind::Monthly,
+            Some(crate::cache::static_label("Credits")),
+            Ratio::new(0.25).unwrap_or(Ratio::ZERO),
+            None,
+            pace_core::WindowDuration::MONTHLY_30D,
+            Some(now),
+            None,
+            None,
+        )
+        .with_resets_at(Some(now + 10 * 86_400));
+        Ok(build_dashboard(
+            now,
+            vec![ProviderSnapshot {
+                id: custom_id,
+                display_name: crate::cache::static_label("My Proxy"),
+                short_code: crate::cache::static_label("Proxy"),
+                account_label: None,
+                account_active: None,
+                source_health: SourceHealth::LiveLocal,
+                detected_path: Some(cfg_path.to_string_lossy().into_owned()),
+                state: ProviderState::Active {
+                    plan_label: crate::cache::static_label("Proxy Plan"),
+                    windows: vec![win],
+                    sparkline: Vec::new(),
+                    allowance_history: Vec::new(),
+                    top_attribution: None,
+                },
+                last_attempt: None,
+                reset_tokens: None,
+                quota_model: Some(pace_core::QuotaModel::CreditBalance),
+                credit_balances: Vec::new(),
+            }],
+        ))
+    }
+
+    #[test]
+    fn custom_plugin_timeout_retains_prior_snapshot_when_fingerprint_matches()
+    -> Result<(), Box<dyn std::error::Error>> {
+        struct TimeoutCmd;
+        impl pace_core::CommandRunner for TimeoutCmd {
+            fn run(
+                &self,
+                program: &str,
+                _args: &[&str],
+                timeout_ms: u64,
+            ) -> Result<pace_core::CommandOutput, pace_core::CommandError> {
+                Err(pace_core::CommandError::TimedOut {
+                    program: program.to_owned(),
+                    timeout_ms,
+                })
+            }
+        }
+
+        let now = 1_765_000_000;
+        let tmp = tempfile::TempDir::new()?;
+        let fs = super::RealFileSystem::with_home(tmp.path().to_string_lossy().as_ref());
+        let cfg_path = write_test_providers_toml(tmp.path())?;
+        let custom_id = ProviderId::Custom(pace_core::CustomProviderId::new("my-proxy")?);
+        let plugins_state = crate::custom_plugins::load_providers_config_with_fingerprint(&fs);
+        let prev = super::LoadedCachedSnapshot {
+            snapshot: make_active_custom_plugin_dashboard(now, &cfg_path)?,
+            claude_auth: crate::claude_pro::ClaudeSnapshotAuth::NonOauth,
+            budgets_fingerprint: None,
+            plugins_fingerprint: plugins_state.1.clone(),
+        };
+        let opts = super::LiveProbeOpts {
+            persist_cache_root: None,
+            allow_macos_keychain: false,
+            force_live: true,
+            budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
+            secret_store: &crate::secret_store::NullSecretStore,
+        };
+        let result = super::probe_live_and_persist_with_plugins(
+            &fs,
+            &TimeoutCmd,
+            &pace_core::VirtualClock::new(now + 10),
+            None,
+            Some(&prev),
+            plugins_state,
+            &opts,
+        );
+        let custom = result
+            .providers
+            .iter()
+            .find(|p| p.id == custom_id)
+            .ok_or("missing retained custom:my-proxy")?;
+        assert!(matches!(custom.state, ProviderState::Active { .. }));
+        assert_eq!(custom.short_code.as_str(), "Proxy");
+        assert_eq!(custom.source_health, SourceHealth::SnapshotCache);
+        assert_eq!(
+            custom.last_attempt.as_ref().map(|a| a.kind),
+            Some(pace_core::RefreshAttemptKind::TransientError)
+        );
+        Ok(())
+    }
+
+    fn persist_current_plugin_snapshot(
+        fs: &super::RealFileSystem,
+        snap_path: &std::path::Path,
+        snapshot: &pace_core::DashboardSnapshot,
+    ) {
+        super::persist_cached_snapshot_file(
+            snap_path.to_string_lossy().as_ref(),
+            snapshot,
+            super::SnapshotCacheMeta {
+                claude_auth: crate::claude_pro::ClaudeSnapshotAuth::NonOauth,
+                web_state_fingerprint: crate::web_telemetry::web_telemetry_state_fingerprint(fs),
+                budgets_fingerprint: crate::budgets::budgets_state_fingerprint(fs),
+                plugins_fingerprint: crate::custom_plugins::providers_config_state_fingerprint(fs),
+                auth_index_fingerprint: crate::secret_store::auth_index_state_fingerprint(fs),
+                tier_b_slot_gens: Vec::new(),
+            },
+        );
+    }
+
+    struct MutatePluginsCmd {
+        cfg_path: std::path::PathBuf,
+        snap_path: std::path::PathBuf,
+        home: String,
+        now: u64,
+        mutated: std::sync::atomic::AtomicBool,
+        written_bytes: std::sync::Mutex<Option<Vec<u8>>>,
+    }
+
+    impl pace_core::CommandRunner for MutatePluginsCmd {
+        fn run(
+            &self,
+            program: &str,
+            _args: &[&str],
+            _timeout_ms: u64,
+        ) -> Result<pace_core::CommandOutput, pace_core::CommandError> {
+            use std::sync::atomic::Ordering;
+            if program != "/usr/bin/my-pace-plugin" {
+                return Err(pace_core::CommandError::NotFound(program.to_owned()));
+            }
+            if !self.mutated.swap(true, Ordering::AcqRel) {
+                let body = "schema_version = 1\n\n[[providers]]\nid = \"my-proxy\"\ndisplay_name = \"My Proxy Updated\"\nshort_code = \"Proxy2\"\nenabled = true\ncommand = [\"/usr/bin/my-pace-plugin\", \"--v2\"]\n";
+                let _ = std::fs::write(&self.cfg_path, body);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    let _ = std::fs::set_permissions(
+                        &self.cfg_path,
+                        std::fs::Permissions::from_mode(0o600),
+                    );
+                }
+                let fs_inner = super::RealFileSystem::with_home(&self.home);
+                if let Ok(newer) = make_active_custom_plugin_dashboard(self.now, &self.cfg_path) {
+                    persist_current_plugin_snapshot(&fs_inner, &self.snap_path, &newer);
+                    if let Ok(mut guard) = self.written_bytes.lock() {
+                        *guard = std::fs::read(&self.snap_path).ok();
+                    }
+                }
+            }
+            Ok(pace_core::CommandOutput {
+                exit_code: 0,
+                stdout: r#"{"contract":"pace_provider_v1","status":"active","plan_label":"Old","windows":[{"label":"Credits","kind":"monthly","used_percent":40.0}]}"#.to_owned(),
+                stderr: String::new(),
+            })
+        }
+    }
+
+    #[test]
+    fn providers_toml_mid_sweep_change_skips_stale_history_and_preserves_valid_cache()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::{
+            Mutex,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let (now, tmp) = (1_765_000_000, tempfile::TempDir::new()?);
+        let home = tmp.path().to_string_lossy().into_owned();
+        let (cache_root, pace_cache) = (tmp.path().join(".cache"), tmp.path().join(".cache/pace"));
+        std::fs::create_dir_all(&pace_cache)?;
+        let snap_path = pace_cache.join("last-snapshot.json");
+        let cfg_path = write_test_providers_toml(tmp.path())?;
+        let fs = super::RealFileSystem::with_home(&home);
+        let cmd = MutatePluginsCmd {
+            cfg_path,
+            snap_path: snap_path.clone(),
+            home,
+            now: now + 5,
+            mutated: AtomicBool::new(false),
+            written_bytes: Mutex::new(None),
+        };
+        let opts = super::LiveProbeOpts {
+            persist_cache_root: Some(&cache_root),
+            allow_macos_keychain: false,
+            force_live: true,
+            budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
+            secret_store: &crate::secret_store::NullSecretStore,
+        };
+        let _ = super::probe_live_and_persist(
+            &fs,
+            &cmd,
+            &pace_core::VirtualClock::new(now + 10),
+            Some(snap_path.to_string_lossy().as_ref()),
+            None,
+            &opts,
+        );
+        assert!(cmd.mutated.load(Ordering::Acquire));
+        let expected_bytes = cmd
+            .written_bytes
+            .lock()
+            .map_err(|_| "written_bytes lock poisoned")?
+            .clone()
+            .ok_or("expected mid-sweep snapshot write")?;
+        assert_eq!(std::fs::read(&snap_path)?, expected_bytes);
+        let history_path = pace_cache.join("allowance-history.json");
+        if history_path.exists() {
+            assert!(!std::fs::read_to_string(&history_path)?.contains("custom:my-proxy"));
+        }
+        // Steady-state follow-up sweep records `custom:my-proxy`, proving the skip wasn't vacuous.
+        let _ = super::probe_live_and_persist(
+            &fs,
+            &cmd,
+            &pace_core::VirtualClock::new(now + 20),
+            Some(snap_path.to_string_lossy().as_ref()),
+            None,
+            &opts,
+        );
+        assert!(
+            std::fs::read_to_string(&history_path)?.contains("custom:my-proxy"),
+            "expected steady-state sweep to record custom:my-proxy in allowance-history.json"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn history_lock_failure_with_active_custom_plugin_preserves_snapshot()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (now, tmp) = (1_765_000_000, tempfile::TempDir::new()?);
+        let fs = super::RealFileSystem::with_home(tmp.path().to_string_lossy().as_ref());
+        let (cache_root, pace_cache) = (tmp.path().join(".cache"), tmp.path().join(".cache/pace"));
+        std::fs::create_dir_all(&pace_cache)?;
+        let snap_path = pace_cache.join("last-snapshot.json");
+        let cfg_path = write_test_providers_toml(tmp.path())?;
+        let valid_snap = make_active_custom_plugin_dashboard(now, &cfg_path)?;
+        persist_current_plugin_snapshot(&fs, &snap_path, &valid_snap);
+        let before = std::fs::read(&snap_path)?;
+        std::fs::create_dir_all(pace_cache.join("allowance-history.lock"))?;
+        let cmd = RecordingCmd {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            stdout: r#"{"contract":"pace_provider_v1","status":"active","plan_label":"Locked","windows":[{"label":"Credits","kind":"monthly","used_percent":60.0}]}"#,
+        };
+        let opts = super::LiveProbeOpts {
+            persist_cache_root: Some(&cache_root),
+            allow_macos_keychain: false,
+            force_live: true,
+            budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
+            secret_store: &crate::secret_store::NullSecretStore,
+        };
+        let _ = super::probe_live_and_persist(
+            &fs,
+            &cmd,
+            &pace_core::VirtualClock::new(now + 10),
+            Some(snap_path.to_string_lossy().as_ref()),
+            None,
+            &opts,
+        );
+        assert_eq!(cmd.calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(std::fs::read(&snap_path)?, before);
+        Ok(())
+    }
+
     #[test]
     fn tier_b_multi_account_corrupt_auth_index_and_fingerprint_invalidation()
     -> Result<(), Box<dyn std::error::Error>> {

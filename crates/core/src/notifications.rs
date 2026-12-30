@@ -32,6 +32,9 @@ pub struct WindowIdentityKey {
 pub struct TrackedResetWindow {
     /// Window identity.
     pub key: WindowIdentityKey,
+    /// Optional configured short display label (used for custom providers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_short: Option<String>,
     /// Known UNIX timestamp when this quota cycle resets.
     pub resets_at_unix_secs: u64,
     /// Last rounded usage percentage observed in this cycle (`0..=100`).
@@ -157,13 +160,21 @@ pub fn record_receipt(state: &mut ResetNotificationState, receipt: LimitResetNot
 
 struct ActiveWindowSample {
     key: WindowIdentityKey,
+    provider_short: Option<String>,
     resets_at_unix_secs: u64,
     used_percent: u8,
     is_constrained: bool,
 }
 
-fn format_reset_notification(key: &WindowIdentityKey) -> (String, String) {
-    let title = format!("{} limit reset", key.provider_id.short_code());
+fn format_reset_notification(
+    key: &WindowIdentityKey,
+    provider_short: Option<&str>,
+) -> (String, String) {
+    let display_short = provider_short
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| key.provider_id.short_code());
+    let title = format!("{display_short} limit reset");
     let base_window = key.window_kind.short_label();
     let window_label = key
         .pool_label
@@ -199,6 +210,8 @@ fn extract_active_windows(
             .account_label
             .as_ref()
             .map(|label| label.as_str().to_owned());
+        let provider_short = matches!(provider.id, ProviderId::Custom(_))
+            .then(|| provider.short_code.as_str().to_owned());
         for window in windows {
             let Some(resets_at_unix_secs) = window.resets_at_unix_secs.or_else(|| {
                 let anchor = window
@@ -227,6 +240,7 @@ fn extract_active_windows(
             };
             let candidate = ActiveWindowSample {
                 key: key.clone(),
+                provider_short: provider_short.clone(),
                 resets_at_unix_secs,
                 used_percent,
                 is_constrained,
@@ -269,6 +283,7 @@ pub fn evaluate_reset_notifications(
             .into_values()
             .map(|sample| TrackedResetWindow {
                 key: sample.key,
+                provider_short: sample.provider_short,
                 resets_at_unix_secs: sample.resets_at_unix_secs,
                 last_used_percent: sample.used_percent,
                 was_constrained: sample.is_constrained,
@@ -304,7 +319,10 @@ pub fn evaluate_reset_notifications(
                         <= RESET_BOUNDARY_JITTER_SECS
             })
         {
-            let (title, body) = format_reset_notification(&prev.key);
+            let display_short = cur
+                .and_then(|s| s.provider_short.as_deref())
+                .or(prev.provider_short.as_deref());
+            let (title, body) = format_reset_notification(&prev.key, display_short);
             events.push(ResetNotificationEvent {
                 receipt: LimitResetNotificationReceipt {
                     provider_id: prev.key.provider_id,
@@ -335,6 +353,7 @@ pub fn evaluate_reset_notifications(
                 prev.key.clone(),
                 TrackedResetWindow {
                     key: prev.key,
+                    provider_short: sample.provider_short.clone().or(prev.provider_short),
                     resets_at_unix_secs,
                     last_used_percent: sample.used_percent,
                     was_constrained,
@@ -350,6 +369,7 @@ pub fn evaluate_reset_notifications(
             .entry(key)
             .or_insert_with(|| TrackedResetWindow {
                 key: sample.key,
+                provider_short: sample.provider_short,
                 resets_at_unix_secs: sample.resets_at_unix_secs,
                 last_used_percent: sample.used_percent,
                 was_constrained: sample.is_constrained,
@@ -631,6 +651,7 @@ mod tests {
         // Simulate reload with slightly jittered tracked reset_at (+45s) — receipt suppresses duplicate.
         state.tracked = vec![super::TrackedResetWindow {
             key,
+            provider_short: None,
             resets_at_unix_secs: 10_045,
             last_used_percent: 92,
             was_constrained: true,
@@ -1050,5 +1071,87 @@ mod tests {
         assert_eq!(state.tracked.len(), 1);
         assert_eq!(state.tracked[0].resets_at_unix_secs, 2_500);
         assert_eq!(state.tracked[0].last_used_percent, 85);
+    }
+
+    #[test]
+    fn custom_provider_reset_notification_uses_short_code_not_slug()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let custom_id = ProviderId::Custom(crate::CustomProviderId::new("my-proxy")?);
+        let mut custom = active_provider(
+            custom_id,
+            None,
+            vec![active_window(
+                WindowKind::Rolling5h,
+                None,
+                0.95,
+                0.50,
+                2_000,
+                1_000,
+            )],
+        );
+        custom.short_code = label("Proxy");
+        custom.display_name = label("My Proxy");
+
+        let mut state = ResetNotificationState::default();
+        assert_eq!(
+            evaluate_reset_notifications(&mut state, &snapshot_at(1_000, vec![custom]), 1_000),
+            Vec::new()
+        );
+        assert_eq!(state.tracked[0].provider_short.as_deref(), Some("Proxy"));
+
+        let events = evaluate_reset_notifications(&mut state, &snapshot_at(2_050, vec![]), 2_050);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].title, "Proxy limit reset");
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_tracked_window_without_provider_short_deserializes_and_falls_back()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let raw = r#"{
+            "schema_version": 1,
+            "tracked": [{
+                "key": {
+                    "provider_id": "custom:my-proxy",
+                    "account_label": null,
+                    "window_kind": "rolling_5h",
+                    "pool_label": null
+                },
+                "resets_at_unix_secs": 2000,
+                "last_used_percent": 95,
+                "was_constrained": true
+            }],
+            "receipts": []
+        }"#;
+        let mut state: ResetNotificationState = serde_json::from_str(raw)?;
+        assert_eq!(state.tracked[0].provider_short, None);
+        let events = evaluate_reset_notifications(&mut state, &snapshot_at(2_050, vec![]), 2_050);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].title, "my-proxy limit reset");
+
+        // Fresh snapshot carrying configured `short_code` overrides missing legacy label.
+        let mut legacy_state: ResetNotificationState = serde_json::from_str(raw)?;
+        let custom_id = ProviderId::Custom(crate::CustomProviderId::new("my-proxy")?);
+        let mut fresh = active_provider(
+            custom_id,
+            None,
+            vec![active_window(
+                WindowKind::Rolling5h,
+                None,
+                0.0,
+                0.0,
+                20_000,
+                2_050,
+            )],
+        );
+        fresh.short_code = label("Proxy");
+        let fresh_events = evaluate_reset_notifications(
+            &mut legacy_state,
+            &snapshot_at(2_050, vec![fresh]),
+            2_050,
+        );
+        assert_eq!(fresh_events.len(), 1);
+        assert_eq!(fresh_events[0].title, "Proxy limit reset");
+        Ok(())
     }
 }

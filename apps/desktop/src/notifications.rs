@@ -502,6 +502,7 @@ mod tests {
         assert_eq!(persisted.receipts.len(), 1);
         persisted.tracked = vec![pace_core::TrackedResetWindow {
             key: persisted.receipts[0].identity_key(),
+            provider_short: None,
             resets_at_unix_secs: 2_020,
             last_used_percent: 90,
             was_constrained: true,
@@ -588,6 +589,7 @@ mod tests {
                     window_kind: WindowKind::Rolling5h,
                     pool_label: None,
                 },
+                provider_short: None,
                 resets_at_unix_secs: 2_015,
                 last_used_percent: 95,
                 was_constrained: true,
@@ -760,6 +762,7 @@ mod tests {
                     window_kind: WindowKind::Rolling5h,
                     pool_label: None,
                 },
+                provider_short: None,
                 resets_at_unix_secs: 2_020,
                 last_used_percent: 95,
                 was_constrained: true,
