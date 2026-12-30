@@ -157,13 +157,10 @@ fn format_usd_f64(value: f64) -> String {
     if !value.is_finite() || value <= 0.0 {
         return "0".to_owned();
     }
-    let raw = format!("{value:.6}");
-    let trimmed = raw.trim_end_matches('0').trim_end_matches('.');
-    if trimmed.is_empty() || trimmed == "-0" {
-        "0".to_owned()
-    } else {
-        trimmed.to_owned()
-    }
+    format!("{value:.6}")
+        .trim_end_matches('0')
+        .trim_end_matches('.')
+        .to_owned()
 }
 
 fn format_opt_ratio_pct(value: Option<Ratio>) -> String {

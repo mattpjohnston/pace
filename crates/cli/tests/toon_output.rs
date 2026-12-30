@@ -1755,7 +1755,7 @@ fn build_decision_parity_snapshot(now: u64) -> Result<DashboardSnapshot, Box<dyn
         Some(UsdAmount::ZERO),
         None,
     );
-    let win_none = make_quota_window(
+    let win_hot_without_observed_at = make_quota_window(
         WindowKind::Weekly7d,
         None,
         Ratio::new(0.80)?,
@@ -1800,7 +1800,7 @@ fn build_decision_parity_snapshot(now: u64) -> Result<DashboardSnapshot, Box<dyn
                 ProviderId::ClaudePro,
                 "Claude Pro",
                 Some(QuotaModel::SubscriptionWindow),
-                vec![win_none, win_zero],
+                vec![win_hot_without_observed_at, win_zero],
             )?,
             active_provider(
                 ProviderId::OpenCodeGo,
@@ -1827,7 +1827,6 @@ fn toon_status_decision_fields_round_trip() -> Result<(), Box<dyn Error>> {
         serde_json::from_str(&render_status(&snap, OutputFormat::Json)?)?;
     let parsed = parse_toon_doc(&render_status(&snap, OutputFormat::Toon)?)?;
 
-    // Bottleneck is ClaudePro's 80% burning_hot win_none, whose observed_at is None.
     let b = parsed.bottleneck.as_ref().ok_or("missing bottleneck")?;
     assert_eq!(
         b.get("provider"),
@@ -1840,8 +1839,13 @@ fn toon_status_decision_fields_round_trip() -> Result<(), Box<dyn Error>> {
             .is_none()
     );
 
-    // Verify present bottleneck.observed_at too.
-    let mut with_obs_snap = build_dashboard(now, vec![snap.providers[1].clone()]);
+    let opencode = snap
+        .providers
+        .iter()
+        .find(|p| p.id == ProviderId::OpenCodeGo)
+        .cloned()
+        .ok_or("missing opencode provider")?;
+    let mut with_obs_snap = build_dashboard(now, vec![opencode]);
     with_obs_snap.evaluated_at_unix_secs = Some(now + 10);
     let with_obs_json: serde_json::Value =
         serde_json::from_str(&render_status(&with_obs_snap, OutputFormat::Json)?)?;
