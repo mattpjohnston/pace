@@ -510,6 +510,27 @@ impl FileSystem for RealFileSystem {
         fs::metadata(path).is_ok_and(|meta| meta.is_dir())
     }
 
+    fn file_identity(&self, path: &str) -> Option<(u64, u64)> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let target = Path::new(path);
+            let parent = target.parent().unwrap_or(target);
+            if path_has_symlink_component(parent) {
+                return None;
+            }
+            let meta = fs::symlink_metadata(target).ok()?;
+            meta.file_type()
+                .is_file()
+                .then_some((meta.dev(), meta.ino()))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            None
+        }
+    }
+
     fn is_real_dir(&self, path: &str) -> bool {
         self.check_real_dir(path).unwrap_or(false)
     }

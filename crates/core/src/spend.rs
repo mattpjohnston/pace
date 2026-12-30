@@ -1728,6 +1728,9 @@ pub fn build_spend_snapshot_with_coverage(
     if acc.has_estimated_daily {
         qualifiers.push("historical daily split is step-weighted or uses inferred file dates");
     }
+    if acc.providers_map.contains_key(&ProviderId::OpenCodeGo) {
+        qualifiers.push("OpenCode totals cover all configured OpenCode providers");
+    }
     let pricing_note = if qualifiers.is_empty() {
         "API-equivalent estimate from local session logs".to_owned()
     } else {
@@ -2200,5 +2203,60 @@ mod tests {
             "in 1.4M · out 310K · cache read 16.2M · cache write 420K · reasoning 80.0K"
         );
         assert_eq!(super::format_tokens_per_min(14_200), "14.2K tok/min");
+    }
+
+    #[test]
+    fn opencode_pricing_note_discloses_mixed_provider_scope_only_when_present()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_797_770_000;
+        let claude_only = vec![SpendRollupEntry {
+            date: "2026-12-20".to_owned(),
+            provider: ProviderId::ClaudePro,
+            model: NonEmptyLabel::new("claude-sonnet-4-6")?,
+            project: NonEmptyLabel::new("pace")?,
+            tokens: TokenCounts {
+                input: 1_000,
+                output: 100,
+                cache_read: 0,
+                cache_write: 0,
+                reasoning: 0,
+            },
+            cache_write_1h_tokens: 0,
+            reported_cost_microusd: None,
+            reported_cost_exact: None,
+            estimated_date: false,
+        }];
+        let snap_without = build_spend_snapshot(now, 0, 7, &claude_only);
+        assert!(
+            !snap_without
+                .pricing_note
+                .contains("configured OpenCode providers")
+        );
+
+        let mut with_opencode = claude_only;
+        with_opencode.push(SpendRollupEntry {
+            date: "2026-12-20".to_owned(),
+            provider: ProviderId::OpenCodeGo,
+            model: NonEmptyLabel::new("claude-sonnet-4-6")?,
+            project: NonEmptyLabel::new("pace")?,
+            tokens: TokenCounts {
+                input: 500,
+                output: 50,
+                cache_read: 0,
+                cache_write: 0,
+                reasoning: 0,
+            },
+            cache_write_1h_tokens: 0,
+            reported_cost_microusd: None,
+            reported_cost_exact: None,
+            estimated_date: false,
+        });
+        let snap_with = build_spend_snapshot(now, 0, 7, &with_opencode);
+        assert!(
+            snap_with
+                .pricing_note
+                .contains("OpenCode totals cover all configured OpenCode providers")
+        );
+        Ok(())
     }
 }
