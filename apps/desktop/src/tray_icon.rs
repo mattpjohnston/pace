@@ -108,8 +108,15 @@ fn extract_overall_meter_state(
 ) -> TrayMeterState {
     let mut short: Option<PillMeter> = None;
     let mut long: Option<PillMeter> = None;
+    let skip_inactive = snapshot
+        .providers
+        .iter()
+        .any(|p| p.account_active != Some(false));
 
     for provider in &snapshot.providers {
+        if skip_inactive && provider.account_active == Some(false) {
+            continue;
+        }
         let ProviderState::Active { windows, .. } = &provider.state else {
             continue;
         };
@@ -138,17 +145,23 @@ fn extract_pinned_meter_state(
     let mut short: Option<PillMeter> = None;
     let mut long: Option<PillMeter> = None;
     let mut pinned_degraded: u16 = 0;
+    let skip_inactive = snapshot
+        .providers
+        .iter()
+        .any(|p| p.id == pinned_id && p.account_active != Some(false));
 
     for provider in snapshot.providers.iter().filter(|p| p.id == pinned_id) {
         found = true;
         match &provider.state {
             ProviderState::Active { windows, .. } => {
-                let (p_short, p_long) = bucket_windows(windows);
-                if let Some(s) = p_short {
-                    short = Some(tighter_meter(short, s));
-                }
-                if let Some(l) = p_long {
-                    long = Some(tighter_meter(long, l));
+                if !(skip_inactive && provider.account_active == Some(false)) {
+                    let (p_short, p_long) = bucket_windows(windows);
+                    if let Some(s) = p_short {
+                        short = Some(tighter_meter(short, s));
+                    }
+                    if let Some(l) = p_long {
+                        long = Some(tighter_meter(long, l));
+                    }
                 }
                 if pace_core::provider_freshness_tag(
                     provider,
@@ -227,6 +240,10 @@ pub(super) fn extract_tray_meter_state(
     let mut short: Option<PillMeter> = None;
     let mut long: Option<PillMeter> = None;
     let mut other: Option<PillMeter> = None;
+    let skip_inactive = snapshot
+        .providers
+        .iter()
+        .any(|p| p.account_active != Some(false));
 
     for (idx, provider) in snapshot.providers.iter().enumerate() {
         let ProviderState::Active { windows, .. } = &provider.state else {
@@ -236,7 +253,7 @@ pub(super) fn extract_tray_meter_state(
             let (b_short, b_long) = bucket_windows(windows);
             short = b_short;
             long = b_long;
-        } else {
+        } else if !(skip_inactive && provider.account_active == Some(false)) {
             for win in windows {
                 other = Some(tighter_meter(other, window_meter(win)));
             }
@@ -1117,26 +1134,23 @@ mod tests {
 
         let dash = build_dashboard(now, vec![personal, work]);
 
-        // Pinned Claude aggregates across both accounts -> picks Work's 90% BurningHot (10% rem) + 1 stale count.
+        // Pinned Claude excludes inactive Work sibling from pill + bottleneck -> picks Personal (80% rem) + 1 stale count.
         let pinned = extract_tray_meter_state(&dash, TrayFocus::Provider(ProviderId::ClaudePro));
         assert!(
             pinned
                 .top
                 .remaining
-                .is_some_and(|v| (v - 0.10).abs() < 0.02)
-        );
-        assert_eq!(pinned.top.severity, PillSeverity::BurningHot);
-        assert_eq!(pinned.degraded_count, 1);
-
-        // Auto picks exact Work bottleneck for top and Personal sibling (80% rem) for bottom.
-        let auto = extract_tray_meter_state(&dash, TrayFocus::Auto);
-        assert!(auto.top.remaining.is_some_and(|v| (v - 0.10).abs() < 0.02));
-        assert_eq!(auto.top.severity, PillSeverity::BurningHot);
-        assert!(
-            auto.bottom
-                .remaining
                 .is_some_and(|v| (v - 0.80).abs() < 0.02)
         );
-        assert_eq!(auto.bottom.severity, PillSeverity::Normal);
+        assert_eq!(pinned.top.severity, PillSeverity::Normal);
+        assert_eq!(pinned.bottom, PillMeter::EMPTY);
+        assert_eq!(pinned.degraded_count, 1);
+
+        // Auto picks active Personal bottleneck for top (80% rem) and excludes inactive Work from bottom pill too.
+        let auto = extract_tray_meter_state(&dash, TrayFocus::Auto);
+        assert!(auto.top.remaining.is_some_and(|v| (v - 0.80).abs() < 0.02));
+        assert_eq!(auto.top.severity, PillSeverity::Normal);
+        assert_eq!(auto.bottom, PillMeter::EMPTY);
+        assert_eq!(auto.degraded_count, 1);
     }
 }

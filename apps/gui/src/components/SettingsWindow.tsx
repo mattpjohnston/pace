@@ -46,11 +46,11 @@ import {
   providerFreshnessTag,
   providerSupportsLocalBudget,
   providerShortName,
-  ratioToPercentRounded,
   ratioToPpm,
   renderMenuBarRules,
   summarizeTrayFreshness,
 } from "../lib/format";
+import { pickMostUrgentWindow, selectProvidersBottleneck } from "../lib/ranking";
 import { AboutDialog } from "./AboutDialog";
 import { AllowanceCompareCard } from "./AllowanceCompareCard";
 import { BulletBar } from "./BulletBar";
@@ -488,82 +488,6 @@ function paceBurnSeverity(pace: PaceStatus): BurnSeverity {
   return "ok";
 }
 
-function usedPercentRounded(used: number): number {
-  return ratioToPercentRounded(used);
-}
-
-function bottleneckSortKey(w: QuotaWindow, refNow: number): readonly [number, number, number] {
-  const usedPpm = ratioToPpm(w.used);
-  switch (w.pace.kind) {
-    case "exhausted":
-      return [
-        3,
-        effectiveResetsInSecs(w.resets_in_secs, w.resets_at_unix_secs, refNow) ?? 0,
-        usedPpm,
-      ];
-    case "burning_hot":
-      return [2, Number.MAX_SAFE_INTEGER - w.pace.projected_exhaustion_secs, usedPpm];
-    case "on_pace":
-      return [1, 1_000_000 - ratioToPpm(w.pace.headroom), usedPpm];
-    case "unknown":
-      return [0, usedPpm, 0];
-  }
-}
-
-function compareSortKeys(
-  a: readonly [number, number, number],
-  b: readonly [number, number, number],
-): number {
-  if (a[0] !== b[0]) return a[0] - b[0];
-  if (a[1] !== b[1]) return a[1] - b[1];
-  return a[2] - b[2];
-}
-
-function selectProvidersBottleneck(
-  providers: readonly ProviderSnapshot[],
-  refNow: number,
-): { bottleneck: BottleneckSummary; provider: ProviderSnapshot } | null {
-  let bestKey: readonly [number, number, number] | null = null;
-  let bestProvider: ProviderSnapshot | null = null;
-  let bestWin: QuotaWindow | null = null;
-  for (const provider of providers) {
-    if (provider.state.status !== "active") {
-      continue;
-    }
-    for (const w of provider.state.windows) {
-      const key = bottleneckSortKey(w, refNow);
-      if (!bestKey || compareSortKeys(key, bestKey) > 0) {
-        bestKey = key;
-        bestProvider = provider;
-        bestWin = w;
-      }
-    }
-  }
-  if (!bestWin || !bestProvider || bestProvider.state.status !== "active") {
-    return null;
-  }
-  return {
-    provider: bestProvider,
-    bottleneck: {
-      provider_id: bestProvider.id,
-      provider_short: bestProvider.short_code,
-      pool_label: bestWin.pool_label,
-      window_kind: bestWin.kind,
-      used_percent: usedPercentRounded(bestWin.used),
-      resets_in_secs: bestWin.resets_in_secs,
-      pace: bestWin.pace,
-      plan_label: bestProvider.state.plan_label,
-      account_label: bestProvider.account_label ?? null,
-      source_health: bestProvider.source_health,
-      observed_at_unix_secs: bestWin.observed_at_unix_secs,
-      observation_id: null,
-      resets_at_unix_secs: bestWin.resets_at_unix_secs ?? null,
-      used_ppm: ratioToPpm(bestWin.used),
-      window_secs: bestWin.window_secs,
-    },
-  };
-}
-
 function aggregatePinnedPreview(
   snapshot: DashboardSnapshot,
   pinnedId: ProviderId,
@@ -582,7 +506,7 @@ function aggregatePinnedPreview(
   if (matching.length === 0) {
     return null;
   }
-  const picked = selectProvidersBottleneck(matching, refNow);
+  const picked = selectProvidersBottleneck(matching, snapshot.captured_at_unix_secs, refNow);
   const bottleneck = picked?.bottleneck ?? null;
   const bottleneckProvider = picked?.provider ?? null;
   let degradedCount = 0;
@@ -852,7 +776,9 @@ export function computeTrayPreview(
     } else {
       let short: PreviewPill | null = null;
       let long: PreviewPill | null = null;
+      const skipInactive = pinnedAgg.matching.some((p) => p.account_active !== false);
       for (const provider of pinnedAgg.matching) {
+        if (skipInactive && provider.account_active === false) continue;
         if (provider.state.status !== "active") continue;
         const b = bucketWindows(provider.state.windows);
         if (b.short) short = tighterPill(short, b.short);
@@ -870,7 +796,9 @@ export function computeTrayPreview(
   } else if (focus === "overall") {
     let short: PreviewPill | null = null;
     let long: PreviewPill | null = null;
+    const skipInactive = snapshot.providers.some((p) => p.account_active !== false);
     for (const p of snapshot.providers) {
+      if (skipInactive && p.account_active === false) continue;
       if (p.state.status !== "active") continue;
       const b = bucketWindows(p.state.windows);
       if (b.short) short = tighterPill(short, b.short);
@@ -884,6 +812,7 @@ export function computeTrayPreview(
     let short: PreviewPill | null = null;
     let long: PreviewPill | null = null;
     let other: PreviewPill | null = null;
+    const skipInactive = snapshot.providers.some((p) => p.account_active !== false);
     for (let idx = 0; idx < snapshot.providers.length; idx += 1) {
       const p = snapshot.providers[idx];
       if (!p || p.state.status !== "active") continue;
@@ -891,7 +820,7 @@ export function computeTrayPreview(
         const bw = bucketWindows(p.state.windows);
         short = bw.short;
         long = bw.long;
-      } else {
+      } else if (!(skipInactive && p.account_active === false)) {
         for (const w of p.state.windows) {
           other = tighterPill(other, windowPill(w));
         }
@@ -1606,15 +1535,7 @@ export function SettingsWindow(props: SettingsWindowProps) {
       active.find((p) => p.state.windows.length > 0);
     if (live) {
       const refNow = props.snapshot.evaluated_at_unix_secs ?? props.snapshot.captured_at_unix_secs;
-      let bestWin = live.state.windows[0] ?? DEMO_PREVIEW_WINDOW;
-      let bestKey = bottleneckSortKey(bestWin, refNow);
-      for (const win of live.state.windows.slice(1)) {
-        const key = bottleneckSortKey(win, refNow);
-        if (compareSortKeys(key, bestKey) > 0) {
-          bestWin = win;
-          bestKey = key;
-        }
-      }
+      const bestWin = pickMostUrgentWindow(live.state.windows, refNow) ?? DEMO_PREVIEW_WINDOW;
       const hasLiveTrace = live.state.sparkline.length >= 2;
       return {
         providerId: live.id as ProviderId | null,

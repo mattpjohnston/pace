@@ -1784,3 +1784,127 @@ fn calendar_windows_handle_leap_years_rollovers_offsets_and_u64_max()
     assert_eq!(win.resets_at_unix_secs, Some(ymd_ts("2025-06-11", 0)?));
     Ok(())
 }
+
+#[derive(serde::Deserialize)]
+struct RankingFixtureWindow {
+    kind: WindowKind,
+    used_ppm: u64,
+    elapsed_ppm: Option<u64>,
+    window_secs: u64,
+    resets_in_secs: Option<u64>,
+    observed_at: u64,
+    is_local_budget: bool,
+    override_eta_secs: Option<u64>,
+    override_overrun: Option<f64>,
+}
+
+#[derive(serde::Deserialize)]
+struct RankingFixtureProvider {
+    id: ProviderId,
+    account_label: Option<String>,
+    account_active: Option<bool>,
+    source_health: SourceHealth,
+    windows: Vec<RankingFixtureWindow>,
+}
+
+#[derive(serde::Deserialize)]
+struct RankingFixtureCase {
+    name: String,
+    captured_at: u64,
+    eval_now: u64,
+    expected_provider: ProviderId,
+    expected_account: Option<String>,
+    expected_window_kind: WindowKind,
+    providers: Vec<RankingFixtureProvider>,
+}
+
+#[test]
+fn bottleneck_ranking_matches_shared_parity_fixture() -> Result<(), Box<dyn std::error::Error>> {
+    let raw = include_str!("fixtures/bottleneck_ranking_cases.json");
+    let cases: Vec<RankingFixtureCase> = serde_json::from_str(raw)?;
+    assert_eq!(cases.len(), 12);
+
+    for tc in cases {
+        let mut snaps = Vec::with_capacity(tc.providers.len());
+        for p in tc.providers {
+            let mut wins = Vec::with_capacity(p.windows.len());
+            for w in p.windows {
+                let mut qw = pace_core::make_quota_window(
+                    w.kind,
+                    None,
+                    Ratio::from_parts(w.used_ppm, 1_000_000)?,
+                    w.elapsed_ppm
+                        .map(|e| Ratio::from_parts(e, 1_000_000))
+                        .transpose()?,
+                    WindowDuration::new(w.window_secs)?,
+                    Some(w.observed_at),
+                    None,
+                    None,
+                )
+                .with_local_budget(w.is_local_budget)
+                .with_local_budget_live(w.is_local_budget);
+                qw.resets_in_secs = w.resets_in_secs;
+                if let (Some(eta), Some(overrun)) = (w.override_eta_secs, w.override_overrun) {
+                    qw.pace = PaceStatus::BurningHot {
+                        overrun_ratio: overrun,
+                        projected_exhaustion_secs: eta,
+                    };
+                }
+                wins.push(qw);
+            }
+            snaps.push(ProviderSnapshot {
+                id: p.id,
+                display_name: label(p.id.display_name()),
+                short_code: label(p.id.short_code()),
+                account_label: p.account_label.as_deref().map(label),
+                account_active: p.account_active,
+                source_health: p.source_health,
+                detected_path: None,
+                state: ProviderState::Active {
+                    plan_label: label(p.id.display_name()),
+                    windows: wins,
+                    sparkline: Vec::new(),
+                    allowance_history: Vec::new(),
+                    top_attribution: None,
+                },
+                last_attempt: None,
+                reset_tokens: None,
+                quota_model: None,
+                credit_balances: Vec::new(),
+            });
+        }
+        let picked = pace_core::select_bottleneck_evaluated_at(tc.captured_at, tc.eval_now, &snaps)
+            .ok_or_else(|| format!("missing bottleneck for case {}", tc.name))?;
+        assert_eq!(picked.provider_id, tc.expected_provider, "case {}", tc.name);
+        assert_eq!(
+            picked.account_label.as_ref().map(NonEmptyLabel::as_str),
+            tc.expected_account.as_deref(),
+            "case {}",
+            tc.name
+        );
+        assert_eq!(
+            picked.window_kind, tc.expected_window_kind,
+            "case {}",
+            tc.name
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn fleet_simulation_enforces_ranking_invariants_across_seeds()
+-> Result<(), Box<dyn std::error::Error>> {
+    for seed in [1_u64, 7, 42, 1337, 99_999] {
+        let cfg = SimConfig {
+            seed,
+            ticks: 120,
+            step_secs: 600,
+        };
+        let first = pace_core::run_fleet_simulation(cfg)?;
+        let second = pace_core::run_fleet_simulation(cfg)?;
+        assert_eq!(first, second);
+        assert!(first.resets_observed > 0);
+        assert_eq!(first.final_snapshot.total_providers, 7);
+    }
+    Ok(())
+}

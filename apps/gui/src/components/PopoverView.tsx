@@ -16,7 +16,6 @@ import type {
 } from "../generated";
 import type { FocusWarningTarget, PopoverLayout, SettingsTab, UiAppearance } from "../lib/bridge";
 import {
-  effectiveResetsInSecs,
   effectiveWindowSourceHealth,
   formatCreditBalance,
   formatCurrencyBalance,
@@ -39,6 +38,7 @@ import {
   summarizeHistoryEvents,
   summarizeSnapshotHealth,
 } from "../lib/format";
+import { isMoreUrgentWindow } from "../lib/ranking";
 import { BulletBar } from "./BulletBar";
 import { BurnScrubber, type BurnSeverity } from "./BurnScrubber";
 import { ProviderGlyph } from "./Icons";
@@ -139,32 +139,6 @@ function windowMatches(
     (win.pool_label ?? null) === (poolLabel ?? null) &&
     (windowSecs === null || win.window_secs === windowSecs)
   );
-}
-
-function windowUrgencyTuple(win: QuotaWindow, refNow: number): readonly [number, number, number] {
-  const used = win.used;
-  switch (win.pace.kind) {
-    case "exhausted":
-      return [
-        3,
-        effectiveResetsInSecs(win.resets_in_secs, win.resets_at_unix_secs, refNow) ?? 0,
-        used,
-      ];
-    case "burning_hot":
-      return [2, -win.pace.projected_exhaustion_secs, used];
-    case "on_pace":
-      return [1, -win.pace.headroom, used];
-    case "unknown":
-      return [0, used, 0];
-  }
-}
-
-function isMoreUrgentWindow(candidate: QuotaWindow, current: QuotaWindow, refNow: number): boolean {
-  const a = windowUrgencyTuple(candidate, refNow);
-  const b = windowUrgencyTuple(current, refNow);
-  if (a[0] !== b[0]) return a[0] > b[0];
-  if (a[1] !== b[1]) return a[1] > b[1];
-  return a[2] > b[2];
 }
 
 function pickMatchingWindow(

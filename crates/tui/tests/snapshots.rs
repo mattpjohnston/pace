@@ -1947,7 +1947,7 @@ fn tui_multi_account_focus_warning_and_sync_selection_anchor_exact_sibling()
     let personal = make_claude_acct_fixture(
         "Personal",
         "Claude Pro",
-        true,
+        false,
         SourceHealth::LiveLocal,
         0.20,
         0.50,
@@ -1956,7 +1956,7 @@ fn tui_multi_account_focus_warning_and_sync_selection_anchor_exact_sibling()
     let work = make_claude_acct_fixture(
         "Work",
         "Claude Team",
-        false,
+        true,
         SourceHealth::SnapshotCache,
         0.95,
         0.40,

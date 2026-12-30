@@ -150,3 +150,88 @@
     (<= (resets-secs e w8) w8)))))
 (check-sat)
 (pop)
+
+; Projected lockout matching WindowUrgencyKey primary for BurningHot.
+(define-fun lockout-secs ((u Int) (e Int) (w Int)) Int
+  (- (resets-secs e w) (clamped-eta u e w)))
+
+; Theorem 9a: Projected lockout stays in [1, resets_secs] for 0 < e < u < 1_000_000, w >= 1.
+(push)
+(declare-const u9a Int)
+(declare-const e9a Int)
+(declare-const w9a Int)
+(assert (valid-inputs u9a e9a w9a))
+(assert (> e9a 0))
+(assert (< e9a u9a))
+(assert (< u9a 1000000))
+(assert (let ((lo (lockout-secs u9a e9a w9a)) (r (resets-secs e9a w9a)))
+  (not (and (>= lo 1) (<= lo r)))))
+(check-sat)
+(pop)
+
+; Theorem 9b: Higher quota burn never decreases projected lockout at fixed (e, w).
+(push)
+(declare-const u9ba Int)
+(declare-const u9bb Int)
+(declare-const e9b Int)
+(declare-const w9b Int)
+(assert (valid-inputs u9ba e9b w9b))
+(assert (valid-inputs u9bb e9b w9b))
+(assert (> e9b 0))
+(assert (< e9b u9ba))
+(assert (< u9ba u9bb))
+(assert (< u9bb 1000000))
+(assert (< (lockout-secs u9bb e9b w9b) (lockout-secs u9ba e9b w9b)))
+(check-sat)
+(pop)
+
+; Lexicographic strict ordering over WindowUrgencyKey (tier, hardness, freshness, primary, secondary, tertiary).
+(define-fun rank-gt
+  ((t1 Int) (h1 Int) (f1 Int) (p1 Int) (s1 Int) (q1 Int)
+   (t2 Int) (h2 Int) (f2 Int) (p2 Int) (s2 Int) (q2 Int)) Bool
+  (or (> t1 t2)
+    (and (= t1 t2) (> h1 h2))
+    (and (= t1 t2) (= h1 h2) (> f1 f2))
+    (and (= t1 t2) (= h1 h2) (= f1 f2) (> p1 p2))
+    (and (= t1 t2) (= h1 h2) (= f1 f2) (= p1 p2) (> s1 s2))
+    (and (= t1 t2) (= h1 h2) (= f1 f2) (= p1 p2) (= s1 s2) (> q1 q2))))
+
+; Theorem 10a: rank-gt is irreflexive, asymmetric, and transitive.
+(push)
+(declare-const t1 Int) (declare-const h1 Int) (declare-const f1 Int)
+(declare-const p1 Int) (declare-const s1 Int) (declare-const q1 Int)
+(declare-const t2 Int) (declare-const h2 Int) (declare-const f2 Int)
+(declare-const p2 Int) (declare-const s2 Int) (declare-const q2 Int)
+(declare-const t3 Int) (declare-const h3 Int) (declare-const f3 Int)
+(declare-const p3 Int) (declare-const s3 Int) (declare-const q3 Int)
+(assert (or
+  (rank-gt t1 h1 f1 p1 s1 q1 t1 h1 f1 p1 s1 q1)
+  (and (rank-gt t1 h1 f1 p1 s1 q1 t2 h2 f2 p2 s2 q2)
+       (rank-gt t2 h2 f2 p2 s2 q2 t1 h1 f1 p1 s1 q1))
+  (and (rank-gt t1 h1 f1 p1 s1 q1 t2 h2 f2 p2 s2 q2)
+       (rank-gt t2 h2 f2 p2 s2 q2 t3 h3 f3 p3 s3 q3)
+       (not (rank-gt t1 h1 f1 p1 s1 q1 t3 h3 f3 p3 s3 q3)))))
+(check-sat)
+(pop)
+
+; Theorem 10b: Strict tier dominance (incl. idle 0 never outranking active OnPace/Unknown),
+; plus hardness=1 > 0 within equal tier, and freshness=1 > 0 within equal (tier, hardness).
+(push)
+(declare-const ta Int) (declare-const tb Int)
+(declare-const ha Int) (declare-const hb Int)
+(declare-const fa Int) (declare-const fb Int)
+(declare-const pa Int) (declare-const pb Int)
+(declare-const sa Int) (declare-const sb Int)
+(declare-const qa Int) (declare-const qb Int)
+(assert (<= 0 ta)) (assert (<= ta 4))
+(assert (<= 0 tb)) (assert (<= tb 4))
+(assert (<= 0 ha)) (assert (<= ha 1))
+(assert (<= 0 hb)) (assert (<= hb 1))
+(assert (<= 0 fa)) (assert (<= fa 1))
+(assert (<= 0 fb)) (assert (<= fb 1))
+(assert (or
+  (and (> ta tb) (not (rank-gt ta ha fa pa sa qa tb hb fb pb sb qb)))
+  (and (= ta tb) (> ha hb) (not (rank-gt ta ha fa pa sa qa tb hb fb pb sb qb)))
+  (and (= ta tb) (= ha hb) (> fa fb) (not (rank-gt ta ha fa pa sa qa tb hb fb pb sb qb)))))
+(check-sat)
+(pop)

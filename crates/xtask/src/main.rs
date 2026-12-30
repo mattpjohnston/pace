@@ -949,8 +949,8 @@ fn run_z3_on_file(smt_path: &Path) -> Result<Vec<String>, Box<dyn Error>> {
 fn run_prove(root: &Path) -> Result<String, Box<dyn Error>> {
     let smt = root.join("formal/pacing_invariants.smt2");
     let results = run_z3_on_file(&smt)?;
-    if results.len() < 8 {
-        return Err(format!("expected >= 8 Z3 theorem checks, got {}", results.len()).into());
+    if results.len() < 12 {
+        return Err(format!("expected >= 12 Z3 theorem checks, got {}", results.len()).into());
     }
     for (idx, line) in results.iter().enumerate() {
         if line != "unsat" {

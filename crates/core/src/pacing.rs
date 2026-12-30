@@ -360,37 +360,117 @@ pub const fn is_attached_local_budget_window(
     provider_id.capabilities().supports_local_budget && window.is_local_budget
 }
 
-/// Ranks a quota window by urgency relative to `ref_now` (higher tuple = more urgent).
-#[must_use]
-pub fn window_urgency_sort_key_at(window: &QuotaWindow, ref_now: u64) -> (u8, u64, u64) {
-    // Higher tuple value = higher urgency bottleneck.
-    // Tier 3: Exhausted -> longest lockout remaining first
-    // Tier 2: BurningHot -> smallest ETA first, tie-break highest used ppm
-    // Tier 1: OnPace -> smallest headroom first, tie-break highest used ppm
-    // Tier 0: Unknown -> highest used ppm first
+/// Canonical lexicographic urgency key for Layer 0/1 window ranking (higher wins).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct WindowUrgencyKey {
+    /// Severity tier (`4` Exhausted, `3` `BurningHot`, `2` active `OnPace`, `1` active Unknown, `0` idle).
+    pub tier: u8,
+    /// `1` for hard provider limits, `0` for soft local spend budget windows.
+    pub hardness: u8,
+    /// `1` for fresh observations, `0` for `SnapshotCache` or aged (`>= STALE_OBSERVATION_SECS`).
+    pub freshness: u8,
+    /// Primary integer metric within `(tier, hardness, freshness)`.
+    pub primary: u64,
+    /// Secondary integer tie-breaker (inverted ETA on equal lockout, otherwise `used_ppm` or `0`).
+    pub secondary: u64,
+    /// Tertiary integer tie-breaker (`used_ppm` for `BurningHot`, otherwise `0`).
+    pub tertiary: u64,
+}
+
+fn urgency_key_with_freshness(
+    window: &QuotaWindow,
+    ref_now: u64,
+    freshness: u8,
+) -> WindowUrgencyKey {
+    // Higher tuple value = higher urgency bottleneck:
+    // Tier 4: Exhausted -> longest lockout remaining (unreset Balance stays 0), then used_ppm
+    // Tier 3: BurningHot -> longest projected lockout (resets - eta), smaller eta, used_ppm
+    // Tier 2: Active OnPace (used > 0) -> smallest headroom, then used_ppm
+    // Tier 1: Active Unknown (used > 0) -> highest used_ppm
+    // Tier 0: Idle (used == 0) -> never outranks any non-zero usage window
     let used_ppm = u64::from(window.used.to_ppm());
+    let hardness = u8::from(!window.is_local_budget);
     match window.pace {
-        PaceStatus::Exhausted => (
-            3,
-            effective_resets_in_secs(window.resets_in_secs, window.resets_at_unix_secs, ref_now)
-                .unwrap_or(0),
-            used_ppm,
-        ),
+        PaceStatus::Exhausted => WindowUrgencyKey {
+            tier: 4,
+            hardness,
+            freshness,
+            primary: effective_resets_in_secs(
+                window.resets_in_secs,
+                window.resets_at_unix_secs,
+                ref_now,
+            )
+            .unwrap_or(0),
+            secondary: used_ppm,
+            tertiary: 0,
+        },
         PaceStatus::BurningHot {
             projected_exhaustion_secs,
             ..
-        } => (
-            2,
-            u64::MAX.saturating_sub(projected_exhaustion_secs),
-            used_ppm,
-        ),
-        PaceStatus::OnPace { headroom } => (
-            1,
-            u64::MAX.saturating_sub(u64::from(headroom.to_ppm())),
-            used_ppm,
-        ),
-        PaceStatus::Unknown => (0, used_ppm, 0),
+        } => {
+            let lockout = effective_resets_in_secs(
+                window.resets_in_secs,
+                window.resets_at_unix_secs,
+                ref_now,
+            )
+            .map_or(0, |r| r.saturating_sub(projected_exhaustion_secs));
+            WindowUrgencyKey {
+                tier: 3,
+                hardness,
+                freshness,
+                primary: lockout,
+                secondary: u64::MAX.saturating_sub(projected_exhaustion_secs),
+                tertiary: used_ppm,
+            }
+        }
+        PaceStatus::OnPace { headroom } if used_ppm > 0 => WindowUrgencyKey {
+            tier: 2,
+            hardness,
+            freshness,
+            primary: 1_000_000_u64.saturating_sub(u64::from(headroom.to_ppm())),
+            secondary: used_ppm,
+            tertiary: 0,
+        },
+        PaceStatus::Unknown if used_ppm > 0 => WindowUrgencyKey {
+            tier: 1,
+            hardness,
+            freshness,
+            primary: used_ppm,
+            secondary: 0,
+            tertiary: 0,
+        },
+        PaceStatus::OnPace { .. } | PaceStatus::Unknown => WindowUrgencyKey {
+            tier: 0,
+            hardness,
+            freshness,
+            primary: 0,
+            secondary: 0,
+            tertiary: 0,
+        },
     }
+}
+
+/// Ranks a quota window by urgency relative to `ref_now` assuming a fresh observation.
+#[must_use]
+pub fn window_urgency_sort_key_at(window: &QuotaWindow, ref_now: u64) -> WindowUrgencyKey {
+    urgency_key_with_freshness(window, ref_now, 1)
+}
+
+/// Ranks a provider's quota window including effective source freshness relative to `eval_now_unix_secs`.
+#[must_use]
+pub fn provider_window_urgency_key_at(
+    provider: &ProviderSnapshot,
+    window: &QuotaWindow,
+    captured_at_unix_secs: u64,
+    eval_now_unix_secs: u64,
+) -> WindowUrgencyKey {
+    let source_health = effective_window_source_health(provider, window);
+    let observed_at = window
+        .observed_at_unix_secs
+        .unwrap_or(captured_at_unix_secs);
+    let is_stale = source_health == crate::domain::SourceHealth::SnapshotCache
+        || eval_now_unix_secs.saturating_sub(observed_at) >= STALE_OBSERVATION_SECS;
+    urgency_key_with_freshness(window, eval_now_unix_secs, u8::from(!is_stale))
 }
 
 const fn effective_window_source_health(
@@ -421,9 +501,13 @@ pub fn select_bottleneck_evaluated_at(
     eval_now_unix_secs: u64,
     providers: &[ProviderSnapshot],
 ) -> Option<BottleneckSummary> {
-    let mut best: Option<((u8, u64, u64), BottleneckSummary)> = None;
+    let mut best: Option<(WindowUrgencyKey, BottleneckSummary)> = None;
+    let skip_inactive_siblings = providers.iter().any(|p| p.account_active != Some(false));
 
     for provider in providers {
+        if skip_inactive_siblings && provider.account_active == Some(false) {
+            continue;
+        }
         if let ProviderState::Active {
             plan_label,
             windows,
@@ -431,7 +515,12 @@ pub fn select_bottleneck_evaluated_at(
         } = &provider.state
         {
             for window in windows {
-                let key = window_urgency_sort_key_at(window, eval_now_unix_secs);
+                let key = provider_window_urgency_key_at(
+                    provider,
+                    window,
+                    captured_at_unix_secs,
+                    eval_now_unix_secs,
+                );
                 let replace = best.as_ref().is_none_or(|(best_key, _)| key > *best_key);
                 if replace {
                     let observation_id = compute_observation_id(
@@ -877,51 +966,44 @@ mod tests {
         let bottleneck = snapshot.bottleneck.as_ref().ok_or("missing bottleneck")?;
         assert_eq!(
             bottleneck.account_label.as_ref().map(NonEmptyLabel::as_str),
-            Some("Work")
+            Some("Personal")
         );
-        assert_eq!(bottleneck.used_percent, 92);
+        assert_eq!(bottleneck.used_percent, 20);
 
         let warning = extract_observed_warning(&snapshot).ok_or("missing warning")?;
         assert_eq!(
             warning.account_label.as_ref().map(NonEmptyLabel::as_str),
-            Some("Work")
+            Some("Personal")
         );
-        assert_eq!(warning.plan_label.as_str(), "Claude Max");
-        assert_eq!(warning.source_health, SourceHealth::SnapshotCache);
-        assert_eq!(warning.window.used.percent_rounded(), 92);
+        assert_eq!(warning.plan_label.as_str(), "Claude Pro");
+        assert_eq!(warning.source_health, SourceHealth::LiveLocal);
+        assert_eq!(warning.window.used.percent_rounded(), 20);
 
-        // Bottleneck is SnapshotCache (stale), while Personal is LiveLocal (fresh).
+        // Fresh active Personal wins Layer 0; stale inactive Work counts under attention/other.
         let freshness = summarize_snapshot_freshness(&snapshot);
-        assert_eq!(freshness.bottleneck_tag, Some("stale"));
+        assert_eq!(freshness.bottleneck_tag, None);
         assert_eq!(freshness.attention_count, 1);
-        assert_eq!(freshness.other_attention_count, 0);
+        assert_eq!(freshness.other_attention_count, 1);
 
-        // Flip order so fresh account is bottleneck and stale account appears after it.
+        // Flip active flags so stale Work (92% BurningHot) becomes eligible and wins Layer 0.
         let mut flipped_providers = snapshot.providers;
-        if let ProviderState::Active { windows, .. } = &mut flipped_providers[0].state {
-            windows[0] = make_quota_window(
-                WindowKind::Rolling5h,
-                None,
-                Ratio::ONE,
-                Some(Ratio::new(0.30)?),
-                WindowDuration::ROLLING_5H,
-                Some(now),
-                None,
-                None,
-            );
-        }
+        flipped_providers[0].account_active = Some(false);
+        flipped_providers[1].account_active = Some(true);
         let flipped = build_dashboard(now, flipped_providers);
         let flipped_b = flipped.bottleneck.as_ref().ok_or("missing flipped b")?;
         let flipped_w = extract_observed_warning_for_bottleneck(&flipped, flipped_b)
             .ok_or("missing flipped warning")?;
         assert_eq!(
             flipped_w.account_label.as_ref().map(NonEmptyLabel::as_str),
-            Some("Personal")
+            Some("Work")
         );
+        assert_eq!(flipped_w.plan_label.as_str(), "Claude Max");
+        assert_eq!(flipped_w.source_health, SourceHealth::SnapshotCache);
+        assert_eq!(flipped_w.window.used.percent_rounded(), 92);
         let flipped_freshness = summarize_snapshot_freshness(&flipped);
-        assert_eq!(flipped_freshness.bottleneck_tag, None);
+        assert_eq!(flipped_freshness.bottleneck_tag, Some("stale"));
         assert_eq!(flipped_freshness.attention_count, 1);
-        assert_eq!(flipped_freshness.other_attention_count, 1);
+        assert_eq!(flipped_freshness.other_attention_count, 0);
         Ok(())
     }
 

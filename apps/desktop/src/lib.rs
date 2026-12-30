@@ -6004,7 +6004,7 @@ mod tests {
                 MenuBarDisplay::Percent,
                 TrayFocus::Provider(ProviderId::ClaudePro)
             ),
-            "60% !"
+            "80% !"
         );
     }
 
@@ -9097,8 +9097,8 @@ mod tests {
         };
         use crate::ui_prefs::{MenuBarDisplay, TrayFocus};
         use pace_core::{
-            MenuBarLayoutRule, MenuBarPredicate, MenuBarToken, NonEmptyLabel, Ratio, SourceHealth,
-            WindowDuration, WindowKind, build_dashboard, make_quota_window,
+            MenuBarLayoutRule, MenuBarPredicate, MenuBarToken, Ratio, SourceHealth, WindowDuration,
+            WindowKind, build_dashboard, make_quota_window,
         };
 
         let now = 1_765_000_000_u64;
@@ -9145,10 +9145,10 @@ mod tests {
             MenuBarDisplay::Percent,
             TrayFocus::Provider(ProviderId::ClaudePro),
         );
-        assert!(pct_title.starts_with("92% ! ~"), "got: {pct_title}");
+        assert!(pct_title.starts_with("20%"), "got: {pct_title}");
         let (full_title, tooltip) =
             format_tray_text_for_focus(&dash, TrayFocus::Provider(ProviderId::ClaudePro));
-        assert!(full_title.starts_with("Claude 92%"), "got: {full_title}");
+        assert!(full_title.starts_with("Claude 20%"), "got: {full_title}");
         assert!(tooltip.contains("Claude (Work) 5h: 92%"), "got: {tooltip}");
         assert!(
             tooltip.contains("Claude (Personal) 5h: 20%"),
@@ -9168,18 +9168,72 @@ mod tests {
             None,
             0,
         );
-        assert!(custom_title.starts_with("92% ▲ ~"), "got: {custom_title}");
+        assert!(custom_title.starts_with("20%"), "got: {custom_title}");
 
+        assert!(
+            focus_warning_for_snapshot(&dash, TrayFocus::Provider(ProviderId::ClaudePro)).is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn pinned_tray_focus_targets_active_burning_hot_sibling()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::focus_warning_for_snapshot;
+        use crate::ui_prefs::TrayFocus;
+        use pace_core::{
+            NonEmptyLabel, ProviderId, Ratio, SourceHealth, WindowDuration, WindowKind,
+            build_dashboard, make_quota_window,
+        };
+
+        let now = 1_765_000_000_u64;
+        let personal = make_claude_sibling_snap(
+            "Claude Pro",
+            "Personal",
+            "Claude Pro",
+            true,
+            SourceHealth::LiveLocal,
+            vec![make_quota_window(
+                WindowKind::Rolling5h,
+                None,
+                Ratio::new(0.85)?,
+                Some(Ratio::new(0.40)?),
+                WindowDuration::ROLLING_5H,
+                Some(now),
+                None,
+                None,
+            )],
+            vec![20, 85],
+        )?;
+        let work = make_claude_sibling_snap(
+            "Claude Pro",
+            "Work",
+            "Claude Max",
+            false,
+            SourceHealth::SnapshotCache,
+            vec![make_quota_window(
+                WindowKind::Rolling5h,
+                None,
+                Ratio::new(0.95)?,
+                Some(Ratio::new(0.30)?),
+                WindowDuration::ROLLING_5H,
+                Some(now),
+                None,
+                None,
+            )],
+            vec![40, 95],
+        )?;
+        let hot_dash = build_dashboard(now, vec![personal, work]);
         let (payload, warning) =
-            focus_warning_for_snapshot(&dash, TrayFocus::Provider(ProviderId::ClaudePro))
-                .ok_or("missing warning")?;
-        assert_eq!(payload.account_label.as_deref(), Some("Work"));
-        assert_eq!(payload.used_percent, 92);
+            focus_warning_for_snapshot(&hot_dash, TrayFocus::Provider(ProviderId::ClaudePro))
+                .ok_or("missing active warning")?;
+        assert_eq!(payload.account_label.as_deref(), Some("Personal"));
+        assert_eq!(payload.used_percent, 85);
         assert_eq!(
             warning.account_label.as_ref().map(NonEmptyLabel::as_str),
-            Some("Work")
+            Some("Personal")
         );
-        assert_eq!(warning.plan_label.as_str(), "Claude Max");
+        assert_eq!(warning.plan_label.as_str(), "Claude Pro");
         Ok(())
     }
 
@@ -9581,7 +9635,7 @@ mod tests {
             t0,
             vec![
                 mk_or("api", true, api_win.clone()),
-                mk_or("cached", false, daily_win.clone()),
+                mk_or("cached", true, daily_win.clone()),
             ],
         );
         // At capture time t0, api (120s) outranks cached (90s).
