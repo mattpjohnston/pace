@@ -52,7 +52,10 @@ pub const MAX_PLUGIN_WINDOWS: usize = 8;
 /// Maximum character length for plugin display names, short codes, window labels, plan, and account labels.
 pub const MAX_PLUGIN_LABEL_CHARS: usize = 64;
 
-/// Maximum character length for optional plugin `hint` strings on `active` and `detected_no_api` payloads.
+/// Maximum character length for optional plugin `hint` strings.
+///
+/// Validated on all statuses (rejecting malformed or oversized text) and surfaced only on
+/// `detected_no_api` and `degraded` payloads; ignored on `active`.
 pub const MAX_PLUGIN_HINT_CHARS: usize = 240;
 
 /// Maximum character length for `hint` on `degraded` payloads (matching `sanitize_cli_diagnostic`).
@@ -1010,6 +1013,8 @@ pub fn parse_plugin_payload(
     } else {
         MAX_PLUGIN_HINT_CHARS
     };
+    // Validate `hint` across all statuses so malformed/oversized text fails fast; only
+    // `detected_no_api` and `degraded` surface it, while `active` intentionally ignores it.
     let hint = payload
         .hint
         .as_deref()
@@ -1627,7 +1632,11 @@ command = ["/bin/true"]
             "schema_version = 1\n",
         )?;
         let (cfg_err, cfg_fp) = load_providers_config_with_fingerprint(&fs_cfg);
-        assert!(matches!(cfg_err, PluginsConfigLoad::Error { .. }));
+        assert!(matches!(
+            cfg_err,
+            PluginsConfigLoad::Error { ref reason, .. }
+                if reason.contains("refusing to traverse symlink")
+        ));
         assert!(cfg_fp.is_some());
 
         // 2. Symlinked `~/.config/pace` without `providers.toml` -> Missing; with file -> Error.
@@ -1649,8 +1658,87 @@ command = ["/bin/true"]
             "schema_version = 1\n",
         )?;
         let (pace_err, pace_fp) = load_providers_config_with_fingerprint(&fs_pace);
-        assert!(matches!(pace_err, PluginsConfigLoad::Error { .. }));
+        assert!(matches!(
+            pace_err,
+            PluginsConfigLoad::Error { ref reason, .. }
+                if reason.contains("refusing to traverse symlink")
+        ));
         assert!(pace_fp.is_some());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_dangling_and_eloop_config_dirs_report_error()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::fs_adapter::RealFileSystem;
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        // Dangling `providers.toml` symlink beneath a symlinked config dir -> Error (not Missing).
+        let tmp_dangle = tempfile::TempDir::new()?;
+        let real_cfg = tmp_dangle.path().join("dotfiles").join("config");
+        let real_pace = real_cfg.join("pace");
+        std::fs::create_dir_all(&real_pace)?;
+        std::fs::set_permissions(&real_pace, std::fs::Permissions::from_mode(0o700))?;
+        symlink(
+            tmp_dangle.path().join("nonexistent-providers.toml"),
+            real_pace.join(PROVIDERS_CONFIG_FILE_NAME),
+        )?;
+        let home_dangle = tmp_dangle.path().join("home");
+        std::fs::create_dir_all(&home_dangle)?;
+        symlink(&real_cfg, home_dangle.join(".config"))?;
+        let fs_dangle = RealFileSystem::with_home(home_dangle.to_string_lossy().as_ref());
+        let (dangle_err, dangle_fp) = load_providers_config_with_fingerprint(&fs_dangle);
+        assert!(matches!(
+            dangle_err,
+            PluginsConfigLoad::Error { ref reason, .. }
+                if reason.contains("refusing to traverse symlink")
+        ));
+        assert!(dangle_fp.is_some());
+
+        // Non-NotFound stat error (ELOOP) via self-loop `~/.config/pace -> pace`.
+        let tmp_loop = tempfile::TempDir::new()?;
+        let cfg_dir = tmp_loop.path().join(".config");
+        std::fs::create_dir_all(&cfg_dir)?;
+        symlink("pace", cfg_dir.join("pace"))?;
+        let default_path = cfg_dir.join("pace").join(PROVIDERS_CONFIG_FILE_NAME);
+        let err_kind = std::fs::symlink_metadata(&default_path)
+            .err()
+            .ok_or("expected ELOOP stat error on self-loop symlink")?
+            .kind();
+        assert!(!matches!(
+            err_kind,
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+        ));
+        let fs_loop = RealFileSystem::with_home(tmp_loop.path().to_string_lossy().as_ref());
+        let (loop_err, loop_fp) = load_providers_config_with_fingerprint(&fs_loop);
+        assert!(matches!(
+            loop_err,
+            PluginsConfigLoad::Error { ref reason, .. }
+                if reason.contains("refusing to traverse symlink")
+        ));
+        assert!(loop_fp.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn active_payload_validates_and_ignores_hint() -> Result<(), Box<dyn std::error::Error>> {
+        let entry = sample_entry(true)?;
+        let now = 1_765_000_000;
+        let ok_snap = parse_plugin_payload(
+            &entry,
+            Some(Path::new("/cfg/providers.toml")),
+            r#"{"contract":"pace_provider_v1","status":"active","hint":"ignored note","windows":[{"label":"M","kind":"monthly","used_percent":12.0}]}"#,
+            now,
+        )?;
+        assert!(matches!(ok_snap.state, ProviderState::Active { .. }));
+        assert_eq!(ok_snap.last_attempt, None);
+
+        let too_long = format!(
+            r#"{{"contract":"pace_provider_v1","status":"active","hint":"{}","windows":[{{"label":"M","kind":"monthly","used_percent":12.0}}]}}"#,
+            "x".repeat(MAX_PLUGIN_HINT_CHARS + 1)
+        );
+        assert!(parse_plugin_payload(&entry, None, &too_long, now).is_err());
         Ok(())
     }
 }

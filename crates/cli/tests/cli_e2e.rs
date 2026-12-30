@@ -2455,11 +2455,10 @@ fn seed_disposable_plugin_fixture(
     use std::os::unix::fs::PermissionsExt as _;
 
     let plugin = fixture.join("my-pace-plugin");
-    std::fs::write(
+    write_executable_file(
         &plugin,
         "#!/bin/sh\nprintf '%s\\n' '{\"contract\":\"pace_provider_v1\",\"status\":\"active\",\"plan_label\":\"Proxy Plan\",\"quota_model\":\"credit_balance\",\"windows\":[{\"label\":\"Monthly credits\",\"kind\":\"monthly\",\"used_percent\":35.0,\"cost_usd\":3.5,\"budget_usd\":10.0}]}'\n",
     )?;
-    std::fs::set_permissions(&plugin, std::fs::Permissions::from_mode(0o700))?;
     let pace_dir = fixture.join(".config").join("pace");
     std::fs::create_dir_all(&pace_dir)?;
     std::fs::set_permissions(&pace_dir, std::fs::Permissions::from_mode(0o700))?;
