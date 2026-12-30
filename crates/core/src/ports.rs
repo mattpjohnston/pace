@@ -109,6 +109,12 @@ pub trait FileSystem: Send + Sync {
         let _ = path;
         Ok(0)
     }
+    /// Returns an optional platform file identity `(device_id, inode)` for regular files so
+    /// hardlinked copies of the same log are scanned only once.
+    fn file_identity(&self, path: &str) -> Option<(u64, u64)> {
+        let _ = path;
+        None
+    }
     /// Reads a UTF-8 file at `path`.
     ///
     /// # Errors

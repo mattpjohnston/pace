@@ -17,7 +17,7 @@ use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 
-const LEDGER_CACHE_VERSION: u32 = 24;
+const LEDGER_CACHE_VERSION: u32 = 25;
 const LEDGER_CACHE_MIGRATABLE_VERSION: u32 = 21;
 const LEDGER_CACHE_FILE: &str = "token-ledger-v2.json";
 const LEDGER_LOCK_FILE: &str = "token-ledger.lock";
@@ -44,21 +44,24 @@ fn recent_tokens_from_agy_and_grok(
 ) -> u64 {
     let mut total = agy_events
         .iter()
-        .filter(|ev| is_in_recent_window(ev.ts_unix_secs, now_secs))
+        .filter(|ev| !ev.ts_inferred && is_in_recent_window(ev.ts_unix_secs, now_secs))
         .fold(0_u64, |acc, ev| acc.saturating_add(ev.tokens.total()));
     if grok_events
         .iter()
-        .any(|ev| is_in_recent_window(ev.ts_unix_secs, now_secs))
+        .any(|ev| !ev.ts_inferred && is_in_recent_window(ev.ts_unix_secs, now_secs))
     {
-        let reconciled = replay_grok_events_with_bucketer(grok_project, grok_events, |ts| {
-            if ts > now_secs {
-                "2_future".to_owned()
-            } else if is_in_recent_window(ts, now_secs) {
-                "1_recent".to_owned()
-            } else {
-                "0_older".to_owned()
-            }
-        });
+        let reconciled =
+            replay_grok_events_with_bucketer(grok_project, grok_events, |ts, ts_inferred| {
+                if ts_inferred {
+                    "0_older".to_owned()
+                } else if ts > now_secs {
+                    "2_future".to_owned()
+                } else if is_in_recent_window(ts, now_secs) {
+                    "1_recent".to_owned()
+                } else {
+                    "0_older".to_owned()
+                }
+            });
         for entry in reconciled {
             if entry.date == "1_recent" {
                 total = total.saturating_add(entry.tokens.total());
@@ -152,6 +155,8 @@ struct ClaudeMessageRollup {
     date: String,
     #[serde(default)]
     ts_unix_secs: Option<u64>,
+    #[serde(default)]
+    ts_inferred: bool,
     model: String,
     project: String,
     tokens: TokenCounts,
@@ -171,6 +176,8 @@ struct CachedClaudeFile {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CachedAntigravityEvent {
     ts_unix_secs: u64,
+    #[serde(default)]
+    ts_inferred: bool,
     model: String,
     tokens: TokenCounts,
 }
@@ -178,6 +185,8 @@ struct CachedAntigravityEvent {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CachedGrokEvent {
     ts_unix_secs: u64,
+    #[serde(default)]
+    ts_inferred: bool,
     #[serde(default)]
     is_usage_update: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -188,6 +197,8 @@ struct CachedGrokEvent {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CachedCopilotEvent {
     ts_unix_secs: u64,
+    #[serde(default)]
+    ts_inferred: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     run_start_unix_secs: Option<u64>,
     #[serde(default)]
@@ -888,8 +899,10 @@ pub(crate) fn push_candidate_with_aux_fingerprint(
             return;
         }
     };
+    let file_id = fs.file_identity(&path);
     out.push(CandidateFile {
         path,
+        file_id,
         mtime_secs,
         mtime_nanos,
         file_size_bytes: size,
@@ -900,11 +913,40 @@ pub(crate) fn push_candidate_with_aux_fingerprint(
 
 pub(crate) struct CandidateFile {
     path: String,
+    pub(crate) file_id: Option<(u64, u64)>,
     pub(crate) mtime_secs: u64,
     mtime_nanos: u128,
     file_size_bytes: u64,
     aux_mtime_nanos: u128,
     aux_size_bytes: u64,
+}
+
+/// Deduplicates hardlinked regular files by `(dev, ino)`, deterministically keeping the
+/// lexicographically smallest path while preserving surviving order and entries without `file_id`.
+fn dedup_hardlinked_candidates(candidates: Vec<CandidateFile>) -> Vec<CandidateFile> {
+    let mut best_path_by_id: HashMap<(u64, u64), String> = HashMap::new();
+    for file in &candidates {
+        if let Some(fid) = file.file_id {
+            best_path_by_id
+                .entry(fid)
+                .and_modify(|cur| {
+                    if file.path < *cur {
+                        cur.clone_from(&file.path);
+                    }
+                })
+                .or_insert_with(|| file.path.clone());
+        }
+    }
+    let mut emitted_ids: HashSet<(u64, u64)> = HashSet::new();
+    candidates
+        .into_iter()
+        .filter(|file| {
+            file.file_id.is_none_or(|fid| {
+                best_path_by_id.get(&fid).is_some_and(|p| *p == file.path)
+                    && emitted_ids.insert(fid)
+            })
+        })
+        .collect()
 }
 
 pub(crate) fn push_candidate_if_recent(
@@ -943,8 +985,10 @@ pub(crate) fn push_candidate_if_recent(
             fs.file_size_bytes(ap).unwrap_or(0),
         )
     });
+    let file_id = fs.file_identity(&path);
     out.push(CandidateFile {
         path,
+        file_id,
         mtime_secs,
         mtime_nanos,
         file_size_bytes: size,
@@ -1252,7 +1296,7 @@ fn collect_claude_files(
         }
     }
     found.sort_by_key(|f| std::cmp::Reverse(f.mtime_secs));
-    found
+    dedup_hardlinked_candidates(found)
 }
 
 fn claude_project_from_path(file_path: &str) -> String {
@@ -1309,8 +1353,19 @@ fn merge_claude_message(
         } else if !prev.model.trim().is_empty() && rec.model.trim().is_empty() {
             rec.model.clone_from(&prev.model);
         }
+        let prev_explicit = (prev.ts_inferred != rec.ts_inferred && !prev.ts_inferred)
+            .then(|| (prev.date.clone(), prev.ts_unix_secs));
+        let rec_explicit = (prev.ts_inferred != rec.ts_inferred && !rec.ts_inferred)
+            .then(|| (rec.date.clone(), rec.ts_unix_secs));
         if claude_usage_rank(&rec) > claude_usage_rank(prev) {
             *prev = rec;
+        }
+        if prev.ts_inferred
+            && let Some((explicit_date, explicit_ts)) = rec_explicit.or(prev_explicit)
+        {
+            prev.date = explicit_date;
+            prev.ts_unix_secs = explicit_ts;
+            prev.ts_inferred = false;
         }
         // Keep the unclamped maximum observed 1h cache-write count across all duplicates;
         // clamp to the winning record's `cache_write` only after global dedupe finishes.
@@ -1374,11 +1429,9 @@ fn parse_claude_file(
         } else {
             return;
         };
-        let ts = ev
-            .timestamp
-            .as_deref()
-            .and_then(parse_rfc3339_unix)
-            .unwrap_or(fallback_ts);
+        let parsed_ts = ev.timestamp.as_deref().and_then(parse_rfc3339_unix);
+        let ts_inferred = parsed_ts.is_none();
+        let ts = parsed_ts.unwrap_or(fallback_ts);
         let date = dates.to_ymd(ts);
         let project = ev
             .cwd
@@ -1389,6 +1442,7 @@ fn parse_claude_file(
             message_id,
             date,
             ts_unix_secs: Some(ts),
+            ts_inferred,
             model,
             project,
             tokens,
@@ -1497,20 +1551,22 @@ fn scan_claude_files(
         if rec.model.trim().is_empty() || rec.tokens.is_empty() {
             continue;
         }
-        if rec
-            .ts_unix_secs
-            .is_some_and(|ts| is_in_recent_window(ts, now_secs))
+        if !rec.ts_inferred
+            && rec
+                .ts_unix_secs
+                .is_some_and(|ts| is_in_recent_window(ts, now_secs))
         {
             *recent_tokens = recent_tokens.saturating_add(rec.tokens.total());
         }
         let clamped_1h = rec.cache_write_1h_tokens.min(rec.tokens.cache_write);
-        bag.add(
+        bag.add_with_estimated(
             rec.date,
             rec.model,
             rec.project,
             rec.tokens,
             clamped_1h,
             None,
+            rec.ts_inferred,
         );
     }
     bag.into_entries(ProviderId::ClaudePro)
@@ -1542,6 +1598,10 @@ struct CodexPayload {
     timestamp: Option<String>,
     #[serde(default)]
     forked_from_id: Option<String>,
+    #[serde(default)]
+    parent_thread_id: Option<String>,
+    #[serde(default)]
+    source: Option<serde_json::Value>,
     #[serde(default)]
     info: Option<CodexTokenInfo>,
 }
@@ -1718,7 +1778,7 @@ fn collect_codex_files(
         collect_codex_tree(fs, &archived, cutoff_secs, &mut found, partial);
     }
     found.sort_by_key(|f| std::cmp::Reverse(f.mtime_secs));
-    found
+    dedup_hardlinked_candidates(found)
 }
 
 fn parse_rfc3339_nanos(raw: &str) -> Option<i128> {
@@ -1788,6 +1848,8 @@ struct CodexScannedFile {
 struct CodexTokenSample {
     ev_nanos: i128,
     ts: u64,
+    #[serde(default)]
+    ts_inferred: bool,
     usage: CodexUsageBlock,
 }
 
@@ -1850,7 +1912,7 @@ fn ingest_codex_token_event(
     if tokens.is_empty() {
         return;
     }
-    if now_secs.is_some_and(|now| is_in_recent_window(sample.ts, now)) {
+    if !sample.ts_inferred && now_secs.is_some_and(|now| is_in_recent_window(sample.ts, now)) {
         state.recent_tokens = state.recent_tokens.saturating_add(tokens.total());
     }
     let date = dates.to_ymd(sample.ts);
@@ -1859,11 +1921,17 @@ fn ingest_codex_token_event(
         model.to_owned(),
         project.to_owned(),
         false,
-        false,
+        sample.ts_inferred,
     );
-    state
-        .bag
-        .add(date, model.to_owned(), project.to_owned(), tokens, 0, None);
+    state.bag.add_with_estimated(
+        date,
+        model.to_owned(),
+        project.to_owned(),
+        tokens,
+        0,
+        None,
+        sample.ts_inferred,
+    );
     if tokens.input > 0 || tokens.output > 0 {
         if let Some(last) = state.emitted.last_mut()
             && last.0 == key
@@ -2038,6 +2106,7 @@ fn record_codex_line(
         && payload.kind == "token_count"
         && let Some(usage) = payload.info.and_then(|i| i.total_token_usage)
     {
+        let ts_inferred = parsed_nanos.is_none();
         let ev_nanos = parsed_nanos.unwrap_or(fallback_nanos);
         let ts = u64::try_from(ev_nanos.div_euclid(1_000_000_000)).unwrap_or(fallback_ts);
         acc.seen_token_nanos.insert(ev_nanos);
@@ -2048,6 +2117,7 @@ fn record_codex_line(
             sample: Some(CodexTokenSample {
                 ev_nanos,
                 ts,
+                ts_inferred,
                 usage,
             }),
             model: acc.local_model.clone(),
@@ -2647,6 +2717,20 @@ struct ParsedCodexFile {
     entries: Vec<SpendRollupEntry>,
 }
 
+fn codex_payload_has_parent_link(payload: &CodexPayload) -> bool {
+    let has_non_empty = |opt: Option<&str>| opt.is_some_and(|s| !s.trim().is_empty());
+    has_non_empty(payload.forked_from_id.as_deref())
+        || has_non_empty(payload.parent_thread_id.as_deref())
+        || payload
+            .source
+            .as_ref()
+            .and_then(|s| s.get("subagent"))
+            .and_then(|s| s.get("thread_spawn"))
+            .and_then(|s| s.get("parent_thread_id"))
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+}
+
 fn apply_codex_session_meta(
     ev_timestamp: Option<&str>,
     payload: &CodexPayload,
@@ -2663,10 +2747,7 @@ fn apply_codex_session_meta(
     {
         *session_id = Some(id.to_owned());
     }
-    if payload
-        .forked_from_id
-        .as_deref()
-        .is_some_and(|s| !s.trim().is_empty())
+    if codex_payload_has_parent_link(payload)
         && let Some(parsed_cutoff) = payload
             .timestamp
             .as_deref()
@@ -2749,7 +2830,7 @@ fn collect_antigravity_files(
         push_candidate_if_recent(fs, log_path, None, cutoff_secs, &mut found, partial);
     }
     found.sort_by_key(|f| std::cmp::Reverse(f.mtime_secs));
-    found
+    dedup_hardlinked_candidates(found)
 }
 
 fn replay_antigravity_events(
@@ -2758,13 +2839,14 @@ fn replay_antigravity_events(
 ) -> Vec<SpendRollupEntry> {
     let mut bag = RollupBag::default();
     for ev in events {
-        bag.add(
+        bag.add_with_estimated(
             dates.to_ymd(ev.ts_unix_secs),
             ev.model.clone(),
             "antigravity".to_owned(),
             ev.tokens,
             0,
             None,
+            ev.ts_inferred,
         );
     }
     bag.into_entries(ProviderId::GoogleUltra)
@@ -2776,7 +2858,7 @@ fn parse_antigravity_file(
     dates: &DateMapper,
 ) -> Result<ParsedCachedFile, FsError> {
     let fallback_ts = fs.mtime_unix_secs(file_path).unwrap_or(0);
-    let mut grouped: BTreeMap<(u64, String), TokenCounts> = BTreeMap::new();
+    let mut grouped: BTreeMap<(u64, bool, String), TokenCounts> = BTreeMap::new();
 
     fs.visit_lines_matching(
         file_path,
@@ -2799,27 +2881,28 @@ fn parse_antigravity_file(
             if tokens.is_empty() {
                 return;
             }
-            let ts = ev
-                .created_at
-                .as_deref()
-                .and_then(parse_rfc3339_unix)
-                .unwrap_or(fallback_ts);
+            let parsed_ts = ev.created_at.as_deref().and_then(parse_rfc3339_unix);
+            let ts_inferred = parsed_ts.is_none();
+            let ts = parsed_ts.unwrap_or(fallback_ts);
             let model = ev
                 .model
                 .filter(|m| !m.trim().is_empty())
                 .unwrap_or_else(|| "unknown".to_owned());
-            let slot = grouped.entry((ts, model)).or_default();
+            let slot = grouped.entry((ts, ts_inferred, model)).or_default();
             *slot = slot.saturating_add(tokens);
         },
     )?;
 
     let agy_events: Vec<CachedAntigravityEvent> = grouped
         .into_iter()
-        .map(|((ts_unix_secs, model), tokens)| CachedAntigravityEvent {
-            ts_unix_secs,
-            model,
-            tokens,
-        })
+        .map(
+            |((ts_unix_secs, ts_inferred, model), tokens)| CachedAntigravityEvent {
+                ts_unix_secs,
+                ts_inferred,
+                model,
+                tokens,
+            },
+        )
         .collect();
     let entries = replay_antigravity_events(dates, &agy_events);
     Ok(ParsedCachedFile {
@@ -2998,7 +3081,7 @@ fn collect_grok_files(
         }
     }
     found.sort_by_key(|f| std::cmp::Reverse(f.mtime_secs));
-    found
+    dedup_hardlinked_candidates(found)
 }
 
 fn grok_project_for_updates(fs: &dyn FileSystem, updates_path: &str) -> (String, bool, bool) {
@@ -4097,6 +4180,7 @@ fn merge_grok_turns_and_cumulative(
     turn_days: BTreeMap<(String, String), GrokTurnDay>,
     cumulative: GrokCumulativeAcc,
     project: &str,
+    inferred_buckets: &HashSet<(String, String)>,
 ) -> Vec<SpendRollupEntry> {
     let mut turns_by_model: BTreeMap<String, BTreeMap<String, GrokTurnDay>> = BTreeMap::new();
     for ((date, model), day) in turn_days {
@@ -4151,14 +4235,16 @@ fn merge_grok_turns_and_cumulative(
                 slot.0 = slot.0.saturating_add(turn.priced_tok);
                 slot.1 = slot.1.saturating_add(turn.priced_ticks);
             }
+            let est = inferred_buckets.contains(&(turn_date.clone(), model.clone()));
             for (_, rem_tok) in turn.tickless_turns {
-                bag.add(
+                bag.add_with_estimated(
                     turn_date.clone(),
                     model.clone(),
                     project.to_owned(),
                     rem_tok,
                     0,
                     None,
+                    est,
                 );
             }
         }
@@ -4171,18 +4257,21 @@ fn merge_grok_turns_and_cumulative(
                 slot.0 = slot.0.saturating_add(row.tok);
                 slot.1 = slot.1.saturating_add(row.ticks);
             } else {
-                bag.add(
+                let est = inferred_buckets.contains(&(row.date.clone(), model.clone()));
+                bag.add_with_estimated(
                     row.date,
                     model.clone(),
                     project.to_owned(),
                     row.tok,
                     0,
                     None,
+                    est,
                 );
             }
         }
         for (date, (tok, ticks)) in reported_by_date {
-            bag.add(
+            let est = inferred_buckets.contains(&(date.clone(), model.clone()));
+            bag.add_with_estimated(
                 date,
                 model.clone(),
                 project.to_owned(),
@@ -4191,6 +4280,7 @@ fn merge_grok_turns_and_cumulative(
                 Some(ExactMicroDelta::from_pico(
                     ticks.saturating_mul(GROK_PICO_PER_TICK),
                 )),
+                est,
             );
         }
     }
@@ -4263,23 +4353,31 @@ fn replay_grok_events(
     project: &str,
     events: &[CachedGrokEvent],
 ) -> Vec<SpendRollupEntry> {
-    replay_grok_events_with_bucketer(project, events, |ts| dates.to_ymd(ts))
+    replay_grok_events_with_bucketer(project, events, |ts, _| dates.to_ymd(ts))
 }
 
 fn replay_grok_events_with_bucketer(
     project: &str,
     events: &[CachedGrokEvent],
-    bucket_for_ts: impl Fn(u64) -> String,
+    bucket_for_ts: impl Fn(u64, bool) -> String,
 ) -> Vec<SpendRollupEntry> {
     let mut keyed_prompts: BTreeMap<(String, String), (u64, String, TokenCounts, u64)> =
         BTreeMap::new();
     let mut anonymous_turns: Vec<GrokMergedTurn> = Vec::new();
     let mut turn_days: BTreeMap<(String, String), GrokTurnDay> = BTreeMap::new();
     let mut cumulative = GrokCumulativeAcc::default();
+    let mut inferred_buckets: HashSet<(String, String)> = HashSet::new();
     let mut event_seq = 0_u64;
 
     for ev in events {
-        let date = bucket_for_ts(ev.ts_unix_secs);
+        let date = bucket_for_ts(ev.ts_unix_secs, ev.ts_inferred);
+        if ev.ts_inferred {
+            for (model, cur) in &ev.model_usage {
+                if !cur.to_tokens().is_empty() || cur.cost_usd_ticks > 0 {
+                    inferred_buckets.insert((date.clone(), model.clone()));
+                }
+            }
+        }
         if ev.is_usage_update {
             for (model, cur) in &ev.model_usage {
                 cumulative.record(event_seq, &date, model.clone(), *cur);
@@ -4338,7 +4436,7 @@ fn replay_grok_events_with_bucketer(
             .map(|((_, model), (seq, date, tokens, ticks))| (seq, date, model, tokens, ticks)),
     );
     populate_grok_turn_days(&mut turn_days, merged_turns);
-    merge_grok_turns_and_cumulative(turn_days, cumulative, project)
+    merge_grok_turns_and_cumulative(turn_days, cumulative, project, &inferred_buckets)
 }
 
 fn parse_grok_file(
@@ -4362,6 +4460,7 @@ fn parse_grok_file(
         let Some(model_usage) = body.usage.map(|u| u.model_usage) else {
             return;
         };
+        let ts_inferred = ev.timestamp.is_none();
         let ts = ev.timestamp.unwrap_or(fallback_ts);
 
         if body.session_update.as_deref() == Some("usage_update") {
@@ -4375,6 +4474,7 @@ fn parse_grok_file(
             if !changed.is_empty() {
                 events.push(CachedGrokEvent {
                     ts_unix_secs: ts,
+                    ts_inferred,
                     is_usage_update: true,
                     prompt_id: None,
                     model_usage: changed,
@@ -4393,6 +4493,7 @@ fn parse_grok_file(
         }
         events.push(CachedGrokEvent {
             ts_unix_secs: ts,
+            ts_inferred,
             is_usage_update: false,
             prompt_id,
             model_usage: non_empty,
@@ -4695,7 +4796,7 @@ fn collect_copilot_session_files(
         );
     }
     found.sort_by_key(|f| std::cmp::Reverse(f.mtime_secs));
-    found
+    dedup_hardlinked_candidates(found)
 }
 
 fn collect_copilot_otel_files_in(
@@ -4749,6 +4850,7 @@ fn collect_copilot_otel_files(
             .cmp(&a.mtime_nanos)
             .then_with(|| a.path.cmp(&b.path))
     });
+    let mut found = dedup_hardlinked_candidates(found);
     if found.len() > COPILOT_OTEL_MAX_FILES {
         *partial = true;
         found.truncate(COPILOT_OTEL_MAX_FILES);
@@ -4770,13 +4872,14 @@ fn replay_copilot_events(
     let mut bag = RollupBag::default();
     for ev in events {
         let project = ev.project.as_deref().unwrap_or(default_project).to_owned();
-        bag.add(
+        bag.add_with_estimated(
             dates.to_ymd(ev.ts_unix_secs),
             ev.model.clone(),
             project,
             ev.tokens,
             0,
             None,
+            ev.ts_inferred,
         );
     }
     bag.into_entries(ProviderId::GitHubCopilot)
@@ -4847,7 +4950,7 @@ struct CopilotRunState {
     start_ts: Option<u64>,
     has_shutdown: bool,
     usage_totals: BTreeMap<String, TokenCounts>,
-    shutdown_metrics: BTreeMap<String, (u64, TokenCounts)>,
+    shutdown_metrics: BTreeMap<String, (u64, TokenCounts, bool)>,
 }
 
 #[derive(Default)]
@@ -4863,12 +4966,13 @@ struct CopilotSessionParseState {
 impl CopilotSessionParseState {
     fn flush_current_run(&mut self) {
         let run = std::mem::take(&mut self.current_run);
-        for (model, (ts, shut_tok)) in run.shutdown_metrics {
+        for (model, (ts, shut_tok, ts_inferred)) in run.shutdown_metrics {
             let mut seen = run.usage_totals.get(&model).copied().unwrap_or_default();
             let residual = reconcile_copilot_overlap(shut_tok, &mut seen);
             if !residual.is_empty() {
                 self.usage_events.push(CachedCopilotEvent {
                     ts_unix_secs: ts,
+                    ts_inferred,
                     run_start_unix_secs: run.start_ts.map(|start| start.min(ts)),
                     is_shutdown_residual: true,
                     model,
@@ -4967,7 +5071,9 @@ impl CopilotSessionParseState {
         let model = clean_copilot_model(usage_data.model.as_deref())
             .or_else(|| self.current_model.clone())
             .unwrap_or_else(|| "unknown".to_owned());
-        let ts = env_ts.or(self.session_start_ts).unwrap_or(fallback_ts);
+        let parsed_ts = env_ts.or(self.session_start_ts);
+        let ts_inferred = parsed_ts.is_none();
+        let ts = parsed_ts.unwrap_or(fallback_ts);
         let entry = self
             .current_run
             .usage_totals
@@ -4976,6 +5082,7 @@ impl CopilotSessionParseState {
         *entry = entry.saturating_add(tokens);
         self.usage_events.push(CachedCopilotEvent {
             ts_unix_secs: ts,
+            ts_inferred,
             run_start_unix_secs: None,
             is_shutdown_residual: false,
             model,
@@ -5017,10 +5124,9 @@ impl CopilotSessionParseState {
                 self.current_run.start_ts = self.session_start_ts;
             }
         }
-        let ts = env_ts
-            .or(shutdown_run_key)
-            .or(self.session_start_ts)
-            .unwrap_or(fallback_ts);
+        let parsed_ts = env_ts.or(shutdown_run_key).or(self.session_start_ts);
+        let ts_inferred = parsed_ts.is_none();
+        let ts = parsed_ts.unwrap_or(fallback_ts);
         for (model_key, metric) in shutdown.model_metrics {
             let tokens = metric.usage.unwrap_or(metric.flat).to_normalized();
             if tokens.is_empty() {
@@ -5032,11 +5138,20 @@ impl CopilotSessionParseState {
             self.current_run
                 .shutdown_metrics
                 .entry(model)
-                .and_modify(|(prev_ts, prev_tok)| {
-                    *prev_ts = (*prev_ts).max(ts);
+                .and_modify(|(prev_ts, prev_tok, prev_inferred)| {
                     *prev_tok = max_inclusive_counts(*prev_tok, tokens);
+                    match (*prev_inferred, ts_inferred) {
+                        (true, false) => {
+                            *prev_ts = ts;
+                            *prev_inferred = false;
+                        }
+                        (false, true) => {}
+                        _ => {
+                            *prev_ts = (*prev_ts).max(ts);
+                        }
+                    }
                 })
-                .or_insert((ts, tokens));
+                .or_insert((ts, tokens, ts_inferred));
         }
     }
 
@@ -5297,10 +5412,13 @@ fn extract_otel_span_event(
         (None, Some(sid)) => Some(sid),
         _ => None,
     };
-    let ts_unix_secs = parse_otel_timestamp(span).unwrap_or(fallback_ts);
+    let parsed_ts = parse_otel_timestamp(span);
+    let ts_inferred = parsed_ts.is_none();
+    let ts_unix_secs = parsed_ts.unwrap_or(fallback_ts);
 
     Some(CachedCopilotEvent {
         ts_unix_secs,
+        ts_inferred,
         run_start_unix_secs: None,
         is_shutdown_residual: false,
         model,
@@ -5478,6 +5596,7 @@ struct PendingShutdownResidual {
     project: String,
     run_start_unix_secs: Option<u64>,
     shutdown_ts_unix_secs: u64,
+    ts_inferred: bool,
     tokens: TokenCounts,
 }
 
@@ -5573,21 +5692,23 @@ impl CopilotSessionCoverage {
                     project: proj.to_owned(),
                     run_start_unix_secs: ev.run_start_unix_secs,
                     shutdown_ts_unix_secs: ev.ts_unix_secs,
+                    ts_inferred: ev.ts_inferred,
                     tokens: ev.tokens,
                 });
                 continue;
             }
-            if is_in_recent_window(ev.ts_unix_secs, now_secs) {
+            if !ev.ts_inferred && is_in_recent_window(ev.ts_unix_secs, now_secs) {
                 *recent_tokens = recent_tokens.saturating_add(ev.tokens.total());
             }
             let date = dates.to_ymd(ev.ts_unix_secs);
-            bag.add(
+            bag.add_with_estimated(
                 date.clone(),
                 ev.model.clone(),
                 proj.to_owned(),
                 ev.tokens,
                 0,
                 None,
+                ev.ts_inferred,
             );
             if let Some(sid) = ev.session_id.as_deref() {
                 let key = (sid.to_owned(), date, ev.model.clone());
@@ -5946,7 +6067,7 @@ fn scan_copilot_otel(
         if tokens.is_empty() {
             continue;
         }
-        if is_in_recent_window(ev.ts_unix_secs, ctx.now_secs) {
+        if !ev.ts_inferred && is_in_recent_window(ev.ts_unix_secs, ctx.now_secs) {
             *recent_tokens = recent_tokens.saturating_add(tokens.total());
         }
         // Deduct newly emitted OTel spans from matching run-level shutdown residuals across
@@ -5970,17 +6091,27 @@ fn scan_copilot_otel(
             .or(usage_project.as_deref())
             .unwrap_or(UNATTRIBUTED_PROJECT)
             .to_owned();
-        bag.add(date, ev.model, project, tokens, 0, None);
+        bag.add_with_estimated(date, ev.model, project, tokens, 0, None, ev.ts_inferred);
     }
 
     for res in coverage.shutdown_residuals {
         if res.tokens.is_empty() {
             continue;
         }
-        *recent_tokens =
-            recent_tokens.saturating_add(recent_tokens_for_shutdown_residual(&res, ctx.now_secs));
+        if !res.ts_inferred {
+            *recent_tokens = recent_tokens
+                .saturating_add(recent_tokens_for_shutdown_residual(&res, ctx.now_secs));
+        }
         let date = ctx.dates.to_ymd(res.shutdown_ts_unix_secs);
-        bag.add(date, res.model, res.project, res.tokens, 0, None);
+        bag.add_with_estimated(
+            date,
+            res.model,
+            res.project,
+            res.tokens,
+            0,
+            None,
+            res.ts_inferred,
+        );
     }
     bag.into_entries(ProviderId::GitHubCopilot)
 }
@@ -8148,6 +8279,13 @@ fn scan_home_spend_logs(
         undated_tier_a,
         recent_tokens,
     ));
+    // Core scanners emit `estimated_date` strictly on mtime fallback; OpenCode step-weighted
+    // splits run later inside `finalize_spend_coverage` so this never flags OpenCode.
+    for entry in &entries {
+        if entry.estimated_date {
+            undated_tier_a.insert(entry.provider);
+        }
+    }
     entries
 }
 
@@ -8261,21 +8399,24 @@ fn scan_kimi_spend_logs(
     let mut found_any = false;
     let mut all_events = Vec::new();
     let mut fallback_entries = Vec::new();
-    for (pruned_root, files) in roots {
-        if !files.is_empty() {
-            found_any = true;
-        }
-        for file in files {
-            all_events.extend(load_or_parse_extra_events(
-                ctx,
-                file,
-                updates,
-                seen_keys,
-                &mut prov_partial,
-                crate::kimi_local::parse_kimi_file,
-            ));
-        }
-        let pruned = collect_pruned_extra_events(ctx, &pruned_root, seen_keys);
+    let (pruned_roots, root_files): (Vec<String>, Vec<Vec<CandidateFile>>) =
+        roots.into_iter().unzip();
+    let files = dedup_hardlinked_candidates(root_files.into_iter().flatten().collect());
+    if !files.is_empty() {
+        found_any = true;
+    }
+    for file in files {
+        all_events.extend(load_or_parse_extra_events(
+            ctx,
+            file,
+            updates,
+            seen_keys,
+            &mut prov_partial,
+            crate::kimi_local::parse_kimi_file,
+        ));
+    }
+    for pruned_root in &pruned_roots {
+        let pruned = collect_pruned_extra_events(ctx, pruned_root, seen_keys);
         all_events.extend(pruned.events);
         fallback_entries.extend(pruned.fallback_entries);
     }
@@ -17960,6 +18101,251 @@ mod tests {
                 "dropped warm-cache events must not report complete zero spend"
             );
         }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hardlinked_logs_without_ids_are_counted_once() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let home = tmp.path();
+        let cache_dir = home.join(".cache");
+        let agy_a = home.join(".gemini/antigravity-cli/brain/conv-a/.system_generated/logs");
+        let agy_b = home.join(".gemini/antigravity-cli/brain/conv-b/.system_generated/logs");
+        fs::create_dir_all(&agy_a)?;
+        fs::create_dir_all(&agy_b)?;
+        let agy_src = agy_a.join("transcript.jsonl");
+        let agy_dst = agy_b.join("transcript.jsonl");
+        fs::write(
+            &agy_src,
+            r#"{"created_at":"2026-12-20T10:00:00Z","model":"gemini-4-neon","input_tokens":100,"output_tokens":50,"cache_read_tokens":0}"#,
+        )?;
+        fs::hard_link(&agy_src, &agy_dst)?;
+
+        let claude_a = home.join(".claude/projects/-h-a");
+        let claude_b = home.join(".claude/projects/-h-b");
+        fs::create_dir_all(&claude_a)?;
+        fs::create_dir_all(&claude_b)?;
+        let claude_src = claude_a.join("s1.jsonl");
+        let claude_dst = claude_b.join("s2.jsonl");
+        fs::write(
+            &claude_src,
+            r#"{"timestamp":"2026-12-20T10:00:00Z","message":{"model":"claude-sonnet-4-6","usage":{"input_tokens":200,"output_tokens":40}}}"#,
+        )?;
+        fs::hard_link(&claude_src, &claude_dst)?;
+
+        let fs_handle = RealFileSystem::with_home(home.to_string_lossy().into_owned());
+        let clock = VirtualClock::new(1_797_760_860);
+        let snap = probe_spend(
+            &fs_handle,
+            &NullCommandRunner,
+            &clock,
+            0,
+            7,
+            Some(&cache_dir),
+            false,
+        );
+        let agy = snap
+            .by_provider
+            .iter()
+            .find(|p| p.provider_id == ProviderId::GoogleUltra)
+            .ok_or("missing GoogleUltra")?;
+        let claude = snap
+            .by_provider
+            .iter()
+            .find(|p| p.provider_id == ProviderId::ClaudePro)
+            .ok_or("missing ClaudePro")?;
+        assert_eq!(agy.today_tokens, 150);
+        assert_eq!(claude.today_tokens, 240);
+        Ok(())
+    }
+
+    fn assert_inferred_mtime_provider(
+        id: ProviderId,
+        rel_path: &str,
+        content: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let home = tmp.path();
+        let cache_dir = home.join(".cache");
+        let full = home.join(rel_path);
+        let parent = full.parent().ok_or("missing parent")?;
+        fs::create_dir_all(parent)?;
+        fs::write(&full, content)?;
+        let mtime = RealFileSystem::with_home(home.to_string_lossy().into_owned())
+            .mtime_unix_secs(&full.to_string_lossy())?;
+        let fs_handle = RealFileSystem::with_home(home.to_string_lossy().into_owned());
+        let clock = VirtualClock::new(mtime.saturating_add(60));
+        let dates = super::DateMapper::FixedOffset(0);
+        let probe = super::probe_spend_inner(
+            &fs_handle,
+            &NullCommandRunner,
+            &clock,
+            &dates,
+            7,
+            Some(&cache_dir),
+            false,
+            false,
+        );
+        assert!(probe.snapshot.has_estimated_daily, "provider {id:?}");
+        assert_eq!(
+            probe.snapshot.recent_tokens_per_min, None,
+            "provider {id:?}"
+        );
+        assert!(probe.undated_providers.contains(&id), "provider {id:?}");
+        assert!(
+            probe.snapshot.pricing_note.contains("inferred file dates"),
+            "provider {id:?}: {}",
+            probe.snapshot.pricing_note
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn mtime_fallback_sets_ts_inferred_across_all_core_scanners()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let cases = [
+            (
+                ProviderId::ClaudePro,
+                ".claude/projects/-h-p/s.jsonl",
+                r#"{"message":{"id":"msg-no-ts","model":"claude-sonnet-4-6","usage":{"input_tokens":100,"output_tokens":20}}}"#,
+            ),
+            (
+                ProviderId::ChatGptPlus,
+                ".codex/sessions/2026/12/20/rollout-no-ts.jsonl",
+                r#"{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":120,"output_tokens":30}}}}"#,
+            ),
+            (
+                ProviderId::GoogleUltra,
+                ".gemini/antigravity-cli/brain/c1/.system_generated/logs/transcript.jsonl",
+                r#"{"model":"gemini-4-neon","input_tokens":90,"output_tokens":10}"#,
+            ),
+            (
+                ProviderId::GrokUltra,
+                ".grok/sessions/ws/s1/updates.jsonl",
+                r#"{"params":{"update":{"sessionUpdate":"turn_completed","usage":{"modelUsage":{"grok-3":{"inputTokens":80,"outputTokens":20}}}}}}"#,
+            ),
+            (
+                ProviderId::GitHubCopilot,
+                ".copilot/session-state/s1/events.jsonl",
+                r#"{"type":"assistant.usage","data":{"model":"gpt-4o","inputTokens":70,"outputTokens":30}}"#,
+            ),
+        ];
+        for (id, rel, body) in cases {
+            assert_inferred_mtime_provider(id, rel, body)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn codex_parent_thread_id_variants_absorb_prefix_and_keep_cli_source()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let home = tmp.path();
+        let cache_dir = home.join(".cache");
+        let dir = home.join(".codex/sessions/2026/12/20");
+        fs::create_dir_all(&dir)?;
+        let lines = [
+            (
+                "rollout-top.jsonl",
+                r#"{"type":"session_meta","timestamp":"2026-12-20T10:00:00Z","payload":{"id":"child-top","parent_thread_id":"p1","cwd":"/src/pace","timestamp":"2026-12-20T10:00:00Z"}}
+{"type":"event_msg","timestamp":"2026-12-20T09:59:00Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":500,"output_tokens":100}}}}
+{"type":"event_msg","timestamp":"2026-12-20T10:00:00Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":600,"output_tokens":120}}}}
+{"type":"event_msg","timestamp":"2026-12-20T10:01:00Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":700,"output_tokens":150}}}}"#,
+            ),
+            (
+                "rollout-nested.jsonl",
+                r#"{"type":"session_meta","timestamp":"2026-12-20T10:00:00Z","payload":{"id":"child-nested","source":{"subagent":{"thread_spawn":{"parent_thread_id":"p2"}}},"cwd":"/src/pace","timestamp":"2026-12-20T10:00:00Z"}}
+{"type":"event_msg","timestamp":"2026-12-20T09:59:00Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":400,"output_tokens":50}}}}
+{"type":"event_msg","timestamp":"2026-12-20T10:01:00Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":450,"output_tokens":75}}}}"#,
+            ),
+            (
+                "rollout-cli.jsonl",
+                r#"{"type":"session_meta","timestamp":"2026-12-20T10:00:00Z","payload":{"id":"cli-root","source":"cli","cwd":"/src/pace","timestamp":"2026-12-20T10:00:00Z"}}
+{"type":"event_msg","timestamp":"2026-12-20T10:00:30Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100,"output_tokens":20}}}}"#,
+            ),
+        ];
+        for (name, body) in lines {
+            fs::write(dir.join(name), body)?;
+        }
+        let fs_handle = RealFileSystem::with_home(home.to_string_lossy().into_owned());
+        let clock = VirtualClock::new(1_797_760_900);
+        let snap = probe_spend(
+            &fs_handle,
+            &NullCommandRunner,
+            &clock,
+            0,
+            7,
+            Some(&cache_dir),
+            false,
+        );
+        // top: (700-600)+(150-120)=130; nested: (450-400)+(75-50)=75; cli: 120 => total 325.
+        let codex = snap
+            .by_provider
+            .iter()
+            .find(|p| p.provider_id == ProviderId::ChatGptPlus)
+            .ok_or("missing ChatGptPlus")?;
+        assert_eq!(codex.today_tokens, 325);
+        Ok(())
+    }
+
+    #[test]
+    fn claude_merge_prefers_explicit_timestamp_over_inferred()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut map = std::collections::HashMap::new();
+        let inferred = super::ClaudeMessageRollup {
+            message_id: Some("msg-1".to_owned()),
+            date: "2026-12-21".to_owned(),
+            ts_unix_secs: Some(1_797_850_000),
+            ts_inferred: true,
+            model: "claude-sonnet-4-6".to_owned(),
+            project: "pace".to_owned(),
+            tokens: pace_core::TokenCounts {
+                input: 100,
+                output: 50,
+                cache_read: 0,
+                cache_write: 0,
+                reasoning: 0,
+            },
+            cache_write_1h_tokens: 0,
+        };
+        let explicit = super::ClaudeMessageRollup {
+            date: "2026-12-20".to_owned(),
+            ts_unix_secs: Some(1_797_760_800),
+            ts_inferred: false,
+            ..inferred.clone()
+        };
+        super::merge_claude_message(&mut map, "msg-1".to_owned(), inferred.clone());
+        super::merge_claude_message(&mut map, "msg-1".to_owned(), explicit.clone());
+        let merged = map.get("msg-1").ok_or("missing merged")?;
+        assert!(!merged.ts_inferred);
+        assert_eq!(merged.date, "2026-12-20");
+        assert_eq!(merged.ts_unix_secs, Some(1_797_760_800));
+
+        // Reverse order: explicit first, then higher-token-rank inferred record.
+        let higher_inferred = super::ClaudeMessageRollup {
+            message_id: Some("msg-2".to_owned()),
+            tokens: pace_core::TokenCounts {
+                input: 300,
+                output: 90,
+                cache_read: 0,
+                cache_write: 0,
+                reasoning: 0,
+            },
+            ..inferred
+        };
+        let explicit_first = super::ClaudeMessageRollup {
+            message_id: Some("msg-2".to_owned()),
+            ..explicit
+        };
+        super::merge_claude_message(&mut map, "msg-2".to_owned(), explicit_first);
+        super::merge_claude_message(&mut map, "msg-2".to_owned(), higher_inferred);
+        let merged_rev = map.get("msg-2").ok_or("missing merged rev")?;
+        assert!(!merged_rev.ts_inferred);
+        assert_eq!(merged_rev.date, "2026-12-20");
+        assert_eq!(merged_rev.ts_unix_secs, Some(1_797_760_800));
+        assert_eq!(merged_rev.tokens.input, 300);
+        assert_eq!(merged_rev.tokens.output, 90);
         Ok(())
     }
 }
