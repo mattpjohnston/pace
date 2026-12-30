@@ -8,7 +8,8 @@ use pace_core::{
     SpendRollupEntry, SpendSnapshot, TokenCounts, UsdAmount, VirtualClock, WindowDuration,
     WindowKind, budget_used_ratio, build_dashboard, build_spend_snapshot, calendar_day_window,
     calendar_month_window, days_since_epoch_to_ymd, evaluate_pace, make_budget_quota_window,
-    remaining_secs, run_simulation, select_bottleneck, unix_secs_to_ymd, ymd_to_days_since_epoch,
+    remaining_secs, run_simulation, select_bottleneck, unix_secs_to_ymd, warmup_secs_for_window,
+    ymd_to_days_since_epoch,
 };
 use proptest::prelude::*;
 
@@ -79,7 +80,7 @@ fn ratio_and_usd_reject_illegal_states_and_edge_cases() -> Result<(), Box<dyn st
     let quantized = UsdAmount::new(12.34567)?;
     assert_eq!(serde_json::to_string(&quantized)?, "12.3457");
 
-    // PaceStatus::BurningHot rejects illegal overrun_ratio on deserialize.
+    // PaceStatus::BurningHot rejects illegal overrun_ratio and mixed optional fields on deserialize.
     assert!(
         serde_json::from_str::<PaceStatus>(
             r#"{"kind":"burning_hot","overrun_ratio":0.5,"projected_exhaustion_secs":10}"#
@@ -91,6 +92,27 @@ fn ratio_and_usd_reject_illegal_states_and_edge_cases() -> Result<(), Box<dyn st
             r#"{"kind":"burning_hot","overrun_ratio":100.5,"projected_exhaustion_secs":10}"#
         )
         .is_err()
+    );
+    assert!(
+        serde_json::from_str::<PaceStatus>(r#"{"kind":"burning_hot","overrun_ratio":2.0}"#)
+            .is_err()
+    );
+    assert!(
+        serde_json::from_str::<PaceStatus>(
+            r#"{"kind":"burning_hot","projected_exhaustion_secs":10}"#
+        )
+        .is_err()
+    );
+    assert_eq!(
+        serde_json::from_str::<PaceStatus>(r#"{"kind":"burning_hot"}"#)?,
+        PaceStatus::BurningHot {
+            overrun_ratio: None,
+            projected_exhaustion_secs: None,
+        }
+    );
+    assert_eq!(
+        serde_json::from_str::<PaceStatus>(r#"{"kind":"early_burst"}"#)?,
+        PaceStatus::EarlyBurst
     );
 
     // Sub-100% ratios never round up to 100% while not exhausted.
@@ -212,32 +234,34 @@ fn missing_reset_timing_only_reports_exhaustion_at_the_limit()
 
 #[test]
 fn edge_cases_for_zero_elapsed_one_sec_window_and_subsecond_eta() {
-    // e == 0, u > 0 -> BurningHot with exact overrun_ratio and eta == 0
-    let burst = evaluate_pace(
+    // e == 0, 0 < u < 50% -> EarlyBurst (warm-up guard suppresses premature alarm)
+    let low_burst = evaluate_pace(
         Ratio::from_parts(250_000, 1_000_000).unwrap_or(Ratio::ZERO),
         Ratio::ZERO,
         WindowDuration::MONTHLY_30D,
     );
-    assert!(matches!(
-        burst,
-        PaceStatus::BurningHot {
-            overrun_ratio,
-            projected_exhaustion_secs: 0,
-        } if (overrun_ratio - 25.0).abs() < 1e-9
-    ));
+    assert_eq!(low_burst, PaceStatus::EarlyBurst);
 
     let tiny_burst = evaluate_pace(
         Ratio::from_parts(1, 1_000_000).unwrap_or(Ratio::ZERO),
         Ratio::ZERO,
         WindowDuration::MONTHLY_30D,
     );
-    assert!(matches!(
-        tiny_burst,
+    assert_eq!(tiny_burst, PaceStatus::EarlyBurst);
+
+    // e == 0, u >= 50% -> BurningHot with omitted overrun_ratio and projected_exhaustion_secs
+    let high_burst = evaluate_pace(
+        Ratio::from_parts(500_000, 1_000_000).unwrap_or(Ratio::ZERO),
+        Ratio::ZERO,
+        WindowDuration::ROLLING_5H,
+    );
+    assert_eq!(
+        high_burst,
         PaceStatus::BurningHot {
-            overrun_ratio,
-            projected_exhaustion_secs: 0,
-        } if (overrun_ratio - 1.0001).abs() < 1e-9
-    ));
+            overrun_ratio: None,
+            projected_exhaustion_secs: None,
+        }
+    );
 
     // w == 1 second -> projected_exhaustion_secs < resets_in_secs == 1 (so 0)
     let one_sec = WindowDuration::new(1).unwrap_or(WindowDuration::ROLLING_5H);
@@ -249,20 +273,23 @@ fn edge_cases_for_zero_elapsed_one_sec_window_and_subsecond_eta() {
     assert!(matches!(
         pace_1s,
         PaceStatus::BurningHot {
-            overrun_ratio,
-            projected_exhaustion_secs: 0,
+            overrun_ratio: Some(overrun_ratio),
+            projected_exhaustion_secs: Some(0),
         } if (overrun_ratio - 2.0).abs() < 1e-9
     ));
 
-    // Half-up rounding tie check: 30_001 / 20_000 = 1.50005 -> rounds half-up to 1.5001x.
+    // Half-up rounding tie check past 5h warm-up (e = 10% = 30m): 150_005 / 100_000 = 1.50005 -> 1.5001x.
     let half_up = evaluate_pace(
-        Ratio::from_parts(30_001, 1_000_000).unwrap_or(Ratio::ZERO),
-        Ratio::from_parts(20_000, 1_000_000).unwrap_or(Ratio::ZERO),
+        Ratio::from_parts(150_005, 1_000_000).unwrap_or(Ratio::ZERO),
+        Ratio::from_parts(100_000, 1_000_000).unwrap_or(Ratio::ZERO),
         WindowDuration::ROLLING_5H,
     );
     assert!(matches!(
         half_up,
-        PaceStatus::BurningHot { overrun_ratio, .. } if (overrun_ratio - 1.5001).abs() < 1e-9
+        PaceStatus::BurningHot {
+            overrun_ratio: Some(overrun_ratio),
+            ..
+        } if (overrun_ratio - 1.5001).abs() < 1e-9
     ));
 
     let max_overrun = evaluate_pace(
@@ -272,7 +299,10 @@ fn edge_cases_for_zero_elapsed_one_sec_window_and_subsecond_eta() {
     );
     assert!(matches!(
         max_overrun,
-        PaceStatus::BurningHot { overrun_ratio, .. } if (overrun_ratio - 99.99).abs() < 1e-9
+        PaceStatus::BurningHot {
+            overrun_ratio: Some(overrun_ratio),
+            ..
+        } if (overrun_ratio - 99.99).abs() < 1e-9
     ));
 
     // raw_eta < 1.0s -> floors cleanly to 0 without exceeding resets_in_secs
@@ -284,10 +314,66 @@ fn edge_cases_for_zero_elapsed_one_sec_window_and_subsecond_eta() {
     assert!(matches!(
         subsec,
         PaceStatus::BurningHot {
-            projected_exhaustion_secs: 0,
+            projected_exhaustion_secs: Some(0),
             ..
         }
     ));
+}
+
+#[test]
+fn warmup_boundaries_and_fifty_percent_override() -> Result<(), DomainError> {
+    let cases = [
+        (WindowDuration::ROLLING_5H, 900_u64, 49_999_u64, 50_000_u64),
+        (WindowDuration::DAILY_24H, 900_u64, 10_416_u64, 10_417_u64),
+        (
+            WindowDuration::WEEKLY_7D,
+            21_600_u64,
+            35_714_u64,
+            35_715_u64,
+        ),
+        (
+            WindowDuration::MONTHLY_30D,
+            86_400_u64,
+            33_333_u64,
+            33_334_u64,
+        ),
+    ];
+    for (window, expected_warmup, before_ppm, at_ppm) in cases {
+        assert_eq!(warmup_secs_for_window(window), expected_warmup);
+        let below_override = Ratio::from_parts(499_999, 1_000_000)?;
+        let at_override = Ratio::from_parts(500_000, 1_000_000)?;
+        assert_eq!(
+            evaluate_pace(
+                below_override,
+                Ratio::from_parts(before_ppm, 1_000_000)?,
+                window
+            ),
+            PaceStatus::EarlyBurst
+        );
+        assert!(matches!(
+            evaluate_pace(
+                below_override,
+                Ratio::from_parts(at_ppm, 1_000_000)?,
+                window
+            ),
+            PaceStatus::BurningHot {
+                overrun_ratio: Some(_),
+                projected_exhaustion_secs: Some(_),
+            }
+        ));
+        assert!(matches!(
+            evaluate_pace(
+                at_override,
+                Ratio::from_parts(before_ppm, 1_000_000)?,
+                window
+            ),
+            PaceStatus::BurningHot {
+                overrun_ratio: Some(_),
+                projected_exhaustion_secs: Some(_),
+            }
+        ));
+    }
+    Ok(())
 }
 
 #[test]
@@ -306,7 +392,7 @@ fn deterministic_simulation_is_reproducible_and_handles_zero_ticks()
         step_secs: 300,
     })?;
     assert_eq!(golden.resets_observed, 12);
-    assert_eq!(golden.burning_hot_events, 566);
+    assert_eq!(golden.burning_hot_events, 471);
     assert_eq!(golden.exhausted_events, 791);
 
     for seed in [1_u64, 7, 42, 1337, 99_999] {
@@ -812,31 +898,26 @@ proptest! {
             prop_assert_eq!(used.percent_rounded(), 100);
         } else {
             prop_assert!(used.percent_rounded() <= 99);
-            if elapsed_ppm == 0 {
-                if used_ppm == 0 {
-                    match actual {
-                        PaceStatus::OnPace { headroom } => prop_assert_eq!(headroom.to_ppm(), 0),
-                        other => prop_assert!(false, "expected OnPace at (0,0), got {other:?}"),
-                    }
-                } else {
-                    let expected_bps = u128::from(used_ppm).clamp(10_001, 999_900);
-                    let expected_overrun =
-                        f64::from(u32::try_from(expected_bps).unwrap_or(999_900)) / 10_000.0;
-                    match actual {
-                        PaceStatus::BurningHot { overrun_ratio, projected_exhaustion_secs } => {
-                            prop_assert!((overrun_ratio - expected_overrun).abs() < 1e-12);
-                            prop_assert_eq!(projected_exhaustion_secs, 0);
-                        }
-                        other => prop_assert!(false, "expected BurningHot at (u>0, 0), got {other:?}"),
-                    }
-                }
-            } else if used_ppm <= elapsed_ppm {
+            let warmup_secs = u128::from(warmup_secs_for_window(window));
+            let in_warmup = elapsed_ppm == 0
+                || u128::from(elapsed_ppm) * u128::from(window_secs) < warmup_secs * 1_000_000;
+            if used_ppm <= elapsed_ppm {
                 match actual {
                     PaceStatus::OnPace { headroom } => {
                         prop_assert_eq!(headroom.to_ppm(), elapsed_ppm - used_ppm);
                     }
                     other => prop_assert!(false, "expected OnPace, got {other:?}"),
                 }
+            } else if used_ppm < 500_000 && in_warmup {
+                prop_assert_eq!(actual, PaceStatus::EarlyBurst);
+            } else if elapsed_ppm == 0 {
+                prop_assert_eq!(
+                    actual,
+                    PaceStatus::BurningHot {
+                        overrun_ratio: None,
+                        projected_exhaustion_secs: None,
+                    }
+                );
             } else {
                 let num = u128::from(1_000_000 - used_ppm)
                     * u128::from(elapsed_ppm)
@@ -850,7 +931,10 @@ proptest! {
                 let expected_overrun = f64::from(expected_bps) / 10_000.0;
 
                 match actual {
-                    PaceStatus::BurningHot { overrun_ratio, projected_exhaustion_secs } => {
+                    PaceStatus::BurningHot {
+                        overrun_ratio: Some(overrun_ratio),
+                        projected_exhaustion_secs: Some(projected_exhaustion_secs),
+                    } => {
                         prop_assert!((overrun_ratio - expected_overrun).abs() < 1e-12);
                         prop_assert_eq!(projected_exhaustion_secs, exact_eta);
                         if resets > 0 {
@@ -1822,7 +1906,7 @@ struct RankingFixtureCase {
 fn bottleneck_ranking_matches_shared_parity_fixture() -> Result<(), Box<dyn std::error::Error>> {
     let raw = include_str!("fixtures/bottleneck_ranking_cases.json");
     let cases: Vec<RankingFixtureCase> = serde_json::from_str(raw)?;
-    assert_eq!(cases.len(), 12);
+    assert_eq!(cases.len(), 16);
 
     for tc in cases {
         let mut snaps = Vec::with_capacity(tc.providers.len());
@@ -1846,8 +1930,8 @@ fn bottleneck_ranking_matches_shared_parity_fixture() -> Result<(), Box<dyn std:
                 qw.resets_in_secs = w.resets_in_secs;
                 if let (Some(eta), Some(overrun)) = (w.override_eta_secs, w.override_overrun) {
                     qw.pace = PaceStatus::BurningHot {
-                        overrun_ratio: overrun,
-                        projected_exhaustion_secs: eta,
+                        overrun_ratio: Some(overrun),
+                        projected_exhaustion_secs: Some(eta),
                     };
                 }
                 wins.push(qw);

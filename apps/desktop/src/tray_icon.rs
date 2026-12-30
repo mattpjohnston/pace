@@ -59,7 +59,9 @@ const fn window_severity(pace: &PaceStatus) -> PillSeverity {
     match pace {
         PaceStatus::Exhausted => PillSeverity::Exhausted,
         PaceStatus::BurningHot { .. } => PillSeverity::BurningHot,
-        PaceStatus::OnPace { .. } | PaceStatus::Unknown => PillSeverity::Normal,
+        PaceStatus::OnPace { .. } | PaceStatus::EarlyBurst | PaceStatus::Unknown => {
+            PillSeverity::Normal
+        }
     }
 }
 

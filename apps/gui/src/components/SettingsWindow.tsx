@@ -477,6 +477,7 @@ function paceSeverityRank(pace: PaceStatus): number {
     case "burning_hot":
       return 1;
     case "on_pace":
+    case "early_burst":
     case "unknown":
       return 0;
   }
@@ -1037,12 +1038,14 @@ export function computeTrayPreview(
         ? `Exhausted (${b.provider_short} ${lbl})`
         : b.pace.kind === "burning_hot"
           ? `Burning hot (${b.provider_short} ${lbl}, ${formatPaceVerdict(b.pace, b.used_percent / 100)})`
-          : b.pace.kind === "on_pace"
-            ? `On pace (${b.provider_short} ${lbl}, ${b.used_percent}% used)`
-            : b.resets_in_secs !== null ||
-                (b.resets_at_unix_secs !== null && b.resets_at_unix_secs !== undefined)
-              ? `Pace unknown (${b.provider_short} ${lbl}, ${b.used_percent}% used)`
-              : `Reset unknown (${b.provider_short} ${lbl}, ${b.used_percent}% used)`;
+          : b.pace.kind === "early_burst"
+            ? `Early burst (${b.provider_short} ${lbl}, ${b.used_percent}% used)`
+            : b.pace.kind === "on_pace"
+              ? `On pace (${b.provider_short} ${lbl}, ${b.used_percent}% used)`
+              : b.resets_in_secs !== null ||
+                  (b.resets_at_unix_secs !== null && b.resets_at_unix_secs !== undefined)
+                ? `Pace unknown (${b.provider_short} ${lbl}, ${b.used_percent}% used)`
+                : `Reset unknown (${b.provider_short} ${lbl}, ${b.used_percent}% used)`;
     const bottleneckIdx = findBottleneckProviderIndex(snapshot.providers, b);
     const bottleneckProvider = bottleneckIdx >= 0 ? snapshot.providers[bottleneckIdx] : undefined;
     const bottleneckFreshLabel = formatFreshnessTagLabel(fresh.bottleneckTag, bottleneckProvider);

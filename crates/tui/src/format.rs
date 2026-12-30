@@ -131,13 +131,18 @@ pub fn format_duration_compact(total_secs: u64) -> String {
 pub fn format_pace_verdict(pace: &PaceStatus, used: Ratio) -> String {
     match pace {
         PaceStatus::OnPace { .. } => "on pace".to_owned(),
+        PaceStatus::EarlyBurst => "early burst".to_owned(),
         PaceStatus::BurningHot {
-            projected_exhaustion_secs,
+            projected_exhaustion_secs: Some(eta),
             ..
         } => {
-            let eta = format_duration_compact(*projected_exhaustion_secs);
-            format!("out in ~{eta} !")
+            let eta_text = format_duration_compact(*eta);
+            format!("out in ~{eta_text} !")
         }
+        PaceStatus::BurningHot {
+            projected_exhaustion_secs: None,
+            ..
+        } => "burst at reset !".to_owned(),
         PaceStatus::Exhausted => "exhausted x".to_owned(),
         PaceStatus::Unknown => {
             if used.to_ppm() == 0 {

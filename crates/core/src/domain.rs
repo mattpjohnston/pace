@@ -1133,9 +1133,12 @@ enum RawPaceStatus {
     OnPace {
         headroom: Ratio,
     },
+    EarlyBurst,
     BurningHot {
-        overrun_ratio: f64,
-        projected_exhaustion_secs: u64,
+        #[serde(default)]
+        overrun_ratio: Option<f64>,
+        #[serde(default)]
+        projected_exhaustion_secs: Option<u64>,
     },
     Exhausted,
     Unknown,
@@ -1150,12 +1153,16 @@ pub enum PaceStatus {
         /// Normalized headroom (`elapsed - used`).
         headroom: Ratio,
     },
+    /// Consumed quota exceeds elapsed time during the window warm-up below 50% usage.
+    EarlyBurst,
     /// Consumed quota exceeds the elapsed-time pace marker and risks early exhaustion.
     BurningHot {
-        /// Multiplier over neutral pace (`used / elapsed`, capped at `99.99`).
-        overrun_ratio: f64,
-        /// Projected seconds until 100% exhaustion at the current burn rate.
-        projected_exhaustion_secs: u64,
+        /// Multiplier over neutral pace (`used / elapsed`, capped at `99.99`), omitted at `elapsed == 0`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        overrun_ratio: Option<f64>,
+        /// Projected seconds until 100% exhaustion at the current burn rate, omitted at `elapsed == 0`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        projected_exhaustion_secs: Option<u64>,
     },
     /// Quota has reached 100% consumption.
     Exhausted,
@@ -1168,20 +1175,30 @@ impl<'de> Deserialize<'de> for PaceStatus {
         let raw = RawPaceStatus::deserialize(deserializer)?;
         match raw {
             RawPaceStatus::OnPace { headroom } => Ok(Self::OnPace { headroom }),
+            RawPaceStatus::EarlyBurst => Ok(Self::EarlyBurst),
             RawPaceStatus::BurningHot {
                 overrun_ratio,
                 projected_exhaustion_secs,
-            } => {
-                if !overrun_ratio.is_finite() || overrun_ratio <= 1.0 || overrun_ratio > 99.99 {
-                    return Err(serde::de::Error::custom(format!(
-                        "burning_hot overrun_ratio must be in (1.0, 99.99], got {overrun_ratio}"
-                    )));
+            } => match (overrun_ratio, projected_exhaustion_secs) {
+                (Some(ratio), Some(eta)) => {
+                    if !ratio.is_finite() || ratio <= 1.0 || ratio > 99.99 {
+                        return Err(serde::de::Error::custom(format!(
+                            "burning_hot overrun_ratio must be in (1.0, 99.99], got {ratio}"
+                        )));
+                    }
+                    Ok(Self::BurningHot {
+                        overrun_ratio: Some(ratio),
+                        projected_exhaustion_secs: Some(eta),
+                    })
                 }
-                Ok(Self::BurningHot {
-                    overrun_ratio,
-                    projected_exhaustion_secs,
-                })
-            }
+                (None, None) => Ok(Self::BurningHot {
+                    overrun_ratio: None,
+                    projected_exhaustion_secs: None,
+                }),
+                (Some(_), None) | (None, Some(_)) => Err(serde::de::Error::custom(
+                    "burning_hot overrun_ratio and projected_exhaustion_secs must both be present or both omitted",
+                )),
+            },
             RawPaceStatus::Exhausted => Ok(Self::Exhausted),
             RawPaceStatus::Unknown => Ok(Self::Unknown),
         }

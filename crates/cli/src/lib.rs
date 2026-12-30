@@ -66,7 +66,7 @@ const fn pace_css_class(
     match pace {
         PaceStatus::BurningHot { .. } => "burning-hot",
         PaceStatus::Exhausted => "exhausted",
-        PaceStatus::OnPace { .. } => {
+        PaceStatus::OnPace { .. } | PaceStatus::EarlyBurst => {
             if degraded_count > 0 {
                 "degraded"
             } else if has_stale_or_failing {
@@ -151,7 +151,9 @@ fn build_tooltip_lines(snapshot: &DashboardSnapshot) -> String {
                     let marker = match w.pace {
                         PaceStatus::BurningHot { .. } => " !",
                         PaceStatus::Exhausted => " x",
-                        PaceStatus::OnPace { .. } | PaceStatus::Unknown => "",
+                        PaceStatus::OnPace { .. }
+                        | PaceStatus::EarlyBurst
+                        | PaceStatus::Unknown => "",
                     };
                     lines.push(format!(
                         "{label} {}{pool}: {}% (resets {}){}{}",
@@ -259,7 +261,7 @@ fn render_text(snapshot: &DashboardSnapshot) -> String {
             let flag = match b.pace {
                 PaceStatus::BurningHot { .. } => " [HOT]",
                 PaceStatus::Exhausted => " [EXHAUSTED]",
-                PaceStatus::OnPace { .. } => "",
+                PaceStatus::OnPace { .. } | PaceStatus::EarlyBurst => "",
                 PaceStatus::Unknown => " [?]",
             };
             let tag_note = fresh
@@ -356,7 +358,7 @@ fn render_waybar(snapshot: &DashboardSnapshot) -> Result<String, serde_json::Err
             let marker = match b.pace {
                 PaceStatus::BurningHot { .. } => " !",
                 PaceStatus::Exhausted => " x",
-                PaceStatus::OnPace { .. } => "",
+                PaceStatus::OnPace { .. } | PaceStatus::EarlyBurst => "",
                 PaceStatus::Unknown => " ?",
             };
             let stale_marker = if fresh.bottleneck_tag.is_some() {
@@ -473,7 +475,7 @@ fn render_tmux(snapshot: &DashboardSnapshot, color_mode: ColorMode) -> String {
                         provider, b.used_percent, reset
                     ),
                 ),
-                PaceStatus::OnPace { .. } => (
+                PaceStatus::OnPace { .. } | PaceStatus::EarlyBurst => (
                     normal_style,
                     format!(
                         "{} {}% · {reset}{stale_marker}{degraded}{stale_other}",
@@ -526,7 +528,7 @@ fn render_starship(snapshot: &DashboardSnapshot) -> String {
             let badge = match b.pace {
                 PaceStatus::BurningHot { .. } => "!",
                 PaceStatus::Exhausted => " x",
-                PaceStatus::OnPace { .. } => "",
+                PaceStatus::OnPace { .. } | PaceStatus::EarlyBurst => "",
                 PaceStatus::Unknown => "?",
             };
             let stale_marker = if fresh.bottleneck_tag.is_some() {
@@ -620,13 +622,15 @@ fn format_inspect_timing(
     });
     let verdict = match warning.window.pace {
         PaceStatus::OnPace { .. } => "on pace".to_owned(),
+        PaceStatus::EarlyBurst => "early burst".to_owned(),
         PaceStatus::BurningHot {
-            projected_exhaustion_secs,
+            projected_exhaustion_secs: Some(eta),
             ..
-        } => format!(
-            "out in ~{}",
-            format_duration_opt(Some(projected_exhaustion_secs))
-        ),
+        } => format!("out in ~{}", format_duration_opt(Some(eta))),
+        PaceStatus::BurningHot {
+            projected_exhaustion_secs: None,
+            ..
+        } => "burst at reset".to_owned(),
         PaceStatus::Exhausted => "exhausted".to_owned(),
         PaceStatus::Unknown => {
             if warning.window.used.to_ppm() == 0 {
@@ -1118,6 +1122,7 @@ pub(crate) const fn window_kind_slug(kind: WindowKind) -> &'static str {
 pub(crate) const fn pace_slug(pace: PaceStatus) -> &'static str {
     match pace {
         PaceStatus::OnPace { .. } => "on_pace",
+        PaceStatus::EarlyBurst => "early_burst",
         PaceStatus::BurningHot { .. } => "burning_hot",
         PaceStatus::Exhausted => "exhausted",
         PaceStatus::Unknown => "unknown",

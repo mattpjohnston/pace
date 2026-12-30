@@ -149,7 +149,7 @@ const fn evaluate_predicate(input: &MenuBarEvalInput<'_>, predicate: MenuBarPred
         MenuBarPredicate::WhenPaceAtLeast { min_severity } => match input.pace {
             PaceStatus::Exhausted => true,
             PaceStatus::BurningHot { .. } => matches!(min_severity, MenuBarSeverity::BurningHot),
-            PaceStatus::OnPace { .. } | PaceStatus::Unknown => false,
+            PaceStatus::OnPace { .. } | PaceStatus::EarlyBurst | PaceStatus::Unknown => false,
         },
         MenuBarPredicate::WhenUsedAtLeast { min_used_percent } => {
             let threshold = if min_used_percent > 100 {
@@ -177,7 +177,7 @@ const fn pace_marker_symbol(pace: &PaceStatus) -> &'static str {
         PaceStatus::BurningHot { .. } => " ▲",
         PaceStatus::Exhausted => " ×",
         PaceStatus::Unknown => " ?",
-        PaceStatus::OnPace { .. } => "",
+        PaceStatus::OnPace { .. } | PaceStatus::EarlyBurst => "",
     }
 }
 
@@ -316,8 +316,8 @@ mod tests {
 
     fn burning_hot() -> PaceStatus {
         PaceStatus::BurningHot {
-            overrun_ratio: 1.5,
-            projected_exhaustion_secs: 3_600,
+            overrun_ratio: Some(1.5),
+            projected_exhaustion_secs: Some(3_600),
         }
     }
 
@@ -409,9 +409,10 @@ mod tests {
     fn evaluates_all_four_predicates_and_boundaries() {
         let hot = burning_hot();
         let ok = on_pace();
+        let early = PaceStatus::EarlyBurst;
         let exhausted = PaceStatus::Exhausted;
 
-        // WhenPaceAtLeast: BurningHot matches BurningHot, not Exhausted; Exhausted matches both; OnPace matches neither.
+        // WhenPaceAtLeast: BurningHot matches BurningHot, not Exhausted; Exhausted matches both; OnPace and EarlyBurst match neither.
         let hot_rule = [MenuBarLayoutRule {
             token: MenuBarToken::Pace,
             when: MenuBarPredicate::WhenPaceAtLeast {
@@ -425,6 +426,17 @@ mod tests {
             },
         }];
         assert_eq!(render_menu_bar_rules(&base_input(&ok), &hot_rule), "");
+        assert_eq!(render_menu_bar_rules(&base_input(&early), &hot_rule), "");
+        assert_eq!(
+            render_menu_bar_rules(
+                &base_input(&early),
+                &[MenuBarLayoutRule {
+                    token: MenuBarToken::Pace,
+                    when: MenuBarPredicate::Always,
+                }],
+            ),
+            "72%"
+        );
         assert_eq!(render_menu_bar_rules(&base_input(&hot), &hot_rule), "72% ▲");
         assert_eq!(render_menu_bar_rules(&base_input(&hot), &exh_rule), "");
         assert_eq!(

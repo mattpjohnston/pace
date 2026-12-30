@@ -371,7 +371,7 @@ const fn pace_style(pace: &PaceStatus, color_mode: ColorMode) -> Style {
                 .fg(Color::Reset)
                 .bg(Color::Reset)
                 .add_modifier(Modifier::BOLD),
-            PaceStatus::OnPace { .. } | PaceStatus::Unknown => {
+            PaceStatus::OnPace { .. } | PaceStatus::EarlyBurst | PaceStatus::Unknown => {
                 Style::new().fg(Color::Reset).bg(Color::Reset)
             }
         }
@@ -381,7 +381,9 @@ const fn pace_style(pace: &PaceStatus, color_mode: ColorMode) -> Style {
                 Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD)
             }
             PaceStatus::Exhausted => Style::new().fg(Color::Red).add_modifier(Modifier::BOLD),
-            PaceStatus::OnPace { .. } | PaceStatus::Unknown => Style::new().fg(Color::Gray),
+            PaceStatus::OnPace { .. } | PaceStatus::EarlyBurst | PaceStatus::Unknown => {
+                Style::new().fg(Color::Gray)
+            }
         }
     }
 }

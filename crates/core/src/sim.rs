@@ -384,35 +384,44 @@ fn verify_snapshot_invariants(
                         projected_exhaustion_secs,
                     } => {
                         burning_hot += 1;
-                        if !overrun_ratio.is_finite()
-                            || overrun_ratio <= 1.0
-                            || overrun_ratio > 99.99
-                        {
-                            return Err(SimViolation {
-                                seed,
-                                tick,
-                                reason: format!(
-                                    "invalid overrun_ratio in BurningHot: {overrun_ratio}"
-                                ),
-                            });
-                        }
-                        if let Some(resets) = w.resets_in_secs
-                            && resets > 0
-                            && projected_exhaustion_secs >= resets
-                        {
-                            return Err(SimViolation {
-                                seed,
-                                tick,
-                                reason: format!(
-                                    "projected_exhaustion_secs ({projected_exhaustion_secs}) >= resets_in_secs ({resets})"
-                                ),
-                            });
+                        match (overrun_ratio, projected_exhaustion_secs) {
+                            (Some(ratio), Some(eta)) => {
+                                if !ratio.is_finite() || ratio <= 1.0 || ratio > 99.99 {
+                                    return Err(SimViolation {
+                                        seed,
+                                        tick,
+                                        reason: format!(
+                                            "invalid overrun_ratio in BurningHot: {ratio}"
+                                        ),
+                                    });
+                                }
+                                if let Some(resets) = w.resets_in_secs
+                                    && resets > 0
+                                    && eta >= resets
+                                {
+                                    return Err(SimViolation {
+                                        seed,
+                                        tick,
+                                        reason: format!(
+                                            "projected_exhaustion_secs ({eta}) >= resets_in_secs ({resets})"
+                                        ),
+                                    });
+                                }
+                            }
+                            (None, None) => {}
+                            (Some(_), None) | (None, Some(_)) => {
+                                return Err(SimViolation {
+                                    seed,
+                                    tick,
+                                    reason: "BurningHot overrun_ratio and projected_exhaustion_secs must both be present or both omitted".to_owned(),
+                                });
+                            }
                         }
                     }
                     PaceStatus::Exhausted => {
                         exhausted += 1;
                     }
-                    PaceStatus::OnPace { .. } | PaceStatus::Unknown => {}
+                    PaceStatus::OnPace { .. } | PaceStatus::EarlyBurst | PaceStatus::Unknown => {}
                 }
             }
         }
@@ -658,11 +667,28 @@ fn build_fleet_snapshot(
     Ok(build_dashboard(now, providers))
 }
 
+fn count_pace_events(snapshot: &DashboardSnapshot) -> (u64, u64) {
+    let mut burning_hot = 0_u64;
+    let mut exhausted = 0_u64;
+    for provider in &snapshot.providers {
+        if let ProviderState::Active { windows, .. } = &provider.state {
+            for w in windows {
+                match w.pace {
+                    PaceStatus::BurningHot { .. } => burning_hot += 1,
+                    PaceStatus::Exhausted => exhausted += 1,
+                    PaceStatus::OnPace { .. } | PaceStatus::EarlyBurst | PaceStatus::Unknown => {}
+                }
+            }
+        }
+    }
+    (burning_hot, exhausted)
+}
+
 fn verify_fleet_invariants(
     seed: u64,
     tick: u64,
     snapshot: &DashboardSnapshot,
-) -> Result<(), SimViolation> {
+) -> Result<(u64, u64), SimViolation> {
     if snapshot.bottleneck
         != select_bottleneck_at(snapshot.captured_at_unix_secs, &snapshot.providers)
     {
@@ -714,7 +740,7 @@ fn verify_fleet_invariants(
             reason: "fleet snapshot JSON round-trip mismatch".to_owned(),
         });
     }
-    Ok(())
+    Ok(count_pace_events(snapshot))
 }
 
 /// Runs a deterministic fleet simulation covering multi-account siblings, `Balance`, local
@@ -733,12 +759,16 @@ pub fn run_fleet_simulation(config: SimConfig) -> Result<SimReport, SimViolation
         SimProviderState::new(ProviderId::OpenCodeGo, 14_400),
     ];
     let mut resets_observed = 0_u64;
+    let mut burning_hot_events = 0_u64;
+    let mut exhausted_events = 0_u64;
     let mut final_snapshot = build_fleet_snapshot(0, clock.now_unix_secs(), &states, &mut rng)
         .map_err(|v| SimViolation {
             seed: config.seed,
             ..v
         })?;
-    verify_fleet_invariants(config.seed, 0, &final_snapshot)?;
+    let (bh0, ex0) = verify_fleet_invariants(config.seed, 0, &final_snapshot)?;
+    burning_hot_events += bh0;
+    exhausted_events += ex0;
 
     for tick in 1..=config.ticks {
         clock.advance(config.step_secs);
@@ -750,14 +780,16 @@ pub fn run_fleet_simulation(config: SimConfig) -> Result<SimReport, SimViolation
                 seed: config.seed,
                 ..v
             })?;
-        verify_fleet_invariants(config.seed, tick, &final_snapshot)?;
+        let (bh, ex) = verify_fleet_invariants(config.seed, tick, &final_snapshot)?;
+        burning_hot_events += bh;
+        exhausted_events += ex;
     }
 
     Ok(SimReport {
         seed: config.seed,
         ticks: config.ticks,
-        burning_hot_events: 0,
-        exhausted_events: 0,
+        burning_hot_events,
+        exhausted_events,
         resets_observed,
         final_snapshot,
     })
@@ -867,10 +899,8 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn verify_snapshot_invariants_counts_burning_hot_and_rejects_bad_bounds()
-    -> Result<(), DomainError> {
-        let valid_hot = QuotaWindow {
+    fn sample_hot_window() -> Result<QuotaWindow, DomainError> {
+        Ok(QuotaWindow {
             kind: WindowKind::Rolling5h,
             pool_label: None,
             used: Ratio::from_parts(400_000, 1_000_000)?,
@@ -878,8 +908,8 @@ mod tests {
             window_secs: WindowDuration::ROLLING_5H,
             resets_in_secs: Some(0),
             pace: PaceStatus::BurningHot {
-                overrun_ratio: 2.0,
-                projected_exhaustion_secs: 0,
+                overrun_ratio: Some(2.0),
+                projected_exhaustion_secs: Some(0),
             },
             observed_at_unix_secs: None,
             cost_usd: None,
@@ -887,70 +917,76 @@ mod tests {
             resets_at_unix_secs: None,
             is_local_budget: false,
             local_budget_live: false,
-        };
+        })
+    }
 
-        let make_dash = |first_win: QuotaWindow,
-                         second_win: Option<QuotaWindow>|
-         -> Result<DashboardSnapshot, DomainError> {
-            let mut providers = Vec::with_capacity(ProviderId::ALL.len());
-            for (idx, id) in ProviderId::ALL.iter().copied().enumerate() {
-                let state = match (idx, second_win.as_ref()) {
-                    (0, _) => ProviderState::Active {
-                        plan_label: NonEmptyLabel::new(id.display_name())?,
-                        windows: vec![first_win.clone()],
-                        sparkline: vec![40],
-                        allowance_history: Vec::new(),
-                        top_attribution: None,
-                    },
-                    (1, Some(w2)) => ProviderState::Active {
-                        plan_label: NonEmptyLabel::new(id.display_name())?,
-                        windows: vec![w2.clone()],
-                        sparkline: vec![40],
-                        allowance_history: Vec::new(),
-                        top_attribution: None,
-                    },
-                    _ => ProviderState::Degraded {
-                        reason: NonEmptyLabel::new("inactive in unit test")?,
-                    },
-                };
-                providers.push(ProviderSnapshot {
-                    id,
-                    display_name: NonEmptyLabel::new(id.display_name())?,
-                    short_code: NonEmptyLabel::new(id.short_code())?,
-                    account_label: None,
-                    account_active: None,
-                    source_health: SourceHealth::LiveLocal,
-                    detected_path: None,
-                    state,
-                    last_attempt: None,
-                    reset_tokens: None,
-                    quota_model: None,
-                    credit_balances: Vec::new(),
-                });
-            }
-            Ok(build_dashboard(1_765_000_000, providers))
-        };
+    fn make_test_sim_dash(
+        first_win: &QuotaWindow,
+        second_win: Option<&QuotaWindow>,
+    ) -> Result<DashboardSnapshot, DomainError> {
+        let mut providers = Vec::with_capacity(ProviderId::ALL.len());
+        for (idx, id) in ProviderId::ALL.iter().copied().enumerate() {
+            let state = match (idx, second_win) {
+                (0, _) => ProviderState::Active {
+                    plan_label: NonEmptyLabel::new(id.display_name())?,
+                    windows: vec![first_win.clone()],
+                    sparkline: vec![40],
+                    allowance_history: Vec::new(),
+                    top_attribution: None,
+                },
+                (1, Some(w2)) => ProviderState::Active {
+                    plan_label: NonEmptyLabel::new(id.display_name())?,
+                    windows: vec![w2.clone()],
+                    sparkline: vec![40],
+                    allowance_history: Vec::new(),
+                    top_attribution: None,
+                },
+                _ => ProviderState::Degraded {
+                    reason: NonEmptyLabel::new("inactive in unit test")?,
+                },
+            };
+            providers.push(ProviderSnapshot {
+                id,
+                display_name: NonEmptyLabel::new(id.display_name())?,
+                short_code: NonEmptyLabel::new(id.short_code())?,
+                account_label: None,
+                account_active: None,
+                source_health: SourceHealth::LiveLocal,
+                detected_path: None,
+                state,
+                last_attempt: None,
+                reset_tokens: None,
+                quota_model: None,
+                credit_balances: Vec::new(),
+            });
+        }
+        Ok(build_dashboard(1_765_000_000, providers))
+    }
 
-        let two_hot = make_dash(valid_hot.clone(), Some(valid_hot.clone()))?;
+    #[test]
+    fn verify_snapshot_invariants_counts_burning_hot_and_rejects_bad_bounds()
+    -> Result<(), DomainError> {
+        let valid_hot = sample_hot_window()?;
+        let two_hot = make_test_sim_dash(&valid_hot, Some(&valid_hot))?;
         assert_eq!(verify_snapshot_invariants(1, 0, &two_hot), Ok((2, 0)));
 
         let mut max_valid_hot = valid_hot.clone();
         max_valid_hot.pace = PaceStatus::BurningHot {
-            overrun_ratio: 99.99,
-            projected_exhaustion_secs: 0,
+            overrun_ratio: Some(99.99),
+            projected_exhaustion_secs: Some(0),
         };
         assert_eq!(
-            verify_snapshot_invariants(1, 0, &make_dash(max_valid_hot, None)?),
+            verify_snapshot_invariants(1, 0, &make_test_sim_dash(&max_valid_hot, None)?),
             Ok((1, 0))
         );
 
         for bad_overrun in [f64::INFINITY, 1.0, 100.0] {
             let mut bad_win = valid_hot.clone();
             bad_win.pace = PaceStatus::BurningHot {
-                overrun_ratio: bad_overrun,
-                projected_exhaustion_secs: 0,
+                overrun_ratio: Some(bad_overrun),
+                projected_exhaustion_secs: Some(0),
             };
-            let bad_dash = make_dash(bad_win, None)?;
+            let bad_dash = make_test_sim_dash(&bad_win, None)?;
             assert!(matches!(
                 verify_snapshot_invariants(1, 0, &bad_dash),
                 Err(err) if err.reason.contains("invalid overrun_ratio")
@@ -960,13 +996,37 @@ mod tests {
         let mut bad_eta = valid_hot;
         bad_eta.resets_in_secs = Some(5);
         bad_eta.pace = PaceStatus::BurningHot {
-            overrun_ratio: 2.0,
-            projected_exhaustion_secs: 5,
+            overrun_ratio: Some(2.0),
+            projected_exhaustion_secs: Some(5),
         };
-        let bad_eta_dash = make_dash(bad_eta, None)?;
+        let bad_eta_dash = make_test_sim_dash(&bad_eta, None)?;
         assert!(matches!(
             verify_snapshot_invariants(1, 0, &bad_eta_dash),
             Err(err) if err.reason.contains("projected_exhaustion_secs")
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn verify_snapshot_invariants_handles_optional_burst_fields() -> Result<(), DomainError> {
+        let mut none_hot = sample_hot_window()?;
+        none_hot.pace = PaceStatus::BurningHot {
+            overrun_ratio: None,
+            projected_exhaustion_secs: None,
+        };
+        assert_eq!(
+            verify_snapshot_invariants(1, 0, &make_test_sim_dash(&none_hot, None)?),
+            Ok((1, 0))
+        );
+
+        let mut mixed_hot = sample_hot_window()?;
+        mixed_hot.pace = PaceStatus::BurningHot {
+            overrun_ratio: Some(2.0),
+            projected_exhaustion_secs: None,
+        };
+        assert!(matches!(
+            verify_snapshot_invariants(1, 0, &make_test_sim_dash(&mixed_hot, None)?),
+            Err(err) if err.reason.contains("both be present or both omitted")
         ));
         Ok(())
     }

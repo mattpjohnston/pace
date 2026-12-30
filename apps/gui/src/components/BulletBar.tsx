@@ -71,11 +71,16 @@ export function BulletBar(props: BulletBarProps) {
     const base = ariaVerdict();
     if (
       w.pace.kind === "burning_hot" &&
-      Number.isFinite(w.pace.overrun_ratio) &&
-      w.pace.overrun_ratio >= 1.1 &&
-      w.pace.overrun_ratio < 10
+      w.pace.overrun_ratio !== null &&
+      w.pace.overrun_ratio !== undefined &&
+      Number.isFinite(w.pace.overrun_ratio)
     ) {
-      return `${w.pace.overrun_ratio.toFixed(1)}× pace · ${base}`;
+      if (w.pace.overrun_ratio >= 10) {
+        return `>10× pace · ${base}`;
+      }
+      if (w.pace.overrun_ratio >= 1.05) {
+        return `${w.pace.overrun_ratio.toFixed(1)}× pace · ${base}`;
+      }
     }
     return base;
   };

@@ -38,6 +38,13 @@ interface FixtureCase {
   }>;
 }
 
+function warmupSecsForWindow(windowSecs: number): number {
+  if (windowSecs >= 28 * 86_400) return 86_400;
+  if (windowSecs >= 7 * 86_400) return 21_600;
+  if (windowSecs >= 18_000) return 900;
+  return Math.floor(windowSecs / 20);
+}
+
 function buildPace(w: FixtureWindow): PaceStatus {
   if (w.override_eta_secs !== undefined && w.override_overrun !== undefined) {
     return {
@@ -55,20 +62,22 @@ function buildPace(w: FixtureWindow): PaceStatus {
   if (w.used_ppm <= w.elapsed_ppm) {
     return { kind: "on_pace", headroom: (w.elapsed_ppm - w.used_ppm) / 1_000_000 };
   }
+  const warmupSecs = warmupSecsForWindow(w.window_secs);
+  const inWarmup = w.elapsed_ppm === 0 || w.elapsed_ppm * w.window_secs < warmupSecs * 1_000_000;
+  if (w.used_ppm < 500_000 && inWarmup) {
+    return { kind: "early_burst" };
+  }
+  if (w.elapsed_ppm === 0) {
+    return { kind: "burning_hot" };
+  }
   const resets =
     w.resets_in_secs ??
     Math.max(0, w.window_secs - Math.floor((w.elapsed_ppm * w.window_secs) / 1_000_000));
-  const rawEta =
-    w.elapsed_ppm === 0
-      ? 0
-      : Math.floor(
-          ((1_000_000 - w.used_ppm) * w.elapsed_ppm * w.window_secs) / (w.used_ppm * 1_000_000),
-        );
+  const rawEta = Math.floor(
+    ((1_000_000 - w.used_ppm) * w.elapsed_ppm * w.window_secs) / (w.used_ppm * 1_000_000),
+  );
   const eta = Math.min(rawEta, Math.max(0, resets - 1));
-  const overrun =
-    w.elapsed_ppm === 0
-      ? Math.max(1.0001, w.used_ppm / 10_000)
-      : Math.min(99.99, Math.max(1.0001, w.used_ppm / w.elapsed_ppm));
+  const overrun = Math.min(99.99, Math.max(1.0001, w.used_ppm / w.elapsed_ppm));
   return { kind: "burning_hot", overrun_ratio: overrun, projected_exhaustion_secs: eta };
 }
 
