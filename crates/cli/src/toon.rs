@@ -1,8 +1,9 @@
 use crate::{pace_slug, quota_model_slug, source_health_slug, window_kind_slug};
 use pace_core::{
-    BottleneckSummary, CreditBalanceEntry, DashboardSnapshot, NonEmptyLabel, ProviderId,
-    ProviderState, QuotaWindow, RefreshAttemptKind, UsdAmount, format_currency_balance,
-    snapshot_ref_now,
+    BottleneckSummary, CreditBalanceEntry, DailySpendBucket, DashboardSnapshot, ModelSpendSummary,
+    NonEmptyLabel, ProjectSpendSummary, ProviderId, ProviderSpendSummary, ProviderState,
+    QuotaWindow, Ratio, RefreshAttemptKind, SpendSnapshot, SpendTotals, UsdAmount,
+    format_currency_balance, snapshot_ref_now,
 };
 
 const fn provider_status_slug(state: &ProviderState) -> &'static str {
@@ -150,6 +151,23 @@ fn format_usd_amount(amount: UsdAmount) -> String {
 
 fn format_opt_usd_amount(value: Option<UsdAmount>) -> String {
     value.map_or_else(|| "null".to_owned(), format_usd_amount)
+}
+
+fn format_usd_f64(value: f64) -> String {
+    if !value.is_finite() || value <= 0.0 {
+        return "0".to_owned();
+    }
+    let raw = format!("{value:.6}");
+    let trimmed = raw.trim_end_matches('0').trim_end_matches('.');
+    if trimmed.is_empty() || trimmed == "-0" {
+        "0".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn format_opt_ratio_pct(value: Option<Ratio>) -> String {
+    value.map_or_else(|| "null".to_owned(), |r| r.percent_rounded().to_string())
 }
 
 fn push_bottleneck(lines: &mut Vec<String>, bottleneck: Option<&BottleneckSummary>) {
@@ -337,6 +355,180 @@ pub fn render_toon(snapshot: &DashboardSnapshot) -> String {
     let (active_windows, active_balances) = push_providers_table(&mut lines, snapshot, ref_now);
     push_windows_table(&mut lines, &active_windows);
     push_credit_balances_table(&mut lines, &active_balances);
+
+    lines.join("\n")
+}
+
+fn push_spend_totals_table(lines: &mut Vec<String>, snapshot: &SpendSnapshot) {
+    lines.push(
+        "totals[3]{horizon,tokens,cost_usd,cache_savings_usd,cache_hit_pct,input,output,cache_read,cache_write,reasoning}:"
+            .to_owned(),
+    );
+    let rows: [(&str, &SpendTotals); 3] = [
+        ("today", &snapshot.today),
+        ("last_7d", &snapshot.last_7d),
+        ("period", &snapshot.period),
+    ];
+    for (horizon, totals) in rows {
+        lines.push(format!(
+            "  {horizon},{},{},{},{},{},{},{},{},{}",
+            totals.total_tokens,
+            format_usd_f64(totals.cost_usd),
+            format_usd_f64(totals.cache_savings_usd),
+            format_opt_ratio_pct(totals.cache_hit_ratio),
+            totals.tokens.input,
+            totals.tokens.output,
+            totals.tokens.cache_read,
+            totals.tokens.cache_write,
+            totals.tokens.reasoning,
+        ));
+    }
+}
+
+fn push_spend_daily_table(lines: &mut Vec<String>, daily: &[DailySpendBucket]) {
+    lines.push(format!(
+        "daily[{}]{{date,tokens,cost_usd,input,output,cache_read,cache_write,reasoning,has_unpriced,has_estimated}}:",
+        daily.len()
+    ));
+    for day in daily {
+        lines.push(format!(
+            "  {},{},{},{},{},{},{},{},{},{}",
+            encode_toon_scalar(&day.date),
+            day.total_tokens,
+            format_usd_f64(day.cost_usd),
+            day.tokens.input,
+            day.tokens.output,
+            day.tokens.cache_read,
+            day.tokens.cache_write,
+            day.tokens.reasoning,
+            format_bool(day.has_unpriced),
+            format_bool(day.has_estimated_allocation),
+        ));
+    }
+}
+
+fn push_spend_providers_table(lines: &mut Vec<String>, providers: &[ProviderSpendSummary]) {
+    lines.push(format!(
+        "by_provider[{}]{{provider,today_tokens,today_cost_usd,period_tokens,period_cost_usd,cache_savings_usd,cache_hit_pct,top_model,top_project,has_unpriced,today_has_unpriced,has_partial}}:",
+        providers.len()
+    ));
+    for p in providers {
+        lines.push(format!(
+            "  {},{},{},{},{},{},{},{},{},{},{},{}",
+            encode_toon_scalar(p.provider_id.wire_id()),
+            p.today_tokens,
+            format_usd_f64(p.today_cost_usd),
+            p.period_tokens,
+            format_usd_f64(p.period_cost_usd),
+            format_usd_f64(p.cache_savings_usd),
+            format_opt_ratio_pct(p.cache_hit_ratio),
+            format_opt_label(p.top_model.as_ref()),
+            format_opt_label(p.top_project.as_ref()),
+            format_bool(p.has_unpriced),
+            format_bool(p.today_has_unpriced),
+            format_bool(p.has_partial_coverage),
+        ));
+    }
+}
+
+fn push_spend_models_table(lines: &mut Vec<String>, models: &[ModelSpendSummary]) {
+    lines.push(format!(
+        "by_model[{}]{{provider,model,tokens,cost_usd,cache_hit_pct,priced,has_unpriced}}:",
+        models.len()
+    ));
+    for m in models {
+        lines.push(format!(
+            "  {},{},{},{},{},{},{}",
+            encode_toon_scalar(m.provider_id.wire_id()),
+            encode_toon_scalar(m.model.as_str()),
+            m.total_tokens,
+            format_usd_f64(m.cost_usd),
+            format_opt_ratio_pct(m.cache_hit_ratio),
+            format_bool(m.priced),
+            format_bool(m.has_unpriced),
+        ));
+    }
+}
+
+fn push_spend_projects_table(lines: &mut Vec<String>, projects: &[ProjectSpendSummary]) {
+    lines.push(format!(
+        "by_project[{}]{{project,tokens,cost_usd,providers,has_unpriced}}:",
+        projects.len()
+    ));
+    for p in projects {
+        let providers_cell = if p.providers.is_empty() {
+            "null".to_owned()
+        } else {
+            let joined = p
+                .providers
+                .iter()
+                .map(ProviderId::wire_id)
+                .collect::<Vec<_>>()
+                .join("|");
+            encode_toon_scalar(&joined)
+        };
+        lines.push(format!(
+            "  {},{},{},{},{}",
+            encode_toon_scalar(p.project.as_str()),
+            p.total_tokens,
+            format_usd_f64(p.cost_usd),
+            providers_cell,
+            format_bool(p.has_unpriced),
+        ));
+    }
+}
+
+fn push_spend_partial_providers_table(lines: &mut Vec<String>, providers: &[ProviderId]) {
+    if providers.is_empty() {
+        return;
+    }
+    lines.push(format!(
+        "partial_providers[{}]{{provider}}:",
+        providers.len()
+    ));
+    for provider in providers {
+        lines.push(format!("  {}", encode_toon_scalar(provider.wire_id())));
+    }
+}
+
+/// Renders a [`SpendSnapshot`] in Token-Oriented Object Notation (`TOON`).
+#[must_use]
+pub fn render_spend_toon(snapshot: &SpendSnapshot) -> String {
+    let mut lines = Vec::new();
+    lines.push(format!("schema_version: {}", snapshot.schema_version));
+    lines.push(format!("captured_at: {}", snapshot.captured_at_unix_secs));
+    lines.push(format!(
+        "today_date: {}",
+        encode_toon_scalar(&snapshot.today_date)
+    ));
+    lines.push(format!("window_days: {}", snapshot.window_days));
+    lines.push(format!(
+        "has_unpriced_models: {}",
+        format_bool(snapshot.has_unpriced_models)
+    ));
+    lines.push(format!(
+        "has_partial_coverage: {}",
+        format_bool(snapshot.has_partial_coverage)
+    ));
+    lines.push(format!(
+        "has_estimated_daily: {}",
+        format_bool(snapshot.has_estimated_daily)
+    ));
+    lines.push(format!(
+        "recent_tokens_per_min: {}",
+        format_opt_u64(snapshot.recent_tokens_per_min)
+    ));
+    lines.push(format!(
+        "pricing_note: {}",
+        encode_toon_scalar(&snapshot.pricing_note)
+    ));
+
+    push_spend_totals_table(&mut lines, snapshot);
+    push_spend_daily_table(&mut lines, &snapshot.daily);
+    push_spend_providers_table(&mut lines, &snapshot.by_provider);
+    push_spend_models_table(&mut lines, &snapshot.by_model);
+    push_spend_projects_table(&mut lines, &snapshot.by_project);
+    push_spend_partial_providers_table(&mut lines, &snapshot.partial_providers);
 
     lines.join("\n")
 }

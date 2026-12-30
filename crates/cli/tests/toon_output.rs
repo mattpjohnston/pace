@@ -1,8 +1,14 @@
-use pace_cli::{OutputFormat, encode_toon_scalar, render_status};
+use pace_cli::{
+    OutputFormat, SpendGroupBy, SpendOutputFormat, encode_toon_scalar, render_spend,
+    render_spend_toon, render_status,
+};
 use pace_core::{
-    DashboardSnapshot, NonEmptyLabel, ProviderId, ProviderSnapshot, ProviderState, QuotaModel,
-    Ratio, RefreshAttempt, RefreshAttemptKind, ResetTokensSummary, SourceHealth, UsdAmount,
-    WindowDuration, WindowKind, build_dashboard, pacing::make_quota_window,
+    CustomProviderId, DailySpendBucket, DashboardSnapshot, ModelSpendSummary, NonEmptyLabel,
+    ProjectSpendSummary, ProviderId, ProviderSnapshot, ProviderSpendSummary, ProviderState,
+    QuotaModel, Ratio, RefreshAttempt, RefreshAttemptKind, ResetTokensSummary, SourceHealth,
+    SpendRollupEntry, SpendSnapshot, SpendTotals, TokenCounts, UsdAmount, WindowDuration,
+    WindowKind, build_dashboard, build_spend_snapshot, days_since_epoch_to_ymd,
+    pacing::make_quota_window, ymd_to_days_since_epoch,
 };
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -37,6 +43,60 @@ const WINDOW_COLUMNS: [&str; 13] = [
     "budget_usd",
     "is_local_budget",
 ];
+
+const SPEND_TOTALS_COLUMNS: [&str; 10] = [
+    "horizon",
+    "tokens",
+    "cost_usd",
+    "cache_savings_usd",
+    "cache_hit_pct",
+    "input",
+    "output",
+    "cache_read",
+    "cache_write",
+    "reasoning",
+];
+
+const SPEND_DAILY_COLUMNS: [&str; 10] = [
+    "date",
+    "tokens",
+    "cost_usd",
+    "input",
+    "output",
+    "cache_read",
+    "cache_write",
+    "reasoning",
+    "has_unpriced",
+    "has_estimated",
+];
+
+const SPEND_PROVIDER_COLUMNS: [&str; 12] = [
+    "provider",
+    "today_tokens",
+    "today_cost_usd",
+    "period_tokens",
+    "period_cost_usd",
+    "cache_savings_usd",
+    "cache_hit_pct",
+    "top_model",
+    "top_project",
+    "has_unpriced",
+    "today_has_unpriced",
+    "has_partial",
+];
+
+const SPEND_MODEL_COLUMNS: [&str; 7] = [
+    "provider",
+    "model",
+    "tokens",
+    "cost_usd",
+    "cache_hit_pct",
+    "priced",
+    "has_unpriced",
+];
+
+const SPEND_PROJECT_COLUMNS: [&str; 5] =
+    ["project", "tokens", "cost_usd", "providers", "has_unpriced"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ToonVal {
@@ -406,9 +466,13 @@ fn full_active_fixture_dir() -> String {
     pb.to_string_lossy().into_owned()
 }
 
-fn run_pace(args: &[&str]) -> Result<String, Box<dyn Error>> {
+fn run_pace_raw(args: &[&str]) -> Result<std::process::Output, Box<dyn Error>> {
     let bin = env!("CARGO_BIN_EXE_pace");
-    let output = Command::new(bin).args(args).output()?;
+    Ok(Command::new(bin).args(args).output()?)
+}
+
+fn run_pace(args: &[&str]) -> Result<String, Box<dyn Error>> {
+    let output = run_pace_raw(args)?;
     assert!(
         output.status.success(),
         "pace {:?} failed: {}",
@@ -1433,18 +1497,8 @@ fn cli_e2e_status_toon_and_byte_size_savings_vs_json() -> Result<(), Box<dyn Err
 
     let compact_json = serde_json::to_string(&json_snap)?;
     let pretty_bytes = json_out.trim_end_matches('\n').len();
-    let compact_bytes = compact_json.len();
     let toon_bytes = toon_out.trim_end_matches('\n').len();
-    let pretty_tok = count_token_proxy(&json_out);
-    let compact_tok = count_token_proxy(&compact_json);
-    let toon_tok = count_token_proxy(&toon_out);
-    eprintln!(
-        "status full_active: pretty_json={pretty_bytes}B ({pretty_tok} tok), compact_json={compact_bytes}B ({compact_tok} tok), toon={toon_bytes}B ({toon_tok} tok) | vs pretty: {}B / {} tok | vs compact: {}B / {} tok",
-        format_pct_delta(pretty_bytes, toon_bytes),
-        format_pct_delta(pretty_tok, toon_tok),
-        format_pct_delta(compact_bytes, toon_bytes),
-        format_pct_delta(compact_tok, toon_tok),
-    );
+    log_and_measure_payload("status full_active", &json_out, &compact_json, &toon_out);
     assert!(
         toon_bytes * 100 <= pretty_bytes * 60,
         "expected TOON ({toon_bytes} B) to stay <= 60% of pretty JSON ({pretty_bytes} B)"
@@ -1849,6 +1903,523 @@ fn toon_status_decision_fields_round_trip() -> Result<(), Box<dyn Error>> {
             ToonVal::Int(10),
             ToonVal::Bool(true),
         ]
+    );
+    Ok(())
+}
+
+type SpendEdgeBreakdowns = (
+    Vec<ProviderSpendSummary>,
+    Vec<ModelSpendSummary>,
+    Vec<ProjectSpendSummary>,
+);
+
+fn build_spend_edge_breakdowns(
+    custom: ProviderId,
+    tok_a: TokenCounts,
+) -> Result<SpendEdgeBreakdowns, Box<dyn Error>> {
+    let by_provider = vec![ProviderSpendSummary {
+        provider_id: custom,
+        display_name: NonEmptyLabel::new("my-tool")?,
+        short_code: NonEmptyLabel::new("my-tool")?,
+        today_cost_usd: -1.5,
+        today_tokens: tok_a.total(),
+        period_cost_usd: 4.2,
+        period_tokens: tok_a.total(),
+        tokens: tok_a,
+        cache_savings_usd: 0.0,
+        cache_hit_ratio: Some(Ratio::new(0.67)?),
+        top_model: Some(NonEmptyLabel::new("true")?),
+        top_project: Some(NonEmptyLabel::new("-repo:a,b")?),
+        has_unpriced: true,
+        today_has_unpriced: false,
+        has_partial_coverage: true,
+    }];
+    let by_model = vec![ModelSpendSummary {
+        provider_id: custom,
+        model: NonEmptyLabel::new("model: \"v1\"\nfast")?,
+        tokens: tok_a,
+        total_tokens: tok_a.total(),
+        cost_usd: 4.2,
+        cache_hit_ratio: Some(Ratio::new(0.67)?),
+        priced: true,
+        has_unpriced: false,
+    }];
+    let by_project = vec![
+        ProjectSpendSummary {
+            project: NonEmptyLabel::new("null")?,
+            total_tokens: tok_a.total(),
+            cost_usd: 4.2,
+            providers: vec![ProviderId::ClaudePro, custom],
+            has_unpriced: false,
+        },
+        ProjectSpendSummary {
+            project: NonEmptyLabel::new("false")?,
+            total_tokens: 0,
+            cost_usd: 0.0,
+            providers: Vec::new(),
+            has_unpriced: true,
+        },
+    ];
+    Ok((by_provider, by_model, by_project))
+}
+
+fn build_spend_edge_snapshot() -> Result<SpendSnapshot, Box<dyn Error>> {
+    let custom = ProviderId::Custom(CustomProviderId::new("my-tool")?);
+    let tok_a = TokenCounts {
+        input: 100_000,
+        output: 20_000,
+        cache_read: 300_000,
+        cache_write: 50_000,
+        reasoning: 5_000,
+    };
+    let tok_b = TokenCounts {
+        input: 50_000,
+        output: 10_000,
+        cache_read: 0,
+        cache_write: 0,
+        reasoning: 0,
+    };
+    let (by_provider, by_model, by_project) = build_spend_edge_breakdowns(custom, tok_a)?;
+    Ok(SpendSnapshot {
+        schema_version: 1,
+        captured_at_unix_secs: 1_765_000_000,
+        today_date: "2025-12-06".to_owned(),
+        window_days: 7,
+        today: SpendTotals {
+            tokens: tok_a,
+            total_tokens: tok_a.total(),
+            cost_usd: 4.20,
+            cache_savings_usd: 0.000_001,
+            cache_hit_ratio: Some(Ratio::new(0.67)?),
+        },
+        last_7d: SpendTotals {
+            tokens: tok_a.saturating_add(tok_b),
+            total_tokens: tok_a.total() + tok_b.total(),
+            cost_usd: 10.00,
+            cache_savings_usd: -0.0,
+            cache_hit_ratio: None,
+        },
+        period: SpendTotals {
+            tokens: tok_a.saturating_add(tok_b),
+            total_tokens: tok_a.total() + tok_b.total(),
+            cost_usd: 100.0,
+            cache_savings_usd: 1e-9,
+            cache_hit_ratio: Some(Ratio::new(0.50)?),
+        },
+        daily: vec![
+            DailySpendBucket {
+                date: "2025-12-05".to_owned(),
+                cost_usd: f64::NAN,
+                tokens: tok_b,
+                total_tokens: tok_b.total(),
+                by_provider: Vec::new(),
+                has_unpriced: true,
+                has_estimated_allocation: true,
+            },
+            DailySpendBucket {
+                date: "2025-12-06".to_owned(),
+                cost_usd: f64::INFINITY,
+                tokens: tok_a,
+                total_tokens: tok_a.total(),
+                by_provider: Vec::new(),
+                has_unpriced: false,
+                has_estimated_allocation: false,
+            },
+        ],
+        by_provider,
+        by_model,
+        by_project,
+        has_unpriced_models: true,
+        has_partial_coverage: true,
+        partial_providers: vec![ProviderId::OpenCodeGo, custom],
+        has_estimated_daily: true,
+        recent_tokens_per_min: Some(12_345),
+        pricing_note: "rates: public, \"est\"\nflat-rate".to_owned(),
+    })
+}
+
+fn assert_spend_edge_breakdowns(parsed: &ParsedToonDoc) -> Result<(), Box<dyn Error>> {
+    let provider_table = parsed
+        .tables
+        .get("by_provider")
+        .ok_or("missing by_provider")?;
+    assert_eq!(provider_table.columns, SPEND_PROVIDER_COLUMNS);
+    assert_eq!(
+        provider_table.rows[0][0],
+        ToonVal::Str("custom:my-tool".to_owned())
+    );
+    assert_eq!(provider_table.rows[0][2], ToonVal::Int(0));
+    assert_eq!(provider_table.rows[0][7], ToonVal::Str("true".to_owned()));
+    assert_eq!(
+        provider_table.rows[0][8],
+        ToonVal::Str("-repo:a,b".to_owned())
+    );
+
+    let model_table = parsed.tables.get("by_model").ok_or("missing by_model")?;
+    assert_eq!(model_table.columns, SPEND_MODEL_COLUMNS);
+    assert_eq!(
+        model_table.rows[0][1],
+        ToonVal::Str("model: \"v1\"\nfast".to_owned())
+    );
+
+    let project_table = parsed
+        .tables
+        .get("by_project")
+        .ok_or("missing by_project")?;
+    assert_eq!(project_table.columns, SPEND_PROJECT_COLUMNS);
+    assert_eq!(project_table.rows[0][0], ToonVal::Str("null".to_owned()));
+    assert_eq!(
+        project_table.rows[0][3],
+        ToonVal::Str("claude_pro|custom:my-tool".to_owned())
+    );
+    assert_eq!(project_table.rows[1][0], ToonVal::Str("false".to_owned()));
+    assert_eq!(project_table.rows[1][3], ToonVal::Null);
+
+    let partial = parsed
+        .tables
+        .get("partial_providers")
+        .ok_or("missing partial_providers")?;
+    assert_eq!(partial.columns, vec!["provider".to_owned()]);
+    assert_eq!(
+        partial.rows,
+        vec![
+            vec![ToonVal::Str("open_code_go".to_owned())],
+            vec![ToonVal::Str("custom:my-tool".to_owned())],
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn toon_spend_populated_and_escaping_round_trip() -> Result<(), Box<dyn Error>> {
+    let snap = build_spend_edge_snapshot()?;
+    let toon = render_spend(&snap, SpendGroupBy::Provider, SpendOutputFormat::Toon)?;
+    assert_eq!(toon, render_spend_toon(&snap));
+    let parsed = parse_toon_doc(&toon)?;
+
+    assert_eq!(parsed.scalars.get("schema_version"), Some(&ToonVal::Int(1)));
+    assert_eq!(
+        parsed.scalars.get("captured_at"),
+        Some(&ToonVal::Int(1_765_000_000))
+    );
+    assert_eq!(
+        parsed.scalars.get("today_date"),
+        Some(&ToonVal::Str("2025-12-06".to_owned()))
+    );
+    assert_eq!(parsed.scalars.get("window_days"), Some(&ToonVal::Int(7)));
+    assert_eq!(
+        parsed.scalars.get("has_unpriced_models"),
+        Some(&ToonVal::Bool(true))
+    );
+    assert_eq!(
+        parsed.scalars.get("has_partial_coverage"),
+        Some(&ToonVal::Bool(true))
+    );
+    assert_eq!(
+        parsed.scalars.get("has_estimated_daily"),
+        Some(&ToonVal::Bool(true))
+    );
+    assert_eq!(
+        parsed.scalars.get("recent_tokens_per_min"),
+        Some(&ToonVal::Int(12_345))
+    );
+    assert_eq!(
+        parsed.scalars.get("pricing_note"),
+        Some(&ToonVal::Str(
+            "rates: public, \"est\"\nflat-rate".to_owned()
+        ))
+    );
+
+    let totals = parsed.tables.get("totals").ok_or("missing totals")?;
+    assert_eq!(totals.columns, SPEND_TOTALS_COLUMNS);
+    assert_eq!(totals.rows.len(), 3);
+    assert_eq!(totals.rows[0][0], ToonVal::Str("today".to_owned()));
+    assert_eq!(totals.rows[0][2], ToonVal::Decimal("4.2".to_owned()));
+    assert_eq!(totals.rows[0][3], ToonVal::Decimal("0.000001".to_owned()));
+    assert_eq!(totals.rows[0][4], ToonVal::Int(67));
+    assert_eq!(totals.rows[1][2], ToonVal::Int(10));
+    assert_eq!(totals.rows[1][3], ToonVal::Int(0));
+    assert_eq!(totals.rows[1][4], ToonVal::Null);
+    assert_eq!(totals.rows[2][2], ToonVal::Int(100));
+    assert_eq!(totals.rows[2][3], ToonVal::Int(0));
+
+    let daily = parsed.tables.get("daily").ok_or("missing daily")?;
+    assert_eq!(daily.columns, SPEND_DAILY_COLUMNS);
+    assert_eq!(daily.rows[0][2], ToonVal::Int(0));
+    assert_eq!(daily.rows[1][2], ToonVal::Int(0));
+    assert_eq!(daily.rows[0][8], ToonVal::Bool(true));
+    assert_eq!(daily.rows[0][9], ToonVal::Bool(true));
+
+    assert_spend_edge_breakdowns(&parsed)
+}
+
+#[test]
+fn toon_spend_empty_tables_omit_partial_providers() -> Result<(), Box<dyn Error>> {
+    let snap = build_spend_snapshot(1_765_000_000, 0, 7, &[]);
+    let toon = render_spend_toon(&snap);
+    assert!(!toon.contains("partial_providers["), "{toon}");
+    let parsed = parse_toon_doc(&toon)?;
+
+    assert_eq!(
+        parsed.scalars.get("recent_tokens_per_min"),
+        Some(&ToonVal::Null)
+    );
+    assert_eq!(parsed.tables.get("totals").map(|t| t.rows.len()), Some(3));
+    assert_eq!(parsed.tables.get("daily").map(|t| t.rows.len()), Some(7));
+    assert_eq!(
+        parsed.tables.get("by_provider").map(|t| t.rows.len()),
+        Some(0)
+    );
+    assert_eq!(parsed.tables.get("by_model").map(|t| t.rows.len()), Some(0));
+    assert_eq!(
+        parsed.tables.get("by_project").map(|t| t.rows.len()),
+        Some(0)
+    );
+    assert!(!parsed.tables.contains_key("partial_providers"));
+    Ok(())
+}
+
+#[test]
+fn cli_e2e_spend_toon_alias_json_and_conflict() -> Result<(), Box<dyn Error>> {
+    let fixture = full_active_fixture_dir();
+    let spend_toon = run_pace(&[
+        "spend",
+        "--days",
+        "30",
+        "--format",
+        "toon",
+        "--fixture-dir",
+        &fixture,
+        "--now",
+        "1765000000",
+    ])?;
+    let usage_toon = run_pace(&[
+        "usage",
+        "--days",
+        "30",
+        "--format",
+        "toon",
+        "--fixture-dir",
+        &fixture,
+        "--now",
+        "1765000000",
+    ])?;
+    assert_eq!(spend_toon, usage_toon);
+
+    let spend_json_flag = run_pace(&[
+        "spend",
+        "--days",
+        "30",
+        "--json",
+        "--fixture-dir",
+        &fixture,
+        "--now",
+        "1765000000",
+    ])?;
+    let spend_format_json = run_pace(&[
+        "spend",
+        "--days",
+        "30",
+        "--format",
+        "json",
+        "--fixture-dir",
+        &fixture,
+        "--now",
+        "1765000000",
+    ])?;
+    assert_eq!(spend_json_flag, spend_format_json);
+
+    let json_snap: SpendSnapshot = serde_json::from_str(&spend_json_flag)?;
+    let parsed = parse_toon_doc(&spend_toon)?;
+    assert_eq!(
+        parsed.scalars.get("window_days"),
+        Some(&ToonVal::Int(i64::from(json_snap.window_days)))
+    );
+    let totals = parsed.tables.get("totals").ok_or("missing totals")?;
+    assert_eq!(
+        totals.rows[0][1],
+        ToonVal::Int(i64::try_from(json_snap.today.total_tokens)?)
+    );
+    assert_eq!(
+        totals.rows[2][1],
+        ToonVal::Int(i64::try_from(json_snap.period.total_tokens)?)
+    );
+
+    for fmt in ["toon", "json", "text"] {
+        let conflict = run_pace_raw(&[
+            "spend",
+            "--json",
+            "--format",
+            fmt,
+            "--fixture-dir",
+            &fixture,
+            "--now",
+            "1765000000",
+        ])?;
+        assert_eq!(
+            conflict.status.code(),
+            Some(2),
+            "expected exit 2 for --json --format {fmt}, got {:?}",
+            conflict.status
+        );
+        assert!(
+            conflict.stdout.is_empty(),
+            "expected empty stdout on conflict for --json --format {fmt}"
+        );
+    }
+    Ok(())
+}
+
+fn build_dense_30d_spend_snapshot() -> Result<SpendSnapshot, Box<dyn Error>> {
+    let now = 1_765_000_000_u64;
+    let today_days = ymd_to_days_since_epoch("2025-12-06").ok_or("valid anchor date")?;
+    let specs: [(ProviderId, &str, &str); 8] = [
+        (ProviderId::ClaudePro, "claude-sonnet-4-6", "pace"),
+        (ProviderId::ClaudePro, "claude-opus-4-6", "compiler"),
+        (ProviderId::ChatGptPlus, "gpt-5.4", "pace"),
+        (ProviderId::ChatGptPlus, "gpt-5.4-mini", "infra"),
+        (ProviderId::GoogleUltra, "gemini-2.5-pro", "analytics"),
+        (ProviderId::OpenCodeGo, "gpt-5", "web-app"),
+        (ProviderId::GrokUltra, "grok-4", "cli-tools"),
+        (ProviderId::GrokUltra, "grok-code", "compiler"),
+    ];
+    let mut entries = Vec::with_capacity(30 * specs.len());
+    for offset in 0..30_i64 {
+        let date = days_since_epoch_to_ymd(today_days - offset);
+        let day_mult = u64::try_from(offset + 1)?;
+        for (idx, &(provider, model, project)) in specs.iter().enumerate() {
+            let m = u64::try_from(idx + 1)?;
+            entries.push(SpendRollupEntry {
+                date: date.clone(),
+                provider,
+                model: NonEmptyLabel::new(model)?,
+                project: NonEmptyLabel::new(project)?,
+                tokens: TokenCounts {
+                    input: 45_000 * m + 1_200 * day_mult,
+                    output: 9_500 * m + 400 * day_mult,
+                    cache_read: 180_000 * m + 5_000 * day_mult,
+                    cache_write: 12_000 * m + 300 * day_mult,
+                    reasoning: if idx % 2 == 0 { 2_500 * m } else { 0 },
+                },
+                cache_write_1h_tokens: 0,
+                reported_cost_microusd: None,
+                reported_cost_exact: None,
+                estimated_date: false,
+            });
+        }
+    }
+    Ok(build_spend_snapshot(now, 0, 30, &entries).with_recent_tokens_per_min(Some(14_200)))
+}
+
+fn toon_section_byte_breakdown(toon: &str) -> String {
+    let mut sections: Vec<(&str, usize)> = Vec::new();
+    let mut cur_name = "header";
+    let mut cur_bytes = 0_usize;
+    for line in toon.lines() {
+        if !line.starts_with("  ")
+            && (line == "bottleneck:" || (line.contains('[') && line.ends_with(':')))
+        {
+            sections.push((cur_name, cur_bytes));
+            cur_name = line.split(['[', ':']).next().unwrap_or("section");
+            cur_bytes = line.len() + 1;
+        } else {
+            cur_bytes += line.len() + 1;
+        }
+    }
+    sections.push((cur_name, cur_bytes));
+    sections
+        .into_iter()
+        .map(|(k, b)| format!("{k}={b}B"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn log_and_measure_payload(label: &str, pretty_json: &str, compact_json: &str, toon: &str) {
+    let pretty_b = pretty_json.trim_end_matches('\n').len();
+    let compact_b = compact_json.trim_end_matches('\n').len();
+    let toon_b = toon.trim_end_matches('\n').len();
+    let pretty_t = count_token_proxy(pretty_json);
+    let compact_t = count_token_proxy(compact_json);
+    let toon_t = count_token_proxy(toon);
+    let breakdown = toon_section_byte_breakdown(toon);
+    eprintln!(
+        "{label}: pretty_json={pretty_b}B ({pretty_t} tok), compact_json={compact_b}B ({compact_t} tok), toon={toon_b}B ({toon_t} tok) | vs pretty: {}B / {} tok | vs compact: {}B / {} tok | sections: {breakdown}",
+        format_pct_delta(pretty_b, toon_b),
+        format_pct_delta(pretty_t, toon_t),
+        format_pct_delta(compact_b, toon_b),
+        format_pct_delta(compact_t, toon_t),
+    );
+}
+
+#[test]
+fn cli_e2e_spend_toon_size_and_token_proxy_measurements() -> Result<(), Box<dyn Error>> {
+    let fixture = full_active_fixture_dir();
+    let full_pretty = run_pace(&[
+        "spend",
+        "--days",
+        "30",
+        "--format",
+        "json",
+        "--fixture-dir",
+        &fixture,
+        "--now",
+        "1765000000",
+    ])?;
+    let full_snap: SpendSnapshot = serde_json::from_str(&full_pretty)?;
+    let full_compact = serde_json::to_string(&full_snap)?;
+    let full_toon = run_pace(&[
+        "spend",
+        "--days",
+        "30",
+        "--format",
+        "toon",
+        "--fixture-dir",
+        &fixture,
+        "--now",
+        "1765000000",
+    ])?;
+    log_and_measure_payload("spend full_active", &full_pretty, &full_compact, &full_toon);
+
+    let dense_snap = build_dense_30d_spend_snapshot()?;
+    let dense_pretty = serde_json::to_string_pretty(&dense_snap)?;
+    let dense_compact = serde_json::to_string(&dense_snap)?;
+    let dense_toon = render_spend_toon(&dense_snap);
+    let dense_parsed = parse_toon_doc(&dense_toon)?;
+    assert_eq!(
+        dense_parsed.tables.get("daily").map(|t| t.rows.len()),
+        Some(30)
+    );
+    assert_eq!(
+        dense_parsed.tables.get("by_provider").map(|t| t.rows.len()),
+        Some(5)
+    );
+    assert_eq!(
+        dense_parsed.tables.get("by_model").map(|t| t.rows.len()),
+        Some(8)
+    );
+    assert_eq!(
+        dense_parsed.tables.get("by_project").map(|t| t.rows.len()),
+        Some(6)
+    );
+    log_and_measure_payload(
+        "spend dense 30d",
+        &dense_pretty,
+        &dense_compact,
+        &dense_toon,
+    );
+
+    assert!(
+        dense_toon.len() < dense_pretty.len() && dense_toon.len() < dense_compact.len(),
+        "expected dense 30d spend TOON ({} B) to beat both pretty ({} B) and compact ({} B) JSON",
+        dense_toon.len(),
+        dense_pretty.len(),
+        dense_compact.len()
+    );
+    assert!(
+        count_token_proxy(&dense_toon) < count_token_proxy(&dense_compact),
+        "expected dense 30d spend TOON token proxy ({}) to beat compact JSON ({})",
+        count_token_proxy(&dense_toon),
+        count_token_proxy(&dense_compact)
     );
     Ok(())
 }
