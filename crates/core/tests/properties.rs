@@ -7,8 +7,9 @@ use pace_core::{
     ProviderSnapshot, ProviderState, QuotaModel, QuotaWindow, Ratio, SimConfig, SourceHealth,
     SpendRollupEntry, SpendSnapshot, TokenCounts, UsdAmount, VirtualClock, WindowDuration,
     WindowKind, budget_used_ratio, build_dashboard, build_spend_snapshot, calendar_day_window,
-    calendar_month_window, days_since_epoch_to_ymd, evaluate_pace, make_budget_quota_window,
-    remaining_secs, run_simulation, select_bottleneck, unix_secs_to_ymd, warmup_secs_for_window,
+    calendar_month_window, days_since_epoch_to_ymd, evaluate_pace, format_on_pace_verdict,
+    format_sustainable_burn_rate, make_budget_quota_window, remaining_secs, run_simulation,
+    select_bottleneck, sustainable_burn_rate, unix_secs_to_ymd, warmup_secs_for_window,
     ymd_to_days_since_epoch,
 };
 use proptest::prelude::*;
@@ -1876,6 +1877,7 @@ struct RankingFixtureWindow {
     elapsed_ppm: Option<u64>,
     window_secs: u64,
     resets_in_secs: Option<u64>,
+    resets_at_unix_secs: Option<u64>,
     observed_at: u64,
     is_local_budget: bool,
     override_eta_secs: Option<u64>,
@@ -1906,7 +1908,7 @@ struct RankingFixtureCase {
 fn bottleneck_ranking_matches_shared_parity_fixture() -> Result<(), Box<dyn std::error::Error>> {
     let raw = include_str!("fixtures/bottleneck_ranking_cases.json");
     let cases: Vec<RankingFixtureCase> = serde_json::from_str(raw)?;
-    assert_eq!(cases.len(), 16);
+    assert_eq!(cases.len(), 19);
 
     for tc in cases {
         let mut snaps = Vec::with_capacity(tc.providers.len());
@@ -1928,6 +1930,7 @@ fn bottleneck_ranking_matches_shared_parity_fixture() -> Result<(), Box<dyn std:
                 .with_local_budget(w.is_local_budget)
                 .with_local_budget_live(w.is_local_budget);
                 qw.resets_in_secs = w.resets_in_secs;
+                qw.resets_at_unix_secs = w.resets_at_unix_secs;
                 if let (Some(eta), Some(overrun)) = (w.override_eta_secs, w.override_overrun) {
                     qw.pace = PaceStatus::BurningHot {
                         overrun_ratio: Some(overrun),
@@ -1991,4 +1994,164 @@ fn fleet_simulation_enforces_ranking_invariants_across_seeds()
         assert_eq!(first.final_snapshot.total_providers, 7);
     }
     Ok(())
+}
+
+fn sample_rate_window(
+    kind: WindowKind,
+    used_ppm: u64,
+    elapsed_ppm: Option<u64>,
+    w_secs: u64,
+    resets: Option<u64>,
+) -> Result<QuotaWindow, DomainError> {
+    let mut w = pace_core::make_quota_window(
+        kind,
+        None,
+        Ratio::from_parts(used_ppm, 1_000_000)?,
+        elapsed_ppm
+            .map(|e| Ratio::from_parts(e, 1_000_000))
+            .transpose()?,
+        WindowDuration::new(w_secs)?,
+        Some(1_765_000_000),
+        None,
+        None,
+    );
+    w.resets_in_secs = resets;
+    Ok(w)
+}
+
+#[test]
+fn format_sustainable_burn_rate_examples_match_ts() -> Result<(), Box<dyn std::error::Error>> {
+    let now = 1_765_000_000;
+    let formatted = [
+        (
+            WindowKind::Rolling5h,
+            720_000,
+            Some(400_000),
+            18_000,
+            Some(10_800),
+            Some("9.3%/hr"),
+        ),
+        (
+            WindowKind::DailyApi,
+            500_000,
+            Some(500_000),
+            86_400,
+            Some(43_200),
+            Some("4.1%/hr"),
+        ),
+        (
+            WindowKind::Weekly7d,
+            390_000,
+            Some(500_000),
+            604_800,
+            Some(302_400),
+            Some("17%/d"),
+        ),
+        (
+            WindowKind::Monthly,
+            420_000,
+            Some(500_000),
+            2_592_000,
+            Some(1_296_000),
+            Some("3.8%/d"),
+        ),
+        (
+            WindowKind::Weekly7d,
+            800_000,
+            Some(976_190),
+            604_800,
+            Some(14_400),
+            Some("5%/hr"),
+        ),
+        (
+            WindowKind::Rolling5h,
+            700_000,
+            Some(850_000),
+            18_000,
+            Some(2_700),
+            None,
+        ),
+        (
+            WindowKind::Rolling5h,
+            999_500,
+            Some(500_000),
+            18_000,
+            Some(9_000),
+            Some("<0.1%/hr"),
+        ),
+        (WindowKind::Weekly7d, 500_000, None, 604_800, None, None),
+        (WindowKind::Balance, 500_000, None, 2_592_000, None, None),
+        (
+            WindowKind::Rolling5h,
+            1_000_000,
+            Some(800_000),
+            18_000,
+            Some(3_600),
+            None,
+        ),
+    ];
+    for (kind, used, elapsed, w_secs, resets, expected) in formatted {
+        let win = sample_rate_window(kind, used, elapsed, w_secs, resets)?;
+        assert_eq!(format_sustainable_burn_rate(&win, now).as_deref(), expected);
+    }
+    assert_eq!(
+        format_on_pace_verdict(Ratio::from_parts(8_000, 1_000_000)?),
+        "on pace (+1%)"
+    );
+    assert_eq!(
+        format_on_pace_verdict(Ratio::from_parts(4_000, 1_000_000)?),
+        "on pace"
+    );
+    Ok(())
+}
+
+proptest! {
+    #[test]
+    fn sustainable_burn_rate_conserves_remaining_quota_and_never_fabricates(
+        used_ppm in 0_u32..=1_000_000,
+        window_secs in 1_u64..=5_000_000,
+        resets in 0_u64..=5_000_000,
+    ) {
+        let used = Ratio::from_parts(u64::from(used_ppm), 1_000_000).unwrap_or(Ratio::ZERO);
+        let window = WindowDuration::new(window_secs).unwrap_or(WindowDuration::ROLLING_5H);
+        let clamped_resets = resets.min(window_secs);
+        prop_assert_eq!(
+            sustainable_burn_rate(used, None, Some(clamped_resets), window, WindowKind::Rolling5h),
+            None
+        );
+        prop_assert_eq!(
+            sustainable_burn_rate(used, Some(Ratio::ZERO), Some(clamped_resets), window, WindowKind::Balance),
+            None
+        );
+        let actual = sustainable_burn_rate(
+            used,
+            Some(Ratio::ZERO),
+            Some(clamped_resets),
+            window,
+            WindowKind::Rolling5h,
+        );
+        if used_ppm >= 1_000_000 || clamped_resets == 0 {
+            prop_assert_eq!(actual, None);
+        } else {
+            let rate = actual.ok_or_else(|| proptest::test_runner::TestCaseError::fail("expected Some"))?;
+            let remaining = u128::from(1_000_000_u32 - used_ppm);
+            let eff_unit = u128::from(rate.unit.secs()).min(u128::from(clamped_resets));
+            prop_assert!(u128::from(rate.ppm_per_unit) <= remaining);
+            prop_assert!(
+                u128::from(rate.ppm_per_unit) * u128::from(clamped_resets) <= remaining * eff_unit
+            );
+            if used_ppm + 1 < 1_000_000 {
+                let higher = Ratio::from_parts(u64::from(used_ppm + 1), 1_000_000).unwrap_or(Ratio::ONE);
+                if let Some(next_rate) = sustainable_burn_rate(
+                    higher,
+                    Some(Ratio::ZERO),
+                    Some(clamped_resets),
+                    window,
+                    WindowKind::Rolling5h,
+                ) {
+                    prop_assert!(next_rate.ppm_per_unit <= rate.ppm_per_unit);
+                }
+            }
+        }
+    }
 }

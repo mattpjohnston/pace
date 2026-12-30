@@ -32,7 +32,7 @@ describe("BulletBar", () => {
     expect(screen.getByText("72%")).toBeTruthy();
     expect(screen.getByText("· 3h 00m")).toBeTruthy();
     expect(screen.getByText("1.8× pace · out in ~46m")).toBeTruthy();
-    expect(screen.getByText("28% left")).toBeTruthy();
+    expect(screen.getByText("28% left · 9.3%/hr")).toBeTruthy();
   });
 
   test("renders spend ratio alongside pace verdict without dropping pace", () => {
@@ -53,8 +53,8 @@ describe("BulletBar", () => {
     };
 
     render(() => <BulletBar providerName="OpenCode Go" window={win} />);
-    expect(screen.getByText("$4.20/$10 · on pace")).toBeTruthy();
-    expect(screen.getByText("58% left")).toBeTruthy();
+    expect(screen.getByText("$4.20/$10 · on pace (+8%)")).toBeTruthy();
+    expect(screen.getByText("58% left · 3.8%/d")).toBeTruthy();
 
     const fracWin: QuotaWindow = {
       ...win,
@@ -69,7 +69,7 @@ describe("BulletBar", () => {
     };
     render(() => <BulletBar providerName="OpenCode Go" window={fracWin} />);
     expect(screen.getByText("$1.25/$2.50 · on pace")).toBeTruthy();
-    expect(screen.getByText("50% left")).toBeTruthy();
+    expect(screen.getByText("50% left · 4.1%/hr")).toBeTruthy();
 
     // Exact half-up cent rounding matches Rust `format_usd_budget_pair` (1.125 -> $1.13).
     const halfCentWin: QuotaWindow = {
@@ -244,7 +244,31 @@ describe("BulletBar", () => {
       },
     };
     render(() => <BulletBar providerName="Codex" window={highOverrunWin} />);
-    expect(screen.getByText(">10× pace · out in ~10m")).toBeTruthy();
+    expect(screen.getByText("≥10× pace · out in ~10m")).toBeTruthy();
+
+    const edgeRoundWin: QuotaWindow = {
+      ...highOverrunWin,
+      pool_label: "9.96x",
+      pace: {
+        kind: "burning_hot",
+        overrun_ratio: 9.96,
+        projected_exhaustion_secs: 600,
+      },
+    };
+    render(() => <BulletBar providerName="Edge 9.96" window={edgeRoundWin} />);
+    expect(screen.getAllByText("≥10× pace · out in ~10m")).toHaveLength(2);
+
+    const exactTenWin: QuotaWindow = {
+      ...highOverrunWin,
+      pool_label: "10x",
+      pace: {
+        kind: "burning_hot",
+        overrun_ratio: 10,
+        projected_exhaustion_secs: 600,
+      },
+    };
+    render(() => <BulletBar providerName="Edge 10" window={exactTenWin} />);
+    expect(screen.getAllByText("≥10× pace · out in ~10m")).toHaveLength(3);
 
     const nullBurstWin: QuotaWindow = {
       ...earlyWin,
@@ -259,5 +283,47 @@ describe("BulletBar", () => {
     };
     render(() => <BulletBar providerName="Google Ultra" window={nullBurstWin} />);
     expect(screen.getByText("burst at reset")).toBeTruthy();
+  });
+
+  test("omits sustainable rate for balance, unknown, exhausted, and sub-unit reset windows", () => {
+    const base: QuotaWindow = {
+      kind: "balance",
+      pool_label: null,
+      used: 0.4,
+      elapsed: null,
+      window_secs: 2_592_000,
+      resets_in_secs: null,
+      pace: { kind: "unknown" },
+      observed_at_unix_secs: 1_765_000_000,
+      cost_usd: null,
+      budget_usd: null,
+    };
+    render(() => <BulletBar providerName="OpenRouter" window={base} />);
+    expect(screen.getByText("60% left")).toBeTruthy();
+
+    const exhausted: QuotaWindow = {
+      ...base,
+      kind: "rolling_5h",
+      used: 1,
+      elapsed: 0.8,
+      window_secs: 18_000,
+      resets_in_secs: 3_600,
+      pace: { kind: "exhausted" },
+    };
+    render(() => <BulletBar providerName="Claude Pro" window={exhausted} />);
+    expect(screen.getByText("0% left")).toBeTruthy();
+
+    const subHour: QuotaWindow = {
+      ...base,
+      kind: "rolling_5h",
+      used: 0.7,
+      elapsed: 0.85,
+      window_secs: 18_000,
+      resets_in_secs: 2_700,
+      pace: { kind: "on_pace", headroom: 0.15 },
+    };
+    render(() => <BulletBar providerName="Codex" window={subHour} />);
+    expect(screen.getByText("on pace (+15%)")).toBeTruthy();
+    expect(screen.getByText("30% left")).toBeTruthy();
   });
 });

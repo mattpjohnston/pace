@@ -130,7 +130,7 @@ pub fn format_duration_compact(total_secs: u64) -> String {
 #[must_use]
 pub fn format_pace_verdict(pace: &PaceStatus, used: Ratio) -> String {
     match pace {
-        PaceStatus::OnPace { .. } => "on pace".to_owned(),
+        PaceStatus::OnPace { headroom } => pace_core::format_on_pace_verdict(*headroom),
         PaceStatus::EarlyBurst => "early burst".to_owned(),
         PaceStatus::BurningHot {
             projected_exhaustion_secs: Some(eta),
@@ -163,6 +163,19 @@ pub fn format_pace_verdict_with_reset(
     match pace {
         PaceStatus::Unknown if used.to_ppm() > 0 && has_known_reset => "pace unknown".to_owned(),
         _ => format_pace_verdict(pace, used),
+    }
+}
+
+/// Formats a [`PaceStatus`] compactly without headroom delta for cramped narrow columns.
+#[must_use]
+pub fn format_pace_verdict_compact(
+    pace: &PaceStatus,
+    used: Ratio,
+    has_known_reset: bool,
+) -> String {
+    match pace {
+        PaceStatus::OnPace { .. } => "on pace".to_owned(),
+        _ => format_pace_verdict_with_reset(pace, used, has_known_reset),
     }
 }
 

@@ -28,15 +28,17 @@ pub use notifications::{
     has_receipt, record_receipt,
 };
 pub use pacing::{
-    STALE_OBSERVATION_SECS, SnapshotFreshnessSummary, WARMUP_OVERRIDE_USED_PPM, WindowUrgencyKey,
-    budget_used_ratio, build_dashboard, build_dashboard_evaluated_at, calendar_day_window,
-    calendar_month_window, compute_observation_id, effective_resets_in_secs, evaluate_pace,
-    extract_observed_warning, extract_observed_warning_for_bottleneck,
-    find_bottleneck_provider_idx, is_attached_local_budget_window, make_budget_quota_window,
+    STALE_OBSERVATION_SECS, SnapshotFreshnessSummary, SustainableBurnRate, SustainableRateUnit,
+    WARMUP_OVERRIDE_USED_PPM, WindowUrgencyKey, budget_used_ratio, build_dashboard,
+    build_dashboard_evaluated_at, calendar_day_window, calendar_month_window,
+    compute_observation_id, effective_resets_in_secs, evaluate_pace, extract_observed_warning,
+    extract_observed_warning_for_bottleneck, find_bottleneck_provider_idx, format_on_pace_verdict,
+    format_sustainable_burn_rate, is_attached_local_budget_window, make_budget_quota_window,
     make_quota_window, provider_freshness_tag, provider_min_observed_ts,
     provider_window_urgency_key_at, remaining_secs, select_bottleneck, select_bottleneck_at,
     select_bottleneck_evaluated_at, snapshot_ref_now, summarize_snapshot_freshness,
-    warmup_secs_for_window, window_urgency_sort_key_at, windows_and_balances_min_observed_ts,
+    sustainable_burn_rate, warmup_secs_for_window, window_urgency_sort_key_at,
+    windows_and_balances_min_observed_ts,
 };
 pub use ports::{
     Clock, CommandError, CommandOutput, CommandRunner, FileSystem, FsError, SecretStore,

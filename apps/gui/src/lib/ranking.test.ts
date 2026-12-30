@@ -16,6 +16,7 @@ interface FixtureWindow {
   elapsed_ppm: number | null;
   window_secs: number;
   resets_in_secs: number | null;
+  resets_at_unix_secs?: number | null;
   observed_at: number;
   is_local_budget: boolean;
   override_eta_secs?: number;
@@ -89,7 +90,7 @@ function toSnapshot(p: FixtureCase["providers"][number]): ProviderSnapshot {
     elapsed: w.elapsed_ppm === null ? null : w.elapsed_ppm / 1_000_000,
     window_secs: w.window_secs,
     resets_in_secs: w.resets_in_secs,
-    resets_at_unix_secs: null,
+    resets_at_unix_secs: w.resets_at_unix_secs ?? null,
     pace: buildPace(w),
     observed_at_unix_secs: w.observed_at,
     cost_usd: null,

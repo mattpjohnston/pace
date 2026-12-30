@@ -6,17 +6,17 @@ expression: buffer_to_string(&terminal)
  PACE   Claude 5h 72% · 3h 00m                                                         [INSPECTOR]
 ──────────────────────────────────────────────────────────────────────────────────────────────────
 ▸ Claude Pro                                                                    /home/demo/.claude
-   5h       ████████████████│████████████░░░░░░░░░░░░  72%   3h 00m  out in ~46m !
-   7d       ████████████████░░░░│░░░░░░░░░░░░░░░░░░░░  39%   3d 12h  on pace
+   5h       ████████████████│████████████░░░░░░░░░░░░  72%   3h 00m  out in ~46m ! · 9.3%/hr
+   7d       ████████████████░░░░│░░░░░░░░░░░░░░░░░░░░  39%   3d 12h  on pace (+11%) · 17%/d
   trend     ▁▁▂▃▄▅              pace · claude-sonnet-4-6 · 89% cache
 
   Google Ultra                                                                  /home/demo/.gemini
   plan      Google AI Ultra
-  5h·Gemini ██████████████░░░░░░░░░░│░░░░░░░░░░░░░░░░  34%   2h 00m  on pace
+  5h·Gemini ██████████████░░░░░░░░░░│░░░░░░░░░░░░░░░░  34%   2h 00m  on pace (+26%) · 33%/hr
   trend      ▁▂▂                pace · gemini-4-neon
 
   OpenCode Go                                                          /home/demo/.config/opencode
-  30d       █████████████████░░░│░░░░░░░░░░░░░░░░░░░░  42%   15d 0h  $4.20/$10 · on pace
+  30d       █████████████████░░░│░░░░░░░░░░░░░░░░░░░░  42%   15d 0h  $4.20/$10 · on pace (+8%)
   trend     ▁▁▂▃
 
   Grok Ultra                                                                      /home/demo/.grok

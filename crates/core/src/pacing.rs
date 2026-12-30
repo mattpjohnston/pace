@@ -79,8 +79,121 @@ pub fn remaining_secs(elapsed: Ratio, window: WindowDuration) -> u64 {
     u64::try_from(w.saturating_sub(elapsed_secs)).unwrap_or(u64::MAX)
 }
 
-/// Consumed-quota threshold (`50%`, in ppm) above which warm-up suppression is overridden.
+/// Consumed-quota threshold (`50%`, in ppm) at or above which warm-up suppression is overridden.
 pub const WARMUP_OVERRIDE_USED_PPM: u32 = 500_000;
+
+/// Display unit for conservative sustainable burn-rate guidance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SustainableRateUnit {
+    /// Quota percentage per hour (used for shorter windows or `< 24h` remaining).
+    PerHour,
+    /// Quota percentage per day (used for multi-day windows with `>= 24h` remaining).
+    PerDay,
+}
+
+impl SustainableRateUnit {
+    /// Duration of this unit in seconds.
+    #[must_use]
+    pub const fn secs(self) -> u64 {
+        match self {
+            Self::PerHour => 3_600,
+            Self::PerDay => 86_400,
+        }
+    }
+
+    /// Compact display suffix (`"/hr"` or `"/d"`).
+    #[must_use]
+    pub const fn short_suffix(self) -> &'static str {
+        match self {
+            Self::PerHour => "/hr",
+            Self::PerDay => "/d",
+        }
+    }
+}
+
+/// Exact integer-ppm sustainable burn rate that never exceeds remaining quota before reset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SustainableBurnRate {
+    /// Conservative floor quota share (`0..=1_000_000`) usable per `unit`.
+    pub ppm_per_unit: u32,
+    /// Display unit matching window cadence and remaining reset time.
+    pub unit: SustainableRateUnit,
+}
+
+/// Computes a conservative integer-ppm sustainable burn rate matching `formal/pacing_invariants.smt2`.
+///
+/// Returns `None` for non-recurring `Balance` windows, unknown elapsed ratios, exhausted windows,
+/// or missing/expired reset countdowns.
+#[must_use]
+pub fn sustainable_burn_rate(
+    used: Ratio,
+    elapsed: Option<Ratio>,
+    resets_in_secs: Option<u64>,
+    window: WindowDuration,
+    kind: WindowKind,
+) -> Option<SustainableBurnRate> {
+    if kind == WindowKind::Balance || elapsed.is_none() || used.to_ppm() >= 1_000_000 {
+        return None;
+    }
+    let resets = resets_in_secs.filter(|&r| r > 0)?;
+    let unit = if window.as_secs() >= 2 * 86_400 && resets >= 86_400 {
+        SustainableRateUnit::PerDay
+    } else {
+        SustainableRateUnit::PerHour
+    };
+    let effective_unit = u128::from(unit.secs()).min(u128::from(resets));
+    let remaining_ppm = u128::from(1_000_000_u32 - used.to_ppm());
+    let ppm_per_unit =
+        u32::try_from(remaining_ppm.saturating_mul(effective_unit) / u128::from(resets))
+            .unwrap_or(1_000_000);
+    Some(SustainableBurnRate { ppm_per_unit, unit })
+}
+
+/// Formats a compact conservative sustainable burn rate (`"9.3%/hr"`, `"17%/d"`, `"<0.1%/hr"`).
+///
+/// Returns `None` when reset timing is unavailable, remaining time is shorter than one display
+/// unit, or the window is `Balance`, `Unknown`, or `Exhausted`.
+#[must_use]
+pub fn format_sustainable_burn_rate(window: &QuotaWindow, ref_now: u64) -> Option<String> {
+    if window.kind == WindowKind::Balance
+        || window.elapsed.is_none()
+        || matches!(window.pace, PaceStatus::Unknown | PaceStatus::Exhausted)
+    {
+        return None;
+    }
+    let resets =
+        effective_resets_in_secs(window.resets_in_secs, window.resets_at_unix_secs, ref_now)?;
+    let rate = sustainable_burn_rate(
+        window.used,
+        window.elapsed,
+        Some(resets),
+        window.window_secs,
+        window.kind,
+    )?;
+    if resets < rate.unit.secs() {
+        return None;
+    }
+    let tenths = rate.ppm_per_unit / 1_000;
+    let suffix = rate.unit.short_suffix();
+    Some(if tenths == 0 {
+        format!("<0.1%{suffix}")
+    } else if tenths >= 100 || tenths.is_multiple_of(10) {
+        format!("{}%{suffix}", tenths / 10)
+    } else {
+        format!("{}.{}%{suffix}", tenths / 10, tenths % 10)
+    })
+}
+
+/// Formats an `OnPace` verdict with rounded headroom (`"on pace (+N%)"` when `>= 1%`).
+#[must_use]
+pub fn format_on_pace_verdict(headroom: Ratio) -> String {
+    let pct = headroom.percent_rounded();
+    if pct >= 1 {
+        format!("on pace (+{pct}%)")
+    } else {
+        "on pace".to_owned()
+    }
+}
 
 /// Returns the fixed warm-up duration in seconds before low-usage bursts escalate to `BurningHot`.
 #[must_use]

@@ -4,6 +4,7 @@ import {
   effectiveResetsInSecs as computeEffectiveResetsInSecs,
   formatDurationOpt,
   formatPaceVerdict,
+  formatSustainableBurnRate,
   formatWindowLabel,
   ratioToPercentRounded,
 } from "../lib/format";
@@ -75,8 +76,8 @@ export function BulletBar(props: BulletBarProps) {
       w.pace.overrun_ratio !== undefined &&
       Number.isFinite(w.pace.overrun_ratio)
     ) {
-      if (w.pace.overrun_ratio >= 10) {
-        return `>10× pace · ${base}`;
+      if (w.pace.overrun_ratio >= 9.95) {
+        return `≥10× pace · ${base}`;
       }
       if (w.pace.overrun_ratio >= 1.05) {
         return `${w.pace.overrun_ratio.toFixed(1)}× pace · ${base}`;
@@ -89,7 +90,9 @@ export function BulletBar(props: BulletBarProps) {
     if (props.window.pace.kind === "unknown" && props.window.used <= 0) {
       return null;
     }
-    return `${Math.max(0, 100 - usedPct())}% left`;
+    const rem = `${Math.max(0, 100 - usedPct())}% left`;
+    const safe = formatSustainableBurnRate(props.window, effectiveResetsInSecs());
+    return safe ? `${rem} · ${safe}` : rem;
   };
 
   const isHot = () => props.window.pace.kind === "burning_hot";
