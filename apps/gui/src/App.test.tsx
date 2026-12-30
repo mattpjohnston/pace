@@ -6365,10 +6365,11 @@ describe("App progressive disclosure & native settings", () => {
       expect(personalSection?.querySelector('[data-highlighted="true"]')).toBeNull();
     });
 
-    // Live Settings tray preview pinned to Claude aggregates across sibling accounts (Work 100% exhausted).
+    // Live Settings tray preview pinned to Claude excludes inactive Work sibling from Layer 0 bottleneck
+    // (picks active Personal 25% OnPace while surfacing Work's stale count as ~1).
     const pinnedPreview = computeTrayPreview(multiSnap, "icon_percent", "claude_pro", now);
-    expect(pinnedPreview.text).toBe("100% x ~");
-    expect(pinnedPreview.top.severity).toBe("crit");
+    expect(pinnedPreview.text).toBe("25% ~1");
+    expect(pinnedPreview.top.severity).toBe("ok");
 
     unmount();
 

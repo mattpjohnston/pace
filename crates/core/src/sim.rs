@@ -516,6 +516,253 @@ pub fn run_simulation(config: SimConfig) -> Result<SimReport, SimViolation> {
     })
 }
 
+fn make_fleet_provider(
+    id: ProviderId,
+    account_label: Option<&str>,
+    account_active: Option<bool>,
+    source_health: SourceHealth,
+    windows: Vec<crate::domain::QuotaWindow>,
+) -> Result<ProviderSnapshot, DomainError> {
+    Ok(ProviderSnapshot {
+        id,
+        display_name: NonEmptyLabel::new(id.display_name())?,
+        short_code: NonEmptyLabel::new(id.short_code())?,
+        account_label: account_label.map(NonEmptyLabel::new).transpose()?,
+        account_active,
+        source_health,
+        detected_path: Some(format!("sim://fleet/{}", id.cli_slug())),
+        state: ProviderState::Active {
+            plan_label: NonEmptyLabel::new(id.display_name())?,
+            windows,
+            sparkline: vec![10, 20, 30],
+            allowance_history: Vec::new(),
+            top_attribution: None,
+        },
+        last_attempt: None,
+        reset_tokens: None,
+        quota_model: None,
+        credit_balances: Vec::new(),
+    })
+}
+
+fn push_fleet_extras(
+    providers: &mut Vec<ProviderSnapshot>,
+    tick: u64,
+    now: u64,
+    rng: &mut ChaCha8Rng,
+) -> Result<(), DomainError> {
+    // Read-only inactive sibling that periodically hits Exhausted on SnapshotCache.
+    let sib_used = if tick.is_multiple_of(3) {
+        1_000_000
+    } else {
+        900_000
+    };
+    let sib_w = make_quota_window(
+        WindowKind::Rolling5h,
+        None,
+        Ratio::from_parts(sib_used, 1_000_000)?,
+        Some(Ratio::from_parts(300_000, 1_000_000)?),
+        WindowDuration::ROLLING_5H,
+        Some(now.saturating_sub(1_200)),
+        None,
+        None,
+    )
+    .with_resets_at(Some(now + 12_600));
+    providers.push(make_fleet_provider(
+        ProviderId::ClaudePro,
+        Some("Sibling"),
+        Some(false),
+        SourceHealth::SnapshotCache,
+        vec![sib_w],
+    )?);
+
+    // Balance-only provider without elapsed timing (0%..=100%).
+    let bal_w = make_quota_window(
+        WindowKind::Balance,
+        Some(NonEmptyLabel::new("Credits")?),
+        Ratio::from_parts(rng.random_range(0..=1_000_000_u64), 1_000_000)?,
+        None,
+        WindowDuration::MONTHLY_30D,
+        Some(now),
+        None,
+        None,
+    );
+    providers.push(make_fleet_provider(
+        ProviderId::OpenRouter,
+        None,
+        None,
+        SourceHealth::LiveApi,
+        vec![bal_w],
+    )?);
+
+    // Stale SnapshotCache provider with aged timestamp.
+    let stale_w = make_quota_window(
+        WindowKind::Weekly7d,
+        None,
+        Ratio::from_parts(rng.random_range(0..=1_000_000_u64), 1_000_000)?,
+        Some(Ratio::from_parts(400_000, 1_000_000)?),
+        WindowDuration::WEEKLY_7D,
+        Some(now.saturating_sub(1_800)),
+        None,
+        None,
+    )
+    .with_resets_at(Some(now + 360_000));
+    providers.push(make_fleet_provider(
+        ProviderId::DeepSeek,
+        None,
+        None,
+        SourceHealth::SnapshotCache,
+        vec![stale_w],
+    )?);
+    Ok(())
+}
+
+fn build_fleet_snapshot(
+    tick: u64,
+    now: u64,
+    core_states: &[SimProviderState],
+    rng: &mut ChaCha8Rng,
+) -> Result<DashboardSnapshot, SimViolation> {
+    let err_map = |reason: DomainError| SimViolation {
+        seed: 0,
+        tick,
+        reason: reason.to_string(),
+    };
+    let mut providers = Vec::with_capacity(core_states.len() + 3);
+    for (idx, state) in core_states.iter().enumerate() {
+        let mut snap = state.to_snapshot(tick, now).map_err(err_map)?;
+        if idx == 0 {
+            snap.account_label = Some(NonEmptyLabel::new("Primary").map_err(err_map)?);
+            snap.account_active = Some(true);
+            if let ProviderState::Active { windows, .. } = &mut snap.state {
+                let b_ppm = rng.random_range(0..=1_000_000_u64);
+                let budget_w = make_quota_window(
+                    WindowKind::DailyApi,
+                    Some(NonEmptyLabel::new("Daily budget").map_err(err_map)?),
+                    Ratio::from_parts(b_ppm, 1_000_000).map_err(err_map)?,
+                    Some(Ratio::from_parts(500_000, 1_000_000).map_err(err_map)?),
+                    WindowDuration::DAILY_24H,
+                    Some(now),
+                    None,
+                    None,
+                )
+                .with_resets_at(Some(now + 43_200))
+                .with_local_budget(true)
+                .with_local_budget_live(true);
+                windows.push(budget_w);
+            }
+        }
+        providers.push(snap);
+    }
+    push_fleet_extras(&mut providers, tick, now, rng).map_err(err_map)?;
+    Ok(build_dashboard(now, providers))
+}
+
+fn verify_fleet_invariants(
+    seed: u64,
+    tick: u64,
+    snapshot: &DashboardSnapshot,
+) -> Result<(), SimViolation> {
+    if snapshot.bottleneck
+        != select_bottleneck_at(snapshot.captured_at_unix_secs, &snapshot.providers)
+    {
+        return Err(SimViolation {
+            seed,
+            tick,
+            reason: "fleet bottleneck disagrees with select_bottleneck_at".to_owned(),
+        });
+    }
+    if let Some(b) = &snapshot.bottleneck {
+        if b.account_label.as_ref().map(NonEmptyLabel::as_str) == Some("Sibling") {
+            return Err(SimViolation {
+                seed,
+                tick,
+                reason: "inactive read-only sibling hijacked Layer 0 bottleneck".to_owned(),
+            });
+        }
+        let any_eligible_nonzero = snapshot.providers.iter().any(|p| {
+            p.account_active != Some(false)
+                && matches!(
+                    &p.state,
+                    ProviderState::Active { windows, .. }
+                        if windows.iter().any(|w| w.used.to_ppm() > 0)
+                )
+        });
+        if any_eligible_nonzero && b.used_ppm == Some(0) {
+            return Err(SimViolation {
+                seed,
+                tick,
+                reason: "idle 0% window outranked non-zero eligible window".to_owned(),
+            });
+        }
+    }
+    let encoded = serde_json::to_string(snapshot).map_err(|err| SimViolation {
+        seed,
+        tick,
+        reason: format!("fleet snapshot JSON serialize failed: {err}"),
+    })?;
+    let decoded: DashboardSnapshot =
+        serde_json::from_str(&encoded).map_err(|err| SimViolation {
+            seed,
+            tick,
+            reason: format!("fleet snapshot JSON deserialize failed: {err}"),
+        })?;
+    if decoded != *snapshot {
+        return Err(SimViolation {
+            seed,
+            tick,
+            reason: "fleet snapshot JSON round-trip mismatch".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// Runs a deterministic fleet simulation covering multi-account siblings, `Balance`, local
+/// budgets, and stale `SnapshotCache` entries to validate Layer 0 bottleneck invariants.
+///
+/// # Errors
+///
+/// Returns [`SimViolation`] identifying the exact seed and tick if any invariant fails.
+pub fn run_fleet_simulation(config: SimConfig) -> Result<SimReport, SimViolation> {
+    let mut rng = ChaCha8Rng::seed_from_u64(config.seed);
+    let mut clock = VirtualClock::new(1_765_000_000);
+    let mut states = [
+        SimProviderState::new(ProviderId::ClaudePro, 1_200),
+        SimProviderState::new(ProviderId::GoogleUltra, 4_800),
+        SimProviderState::new(ProviderId::ChatGptPlus, 9_600),
+        SimProviderState::new(ProviderId::OpenCodeGo, 14_400),
+    ];
+    let mut resets_observed = 0_u64;
+    let mut final_snapshot = build_fleet_snapshot(0, clock.now_unix_secs(), &states, &mut rng)
+        .map_err(|v| SimViolation {
+            seed: config.seed,
+            ..v
+        })?;
+    verify_fleet_invariants(config.seed, 0, &final_snapshot)?;
+
+    for tick in 1..=config.ticks {
+        clock.advance(config.step_secs);
+        for state in &mut states {
+            resets_observed += state.step(&mut rng, config.step_secs);
+        }
+        final_snapshot = build_fleet_snapshot(tick, clock.now_unix_secs(), &states, &mut rng)
+            .map_err(|v| SimViolation {
+                seed: config.seed,
+                ..v
+            })?;
+        verify_fleet_invariants(config.seed, tick, &final_snapshot)?;
+    }
+
+    Ok(SimReport {
+        seed: config.seed,
+        ticks: config.ticks,
+        burning_hot_events: 0,
+        exhausted_events: 0,
+        resets_observed,
+        final_snapshot,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
