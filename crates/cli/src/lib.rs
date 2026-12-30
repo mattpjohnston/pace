@@ -1,9 +1,14 @@
 pub mod auth_cmd;
+pub mod preflight;
 pub mod setup;
 mod toon;
 pub mod update_cmd;
 
 pub use pace_tui::ColorMode;
+pub use preflight::{
+    FailOnCondition, PREFLIGHT_TRIPPED_EXIT_CODE, PreflightTripReason, StatusPreflightPolicy,
+    evaluate_status_preflight,
+};
 pub use toon::{encode_toon_scalar, render_toon};
 
 use clap::ValueEnum;

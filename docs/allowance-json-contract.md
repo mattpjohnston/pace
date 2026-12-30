@@ -353,6 +353,32 @@ This truncated `DashboardSnapshot` shows all three states side by side.
 }
 ```
 
+## Preflight exit codes
+
+By default, `pace status` exits `0` whenever rendering succeeds. Callers that want scriptable preflight gating without parsing JSON or TOON bodies can pass opt-in flags:
+
+- `--fail-on <exhausted|hot|degraded|stale>` (repeatable or comma-separated)
+- `--max-used-pct <1..=100>` (inclusive rounded percentage threshold)
+
+| Exit code | Meaning |
+| --- | --- |
+| `0` | Success (no preflight flag passed, or no configured gate tripped). |
+| `1` | Runtime or serialization error (for example, JSON rendering failed). |
+| `2` | CLI usage or validation error (for example, unknown `--fail-on` value, empty value, or `--max-used-pct` outside `1..=100`). |
+| `3` | An opt-in preflight gate tripped. Formatted stdout is still emitted intact, and stderr stays empty unless `--verbose` is set. |
+
+Condition semantics (combined with OR logic and evaluated in deterministic severity order):
+
+- `exhausted`: trips if any eligible active quota window has `pace.kind == "exhausted"`.
+- `hot`: trips if any eligible active quota window has `pace.kind == "burning_hot"` or `"exhausted"`. Never trips on `"early_burst"`, `"on_pace"`, or `"unknown"`.
+- `degraded`: trips if any provider has `state.status == "degraded"` (`degraded_count > 0`).
+- `stale`: trips if any non-degraded provider is flagged by `summarize_snapshot_freshness` (Caller State 2: `source_health == "snapshot_cache"`, aged `>= 600` seconds, or a failing `last_attempt`).
+- `--max-used-pct <N>`: trips if any eligible active quota window has rounded `percent_rounded() >= N` (`99.6%` rounds to `99` and only `100%` reaches `100`, matching displayed readings).
+
+For multi-account providers, pace and `--max-used-pct` checks skip read-only sibling accounts (`account_active == false`) whenever an active or single-account entry exists, matching bottleneck selection. If `providers` is empty, those checks fall back to `bottleneck`.
+
+Scope reminder: `pace` reports allowances and exits only. It never switches models, proxies traffic, or throttles requests.
+
 ## Verified live v1.6.0 Antigravity timeout result
 
 Measured on `2026-12-24` at `v1.6.0` commit `8a4a1a0` during an upstream `agy` CLI stall.

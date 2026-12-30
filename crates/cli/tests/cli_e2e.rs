@@ -2699,3 +2699,197 @@ fn cli_hook_claude_statusline_stamps_cred_fingerprint_only_when_claude_present()
     assert!(!fp.contains("sk-ant-oat01"));
     Ok(())
 }
+
+fn named_fixture_dir(name: &str) -> String {
+    let mut pb = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    pb.pop();
+    pb.push("providers");
+    pb.push("tests");
+    pb.push("fixtures");
+    pb.push(name);
+    pb.to_string_lossy().into_owned()
+}
+
+fn run_pace_raw(args: &[&str]) -> Result<std::process::Output, Box<dyn Error>> {
+    let bin = env!("CARGO_BIN_EXE_pace");
+    Ok(Command::new(bin)
+        .args(args)
+        .env("PATH", "")
+        .env_remove("NO_COLOR")
+        .output()?)
+}
+
+#[test]
+fn cli_status_preflight_exit_codes_full_active_and_formats() -> Result<(), Box<dyn Error>> {
+    let fx = named_fixture_dir("full_active");
+    let default_out = run_pace_raw(&["status", "--fixture-dir", &fx, "--now", "1765000000"])?;
+    assert_eq!(default_out.status.code(), Some(0));
+
+    for (fmt, check) in [
+        ("text", "Claude 5h 72%"),
+        ("json", "\"used_percent\": 72"),
+        ("toon", "obs_id: obs-e891bc6acf74"),
+    ] {
+        let out = run_pace_raw(&[
+            "status",
+            "--format",
+            fmt,
+            "--fail-on",
+            "hot",
+            "--fixture-dir",
+            &fx,
+            "--now",
+            "1765000000",
+        ])?;
+        assert_eq!(out.status.code(), Some(3), "expected exit 3 for {fmt}");
+        assert!(out.stderr.is_empty(), "expected clean stderr for {fmt}");
+        let stdout = String::from_utf8(out.stdout)?;
+        assert!(stdout.contains(check), "missing {check:?} in {stdout}");
+        if fmt == "json" {
+            let parsed: serde_json::Value = serde_json::from_str(&stdout)?;
+            assert_eq!(parsed["bottleneck"]["used_percent"], 72);
+        }
+    }
+
+    for (extra, expected) in [
+        (vec!["--fail-on", "stale"], 3),
+        (vec!["--fail-on", "exhausted"], 0),
+        (vec!["--fail-on", "degraded"], 0),
+        (vec!["--fail-on", "exhausted,hot"], 3),
+        (vec!["--fail-on", "exhausted", "--fail-on", "hot"], 3),
+        (vec!["--max-used-pct", "72"], 3),
+        (vec!["--max-used-pct", "73"], 0),
+    ] {
+        let mut args = vec!["status", "--fixture-dir", &fx, "--now", "1765000000"];
+        args.extend(extra);
+        let out = run_pace_raw(&args)?;
+        assert_eq!(out.status.code(), Some(expected), "args={args:?}");
+        assert!(out.stderr.is_empty(), "args={args:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn cli_status_preflight_exit_codes_corrupt_empty_and_exhausted() -> Result<(), Box<dyn Error>> {
+    let corrupt = named_fixture_dir("corrupt_home");
+    let corrupt_default =
+        run_pace_raw(&["status", "--fixture-dir", &corrupt, "--now", "1765000000"])?;
+    assert_eq!(corrupt_default.status.code(), Some(0));
+
+    let corrupt_deg = run_pace_raw(&[
+        "status",
+        "--format",
+        "json",
+        "--fail-on",
+        "degraded",
+        "--fixture-dir",
+        &corrupt,
+        "--now",
+        "1765000000",
+    ])?;
+    assert_eq!(corrupt_deg.status.code(), Some(3));
+    let parsed: serde_json::Value = serde_json::from_slice(&corrupt_deg.stdout)?;
+    assert_eq!(parsed["degraded_count"], 6);
+    assert_eq!(
+        run_pace_raw(&[
+            "status",
+            "--fail-on",
+            "hot",
+            "--fixture-dir",
+            &corrupt,
+            "--now",
+            "1765000000"
+        ])?
+        .status
+        .code(),
+        Some(0)
+    );
+    assert_eq!(
+        run_pace_raw(&[
+            "status",
+            "--fail-on",
+            "stale",
+            "--fixture-dir",
+            &corrupt,
+            "--now",
+            "1765000000"
+        ])?
+        .status
+        .code(),
+        Some(0)
+    );
+
+    let empty = named_fixture_dir("empty_home");
+    assert_eq!(
+        run_pace_raw(&[
+            "status",
+            "--fail-on",
+            "exhausted,hot,degraded,stale",
+            "--max-used-pct",
+            "1",
+            "--fixture-dir",
+            &empty,
+            "--now",
+            "1765000000",
+        ])?
+        .status
+        .code(),
+        Some(0)
+    );
+
+    let tmp = tempfile::TempDir::new()?;
+    std::fs::create_dir_all(tmp.path().join(".claude"))?;
+    std::fs::create_dir_all(tmp.path().join(".cache/pace"))?;
+    let now = 1_765_000_000_u64;
+    let payload = format!(
+        r#"{{"observed_at":{now},"rate_limits":{{"five_hour":{{"used_percentage":100.0,"resets_at":{}}}}}}}"#,
+        now + 3_600
+    );
+    std::fs::write(
+        tmp.path().join(".cache/pace/claude-statusline.json"),
+        payload,
+    )?;
+    let fx = tmp.path().to_string_lossy().into_owned();
+    for flag in [
+        vec!["--fail-on", "exhausted"],
+        vec!["--fail-on", "hot"],
+        vec!["--max-used-pct", "100"],
+    ] {
+        let mut args = vec!["status", "--fixture-dir", &fx, "--now", "1765000000"];
+        args.extend(flag);
+        assert_eq!(run_pace_raw(&args)?.status.code(), Some(3), "args={args:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn cli_status_preflight_rejects_invalid_flags_with_exit_2() -> Result<(), Box<dyn Error>> {
+    let empty = named_fixture_dir("empty_home");
+    for bad in [
+        vec!["--fail-on", "bogus"],
+        vec!["--fail-on", ""],
+        vec!["--fail-on", "hot,"],
+        vec!["--fail-on", ",hot"],
+        vec!["--max-used-pct", "0"],
+        vec!["--max-used-pct", "101"],
+        vec!["--max-used-pct", "-5"],
+        vec!["--max-used-pct", "abc"],
+    ] {
+        let mut args = vec!["status", "--fixture-dir", &empty, "--now", "1765000000"];
+        args.extend(bad);
+        let out = run_pace_raw(&args)?;
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit 2 for {args:?}, got {:?}, stderr={}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.stdout.is_empty(),
+            "expected empty stdout for {args:?}, got {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+    Ok(())
+}
