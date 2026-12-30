@@ -1,10 +1,10 @@
 use crate::ColorMode;
 use crate::bullet_graph::BulletGraph;
 use crate::format::{
-    display_width, fit_column, format_duration_compact, format_pace_verdict_with_reset,
-    format_token_split, format_tokens_compact, format_tokens_per_min, format_usd_budget_pair,
-    format_usd_compact, pool_suffix, provider_label, sanitize_terminal_label, spend_model_label,
-    truncate_display_width_ellipsis,
+    display_width, fit_column, format_duration_compact, format_pace_verdict_compact,
+    format_pace_verdict_with_reset, format_token_split, format_tokens_compact,
+    format_tokens_per_min, format_usd_budget_pair, format_usd_compact, pool_suffix, provider_label,
+    sanitize_terminal_label, spend_model_label, truncate_display_width_ellipsis,
 };
 use pace_core::{
     AllowanceHistoryPoint, DashboardSnapshot, NonEmptyLabel, ObservedWarning, PaceStatus,
@@ -2494,32 +2494,51 @@ fn render_window_row(
         cols[3],
     );
 
-    let pace = format_pace_verdict_with_reset(
-        &w.pace,
-        w.used,
-        pace_core::effective_resets_in_secs(w.resets_in_secs, w.resets_at_unix_secs, now_unix)
-            .is_some()
-            || w.resets_at_unix_secs.is_some(),
-    );
-    let verdict = if let (Some(spent), Some(budget)) = (w.cost_usd, w.budget_usd) {
-        let cost = format_usd_budget_pair(spent, budget);
-        let available = usize::from(cols[4].width).saturating_sub(display_width(&pace));
-        if cost.len() + 4 <= available {
-            format!(" {cost} · {pace}")
-        } else if cost.len() + 2 <= available {
-            format!(" {cost} {pace}")
-        } else if available >= 3 {
-            format!(" … {pace}")
-        } else {
-            format!(" {pace}")
-        }
-    } else {
-        format!(" {pace}")
-    };
+    let verdict = format_window_verdict(w, now_unix, usize::from(cols[4].width));
     frame.render_widget(
         Paragraph::new(Span::styled(verdict, pace_style(&w.pace, color_mode))),
         cols[4],
     );
+}
+
+fn format_window_verdict(w: &QuotaWindow, now_unix: u64, max_width: usize) -> String {
+    let has_reset =
+        pace_core::effective_resets_in_secs(w.resets_in_secs, w.resets_at_unix_secs, now_unix)
+            .is_some()
+            || w.resets_at_unix_secs.is_some();
+    let pace_full = format_pace_verdict_with_reset(&w.pace, w.used, has_reset);
+    let pace_compact = format_pace_verdict_compact(&w.pace, w.used, has_reset);
+    let safe = pace_core::format_sustainable_burn_rate(w, now_unix);
+    let cost = w
+        .cost_usd
+        .zip(w.budget_usd)
+        .map(|(spent, budget)| format_usd_budget_pair(spent, budget));
+    let avail = max_width.saturating_sub(1);
+
+    let candidates: Vec<String> = match (cost.as_deref(), safe.as_deref()) {
+        (Some(c), Some(s)) => vec![
+            format!("{c} · {pace_full} · {s}"),
+            format!("{c} · {pace_full}"),
+            format!("{c} · {pace_compact}"),
+            format!("{c} {pace_compact}"),
+            format!("… {pace_compact}"),
+            pace_compact,
+        ],
+        (Some(c), None) => vec![
+            format!("{c} · {pace_full}"),
+            format!("{c} · {pace_compact}"),
+            format!("{c} {pace_compact}"),
+            format!("… {pace_compact}"),
+            pace_compact,
+        ],
+        (None, Some(s)) => vec![format!("{pace_full} · {s}"), pace_full, pace_compact],
+        (None, None) => vec![pace_full, pace_compact],
+    };
+    let chosen = candidates
+        .into_iter()
+        .find(|s| display_width(s) <= avail)
+        .unwrap_or_else(|| format_pace_verdict_compact(&w.pace, w.used, has_reset));
+    format!(" {chosen}")
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

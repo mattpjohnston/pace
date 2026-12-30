@@ -242,8 +242,10 @@ export function formatPaceVerdict(
   hasKnownReset = false,
 ): string {
   switch (pace.kind) {
-    case "on_pace":
-      return "on pace";
+    case "on_pace": {
+      const headroomPct = ratioToPercentRounded(pace.headroom);
+      return headroomPct >= 1 ? `on pace (+${headroomPct}%)` : "on pace";
+    }
     case "early_burst":
       return "early burst";
     case "burning_hot":
@@ -258,6 +260,42 @@ export function formatPaceVerdict(
       }
       return hasKnownReset ? "pace unknown" : "reset unknown";
   }
+}
+
+export function formatSustainableBurnRate(
+  window: QuotaWindow,
+  resetsInSecs: number | null,
+): string | null {
+  if (
+    window.kind === "balance" ||
+    window.elapsed === null ||
+    window.pace.kind === "unknown" ||
+    window.pace.kind === "exhausted" ||
+    resetsInSecs === null ||
+    resetsInSecs <= 0
+  ) {
+    return null;
+  }
+  const usedPpm = ratioToPpm(window.used);
+  if (usedPpm >= 1_000_000) {
+    return null;
+  }
+  const isPerDay = window.window_secs >= 2 * 86_400 && resetsInSecs >= 86_400;
+  const unitSecs = isPerDay ? 86_400 : 3_600;
+  if (resetsInSecs < unitSecs) {
+    return null;
+  }
+  const suffix = isPerDay ? "/d" : "/hr";
+  const remainingPpm = 1_000_000 - usedPpm;
+  const ppmPerUnit = Math.floor((remainingPpm * unitSecs) / resetsInSecs);
+  const tenths = Math.floor(ppmPerUnit / 1_000);
+  if (tenths === 0) {
+    return `<0.1%${suffix}`;
+  }
+  if (tenths >= 100 || tenths % 10 === 0) {
+    return `${Math.floor(tenths / 10)}%${suffix}`;
+  }
+  return `${Math.floor(tenths / 10)}.${tenths % 10}%${suffix}`;
 }
 
 export function formatFreshness(capturedAtUnix: number, nowUnix: number): string {

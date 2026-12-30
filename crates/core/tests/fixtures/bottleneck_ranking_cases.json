@@ -437,5 +437,89 @@
         ]
       }
     ]
+  },
+  {
+    "name": "eval_now_advances_aging_past_stale_threshold",
+    "captured_at": 1765000000,
+    "eval_now": 1765000600,
+    "expected_provider": "chat_gpt_plus",
+    "expected_account": null,
+    "expected_window_kind": "rolling_5h",
+    "providers": [
+      {
+        "id": "claude_pro",
+        "account_label": null,
+        "account_active": null,
+        "source_health": "live_local",
+        "windows": [
+          { "kind": "weekly_7d", "used_ppm": 900000, "elapsed_ppm": 200000, "window_secs": 604800, "resets_in_secs": 483840, "observed_at": 1765000000, "is_local_budget": false }
+        ]
+      },
+      {
+        "id": "chat_gpt_plus",
+        "account_label": null,
+        "account_active": null,
+        "source_health": "live_local",
+        "windows": [
+          { "kind": "rolling_5h", "used_ppm": 600000, "elapsed_ppm": 500000, "window_secs": 18000, "resets_in_secs": 9000, "observed_at": 1765000100, "is_local_budget": false }
+        ]
+      }
+    ]
+  },
+  {
+    "name": "resets_at_fallback_ranks_exhausted_lockout",
+    "captured_at": 1765000000,
+    "eval_now": 1765000000,
+    "expected_provider": "chat_gpt_plus",
+    "expected_account": null,
+    "expected_window_kind": "weekly_7d",
+    "providers": [
+      {
+        "id": "claude_pro",
+        "account_label": null,
+        "account_active": null,
+        "source_health": "live_local",
+        "windows": [
+          { "kind": "rolling_5h", "used_ppm": 1000000, "elapsed_ppm": 800000, "window_secs": 18000, "resets_in_secs": null, "resets_at_unix_secs": 1765003600, "observed_at": 1765000000, "is_local_budget": false }
+        ]
+      },
+      {
+        "id": "chat_gpt_plus",
+        "account_label": null,
+        "account_active": null,
+        "source_health": "live_local",
+        "windows": [
+          { "kind": "weekly_7d", "used_ppm": 1000000, "elapsed_ppm": 500000, "window_secs": 604800, "resets_in_secs": null, "resets_at_unix_secs": 1765302400, "observed_at": 1765000000, "is_local_budget": false }
+        ]
+      }
+    ]
+  },
+  {
+    "name": "active_on_pace_beats_active_unknown",
+    "captured_at": 1765000000,
+    "eval_now": 1765000000,
+    "expected_provider": "claude_pro",
+    "expected_account": null,
+    "expected_window_kind": "rolling_5h",
+    "providers": [
+      {
+        "id": "openrouter",
+        "account_label": null,
+        "account_active": null,
+        "source_health": "live_api",
+        "windows": [
+          { "kind": "balance", "used_ppm": 990000, "elapsed_ppm": null, "window_secs": 2592000, "resets_in_secs": null, "observed_at": 1765000000, "is_local_budget": false }
+        ]
+      },
+      {
+        "id": "claude_pro",
+        "account_label": null,
+        "account_active": null,
+        "source_health": "live_local",
+        "windows": [
+          { "kind": "rolling_5h", "used_ppm": 100000, "elapsed_ppm": 500000, "window_secs": 18000, "resets_in_secs": 9000, "observed_at": 1765000000, "is_local_budget": false }
+        ]
+      }
+    ]
   }
 ]

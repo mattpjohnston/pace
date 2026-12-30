@@ -621,7 +621,7 @@ fn format_inspect_timing(
             .map(|r| evaluated_at.saturating_add(r))
     });
     let verdict = match warning.window.pace {
-        PaceStatus::OnPace { .. } => "on pace".to_owned(),
+        PaceStatus::OnPace { headroom } => pace_core::format_on_pace_verdict(headroom),
         PaceStatus::EarlyBurst => "early burst".to_owned(),
         PaceStatus::BurningHot {
             projected_exhaustion_secs: Some(eta),
@@ -661,7 +661,14 @@ fn format_inspect_timing(
     }
 }
 
-fn append_inspect_optional_lines(lines: &mut Vec<String>, warning: &ObservedWarning) {
+fn append_inspect_optional_lines(
+    lines: &mut Vec<String>,
+    warning: &ObservedWarning,
+    evaluated_at: u64,
+) {
+    if let Some(safe) = pace_core::format_sustainable_burn_rate(&warning.window, evaluated_at) {
+        lines.push(format!("  Safe pace: {safe}"));
+    }
     if let Some(att) = &warning.last_attempt
         && att.is_failure()
     {
@@ -785,7 +792,7 @@ pub fn render_inspect(
             format_duration_opt(Some(age_secs))
         ),
     ];
-    append_inspect_optional_lines(&mut lines, warning);
+    append_inspect_optional_lines(&mut lines, warning, evaluated_at);
     Ok(lines.join("\n"))
 }
 
@@ -1804,6 +1811,25 @@ mod tests {
             inspect.contains("Attempt:  needs-attention — Session expired — click Reconnect"),
             "{inspect}"
         );
+        assert!(inspect.contains("on pace (+72%)"), "{inspect}");
+        assert!(inspect.contains("Safe pace: 78%/d"), "{inspect}");
+
+        // Unknown, Balance, and Exhausted omit Safe pace.
+        let mut unknown = other_plan.clone();
+        unknown.window.elapsed = None;
+        unknown.window.resets_in_secs = None;
+        unknown.window.resets_at_unix_secs = None;
+        unknown.window.pace = pace_core::PaceStatus::Unknown;
+        assert!(!render_inspect(&unknown, now, false)?.contains("Safe pace:"));
+
+        let mut balance = unknown;
+        balance.window.kind = pace_core::WindowKind::Balance;
+        assert!(!render_inspect(&balance, now, false)?.contains("Safe pace:"));
+
+        let mut exhausted = other_plan;
+        exhausted.window.used = Ratio::ONE;
+        exhausted.window.pace = pace_core::PaceStatus::Exhausted;
+        assert!(!render_inspect(&exhausted, now, false)?.contains("Safe pace:"));
         Ok(())
     }
 

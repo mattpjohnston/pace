@@ -27,6 +27,8 @@ This roadmap carries no release dates. Items move forward once their checks pass
 - Added Layer 2 shared-scale allowance history comparison in Settings -> Providers across accounts sharing the same known window cadence, preserving reset boundaries, offline gaps, and primary-pool status and labels with synchronized timestamp scrubbing (`#74`).
 - Completed Issue `#3` Phase 1: typed provider registry (`ProviderRegistry`, neutral `ProviderId` aliases, `quota_model`), `DailyBudget` and `MonthlyBudget` bullet-graph pacing with Z3 8/8 integer-ppm theorems, local zero-secret `budgets.json` loading and invalidation, `pace budget <set|list|unset>` CLI, fractional USD budget formatting across CLI/TUI/GUI, `quota_model` in `pace doctor`, and Settings -> Providers local-budget hints (`#77`, `#78`, Issue `#3`).
 - Completed Issue `#3` Phase 2: shipped zero-secret Tier A local adapters (`Cursor`, `Kimi`, `Aider`, `#83`), opt-in OS secret-store Tier B balance adapters (`auth-index.json`, `pace auth`, `OpenRouter`, `DeepSeek`, `Kimi` Moonshot API, `#82`, `#85`), and opt-in Tier C local command plugins (`<config_dir>/pace/providers.toml`, `pace_provider_v1`, `pace providers <list|test>`, `docs/custom-providers.md`, `#84`, closes `#3`).
+- Closed Tier C follow-ups: mid-sweep config/timeout retention tests, explicit `hint` docs/tests, configured `short_code` in custom reset notifications, and symlink regression assertions (`#95`, closes `#87`).
+- Completed pacing precision and Layer 0 ranking (`#96`, `#97`, closes `#89`): canonical `WindowUrgencyKey` ranking (`0%/0%` rollover, projected-lockout `BurningHot` order, `account_active == Some(false)` exclusion, hard vs `is_local_budget`, fresh vs `SnapshotCache`), unified Rust/TS ranking with a shared parity fixture, fixed early-window warm-up guards (`EarlyBurst`, `50%` override, no sticky reset-notification arming), honest `elapsed == 0` burst rendering, `BulletBar` `≥10×` overrun display, `OnPace` headroom (`on pace (+N%)`), conservative integer-ppm sustainable burn rates (`%/hr` or `%/d`), Z3 QF_NIA Theorems 9-14 (`17/17 unsat`), and expanded fleet simulation coverage.
 
 ## Shipped in v1.6.0
 
@@ -40,12 +42,6 @@ This roadmap carries no release dates. Items move forward once their checks pass
 
 ## Next
 
-### Pacing precision, Layer 0 ranking, and headroom cues (Issue `#89`)
-
-- Fix Layer 0 bottleneck-ranking inversions (`0%/0%` rollover, `BurningHot` projected-lockout ordering, `account_active == Some(false)` exclusion, hard vs `is_local_budget`, fresh vs `SnapshotCache` tie-break) and unify Rust/TS ranking.
-- Add fixed early-window warm-up guards (`15m` for `5h`/Day, `6h` for `7d`, `24h` for `30d`, overridden at `>= 50%` or `100%`), neutral early-burst cues (no sticky reset-notification arming), honest `e == 0` burst rendering, and `BulletBar` `10x+` overrun display.
-- Surface `OnPace.headroom` and integer-ppm sustainable pace (`%/hr` or `%/d`) within the 4-chunk Layer 1 budget (`<= 376px`), backed by Z3 QF_NIA Theorems 9-12 and expanded `sim.rs` coverage.
-
 ### Signal accuracy and local log deduplication (Issue `#90`)
 
 - Deduplicate hardlinked log files by `(dev, ino)` in `spend.rs` and propagate `ts_inferred: true` on `mtime` fallback consistently across all 5 core scanners.
@@ -56,10 +52,6 @@ This roadmap carries no release dates. Items move forward once their checks pass
 
 - Stay CLI-first over durable plain-file contracts (`--format json`, `--format toon`, and explicit exit codes); defer optional stdio MCP unless concrete client demand emerges (`#93`).
 - Add opt-in `--fail-on` / `--max-used-pct` preflight exit code `3` on `pace status`, decision-field parity in `--format toon` plus `pace spend --format toon`, TUI `Copy ref` (`obs-<hex>`), deduplicated 48h banked-reset expiry alerts, quiet post-wake offline retries, and prefix-safe `pace setup --systemd`.
-
-### Tier C follow-ups (Issue `#87`)
-
-- Close non-blocking PR `#84` follow-ups: mid-sweep config/timeout retention tests, `write_executable_file` helper in `cli_e2e.rs`, explicit `hint` documentation/tests, configured `short_code` in custom reset notifications, and stricter symlink regression assertions.
 
 ### OpenCode Go live usage endpoint (Issue `#2`)
 

@@ -205,6 +205,8 @@ Each item in `state.windows` represents one quota meter.
 - `kind == "exhausted"` has no extra fields. `pace` returns `"exhausted"` when `used` reaches `1.0`, even when `elapsed` is `null`.
 - `kind == "unknown"` has no extra fields. `pace` returns `"unknown"` when reset timing is unavailable and `used < 1.0`.
 
+Compatibility note: `"early_burst"` and optional `BurningHot` projection fields (`overrun_ratio`, `projected_exhaustion_secs` omitted at `elapsed == 0`) are additive refinements within `schema_version: 2`. Legacy snapshots that include both `BurningHot` fields remain valid; consumers should accept unknown future `pace.kind` values gracefully and reject mixed `BurningHot` payloads with only one projection field.
+
 ## Observation age formula and freshness thresholds
 
 Compute the reference time and observation age for any `QuotaWindow` with these formulas from `crates/core/src/pacing.rs`.

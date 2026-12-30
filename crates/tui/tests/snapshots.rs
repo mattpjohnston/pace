@@ -238,7 +238,7 @@ fn compact_hud_keeps_usage_aligned_when_reset_becomes_unknown() -> Result<(), Bo
     let no_reset = render_reading(&unknown)?;
 
     assert!(
-        hot.contains("3h 00m") && hot.ends_with("out in ~46m !"),
+        hot.contains("3h 00m") && hot.ends_with("out in ~46m ! · 9.3%/hr"),
         "{hot}"
     );
     let (_, beyond_tick) = hot.split_once('│').ok_or("missing elapsed tick")?;
@@ -2504,10 +2504,15 @@ fn dashboard_keeps_keys_modes_and_quota_columns_at_pty_sizes() -> Result<(), Box
                 axis.ends_with(' ') && (axis.contains("5h·Gemini") || axis.contains('…')),
                 "{screen}"
             );
+            let expected_suffix = if width >= 80 {
+                "on pace (+8%)"
+            } else {
+                "on pace"
+            };
             assert!(
                 bar.contains("34%")
                     && monthly.contains("14d 23h  $12.50/$100")
-                    && monthly.ends_with("on pace"),
+                    && monthly.ends_with(expected_suffix),
                 "{screen}"
             );
             assert_eq!(

@@ -259,7 +259,7 @@
 (check-sat)
 (pop)
 
-; Theorem 11: Warm-up guard soundness & monotonicity in u and e (never regresses severity).
+; Theorem 11: Warm-up duration stays in [0, w/20] and warm-up does not re-engage as u or e increases.
 (push)
 (declare-const u11a Int)
 (declare-const u11b Int)
@@ -277,7 +277,7 @@
 (check-sat)
 (pop)
 
-; Theorem 12a: overrun-bps stays within [10001, 999900] for 0 < e < u < 1_000_000.
+; Theorem 12a: raw-overrun-bps >= 10000 and clamped overrun-bps stays within [10001, 999900] for 0 < e < u < 1_000_000.
 (push)
 (declare-const u12a Int)
 (declare-const e12a Int)
@@ -286,8 +286,8 @@
 (assert (> e12a 0))
 (assert (< e12a u12a))
 (assert (< u12a 1000000))
-(assert (let ((b (overrun-bps u12a e12a)))
-  (not (and (>= b 10001) (<= b 999900)))))
+(assert (let ((raw (raw-overrun-bps u12a e12a)) (b (overrun-bps u12a e12a)))
+  (not (and (>= raw 10000) (>= b 10001) (<= b 999900)))))
 (check-sat)
 (pop)
 
@@ -349,5 +349,40 @@
 (assert (not (rank-gt
   (key-tier u13b e13 w13) h13 f13 (key-primary u13b e13 w13) (key-secondary u13b e13 w13) (key-tertiary u13b e13 w13)
   (key-tier u13a e13 w13) h13 f13 (key-primary u13a e13 w13) (key-secondary u13a e13 w13) (key-tertiary u13a e13 w13))))
+(check-sat)
+(pop)
+
+; Conservative sustainable burn rate matching pacing::sustainable_burn_rate.
+(define-fun safe-unit-secs ((w Int) (r Int)) Int
+  (ite (and (>= w 172800) (>= r 86400)) 86400 3600))
+
+(define-fun eff-unit ((w Int) (r Int)) Int
+  (let ((unit (safe-unit-secs w r)))
+    (ite (< unit r) unit r)))
+
+(define-fun safe-ppm ((u Int) (w Int) (r Int)) Int
+  (div (* (- 1000000 u) (eff-unit w r)) r))
+
+; Theorem 14: Sustainable burn rate bounds, conservation, and monotonicity in u and r (equal unit).
+(push)
+(declare-const u14a Int)
+(declare-const u14b Int)
+(declare-const w14 Int)
+(declare-const r14a Int)
+(declare-const r14b Int)
+(assert (<= 0 u14a)) (assert (< u14a 1000000))
+(assert (<= 0 u14b)) (assert (< u14b 1000000))
+(assert (>= w14 1))
+(assert (<= 1 r14a)) (assert (<= r14a w14))
+(assert (<= 1 r14b)) (assert (<= r14b w14))
+(assert (let ((sp (safe-ppm u14a w14 r14a)) (eu (eff-unit w14 r14a)))
+  (or
+    (< sp 0)
+    (> sp (- 1000000 u14a))
+    (> (* sp r14a) (* (- 1000000 u14a) eu))
+    (and (< u14a u14b) (> (safe-ppm u14b w14 r14a) sp))
+    (and (< r14a r14b)
+         (= (safe-unit-secs w14 r14a) (safe-unit-secs w14 r14b))
+         (> (safe-ppm u14a w14 r14b) (safe-ppm u14a w14 r14a))))))
 (check-sat)
 (pop)
