@@ -1,7 +1,7 @@
 class Pace < Formula
   desc "Lightweight AI quota pacing monitor CLI and TUI"
   homepage "https://github.com/mattpjohnston/pace"
-  version "1.1.0"
+  version "1.6.0"
   license "MIT"
 
   # Populated with release archive SHA-256 hashes by packaging/homebrew/render-tap.py.

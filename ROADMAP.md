@@ -40,31 +40,58 @@ This roadmap carries no release dates. Items move forward once their checks pass
 
 ## Next
 
+### Pacing precision, Layer 0 ranking, and headroom cues (Issue `#89`)
+
+- Fix Layer 0 bottleneck-ranking inversions (`0%/0%` rollover, `BurningHot` projected-lockout ordering, `account_active == Some(false)` exclusion, hard vs `is_local_budget`, fresh vs `SnapshotCache` tie-break) and unify Rust/TS ranking.
+- Add fixed early-window warm-up guards (`15m` for `5h`/Day, `6h` for `7d`, `24h` for `30d`, overridden at `>= 50%` or `100%`), neutral early-burst cues (no sticky reset-notification arming), honest `e == 0` burst rendering, and `BulletBar` `10x+` overrun display.
+- Surface `OnPace.headroom` and integer-ppm sustainable pace (`%/hr` or `%/d`) within the 4-chunk Layer 1 budget (`<= 376px`), backed by Z3 QF_NIA Theorems 9-12 and expanded `sim.rs` coverage.
+
+### Signal accuracy and local log deduplication (Issue `#90`)
+
+- Deduplicate hardlinked log files by `(dev, ino)` in `spend.rs` and propagate `ts_inferred: true` on `mtime` fallback consistently across all 5 core scanners.
+- Harden `claude-statusline.json` reads (bounded read, `rex-quota/` fallback, `<synthetic>` attribution filter, no cross-account OAuth overlay), guard `google_ultra.rs` against epoch-0 resets and unknown group labels, and label `opencode stats` honestly as covering all configured OpenCode providers.
+- Run a read-only aggregate local log audit to scope optional follow-ups (Codex `parent_thread_id` / compaction reset / `limit_id`, optional ID dedup on Cursor/Aider/Antigravity, Copilot OTel alias/lag reconciliation, local/web `account_label` continuity).
+
+### CLI-first agent ergonomics, handoff parity, and wake resilience (Issue `#91`)
+
+- Stay CLI-first over durable plain-file contracts (`--format json`, `--format toon`, and explicit exit codes); defer optional stdio MCP unless concrete client demand emerges (`#93`).
+- Add opt-in `--fail-on` / `--max-used-pct` preflight exit code `3` on `pace status`, decision-field parity in `--format toon` plus `pace spend --format toon`, TUI `Copy ref` (`obs-<hex>`), deduplicated 48h banked-reset expiry alerts, quiet post-wake offline retries, and prefix-safe `pace setup --systemd`.
+
+### Tier C follow-ups (Issue `#87`)
+
+- Close non-blocking PR `#84` follow-ups: mid-sweep config/timeout retention tests, `write_executable_file` helper in `cli_e2e.rs`, explicit `hint` documentation/tests, configured `short_code` in custom reset notifications, and stricter symlink regression assertions.
+
+### OpenCode Go live usage endpoint (Issue `#2`)
+
+- Upstream `anomalyco/opencode#16017` and PR `#65455` expose `GET https://opencode.ai/inference/go/v1/usage` (`{ usage: { rolling, weekly, monthly } }`). Verify response shape and idle `rolling.resetsAt` behavior live, then add an opt-in Tier B OS-secret-store `opencode-go` slot (never reading `auth.json`).
+
 ### Daily-driver ergonomics and agent output (Issue `#26`)
 
-- Verify and keep macOS `pace.app` under 30 MB on a macOS release build (remains open until measured on native macOS).
+- Verify and keep macOS `pace.app` under 30 MB on a macOS release build (open until measured on native macOS).
 
 ### Hardware checks (Issue `#67`)
 
-- Complete native macOS and Windows hardware verification tracked in `#67` (Homebrew `--zap` smoke test, opaque macOS and Windows window chrome, and macOS quit-during-save for queued `menu_bar_rules`).
+- Complete native macOS and Windows VM/hardware verification tracked in `#67` (Homebrew `--zap` smoke test, opaque macOS and Windows window chrome, and macOS quit-during-save for queued `menu_bar_rules`).
 
 ### Signing and distribution hygiene (Issues `#1` and `#22`)
 
 - Configure Apple Developer ID signing and notarization so macOS installs do not require `xattr -cr` (`#1`).
-- Configure Microsoft Trusted Signing for Windows installers and publish a WinGet manifest (`#22`).
+- Configure Microsoft Azure Artifact Signing (formerly Trusted Signing) for Windows installers and publish a WinGet manifest (`#22`). Note that SmartScreen reputation builds separately via downloads and optional WDSI submission.
 - Keep installer ownership aligned with each release artifact across Homebrew, Linux packages, and Windows installers.
 
 ## Later
 
-### Browser sync and upstream provider telemetry (Issues `#2`, `#7`)
+### Layer 2 high-resolution history and guarded burn slope (Issue `#92`)
 
-- Track upstream OpenCode Go allowance telemetry (`#2`).
-- Gate any companion MV3 browser extension (`#7`) on the account-scoped observation contract, clear source precedence, revocation controls, and one proven browser and provider pair before generalizing.
+- Record optional `used_ppm: Option<u32>` on `AllowanceHistoryPoint` and compute Z3-verified (Theorem 13) Layer 2 recent burn slopes guarded by `min_dt`, `min_du`, and strict gap/reset breaks. Evaluate attaching `7d` history alongside the shortest window.
+
+### Companion MV3 browser extension (Issue `#7`)
+
+- Gate `apps/extension` on three verified contract prerequisites before starting implementation: account-scoped `web-telemetry` v2, explicit source precedence with partial-window downgrade guards, and `|ext|` allowance-history cleanup plus Native Messaging manifest revocation.
+- Prove one browser and one provider pair first (Chrome/Chromium + Claude or ChatGPT) with minimal single-origin `host_permissions` and Firefox `data_collection_permissions` before generalizing.
 - Keep isolated WebView sign-in expansion frozen while CLI and account-scoped observation contracts stabilize.
 
-### Optional cross-machine continuity
+### Optional cross-machine continuity and declarative balance specs (Issue `#93`)
 
-- Consider optional cross-machine allowance and usage continuity only after event identity and cross-client deduplication rules are proven.
-- Never add overlapping reports from multiple tools or machines as separate spend.
-- Show stale age and actual gaps when a peer is offline.
-- Do not require a mandatory daemon, hosted service, or account to use `pace`.
+- Consider optional single-writer peer receipt files (`<host_id>.status.json`, `<host_id>.spend.ndjson`) only after event identity and cross-client deduplication rules are proven. Never sum overlapping reports as separate spend, tolerate sync conflict copies safely, and show stale age and actual gaps when a peer is offline without requiring a mandatory daemon, hosted service, or account.
+- Evaluate declarative HTTPS GET JSON-pointer balance specs reusing the `pace-api-key` OS secret store and stdin-piped `curl --disable -K -` (zero plaintext keys in config files), optional Windows WSL non-secret telemetry discovery after `#67`, and optional stdio MCP only if real client demand warrants it beyond `--format toon` and `--fail-on` exit `3`.

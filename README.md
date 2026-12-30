@@ -24,12 +24,12 @@ Each native installer bundles `pace-desktop` and `pace`.
   sudo apt install ./pace_<version>_amd64.deb
   systemctl --user enable --now pace
   ```
-- **Linux AppImage.** Mark the `.AppImage` file executable and run it.
+- **Linux AppImage.** Mark the `.AppImage` file executable and run it. If your distro lacks FUSE2 (`dlopen(): error loading libfuse.so.2`), install `libfuse2t64` (Ubuntu/Debian) or `fuse-libs` (Fedora), or run `./pace_<version>_amd64.AppImage --appimage-extract` and launch `./squashfs-root/AppRun`.
 - **Windows.** Run `pace_<version>_x64-setup.exe` (adds `pace` to your User `PATH`) or `pace_<version>_x64_en-US.msi`.
 
 ### Headless CLI only
 
-For machines without WebKit or GTK dependencies (about `3ms` on warm cached `pace status` runs), install the standalone CLI.
+For machines without WebKit or GTK dependencies (about `3ms` on warm cached `pace status` runs), install the standalone CLI (prebuilt Linux archives currently target `x86_64`).
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/mattpjohnston/pace/main/install.sh | sh

@@ -233,6 +233,17 @@ class RenderTapTests(unittest.TestCase):
             "packaging/homebrew/pace.rb version drifted from Cargo.toml [workspace.package].version",
         )
 
+    def test_checked_in_formula_version_matches_workspace_cargo_toml(self) -> None:
+        repo_root = Path(__file__).resolve().parents[2]
+        workspace_version = read_workspace_version(repo_root / "Cargo.toml")
+        checked_in = (Path(__file__).with_name("Formula") / "pace.rb").read_text(encoding="utf-8")
+        version_matches = re.findall(r'(?m)^  version "([^"]+)"$', checked_in)
+        self.assertEqual(
+            version_matches,
+            [workspace_version],
+            "packaging/homebrew/Formula/pace.rb version drifted from Cargo.toml [workspace.package].version",
+        )
+
     def test_read_workspace_version_regex_fallback_scopes_to_workspace_package(self) -> None:
         fixture = (
             "[package]\n"
