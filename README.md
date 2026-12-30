@@ -95,6 +95,8 @@ pace setup --systemd    # ~/.config/systemd/user/pace.service
 
 Supported `pace status --format <FMT>` outputs are `text`, `waybar`, `tmux`, `starship`, `json`, and `toon`.
 
+For scriptable preflight checks, `pace status` also accepts optional `--fail-on <exhausted|hot|degraded|stale>` and `--max-used-pct <1..=100>`, returning exit code `3` when tripped while still printing stdout intact (see [docs/allowance-json-contract.md](docs/allowance-json-contract.md#preflight-exit-codes)).
+
 ### Environment variables
 
 - **`NO_COLOR=1`** — Follows [no-color.org](https://no-color.org/): any non-empty value disables ANSI colors in `pace tui`, CLI help and errors, verbose/`PACE_LOG` stderr logs, and tmux `#[fg=...]` directives in `pace status --format tmux` while keeping all text and warning markers (`!`, `x`, `~`, `?`). An unset or empty `NO_COLOR=""` preserves color. Because `tmux` evaluates `#(pace status --format tmux)` in the tmux server environment rather than your shell's environment, set `NO_COLOR` on the tmux server (`tmux set-environment -g NO_COLOR 1` or `set-environment -g NO_COLOR 1` in `~/.tmux.conf`) or inline in `status-right` (`#(NO_COLOR=1 pace status --format tmux)`).

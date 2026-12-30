@@ -9,9 +9,10 @@ use pace_cli::setup::{
 };
 use pace_cli::update_cmd::run_update;
 use pace_cli::{
-    ColorMode, OutputFormat, SpendGroupBy, render_budget_list, render_doctor, render_inspect,
-    render_provider_test_result, render_providers_list, render_spend, render_status_with_color,
-    supported_budget_provider_slugs_help, valid_provider_slugs_help,
+    ColorMode, FailOnCondition, OutputFormat, PREFLIGHT_TRIPPED_EXIT_CODE, SpendGroupBy,
+    StatusPreflightPolicy, evaluate_status_preflight, render_budget_list, render_doctor,
+    render_inspect, render_provider_test_result, render_providers_list, render_spend,
+    render_status_with_color, supported_budget_provider_slugs_help, valid_provider_slugs_help,
 };
 use pace_core::Clock;
 use pace_core::{
@@ -84,6 +85,12 @@ enum Command {
         /// Force a blocking live probe bypassing the local snapshot cache.
         #[arg(long)]
         fresh: bool,
+        /// Exit with code 3 if any listed condition is active (repeatable or comma-separated).
+        #[arg(long, value_enum, value_delimiter = ',')]
+        fail_on: Vec<FailOnCondition>,
+        /// Exit with code 3 if any active quota window reaches or exceeds this percentage (1..=100).
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=100))]
+        max_used_pct: Option<u8>,
         /// Optional synthetic home directory for deterministic testing.
         #[arg(long)]
         fixture_dir: Option<String>,
@@ -1127,6 +1134,7 @@ fn print_setup_overview() {
 fn run_status_command(
     format: OutputFormat,
     fresh: bool,
+    preflight: &StatusPreflightPolicy,
     fixture_dir: Option<&str>,
     now: u64,
     color_mode: ColorMode,
@@ -1142,7 +1150,10 @@ fn run_status_command(
     match render_status_with_color(&snapshot, format, color_mode) {
         Ok(out) => {
             println!("{out}");
-            ExitCode::SUCCESS
+            evaluate_status_preflight(&snapshot, preflight).map_or(ExitCode::SUCCESS, |reason| {
+                tracing::info!(?reason, "pace status preflight condition tripped");
+                ExitCode::from(PREFLIGHT_TRIPPED_EXIT_CODE)
+            })
         }
         Err(err) => {
             eprintln!("pace status error: {err}");
@@ -2327,6 +2338,16 @@ fn collect_setup_snippets(flags: [Option<SetupSnippetKind>; 4]) -> Vec<SetupSnip
     flags.into_iter().flatten().collect()
 }
 
+const fn resolve_claude_hook_mode(chain: bool, force: bool) -> ClaudeHookInstallMode {
+    if chain {
+        ClaudeHookInstallMode::Chain
+    } else if force {
+        ClaudeHookInstallMode::Replace
+    } else {
+        ClaudeHookInstallMode::Safe
+    }
+}
+
 fn default_command() -> Command {
     if std::io::stdout().is_terminal()
         && std::io::stdin().is_terminal()
@@ -2340,6 +2361,8 @@ fn default_command() -> Command {
         Command::Status {
             format: OutputFormat::Text,
             fresh: false,
+            fail_on: Vec::new(),
+            max_used_pct: None,
             fixture_dir: None,
             now: 1_765_000_000,
         }
@@ -2354,9 +2377,21 @@ fn dispatch_command(cmd: Command, color_mode: ColorMode) -> ExitCode {
         Command::Status {
             format,
             fresh,
+            fail_on,
+            max_used_pct,
             fixture_dir,
             now,
-        } => run_status_command(format, fresh, fixture_dir.as_deref(), now, color_mode),
+        } => run_status_command(
+            format,
+            fresh,
+            &StatusPreflightPolicy {
+                fail_on,
+                max_used_pct,
+            },
+            fixture_dir.as_deref(),
+            now,
+            color_mode,
+        ),
         Command::Spend {
             days,
             json,
@@ -2415,13 +2450,7 @@ fn dispatch_command(cmd: Command, color_mode: ColorMode) -> ExitCode {
                 starship.then_some(SetupSnippetKind::Starship),
                 systemd.then_some(SetupSnippetKind::Systemd),
             ]);
-            let mode = if chain {
-                ClaudeHookInstallMode::Chain
-            } else if force {
-                ClaudeHookInstallMode::Replace
-            } else {
-                ClaudeHookInstallMode::Safe
-            };
+            let mode = resolve_claude_hook_mode(chain, force);
             run_setup_command(claude, mode, &snippets)
         }
         Command::Update { check, version } => match run_update(check, version.as_deref()) {
