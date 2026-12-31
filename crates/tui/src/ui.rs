@@ -75,6 +75,15 @@ impl SpendPeriod {
     }
 }
 
+/// Transient footer feedback after pressing `[y]` to copy an observation reference.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CopyRefStatus {
+    /// OSC 52 sequence emitted successfully for the given observation reference (`obs-...`).
+    Copied(String),
+    /// Output terminal is not OSC 52-capable or the write failed.
+    Unavailable,
+}
+
 /// Interactive TUI navigation and view state.
 #[derive(Debug, Clone, Default)]
 pub struct TuiState {
@@ -98,6 +107,8 @@ pub struct TuiState {
     pub color_mode: ColorMode,
     /// Optional provider filter applied to HUD and Inspector (`None` shows all providers).
     pub provider_filter: Option<ProviderId>,
+    /// Transient footer status from copying the active Inspector observation reference.
+    pub copy_feedback: Option<CopyRefStatus>,
 }
 
 /// Returns connected providers (`Active` or `Degraded`) in snapshot order, deduplicated by ID.
@@ -129,21 +140,23 @@ pub fn filtered_providers(
 
 impl TuiState {
     /// Toggles between Compact HUD and Inspector modes.
-    pub const fn toggle_mode(&mut self) {
+    pub fn toggle_mode(&mut self) {
         self.mode = match self.mode {
             UiMode::CompactHud => UiMode::Inspector,
             UiMode::Inspector | UiMode::Spend => UiMode::CompactHud,
         };
         self.scroll_offset = 0;
+        self.copy_feedback = None;
     }
 
     /// Toggles the Spend telemetry view (`Spend` <-> `CompactHud`).
-    pub const fn toggle_spend(&mut self) {
+    pub fn toggle_spend(&mut self) {
         self.mode = match self.mode {
             UiMode::Spend => UiMode::CompactHud,
             UiMode::CompactHud | UiMode::Inspector => UiMode::Spend,
         };
         self.scroll_offset = 0;
+        self.copy_feedback = None;
     }
 
     /// Cycles the active Spend lookback period (`7d -> 30d -> 90d -> 7d`) and resets scroll offset.
@@ -170,6 +183,7 @@ impl TuiState {
         self.scroll_offset = 0;
         self.selected = 0;
         self.selected_provider = None;
+        self.copy_feedback = None;
         true
     }
 
@@ -180,6 +194,7 @@ impl TuiState {
             self.scroll_offset = 0;
             self.selected = 0;
             self.selected_provider = None;
+            self.copy_feedback = None;
             true
         } else {
             false
@@ -227,6 +242,7 @@ impl TuiState {
             .map(|p| (p.id, p.account_label.clone()));
         self.focused_warning = Some(warning);
         self.scroll_offset = 0;
+        self.copy_feedback = None;
         true
     }
 
@@ -276,6 +292,7 @@ impl TuiState {
                 .get(self.selected)
                 .map(|p| (p.id, p.account_label.clone()));
         }
+        self.copy_feedback = None;
     }
 
     /// Moves selection (in Inspector) or scroll offset (in Compact HUD) down cleanly, syncing `selected_provider`.
@@ -286,6 +303,7 @@ impl TuiState {
                 .get(self.selected)
                 .map(|p| (p.id, p.account_label.clone()));
         }
+        self.copy_feedback = None;
     }
 
     /// Moves selection (in Inspector) or scroll offset (in Compact HUD / Spend) up cleanly.
@@ -492,6 +510,8 @@ pub fn render_dashboard_with_spend_at(
         FooterContext {
             mode: state.mode,
             has_spend: spend.is_some(),
+            has_copy_ref: active_inspector_observation_id(snapshot, state).is_some(),
+            copy_feedback: state.copy_feedback.as_ref(),
             filter,
             color_mode: state.color_mode,
         },
@@ -1234,6 +1254,45 @@ fn format_inspector_evidence_line(warning: &ObservedWarning, now_unix: u64) -> S
         warning.observation_id,
         warning.window.used.percent_rounded()
     )
+}
+
+/// Resolves the observation reference (`obs-...`) currently active in Inspector mode for the
+/// selected provider, preferring an anchored focused warning before falling back to the live
+/// bottleneck warning.
+#[must_use]
+pub fn active_inspector_observation_id(
+    snapshot: &DashboardSnapshot,
+    state: &TuiState,
+) -> Option<String> {
+    if state.mode != UiMode::Inspector {
+        return None;
+    }
+    let visible = filtered_providers(snapshot, state.provider_filter);
+    let provider = *visible.get(state.selected)?;
+    let ProviderState::Active { windows, .. } = &provider.state else {
+        return None;
+    };
+    if let Some(fw) = state.focused_warning.as_ref()
+        && fw.provider_id == provider.id
+        && fw.account_label == provider.account_label
+        && find_focused_window_idx(
+            provider,
+            windows,
+            Some(fw),
+            snapshot.captured_at_unix_secs,
+            pace_core::snapshot_ref_now(snapshot),
+        )
+        .is_some()
+    {
+        return Some(fw.observation_id.as_str().to_owned());
+    }
+    if let Some(warning) = extract_observed_warning(snapshot)
+        && warning.provider_id == provider.id
+        && warning.account_label == provider.account_label
+    {
+        return Some(warning.observation_id.as_str().to_owned());
+    }
+    None
 }
 
 fn find_focused_window_idx(
@@ -2549,15 +2608,17 @@ enum FilterKeyState {
 }
 
 #[derive(Clone, Copy)]
-struct FooterContext {
+struct FooterContext<'a> {
     mode: UiMode,
     has_spend: bool,
+    has_copy_ref: bool,
+    copy_feedback: Option<&'a CopyRefStatus>,
     filter: FilterKeyState,
     color_mode: ColorMode,
 }
 
 fn build_footer_keys(
-    ctx: FooterContext,
+    ctx: FooterContext<'_>,
     has_warning: bool,
     hide_filter: bool,
     compact_labels: bool,
@@ -2582,6 +2643,13 @@ fn build_footer_keys(
         if ctx.has_spend {
             keys.push("[s] Spend");
         }
+        if ctx.mode == UiMode::Inspector && ctx.has_copy_ref {
+            keys.push(if compact_labels {
+                "[y] Copy"
+            } else {
+                "[y] Copy ref"
+            });
+        }
         if has_warning {
             keys.push("[w] Warn");
         }
@@ -2597,18 +2665,24 @@ fn build_footer_keys(
     keys
 }
 
-fn footer_keys(ctx: FooterContext, has_warning: bool, width: u16) -> String {
+fn footer_keys(ctx: FooterContext<'_>, has_warning: bool, width: u16) -> String {
+    let min_left = match ctx.copy_feedback {
+        Some(CopyRefStatus::Copied(obs_ref)) => (8 + display_width(obs_ref)).max(14),
+        Some(CopyRefStatus::Unavailable) => 22,
+        None => 14,
+    };
     let hide_filter = width < 80;
     let mut keys = build_footer_keys(ctx, has_warning, hide_filter, hide_filter);
-    if !hide_filter && keys.join(" ").len() + 14 > usize::from(width) {
+    if !hide_filter && keys.join(" ").len() + min_left > usize::from(width) {
         keys = build_footer_keys(ctx, has_warning, false, true);
-    } else if hide_filter
-        && ctx.filter == FilterKeyState::Active
-        && keys.join(" ").len() + 14 > usize::from(width)
-    {
+    }
+    if keys.join(" ").len() + min_left > usize::from(width) {
         keys.retain(|k| *k != "[r] Sync");
     }
-    let gap = if hide_filter || keys.join("  ").len() + 14 > usize::from(width) {
+    if keys.join(" ").len() + min_left > usize::from(width) {
+        keys.retain(|k| *k != "[y] Copy" && *k != "[y] Copy ref");
+    }
+    let gap = if hide_filter || keys.join("  ").len() + min_left > usize::from(width) {
         " "
     } else {
         "  "
@@ -2619,16 +2693,11 @@ fn footer_keys(ctx: FooterContext, has_warning: bool, width: u16) -> String {
     keys.join(gap)
 }
 
-fn render_footer(
-    frame: &mut Frame<'_>,
-    area: Rect,
+fn footer_summary_note(
     snapshot: &DashboardSnapshot,
-    ctx: FooterContext,
-) {
-    let color_mode = ctx.color_mode;
-    let keys = footer_keys(ctx, snapshot.bottleneck.is_some(), area.width);
-    let (left, right) = split_right(Rect::new(area.x, area.y + 1, area.width, 1), keys.len());
-    let budget = usize::from(left.width.saturating_sub(1));
+    budget: usize,
+    color_mode: ColorMode,
+) -> (String, Style) {
     let mut idle = Vec::new();
     let mut attention = Vec::new();
     let mut degraded = Vec::new();
@@ -2683,6 +2752,28 @@ fn render_footer(
             note = parts.join(" ");
         }
     }
+    (note, style)
+}
+
+fn render_footer(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    snapshot: &DashboardSnapshot,
+    ctx: FooterContext<'_>,
+) {
+    let color_mode = ctx.color_mode;
+    let keys = footer_keys(ctx, snapshot.bottleneck.is_some(), area.width);
+    let (left, right) = split_right(Rect::new(area.x, area.y + 1, area.width, 1), keys.len());
+    let budget = usize::from(left.width.saturating_sub(1));
+    let (note, style) = match ctx.copy_feedback {
+        Some(CopyRefStatus::Copied(obs_ref)) => {
+            (format!("Copied {obs_ref}"), secondary_style(color_mode))
+        }
+        Some(CopyRefStatus::Unavailable) => {
+            ("Clipboard unavailable".to_owned(), warn_style(color_mode))
+        }
+        None => footer_summary_note(snapshot, budget, color_mode),
+    };
     let sep = "─".repeat(usize::from(area.width));
     frame.render_widget(Span::styled(sep, muted_style(color_mode)), area);
     frame.render_widget(
@@ -3114,6 +3205,178 @@ mod tests {
                 assert!(!header.contains("idle"), "{header}");
             }
         }
+        Ok(())
+    }
+
+    fn copy_ref_test_snapshot(
+        claude_used: f64,
+        google_used: f64,
+        ts: u64,
+    ) -> Result<DashboardSnapshot, pace_core::DomainError> {
+        let mk_active =
+            |id, name, short, used| -> Result<ProviderSnapshot, pace_core::DomainError> {
+                Ok(ProviderSnapshot {
+                    id,
+                    display_name: NonEmptyLabel::new(name)?,
+                    short_code: NonEmptyLabel::new(short)?,
+                    account_label: None,
+                    account_active: None,
+                    source_health: SourceHealth::LiveLocal,
+                    detected_path: None,
+                    state: ProviderState::Active {
+                        plan_label: NonEmptyLabel::new(name)?,
+                        windows: vec![pace_core::make_quota_window(
+                            pace_core::WindowKind::Rolling5h,
+                            None,
+                            pace_core::Ratio::new(used)?,
+                            Some(pace_core::Ratio::new(0.4)?),
+                            pace_core::WindowDuration::ROLLING_5H,
+                            Some(ts),
+                            None,
+                            None,
+                        )],
+                        sparkline: Vec::new(),
+                        allowance_history: Vec::new(),
+                        top_attribution: None,
+                    },
+                    last_attempt: None,
+                    reset_tokens: None,
+                    quota_model: None,
+                    credit_balances: Vec::new(),
+                })
+            };
+        Ok(pace_core::build_dashboard(
+            ts,
+            vec![
+                mk_active(ProviderId::ClaudePro, "Claude Pro", "Claude", claude_used)?,
+                mk_active(
+                    ProviderId::GoogleUltra,
+                    "Google Ultra",
+                    "Gemini",
+                    google_used,
+                )?,
+            ],
+        ))
+    }
+
+    #[test]
+    fn active_inspector_observation_id_tracks_mode_selection_and_focused_warning()
+    -> Result<(), pace_core::DomainError> {
+        let snap1 = copy_ref_test_snapshot(0.72, 0.34, 1_765_000_000)?;
+        let expected_claude_id = snap1
+            .bottleneck
+            .as_ref()
+            .and_then(|b| b.observation_id.as_ref())
+            .map_or_default(|id| id.as_str().to_owned());
+        assert!(expected_claude_id.starts_with("obs-"));
+
+        let mut state = TuiState::default();
+        assert_eq!(active_inspector_observation_id(&snap1, &state), None);
+        state.mode = UiMode::Spend;
+        assert_eq!(active_inspector_observation_id(&snap1, &state), None);
+
+        state.mode = UiMode::Inspector;
+        assert_eq!(
+            active_inspector_observation_id(&snap1, &state).as_deref(),
+            Some(expected_claude_id.as_str())
+        );
+        state.selected = 1;
+        assert_eq!(active_inspector_observation_id(&snap1, &state), None);
+
+        assert!(state.focus_warning(&snap1));
+        let snap2 = copy_ref_test_snapshot(0.40, 0.96, 1_765_000_060)?;
+        state.sync_selection(&snap2.providers);
+        assert_eq!(
+            active_inspector_observation_id(&snap2, &state).as_deref(),
+            Some(expected_claude_id.as_str())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn footer_renders_copy_ref_hint_feedback_and_clears_on_navigation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let snap = copy_ref_test_snapshot(0.72, 0.34, 1_765_000_000)?;
+        let spend = pace_core::build_spend_snapshot(1_765_000_000, 0, 30, &[]);
+        let render_footer_row = |state: &mut TuiState,
+                                 width: u16|
+         -> Result<String, Box<dyn std::error::Error>> {
+            let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 12))?;
+            term.draw(|frame| {
+                render_dashboard_with_spend_at(
+                    frame,
+                    &snap,
+                    Some(&spend),
+                    state,
+                    snap.captured_at_unix_secs,
+                );
+            })?;
+            let buf = term.backend().buffer();
+            let y = 11;
+            let mut line = String::new();
+            for x in 0..width {
+                line.push_str(buf[(x, y)].symbol());
+            }
+            Ok(line)
+        };
+
+        let mut state = TuiState {
+            mode: UiMode::Inspector,
+            ..TuiState::default()
+        };
+        let idle_footer = render_footer_row(&mut state, 100)?;
+        assert!(idle_footer.contains("[y] Copy ref"), "{idle_footer}");
+
+        state.copy_feedback = Some(CopyRefStatus::Copied("obs-e891bc6acf74".to_owned()));
+        let copied_footer = render_footer_row(&mut state, 100)?;
+        assert!(
+            copied_footer.contains("Copied obs-e891bc6acf74"),
+            "{copied_footer}"
+        );
+        let narrow_footer = render_footer_row(&mut state, 50)?;
+        assert!(
+            narrow_footer.contains("Copied obs-…")
+                && !narrow_footer.contains("Copied obs-e891bc6acf74"),
+            "{narrow_footer}"
+        );
+
+        state.copy_feedback = Some(CopyRefStatus::Unavailable);
+        let unavailable_footer = render_footer_row(&mut state, 100)?;
+        assert!(
+            unavailable_footer.contains("Clipboard unavailable"),
+            "{unavailable_footer}"
+        );
+
+        state.move_next(&snap.providers);
+        assert_eq!(state.copy_feedback, None);
+        let non_bottleneck_footer = render_footer_row(&mut state, 100)?;
+        assert!(
+            !non_bottleneck_footer.contains("[y] Copy"),
+            "{non_bottleneck_footer}"
+        );
+
+        let mut s = TuiState {
+            mode: UiMode::Inspector,
+            copy_feedback: Some(CopyRefStatus::Unavailable),
+            ..TuiState::default()
+        };
+        s.move_prev(&snap.providers);
+        assert_eq!(s.copy_feedback, None);
+        s.copy_feedback = Some(CopyRefStatus::Unavailable);
+        s.toggle_mode();
+        assert_eq!(s.copy_feedback, None);
+        s.copy_feedback = Some(CopyRefStatus::Unavailable);
+        s.toggle_spend();
+        assert_eq!(s.copy_feedback, None);
+        s.copy_feedback = Some(CopyRefStatus::Unavailable);
+        assert!(s.focus_warning(&snap));
+        assert_eq!(s.copy_feedback, None);
+        s.copy_feedback = Some(CopyRefStatus::Unavailable);
+        assert!(s.cycle_provider_filter(&snap));
+        assert_eq!(s.copy_feedback, None);
+        s.copy_feedback = Some(CopyRefStatus::Unavailable);
+        assert!(s.clear_provider_filter());
+        assert_eq!(s.copy_feedback, None);
         Ok(())
     }
 }

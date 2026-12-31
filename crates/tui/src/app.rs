@@ -1,5 +1,8 @@
 use crate::ColorMode;
-use crate::ui::{TuiState, UiMode, filtered_providers, render_dashboard_with_spend_at};
+use crate::ui::{
+    CopyRefStatus, TuiState, UiMode, active_inspector_observation_id, filtered_providers,
+    render_dashboard_with_spend_at,
+};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::execute;
 use crossterm::terminal::{
@@ -253,8 +256,10 @@ where
                     &mut terminal,
                     initial,
                     initial_spend,
-                    auto_refresh,
-                    color_mode,
+                    LoopOptions {
+                        auto_refresh,
+                        color_mode,
+                    },
                     load_snapshot,
                     load_spend,
                 )
@@ -369,6 +374,7 @@ where
 enum KeyAction {
     Continue,
     Redraw,
+    CopyRef,
     Refresh,
     CycleSpendWindow,
     Quit,
@@ -392,6 +398,17 @@ fn handle_key_press(
         KeyCode::Char('s') => {
             state.toggle_spend();
             KeyAction::Redraw
+        }
+        KeyCode::Char('y')
+            if state.mode == UiMode::Inspector
+                && !modifiers.contains(KeyModifiers::CONTROL)
+                && !modifiers.contains(KeyModifiers::ALT) =>
+        {
+            if active_inspector_observation_id(snapshot, state).is_some() {
+                KeyAction::CopyRef
+            } else {
+                KeyAction::Continue
+            }
         }
         KeyCode::Char('w') => {
             if state.mode == UiMode::Spend {
@@ -469,30 +486,178 @@ fn sync_snapshot_update(state: &mut TuiState, updated: &DashboardSnapshot) {
     } else {
         state.sync_selection(&updated.providers);
     }
+    let current_ref = active_inspector_observation_id(updated, state);
+    match &state.copy_feedback {
+        Some(CopyRefStatus::Copied(id)) if current_ref.as_deref() != Some(id.as_str()) => {
+            state.copy_feedback = None;
+        }
+        Some(CopyRefStatus::Unavailable) if current_ref.is_none() => {
+            state.copy_feedback = None;
+        }
+        _ => {}
+    }
 }
 
-fn queue_refresh(
-    tracker: &mut RefreshTracker,
-    spend_tracker: &mut RefreshTracker,
-    req_tx: &mpsc::Sender<(u64, bool)>,
-    spend_req_tx: &mpsc::Sender<(u64, u16, bool)>,
+const COPY_FEEDBACK_TTL: Duration = Duration::from_secs(3);
+
+#[derive(Clone, Copy)]
+struct LoopOptions {
+    auto_refresh: bool,
+    color_mode: ColorMode,
+}
+
+fn handle_copy_ref(
+    snapshot: &DashboardSnapshot,
     state: &mut TuiState,
-    force: bool,
-) {
-    let req_id = tracker.begin_request();
-    let spend_req_id = spend_tracker.begin_request();
-    let _ = req_tx.send((req_id, force));
-    let _ = spend_req_tx.send((spend_req_id, state.spend_period.days(), force));
-    state.refreshing = tracker.in_flight;
-    state.spend_refreshing = spend_tracker.in_flight;
+    copy_feedback_at: &mut Option<Instant>,
+) -> bool {
+    let Some(obs_ref) = active_inspector_observation_id(snapshot, state) else {
+        return false;
+    };
+    state.copy_feedback = match crate::clipboard::write_osc52_stdout(&obs_ref) {
+        Ok(()) => Some(CopyRefStatus::Copied(obs_ref)),
+        Err(_) => Some(CopyRefStatus::Unavailable),
+    };
+    *copy_feedback_at = Some(Instant::now());
+    true
+}
+
+fn expire_copy_feedback(
+    state: &mut TuiState,
+    copy_feedback_at: &mut Option<Instant>,
+    now: Instant,
+) -> bool {
+    if state.copy_feedback.is_none() {
+        *copy_feedback_at = None;
+        return false;
+    }
+    if copy_feedback_at
+        .is_some_and(|shown_at| now.saturating_duration_since(shown_at) >= COPY_FEEDBACK_TTL)
+    {
+        state.copy_feedback = None;
+        *copy_feedback_at = None;
+        return true;
+    }
+    false
+}
+
+fn queue_refresh(workers: &mut RefreshWorkers, state: &mut TuiState, force: bool) {
+    let req_id = workers.tracker.begin_request();
+    let spend_req_id = workers.spend_tracker.begin_request();
+    let _ = workers.req_tx.send((req_id, force));
+    let _ = workers
+        .spend_req_tx
+        .send((spend_req_id, state.spend_period.days(), force));
+    state.refreshing = workers.tracker.in_flight;
+    state.spend_refreshing = workers.spend_tracker.in_flight;
+}
+
+struct RefreshWorkers {
+    tracker: RefreshTracker,
+    spend_tracker: RefreshTracker,
+    req_tx: mpsc::Sender<(u64, bool)>,
+    snap_rx: mpsc::Receiver<(u64, DashboardSnapshot)>,
+    spend_req_tx: mpsc::Sender<(u64, u16, bool)>,
+    spend_rx: mpsc::Receiver<(u64, Option<SpendSnapshot>)>,
+}
+
+impl RefreshWorkers {
+    fn spawn<F, S>(load_snapshot: F, load_spend: S) -> Self
+    where
+        F: FnMut(bool) -> DashboardSnapshot + Send + 'static,
+        S: FnMut(u16, bool) -> Option<SpendSnapshot> + Send + 'static,
+    {
+        let (req_tx, snap_rx, spend_req_tx, spend_rx) =
+            spawn_tui_workers(load_snapshot, load_spend);
+        Self {
+            tracker: RefreshTracker::default(),
+            spend_tracker: RefreshTracker::default(),
+            req_tx,
+            snap_rx,
+            spend_req_tx,
+            spend_rx,
+        }
+    }
+
+    fn drain(
+        &mut self,
+        snapshot: &mut DashboardSnapshot,
+        spend: &mut Option<SpendSnapshot>,
+        state: &mut TuiState,
+    ) -> bool {
+        let mut dirty = false;
+        while let Ok((completed_id, updated)) = self.snap_rx.try_recv() {
+            sync_snapshot_update(state, &updated);
+            *snapshot = updated;
+            state.refreshing = self.tracker.complete_request(completed_id);
+            dirty = true;
+        }
+        while let Ok((completed_id, updated_spend)) = self.spend_rx.try_recv() {
+            let still_pending = self.spend_tracker.complete_request(completed_id);
+            if let Some(next_spend) = updated_spend
+                && (!still_pending || next_spend.window_days == state.spend_period.days())
+            {
+                *spend = Some(next_spend);
+            }
+            state.spend_refreshing = still_pending;
+            dirty = true;
+        }
+        dirty
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LoopStep {
+    Continue,
+    Redraw,
+    Quit,
+}
+
+fn apply_key_action(
+    action: KeyAction,
+    snapshot: &DashboardSnapshot,
+    state: &mut TuiState,
+    workers: &mut RefreshWorkers,
+    last_refresh_req: &mut Instant,
+    copy_feedback_at: &mut Option<Instant>,
+) -> LoopStep {
+    match action {
+        KeyAction::Quit => LoopStep::Quit,
+        KeyAction::Redraw => {
+            if state.copy_feedback.is_none() {
+                *copy_feedback_at = None;
+            }
+            LoopStep::Redraw
+        }
+        KeyAction::CopyRef => {
+            if handle_copy_ref(snapshot, state, copy_feedback_at) {
+                LoopStep::Redraw
+            } else {
+                LoopStep::Continue
+            }
+        }
+        KeyAction::CycleSpendWindow => {
+            let spend_req_id = workers.spend_tracker.begin_request();
+            state.spend_refreshing = true;
+            let _ = workers
+                .spend_req_tx
+                .send((spend_req_id, state.spend_period.days(), false));
+            LoopStep::Redraw
+        }
+        KeyAction::Refresh => {
+            queue_refresh(workers, state, true);
+            *last_refresh_req = Instant::now();
+            LoopStep::Redraw
+        }
+        KeyAction::Continue => LoopStep::Continue,
+    }
 }
 
 fn run_loop<B, F, S>(
     terminal: &mut Terminal<B>,
     initial: DashboardSnapshot,
     initial_spend: Option<SpendSnapshot>,
-    auto_refresh: bool,
-    color_mode: ColorMode,
+    options: LoopOptions,
     load_snapshot: F,
     load_spend: S,
 ) -> io::Result<()>
@@ -503,62 +668,30 @@ where
 {
     let mut snapshot = initial;
     let mut spend = initial_spend;
-    let mut tracker = RefreshTracker::default();
-    let mut spend_tracker = RefreshTracker::default();
-    let (req_tx, snap_rx, spend_req_tx, spend_rx) = spawn_tui_workers(load_snapshot, load_spend);
-
+    let mut workers = RefreshWorkers::spawn(load_snapshot, load_spend);
     let mut state = TuiState {
-        color_mode,
+        color_mode: options.color_mode,
         ..TuiState::default()
     };
-    if auto_refresh {
-        queue_refresh(
-            &mut tracker,
-            &mut spend_tracker,
-            &req_tx,
-            &spend_req_tx,
-            &mut state,
-            false,
-        );
+    if options.auto_refresh {
+        queue_refresh(&mut workers, &mut state, false);
     }
 
     let mut last_refresh_req = Instant::now();
+    let mut copy_feedback_at: Option<Instant> = None;
     let refresh_interval = Duration::from_secs(30);
     let mut dirty = true;
 
     loop {
-        while let Ok((completed_id, updated)) = snap_rx.try_recv() {
-            sync_snapshot_update(&mut state, &updated);
-            snapshot = updated;
-            state.refreshing = tracker.complete_request(completed_id);
-            dirty = true;
-        }
-        while let Ok((completed_id, updated_spend)) = spend_rx.try_recv() {
-            let still_pending = spend_tracker.complete_request(completed_id);
-            if let Some(next_spend) = updated_spend
-                && (!still_pending || next_spend.window_days == state.spend_period.days())
-            {
-                spend = Some(next_spend);
-            }
-            state.spend_refreshing = still_pending;
-            dirty = true;
-        }
-
-        if auto_refresh && last_refresh_req.elapsed() >= refresh_interval {
-            queue_refresh(
-                &mut tracker,
-                &mut spend_tracker,
-                &req_tx,
-                &spend_req_tx,
-                &mut state,
-                false,
-            );
+        dirty |= workers.drain(&mut snapshot, &mut spend, &mut state);
+        dirty |= expire_copy_feedback(&mut state, &mut copy_feedback_at, Instant::now());
+        if options.auto_refresh && last_refresh_req.elapsed() >= refresh_interval {
+            queue_refresh(&mut workers, &mut state, false);
             last_refresh_req = Instant::now();
             dirty = true;
         }
-
         if dirty {
-            let now_unix = display_now_unix(&snapshot, auto_refresh);
+            let now_unix = display_now_unix(&snapshot, options.auto_refresh);
             terminal.draw(|frame| {
                 render_dashboard_with_spend_at(
                     frame,
@@ -570,38 +703,24 @@ where
             })?;
             dirty = false;
         }
-
         if event::poll(Duration::from_millis(80))? {
             match event::read()? {
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
-                    match handle_key_press(key.code, key.modifiers, &snapshot, &mut state) {
-                        KeyAction::Quit => break,
-                        KeyAction::Redraw => dirty = true,
-                        KeyAction::CycleSpendWindow => {
-                            let spend_req_id = spend_tracker.begin_request();
-                            state.spend_refreshing = true;
-                            let _ =
-                                spend_req_tx.send((spend_req_id, state.spend_period.days(), false));
-                            dirty = true;
-                        }
-                        KeyAction::Refresh => {
-                            queue_refresh(
-                                &mut tracker,
-                                &mut spend_tracker,
-                                &req_tx,
-                                &spend_req_tx,
-                                &mut state,
-                                true,
-                            );
-                            last_refresh_req = Instant::now();
-                            dirty = true;
-                        }
-                        KeyAction::Continue => {}
+                    let action = handle_key_press(key.code, key.modifiers, &snapshot, &mut state);
+                    match apply_key_action(
+                        action,
+                        &snapshot,
+                        &mut state,
+                        &mut workers,
+                        &mut last_refresh_req,
+                        &mut copy_feedback_at,
+                    ) {
+                        LoopStep::Quit => break,
+                        LoopStep::Redraw => dirty = true,
+                        LoopStep::Continue => {}
                     }
                 }
-                Event::Resize(_, _) => {
-                    dirty = true;
-                }
+                Event::Resize(_, _) => dirty = true,
                 _ => {}
             }
         }
@@ -853,5 +972,141 @@ mod tests {
             );
             assert_eq!(failed_writes.load(Ordering::Relaxed), 1);
         }
+    }
+
+    #[test]
+    fn y_key_copies_only_in_inspector_with_active_observation_and_no_modifiers()
+    -> Result<(), pace_core::DomainError> {
+        use pace_core::ProviderId;
+
+        let mut google = test_provider(ProviderId::GoogleUltra, "Google AI", "Gemini", None, true)?;
+        if let pace_core::ProviderState::Active { windows, .. } = &mut google.state {
+            windows[0] = pace_core::make_quota_window(
+                pace_core::WindowKind::Rolling5h,
+                None,
+                pace_core::Ratio::new(0.2)?,
+                Some(pace_core::Ratio::new(0.5)?),
+                pace_core::WindowDuration::ROLLING_5H,
+                Some(1_765_000_000),
+                None,
+                None,
+            );
+        }
+        let snap = build_dashboard(
+            1_765_000_000,
+            vec![
+                test_provider(ProviderId::ClaudePro, "Claude", "Claude", None, true)?,
+                google,
+            ],
+        );
+
+        let mut state = TuiState::default();
+        assert_eq!(
+            handle_key_press(KeyCode::Char('y'), KeyModifiers::NONE, &snap, &mut state),
+            KeyAction::Continue
+        );
+        state.mode = UiMode::Spend;
+        assert_eq!(
+            handle_key_press(KeyCode::Char('y'), KeyModifiers::NONE, &snap, &mut state),
+            KeyAction::Continue
+        );
+
+        state.mode = UiMode::Inspector;
+        assert_eq!(
+            handle_key_press(KeyCode::Char('y'), KeyModifiers::CONTROL, &snap, &mut state),
+            KeyAction::Continue
+        );
+        assert_eq!(
+            handle_key_press(KeyCode::Char('y'), KeyModifiers::ALT, &snap, &mut state),
+            KeyAction::Continue
+        );
+        assert_eq!(
+            handle_key_press(KeyCode::Char('y'), KeyModifiers::NONE, &snap, &mut state),
+            KeyAction::CopyRef
+        );
+
+        state.selected = 1;
+        assert_eq!(
+            handle_key_press(KeyCode::Char('y'), KeyModifiers::NONE, &snap, &mut state),
+            KeyAction::Continue
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sync_snapshot_update_and_ttl_preserve_or_clear_copy_feedback()
+    -> Result<(), pace_core::DomainError> {
+        use crate::ui::{CopyRefStatus, active_inspector_observation_id};
+        use pace_core::ProviderId;
+        use std::time::{Duration, Instant};
+
+        let snap = build_dashboard(
+            1_765_000_000,
+            vec![test_provider(
+                ProviderId::ClaudePro,
+                "Claude",
+                "Claude",
+                None,
+                true,
+            )?],
+        );
+        let mut state = TuiState {
+            mode: UiMode::Inspector,
+            ..TuiState::default()
+        };
+        let obs_id = active_inspector_observation_id(&snap, &state).unwrap_or_default();
+        assert!(obs_id.starts_with("obs-"));
+
+        state.copy_feedback = Some(CopyRefStatus::Copied(obs_id.clone()));
+        super::sync_snapshot_update(&mut state, &snap);
+        assert_eq!(state.copy_feedback, Some(CopyRefStatus::Copied(obs_id)));
+
+        let mut changed_provider =
+            test_provider(ProviderId::ClaudePro, "Claude", "Claude", None, true)?;
+        if let pace_core::ProviderState::Active { windows, .. } = &mut changed_provider.state {
+            windows[0] = pace_core::make_quota_window(
+                pace_core::WindowKind::Rolling5h,
+                None,
+                pace_core::Ratio::new(0.95)?,
+                Some(pace_core::Ratio::new(0.4)?),
+                pace_core::WindowDuration::ROLLING_5H,
+                Some(1_765_000_060),
+                None,
+                None,
+            );
+        }
+        let changed = build_dashboard(1_765_000_060, vec![changed_provider]);
+        super::sync_snapshot_update(&mut state, &changed);
+        assert_eq!(state.copy_feedback, None);
+
+        state.copy_feedback = Some(CopyRefStatus::Unavailable);
+        super::sync_snapshot_update(&mut state, &changed);
+        assert_eq!(state.copy_feedback, Some(CopyRefStatus::Unavailable));
+
+        let empty = build_dashboard(1_765_000_120, Vec::new());
+        super::sync_snapshot_update(&mut state, &empty);
+        assert_eq!(state.copy_feedback, None);
+
+        let t0 = Instant::now();
+        let mut shown_at = Some(t0);
+        state.copy_feedback = Some(CopyRefStatus::Unavailable);
+        assert!(!super::expire_copy_feedback(
+            &mut state,
+            &mut shown_at,
+            t0 + Duration::from_secs(2),
+        ));
+        assert_eq!(state.copy_feedback, Some(CopyRefStatus::Unavailable));
+        assert!(super::expire_copy_feedback(
+            &mut state,
+            &mut shown_at,
+            t0 + Duration::from_secs(3),
+        ));
+        assert_eq!(state.copy_feedback, None);
+        assert_eq!(shown_at, None);
+
+        shown_at = Some(t0);
+        assert!(!super::expire_copy_feedback(&mut state, &mut shown_at, t0));
+        assert_eq!(shown_at, None);
+        Ok(())
     }
 }
