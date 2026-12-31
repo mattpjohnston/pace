@@ -57,14 +57,15 @@ Preconditions:
     ]'
   ```
   Exit code `0`; `settings-appearance-before.png`, `settings-menubar-full.png`, `settings-walkthrough.png`, and `settings-walkthrough.aria.txt` prove live updates with zero overflow.
-- **Integration snippets (`pace setup`).** Print all four snippets. Run:
+- **Integration snippets (`pace setup`).** Print all four snippets. `pace setup --systemd` resolves the desktop launcher in order (`PACE_DESKTOP_BIN`, Pace `APPIMAGE`, sibling `pace-desktop` including symlink targets, `PATH`, or `/usr/bin/pace-desktop` fallback) and quotes `ExecStart=` safely per `systemd.syntax(7)`. Run:
   ```sh
   .agents/skills/verify-pace/scripts/verify-pace cli \
     --run-dir "$RUN_DIR" --evidence setup-snippets \
     --expect-contains "pace status --format waybar" \
     --expect-contains "pace status --format tmux" \
     --expect-contains "pace status --format starship" \
-    --expect-contains "ExecStart=/usr/bin/pace-desktop" \
+    --expect-contains="ExecStart=" \
+    --expect-contains="--autostart" \
     -- setup --waybar --tmux --starship --systemd
   ```
   Exit code `0` with all four configuration snippets emitted.

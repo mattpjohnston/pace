@@ -2,7 +2,11 @@ pub use pace_providers::setup::{
     CLAUDE_STATUSLINE_COMMAND, ClaudeSetupOutcome, merge_claude_statusline_settings,
 };
 use std::ffi::OsStr;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+
+/// Fallback `pace-desktop` executable path emitted when no installed launcher is detected.
+pub const DEFAULT_SYSTEMD_DESKTOP_BIN: &str = "/usr/bin/pace-desktop";
 
 /// Resolved target for `pace gui`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,9 +45,45 @@ format = "[$output]($style) "
 style = "dimmed white""#
 }
 
+/// Formats an executable path safely for `systemd.service(5)` / `systemd.syntax(7)` `ExecStart=`.
+#[must_use]
+pub fn format_systemd_exec_arg(arg: &str) -> String {
+    if arg.trim().is_empty() {
+        return DEFAULT_SYSTEMD_DESKTOP_BIN.to_owned();
+    }
+
+    let is_safe_unquoted = arg.starts_with('/')
+        && arg.bytes().all(|b| {
+            (0x21..=0x7e).contains(&b) && !matches!(b, b'"' | b'\'' | b'\\' | b';' | b'$' | b'%')
+        });
+    if is_safe_unquoted {
+        return arg.to_owned();
+    }
+
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    for ch in arg.chars() {
+        match ch {
+            '\\' => out.push_str(r"\\"),
+            '"' => out.push_str(r#"\""#),
+            '%' => out.push_str("%%"),
+            '\n' => out.push_str(r"\n"),
+            '\r' => out.push_str(r"\r"),
+            '\t' => out.push_str(r"\t"),
+            ch if ch.is_ascii_control() => {
+                let _ = write!(out, "\\x{:02x}", u32::from(ch));
+            }
+            ch => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
 /// Copy-paste systemd user service unit for running `pace-desktop` in graphical sessions.
 #[must_use]
 pub fn systemd_service_unit(desktop_bin: &str) -> String {
+    let exec = format_systemd_exec_arg(desktop_bin);
     format!(
         "[Unit]\n\
          Description=pace AI quota monitor tray app\n\
@@ -52,7 +92,7 @@ pub fn systemd_service_unit(desktop_bin: &str) -> String {
          \n\
          [Service]\n\
          Type=simple\n\
-         ExecStart={desktop_bin} --autostart\n\
+         ExecStart={exec} --autostart\n\
          Restart=on-failure\n\
          RestartSec=5\n\
          \n\
@@ -87,9 +127,19 @@ pub fn resolve_desktop_launcher(
         "pace-desktop"
     };
 
-    if let Some(dir) = current_exe.and_then(Path::parent) {
-        let sibling = dir.join(bin_name);
-        if sibling.is_file() {
+    if let Some(exe) = current_exe {
+        if let Some(sibling) = exe
+            .parent()
+            .map(|dir| dir.join(bin_name))
+            .filter(|path| path.is_file())
+        {
+            return Some(DesktopLaunchTarget::Executable(sibling));
+        }
+        if let Some(sibling) = std::fs::canonicalize(exe)
+            .ok()
+            .and_then(|canonical| canonical.parent().map(|dir| dir.join(bin_name)))
+            .filter(|path| path.is_file())
+        {
             return Some(DesktopLaunchTarget::Executable(sibling));
         }
     }
@@ -114,6 +164,82 @@ pub fn resolve_desktop_launcher(
     }
 
     None
+}
+
+fn is_safe_launcher_path(raw: &str) -> bool {
+    !raw.trim().is_empty() && !raw.contains(['\0', '\r', '\n'])
+}
+
+fn is_absolute_launcher_path(raw: &str) -> bool {
+    raw.starts_with('/') || Path::new(raw).is_absolute()
+}
+
+fn resolve_pace_appimage(
+    appimage_env: Option<&str>,
+    appdir_env: Option<&Path>,
+    current_exe: Option<&Path>,
+) -> Option<PathBuf> {
+    let raw = appimage_env?;
+    if !is_safe_launcher_path(raw) {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if !is_absolute_launcher_path(trimmed) {
+        return None;
+    }
+
+    if let Some(appdir) = appdir_env.filter(|dir| !dir.as_os_str().is_empty()) {
+        let exe = current_exe?;
+        let matches_appdir = exe.starts_with(appdir)
+            || std::fs::canonicalize(exe).is_ok_and(|canonical_exe| {
+                canonical_exe.starts_with(appdir)
+                    || std::fs::canonicalize(appdir)
+                        .is_ok_and(|canonical_dir| canonical_exe.starts_with(&canonical_dir))
+            });
+        return matches_appdir.then(|| PathBuf::from(trimmed));
+    }
+
+    let is_pace_file = Path::new(trimmed)
+        .file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(|name| name.to_ascii_lowercase().contains("pace"));
+    is_pace_file.then(|| PathBuf::from(trimmed))
+}
+
+/// Resolves the `pace-desktop` launcher path for `pace setup --systemd`.
+#[must_use]
+pub fn resolve_systemd_desktop_launcher(
+    env_override: Option<&str>,
+    appimage_env: Option<&str>,
+    appdir_env: Option<&Path>,
+    current_exe: Option<&Path>,
+    path_var: Option<&OsStr>,
+) -> PathBuf {
+    if let Some(raw) = env_override.filter(|raw| is_safe_launcher_path(raw)) {
+        let trimmed = raw.trim();
+        if is_absolute_launcher_path(trimmed) {
+            return PathBuf::from(trimmed);
+        }
+    }
+
+    if let Some(appimage) = resolve_pace_appimage(appimage_env, appdir_env, current_exe) {
+        return appimage;
+    }
+
+    if let Some(DesktopLaunchTarget::Executable(path)) =
+        resolve_desktop_launcher(None, current_exe, path_var, None, "linux")
+    {
+        if path.is_absolute() {
+            return path;
+        }
+        if let Ok(canonical) = std::fs::canonicalize(&path)
+            && canonical.is_absolute()
+        {
+            return canonical;
+        }
+    }
+
+    PathBuf::from(DEFAULT_SYSTEMD_DESKTOP_BIN)
 }
 
 #[cfg(test)]
@@ -265,7 +391,285 @@ mod tests {
         assert!(starship_snippet().contains("pace status --format starship"));
         assert!(
             systemd_service_unit("/usr/bin/pace-desktop")
-                .contains("/usr/bin/pace-desktop --autostart")
+                .contains("ExecStart=/usr/bin/pace-desktop --autostart")
+        );
+    }
+
+    #[test]
+    fn resolve_systemd_desktop_launcher_precedence_and_symlink_sibling()
+    -> Result<(), std::io::Error> {
+        let tmp = TempDir::new()?;
+        let opt_bin = tmp.path().join("opt/pace/bin");
+        let path_dir = tmp.path().join("path-bin");
+        fs::create_dir_all(&opt_bin)?;
+        fs::create_dir_all(&path_dir)?;
+
+        let real_cli = opt_bin.join("pace");
+        let sibling_desktop = opt_bin.join("pace-desktop");
+        let path_desktop = path_dir.join("pace-desktop");
+        fs::write(&real_cli, b"")?;
+        fs::write(&sibling_desktop, b"")?;
+        fs::write(&path_desktop, b"")?;
+
+        assert_eq!(
+            resolve_systemd_desktop_launcher(
+                Some(" /custom/pace-desktop "),
+                Some("/apps/Pace_1.6.0.AppImage"),
+                None,
+                Some(&real_cli),
+                Some(path_dir.as_os_str()),
+            ),
+            PathBuf::from("/custom/pace-desktop")
+        );
+        assert_eq!(
+            resolve_systemd_desktop_launcher(
+                None,
+                Some("/apps/Pace_1.6.0.AppImage"),
+                None,
+                Some(&real_cli),
+                Some(path_dir.as_os_str()),
+            ),
+            PathBuf::from("/apps/Pace_1.6.0.AppImage")
+        );
+        assert_eq!(
+            resolve_systemd_desktop_launcher(
+                None,
+                Some("/apps/custom-bundle.AppImage"),
+                Some(&opt_bin),
+                Some(&real_cli),
+                Some(path_dir.as_os_str()),
+            ),
+            PathBuf::from("/apps/custom-bundle.AppImage")
+        );
+        assert_eq!(
+            resolve_systemd_desktop_launcher(
+                None,
+                None,
+                None,
+                Some(&real_cli),
+                Some(path_dir.as_os_str()),
+            ),
+            sibling_desktop
+        );
+
+        #[cfg(unix)]
+        {
+            let link_dir = tmp.path().join("usr-local-bin");
+            fs::create_dir_all(&link_dir)?;
+            let symlink_cli = link_dir.join("pace");
+            std::os::unix::fs::symlink(&real_cli, &symlink_cli)?;
+            let canonical_sibling = fs::canonicalize(&sibling_desktop)?;
+            assert_eq!(
+                resolve_systemd_desktop_launcher(
+                    None,
+                    None,
+                    None,
+                    Some(&symlink_cli),
+                    Some(path_dir.as_os_str()),
+                ),
+                canonical_sibling
+            );
+        }
+
+        fs::remove_file(&sibling_desktop)?;
+        assert_eq!(
+            resolve_systemd_desktop_launcher(
+                None,
+                None,
+                None,
+                Some(&real_cli),
+                Some(path_dir.as_os_str()),
+            ),
+            path_desktop
+        );
+        assert_eq!(
+            resolve_systemd_desktop_launcher(None, None, None, Some(&real_cli), None),
+            PathBuf::from(DEFAULT_SYSTEMD_DESKTOP_BIN)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_systemd_desktop_launcher_ignores_unrelated_appimage() -> Result<(), std::io::Error> {
+        let tmp = TempDir::new()?;
+        let path_dir = tmp.path().join("path-bin");
+        let appdir = tmp.path().join("mount-pace");
+        let other_appdir = tmp.path().join("mount-other");
+        let bin_dir = tmp.path().join("usr-bin");
+        fs::create_dir_all(&path_dir)?;
+        fs::create_dir_all(&appdir)?;
+        fs::create_dir_all(&other_appdir)?;
+        fs::create_dir_all(&bin_dir)?;
+
+        let standalone_cli = bin_dir.join("pace");
+        let path_desktop = path_dir.join("pace-desktop");
+        fs::write(&standalone_cli, b"")?;
+        fs::write(&path_desktop, b"")?;
+
+        assert_eq!(
+            resolve_systemd_desktop_launcher(
+                None,
+                Some("/home/user/WezTerm.AppImage"),
+                Some(&other_appdir),
+                Some(&standalone_cli),
+                Some(path_dir.as_os_str()),
+            ),
+            path_desktop
+        );
+        assert_eq!(
+            resolve_systemd_desktop_launcher(
+                None,
+                Some("/home/user/Pace_1.6.0.AppImage"),
+                Some(&other_appdir),
+                Some(&standalone_cli),
+                None,
+            ),
+            PathBuf::from(DEFAULT_SYSTEMD_DESKTOP_BIN)
+        );
+        assert_eq!(
+            resolve_systemd_desktop_launcher(
+                None,
+                Some("/home/user/Pace_1.6.0.AppImage"),
+                Some(&appdir),
+                None,
+                None,
+            ),
+            PathBuf::from(DEFAULT_SYSTEMD_DESKTOP_BIN)
+        );
+        assert_eq!(
+            resolve_systemd_desktop_launcher(
+                None,
+                Some("/home/user/pace-apps/WezTerm.AppImage"),
+                None,
+                Some(&standalone_cli),
+                Some(path_dir.as_os_str()),
+            ),
+            path_desktop
+        );
+
+        #[cfg(unix)]
+        {
+            let inner_cli = appdir.join("pace");
+            let linked_cli = bin_dir.join("pace-link");
+            fs::write(&inner_cli, b"")?;
+            std::os::unix::fs::symlink(&inner_cli, &linked_cli)?;
+            assert_eq!(
+                resolve_systemd_desktop_launcher(
+                    None,
+                    Some("/home/user/App.AppImage"),
+                    Some(&appdir),
+                    Some(&linked_cli),
+                    Some(path_dir.as_os_str()),
+                ),
+                PathBuf::from("/home/user/App.AppImage")
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_systemd_desktop_launcher_rejects_unsafe_env_overrides() -> Result<(), std::io::Error>
+    {
+        let tmp = TempDir::new()?;
+        let path_dir = tmp.path().join("path-bin");
+        let bin_dir = tmp.path().join("usr-bin");
+        fs::create_dir_all(&path_dir)?;
+        fs::create_dir_all(&bin_dir)?;
+
+        let standalone_cli = bin_dir.join("pace");
+        let path_desktop = path_dir.join("pace-desktop");
+        fs::write(&standalone_cli, b"")?;
+        fs::write(&path_desktop, b"")?;
+
+        for bad in [
+            "",
+            "   \t  ",
+            "./pace-desktop",
+            "bin/pace-desktop",
+            "pace.AppImage",
+            "/opt/pace\nExecStartPost=/tmp/pwn",
+            "/opt/pace\n",
+            "/opt/pace\r/bin",
+            "/opt/pace\0/bin",
+        ] {
+            assert_eq!(
+                resolve_systemd_desktop_launcher(
+                    Some(bad),
+                    None,
+                    None,
+                    Some(&standalone_cli),
+                    Some(path_dir.as_os_str()),
+                ),
+                path_desktop,
+                "expected unsafe PACE_DESKTOP_BIN {bad:?} to fall through"
+            );
+            assert_eq!(
+                resolve_systemd_desktop_launcher(
+                    None,
+                    Some(bad),
+                    None,
+                    Some(&standalone_cli),
+                    Some(path_dir.as_os_str()),
+                ),
+                path_desktop,
+                "expected unsafe APPIMAGE {bad:?} to fall through"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn format_systemd_exec_arg_escapes_and_systemd_unit_blocks_injection() {
+        assert_eq!(
+            format_systemd_exec_arg("/usr/bin/pace-desktop"),
+            "/usr/bin/pace-desktop"
+        );
+        assert_eq!(
+            format_systemd_exec_arg("/opt/my pace/pace-desktop"),
+            "\"/opt/my pace/pace-desktop\""
+        );
+        assert_eq!(
+            format_systemd_exec_arg("/opt/a\"b\\c%u$HOME;d'e/pace-desktop"),
+            r#""/opt/a\"b\\c%%u$HOME;d'e/pace-desktop""#
+        );
+        assert_eq!(
+            format_systemd_exec_arg("/opt/pace$1/pace-desktop"),
+            r#""/opt/pace$1/pace-desktop""#
+        );
+
+        for prefixed in [
+            "-/usr/bin/pace-desktop",
+            "+/usr/bin/pace-desktop",
+            "@/usr/bin/pace-desktop",
+            "!/usr/bin/pace-desktop",
+            ":/usr/bin/pace-desktop",
+            "pace-desktop",
+        ] {
+            assert_eq!(format_systemd_exec_arg(prefixed), format!("\"{prefixed}\""));
+        }
+
+        assert_eq!(
+            format_systemd_exec_arg("/opt/a\rb\tc\0d\x1be\x7f"),
+            r#""/opt/a\rb\tc\x00d\x1be\x7f""#
+        );
+        assert_eq!(
+            format_systemd_exec_arg("/home/josé/アプリ/pace-desktop"),
+            "\"/home/josé/アプリ/pace-desktop\""
+        );
+        assert_eq!(format_systemd_exec_arg(""), DEFAULT_SYSTEMD_DESKTOP_BIN);
+        assert_eq!(
+            format_systemd_exec_arg("  \t  "),
+            DEFAULT_SYSTEMD_DESKTOP_BIN
+        );
+
+        let injected = systemd_service_unit("/opt/pace\nExecStartPost=/tmp/pwn");
+        let exec_lines: Vec<&str> = injected
+            .lines()
+            .filter(|line| line.starts_with("ExecStart"))
+            .collect();
+        assert_eq!(
+            exec_lines,
+            vec![r#"ExecStart="/opt/pace\nExecStartPost=/tmp/pwn" --autostart"#]
         );
     }
 }
