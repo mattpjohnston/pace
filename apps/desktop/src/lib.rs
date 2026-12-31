@@ -2316,6 +2316,8 @@ fn finish_tray_probe(
     app: &tauri::AppHandle,
     guard: InFlightGuard,
     snapshot: &DashboardSnapshot,
+    probe_started: wake_retry::ClockSample,
+    is_forced: bool,
 ) -> Option<InFlightGuard> {
     pace_providers::record_local_observation(snapshot);
     let prefs_mgr = app.state::<ui_prefs::UiPrefsManager>();
@@ -2329,7 +2331,7 @@ fn finish_tray_probe(
     // Commit the live snapshot before emitting pace://snapshot so concurrent reads never see a stale seed.
     guard.publish_snapshot(snapshot.clone());
     if let Some(wake_retry) = app.try_state::<wake_retry::WakeRetryCoordinator>() {
-        wake_retry.on_probe_completed_now();
+        wake_retry.on_probe_completed_now(probe_started, is_forced);
     }
     sync_tray_widgets(app);
     let _ = app.emit("pace://snapshot", snapshot);
@@ -2359,12 +2361,16 @@ fn run_refresh_loop(app: &tauri::AppHandle, initial_guard: InFlightGuard) {
     // Keep guard declared after _notifier so panic unwinding drops the guard first and notifier emits probing=false.
     let mut current_guard = initial_guard;
     loop {
-        let snapshot = if current_guard.kind == ProbeKind::Forced {
+        let is_forced = current_guard.kind == ProbeKind::Forced;
+        let probe_started = wake_retry::ClockSample::now();
+        let snapshot = if is_forced {
             pace_providers::probe_local_system_fresh()
         } else {
             pace_providers::probe_local_system_cached(0)
         };
-        let Some(next_guard) = finish_tray_probe(app, current_guard, &snapshot) else {
+        let Some(next_guard) =
+            finish_tray_probe(app, current_guard, &snapshot, probe_started, is_forced)
+        else {
             break;
         };
         current_guard = next_guard;
@@ -2375,14 +2381,16 @@ fn run_guarded_probe(app: &tauri::AppHandle, guard: InFlightGuard) -> DashboardS
     let _notifier = ProbeStateNotifier::start(app);
     // Move guard below _notifier so panic unwinding releases in_flight before emitting final probe state.
     let guard = guard;
-    let snapshot = if guard.kind == ProbeKind::Forced {
+    let is_forced = guard.kind == ProbeKind::Forced;
+    let probe_started = wake_retry::ClockSample::now();
+    let snapshot = if is_forced {
         pace_providers::probe_local_system_fresh()
     } else {
         pace_providers::probe_local_system_cached(0)
     };
     let next_guard = guard.finish_and_take_pending(snapshot.clone());
     if let Some(wake_retry) = app.try_state::<wake_retry::WakeRetryCoordinator>() {
-        wake_retry.on_probe_completed_now();
+        wake_retry.on_probe_completed_now(probe_started, is_forced);
     }
     sync_tray_widgets(app);
     maybe_auto_open_after_probe(app, &snapshot);
@@ -5324,20 +5332,40 @@ fn refresh_if_idle_async(app: &tauri::AppHandle) {
     }));
 }
 
+fn next_poller_wait_after_probe(
+    app: &tauri::AppHandle,
+    coordinator: &ProbeCoordinator,
+    wake_retry: &wake_retry::WakeRetryCoordinator,
+) -> Duration {
+    if !wake_retry.is_retrying() {
+        return POLL_INTERVAL;
+    }
+    match wake_retry.decide_poller_action_with(
+        coordinator.latest().as_ref(),
+        wake_retry::has_local_network_path,
+    ) {
+        wake_retry::WakePreProbeAction::DeferWithoutProbe(delay) => delay,
+        wake_retry::WakePreProbeAction::ProbeNow => {
+            if let Some(guard) = coordinator.try_begin_probe() {
+                run_refresh_loop(app, guard);
+            }
+            POLL_INTERVAL
+        }
+    }
+}
+
 fn spawn_snapshot_poller(app: tauri::AppHandle) {
     drop(thread::spawn(move || {
-        if let Some(guard) = app.state::<ProbeCoordinator>().try_begin_probe() {
+        let coordinator = app.state::<ProbeCoordinator>();
+        let wake_retry = app.state::<wake_retry::WakeRetryCoordinator>();
+        if let Some(guard) = coordinator.try_begin_probe() {
             run_refresh_loop(&app, guard);
         }
-        app.state::<wake_retry::WakeRetryCoordinator>()
-            .record_clock_now();
+        let mut wait_duration = next_poller_wait_after_probe(&app, &coordinator, &wake_retry);
 
-        let mut wait_duration = POLL_INTERVAL;
         loop {
-            let wake_retry = app.state::<wake_retry::WakeRetryCoordinator>();
             wake_retry.wait_for_next_tick(wait_duration);
 
-            let coordinator = app.state::<ProbeCoordinator>();
             match wake_retry.decide_poller_action_with(
                 coordinator.latest().as_ref(),
                 wake_retry::has_local_network_path,
@@ -5349,7 +5377,7 @@ fn spawn_snapshot_poller(app: tauri::AppHandle) {
                     if let Some(guard) = coordinator.try_begin_probe() {
                         run_refresh_loop(&app, guard);
                     }
-                    wait_duration = POLL_INTERVAL;
+                    wait_duration = next_poller_wait_after_probe(&app, &coordinator, &wake_retry);
                 }
             }
         }
