@@ -15,7 +15,8 @@ pub use domain::{
     MAX_BUDGET_RULES, NonEmptyLabel, ObservedWarning, PaceStatus, ProviderCapabilities,
     ProviderDescriptor, ProviderId, ProviderSnapshot, ProviderState, QuotaModel, QuotaWindow,
     Ratio, RefreshAttempt, RefreshAttemptKind, ResetTokensSummary, SourceHealth, UsdAmount,
-    WindowDuration, WindowKind, format_currency_balance, select_headline_credit_balance,
+    WindowDuration, WindowKind, escape_markup_text, format_currency_balance,
+    select_headline_credit_balance,
 };
 pub use menubar::{
     MAX_MENU_BAR_RULES, MenuBarEvalInput, MenuBarLayoutRule, MenuBarPredicate, MenuBarSeverity,

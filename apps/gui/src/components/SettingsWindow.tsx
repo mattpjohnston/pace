@@ -128,7 +128,7 @@ const NAV_ITEMS: ReadonlyArray<NavItem> = [
     id: "general",
     label: "General",
     keywords:
-      "launch login startup cli updates check version reset notifications notify alerts icon bright twilight mono about",
+      "launch login startup cli updates check version reset notifications notify alerts icon bright twilight mono about expiry tokens banked",
   },
 ];
 
@@ -3017,15 +3017,16 @@ export function SettingsWindow(props: SettingsWindowProps) {
             <div class="pace-s-group">
               <div class="pace-s-row">
                 <div>
-                  Notify when limits reset
+                  Reset and expiry notifications
                   <span class="pace-s-sub">
-                    Send a desktop notification when a constrained quota window resets
+                    Send a desktop notification when a constrained quota window resets or banked
+                    reset tokens expire within 48 hours
                   </span>
                 </div>
                 <button
                   type="button"
                   role="switch"
-                  aria-label="Notify when limits reset"
+                  aria-label="Reset and expiry notifications"
                   aria-checked={props.uiAppearance.notify_on_reset ? "true" : "false"}
                   onClick={() =>
                     void props.onUpdatePreferences({

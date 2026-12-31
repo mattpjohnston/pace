@@ -317,21 +317,6 @@ fn render_text(snapshot: &DashboardSnapshot) -> String {
     )
 }
 
-/// Escapes Pango/XML markup metacharacters for Waybar JSON `text` and `tooltip` fields.
-/// Waybar parses both fields as Pango markup by default (without `escape: true`).
-fn escape_pango_markup(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            _ => out.push(ch),
-        }
-    }
-    out
-}
-
 fn render_waybar(snapshot: &DashboardSnapshot) -> Result<String, serde_json::Error> {
     let fresh = summarize_snapshot_freshness(snapshot);
     let payload = snapshot.bottleneck.as_ref().map_or_else(
@@ -359,8 +344,8 @@ fn render_waybar(snapshot: &DashboardSnapshot) -> Result<String, serde_json::Err
                 ("AI idle".to_owned(), "idle")
             };
             WaybarPayload {
-                text: escape_pango_markup(&text),
-                tooltip: escape_pango_markup(&build_tooltip_lines(snapshot)),
+                text: pace_core::escape_markup_text(&text),
+                tooltip: pace_core::escape_markup_text(&build_tooltip_lines(snapshot)),
                 class,
                 percentage: 0,
             }
@@ -393,7 +378,7 @@ fn render_waybar(snapshot: &DashboardSnapshot) -> Result<String, serde_json::Err
                 String::new()
             };
             WaybarPayload {
-                text: escape_pango_markup(&format!(
+                text: pace_core::escape_markup_text(&format!(
                     "{} {}% · {}{}{}{}{}",
                     bottleneck_provider(snapshot, b),
                     b.used_percent,
@@ -403,7 +388,7 @@ fn render_waybar(snapshot: &DashboardSnapshot) -> Result<String, serde_json::Err
                     degraded,
                     stale_other
                 )),
-                tooltip: escape_pango_markup(&build_tooltip_lines(snapshot)),
+                tooltip: pace_core::escape_markup_text(&build_tooltip_lines(snapshot)),
                 class: pace_css_class(
                     &b.pace,
                     snapshot.degraded_count,
