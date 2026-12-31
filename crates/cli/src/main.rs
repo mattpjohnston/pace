@@ -4,8 +4,9 @@ use pace_cli::auth_cmd::{
     parse_auth_provider, parse_auth_region, read_secret_interactive_or_stdin, render_auth_list,
 };
 use pace_cli::setup::{
-    DesktopLaunchTarget, has_linux_graphical_session, resolve_desktop_launcher, starship_snippet,
-    systemd_service_unit, tmux_snippet, waybar_snippet,
+    DesktopLaunchTarget, has_linux_graphical_session, resolve_desktop_launcher,
+    resolve_systemd_desktop_launcher, starship_snippet, systemd_service_unit, tmux_snippet,
+    waybar_snippet,
 };
 use pace_cli::update_cmd::run_update;
 use pace_cli::{
@@ -1970,7 +1971,21 @@ fn run_setup_command(
                 );
             }
             SetupSnippetKind::Systemd => {
-                let unit = systemd_service_unit("/usr/bin/pace-desktop");
+                let env_override = std::env::var("PACE_DESKTOP_BIN").ok();
+                let appimage_env = std::env::var("APPIMAGE").ok();
+                let appdir_env = std::env::var_os("APPDIR")
+                    .map(PathBuf::from)
+                    .filter(|p| !p.as_os_str().is_empty());
+                let current_exe = std::env::current_exe().ok();
+                let path_var = std::env::var_os("PATH");
+                let resolved = resolve_systemd_desktop_launcher(
+                    env_override.as_deref(),
+                    appimage_env.as_deref(),
+                    appdir_env.as_deref(),
+                    current_exe.as_deref(),
+                    path_var.as_deref(),
+                );
+                let unit = systemd_service_unit(&resolved.to_string_lossy());
                 println!("# systemd user unit (~/.config/systemd/user/pace.service)\n{unit}");
             }
         }

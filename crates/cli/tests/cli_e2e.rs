@@ -512,7 +512,155 @@ fn cli_setup_prints_integration_snippets() -> Result<(), Box<dyn Error>> {
     assert!(out.contains("pace status --format waybar"));
     assert!(out.contains("pace status --format tmux"));
     assert!(out.contains("pace status --format starship"));
-    assert!(out.contains("ExecStart=/usr/bin/pace-desktop"));
+    let exec_line = out
+        .lines()
+        .find(|line| line.starts_with("ExecStart="))
+        .ok_or("missing ExecStart= line in systemd snippet")?;
+    assert!(
+        exec_line.ends_with(" --autostart"),
+        "expected ExecStart= to pass --autostart, got: {exec_line}"
+    );
+    Ok(())
+}
+
+fn copy_executable_binary(
+    src: &std::path::Path,
+    dst: &std::path::Path,
+) -> Result<(), Box<dyn Error>> {
+    #[cfg(unix)]
+    {
+        // Copy via an ephemeral child process so concurrent forks cannot inherit a writable FD
+        // to the copied binary inode and trigger Linux ETXTBSY on exec.
+        let status = Command::new("sh")
+            .args(["-c", "cp \"$1\" \"$2\" && chmod 0755 \"$2\""])
+            .arg("pace-copy-exec")
+            .arg(src)
+            .arg(dst)
+            .status()?;
+        assert!(
+            status.success(),
+            "failed to copy {} to {}",
+            src.display(),
+            dst.display()
+        );
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::copy(src, dst)?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn set_executable_mode(path: &std::path::Path) -> Result<(), Box<dyn Error>> {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
+    Ok(())
+}
+
+fn run_setup_systemd_with_env(
+    bin: &std::path::Path,
+    envs: &[(&str, &std::ffi::OsStr)],
+) -> Result<String, Box<dyn Error>> {
+    let mut cmd = Command::new(bin);
+    cmd.args(["setup", "--systemd"])
+        .env_remove("NO_COLOR")
+        .env_remove("PACE_DESKTOP_BIN")
+        .env_remove("APPIMAGE")
+        .env_remove("APPDIR");
+    for &(key, val) in envs {
+        cmd.env(key, val);
+    }
+    let output = cmd.output()?;
+    assert!(
+        output.status.success(),
+        "pace setup --systemd failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(String::from_utf8(output.stdout)?)
+}
+
+#[test]
+fn cli_setup_systemd_resolves_launcher_and_quotes_spaces() -> Result<(), Box<dyn Error>> {
+    use std::ffi::OsStr;
+
+    let bin = std::path::Path::new(env!("CARGO_BIN_EXE_pace"));
+
+    let override_out = run_setup_systemd_with_env(
+        bin,
+        &[("PACE_DESKTOP_BIN", OsStr::new("/opt/my pace/pace-desktop"))],
+    )?;
+    assert!(
+        override_out.contains("ExecStart=\"/opt/my pace/pace-desktop\" --autostart"),
+        "{override_out}"
+    );
+
+    let appimage_out = run_setup_systemd_with_env(
+        bin,
+        &[(
+            "APPIMAGE",
+            OsStr::new("/home/user/My Apps/Pace_1.6.0.AppImage"),
+        )],
+    )?;
+    assert!(
+        appimage_out.contains("ExecStart=\"/home/user/My Apps/Pace_1.6.0.AppImage\" --autostart"),
+        "{appimage_out}"
+    );
+
+    let tmp = tempfile::TempDir::new()?;
+    let pace_name = if cfg!(windows) { "pace.exe" } else { "pace" };
+
+    let isolated_dir = tmp.path().join("isolated");
+    std::fs::create_dir_all(&isolated_dir)?;
+    let isolated_pace = isolated_dir.join(pace_name);
+    copy_executable_binary(bin, &isolated_pace)?;
+    let fallback_out = run_setup_systemd_with_env(&isolated_pace, &[("PATH", OsStr::new(""))])?;
+    assert!(
+        fallback_out.contains("ExecStart=/usr/bin/pace-desktop --autostart"),
+        "{fallback_out}"
+    );
+
+    #[cfg(unix)]
+    {
+        let spaced_dir = tmp.path().join("my pace install");
+        std::fs::create_dir_all(&spaced_dir)?;
+        let spaced_pace = spaced_dir.join(pace_name);
+        copy_executable_binary(bin, &spaced_pace)?;
+        let sibling_desktop = spaced_dir.join("pace-desktop");
+        std::fs::write(&sibling_desktop, b"")?;
+        set_executable_mode(&sibling_desktop)?;
+        let sibling_out = run_setup_systemd_with_env(&spaced_pace, &[("PATH", OsStr::new(""))])?;
+        let expected_sibling = format!(
+            "ExecStart=\"{}\" --autostart",
+            sibling_desktop.to_string_lossy().replace('\\', "\\\\")
+        );
+        assert!(
+            sibling_out.contains(&expected_sibling),
+            "expected `{expected_sibling}` in:\n{sibling_out}"
+        );
+
+        let path_dir = tmp.path().join("path-bin");
+        std::fs::create_dir_all(&path_dir)?;
+        let path_desktop = path_dir.join("pace-desktop");
+        std::fs::write(&path_desktop, b"")?;
+        set_executable_mode(&path_desktop)?;
+        let path_out =
+            run_setup_systemd_with_env(&isolated_pace, &[("PATH", path_dir.as_os_str())])?;
+        let raw_path = path_desktop.to_string_lossy();
+        let expected_path = if raw_path.contains([' ', '\\']) {
+            format!(
+                "ExecStart=\"{}\" --autostart",
+                raw_path.replace('\\', "\\\\")
+            )
+        } else {
+            format!("ExecStart={raw_path} --autostart")
+        };
+        assert!(
+            path_out.contains(&expected_path),
+            "expected `{expected_path}` in:\n{path_out}"
+        );
+    }
+
     Ok(())
 }
 
