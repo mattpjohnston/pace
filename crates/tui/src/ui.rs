@@ -1262,44 +1262,17 @@ fn window_matches_observation_anchor(
     fw: &ObservedWarning,
     captured_at: u64,
 ) -> bool {
-    if compute_observation_id(
+    compute_observation_id(
         provider.id,
         provider.account_label.as_ref(),
         window,
         captured_at,
     ) == fw.observation_id
-    {
-        return true;
-    }
-    if window.kind != fw.window.kind
-        || window.pool_label != fw.window.pool_label
-        || window.window_secs != fw.window.window_secs
-        || window.used.to_ppm() != fw.window.used.to_ppm()
-        || window.observed_at_unix_secs != fw.window.observed_at_unix_secs
-    {
-        return false;
-    }
-    let fw_reset_at = fw.window.resets_at_unix_secs.or_else(|| {
-        let base = fw.window.observed_at_unix_secs.unwrap_or(captured_at);
-        fw.window.resets_in_secs.map(|r| base.saturating_add(r))
-    });
-    let win_reset_at = window.resets_at_unix_secs.or_else(|| {
-        let base = window.observed_at_unix_secs.unwrap_or(captured_at);
-        window.resets_in_secs.map(|r| base.saturating_add(r))
-    });
-    match (fw_reset_at, win_reset_at) {
-        (Some(a), Some(b)) => a == b,
-        (None, None) => {
-            window.resets_in_secs == fw.window.resets_in_secs
-                && window.resets_at_unix_secs.is_none()
-                && fw.window.resets_at_unix_secs.is_none()
-        }
-        _ => false,
-    }
 }
 
-/// Resolves the observation reference (`obs-...`) currently eligible to copy in Inspector mode for
-/// the selected provider, matching live bottleneck identity or an unchanged anchored warning.
+/// Resolves the copy-eligible observation reference (`obs-...`) for the selected Inspector row.
+///
+/// Requires an exact match to the displayed focused warning or live bottleneck observation ID.
 #[must_use]
 pub fn active_inspector_observation_id(
     snapshot: &DashboardSnapshot,
@@ -1314,22 +1287,28 @@ pub fn active_inspector_observation_id(
         return None;
     };
     let captured_at = snapshot.captured_at_unix_secs;
-    if let Some(warning) = extract_observed_warning(snapshot)
-        && warning.provider_id == provider.id
-        && warning.account_label == provider.account_label
-    {
-        return Some(warning.observation_id.as_str().to_owned());
-    }
+    let provider_id = provider.id;
+    let account_label = &provider.account_label;
+    let live_warning = extract_observed_warning(snapshot)
+        .filter(|w| w.provider_id == provider_id && &w.account_label == account_label);
     if let Some(fw) = state.focused_warning.as_ref()
-        && fw.provider_id == provider.id
-        && fw.account_label == provider.account_label
-        && windows
-            .iter()
-            .any(|w| window_matches_observation_anchor(provider, w, fw, captured_at))
+        && let Some(focused_idx) = find_focused_window_idx(
+            provider,
+            windows,
+            Some(fw),
+            captured_at,
+            pace_core::snapshot_ref_now(snapshot),
+        )
     {
-        return Some(fw.observation_id.as_str().to_owned());
+        let focused_win = &windows[focused_idx];
+        if window_matches_observation_anchor(provider, focused_win, fw, captured_at) {
+            return Some(fw.observation_id.as_str().to_owned());
+        }
+        return live_warning
+            .filter(|w| window_matches_observation_anchor(provider, focused_win, w, captured_at))
+            .map(|w| w.observation_id.as_str().to_owned());
     }
-    None
+    live_warning.map(|w| w.observation_id.as_str().to_owned())
 }
 
 fn find_focused_window_idx(
@@ -3351,6 +3330,88 @@ mod tests {
         assert_eq!(
             active_inspector_observation_id(&snap5, &state),
             expected_claude_new_id
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn active_inspector_observation_id_keeps_focused_5h_and_rejects_missing_ts_drift()
+    -> Result<(), pace_core::DomainError> {
+        let mk_multi = |used_short: f64, used_weekly: f64, obs_ts: Option<u64>, cap: u64| {
+            let short_win = pace_core::make_quota_window(
+                pace_core::WindowKind::Rolling5h,
+                None,
+                pace_core::Ratio::new(used_short)?,
+                Some(pace_core::Ratio::new(0.4)?),
+                pace_core::WindowDuration::ROLLING_5H,
+                obs_ts,
+                None,
+                None,
+            );
+            let weekly_win = pace_core::make_quota_window(
+                pace_core::WindowKind::Weekly7d,
+                None,
+                pace_core::Ratio::new(used_weekly)?,
+                Some(pace_core::Ratio::new(0.4)?),
+                pace_core::WindowDuration::WEEKLY_7D,
+                obs_ts,
+                None,
+                None,
+            );
+            Ok::<_, pace_core::DomainError>(pace_core::build_dashboard(
+                cap,
+                vec![ProviderSnapshot {
+                    id: ProviderId::ClaudePro,
+                    display_name: NonEmptyLabel::new("Claude Pro")?,
+                    short_code: NonEmptyLabel::new("Claude")?,
+                    account_label: None,
+                    account_active: None,
+                    source_health: SourceHealth::LiveLocal,
+                    detected_path: None,
+                    state: ProviderState::Active {
+                        plan_label: NonEmptyLabel::new("Claude Pro")?,
+                        windows: vec![short_win, weekly_win],
+                        sparkline: Vec::new(),
+                        allowance_history: Vec::new(),
+                        top_attribution: None,
+                    },
+                    last_attempt: None,
+                    reset_tokens: None,
+                    quota_model: None,
+                    credit_balances: Vec::new(),
+                }],
+            ))
+        };
+
+        let initial = mk_multi(0.75, 0.30, Some(1_765_000_000), 1_765_000_000)?;
+        let expected_5h_id =
+            extract_observed_warning(&initial).map(|w| w.observation_id.as_str().to_owned());
+        let mut state = TuiState::default();
+        assert!(state.focus_warning(&initial));
+        let shifted_to_7d = mk_multi(0.75, 0.95, Some(1_765_000_000), 1_765_000_060)?;
+        state.sync_selection(&shifted_to_7d.providers);
+        assert_eq!(
+            active_inspector_observation_id(&shifted_to_7d, &state),
+            expected_5h_id
+        );
+
+        let no_ts_initial = mk_multi(0.72, 0.30, None, 1_765_000_000)?;
+        let mut no_ts_state = TuiState::default();
+        assert!(no_ts_state.focus_warning(&no_ts_initial));
+        let no_ts_newer = mk_multi(0.72, 0.30, None, 1_765_000_060)?;
+        let expected_newer_id =
+            extract_observed_warning(&no_ts_newer).map(|w| w.observation_id.as_str().to_owned());
+        assert_ne!(
+            no_ts_state
+                .focused_warning
+                .as_ref()
+                .map(|w| w.observation_id.as_str().to_owned()),
+            expected_newer_id
+        );
+        no_ts_state.sync_selection(&no_ts_newer.providers);
+        assert_eq!(
+            active_inspector_observation_id(&no_ts_newer, &no_ts_state),
+            expected_newer_id
         );
         Ok(())
     }
