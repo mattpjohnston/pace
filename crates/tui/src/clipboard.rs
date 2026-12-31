@@ -147,6 +147,9 @@ mod tests {
         assert!(is_valid_observation_ref(
             "obs-0123456789abcdefABCDEF01234567"
         ));
+        assert!(is_valid_observation_ref(
+            "obs-0123456789abcdef0123456789abcdef"
+        ));
 
         let invalid = [
             "",

@@ -1256,9 +1256,50 @@ fn format_inspector_evidence_line(warning: &ObservedWarning, now_unix: u64) -> S
     )
 }
 
-/// Resolves the observation reference (`obs-...`) currently active in Inspector mode for the
-/// selected provider, preferring an anchored focused warning before falling back to the live
-/// bottleneck warning.
+fn window_matches_observation_anchor(
+    provider: &ProviderSnapshot,
+    window: &QuotaWindow,
+    fw: &ObservedWarning,
+    captured_at: u64,
+) -> bool {
+    if compute_observation_id(
+        provider.id,
+        provider.account_label.as_ref(),
+        window,
+        captured_at,
+    ) == fw.observation_id
+    {
+        return true;
+    }
+    if window.kind != fw.window.kind
+        || window.pool_label != fw.window.pool_label
+        || window.window_secs != fw.window.window_secs
+        || window.used.to_ppm() != fw.window.used.to_ppm()
+        || window.observed_at_unix_secs != fw.window.observed_at_unix_secs
+    {
+        return false;
+    }
+    let fw_reset_at = fw.window.resets_at_unix_secs.or_else(|| {
+        let base = fw.window.observed_at_unix_secs.unwrap_or(captured_at);
+        fw.window.resets_in_secs.map(|r| base.saturating_add(r))
+    });
+    let win_reset_at = window.resets_at_unix_secs.or_else(|| {
+        let base = window.observed_at_unix_secs.unwrap_or(captured_at);
+        window.resets_in_secs.map(|r| base.saturating_add(r))
+    });
+    match (fw_reset_at, win_reset_at) {
+        (Some(a), Some(b)) => a == b,
+        (None, None) => {
+            window.resets_in_secs == fw.window.resets_in_secs
+                && window.resets_at_unix_secs.is_none()
+                && fw.window.resets_at_unix_secs.is_none()
+        }
+        _ => false,
+    }
+}
+
+/// Resolves the observation reference (`obs-...`) currently eligible to copy in Inspector mode for
+/// the selected provider, matching live bottleneck identity or an unchanged anchored warning.
 #[must_use]
 pub fn active_inspector_observation_id(
     snapshot: &DashboardSnapshot,
@@ -1272,25 +1313,21 @@ pub fn active_inspector_observation_id(
     let ProviderState::Active { windows, .. } = &provider.state else {
         return None;
     };
-    if let Some(fw) = state.focused_warning.as_ref()
-        && fw.provider_id == provider.id
-        && fw.account_label == provider.account_label
-        && find_focused_window_idx(
-            provider,
-            windows,
-            Some(fw),
-            snapshot.captured_at_unix_secs,
-            pace_core::snapshot_ref_now(snapshot),
-        )
-        .is_some()
-    {
-        return Some(fw.observation_id.as_str().to_owned());
-    }
+    let captured_at = snapshot.captured_at_unix_secs;
     if let Some(warning) = extract_observed_warning(snapshot)
         && warning.provider_id == provider.id
         && warning.account_label == provider.account_label
     {
         return Some(warning.observation_id.as_str().to_owned());
+    }
+    if let Some(fw) = state.focused_warning.as_ref()
+        && fw.provider_id == provider.id
+        && fw.account_label == provider.account_label
+        && windows
+            .iter()
+            .any(|w| window_matches_observation_anchor(provider, w, fw, captured_at))
+    {
+        return Some(fw.observation_id.as_str().to_owned());
     }
     None
 }
@@ -2671,23 +2708,29 @@ fn footer_keys(ctx: FooterContext<'_>, has_warning: bool, width: u16) -> String 
         Some(CopyRefStatus::Unavailable) => 22,
         None => 14,
     };
+    let width_usize = usize::from(width);
     let hide_filter = width < 80;
     let mut keys = build_footer_keys(ctx, has_warning, hide_filter, hide_filter);
-    if !hide_filter && keys.join(" ").len() + min_left > usize::from(width) {
+    if !hide_filter && keys.join(" ").len() + min_left > width_usize {
         keys = build_footer_keys(ctx, has_warning, false, true);
     }
-    if keys.join(" ").len() + min_left > usize::from(width) {
+    if keys.join(" ").len() + min_left > width_usize {
         keys.retain(|k| *k != "[r] Sync");
     }
-    if keys.join(" ").len() + min_left > usize::from(width) {
+    if keys.join(" ").len() + min_left > width_usize {
         keys.retain(|k| *k != "[y] Copy" && *k != "[y] Copy ref");
     }
-    let gap = if hide_filter || keys.join("  ").len() + min_left > usize::from(width) {
+    let gap = if hide_filter || keys.join("  ").len() + min_left > width_usize {
         " "
     } else {
         "  "
     };
-    while keys.join(gap).len() > usize::from(width) {
+    let reserve = if ctx.copy_feedback.is_some() {
+        min_left.min(width_usize)
+    } else {
+        0
+    };
+    while !keys.is_empty() && keys.join(gap).len() + reserve > width_usize {
         keys.remove(0);
     }
     keys.join(gap)
@@ -3286,9 +3329,28 @@ mod tests {
         assert!(state.focus_warning(&snap1));
         let snap2 = copy_ref_test_snapshot(0.40, 0.96, 1_765_000_060)?;
         state.sync_selection(&snap2.providers);
+        assert_eq!(active_inspector_observation_id(&snap2, &state), None);
+
+        let mut snap3 = copy_ref_test_snapshot(0.72, 0.96, 1_765_000_000)?;
+        snap3.captured_at_unix_secs = 1_765_000_060;
+        state.sync_selection(&snap3.providers);
         assert_eq!(
-            active_inspector_observation_id(&snap2, &state).as_deref(),
+            active_inspector_observation_id(&snap3, &state).as_deref(),
             Some(expected_claude_id.as_str())
+        );
+
+        let snap4 = copy_ref_test_snapshot(0.85, 0.96, 1_765_000_060)?;
+        let expected_claude_new_id =
+            extract_observed_warning(&copy_ref_test_snapshot(0.85, 0.10, 1_765_000_060)?)
+                .map(|w| w.observation_id.as_str().to_owned());
+        state.sync_selection(&snap4.providers);
+        assert_eq!(active_inspector_observation_id(&snap4, &state), None);
+
+        let snap5 = copy_ref_test_snapshot(0.85, 0.10, 1_765_000_060)?;
+        state.sync_selection(&snap5.providers);
+        assert_eq!(
+            active_inspector_observation_id(&snap5, &state),
+            expected_claude_new_id
         );
         Ok(())
     }
@@ -3333,10 +3395,9 @@ mod tests {
             copied_footer.contains("Copied obs-e891bc6acf74"),
             "{copied_footer}"
         );
-        let narrow_footer = render_footer_row(&mut state, 50)?;
+        let narrow_footer = render_footer_row(&mut state, 38)?;
         assert!(
-            narrow_footer.contains("Copied obs-…")
-                && !narrow_footer.contains("Copied obs-e891bc6acf74"),
+            narrow_footer.contains("Copied obs-e891bc6acf74"),
             "{narrow_footer}"
         );
 
@@ -3345,6 +3406,11 @@ mod tests {
         assert!(
             unavailable_footer.contains("Clipboard unavailable"),
             "{unavailable_footer}"
+        );
+        let narrow_unavail = render_footer_row(&mut state, 38)?;
+        assert!(
+            narrow_unavail.contains("Clipboard unavailable"),
+            "{narrow_unavail}"
         );
 
         state.move_next(&snap.providers);

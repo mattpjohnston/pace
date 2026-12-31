@@ -138,8 +138,9 @@ def wait_and_drain(pid, master, raw, scr, deadline):
                 scr.feed(chunk)
         else:
             time.sleep(min(0.02, left))
-    while master_open:
-        chunk = read_chunk(master, 0.05)
+    drain_deadline = min(deadline, time.monotonic() + 1.0)
+    while master_open and time.monotonic() < drain_deadline:
+        chunk = read_chunk(master, min(0.05, drain_deadline - time.monotonic()))
         if not chunk:
             break
         raw.extend(chunk)
@@ -262,6 +263,11 @@ try:
     if rc != 0:
         sys.exit(f'{case}: expected exit 0, got {rc}')
 
+    if case == 'copy_osc52':
+        osc52_seq = b'\x1b]52;c;b2JzLWU4OTFiYzZhY2Y3NA==\x07'
+        seq_count = raw.count(osc52_seq)
+        if seq_count != 1:
+            sys.exit(f'{case}: expected exactly one OSC 52 sequence, got {seq_count}')
     if case in ('non_bottleneck', 'term_dumb') and b'\x1b]52;' in raw:
         sys.exit(f'{case}: unexpected OSC 52 sequence emitted in raw PTY bytes')
 finally:
