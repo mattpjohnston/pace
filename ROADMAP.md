@@ -48,6 +48,12 @@ This roadmap carries no release dates. Items move forward once their checks pass
 
 - Upstream `anomalyco/opencode#16017` and PR `#65455` expose `GET https://opencode.ai/inference/go/v1/usage` (`{ usage: { rolling, weekly, monthly } }`). Verify response shape and idle `rolling.resetsAt` behavior live, then add an opt-in Tier B OS-secret-store `opencode-go` slot (never reading `auth.json`).
 
+### Multi-client quota visibility, probe resilience, and cross-family coverage (Issue `#111`)
+
+- Harden `grok usage --json` timeout streaks (`crates/providers/src/grok_ultra.rs`) and concurrent OpenCode SQLite lock contention (`crates/providers/src/opencode_go.rs`, `spend.rs`) so periodic quota sweeps preserve stale snapshots cleanly and never stall active workers.
+- Evaluate Amp allowance/credit visibility under `docs/PRODUCT.md` and `AGENTS.md` credential boundaries (Tier A/B/C feasibility without plaintext keys or cookie scraping).
+- Evaluate surfacing a pure read-only cross-family review-deadlock / available-family-count signal in `pace status --format json|toon` so operators and orchestrators know when only one model family remains available (observation only; no auto-routing).
+
 ### Daily-driver ergonomics and agent output (Issue `#26`)
 
 - Verify and keep macOS `pace.app` under 30 MB on a macOS release build (open until measured on native macOS).
