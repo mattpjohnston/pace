@@ -551,16 +551,10 @@ fn copy_executable_binary(
     Ok(())
 }
 
+#[cfg(unix)]
 fn set_executable_mode(path: &std::path::Path) -> Result<(), Box<dyn Error>> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-    }
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
     Ok(())
 }
 
@@ -632,14 +626,15 @@ fn cli_setup_systemd_resolves_launcher_and_quotes_spaces() -> Result<(), Box<dyn
     copy_executable_binary(bin, &spaced_pace)?;
     let sibling_desktop = spaced_dir.join("pace-desktop");
     std::fs::write(&sibling_desktop, b"")?;
+    #[cfg(unix)]
     set_executable_mode(&sibling_desktop)?;
     let sibling_out = run_setup_systemd_with_env(&spaced_pace, &[("PATH", OsStr::new(""))])?;
     let expected_sibling = format!(
-        "ExecStart={} --autostart",
-        pace_cli::setup::format_systemd_exec_arg(&sibling_desktop.to_string_lossy())
+        "ExecStart=\"{}\" --autostart",
+        sibling_desktop.to_string_lossy().replace('\\', "\\\\")
     );
     assert!(
-        sibling_out.contains("ExecStart=\"") && sibling_out.contains(&expected_sibling),
+        sibling_out.contains(&expected_sibling),
         "expected `{expected_sibling}` in:\n{sibling_out}"
     );
 
@@ -647,12 +642,18 @@ fn cli_setup_systemd_resolves_launcher_and_quotes_spaces() -> Result<(), Box<dyn
     std::fs::create_dir_all(&path_dir)?;
     let path_desktop = path_dir.join("pace-desktop");
     std::fs::write(&path_desktop, b"")?;
+    #[cfg(unix)]
     set_executable_mode(&path_desktop)?;
     let path_out = run_setup_systemd_with_env(&isolated_pace, &[("PATH", path_dir.as_os_str())])?;
-    let expected_path = format!(
-        "ExecStart={} --autostart",
-        pace_cli::setup::format_systemd_exec_arg(&path_desktop.to_string_lossy())
-    );
+    let raw_path = path_desktop.to_string_lossy();
+    let expected_path = if raw_path.contains([' ', '\\']) {
+        format!(
+            "ExecStart=\"{}\" --autostart",
+            raw_path.replace('\\', "\\\\")
+        )
+    } else {
+        format!("ExecStart={raw_path} --autostart")
+    };
     assert!(
         path_out.contains(&expected_path),
         "expected `{expected_path}` in:\n{path_out}"

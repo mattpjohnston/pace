@@ -57,7 +57,7 @@ Preconditions:
     ]'
   ```
   Exit code `0`; `settings-appearance-before.png`, `settings-menubar-full.png`, `settings-walkthrough.png`, and `settings-walkthrough.aria.txt` prove live updates with zero overflow.
-- **Integration snippets (`pace setup`).** Print all four snippets. `pace setup --systemd` resolves the desktop launcher in order (`PACE_DESKTOP_BIN`, Pace `APPIMAGE`, sibling `pace-desktop` including symlink targets, `PATH`, or `/usr/bin/pace-desktop` fallback) and quotes `ExecStart=` safely per `systemd.syntax(7)`. Run:
+- **Integration snippets (`pace setup`).** Print all four snippets. `pace setup --systemd` resolves the desktop launcher in order (`PACE_DESKTOP_BIN`, Pace `APPIMAGE`, executable sibling `pace-desktop` including symlink targets, executable `pace-desktop` in `PATH`, or `/usr/bin/pace-desktop` fallback), rejects candidates that violate `systemd.service(5)` executable rules, and quotes `ExecStart=` per `systemd.syntax(7)`. Run:
   ```sh
   .agents/skills/verify-pace/scripts/verify-pace cli \
     --run-dir "$RUN_DIR" --evidence setup-snippets \
