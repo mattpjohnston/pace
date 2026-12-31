@@ -1,7 +1,8 @@
 use pace_core::{
-    DashboardSnapshot, MAX_RESET_RECEIPTS, RESET_BOUNDARY_JITTER_SECS,
-    RESET_NOTIFICATIONS_SCHEMA_VERSION, ResetNotificationEvent, ResetNotificationState,
-    WindowIdentityKey, evaluate_reset_notifications, record_receipt,
+    DashboardSnapshot, RESET_BOUNDARY_JITTER_SECS, RESET_NOTIFICATIONS_SCHEMA_VERSION,
+    ResetNotificationEvent, ResetNotificationState, ResetTokenExpiryKey,
+    ResetTokenExpiryNotificationEvent, WindowIdentityKey, evaluate_reset_notifications,
+    evaluate_reset_token_expiry_notifications, record_receipt, record_token_expiry_receipt,
 };
 use std::fs;
 use std::io::Write as _;
@@ -29,8 +30,84 @@ $xml.LoadXml(\"<toast><visual><binding template='ToastGeneric'><text>$title</tex
 $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
 [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('pace').Show($toast)";
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum PendingNotificationEvent {
+    LimitReset(ResetNotificationEvent),
+    ResetTokenExpiry(ResetTokenExpiryNotificationEvent),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PendingNotificationKey {
+    LimitReset {
+        key: WindowIdentityKey,
+        boundary_unix_secs: u64,
+    },
+    ResetTokenExpiry {
+        key: ResetTokenExpiryKey,
+        boundary_unix_secs: u64,
+    },
+}
+
+impl PendingNotificationKey {
+    fn matches_within_jitter(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::LimitReset {
+                    key: left_key,
+                    boundary_unix_secs: left_ts,
+                },
+                Self::LimitReset {
+                    key: right_key,
+                    boundary_unix_secs: right_ts,
+                },
+            ) => left_key == right_key && left_ts.abs_diff(*right_ts) <= RESET_BOUNDARY_JITTER_SECS,
+            (
+                Self::ResetTokenExpiry {
+                    key: left_key,
+                    boundary_unix_secs: left_ts,
+                },
+                Self::ResetTokenExpiry {
+                    key: right_key,
+                    boundary_unix_secs: right_ts,
+                },
+            ) => left_key == right_key && left_ts.abs_diff(*right_ts) <= RESET_BOUNDARY_JITTER_SECS,
+            (Self::LimitReset { .. }, Self::ResetTokenExpiry { .. })
+            | (Self::ResetTokenExpiry { .. }, Self::LimitReset { .. }) => false,
+        }
+    }
+}
+
+impl PendingNotificationEvent {
+    fn title(&self) -> &str {
+        match self {
+            Self::LimitReset(event) => &event.title,
+            Self::ResetTokenExpiry(event) => &event.title,
+        }
+    }
+
+    fn body(&self) -> &str {
+        match self {
+            Self::LimitReset(event) => &event.body,
+            Self::ResetTokenExpiry(event) => &event.body,
+        }
+    }
+
+    fn dedup_key(&self) -> PendingNotificationKey {
+        match self {
+            Self::LimitReset(event) => PendingNotificationKey::LimitReset {
+                key: event.receipt.identity_key(),
+                boundary_unix_secs: event.receipt.reset_at_unix_secs,
+            },
+            Self::ResetTokenExpiry(event) => PendingNotificationKey::ResetTokenExpiry {
+                key: event.receipt.identity_key(),
+                boundary_unix_secs: event.receipt.expires_at_unix_secs,
+            },
+        }
+    }
+}
+
 pub(super) trait NotificationDispatcher: Send + Sync {
-    fn send(&self, event: &ResetNotificationEvent) -> Result<(), String>;
+    fn send(&self, event: &PendingNotificationEvent) -> Result<(), String>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,7 +118,7 @@ struct NotificationCommandSpec {
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn build_macos_command_spec(event: &ResetNotificationEvent) -> NotificationCommandSpec {
+fn build_macos_command_spec(event: &PendingNotificationEvent) -> NotificationCommandSpec {
     NotificationCommandSpec {
         program: "/usr/bin/osascript",
         args: vec![
@@ -52,29 +129,29 @@ fn build_macos_command_spec(event: &ResetNotificationEvent) -> NotificationComma
             "-e".to_owned(),
             "end run".to_owned(),
             "--".to_owned(),
-            event.title.clone(),
-            event.body.clone(),
+            event.title().to_owned(),
+            event.body().to_owned(),
         ],
         env: Vec::new(),
     }
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn build_linux_command_spec(event: &ResetNotificationEvent) -> NotificationCommandSpec {
+fn build_linux_command_spec(event: &PendingNotificationEvent) -> NotificationCommandSpec {
     NotificationCommandSpec {
         program: "notify-send",
         args: vec![
             "--app-name=pace".to_owned(),
             "--".to_owned(),
-            event.title.clone(),
-            event.body.clone(),
+            event.title().to_owned(),
+            event.body().to_owned(),
         ],
         env: Vec::new(),
     }
 }
 
 #[cfg(any(target_os = "windows", test))]
-fn build_windows_command_spec(event: &ResetNotificationEvent) -> NotificationCommandSpec {
+fn build_windows_command_spec(event: &PendingNotificationEvent) -> NotificationCommandSpec {
     NotificationCommandSpec {
         program: "powershell.exe",
         args: vec![
@@ -86,8 +163,8 @@ fn build_windows_command_spec(event: &ResetNotificationEvent) -> NotificationCom
             WINDOWS_TOAST_SCRIPT.to_owned(),
         ],
         env: vec![
-            ("PACE_NOTIFY_TITLE", event.title.clone()),
-            ("PACE_NOTIFY_BODY", event.body.clone()),
+            ("PACE_NOTIFY_TITLE", event.title().to_owned()),
+            ("PACE_NOTIFY_BODY", event.body().to_owned()),
         ],
     }
 }
@@ -144,7 +221,7 @@ fn run_command_with_timeout(
 pub(super) struct OsNotificationDispatcher;
 
 impl NotificationDispatcher for OsNotificationDispatcher {
-    fn send(&self, event: &ResetNotificationEvent) -> Result<(), String> {
+    fn send(&self, event: &PendingNotificationEvent) -> Result<(), String> {
         #[cfg(target_os = "macos")]
         let spec = build_macos_command_spec(event);
         #[cfg(target_os = "linux")]
@@ -171,18 +248,7 @@ fn read_state_from_disk(path: &Path) -> ResetNotificationState {
     if state.schema_version != RESET_NOTIFICATIONS_SCHEMA_VERSION {
         return ResetNotificationState::default();
     }
-    while state.receipts.len() > MAX_RESET_RECEIPTS {
-        if let Some((oldest_idx, _)) = state
-            .receipts
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, entry)| (entry.notified_at_unix_secs, entry.reset_at_unix_secs))
-        {
-            state.receipts.remove(oldest_idx);
-        } else {
-            break;
-        }
-    }
+    state.bound_receipts();
     state
 }
 
@@ -219,20 +285,17 @@ fn persist_state_atomic(path: &Path, state: &ResetNotificationState) -> Result<(
     Ok(())
 }
 
-fn matches_key_within_jitter(
-    entries: &[(WindowIdentityKey, u64)],
-    key: &WindowIdentityKey,
-    reset_at_unix_secs: u64,
+fn contains_key_within_jitter(
+    entries: &[PendingNotificationKey],
+    key: &PendingNotificationKey,
 ) -> bool {
-    entries.iter().any(|(entry_key, entry_reset)| {
-        *entry_key == *key && entry_reset.abs_diff(reset_at_unix_secs) <= RESET_BOUNDARY_JITTER_SECS
-    })
+    entries.iter().any(|entry| entry.matches_within_jitter(key))
 }
 
 struct ManagerInner {
     state: ResetNotificationState,
-    in_flight: Vec<(WindowIdentityKey, u64)>,
-    session_suppressed: Vec<(WindowIdentityKey, u64)>,
+    in_flight: Vec<PendingNotificationKey>,
+    session_suppressed: Vec<PendingNotificationKey>,
     last_evaluated_at: Option<u64>,
 }
 
@@ -261,7 +324,7 @@ impl ResetNotificationManager {
         snapshot: &DashboardSnapshot,
         now_secs: u64,
         notify_enabled: bool,
-    ) -> Vec<ResetNotificationEvent> {
+    ) -> Vec<PendingNotificationEvent> {
         let mut inner = self
             .inner
             .lock()
@@ -272,25 +335,35 @@ impl ResetNotificationManager {
         inner.last_evaluated_at = Some(now_secs);
 
         let before = inner.state.clone();
-        let candidates = evaluate_reset_notifications(&mut inner.state, snapshot, now_secs);
+        let reset_candidates = evaluate_reset_notifications(&mut inner.state, snapshot, now_secs);
         if inner.state != before {
             let _ = persist_state_atomic(&self.path, &inner.state);
         }
 
-        if !notify_enabled || candidates.is_empty() {
+        if !notify_enabled {
             return Vec::new();
         }
 
+        let expiry_candidates =
+            evaluate_reset_token_expiry_notifications(&inner.state, snapshot, now_secs);
+        let candidates = reset_candidates
+            .into_iter()
+            .map(PendingNotificationEvent::LimitReset)
+            .chain(
+                expiry_candidates
+                    .into_iter()
+                    .map(PendingNotificationEvent::ResetTokenExpiry),
+            );
+
         let mut pending = Vec::new();
         for event in candidates {
-            let key = event.receipt.identity_key();
-            let reset_at = event.receipt.reset_at_unix_secs;
-            if matches_key_within_jitter(&inner.session_suppressed, &key, reset_at)
-                || matches_key_within_jitter(&inner.in_flight, &key, reset_at)
+            let key = event.dedup_key();
+            if contains_key_within_jitter(&inner.session_suppressed, &key)
+                || contains_key_within_jitter(&inner.in_flight, &key)
             {
                 continue;
             }
-            inner.in_flight.push((key, reset_at));
+            inner.in_flight.push(key);
             pending.push(event);
         }
         drop(inner);
@@ -299,32 +372,34 @@ impl ResetNotificationManager {
 
     pub(super) fn dispatch_and_finalize(
         &self,
-        events: Vec<ResetNotificationEvent>,
+        events: Vec<PendingNotificationEvent>,
         dispatcher: &dyn NotificationDispatcher,
     ) -> usize {
         let mut delivered = 0_usize;
         for event in events {
             let result = dispatcher.send(&event);
-            let key = event.receipt.identity_key();
-            let reset_at = event.receipt.reset_at_unix_secs;
+            let key = event.dedup_key();
 
             let mut inner = self
                 .inner
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(idx) = inner
-                .in_flight
-                .iter()
-                .position(|(in_key, in_reset)| *in_key == key && *in_reset == reset_at)
-            {
+            if let Some(idx) = inner.in_flight.iter().position(|in_key| *in_key == key) {
                 inner.in_flight.swap_remove(idx);
             }
             if result.is_ok() {
-                record_receipt(&mut inner.state, event.receipt);
+                match event {
+                    PendingNotificationEvent::LimitReset(ev) => {
+                        record_receipt(&mut inner.state, ev.receipt);
+                    }
+                    PendingNotificationEvent::ResetTokenExpiry(ev) => {
+                        record_token_expiry_receipt(&mut inner.state, ev.receipt);
+                    }
+                }
                 let _ = persist_state_atomic(&self.path, &inner.state);
                 delivered = delivered.saturating_add(1);
-            } else if !matches_key_within_jitter(&inner.session_suppressed, &key, reset_at) {
-                inner.session_suppressed.push((key, reset_at));
+            } else if !contains_key_within_jitter(&inner.session_suppressed, &key) {
+                inner.session_suppressed.push(key);
                 if inner.session_suppressed.len() > MAX_SESSION_SUPPRESSED {
                     let excess = inner.session_suppressed.len() - MAX_SESSION_SUPPRESSED;
                     inner.session_suppressed.drain(0..excess);
@@ -339,14 +414,16 @@ impl ResetNotificationManager {
 #[cfg(test)]
 mod tests {
     use super::{
-        NotificationDispatcher, RECEIPTS_FILENAME, ResetNotificationManager,
-        build_linux_command_spec, build_macos_command_spec, build_windows_command_spec,
+        NotificationDispatcher, PendingNotificationEvent, RECEIPTS_FILENAME,
+        ResetNotificationManager, build_linux_command_spec, build_macos_command_spec,
+        build_windows_command_spec,
     };
     use pace_core::{
-        DashboardSnapshot, LimitResetNotificationReceipt, NonEmptyLabel, ProviderId,
-        ProviderSnapshot, ProviderState, QuotaWindow, Ratio, ResetNotificationEvent,
-        ResetNotificationState, SourceHealth, WindowDuration, WindowKind, build_dashboard,
-        make_quota_window,
+        DashboardSnapshot, LimitResetNotificationReceipt, MAX_RESET_RECEIPTS, NonEmptyLabel,
+        ProviderId, ProviderSnapshot, ProviderState, QuotaWindow, Ratio, ResetNotificationEvent,
+        ResetNotificationState, ResetTokenExpiryNotificationEvent,
+        ResetTokenExpiryNotificationReceipt, ResetTokensSummary, SourceHealth, WindowDuration,
+        WindowKind, build_dashboard, make_quota_window,
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Condvar, Mutex};
@@ -374,7 +451,13 @@ mod tests {
         .with_resets_at(Some(resets_at))
     }
 
-    fn claude_snapshot(now: u64, used: f64, elapsed: f64, resets_at: u64) -> DashboardSnapshot {
+    fn claude_snapshot_with_tokens(
+        now: u64,
+        used: f64,
+        elapsed: f64,
+        resets_at: u64,
+        reset_tokens: Option<ResetTokensSummary>,
+    ) -> DashboardSnapshot {
         build_dashboard(
             now,
             vec![ProviderSnapshot {
@@ -393,15 +476,30 @@ mod tests {
                     top_attribution: None,
                 },
                 last_attempt: None,
-                reset_tokens: None,
+                reset_tokens,
                 quota_model: None,
                 credit_balances: Vec::new(),
             }],
         )
     }
 
+    fn claude_snapshot(now: u64, used: f64, elapsed: f64, resets_at: u64) -> DashboardSnapshot {
+        claude_snapshot_with_tokens(now, used, elapsed, resets_at, None)
+    }
+
+    fn expiring_tokens(count: u16, expires_at: u64) -> ResetTokensSummary {
+        ResetTokensSummary {
+            available_count: count,
+            usable_now: true,
+            requires_limit: false,
+            earliest_expires_at_unix_secs: Some(expires_at),
+            scope_label: Some(label("5h & 7d")),
+            redeem_hint: None,
+        }
+    }
+
     struct RecordingDispatcher {
-        events: Mutex<Vec<ResetNotificationEvent>>,
+        events: Mutex<Vec<PendingNotificationEvent>>,
         fail: bool,
         calls: AtomicUsize,
     }
@@ -425,7 +523,7 @@ mod tests {
     }
 
     impl NotificationDispatcher for RecordingDispatcher {
-        fn send(&self, event: &ResetNotificationEvent) -> Result<(), String> {
+        fn send(&self, event: &PendingNotificationEvent) -> Result<(), String> {
             self.calls.fetch_add(1, Ordering::AcqRel);
             if self.fail {
                 return Err("mock dispatcher unavailable".to_owned());
@@ -692,7 +790,7 @@ mod tests {
     }
 
     impl NotificationDispatcher for BlockingDispatcher {
-        fn send(&self, _event: &ResetNotificationEvent) -> Result<(), String> {
+        fn send(&self, _event: &PendingNotificationEvent) -> Result<(), String> {
             self.calls.fetch_add(1, Ordering::AcqRel);
             let mut guard = self
                 .gate
@@ -797,7 +895,7 @@ mod tests {
     fn os_command_specs_pass_untrusted_text_via_argv_or_env_without_interpolation() {
         let hostile_title = "Claude \"$(rm -rf /)\" '; calc.exe; <tag>&";
         let hostile_body = "5h (`id`) \"' & <xml> $env:PATH";
-        let event = ResetNotificationEvent {
+        let reset_event = PendingNotificationEvent::LimitReset(ResetNotificationEvent {
             receipt: LimitResetNotificationReceipt {
                 provider_id: ProviderId::ClaudePro,
                 account_label: Some("Personal".to_owned()),
@@ -808,54 +906,373 @@ mod tests {
             },
             title: hostile_title.to_owned(),
             body: hostile_body.to_owned(),
-        };
+        });
+        let expiry_event =
+            PendingNotificationEvent::ResetTokenExpiry(ResetTokenExpiryNotificationEvent {
+                receipt: ResetTokenExpiryNotificationReceipt {
+                    provider_id: ProviderId::ClaudePro,
+                    account_label: Some("Personal".to_owned()),
+                    expires_at_unix_secs: 5_000,
+                    notified_at_unix_secs: 2_001,
+                },
+                title: hostile_title.to_owned(),
+                body: hostile_body.to_owned(),
+            });
 
-        let mac = build_macos_command_spec(&event);
-        assert_eq!(mac.program, "/usr/bin/osascript");
-        assert_eq!(
-            mac.args,
-            vec![
-                "-e",
-                "on run argv",
-                "-e",
-                "display notification (item 2 of argv) with title (item 1 of argv)",
-                "-e",
-                "end run",
-                "--",
-                hostile_title,
-                hostile_body,
-            ]
+        for event in [&reset_event, &expiry_event] {
+            let mac = build_macos_command_spec(event);
+            assert_eq!(mac.program, "/usr/bin/osascript");
+            assert_eq!(
+                mac.args,
+                vec![
+                    "-e",
+                    "on run argv",
+                    "-e",
+                    "display notification (item 2 of argv) with title (item 1 of argv)",
+                    "-e",
+                    "end run",
+                    "--",
+                    hostile_title,
+                    hostile_body,
+                ]
+            );
+            for script_arg in &mac.args[..7] {
+                assert!(!script_arg.contains(hostile_title));
+                assert!(!script_arg.contains(hostile_body));
+            }
+
+            let linux = build_linux_command_spec(event);
+            assert_eq!(linux.program, "notify-send");
+            assert_eq!(
+                linux.args,
+                vec!["--app-name=pace", "--", hostile_title, hostile_body]
+            );
+
+            let win = build_windows_command_spec(event);
+            assert_eq!(win.program, "powershell.exe");
+            assert!(win.args.iter().all(|arg| !arg.contains(hostile_title)));
+            assert!(win.args.iter().all(|arg| !arg.contains(hostile_body)));
+            assert!(win.args.iter().any(|arg| arg.contains("PACE_NOTIFY_TITLE")));
+            assert!(win.args.iter().any(|arg| arg.contains("PACE_NOTIFY_BODY")));
+            assert!(
+                win.args
+                    .iter()
+                    .any(|arg| arg.contains("[System.Security.SecurityElement]::Escape"))
+            );
+            assert_eq!(
+                win.env,
+                vec![
+                    ("PACE_NOTIFY_TITLE", hostile_title.to_owned()),
+                    ("PACE_NOTIFY_BODY", hostile_body.to_owned()),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn token_expiry_cold_start_persists_receipt_and_reloaded_manager_suppresses_duplicate()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::TempDir::new()?;
+        let state_path = tmp.path().join(RECEIPTS_FILENAME);
+        let mgr = ResetNotificationManager::load_or_default(tmp.path());
+        let dispatcher = RecordingDispatcher::succeeding();
+        let now = 10_000;
+        let expires_at = now + 12 * 3_600;
+
+        let snap = claude_snapshot_with_tokens(
+            now,
+            0.20,
+            0.30,
+            20_000,
+            Some(expiring_tokens(2, expires_at)),
         );
-        // Script arguments before `--` never contain title or body.
-        for script_arg in &mac.args[..7] {
-            assert!(!script_arg.contains(hostile_title));
-            assert!(!script_arg.contains(hostile_body));
+        assert_eq!(
+            evaluate_and_dispatch(&mgr, &snap, now, true, &dispatcher),
+            1
+        );
+        assert_eq!(dispatcher.calls.load(Ordering::Acquire), 1);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&state_path)?.permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
         }
 
-        let linux = build_linux_command_spec(&event);
-        assert_eq!(linux.program, "notify-send");
+        let disk: ResetNotificationState =
+            serde_json::from_str(&std::fs::read_to_string(&state_path)?)?;
+        assert_eq!(disk.token_expiry_receipts.len(), 1);
         assert_eq!(
-            linux.args,
-            vec!["--app-name=pace", "--", hostile_title, hostile_body]
+            disk.token_expiry_receipts[0].expires_at_unix_secs,
+            expires_at
         );
 
-        let win = build_windows_command_spec(&event);
-        assert_eq!(win.program, "powershell.exe");
-        assert!(win.args.iter().all(|arg| !arg.contains(hostile_title)));
-        assert!(win.args.iter().all(|arg| !arg.contains(hostile_body)));
-        assert!(win.args.iter().any(|arg| arg.contains("PACE_NOTIFY_TITLE")));
-        assert!(win.args.iter().any(|arg| arg.contains("PACE_NOTIFY_BODY")));
-        assert!(
-            win.args
-                .iter()
-                .any(|arg| arg.contains("[System.Security.SecurityElement]::Escape"))
+        let reloaded = ResetNotificationManager::load_or_default(tmp.path());
+        let jittered = claude_snapshot_with_tokens(
+            now + 60,
+            0.25,
+            0.35,
+            20_000,
+            Some(expiring_tokens(2, expires_at + 30)),
         );
         assert_eq!(
-            win.env,
-            vec![
-                ("PACE_NOTIFY_TITLE", hostile_title.to_owned()),
-                ("PACE_NOTIFY_BODY", hostile_body.to_owned()),
-            ]
+            evaluate_and_dispatch(&reloaded, &jittered, now + 60, true, &dispatcher),
+            0
         );
+        assert_eq!(dispatcher.calls.load(Ordering::Acquire), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn token_expiry_suppressed_when_notify_disabled_then_delivers_once_when_enabled()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::TempDir::new()?;
+        let state_path = tmp.path().join(RECEIPTS_FILENAME);
+        let mgr = ResetNotificationManager::load_or_default(tmp.path());
+        let dispatcher = RecordingDispatcher::succeeding();
+        let now = 20_000;
+        let expires_at = now + 6 * 3_600;
+
+        let snap = claude_snapshot_with_tokens(
+            now,
+            0.15,
+            0.25,
+            35_000,
+            Some(expiring_tokens(1, expires_at)),
+        );
+        assert_eq!(
+            evaluate_and_dispatch(&mgr, &snap, now, false, &dispatcher),
+            0
+        );
+        assert_eq!(dispatcher.calls.load(Ordering::Acquire), 0);
+        let disk_disabled: ResetNotificationState =
+            serde_json::from_str(&std::fs::read_to_string(&state_path)?)?;
+        assert_eq!(disk_disabled.token_expiry_receipts, Vec::new());
+
+        let snap_later = claude_snapshot_with_tokens(
+            now + 60,
+            0.15,
+            0.26,
+            35_000,
+            Some(expiring_tokens(1, expires_at)),
+        );
+        assert_eq!(
+            evaluate_and_dispatch(&mgr, &snap_later, now + 60, true, &dispatcher),
+            1
+        );
+        assert_eq!(
+            evaluate_and_dispatch(&mgr, &snap_later, now + 120, true, &dispatcher),
+            0
+        );
+        assert_eq!(dispatcher.calls.load(Ordering::Acquire), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn token_expiry_in_flight_blocks_concurrent_duplicate_dispatch()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::TempDir::new()?;
+        let mgr = Arc::new(ResetNotificationManager::load_or_default(tmp.path()));
+        let dispatcher = Arc::new(BlockingDispatcher::new());
+        let now = 30_000;
+        let expires_at = now + 8 * 3_600;
+
+        let snap = claude_snapshot_with_tokens(
+            now,
+            0.10,
+            0.20,
+            45_000,
+            Some(expiring_tokens(1, expires_at)),
+        );
+        let events = mgr.evaluate_and_persist(&snap, now, true);
+        assert_eq!(events.len(), 1);
+
+        let dispatch_mgr = Arc::clone(&mgr);
+        let dispatch_sink = Arc::clone(&dispatcher);
+        let handle =
+            thread::spawn(move || dispatch_mgr.dispatch_and_finalize(events, &*dispatch_sink));
+        dispatcher.wait_until_entered();
+
+        let concurrent = claude_snapshot_with_tokens(
+            now + 10,
+            0.10,
+            0.21,
+            45_000,
+            Some(expiring_tokens(1, expires_at + 20)),
+        );
+        assert_eq!(
+            mgr.evaluate_and_persist(&concurrent, now + 10, true),
+            Vec::new()
+        );
+
+        dispatcher.release();
+        let delivered = handle
+            .join()
+            .map_err(|_| "dispatch thread panicked".to_owned())?;
+        assert_eq!(delivered, 1);
+        assert_eq!(dispatcher.calls.load(Ordering::Acquire), 1);
+        {
+            let inner = mgr
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert_eq!(inner.in_flight, Vec::new());
+            assert_eq!(inner.state.token_expiry_receipts.len(), 1);
+            drop(inner);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn token_expiry_failed_dispatch_suppresses_session_without_persisting_receipt()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::TempDir::new()?;
+        let state_path = tmp.path().join(RECEIPTS_FILENAME);
+        let mgr = ResetNotificationManager::load_or_default(tmp.path());
+        let failing = RecordingDispatcher::failing();
+        let now = 40_000;
+        let expires_at = now + 4 * 3_600;
+
+        let snap = claude_snapshot_with_tokens(
+            now,
+            0.10,
+            0.20,
+            55_000,
+            Some(expiring_tokens(1, expires_at)),
+        );
+        assert_eq!(evaluate_and_dispatch(&mgr, &snap, now, true, &failing), 0);
+        assert_eq!(failing.calls.load(Ordering::Acquire), 1);
+
+        let disk: ResetNotificationState =
+            serde_json::from_str(&std::fs::read_to_string(&state_path)?)?;
+        assert_eq!(disk.token_expiry_receipts, Vec::new());
+
+        let retry = claude_snapshot_with_tokens(
+            now + 30,
+            0.10,
+            0.21,
+            55_000,
+            Some(expiring_tokens(1, expires_at + 15)),
+        );
+        assert_eq!(
+            evaluate_and_dispatch(&mgr, &retry, now + 30, true, &failing),
+            0
+        );
+        assert_eq!(failing.calls.load(Ordering::Acquire), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn combined_limit_reset_and_token_expiry_dispatch_and_persist_both()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::TempDir::new()?;
+        let state_path = tmp.path().join(RECEIPTS_FILENAME);
+        let mgr = ResetNotificationManager::load_or_default(tmp.path());
+        let dispatcher = RecordingDispatcher::succeeding();
+
+        assert_eq!(
+            evaluate_and_dispatch(
+                &mgr,
+                &claude_snapshot(1_000, 0.92, 0.50, 2_000),
+                1_000,
+                true,
+                &dispatcher,
+            ),
+            0
+        );
+
+        let expires_at = 2_050 + 3_600;
+        let combined = claude_snapshot_with_tokens(
+            2_050,
+            0.0,
+            0.01,
+            20_050,
+            Some(expiring_tokens(2, expires_at)),
+        );
+        assert_eq!(
+            evaluate_and_dispatch(&mgr, &combined, 2_050, true, &dispatcher),
+            2
+        );
+        assert_eq!(dispatcher.calls.load(Ordering::Acquire), 2);
+        {
+            let recorded = dispatcher
+                .events
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(matches!(
+                recorded[0],
+                PendingNotificationEvent::LimitReset(_)
+            ));
+            assert!(matches!(
+                recorded[1],
+                PendingNotificationEvent::ResetTokenExpiry(_)
+            ));
+            drop(recorded);
+        }
+
+        let disk: ResetNotificationState =
+            serde_json::from_str(&std::fs::read_to_string(&state_path)?)?;
+        assert_eq!(disk.receipts.len(), 1);
+        assert_eq!(disk.token_expiry_receipts.len(), 1);
+        assert_eq!(
+            evaluate_and_dispatch(&mgr, &combined, 2_080, true, &dispatcher),
+            0
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn disk_reload_bounds_oversized_token_expiry_receipts_to_max()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::TempDir::new()?;
+        let state_path = tmp.path().join(RECEIPTS_FILENAME);
+        let mut oversized = ResetNotificationState::default();
+        for i in 0..u64::try_from(MAX_RESET_RECEIPTS + 5).unwrap_or(133) {
+            oversized
+                .token_expiry_receipts
+                .push(ResetTokenExpiryNotificationReceipt {
+                    provider_id: ProviderId::ClaudePro,
+                    account_label: Some("Personal".to_owned()),
+                    expires_at_unix_secs: 100_000 + i * 1_000,
+                    notified_at_unix_secs: 50_000 + i * 10,
+                });
+        }
+        std::fs::write(&state_path, serde_json::to_string_pretty(&oversized)?)?;
+
+        let mgr = ResetNotificationManager::load_or_default(tmp.path());
+        let dispatcher = RecordingDispatcher::succeeding();
+        {
+            let inner = mgr
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert_eq!(inner.state.token_expiry_receipts.len(), MAX_RESET_RECEIPTS);
+            drop(inner);
+        }
+
+        let retained_snap = claude_snapshot_with_tokens(
+            99_000,
+            0.10,
+            0.20,
+            115_000,
+            Some(expiring_tokens(1, 105_000)),
+        );
+        assert_eq!(
+            evaluate_and_dispatch(&mgr, &retained_snap, 99_000, true, &dispatcher),
+            0
+        );
+
+        let evicted_snap = claude_snapshot_with_tokens(
+            99_010,
+            0.10,
+            0.20,
+            115_000,
+            Some(expiring_tokens(1, 100_000)),
+        );
+        assert_eq!(
+            evaluate_and_dispatch(&mgr, &evicted_snap, 99_010, true, &dispatcher),
+            1
+        );
+        Ok(())
     }
 }

@@ -23,9 +23,12 @@ pub use menubar::{
 };
 pub use notifications::{
     LimitResetNotificationReceipt, MAX_RESET_RECEIPTS, RESET_BOUNDARY_JITTER_SECS,
-    RESET_NOTIFICATIONS_SCHEMA_VERSION, RESET_NOTIFY_MIN_USED_PERCENT, ResetNotificationEvent,
-    ResetNotificationState, TrackedResetWindow, WindowIdentityKey, evaluate_reset_notifications,
-    has_receipt, record_receipt,
+    RESET_NOTIFICATIONS_SCHEMA_VERSION, RESET_NOTIFY_MIN_USED_PERCENT,
+    RESET_TOKEN_EXPIRY_LEAD_SECS, ResetNotificationEvent, ResetNotificationState,
+    ResetTokenExpiryKey, ResetTokenExpiryNotificationEvent, ResetTokenExpiryNotificationReceipt,
+    TrackedResetWindow, WindowIdentityKey, evaluate_reset_notifications,
+    evaluate_reset_token_expiry_notifications, has_receipt, has_token_expiry_receipt,
+    record_receipt, record_token_expiry_receipt,
 };
 pub use pacing::{
     STALE_OBSERVATION_SECS, SnapshotFreshnessSummary, SustainableBurnRate, SustainableRateUnit,

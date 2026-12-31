@@ -14,6 +14,9 @@ pub const RESET_BOUNDARY_JITTER_SECS: u64 = 60;
 /// Minimum rounded usage percentage that qualifies a window as constrained for reset notification.
 pub const RESET_NOTIFY_MIN_USED_PERCENT: u8 = 80;
 
+/// Lead time in seconds before a banked reset token expires during which alerts trigger (48 hours).
+pub const RESET_TOKEN_EXPIRY_LEAD_SECS: u64 = 48 * 3600;
+
 /// Stable identity of one provider quota window across polls and restarts.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct WindowIdentityKey {
@@ -91,6 +94,48 @@ pub struct ResetNotificationEvent {
     pub body: String,
 }
 
+/// Stable identity of one provider account's banked reset-token expiry alert.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ResetTokenExpiryKey {
+    pub provider_id: ProviderId,
+    /// Optional non-secret account or workspace scope label.
+    pub account_label: Option<String>,
+}
+
+/// Durable receipt proving a reset-token expiry alert was delivered for an expiry boundary.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct ResetTokenExpiryNotificationReceipt {
+    pub provider_id: ProviderId,
+    /// Optional non-secret account or workspace scope label.
+    pub account_label: Option<String>,
+    /// Earliest token expiration timestamp (UNIX seconds) that triggered this notification.
+    pub expires_at_unix_secs: u64,
+    pub notified_at_unix_secs: u64,
+}
+
+impl ResetTokenExpiryNotificationReceipt {
+    #[must_use]
+    pub fn identity_key(&self) -> ResetTokenExpiryKey {
+        ResetTokenExpiryKey {
+            provider_id: self.provider_id,
+            account_label: self.account_label.clone(),
+        }
+    }
+
+    fn matches_key(&self, key: &ResetTokenExpiryKey) -> bool {
+        self.provider_id == key.provider_id && self.account_label == key.account_label
+    }
+}
+
+/// Secret-free notification payload produced when a banked reset token is nearing expiration.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct ResetTokenExpiryNotificationEvent {
+    /// Receipt to persist once OS delivery succeeds.
+    pub receipt: ResetTokenExpiryNotificationReceipt,
+    pub title: String,
+    pub body: String,
+}
+
 /// Persisted state tracking active windows and delivered reset-notification receipts.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct ResetNotificationState {
@@ -100,6 +145,9 @@ pub struct ResetNotificationState {
     pub tracked: Vec<TrackedResetWindow>,
     /// Bounded list of delivered notification receipts.
     pub receipts: Vec<LimitResetNotificationReceipt>,
+    /// Bounded list of delivered reset-token expiry notification receipts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub token_expiry_receipts: Vec<ResetTokenExpiryNotificationReceipt>,
 }
 
 impl Default for ResetNotificationState {
@@ -108,7 +156,36 @@ impl Default for ResetNotificationState {
             schema_version: RESET_NOTIFICATIONS_SCHEMA_VERSION,
             tracked: Vec::new(),
             receipts: Vec::new(),
+            token_expiry_receipts: Vec::new(),
         }
+    }
+}
+
+fn bound_oldest<T, K: Ord>(entries: &mut Vec<T>, max_len: usize, key_fn: impl Fn(&T) -> K) {
+    while entries.len() > max_len {
+        if let Some((oldest_idx, _)) = entries
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, entry)| key_fn(entry))
+        {
+            entries.remove(oldest_idx);
+        } else {
+            break;
+        }
+    }
+}
+
+impl ResetNotificationState {
+    /// Bounds both persisted receipt lists to [`MAX_RESET_RECEIPTS`] by evicting oldest entries first.
+    pub fn bound_receipts(&mut self) {
+        bound_oldest(&mut self.receipts, MAX_RESET_RECEIPTS, |entry| {
+            (entry.notified_at_unix_secs, entry.reset_at_unix_secs)
+        });
+        bound_oldest(
+            &mut self.token_expiry_receipts,
+            MAX_RESET_RECEIPTS,
+            |entry| (entry.notified_at_unix_secs, entry.expires_at_unix_secs),
+        );
     }
 }
 
@@ -144,18 +221,52 @@ pub fn record_receipt(state: &mut ResetNotificationState, receipt: LimitResetNot
         state.receipts.push(receipt);
     }
 
-    while state.receipts.len() > MAX_RESET_RECEIPTS {
-        if let Some((oldest_idx, _)) = state
-            .receipts
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, entry)| (entry.notified_at_unix_secs, entry.reset_at_unix_secs))
-        {
-            state.receipts.remove(oldest_idx);
-        } else {
-            break;
-        }
+    bound_oldest(&mut state.receipts, MAX_RESET_RECEIPTS, |entry| {
+        (entry.notified_at_unix_secs, entry.reset_at_unix_secs)
+    });
+}
+
+/// Returns `true` when `state.token_expiry_receipts` already contains a receipt for `key`
+/// within `±RESET_BOUNDARY_JITTER_SECS` of `expires_at_unix_secs`.
+#[must_use]
+pub fn has_token_expiry_receipt(
+    state: &ResetNotificationState,
+    key: &ResetTokenExpiryKey,
+    expires_at_unix_secs: u64,
+) -> bool {
+    state.token_expiry_receipts.iter().any(|receipt| {
+        receipt.matches_key(key)
+            && receipt.expires_at_unix_secs.abs_diff(expires_at_unix_secs)
+                <= RESET_BOUNDARY_JITTER_SECS
+    })
+}
+
+/// Inserts or deduplicates `receipt` by `(key, ±RESET_BOUNDARY_JITTER_SECS)` and bounds
+/// `state.token_expiry_receipts` to [`MAX_RESET_RECEIPTS`] by evicting oldest `(notified_at_unix_secs, expires_at_unix_secs)`.
+pub fn record_token_expiry_receipt(
+    state: &mut ResetNotificationState,
+    receipt: ResetTokenExpiryNotificationReceipt,
+) {
+    let key = receipt.identity_key();
+    if let Some(existing) = state.token_expiry_receipts.iter_mut().find(|entry| {
+        entry.matches_key(&key)
+            && entry
+                .expires_at_unix_secs
+                .abs_diff(receipt.expires_at_unix_secs)
+                <= RESET_BOUNDARY_JITTER_SECS
+    }) {
+        existing.notified_at_unix_secs = existing
+            .notified_at_unix_secs
+            .max(receipt.notified_at_unix_secs);
+    } else {
+        state.token_expiry_receipts.push(receipt);
     }
+
+    bound_oldest(
+        &mut state.token_expiry_receipts,
+        MAX_RESET_RECEIPTS,
+        |entry| (entry.notified_at_unix_secs, entry.expires_at_unix_secs),
+    );
 }
 
 struct ActiveWindowSample {
@@ -380,17 +491,161 @@ pub fn evaluate_reset_notifications(
     events
 }
 
+struct TokenExpiryCandidate {
+    provider_short: Option<String>,
+    scope_label: Option<String>,
+    available_count: u16,
+    expires_at_unix_secs: u64,
+}
+
+fn format_expiry_remaining(remaining_secs: u64) -> String {
+    if remaining_secs >= 3_600 {
+        let hours = remaining_secs / 3_600;
+        let minutes = (remaining_secs % 3_600) / 60;
+        if minutes == 0 {
+            format!("{hours}h")
+        } else {
+            format!("{hours}h{minutes:02}m")
+        }
+    } else if remaining_secs >= 60 {
+        format!("{}m", remaining_secs / 60)
+    } else {
+        "<1m".to_owned()
+    }
+}
+
+fn format_token_expiry_notification(
+    key: &ResetTokenExpiryKey,
+    provider_short: Option<&str>,
+    scope_label: Option<&str>,
+    available_count: u16,
+    remaining_secs: u64,
+) -> (String, String) {
+    let display_short = provider_short
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| key.provider_id.short_code());
+    let title = format!("{display_short} reset token expiring");
+
+    let account = key
+        .account_label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let scope = scope_label.map(str::trim).filter(|s| !s.is_empty());
+    let qual = match (account, scope) {
+        (Some(acct), Some(sc)) => format!(" ({acct}, {sc})"),
+        (Some(acct), None) => format!(" ({acct})"),
+        (None, Some(sc)) => format!(" ({sc})"),
+        (None, None) => String::new(),
+    };
+
+    let rem = format_expiry_remaining(remaining_secs);
+    let body = if available_count == 1 {
+        format!("1 banked reset token{qual} expires in {rem}.")
+    } else {
+        format!("{available_count} banked reset tokens{qual}; earliest expires in {rem}.")
+    };
+    (title, body)
+}
+
+/// Evaluates `snapshot` at `now_secs` against `state` and returns deduplicated
+/// [`ResetTokenExpiryNotificationEvent`] items for banked reset tokens expiring within
+/// [`RESET_TOKEN_EXPIRY_LEAD_SECS`].
+///
+/// Cold starts emit immediately because an expiring banked token is already an active deadline.
+/// Callers persist receipts via [`record_token_expiry_receipt`] only after OS delivery succeeds.
+#[must_use]
+pub fn evaluate_reset_token_expiry_notifications(
+    state: &ResetNotificationState,
+    snapshot: &DashboardSnapshot,
+    now_secs: u64,
+) -> Vec<ResetTokenExpiryNotificationEvent> {
+    let mut candidates: BTreeMap<ResetTokenExpiryKey, TokenExpiryCandidate> = BTreeMap::new();
+    for provider in &snapshot.providers {
+        if matches!(provider.state, ProviderState::Unconfigured { .. }) {
+            continue;
+        }
+        let Some(rt) = provider.reset_tokens.as_ref() else {
+            continue;
+        };
+        if rt.available_count == 0 {
+            continue;
+        }
+        let Some(expires_at) = rt.earliest_expires_at_unix_secs else {
+            continue;
+        };
+        if expires_at <= now_secs || expires_at - now_secs > RESET_TOKEN_EXPIRY_LEAD_SECS {
+            continue;
+        }
+
+        let key = ResetTokenExpiryKey {
+            provider_id: provider.id,
+            account_label: provider
+                .account_label
+                .as_ref()
+                .map(|label| label.as_str().to_owned()),
+        };
+        let candidate = TokenExpiryCandidate {
+            provider_short: matches!(provider.id, ProviderId::Custom(_))
+                .then(|| provider.short_code.as_str().to_owned()),
+            scope_label: rt
+                .scope_label
+                .as_ref()
+                .map(|label| label.as_str().to_owned()),
+            available_count: rt.available_count,
+            expires_at_unix_secs: expires_at,
+        };
+        let should_insert = candidates.get(&key).is_none_or(|existing| {
+            candidate.expires_at_unix_secs < existing.expires_at_unix_secs
+                || (candidate.expires_at_unix_secs == existing.expires_at_unix_secs
+                    && candidate.available_count > existing.available_count)
+        });
+        if should_insert {
+            candidates.insert(key, candidate);
+        }
+    }
+
+    let mut events = Vec::new();
+    for (key, candidate) in candidates {
+        if has_token_expiry_receipt(state, &key, candidate.expires_at_unix_secs) {
+            continue;
+        }
+        let remaining_secs = candidate.expires_at_unix_secs.saturating_sub(now_secs);
+        let (title, body) = format_token_expiry_notification(
+            &key,
+            candidate.provider_short.as_deref(),
+            candidate.scope_label.as_deref(),
+            candidate.available_count,
+            remaining_secs,
+        );
+        events.push(ResetTokenExpiryNotificationEvent {
+            receipt: ResetTokenExpiryNotificationReceipt {
+                provider_id: key.provider_id,
+                account_label: key.account_label,
+                expires_at_unix_secs: candidate.expires_at_unix_secs,
+                notified_at_unix_secs: now_secs,
+            },
+            title,
+            body,
+        });
+    }
+    events
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         LimitResetNotificationReceipt, MAX_RESET_RECEIPTS, RESET_BOUNDARY_JITTER_SECS,
-        RESET_NOTIFICATIONS_SCHEMA_VERSION, ResetNotificationState, WindowIdentityKey,
-        evaluate_reset_notifications, has_receipt, record_receipt,
+        RESET_NOTIFICATIONS_SCHEMA_VERSION, RESET_TOKEN_EXPIRY_LEAD_SECS, ResetNotificationState,
+        ResetTokenExpiryKey, ResetTokenExpiryNotificationReceipt, WindowIdentityKey,
+        evaluate_reset_notifications, evaluate_reset_token_expiry_notifications, has_receipt,
+        has_token_expiry_receipt, record_receipt, record_token_expiry_receipt,
     };
     use crate::{
         DashboardSnapshot, NonEmptyLabel, PaceStatus, ProviderId, ProviderSnapshot, ProviderState,
-        QuotaWindow, Ratio, SourceHealth, WindowDuration, WindowKind, build_dashboard,
-        make_quota_window,
+        QuotaWindow, Ratio, ResetTokensSummary, SourceHealth, WindowDuration, WindowKind,
+        build_dashboard, make_quota_window,
     };
 
     fn label(s: &str) -> NonEmptyLabel {
@@ -1211,5 +1466,436 @@ mod tests {
         );
         assert_eq!(state.tracked.len(), 1);
         assert!(state.tracked[0].was_constrained);
+    }
+
+    fn reset_tokens(
+        available_count: u16,
+        earliest_expires_at_unix_secs: Option<u64>,
+        scope_label: Option<&str>,
+    ) -> ResetTokensSummary {
+        ResetTokensSummary {
+            available_count,
+            usable_now: true,
+            requires_limit: false,
+            earliest_expires_at_unix_secs,
+            scope_label: scope_label.map(label),
+            redeem_hint: None,
+        }
+    }
+
+    fn provider_with_tokens(
+        id: ProviderId,
+        account: Option<&str>,
+        tokens: ResetTokensSummary,
+    ) -> ProviderSnapshot {
+        let mut snap = active_provider(id, account, vec![]);
+        snap.reset_tokens = Some(tokens);
+        snap
+    }
+
+    #[test]
+    fn token_expiry_window_boundaries() {
+        let now = 1_000_000;
+        let state = ResetNotificationState::default();
+
+        let at_lead = snapshot_at(
+            now,
+            vec![provider_with_tokens(
+                ProviderId::ChatGptPlus,
+                None,
+                reset_tokens(1, Some(now + RESET_TOKEN_EXPIRY_LEAD_SECS), None),
+            )],
+        );
+        let events = evaluate_reset_token_expiry_notifications(&state, &at_lead, now);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].title, "Codex reset token expiring");
+        assert_eq!(events[0].body, "1 banked reset token expires in 48h.");
+        assert_eq!(
+            events[0].receipt.expires_at_unix_secs,
+            now + RESET_TOKEN_EXPIRY_LEAD_SECS
+        );
+        assert_eq!(events[0].receipt.notified_at_unix_secs, now);
+
+        let beyond_lead = snapshot_at(
+            now,
+            vec![provider_with_tokens(
+                ProviderId::ChatGptPlus,
+                None,
+                reset_tokens(1, Some(now + RESET_TOKEN_EXPIRY_LEAD_SECS + 1), None),
+            )],
+        );
+        assert_eq!(
+            evaluate_reset_token_expiry_notifications(&state, &beyond_lead, now),
+            Vec::new()
+        );
+
+        let imminent = snapshot_at(
+            now,
+            vec![provider_with_tokens(
+                ProviderId::ChatGptPlus,
+                None,
+                reset_tokens(1, Some(now + 1), None),
+            )],
+        );
+        let imminent_events = evaluate_reset_token_expiry_notifications(&state, &imminent, now);
+        assert_eq!(imminent_events.len(), 1);
+        assert_eq!(
+            imminent_events[0].body,
+            "1 banked reset token expires in <1m."
+        );
+    }
+
+    #[test]
+    fn token_expiry_provider_eligibility() {
+        let now = 1_000_000;
+        let state = ResetNotificationState::default();
+        let mut unconfigured = active_provider(ProviderId::GrokUltra, None, vec![]);
+        unconfigured.state = ProviderState::Unconfigured {
+            hint: label("not configured"),
+        };
+        unconfigured.reset_tokens = Some(reset_tokens(2, Some(now + 3_600), None));
+
+        let ineligible = snapshot_at(
+            now,
+            vec![
+                provider_with_tokens(
+                    ProviderId::ClaudePro,
+                    None,
+                    reset_tokens(1, Some(now), None),
+                ),
+                provider_with_tokens(
+                    ProviderId::GoogleUltra,
+                    None,
+                    reset_tokens(1, Some(now - 1), None),
+                ),
+                provider_with_tokens(ProviderId::ChatGptPlus, None, reset_tokens(1, None, None)),
+                provider_with_tokens(
+                    ProviderId::OpenCodeGo,
+                    None,
+                    reset_tokens(0, Some(now + 3_600), None),
+                ),
+                unconfigured,
+            ],
+        );
+        assert_eq!(
+            evaluate_reset_token_expiry_notifications(&state, &ineligible, now),
+            Vec::new()
+        );
+
+        let mut degraded = degraded_provider(ProviderId::ClaudePro, Some("Personal"));
+        degraded.reset_tokens = Some(reset_tokens(1, Some(now + 3_600), Some("5h & 7d")));
+        let degraded_events = evaluate_reset_token_expiry_notifications(
+            &state,
+            &snapshot_at(now, vec![degraded]),
+            now,
+        );
+        assert_eq!(degraded_events.len(), 1);
+        assert_eq!(degraded_events[0].title, "Claude reset token expiring");
+    }
+
+    #[test]
+    fn token_expiry_receipt_dedups_polls_jitter_and_fires_for_later_token() {
+        let now = 2_000_000;
+        let expires_at = now + 10 * 3_600;
+        let mut state = ResetNotificationState::default();
+        let snap = snapshot_at(
+            now,
+            vec![provider_with_tokens(
+                ProviderId::ClaudePro,
+                Some("Personal"),
+                reset_tokens(2, Some(expires_at), Some("5h & 7d")),
+            )],
+        );
+
+        let first = evaluate_reset_token_expiry_notifications(&state, &snap, now);
+        assert_eq!(first.len(), 1);
+        record_token_expiry_receipt(&mut state, first[0].receipt.clone());
+
+        let key = ResetTokenExpiryKey {
+            provider_id: ProviderId::ClaudePro,
+            account_label: Some("Personal".to_owned()),
+        };
+        assert!(has_token_expiry_receipt(&state, &key, expires_at));
+        assert!(has_token_expiry_receipt(
+            &state,
+            &key,
+            expires_at + RESET_BOUNDARY_JITTER_SECS
+        ));
+        assert!(has_token_expiry_receipt(
+            &state,
+            &key,
+            expires_at - RESET_BOUNDARY_JITTER_SECS
+        ));
+        assert!(!has_token_expiry_receipt(
+            &state,
+            &key,
+            expires_at + RESET_BOUNDARY_JITTER_SECS + 1
+        ));
+
+        assert_eq!(
+            evaluate_reset_token_expiry_notifications(&state, &snap, now + 30),
+            Vec::new()
+        );
+        let jittered = snapshot_at(
+            now + 60,
+            vec![provider_with_tokens(
+                ProviderId::ClaudePro,
+                Some("Personal"),
+                reset_tokens(2, Some(expires_at + 45), Some("5h & 7d")),
+            )],
+        );
+        assert_eq!(
+            evaluate_reset_token_expiry_notifications(&state, &jittered, now + 60),
+            Vec::new()
+        );
+
+        record_token_expiry_receipt(
+            &mut state,
+            ResetTokenExpiryNotificationReceipt {
+                provider_id: ProviderId::ClaudePro,
+                account_label: Some("Personal".to_owned()),
+                expires_at_unix_secs: expires_at + 45,
+                notified_at_unix_secs: now + 90,
+            },
+        );
+        assert_eq!(state.token_expiry_receipts.len(), 1);
+        assert_eq!(
+            state.token_expiry_receipts[0].notified_at_unix_secs,
+            now + 90
+        );
+
+        let next_expiry = expires_at + RESET_BOUNDARY_JITTER_SECS + 1;
+        let next_snap = snapshot_at(
+            now + 120,
+            vec![provider_with_tokens(
+                ProviderId::ClaudePro,
+                Some("Personal"),
+                reset_tokens(1, Some(next_expiry), Some("5h & 7d")),
+            )],
+        );
+        let next_events = evaluate_reset_token_expiry_notifications(&state, &next_snap, now + 120);
+        assert_eq!(next_events.len(), 1);
+        assert_eq!(next_events[0].receipt.expires_at_unix_secs, next_expiry);
+    }
+
+    #[test]
+    fn token_expiry_accounts_deduplicate_independently() {
+        let now = 3_000_000;
+        let expires_at = now + 24 * 3_600;
+        let mut state = ResetNotificationState::default();
+        let snap = snapshot_at(
+            now,
+            vec![
+                provider_with_tokens(
+                    ProviderId::ClaudePro,
+                    Some("Work"),
+                    reset_tokens(1, Some(expires_at), None),
+                ),
+                provider_with_tokens(
+                    ProviderId::ClaudePro,
+                    Some("Personal"),
+                    reset_tokens(1, Some(expires_at), None),
+                ),
+            ],
+        );
+
+        let events = evaluate_reset_token_expiry_notifications(&state, &snap, now);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].receipt.account_label.as_deref(), Some("Personal"));
+        assert_eq!(events[1].receipt.account_label.as_deref(), Some("Work"));
+
+        record_token_expiry_receipt(&mut state, events[0].receipt.clone());
+
+        let remaining = evaluate_reset_token_expiry_notifications(&state, &snap, now + 30);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].receipt.account_label.as_deref(), Some("Work"));
+    }
+
+    #[test]
+    fn record_token_expiry_receipt_enforces_max_cap_by_evicting_oldest() {
+        let mut state = ResetNotificationState::default();
+        for i in 0..u64::try_from(MAX_RESET_RECEIPTS + 5).unwrap_or(133) {
+            record_token_expiry_receipt(
+                &mut state,
+                ResetTokenExpiryNotificationReceipt {
+                    provider_id: ProviderId::ChatGptPlus,
+                    account_label: None,
+                    expires_at_unix_secs: 50_000 + i * 1_000,
+                    notified_at_unix_secs: 10_000 + i.saturating_sub(1) * 10,
+                },
+            );
+        }
+        assert_eq!(state.token_expiry_receipts.len(), MAX_RESET_RECEIPTS);
+        let key = ResetTokenExpiryKey {
+            provider_id: ProviderId::ChatGptPlus,
+            account_label: None,
+        };
+        assert!(!has_token_expiry_receipt(&state, &key, 50_000));
+        assert!(!has_token_expiry_receipt(&state, &key, 54_000));
+        assert!(has_token_expiry_receipt(&state, &key, 55_000));
+        assert!(has_token_expiry_receipt(
+            &state,
+            &key,
+            50_000 + u64::try_from(MAX_RESET_RECEIPTS + 4).unwrap_or(132) * 1_000
+        ));
+    }
+
+    #[test]
+    fn legacy_schema_v1_state_without_token_expiry_receipts_round_trips()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let legacy_json = r#"{"schema_version":1,"tracked":[],"receipts":[]}"#;
+        let mut state: ResetNotificationState = serde_json::from_str(legacy_json)?;
+        assert_eq!(state.schema_version, RESET_NOTIFICATIONS_SCHEMA_VERSION);
+        assert_eq!(state.token_expiry_receipts, Vec::new());
+
+        let empty_serialized = serde_json::to_string(&state)?;
+        assert!(!empty_serialized.contains("token_expiry_receipts"));
+
+        record_token_expiry_receipt(
+            &mut state,
+            ResetTokenExpiryNotificationReceipt {
+                provider_id: ProviderId::ClaudePro,
+                account_label: Some("Personal".to_owned()),
+                expires_at_unix_secs: 100_000,
+                notified_at_unix_secs: 90_000,
+            },
+        );
+        let populated_serialized = serde_json::to_string(&state)?;
+        assert!(populated_serialized.contains("token_expiry_receipts"));
+        let decoded: ResetNotificationState = serde_json::from_str(&populated_serialized)?;
+        assert_eq!(decoded, state);
+        Ok(())
+    }
+
+    #[test]
+    fn token_expiry_copy_formatting_covers_counts_qualifiers_custom_and_durations()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 4_000_000;
+        let state = ResetNotificationState::default();
+        let custom_id = ProviderId::Custom(crate::CustomProviderId::new("my-proxy")?);
+        let mut custom = provider_with_tokens(
+            custom_id,
+            None,
+            reset_tokens(1, Some(now + 3_599), Some("5h & 7d")),
+        );
+        custom.short_code = label("Proxy");
+
+        let snap = snapshot_at(
+            now,
+            vec![
+                provider_with_tokens(
+                    ProviderId::ClaudePro,
+                    Some("Personal"),
+                    reset_tokens(1, Some(now + 48 * 3_600), Some("5h & 7d")),
+                ),
+                provider_with_tokens(
+                    ProviderId::ChatGptPlus,
+                    Some("Work"),
+                    reset_tokens(3, Some(now + 3_900), None),
+                ),
+                provider_with_tokens(
+                    ProviderId::GoogleUltra,
+                    None,
+                    reset_tokens(2, Some(now + 45), None),
+                ),
+                provider_with_tokens(
+                    ProviderId::GrokUltra,
+                    None,
+                    reset_tokens(1, Some(now + 3_659), None),
+                ),
+                custom,
+            ],
+        );
+
+        let events = evaluate_reset_token_expiry_notifications(&state, &snap, now);
+        assert_eq!(events.len(), 5);
+
+        let by_id = |id: ProviderId| {
+            events
+                .iter()
+                .find(|ev| ev.receipt.provider_id == id)
+                .map(|ev| (ev.title.as_str(), ev.body.as_str()))
+        };
+        assert_eq!(
+            by_id(ProviderId::ClaudePro),
+            Some((
+                "Claude reset token expiring",
+                "1 banked reset token (Personal, 5h & 7d) expires in 48h.",
+            ))
+        );
+        assert_eq!(
+            by_id(ProviderId::ChatGptPlus),
+            Some((
+                "Codex reset token expiring",
+                "3 banked reset tokens (Work); earliest expires in 1h05m.",
+            ))
+        );
+        assert_eq!(
+            by_id(ProviderId::GoogleUltra),
+            Some((
+                "Gemini reset token expiring",
+                "2 banked reset tokens; earliest expires in <1m.",
+            ))
+        );
+        assert_eq!(
+            by_id(ProviderId::GrokUltra),
+            Some((
+                "Grok reset token expiring",
+                "1 banked reset token expires in 1h.",
+            ))
+        );
+        assert_eq!(
+            by_id(custom_id),
+            Some((
+                "Proxy reset token expiring",
+                "1 banked reset token (5h & 7d) expires in 59m.",
+            ))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn token_expiry_in_snapshot_dedup_keeps_earliest_future_then_higher_count() {
+        let now = 5_000_000;
+        let state = ResetNotificationState::default();
+
+        let snap = snapshot_at(
+            now,
+            vec![
+                provider_with_tokens(
+                    ProviderId::ClaudePro,
+                    Some("Personal"),
+                    reset_tokens(5, Some(now - 10), None),
+                ),
+                provider_with_tokens(
+                    ProviderId::ClaudePro,
+                    Some("Personal"),
+                    reset_tokens(4, Some(now + 20 * 3_600), None),
+                ),
+                provider_with_tokens(
+                    ProviderId::ClaudePro,
+                    Some("Personal"),
+                    reset_tokens(1, Some(now + 5 * 3_600), None),
+                ),
+                provider_with_tokens(
+                    ProviderId::ClaudePro,
+                    Some("Personal"),
+                    reset_tokens(3, Some(now + 5 * 3_600), Some("5h & 7d")),
+                ),
+                provider_with_tokens(
+                    ProviderId::ClaudePro,
+                    Some("Personal"),
+                    reset_tokens(2, Some(now + 5 * 3_600), None),
+                ),
+            ],
+        );
+
+        let events = evaluate_reset_token_expiry_notifications(&state, &snap, now);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].receipt.expires_at_unix_secs, now + 5 * 3_600);
+        assert_eq!(
+            events[0].body,
+            "3 banked reset tokens (Personal, 5h & 7d); earliest expires in 5h."
+        );
     }
 }
