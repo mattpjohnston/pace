@@ -5,6 +5,7 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
   schedule:
     - cron: "0 6 * * 1"
   workflow_dispatch:
@@ -22,6 +23,7 @@ concurrency:
 jobs:
   verify:
     name: Deterministic Gate & E2E
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -55,15 +57,22 @@ jobs:
           cache: pnpm
           cache-dependency-path: apps/gui/pnpm-lock.yaml
 
+      - name: Install GUI dependencies
+        run: pnpm --dir apps/gui install --frozen-lockfile
+
+      - name: Resolve Playwright version
+        id: pw-ver
+        run: |
+          ver="$(pnpm --dir apps/gui exec playwright --version | awk '{print $NF}')"
+          test -n "$ver"
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+
       - name: Cache Playwright headless Chromium
         id: pw-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ms-playwright
-          key: playwright-shell-${{ runner.os }}-${{ hashFiles('apps/gui/pnpm-lock.yaml') }}
-
-      - name: Install GUI dependencies
-        run: pnpm --dir apps/gui install --frozen-lockfile
+          key: playwright-shell-${{ runner.os }}-${{ runner.arch }}-${{ steps.pw-ver.outputs.version }}
 
       - name: Install Playwright headless Chromium shell
         if: steps.pw-cache.outputs.cache-hit != 'true'
@@ -85,7 +94,7 @@ jobs:
 
   changes:
     name: Detect PR Scopes
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' && !github.event.pull_request.draft
     runs-on: ubuntu-slim
     outputs:
       cross_os: ${{ steps.filter.outputs.cross_os }}
@@ -98,6 +107,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          filter: blob:none
 
       - name: Classify changed paths (default-to-full on unknown/error)
         id: filter
@@ -235,8 +245,10 @@ jobs:
     if: >-
       !cancelled() && (
         github.event_name != 'pull_request' ||
-        needs.changes.result != 'success' ||
-        needs.changes.outputs.cross_os != 'false'
+        (!github.event.pull_request.draft && (
+          needs.changes.result != 'success' ||
+          needs.changes.outputs.cross_os != 'false'
+        ))
       )
     runs-on: ${{ matrix.os }}
     strategy:
@@ -304,8 +316,10 @@ jobs:
     if: >-
       !cancelled() && (
         github.event_name != 'pull_request' ||
-        needs.changes.result != 'success' ||
-        needs.changes.outputs.desktop_run != 'false'
+        (!github.event.pull_request.draft && (
+          needs.changes.result != 'success' ||
+          needs.changes.outputs.desktop_run != 'false'
+        ))
       )
     runs-on: ${{ matrix.os }}
     strategy:
@@ -382,8 +396,10 @@ jobs:
     if: >-
       !cancelled() && (
         github.event_name != 'pull_request' ||
-        needs.changes.result != 'success' ||
-        needs.changes.outputs.supply_chain != 'false'
+        (!github.event.pull_request.draft && (
+          needs.changes.result != 'success' ||
+          needs.changes.outputs.supply_chain != 'false'
+        ))
       )
     runs-on: ubuntu-latest
     steps:
@@ -417,12 +433,14 @@ jobs:
 
   hygiene:
     name: Secret Scan
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-slim
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          filter: blob:none
           persist-credentials: false
       - name: Install pinned gitleaks
         shell: bash
