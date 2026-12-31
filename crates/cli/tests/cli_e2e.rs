@@ -620,44 +620,46 @@ fn cli_setup_systemd_resolves_launcher_and_quotes_spaces() -> Result<(), Box<dyn
         "{fallback_out}"
     );
 
-    let spaced_dir = tmp.path().join("my pace install");
-    std::fs::create_dir_all(&spaced_dir)?;
-    let spaced_pace = spaced_dir.join(pace_name);
-    copy_executable_binary(bin, &spaced_pace)?;
-    let sibling_desktop = spaced_dir.join("pace-desktop");
-    std::fs::write(&sibling_desktop, b"")?;
     #[cfg(unix)]
-    set_executable_mode(&sibling_desktop)?;
-    let sibling_out = run_setup_systemd_with_env(&spaced_pace, &[("PATH", OsStr::new(""))])?;
-    let expected_sibling = format!(
-        "ExecStart=\"{}\" --autostart",
-        sibling_desktop.to_string_lossy().replace('\\', "\\\\")
-    );
-    assert!(
-        sibling_out.contains(&expected_sibling),
-        "expected `{expected_sibling}` in:\n{sibling_out}"
-    );
-
-    let path_dir = tmp.path().join("path-bin");
-    std::fs::create_dir_all(&path_dir)?;
-    let path_desktop = path_dir.join("pace-desktop");
-    std::fs::write(&path_desktop, b"")?;
-    #[cfg(unix)]
-    set_executable_mode(&path_desktop)?;
-    let path_out = run_setup_systemd_with_env(&isolated_pace, &[("PATH", path_dir.as_os_str())])?;
-    let raw_path = path_desktop.to_string_lossy();
-    let expected_path = if raw_path.contains([' ', '\\']) {
-        format!(
+    {
+        let spaced_dir = tmp.path().join("my pace install");
+        std::fs::create_dir_all(&spaced_dir)?;
+        let spaced_pace = spaced_dir.join(pace_name);
+        copy_executable_binary(bin, &spaced_pace)?;
+        let sibling_desktop = spaced_dir.join("pace-desktop");
+        std::fs::write(&sibling_desktop, b"")?;
+        set_executable_mode(&sibling_desktop)?;
+        let sibling_out = run_setup_systemd_with_env(&spaced_pace, &[("PATH", OsStr::new(""))])?;
+        let expected_sibling = format!(
             "ExecStart=\"{}\" --autostart",
-            raw_path.replace('\\', "\\\\")
-        )
-    } else {
-        format!("ExecStart={raw_path} --autostart")
-    };
-    assert!(
-        path_out.contains(&expected_path),
-        "expected `{expected_path}` in:\n{path_out}"
-    );
+            sibling_desktop.to_string_lossy().replace('\\', "\\\\")
+        );
+        assert!(
+            sibling_out.contains(&expected_sibling),
+            "expected `{expected_sibling}` in:\n{sibling_out}"
+        );
+
+        let path_dir = tmp.path().join("path-bin");
+        std::fs::create_dir_all(&path_dir)?;
+        let path_desktop = path_dir.join("pace-desktop");
+        std::fs::write(&path_desktop, b"")?;
+        set_executable_mode(&path_desktop)?;
+        let path_out =
+            run_setup_systemd_with_env(&isolated_pace, &[("PATH", path_dir.as_os_str())])?;
+        let raw_path = path_desktop.to_string_lossy();
+        let expected_path = if raw_path.contains([' ', '\\']) {
+            format!(
+                "ExecStart=\"{}\" --autostart",
+                raw_path.replace('\\', "\\\\")
+            )
+        } else {
+            format!("ExecStart={raw_path} --autostart")
+        };
+        assert!(
+            path_out.contains(&expected_path),
+            "expected `{expected_path}` in:\n{path_out}"
+        );
+    }
 
     Ok(())
 }

@@ -185,6 +185,9 @@ fn is_systemd_safe_executable_path(raw: &str) -> bool {
     let trimmed = raw.trim();
     !trimmed.is_empty()
         && is_absolute_launcher_path(trimmed)
+        && !trimmed.ends_with('/')
+        && !trimmed.ends_with("/.")
+        && !trimmed.ends_with("/..")
         && !raw
             .chars()
             .any(|ch| ch.is_ascii_control() || matches!(ch, '"' | '\'' | '\\'))
@@ -459,6 +462,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn resolve_systemd_desktop_launcher_precedence_and_symlink_sibling()
     -> Result<(), std::io::Error> {
@@ -516,24 +520,21 @@ mod tests {
             sibling_desktop
         );
 
-        #[cfg(unix)]
-        {
-            let link_dir = tmp.path().join("usr-local-bin");
-            fs::create_dir_all(&link_dir)?;
-            let symlink_cli = link_dir.join("pace");
-            std::os::unix::fs::symlink(&real_cli, &symlink_cli)?;
-            let canonical_sibling = fs::canonicalize(&sibling_desktop)?;
-            assert_eq!(
-                resolve_systemd_desktop_launcher(
-                    None,
-                    None,
-                    None,
-                    Some(&symlink_cli),
-                    Some(path_dir.as_os_str()),
-                ),
-                canonical_sibling
-            );
-        }
+        let link_dir = tmp.path().join("usr-local-bin");
+        fs::create_dir_all(&link_dir)?;
+        let symlink_cli = link_dir.join("pace");
+        std::os::unix::fs::symlink(&real_cli, &symlink_cli)?;
+        let canonical_sibling = fs::canonicalize(&sibling_desktop)?;
+        assert_eq!(
+            resolve_systemd_desktop_launcher(
+                None,
+                None,
+                None,
+                Some(&symlink_cli),
+                Some(path_dir.as_os_str()),
+            ),
+            canonical_sibling
+        );
 
         fs::remove_file(&sibling_desktop)?;
         assert_eq!(
@@ -553,6 +554,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     fn resolve_systemd_desktop_launcher_ignores_unrelated_appimage() -> Result<(), std::io::Error> {
         let tmp = TempDir::new()?;
@@ -630,23 +632,20 @@ mod tests {
             PathBuf::from("/home/user/pace.AppImage")
         );
 
-        #[cfg(unix)]
-        {
-            let inner_cli = appdir.join("pace");
-            let linked_cli = bin_dir.join("pace-link");
-            fs::write(&inner_cli, b"")?;
-            std::os::unix::fs::symlink(&inner_cli, &linked_cli)?;
-            assert_eq!(
-                resolve_systemd_desktop_launcher(
-                    None,
-                    Some("/home/user/App.AppImage"),
-                    Some(&appdir),
-                    Some(&linked_cli),
-                    Some(path_dir.as_os_str()),
-                ),
-                PathBuf::from("/home/user/App.AppImage")
-            );
-        }
+        let inner_cli = appdir.join("pace");
+        let linked_cli = bin_dir.join("pace-link");
+        fs::write(&inner_cli, b"")?;
+        std::os::unix::fs::symlink(&inner_cli, &linked_cli)?;
+        assert_eq!(
+            resolve_systemd_desktop_launcher(
+                None,
+                Some("/home/user/App.AppImage"),
+                Some(&appdir),
+                Some(&linked_cli),
+                Some(path_dir.as_os_str()),
+            ),
+            PathBuf::from("/home/user/App.AppImage")
+        );
         Ok(())
     }
 
@@ -702,25 +701,16 @@ mod tests {
     }
 
     #[test]
-    fn resolve_systemd_desktop_launcher_rejects_unsafe_env_overrides() -> Result<(), std::io::Error>
-    {
-        let tmp = TempDir::new()?;
-        let path_dir = tmp.path().join("path-bin");
-        let bin_dir = tmp.path().join("usr-bin");
-        fs::create_dir_all(&path_dir)?;
-        fs::create_dir_all(&bin_dir)?;
-
-        let standalone_cli = bin_dir.join("pace");
-        let path_desktop = path_dir.join("pace-desktop");
-        write_test_exec(&standalone_cli)?;
-        write_test_exec(&path_desktop)?;
-
+    fn resolve_systemd_desktop_launcher_rejects_unsafe_env_overrides() {
         for bad in [
             "",
             "   \t  ",
             "./pace-desktop",
             "bin/pace-desktop",
             "pace.AppImage",
+            "/usr/bin/",
+            "/usr/bin/.",
+            "/usr/bin/..",
             "/opt/jo's apps/pace-desktop",
             "/opt/a\"b/pace-desktop",
             "/opt/a\\b/pace-desktop",
@@ -735,27 +725,20 @@ mod tests {
             assert_eq!(
                 resolve_systemd_desktop_launcher(
                     Some(bad),
+                    Some("/apps/Pace_1.6.0.AppImage"),
                     None,
                     None,
-                    Some(&standalone_cli),
-                    Some(path_dir.as_os_str()),
+                    None,
                 ),
-                path_desktop,
+                PathBuf::from("/apps/Pace_1.6.0.AppImage"),
                 "expected unsafe PACE_DESKTOP_BIN {bad:?} to fall through"
             );
             assert_eq!(
-                resolve_systemd_desktop_launcher(
-                    None,
-                    Some(bad),
-                    None,
-                    Some(&standalone_cli),
-                    Some(path_dir.as_os_str()),
-                ),
-                path_desktop,
+                resolve_systemd_desktop_launcher(None, Some(bad), None, None, None),
+                PathBuf::from(DEFAULT_SYSTEMD_DESKTOP_BIN),
                 "expected unsafe APPIMAGE {bad:?} to fall through"
             );
         }
-        Ok(())
     }
 
     #[test]
