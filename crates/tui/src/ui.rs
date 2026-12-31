@@ -1301,12 +1301,8 @@ pub fn active_inspector_observation_id(
         )
     {
         let focused_win = &windows[focused_idx];
-        if window_matches_observation_anchor(provider, focused_win, fw, captured_at) {
-            return Some(fw.observation_id.as_str().to_owned());
-        }
-        return live_warning
-            .filter(|w| window_matches_observation_anchor(provider, focused_win, w, captured_at))
-            .map(|w| w.observation_id.as_str().to_owned());
+        return window_matches_observation_anchor(provider, focused_win, fw, captured_at)
+            .then(|| fw.observation_id.as_str().to_owned());
     }
     live_warning.map(|w| w.observation_id.as_str().to_owned())
 }
@@ -3327,6 +3323,8 @@ mod tests {
 
         let snap5 = copy_ref_test_snapshot(0.85, 0.10, 1_765_000_060)?;
         state.sync_selection(&snap5.providers);
+        assert_eq!(active_inspector_observation_id(&snap5, &state), None);
+        assert!(state.focus_warning(&snap5));
         assert_eq!(
             active_inspector_observation_id(&snap5, &state),
             expected_claude_new_id
@@ -3409,6 +3407,11 @@ mod tests {
             expected_newer_id
         );
         no_ts_state.sync_selection(&no_ts_newer.providers);
+        assert_eq!(
+            active_inspector_observation_id(&no_ts_newer, &no_ts_state),
+            None
+        );
+        assert!(no_ts_state.focus_warning(&no_ts_newer));
         assert_eq!(
             active_inspector_observation_id(&no_ts_newer, &no_ts_state),
             expected_newer_id
