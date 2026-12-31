@@ -221,9 +221,7 @@ pub fn record_receipt(state: &mut ResetNotificationState, receipt: LimitResetNot
         state.receipts.push(receipt);
     }
 
-    bound_oldest(&mut state.receipts, MAX_RESET_RECEIPTS, |entry| {
-        (entry.notified_at_unix_secs, entry.reset_at_unix_secs)
-    });
+    state.bound_receipts();
 }
 
 /// Returns `true` when `state.token_expiry_receipts` already contains a receipt for `key`
@@ -262,11 +260,7 @@ pub fn record_token_expiry_receipt(
         state.token_expiry_receipts.push(receipt);
     }
 
-    bound_oldest(
-        &mut state.token_expiry_receipts,
-        MAX_RESET_RECEIPTS,
-        |entry| (entry.notified_at_unix_secs, entry.expires_at_unix_secs),
-    );
+    state.bound_receipts();
 }
 
 struct ActiveWindowSample {

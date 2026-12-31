@@ -2176,9 +2176,25 @@ pub struct DashboardSnapshot {
     pub providers: Vec<ProviderSnapshot>,
 }
 
+/// Escapes XML/Pango markup metacharacters (`&`, `<`, `>`) for markup-aware surfaces
+/// such as Waybar Pango fields and Linux `notify-send` notification bodies.
+#[must_use]
+pub fn escape_markup_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
-    use super::format_currency_balance;
+    use super::{escape_markup_text, format_currency_balance};
 
     #[test]
     fn format_currency_balance_preserves_sub_cent_and_tiny_positive_values() {
@@ -2189,5 +2205,15 @@ mod tests {
         assert_eq!(format_currency_balance("CNY", 0.00001), "<¥0.0001 CNY");
         assert_eq!(format_currency_balance("USD", 0.125), "$0.13 USD");
         assert_eq!(format_currency_balance("USD", -0.125), "-$0.13 USD");
+    }
+
+    #[test]
+    fn escape_markup_text_escapes_xml_and_pango_metacharacters() {
+        assert_eq!(escape_markup_text("plain 5h"), "plain 5h");
+        assert_eq!(escape_markup_text("5h & 7d"), "5h &amp; 7d");
+        assert_eq!(
+            escape_markup_text("Claude & GPT <5h> &amp;"),
+            "Claude &amp; GPT &lt;5h&gt; &amp;amp;"
+        );
     }
 }

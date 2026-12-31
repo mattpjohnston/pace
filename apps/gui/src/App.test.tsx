@@ -6142,17 +6142,23 @@ describe("App progressive disclosure & native settings", () => {
     window.history.replaceState({}, "", "/?window=settings&tab=menubar");
     render(() => <App />);
     await screen.findByRole("heading", { name: "Menu Bar", level: 1 });
-    expect(screen.queryByRole("switch", { name: "Notify when limits reset" })).toBeNull();
+    expect(screen.queryByRole("switch", { name: "Reset and expiry notifications" })).toBeNull();
 
     // Searching for notifications lands on General, where the switch lives.
-    fireEvent.input(screen.getByRole("searchbox", { name: "Search Settings" }), {
+    const searchbox = screen.getByRole("searchbox", { name: "Search Settings" });
+    fireEvent.input(searchbox, {
       target: { value: "reset notifications" },
     });
     const toggle = await screen.findByRole("switch", {
-      name: "Notify when limits reset",
+      name: "Reset and expiry notifications",
     });
     expect(screen.getByRole("heading", { name: "General", level: 1 })).toBeTruthy();
     expect(screen.getByText("Notifications")).toBeTruthy();
+    expect(
+      screen.getByText(
+        "Send a desktop notification when a constrained quota window resets or banked reset tokens expire within 48 hours",
+      ),
+    ).toBeTruthy();
     expect(toggle.getAttribute("aria-checked")).toBe("true");
 
     fireEvent.click(toggle);
@@ -6168,6 +6174,16 @@ describe("App progressive disclosure & native settings", () => {
       expect(updatePrefSpy).toHaveBeenCalledWith({ notify_on_reset: true });
       expect(toggle.getAttribute("aria-checked")).toBe("true");
     });
+
+    fireEvent.input(searchbox, { target: { value: "" } });
+    flush();
+    fireEvent.click(await screen.findByRole("tab", { name: "Menu Bar" }));
+    flush();
+    await screen.findByRole("heading", { name: "Menu Bar", level: 1 });
+    fireEvent.input(searchbox, { target: { value: "expiry" } });
+    flush();
+    await screen.findByRole("switch", { name: "Reset and expiry notifications" });
+    expect(screen.getByRole("heading", { name: "General", level: 1 })).toBeTruthy();
   });
 
   test("multi-account fleet cards render Active vs Read-only, deduplicate filter rail with worst severity, isolate trace drawers, hand off exact-account warning, and deduplicate Settings Providers", async () => {
