@@ -72,15 +72,78 @@ impl WakeRetryController {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ClockSample {
+    mono: Instant,
+    wall_unix: u64,
+}
+
+impl ClockSample {
+    #[must_use]
+    pub(super) fn now() -> Self {
+        Self {
+            mono: Instant::now(),
+            wall_unix: now_unix_secs(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WaitStep {
+    Done,
+    Continue(Duration),
+}
+
 struct WakeRetryCoordinatorState {
     controller: WakeRetryController,
     last_clock: Option<(Instant, u64)>,
+    active_wait_deadline: Option<Instant>,
     notify_seq: u64,
+}
+
+fn expected_sleep_from_base(
+    state: &WakeRetryCoordinatorState,
+    prev_mono: Instant,
+) -> Option<Duration> {
+    state
+        .active_wait_deadline
+        .map(|deadline| deadline.saturating_duration_since(prev_mono))
+}
+
+fn evaluate_wait_wakeup(
+    state: &mut WakeRetryCoordinatorState,
+    wait_start_mono: Instant,
+    wait_duration: Duration,
+    now_mono: Instant,
+    now_wall: u64,
+    start_seq: u64,
+) -> WaitStep {
+    if state.notify_seq != start_seq {
+        return WaitStep::Done;
+    }
+
+    let (base_mono, base_wall) = state.last_clock.unwrap_or((wait_start_mono, now_wall));
+    let expected_from_base = expected_sleep_from_base(state, base_mono);
+    let elapsed_from_base = now_mono.saturating_duration_since(base_mono);
+    if detect_system_wake(base_wall, now_wall, elapsed_from_base, expected_from_base) {
+        state.controller.on_wake();
+        state.last_clock = Some((now_mono, now_wall));
+        return WaitStep::Done;
+    }
+
+    let mono_elapsed = now_mono.saturating_duration_since(wait_start_mono);
+    if mono_elapsed >= wait_duration {
+        state.last_clock = Some((now_mono, now_wall));
+        return WaitStep::Done;
+    }
+    WaitStep::Continue(wait_duration.saturating_sub(mono_elapsed))
 }
 
 pub(super) struct WakeRetryCoordinator {
     state: Mutex<WakeRetryCoordinatorState>,
     cv: Condvar,
+    #[cfg(test)]
+    wait_entered_cv: Condvar,
 }
 
 impl WakeRetryCoordinator {
@@ -90,9 +153,12 @@ impl WakeRetryCoordinator {
             state: Mutex::new(WakeRetryCoordinatorState {
                 controller: WakeRetryController::new(),
                 last_clock: None,
+                active_wait_deadline: None,
                 notify_seq: 0,
             }),
             cv: Condvar::new(),
+            #[cfg(test)]
+            wait_entered_cv: Condvar::new(),
         }
     }
 
@@ -109,26 +175,53 @@ impl WakeRetryCoordinator {
     ) -> bool {
         state.last_clock.is_some_and(|(prev_mono, prev_wall)| {
             let mono_elapsed = now_mono.saturating_duration_since(prev_mono);
-            detect_system_wake(prev_wall, now_wall_unix, mono_elapsed, None)
+            let expected_sleep = expected_sleep_from_base(state, prev_mono);
+            detect_system_wake(prev_wall, now_wall_unix, mono_elapsed, expected_sleep)
         })
     }
 
-    pub(super) fn record_clock(&self, now_mono: Instant, now_wall_unix: u64) {
+    #[cfg(test)]
+    fn record_clock(&self, now_mono: Instant, now_wall_unix: u64) {
         self.lock_state().last_clock = Some((now_mono, now_wall_unix));
     }
 
-    pub(super) fn record_clock_now(&self) {
-        self.record_clock(Instant::now(), now_unix_secs());
-    }
-
-    pub(super) fn on_probe_completed(&self, now_mono: Instant, now_wall_unix: u64) {
+    pub(super) fn on_probe_completed(
+        &self,
+        started_mono: Instant,
+        started_wall_unix: u64,
+        now_mono: Instant,
+        now_wall_unix: u64,
+        is_forced: bool,
+    ) {
+        let woke_mid_probe = !is_forced
+            && detect_system_wake(
+                started_wall_unix,
+                now_wall_unix,
+                now_mono.saturating_duration_since(started_mono),
+                None,
+            );
         let mut state = self.lock_state();
-        state.controller.reset();
+        if woke_mid_probe {
+            state.controller.on_wake();
+            state.notify_seq = state.notify_seq.wrapping_add(1);
+        } else {
+            state.controller.reset();
+        }
         state.last_clock = Some((now_mono, now_wall_unix));
+        drop(state);
+        if woke_mid_probe {
+            self.cv.notify_all();
+        }
     }
 
-    pub(super) fn on_probe_completed_now(&self) {
-        self.on_probe_completed(Instant::now(), now_unix_secs());
+    pub(super) fn on_probe_completed_now(&self, started: ClockSample, is_forced: bool) {
+        self.on_probe_completed(
+            started.mono,
+            started.wall_unix,
+            Instant::now(),
+            now_unix_secs(),
+            is_forced,
+        );
     }
 
     #[must_use]
@@ -200,7 +293,15 @@ impl WakeRetryCoordinator {
         let wait_start_wall = now_unix_secs();
         let mut state = self.lock_state();
         state.last_clock = Some((wait_start_mono, wait_start_wall));
+        if wait_duration.is_zero() {
+            state.active_wait_deadline = None;
+            drop(state);
+            return;
+        }
         let start_seq = state.notify_seq;
+        state.active_wait_deadline = wait_start_mono.checked_add(wait_duration);
+        #[cfg(test)]
+        self.wait_entered_cv.notify_all();
 
         let mut remaining = wait_duration;
         while !remaining.is_zero() {
@@ -210,38 +311,21 @@ impl WakeRetryCoordinator {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             state = next_state;
 
-            if state.notify_seq != start_seq {
-                drop(state);
-                return;
-            }
-
             let now_mono = Instant::now();
             let now_wall = now_unix_secs();
-            let (base_mono, base_wall) = state
-                .last_clock
-                .unwrap_or((wait_start_mono, wait_start_wall));
-            let expected_from_base =
-                wait_duration.saturating_sub(base_mono.saturating_duration_since(wait_start_mono));
-            let elapsed_from_base = now_mono.saturating_duration_since(base_mono);
-            if detect_system_wake(
-                base_wall,
+            match evaluate_wait_wakeup(
+                &mut state,
+                wait_start_mono,
+                wait_duration,
+                now_mono,
                 now_wall,
-                elapsed_from_base,
-                Some(expected_from_base),
+                start_seq,
             ) {
-                state.controller.on_wake();
-                state.last_clock = Some((now_mono, now_wall));
-                drop(state);
-                return;
+                WaitStep::Done => break,
+                WaitStep::Continue(next_remaining) => remaining = next_remaining,
             }
-            let mono_elapsed = now_mono.saturating_duration_since(wait_start_mono);
-            if mono_elapsed >= wait_duration {
-                state.last_clock = Some((now_mono, now_wall));
-                drop(state);
-                return;
-            }
-            remaining = wait_duration.saturating_sub(mono_elapsed);
         }
+        state.active_wait_deadline = None;
         drop(state);
     }
 
@@ -267,14 +351,39 @@ impl WakeRetryCoordinator {
         state.controller.pre_probe(has_active, online)
     }
 
+    #[must_use]
+    pub(super) fn is_retrying(&self) -> bool {
+        self.lock_state().controller.is_retrying()
+    }
+
     #[cfg(test)]
     fn notify_seq(&self) -> u64 {
         self.lock_state().notify_seq
     }
 
     #[cfg(test)]
-    fn is_retrying(&self) -> bool {
-        self.lock_state().controller.is_retrying()
+    fn set_active_wait_deadline(&self, deadline: Option<Instant>) {
+        self.lock_state().active_wait_deadline = deadline;
+    }
+
+    #[cfg(test)]
+    fn wait_until_sleeping(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut state = self.lock_state();
+        while state.active_wait_deadline.is_none() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                drop(state);
+                return false;
+            }
+            let (next_state, _) = self
+                .wait_entered_cv
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state = next_state;
+        }
+        drop(state);
+        true
     }
 }
 
@@ -309,6 +418,7 @@ pub(super) fn classify_udp_probe_results(v4: io::Result<()>, v6: io::Result<()>)
 #[must_use]
 pub(super) fn has_local_network_path() -> bool {
     // Kernel routing-table lookup only: UDP connect on numeric SocketAddrs sends no packets or DNS queries.
+    // A present local route (such as a persistent VPN default route or Wi-Fi before DNS is ready) counts as reachable and does not guarantee upstream connectivity.
     let v4_bind = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0));
     let v4_peer = SocketAddr::from((Ipv4Addr::new(1, 1, 1, 1), 53));
     let v6_bind = SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0));
@@ -340,16 +450,19 @@ pub(super) fn now_unix_secs() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        WAKE_CLOCK_JUMP_SECS, WAKE_RETRY_DELAYS_SECS, WakePreProbeAction, WakeRetryController,
-        WakeRetryCoordinator, classify_udp_probe_results, detect_system_wake,
-        has_retained_active_provider,
+        WAKE_CLOCK_JUMP_SECS, WAKE_RETRY_DELAYS_SECS, WaitStep, WakePreProbeAction,
+        WakeRetryController, WakeRetryCoordinator, WakeRetryCoordinatorState,
+        classify_udp_probe_results, detect_system_wake, evaluate_wait_wakeup,
+        has_retained_active_provider, now_unix_secs,
     };
     use pace_core::{
         DashboardSnapshot, NonEmptyLabel, ProviderId, ProviderSnapshot, ProviderState, Ratio,
         SourceHealth, WindowDuration, WindowKind, build_dashboard, make_quota_window,
     };
     use std::io;
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::thread;
     use std::time::{Duration, Instant};
 
     fn test_label(text: &str) -> NonEmptyLabel {
@@ -635,7 +748,7 @@ mod tests {
 
         assert!(coord.should_defer_idle_refresh_with(Some(&active), t0, wall0 + 300, || false));
         assert!(coord.is_retrying());
-        coord.on_probe_completed(t0, wall0 + 301);
+        coord.on_probe_completed(t0, wall0 + 300, t0, wall0 + 301, false);
         assert!(!coord.is_retrying());
 
         assert!(coord.should_defer_idle_refresh_with(Some(&active), t0, wall0 + 900, || false));
@@ -655,5 +768,197 @@ mod tests {
         assert!(!coord.is_retrying());
 
         coord.wait_for_next_tick(Duration::ZERO);
+    }
+
+    #[test]
+    fn wait_wakeup_handles_spurious_notify_mid_wait_probe_and_wake() {
+        let t0 = Instant::now();
+        let wall0 = 1_765_000_000_u64;
+        let wait_duration = Duration::from_secs(30);
+        let deadline = t0.checked_add(wait_duration);
+        let mut state = WakeRetryCoordinatorState {
+            controller: WakeRetryController::new(),
+            last_clock: Some((t0, wall0)),
+            active_wait_deadline: deadline,
+            notify_seq: 3,
+        };
+
+        assert_eq!(
+            evaluate_wait_wakeup(
+                &mut state,
+                t0,
+                wait_duration,
+                t0 + Duration::from_secs(10),
+                wall0 + 10,
+                3,
+            ),
+            WaitStep::Continue(Duration::from_secs(20))
+        );
+        assert!(!state.controller.is_retrying());
+        assert_eq!(state.last_clock, Some((t0, wall0)));
+
+        state.notify_seq = 4;
+        assert_eq!(
+            evaluate_wait_wakeup(
+                &mut state,
+                t0,
+                wait_duration,
+                t0 + Duration::from_secs(11),
+                wall0 + 11,
+                3,
+            ),
+            WaitStep::Done
+        );
+
+        let mid_mono = t0 + Duration::from_secs(12);
+        let mid_wall = wall0 + 12;
+        state.last_clock = Some((mid_mono, mid_wall));
+        assert_eq!(
+            evaluate_wait_wakeup(
+                &mut state,
+                t0,
+                wait_duration,
+                t0 + wait_duration,
+                wall0 + 30,
+                4,
+            ),
+            WaitStep::Done
+        );
+        assert!(!state.controller.is_retrying());
+        assert_eq!(state.last_clock, Some((t0 + wait_duration, wall0 + 30)));
+
+        state.last_clock = Some((mid_mono, mid_wall));
+        let woken_mono = t0 + Duration::from_secs(20);
+        let woken_wall = wall0 + 20 + WAKE_CLOCK_JUMP_SECS;
+        assert_eq!(
+            evaluate_wait_wakeup(&mut state, t0, wait_duration, woken_mono, woken_wall, 4),
+            WaitStep::Done
+        );
+        assert!(state.controller.is_retrying());
+        assert_eq!(state.last_clock, Some((woken_mono, woken_wall)));
+
+        state.controller.reset();
+        state.last_clock = Some((mid_mono, mid_wall));
+        let win_woken_mono = t0 + Duration::from_secs(30 + WAKE_CLOCK_JUMP_SECS);
+        let win_woken_wall = wall0 + 30 + WAKE_CLOCK_JUMP_SECS;
+        assert_eq!(
+            evaluate_wait_wakeup(
+                &mut state,
+                t0,
+                wait_duration,
+                win_woken_mono,
+                win_woken_wall,
+                4,
+            ),
+            WaitStep::Done
+        );
+        assert!(state.controller.is_retrying());
+    }
+
+    #[test]
+    fn windows_popover_wake_uses_active_wait_deadline_when_clocks_advance_together() {
+        let coord = WakeRetryCoordinator::new();
+        let active = active_snapshot();
+        let t0 = Instant::now();
+        let wall0 = 1_765_000_000_u64;
+        coord.record_clock(t0, wall0);
+        coord.set_active_wait_deadline(t0.checked_add(Duration::from_secs(30)));
+
+        let calls = AtomicUsize::new(0);
+        let below_threshold = 30 + WAKE_CLOCK_JUMP_SECS - 1;
+        assert!(!coord.should_defer_idle_refresh_with(
+            Some(&active),
+            t0 + Duration::from_secs(below_threshold),
+            wall0 + below_threshold,
+            || {
+                calls.fetch_add(1, Ordering::Relaxed);
+                false
+            },
+        ));
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        assert!(!coord.is_retrying());
+        assert_eq!(coord.notify_seq(), 0);
+
+        let at_threshold = 30 + WAKE_CLOCK_JUMP_SECS;
+        assert!(coord.should_defer_idle_refresh_with(
+            Some(&active),
+            t0 + Duration::from_secs(at_threshold),
+            wall0 + at_threshold,
+            || false,
+        ));
+        assert!(coord.is_retrying());
+        assert_eq!(coord.notify_seq(), 1);
+
+        let idle_coord = WakeRetryCoordinator::new();
+        idle_coord.record_clock(t0, wall0);
+        assert!(!idle_coord.should_defer_idle_refresh_with(
+            Some(&active),
+            t0 + Duration::from_secs(at_threshold),
+            wall0 + at_threshold,
+            || false,
+        ));
+        assert!(!idle_coord.is_retrying());
+    }
+
+    #[test]
+    fn mid_probe_suspend_arms_wake_retry_for_normal_probe_but_not_forced() {
+        let coord = WakeRetryCoordinator::new();
+        let active = active_snapshot();
+        let t0 = Instant::now();
+        let wall0 = 1_765_000_000_u64;
+
+        coord.on_probe_completed(
+            t0,
+            wall0,
+            t0 + Duration::from_secs(2),
+            wall0 + 2 + WAKE_CLOCK_JUMP_SECS - 1,
+            false,
+        );
+        assert!(!coord.is_retrying());
+
+        coord.on_probe_completed(
+            t0,
+            wall0,
+            t0 + Duration::from_secs(2),
+            wall0 + 2 + WAKE_CLOCK_JUMP_SECS,
+            false,
+        );
+        assert!(coord.is_retrying());
+        assert_eq!(
+            coord.decide_poller_action_with(Some(&active), || false),
+            WakePreProbeAction::DeferWithoutProbe(Duration::from_secs(2))
+        );
+
+        coord.on_probe_completed(t0, wall0, t0 + Duration::from_secs(2), wall0 + 600, true);
+        assert!(!coord.is_retrying());
+        assert_eq!(
+            coord.decide_poller_action_with(Some(&active), || false),
+            WakePreProbeAction::ProbeNow
+        );
+    }
+
+    #[test]
+    fn wait_for_next_tick_wakes_early_when_idle_refresh_detects_wake() {
+        let coord = Arc::new(WakeRetryCoordinator::new());
+        let active = active_snapshot();
+        let worker_coord = Arc::clone(&coord);
+        let started = Instant::now();
+
+        let worker = thread::spawn(move || {
+            worker_coord.wait_for_next_tick(Duration::from_secs(30));
+        });
+
+        assert!(coord.wait_until_sleeping(Duration::from_secs(2)));
+        let deferred = coord.should_defer_idle_refresh_with(
+            Some(&active),
+            Instant::now(),
+            now_unix_secs().saturating_add(600),
+            || false,
+        );
+        assert!(deferred);
+        assert!(worker.join().is_ok());
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(coord.is_retrying());
+        assert!(coord.lock_state().active_wait_deadline.is_none());
     }
 }
