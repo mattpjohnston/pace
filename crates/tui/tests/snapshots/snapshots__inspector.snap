@@ -26,4 +26,4 @@ expression: buffer_to_string(&terminal)
 
 
 ──────────────────────────────────────────────────────────────────────────────────────────────────
-idle: Grok                                  [Tab] HUD  [f] Filter  [w] Warn  [r] Refresh  [q] Quit
+idle: Grok                    [Tab] HUD  [f] Filter  [y] Copy ref  [w] Warn  [r] Refresh  [q] Quit

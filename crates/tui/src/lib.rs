@@ -1,5 +1,6 @@
 pub mod app;
 pub mod bullet_graph;
+pub mod clipboard;
 pub mod format;
 pub mod ui;
 
@@ -7,13 +8,15 @@ pub use app::{
     run_tui, run_tui_with_initial, run_tui_with_spend, run_tui_with_spend_and_color,
     run_tui_with_spend_color_and_before_restore,
 };
+pub use clipboard::{CopyRefError, format_osc52_sequence, is_valid_observation_ref};
 pub use format::{
     format_duration_compact, format_duration_opt, format_pace_verdict, format_token_split,
     format_tokens_compact, format_tokens_per_min, format_usd_compact,
 };
 pub use ui::{
-    SpendPeriod, TuiState, UiMode, render_dashboard, render_dashboard_at,
-    render_dashboard_with_spend, render_dashboard_with_spend_at,
+    CopyRefStatus, SpendPeriod, TuiState, UiMode, active_inspector_observation_id,
+    render_dashboard, render_dashboard_at, render_dashboard_with_spend,
+    render_dashboard_with_spend_at,
 };
 
 /// Terminal color rendering policy per <https://no-color.org/>.

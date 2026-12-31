@@ -7,6 +7,7 @@ The Ratatui terminal UI (`pace` in a TTY or `pace tui`) provides a Layer 1 Compa
 - `tui-compact-hud` renders the `[HUD]` header, single limiting bottleneck summary, rectilinear bullet bars, and active provider rows.
 - `tui-inspector` toggles to `[INSPECTOR]` via `Tab` or `i`, navigates providers with `j`/`k` (or `Down`/`Up`), and shows sparkline, attribution, and source health details.
 - `tui-warning-jump` presses `w` from HUD to jump straight into `[INSPECTOR]` anchored on the bottleneck warning observation (clearing any active provider filter).
+- `tui-copy-ref` presses `y` in `[INSPECTOR]` when the selected provider has an active observation reference (`obs-...`) to copy it to the host clipboard via OSC 52 and confirm `Copied obs-...` in the footer (or `Clipboard unavailable` when `TERM=dumb` or stdout is not a capable TTY).
 - `tui-provider-filter` presses `f` in HUD or Inspector to cycle connected providers (`All -> <provider> -> All`) and `a` to reset to `All`.
 - `tui-spend-view` presses `s` to open `[SPEND]`, cycles lookback periods (`30d -> 90d -> 7d`) with `w`, and exits cleanly to code `0` on `q`.
 
@@ -14,7 +15,7 @@ The Ratatui terminal UI (`pace` in a TTY or `pace tui`) provides a Layer 1 Compa
 
 - Run `pace` inside an interactive terminal (TTY).
 - Run `pace tui` (or `pace tui --fixture-dir <dir> --now <unix>` for deterministic preview).
-- Press `Tab` / `i` for Inspector, `f` to cycle connected-provider filters (`a` for All), `j` / `k` or `Down` / `Up` to select providers, `w` to jump to the active warning (or cycle spend periods in Spend mode), `s` to toggle Spend, `r` to refresh, and `q` or `Esc` to quit.
+- Press `Tab` / `i` for Inspector, `f` to cycle connected-provider filters (`a` for All), `j` / `k` or `Down` / `Up` to select providers, `w` to jump to the active warning (or cycle spend periods in Spend mode), `y` in Inspector to copy the selected observation reference (`obs-...`) via OSC 52, `s` to toggle Spend, `r` to refresh, and `q` or `Esc` to quit.
 
 ## Driving it with verify-pace
 
@@ -48,6 +49,18 @@ Preconditions:
     --expect-contains "obs-e891bc6acf74"
   ```
   Exit code `0`, and the frame after `key:w` renders `[INSPECTOR]` with the bottleneck warning reference.
+- **Copy observation reference (`w`, `y`).** From `[HUD]`, press `w` to jump to `[INSPECTOR]` anchored on `obs-e891bc6acf74`, then press `y` to emit the OSC 52 clipboard sequence and confirm the copied reference in the footer before quitting with `q`. Run:
+  ```sh
+  .agents/skills/verify-pace/scripts/verify-pace tui \
+    --run-dir "$RUN_DIR" \
+    --keys "w,y,q" \
+    --cols 100 --rows 32 \
+    --evidence tui-copy-ref \
+    --expect-frame-contains "1:obs-e891bc6acf74" \
+    --expect-frame-contains "1:[y] Copy ref" \
+    --expect-frame-contains "2:Copied obs-e891bc6acf74"
+  ```
+  Exit code `0`, confirming `[y] Copy ref` appears on the Inspector frame after `w` and `Copied obs-e891bc6acf74` appears on the footer after `y`.
 - **Connected-provider filter (`f`, `a`).** From `[HUD]`, press `f` to filter to the first connected provider (`Claude`), `f` again to advance to the next connected provider (`Google AI`), and `a` to clear back to all providers. Run:
   ```sh
   .agents/skills/verify-pace/scripts/verify-pace tui \
