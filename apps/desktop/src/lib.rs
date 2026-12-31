@@ -11,6 +11,11 @@ mod tray_icon;
 mod ui_prefs;
 #[allow(
     clippy::redundant_pub_crate,
+    reason = "2026-12-31: crate enforces unreachable_pub so internal module items use pub(super)"
+)]
+mod wake_retry;
+#[allow(
+    clippy::redundant_pub_crate,
     reason = "2026-12-14: crate enforces unreachable_pub so internal module items use pub(super)"
 )]
 mod web_connectors;
@@ -2323,6 +2328,9 @@ fn finish_tray_probe(
     }
     // Commit the live snapshot before emitting pace://snapshot so concurrent reads never see a stale seed.
     guard.publish_snapshot(snapshot.clone());
+    if let Some(wake_retry) = app.try_state::<wake_retry::WakeRetryCoordinator>() {
+        wake_retry.on_probe_completed_now();
+    }
     sync_tray_widgets(app);
     let _ = app.emit("pace://snapshot", snapshot);
     if let Some(notifier) = app.try_state::<notifications::ResetNotificationManager>() {
@@ -2373,6 +2381,9 @@ fn run_guarded_probe(app: &tauri::AppHandle, guard: InFlightGuard) -> DashboardS
         pace_providers::probe_local_system_cached(0)
     };
     let next_guard = guard.finish_and_take_pending(snapshot.clone());
+    if let Some(wake_retry) = app.try_state::<wake_retry::WakeRetryCoordinator>() {
+        wake_retry.on_probe_completed_now();
+    }
     sync_tray_widgets(app);
     maybe_auto_open_after_probe(app, &snapshot);
     if let Some(pending_guard) = next_guard {
@@ -5300,10 +5311,47 @@ fn refresh_if_idle_async(app: &tauri::AppHandle) {
     let app_handle = app.clone();
     drop(tauri::async_runtime::spawn_blocking(move || {
         let coordinator = app_handle.state::<ProbeCoordinator>();
+        if let Some(wake_retry) = app_handle.try_state::<wake_retry::WakeRetryCoordinator>()
+            && wake_retry.should_defer_idle_refresh(coordinator.latest().as_ref())
+        {
+            return;
+        }
         if coordinator.cached_if_fresh().is_none()
             && let Some(guard) = coordinator.try_begin_probe()
         {
             run_refresh_loop(&app_handle, guard);
+        }
+    }));
+}
+
+fn spawn_snapshot_poller(app: tauri::AppHandle) {
+    drop(thread::spawn(move || {
+        if let Some(guard) = app.state::<ProbeCoordinator>().try_begin_probe() {
+            run_refresh_loop(&app, guard);
+        }
+        app.state::<wake_retry::WakeRetryCoordinator>()
+            .record_clock_now();
+
+        let mut wait_duration = POLL_INTERVAL;
+        loop {
+            let wake_retry = app.state::<wake_retry::WakeRetryCoordinator>();
+            wake_retry.wait_for_next_tick(wait_duration);
+
+            let coordinator = app.state::<ProbeCoordinator>();
+            match wake_retry.decide_poller_action_with(
+                coordinator.latest().as_ref(),
+                wake_retry::has_local_network_path,
+            ) {
+                wake_retry::WakePreProbeAction::DeferWithoutProbe(delay) => {
+                    wait_duration = delay;
+                }
+                wake_retry::WakePreProbeAction::ProbeNow => {
+                    if let Some(guard) = coordinator.try_begin_probe() {
+                        run_refresh_loop(&app, guard);
+                    }
+                    wait_duration = POLL_INTERVAL;
+                }
+            }
         }
     }));
 }
@@ -5438,6 +5486,7 @@ pub fn run() {
     let builder = tauri::Builder::default()
         .manage(TrayDebounce::new())
         .manage(ProbeCoordinator::new())
+        .manage(wake_retry::WakeRetryCoordinator::new())
         .manage(SpendCoordinator::new())
         .manage(StartupOnboardingState::new(launched_from_autostart))
         .manage(SettingsWindowState::new())
@@ -5512,16 +5561,7 @@ pub fn run() {
             app.state::<ProbeCoordinator>().seed(seed);
             apply_tray_widgets_on_main_thread(app.handle());
 
-            let poll_app = app.handle().clone();
-            thread::spawn(move || {
-                loop {
-                    if let Some(guard) = poll_app.state::<ProbeCoordinator>().try_begin_probe() {
-                        run_refresh_loop(&poll_app, guard);
-                    }
-                    thread::sleep(POLL_INTERVAL);
-                }
-            });
-
+            spawn_snapshot_poller(app.handle().clone());
             spawn_spend_poller(app.handle().clone());
             spawn_update_poller(app.handle().clone());
             web_connectors::spawn_web_connector_poller(app.handle().clone());

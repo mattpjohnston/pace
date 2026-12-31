@@ -30,6 +30,7 @@ This roadmap carries no release dates. Items move forward once their checks pass
 - Closed Tier C follow-ups: mid-sweep config/timeout retention tests, explicit `hint` docs/tests, configured `short_code` in custom reset notifications, and symlink regression assertions (`#95`, closes `#87`).
 - Completed pacing precision and Layer 0 ranking (`#96`, `#97`, closes `#89`): canonical `WindowUrgencyKey` ranking (`0%/0%` rollover, projected-lockout `BurningHot` order, `account_active == Some(false)` exclusion, hard vs `is_local_budget`, fresh vs `SnapshotCache`), unified Rust/TS ranking with a shared parity fixture, fixed early-window warm-up guards (`EarlyBurst`, `50%` override, no sticky reset-notification arming), honest `elapsed == 0` burst rendering, `BulletBar` `≥10×` overrun display, `OnPace` headroom (`on pace (+N%)`), conservative integer-ppm sustainable burn rates (`%/hr` or `%/d`), Z3 QF_NIA Theorems 9-14 (`17/17 unsat`), and expanded fleet simulation coverage.
 - Hardened signal accuracy and local log deduplication (`#99`, Issue `#90`): Unix `(dev, ino)` hardlink deduplication with persisted ledger `file_id` across warm-cache unlink/prepend transitions, cross-root Kimi and pre-truncation Copilot OTel dedup, consistent `ts_inferred` propagation and explicit-over-inferred timestamp precedence across all 5 core scanners, Codex `parent_thread_id` / subagent prefix absorption, OpenCode mixed-provider `pricing_note` qualification, bounded `claude-statusline.json` reads with legacy `rex-quota/` fallback, `<synthetic>` attribution filtering, `cred_fingerprint` scoping for statusline-to-OAuth enrichment, Antigravity epoch-0 reset and unknown group-label guards, and optional Cursor export ID deduplication.
+- Completed CLI-first agent ergonomics, handoff parity, and wake resilience (`#101`, `#102`, `#103`, `#104`, `#105`, closes `#91`): opt-in `--fail-on` and `--max-used-pct` preflight exit code `3` on `pace status`, decision-field parity in `pace status --format toon` plus compact `pace spend --format toon`, TUI Inspector OSC 52 `Copy ref` (`y`, `obs-<hex>`) handoff parity, prefix-safe `pace setup --systemd` launcher resolution and `ExecStart` quoting, deduplicated 48h banked-reset expiry alerts, and quiet post-wake offline retries (`2s`/`4s`/`8s`/`16s`/`32s`) in `pace-desktop` preserving retained active snapshots until a local network route returns or retries exhaust.
 
 ## Shipped in v1.6.0
 
@@ -42,11 +43,6 @@ This roadmap carries no release dates. Items move forward once their checks pass
 - Non-secret redeemable reset-token availability across Claude, ChatGPT/Codex, Google AI Ultra/Antigravity, and Grok, plus the renamed `Claude & GPT` Gemini pool label and Pango escaping for Waybar tooltips (`#23`).
 
 ## Next
-
-### CLI-first agent ergonomics, handoff parity, and wake resilience (Issue `#91`)
-
-- Stay CLI-first over durable plain-file contracts (`--format json`, `--format toon`, and explicit exit codes); defer optional stdio MCP unless concrete client demand emerges (`#93`).
-- Add opt-in `--fail-on` / `--max-used-pct` preflight exit code `3` on `pace status`, decision-field parity in `--format toon` plus `pace spend --format toon`, TUI `Copy ref` (`obs-<hex>`), deduplicated 48h banked-reset expiry alerts, quiet post-wake offline retries, and prefix-safe `pace setup --systemd`.
 
 ### OpenCode Go live usage endpoint (Issue `#2`)
 
