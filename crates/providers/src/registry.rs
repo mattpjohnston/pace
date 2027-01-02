@@ -3383,16 +3383,18 @@ fn strip_single_claude_statusline_provider(
     } else {
         SourceHealth::Missing
     };
-    let make_unconf = |label: Option<pace_core::NonEmptyLabel>, path: Option<String>| {
-        let mut out = make_unconfigured(
-            p.id,
-            fallback_health,
-            path,
-            "Claude statusline changed; refreshing",
-        );
-        out.account_label = label;
-        out
-    };
+    let make_unconf =
+        |label: Option<pace_core::NonEmptyLabel>, active: Option<bool>, path: Option<String>| {
+            let mut out = make_unconfigured(
+                p.id,
+                fallback_health,
+                path,
+                "Claude statusline changed; refreshing",
+            )
+            .with_account_active(active);
+            out.account_label = label;
+            out
+        };
     match &mut p.state {
         ProviderState::Unconfigured { .. } => p,
         ProviderState::Degraded { reason } => {
@@ -3404,7 +3406,7 @@ fn strip_single_claude_statusline_provider(
             if is_budget_degraded {
                 p
             } else {
-                make_unconf(p.account_label, p.detected_path)
+                make_unconf(p.account_label, p.account_active, p.detected_path)
             }
         }
         ProviderState::Active {
@@ -3439,11 +3441,12 @@ fn strip_single_claude_statusline_provider(
                 && let Some(detail) = att.detail.as_ref()
             {
                 let mut deg = make_degraded(p.id, p.detected_path, detail.as_str())
+                    .with_account_active(p.account_active)
                     .with_last_attempt(Some(att));
                 deg.account_label = p.account_label;
                 return deg;
             }
-            make_unconf(p.account_label, p.detected_path)
+            make_unconf(p.account_label, p.account_active, p.detected_path)
         }
     }
 }
@@ -14715,6 +14718,7 @@ mod tests {
             .find(|p| p.account_label.is_none())
             .ok_or("missing primary anonymous claude")?;
         assert!(matches!(primary.state, ProviderState::Unconfigured { .. }));
+        assert_eq!(primary.account_active, Some(true));
         let work = claudes
             .iter()
             .find(|p| {
@@ -14724,10 +14728,15 @@ mod tests {
                     == Some("Work")
             })
             .ok_or("missing independent Work sibling")?;
+        assert_eq!(work.account_active, Some(false));
         let ProviderState::Active { windows, .. } = &work.state else {
             return Err("expected Work sibling to remain Active".into());
         };
         assert_eq!(windows[0].used.percent_rounded(), 85);
+        assert!(
+            overlapped.bottleneck.is_none(),
+            "inactive read-only Work sibling must not become bottleneck"
+        );
         Ok(())
     }
 
