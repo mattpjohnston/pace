@@ -641,19 +641,16 @@ fn is_vertex_date_tag(tag: &str) -> bool {
     if tag.len() != 8 || !tag.bytes().all(|b| b.is_ascii_digit()) {
         return false;
     }
-    let year = tag
-        .get(..4)
-        .and_then(|s| s.parse::<u32>().ok())
-        .unwrap_or(0);
-    let month = tag
-        .get(4..6)
-        .and_then(|s| s.parse::<u32>().ok())
-        .unwrap_or(0);
-    let day = tag
-        .get(6..8)
-        .and_then(|s| s.parse::<u32>().ok())
-        .unwrap_or(0);
-    (2020..=2099).contains(&year) && (1..=12).contains(&month) && (1..=31).contains(&day)
+    let Some(year) = tag.get(..4).and_then(|s| s.parse::<u32>().ok()) else {
+        return false;
+    };
+    if !(2020..=2099).contains(&year) {
+        return false;
+    }
+    let (Some(m), Some(d)) = (tag.get(4..6), tag.get(6..8)) else {
+        return false;
+    };
+    ymd_to_days_since_epoch(&format!("{year:04}-{m}-{d}")).is_some()
 }
 
 fn normalize_model_key(raw: &str) -> String {
@@ -2349,12 +2346,16 @@ mod tests {
             ("claude-sonnet-4-5@20250929", 3_000_000, 15_000_000, 300_000),
         ];
         assert_pricing_cases(cases)?;
+        assert!(lookup_model_pricing("claude-sonnet-4-5@20240229").is_some());
         assert!(lookup_model_pricing("us.anthropic.claude-sonnet-4-local-gguf").is_none());
         assert!(lookup_model_pricing("us.anthropic.claude-sonnet-4-5@custom").is_none());
         assert!(lookup_model_pricing("local.anthropic.claude-sonnet-4-5").is_none());
         assert!(lookup_model_pricing("staging.anthropic.claude-opus-4-6").is_none());
         assert!(lookup_model_pricing("claude-sonnet-4-5@1").is_none());
         assert!(lookup_model_pricing("claude-sonnet-4-5@20259999").is_none());
+        assert!(lookup_model_pricing("claude-sonnet-4-5@20250231").is_none());
+        assert!(lookup_model_pricing("claude-sonnet-4-5@20260229").is_none());
+        assert!(lookup_model_pricing("claude-sonnet-4-5@20250431").is_none());
         Ok(())
     }
 

@@ -815,4 +815,136 @@ mod tests {
         );
         Ok(())
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn pruned_last_kimi_log_exceeded_budget_trips_exhausted_preflight() -> Result<(), Box<dyn Error>>
+    {
+        use pace_core::{BudgetConfig, BudgetPeriod, BudgetRule, UsdAmount, VirtualClock};
+        use pace_providers::{NullCommandRunner, RealFileSystem, attach_local_budgets};
+        use std::os::unix::fs::symlink;
+
+        let ext = tempfile::TempDir::new()?;
+        let ext_kimi = ext.path().join("kimi/sessions/proj/s1");
+        std::fs::create_dir_all(&ext_kimi)?;
+        let wire = ext_kimi.join("wire.jsonl");
+        std::fs::write(
+            &wire,
+            format!(
+                r#"{{"timestamp":{},"type":"StatusUpdate","message_id":"k1","model":"kimi-k2","token_usage":{{"input_other":2000000,"output":1000000,"input_cache_read":0,"input_cache_creation":0}}}}"#,
+                NOW - 60
+            ),
+        )?;
+        let home = tempfile::TempDir::new()?;
+        let cache_dir = home.path().join(".cache");
+        symlink(ext.path().join("kimi"), home.path().join(".kimi"))?;
+        let fs = RealFileSystem::with_home(home.path().to_string_lossy().into_owned());
+        let clock = VirtualClock::new(NOW);
+        let mut kimi_cfg = BudgetConfig::default();
+        kimi_cfg.upsert(BudgetRule::new(
+            ProviderId::Kimi,
+            None,
+            BudgetPeriod::Daily,
+            UsdAmount::new(1.0)?,
+        )?)?;
+        let mk_kimi = || -> Result<ProviderSnapshot, Box<dyn Error>> {
+            Ok(ProviderSnapshot {
+                id: ProviderId::Kimi,
+                display_name: NonEmptyLabel::new("Kimi")?,
+                short_code: NonEmptyLabel::new("Kimi")?,
+                account_label: None,
+                account_active: None,
+                source_health: SourceHealth::DetectedNoApi,
+                detected_path: None,
+                state: ProviderState::Unconfigured {
+                    hint: NonEmptyLabel::new("kimi")?,
+                },
+                last_attempt: None,
+                reset_tokens: None,
+                quota_model: None,
+                credit_balances: Vec::new(),
+            })
+        };
+        let mut live_provs = vec![mk_kimi()?];
+        attach_local_budgets(
+            &fs,
+            &NullCommandRunner,
+            &clock,
+            0,
+            Some(&cache_dir),
+            &kimi_cfg,
+            &mut live_provs,
+        );
+        std::fs::remove_file(&wire)?;
+        let mut pruned_provs = vec![mk_kimi()?];
+        attach_local_budgets(
+            &fs,
+            &NullCommandRunner,
+            &clock,
+            0,
+            Some(&cache_dir),
+            &kimi_cfg,
+            &mut pruned_provs,
+        );
+        let pruned_snap = build_dashboard(NOW, pruned_provs);
+        assert_eq!(
+            evaluate_status_preflight(
+                &pruned_snap,
+                &policy(vec![FailOnCondition::Exhausted], None)
+            ),
+            Some(PreflightTripReason::Exhausted)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn web_account_removal_orphaned_budget_trips_exhausted_preflight() -> Result<(), Box<dyn Error>>
+    {
+        use pace_core::{BudgetConfig, BudgetPeriod, BudgetRule, UsdAmount, VirtualClock};
+        use pace_providers::{NullCommandRunner, RealFileSystem, attach_local_budgets};
+
+        let home = tempfile::TempDir::new()?;
+        let fs = RealFileSystem::with_home(home.path().to_string_lossy().into_owned());
+        let mut web_cfg = BudgetConfig::default();
+        web_cfg.upsert(BudgetRule::new(
+            ProviderId::ClaudePro,
+            Some(NonEmptyLabel::new("web-acct")?),
+            BudgetPeriod::Daily,
+            UsdAmount::new(1.0)?,
+        )?)?;
+        let mut post_web_provs = vec![ProviderSnapshot {
+            id: ProviderId::ClaudePro,
+            display_name: NonEmptyLabel::new("Claude")?,
+            short_code: NonEmptyLabel::new("Claude")?,
+            account_label: None,
+            account_active: None,
+            source_health: SourceHealth::Missing,
+            detected_path: None,
+            state: ProviderState::Unconfigured {
+                hint: NonEmptyLabel::new("Web session changed; refreshing")?,
+            },
+            last_attempt: None,
+            reset_tokens: None,
+            quota_model: None,
+            credit_balances: Vec::new(),
+        }];
+        attach_local_budgets(
+            &fs,
+            &NullCommandRunner,
+            &VirtualClock::new(NOW),
+            0,
+            None,
+            &web_cfg,
+            &mut post_web_provs,
+        );
+        let post_web_snap = build_dashboard(NOW, post_web_provs);
+        assert_eq!(
+            evaluate_status_preflight(
+                &post_web_snap,
+                &policy(vec![FailOnCondition::Exhausted], None),
+            ),
+            Some(PreflightTripReason::Degraded)
+        );
+        Ok(())
+    }
 }

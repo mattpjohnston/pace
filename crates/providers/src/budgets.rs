@@ -296,22 +296,105 @@ pub(crate) fn load_json_config_with_dir<T: serde::de::DeserializeOwned>(
     Ok(None)
 }
 
-pub(crate) fn load_json_config<T: serde::de::DeserializeOwned>(
+const BUDGETS_FP_VERSION_PREFIX: &str = "v2:";
+const BUDGETS_FP_DOMAIN_TAG: &[u8] = b"budgets-fp-v2\0";
+
+fn read_budgets_raw_and_fingerprint(
     fs: &dyn FileSystem,
-    file_name: &str,
-    max_bytes: usize,
-) -> Result<Option<T>, String> {
-    load_json_config_with_dir(fs, file_name, max_bytes).map(|opt| opt.map(|(_, val)| val))
+) -> (Option<Result<Vec<u8>, String>>, Option<String>) {
+    use sha2::{Digest as _, Sha256};
+    use std::fmt::Write as _;
+
+    let specs = config_dir_specs(fs);
+    let mut found_any = false;
+    let mut first_result: Option<Result<Vec<u8>, String>> = None;
+    let mut hasher = Sha256::new();
+    hasher.update(BUDGETS_FP_DOMAIN_TAG);
+    for (base, subdirs) in specs {
+        let dir = match crate::cache::check_real_parent_dir(fs, &base, &subdirs) {
+            Ok(Some(dir)) => dir,
+            Ok(None) => {
+                hasher.update(b"missing");
+                continue;
+            }
+            Err(err) => {
+                found_any = true;
+                hasher.update(b"err");
+                if first_result.is_none() {
+                    first_result = Some(Err(err.to_string()));
+                }
+                continue;
+            }
+        };
+        let path = join_path(&dir, &[BUDGETS_FILE_NAME]);
+        match fs.read_regular_bytes_bounded(&path, MAX_BUDGETS_FILE_BYTES) {
+            Ok((bytes, truncated)) => {
+                found_any = true;
+                hasher.update(if truncated {
+                    b"trunc:".as_slice()
+                } else {
+                    b"ok:".as_slice()
+                });
+                hasher.update(bytes.len().to_be_bytes());
+                hasher.update(&bytes);
+                if first_result.is_none() {
+                    first_result = Some(if truncated {
+                        Err(format!(
+                            "{BUDGETS_FILE_NAME} exceeds {MAX_BUDGETS_FILE_BYTES} byte limit"
+                        ))
+                    } else {
+                        Ok(bytes)
+                    });
+                }
+            }
+            Err(FsError::NotFound(_)) => {
+                hasher.update(b"missing");
+            }
+            Err(err) => {
+                found_any = true;
+                hasher.update(b"err");
+                if first_result.is_none() {
+                    first_result = Some(Err(err.to_string()));
+                }
+            }
+        }
+        hasher.update(b";");
+    }
+    if !found_any {
+        return (None, None);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(BUDGETS_FP_VERSION_PREFIX.len() + 64);
+    hex.push_str(BUDGETS_FP_VERSION_PREFIX);
+    for byte in digest {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    (first_result, Some(hex))
+}
+
+/// Loads zero-secret local spend budget rules and computes the matching versioned state
+/// fingerprint from the same single bounded regular-file read.
+#[must_use]
+pub fn load_budgets_with_fingerprint(fs: &dyn FileSystem) -> (BudgetsLoad, Option<String>) {
+    let (raw_opt, fp) = read_budgets_raw_and_fingerprint(fs);
+    let load = match raw_opt {
+        None => BudgetsLoad::Missing,
+        Some(Err(err)) => BudgetsLoad::Corrupt(err),
+        Some(Ok(bytes)) => std::str::from_utf8(&bytes).map_or_else(
+            |_| BudgetsLoad::Corrupt(format!("{BUDGETS_FILE_NAME} is not valid UTF-8")),
+            |raw| match serde_json::from_str::<BudgetConfig>(raw) {
+                Ok(cfg) => BudgetsLoad::Loaded(cfg),
+                Err(err) => BudgetsLoad::Corrupt(format!("invalid {BUDGETS_FILE_NAME}: {err}")),
+            },
+        ),
+    };
+    (load, fp)
 }
 
 /// Loads zero-secret local spend budget rules using bounded regular-file reads (no symlinks).
 #[must_use]
 pub fn load_budgets(fs: &dyn FileSystem) -> BudgetsLoad {
-    match load_json_config::<BudgetConfig>(fs, BUDGETS_FILE_NAME, MAX_BUDGETS_FILE_BYTES) {
-        Ok(None) => BudgetsLoad::Missing,
-        Ok(Some(cfg)) => BudgetsLoad::Loaded(cfg),
-        Err(err) => BudgetsLoad::Corrupt(err),
-    }
+    load_budgets_with_fingerprint(fs).0
 }
 
 pub(crate) fn config_state_fingerprint(
@@ -371,11 +454,11 @@ pub(crate) fn config_state_fingerprint(
     Some(hex)
 }
 
-/// Computes a SHA-256 fingerprint of `budgets.json` candidates, returning `None` when absent
-/// so warm caches created without `budgets.json` remain valid.
+/// Computes a versioned SHA-256 fingerprint of `budgets.json` candidates, returning `None` when
+/// absent so warm caches created without `budgets.json` remain valid.
 #[must_use]
 pub fn budgets_state_fingerprint(fs: &dyn FileSystem) -> Option<String> {
-    config_state_fingerprint(fs, BUDGETS_FILE_NAME, MAX_BUDGETS_FILE_BYTES)
+    read_budgets_raw_and_fingerprint(fs).1
 }
 
 pub(crate) fn save_json_to_dir_atomic<T: serde::Serialize>(
@@ -538,6 +621,7 @@ struct SpendTotalsByProvider {
     partial_providers: BTreeSet<ProviderId>,
     undated_providers: BTreeSet<ProviderId>,
     collected_providers: BTreeSet<ProviderId>,
+    retained_only_providers: BTreeSet<ProviderId>,
     anchor_now: u64,
     anchor_tz_offset: i32,
 }
@@ -556,6 +640,7 @@ fn summarize_spend_for_budgets(
         partial_providers: spend.partial_providers.iter().copied().collect(),
         undated_providers: BTreeSet::new(),
         collected_providers: BTreeSet::new(),
+        retained_only_providers: BTreeSet::new(),
         anchor_now: spend.captured_at_unix_secs,
         anchor_tz_offset,
     };
@@ -625,6 +710,8 @@ const WITHHELD_UNDATED: u8 = 1 << 2;
 const WITHHELD_UNPRICED: u8 = 1 << 3;
 const WITHHELD_PARTIAL_EXCEEDED: u8 = 1 << 4;
 const WITHHELD_UNPRICED_EXCEEDED: u8 = 1 << 5;
+const WITHHELD_RETAINED_ONLY: u8 = 1 << 6;
+const WITHHELD_RETAINED_ONLY_EXCEEDED: u8 = 1 << 7;
 
 const WITHHELD_MSG_UNAVAILABLE: &str = "Local spend data unavailable; local budget withheld";
 const WITHHELD_MSG_UNDATED: &str = "Local spend contains undated records; local budget withheld";
@@ -637,6 +724,10 @@ const WITHHELD_MSG_PARTIAL_EXCEEDED: &str =
     "Local spend scan is incomplete; scanned spend already exceeds local budget";
 const WITHHELD_MSG_UNPRICED_EXCEEDED: &str =
     "Local spend includes unpriced model usage; priced spend already exceeds local budget";
+const WITHHELD_MSG_RETAINED_ONLY: &str =
+    "Only retained local spend history is available; local budget withheld";
+const WITHHELD_MSG_RETAINED_ONLY_EXCEEDED: &str =
+    "Only retained local spend history is available; retained spend already exceeds local budget";
 
 const fn withheld_reason(flags: u8) -> &'static str {
     if flags & WITHHELD_UNAVAILABLE != 0 {
@@ -644,6 +735,9 @@ const fn withheld_reason(flags: u8) -> &'static str {
     }
     if flags & WITHHELD_UNDATED != 0 {
         return WITHHELD_MSG_UNDATED;
+    }
+    if flags & WITHHELD_RETAINED_ONLY != 0 {
+        return WITHHELD_MSG_RETAINED_ONLY;
     }
     match (
         flags & WITHHELD_PARTIAL != 0,
@@ -655,6 +749,8 @@ const fn withheld_reason(flags: u8) -> &'static str {
         (false, false) => {
             if flags & WITHHELD_PARTIAL_EXCEEDED != 0 {
                 WITHHELD_MSG_PARTIAL_EXCEEDED
+            } else if flags & WITHHELD_RETAINED_ONLY_EXCEEDED != 0 {
+                WITHHELD_MSG_RETAINED_ONLY_EXCEEDED
             } else if flags & WITHHELD_UNPRICED_EXCEEDED != 0 {
                 WITHHELD_MSG_UNPRICED_EXCEEDED
             } else {
@@ -674,6 +770,8 @@ pub(crate) fn is_local_budget_withheld_message(msg: &str) -> bool {
             | WITHHELD_MSG_UNPRICED
             | WITHHELD_MSG_PARTIAL_EXCEEDED
             | WITHHELD_MSG_UNPRICED_EXCEEDED
+            | WITHHELD_MSG_RETAINED_ONLY
+            | WITHHELD_MSG_RETAINED_ONLY_EXCEEDED
     )
 }
 
@@ -734,9 +832,12 @@ pub fn detect_known_accounts_for_provider(
     provider_id: ProviderId,
 ) -> Vec<String> {
     let mut labels = BTreeSet::new();
-    if let Some(cache_root) = fs.cache_dir() {
-        let snap_path = join_path(&cache_root, &["pace", "last-snapshot.json"]);
-        if let Ok((bytes, false)) = fs.read_regular_bytes_bounded(&snap_path, 512 * 1024)
+    if let Some(cache_root) = fs.cache_dir()
+        && let Ok(Some(pace_dir)) = crate::cache::check_real_parent_dir(fs, &cache_root, &["pace"])
+    {
+        let snap_path = join_path(&pace_dir, &["last-snapshot.json"]);
+        if let Ok((bytes, false)) =
+            fs.read_regular_bytes_bounded(&snap_path, crate::registry::MAX_SNAPSHOT_FILE_BYTES)
             && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes)
             && let Some(providers) = val
                 .get("providers")
@@ -808,6 +909,7 @@ fn build_budget_windows(
     totals: &SpendTotalsByProvider,
 ) -> (Vec<(QuotaWindow, bool)>, &'static str) {
     let has_collector = totals.collected_providers.contains(&provider_id);
+    let is_retained_only = totals.retained_only_providers.contains(&provider_id);
     let is_partial = totals.partial_providers.contains(&provider_id);
     let is_undated = totals.undated_providers.contains(&provider_id);
     let mut flags = 0_u8;
@@ -826,6 +928,12 @@ fn build_budget_windows(
                 continue;
             }
             flags |= WITHHELD_PARTIAL_EXCEEDED;
+        } else if is_retained_only {
+            if !already_exceeded {
+                flags |= WITHHELD_RETAINED_ONLY;
+                continue;
+            }
+            flags |= WITHHELD_RETAINED_ONLY_EXCEEDED;
         } else if !has_collector {
             flags |= WITHHELD_UNAVAILABLE;
             continue;
@@ -1052,6 +1160,9 @@ pub(crate) fn attach_local_budgets_with_tz(
     let probe = crate::spend::probe_spend_for_budgets(fs, cmd, clock, tz, 31, persist_cache_root);
     let mut totals = summarize_spend_for_budgets(&probe.snapshot, probe.anchor_tz_offset);
     totals.collected_providers.extend(probe.collected_providers);
+    totals
+        .retained_only_providers
+        .extend(probe.retained_only_providers);
     totals.undated_providers.extend(probe.undated_providers);
     if fs.home_dir().is_some() {
         for id in [
@@ -2308,6 +2419,139 @@ mod tests {
                     ProviderState::Degraded { reason } if reason.as_str().contains("Wrok")
                 )
         }));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detect_known_accounts_rejects_symlinked_cache_parent()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::symlink;
+
+        let ext = TempDir::new()?;
+        let ext_pace = ext.path().join("pace");
+        std::fs::create_dir_all(&ext_pace)?;
+        std::fs::write(
+            ext_pace.join("last-snapshot.json"),
+            r#"{"snapshot":{"providers":[{"id":"claude_pro","account_label":"Work"}]}}"#,
+        )?;
+        let home = TempDir::new()?;
+        symlink(ext.path(), home.path().join(".cache"))?;
+        let fs = RealFileSystem::with_home(home.path().to_string_lossy().into_owned());
+        assert_eq!(
+            super::detect_known_accounts_for_provider(&fs, ProviderId::ClaudePro),
+            Vec::<String>::new()
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pruned_last_kimi_log_still_enforces_exceeded_budget_and_withholds_unexceeded()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::symlink;
+
+        let now = 1_747_310_400_u64;
+        let clock = VirtualClock::new(now);
+        let ext = TempDir::new()?;
+        let ext_kimi = ext.path().join("kimi/sessions/proj/s1");
+        std::fs::create_dir_all(&ext_kimi)?;
+        let wire = ext_kimi.join("wire.jsonl");
+        std::fs::write(
+            &wire,
+            format!(
+                r#"{{"timestamp":{},"type":"StatusUpdate","message_id":"k1","model":"kimi-k2","token_usage":{{"input_other":2000000,"output":1000000,"input_cache_read":0,"input_cache_creation":0}}}}"#,
+                now - 60
+            ),
+        )?;
+        let home = TempDir::new()?;
+        let cache_dir = home.path().join(".cache");
+        symlink(ext.path().join("kimi"), home.path().join(".kimi"))?;
+        let fs = RealFileSystem::with_home(home.path().to_string_lossy().into_owned());
+
+        let mut low_cap = BudgetConfig::default();
+        low_cap.upsert(BudgetRule::new(
+            ProviderId::Kimi,
+            None,
+            BudgetPeriod::Daily,
+            UsdAmount::new(1.0)?,
+        )?)?;
+        let mut live_provs = vec![make_unconfigured(
+            ProviderId::Kimi,
+            SourceHealth::DetectedNoApi,
+            None,
+            "kimi",
+        )];
+        attach_local_budgets(
+            &fs,
+            &NullCommandRunner,
+            &clock,
+            0,
+            Some(&cache_dir),
+            &low_cap,
+            &mut live_provs,
+        );
+        assert!(matches!(
+            &live_provs[0].state,
+            ProviderState::Active { windows, .. }
+                if windows.len() == 1 && matches!(windows[0].pace, pace_core::PaceStatus::Exhausted)
+        ));
+
+        // Prune the last wire.jsonl: exceeded budget must remain enforced with coverage warning.
+        std::fs::remove_file(&wire)?;
+        let mut pruned_exceeded = vec![make_unconfigured(
+            ProviderId::Kimi,
+            SourceHealth::DetectedNoApi,
+            None,
+            "kimi",
+        )];
+        attach_local_budgets(
+            &fs,
+            &NullCommandRunner,
+            &clock,
+            0,
+            Some(&cache_dir),
+            &low_cap,
+            &mut pruned_exceeded,
+        );
+        let ProviderState::Active { windows, .. } = &pruned_exceeded[0].state else {
+            return Err("expected exceeded Kimi budget to remain enforced after pruning".into());
+        };
+        assert_eq!(windows.len(), 1);
+        assert!(matches!(windows[0].pace, pace_core::PaceStatus::Exhausted));
+        assert!(pruned_exceeded[0].last_attempt.as_ref().is_some_and(|a| {
+            a.detail
+                .as_ref()
+                .is_some_and(|d| d.as_str().contains("retained"))
+        }));
+
+        // Higher cap than retained spend must be withheld honestly (not fabricated OnPace).
+        let mut high_cap = BudgetConfig::default();
+        high_cap.upsert(BudgetRule::new(
+            ProviderId::Kimi,
+            None,
+            BudgetPeriod::Daily,
+            UsdAmount::new(100.0)?,
+        )?)?;
+        let mut pruned_under = vec![make_unconfigured(
+            ProviderId::Kimi,
+            SourceHealth::DetectedNoApi,
+            None,
+            "kimi",
+        )];
+        attach_local_budgets(
+            &fs,
+            &NullCommandRunner,
+            &clock,
+            0,
+            Some(&cache_dir),
+            &high_cap,
+            &mut pruned_under,
+        );
+        assert!(matches!(
+            &pruned_under[0].state,
+            ProviderState::Degraded { reason } if reason.as_str().contains("retained")
+        ));
         Ok(())
     }
 }

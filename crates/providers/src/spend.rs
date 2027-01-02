@@ -1270,6 +1270,92 @@ fn backfill_claude_file(
     }
 }
 
+const fn scope_expected_provider(scope: LedgerFileScope) -> ProviderId {
+    match scope {
+        LedgerFileScope::Antigravity => ProviderId::GoogleUltra,
+        LedgerFileScope::Grok => ProviderId::GrokUltra,
+        LedgerFileScope::Codex => ProviderId::ChatGptPlus,
+        LedgerFileScope::CopilotSession | LedgerFileScope::CopilotOtel => ProviderId::GitHubCopilot,
+        LedgerFileScope::Kimi => ProviderId::Kimi,
+        LedgerFileScope::Aider => ProviderId::Aider,
+        LedgerFileScope::Cursor => ProviderId::Cursor,
+        LedgerFileScope::Claude => ProviderId::ClaudePro,
+    }
+}
+
+fn cached_rollup_owned_by_scope(scope: LedgerFileScope, cached: &CachedFileRollup) -> bool {
+    let expected = scope_expected_provider(scope);
+    match scope {
+        LedgerFileScope::Antigravity => {
+            !cached.agy_events.is_empty()
+                || (cached.grok_events.is_empty()
+                    && cached.copilot_events.is_empty()
+                    && cached.extra_events.is_empty()
+                    && cached.codex_items.is_empty()
+                    && cached.entries.iter().any(|e| e.provider == expected))
+        }
+        LedgerFileScope::Grok => {
+            !cached.grok_events.is_empty()
+                || (cached.agy_events.is_empty()
+                    && cached.copilot_events.is_empty()
+                    && cached.extra_events.is_empty()
+                    && cached.codex_items.is_empty()
+                    && cached.entries.iter().any(|e| e.provider == expected))
+        }
+        LedgerFileScope::Codex => {
+            cached.agy_events.is_empty()
+                && cached.grok_events.is_empty()
+                && cached.copilot_events.is_empty()
+                && cached.extra_events.is_empty()
+                && (!cached.codex_items.is_empty()
+                    || cached.session_id.is_some()
+                    || cached.has_session_meta
+                    || cached.entries.iter().all(|e| e.provider == expected))
+        }
+        _ => true,
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "pruned rollup replay filters by scope, root, retention cutoff, and timezone"
+)]
+fn replay_pruned_cached_files(
+    fs: &dyn FileSystem,
+    scope: LedgerFileScope,
+    pruned_roots: &[String],
+    zone_key: &str,
+    now_secs: u64,
+    max_retention_cutoff: u64,
+    dates: &DateMapper,
+    cache: &TokenLedgerCacheFile,
+    seen: &SeenLedgerKeys,
+    recent_tokens: &mut u64,
+    all: &mut Vec<SpendRollupEntry>,
+) {
+    let expected = scope_expected_provider(scope);
+    for (path, cached) in &cache.files {
+        if seen.is_live_file_alias(scope, path, cached)
+            || !path_under_any_root(path, pruned_roots)
+            || !cached_rollup_owned_by_scope(scope, cached)
+        {
+            continue;
+        }
+        let mtime_secs = u64::try_from(cached.mtime_nanos / 1_000_000_000).unwrap_or(0);
+        if mtime_secs < max_retention_cutoff || !is_missing_on_disk(fs, path) {
+            continue;
+        }
+        *recent_tokens =
+            recent_tokens.saturating_add(recent_tokens_from_cached_file(cached, now_secs));
+        let replayed = if cached.zone_key == zone_key {
+            cached.entries.clone()
+        } else {
+            replay_cached_rollup_for_zone(dates, cached)
+        };
+        all.extend(replayed.into_iter().filter(|e| e.provider == expected));
+    }
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "incremental file scanner includes zone, timezone reprojection, and coverage tracking"
@@ -1376,23 +1462,19 @@ where
     }
     // Preserve cached history for upstream session logs pruned from disk within retention,
     // re-projecting stored timestamped events when the active timezone changes.
-    for (path, cached) in &cache.files {
-        if seen.is_live_file_alias(scope, path, cached) || !path_under_any_root(path, pruned_roots)
-        {
-            continue;
-        }
-        let mtime_secs = u64::try_from(cached.mtime_nanos / 1_000_000_000).unwrap_or(0);
-        if mtime_secs < max_retention_cutoff || !is_missing_on_disk(fs, path) {
-            continue;
-        }
-        *recent_tokens =
-            recent_tokens.saturating_add(recent_tokens_from_cached_file(cached, now_secs));
-        if cached.zone_key == zone_key {
-            all.extend(cached.entries.iter().cloned());
-        } else {
-            all.extend(replay_cached_rollup_for_zone(dates, cached));
-        }
-    }
+    replay_pruned_cached_files(
+        fs,
+        scope,
+        pruned_roots,
+        zone_key,
+        now_secs,
+        max_retention_cutoff,
+        dates,
+        cache,
+        seen,
+        recent_tokens,
+        &mut all,
+    );
     all
 }
 
@@ -2934,6 +3016,7 @@ fn rehydrate_pruned_codex_files(
             )
             || rehydrated.contains(path)
             || !path_under_any_root(path, codex_roots)
+            || !cached_rollup_owned_by_scope(LedgerFileScope::Codex, cached)
             || !predicate(path, cached)
             || !is_missing_on_disk(fs, path)
         {
@@ -8460,6 +8543,7 @@ pub(crate) struct BudgetSpendProbe {
     pub(crate) snapshot: SpendSnapshot,
     pub(crate) anchor_tz_offset: i32,
     pub(crate) collected_providers: BTreeSet<ProviderId>,
+    pub(crate) retained_only_providers: BTreeSet<ProviderId>,
     pub(crate) undated_providers: BTreeSet<ProviderId>,
 }
 
@@ -8689,6 +8773,14 @@ fn scan_agy_and_grok(
     entries
 }
 
+#[derive(Default)]
+struct SpendCoverageSets {
+    partial: BTreeSet<ProviderId>,
+    collected: BTreeSet<ProviderId>,
+    retained_only: BTreeSet<ProviderId>,
+    undated: BTreeSet<ProviderId>,
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "file-log scan helper aggregates the local file-based providers"
@@ -8705,9 +8797,7 @@ fn scan_home_spend_logs(
     updates: &mut LedgerUpdates,
     seen: &mut SeenLedgerKeys,
     force: bool,
-    partial_providers: &mut BTreeSet<ProviderId>,
-    collected_tier_a: &mut BTreeSet<ProviderId>,
-    undated_tier_a: &mut BTreeSet<ProviderId>,
+    coverage: &mut SpendCoverageSets,
     recent_tokens: &mut u64,
 ) -> Vec<SpendRollupEntry> {
     let mut entries = Vec::new();
@@ -8729,7 +8819,7 @@ fn scan_home_spend_logs(
         recent_tokens,
     ));
     if claude_partial {
-        partial_providers.insert(ProviderId::ClaudePro);
+        coverage.partial.insert(ProviderId::ClaudePro);
     }
 
     let mut codex_partial = false;
@@ -8751,7 +8841,7 @@ fn scan_home_spend_logs(
         recent_tokens,
     ));
     if codex_partial {
-        partial_providers.insert(ProviderId::ChatGptPlus);
+        coverage.partial.insert(ProviderId::ChatGptPlus);
     }
 
     let ctx = CopilotScanCtx {
@@ -8769,7 +8859,7 @@ fn scan_home_spend_logs(
         &ctx,
         updates,
         seen,
-        partial_providers,
+        &mut coverage.partial,
         recent_tokens,
     ));
 
@@ -8782,23 +8872,21 @@ fn scan_home_spend_logs(
         recent_tokens,
     ));
     if copilot_partial {
-        partial_providers.insert(ProviderId::GitHubCopilot);
+        coverage.partial.insert(ProviderId::GitHubCopilot);
     }
 
     entries.extend(scan_tier_a_spend_logs(
         &ctx,
         updates,
         seen,
-        partial_providers,
-        collected_tier_a,
-        undated_tier_a,
+        coverage,
         recent_tokens,
     ));
     // Core scanners emit `estimated_date` strictly on mtime fallback; OpenCode step-weighted
     // splits run later inside `finalize_spend_coverage` so this never flags OpenCode.
     for entry in &entries {
         if entry.estimated_date {
-            undated_tier_a.insert(entry.provider);
+            coverage.undated.insert(entry.provider);
         }
     }
     entries
@@ -8888,10 +8976,25 @@ struct PrunedTierA {
     fallback_entries: Vec<SpendRollupEntry>,
 }
 
+enum PrunedPathFilter<'a> {
+    UnderRoots(&'a [String]),
+    ExactFile(&'a str),
+}
+
+impl PrunedPathFilter<'_> {
+    fn matches(&self, path: &str) -> bool {
+        match self {
+            Self::UnderRoots(roots) => path_under_any_root(path, roots),
+            Self::ExactFile(exact) => path == *exact,
+        }
+    }
+}
+
 fn collect_pruned_extra_events(
     ctx: &CopilotScanCtx<'_>,
     scope: LedgerFileScope,
-    pruned_roots: &[String],
+    expected_provider: ProviderId,
+    filter: &PrunedPathFilter<'_>,
     seen: &SeenLedgerKeys,
 ) -> PrunedTierA {
     let mut out = PrunedTierA::default();
@@ -8904,7 +9007,7 @@ fn collect_pruned_extra_events(
                 cached.mtime_nanos,
                 cached.file_size_bytes,
             )
-            || !path_under_any_root(path, pruned_roots)
+            || !filter.matches(path)
         {
             continue;
         }
@@ -8913,9 +9016,21 @@ fn collect_pruned_extra_events(
             continue;
         }
         if cached.extra_events.is_empty() {
-            out.fallback_entries.extend(cached.entries.iter().cloned());
+            out.fallback_entries.extend(
+                cached
+                    .entries
+                    .iter()
+                    .filter(|e| e.provider == expected_provider)
+                    .cloned(),
+            );
         } else {
-            out.events.extend(cached.extra_events.iter().cloned());
+            out.events.extend(
+                cached
+                    .extra_events
+                    .iter()
+                    .filter(|ev| ev.provider == expected_provider)
+                    .cloned(),
+            );
         }
     }
     out
@@ -8925,9 +9040,7 @@ fn scan_kimi_spend_logs(
     ctx: &CopilotScanCtx<'_>,
     updates: &mut LedgerUpdates,
     seen: &mut SeenLedgerKeys,
-    partial_providers: &mut BTreeSet<ProviderId>,
-    collected_tier_a: &mut BTreeSet<ProviderId>,
-    undated_tier_a: &mut BTreeSet<ProviderId>,
+    coverage: &mut SpendCoverageSets,
     recent_tokens: &mut u64,
 ) -> Vec<SpendRollupEntry> {
     let mut prov_partial = false;
@@ -8954,19 +9067,28 @@ fn scan_kimi_spend_logs(
             crate::kimi_local::parse_kimi_file,
         ));
     }
-    let pruned = collect_pruned_extra_events(ctx, LedgerFileScope::Kimi, &pruned_roots, seen);
+    let pruned = collect_pruned_extra_events(
+        ctx,
+        LedgerFileScope::Kimi,
+        ProviderId::Kimi,
+        &PrunedPathFilter::UnderRoots(&pruned_roots),
+        seen,
+    );
+    let has_retained = !pruned.events.is_empty() || !pruned.fallback_entries.is_empty();
     all_events.extend(pruned.events);
     fallback_entries.extend(pruned.fallback_entries);
     let reconciled = crate::kimi_local::reconcile_kimi_events(all_events);
     if reconciled.iter().any(|ev| ev.ts_inferred) {
-        undated_tier_a.insert(ProviderId::Kimi);
+        coverage.undated.insert(ProviderId::Kimi);
     }
     *recent_tokens =
         recent_tokens.saturating_add(recent_tokens_from_extra_events(&reconciled, ctx.now_secs));
     if prov_partial {
-        partial_providers.insert(ProviderId::Kimi);
+        coverage.partial.insert(ProviderId::Kimi);
     } else if found_any {
-        collected_tier_a.insert(ProviderId::Kimi);
+        coverage.collected.insert(ProviderId::Kimi);
+    } else if has_retained {
+        coverage.retained_only.insert(ProviderId::Kimi);
     }
     let mut out = replay_extra_events(ctx.dates, &reconciled);
     out.extend(fallback_entries);
@@ -8984,25 +9106,20 @@ fn scan_canonical_tier_a_provider(
     ctx: &CopilotScanCtx<'_>,
     updates: &mut LedgerUpdates,
     seen: &mut SeenLedgerKeys,
-    partial_providers: &mut BTreeSet<ProviderId>,
-    collected_tier_a: &mut BTreeSet<ProviderId>,
-    undated_tier_a: &mut BTreeSet<ProviderId>,
+    coverage: &mut SpendCoverageSets,
     recent_tokens: &mut u64,
 ) -> Vec<SpendRollupEntry> {
     let mut prov_partial = false;
     let mut winning_events: Option<Vec<CachedSpendEvent>> = None;
     let mut winning_fallback: Vec<SpendRollupEntry> = Vec::new();
     let mut found_live = false;
-    let mut pruned_roots = Vec::with_capacity(specs.len());
+    let mut exact_paths = Vec::with_capacity(specs.len());
 
     // Pass 1: prefer a live file in canonical order, isolating discovery errors per root so
     // an inaccessible secondary directory never marks a healthy live primary as partial.
     for &(segs, filename) in specs {
-        let Some(root_seg) = segs.first() else {
-            continue;
-        };
-        let root_path = join_path(ctx.home, &[root_seg]);
-        pruned_roots.push(root_path);
+        let spec_dir = join_path(ctx.home, segs);
+        exact_paths.push(join_path(&spec_dir, &[filename]));
         let mut root_partial = false;
         let mut files = Vec::new();
         if let Some(dir) = resolve_real_dir_under(ctx.fs, ctx.home, segs, &mut root_partial) {
@@ -9040,12 +9157,19 @@ fn scan_canonical_tier_a_provider(
     }
 
     // Pass 2: fall back to retained cache only when no live file was found or errored.
+    let mut has_retained = false;
     if winning_events.is_none() && !prov_partial {
         let scope = LedgerFileScope::for_tier_a(id).unwrap_or(LedgerFileScope::Cursor);
-        for pruned_root in &pruned_roots {
-            let pruned =
-                collect_pruned_extra_events(ctx, scope, std::slice::from_ref(pruned_root), seen);
+        for exact_path in &exact_paths {
+            let pruned = collect_pruned_extra_events(
+                ctx,
+                scope,
+                id,
+                &PrunedPathFilter::ExactFile(exact_path),
+                seen,
+            );
             if !pruned.events.is_empty() || !pruned.fallback_entries.is_empty() {
+                has_retained = true;
                 winning_events = Some(pruned.events);
                 winning_fallback = pruned.fallback_entries;
                 break;
@@ -9055,14 +9179,16 @@ fn scan_canonical_tier_a_provider(
 
     let events = winning_events.unwrap_or_default();
     if events.iter().any(|ev| ev.ts_inferred) {
-        undated_tier_a.insert(id);
+        coverage.undated.insert(id);
     }
     *recent_tokens =
         recent_tokens.saturating_add(recent_tokens_from_extra_events(&events, ctx.now_secs));
     if prov_partial {
-        partial_providers.insert(id);
+        coverage.partial.insert(id);
     } else if found_live {
-        collected_tier_a.insert(id);
+        coverage.collected.insert(id);
+    } else if has_retained {
+        coverage.retained_only.insert(id);
     }
     let mut out = replay_extra_events(ctx.dates, &events);
     out.extend(winning_fallback);
@@ -9073,20 +9199,10 @@ fn scan_tier_a_spend_logs(
     ctx: &CopilotScanCtx<'_>,
     updates: &mut LedgerUpdates,
     seen: &mut SeenLedgerKeys,
-    partial_providers: &mut BTreeSet<ProviderId>,
-    collected_tier_a: &mut BTreeSet<ProviderId>,
-    undated_tier_a: &mut BTreeSet<ProviderId>,
+    coverage: &mut SpendCoverageSets,
     recent_tokens: &mut u64,
 ) -> Vec<SpendRollupEntry> {
-    let mut entries = scan_kimi_spend_logs(
-        ctx,
-        updates,
-        seen,
-        partial_providers,
-        collected_tier_a,
-        undated_tier_a,
-        recent_tokens,
-    );
+    let mut entries = scan_kimi_spend_logs(ctx, updates, seen, coverage, recent_tokens);
     entries.extend(scan_canonical_tier_a_provider(
         ProviderId::Aider,
         &crate::aider::AIDER_FILE_SPECS,
@@ -9094,9 +9210,7 @@ fn scan_tier_a_spend_logs(
         ctx,
         updates,
         seen,
-        partial_providers,
-        collected_tier_a,
-        undated_tier_a,
+        coverage,
         recent_tokens,
     ));
     entries.extend(scan_canonical_tier_a_provider(
@@ -9106,9 +9220,7 @@ fn scan_tier_a_spend_logs(
         ctx,
         updates,
         seen,
-        partial_providers,
-        collected_tier_a,
-        undated_tier_a,
+        coverage,
         recent_tokens,
     ));
     entries
@@ -9155,9 +9267,7 @@ fn probe_spend_inner(
         ..LedgerUpdates::default()
     };
     let mut seen = SeenLedgerKeys::default();
-    let mut partial_providers: BTreeSet<ProviderId> = BTreeSet::new();
-    let mut collected_providers: BTreeSet<ProviderId> = BTreeSet::new();
-    let mut undated_providers: BTreeSet<ProviderId> = BTreeSet::new();
+    let mut coverage = SpendCoverageSets::default();
     let mut recent_tokens = 0_u64;
     let mut entries = fs.home_dir().map_or_else(Vec::new, |home| {
         scan_home_spend_logs(
@@ -9172,12 +9282,11 @@ fn probe_spend_inner(
             &mut updates,
             &mut seen,
             force,
-            &mut partial_providers,
-            &mut collected_providers,
-            &mut undated_providers,
+            &mut coverage,
             &mut recent_tokens,
         )
     });
+    let retained_only_providers = coverage.retained_only;
 
     let (partial_providers, collected_providers, undated_providers) = finalize_spend_coverage(
         fs,
@@ -9190,9 +9299,9 @@ fn probe_spend_inner(
         now_secs,
         force,
         &mut entries,
-        partial_providers,
-        collected_providers,
-        undated_providers,
+        coverage.partial,
+        coverage.collected,
+        coverage.undated,
     );
     collect_invalidated_ledger_keys(
         fs,
@@ -9224,6 +9333,7 @@ fn probe_spend_inner(
         snapshot,
         anchor_tz_offset: today_tz_offset,
         collected_providers,
+        retained_only_providers,
         undated_providers,
     }
 }
@@ -19288,6 +19398,56 @@ mod tests {
             false,
         );
         assert_eq!(retained.today.total_tokens, 1_000);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_codex_inside_cache_dir_never_double_counts_after_pruning()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::symlink;
+
+        let now = 1_797_760_860_u64;
+        let home = TempDir::new()?;
+        let cache = home.path().join(".cache");
+        let codex_target = cache.join("codex/sessions/2026/12/20");
+        fs::create_dir_all(&codex_target)?;
+        let codex_file = codex_target.join("rollout-in-cache.jsonl");
+        fs::write(
+            &codex_file,
+            r#"{"type":"event_msg","timestamp":"2026-12-20T09:00:00Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100000,"output_tokens":20000}}}}"#,
+        )?;
+        symlink(cache.join("codex"), home.path().join(".codex"))?;
+
+        let fs_handle = RealFileSystem::with_home(home.path().to_string_lossy().into_owned());
+        let clock = VirtualClock::new(now);
+        let live = probe_spend(
+            &fs_handle,
+            &NullCommandRunner,
+            &clock,
+            0,
+            7,
+            Some(&cache),
+            false,
+        );
+        assert_eq!(live.today.total_tokens, 120_000);
+        assert_eq!(live.by_provider.len(), 1);
+        assert_eq!(live.by_provider[0].provider_id, ProviderId::ChatGptPlus);
+
+        fs::remove_file(&codex_file)?;
+        let pruned = probe_spend(
+            &fs_handle,
+            &NullCommandRunner,
+            &clock,
+            0,
+            7,
+            Some(&cache),
+            false,
+        );
+        assert_eq!(pruned.today.total_tokens, 120_000);
+        assert!((pruned.today.cost_usd - live.today.cost_usd).abs() < 1e-9);
+        assert_eq!(pruned.by_provider.len(), 1);
+        assert_eq!(pruned.by_provider[0].provider_id, ProviderId::ChatGptPlus);
         Ok(())
     }
 
