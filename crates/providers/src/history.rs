@@ -116,6 +116,7 @@ pub(crate) type ScopedBudgetWindowKey = (
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ClaudeStatuslineRecheckState {
     Ok,
+    ValidatedPresent,
     Changed,
 }
 
@@ -148,7 +149,14 @@ impl HistoryRecheck {
     pub(crate) const fn claude_statusline_ok(&self) -> bool {
         matches!(
             self.claude_statusline_state,
-            ClaudeStatuslineRecheckState::Ok
+            ClaudeStatuslineRecheckState::Ok | ClaudeStatuslineRecheckState::ValidatedPresent
+        )
+    }
+
+    pub(crate) const fn claude_statusline_validated_present(&self) -> bool {
+        matches!(
+            self.claude_statusline_state,
+            ClaudeStatuslineRecheckState::ValidatedPresent
         )
     }
 
@@ -560,8 +568,22 @@ fn should_skip_history_window(
         || (!recheck.plugins_ok() && matches!(provider_id, pace_core::ProviderId::Custom(_)))
         || (!recheck.claude_statusline_ok()
             && provider_id == pace_core::ProviderId::ClaudePro
-            && source_class == "local"
+            && matches!(source_class, "local" | "api")
             && !is_budget)
+}
+
+fn record_history_observation(
+    ring: &mut AllowanceHistoryRing,
+    obs: AllowanceObservation,
+    now_secs: u64,
+    allow_same_second_upgrade: bool,
+) -> bool {
+    if allow_same_second_upgrade {
+        ring.record_at_allowing_same_second_upgrade(obs, now_secs)
+            .unwrap_or(false)
+    } else {
+        ring.record_at(obs, now_secs).unwrap_or(false)
+    }
 }
 
 fn record_and_attach_under_history_lock(
@@ -641,11 +663,18 @@ fn record_and_attach_under_history_lock(
                     .map(pace_core::NonEmptyLabel::as_str),
                 win.budget_usd.map(pace_core::UsdAmount::to_tenth_cents),
             );
+            let allow_same_second_upgrade = recheck.claude_statusline_validated_present()
+                && !recheck.lock_failed
+                && provider.id == pace_core::ProviderId::ClaudePro
+                && source_class == "local"
+                && !is_budget;
             let ring = entries.entry(key).or_default();
-            if ring
-                .record_at(obs, snapshot.captured_at_unix_secs)
-                .unwrap_or(false)
-            {
+            if record_history_observation(
+                ring,
+                obs,
+                snapshot.captured_at_unix_secs,
+                allow_same_second_upgrade,
+            ) {
                 dirty = true;
             }
         }

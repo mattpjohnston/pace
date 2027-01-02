@@ -1218,6 +1218,48 @@ fn allowance_history_ring_detects_resets_gaps_and_plateaus()
 }
 
 #[test]
+fn allowance_history_same_second_upgrade_replaces_matching_cycle_tail_in_place()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut ring = AllowanceHistoryRing::new();
+    let t0 = 1_765_000_000;
+    let reset = t0 + 10_000;
+    let w5 = Some(WindowKind::Rolling5h);
+
+    assert!(ring.record_at(obs(t0, 20, w5, Some(reset)), t0)?);
+    // Standard record_at still ignores equal timestamps for unrelated providers/scopes.
+    assert!(!ring.record_at(obs(t0, 80, w5, Some(reset)), t0)?);
+    assert_eq!(ring.points()[0].used_percent, 20);
+
+    // Validated same-second upgrade replaces tail in place within the same reset cycle.
+    assert!(ring.record_at_allowing_same_second_upgrade(obs(t0, 80, w5, Some(reset)), t0)?);
+    assert_eq!(ring.len(), 1);
+    assert_eq!(ring.points()[0].observed_at_unix_secs, t0);
+    assert_eq!(ring.points()[0].used_percent, 80);
+
+    // Equal, lower, older, different-cycle, or different-window observations are ignored.
+    assert!(!ring.record_at_allowing_same_second_upgrade(obs(t0, 80, w5, Some(reset)), t0)?);
+    assert!(!ring.record_at_allowing_same_second_upgrade(obs(t0, 50, w5, Some(reset)), t0)?);
+    assert!(!ring.record_at_allowing_same_second_upgrade(obs(t0 - 1, 95, w5, Some(reset)), t0)?);
+    assert!(
+        !ring.record_at_allowing_same_second_upgrade(obs(t0, 95, w5, Some(reset + 18_000)), t0,)?
+    );
+    assert!(!ring.record_at_allowing_same_second_upgrade(
+        obs(t0, 95, Some(WindowKind::Weekly7d), Some(reset)),
+        t0,
+    )?);
+    assert_eq!(ring.len(), 1);
+    assert_eq!(ring.points()[0].used_percent, 80);
+
+    // Strict monotonicity continues to hold on subsequent timestamps.
+    assert!(
+        ring.record_at_allowing_same_second_upgrade(obs(t0 + 60, 85, w5, Some(reset)), t0 + 60,)?
+    );
+    assert_eq!(ring.len(), 2);
+    assert!(ring.points()[0].observed_at_unix_secs < ring.points()[1].observed_at_unix_secs);
+    Ok(())
+}
+
+#[test]
 fn allowance_history_ring_enforces_bounds_sanitization_and_wire_compat()
 -> Result<(), Box<dyn std::error::Error>> {
     let t0 = 1_765_000_000;

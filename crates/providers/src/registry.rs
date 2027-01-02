@@ -1165,6 +1165,13 @@ pub fn probe_local_system() -> DashboardSnapshot {
             &fps,
             &outcome,
         );
+    } else if post_claude_sl_fp != sweep.claude_statusline_fp {
+        snapshot = strip_superseded_claude_statusline(
+            snapshot,
+            &sweep.tier_b_slots,
+            &sweep.attached_budgets,
+        );
+        snapshot = reconcile_budgets_diagnostics(&fs, &clock, snapshot);
     }
     snapshot
 }
@@ -3090,7 +3097,18 @@ fn should_record_reconciled_observation(
         return false;
     }
     if !outcome.recheck.claude_statusline_ok() && p.id == ProviderId::ClaudePro {
-        return false;
+        let is_web = matches!(
+            b.source_health.unwrap_or(p.source_health),
+            SourceHealth::WebSession | SourceHealth::BrowserExtension
+        );
+        let only_local_budgets = matches!(
+            &p.state,
+            ProviderState::Active { windows, .. }
+                if !windows.is_empty() && windows.iter().all(|w| w.is_local_budget)
+        );
+        if !is_web && !only_local_budgets {
+            return false;
+        }
     }
     let eff_source = b.source_health.unwrap_or(p.source_health);
     outcome.recheck.web_ok_for(p.id)
@@ -3271,6 +3289,121 @@ fn strip_superseded_web_providers(
     pace_core::build_dashboard_evaluated_at(orig_captured, orig_eval, providers)
 }
 
+fn strip_single_claude_statusline_provider(
+    mut p: ProviderSnapshot,
+    attached_budgets: &crate::budgets::AttachedBudgetsMap,
+) -> ProviderSnapshot {
+    if p.id != ProviderId::ClaudePro
+        || matches!(
+            p.source_health,
+            SourceHealth::WebSession | SourceHealth::BrowserExtension
+        )
+    {
+        return p;
+    }
+    let acct_key = p.account_label.as_ref().map(|l| l.as_str().to_owned());
+    let rec = attached_budgets.get(&(p.id, acct_key));
+    let fallback_health = if p.detected_path.is_some() {
+        SourceHealth::DetectedNoApi
+    } else {
+        SourceHealth::Missing
+    };
+    match &mut p.state {
+        ProviderState::Unconfigured { .. } => p,
+        ProviderState::Degraded { reason } => {
+            let is_budget_degraded = rec.is_some_and(|r| {
+                r.promoted_or_degraded_from_unconfigured
+                    || (r.attached_withheld
+                        && crate::budgets::is_local_budget_withheld_message(reason.as_str()))
+            });
+            if is_budget_degraded {
+                p
+            } else {
+                make_unconfigured(
+                    p.id,
+                    fallback_health,
+                    p.detected_path,
+                    "Claude statusline changed; refreshing",
+                )
+            }
+        }
+        ProviderState::Active {
+            plan_label,
+            windows,
+            sparkline,
+            allowance_history,
+            top_attribution,
+        } => {
+            let before = windows.len();
+            windows.retain(|w| w.is_local_budget);
+            if windows.len() == before {
+                return p;
+            }
+            let kept_budget_attempt = p.last_attempt.take().filter(|a| {
+                a.detail
+                    .as_ref()
+                    .is_some_and(|d| crate::budgets::is_local_budget_withheld_message(d.as_str()))
+            });
+            if !windows.is_empty() {
+                p.source_health = SourceHealth::LiveLocal;
+                p.quota_model = Some(pace_core::QuotaModel::CreditBalance);
+                p.reset_tokens = None;
+                p.last_attempt = kept_budget_attempt;
+                *plan_label = crate::cache::static_label("Local budget");
+                sparkline.clear();
+                allowance_history.clear();
+                *top_attribution = None;
+                return p;
+            }
+            if let Some(att) = kept_budget_attempt
+                && let Some(detail) = att.detail.as_ref()
+            {
+                return make_degraded(p.id, p.detected_path, detail.as_str())
+                    .with_last_attempt(Some(att));
+            }
+            make_unconfigured(
+                p.id,
+                fallback_health,
+                p.detected_path,
+                "Claude statusline changed; refreshing",
+            )
+        }
+    }
+}
+
+fn strip_superseded_claude_statusline(
+    snapshot: DashboardSnapshot,
+    probed_slots: &TierBSlotMap,
+    attached_budgets: &crate::budgets::AttachedBudgetsMap,
+) -> DashboardSnapshot {
+    let orig_captured = snapshot.captured_at_unix_secs;
+    let orig_eval = snapshot.evaluated_at_unix_secs;
+    let mut providers: Vec<ProviderSnapshot> = snapshot
+        .providers
+        .into_iter()
+        .map(|p| strip_single_claude_statusline_provider(p, attached_budgets))
+        .collect();
+    retain_visible_providers(&mut providers);
+    normalize_account_active_with_configured(
+        &mut providers,
+        &configured_accounts_from_slots(probed_slots),
+    );
+    pace_core::build_dashboard_evaluated_at(orig_captured, orig_eval, providers)
+}
+
+const fn classify_claude_statusline_recheck(
+    ok: bool,
+    observed_present: bool,
+) -> crate::history::ClaudeStatuslineRecheckState {
+    if !ok {
+        crate::history::ClaudeStatuslineRecheckState::Changed
+    } else if observed_present {
+        crate::history::ClaudeStatuslineRecheckState::ValidatedPresent
+    } else {
+        crate::history::ClaudeStatuslineRecheckState::Ok
+    }
+}
+
 fn reconcile_post_lock_outcome(
     fs: &dyn FileSystem,
     clock: &dyn Clock,
@@ -3288,18 +3421,22 @@ fn reconcile_post_lock_outcome(
             &outcome.recheck,
             fps.pre_web_local_attempts,
         );
-        if let Some(root) = cache_root {
-            crate::history::attach_allowance_history(root, &mut snapshot);
-        }
+    }
+    if !outcome.recheck.claude_statusline_ok() {
+        snapshot = strip_superseded_claude_statusline(snapshot, tier_b_slots, fps.attached_budgets);
     }
     if outcome.auth_changed {
         snapshot = prune_changed_tier_b_slots(fs, snapshot, tier_b_slots);
     }
     if outcome.budgets_changed {
         snapshot = strip_superseded_local_budgets(snapshot, tier_b_slots, fps.attached_budgets);
-        if let Some(root) = cache_root {
-            crate::history::attach_allowance_history(root, &mut snapshot);
-        }
+    }
+    if let Some(root) = cache_root
+        && (!outcome.recheck.web_ok
+            || !outcome.recheck.claude_statusline_ok()
+            || outcome.budgets_changed)
+    {
+        crate::history::attach_allowance_history(root, &mut snapshot);
     }
     if outcome.unauth_conflict || !outcome.recheck.auth_ok() {
         let (reconciled2, _) =
@@ -3311,6 +3448,7 @@ fn reconcile_post_lock_outcome(
         }
     }
     if !outcome.recheck.web_ok
+        || !outcome.recheck.claude_statusline_ok()
         || outcome.auth_changed
         || outcome.budgets_changed
         || outcome.unauth_conflict
@@ -3482,11 +3620,10 @@ where
                 } else {
                     crate::history::PluginsRecheckState::Ok
                 },
-                claude_statusline_state: if claude_statusline_ok {
-                    crate::history::ClaudeStatuslineRecheckState::Ok
-                } else {
-                    crate::history::ClaudeStatuslineRecheckState::Changed
-                },
+                claude_statusline_state: classify_claude_statusline_recheck(
+                    claude_statusline_ok,
+                    fps.observed_claude_sl.is_some(),
+                ),
                 lock_failed: false,
             }
         },
@@ -3656,11 +3793,10 @@ fn commit_and_outcome_without_cache_root(
         } else {
             crate::history::PluginsRecheckState::Ok
         },
-        claude_statusline_state: if fps.post_claude_sl == fps.observed_claude_sl {
-            crate::history::ClaudeStatuslineRecheckState::Ok
-        } else {
-            crate::history::ClaudeStatuslineRecheckState::Changed
-        },
+        claude_statusline_state: classify_claude_statusline_recheck(
+            fps.post_claude_sl == fps.observed_claude_sl,
+            fps.observed_claude_sl.is_some(),
+        ),
         lock_failed: false,
     };
     LockedRecheckOutcome {
@@ -14073,79 +14209,18 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn overlapping_sweep_never_republishes_superseded_same_second_claude_statusline()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let now = 1_765_000_000_u64;
-        let reset = now + 10_000;
-        let tmp = tempfile::TempDir::new()?;
-        let home = tmp.path().to_string_lossy().into_owned();
-        let cache_dir = tmp.path().join(".cache");
-        let pace_dir = cache_dir.join("pace");
-        std::fs::create_dir_all(tmp.path().join(".claude"))?;
-        let payload_20 = format!(
-            r#"{{"rate_limits":{{"five_hour":{{"used_percentage":20.0,"resets_at":{reset}}}}}}}"#
-        );
-        let payload_80 = format!(
-            r#"{{"rate_limits":{{"five_hour":{{"used_percentage":80.0,"resets_at":{reset}}}}}}}"#
-        );
-        assert!(
-            crate::claude_pro::cache_claude_statusline_rate_limits_in_dir(
-                &payload_20,
-                &pace_dir,
-                None,
-                now,
-            )?
-        );
+    fn test_claude_statusline_payload(used_pct: f64, reset: u64) -> String {
+        format!(
+            r#"{{"rate_limits":{{"five_hour":{{"used_percentage":{used_pct:.1},"resets_at":{reset}}}}}}}"#
+        )
+    }
 
-        // Simulate a same-second hook update arriving AFTER the sweep read 20% and BEFORE commit.
-        let hook_dir = pace_dir.clone();
-        let hook_payload = payload_80;
-        crate::history::set_under_history_lock_hook_for_test(move || {
-            let _ = crate::claude_pro::cache_claude_statusline_rate_limits_in_dir(
-                &hook_payload,
-                &hook_dir,
-                None,
-                now,
-            );
-        });
-        let fs = crate::fs_adapter::RealFileSystem::with_home(&home);
-        let snap_path = pace_dir.join("last-snapshot.json");
-        let snap_s = snap_path.to_string_lossy().into_owned();
-        let opts = super::LiveProbeOpts {
-            persist_cache_root: Some(&cache_dir),
-            allow_macos_keychain: false,
-            force_live: true,
-            budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
-            secret_store: &crate::secret_store::NullSecretStore,
-        };
-        let _ = super::probe_live_and_persist(
-            &fs,
-            &super::NullCommandRunner,
-            &pace_core::VirtualClock::new(now),
-            Some(&snap_s),
-            None,
-            &opts,
-        );
-        assert!(!snap_path.exists());
-        if let Ok(raw_hist) = std::fs::read_to_string(pace_dir.join("allowance-history.json")) {
-            assert!(!raw_hist.contains(r#""used_percent":20"#), "{raw_hist}");
-        }
-        if let Ok(raw_obs) = std::fs::read_to_string(pace_dir.join("observations.json")) {
-            assert!(!raw_obs.contains(r#""used_percent":20"#), "{raw_obs}");
-        }
-
-        // Next sweep publishes 80% AND records 80% (not 20%) in allowance history.
-        let fresh = super::probe_live_and_persist(
-            &fs,
-            &super::NullCommandRunner,
-            &pace_core::VirtualClock::new(now),
-            Some(&snap_s),
-            None,
-            &opts,
-        );
-        assert!(snap_path.exists());
-        let claude = fresh
+    fn assert_active_claude_pct_and_hist(
+        snap: &pace_core::DashboardSnapshot,
+        expected_pct: u8,
+        expected_ts: u64,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let claude = snap
             .providers
             .iter()
             .find(|p| p.id == ProviderId::ClaudePro)
@@ -14158,12 +14233,114 @@ mod tests {
         else {
             return Err("expected Active Claude snapshot".into());
         };
-        assert_eq!(windows[0].used.percent_rounded(), 80);
-        assert_eq!(allowance_history.last().map(|pt| pt.used_percent), Some(80));
-        let payload_90 = format!(
-            r#"{{"observed_at":{now},"rate_limits":{{"five_hour":{{"used_percentage":90.0,"resets_at":{reset},"observed_at":{now}}}}}}}"#
+        assert_eq!(windows[0].used.percent_rounded(), expected_pct);
+        assert_eq!(allowance_history.len(), 1);
+        assert_eq!(allowance_history[0].observed_at_unix_secs, expected_ts);
+        assert_eq!(allowance_history[0].used_percent, expected_pct);
+        Ok(())
+    }
+
+    fn probe_test_live_at(
+        fs: &crate::fs_adapter::RealFileSystem,
+        cache_dir: &std::path::Path,
+        snap_path: Option<&str>,
+        now: u64,
+    ) -> pace_core::DashboardSnapshot {
+        super::probe_live_and_persist(
+            fs,
+            &super::NullCommandRunner,
+            &pace_core::VirtualClock::new(now),
+            snap_path,
+            None,
+            &super::LiveProbeOpts {
+                persist_cache_root: Some(cache_dir),
+                allow_macos_keychain: false,
+                force_live: true,
+                budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
+                secret_store: &crate::secret_store::NullSecretStore,
+            },
+        )
+    }
+
+    #[test]
+    fn overlapping_sweep_never_republishes_superseded_same_second_claude_statusline()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (now, tmp) = (1_765_000_000_u64, tempfile::TempDir::new()?);
+        let reset = now + 10_000;
+        let home = tmp.path().to_string_lossy().into_owned();
+        let (cache_dir, pace_dir) = (tmp.path().join(".cache"), tmp.path().join(".cache/pace"));
+        std::fs::create_dir_all(tmp.path().join(".claude"))?;
+        assert!(
+            crate::claude_pro::cache_claude_statusline_rate_limits_in_dir(
+                &test_claude_statusline_payload(60.0, reset),
+                &pace_dir,
+                None,
+                now,
+            )?
         );
-        std::fs::write(pace_dir.join("claude-statusline.json"), payload_90)?;
+
+        let (hook_dir, payload_80) = (
+            pace_dir.clone(),
+            test_claude_statusline_payload(80.0, reset),
+        );
+        crate::history::set_under_history_lock_hook_for_test(move || {
+            let _ = crate::claude_pro::cache_claude_statusline_rate_limits_in_dir(
+                &payload_80,
+                &hook_dir,
+                None,
+                now,
+            );
+        });
+        let fs = crate::fs_adapter::RealFileSystem::with_home(&home);
+        let snap_path = pace_dir.join("last-snapshot.json");
+        let snap_s = snap_path.to_string_lossy().into_owned();
+        let overlapped = probe_test_live_at(&fs, &cache_dir, Some(&snap_s), now);
+        assert!(!snap_path.exists() && overlapped.bottleneck.is_none());
+        let claude_overlapped: Vec<_> = overlapped
+            .providers
+            .iter()
+            .filter(|p| p.id == ProviderId::ClaudePro)
+            .cloned()
+            .collect();
+        assert!(matches!(
+            claude_overlapped.first().map(|p| &p.state),
+            Some(ProviderState::Unconfigured { .. })
+        ));
+        // Simulate desktop finish_tray_probe and pinned-warning persistence on the returned snapshot.
+        super::record_observation_in_cache(&cache_dir, &overlapped);
+        assert!(
+            pace_core::select_bottleneck_evaluated_at(
+                overlapped.captured_at_unix_secs,
+                pace_core::snapshot_ref_now(&overlapped),
+                &claude_overlapped,
+            )
+            .is_none()
+        );
+        assert!(
+            super::read_observations_file_nofollow(&pace_dir.join("observations.json"))
+                .unwrap_or_default()
+                .iter()
+                .all(|w| !(w.provider_id == ProviderId::ClaudePro
+                    && w.window.used.percent_rounded() == 60))
+        );
+
+        let fresh = probe_test_live_at(&fs, &cache_dir, Some(&snap_s), now);
+        assert!(snap_path.exists());
+        assert_active_claude_pct_and_hist(&fresh, 80, now)?;
+        let retained = super::read_observations_file_nofollow(&pace_dir.join("observations.json"))
+            .ok_or("expected typed observations.json")?;
+        assert!(retained.iter().any(|w| {
+            w.provider_id == ProviderId::ClaudePro && w.window.used.percent_rounded() == 80
+        }));
+        assert!(retained.iter().all(|w| {
+            !(w.provider_id == ProviderId::ClaudePro && w.window.used.percent_rounded() == 60)
+        }));
+        std::fs::write(
+            pace_dir.join("claude-statusline.json"),
+            format!(
+                r#"{{"observed_at":{now},"rate_limits":{{"five_hour":{{"used_percentage":90.0,"resets_at":{reset},"observed_at":{now}}}}}}}"#
+            ),
+        )?;
         assert!(
             super::load_cached_snapshot_at(
                 &fs,
@@ -14178,77 +14355,164 @@ mod tests {
     }
 
     #[test]
-    fn hook_racing_after_statusline_recheck_is_serialized_by_lock()
+    fn superseded_claude_statusline_preserves_local_budget_and_blocks_pinned_warning()
     -> Result<(), Box<dyn std::error::Error>> {
-        let now = 1_765_000_000_u64;
+        use pace_core::{BudgetConfig, BudgetPeriod, BudgetRule, UsdAmount};
+        let (now, tmp) = (1_765_000_000_u64, tempfile::TempDir::new()?);
         let reset = now + 10_000;
-        let tmp = tempfile::TempDir::new()?;
         let home = tmp.path().to_string_lossy().into_owned();
-        let cache_dir = tmp.path().join(".cache");
+        let (cfg_dir, cache_dir) = (tmp.path().join(".config"), tmp.path().join(".cache"));
         let pace_dir = cache_dir.join("pace");
-        std::fs::create_dir_all(tmp.path().join(".claude"))?;
-        let payload_20 = format!(
-            r#"{{"rate_limits":{{"five_hour":{{"used_percentage":20.0,"resets_at":{reset}}}}}}}"#
-        );
-        let payload_80 = format!(
-            r#"{{"rate_limits":{{"five_hour":{{"used_percentage":80.0,"resets_at":{reset}}}}}}}"#
-        );
+        let proj = tmp.path().join(".claude/projects/demo");
+        std::fs::create_dir_all(&proj)?;
+        std::fs::write(
+            proj.join("s.jsonl"),
+            r#"{"type":"assistant","timestamp":"2025-12-06T09:00:00Z","message":{"id":"m1","model":"claude-sonnet-4-20250514","usage":{"input_tokens":1000000,"output_tokens":500000}}}"#,
+        )?;
+        let mut bcfg = BudgetConfig::default();
+        bcfg.upsert(BudgetRule::new(
+            ProviderId::ClaudePro,
+            None,
+            BudgetPeriod::Daily,
+            UsdAmount::new(100.0)?,
+        )?)?;
+        crate::budgets::save_budgets_to_dir(&cfg_dir, &bcfg)?;
         assert!(
             crate::claude_pro::cache_claude_statusline_rate_limits_in_dir(
-                &payload_20,
+                &test_claude_statusline_payload(60.0, reset),
                 &pace_dir,
                 None,
                 now,
             )?
         );
+        let (hook_dir, payload_80) = (
+            pace_dir.clone(),
+            test_claude_statusline_payload(80.0, reset),
+        );
+        crate::history::set_under_history_lock_hook_for_test(move || {
+            let _ = crate::claude_pro::cache_claude_statusline_rate_limits_in_dir(
+                &payload_80,
+                &hook_dir,
+                None,
+                now,
+            );
+        });
+        let fs = crate::fs_adapter::RealFileSystem::with_home(&home);
+        let overlapped = probe_test_live_at(&fs, &cache_dir, None, now);
+        let claude = overlapped
+            .providers
+            .iter()
+            .find(|p| p.id == ProviderId::ClaudePro)
+            .ok_or("missing claude")?;
+        let ProviderState::Active { windows, .. } = &claude.state else {
+            return Err("expected independent local budget window preserved".into());
+        };
+        assert_eq!(windows.len(), 1);
+        assert!(windows[0].is_local_budget && windows[0].kind == WindowKind::DailyApi);
 
-        let hook_handle: std::sync::Arc<std::sync::Mutex<Option<std::thread::JoinHandle<()>>>> =
-            std::sync::Arc::new(std::sync::Mutex::new(None));
-        let hook_slot = std::sync::Arc::clone(&hook_handle);
-        let hook_dir = pace_dir.clone();
-        // Spawn a concurrent hook writer AFTER recheck sampled 20% and BEFORE atomic rename.
-        // Because dashboard publication holds `claude-statusline.lock`, the hook must wait until
-        // after `last-snapshot.json` is written and then invalidate it cleanly.
+        super::record_observation_in_cache(&cache_dir, &overlapped);
+        if let Some(b) = pace_core::select_bottleneck_evaluated_at(
+            overlapped.captured_at_unix_secs,
+            pace_core::snapshot_ref_now(&overlapped),
+            std::slice::from_ref(claude),
+        ) && let Some(w) = pace_core::extract_observed_warning_for_bottleneck(&overlapped, &b)
+        {
+            super::record_warning_in_cache(&cache_dir, w);
+        }
+        let retained = super::read_observations_file_nofollow(&pace_dir.join("observations.json"))
+            .unwrap_or_default();
+        assert!(retained.iter().all(|w| {
+            !(w.provider_id == ProviderId::ClaudePro
+                && (w.window.kind == WindowKind::Rolling5h
+                    || w.window.used.percent_rounded() == 60))
+        }));
+        Ok(())
+    }
+
+    #[test]
+    fn hook_racing_after_statusline_recheck_is_serialized_by_lock()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        };
+        let (now, tmp) = (1_765_000_000_u64, tempfile::TempDir::new()?);
+        let reset = now + 10_000;
+        let home = tmp.path().to_string_lossy().into_owned();
+        let (cache_dir, pace_dir) = (tmp.path().join(".cache"), tmp.path().join(".cache/pace"));
+        std::fs::create_dir_all(tmp.path().join(".claude"))?;
+        assert!(
+            crate::claude_pro::cache_claude_statusline_rate_limits_in_dir(
+                &test_claude_statusline_payload(20.0, reset),
+                &pace_dir,
+                None,
+                now,
+            )?
+        );
+        std::fs::write(
+            pace_dir.join("allowance-history.json"),
+            format!(
+                r#"{{"schema_version":1,"entries":{{"codex|local|rolling_5h|18000|[\"\",\"\"]":{{"points":[{{"observed_at_unix_secs":{now},"used_percent":15,"window_kind":"rolling_5h"}}],"last_resets_at_unix_secs":{reset}}}}}}}"#
+            ),
+        )?;
+
+        let hook_handle: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> =
+            Arc::new(Mutex::new(None));
+        let (hook_done, lock_contended) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let (hook_slot, done_h, contended_h, hook_dir) = (
+            Arc::clone(&hook_handle),
+            Arc::clone(&hook_done),
+            Arc::clone(&lock_contended),
+            pace_dir.clone(),
+        );
+        let payload_80 = test_claude_statusline_payload(80.0, reset);
         crate::history::set_before_commit_under_statusline_lock_hook_for_test(move || {
             let (tx, rx) = std::sync::mpsc::channel();
+            let done_t = Arc::clone(&done_h);
             let handle = std::thread::spawn(move || {
-                let _ = tx.send(());
+                let lp = hook_dir.join("claude-statusline.lock");
+                let blocked = crate::fs_adapter::open_lock_file_nofollow(&lp)
+                    .is_ok_and(|f| matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+                let _ = tx.send(blocked);
                 let _ = crate::claude_pro::cache_claude_statusline_rate_limits_in_dir(
                     &payload_80,
                     &hook_dir,
                     None,
                     now,
                 );
+                done_t.store(true, Ordering::SeqCst);
             });
-            let _ = rx.recv();
+            contended_h.store(rx.recv().unwrap_or(false), Ordering::SeqCst);
+            assert!(!done_h.load(Ordering::SeqCst));
             if let Ok(mut guard) = hook_slot.lock() {
                 *guard = Some(handle);
             }
         });
         let fs = crate::fs_adapter::RealFileSystem::with_home(&home);
         let snap_path = pace_dir.join("last-snapshot.json");
-        let _ = super::probe_live_and_persist(
-            &fs,
-            &super::NullCommandRunner,
-            &pace_core::VirtualClock::new(now),
-            Some(&snap_path.to_string_lossy()),
-            None,
-            &super::LiveProbeOpts {
-                persist_cache_root: Some(&cache_dir),
-                allow_macos_keychain: false,
-                force_live: true,
-                budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
-                secret_store: &crate::secret_store::NullSecretStore,
-            },
-        );
+        let snap_s = snap_path.to_string_lossy().into_owned();
+        let _ = probe_test_live_at(&fs, &cache_dir, Some(&snap_s), now);
         if let Ok(mut guard) = hook_handle.lock()
             && let Some(handle) = guard.take()
         {
             handle.join().map_err(|_| "hook thread panicked")?;
         }
-        assert!(
-            !snap_path.exists(),
-            "serialized hook must invalidate last-snapshot.json after dashboard rename completes"
+        assert!(lock_contended.load(Ordering::SeqCst) && hook_done.load(Ordering::SeqCst));
+        assert!(!snap_path.exists());
+
+        // Subsequent sweep at the SAME second `now` upgrades history tail 20% -> 80% in place.
+        let fresh = probe_test_live_at(&fs, &cache_dir, Some(&snap_s), now);
+        assert!(snap_path.exists());
+        assert_active_claude_pct_and_hist(&fresh, 80, now)?;
+        let hist: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(
+            pace_dir.join("allowance-history.json"),
+        )?)?;
+        assert_eq!(
+            hist["entries"][r#"codex|local|rolling_5h|18000|["",""]"#]["points"][0]["used_percent"],
+            15
         );
         Ok(())
     }
