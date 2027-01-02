@@ -4,7 +4,7 @@ Pace keeps one quiet, rectilinear visual language across Layer 0 (tray, Waybar, 
 
 ## Visual bar and typography
 
-- Native sans for names, filters, and verdicts; self-hosted bundled `Paper Mono` (`apps/gui/public/fonts/paper.woff2` with `OFL.txt`, zero CDN requests) for right-hand quota and reset readings at weight `500` (primary `%`) and `400` (reset text). Keep terminal font user-controlled.
+- Self-hosted bundled `Geist Sans` (`apps/gui/public/fonts/geist.woff2` with `OFL-geist.txt`, zero CDN requests) for names, filters, controls, and verdicts; self-hosted bundled `Paper Mono` (`apps/gui/public/fonts/paper.woff2` with `OFL.txt`, zero CDN requests) for right-hand quota and reset readings at weight `500` (primary `%`) and `400` (reset text). Keep terminal font user-controlled.
 - Reserve column width for the longest value so meter, elapsed band, pace tick, and reading columns stay aligned when numbers update or reset timing disappears.
 - Healthy activity stays neutral monochrome matching OS palettes. Reserve amber and crimson strictly for `BurningHot`, `Exhausted`, and `Degraded` paired with text or symbol markers.
 

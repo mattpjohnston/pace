@@ -1,6 +1,14 @@
 @import "tailwindcss";
 
 @font-face {
+  font-family: "Geist";
+  src: url("/fonts/geist.woff2") format("woff2");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
   font-family: "Paper Mono";
   src: url("/fonts/paper.woff2") format("woff2");
   font-weight: 100 800;
@@ -13,7 +21,10 @@
   --speed: 155ms;
   --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
   --spring: cubic-bezier(0.22, 1.15, 0.36, 1);
+  --font-sans:
+    "Geist", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --font-reading: "Paper Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --font-mono: var(--font-reading);
 
   /* Slate light palette (macOS Aqua calibrated default) */
   --surface: #ffffff;
@@ -54,8 +65,7 @@
   --radius-group: 12px;
   --radius-control: 7px;
 
-  font-family:
-    -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", system-ui, sans-serif;
+  font-family: var(--font-sans);
   background-color: var(--surface);
   color: var(--ink);
   scrollbar-color: var(--rule) transparent;
@@ -132,7 +142,6 @@ html[data-scheme="dark"][data-palette="stone"] {
 html[data-theme="macos"] {
   --radius-shell: 14px;
   --radius-control: 7px;
-  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", sans-serif;
 }
 
 html[data-theme="windows"] {
@@ -143,7 +152,6 @@ html[data-theme="windows"] {
   --radius-shell: 10px;
   --radius-group: 8px;
   --radius-control: 5px;
-  font-family: "Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
 }
 
 html[data-theme="windows"]:not([data-palette="stone"]) {
@@ -179,7 +187,6 @@ html[data-theme="linux"] {
   --radius-shell: 12px;
   --radius-group: 10px;
   --radius-control: 6px;
-  font-family: "Adwaita Sans", "Cantarell", "Inter", system-ui, sans-serif;
 }
 
 html[data-theme="linux"]:not([data-palette="stone"]) {

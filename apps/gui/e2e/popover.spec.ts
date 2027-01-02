@@ -1951,13 +1951,20 @@ test.describe("header warning handoff and Paper Mono column alignment", () => {
 
         await page.goto("/");
 
-        const fontLoaded = await page.evaluate(async () => {
+        const fontStatus = await page.evaluate(async () => {
           await document.fonts.ready;
-          return Array.from(document.fonts).some(
-            (face) => face.family.replace(/['"]/g, "") === "Paper Mono" && face.status === "loaded",
+          const loaded = new Set(
+            Array.from(document.fonts)
+              .filter((face) => face.status === "loaded")
+              .map((face) => face.family.replace(/['"]/g, "")),
           );
+          return {
+            geist: loaded.has("Geist"),
+            paperMono: loaded.has("Paper Mono"),
+          };
         });
-        expect(fontLoaded, `${cfg.name}: Paper Mono loaded`).toBe(true);
+        expect(fontStatus.geist, `${cfg.name}: Geist loaded`).toBe(true);
+        expect(fontStatus.paperMono, `${cfg.name}: Paper Mono loaded`).toBe(true);
 
         const section = page.locator('[data-provider-section="google_ultra"]');
         await expect(section).toBeVisible();
@@ -1982,8 +1989,11 @@ test.describe("header warning handoff and Paper Mono column alignment", () => {
         expect(typography.pctWeight, `${cfg.name}: pct weight`).toBe("500");
         expect(typography.resetFamily, `${cfg.name}: reset font`).toContain("Paper Mono");
         expect(typography.resetWeight, `${cfg.name}: reset weight`).toBe("400");
+        expect(typography.headingFamily, `${cfg.name}: heading Geist`).toContain("Geist");
         expect(typography.headingFamily, `${cfg.name}: heading sans`).not.toContain("Paper Mono");
+        expect(typography.filterFamily, `${cfg.name}: filter Geist`).toContain("Geist");
         expect(typography.filterFamily, `${cfg.name}: filter sans`).not.toContain("Paper Mono");
+        expect(typography.verdictFamily, `${cfg.name}: verdict Geist`).toContain("Geist");
         expect(typography.verdictFamily, `${cfg.name}: verdict sans`).not.toContain("Paper Mono");
 
         const checkGeometry = async (phase: string) => {
@@ -2220,7 +2230,7 @@ test("Usage & Spend tab, popover Today spend strip, chart scrubbing, Paper Mono 
     await expect(page.getByTestId("spend-token-split")).toContainText("30d split");
     await expect(page.getByTestId("spend-token-split")).toContainText("Reasoning");
 
-    // Verify bundled Paper Mono applies to spend numerals while KPI labels remain native sans.
+    // Verify bundled Paper Mono applies to spend numerals while KPI labels use Geist Sans.
     const spendTypography = await page.evaluate(async () => {
       await document.fonts.ready;
       const kpiVal = document.querySelector<HTMLElement>(".pace-spend-kpi-val");
@@ -2231,6 +2241,7 @@ test("Usage & Spend tab, popover Today spend strip, chart scrubbing, Paper Mono 
       };
     });
     expect(spendTypography.valFamily).toContain("Paper Mono");
+    expect(spendTypography.labelFamily).toContain("Geist");
     expect(spendTypography.labelFamily).not.toContain("Paper Mono");
 
     // First pointer click on unfocused chart selects the clicked earlier day (not today) without layout shift.
