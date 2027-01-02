@@ -151,6 +151,8 @@ pub struct ProviderProbeOutcome {
     pub(crate) claude_auth: Option<claude_pro::ClaudeSnapshotAuth>,
     /// Observed Claude statusline content fingerprint from the same read as the probe.
     pub(crate) claude_statusline_fp: Option<String>,
+    /// Whether the primary snapshot originated from `claude-statusline.json`.
+    pub(crate) claude_statusline_source: claude_pro::ClaudeStatuslineSource,
     /// Typed timeout override (`Some(true)` only on execution timeout; `None` keeps built-in heuristic).
     pub(crate) execution_timed_out: Option<bool>,
     /// Exact Tier B slot `(region, revision)` pairs probed during this adapter call.
@@ -166,6 +168,7 @@ impl ProviderProbeOutcome {
             extra_snapshots: Vec::new(),
             claude_auth: None,
             claude_statusline_fp: None,
+            claude_statusline_source: claude_pro::ClaudeStatuslineSource::None,
             execution_timed_out: None,
             tier_b_slots: Vec::new(),
         }
@@ -257,7 +260,7 @@ impl ProviderAdapter for ClaudeAdapter {
         detect_home_subdir(fs, &[".claude"])
     }
     fn probe(&self, ctx: &ProviderProbeContext<'_>) -> ProviderProbeOutcome {
-        let (snapshot, auth, statusline_fp) = claude_pro::probe_with_auth_statusline_and_options(
+        let out = claude_pro::probe_with_auth_statusline_and_options(
             ctx.fs,
             ctx.cmd,
             ctx.clock,
@@ -266,10 +269,11 @@ impl ProviderAdapter for ClaudeAdapter {
             ctx.allow_macos_keychain,
         );
         ProviderProbeOutcome {
-            snapshot,
+            snapshot: out.snapshot,
             extra_snapshots: Vec::new(),
-            claude_auth: Some(auth),
-            claude_statusline_fp: statusline_fp,
+            claude_auth: Some(out.auth),
+            claude_statusline_fp: out.statusline_fp,
+            claude_statusline_source: out.statusline_source,
             execution_timed_out: None,
             tier_b_slots: Vec::new(),
         }
@@ -756,10 +760,17 @@ fn load_auth_index_or_empty(fs: &dyn FileSystem) -> crate::secret_store::AuthInd
 type TierBSlotMap = std::collections::BTreeMap<(ProviderId, String), TierBProbedSlot>;
 type PreWebLocalAttempts = std::collections::BTreeMap<ProviderId, pace_core::RefreshAttempt>;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ClaudeStatuslineOwner {
+    instance_key: String,
+    is_active_reading: bool,
+}
+
 struct ProbeSweepResult {
     snapshot: DashboardSnapshot,
     claude_auth: claude_pro::ClaudeSnapshotAuth,
     claude_statusline_fp: Option<String>,
+    claude_statusline_owner: Option<ClaudeStatuslineOwner>,
     tier_b_slots: TierBSlotMap,
     attached_budgets: crate::budgets::AttachedBudgetsMap,
     pre_web_local_attempts: PreWebLocalAttempts,
@@ -770,17 +781,85 @@ struct ParallelProbeOutput {
     snapshots: Vec<(ProviderSnapshot, Vec<ProviderSnapshot>, u64)>,
     claude_auth: claude_pro::ClaudeSnapshotAuth,
     claude_statusline_fp: Option<String>,
+    claude_statusline_owner: Option<ClaudeStatuslineOwner>,
     tier_b_slots: TierBSlotMap,
     pre_web_local_attempts: PreWebLocalAttempts,
     timeout_overrides: std::collections::BTreeMap<String, bool>,
+}
+
+fn resolve_claude_statusline_owner(
+    is_web_merged: bool,
+    source: claude_pro::ClaudeStatuslineSource,
+    merged: &ProviderSnapshot,
+) -> Option<ClaudeStatuslineOwner> {
+    if is_web_merged {
+        return None;
+    }
+    match source {
+        claude_pro::ClaudeStatuslineSource::Reading => Some(ClaudeStatuslineOwner {
+            instance_key: merged.instance_key(),
+            is_active_reading: true,
+        }),
+        claude_pro::ClaudeStatuslineSource::Error => Some(ClaudeStatuslineOwner {
+            instance_key: merged.instance_key(),
+            is_active_reading: false,
+        }),
+        claude_pro::ClaudeStatuslineSource::None => None,
+    }
+}
+
+struct SingleAdapterProbe {
+    snap: ProviderSnapshot,
+    extras: Vec<ProviderSnapshot>,
+    ts: u64,
+    auth: Option<claude_pro::ClaudeSnapshotAuth>,
+    claude_statusline_fp: Option<String>,
+    claude_statusline_owner: Option<ClaudeStatuslineOwner>,
+    tier_b_slots: Vec<TierBProbedSlot>,
+    pre_web_attempt: Option<pace_core::RefreshAttempt>,
+    execution_timed_out: Option<bool>,
+}
+
+fn probe_single_adapter(
+    adapter: &dyn ProviderAdapter,
+    ctx_ref: &ProviderProbeContext<'_>,
+) -> SingleAdapterProbe {
+    let outcome = adapter.probe(ctx_ref);
+    let raw_local_attempt = outcome.snapshot.last_attempt.clone();
+    let merged =
+        crate::web_telemetry::merge_with_web_telemetry(ctx_ref.fs, ctx_ref.clock, outcome.snapshot);
+    let is_web_merged = matches!(
+        merged.source_health,
+        SourceHealth::WebSession | SourceHealth::BrowserExtension
+    );
+    let pre_web_attempt = is_web_merged.then_some(raw_local_attempt).flatten();
+    let auth = outcome.claude_auth.map(|a| {
+        if is_web_merged {
+            claude_pro::ClaudeSnapshotAuth::NonOauth
+        } else {
+            a
+        }
+    });
+    let claude_statusline_owner =
+        resolve_claude_statusline_owner(is_web_merged, outcome.claude_statusline_source, &merged);
+    SingleAdapterProbe {
+        snap: merged,
+        extras: outcome.extra_snapshots,
+        ts: ctx_ref.clock.now_unix_secs(),
+        auth,
+        claude_statusline_fp: outcome.claude_statusline_fp,
+        claude_statusline_owner,
+        tier_b_slots: outcome.tier_b_slots,
+        pre_web_attempt,
+        execution_timed_out: outcome.execution_timed_out,
+    }
 }
 
 fn run_adapters_parallel(
     registry: &ProviderRegistry,
     ctx_ref: &ProviderProbeContext<'_>,
 ) -> ParallelProbeOutput {
-    let fs = ctx_ref.fs;
-    let clock = ctx_ref.clock;
+    let (fs, clock) = (ctx_ref.fs, ctx_ref.clock);
     thread::scope(|s| {
         let handles: Vec<_> = registry
             .adapters()
@@ -790,37 +869,7 @@ fn run_adapters_parallel(
                 let adapter_ref = adapter.as_ref();
                 (
                     id,
-                    s.spawn(move || {
-                        let outcome = adapter_ref.probe(ctx_ref);
-                        let raw_local_attempt = outcome.snapshot.last_attempt.clone();
-                        let merged = crate::web_telemetry::merge_with_web_telemetry(
-                            fs,
-                            clock,
-                            outcome.snapshot,
-                        );
-                        let is_web_merged = matches!(
-                            merged.source_health,
-                            SourceHealth::WebSession | SourceHealth::BrowserExtension
-                        );
-                        let pre_web_attempt = is_web_merged.then_some(raw_local_attempt).flatten();
-                        let auth = outcome.claude_auth.map(|a| {
-                            if is_web_merged {
-                                claude_pro::ClaudeSnapshotAuth::NonOauth
-                            } else {
-                                a
-                            }
-                        });
-                        (
-                            merged,
-                            outcome.extra_snapshots,
-                            clock.now_unix_secs(),
-                            auth,
-                            outcome.claude_statusline_fp,
-                            outcome.tier_b_slots,
-                            pre_web_attempt,
-                            outcome.execution_timed_out,
-                        )
-                    }),
+                    s.spawn(move || probe_single_adapter(adapter_ref, ctx_ref)),
                 )
             })
             .collect();
@@ -828,36 +877,50 @@ fn run_adapters_parallel(
         let mut results = Vec::with_capacity(handles.len());
         let mut claude_auth = claude_pro::ClaudeSnapshotAuth::NonOauth;
         let mut claude_statusline_fp = None;
+        let mut claude_statusline_owner = None;
         let mut tier_b_slots = TierBSlotMap::new();
         let mut pre_web_local_attempts = PreWebLocalAttempts::new();
         let mut timeout_overrides = std::collections::BTreeMap::new();
         for (id, handle) in handles {
-            let (snap, extras, ts, auth, sl_fp, probed_slots, pre_web_attempt, timed_out_opt) =
-                handle.join().unwrap_or_else(|_| {
-                    let (s, e, t, a) = panicked_provider_result(fs, clock, id);
-                    (s, e, t, a, None, Vec::new(), None, Some(false))
-                });
-            if let Some(flag) = timed_out_opt {
-                timeout_overrides.insert(snap.instance_key(), flag);
+            let item = handle.join().unwrap_or_else(|_| {
+                let (snap, extras, ts, auth) = panicked_provider_result(fs, clock, id);
+                SingleAdapterProbe {
+                    snap,
+                    extras,
+                    ts,
+                    auth,
+                    claude_statusline_fp: None,
+                    claude_statusline_owner: None,
+                    tier_b_slots: Vec::new(),
+                    pre_web_attempt: None,
+                    execution_timed_out: Some(false),
+                }
+            });
+            if let Some(flag) = item.execution_timed_out {
+                timeout_overrides.insert(item.snap.instance_key(), flag);
             }
-            if let Some(a) = auth {
+            if let Some(a) = item.auth {
                 claude_auth = a;
             }
-            if let Some(fp) = sl_fp {
+            if let Some(fp) = item.claude_statusline_fp {
                 claude_statusline_fp = Some(fp);
             }
-            if let Some(att) = pre_web_attempt {
+            if let Some(owner) = item.claude_statusline_owner {
+                claude_statusline_owner = Some(owner);
+            }
+            if let Some(att) = item.pre_web_attempt {
                 pre_web_local_attempts.insert(id, att);
             }
-            for slot in probed_slots {
+            for slot in item.tier_b_slots {
                 tier_b_slots.insert((slot.provider, slot.account_label.clone()), slot);
             }
-            results.push((snap, extras, ts));
+            results.push((item.snap, item.extras, item.ts));
         }
         ParallelProbeOutput {
             snapshots: results,
             claude_auth,
             claude_statusline_fp,
+            claude_statusline_owner,
             tier_b_slots,
             pre_web_local_attempts,
             timeout_overrides,
@@ -890,6 +953,7 @@ fn probe_all_with_registry_detailed(
         snapshots,
         mut claude_auth,
         claude_statusline_fp,
+        claude_statusline_owner,
         tier_b_slots,
         pre_web_local_attempts,
         timeout_overrides,
@@ -967,6 +1031,7 @@ fn probe_all_with_registry_detailed(
         snapshot: build_dashboard(dashboard_now, normalized),
         claude_auth,
         claude_statusline_fp,
+        claude_statusline_owner,
         tier_b_slots,
         attached_budgets,
         pre_web_local_attempts,
@@ -1143,6 +1208,7 @@ pub fn probe_local_system() -> DashboardSnapshot {
             post_plugins: &post_plugins_fp,
             observed_claude_sl: &sweep.claude_statusline_fp,
             post_claude_sl: &post_claude_sl_fp,
+            claude_statusline_owner: sweep.claude_statusline_owner.as_ref(),
             attached_budgets: &sweep.attached_budgets,
             pre_web_local_attempts: &sweep.pre_web_local_attempts,
         };
@@ -1165,9 +1231,12 @@ pub fn probe_local_system() -> DashboardSnapshot {
             &fps,
             &outcome,
         );
-    } else if post_claude_sl_fp != sweep.claude_statusline_fp {
+    } else if post_claude_sl_fp != sweep.claude_statusline_fp
+        && let Some(owner) = sweep.claude_statusline_owner.as_ref()
+    {
         snapshot = strip_superseded_claude_statusline(
             snapshot,
+            &owner.instance_key,
             &sweep.tier_b_slots,
             &sweep.attached_budgets,
         );
@@ -3026,6 +3095,7 @@ struct SweepFingerprints<'a> {
     post_plugins: &'a Option<String>,
     observed_claude_sl: &'a Option<String>,
     post_claude_sl: &'a Option<String>,
+    claude_statusline_owner: Option<&'a ClaudeStatuslineOwner>,
     attached_budgets: &'a crate::budgets::AttachedBudgetsMap,
     pre_web_local_attempts: &'a PreWebLocalAttempts,
 }
@@ -3096,7 +3166,11 @@ fn should_record_reconciled_observation(
     if !outcome.recheck.plugins_ok() && matches!(p.id, ProviderId::Custom(_)) {
         return false;
     }
-    if !outcome.recheck.claude_statusline_ok() && p.id == ProviderId::ClaudePro {
+    if outcome
+        .recheck
+        .claude_statusline_changed_owner()
+        .is_some_and(|owner| p.instance_key() == owner)
+    {
         let is_web = matches!(
             b.source_health.unwrap_or(p.source_health),
             SourceHealth::WebSession | SourceHealth::BrowserExtension
@@ -3291,9 +3365,10 @@ fn strip_superseded_web_providers(
 
 fn strip_single_claude_statusline_provider(
     mut p: ProviderSnapshot,
+    owner_instance_key: &str,
     attached_budgets: &crate::budgets::AttachedBudgetsMap,
 ) -> ProviderSnapshot {
-    if p.id != ProviderId::ClaudePro
+    if p.instance_key() != owner_instance_key
         || matches!(
             p.source_health,
             SourceHealth::WebSession | SourceHealth::BrowserExtension
@@ -3308,6 +3383,16 @@ fn strip_single_claude_statusline_provider(
     } else {
         SourceHealth::Missing
     };
+    let make_unconf = |label: Option<pace_core::NonEmptyLabel>, path: Option<String>| {
+        let mut out = make_unconfigured(
+            p.id,
+            fallback_health,
+            path,
+            "Claude statusline changed; refreshing",
+        );
+        out.account_label = label;
+        out
+    };
     match &mut p.state {
         ProviderState::Unconfigured { .. } => p,
         ProviderState::Degraded { reason } => {
@@ -3319,12 +3404,7 @@ fn strip_single_claude_statusline_provider(
             if is_budget_degraded {
                 p
             } else {
-                make_unconfigured(
-                    p.id,
-                    fallback_health,
-                    p.detected_path,
-                    "Claude statusline changed; refreshing",
-                )
+                make_unconf(p.account_label, p.detected_path)
             }
         }
         ProviderState::Active {
@@ -3358,21 +3438,19 @@ fn strip_single_claude_statusline_provider(
             if let Some(att) = kept_budget_attempt
                 && let Some(detail) = att.detail.as_ref()
             {
-                return make_degraded(p.id, p.detected_path, detail.as_str())
+                let mut deg = make_degraded(p.id, p.detected_path, detail.as_str())
                     .with_last_attempt(Some(att));
+                deg.account_label = p.account_label;
+                return deg;
             }
-            make_unconfigured(
-                p.id,
-                fallback_health,
-                p.detected_path,
-                "Claude statusline changed; refreshing",
-            )
+            make_unconf(p.account_label, p.detected_path)
         }
     }
 }
 
 fn strip_superseded_claude_statusline(
     snapshot: DashboardSnapshot,
+    owner_instance_key: &str,
     probed_slots: &TierBSlotMap,
     attached_budgets: &crate::budgets::AttachedBudgetsMap,
 ) -> DashboardSnapshot {
@@ -3381,7 +3459,7 @@ fn strip_superseded_claude_statusline(
     let mut providers: Vec<ProviderSnapshot> = snapshot
         .providers
         .into_iter()
-        .map(|p| strip_single_claude_statusline_provider(p, attached_budgets))
+        .map(|p| strip_single_claude_statusline_provider(p, owner_instance_key, attached_budgets))
         .collect();
     retain_visible_providers(&mut providers);
     normalize_account_active_with_configured(
@@ -3391,16 +3469,26 @@ fn strip_superseded_claude_statusline(
     pace_core::build_dashboard_evaluated_at(orig_captured, orig_eval, providers)
 }
 
-const fn classify_claude_statusline_recheck(
+fn classify_claude_statusline_recheck(
     ok: bool,
     observed_present: bool,
+    owner: Option<&ClaudeStatuslineOwner>,
 ) -> crate::history::ClaudeStatuslineRecheckState {
     if !ok {
-        crate::history::ClaudeStatuslineRecheckState::Changed
-    } else if observed_present {
-        crate::history::ClaudeStatuslineRecheckState::ValidatedPresent
+        crate::history::ClaudeStatuslineRecheckState::Changed {
+            owner_instance_key: owner.map(|o| o.instance_key.clone()),
+        }
+    } else if observed_present
+        && let Some(o) = owner
+        && o.is_active_reading
+    {
+        crate::history::ClaudeStatuslineRecheckState::ValidatedReading {
+            instance_key: o.instance_key.clone(),
+        }
     } else {
-        crate::history::ClaudeStatuslineRecheckState::Ok
+        crate::history::ClaudeStatuslineRecheckState::Ok {
+            owner_instance_key: owner.map(|o| o.instance_key.clone()),
+        }
     }
 }
 
@@ -3413,6 +3501,8 @@ fn reconcile_post_lock_outcome(
     fps: &SweepFingerprints<'_>,
     outcome: &LockedRecheckOutcome,
 ) -> DashboardSnapshot {
+    let claude_stripped =
+        !outcome.recheck.claude_statusline_ok() && fps.claude_statusline_owner.is_some();
     if !outcome.recheck.web_ok {
         snapshot = strip_superseded_web_providers(
             snapshot,
@@ -3422,8 +3512,16 @@ fn reconcile_post_lock_outcome(
             fps.pre_web_local_attempts,
         );
     }
-    if !outcome.recheck.claude_statusline_ok() {
-        snapshot = strip_superseded_claude_statusline(snapshot, tier_b_slots, fps.attached_budgets);
+    if let Some(owner) = fps
+        .claude_statusline_owner
+        .filter(|_| !outcome.recheck.claude_statusline_ok())
+    {
+        snapshot = strip_superseded_claude_statusline(
+            snapshot,
+            &owner.instance_key,
+            tier_b_slots,
+            fps.attached_budgets,
+        );
     }
     if outcome.auth_changed {
         snapshot = prune_changed_tier_b_slots(fs, snapshot, tier_b_slots);
@@ -3432,9 +3530,7 @@ fn reconcile_post_lock_outcome(
         snapshot = strip_superseded_local_budgets(snapshot, tier_b_slots, fps.attached_budgets);
     }
     if let Some(root) = cache_root
-        && (!outcome.recheck.web_ok
-            || !outcome.recheck.claude_statusline_ok()
-            || outcome.budgets_changed)
+        && (!outcome.recheck.web_ok || claude_stripped || outcome.budgets_changed)
     {
         crate::history::attach_allowance_history(root, &mut snapshot);
     }
@@ -3448,7 +3544,7 @@ fn reconcile_post_lock_outcome(
         }
     }
     if !outcome.recheck.web_ok
-        || !outcome.recheck.claude_statusline_ok()
+        || claude_stripped
         || outcome.auth_changed
         || outcome.budgets_changed
         || outcome.unauth_conflict
@@ -3623,6 +3719,7 @@ where
                 claude_statusline_state: classify_claude_statusline_recheck(
                     claude_statusline_ok,
                     fps.observed_claude_sl.is_some(),
+                    fps.claude_statusline_owner,
                 ),
                 lock_failed: false,
             }
@@ -3796,6 +3893,7 @@ fn commit_and_outcome_without_cache_root(
         claude_statusline_state: classify_claude_statusline_recheck(
             fps.post_claude_sl == fps.observed_claude_sl,
             fps.observed_claude_sl.is_some(),
+            fps.claude_statusline_owner,
         ),
         lock_failed: false,
     };
@@ -3834,6 +3932,30 @@ fn sample_post_sweep_fingerprints(fs: &dyn FileSystem) -> PostSweepFingerprints 
     }
 }
 
+fn resolve_observed_claude_statusline(
+    claude_restored: bool,
+    previous: Option<&LoadedCachedSnapshot>,
+    preserved: &DashboardSnapshot,
+    sweep_fp: Option<String>,
+    sweep_owner: Option<ClaudeStatuslineOwner>,
+) -> (Option<String>, Option<ClaudeStatuslineOwner>) {
+    if !claude_restored {
+        return (sweep_fp, sweep_owner);
+    }
+    let prev_fp = previous.and_then(|p| p.claude_statusline_fingerprint.clone());
+    let owner = prev_fp.as_ref().and_then(|_| {
+        preserved
+            .providers
+            .iter()
+            .find(|p| p.id == ProviderId::ClaudePro && p.account_label.is_none())
+            .map(|p| ClaudeStatuslineOwner {
+                instance_key: p.instance_key(),
+                is_active_reading: false,
+            })
+    });
+    (prev_fp, owner)
+}
+
 fn probe_live_and_persist_with_configs(
     fs: &dyn FileSystem,
     cmd: &dyn CommandRunner,
@@ -3864,31 +3986,29 @@ fn probe_live_and_persist_with_configs(
         plugins_load,
         &budgets_load,
     );
-    let fresh_claude_auth = sweep.claude_auth;
-    let snapshot_now = sweep.snapshot.captured_at_unix_secs;
+    let (fresh_claude_auth, snapshot_now) =
+        (sweep.claude_auth, sweep.snapshot.captured_at_unix_secs);
     let post = sample_post_sweep_fingerprints(fs);
     // Only retain prior snapshots across timeouts when they belong to the same plugins config.
-    let prior_matches_plugins = previous.is_some_and(|p| p.plugins_fingerprint == pre_plugins_fp);
-    let prev_auth = previous
-        .filter(|_| prior_matches_plugins)
-        .map(|p| &p.claude_auth);
+    let prev_matching = previous.filter(|p| p.plugins_fingerprint == pre_plugins_fp);
+    let prev_auth = prev_matching.map(|p| &p.claude_auth);
     let strip_prev_local_budgets =
         previous.is_some_and(|p| p.budgets_fingerprint != pre_budgets_fp);
     let (preserved, claude_restored) = preserve_recent_live_on_timeout_inner(
-        previous
-            .filter(|_| prior_matches_plugins)
-            .map(|p| &p.snapshot),
+        prev_matching.map(|p| &p.snapshot),
         sweep.snapshot,
         snapshot_now,
         RECENT_LIVE_GRACE_SECS,
         strip_prev_local_budgets,
         Some(&sweep.timeout_overrides),
     );
-    let observed_claude_sl_fp = if claude_restored {
-        previous.and_then(|p| p.claude_statusline_fingerprint.clone())
-    } else {
-        sweep.claude_statusline_fp
-    };
+    let (observed_claude_sl_fp, claude_statusline_owner) = resolve_observed_claude_statusline(
+        claude_restored,
+        previous,
+        &preserved,
+        sweep.claude_statusline_fp,
+        sweep.claude_statusline_owner,
+    );
     let (mut snapshot, unauth_conflict) = reconcile_pre_lock_sweep(
         fs,
         clock,
@@ -3911,6 +4031,7 @@ fn probe_live_and_persist_with_configs(
         post_plugins: &post.plugins_fp,
         observed_claude_sl: &observed_claude_sl_fp,
         post_claude_sl: &post.claude_sl_fp,
+        claude_statusline_owner: claude_statusline_owner.as_ref(),
         attached_budgets: &sweep.attached_budgets,
         pre_web_local_attempts: &sweep.pre_web_local_attempts,
     };
@@ -8940,7 +9061,9 @@ mod tests {
             auth_state,
             budgets_ok: true,
             plugins_state: crate::history::PluginsRecheckState::Ok,
-            claude_statusline_state: crate::history::ClaudeStatuslineRecheckState::Ok,
+            claude_statusline_state: crate::history::ClaudeStatuslineRecheckState::Ok {
+                owner_instance_key: None,
+            },
             lock_failed: false,
         };
         let ok_false = crate::history::record_and_attach_allowance_history_if_state_unchanged(
@@ -9042,7 +9165,9 @@ mod tests {
                 auth_state: crate::history::AuthRecheckState::Ok,
                 budgets_ok: false,
                 plugins_state: crate::history::PluginsRecheckState::Ok,
-                claude_statusline_state: crate::history::ClaudeStatuslineRecheckState::Ok,
+                claude_statusline_state: crate::history::ClaudeStatuslineRecheckState::Ok {
+                    owner_instance_key: None,
+                },
                 lock_failed: false,
             },
         );
@@ -12434,7 +12559,9 @@ mod tests {
             auth_state: crate::history::AuthRecheckState::Ok,
             budgets_ok: true,
             plugins_state: crate::history::PluginsRecheckState::Ok,
-            claude_statusline_state: crate::history::ClaudeStatuslineRecheckState::Ok,
+            claude_statusline_state: crate::history::ClaudeStatuslineRecheckState::Ok {
+                owner_instance_key: None,
+            },
             lock_failed: false,
         };
         let sanitized = super::strip_superseded_web_providers(
@@ -12682,7 +12809,9 @@ mod tests {
             auth_state: crate::history::AuthRecheckState::Ok,
             budgets_ok: true,
             plugins_state: crate::history::PluginsRecheckState::Ok,
-            claude_statusline_state: crate::history::ClaudeStatuslineRecheckState::Ok,
+            claude_statusline_state: crate::history::ClaudeStatuslineRecheckState::Ok {
+                owner_instance_key: None,
+            },
             lock_failed: false,
         };
         let sanitized = super::strip_superseded_web_providers(
@@ -13041,7 +13170,9 @@ mod tests {
             auth_state: crate::history::AuthRecheckState::Ok,
             budgets_ok: true,
             plugins_state: crate::history::PluginsRecheckState::Ok,
-            claude_statusline_state: crate::history::ClaudeStatuslineRecheckState::Ok,
+            claude_statusline_state: crate::history::ClaudeStatuslineRecheckState::Ok {
+                owner_instance_key: None,
+            },
             lock_failed: false,
         };
         let sanitized = super::strip_superseded_web_providers(
@@ -13087,7 +13218,9 @@ mod tests {
             auth_state: crate::history::AuthRecheckState::Ok,
             budgets_ok: true,
             plugins_state: crate::history::PluginsRecheckState::Ok,
-            claude_statusline_state: crate::history::ClaudeStatuslineRecheckState::Ok,
+            claude_statusline_state: crate::history::ClaudeStatuslineRecheckState::Ok {
+                owner_instance_key: None,
+            },
             lock_failed: false,
         };
         let cases = [
@@ -13426,7 +13559,9 @@ mod tests {
             auth_state: crate::history::AuthRecheckState::Ok,
             budgets_ok: false,
             plugins_state: crate::history::PluginsRecheckState::Ok,
-            claude_statusline_state: crate::history::ClaudeStatuslineRecheckState::Ok,
+            claude_statusline_state: crate::history::ClaudeStatuslineRecheckState::Ok {
+                owner_instance_key: None,
+            },
             lock_failed: false,
         };
         let after_web = super::strip_superseded_web_providers(
@@ -13687,6 +13822,7 @@ mod tests {
             post_plugins: &None,
             observed_claude_sl: &None,
             post_claude_sl: &None,
+            claude_statusline_owner: None,
             attached_budgets: &empty_budgets,
             pre_web_local_attempts: &empty_pre,
         };
@@ -13799,7 +13935,9 @@ mod tests {
             auth_state: crate::history::AuthRecheckState::Ok,
             budgets_ok: true,
             plugins_state: crate::history::PluginsRecheckState::Ok,
-            claude_statusline_state: crate::history::ClaudeStatuslineRecheckState::Ok,
+            claude_statusline_state: crate::history::ClaudeStatuslineRecheckState::Ok {
+                owner_instance_key: None,
+            },
             lock_failed: false,
         };
         let sanitized = super::strip_superseded_web_providers(
@@ -14323,6 +14461,14 @@ mod tests {
                 .all(|w| !(w.provider_id == ProviderId::ClaudePro
                     && w.window.used.percent_rounded() == 60))
         );
+        // Verify rejected 60% was NOT persisted into allowance-history.json before follow-up sweep.
+        if let Ok(raw_hist) = std::fs::read_to_string(pace_dir.join("allowance-history.json")) {
+            let hist: serde_json::Value = serde_json::from_str(&raw_hist)?;
+            assert!(
+                hist["entries"][r#"claude-pro|local|rolling_5h|18000|["",""]"#].is_null(),
+                "{raw_hist}"
+            );
+        }
 
         let fresh = probe_test_live_at(&fs, &cache_dir, Some(&snap_s), now);
         assert!(snap_path.exists());
@@ -14452,7 +14598,7 @@ mod tests {
         std::fs::write(
             pace_dir.join("allowance-history.json"),
             format!(
-                r#"{{"schema_version":1,"entries":{{"codex|local|rolling_5h|18000|[\"\",\"\"]":{{"points":[{{"observed_at_unix_secs":{now},"used_percent":15,"window_kind":"rolling_5h"}}],"last_resets_at_unix_secs":{reset}}}}}}}"#
+                r#"{{"schema_version":1,"entries":{{"chatgpt-plus|local|rolling_5h|18000|[\"\",\"\"]":{{"points":[{{"observed_at_unix_secs":{now},"used_percent":15,"window_kind":"rolling_5h"}}],"last_resets_at_unix_secs":{reset}}}}}}}"#
             ),
         )?;
 
@@ -14511,8 +14657,145 @@ mod tests {
             pace_dir.join("allowance-history.json"),
         )?)?;
         assert_eq!(
-            hist["entries"][r#"codex|local|rolling_5h|18000|["",""]"#]["points"][0]["used_percent"],
+            hist["entries"][r#"chatgpt-plus|local|rolling_5h|18000|["",""]"#]["points"][0]["used_percent"],
             15
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn superseded_claude_statusline_preserves_independent_named_usage_json_sibling()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (now, tmp) = (1_765_000_000_u64, tempfile::TempDir::new()?);
+        let reset = now + 10_000;
+        let home = tmp.path().to_string_lossy().into_owned();
+        let (cache_dir, pace_dir) = (tmp.path().join(".cache"), tmp.path().join(".cache/pace"));
+        std::fs::create_dir_all(tmp.path().join(".claude"))?;
+        assert!(
+            crate::claude_pro::cache_claude_statusline_rate_limits_in_dir(
+                &test_claude_statusline_payload(60.0, reset),
+                &pace_dir,
+                None,
+                now,
+            )?
+        );
+        std::fs::write(
+            pace_dir.join("usage.json"),
+            format!(
+                r#"{{"providers":{{"claude-pro":{{"plan_label":"Claude Pro","observed_at_unix":{now},"accounts":[{{"account_label":"Work","plan_label":"Claude Max","active":true,"observed_at_unix":{now},"windows":[{{"kind":"rolling_5h","used_ratio":0.85,"resets_at_unix":{reset}}}]}}]}}}}}}"#
+            ),
+        )?;
+        let (hook_dir, payload_80) = (pace_dir, test_claude_statusline_payload(80.0, reset));
+        crate::history::set_under_history_lock_hook_for_test(move || {
+            let _ = crate::claude_pro::cache_claude_statusline_rate_limits_in_dir(
+                &payload_80,
+                &hook_dir,
+                None,
+                now,
+            );
+        });
+        let fs = crate::fs_adapter::RealFileSystem::with_home(&home);
+        let overlapped = probe_test_live_at(&fs, &cache_dir, None, now);
+        let claudes: Vec<_> = overlapped
+            .providers
+            .iter()
+            .filter(|p| p.id == ProviderId::ClaudePro)
+            .collect();
+        let unique_labels: std::collections::BTreeSet<_> = claudes
+            .iter()
+            .map(|p| {
+                p.account_label
+                    .as_ref()
+                    .map(pace_core::NonEmptyLabel::as_str)
+            })
+            .collect();
+        assert_eq!(unique_labels.len(), claudes.len());
+        let primary = claudes
+            .iter()
+            .find(|p| p.account_label.is_none())
+            .ok_or("missing primary anonymous claude")?;
+        assert!(matches!(primary.state, ProviderState::Unconfigured { .. }));
+        let work = claudes
+            .iter()
+            .find(|p| {
+                p.account_label
+                    .as_ref()
+                    .map(pace_core::NonEmptyLabel::as_str)
+                    == Some("Work")
+            })
+            .ok_or("missing independent Work sibling")?;
+        let ProviderState::Active { windows, .. } = &work.state else {
+            return Err("expected Work sibling to remain Active".into());
+        };
+        assert_eq!(windows[0].used.percent_rounded(), 85);
+        Ok(())
+    }
+
+    #[test]
+    fn same_second_history_upgrade_never_applies_to_named_sibling_or_expired_statusline()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (now, tmp) = (1_765_000_000_u64, tempfile::TempDir::new()?);
+        let reset = now + 10_000;
+        let home = tmp.path().to_string_lossy().into_owned();
+        let (cache_dir, pace_dir) = (tmp.path().join(".cache"), tmp.path().join(".cache/pace"));
+        std::fs::create_dir_all(tmp.path().join(".claude"))?;
+        assert!(
+            crate::claude_pro::cache_claude_statusline_rate_limits_in_dir(
+                &test_claude_statusline_payload(20.0, reset),
+                &pace_dir,
+                None,
+                now,
+            )?
+        );
+        std::fs::write(
+            pace_dir.join("usage.json"),
+            format!(
+                r#"{{"providers":{{"claude-pro":{{"plan_label":"Claude Pro","observed_at_unix":{now},"accounts":[{{"account_label":"Work","plan_label":"Claude Max","active":true,"observed_at_unix":{now},"windows":[{{"kind":"rolling_5h","used_ratio":0.85,"resets_at_unix":{reset}}}]}}]}}}}}}"#
+            ),
+        )?;
+        let primary_key = r#"claude-pro|local|rolling_5h|18000|["",""]"#;
+        let work_key = r#"claude-pro|local|rolling_5h|18000|["Work",""]"#;
+        std::fs::write(
+            pace_dir.join("allowance-history.json"),
+            format!(
+                r#"{{"schema_version":1,"entries":{{"{primary_esc}":{{"points":[{{"observed_at_unix_secs":{now},"used_percent":10,"window_kind":"rolling_5h"}}],"last_resets_at_unix_secs":{reset}}},"{work_esc}":{{"points":[{{"observed_at_unix_secs":{now},"used_percent":50,"window_kind":"rolling_5h"}}],"last_resets_at_unix_secs":{reset}}}}}}}"#,
+                primary_esc = primary_key.replace('"', r#"\""#),
+                work_esc = work_key.replace('"', r#"\""#),
+            ),
+        )?;
+        let fs = crate::fs_adapter::RealFileSystem::with_home(&home);
+        let _ = probe_test_live_at(&fs, &cache_dir, None, now);
+        let hist: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(
+            pace_dir.join("allowance-history.json"),
+        )?)?;
+        assert_eq!(
+            hist["entries"][primary_key]["points"][0]["used_percent"],
+            20
+        );
+        assert_eq!(hist["entries"][work_key]["points"][0]["used_percent"], 50);
+
+        // Expired statusline produces a stable fingerprint while usage.json fallback wins:
+        // same-second upgrade MUST NOT trigger for the fallback reading.
+        let expired_ts = now - 8 * 86_400;
+        std::fs::write(
+            pace_dir.join("claude-statusline.json"),
+            format!(
+                r#"{{"observed_at":{expired_ts},"rate_limits":{{"five_hour":{{"used_percentage":10.0,"resets_at":{expired_ts}}}}}}}"#
+            ),
+        )?;
+        std::fs::write(
+            pace_dir.join("usage.json"),
+            format!(
+                r#"{{"providers":{{"claude-pro":{{"plan_label":"Claude Pro","observed_at_unix":{now},"windows":[{{"kind":"rolling_5h","used_ratio":0.85,"resets_at_unix":{reset}}}]}}}}}}"#
+            ),
+        )?;
+        let _ = probe_test_live_at(&fs, &cache_dir, None, now);
+        let hist_after: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(
+            pace_dir.join("allowance-history.json"),
+        )?)?;
+        assert_eq!(
+            hist_after["entries"][primary_key]["points"][0]["used_percent"],
+            20
         );
         Ok(())
     }

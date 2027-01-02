@@ -113,11 +113,27 @@ pub(crate) type ScopedBudgetWindowKey = (
 );
 
 /// Claude statusline recheck disposition under `claude-statusline.lock`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ClaudeStatuslineRecheckState {
-    Ok,
-    ValidatedPresent,
-    Changed,
+    /// Fingerprint matched (or unvalidated helper path), not eligible for same-second tail upgrade.
+    Ok { owner_instance_key: Option<String> },
+    /// Live statusline reading owned by `instance_key` matched under `claude-statusline.lock`.
+    ValidatedReading { instance_key: String },
+    /// Statusline changed mid-sweep or lock failed; only `owner_instance_key` (if any) is skipped.
+    Changed { owner_instance_key: Option<String> },
+}
+
+impl ClaudeStatuslineRecheckState {
+    pub(crate) fn into_changed(self) -> Self {
+        match self {
+            Self::Ok { owner_instance_key } | Self::Changed { owner_instance_key } => {
+                Self::Changed { owner_instance_key }
+            }
+            Self::ValidatedReading { instance_key } => Self::Changed {
+                owner_instance_key: Some(instance_key),
+            },
+        }
+    }
 }
 
 /// Outcome of re-checking external fingerprint state while holding `allowance-history.lock`.
@@ -147,17 +163,28 @@ impl HistoryRecheck {
     }
 
     pub(crate) const fn claude_statusline_ok(&self) -> bool {
-        matches!(
+        !matches!(
             self.claude_statusline_state,
-            ClaudeStatuslineRecheckState::Ok | ClaudeStatuslineRecheckState::ValidatedPresent
+            ClaudeStatuslineRecheckState::Changed { .. }
         )
     }
 
-    pub(crate) const fn claude_statusline_validated_present(&self) -> bool {
-        matches!(
-            self.claude_statusline_state,
-            ClaudeStatuslineRecheckState::ValidatedPresent
-        )
+    pub(crate) fn claude_statusline_changed_owner(&self) -> Option<&str> {
+        match &self.claude_statusline_state {
+            ClaudeStatuslineRecheckState::Changed { owner_instance_key } => {
+                owner_instance_key.as_deref()
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) const fn claude_statusline_validated_reading_owner(&self) -> Option<&str> {
+        match &self.claude_statusline_state {
+            ClaudeStatuslineRecheckState::ValidatedReading { instance_key } => {
+                Some(instance_key.as_str())
+            }
+            _ => None,
+        }
     }
 
     const fn all_ok(&self) -> bool {
@@ -540,9 +567,13 @@ where
                 PluginsRecheckState::Changed
             },
             claude_statusline_state: if ok {
-                ClaudeStatuslineRecheckState::Ok
+                ClaudeStatuslineRecheckState::Ok {
+                    owner_instance_key: None,
+                }
             } else {
-                ClaudeStatuslineRecheckState::Changed
+                ClaudeStatuslineRecheckState::Changed {
+                    owner_instance_key: None,
+                }
             },
             lock_failed: false,
         }
@@ -550,11 +581,12 @@ where
 }
 
 fn should_skip_history_window(
-    provider_id: pace_core::ProviderId,
+    provider: &ProviderSnapshot,
     source_class: &str,
     is_budget: bool,
     recheck: &HistoryRecheck,
 ) -> bool {
+    let provider_id = provider.id;
     (!recheck.web_ok_for(provider_id) && matches!(source_class, "web" | "ext"))
         || (!recheck.auth_ok()
             && (source_class == "api"
@@ -566,10 +598,10 @@ fn should_skip_history_window(
                 )))
         || (!recheck.budgets_ok && is_budget)
         || (!recheck.plugins_ok() && matches!(provider_id, pace_core::ProviderId::Custom(_)))
-        || (!recheck.claude_statusline_ok()
-            && provider_id == pace_core::ProviderId::ClaudePro
-            && matches!(source_class, "local" | "api")
-            && !is_budget)
+        || (!is_budget
+            && recheck
+                .claude_statusline_changed_owner()
+                .is_some_and(|owner| provider.instance_key() == owner))
 }
 
 fn record_history_observation(
@@ -620,7 +652,7 @@ fn record_and_attach_under_history_lock(
                 continue;
             };
             let is_budget = pace_core::is_attached_local_budget_window(provider.id, win);
-            if should_skip_history_window(provider.id, source_class, is_budget, recheck) {
+            if should_skip_history_window(provider, source_class, is_budget, recheck) {
                 continue;
             }
             let Some(obs) = observation_from_window(provider, win, snapshot.captured_at_unix_secs)
@@ -663,11 +695,12 @@ fn record_and_attach_under_history_lock(
                     .map(pace_core::NonEmptyLabel::as_str),
                 win.budget_usd.map(pace_core::UsdAmount::to_tenth_cents),
             );
-            let allow_same_second_upgrade = recheck.claude_statusline_validated_present()
-                && !recheck.lock_failed
-                && provider.id == pace_core::ProviderId::ClaudePro
+            let allow_same_second_upgrade = !recheck.lock_failed
+                && !is_budget
                 && source_class == "local"
-                && !is_budget;
+                && recheck
+                    .claude_statusline_validated_reading_owner()
+                    .is_some_and(|owner| provider.instance_key() == owner);
             let ring = entries.entry(key).or_default();
             if record_history_observation(
                 ring,
@@ -704,7 +737,7 @@ where
     let run_fail_closed = |snapshot: &mut DashboardSnapshot, recheck: FRecheck, commit: FCommit| {
         let mut r = recheck();
         r.lock_failed = true;
-        r.claude_statusline_state = ClaudeStatuslineRecheckState::Changed;
+        r.claude_statusline_state = r.claude_statusline_state.into_changed();
         if acquire_tier_b_lock {
             r.auth_state = AuthRecheckState::Invalidated;
         }
@@ -745,7 +778,9 @@ where
                     auth_state: AuthRecheckState::Invalidated,
                     budgets_ok: false,
                     plugins_state: PluginsRecheckState::Changed,
-                    claude_statusline_state: ClaudeStatuslineRecheckState::Changed,
+                    claude_statusline_state: ClaudeStatuslineRecheckState::Changed {
+                        owner_instance_key: None,
+                    },
                     lock_failed: true,
                 },
                 |f| f(),
@@ -755,7 +790,7 @@ where
                 recheck.lock_failed = true;
             }
             if !statusline_lock_ok {
-                recheck.claude_statusline_state = ClaudeStatuslineRecheckState::Changed;
+                recheck.claude_statusline_state = recheck.claude_statusline_state.into_changed();
                 recheck.lock_failed = true;
             }
             record_and_attach_under_history_lock(&dir, snapshot, &recheck);

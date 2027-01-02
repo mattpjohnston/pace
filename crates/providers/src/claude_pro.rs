@@ -2340,6 +2340,25 @@ fn enrich_statusline_with_oauth_metadata(
     (snap, ClaudeSnapshotAuth::NonOauth)
 }
 
+/// Provenance of the primary `ClaudePro` snapshot produced by a local probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClaudeStatuslineSource {
+    /// Active reading directly built from `claude-statusline.json`.
+    Reading,
+    /// `Degraded` snapshot directly caused by a `claude-statusline.json` read/parse error.
+    Error,
+    /// Snapshot came from OAuth, `usage.json` fallback, or `Unconfigured` (not statusline).
+    None,
+}
+
+/// Output of probing local Claude telemetry together with statusline cache metadata.
+pub(crate) struct ClaudeProbeOutput {
+    pub(crate) snapshot: ProviderSnapshot,
+    pub(crate) auth: ClaudeSnapshotAuth,
+    pub(crate) statusline_fp: Option<String>,
+    pub(crate) statusline_source: ClaudeStatuslineSource,
+}
+
 fn select_live_claude_snapshot(
     fresh_statusline: Option<&ClaudeStatuslineCache>,
     oauth_entry: Option<&ResolvedOauthEntry>,
@@ -2348,7 +2367,7 @@ fn select_live_claude_snapshot(
     now_secs: u64,
     sparkline: Vec<u8>,
     attribution: Option<AttributionSummary>,
-) -> Option<(ProviderSnapshot, ClaudeSnapshotAuth)> {
+) -> Option<(ProviderSnapshot, ClaudeSnapshotAuth, ClaudeStatuslineSource)> {
     if let Some(sl) = fresh_statusline
         && let Some(snap) = build_statusline_snapshot(
             sl,
@@ -2359,12 +2378,9 @@ fn select_live_claude_snapshot(
             attribution.clone(),
         )
     {
-        return Some(enrich_statusline_with_oauth_metadata(
-            snap,
-            sl,
-            oauth_entry,
-            now_secs,
-        ));
+        let (enriched, auth) =
+            enrich_statusline_with_oauth_metadata(snap, sl, oauth_entry, now_secs);
+        return Some((enriched, auth, ClaudeStatuslineSource::Reading));
     }
 
     let valid_statusline = statusline.filter(|sl| {
@@ -2390,12 +2406,9 @@ fn select_live_claude_snapshot(
             attribution.clone(),
         )
     {
-        return Some(enrich_statusline_with_oauth_metadata(
-            snap,
-            sl,
-            oauth_entry,
-            now_secs,
-        ));
+        let (enriched, auth) =
+            enrich_statusline_with_oauth_metadata(snap, sl, oauth_entry, now_secs);
+        return Some((enriched, auth, ClaudeStatuslineSource::Reading));
     }
     if let Some(oauth) = oauth_entry
         && let Some(snap) = build_oauth_snapshot(
@@ -2417,7 +2430,7 @@ fn select_live_claude_snapshot(
                         fingerprint: fp.clone(),
                     }
                 });
-        return Some((snap, auth));
+        return Some((snap, auth, ClaudeStatuslineSource::None));
     }
     valid_statusline.and_then(|sl| {
         let snap = build_statusline_snapshot(
@@ -2428,12 +2441,9 @@ fn select_live_claude_snapshot(
             sparkline,
             attribution,
         )?;
-        Some(enrich_statusline_with_oauth_metadata(
-            snap,
-            sl,
-            oauth_entry,
-            now_secs,
-        ))
+        let (enriched, auth) =
+            enrich_statusline_with_oauth_metadata(snap, sl, oauth_entry, now_secs);
+        Some((enriched, auth, ClaudeStatuslineSource::Reading))
     })
 }
 
@@ -2496,7 +2506,7 @@ struct ClaudeFinalizeCtx<'a> {
 fn finalize_claude_probe_snapshot(
     ctx: ClaudeFinalizeCtx<'_>,
     oauth_res: OauthResolution,
-) -> (ProviderSnapshot, ClaudeSnapshotAuth) {
+) -> (ProviderSnapshot, ClaudeSnapshotAuth, ClaudeStatuslineSource) {
     let has_live_source = oauth_res.entry.is_some()
         || ctx
             .statusline
@@ -2509,7 +2519,7 @@ fn finalize_claude_probe_snapshot(
     } else {
         (None, Vec::new())
     };
-    if let Some((mut snap, auth)) = select_live_claude_snapshot(
+    if let Some((mut snap, auth, source)) = select_live_claude_snapshot(
         ctx.fresh_statusline,
         oauth_res.entry.as_ref(),
         ctx.statusline,
@@ -2522,7 +2532,7 @@ fn finalize_claude_probe_snapshot(
         {
             snap.last_attempt = oauth_res.attempt_failure;
         }
-        return (snap, auth);
+        return (snap, auth, source);
     }
     if let Some(mut cached) = resolve_cache_fallback(
         ProviderId::ClaudePro,
@@ -2533,7 +2543,11 @@ fn finalize_claude_probe_snapshot(
         if oauth_res.attempt_failure.is_some() {
             cached.last_attempt = oauth_res.attempt_failure;
         }
-        return (cached, ClaudeSnapshotAuth::NonOauth);
+        return (
+            cached,
+            ClaudeSnapshotAuth::NonOauth,
+            ClaudeStatuslineSource::None,
+        );
     }
     (
         unconfigured_claude_snapshot(
@@ -2544,6 +2558,7 @@ fn finalize_claude_probe_snapshot(
             ctx.post_now_secs,
         ),
         ClaudeSnapshotAuth::NonOauth,
+        ClaudeStatuslineSource::None,
     )
 }
 
@@ -2554,18 +2569,19 @@ pub(crate) fn probe_with_auth_statusline_and_options(
     cache: &CacheLoad,
     persist_cache_root: Option<&Path>,
     allow_macos_keychain: bool,
-) -> (ProviderSnapshot, ClaudeSnapshotAuth, Option<String>) {
+) -> ClaudeProbeOutput {
     let Some(home) = fs.home_dir() else {
-        return (
-            make_unconfigured(
+        return ClaudeProbeOutput {
+            snapshot: make_unconfigured(
                 ProviderId::ClaudePro,
                 SourceHealth::Missing,
                 None,
                 "No HOME directory available",
             ),
-            ClaudeSnapshotAuth::NonOauth,
-            None,
-        );
+            auth: ClaudeSnapshotAuth::NonOauth,
+            statusline_fp: None,
+            statusline_source: ClaudeStatuslineSource::None,
+        };
     };
 
     let claude_dir = join_path(home, &[".claude"]);
@@ -2578,11 +2594,12 @@ pub(crate) fn probe_with_auth_statusline_and_options(
     let statusline = match statusline_res {
         Ok(sl) => sl,
         Err(err) => {
-            return (
-                make_degraded(ProviderId::ClaudePro, detected_path, &err),
-                ClaudeSnapshotAuth::NonOauth,
+            return ClaudeProbeOutput {
+                snapshot: make_degraded(ProviderId::ClaudePro, detected_path, &err),
+                auth: ClaudeSnapshotAuth::NonOauth,
                 statusline_fp,
-            );
+                statusline_source: ClaudeStatuslineSource::Error,
+            };
         }
     };
     let gen_ctx = OauthResolveCtx {
@@ -2613,7 +2630,7 @@ pub(crate) fn probe_with_auth_statusline_and_options(
     );
     // Re-read wall clock after potentially slow OAuth fetch so countdowns match post-request time.
     let post_now_secs = clock.now_unix_secs();
-    let (snap, auth) = finalize_claude_probe_snapshot(
+    let (snapshot, auth, statusline_source) = finalize_claude_probe_snapshot(
         ClaudeFinalizeCtx {
             fs,
             clock,
@@ -2627,7 +2644,12 @@ pub(crate) fn probe_with_auth_statusline_and_options(
         },
         oauth_res,
     );
-    (snap, auth, statusline_fp)
+    ClaudeProbeOutput {
+        snapshot,
+        auth,
+        statusline_fp,
+        statusline_source,
+    }
 }
 
 pub(crate) fn probe_with_auth_and_options(
@@ -2638,7 +2660,7 @@ pub(crate) fn probe_with_auth_and_options(
     persist_cache_root: Option<&Path>,
     allow_macos_keychain: bool,
 ) -> (ProviderSnapshot, ClaudeSnapshotAuth) {
-    let (snap, auth, _) = probe_with_auth_statusline_and_options(
+    let out = probe_with_auth_statusline_and_options(
         fs,
         cmd,
         clock,
@@ -2646,7 +2668,7 @@ pub(crate) fn probe_with_auth_and_options(
         persist_cache_root,
         allow_macos_keychain,
     );
-    (snap, auth)
+    (out.snapshot, out.auth)
 }
 
 fn unconfigured_claude_snapshot(
