@@ -19415,7 +19415,11 @@ mod tests {
         let codex_file = codex_target.join("rollout-in-cache.jsonl");
         fs::write(
             &codex_file,
-            r#"{"type":"event_msg","timestamp":"2026-12-20T09:00:00Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100000,"output_tokens":20000}}}}"#,
+            concat!(
+                r#"{"type":"turn_context","timestamp":"2026-12-20T08:59:59Z","payload":{"model":"gpt-5"}}"#,
+                "\n",
+                r#"{"type":"event_msg","timestamp":"2026-12-20T09:00:00Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100000,"output_tokens":20000}}}}"#,
+            ),
         )?;
         symlink(cache.join("codex"), home.path().join(".codex"))?;
 
@@ -19431,6 +19435,10 @@ mod tests {
             false,
         );
         assert_eq!(live.today.total_tokens, 120_000);
+        assert!(
+            live.today.cost_usd > 0.0,
+            "expected positive priced Codex cost"
+        );
         assert_eq!(live.by_provider.len(), 1);
         assert_eq!(live.by_provider[0].provider_id, ProviderId::ChatGptPlus);
 
@@ -19445,6 +19453,7 @@ mod tests {
             false,
         );
         assert_eq!(pruned.today.total_tokens, 120_000);
+        assert!(pruned.today.cost_usd > 0.0);
         assert!((pruned.today.cost_usd - live.today.cost_usd).abs() < 1e-9);
         assert_eq!(pruned.by_provider.len(), 1);
         assert_eq!(pruned.by_provider[0].provider_id, ProviderId::ChatGptPlus);

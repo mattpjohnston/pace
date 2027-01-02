@@ -930,16 +930,7 @@ fn read_statusline_candidates_and_fingerprint(
         }
         hex
     });
-    let result = chosen.map_or_else(
-        || {
-            if !saw_valid_file && let Some(err) = first_err {
-                Err(err)
-            } else {
-                Ok(None)
-            }
-        },
-        |sl| Ok(Some(sl)),
-    );
+    let result = chosen.map_or_else(|| first_err.map_or(Ok(None), Err), |sl| Ok(Some(sl)));
     (result, fp)
 }
 
@@ -5262,6 +5253,64 @@ attributes:
             return Err("expected Active snapshot".into());
         };
         assert_eq!(windows[1].used.percent_rounded(), 70);
+        Ok(())
+    }
+
+    #[test]
+    fn corrupt_primary_statusline_not_masked_by_expired_legacy_fallback_but_recovers_on_fresh()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::{load_statusline_cache, probe_with_auth_and_options};
+
+        let now = 1_797_700_000_u64;
+        let home = TempDir::new()?;
+        let pace_dir = home.path().join(".cache/pace");
+        let legacy_dir = home.path().join(".cache/rex-quota");
+        fs::create_dir_all(&pace_dir)?;
+        fs::create_dir_all(&legacy_dir)?;
+        fs::create_dir_all(home.path().join(".claude"))?;
+        fs::write(pace_dir.join("claude-statusline.json"), "{corrupt-primary")?;
+
+        // 1. Expired valid legacy fallback must NOT silence the corrupt primary error.
+        let expired_ts = now - super::STATUSLINE_STALE_SECS - 600;
+        fs::write(
+            legacy_dir.join("claude-statusline.json"),
+            format!(
+                r#"{{"observed_at":{expired_ts},"rate_limits":{{"five_hour":{{"used_percentage":15.0,"resets_at":{}}}}}}}"#,
+                expired_ts + 10_000
+            ),
+        )?;
+        let fs_handle = RealFileSystem::with_home(home.path().to_string_lossy().into_owned());
+        assert!(
+            load_statusline_cache(&fs_handle, &home.path().to_string_lossy(), now).is_err(),
+            "expired legacy file must not mask corrupt primary statusline"
+        );
+        let (deg_snap, _) = probe_with_auth_and_options(
+            &fs_handle,
+            &FakeCmd::new(None, None),
+            &VirtualClock::new(now),
+            &CacheLoad::Missing,
+            None,
+            false,
+        );
+        assert!(matches!(deg_snap.state, ProviderState::Degraded { .. }));
+
+        // 2. Fresh valid legacy fallback still recovers cleanly over a corrupt primary.
+        fs::write(
+            legacy_dir.join("claude-statusline.json"),
+            format!(
+                r#"{{"observed_at":{now},"rate_limits":{{"five_hour":{{"used_percentage":33.0,"resets_at":{}}}}}}}"#,
+                now + 10_000
+            ),
+        )?;
+        let loaded = load_statusline_cache(&fs_handle, &home.path().to_string_lossy(), now)?
+            .ok_or("expected fresh legacy recovery")?;
+        assert_eq!(
+            loaded
+                .rate_limits
+                .and_then(|l| l.five_hour)
+                .map(|w| super::statusline_pct_ppm(w.used_percentage)),
+            Some(330_000)
+        );
         Ok(())
     }
 }

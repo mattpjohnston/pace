@@ -2430,16 +2430,46 @@ mod tests {
 
         let ext = TempDir::new()?;
         let ext_pace = ext.path().join("pace");
-        std::fs::create_dir_all(&ext_pace)?;
+        let ext_tel = ext_pace.join("web-telemetry");
+        std::fs::create_dir_all(&ext_tel)?;
         std::fs::write(
             ext_pace.join("last-snapshot.json"),
             r#"{"snapshot":{"providers":[{"id":"claude_pro","account_label":"Work"}]}}"#,
         )?;
-        let home = TempDir::new()?;
-        symlink(ext.path(), home.path().join(".cache"))?;
-        let fs = RealFileSystem::with_home(home.path().to_string_lossy().into_owned());
+        let ext_claude_tel = ext_tel.join("claude-pro.json");
+        std::fs::write(
+            &ext_claude_tel,
+            r#"{"schema_version":1,"provider":"claude_pro","source":"webview","plan_label":"Claude Web","account_label":"ExternalWeb","captured_at_unix_secs":1765000000,"windows":[{"kind":"rolling_5h","used_ratio":0.1,"elapsed_ratio":0.5,"window_secs":18000}]}"#,
+        )?;
+
+        // 1. Symlinked `.cache` ancestor blocks both snapshot and web-telemetry discovery.
+        let home1 = TempDir::new()?;
+        symlink(ext.path(), home1.path().join(".cache"))?;
+        let fs1 = RealFileSystem::with_home(home1.path().to_string_lossy().into_owned());
         assert_eq!(
-            super::detect_known_accounts_for_provider(&fs, ProviderId::ClaudePro),
+            super::detect_known_accounts_for_provider(&fs1, ProviderId::ClaudePro),
+            Vec::<String>::new()
+        );
+
+        // 2. Symlinked `web-telemetry` dir blocks web account discovery.
+        let home2 = TempDir::new()?;
+        let pace2 = home2.path().join(".cache/pace");
+        std::fs::create_dir_all(&pace2)?;
+        symlink(&ext_tel, pace2.join("web-telemetry"))?;
+        let fs2 = RealFileSystem::with_home(home2.path().to_string_lossy().into_owned());
+        assert_eq!(
+            super::detect_known_accounts_for_provider(&fs2, ProviderId::ClaudePro),
+            Vec::<String>::new()
+        );
+
+        // 3. Symlinked leaf `claude-pro.json` blocks web account discovery.
+        let home3 = TempDir::new()?;
+        let tel3 = home3.path().join(".cache/pace/web-telemetry");
+        std::fs::create_dir_all(&tel3)?;
+        symlink(&ext_claude_tel, tel3.join("claude-pro.json"))?;
+        let fs3 = RealFileSystem::with_home(home3.path().to_string_lossy().into_owned());
+        assert_eq!(
+            super::detect_known_accounts_for_provider(&fs3, ProviderId::ClaudePro),
             Vec::<String>::new()
         );
         Ok(())

@@ -1,6 +1,6 @@
 use crate::cache::{
     default_duration_for_kind, join_path, make_degraded, make_stale_attempt, make_unconfigured,
-    parse_rfc3339_unix, push_unique_path, resolve_window_with_anchor, static_label,
+    parse_rfc3339_unix, resolve_window_with_anchor, static_label,
 };
 use pace_core::{
     Clock, FileSystem, FsError, NonEmptyLabel, ProviderId, ProviderSnapshot, ProviderState,
@@ -203,22 +203,18 @@ pub fn web_telemetry_path(cache_root: &Path, id: ProviderId) -> PathBuf {
         .join(format!("{}.json", id.cli_slug()))
 }
 
-fn web_telemetry_candidates(fs: &dyn FileSystem, id: ProviderId) -> Vec<String> {
-    let filename = format!("{}.json", id.cli_slug());
-    let mut candidates = Vec::new();
+fn web_telemetry_dir_specs(fs: &dyn FileSystem) -> Vec<(String, Vec<&'static str>)> {
+    let mut specs = Vec::new();
     if let Some(cache) = fs.cache_dir() {
-        push_unique_path(
-            &mut candidates,
-            join_path(&cache, &["pace", "web-telemetry", &filename]),
-        );
+        specs.push((cache, vec!["pace", "web-telemetry"]));
     }
     if let Some(home) = fs.home_dir() {
-        push_unique_path(
-            &mut candidates,
-            join_path(home, &[".cache", "pace", "web-telemetry", &filename]),
-        );
+        let home_cache = join_path(home, &[".cache"]);
+        if !specs.iter().any(|(base, _)| base == &home_cache) {
+            specs.push((home.to_owned(), vec![".cache", "pace", "web-telemetry"]));
+        }
     }
-    candidates
+    specs
 }
 
 /// Loads `web-telemetry/<provider>.json` for `id` if web connectors support that provider.
@@ -228,8 +224,15 @@ pub fn load_web_telemetry(fs: &dyn FileSystem, id: ProviderId) -> WebTelemetryLo
         return WebTelemetryLoad::Missing;
     }
 
-    for path in web_telemetry_candidates(fs, id) {
-        match fs.read_bytes_bounded(&path, MAX_WEB_TELEMETRY_FILE_BYTES) {
+    let filename = format!("{}.json", id.cli_slug());
+    for (base, subdirs) in web_telemetry_dir_specs(fs) {
+        let dir = match crate::cache::check_real_parent_dir(fs, &base, &subdirs) {
+            Ok(Some(dir)) => dir,
+            Ok(None) => continue,
+            Err(err) => return WebTelemetryLoad::Corrupt(err.to_string()),
+        };
+        let path = join_path(&dir, &[&filename]);
+        match fs.read_regular_bytes_bounded(&path, MAX_WEB_TELEMETRY_FILE_BYTES) {
             Ok((bytes, truncated)) => {
                 if truncated || bytes.len() > MAX_WEB_TELEMETRY_FILE_BYTES {
                     return WebTelemetryLoad::Corrupt(format!(
@@ -540,24 +543,6 @@ pub fn web_connector_attention_path(cache_root: &Path, id: ProviderId) -> PathBu
         .join(format!("{}.attention.json", id.cli_slug()))
 }
 
-fn connector_attention_candidates(fs: &dyn FileSystem, id: ProviderId) -> Vec<String> {
-    let filename = format!("{}.attention.json", id.cli_slug());
-    let mut candidates = Vec::new();
-    if let Some(cache) = fs.cache_dir() {
-        push_unique_path(
-            &mut candidates,
-            join_path(&cache, &["pace", "web-telemetry", &filename]),
-        );
-    }
-    if let Some(home) = fs.home_dir() {
-        push_unique_path(
-            &mut candidates,
-            join_path(home, &[".cache", "pace", "web-telemetry", &filename]),
-        );
-    }
-    candidates
-}
-
 /// Loads mirrored non-secret web-connector attention state for `id`, if present and valid.
 #[must_use]
 pub fn load_web_connector_attention(
@@ -567,8 +552,15 @@ pub fn load_web_connector_attention(
     if !supports_web_connector(id) {
         return None;
     }
-    for path in connector_attention_candidates(fs, id) {
-        match fs.read_bytes_bounded(&path, MAX_WEB_TELEMETRY_FILE_BYTES) {
+    let filename = format!("{}.attention.json", id.cli_slug());
+    for (base, subdirs) in web_telemetry_dir_specs(fs) {
+        let dir = match crate::cache::check_real_parent_dir(fs, &base, &subdirs) {
+            Ok(Some(dir)) => dir,
+            Ok(None) => continue,
+            Err(_) => return None,
+        };
+        let path = join_path(&dir, &[&filename]);
+        match fs.read_regular_bytes_bounded(&path, MAX_WEB_TELEMETRY_FILE_BYTES) {
             Ok((bytes, false)) => {
                 let raw = std::str::from_utf8(&bytes).ok()?;
                 let parsed = serde_json::from_str::<WebConnectorAttentionFile>(raw).ok()?;
@@ -659,28 +651,36 @@ pub fn write_web_connector_attention_atomic(
     Ok(())
 }
 
-fn hash_candidate_file(hasher: &mut sha2::Sha256, fs: &dyn FileSystem, path: &str) {
+fn hash_candidate_file(
+    hasher: &mut sha2::Sha256,
+    fs: &dyn FileSystem,
+    base: &str,
+    subdirs: &[&str],
+    filename: &str,
+) {
     use sha2::Digest as _;
 
-    hasher.update(path.as_bytes());
+    let logical = join_path(&join_path(base, subdirs), &[filename]);
+    hasher.update(logical.as_bytes());
     hasher.update(b"=");
-    match fs.read_bytes_bounded(path, MAX_WEB_TELEMETRY_FILE_BYTES) {
-        Ok((bytes, false)) => {
-            hasher.update(b"ok:");
-            let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-            hasher.update(len.to_le_bytes());
-            hasher.update(b":");
-            hasher.update(&bytes);
+    match crate::cache::check_real_parent_dir(fs, base, subdirs) {
+        Ok(Some(dir)) => {
+            let path = join_path(&dir, &[filename]);
+            match fs.read_regular_bytes_bounded(&path, MAX_WEB_TELEMETRY_FILE_BYTES) {
+                Ok((bytes, false)) => {
+                    hasher.update(b"ok:");
+                    let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+                    hasher.update(len.to_le_bytes());
+                    hasher.update(b":");
+                    hasher.update(&bytes);
+                }
+                Ok((_, true)) => hasher.update(b"oversize"),
+                Err(FsError::NotFound(_)) => hasher.update(b"missing"),
+                Err(_) => hasher.update(b"err"),
+            }
         }
-        Ok((_, true)) => {
-            hasher.update(b"oversize");
-        }
-        Err(FsError::NotFound(_)) => {
-            hasher.update(b"missing");
-        }
-        Err(_) => {
-            hasher.update(b"err");
-        }
+        Ok(None) => hasher.update(b"missing"),
+        Err(_) => hasher.update(b"err"),
     }
     hasher.update(b";");
 }
@@ -689,15 +689,18 @@ fn provider_web_state_fingerprint(fs: &dyn FileSystem, id: ProviderId) -> String
     use sha2::{Digest as _, Sha256};
     use std::fmt::Write as _;
 
+    let specs = web_telemetry_dir_specs(fs);
+    let tel_name = format!("{}.json", id.cli_slug());
+    let attn_name = format!("{}.attention.json", id.cli_slug());
     let mut hasher = Sha256::new();
     hasher.update(id.cli_slug().as_bytes());
     hasher.update(b":tel:");
-    for path in web_telemetry_candidates(fs, id) {
-        hash_candidate_file(&mut hasher, fs, &path);
+    for (base, subdirs) in &specs {
+        hash_candidate_file(&mut hasher, fs, base, subdirs, &tel_name);
     }
     hasher.update(b":attn:");
-    for path in connector_attention_candidates(fs, id) {
-        hash_candidate_file(&mut hasher, fs, &path);
+    for (base, subdirs) in &specs {
+        hash_candidate_file(&mut hasher, fs, base, subdirs, &attn_name);
     }
     let digest = hasher.finalize();
     let mut hex = String::with_capacity(64);

@@ -632,9 +632,13 @@ pub fn parse_providers_config_str(
     validate_providers_config(parsed, config_path)
 }
 
+const PLUGINS_FP_VERSION_PREFIX: &str = "v2:";
+const PLUGINS_FP_DOMAIN_TAG: &[u8] = b"plugins-fp-v2\0";
+
 fn digest_to_hex(hasher: Sha256) -> String {
     let digest = hasher.finalize();
-    let mut hex = String::with_capacity(64);
+    let mut hex = String::with_capacity(PLUGINS_FP_VERSION_PREFIX.len() + 64);
+    hex.push_str(PLUGINS_FP_VERSION_PREFIX);
     for byte in digest {
         let _ = write!(hex, "{byte:02x}");
     }
@@ -643,6 +647,7 @@ fn digest_to_hex(hasher: Sha256) -> String {
 
 fn hash_bytes_with_modes(dir_mode: u32, file_mode: u32, bytes: &[u8], truncated: bool) -> String {
     let mut hasher = Sha256::new();
+    hasher.update(PLUGINS_FP_DOMAIN_TAG);
     hasher.update(dir_mode.to_be_bytes());
     hasher.update(file_mode.to_be_bytes());
     hasher.update(if truncated {
@@ -657,6 +662,7 @@ fn hash_bytes_with_modes(dir_mode: u32, file_mode: u32, bytes: &[u8], truncated:
 
 fn tag_fingerprint(tag: &[u8]) -> String {
     let mut hasher = Sha256::new();
+    hasher.update(PLUGINS_FP_DOMAIN_TAG);
     hasher.update(tag);
     digest_to_hex(hasher)
 }

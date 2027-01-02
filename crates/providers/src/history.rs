@@ -14,6 +14,7 @@ const MAX_ALLOWANCE_HISTORY_FILE_BYTES: usize = 512 * 1024;
 const MAX_ALLOWANCE_HISTORY_SCOPES: usize = 96;
 const HISTORY_FILE_NAME: &str = "allowance-history.json";
 const HISTORY_LOCK_NAME: &str = "allowance-history.lock";
+const CLAUDE_STATUSLINE_LOCK_NAME: &str = "claude-statusline.lock";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct AllowanceHistoryFile {
@@ -111,6 +112,13 @@ pub(crate) type ScopedBudgetWindowKey = (
     Option<String>,
 );
 
+/// Claude statusline recheck disposition under `claude-statusline.lock`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClaudeStatuslineRecheckState {
+    Ok,
+    Changed,
+}
+
 /// Outcome of re-checking external fingerprint state while holding `allowance-history.lock`.
 #[derive(Debug, Clone)]
 pub(crate) struct HistoryRecheck {
@@ -120,6 +128,7 @@ pub(crate) struct HistoryRecheck {
     pub(crate) auth_state: AuthRecheckState,
     pub(crate) budgets_ok: bool,
     pub(crate) plugins_state: PluginsRecheckState,
+    pub(crate) claude_statusline_state: ClaudeStatuslineRecheckState,
     pub(crate) lock_failed: bool,
 }
 
@@ -136,8 +145,19 @@ impl HistoryRecheck {
         matches!(self.plugins_state, PluginsRecheckState::Ok)
     }
 
+    pub(crate) const fn claude_statusline_ok(&self) -> bool {
+        matches!(
+            self.claude_statusline_state,
+            ClaudeStatuslineRecheckState::Ok
+        )
+    }
+
     const fn all_ok(&self) -> bool {
-        self.web_ok && self.auth_ok() && self.budgets_ok && self.plugins_ok()
+        self.web_ok
+            && self.auth_ok()
+            && self.budgets_ok
+            && self.plugins_ok()
+            && self.claude_statusline_ok()
     }
 
     pub(crate) fn web_ok_for(&self, id: pace_core::ProviderId) -> bool {
@@ -317,11 +337,18 @@ fn read_history_file_nofollow(path: &Path) -> Option<BTreeMap<String, AllowanceH
 thread_local! {
     static UNDER_HISTORY_LOCK_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         std::cell::RefCell::new(None);
+    static BEFORE_COMMIT_UNDER_STATUSLINE_LOCK_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
 }
 
 #[cfg(test)]
 pub(crate) fn set_under_history_lock_hook_for_test(f: impl FnOnce() + 'static) {
     UNDER_HISTORY_LOCK_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(f)));
+}
+
+#[cfg(test)]
+pub(crate) fn set_before_commit_under_statusline_lock_hook_for_test(f: impl FnOnce() + 'static) {
+    BEFORE_COMMIT_UNDER_STATUSLINE_LOCK_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(f)));
 }
 
 fn acquire_history_lock(dir: &Path) -> Option<std::fs::File> {
@@ -504,9 +531,37 @@ where
             } else {
                 PluginsRecheckState::Changed
             },
+            claude_statusline_state: if ok {
+                ClaudeStatuslineRecheckState::Ok
+            } else {
+                ClaudeStatuslineRecheckState::Changed
+            },
             lock_failed: false,
         }
     })
+}
+
+fn should_skip_history_window(
+    provider_id: pace_core::ProviderId,
+    source_class: &str,
+    is_budget: bool,
+    recheck: &HistoryRecheck,
+) -> bool {
+    (!recheck.web_ok_for(provider_id) && matches!(source_class, "web" | "ext"))
+        || (!recheck.auth_ok()
+            && (source_class == "api"
+                || matches!(
+                    provider_id,
+                    pace_core::ProviderId::OpenRouter
+                        | pace_core::ProviderId::DeepSeek
+                        | pace_core::ProviderId::Kimi
+                )))
+        || (!recheck.budgets_ok && is_budget)
+        || (!recheck.plugins_ok() && matches!(provider_id, pace_core::ProviderId::Custom(_)))
+        || (!recheck.claude_statusline_ok()
+            && provider_id == pace_core::ProviderId::ClaudePro
+            && source_class == "local"
+            && !is_budget)
 }
 
 fn record_and_attach_under_history_lock(
@@ -543,19 +598,7 @@ fn record_and_attach_under_history_lock(
                 continue;
             };
             let is_budget = pace_core::is_attached_local_budget_window(provider.id, win);
-            if (!recheck.web_ok_for(provider.id) && matches!(source_class, "web" | "ext"))
-                || (!recheck.auth_ok()
-                    && (source_class == "api"
-                        || matches!(
-                            provider.id,
-                            pace_core::ProviderId::OpenRouter
-                                | pace_core::ProviderId::DeepSeek
-                                | pace_core::ProviderId::Kimi
-                        )))
-                || (!recheck.budgets_ok && is_budget)
-                || (!recheck.plugins_ok()
-                    && matches!(provider.id, pace_core::ProviderId::Custom(_)))
-            {
+            if should_skip_history_window(provider.id, source_class, is_budget, recheck) {
                 continue;
             }
             let Some(obs) = observation_from_window(provider, win, snapshot.captured_at_unix_secs)
@@ -613,9 +656,10 @@ fn record_and_attach_under_history_lock(
     attach_entries_to_snapshot_with_origin(&entries, snapshot, None);
 }
 
-/// Records allowance history and executes `commit_fn` while holding `allowance-history.lock`
-/// (and optionally `tier-b-cache.lock`, in canonical order `allowance-history.lock` then
-/// `tier-b-cache.lock`) so concurrent unauthorized markers cannot land between recheck and commit.
+/// Records allowance history and executes `commit_fn` while holding `allowance-history.lock`,
+/// optional `tier-b-cache.lock`, and `claude-statusline.lock` (strict acyclic lock order:
+/// `allowance-history.lock` -> `tier-b-cache.lock` -> `claude-statusline.lock`) so concurrent
+/// unauthorized markers and Claude statusline hook updates cannot land between recheck and commit.
 pub(crate) fn record_history_and_commit_locked<FRecheck, FCommit>(
     cache_root: &Path,
     snapshot: &mut DashboardSnapshot,
@@ -631,6 +675,7 @@ where
     let run_fail_closed = |snapshot: &mut DashboardSnapshot, recheck: FRecheck, commit: FCommit| {
         let mut r = recheck();
         r.lock_failed = true;
+        r.claude_statusline_state = ClaudeStatuslineRecheckState::Changed;
         if acquire_tier_b_lock {
             r.auth_state = AuthRecheckState::Invalidated;
         }
@@ -662,27 +707,42 @@ where
     let mut recheck_opt = Some(recheck_fn);
     let mut commit_opt = Some(commit_fn);
     let mut execute = |tier_b_ok: bool| -> HistoryRecheck {
-        let mut recheck = recheck_opt.take().map_or(
-            HistoryRecheck {
-                web_ok: false,
-                unchanged_web_providers: None,
-                account_scoped_budget_windows: BTreeSet::new(),
-                auth_state: AuthRecheckState::Invalidated,
-                budgets_ok: false,
-                plugins_state: PluginsRecheckState::Changed,
-                lock_failed: true,
-            },
-            |f| f(),
-        );
-        if !tier_b_ok {
-            recheck.auth_state = AuthRecheckState::Invalidated;
-            recheck.lock_failed = true;
-        }
-        record_and_attach_under_history_lock(&dir, snapshot, &recheck);
-        if let Some(commit) = commit_opt.take() {
-            commit(snapshot, recheck.clone());
-        }
-        recheck
+        let mut run_body = |statusline_lock_ok: bool| -> HistoryRecheck {
+            let mut recheck = recheck_opt.take().map_or(
+                HistoryRecheck {
+                    web_ok: false,
+                    unchanged_web_providers: None,
+                    account_scoped_budget_windows: BTreeSet::new(),
+                    auth_state: AuthRecheckState::Invalidated,
+                    budgets_ok: false,
+                    plugins_state: PluginsRecheckState::Changed,
+                    claude_statusline_state: ClaudeStatuslineRecheckState::Changed,
+                    lock_failed: true,
+                },
+                |f| f(),
+            );
+            if !tier_b_ok {
+                recheck.auth_state = AuthRecheckState::Invalidated;
+                recheck.lock_failed = true;
+            }
+            if !statusline_lock_ok {
+                recheck.claude_statusline_state = ClaudeStatuslineRecheckState::Changed;
+                recheck.lock_failed = true;
+            }
+            record_and_attach_under_history_lock(&dir, snapshot, &recheck);
+            #[cfg(test)]
+            BEFORE_COMMIT_UNDER_STATUSLINE_LOCK_HOOK.with(|slot| {
+                if let Some(hook) = slot.borrow_mut().take() {
+                    hook();
+                }
+            });
+            if let Some(commit) = commit_opt.take() {
+                commit(snapshot, recheck.clone());
+            }
+            recheck
+        };
+        crate::budgets::with_dir_lock(&dir, CLAUDE_STATUSLINE_LOCK_NAME, || Ok(run_body(true)))
+            .unwrap_or_else(|_| run_body(false))
     };
     if acquire_tier_b_lock {
         let mut out = None;
