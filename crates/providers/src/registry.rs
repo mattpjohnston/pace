@@ -2693,7 +2693,8 @@ fn prune_changed_tier_b_slots(
                     p.id,
                     p.detected_path,
                     "API key slot changed during refresh; retry",
-                );
+                )
+                .with_account_active(p.account_active);
                 deg.account_label = Some(acct);
                 deg.quota_model = p.quota_model;
                 return Some(deg);
@@ -2719,15 +2720,16 @@ fn restore_provider_after_local_budget_strip(
         } else {
             SourceHealth::Missing
         };
-        return Some(
-            make_unconfigured(
-                p.id,
-                health,
-                p.detected_path,
-                "Local budget configuration changed; refreshing",
-            )
-            .with_last_attempt(kept_attempt),
-        );
+        let mut unconf = make_unconfigured(
+            p.id,
+            health,
+            p.detected_path,
+            "Local budget configuration changed; refreshing",
+        )
+        .with_account_active(p.account_active)
+        .with_last_attempt(kept_attempt);
+        unconf.account_label = p.account_label;
+        return Some(unconf);
     }
     if p.detected_path.is_some() {
         let mut unconf = make_unconfigured(
@@ -2736,9 +2738,11 @@ fn restore_provider_after_local_budget_strip(
             p.detected_path,
             "Local budget configuration changed; refreshing",
         )
+        .with_account_active(p.account_active)
         .with_last_attempt(kept_attempt);
         unconf.display_name = p.display_name;
         unconf.short_code = p.short_code;
+        unconf.account_label = p.account_label;
         unconf.quota_model = Some(pace_core::QuotaModel::LocalSessionOnly);
         return Some(unconf);
     }
@@ -2946,7 +2950,9 @@ fn make_degraded_tier_b_slot(
     attempt: pace_core::RefreshAttempt,
     reason: &str,
 ) -> ProviderSnapshot {
-    let mut deg = make_degraded(p.id, p.detected_path, reason).with_last_attempt(Some(attempt));
+    let mut deg = make_degraded(p.id, p.detected_path, reason)
+        .with_account_active(p.account_active)
+        .with_last_attempt(Some(attempt));
     deg.account_label = Some(acct);
     deg.quota_model = p.quota_model;
     deg
@@ -14737,6 +14743,92 @@ mod tests {
             overlapped.bottleneck.is_none(),
             "inactive read-only Work sibling must not become bottleneck"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn superseded_claude_statusline_and_budgets_together_preserve_primary_active_over_sibling()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use pace_core::{BudgetConfig, BudgetPeriod, BudgetRule, UsdAmount};
+        let (now, tmp) = (1_765_000_000_u64, tempfile::TempDir::new()?);
+        let reset = now + 10_000;
+        let home = tmp.path().to_string_lossy().into_owned();
+        let (cfg_dir, cache_dir) = (tmp.path().join(".config"), tmp.path().join(".cache"));
+        let pace_dir = cache_dir.join("pace");
+        let proj = tmp.path().join(".claude/projects/demo");
+        std::fs::create_dir_all(&proj)?;
+        std::fs::write(
+            proj.join("s.jsonl"),
+            r#"{"type":"assistant","timestamp":"2025-12-06T09:00:00Z","message":{"id":"m1","model":"claude-sonnet-4-20250514","usage":{"input_tokens":1000000,"output_tokens":500000}}}"#,
+        )?;
+        let mut bcfg = BudgetConfig::default();
+        bcfg.upsert(BudgetRule::new(
+            ProviderId::ClaudePro,
+            None,
+            BudgetPeriod::Daily,
+            UsdAmount::new(100.0)?,
+        )?)?;
+        crate::budgets::save_budgets_to_dir(&cfg_dir, &bcfg)?;
+        assert!(
+            crate::claude_pro::cache_claude_statusline_rate_limits_in_dir(
+                &test_claude_statusline_payload(60.0, reset),
+                &pace_dir,
+                None,
+                now,
+            )?
+        );
+        std::fs::write(
+            pace_dir.join("usage.json"),
+            format!(
+                r#"{{"providers":{{"claude-pro":{{"plan_label":"Claude Pro","observed_at_unix":{now},"accounts":[{{"account_label":"Work","plan_label":"Claude Max","active":true,"observed_at_unix":{now},"windows":[{{"kind":"rolling_5h","used_ratio":0.85,"resets_at_unix":{reset}}}]}}]}}}}}}"#
+            ),
+        )?;
+        let (hook_dir, hook_cfg, payload_80) = (
+            pace_dir,
+            cfg_dir,
+            test_claude_statusline_payload(80.0, reset),
+        );
+        crate::history::set_under_history_lock_hook_for_test(move || {
+            let _ = crate::claude_pro::cache_claude_statusline_rate_limits_in_dir(
+                &payload_80,
+                &hook_dir,
+                None,
+                now,
+            );
+            let mut next_cfg = BudgetConfig::default();
+            if let Ok(limit) = UsdAmount::new(200.0)
+                && let Ok(rule) =
+                    BudgetRule::new(ProviderId::ClaudePro, None, BudgetPeriod::Daily, limit)
+                && next_cfg.upsert(rule).is_ok()
+            {
+                let _ = crate::budgets::save_budgets_to_dir(&hook_cfg, &next_cfg);
+            }
+        });
+        let fs = crate::fs_adapter::RealFileSystem::with_home(&home);
+        let overlapped = probe_test_live_at(&fs, &cache_dir, None, now);
+        let claudes: Vec<_> = overlapped
+            .providers
+            .iter()
+            .filter(|p| p.id == ProviderId::ClaudePro)
+            .collect();
+        let primary = claudes
+            .iter()
+            .find(|p| p.account_label.is_none())
+            .ok_or("missing primary anonymous claude")?;
+        assert!(matches!(primary.state, ProviderState::Unconfigured { .. }));
+        assert_eq!(primary.account_active, Some(true));
+        let work = claudes
+            .iter()
+            .find(|p| {
+                p.account_label
+                    .as_ref()
+                    .map(pace_core::NonEmptyLabel::as_str)
+                    == Some("Work")
+            })
+            .ok_or("missing independent Work sibling")?;
+        assert_eq!(work.account_active, Some(false));
+        assert!(matches!(work.state, ProviderState::Active { .. }));
+        assert!(overlapped.bottleneck.is_none());
         Ok(())
     }
 
