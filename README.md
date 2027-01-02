@@ -135,7 +135,7 @@ cargo tauri signer generate -w ~/.tauri/pace-updater.key
 
 - **Rectilinear quota bars.** Each window renders consumed quota against an elapsed-time band and a vertical pace tick (`│`). When reset timing is unavailable and usage is under 100%, `pace` reports `PaceStatus::Unknown` instead of guessing. At 100% usage, `pace` reports `PaceStatus::Exhausted` even without reset timing.
 - **Three layers of detail.** Layer 0 shows the single limiting allowance (`pace status`, tray, Waybar, tmux, Starship). Layer 1 fits connected providers in a continuous `376px` list (`plan`, `quota bar`, `% + reset`, `verdict`). Layer 2 opens the inline trace drawer (`Tab` or `i` in TUI, `[w]` to jump to the active warning, click a row or the header warning in GUI) and **Settings**.
-- **Typography and color.** Quota and reset readings use self-hosted Paper Mono (`apps/gui/public/fonts/paper.woff2`, licensed under `OFL.txt`) with reserved right-aligned columns. Names, filters, and verdicts use native sans. Healthy bars stay monochrome. Amber (`▲`) and crimson (`×`) mark only `BurningHot`, `Exhausted`, and `Degraded` states.
+- **Typography and color.** Names, filters, controls, and verdicts use self-hosted Geist Sans (`apps/gui/public/fonts/geist.woff2`, licensed under `OFL-geist.txt`). Quota and reset readings use self-hosted Paper Mono (`apps/gui/public/fonts/paper.woff2`, licensed under `OFL.txt`) with reserved right-aligned columns. Healthy bars stay monochrome. Amber (`▲`) and crimson (`×`) mark only `BurningHot`, `Exhausted`, and `Degraded` states.
 
 ## Provider capabilities and privacy
 
