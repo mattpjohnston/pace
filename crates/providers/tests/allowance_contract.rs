@@ -850,7 +850,7 @@ fn ambient_fastpath_serves_warm_and_stale_cache_with_cooldown_dedup() -> Result<
 }
 
 #[test]
-fn ambient_fastpath_enforces_24h_boundary_and_web_fingerprint_invalidation()
+fn ambient_fastpath_enforces_24h_boundary_and_budgets_fingerprint_invalidation()
 -> Result<(), Box<dyn Error>> {
     let (tmp, fs, cache_root) = seed_ambient_grok_home()?;
     let cmd_zero = CountingGrokRunner {

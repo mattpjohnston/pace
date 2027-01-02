@@ -163,7 +163,7 @@ jobs:
               deny.toml)
                 supply_chain=true
                 ;;
-              # Desktop crate & updater manifest generator:
+              # Desktop crate & packaging manifests:
               apps/desktop/Cargo.toml|apps/desktop/Cargo.lock|apps/desktop/deny.toml)
                 desktop_linux=true
                 desktop_all_os=true

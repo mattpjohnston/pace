@@ -669,8 +669,6 @@ function formatFreshnessTagLabel(tag: string | null, provider?: ProviderSnapshot
       return "session expired";
     case "auth-expired":
       return "auth expired";
-    case "disconnect-incomplete":
-      return "disconnect incomplete";
     case "keychain-denied":
       return "keychain blocked";
     case "rate-limited":

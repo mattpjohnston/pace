@@ -74,11 +74,18 @@ enum AdvanceLivePolicy {
     DemoteIfExpiredOrAged,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 struct RetainedObservationsFile {
     schema_version: u32,
     #[serde(default)]
     observations: Vec<ObservedWarning>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawRetainedObservationsFile {
+    schema_version: u32,
+    #[serde(default)]
+    observations: Vec<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2035,8 +2042,19 @@ fn read_observations_file_nofollow(path: &Path) -> Option<Vec<ObservedWarning>> 
     if raw.len() > MAX_OBSERVATIONS_FILE_BYTES {
         return None;
     }
-    let parsed: RetainedObservationsFile = serde_json::from_slice(&raw).ok()?;
-    (parsed.schema_version == OBSERVATIONS_SCHEMA_VERSION).then_some(parsed.observations)
+    let parsed: RawRetainedObservationsFile = serde_json::from_slice(&raw).ok()?;
+    if parsed.schema_version != OBSERVATIONS_SCHEMA_VERSION {
+        return None;
+    }
+    // Parse entries individually so pre-upgrade records using retired enum variants
+    // (such as web_session, browser_extension, or disconnect_incomplete) cannot
+    // invalidate surviving local observation handles.
+    let observations = parsed
+        .observations
+        .into_iter()
+        .filter_map(|entry| serde_json::from_value::<ObservedWarning>(entry).ok())
+        .collect();
+    Some(observations)
 }
 
 fn acquire_observations_lock(dir: &Path) -> Option<std::fs::File> {
@@ -12855,6 +12873,175 @@ mod tests {
                 .iter()
                 .any(|p| p.id.wire_id() == "custom:my-proxy")
         );
+
+        // Pre-upgrade snapshots with retired enum values must also cold-miss cleanly.
+        let base_json = serde_json::to_string(&build_dashboard(
+            now,
+            vec![ProviderSnapshot {
+                id: ProviderId::ClaudePro,
+                display_name: NonEmptyLabel::new("Claude")?,
+                short_code: NonEmptyLabel::new("Claude")?,
+                account_label: None,
+                account_active: None,
+                source_health: SourceHealth::LiveLocal,
+                detected_path: None,
+                state: ProviderState::Unconfigured {
+                    hint: NonEmptyLabel::new("legacy")?,
+                },
+                last_attempt: Some(pace_core::RefreshAttempt {
+                    kind: pace_core::RefreshAttemptKind::Stale,
+                    attempted_at_unix_secs: now,
+                    detail: None,
+                    retry_after_unix_secs: None,
+                }),
+                reset_tokens: None,
+                quota_model: None,
+                credit_balances: Vec::new(),
+            }],
+        ))?;
+        for (from, to) in [
+            ("\"live_local\"", "\"web_session\""),
+            ("\"live_local\"", "\"browser_extension\""),
+            ("\"stale\"", "\"disconnect_incomplete\""),
+        ] {
+            let legacy_json = base_json.replacen(from, to, 1);
+            assert_ne!(legacy_json, base_json, "expected replacement for {to}");
+            std::fs::write(&snap_path, legacy_json)?;
+            assert!(
+                super::load_cached_snapshot_at(
+                    &fs,
+                    &super::NullCommandRunner,
+                    &pace_core::VirtualClock::new(now + 5),
+                    300,
+                    false,
+                )
+                .is_none(),
+                "legacy snapshot with retired enum {to} must cold-miss"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn retained_observations_skip_legacy_web_records_and_preserve_local()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_765_000_000_u64;
+        let tmp = tempfile::TempDir::new()?;
+        let home = tmp.path().to_string_lossy().into_owned();
+        let cache_root = tmp.path().join(".cache");
+        let pace_cache = cache_root.join("pace");
+        std::fs::create_dir_all(&pace_cache)?;
+
+        let mk_obs =
+            |obs_id: &str, used: f64| -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+                Ok(serde_json::to_value(pace_core::ObservedWarning {
+                    observation_id: NonEmptyLabel::new(obs_id)?,
+                    captured_at_unix_secs: now,
+                    evaluated_at_unix_secs: None,
+                    provider_id: ProviderId::ClaudePro,
+                    display_name: NonEmptyLabel::new("Claude")?,
+                    short_code: NonEmptyLabel::new("Claude")?,
+                    plan_label: NonEmptyLabel::new("Claude Pro")?,
+                    account_label: None,
+                    source_health: SourceHealth::LiveLocal,
+                    window: make_quota_window(
+                        WindowKind::Rolling5h,
+                        None,
+                        Ratio::new(used)?,
+                        Some(Ratio::new(0.4)?),
+                        WindowDuration::ROLLING_5H,
+                        Some(now),
+                        None,
+                        None,
+                    ),
+                    top_attribution: None,
+                    degraded_providers: Vec::new(),
+                    last_attempt: None,
+                })?)
+            };
+
+        let mut legacy_web = mk_obs("obs-web-1", 0.7)?;
+        legacy_web["source_health"] = serde_json::json!("web_session");
+        let mut legacy_ext = mk_obs("obs-ext-1", 0.75)?;
+        legacy_ext["source_health"] = serde_json::json!("browser_extension");
+        let mut legacy_disc = mk_obs("obs-disc-1", 0.8)?;
+        legacy_disc["last_attempt"] = serde_json::json!({
+            "kind": "disconnect_incomplete",
+            "attempted_at_unix_secs": now,
+            "detail": "legacy disconnect",
+        });
+        let file_json = serde_json::json!({
+            "schema_version": 1,
+            "observations": [
+                mk_obs("obs-local-1", 0.82)?,
+                legacy_web,
+                legacy_ext,
+                legacy_disc,
+                mk_obs("obs-local-2", 0.88)?,
+            ],
+        });
+        std::fs::write(
+            pace_cache.join("observations.json"),
+            serde_json::to_vec(&file_json)?,
+        )?;
+
+        let fs = crate::fs_adapter::RealFileSystem::with_home(&home);
+        assert!(super::load_retained_observation(&fs, "obs-local-1").is_some());
+        assert!(super::load_retained_observation(&fs, "obs-local-2").is_some());
+        assert!(super::load_retained_observation(&fs, "obs-web-1").is_none());
+        assert!(super::load_retained_observation(&fs, "obs-ext-1").is_none());
+        assert!(super::load_retained_observation(&fs, "obs-disc-1").is_none());
+
+        let obs3: pace_core::ObservedWarning =
+            serde_json::from_value(mk_obs("obs-local-3", 0.91)?)?;
+        super::record_warning_in_cache(&cache_root, obs3);
+
+        for id in ["obs-local-1", "obs-local-2", "obs-local-3"] {
+            assert!(
+                super::load_retained_observation(&fs, id).is_some(),
+                "expected surviving local observation {id} after append"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unconfigured_claude_and_opencode_hints_omit_removed_settings_web_signin()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let clock = pace_core::VirtualClock::new(1_765_000_000);
+        let missing = crate::cache::CacheLoad::Missing;
+        for create_dirs in [false, true] {
+            let tmp = tempfile::TempDir::new()?;
+            let home = tmp.path().to_string_lossy().into_owned();
+            if create_dirs {
+                std::fs::create_dir_all(tmp.path().join(".claude"))?;
+                std::fs::create_dir_all(tmp.path().join(".opencode"))?;
+            }
+            let fs = crate::fs_adapter::RealFileSystem::with_home(&home);
+            let claude = crate::claude_pro::probe_with_cache(
+                &fs,
+                &super::NullCommandRunner,
+                &clock,
+                &missing,
+            );
+            let opencode = crate::opencode_go::probe_with_cache(
+                &fs,
+                &super::NullCommandRunner,
+                &clock,
+                &missing,
+            );
+            for snap in [claude, opencode] {
+                if let ProviderState::Unconfigured { hint } = snap.state {
+                    assert!(
+                        !hint.as_str().contains("Settings")
+                            && !hint.as_str().contains("web account"),
+                        "unexpected stale sign-in hint: {hint}"
+                    );
+                } else {
+                    return Err(format!("expected unconfigured state, got {:?}", snap.state).into());
+                }
+            }
+        }
         Ok(())
     }
 }
