@@ -62,7 +62,7 @@ Each element of `providers` describes one provider account entry, keyed uniquely
 
 | Field | Type | Presence | Description |
 | --- | --- | --- | --- |
-| `id` | `ProviderId` string | required | Built-in or custom provider identifier (`custom:<slug>` for custom plugins, including `custom:plugins` when `providers.toml` fails validation and `custom:budgets` when `budgets.json` fails validation). |
+| `id` | `ProviderId` string | required | Built-in or custom provider identifier (`custom:<slug>` for custom plugins, including `custom:plugins` when `providers.toml` fails validation and `custom:budgets` when `budgets.json` fails validation or has unmatched account-scoped budget rules). |
 | `display_name` | string | required | Human-readable provider name (configured `display_name` for enabled custom plugins, or `<slug>` fallback). |
 | `short_code` | string | required | Compact name used in status bars (for example `"Claude"`, `"Gemini"`, `"Codex"`, `"OpenCode"`, `"Grok"`, `"Copilot"`, `"OpenRouter"`, `"Kimi"`, `"DeepSeek"`, `"Cursor"`, `"Aider"`, or configured custom `short_code` / `<slug>`). |
 | `account_label` | string | omitted when absent | Non-secret account or workspace scope label when known. |

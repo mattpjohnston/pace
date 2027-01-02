@@ -617,16 +617,16 @@ fn pico_to_microusd(pico: u128) -> u64 {
 
 fn strip_bedrock_vendor_prefix(s: &str) -> &str {
     const VENDORS: &[&str] = &["anthropic.", "deepseek.", "openai.", "google.", "moonshot."];
+    const BEDROCK_GEO_PREFIXES: &[&str] = &[
+        "us", "eu", "ap", "apac", "global", "us-gov", "jp", "au", "ca", "sa", "me", "af",
+    ];
     for vendor in VENDORS {
         if let Some(rest) = s.strip_prefix(vendor) {
             return rest;
         }
     }
     if let Some((geo, after_geo)) = s.split_once('.')
-        && !geo.is_empty()
-        && geo
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && BEDROCK_GEO_PREFIXES.contains(&geo)
     {
         for vendor in VENDORS {
             if let Some(rest) = after_geo.strip_prefix(vendor) {
@@ -635,6 +635,25 @@ fn strip_bedrock_vendor_prefix(s: &str) -> &str {
         }
     }
     s
+}
+
+fn is_vertex_date_tag(tag: &str) -> bool {
+    if tag.len() != 8 || !tag.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let year = tag
+        .get(..4)
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    let month = tag
+        .get(4..6)
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    let day = tag
+        .get(6..8)
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    (2020..=2099).contains(&year) && (1..=12).contains(&month) && (1..=31).contains(&day)
 }
 
 fn normalize_model_key(raw: &str) -> String {
@@ -653,9 +672,7 @@ fn normalize_model_key(raw: &str) -> String {
         _ => without_bedrock,
     };
     let normalized_at = match without_version.rsplit_once('@') {
-        Some((base, date)) if !date.is_empty() && date.bytes().all(|b| b.is_ascii_digit()) => {
-            format!("{base}-{date}")
-        }
+        Some((base, date)) if is_vertex_date_tag(date) => format!("{base}-{date}"),
         _ => without_version.to_owned(),
     };
     normalized_at.replace('_', "-")
@@ -2334,6 +2351,10 @@ mod tests {
         assert_pricing_cases(cases)?;
         assert!(lookup_model_pricing("us.anthropic.claude-sonnet-4-local-gguf").is_none());
         assert!(lookup_model_pricing("us.anthropic.claude-sonnet-4-5@custom").is_none());
+        assert!(lookup_model_pricing("local.anthropic.claude-sonnet-4-5").is_none());
+        assert!(lookup_model_pricing("staging.anthropic.claude-opus-4-6").is_none());
+        assert!(lookup_model_pricing("claude-sonnet-4-5@1").is_none());
+        assert!(lookup_model_pricing("claude-sonnet-4-5@20259999").is_none());
         Ok(())
     }
 

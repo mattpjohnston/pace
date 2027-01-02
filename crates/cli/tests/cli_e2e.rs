@@ -3337,3 +3337,42 @@ fn cli_symlinked_claude_and_corrupt_or_unmatched_budgets_fail_closed() -> Result
     assert_eq!(status_unmatched.status.code(), Some(3));
     Ok(())
 }
+
+#[test]
+fn cli_budget_set_reads_cached_snapshot_accounts_before_invalidating() -> Result<(), Box<dyn Error>>
+{
+    let fake_home = tempfile::TempDir::new()?;
+    let fx = tempfile::TempDir::new()?;
+    let cache_pace = fx.path().join(".cache/pace");
+    std::fs::create_dir_all(&cache_pace)?;
+    let snap_path = cache_pace.join("last-snapshot.json");
+    std::fs::write(
+        &snap_path,
+        r#"{"snapshot":{"providers":[{"id":"claude_pro","account_label":"Work"}]}}"#,
+    )?;
+    let fx_str = fx.path().to_string_lossy().into_owned();
+    let set_matched = run_budget_isolated(
+        fake_home.path(),
+        &[
+            "budget",
+            "set",
+            "claude",
+            "1/day",
+            "--account",
+            "Work",
+            "--fixture-dir",
+            &fx_str,
+        ],
+    )?;
+    assert!(set_matched.status.success());
+    let stderr = String::from_utf8_lossy(&set_matched.stderr);
+    assert!(
+        !stderr.contains("pace budget warning"),
+        "expected no spurious warning when Work was in last-snapshot.json, got: {stderr}"
+    );
+    assert!(
+        !snap_path.exists(),
+        "budget set must still invalidate last-snapshot.json"
+    );
+    Ok(())
+}

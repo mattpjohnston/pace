@@ -637,8 +637,6 @@ const WITHHELD_MSG_PARTIAL_EXCEEDED: &str =
     "Local spend scan is incomplete; scanned spend already exceeds local budget";
 const WITHHELD_MSG_UNPRICED_EXCEEDED: &str =
     "Local spend includes unpriced model usage; priced spend already exceeds local budget";
-const UNMATCHED_ACCOUNT_SINGLE_PREFIX: &str = "Local budget rule for account '";
-const UNMATCHED_ACCOUNT_MULTI_PREFIX: &str = "Local budget rules for accounts ";
 
 const fn withheld_reason(flags: u8) -> &'static str {
     if flags & WITHHELD_UNAVAILABLE != 0 {
@@ -666,13 +664,6 @@ const fn withheld_reason(flags: u8) -> &'static str {
     }
 }
 
-/// Returns `true` when `msg` is a diagnostic emitted for an unmatched account-scoped budget rule.
-#[must_use]
-pub fn is_unmatched_budget_account_message(msg: &str) -> bool {
-    msg.starts_with(UNMATCHED_ACCOUNT_SINGLE_PREFIX)
-        || msg.starts_with(UNMATCHED_ACCOUNT_MULTI_PREFIX)
-}
-
 pub(crate) fn is_local_budget_withheld_message(msg: &str) -> bool {
     matches!(
         msg,
@@ -683,7 +674,7 @@ pub(crate) fn is_local_budget_withheld_message(msg: &str) -> bool {
             | WITHHELD_MSG_UNPRICED
             | WITHHELD_MSG_PARTIAL_EXCEEDED
             | WITHHELD_MSG_UNPRICED_EXCEEDED
-    ) || is_unmatched_budget_account_message(msg)
+    )
 }
 
 /// Returns the expected `<config_dir>/pace/budgets.json` path for diagnostics.
@@ -698,6 +689,28 @@ pub(crate) fn budgets_config_path_for_fs(fs: &dyn FileSystem) -> Option<PathBuf>
     })
 }
 
+fn make_budgets_diagnostic_snapshot(
+    config_path: Option<&Path>,
+    detail: &str,
+    now_secs: u64,
+) -> ProviderSnapshot {
+    let detected = config_path.map(|p| p.to_string_lossy().into_owned());
+    let mut snap = make_degraded(
+        ProviderId::Custom(CustomProviderId::BUDGETS_CONFIG_ERROR),
+        detected,
+        detail,
+    );
+    snap.display_name = static_label("Local budgets");
+    snap.short_code = static_label("Budgets");
+    snap.last_attempt = Some(RefreshAttempt {
+        kind: RefreshAttemptKind::NeedsAttention,
+        attempted_at_unix_secs: now_secs,
+        detail: NonEmptyLabel::new(detail).ok(),
+        retry_after_unix_secs: None,
+    });
+    snap
+}
+
 /// Builds a sanitized `Degraded` snapshot carrying a `budgets.json` configuration error.
 #[must_use]
 pub(crate) fn make_budgets_config_error_snapshot(
@@ -705,25 +718,11 @@ pub(crate) fn make_budgets_config_error_snapshot(
     reason: &str,
     now_secs: u64,
 ) -> ProviderSnapshot {
-    let detected = config_path.map(|p| p.to_string_lossy().into_owned());
     let detail = format!(
         "Local budgets.json error: {}",
         sanitize_cli_diagnostic(reason)
     );
-    let mut snap = make_degraded(
-        ProviderId::Custom(CustomProviderId::BUDGETS_CONFIG_ERROR),
-        detected,
-        &detail,
-    );
-    snap.display_name = static_label("Local budgets");
-    snap.short_code = static_label("Budgets");
-    snap.last_attempt = Some(RefreshAttempt {
-        kind: RefreshAttemptKind::NeedsAttention,
-        attempted_at_unix_secs: now_secs,
-        detail: NonEmptyLabel::new(&detail).ok(),
-        retry_after_unix_secs: None,
-    });
-    snap
+    make_budgets_diagnostic_snapshot(config_path, &detail, now_secs)
 }
 
 /// Collects currently detected account labels for `provider_id` from local non-secret state
@@ -966,32 +965,15 @@ fn apply_budget_to_provider(
         .then_some(rec)
 }
 
-fn format_unmatched_account_message(labels: &BTreeSet<String>) -> String {
-    let sanitized: Vec<String> = labels
-        .iter()
-        .map(|l| format!("'{}'", sanitize_cli_diagnostic(l)))
-        .collect();
-    if sanitized.len() == 1 {
-        format!(
-            "{}{}' matched no detected account",
-            UNMATCHED_ACCOUNT_SINGLE_PREFIX,
-            sanitize_cli_diagnostic(labels.iter().next().map_or("", String::as_str))
-        )
-    } else {
-        format!(
-            "{}{} matched no detected account",
-            UNMATCHED_ACCOUNT_MULTI_PREFIX,
-            sanitized.join(", ")
-        )
-    }
-}
-
-fn attach_unmatched_account_budget_diagnostics(
+/// Builds an independent `custom:budgets` `Degraded` diagnostic when any account-scoped budget
+/// rule matches no detected provider entry.
+#[must_use]
+pub(crate) fn build_unmatched_account_budgets_snapshot(
+    fs: &dyn FileSystem,
     budgets: &BudgetConfig,
-    providers: &mut [ProviderSnapshot],
+    providers: &[ProviderSnapshot],
     now_secs: u64,
-    attached: &mut AttachedBudgetsMap,
-) {
+) -> Option<ProviderSnapshot> {
     let mut unmatched_by_provider: BTreeMap<ProviderId, BTreeSet<String>> = BTreeMap::new();
     for rule in &budgets.rules {
         if !rule.provider_id.capabilities().supports_local_budget {
@@ -1011,59 +993,40 @@ fn attach_unmatched_account_budget_diagnostics(
                 .insert(label.as_str().to_owned());
         }
     }
+    if unmatched_by_provider.is_empty() {
+        return None;
+    }
+    let parts: Vec<String> = unmatched_by_provider
+        .into_iter()
+        .map(|(provider_id, labels)| {
+            let formatted: Vec<String> = labels
+                .into_iter()
+                .map(|l| format!("'{}'", sanitize_cli_diagnostic(&l)))
+                .collect();
+            format!("{} ({})", provider_id.cli_slug(), formatted.join(", "))
+        })
+        .collect();
+    let detail = format!(
+        "Local budget account rule matched no detected account: {}",
+        parts.join("; ")
+    );
+    let config_path = budgets_config_path_for_fs(fs);
+    Some(make_budgets_diagnostic_snapshot(
+        config_path.as_deref(),
+        &detail,
+        now_secs,
+    ))
+}
 
-    for (provider_id, labels) in unmatched_by_provider {
-        let target_idx = providers
-            .iter()
-            .position(|p| p.id == provider_id && p.account_active != Some(false))
-            .or_else(|| providers.iter().position(|p| p.id == provider_id));
-        let Some(idx) = target_idx else {
-            continue;
-        };
-        let Some(provider) = providers.get_mut(idx) else {
-            continue;
-        };
-        let msg = format_unmatched_account_message(&labels);
-        let attempt = RefreshAttempt {
-            kind: RefreshAttemptKind::NeedsAttention,
-            attempted_at_unix_secs: now_secs,
-            detail: NonEmptyLabel::new(&msg).ok(),
-            retry_after_unix_secs: None,
-        };
-        let acct_key = provider
-            .account_label
-            .as_ref()
-            .map(|l| l.as_str().to_owned());
-        let rec = attached.entry((provider_id, acct_key)).or_default();
-        match &mut provider.state {
-            ProviderState::Active { .. } => {
-                if provider
-                    .last_attempt
-                    .as_ref()
-                    .is_none_or(|a| !a.is_failure())
-                {
-                    provider.last_attempt = Some(attempt);
-                    rec.attached_withheld = true;
-                }
-            }
-            ProviderState::Unconfigured { .. } => {
-                provider.source_health = SourceHealth::ParseError;
-                provider.state = ProviderState::Degraded {
-                    reason: NonEmptyLabel::new(&msg)
-                        .unwrap_or_else(|_| static_label("Unmatched local budget account")),
-                };
-                if provider
-                    .last_attempt
-                    .as_ref()
-                    .is_none_or(|a| !a.is_failure())
-                {
-                    provider.last_attempt = Some(attempt);
-                }
-                rec.attached_withheld = true;
-                rec.promoted_or_degraded_from_unconfigured = true;
-            }
-            ProviderState::Degraded { .. } => {}
-        }
+fn push_unmatched_account_budget_diagnostic(
+    fs: &dyn FileSystem,
+    budgets: &BudgetConfig,
+    providers: &mut Vec<ProviderSnapshot>,
+    now_secs: u64,
+) {
+    if let Some(diag) = build_unmatched_account_budgets_snapshot(fs, budgets, providers, now_secs) {
+        providers.retain(|p| p.id != ProviderId::Custom(CustomProviderId::BUDGETS_CONFIG_ERROR));
+        providers.push(diag);
     }
 }
 
@@ -1075,7 +1038,7 @@ pub(crate) fn attach_local_budgets_with_tz(
     tz: &crate::spend::SpendTimeZone,
     persist_cache_root: Option<&Path>,
     budgets: &BudgetConfig,
-    providers: &mut [ProviderSnapshot],
+    providers: &mut Vec<ProviderSnapshot>,
 ) -> AttachedBudgetsMap {
     let mut attached = AttachedBudgetsMap::new();
     if budgets.rules.is_empty() {
@@ -1083,12 +1046,7 @@ pub(crate) fn attach_local_budgets_with_tz(
     }
     let targets = select_budget_targets(budgets, providers);
     if targets.is_empty() {
-        attach_unmatched_account_budget_diagnostics(
-            budgets,
-            providers,
-            clock.now_unix_secs(),
-            &mut attached,
-        );
+        push_unmatched_account_budget_diagnostic(fs, budgets, providers, clock.now_unix_secs());
         return attached;
     }
     let probe = crate::spend::probe_spend_for_budgets(fs, cmd, clock, tz, 31, persist_cache_root);
@@ -1119,12 +1077,7 @@ pub(crate) fn attach_local_budgets_with_tz(
             attached.insert((id, acct_key), rec);
         }
     }
-    attach_unmatched_account_budget_diagnostics(
-        budgets,
-        providers,
-        totals.anchor_now,
-        &mut attached,
-    );
+    push_unmatched_account_budget_diagnostic(fs, budgets, providers, totals.anchor_now);
     attached
 }
 
@@ -1140,7 +1093,7 @@ pub fn attach_local_budgets(
     tz_offset_secs: i32,
     persist_cache_root: Option<&Path>,
     budgets: &BudgetConfig,
-    providers: &mut [ProviderSnapshot],
+    providers: &mut Vec<ProviderSnapshot>,
 ) {
     let _ = attach_local_budgets_with_tz(
         fs,
@@ -2264,8 +2217,9 @@ mod tests {
     }
 
     #[test]
-    fn unmatched_account_budget_surfaces_diagnostic_on_unconfigured_and_active()
+    fn unmatched_account_budget_emits_independent_diagnostic_preserving_provider_errors()
     -> Result<(), Box<dyn std::error::Error>> {
+        use pace_core::{CustomProviderId, RefreshAttempt, RefreshAttemptKind};
         let clock = VirtualClock::new(1_747_310_400);
         let mut cfg = BudgetConfig::default();
         cfg.upsert(BudgetRule::new(
@@ -2274,26 +2228,6 @@ mod tests {
             BudgetPeriod::Daily,
             UsdAmount::new(1.0)?,
         )?)?;
-        let mut unconf = vec![make_unconfigured(
-            ProviderId::ClaudePro,
-            SourceHealth::Missing,
-            None,
-            "not set up",
-        )];
-        attach_local_budgets(
-            &NoHomeFs,
-            &NullCommandRunner,
-            &clock,
-            0,
-            None,
-            &cfg,
-            &mut unconf,
-        );
-        assert!(matches!(
-            &unconf[0].state,
-            ProviderState::Degraded { reason } if reason.as_str().contains("Wrok")
-        ));
-
         let sub_win = make_quota_window(
             WindowKind::Rolling5h,
             None,
@@ -2304,13 +2238,19 @@ mod tests {
             None,
             None,
         );
-        let mut active = vec![ProviderSnapshot {
+        let auth_fail = RefreshAttempt {
+            kind: RefreshAttemptKind::AuthExpired,
+            attempted_at_unix_secs: 1_747_310_300,
+            detail: Some(static_label("OAuth token expired")),
+            retry_after_unix_secs: None,
+        };
+        let mut active_with_auth_err = vec![ProviderSnapshot {
             id: ProviderId::ClaudePro,
             display_name: static_label("Claude"),
             short_code: static_label("Claude"),
             account_label: None,
             account_active: None,
-            source_health: SourceHealth::LiveLocal,
+            source_health: SourceHealth::SnapshotCache,
             detected_path: None,
             state: ProviderState::Active {
                 plan_label: static_label("Claude"),
@@ -2319,7 +2259,7 @@ mod tests {
                 allowance_history: Vec::new(),
                 top_attribution: None,
             },
-            last_attempt: None,
+            last_attempt: Some(auth_fail.clone()),
             reset_tokens: None,
             quota_model: None,
             credit_balances: Vec::new(),
@@ -2331,19 +2271,43 @@ mod tests {
             0,
             None,
             &cfg,
-            &mut active,
+            &mut active_with_auth_err,
         );
-        assert!(matches!(active[0].state, ProviderState::Active { .. }));
-        let att = active[0]
-            .last_attempt
-            .as_ref()
-            .ok_or("expected unmatched account diagnostic")?;
-        assert_eq!(att.kind, pace_core::RefreshAttemptKind::NeedsAttention);
-        assert!(
-            att.detail
-                .as_ref()
-                .is_some_and(|d| super::is_unmatched_budget_account_message(d.as_str()))
+        assert_eq!(active_with_auth_err[0].last_attempt, Some(auth_fail));
+        let diag = active_with_auth_err
+            .iter()
+            .find(|p| p.id == ProviderId::Custom(CustomProviderId::BUDGETS_CONFIG_ERROR))
+            .ok_or("expected independent custom:budgets diagnostic alongside auth error")?;
+        assert!(matches!(
+            &diag.state,
+            ProviderState::Degraded { reason } if reason.as_str().contains("Wrok")
+        ));
+
+        let mut degraded = vec![make_degraded(
+            ProviderId::ClaudePro,
+            None,
+            "Invalid claude cache",
+        )];
+        attach_local_budgets(
+            &NoHomeFs,
+            &NullCommandRunner,
+            &clock,
+            0,
+            None,
+            &cfg,
+            &mut degraded,
         );
+        assert!(matches!(
+            &degraded[0].state,
+            ProviderState::Degraded { reason } if reason.as_str() == "Invalid claude cache"
+        ));
+        assert!(degraded.iter().any(|p| {
+            p.id == ProviderId::Custom(CustomProviderId::BUDGETS_CONFIG_ERROR)
+                && matches!(
+                    &p.state,
+                    ProviderState::Degraded { reason } if reason.as_str().contains("Wrok")
+                )
+        }));
         Ok(())
     }
 }

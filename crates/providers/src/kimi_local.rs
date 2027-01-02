@@ -8,7 +8,7 @@
 use crate::cache::{CacheLoad, detect_first_home_entry, join_path, probe_local_only_with_cache};
 use crate::spend::{
     CachedSpendEvent, CandidateFile, DateMapper, ParsedCachedFile, is_read_failure,
-    is_real_dir_checked, parse_json_timestamp_unix, path_basename,
+    is_real_dir_checked, parse_json_timestamp_unix, path_basename, provider_retention_roots,
     push_candidate_with_aux_fingerprint, replay_extra_events, resolve_provider_dir_under,
 };
 use pace_core::{
@@ -327,13 +327,13 @@ pub(crate) fn collect_kimi_roots(
     home: &str,
     cutoff_secs: u64,
     partial: &mut bool,
-) -> Vec<(String, Vec<CandidateFile>)> {
+) -> Vec<(Vec<String>, Vec<CandidateFile>)> {
     KIMI_ROOT_NAMES
         .iter()
         .map(|root| {
-            let root_path = join_path(home, &[root]);
+            let roots = provider_retention_roots(fs, home, &[&[root], &[root, "sessions"]]);
             let files = collect_kimi_root_files(fs, home, root, cutoff_secs, partial);
-            (root_path, files)
+            (roots, files)
         })
         .collect()
 }

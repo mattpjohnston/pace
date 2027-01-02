@@ -658,7 +658,8 @@ impl FileSystem for RealFileSystem {
         needle: &str,
         max_out_bytes: usize,
     ) -> Result<Vec<String>, FsError> {
-        let mut file = File::open(path).map_err(|err| map_io_err(path, &err))?;
+        let mut file =
+            open_regular_file_nofollow(Path::new(path)).map_err(|err| map_io_err(path, &err))?;
         let total_len = file.metadata().map_err(|err| map_io_err(path, &err))?.len();
         let scan_u64 = u64::try_from(max_scan_bytes).unwrap_or(u64::MAX);
         let start = total_len.saturating_sub(scan_u64);

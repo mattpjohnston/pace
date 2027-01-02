@@ -3039,6 +3039,43 @@ fn should_record_reconciled_observation(
         )
 }
 
+fn reconcile_changed_budgets_diagnostic(
+    fs: &dyn FileSystem,
+    clock: &dyn Clock,
+    snapshot: DashboardSnapshot,
+) -> DashboardSnapshot {
+    let now_secs = clock.now_unix_secs();
+    let diag = match crate::budgets::load_budgets(fs) {
+        crate::budgets::BudgetsLoad::Corrupt(err) => {
+            let cfg_path = crate::budgets::budgets_config_path_for_fs(fs);
+            Some(crate::budgets::make_budgets_config_error_snapshot(
+                cfg_path.as_deref(),
+                &err,
+                now_secs,
+            ))
+        }
+        crate::budgets::BudgetsLoad::Loaded(cfg) => {
+            crate::budgets::build_unmatched_account_budgets_snapshot(
+                fs,
+                &cfg,
+                &snapshot.providers,
+                now_secs,
+            )
+        }
+        crate::budgets::BudgetsLoad::Missing => None,
+    };
+    let Some(diag) = diag else {
+        return snapshot;
+    };
+    let orig_captured = snapshot.captured_at_unix_secs;
+    let orig_eval = snapshot.evaluated_at_unix_secs;
+    let mut providers = snapshot.providers;
+    providers
+        .retain(|p| p.id != ProviderId::Custom(pace_core::CustomProviderId::BUDGETS_CONFIG_ERROR));
+    providers.push(diag);
+    pace_core::build_dashboard_evaluated_at(orig_captured, orig_eval, providers)
+}
+
 fn reconcile_pre_lock_sweep(
     fs: &dyn FileSystem,
     clock: &dyn Clock,
@@ -3055,6 +3092,7 @@ fn reconcile_pre_lock_sweep(
     }
     if budgets_changed {
         snapshot = strip_superseded_local_budgets(snapshot, tier_b_slots, attached_budgets);
+        snapshot = reconcile_changed_budgets_diagnostic(fs, clock, snapshot);
     }
     if tier_b_slots.is_empty() {
         (snapshot, false)
@@ -3180,6 +3218,7 @@ fn reconcile_post_lock_outcome(
     }
     if outcome.budgets_changed {
         snapshot = strip_superseded_local_budgets(snapshot, tier_b_slots, fps.attached_budgets);
+        snapshot = reconcile_changed_budgets_diagnostic(fs, clock, snapshot);
         if let Some(root) = cache_root {
             crate::history::attach_allowance_history(root, &mut snapshot);
         }
@@ -13573,6 +13612,93 @@ mod tests {
             .ok_or("missing custom:budgets degraded entry")?;
         assert_eq!(entry.source_health, SourceHealth::ParseError);
         assert!(matches!(entry.state, ProviderState::Degraded { .. }));
+        Ok(())
+    }
+
+    #[test]
+    fn mid_sweep_corrupt_budgets_json_retains_custom_budgets_degraded_diagnostic()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use pace_core::{BudgetConfig, BudgetPeriod, BudgetRule, UsdAmount};
+        let now = 1_765_000_000_u64;
+        let tmp = tempfile::TempDir::new()?;
+        let home = tmp.path().to_string_lossy().into_owned();
+        let cfg_root = tmp.path().join(".config");
+        let cache_root = tmp.path().join(".cache");
+        let mut idx = crate::secret_store::AuthIndex::default();
+        idx.upsert(crate::secret_store::AuthIndexEntry {
+            provider_id: ProviderId::Kimi,
+            account_label: "default".to_owned(),
+            region: Some(crate::secret_store::ApiRegion::Global),
+            key_scope: Some(crate::secret_store::AuthKeyScope::Region),
+            updated_at_unix_secs: now,
+            revision: 0,
+        })?;
+        crate::secret_store::save_auth_index_to_dir(&cfg_root, &idx)?;
+        let mut bcfg = BudgetConfig::default();
+        bcfg.upsert(BudgetRule::new(
+            ProviderId::Kimi,
+            None,
+            BudgetPeriod::Monthly,
+            UsdAmount::new(10.0)?,
+        )?)?;
+        crate::budgets::save_budgets_to_dir(&cfg_root, &bcfg)?;
+        let fs = crate::fs_adapter::RealFileSystem::with_home(&home);
+        let store = crate::tier_b_balance::test_support::MockSecretStore::new();
+        store.insert(ProviderId::Kimi, "default:global", "fake-corrupt-mid");
+        let budgets_file = cfg_root.join("pace/budgets.json");
+
+        // 1. Corruption during probe (between initial fingerprint and probe_all):
+        let bf1 = budgets_file.clone();
+        let cmd = MidSweepMutator {
+            action: std::sync::Mutex::new(Some(Box::new(move || {
+                let _ = std::fs::write(&bf1, "{corrupt-mid-probe");
+            }))),
+            status: 200,
+            body: r#"{"code":0,"status":true,"data":{"available_balance":14.2}}"#,
+        };
+        let snap1 = super::probe_live_and_persist(
+            &fs,
+            &cmd,
+            &pace_core::VirtualClock::new(now),
+            None,
+            None,
+            &super::LiveProbeOpts {
+                persist_cache_root: Some(&cache_root),
+                allow_macos_keychain: false,
+                force_live: true,
+                budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
+                secret_store: &store,
+            },
+        );
+        assert!(snap1.providers.iter().any(|p| {
+            p.id == ProviderId::Custom(pace_core::CustomProviderId::BUDGETS_CONFIG_ERROR)
+                && matches!(p.state, ProviderState::Degraded { .. })
+        }));
+
+        // 2. Restore valid budgets, then corrupt AFTER probe right before locked commit:
+        crate::budgets::save_budgets_to_dir(&cfg_root, &bcfg)?;
+        let bf2 = budgets_file;
+        crate::history::set_under_history_lock_hook_for_test(move || {
+            let _ = std::fs::write(&bf2, "{corrupt-under-lock");
+        });
+        let snap2 = super::probe_live_and_persist(
+            &fs,
+            &crate::tier_b_balance::test_support::StubCurlRunner::new(),
+            &pace_core::VirtualClock::new(now + 10),
+            None,
+            None,
+            &super::LiveProbeOpts {
+                persist_cache_root: Some(&cache_root),
+                allow_macos_keychain: false,
+                force_live: true,
+                budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
+                secret_store: &crate::secret_store::NullSecretStore,
+            },
+        );
+        assert!(snap2.providers.iter().any(|p| {
+            p.id == ProviderId::Custom(pace_core::CustomProviderId::BUDGETS_CONFIG_ERROR)
+                && matches!(p.state, ProviderState::Degraded { .. })
+        }));
         Ok(())
     }
 }

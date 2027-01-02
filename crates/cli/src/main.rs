@@ -416,7 +416,7 @@ fn cache_claude_statusline_rate_limits(stdin_buf: &str) -> Result<(), String> {
     let updated = pace_providers::claude_pro::cache_claude_statusline_rate_limits_in_dir(
         stdin_buf,
         &out_dir,
-        cred_fingerprint,
+        cred_fingerprint.as_deref(),
         SystemClock.now_unix_secs(),
     )?;
     if updated {
@@ -1442,10 +1442,8 @@ fn load_editable_budgets_in_dir(pace_dir: &Path) -> Result<BudgetConfig, String>
 fn warn_if_budget_account_unmatched(
     provider_id: ProviderId,
     account_label: &NonEmptyLabel,
-    fixture_dir: Option<&str>,
+    known: &[String],
 ) {
-    let fs_handle = fixture_dir.map_or_else(RealFileSystem::from_env, RealFileSystem::with_home);
-    let known = detect_known_accounts_for_provider(&fs_handle, provider_id);
     if known.iter().any(|k| k == account_label.as_str()) {
         return;
     }
@@ -1505,6 +1503,13 @@ fn run_budget_set_command(
         }
     };
 
+    // Collect known labels before invalidating `last-snapshot.json` so cached accounts inform warnings.
+    let known_accounts = rule.account_label.as_ref().map(|_| {
+        let fs_handle =
+            fixture_dir.map_or_else(RealFileSystem::from_env, RealFileSystem::with_home);
+        detect_known_accounts_for_provider(&fs_handle, rule.provider_id)
+    });
+
     let result = (|| -> Result<PathBuf, String> {
         let (config_target, cache_target) = resolve_budget_targets(fixture_dir)?;
         let _ = verify_cache_target(cache_target.as_ref())?;
@@ -1523,8 +1528,10 @@ fn run_budget_set_command(
     })();
     match result {
         Ok(path) => {
-            if let Some(ref acct) = rule.account_label {
-                warn_if_budget_account_unmatched(rule.provider_id, acct, fixture_dir);
+            if let (Some(acct), Some(known)) =
+                (rule.account_label.as_ref(), known_accounts.as_deref())
+            {
+                warn_if_budget_account_unmatched(rule.provider_id, acct, known);
             }
             let scope = budget_scope_display(rule.account_label.as_ref());
             print_stdout_or_fail(
