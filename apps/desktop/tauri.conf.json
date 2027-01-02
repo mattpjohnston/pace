@@ -45,17 +45,5 @@
       "icons/icon.ico",
       "icons/icon.png"
     ]
-  },
-  "plugins": {
-    "updater": {
-      "pubkey": "",
-      "requireSignedVersion": true,
-      "endpoints": [
-        "https://github.com/mattpjohnston/pace/releases/latest/download/latest.json"
-      ],
-      "windows": {
-        "installMode": "passive"
-      }
-    }
   }
 }

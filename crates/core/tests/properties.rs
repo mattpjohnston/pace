@@ -1662,10 +1662,6 @@ fn provider_aliases_and_descriptors_preserve_wire_ids() -> Result<(), Box<dyn st
         );
         assert!(desc.capabilities.always_present);
         assert!(desc.capabilities.supports_local_budget);
-        assert_eq!(
-            desc.capabilities.supports_web_connector,
-            id != ProviderId::GitHubCopilot
-        );
     }
     assert_eq!(ProviderId::from_cli_slug_or_alias("unknown"), None);
     assert_eq!(ProviderId::CORE, ProviderId::ALL);
@@ -1736,7 +1732,6 @@ fn optional_builtin_provider_ids_roundtrip_and_enforce_capabilities()
         assert_eq!(desc.capabilities, id.capabilities());
         assert_eq!(desc.capabilities.quota_model, model);
         assert!(!desc.capabilities.always_present);
-        assert!(!desc.capabilities.supports_web_connector);
         assert!(desc.capabilities.supports_multi_account);
         let expects_local_budget = matches!(
             id,
@@ -1786,7 +1781,6 @@ fn custom_provider_id_validates_roundtrips_and_rejects_bad_inputs()
         QuotaModel::CreditBalance
     );
     assert!(!custom_desc.capabilities.always_present);
-    assert!(!custom_desc.capabilities.supports_web_connector);
     assert!(custom_desc.capabilities.supports_multi_account);
     assert!(!custom_desc.capabilities.supports_local_budget);
     assert_eq!(custom_desc.display_name.as_ref(), "my-api_2");

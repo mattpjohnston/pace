@@ -8,29 +8,22 @@ use pace_cli::setup::{
     resolve_systemd_desktop_launcher, starship_snippet, systemd_service_unit, tmux_snippet,
     waybar_snippet,
 };
-use pace_cli::update_cmd::run_update;
 use pace_cli::{
     ColorMode, FailOnCondition, OutputFormat, PREFLIGHT_TRIPPED_EXIT_CODE, SpendGroupBy,
     SpendOutputFormat, StatusPreflightPolicy, evaluate_status_preflight, render_budget_list,
-    render_doctor, render_inspect, render_provider_test_result, render_providers_list,
-    render_spend, render_status_with_color, supported_budget_provider_slugs_help,
-    valid_provider_slugs_help,
+    render_doctor, render_inspect, render_spend, render_status_with_color,
+    supported_budget_provider_slugs_help, valid_provider_slugs_help,
 };
 use pace_core::Clock;
 use pace_core::{
     BudgetConfig, BudgetPeriod, BudgetRule, DEFAULT_SPEND_WINDOW_DAYS, DashboardSnapshot,
-    FileSystem, NonEmptyLabel, ProviderId, ProviderState, SimConfig, SpendSnapshot, VirtualClock,
-    extract_observed_warning, run_simulation,
+    FileSystem, NonEmptyLabel, ProviderId, SimConfig, SpendSnapshot, extract_observed_warning,
+    run_simulation,
 };
 use pace_providers::budgets::{
     BUDGETS_FILE_NAME, BudgetsLoad, detect_known_accounts_for_provider, ensure_real_subdirs,
     load_budgets_from_dir, parse_budget_spec, save_budgets_to_dir, verify_real_subdirs_existing,
     with_budgets_lock,
-};
-use pace_providers::custom_plugins::{
-    CUSTOM_PROVIDER_SCHEMA_VERSION, CustomProvidersListReport, PluginsConfigLoad,
-    build_list_report, execute_custom_plugin, load_providers_config, parse_custom_provider_arg,
-    providers_config_path,
 };
 use pace_providers::secret_store::{
     AuthIndex, AuthIndexLoad, DEFAULT_ACCOUNT_LABEL, OsSecretStore, load_auth_index_from_dir,
@@ -39,13 +32,12 @@ use pace_providers::setup::{
     CLAUDE_STATUSLINE_COMMAND, ClaudeHookInstallMode, ClaudeHookInstallResult,
     configure_claude_statusline_with_mode, decode_chain_hex,
 };
-use pace_providers::update::{UPDATE_CHECK_TTL_SECS, check_latest_release_cached};
 use pace_providers::{
-    RealCommandRunner, RealFileSystem, ScopedCommandRunner, SystemClock,
-    load_local_retained_observation, load_retained_observation, probe_fixture_dir,
-    probe_fixture_spend, probe_local_instant, probe_local_spend_cached,
-    probe_local_system_ambient_with_refresh, probe_local_system_cached, probe_local_system_fresh,
-    record_observation_in_cache, run_locked_background_refresh, spawn_detached_refresh_executable,
+    RealCommandRunner, RealFileSystem, SystemClock, load_local_retained_observation,
+    load_retained_observation, probe_fixture_dir, probe_fixture_spend, probe_local_instant,
+    probe_local_spend_cached, probe_local_system_ambient_with_refresh, probe_local_system_cached,
+    probe_local_system_fresh, record_observation_in_cache, run_locked_background_refresh,
+    spawn_detached_refresh_executable,
 };
 use std::fs;
 use std::io::{IsTerminal, Read, Write as _};
@@ -106,13 +98,13 @@ enum Command {
         /// Rolling lookback window in days (1..=90).
         #[arg(long, default_value_t = DEFAULT_SPEND_WINDOW_DAYS, value_parser = clap::value_parser!(u16).range(1..=90))]
         days: u16,
-        /// Output format (`text`, `json`, or `toon`). `--format toon` emits a compact projection containing all breakdown groups.
+        /// Output format (`text` or `json`).
         #[arg(long, value_enum, default_value_t = SpendOutputFormat::Text)]
         format: SpendOutputFormat,
         /// Shorthand for `--format json` emitting the full structured `SpendSnapshot` JSON.
         #[arg(long, conflicts_with = "format")]
         json: bool,
-        /// Breakdown dimension for text table output (`--format json` emits the full `SpendSnapshot`; `--format toon` emits a compact projection containing all breakdown groups).
+        /// Breakdown dimension for text table output (`--format json` emits the full `SpendSnapshot`).
         #[arg(long, value_enum, default_value_t = SpendGroupBy::Provider)]
         by: SpendGroupBy,
         /// Force a fresh external CLI stats probe (bypassing the 5-minute `OpenCode` cache).
@@ -173,11 +165,6 @@ enum Command {
         #[command(subcommand)]
         budget: BudgetCommand,
     },
-    /// Inspect and test opt-in custom local command plugins (`providers.toml`).
-    Providers {
-        #[command(subcommand)]
-        providers: ProvidersCommand,
-    },
     /// Manage opt-in API keys in the OS secret store (`openrouter`, `kimi`, `deepseek`).
     Auth {
         #[command(subcommand)]
@@ -208,15 +195,6 @@ enum Command {
         /// Overwrite an existing non-`pace` `statusLine` entry in `~/.claude/settings.json`.
         #[arg(long)]
         force: bool,
-    },
-    /// Check for or apply updates for standalone CLI installs.
-    Update {
-        /// Check whether a newer release is available without modifying binaries.
-        #[arg(long)]
-        check: bool,
-        /// Target a specific release tag or version (e.g. v1.2.0) for standalone installs.
-        #[arg(long)]
-        version: Option<String>,
     },
     /// Internal detached background snapshot refresh for ambient CLI reads.
     #[command(name = "__refresh", hide = true)]
@@ -311,33 +289,6 @@ enum BudgetCommand {
         /// Optional synthetic home directory for isolated testing (`<dir>/.config/pace`).
         #[arg(long)]
         fixture_dir: Option<String>,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-enum ProvidersCommand {
-    /// List configured custom plugins from `providers.toml`.
-    List {
-        /// Emit structured JSON listing all configured entries.
-        #[arg(long)]
-        json: bool,
-        /// Optional synthetic home directory for isolated testing (`<dir>/.config/pace`).
-        #[arg(long)]
-        fixture_dir: Option<String>,
-    },
-    /// Run a configured custom plugin once and validate its `pace_provider_v1` JSON output.
-    Test {
-        /// Custom provider slug (`my-proxy`) or wire ID (`custom:my-proxy`).
-        id: String,
-        /// Emit the resulting `ProviderSnapshot` as JSON.
-        #[arg(long)]
-        json: bool,
-        /// Optional synthetic home directory for isolated testing (`<dir>/.config/pace`).
-        #[arg(long)]
-        fixture_dir: Option<String>,
-        /// Deterministic UNIX timestamp used for evaluating reset countdowns.
-        #[arg(long)]
-        now: Option<u64>,
     },
 }
 
@@ -1306,23 +1257,7 @@ fn run_doctor_command(json: bool, fixture_dir: Option<&str>, now: u64) -> ExitCo
             }
         };
     }
-    if let Err(err) = write_stdout_line(&render_doctor(&snapshot)) {
-        write_stderr_line(&format!("pace doctor error: {err}"));
-        return ExitCode::FAILURE;
-    }
-    if fixture_dir.is_none()
-        && let Some(notice) =
-            check_latest_release_cached(env!("CARGO_PKG_VERSION"), UPDATE_CHECK_TTL_SECS, 3)
-    {
-        return print_stdout_or_fail(
-            "pace doctor error",
-            &format!(
-                "\nUpdate available: v{} -> v{} ({})",
-                notice.current_version, notice.latest_version, notice.channel_hint
-            ),
-        );
-    }
-    ExitCode::SUCCESS
+    print_stdout_or_fail("pace doctor error", &render_doctor(&snapshot))
 }
 
 struct BudgetDirTarget {
@@ -1658,130 +1593,6 @@ fn run_budget_unset_command(
             write_stderr_line(&format!("pace budget error: {err}"));
             ExitCode::FAILURE
         }
-    }
-}
-
-fn run_providers_list_command(json: bool, fixture_dir: Option<&str>) -> ExitCode {
-    let fs_handle = fixture_dir.map_or_else(RealFileSystem::from_env, RealFileSystem::with_home);
-    let report = match load_providers_config(&fs_handle) {
-        PluginsConfigLoad::Missing => {
-            let path = fs_handle.config_dir().map_or_else(
-                || "providers.toml".to_owned(),
-                |dir| {
-                    providers_config_path(Path::new(&dir))
-                        .to_string_lossy()
-                        .into_owned()
-                },
-            );
-            CustomProvidersListReport {
-                schema_version: CUSTOM_PROVIDER_SCHEMA_VERSION,
-                config_path: path,
-                providers: Vec::new(),
-            }
-        }
-        PluginsConfigLoad::Loaded(cfg) => build_list_report(&cfg),
-        PluginsConfigLoad::Error { reason, .. } => {
-            write_stderr_line(&format!("pace providers error: {reason}"));
-            return ExitCode::FAILURE;
-        }
-    };
-    match render_providers_list(&report, json) {
-        Ok(out) => print_stdout_or_fail("pace providers error", &out),
-        Err(err) => {
-            write_stderr_line(&format!("pace providers error: {err}"));
-            ExitCode::FAILURE
-        }
-    }
-}
-
-fn run_providers_test_command(
-    id_raw: &str,
-    json: bool,
-    fixture_dir: Option<&str>,
-    now: Option<u64>,
-) -> ExitCode {
-    let custom_id = match parse_custom_provider_arg(id_raw) {
-        Ok(id) => id,
-        Err(err) => {
-            write_stderr_line(&format!("pace providers: {err}"));
-            return ExitCode::from(2);
-        }
-    };
-    let fs_handle = fixture_dir.map_or_else(RealFileSystem::from_env, RealFileSystem::with_home);
-    let cfg = match load_providers_config(&fs_handle) {
-        PluginsConfigLoad::Missing => {
-            write_stderr_line("pace providers error: providers.toml not found");
-            return ExitCode::FAILURE;
-        }
-        PluginsConfigLoad::Error { reason, .. } => {
-            write_stderr_line(&format!("pace providers error: {reason}"));
-            return ExitCode::FAILURE;
-        }
-        PluginsConfigLoad::Loaded(cfg) => cfg,
-    };
-    let Some(entry) = cfg.providers.iter().find(|p| p.custom_id == custom_id) else {
-        let configured: Vec<&str> = cfg.providers.iter().map(|p| p.custom_id.slug()).collect();
-        let hint = if configured.is_empty() {
-            "none configured".to_owned()
-        } else {
-            format!("configured: {}", configured.join(", "))
-        };
-        write_stderr_line(&format!(
-            "pace providers: `{}` not found in providers.toml ({hint})",
-            custom_id.wire_id()
-        ));
-        return ExitCode::FAILURE;
-    };
-    if !entry.enabled {
-        write_stderr_line(&format!(
-            "note: `{}` is disabled (enabled = false) in providers.toml",
-            entry.custom_id.wire_id()
-        ));
-    }
-    let scoped_runner = fixture_dir.map(|dir| ScopedCommandRunner::for_fixture(Path::new(dir)));
-    let runner: &dyn pace_core::CommandRunner = match scoped_runner.as_ref() {
-        Some(scoped) => scoped,
-        None => &RealCommandRunner,
-    };
-    let snapshot = if let Some(ts) = now {
-        let clock = VirtualClock::new(ts);
-        execute_custom_plugin(entry, Some(&cfg.config_path), runner, &clock)
-    } else {
-        execute_custom_plugin(entry, Some(&cfg.config_path), runner, &SystemClock)
-    };
-    let is_degraded = matches!(snapshot.state, ProviderState::Degraded { .. });
-    match render_provider_test_result(&snapshot, json) {
-        Ok(out) => {
-            if is_degraded {
-                if json {
-                    let _ = write_stdout_line(&out);
-                }
-                if let ProviderState::Degraded { reason } = &snapshot.state {
-                    write_stderr_line(&format!("pace providers error: {reason}"));
-                }
-                ExitCode::FAILURE
-            } else {
-                print_stdout_or_fail("pace providers error", &out)
-            }
-        }
-        Err(err) => {
-            write_stderr_line(&format!("pace providers error: {err}"));
-            ExitCode::FAILURE
-        }
-    }
-}
-
-fn run_providers_command(providers: ProvidersCommand) -> ExitCode {
-    match providers {
-        ProvidersCommand::List { json, fixture_dir } => {
-            run_providers_list_command(json, fixture_dir.as_deref())
-        }
-        ProvidersCommand::Test {
-            id,
-            json,
-            fixture_dir,
-            now,
-        } => run_providers_test_command(&id, json, fixture_dir.as_deref(), now),
     }
 }
 
@@ -2447,16 +2258,6 @@ const fn resolve_spend_format(format: SpendOutputFormat, json: bool) -> SpendOut
     }
 }
 
-fn run_update_command(check: bool, version: Option<&str>) -> ExitCode {
-    match run_update(check, version) {
-        Ok(msg) => print_stdout_or_fail("pace update error", &msg),
-        Err(err) => {
-            write_stderr_line(&format!("pace update error: {err}"));
-            ExitCode::FAILURE
-        }
-    }
-}
-
 fn dispatch_command(cmd: Command, color_mode: ColorMode) -> ExitCode {
     match cmd {
         Command::Tui { fixture_dir, now } => {
@@ -2522,7 +2323,6 @@ fn dispatch_command(cmd: Command, color_mode: ColorMode) -> ExitCode {
             }
         },
         Command::Budget { budget } => run_budget_command(budget),
-        Command::Providers { providers } => run_providers_command(providers),
         Command::Auth { auth } => run_auth_command(auth),
         Command::Gui => match run_gui() {
             Ok(()) => ExitCode::SUCCESS,
@@ -2549,7 +2349,6 @@ fn dispatch_command(cmd: Command, color_mode: ColorMode) -> ExitCode {
             let mode = resolve_claude_hook_mode(chain, force);
             run_setup_command(claude, mode, &snippets)
         }
-        Command::Update { check, version } => run_update_command(check, version.as_deref()),
         Command::Refresh => {
             let _ = run_locked_background_refresh();
             ExitCode::SUCCESS

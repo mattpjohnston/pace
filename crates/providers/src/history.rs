@@ -4,7 +4,7 @@ use pace_core::{
     QuotaWindow, SourceHealth,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::path::Path;
 use tempfile::NamedTempFile;
@@ -38,12 +38,6 @@ struct LenientAllowanceHistoryRing {
     last_resets_at_unix_secs: Option<u64>,
     #[serde(default)]
     last_pool_label: Option<String>,
-}
-
-struct ParsedHistoryFile {
-    entries: BTreeMap<String, AllowanceHistoryRing>,
-    raw_keys: BTreeSet<String>,
-    dropped_malformed: bool,
 }
 
 fn is_tier_b_api_balance_window(
@@ -98,20 +92,6 @@ pub(crate) enum AuthRecheckState {
     Invalidated,
 }
 
-/// Custom plugin config recheck disposition under `allowance-history.lock`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PluginsRecheckState {
-    Ok,
-    Changed,
-}
-
-pub(crate) type ScopedBudgetWindowKey = (
-    pace_core::ProviderId,
-    Option<String>,
-    pace_core::WindowKind,
-    Option<String>,
-);
-
 /// Claude statusline recheck disposition under `claude-statusline.lock`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ClaudeStatuslineRecheckState {
@@ -139,12 +119,8 @@ impl ClaudeStatuslineRecheckState {
 /// Outcome of re-checking external fingerprint state while holding `allowance-history.lock`.
 #[derive(Debug, Clone)]
 pub(crate) struct HistoryRecheck {
-    pub(crate) web_ok: bool,
-    pub(crate) unchanged_web_providers: Option<BTreeSet<pace_core::ProviderId>>,
-    pub(crate) account_scoped_budget_windows: BTreeSet<ScopedBudgetWindowKey>,
     pub(crate) auth_state: AuthRecheckState,
     pub(crate) budgets_ok: bool,
-    pub(crate) plugins_state: PluginsRecheckState,
     pub(crate) claude_statusline_state: ClaudeStatuslineRecheckState,
     pub(crate) lock_failed: bool,
 }
@@ -156,10 +132,6 @@ impl HistoryRecheck {
 
     pub(crate) const fn auth_invalidated(&self) -> bool {
         matches!(self.auth_state, AuthRecheckState::Invalidated)
-    }
-
-    pub(crate) const fn plugins_ok(&self) -> bool {
-        matches!(self.plugins_state, PluginsRecheckState::Ok)
     }
 
     pub(crate) const fn claude_statusline_ok(&self) -> bool {
@@ -186,26 +158,10 @@ impl HistoryRecheck {
             _ => None,
         }
     }
-
-    const fn all_ok(&self) -> bool {
-        self.web_ok
-            && self.auth_ok()
-            && self.budgets_ok
-            && self.plugins_ok()
-            && self.claude_statusline_ok()
-    }
-
-    pub(crate) fn web_ok_for(&self, id: pace_core::ProviderId) -> bool {
-        self.unchanged_web_providers
-            .as_ref()
-            .map_or(self.web_ok, |set| set.contains(&id))
-    }
 }
 
 const fn history_source_class(source_health: SourceHealth) -> Option<&'static str> {
     match source_health {
-        SourceHealth::WebSession => Some("web"),
-        SourceHealth::BrowserExtension => Some("ext"),
         SourceHealth::LiveApi => Some("api"),
         SourceHealth::LiveLocal | SourceHealth::SnapshotCache => Some("local"),
         SourceHealth::DetectedNoApi | SourceHealth::Missing | SourceHealth::ParseError => None,
@@ -262,10 +218,6 @@ fn history_scope_key(
     }
 }
 
-fn web_history_key_prefix(id: pace_core::ProviderId) -> String {
-    format!("{}|web|", id.cli_slug())
-}
-
 pub(crate) fn select_primary_history_window(windows: &[QuotaWindow]) -> Option<&QuotaWindow> {
     windows.iter().min_by_key(|w| w.window_secs.as_secs())
 }
@@ -288,11 +240,7 @@ fn observation_from_window(
     captured_at_unix_secs: u64,
 ) -> Option<AllowanceObservation> {
     let observed_at_unix_secs = win.observed_at_unix_secs.or_else(|| {
-        matches!(
-            provider.source_health,
-            SourceHealth::LiveLocal | SourceHealth::WebSession | SourceHealth::BrowserExtension
-        )
-        .then_some(captured_at_unix_secs)
+        (provider.source_health == SourceHealth::LiveLocal).then_some(captured_at_unix_secs)
     })?;
     let resets_at_unix_secs = win.resets_at_unix_secs.or_else(|| {
         win.resets_in_secs
@@ -307,13 +255,11 @@ fn observation_from_window(
     })
 }
 
-fn parse_ring_resilient(raw_json: &str) -> (Option<AllowanceHistoryRing>, bool) {
+fn parse_ring_resilient(raw_json: &str) -> Option<AllowanceHistoryRing> {
     if let Ok(ring) = serde_json::from_str::<AllowanceHistoryRing>(raw_json) {
-        return (Some(ring), false);
+        return Some(ring);
     }
-    let Ok(lenient) = serde_json::from_str::<LenientAllowanceHistoryRing>(raw_json) else {
-        return (None, true);
-    };
+    let lenient = serde_json::from_str::<LenientAllowanceHistoryRing>(raw_json).ok()?;
     let valid_points: Vec<pace_core::AllowanceHistoryPoint> = lenient
         .points
         .into_iter()
@@ -324,34 +270,21 @@ fn parse_ring_resilient(raw_json: &str) -> (Option<AllowanceHistoryRing>, bool) 
         lenient.last_resets_at_unix_secs,
         lenient.last_pool_label,
     );
-    if ring.is_empty() {
-        (None, true)
-    } else {
-        (Some(ring), true)
-    }
+    (!ring.is_empty()).then_some(ring)
 }
 
-fn parse_history_file_resilient(raw: &[u8]) -> Option<ParsedHistoryFile> {
+fn parse_history_file_resilient(raw: &[u8]) -> Option<BTreeMap<String, AllowanceHistoryRing>> {
     let parsed: RawAllowanceHistoryFile = serde_json::from_slice(raw).ok()?;
     if parsed.schema_version != ALLOWANCE_HISTORY_SCHEMA_VERSION {
         return None;
     }
     let mut entries = BTreeMap::new();
-    let mut raw_keys = BTreeSet::new();
-    let mut dropped_malformed = false;
     for (key, raw_ring) in parsed.entries {
-        raw_keys.insert(key.clone());
-        let (ring_opt, dropped) = parse_ring_resilient(raw_ring.get());
-        dropped_malformed |= dropped;
-        if let Some(ring) = ring_opt {
+        if let Some(ring) = parse_ring_resilient(raw_ring.get()) {
             entries.insert(key, ring);
         }
     }
-    Some(ParsedHistoryFile {
-        entries,
-        raw_keys,
-        dropped_malformed,
-    })
+    Some(entries)
 }
 
 fn read_history_file_nofollow(path: &Path) -> Option<BTreeMap<String, AllowanceHistoryRing>> {
@@ -365,7 +298,7 @@ fn read_history_file_nofollow(path: &Path) -> Option<BTreeMap<String, AllowanceH
     if raw.len() > MAX_ALLOWANCE_HISTORY_FILE_BYTES {
         return None;
     }
-    parse_history_file_resilient(&raw).map(|parsed| parsed.entries)
+    parse_history_file_resilient(&raw)
 }
 
 #[cfg(test)]
@@ -536,50 +469,6 @@ fn attach_entries_to_snapshot_with_origin(
     }
 }
 
-/// Records observed active windows into `<cache_root>/pace/allowance-history.json` while rechecking
-/// `web_state_matches` under `allowance-history.lock` before persisting any web/extension history
-/// rings, preventing an interleaved Disconnect from having web history written back.
-///
-/// Returns the `web_state_matches` outcome observed under the lock (or prior to early exit).
-pub(crate) fn record_and_attach_allowance_history_if_web_unchanged<F>(
-    cache_root: &Path,
-    snapshot: &mut DashboardSnapshot,
-    web_state_matches: F,
-) -> bool
-where
-    F: FnOnce() -> bool,
-{
-    record_and_attach_allowance_history_if_state_unchanged(cache_root, snapshot, || {
-        let ok = web_state_matches();
-        HistoryRecheck {
-            web_ok: ok,
-            unchanged_web_providers: None,
-            account_scoped_budget_windows: BTreeSet::new(),
-            auth_state: if ok {
-                AuthRecheckState::Ok
-            } else {
-                AuthRecheckState::Invalidated
-            },
-            budgets_ok: ok,
-            plugins_state: if ok {
-                PluginsRecheckState::Ok
-            } else {
-                PluginsRecheckState::Changed
-            },
-            claude_statusline_state: if ok {
-                ClaudeStatuslineRecheckState::Ok {
-                    owner_instance_key: None,
-                }
-            } else {
-                ClaudeStatuslineRecheckState::Changed {
-                    owner_instance_key: None,
-                }
-            },
-            lock_failed: false,
-        }
-    })
-}
-
 fn should_skip_history_window(
     provider: &ProviderSnapshot,
     source_class: &str,
@@ -587,17 +476,15 @@ fn should_skip_history_window(
     recheck: &HistoryRecheck,
 ) -> bool {
     let provider_id = provider.id;
-    (!recheck.web_ok_for(provider_id) && matches!(source_class, "web" | "ext"))
-        || (!recheck.auth_ok()
-            && (source_class == "api"
-                || matches!(
-                    provider_id,
-                    pace_core::ProviderId::OpenRouter
-                        | pace_core::ProviderId::DeepSeek
-                        | pace_core::ProviderId::Kimi
-                )))
+    (!recheck.auth_ok()
+        && (source_class == "api"
+            || matches!(
+                provider_id,
+                pace_core::ProviderId::OpenRouter
+                    | pace_core::ProviderId::DeepSeek
+                    | pace_core::ProviderId::Kimi
+            )))
         || (!recheck.budgets_ok && is_budget)
-        || (!recheck.plugins_ok() && matches!(provider_id, pace_core::ProviderId::Custom(_)))
         || (!is_budget
             && recheck
                 .claude_statusline_changed_owner()
@@ -659,31 +546,10 @@ fn record_and_attach_under_history_lock(
             else {
                 continue;
             };
-            let history_account = if is_budget
-                && !recheck.web_ok_for(provider.id)
-                && matches!(
-                    provider.source_health,
-                    SourceHealth::WebSession | SourceHealth::BrowserExtension
-                ) {
-                let scoped_key = (
-                    provider.id,
-                    provider
-                        .account_label
-                        .as_ref()
-                        .map(|l| l.as_str().to_owned()),
-                    win.kind,
-                    win.pool_label.as_ref().map(|l| l.as_str().to_owned()),
-                );
-                if recheck.account_scoped_budget_windows.contains(&scoped_key) {
-                    continue;
-                }
-                None
-            } else {
-                provider
-                    .account_label
-                    .as_ref()
-                    .map(pace_core::NonEmptyLabel::as_str)
-            };
+            let history_account = provider
+                .account_label
+                .as_ref()
+                .map(pace_core::NonEmptyLabel::as_str);
             let key = history_scope_key(
                 provider.id,
                 history_account,
@@ -772,12 +638,8 @@ where
         let mut run_body = |statusline_lock_ok: bool| -> HistoryRecheck {
             let mut recheck = recheck_opt.take().map_or(
                 HistoryRecheck {
-                    web_ok: false,
-                    unchanged_web_providers: None,
-                    account_scoped_budget_windows: BTreeSet::new(),
                     auth_state: AuthRecheckState::Invalidated,
                     budgets_ok: false,
-                    plugins_state: PluginsRecheckState::Changed,
                     claude_statusline_state: ClaudeStatuslineRecheckState::Changed {
                         owner_instance_key: None,
                     },
@@ -823,32 +685,32 @@ where
     }
 }
 
-/// Records allowance history guarded by `allowance-history.lock`, skipping sources whose
-/// underlying state changed according to `recheck`.
-pub(crate) fn record_and_attach_allowance_history_if_state_unchanged<F>(
-    cache_root: &Path,
-    snapshot: &mut DashboardSnapshot,
-    recheck_fn: F,
-) -> bool
-where
-    F: FnOnce() -> HistoryRecheck,
-{
-    record_history_and_commit_locked(cache_root, snapshot, false, recheck_fn, |_, _| {}).all_ok()
-}
-
 /// Records observed active windows into `<cache_root>/pace/allowance-history.json` and attaches
 /// the ring matching each active provider's primary (shortest) window.
 ///
 /// Entries are scoped by `(ProviderId, account_label, source_class, window_kind, duration_key, pool_label)`
 /// where `WindowKind::Monthly` normalizes across 28/29/30/31-day calendar months.
 pub fn record_and_attach_allowance_history(cache_root: &Path, snapshot: &mut DashboardSnapshot) {
-    let _ = record_and_attach_allowance_history_if_web_unchanged(cache_root, snapshot, || true);
+    let _ = record_history_and_commit_locked(
+        cache_root,
+        snapshot,
+        false,
+        || HistoryRecheck {
+            auth_state: AuthRecheckState::Ok,
+            budgets_ok: true,
+            claude_statusline_state: ClaudeStatuslineRecheckState::Ok {
+                owner_instance_key: None,
+            },
+            lock_failed: false,
+        },
+        |_, _| {},
+    );
 }
 
 /// Attaches persisted allowance history rings without writing or fabricating samples.
 ///
-/// Uses `origin_sources` captured before staleness demotion so aged web sessions keep looking up
-/// their web history ring, and clears any stale or mismatched history when no matching ring exists.
+/// Uses `origin_sources` captured before staleness demotion so aged observations keep looking up
+/// their original history ring, and clears any stale or mismatched history when no matching ring exists.
 pub fn attach_allowance_history_with_origin(
     cache_root: &Path,
     snapshot: &mut DashboardSnapshot,
@@ -877,129 +739,6 @@ pub fn attach_allowance_history(cache_root: &Path, snapshot: &mut DashboardSnaps
         BTreeMap::new()
     };
     attach_entries_to_snapshot_with_origin(&entries, snapshot, None);
-}
-
-fn remove_corrupt_history_file(path: &Path) -> Result<bool, String> {
-    match std::fs::remove_file(path) {
-        Ok(()) => Ok(true),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(err) => Err(format!(
-            "failed to remove corrupt allowance history {}: {err}",
-            path.display()
-        )),
-    }
-}
-
-/// Removes persisted web-session allowance history rings for `id` from
-/// `<cache_root>/pace/allowance-history.json`, leaving local CLI and extension rings intact.
-///
-/// # Errors
-///
-/// Returns an error if the history directory/file is non-regular, cannot be locked or read, or
-/// updating/removing the file fails.
-pub fn remove_web_allowance_history(
-    cache_root: &Path,
-    id: pace_core::ProviderId,
-) -> Result<bool, String> {
-    let dir = cache_root.join("pace");
-    if crate::fs_adapter::path_has_symlink_component(&dir) {
-        return Err(format!(
-            "refusing to clean history path through symlink {}",
-            dir.display()
-        ));
-    }
-    match std::fs::symlink_metadata(&dir) {
-        Ok(meta) if meta.file_type().is_dir() => {
-            if !crate::fs_adapter::check_real_dir_no_symlink_ancestors(&dir).unwrap_or(false) {
-                return Err(format!(
-                    "refusing to clean history path through symlink {}",
-                    dir.display()
-                ));
-            }
-        }
-        Ok(_) => {
-            return Err(format!(
-                "refusing to clean non-directory history path {}",
-                dir.display()
-            ));
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(err) => {
-            return Err(format!(
-                "failed to stat history directory {}: {err}",
-                dir.display()
-            ));
-        }
-    }
-    let path = dir.join(HISTORY_FILE_NAME);
-    match std::fs::symlink_metadata(&path) {
-        Ok(meta) if meta.file_type().is_file() => {}
-        Ok(_) => {
-            return Err(format!(
-                "refusing to clean non-regular history file {}",
-                path.display()
-            ));
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(err) => {
-            return Err(format!(
-                "failed to stat allowance history {}: {err}",
-                path.display()
-            ));
-        }
-    }
-    let Some(_lock) = acquire_history_lock(&dir) else {
-        return Err(format!(
-            "failed to acquire lock for allowance history {}",
-            path.display()
-        ));
-    };
-    match std::fs::symlink_metadata(&path) {
-        Ok(meta) if meta.file_type().is_file() => {}
-        Ok(_) => {
-            return Err(format!(
-                "refusing to clean non-regular history file {}",
-                path.display()
-            ));
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(err) => {
-            return Err(format!(
-                "failed to stat allowance history {}: {err}",
-                path.display()
-            ));
-        }
-    }
-    let Some((file, _)) = open_regular_file_nofollow(&path, false) else {
-        return Err(format!(
-            "failed to open allowance history {}",
-            path.display()
-        ));
-    };
-    let mut raw = Vec::new();
-    std::io::Read::read_to_end(
-        &mut std::io::Read::take(file, (MAX_ALLOWANCE_HISTORY_FILE_BYTES as u64) + 1),
-        &mut raw,
-    )
-    .map_err(|err| format!("failed to read allowance history {}: {err}", path.display()))?;
-    if raw.len() > MAX_ALLOWANCE_HISTORY_FILE_BYTES {
-        return remove_corrupt_history_file(&path);
-    }
-    let Some(mut parsed) = parse_history_file_resilient(&raw) else {
-        return remove_corrupt_history_file(&path);
-    };
-    let prefix = web_history_key_prefix(id);
-    let had_matching_key = parsed.raw_keys.iter().any(|key| key.starts_with(&prefix));
-    parsed.entries.retain(|key, _| !key.starts_with(&prefix));
-    if !had_matching_key && !parsed.dropped_malformed {
-        return Ok(false);
-    }
-    if parsed.entries.is_empty() {
-        let removed_file = remove_corrupt_history_file(&path)?;
-        return Ok(had_matching_key && removed_file);
-    }
-    write_history_file_atomic_checked(&dir, &path, &mut parsed.entries)?;
-    Ok(had_matching_key)
 }
 
 #[cfg(test)]
@@ -1248,77 +987,6 @@ mod tests {
             None,
         )
         .with_resets_at(resets_at)
-    }
-
-    #[test]
-    fn disconnect_clears_web_history_without_touching_local_ring_or_leaking_accounts()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let tmp = TempDir::new()?;
-        let t0 = 1_765_000_000_u64;
-        let claude_5h = |source, used, ts, reset| {
-            build_dashboard(
-                ts,
-                vec![active_with_source_and_windows(
-                    ProviderId::ClaudePro,
-                    None,
-                    source,
-                    vec![win_with(
-                        WindowKind::Rolling5h,
-                        None,
-                        WindowDuration::ROLLING_5H,
-                        used,
-                        ts,
-                        Some(reset),
-                    )],
-                )],
-            )
-        };
-
-        // Unlabelled local CLI ring and unlabelled web account A ring stay strictly isolated.
-        for (idx, (local_pct, web_pct)) in [(0.10, 0.60), (0.15, 0.70), (0.20, 0.80)]
-            .into_iter()
-            .enumerate()
-        {
-            let ts = t0 + (idx as u64) * 300;
-            let mut local_snap = claude_5h(SourceHealth::LiveLocal, local_pct, ts, t0 + 18_000);
-            record_and_attach_allowance_history(tmp.path(), &mut local_snap);
-
-            let mut web_a = claude_5h(SourceHealth::WebSession, web_pct, ts, t0 + 18_000);
-            record_and_attach_allowance_history(tmp.path(), &mut web_a);
-            let hist_a = first_history(&web_a)?;
-            assert_eq!(hist_a.len(), idx + 1);
-            assert_eq!(
-                hist_a.last().map(|pt| pt.used_percent),
-                Some(Ratio::clamped(web_pct)?.percent_rounded())
-            );
-            assert!(!hist_a.iter().any(|pt| pt.used_percent <= 20));
-        }
-
-        // Disconnect web connector for ClaudePro; web history is removed while local CLI remains.
-        assert!(crate::web_telemetry::remove_web_telemetry(
-            tmp.path(),
-            ProviderId::ClaudePro
-        )?);
-
-        let t3 = t0 + 1_200;
-        let mut web_b = claude_5h(SourceHealth::WebSession, 0.05, t3, t3 + 18_000);
-        record_and_attach_allowance_history(tmp.path(), &mut web_b);
-        let hist_b = first_history(&web_b)?;
-        assert_eq!(hist_b.len(), 1);
-        assert_eq!(hist_b[0].used_percent, 5);
-        assert!(!hist_b[0].reset_boundary);
-
-        let mut local_read = claude_5h(SourceHealth::LiveLocal, 0.20, t0 + 600, t0 + 18_000);
-        attach_allowance_history(tmp.path(), &mut local_read);
-        let local_hist = first_history(&local_read)?;
-        assert_eq!(
-            local_hist
-                .iter()
-                .map(|pt| pt.used_percent)
-                .collect::<Vec<_>>(),
-            vec![10, 15, 20]
-        );
-        Ok(())
     }
 
     #[test]
@@ -1679,133 +1347,6 @@ mod tests {
                 .map(|pt| (pt.observed_at_unix_secs, pt.used_percent))
                 .collect::<Vec<_>>(),
             vec![(t0, 25), (t0 + 180, 35)]
-        );
-        Ok(())
-    }
-
-    fn seed_claude_web_telemetry(
-        cache_root: &std::path::Path,
-        t0: u64,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        use crate::web_telemetry::{
-            WEB_TELEMETRY_SCHEMA_VERSION, WebTelemetryFile, WebTelemetrySource, WebTelemetryWindow,
-            write_web_telemetry_atomic,
-        };
-        write_web_telemetry_atomic(
-            cache_root,
-            &WebTelemetryFile {
-                schema_version: WEB_TELEMETRY_SCHEMA_VERSION,
-                provider: ProviderId::ClaudePro,
-                source: WebTelemetrySource::Webview,
-                plan_label: "Claude Pro".to_owned(),
-                account_label: None,
-                captured_at_unix_secs: t0,
-                windows: vec![WebTelemetryWindow {
-                    kind: WindowKind::Rolling5h,
-                    pool_label: None,
-                    used_ratio: 0.60,
-                    elapsed_ratio: None,
-                    window_secs: Some(WindowDuration::ROLLING_5H.as_secs()),
-                    resets_at_unix: Some(t0 + 10_000),
-                    resets_at_iso: None,
-                    cost_usd: None,
-                    budget_usd: None,
-                }],
-                error_note: None,
-                unsupported_note: None,
-                reset_tokens: None,
-            },
-        )?;
-        Ok(())
-    }
-
-    #[test]
-    fn disconnect_under_history_lock_prevents_inflight_writer_from_recreating_web_ring()
-    -> Result<(), Box<dyn std::error::Error>> {
-        use crate::fs_adapter::RealFileSystem;
-        use crate::web_telemetry::{remove_web_telemetry, web_telemetry_state_fingerprint};
-        use std::sync::mpsc;
-
-        let tmp = TempDir::new()?;
-        let cache_root = tmp.path().join(".cache");
-        let pace_dir = cache_root.join("pace");
-        fs::create_dir_all(&pace_dir)?;
-        let t0 = 1_765_000_000_u64;
-        seed_claude_web_telemetry(&cache_root, t0)?;
-
-        let fs_handle = RealFileSystem::with_home(tmp.path().to_string_lossy().as_ref());
-        let expected_fp = web_telemetry_state_fingerprint(&fs_handle);
-
-        // Hold `allowance-history.lock` to simulate an interleaved Disconnect running right before
-        // the in-flight writer acquires the history lock.
-        let held_lock = super::acquire_history_lock(&pace_dir).ok_or("failed to acquire lock")?;
-        let (started_tx, started_rx) = mpsc::channel();
-        let cache_for_writer = cache_root.clone();
-        let home_for_writer = tmp.path().to_string_lossy().into_owned();
-        let writer = std::thread::spawn(move || {
-            let writer_fs = RealFileSystem::with_home(home_for_writer);
-            let mut snap = build_dashboard(
-                t0 + 60,
-                vec![
-                    active_with_source_and_windows(
-                        ProviderId::ClaudePro,
-                        None,
-                        SourceHealth::WebSession,
-                        vec![win_with(
-                            WindowKind::Rolling5h,
-                            None,
-                            WindowDuration::ROLLING_5H,
-                            0.60,
-                            t0,
-                            Some(t0 + 10_000),
-                        )],
-                    ),
-                    active_with_source_and_windows(
-                        ProviderId::ChatGptPlus,
-                        None,
-                        SourceHealth::LiveLocal,
-                        vec![win_with(
-                            WindowKind::Rolling5h,
-                            None,
-                            WindowDuration::ROLLING_5H,
-                            0.25,
-                            t0 + 60,
-                            Some(t0 + 18_000),
-                        )],
-                    ),
-                ],
-            );
-            let _ = started_tx.send(());
-            super::record_and_attach_allowance_history_if_web_unchanged(
-                &cache_for_writer,
-                &mut snap,
-                || web_telemetry_state_fingerprint(&writer_fs) == expected_fp,
-            )
-        });
-
-        started_rx.recv()?;
-        fs::remove_file(crate::web_telemetry::web_telemetry_path(
-            &cache_root,
-            ProviderId::ClaudePro,
-        ))?;
-        drop(held_lock);
-
-        let web_unchanged = writer.join().map_err(|_| "writer thread panicked")?;
-        assert!(
-            !web_unchanged,
-            "writer must observe changed web telemetry fingerprint under allowance-history.lock"
-        );
-        let _ = remove_web_telemetry(&cache_root, ProviderId::ClaudePro)?;
-
-        let entries = super::read_history_file_nofollow(&pace_dir.join(HISTORY_FILE_NAME))
-            .unwrap_or_default();
-        assert!(
-            !entries.keys().any(|k| k.starts_with("claude-pro|web|")),
-            "disconnected web ring must not be written back: {entries:?}"
-        );
-        assert!(
-            entries.keys().any(|k| k.starts_with("chatgpt-plus|local|")),
-            "unrelated local CLI ring should still persist cleanly: {entries:?}"
         );
         Ok(())
     }

@@ -70,11 +70,6 @@ fn cli_doctor_and_sim_succeed_deterministically() -> Result<(), Box<dyn Error>> 
     assert!(doctor.contains("opencode-go"));
     assert!(doctor.contains("grok-ultra"));
     assert!(doctor.contains("github-copilot"));
-    assert!(!doctor.contains("Update available:"));
-
-    let update_help = run_pace(&["update", "--help"])?;
-    assert!(update_help.contains("--check"));
-    assert!(update_help.contains("--version"));
 
     let sim = run_pace(&[
         "sim",
@@ -156,7 +151,7 @@ fn bare_pace_prints_status_on_a_dumb_or_empty_terminal() -> Result<(), Box<dyn E
     let script = r"
 import os, pty, subprocess, sys
 master, slave = pty.openpty()
-env = dict(HOME=sys.argv[2], PATH='', TERM=sys.argv[3], PACE_NO_UPDATE_CHECK='1')
+env = dict(HOME=sys.argv[2], PATH='', TERM=sys.argv[3])
 subprocess.run([sys.argv[1]], stdin=slave, stdout=slave, env=env, timeout=5, check=True)
 os.set_blocking(master, False)
 sys.stdout.buffer.write(os.read(master, 4096))
@@ -682,19 +677,28 @@ fn cli_gui_reports_headless_error_without_display() -> Result<(), Box<dyn Error>
     Ok(())
 }
 
-#[test]
-fn cli_update_rejects_invalid_version_tag_offline() -> Result<(), Box<dyn Error>> {
-    let bin = env!("CARGO_BIN_EXE_pace");
-    let out = Command::new(bin)
-        .args(["update", "--check", "--version", "bad/tag"])
-        .output()?;
-    assert!(!out.status.success());
-    let stderr = String::from_utf8(out.stderr)?;
-    assert!(
-        stderr.contains("invalid release version"),
-        "expected invalid version message, got: {stderr}"
-    );
-    Ok(())
+#[cfg(unix)]
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest as _, Sha256};
+    use std::fmt::Write as _;
+
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+#[cfg(unix)]
+fn current_cli_target_triple(os: &str, arch: &str) -> Option<&'static str> {
+    match (os, arch) {
+        ("macos", "aarch64") => Some("aarch64-apple-darwin"),
+        ("macos", "x86_64") => Some("x86_64-apple-darwin"),
+        ("linux", "x86_64") => Some("x86_64-unknown-linux-gnu"),
+        ("linux", "aarch64") => Some("aarch64-unknown-linux-gnu"),
+        _ => None,
+    }
 }
 
 #[cfg(unix)]
@@ -810,7 +814,7 @@ fn setup_mock_install_env(target: &str) -> Result<MockInstallEnv, Box<dyn Error>
         Some("#!/bin/sh\necho \"pace 1.2.0\"\n"),
         None,
     )?;
-    let archive_sha = pace_providers::update::sha256_hex(&std::fs::read(&archive_path)?);
+    let archive_sha = sha256_hex(&std::fs::read(&archive_path)?);
     std::fs::write(
         assets_dir.join("SHA256SUMS.txt"),
         format!("{archive_sha}  {archive_name}\n"),
@@ -849,10 +853,8 @@ fn run_mock_install(
 #[cfg(unix)]
 #[test]
 fn install_sh_downloads_verifies_and_rejects_bad_inputs() -> Result<(), Box<dyn Error>> {
-    let Some(target) = pace_providers::update::current_cli_target_triple(
-        std::env::consts::OS,
-        std::env::consts::ARCH,
-    ) else {
+    let Some(target) = current_cli_target_triple(std::env::consts::OS, std::env::consts::ARCH)
+    else {
         return Ok(());
     };
     let env_cfg = setup_mock_install_env(target)?;
@@ -886,7 +888,7 @@ fn install_sh_downloads_verifies_and_rejects_bad_inputs() -> Result<(), Box<dyn 
     // Symlinked pace binary inside archive must be rejected cleanly.
     let archive_path = env_cfg.assets_dir.join(&env_cfg.archive_name);
     write_mock_tar_gz(&archive_path, None, Some("decoy.txt"))?;
-    let sym_sha = pace_providers::update::sha256_hex(&std::fs::read(&archive_path)?);
+    let sym_sha = sha256_hex(&std::fs::read(&archive_path)?);
     std::fs::write(
         env_cfg.assets_dir.join("SHA256SUMS.txt"),
         format!("{sym_sha}  {}\n", env_cfg.archive_name),
@@ -900,10 +902,8 @@ fn install_sh_downloads_verifies_and_rejects_bad_inputs() -> Result<(), Box<dyn 
 #[cfg(unix)]
 #[test]
 fn install_sh_resolves_latest_redirect_and_rejects_bad_redirects() -> Result<(), Box<dyn Error>> {
-    let Some(target) = pace_providers::update::current_cli_target_triple(
-        std::env::consts::OS,
-        std::env::consts::ARCH,
-    ) else {
+    let Some(target) = current_cli_target_triple(std::env::consts::OS, std::env::consts::ARCH)
+    else {
         return Ok(());
     };
     let env_cfg = setup_mock_install_env(target)?;
@@ -1647,7 +1647,7 @@ fn cli_honors_no_color_spec_for_tmux_and_structured_status() -> Result<(), Box<d
     );
 
     // Structured & plain formats remain valid and ANSI-free under NO_COLOR=1.
-    for fmt in ["json", "toon", "waybar", "text", "starship"] {
+    for fmt in ["json", "waybar", "text", "starship"] {
         let out = Command::new(bin)
             .args([
                 "status",
@@ -2596,191 +2596,6 @@ fn cli_auth_list_sanitizes_corrupt_index_stderr_and_rejects_symlink_ancestor()
     Ok(())
 }
 
-#[cfg(unix)]
-fn seed_disposable_plugin_fixture(
-    fixture: &std::path::Path,
-) -> Result<std::path::PathBuf, Box<dyn Error>> {
-    use std::os::unix::fs::PermissionsExt as _;
-
-    let plugin = fixture.join("my-pace-plugin");
-    write_executable_file(
-        &plugin,
-        "#!/bin/sh\nprintf '%s\\n' '{\"contract\":\"pace_provider_v1\",\"status\":\"active\",\"plan_label\":\"Proxy Plan\",\"quota_model\":\"credit_balance\",\"windows\":[{\"label\":\"Monthly credits\",\"kind\":\"monthly\",\"used_percent\":35.0,\"cost_usd\":3.5,\"budget_usd\":10.0}]}'\n",
-    )?;
-    let pace_dir = fixture.join(".config").join("pace");
-    std::fs::create_dir_all(&pace_dir)?;
-    std::fs::set_permissions(&pace_dir, std::fs::Permissions::from_mode(0o700))?;
-    let cfg_path = pace_dir.join("providers.toml");
-    std::fs::write(
-        &cfg_path,
-        format!(
-            "schema_version = 1\n\n[[providers]]\nid = \"my-proxy\"\ndisplay_name = \"My Proxy\"\nshort_code = \"Proxy\"\nenabled = true\ncommand = [\"{}\"]\ntimeout_ms = 5000\n\n[[providers]]\nid = \"off-proxy\"\ndisplay_name = \"Off Proxy\"\nenabled = false\ncommand = [\"{}\", \"--secret-flag\"]\n",
-            plugin.display(),
-            plugin.display()
-        ),
-    )?;
-    std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o600))?;
-    Ok(cfg_path)
-}
-
-#[cfg(unix)]
-fn run_status_empty_path(
-    fixture: &std::path::Path,
-) -> Result<pace_core::DashboardSnapshot, Box<dyn Error>> {
-    let out = Command::new(env!("CARGO_BIN_EXE_pace"))
-        .args(["status", "--format", "json", "--fresh"])
-        .env("HOME", fixture)
-        .env("XDG_CONFIG_HOME", fixture.join(".config"))
-        .env("XDG_CACHE_HOME", fixture.join(".cache"))
-        .env("PATH", "")
-        .output()?;
-    assert!(out.status.success());
-    Ok(serde_json::from_slice(&out.stdout)?)
-}
-
-#[cfg(unix)]
-#[test]
-fn cli_providers_list_test_and_status_with_disposable_script() -> Result<(), Box<dyn Error>> {
-    use std::os::unix::fs::PermissionsExt as _;
-
-    let fake_home = tempfile::TempDir::new()?;
-    let fixture = tempfile::TempDir::new()?;
-    let fixture_str = fixture.path().to_string_lossy().into_owned();
-    let cfg_path = seed_disposable_plugin_fixture(fixture.path())?;
-
-    let list_json = run_budget_isolated(
-        fake_home.path(),
-        &["providers", "list", "--json", "--fixture-dir", &fixture_str],
-    )?;
-    assert!(list_json.status.success());
-    let list_val: serde_json::Value = serde_json::from_slice(&list_json.stdout)?;
-    assert_eq!(list_val["providers"].as_array().map(Vec::len), Some(2));
-    assert_eq!(list_val["providers"][0]["id"], "custom:my-proxy");
-    assert_eq!(list_val["providers"][1]["enabled"], false);
-    assert!(!String::from_utf8_lossy(&list_json.stdout).contains("--secret-flag"));
-
-    let test_slug = run_budget_isolated(
-        fake_home.path(),
-        &[
-            "providers",
-            "test",
-            "my-proxy",
-            "--json",
-            "--fixture-dir",
-            &fixture_str,
-            "--now",
-            "1765000000",
-        ],
-    )?;
-    assert!(test_slug.status.success());
-    let snap: pace_core::ProviderSnapshot = serde_json::from_slice(&test_slug.stdout)?;
-    assert_eq!(snap.id.wire_id(), "custom:my-proxy");
-    assert_eq!(snap.display_name.as_str(), "My Proxy");
-    assert_eq!(snap.short_code.as_str(), "Proxy");
-    let pace_core::ProviderState::Active { windows, .. } = &snap.state else {
-        return Err("expected active plugin snapshot".into());
-    };
-    assert_eq!(windows[0].pace, pace_core::PaceStatus::Unknown);
-
-    let test_disabled = run_budget_isolated(
-        fake_home.path(),
-        &[
-            "providers",
-            "test",
-            "custom:off-proxy",
-            "--fixture-dir",
-            &fixture_str,
-            "--now",
-            "1765000000",
-        ],
-    )?;
-    assert!(test_disabled.status.success());
-    assert!(String::from_utf8_lossy(&test_disabled.stderr).contains("disabled (enabled = false)"));
-
-    let dash_ok = run_status_empty_path(fixture.path())?;
-    assert_eq!(dash_ok.total_providers, 7);
-    assert_eq!(dash_ok.active_count, 1);
-    assert!(
-        dash_ok
-            .providers
-            .iter()
-            .any(|p| p.id.wire_id() == "custom:my-proxy")
-    );
-
-    std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o666))?;
-    let list_bad = run_budget_isolated(
-        fake_home.path(),
-        &["providers", "list", "--fixture-dir", &fixture_str],
-    )?;
-    assert!(!list_bad.status.success());
-    assert!(String::from_utf8_lossy(&list_bad.stderr).contains("writable"));
-    let test_bad = run_budget_isolated(
-        fake_home.path(),
-        &[
-            "providers",
-            "test",
-            "my-proxy",
-            "--fixture-dir",
-            &fixture_str,
-        ],
-    )?;
-    assert!(!test_bad.status.success());
-    assert!(String::from_utf8_lossy(&test_bad.stderr).contains("writable"));
-
-    let dash_bad = run_status_empty_path(fixture.path())?;
-    assert_eq!(dash_bad.total_providers, 7);
-    assert_eq!(dash_bad.degraded_count, 1);
-    assert!(
-        dash_bad
-            .providers
-            .iter()
-            .any(|p| p.id.wire_id() == "custom:plugins"
-                && matches!(p.state, pace_core::ProviderState::Degraded { .. }))
-    );
-    Ok(())
-}
-
-#[cfg(unix)]
-#[test]
-fn cli_providers_test_fixture_dir_scopes_child_env() -> Result<(), Box<dyn Error>> {
-    use std::os::unix::fs::PermissionsExt as _;
-
-    let fake_home = tempfile::TempDir::new()?;
-    let fixture = tempfile::TempDir::new()?;
-    let fixture_str = fixture.path().to_string_lossy().into_owned();
-    let cfg_path = seed_disposable_plugin_fixture(fixture.path())?;
-    let script = format!(
-        "if [ \"$HOME\" != \"{}\" ] || [ \"$XDG_CACHE_HOME\" != \"{}\" ]; then exit 9; fi; printf '%s\\n' '{{\"contract\":\"pace_provider_v1\",\"status\":\"detected_no_api\",\"hint\":\"env-ok\"}}'",
-        fixture.path().display(),
-        fixture.path().join(".cache").display()
-    );
-    std::fs::write(
-        &cfg_path,
-        format!(
-            "schema_version = 1\n\n[[providers]]\nid = \"env-check\"\ndisplay_name = \"Env Check\"\nenabled = true\ncommand = [\"/bin/sh\", \"-c\", {}]\n",
-            serde_json::to_string(&script)?
-        ),
-    )?;
-    std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o600))?;
-    let env_test = run_budget_isolated(
-        fake_home.path(),
-        &[
-            "providers",
-            "test",
-            "env-check",
-            "--fixture-dir",
-            &fixture_str,
-        ],
-    )?;
-    assert!(
-        env_test.status.success(),
-        "env-check failed: {}",
-        String::from_utf8_lossy(&env_test.stderr)
-    );
-    assert!(String::from_utf8_lossy(&env_test.stdout).contains("env-ok"));
-    Ok(())
-}
-
 #[test]
 fn cli_hook_claude_statusline_stamps_cred_fingerprint_only_when_claude_present()
 -> Result<(), Box<dyn Error>> {
@@ -2874,11 +2689,7 @@ fn cli_status_preflight_exit_codes_full_active_and_formats() -> Result<(), Box<d
     let default_out = run_pace_raw(&["status", "--fixture-dir", &fx, "--now", "1765000000"])?;
     assert_eq!(default_out.status.code(), Some(0));
 
-    for (fmt, check) in [
-        ("text", "Claude 5h 72%"),
-        ("json", "\"used_percent\": 72"),
-        ("toon", "obs_id: obs-e891bc6acf74"),
-    ] {
+    for (fmt, check) in [("text", "Claude 5h 72%"), ("json", "\"used_percent\": 72")] {
         let out = run_pace_raw(&[
             "status",
             "--format",

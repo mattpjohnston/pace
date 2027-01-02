@@ -4,4 +4,4 @@
  * Outcome classification for the most recent refresh attempt of a provider,
  * kept separate from any retained [`ProviderState`] observation.
  */
-export type RefreshAttemptKind = "ok" | "auth_expired" | "needs_attention" | "keychain_denied" | "rate_limited" | "transient_error" | "stale" | "disconnect_incomplete";
+export type RefreshAttemptKind = "ok" | "auth_expired" | "needs_attention" | "keychain_denied" | "rate_limited" | "transient_error" | "stale";

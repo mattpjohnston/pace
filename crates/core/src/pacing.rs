@@ -1362,12 +1362,7 @@ mod tests {
         let non_local_win = bal_win.with_local_budget(false);
         let source_of =
             |s: &crate::DashboardSnapshot| s.bottleneck.as_ref().and_then(|x| x.source_health);
-        for src in [
-            SourceHealth::WebSession,
-            SourceHealth::BrowserExtension,
-            SourceHealth::LiveApi,
-            SourceHealth::SnapshotCache,
-        ] {
+        for src in [SourceHealth::LiveApi, SourceHealth::SnapshotCache] {
             let live = build_dashboard(
                 now,
                 vec![ProviderSnapshot {

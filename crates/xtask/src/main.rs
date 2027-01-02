@@ -3,7 +3,6 @@ use pace_core::{
     BudgetConfig, DashboardSnapshot, MenuBarLayoutRule, ObservedWarning, SpendSnapshot,
 };
 use pace_providers::setup::{SetupActionResult, SetupStatus};
-use pace_providers::update::UpdateNotice;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::env;
 use std::error::Error;
@@ -34,7 +33,6 @@ fn export_bindings_to(dir: &Path) -> Result<BTreeMap<String, String>, Box<dyn Er
     ObservedWarning::export_all(&cfg)?;
     SpendSnapshot::export_all(&cfg)?;
     MenuBarLayoutRule::export_all(&cfg)?;
-    UpdateNotice::export_all(&cfg)?;
     SetupStatus::export_all(&cfg)?;
     SetupActionResult::export_all(&cfg)?;
 

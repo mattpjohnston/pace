@@ -11,7 +11,7 @@ const DRIVER: &str = r"
 import codecs, errno, fcntl, os, pty, re, resource, select, signal, struct, sys, termios, time
 
 binary, home, case, fixture_dir = sys.argv[1:]
-env = dict(HOME=home, PATH='', TERM='xterm-256color', PACE_NO_UPDATE_CHECK='1')
+env = dict(HOME=home, PATH='', TERM='xterm-256color')
 cmd = [binary, 'tui', '--fixture-dir', fixture_dir] if fixture_dir else [binary]
 
 CSI_RE = re.compile(r'\x1b\[([0-9;?]*)([ -/]*[@-~])')

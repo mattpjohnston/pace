@@ -203,19 +203,20 @@ test("dedicated native Settings window renders 5 simplified tabs, Appearance liv
   await page.getByRole("tab", { name: "Appearance" }).click();
   await expect(livePreview.getByText("Latest · 72% of peak")).toBeVisible();
 
-  // Providers shows connected status, sign-in for Grok, diagnostics, and zero Claude hook UI.
+  // Providers shows connected status, diagnostics, and zero Claude hook UI.
   await page.getByRole("tab", { name: "Providers" }).click();
-  await expect(page.getByRole("button", { name: "Sign in to Grok" })).toBeVisible();
   await expect(page.getByText(/Claude Code hook/i)).toHaveCount(0);
   const diagnostics = page.locator("details", { hasText: "CLI paths & diagnostics" });
   await expect(diagnostics).toBeVisible();
   await diagnostics.locator("summary").click();
   await expect(page.locator("code", { hasText: "grok login" })).toBeVisible();
 
-  // General shows Launch at login, Check Now, and App Icon picker.
+  // General shows Launch at login, Version, and App Icon picker.
   await page.getByRole("tab", { name: "General" }).click();
   await expect(page.getByRole("switch", { name: "Launch at login" })).toBeVisible();
-  await expect(page.getByRole("button", { name: "Check Now" })).toBeVisible();
+  await expect(
+    page.getByRole("tabpanel", { name: "General" }).getByText(/^Pace \d+\.\d+\.\d+$/),
+  ).toBeVisible();
   await page
     .getByRole("radiogroup", { name: "App icon" })
     .getByRole("radio", { name: "Twilight" })
@@ -310,7 +311,6 @@ test("long plan labels and unbreakable degraded reasons stay within 376px", asyn
         claude_detected: false,
         claude_hook: { kind: "not_configured" },
         cli_link: { kind: "not_applicable" },
-        web_connectors: [],
       };
 
       const resizeHeights: number[] = [];
@@ -334,10 +334,6 @@ test("long plan labels and unbreakable degraded reasons stay within 376px", asyn
               return null;
             case "get_setup_status":
               return setupStatus;
-            case "get_update_notice":
-              return null;
-            case "get_update_install_state":
-              return { installing: false, message: null };
             case "get_ui_appearance":
               return {
                 app_version: "1.3.6",
@@ -435,7 +431,6 @@ test("shrunken loading popover grows back, expands on manual drag past 540px, an
       claude_detected: false,
       claude_hook: { kind: "not_configured" },
       cli_link: { kind: "not_applicable" },
-      web_connectors: [],
     };
 
     Object.defineProperty(window, "__PACE_EMIT__", {
@@ -485,10 +480,6 @@ test("shrunken loading popover grows back, expands on manual drag past 540px, an
               return null;
             case "get_setup_status":
               return setupStatus;
-            case "get_update_notice":
-              return null;
-            case "get_update_install_state":
-              return { installing: false, message: null };
             case "get_ui_appearance":
               return { ...uiAppearance };
             case "plugin:event|listen":
@@ -790,7 +781,6 @@ test("delayed native resize (>10 frames after resolve) preserves auto-sizing unt
       claude_detected: true,
       claude_hook: { kind: "not_configured" },
       cli_link: { kind: "not_applicable" },
-      web_connectors: [],
     };
     Object.defineProperty(window, "__PACE_EMIT__", {
       value: (eventName: string, payload: unknown) => {
@@ -829,10 +819,6 @@ test("delayed native resize (>10 frames after resolve) preserves auto-sizing unt
               return null;
             case "get_setup_status":
               return setupStatus;
-            case "get_update_notice":
-              return null;
-            case "get_update_install_state":
-              return { installing: false, message: null };
             case "get_ui_appearance":
               return {
                 app_version: "1.3.6",
@@ -1008,22 +994,6 @@ test("macOS native Settings overlay drag bar never obscures scrolled controls", 
                 claude_detected: true,
                 claude_hook: { kind: "not_configured" },
                 cli_link: { kind: "not_applicable" },
-                web_connectors: [
-                  {
-                    provider: "google_ultra",
-                    display_name: "Google Ultra",
-                    site_label: "gemini.google.com",
-                    syncing: false,
-                    state: { kind: "disconnected" },
-                  },
-                  {
-                    provider: "grok_ultra",
-                    display_name: "Grok Ultra",
-                    site_label: "grok.com",
-                    syncing: false,
-                    state: { kind: "disconnected" },
-                  },
-                ],
               };
             case "get_ui_appearance":
               return {
@@ -1040,10 +1010,6 @@ test("macOS native Settings overlay drag bar never obscures scrolled controls", 
                 app_icon: "bright",
                 revision: 1,
               };
-            case "get_update_notice":
-              return null;
-            case "get_update_install_state":
-              return { installing: false, message: null };
             case "is_probe_in_flight":
               return { probing: false, seq: 0 };
             case "take_pending_settings_tab":
@@ -1059,8 +1025,8 @@ test("macOS native Settings overlay drag bar never obscures scrolled controls", 
     });
   });
 
-  await page.goto("/?window=settings&tab=providers");
-  await expect(page.getByRole("heading", { name: "Providers", level: 1 })).toBeVisible();
+  await page.goto("/?window=settings&tab=general");
+  await expect(page.getByRole("heading", { name: "General", level: 1 })).toBeVisible();
 
   const hitCheck = await page.evaluate(() => {
     const body = document.querySelector<HTMLElement>(".pace-s-body");
@@ -1170,7 +1136,6 @@ test("5-provider filter rail avoids label truncation and pace ticks stay flush i
                 claude_detected: true,
                 claude_hook: { kind: "not_configured" },
                 cli_link: { kind: "not_applicable" },
-                web_connectors: [],
               };
             case "get_ui_appearance":
               return {
@@ -1188,10 +1153,6 @@ test("5-provider filter rail avoids label truncation and pace ticks stay flush i
                 app_icon: "bright",
                 revision: 1,
               };
-            case "get_update_notice":
-              return null;
-            case "get_update_install_state":
-              return { installing: false, message: null };
             case "is_probe_in_flight":
               return { probing: false, seq: 0 };
             case "plugin:event|listen":
@@ -1482,7 +1443,6 @@ test.describe("rasterized pace tick contrast, opaque surface contrast, and tray 
                       claude_detected: true,
                       claude_hook: { kind: "not_configured" },
                       cli_link: { kind: "not_applicable" },
-                      web_connectors: [],
                     };
                   case "get_ui_appearance":
                     return {
@@ -1500,10 +1460,6 @@ test.describe("rasterized pace tick contrast, opaque surface contrast, and tray 
                       app_icon: "bright",
                       revision: 1,
                     };
-                  case "get_update_notice":
-                    return null;
-                  case "get_update_install_state":
-                    return { installing: false, message: null };
                   case "is_probe_in_flight":
                     return { probing: false, seq: 0 };
                   case "plugin:event|listen":
@@ -1909,8 +1865,6 @@ test.describe("header warning handoff and Paper Mono column alignment", () => {
               invoke: async (cmd: string) => {
                 if (cmd === "get_dashboard_snapshot") return snapshot;
                 if (cmd === "is_probe_in_flight") return { probing: false, seq: 1 };
-                if (cmd === "get_update_notice") return null;
-                if (cmd === "get_update_install_state") return { installing: false, message: null };
                 if (cmd === "get_setup_status") {
                   return {
                     launch_at_login: false,
@@ -1918,7 +1872,6 @@ test.describe("header warning handoff and Paper Mono column alignment", () => {
                     claude_detected: false,
                     claude_hook: { kind: "not_configured" },
                     cli_link: { kind: "not_applicable" },
-                    web_connectors: [],
                   };
                 }
                 if (cmd === "get_ui_appearance") {
@@ -2128,8 +2081,6 @@ test("64-character account and 32-character pool truncate without hiding observa
         invoke: async (cmd: string) => {
           if (cmd === "get_dashboard_snapshot") return snapshot;
           if (cmd === "is_probe_in_flight") return { probing: false, seq: 1 };
-          if (cmd === "get_update_notice") return null;
-          if (cmd === "get_update_install_state") return { installing: false, message: null };
           if (cmd === "get_setup_status") {
             return {
               launch_at_login: false,
@@ -2137,7 +2088,6 @@ test("64-character account and 32-character pool truncate without hiding observa
               claude_detected: false,
               claude_hook: { kind: "not_configured" },
               cli_link: { kind: "not_applicable" },
-              web_connectors: [],
             };
           }
           if (cmd === "get_ui_appearance") {
@@ -2422,8 +2372,6 @@ test("popover displays active reset tokens without horizontal overflow at 376px"
         invoke: async (cmd: string) => {
           if (cmd === "get_dashboard_snapshot") return snapshot;
           if (cmd === "is_probe_in_flight") return { probing: false, seq: 1 };
-          if (cmd === "get_update_notice") return null;
-          if (cmd === "get_update_install_state") return { installing: false, message: null };
           if (cmd === "get_setup_status") {
             return {
               launch_at_login: false,
@@ -2431,7 +2379,6 @@ test("popover displays active reset tokens without horizontal overflow at 376px"
               claude_detected: false,
               claude_hook: { kind: "not_configured" },
               cli_link: { kind: "not_applicable" },
-              web_connectors: [],
             };
           }
           if (cmd === "get_ui_appearance") {
@@ -2686,7 +2633,6 @@ test("multi-account fleet card fits 376px in light & dark with deduplicated rail
                 launch_at_login_supported: false,
                 launch_at_login: false,
                 cli_link: { kind: "not_applicable" },
-                web_connectors: [],
               };
             }
             if (cmd === "get_ui_appearance") {

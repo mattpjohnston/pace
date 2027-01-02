@@ -898,21 +898,20 @@ mod tests {
     }
 
     #[test]
-    fn web_account_removal_orphaned_budget_trips_exhausted_preflight() -> Result<(), Box<dyn Error>>
-    {
+    fn account_removal_orphaned_budget_trips_exhausted_preflight() -> Result<(), Box<dyn Error>> {
         use pace_core::{BudgetConfig, BudgetPeriod, BudgetRule, UsdAmount, VirtualClock};
         use pace_providers::{NullCommandRunner, RealFileSystem, attach_local_budgets};
 
         let home = tempfile::TempDir::new()?;
         let fs = RealFileSystem::with_home(home.path().to_string_lossy().into_owned());
-        let mut web_cfg = BudgetConfig::default();
-        web_cfg.upsert(BudgetRule::new(
+        let mut acct_cfg = BudgetConfig::default();
+        acct_cfg.upsert(BudgetRule::new(
             ProviderId::ClaudePro,
-            Some(NonEmptyLabel::new("web-acct")?),
+            Some(NonEmptyLabel::new("work-acct")?),
             BudgetPeriod::Daily,
             UsdAmount::new(1.0)?,
         )?)?;
-        let mut post_web_provs = vec![ProviderSnapshot {
+        let mut post_removal_provs = vec![ProviderSnapshot {
             id: ProviderId::ClaudePro,
             display_name: NonEmptyLabel::new("Claude")?,
             short_code: NonEmptyLabel::new("Claude")?,
@@ -921,7 +920,7 @@ mod tests {
             source_health: SourceHealth::Missing,
             detected_path: None,
             state: ProviderState::Unconfigured {
-                hint: NonEmptyLabel::new("Web session changed; refreshing")?,
+                hint: NonEmptyLabel::new("Account changed; refreshing")?,
             },
             last_attempt: None,
             reset_tokens: None,
@@ -934,13 +933,13 @@ mod tests {
             &VirtualClock::new(NOW),
             0,
             None,
-            &web_cfg,
-            &mut post_web_provs,
+            &acct_cfg,
+            &mut post_removal_provs,
         );
-        let post_web_snap = build_dashboard(NOW, post_web_provs);
+        let post_removal_snap = build_dashboard(NOW, post_removal_provs);
         assert_eq!(
             evaluate_status_preflight(
-                &post_web_snap,
+                &post_removal_snap,
                 &policy(vec![FailOnCondition::Exhausted], None),
             ),
             Some(PreflightTripReason::Degraded)

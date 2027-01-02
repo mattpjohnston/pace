@@ -1,20 +1,17 @@
 pub mod auth_cmd;
 pub mod preflight;
 pub mod setup;
-mod toon;
-pub mod update_cmd;
 
 pub use pace_tui::ColorMode;
 pub use preflight::{
     FailOnCondition, PREFLIGHT_TRIPPED_EXIT_CODE, PreflightTripReason, StatusPreflightPolicy,
     evaluate_status_preflight,
 };
-pub use toon::{encode_toon_scalar, render_spend_toon, render_toon};
 
 use clap::ValueEnum;
 use pace_core::{
     BudgetConfig, CreditBalanceEntry, DashboardSnapshot, ObservedWarning, PaceStatus, ProviderId,
-    ProviderState, QuotaModel, SourceHealth, SpendSnapshot, WindowKind, format_currency_balance,
+    ProviderState, QuotaModel, SourceHealth, SpendSnapshot, format_currency_balance,
     provider_freshness_tag, snapshot_ref_now, summarize_snapshot_freshness,
 };
 use pace_tui::format::{
@@ -45,8 +42,6 @@ pub enum SpendOutputFormat {
     Text,
     /// Full structured `SpendSnapshot` JSON.
     Json,
-    /// Token-Oriented Object Notation (`TOON`) compact structured spend snapshot.
-    Toon,
 }
 
 /// Supported output formats for `pace status`.
@@ -56,8 +51,6 @@ pub enum OutputFormat {
     Text,
     /// Full structured `DashboardSnapshot` JSON.
     Json,
-    /// Token-Oriented Object Notation (`TOON`) compact structured snapshot.
-    Toon,
     /// Waybar custom module JSON (`text`, `tooltip`, `class`, `percentage`).
     Waybar,
     /// tmux status-right formatted string.
@@ -193,21 +186,7 @@ fn build_tooltip_lines(snapshot: &DashboardSnapshot) -> String {
                 }
             }
             ProviderState::Degraded { reason } => {
-                let text = p
-                    .last_attempt
-                    .as_ref()
-                    .filter(|a| a.kind == pace_core::RefreshAttemptKind::DisconnectIncomplete)
-                    .map_or_else(
-                        || format!("! {label} degraded: {reason}"),
-                        |att| {
-                            let detail = att
-                                .detail
-                                .as_ref()
-                                .map_or_else(String::new, |d| format!(": {d}"));
-                            format!("! {label}: {}{detail}", att.kind.slug())
-                        },
-                    );
-                lines.push(text);
+                lines.push(format!("! {label} degraded: {reason}"));
             }
             ProviderState::Unconfigured { .. } => {
                 if let Some(att) = p.last_attempt.as_ref().filter(|a| a.is_failure()) {
@@ -556,7 +535,7 @@ fn render_starship(snapshot: &DashboardSnapshot) -> String {
     )
 }
 
-/// Renders a [`DashboardSnapshot`] for Layer 0 ambient surfaces (`waybar`, `tmux`, `starship`, `text`, `json`, `toon`).
+/// Renders a [`DashboardSnapshot`] for Layer 0 ambient surfaces (`waybar`, `tmux`, `starship`, `text`, `json`).
 ///
 /// Honors `NO_COLOR` automatically via [`ColorMode::from_env`], matching
 /// [`pace_tui::run_tui_with_spend`]. Call [`render_status_with_color`] to pass an explicit
@@ -575,7 +554,7 @@ pub fn render_status(
 /// Renders a [`DashboardSnapshot`] for Layer 0 ambient surfaces honoring [`ColorMode`].
 ///
 /// When `color_mode` is [`ColorMode::NoColor`], `tmux` omits `#[fg=...]` / `#[default]` color
-/// directives while retaining all text and warning markers. Structured formats (`json`, `toon`,
+/// directives while retaining all text and warning markers. Structured formats (`json`,
 /// `waybar`) and plain-text formats (`text`, `starship`) remain unchanged and color-free.
 ///
 /// # Errors
@@ -588,7 +567,6 @@ pub fn render_status_with_color(
 ) -> Result<String, serde_json::Error> {
     match format {
         OutputFormat::Json => serde_json::to_string_pretty(snapshot),
-        OutputFormat::Toon => Ok(toon::render_toon(snapshot)),
         OutputFormat::Text => Ok(render_text(snapshot)),
         OutputFormat::Waybar => render_waybar(snapshot),
         OutputFormat::Tmux => Ok(render_tmux(snapshot, color_mode)),
@@ -875,15 +853,6 @@ pub fn render_doctor(snapshot: &DashboardSnapshot) -> String {
     for (p, slug) in snapshot.providers.iter().zip(slugs) {
         let health = p.source_health.kebab_slug();
         let path = p.detected_path.as_deref().unwrap_or("-");
-        let disconnect_detail = p
-            .last_attempt
-            .as_ref()
-            .filter(|a| a.kind == pace_core::RefreshAttemptKind::DisconnectIncomplete)
-            .map(|att| {
-                att.detail
-                    .as_ref()
-                    .map_or_else(|| att.kind.slug().to_owned(), ToString::to_string)
-            });
         let detail = match &p.state {
             ProviderState::Active {
                 plan_label,
@@ -897,12 +866,8 @@ pub fn render_doctor(snapshot: &DashboardSnapshot) -> String {
                 ref_now,
                 p.reset_tokens.as_ref(),
             ),
-            ProviderState::Unconfigured { hint } => {
-                disconnect_detail.unwrap_or_else(|| hint.to_string())
-            }
-            ProviderState::Degraded { reason } => {
-                disconnect_detail.unwrap_or_else(|| reason.to_string())
-            }
+            ProviderState::Unconfigured { hint } => hint.to_string(),
+            ProviderState::Degraded { reason } => reason.to_string(),
         };
         let attempt_note = p
             .last_attempt
@@ -928,12 +893,8 @@ pub fn render_doctor(snapshot: &DashboardSnapshot) -> String {
     lines.join("\n")
 }
 
-fn format_provider_slugs_help(
-    ids: impl IntoIterator<Item = ProviderId>,
-    include_custom: bool,
-) -> String {
-    let mut parts: Vec<String> = ids
-        .into_iter()
+fn format_provider_slugs_help(ids: impl IntoIterator<Item = ProviderId>) -> String {
+    ids.into_iter()
         .map(|id| {
             let desc = id.descriptor();
             let extras: Vec<&str> = desc
@@ -948,17 +909,14 @@ fn format_provider_slugs_help(
                 format!("{} ({})", desc.cli_slug, extras.join(", "))
             }
         })
-        .collect();
-    if include_custom {
-        parts.push("custom:<slug>".to_owned());
-    }
-    parts.join(", ")
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
-/// Lists all valid provider CLI slugs, neutral aliases, and `custom:<slug>` syntax.
+/// Lists all valid built-in provider CLI slugs and neutral aliases.
 #[must_use]
 pub fn valid_provider_slugs_help() -> String {
-    format_provider_slugs_help(ProviderId::BUILTIN, true)
+    format_provider_slugs_help(ProviderId::BUILTIN)
 }
 
 /// Lists provider slugs that currently support local spend budgets (`budget set`).
@@ -968,7 +926,6 @@ pub fn supported_budget_provider_slugs_help() -> String {
         ProviderId::BUILTIN
             .into_iter()
             .filter(|id| id.capabilities().supports_local_budget),
-        false,
     )
 }
 
@@ -1032,157 +989,6 @@ pub fn render_budget_list(config: &BudgetConfig, json: bool) -> Result<String, s
             fit_column(acct, a_w),
             fit_column(period, per_w),
         ));
-    }
-    Ok(lines.join("\n"))
-}
-
-/// Renders configured custom plugins from `providers.toml` as JSON or a human table.
-///
-/// # Errors
-///
-/// Returns [`serde_json::Error`] if JSON serialization fails.
-pub fn render_providers_list(
-    report: &pace_providers::CustomProvidersListReport,
-    json: bool,
-) -> Result<String, serde_json::Error> {
-    if json {
-        return serde_json::to_string_pretty(report);
-    }
-    if report.providers.is_empty() {
-        return Ok(format!(
-            "No custom providers configured in {}.",
-            report.config_path
-        ));
-    }
-    let sanitized_rows: Vec<_> = report
-        .providers
-        .iter()
-        .map(|r| {
-            (
-                r,
-                sanitize_terminal_label(&r.id),
-                sanitize_terminal_label(&r.display_name),
-                sanitize_terminal_label(&r.command_program),
-            )
-        })
-        .collect();
-    let id_w = sanitized_rows
-        .iter()
-        .map(|(_, id, _, _)| display_width(id))
-        .max()
-        .unwrap_or(0)
-        .max("ID".len());
-    let name_w = sanitized_rows
-        .iter()
-        .map(|(_, _, name, _)| display_width(name))
-        .max()
-        .unwrap_or(0)
-        .max("DISPLAY NAME".len());
-    let prog_w = sanitized_rows
-        .iter()
-        .map(|(_, _, _, prog)| display_width(prog))
-        .max()
-        .unwrap_or(0)
-        .max("COMMAND".len());
-    let mut lines = vec![format!(
-        "{}  {}  ENABLED  {}  TIMEOUT  STATUS",
-        fit_column("ID", id_w),
-        fit_column("DISPLAY NAME", name_w),
-        fit_column("COMMAND", prog_w),
-    )];
-    for (row, id, name, prog) in sanitized_rows {
-        let enabled = if row.enabled { "yes" } else { "no" };
-        lines.push(format!(
-            "{}  {}  {enabled:<7}  {}  {:>5}ms  {}",
-            fit_column(&id, id_w),
-            fit_column(&name, name_w),
-            fit_column(&prog, prog_w),
-            row.timeout_ms,
-            row.status,
-        ));
-    }
-    Ok(lines.join("\n"))
-}
-
-pub(crate) const fn source_health_slug(health: SourceHealth) -> &'static str {
-    match health {
-        SourceHealth::LiveLocal => "live_local",
-        SourceHealth::LiveApi => "live_api",
-        SourceHealth::WebSession => "web_session",
-        SourceHealth::BrowserExtension => "browser_extension",
-        SourceHealth::SnapshotCache => "snapshot_cache",
-        SourceHealth::DetectedNoApi => "detected_no_api",
-        SourceHealth::Missing => "missing",
-        SourceHealth::ParseError => "parse_error",
-    }
-}
-
-pub(crate) const fn window_kind_slug(kind: WindowKind) -> &'static str {
-    match kind {
-        WindowKind::Rolling5h => "rolling_5h",
-        WindowKind::Weekly7d => "weekly_7d",
-        WindowKind::Monthly => "monthly",
-        WindowKind::DailyApi => "daily_api",
-        WindowKind::Balance => "balance",
-    }
-}
-
-pub(crate) const fn pace_slug(pace: PaceStatus) -> &'static str {
-    match pace {
-        PaceStatus::OnPace { .. } => "on_pace",
-        PaceStatus::EarlyBurst => "early_burst",
-        PaceStatus::BurningHot { .. } => "burning_hot",
-        PaceStatus::Exhausted => "exhausted",
-        PaceStatus::Unknown => "unknown",
-    }
-}
-
-fn format_test_window_line(win: &pace_core::QuotaWindow) -> String {
-    let fallback = window_kind_slug(win.kind);
-    let label = win
-        .pool_label
-        .as_ref()
-        .map_or(fallback, pace_core::NonEmptyLabel::as_str);
-    let pct = win.used.percent_rounded();
-    let pace = pace_slug(win.pace);
-    format!("  - {label}: {pct}% ({pace})")
-}
-
-/// Renders a single custom provider test probe result as JSON or concise text.
-///
-/// # Errors
-///
-/// Returns [`serde_json::Error`] if JSON serialization fails.
-pub fn render_provider_test_result(
-    snapshot: &pace_core::ProviderSnapshot,
-    json: bool,
-) -> Result<String, serde_json::Error> {
-    if json {
-        return serde_json::to_string_pretty(snapshot);
-    }
-    let health = source_health_slug(snapshot.source_health);
-    let mut lines = vec![format!(
-        "{} ({}) [{health}]",
-        snapshot.id.wire_id(),
-        snapshot.display_name
-    )];
-    match &snapshot.state {
-        ProviderState::Active {
-            plan_label,
-            windows,
-            ..
-        } => {
-            lines.push(format!("  status: active ({plan_label})"));
-            for win in windows {
-                lines.push(format_test_window_line(win));
-            }
-        }
-        ProviderState::Unconfigured { hint } => {
-            lines.push(format!("  status: detected_no_api ({hint})"));
-        }
-        ProviderState::Degraded { reason } => {
-            lines.push(format!("  status: degraded ({reason})"));
-        }
     }
     Ok(lines.join("\n"))
 }
@@ -1476,7 +1282,6 @@ pub fn render_spend(
 ) -> Result<String, serde_json::Error> {
     match format {
         SpendOutputFormat::Json => serde_json::to_string_pretty(snapshot),
-        SpendOutputFormat::Toon => Ok(toon::render_spend_toon(snapshot)),
         SpendOutputFormat::Text => Ok(render_spend_text(snapshot, by)),
     }
 }
@@ -1710,7 +1515,7 @@ mod tests {
                     ProviderId::ClaudePro,
                     "Claude Pro",
                     "Claude",
-                    SourceHealth::WebSession,
+                    SourceHealth::LiveLocal,
                     Some("/h/.claude"),
                     pace_core::ProviderState::Active {
                         plan_label: NonEmptyLabel::new("Claude Pro")?,
@@ -1794,7 +1599,7 @@ mod tests {
             short_code: NonEmptyLabel::new("Claude")?,
             plan_label: NonEmptyLabel::new("Claude Pro")?,
             account_label: None,
-            source_health: SourceHealth::WebSession,
+            source_health: SourceHealth::LiveLocal,
             window: win,
             top_attribution: None,
             degraded_providers: Vec::new(),
@@ -1839,7 +1644,7 @@ mod tests {
     }
 
     #[test]
-    fn layer0_surfaces_flag_stale_web_needs_attention_and_auth_expired()
+    fn layer0_surfaces_flag_stale_needs_attention_and_auth_expired()
     -> Result<(), Box<dyn std::error::Error>> {
         use crate::{OutputFormat, render_status};
         use pace_core::{ProviderSnapshot, ProviderState, build_dashboard};
@@ -1864,7 +1669,7 @@ mod tests {
                 short_code: NonEmptyLabel::new("Claude")?,
                 account_label: None,
                 account_active: None,
-                source_health: SourceHealth::WebSession,
+                source_health: SourceHealth::SnapshotCache,
                 detected_path: Some("/h/.claude".to_owned()),
                 state: ProviderState::Active {
                     plan_label: NonEmptyLabel::new("Claude Pro")?,
@@ -1903,7 +1708,7 @@ mod tests {
                 short_code: NonEmptyLabel::new("Claude")?,
                 account_label: None,
                 account_active: None,
-                source_health: SourceHealth::WebSession,
+                source_health: SourceHealth::LiveLocal,
                 detected_path: Some("/h/.claude".to_owned()),
                 state: ProviderState::Active {
                     plan_label: NonEmptyLabel::new("Claude Pro")?,
@@ -2065,106 +1870,6 @@ mod tests {
         let degraded_text = render_status(&degraded_plus_auth, OutputFormat::Text)?;
         assert!(degraded_text.contains("(+1 attention)"), "{degraded_text}");
         assert!(!degraded_text.contains("(+1 stale)"), "{degraded_text}");
-        Ok(())
-    }
-
-    #[test]
-    fn waybar_tooltip_prioritizes_disconnect_incomplete_over_degraded_reason()
-    -> Result<(), Box<dyn std::error::Error>> {
-        use crate::{OutputFormat, render_status};
-        use pace_core::{ProviderSnapshot, ProviderState, build_dashboard};
-
-        let now = 1_765_003_600;
-        let degraded_disconnect = build_dashboard(
-            now,
-            vec![ProviderSnapshot {
-                id: ProviderId::ClaudePro,
-                display_name: NonEmptyLabel::new("Claude Pro")?,
-                short_code: NonEmptyLabel::new("Claude")?,
-                account_label: None,
-                account_active: None,
-                source_health: SourceHealth::WebSession,
-                detected_path: Some("/h/.claude".to_owned()),
-                state: ProviderState::Degraded {
-                    reason: NonEmptyLabel::new("Web telemetry is stale (>24h) — sign in again")?,
-                },
-                last_attempt: Some(pace_core::RefreshAttempt {
-                    kind: pace_core::RefreshAttemptKind::DisconnectIncomplete,
-                    attempted_at_unix_secs: now - 60,
-                    detail: Some(NonEmptyLabel::new(
-                        "Session cleanup incomplete — click Disconnect to retry",
-                    )?),
-                    retry_after_unix_secs: None,
-                }),
-                reset_tokens: None,
-                quota_model: None,
-                credit_balances: Vec::new(),
-            }],
-        );
-        let waybar_disconnect = render_status(&degraded_disconnect, OutputFormat::Waybar)?;
-        assert!(
-            waybar_disconnect.contains(
-                "! Claude: disconnect-incomplete: Session cleanup incomplete — click Disconnect to retry"
-            ),
-            "{waybar_disconnect}"
-        );
-        assert!(
-            !waybar_disconnect.contains("sign in again"),
-            "{waybar_disconnect}"
-        );
-
-        let doctor_disconnect = crate::render_doctor(&degraded_disconnect);
-        assert!(
-            doctor_disconnect.contains("Session cleanup incomplete — click Disconnect to retry"),
-            "{doctor_disconnect}"
-        );
-        assert!(
-            doctor_disconnect.contains("attempt=disconnect-incomplete"),
-            "{doctor_disconnect}"
-        );
-        assert!(
-            !doctor_disconnect.contains("sign in again"),
-            "{doctor_disconnect}"
-        );
-
-        let unconfigured_disconnect = build_dashboard(
-            now,
-            vec![ProviderSnapshot {
-                id: ProviderId::ClaudePro,
-                display_name: NonEmptyLabel::new("Claude Pro")?,
-                short_code: NonEmptyLabel::new("Claude")?,
-                account_label: None,
-                account_active: None,
-                source_health: SourceHealth::DetectedNoApi,
-                detected_path: Some("/h/.claude".to_owned()),
-                state: ProviderState::Unconfigured {
-                    hint: NonEmptyLabel::new(
-                        "Claude Code detected (~/.claude); sign in via `claude` CLI or Settings",
-                    )?,
-                },
-                last_attempt: Some(pace_core::RefreshAttempt {
-                    kind: pace_core::RefreshAttemptKind::DisconnectIncomplete,
-                    attempted_at_unix_secs: now - 60,
-                    detail: Some(NonEmptyLabel::new(
-                        "Session cleanup incomplete — click Disconnect to retry",
-                    )?),
-                    retry_after_unix_secs: None,
-                }),
-                reset_tokens: None,
-                quota_model: None,
-                credit_balances: Vec::new(),
-            }],
-        );
-        let doctor_unconf = crate::render_doctor(&unconfigured_disconnect);
-        assert!(
-            doctor_unconf.contains("Session cleanup incomplete — click Disconnect to retry"),
-            "{doctor_unconf}"
-        );
-        assert!(
-            doctor_unconf.contains("attempt=disconnect-incomplete"),
-            "{doctor_unconf}"
-        );
-        assert!(!doctor_unconf.contains("sign in via"), "{doctor_unconf}");
         Ok(())
     }
 
@@ -2748,7 +2453,6 @@ mod tests {
         for fmt in [
             OutputFormat::Text,
             OutputFormat::Json,
-            OutputFormat::Toon,
             OutputFormat::Waybar,
             OutputFormat::Starship,
         ] {

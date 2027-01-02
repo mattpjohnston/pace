@@ -361,162 +361,6 @@ describe("App progressive disclosure & native settings", () => {
     expect(onOpenSettings).toHaveBeenCalledWith("providers");
   });
 
-  test("renders neutral update notice in Settings General only and not Popover", async () => {
-    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(bridge.PREVIEW_SNAPSHOT);
-    vi.spyOn(bridge, "fetchUpdateNotice").mockResolvedValue({
-      current_version: "1.1.0",
-      latest_version: "1.2.0",
-      release_url: "https://github.com/mattpjohnston/pace/releases/tag/v1.2.0",
-      channel_hint: "Run `pace update`",
-      restart_required: false,
-      in_app_update_ready: false,
-    });
-
-    render(() => <App />);
-    await waitFor(() => {
-      expect(screen.getByText("Claude Pro")).toBeTruthy();
-    });
-    expect(screen.queryByText(/v1\.1\.0 → v1\.2\.0/)).toBeNull();
-
-    fireEvent.click(screen.getByRole("button", { name: "Settings…" }));
-    fireEvent.click(await screen.findByRole("tab", { name: "General" }));
-    await waitFor(() => {
-      expect(screen.getByText("v1.1.0 → v1.2.0 · Run `pace update`")).toBeTruthy();
-    });
-  });
-
-  test("renders restart notice in Settings General and applies live pace://update events", async () => {
-    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(bridge.PREVIEW_SNAPSHOT);
-    vi.spyOn(bridge, "fetchUpdateNotice").mockResolvedValue(null);
-    let pushUpdate: ((notice: bridge.UpdateNotice | null) => void) | undefined;
-    vi.spyOn(bridge, "subscribeUpdateNotice").mockImplementation(async (handler) => {
-      pushUpdate = handler;
-      return () => {};
-    });
-
-    window.history.replaceState({}, "", "/?window=settings&tab=general");
-    render(() => <App />);
-    await waitFor(() => {
-      expect(screen.getByRole("heading", { name: "General", level: 1 })).toBeTruthy();
-      expect(pushUpdate).toBeDefined();
-    });
-
-    pushUpdate?.({
-      current_version: "1.1.0",
-      latest_version: "1.2.0",
-      release_url: "https://github.com/mattpjohnston/pace/releases/tag/v1.2.0",
-      channel_hint: "Download the latest .rpm",
-      restart_required: true,
-      in_app_update_ready: false,
-    });
-    await waitFor(() => {
-      expect(screen.getByText("Updated on disk · Restart pace from tray")).toBeTruthy();
-    });
-
-    pushUpdate?.({
-      current_version: "1.1.0",
-      latest_version: "1.2.0",
-      release_url: "https://github.com/mattpjohnston/pace/releases/tag/v1.2.0",
-      channel_hint: "Run `pace update`",
-      restart_required: false,
-      in_app_update_ready: false,
-    });
-    await waitFor(() => {
-      expect(screen.getByText("v1.1.0 → v1.2.0 · Run `pace update`")).toBeTruthy();
-    });
-
-    pushUpdate?.(null);
-    await waitFor(() => {
-      expect(screen.queryByText(/v1\.1\.0 → v1\.2\.0/)).toBeNull();
-    });
-  });
-
-  test("renders Install & Restart button in Settings General and handles live install state transitions", async () => {
-    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(bridge.PREVIEW_SNAPSHOT);
-    vi.spyOn(bridge, "fetchUpdateNotice").mockResolvedValue({
-      current_version: "1.1.0",
-      latest_version: "1.2.0",
-      release_url: "https://github.com/mattpjohnston/pace/releases/tag/v1.2.0",
-      channel_hint: "Download the latest .AppImage",
-      restart_required: false,
-      in_app_update_ready: true,
-    });
-    vi.spyOn(bridge, "fetchUpdateInstallState").mockResolvedValue({
-      installing: false,
-      message: null,
-    });
-    let pushNotice: ((notice: bridge.UpdateNotice | null) => void) | undefined;
-    vi.spyOn(bridge, "subscribeUpdateNotice").mockImplementation(async (handler) => {
-      pushNotice = handler;
-      return () => {};
-    });
-    let pushInstallState: ((state: bridge.UpdateInstallState) => void) | undefined;
-    vi.spyOn(bridge, "subscribeUpdateInstallState").mockImplementation(async (handler) => {
-      pushInstallState = handler;
-      return () => {};
-    });
-    let resolveRetry: ((value: string) => void) | undefined;
-    const installSpy = vi
-      .spyOn(bridge, "installInAppUpdate")
-      .mockImplementationOnce(
-        () =>
-          new Promise<string>((resolve) => {
-            resolveRetry = resolve;
-          }),
-      )
-      .mockRejectedValueOnce(new Error("v1.2.0 install error"));
-
-    window.history.replaceState({}, "", "/?window=settings&tab=general");
-    render(() => <App />);
-    await waitFor(() => {
-      expect(pushNotice).toBeDefined();
-      expect(pushInstallState).toBeDefined();
-    });
-
-    await screen.findByRole("button", { name: "Install & Restart" });
-    pushInstallState?.({ installing: false, message: "network timeout" });
-    await waitFor(() => {
-      expect(screen.getByText("network timeout")).toBeTruthy();
-    });
-
-    fireEvent.click(screen.getByRole("button", { name: "Install & Restart" }));
-    await waitFor(() => {
-      expect(
-        (screen.getByRole("button", { name: "Installing…" }) as HTMLButtonElement).disabled,
-      ).toBe(true);
-      expect(screen.queryByText("network timeout")).toBeNull();
-    });
-    expect(installSpy).toHaveBeenCalledTimes(1);
-
-    resolveRetry?.("Already up to date");
-    await waitFor(() => {
-      expect(screen.getByText("Already up to date")).toBeTruthy();
-    });
-
-    pushInstallState?.({ installing: false, message: null });
-    await waitFor(() => {
-      expect(screen.queryByText("Already up to date")).toBeNull();
-    });
-
-    fireEvent.click(screen.getByRole("button", { name: "Install & Restart" }));
-    await waitFor(() => {
-      expect(screen.getByText("v1.2.0 install error")).toBeTruthy();
-    });
-
-    pushNotice?.({
-      current_version: "1.1.0",
-      latest_version: "1.3.0",
-      release_url: "https://github.com/mattpjohnston/pace/releases/tag/v1.3.0",
-      channel_hint: "Signed update ready",
-      restart_required: false,
-      in_app_update_ready: true,
-    });
-    await waitFor(() => {
-      expect(screen.getByText("v1.1.0 → v1.3.0 · Signed update ready")).toBeTruthy();
-      expect(screen.queryByText("v1.2.0 install error")).toBeNull();
-    });
-  });
-
   test("renders actionable Get started onboarding when no providers have data yet", async () => {
     const emptySnapshot = {
       ...bridge.PREVIEW_SNAPSHOT,
@@ -536,7 +380,6 @@ describe("App progressive disclosure & native settings", () => {
       claude_detected: true,
       claude_hook: { kind: "not_configured" },
       cli_link: { kind: "installable", target_path: "/opt/homebrew/bin/pace" },
-      web_connectors: bridge.PREVIEW_SETUP_STATUS.web_connectors,
     };
 
     vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(emptySnapshot);
@@ -586,7 +429,6 @@ describe("App progressive disclosure & native settings", () => {
       claude_detected: true,
       claude_hook: { kind: "not_configured" },
       cli_link: { kind: "installed", path: "/opt/homebrew/bin/pace" },
-      web_connectors: bridge.PREVIEW_SETUP_STATUS.web_connectors,
     };
 
     let resolveStaleFocusSetup!: (s: bridge.SetupStatus) => void;
@@ -655,176 +497,6 @@ describe("App progressive disclosure & native settings", () => {
     await waitFor(() => {
       expect(screen.getByRole("heading", { name: "Providers", level: 1 })).toBeTruthy();
       expect(screen.queryByText(/Claude Code hook/i)).toBeNull();
-    });
-  });
-
-  test("connects, syncs, reconnects, and disconnects isolated web accounts in Settings Providers", async () => {
-    const emptySnapshot = {
-      ...bridge.PREVIEW_SNAPSHOT,
-      active_count: 0,
-      degraded_count: 0,
-      bottleneck: null,
-      providers: bridge.PREVIEW_SNAPSHOT.providers.map((p) => ({
-        ...p,
-        source_health: "missing" as const,
-        detected_path: null,
-        state: { status: "unconfigured" as const, hint: "Not configured" },
-      })),
-    };
-    const webSnapshot = {
-      ...bridge.PREVIEW_SNAPSHOT,
-      active_count: 2,
-      degraded_count: 0,
-      providers: bridge.PREVIEW_SNAPSHOT.providers.map((p) =>
-        p.id === "open_code_go"
-          ? { ...p, source_health: "web_session" as const, detected_path: null }
-          : p,
-      ),
-    };
-    const initialSetup: bridge.SetupStatus = {
-      ...bridge.PREVIEW_SETUP_STATUS,
-      web_connectors: bridge.PREVIEW_SETUP_STATUS.web_connectors.map((c) => {
-        if (c.provider === "chat_gpt_plus") {
-          return { ...c, state: { kind: "signing_in" as const } };
-        }
-        if (c.provider === "grok_ultra") {
-          return { ...c, state: { kind: "needs_attention" as const, reason: "Session expired" } };
-        }
-        return c;
-      }),
-    };
-    const connectedSetup: bridge.SetupStatus = {
-      ...initialSetup,
-      web_connectors: initialSetup.web_connectors.map((c) =>
-        c.provider === "open_code_go"
-          ? {
-              ...c,
-              state: { kind: "connected" as const, last_sync_unix: 1_765_000_000, note: null },
-            }
-          : c,
-      ),
-    };
-
-    vi.spyOn(bridge, "fetchDashboardSnapshot")
-      .mockResolvedValueOnce(emptySnapshot)
-      .mockResolvedValue(webSnapshot);
-    vi.spyOn(bridge, "fetchSetupStatus")
-      .mockResolvedValueOnce(initialSetup)
-      .mockResolvedValue(connectedSetup);
-    const connectSpy = vi.spyOn(bridge, "connectWebProvider").mockResolvedValue({
-      ok: true,
-      message: "Connected OpenCode Go",
-      status: connectedSetup,
-    });
-    const refreshSpy = vi.spyOn(bridge, "refreshWebProvider").mockResolvedValue({
-      ok: true,
-      message: "Syncing OpenCode Go…",
-      status: connectedSetup,
-    });
-    const disconnectSpy = vi.spyOn(bridge, "disconnectWebProvider").mockResolvedValue({
-      ok: true,
-      message: "Disconnected OpenCode Go",
-      status: initialSetup,
-    });
-
-    window.history.replaceState({}, "", "/?window=settings&tab=providers");
-    render(() => <App />);
-    await waitFor(() => {
-      expect(screen.getByRole("button", { name: "Focus ChatGPT sign-in" })).toBeTruthy();
-      expect(screen.getByRole("button", { name: "Cancel ChatGPT sign-in" })).toBeTruthy();
-      expect(screen.getByRole("button", { name: "Reconnect Grok" })).toBeTruthy();
-      expect(screen.getByRole("button", { name: "Sign in to OpenCode" })).toBeTruthy();
-    });
-
-    fireEvent.click(screen.getByRole("button", { name: "Sign in to OpenCode" }));
-    await waitFor(() => {
-      expect(connectSpy).toHaveBeenCalledWith("open_code_go");
-      expect(screen.getByRole("button", { name: "Sync OpenCode" })).toBeTruthy();
-    });
-
-    fireEvent.click(screen.getByRole("button", { name: "Sync OpenCode" }));
-    await waitFor(() => {
-      expect(refreshSpy).toHaveBeenCalledWith("open_code_go");
-      expect(screen.getByText("Syncing OpenCode Go…")).toBeTruthy();
-      expect(
-        (screen.getByRole("button", { name: "Disconnect OpenCode" }) as HTMLButtonElement).disabled,
-      ).toBe(false);
-    });
-
-    fireEvent.click(screen.getByRole("button", { name: "Disconnect OpenCode" }));
-    await waitFor(() => {
-      expect(disconnectSpy).toHaveBeenCalledWith("open_code_go");
-    });
-  });
-
-  test("queues setup-updated while setupBusy and clears stale setupMessage when web connector state changes", async () => {
-    const emptySnapshot = {
-      ...bridge.PREVIEW_SNAPSHOT,
-      active_count: 0,
-      degraded_count: 0,
-      bottleneck: null,
-      providers: bridge.PREVIEW_SNAPSHOT.providers.map((p) => ({
-        ...p,
-        source_health: "missing" as const,
-        detected_path: null,
-        state: { status: "unconfigured" as const, hint: "Not configured" },
-      })),
-    };
-    const initialSetup: bridge.SetupStatus = { ...bridge.PREVIEW_SETUP_STATUS };
-    const connectedSetup: bridge.SetupStatus = {
-      ...initialSetup,
-      web_connectors: initialSetup.web_connectors.map((c) =>
-        c.provider === "open_code_go"
-          ? {
-              ...c,
-              state: { kind: "connected" as const, last_sync_unix: 1_765_000_000, note: null },
-            }
-          : c,
-      ),
-    };
-
-    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(emptySnapshot);
-    const fetchSetupSpy = vi
-      .spyOn(bridge, "fetchSetupStatus")
-      .mockResolvedValueOnce(initialSetup)
-      .mockResolvedValue(connectedSetup);
-    let pushSetupUpdated: (() => void) | undefined;
-    vi.spyOn(bridge, "subscribeSetupUpdated").mockImplementation(async (handler) => {
-      pushSetupUpdated = handler;
-      return () => {};
-    });
-
-    let resolveConnect!: (res: bridge.SetupActionResult) => void;
-    const deferredConnect = new Promise<bridge.SetupActionResult>((resolve) => {
-      resolveConnect = resolve;
-    });
-    vi.spyOn(bridge, "connectWebProvider")
-      .mockReturnValueOnce(deferredConnect)
-      .mockRejectedValueOnce(new Error("WebView window failed"));
-
-    render(() => <App />);
-    await waitFor(() => {
-      expect(screen.getByRole("button", { name: "Sign in to OpenCode" })).toBeTruthy();
-    });
-
-    fireEvent.click(screen.getByRole("button", { name: "Sign in to OpenCode" }));
-    expect(fetchSetupSpy).toHaveBeenCalledTimes(1);
-    pushSetupUpdated?.();
-    expect(fetchSetupSpy).toHaveBeenCalledTimes(1);
-
-    resolveConnect({
-      ok: true,
-      message: "Opened OpenCode Go sign-in window…",
-      status: initialSetup,
-    });
-    await waitFor(() => {
-      expect(fetchSetupSpy).toHaveBeenCalledTimes(2);
-      expect(screen.queryByText("Opened OpenCode Go sign-in window…")).toBeNull();
-    });
-
-    fireEvent.click(screen.getByRole("button", { name: "Sign in to Grok" }));
-    await waitFor(() => {
-      expect(screen.getByText("WebView window failed")).toBeTruthy();
     });
   });
 
@@ -903,12 +575,11 @@ describe("App progressive disclosure & native settings", () => {
     expect(statusDot.getAttribute("aria-label")).toBe("Telemetry stale or refresh needs attention");
     expect(screen.getByText("1 active · 1 stale")).toBeTruthy();
 
-    // Settings -> Providers shows Cached local telemetry and Sign in button + diagnostics.
+    // Settings -> Providers shows Cached local telemetry and diagnostics.
     fireEvent.click(screen.getByRole("button", { name: "Settings…" }));
     fireEvent.click(await screen.findByRole("tab", { name: "Providers" }));
     await waitFor(() => {
       expect(screen.getByText("Cached local telemetry")).toBeTruthy();
-      expect(screen.getByRole("button", { name: "Sign in to Google AI" })).toBeTruthy();
       expect(screen.getByText("CLI paths & diagnostics")).toBeTruthy();
     });
   });
@@ -1402,7 +1073,7 @@ describe("App progressive disclosure & native settings", () => {
     });
   });
 
-  test("renders simplified 5-tab Settings, Appearance live scrubbable preview, Menu bar focus, Search, Updates live region, and About dialog", async () => {
+  test("renders simplified 5-tab Settings, Appearance live scrubbable preview, Menu bar focus, Search, Version, and About dialog", async () => {
     let currentAppearance = makeAppearance({ revision: 1 });
     vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(bridge.PREVIEW_SNAPSHOT);
     vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue(bridge.PREVIEW_SETUP_STATUS);
@@ -1421,13 +1092,6 @@ describe("App progressive disclosure & native settings", () => {
         };
         return { ...currentAppearance };
       });
-    let resolveUpdateCheck!: (msg: string) => void;
-    const checkUpdatesSpy = vi.spyOn(bridge, "checkForUpdatesNow").mockImplementation(
-      () =>
-        new Promise<string>((resolve) => {
-          resolveUpdateCheck = resolve;
-        }),
-    );
 
     window.history.replaceState({}, "", "/?window=settings&tab=appearance");
     render(() => <App />);
@@ -1533,18 +1197,9 @@ describe("App progressive disclosure & native settings", () => {
     fireEvent.input(searchInput, { target: { value: "" } });
     flush();
 
-    // General tab update check updates persistent mounted live region across category switch.
+    // General tab shows app version cleanly.
     fireEvent.click(screen.getByRole("tab", { name: "General" }));
-    const updateLiveRegion = screen.getByRole("status", { name: "Update check status" });
-    fireEvent.click(await screen.findByRole("button", { name: "Check Now" }));
-    expect(checkUpdatesSpy).toHaveBeenCalledTimes(1);
-
-    fireEvent.click(screen.getByRole("tab", { name: "Appearance" }));
-    resolveUpdateCheck("Up to date (v1.3.6)");
-    await waitFor(() => {
-      expect(updateLiveRegion.isConnected).toBe(true);
-      expect(updateLiveRegion.textContent).toBe("Up to date (v1.3.6)");
-    });
+    expect(await screen.findByText(`Pace ${currentAppearance.app_version}`)).toBeTruthy();
 
     // About dialog opens, Escape does not close native Settings while modal is open,
     // and missing clipboard reports unavailable honestly.
@@ -1568,18 +1223,11 @@ describe("App progressive disclosure & native settings", () => {
     vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue(bridge.PREVIEW_SETUP_STATUS);
     vi.spyOn(bridge, "fetchUiAppearance").mockResolvedValue(makeAppearance());
     vi.spyOn(bridge, "subscribeSnapshotUpdates").mockResolvedValue(() => {});
-    vi.spyOn(bridge, "subscribeUpdateNotice").mockResolvedValue(() => {});
-    vi.spyOn(bridge, "subscribeUpdateInstallState").mockResolvedValue(() => {});
     vi.spyOn(bridge, "subscribeSetupUpdated").mockResolvedValue(() => {});
     vi.spyOn(bridge, "subscribeUiAppearance").mockResolvedValue(() => {});
     vi.spyOn(bridge, "subscribeProbeState").mockResolvedValue(() => {});
     vi.spyOn(bridge, "subscribePopoverAutoHeight").mockResolvedValue(() => {});
     vi.spyOn(bridge, "subscribePopoverManualResize").mockResolvedValue(() => {});
-    vi.spyOn(bridge, "fetchUpdateNotice").mockResolvedValue(null);
-    vi.spyOn(bridge, "fetchUpdateInstallState").mockResolvedValue({
-      installing: false,
-      message: null,
-    });
     vi.spyOn(bridge, "fetchProbeInFlight").mockResolvedValue({ probing: false, seq: 0 });
     vi.spyOn(bridge, "resizePopoverWindow").mockResolvedValue(null);
     const openSettingsSpy = vi
@@ -1745,9 +1393,7 @@ describe("App progressive disclosure & native settings", () => {
     );
     vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValueOnce({
       ...bridge.PREVIEW_SETUP_STATUS,
-      web_connectors: bridge.PREVIEW_SETUP_STATUS.web_connectors.map((c, idx) =>
-        idx === 0 ? { ...c, syncing: true } : c,
-      ),
+      launch_at_login: true,
     });
     fireEvent.click(screen.getByRole("tab", { name: "Appearance" }));
     flush();
@@ -1780,9 +1426,7 @@ describe("App progressive disclosure & native settings", () => {
     window.dispatchEvent(new Event("focus"));
     resolveDelayedSetup({
       ...bridge.PREVIEW_SETUP_STATUS,
-      web_connectors: bridge.PREVIEW_SETUP_STATUS.web_connectors.map((c, idx) =>
-        idx === 0 ? { ...c, syncing: false } : c,
-      ),
+      launch_at_login: false,
     });
     await Promise.resolve();
     await Promise.resolve();
@@ -1879,18 +1523,11 @@ describe("App progressive disclosure & native settings", () => {
       makeAppearance({ host_platform: "macos", effective_theme: "macos", revision: 1 }),
     );
     vi.spyOn(bridge, "subscribeSnapshotUpdates").mockResolvedValue(() => {});
-    vi.spyOn(bridge, "subscribeUpdateNotice").mockResolvedValue(() => {});
-    vi.spyOn(bridge, "subscribeUpdateInstallState").mockResolvedValue(() => {});
     vi.spyOn(bridge, "subscribeSetupUpdated").mockResolvedValue(() => {});
     vi.spyOn(bridge, "subscribeUiAppearance").mockResolvedValue(() => {});
     vi.spyOn(bridge, "subscribeProbeState").mockResolvedValue(() => {});
     vi.spyOn(bridge, "subscribePopoverAutoHeight").mockResolvedValue(() => {});
     vi.spyOn(bridge, "subscribePopoverManualResize").mockResolvedValue(() => {});
-    vi.spyOn(bridge, "fetchUpdateNotice").mockResolvedValue(null);
-    vi.spyOn(bridge, "fetchUpdateInstallState").mockResolvedValue({
-      installing: false,
-      message: null,
-    });
     vi.spyOn(bridge, "fetchProbeInFlight").mockResolvedValue({ probing: false, seq: 0 });
     vi.spyOn(bridge, "resizePopoverWindow").mockResolvedValue(null);
     const nativeResizeSpy = vi.spyOn(bridge, "startPopoverBottomResize").mockResolvedValue(true);
@@ -3184,18 +2821,11 @@ describe("App progressive disclosure & native settings", () => {
       makeAppearance({ host_platform: "macos", effective_theme: "macos", revision: 1 }),
     );
     vi.spyOn(bridge, "subscribeSnapshotUpdates").mockResolvedValue(() => {});
-    vi.spyOn(bridge, "subscribeUpdateNotice").mockResolvedValue(() => {});
-    vi.spyOn(bridge, "subscribeUpdateInstallState").mockResolvedValue(() => {});
     vi.spyOn(bridge, "subscribeSetupUpdated").mockResolvedValue(() => {});
     vi.spyOn(bridge, "subscribeUiAppearance").mockResolvedValue(() => {});
     vi.spyOn(bridge, "subscribeProbeState").mockResolvedValue(() => {});
     vi.spyOn(bridge, "subscribePopoverAutoHeight").mockResolvedValue(() => {});
     vi.spyOn(bridge, "subscribePopoverManualResize").mockResolvedValue(() => {});
-    vi.spyOn(bridge, "fetchUpdateNotice").mockResolvedValue(null);
-    vi.spyOn(bridge, "fetchUpdateInstallState").mockResolvedValue({
-      installing: false,
-      message: null,
-    });
     vi.spyOn(bridge, "fetchProbeInFlight").mockResolvedValue({ probing: true, seq: 1 });
 
     let currentHeight = 720;
@@ -3359,79 +2989,6 @@ describe("App progressive disclosure & native settings", () => {
     expect(document.activeElement).toBe(disclosureBefore);
   });
 
-  test("queued setup-updated refresh with identical post-action connector state preserves setupMessage", async () => {
-    const emptySnapshot = {
-      ...bridge.PREVIEW_SNAPSHOT,
-      active_count: 0,
-      degraded_count: 0,
-      bottleneck: null,
-      providers: bridge.PREVIEW_SNAPSHOT.providers.map((p) => ({
-        ...p,
-        source_health: "missing" as const,
-        detected_path: null,
-        state: { status: "unconfigured" as const, hint: "Not configured" },
-      })),
-    };
-    const initialSetup: bridge.SetupStatus = { ...bridge.PREVIEW_SETUP_STATUS };
-    const connectedSetup: bridge.SetupStatus = {
-      ...initialSetup,
-      web_connectors: initialSetup.web_connectors.map((c) =>
-        c.provider === "open_code_go"
-          ? {
-              ...c,
-              state: { kind: "connected" as const, last_sync_unix: 1_765_000_000, note: null },
-            }
-          : c,
-      ),
-    };
-
-    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(emptySnapshot);
-    let resolveQueuedSetup!: (status: bridge.SetupStatus) => void;
-    const fetchSetupSpy = vi
-      .spyOn(bridge, "fetchSetupStatus")
-      .mockResolvedValueOnce(initialSetup)
-      .mockImplementationOnce(
-        () =>
-          new Promise<bridge.SetupStatus>((resolve) => {
-            resolveQueuedSetup = resolve;
-          }),
-      );
-    let pushSetupUpdated: (() => void) | undefined;
-    vi.spyOn(bridge, "subscribeSetupUpdated").mockImplementation(async (handler) => {
-      pushSetupUpdated = handler;
-      return () => {};
-    });
-
-    let resolveConnect!: (res: bridge.SetupActionResult) => void;
-    vi.spyOn(bridge, "connectWebProvider").mockReturnValueOnce(
-      new Promise<bridge.SetupActionResult>((resolve) => {
-        resolveConnect = resolve;
-      }),
-    );
-
-    render(() => <App />);
-    await waitFor(() => {
-      expect(screen.getByRole("button", { name: "Sign in to OpenCode" })).toBeTruthy();
-    });
-
-    fireEvent.click(screen.getByRole("button", { name: "Sign in to OpenCode" }));
-    pushSetupUpdated?.();
-    resolveConnect({
-      ok: true,
-      message: "Connected OpenCode Go",
-      status: connectedSetup,
-    });
-
-    await waitFor(() => {
-      expect(fetchSetupSpy).toHaveBeenCalledTimes(2);
-    });
-    resolveQueuedSetup(connectedSetup);
-    await Promise.resolve();
-    await Promise.resolve();
-    flush();
-    expect(screen.getByText("Connected OpenCode Go")).toBeTruthy();
-  });
-
   test("Appearance live preview preserves scrubbed bucket across live refreshes and clamps on trace shrink", async () => {
     let pushSnapshot: ((snap: typeof bridge.PREVIEW_SNAPSHOT) => void) | undefined;
     vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(bridge.PREVIEW_SNAPSHOT);
@@ -3505,7 +3062,7 @@ describe("App progressive disclosure & native settings", () => {
     expect(slider.getAttribute("aria-valuetext")).toBe("Bucket 4 of 10, 22% of peak");
   });
 
-  test("surfaces stale web NeedsAttention and AuthExpired actions without cluttering fresh live providers", async () => {
+  test("surfaces stale NeedsAttention and AuthExpired warnings without cluttering fresh live providers", async () => {
     const nowSecs = Math.floor(Date.now() / 1000);
     const staleObs = nowSecs - 7_200;
     const baseClaude = bridge.PREVIEW_SNAPSHOT.providers[0];
@@ -3545,26 +3102,8 @@ describe("App progressive disclosure & native settings", () => {
       ],
     };
 
-    const connectSpy = vi.spyOn(bridge, "connectWebProvider").mockResolvedValue({
-      ok: true,
-      message: "Reconnecting Claude",
-      status: bridge.PREVIEW_SETUP_STATUS,
-    });
     vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(freshSnapshot);
-    vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue({
-      ...bridge.PREVIEW_SETUP_STATUS,
-      web_connectors: bridge.PREVIEW_SETUP_STATUS.web_connectors.map((c) =>
-        c.provider === "claude_pro"
-          ? {
-              ...c,
-              state: {
-                kind: "needs_attention",
-                reason: "Session expired — sign in again",
-              },
-            }
-          : c,
-      ),
-    });
+    vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue(bridge.PREVIEW_SETUP_STATUS);
 
     const { unmount } = render(() => <App />);
     await waitFor(() => {
@@ -3583,11 +3122,11 @@ describe("App progressive disclosure & native settings", () => {
       providers: [
         {
           ...baseClaude,
-          source_health: "web_session",
+          source_health: "snapshot_cache",
           last_attempt: {
             kind: "needs_attention",
             attempted_at_unix_secs: nowSecs - 120,
-            detail: "Session expired — sign in again",
+            detail: "Budget config needs attention",
             retry_after_unix_secs: null,
           },
           state: {
@@ -3606,7 +3145,7 @@ describe("App progressive disclosure & native settings", () => {
           last_attempt: {
             kind: "auth_expired",
             attempted_at_unix_secs: nowSecs - 60,
-            detail: "OAuth token expired — sign in again",
+            detail: "OAuth token expired; sign in again",
             retry_after_unix_secs: nowSecs + 300,
           },
           state: {
@@ -3620,27 +3159,6 @@ describe("App progressive disclosure & native settings", () => {
       ],
     };
     vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(staleAndAuthSnapshot);
-    vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue({
-      ...bridge.PREVIEW_SETUP_STATUS,
-      web_connectors: bridge.PREVIEW_SETUP_STATUS.web_connectors.map((c) => {
-        if (c.provider === "claude_pro") {
-          return {
-            ...c,
-            state: {
-              kind: "needs_attention",
-              reason: "Session expired — sign in again",
-            },
-          };
-        }
-        if (c.provider === "google_ultra") {
-          return {
-            ...c,
-            state: { kind: "disconnected" },
-          };
-        }
-        return c;
-      }),
-    });
 
     render(() => <App />);
     await waitFor(() => {
@@ -3652,337 +3170,10 @@ describe("App progressive disclosure & native settings", () => {
     expect(screen.getByTestId("popover-status-dot").getAttribute("data-status")).toBe("warning");
     expect(screen.getByText(/Observed 2h 00m ago · Session expired/)).toBeTruthy();
     expect(screen.getByText(/Observed 10m ago · Auth expired/)).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Sign in to Google AI" })).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: "Show Claude trace" }));
     await waitFor(() => {
-      expect(screen.getByText("Session expired — sign in again")).toBeTruthy();
-    });
-
-    fireEvent.click(screen.getByRole("button", { name: "Reconnect Claude" }));
-    await waitFor(() => {
-      expect(connectSpy).toHaveBeenCalledWith("claude_pro");
-    });
-  });
-
-  test("ignores obsolete connector needs_attention on fresh LiveLocal and surfaces failed unconfigured provider in health", async () => {
-    const nowSecs = Math.floor(Date.now() / 1000);
-    const baseClaude = bridge.PREVIEW_SNAPSHOT.providers.find((p) => p.id === "claude_pro");
-    const baseGemini = bridge.PREVIEW_SNAPSHOT.providers.find((p) => p.id === "google_ultra");
-    if (
-      !baseClaude ||
-      baseClaude.state.status !== "active" ||
-      !baseGemini ||
-      baseGemini.state.status !== "active"
-    ) {
-      throw new Error("Expected active preview providers");
-    }
-
-    vi.spyOn(bridge, "isTauriRuntime").mockReturnValue(true);
-    vi.spyOn(bridge, "subscribeSnapshotUpdates").mockResolvedValue(() => {});
-    vi.spyOn(bridge, "subscribeUpdateNotice").mockResolvedValue(() => {});
-    vi.spyOn(bridge, "subscribeUpdateInstallState").mockResolvedValue(() => {});
-    vi.spyOn(bridge, "subscribeSetupUpdated").mockResolvedValue(() => {});
-    vi.spyOn(bridge, "subscribeUiAppearance").mockResolvedValue(() => {});
-    vi.spyOn(bridge, "subscribeProbeState").mockResolvedValue(() => {});
-    vi.spyOn(bridge, "subscribePopoverAutoHeight").mockResolvedValue(() => {});
-    vi.spyOn(bridge, "subscribePopoverManualResize").mockResolvedValue(() => {});
-    vi.spyOn(bridge, "fetchUpdateNotice").mockResolvedValue(null);
-    vi.spyOn(bridge, "fetchUpdateInstallState").mockResolvedValue({
-      installing: false,
-      message: null,
-    });
-    vi.spyOn(bridge, "fetchProbeInFlight").mockResolvedValue({ probing: false, seq: 0 });
-    vi.spyOn(bridge, "resizePopoverWindow").mockResolvedValue(null);
-    vi.spyOn(bridge, "fetchUiAppearance").mockResolvedValue(makeAppearance({ revision: 1 }));
-
-    const liveClaudeWithStaleConnector: DashboardSnapshot = {
-      ...bridge.PREVIEW_SNAPSHOT,
-      captured_at_unix_secs: nowSecs,
-      active_count: 1,
-      degraded_count: 0,
-      bottleneck: null,
-      providers: [
-        {
-          ...baseClaude,
-          source_health: "live_local",
-          last_attempt: null,
-          state: {
-            ...baseClaude.state,
-            windows: [
-              {
-                ...baseClaude.state.windows[1]!,
-                observed_at_unix_secs: nowSecs - 10,
-              },
-            ],
-          },
-        },
-      ],
-    };
-    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(liveClaudeWithStaleConnector);
-    vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue({
-      ...bridge.PREVIEW_SETUP_STATUS,
-      web_connectors: bridge.PREVIEW_SETUP_STATUS.web_connectors.map((c) =>
-        c.provider === "claude_pro"
-          ? {
-              ...c,
-              state: { kind: "needs_attention", reason: "Old web session expired" },
-            }
-          : c,
-      ),
-    });
-    const { unmount } = render(() => <App />);
-    await waitFor(() => {
-      expect(screen.getByText("Claude Pro")).toBeTruthy();
-    });
-    expect(screen.getByTestId("popover-status-dot").getAttribute("data-status")).toBe("healthy");
-    expect(document.querySelector('[data-provider-freshness-warn="claude_pro"]')).toBeNull();
-    expect(screen.queryByRole("button", { name: "Reconnect Claude Pro" })).toBeNull();
-    unmount();
-
-    const healthyGeminiAndAuthExpiredClaude: DashboardSnapshot = {
-      ...bridge.PREVIEW_SNAPSHOT,
-      captured_at_unix_secs: nowSecs,
-      active_count: 1,
-      degraded_count: 0,
-      bottleneck: null,
-      providers: [
-        {
-          ...baseGemini,
-          source_health: "live_local",
-          last_attempt: null,
-          state: {
-            ...baseGemini.state,
-            windows: [
-              {
-                ...baseGemini.state.windows[0]!,
-                used: 0.2,
-                elapsed: 0.5,
-                pace: { kind: "on_pace", headroom: 0.3 },
-                observed_at_unix_secs: nowSecs - 10,
-              },
-            ],
-          },
-        },
-        {
-          ...baseClaude,
-          source_health: "detected_no_api",
-          state: { status: "unconfigured", hint: "Claude OAuth token expired" },
-          last_attempt: {
-            kind: "auth_expired",
-            attempted_at_unix_secs: nowSecs - 60,
-            detail: "Claude OAuth token expired",
-            retry_after_unix_secs: null,
-          },
-        },
-      ],
-    };
-    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(healthyGeminiAndAuthExpiredClaude);
-    vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue({
-      ...bridge.PREVIEW_SETUP_STATUS,
-      web_connectors: bridge.PREVIEW_SETUP_STATUS.web_connectors.map((c) =>
-        c.provider === "claude_pro" ? { ...c, state: { kind: "disconnected" } } : c,
-      ),
-    });
-    render(() => <App />);
-    await waitFor(() => {
-      expect(screen.getByText(/1 active · 1 needs attention/)).toBeTruthy();
-    });
-    expect(screen.getByTestId("popover-status-dot").getAttribute("data-status")).toBe("warning");
-    expect(screen.getByRole("button", { name: "Sign in to Claude" })).toBeTruthy();
-  });
-
-  test("disconnect_incomplete routes to Settings without Reconnect and recovery failures show in shared status strip", async () => {
-    const nowSecs = Math.floor(Date.now() / 1000);
-    const baseClaude = bridge.PREVIEW_SNAPSHOT.providers.find((p) => p.id === "claude_pro");
-    if (!baseClaude || baseClaude.state.status !== "active") {
-      throw new Error("Expected active preview claude provider");
-    }
-
-    vi.spyOn(bridge, "isTauriRuntime").mockReturnValue(true);
-    vi.spyOn(bridge, "subscribeSnapshotUpdates").mockResolvedValue(() => {});
-    vi.spyOn(bridge, "subscribeUpdateNotice").mockResolvedValue(() => {});
-    vi.spyOn(bridge, "subscribeUpdateInstallState").mockResolvedValue(() => {});
-    vi.spyOn(bridge, "subscribeSetupUpdated").mockResolvedValue(() => {});
-    vi.spyOn(bridge, "subscribeUiAppearance").mockResolvedValue(() => {});
-    vi.spyOn(bridge, "subscribeProbeState").mockResolvedValue(() => {});
-    vi.spyOn(bridge, "subscribeFocusWarning").mockResolvedValue(() => {});
-    vi.spyOn(bridge, "subscribePopoverAutoHeight").mockResolvedValue(() => {});
-    vi.spyOn(bridge, "subscribePopoverManualResize").mockResolvedValue(() => {});
-    vi.spyOn(bridge, "fetchUpdateNotice").mockResolvedValue(null);
-    vi.spyOn(bridge, "fetchUpdateInstallState").mockResolvedValue({
-      installing: false,
-      message: null,
-    });
-    vi.spyOn(bridge, "fetchProbeInFlight").mockResolvedValue({ probing: false, seq: 0 });
-    vi.spyOn(bridge, "resizePopoverWindow").mockResolvedValue(null);
-    vi.spyOn(bridge, "fetchUiAppearance").mockResolvedValue(makeAppearance({ revision: 1 }));
-    const connectSpy = vi.spyOn(bridge, "connectWebProvider").mockResolvedValue({
-      ok: false,
-      message: "Sign-in window blocked",
-      status: bridge.PREVIEW_SETUP_STATUS,
-    });
-
-    const disconnectSnapshot: DashboardSnapshot = {
-      ...bridge.PREVIEW_SNAPSHOT,
-      captured_at_unix_secs: nowSecs,
-      active_count: 1,
-      degraded_count: 0,
-      bottleneck: null,
-      providers: [
-        {
-          ...baseClaude,
-          source_health: "web_session",
-          last_attempt: {
-            kind: "disconnect_incomplete",
-            attempted_at_unix_secs: nowSecs - 60,
-            detail: "Session cleanup incomplete — click Disconnect to retry",
-            retry_after_unix_secs: null,
-          },
-          state: {
-            ...baseClaude.state,
-            windows: [
-              {
-                ...baseClaude.state.windows[1]!,
-                observed_at_unix_secs: nowSecs - 600,
-              },
-            ],
-          },
-        },
-      ],
-    };
-    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(disconnectSnapshot);
-    vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue({
-      ...bridge.PREVIEW_SETUP_STATUS,
-      web_connectors: bridge.PREVIEW_SETUP_STATUS.web_connectors.map((c) =>
-        c.provider === "claude_pro"
-          ? {
-              ...c,
-              state: {
-                kind: "needs_attention",
-                reason: "Session cleanup incomplete — click Disconnect to retry",
-              },
-            }
-          : c,
-      ),
-    });
-
-    const { unmount } = render(() => <App />);
-    await waitFor(() => {
-      expect(screen.getByText(/Disconnect incomplete/)).toBeTruthy();
-    });
-    expect(screen.queryByRole("button", { name: "Reconnect Claude" })).toBeNull();
-    expect(screen.getByRole("button", { name: "Manage Claude" })).toBeTruthy();
-    unmount();
-
-    const authExpiredSnapshot: DashboardSnapshot = {
-      ...bridge.PREVIEW_SNAPSHOT,
-      captured_at_unix_secs: nowSecs,
-      active_count: 1,
-      degraded_count: 0,
-      bottleneck: null,
-      providers: [
-        {
-          ...baseClaude,
-          source_health: "snapshot_cache",
-          last_attempt: {
-            kind: "auth_expired",
-            attempted_at_unix_secs: nowSecs - 60,
-            detail: "OAuth token expired",
-            retry_after_unix_secs: null,
-          },
-          state: {
-            ...baseClaude.state,
-            windows: [
-              {
-                ...baseClaude.state.windows[1]!,
-                observed_at_unix_secs: nowSecs - 600,
-              },
-            ],
-          },
-        },
-      ],
-    };
-    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(authExpiredSnapshot);
-    vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue({
-      ...bridge.PREVIEW_SETUP_STATUS,
-      web_connectors: bridge.PREVIEW_SETUP_STATUS.web_connectors.map((c) =>
-        c.provider === "claude_pro" ? { ...c, state: { kind: "disconnected" } } : c,
-      ),
-    });
-
-    render(() => <App />);
-    await waitFor(() => {
-      expect(screen.getByRole("button", { name: "Sign in to Claude" })).toBeTruthy();
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Sign in to Claude" }));
-    await waitFor(() => {
-      expect(connectSpy).toHaveBeenCalledWith("claude_pro");
-      expect(
-        screen
-          .getAllByRole("status")
-          .some((el) => el.textContent?.includes("Sign-in window blocked")),
-      ).toBe(true);
-    });
-  });
-
-  test("Settings hides Reconnect and keeps Disconnect for disconnect_incomplete", async () => {
-    window.history.replaceState({}, "", "/?window=settings&tab=providers");
-    vi.spyOn(bridge, "isTauriRuntime").mockReturnValue(true);
-    const unconfDisconnectSnap: DashboardSnapshot = {
-      ...bridge.PREVIEW_SNAPSHOT,
-      active_count: 0,
-      degraded_count: 0,
-      bottleneck: null,
-      providers: [
-        {
-          ...bridge.PREVIEW_SNAPSHOT.providers[0]!,
-          id: "claude_pro",
-          display_name: "Claude Pro",
-          short_code: "Claude",
-          source_health: "detected_no_api",
-          state: {
-            status: "unconfigured",
-            hint: "Install Claude Code (`claude`) or sign in via Settings",
-          },
-          last_attempt: {
-            kind: "disconnect_incomplete",
-            attempted_at_unix_secs: 1_765_000_000,
-            detail: "Session cleanup incomplete — click Disconnect to retry",
-            retry_after_unix_secs: null,
-          },
-        },
-      ],
-    };
-    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(unconfDisconnectSnap);
-    vi.spyOn(bridge, "fetchUiAppearance").mockResolvedValue(makeAppearance());
-    vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue({
-      ...bridge.PREVIEW_SETUP_STATUS,
-      web_connectors: bridge.PREVIEW_SETUP_STATUS.web_connectors.map((c) =>
-        c.provider === "claude_pro"
-          ? {
-              ...c,
-              state: {
-                kind: "needs_attention",
-                reason: "Session cleanup incomplete — click Disconnect to retry",
-                attention_kind: "disconnect_incomplete",
-              },
-            }
-          : c,
-      ),
-    });
-
-    render(() => <App />);
-    await waitFor(() => {
-      expect(screen.getByRole("button", { name: "Disconnect Claude Pro" })).toBeTruthy();
-    });
-    expect(screen.queryByRole("button", { name: "Reconnect Claude Pro" })).toBeNull();
-    fireEvent.click(screen.getByText("CLI paths & diagnostics"));
-    await waitFor(() => {
-      expect(screen.queryByText(/sign in via Settings/)).toBeNull();
-      expect(
-        screen.getAllByText(/Session cleanup incomplete — click Disconnect to retry/).length,
-      ).toBeGreaterThanOrEqual(2);
+      expect(screen.getByText("Budget config needs attention")).toBeTruthy();
     });
   });
 
@@ -4072,7 +3263,7 @@ describe("App progressive disclosure & native settings", () => {
     // Fresh bottleneck with a typed non-stale failure reports its actual classification, not "stale".
     const freshClaude = {
       ...baseClaude,
-      source_health: "web_session" as const,
+      source_health: "live_local" as const,
       state: {
         ...baseClaude.state,
         windows: [
@@ -4084,12 +3275,11 @@ describe("App progressive disclosure & native settings", () => {
       },
     };
     const cases: ReadonlyArray<{
-      kind: "needs_attention" | "auth_expired" | "disconnect_incomplete";
+      kind: "needs_attention" | "auth_expired";
       expected: string;
     }> = [
       { kind: "needs_attention", expected: "session expired" },
       { kind: "auth_expired", expected: "auth expired" },
-      { kind: "disconnect_incomplete", expected: "disconnect incomplete" },
     ];
     for (const tc of cases) {
       const freshFailSnap: DashboardSnapshot = {
@@ -4097,7 +3287,7 @@ describe("App progressive disclosure & native settings", () => {
         bottleneck: {
           ...snapshot.bottleneck!,
           observed_at_unix_secs: nowSecs - 30,
-          source_health: "web_session",
+          source_health: "live_local",
         },
         providers: [
           {
@@ -4123,7 +3313,7 @@ describe("App progressive disclosure & native settings", () => {
       bottleneck: {
         ...snapshot.bottleneck!,
         observed_at_unix_secs: nowSecs - 30,
-        source_health: "web_session",
+        source_health: "live_local",
       },
       providers: [
         {
@@ -4159,13 +3349,13 @@ describe("App progressive disclosure & native settings", () => {
     expect(mixedPreview.explain).not.toContain("needing attention");
   });
 
-  test("summarizeSnapshotHealth counts fresh active disconnect_incomplete as attention, not stale", () => {
+  test("summarizeSnapshotHealth counts fresh active needs_attention as attention, not stale", () => {
     const nowSecs = 1_765_001_000;
     const baseClaude = bridge.PREVIEW_SNAPSHOT.providers.find((p) => p.id === "claude_pro");
     if (!baseClaude || baseClaude.state.status !== "active") {
       throw new Error("missing active claude_pro in PREVIEW_SNAPSHOT");
     }
-    const freshDisconnectSnap: DashboardSnapshot = {
+    const freshAttentionSnap: DashboardSnapshot = {
       ...bridge.PREVIEW_SNAPSHOT,
       captured_at_unix_secs: nowSecs,
       evaluated_at_unix_secs: nowSecs,
@@ -4175,11 +3365,11 @@ describe("App progressive disclosure & native settings", () => {
       providers: [
         {
           ...baseClaude,
-          source_health: "web_session",
+          source_health: "live_local",
           last_attempt: {
-            kind: "disconnect_incomplete",
+            kind: "needs_attention",
             attempted_at_unix_secs: nowSecs - 15,
-            detail: "Session cleanup incomplete — click Disconnect to retry",
+            detail: "Budget config needs attention",
             retry_after_unix_secs: null,
           },
           state: {
@@ -4195,13 +3385,13 @@ describe("App progressive disclosure & native settings", () => {
         },
       ],
     };
-    const health = summarizeSnapshotHealth(freshDisconnectSnap, nowSecs);
+    const health = summarizeSnapshotHealth(freshAttentionSnap, nowSecs);
     expect(health.kind).toBe("warning");
     expect(health.footerSummary).toBe("1 active · 1 needs attention");
     expect(health.footerSummary).not.toContain("stale");
 
     const staleUnconfiguredSnap: DashboardSnapshot = {
-      ...freshDisconnectSnap,
+      ...freshAttentionSnap,
       active_count: 0,
       providers: [
         {
@@ -4221,112 +3411,6 @@ describe("App progressive disclosure & native settings", () => {
     expect(staleHealth.kind).toBe("warning");
     expect(staleHealth.footerSummary).toBe("1 stale");
     expect(staleHealth.footerSummary).not.toContain("needs attention");
-  });
-
-  test("PopoverView gives connector disconnect_incomplete precedence over stale dashboard needs_attention", () => {
-    const nowSecs = 1_765_001_000;
-    const baseClaude = bridge.PREVIEW_SNAPSHOT.providers.find((p) => p.id === "claude_pro");
-    if (!baseClaude || baseClaude.state.status !== "active") {
-      throw new Error("missing active claude_pro in PREVIEW_SNAPSHOT");
-    }
-    const onOpenSettings = vi.fn();
-    const setupStatus = {
-      ...bridge.PREVIEW_SETUP_STATUS,
-      web_connectors: bridge.PREVIEW_SETUP_STATUS.web_connectors.map((c) =>
-        c.provider === "claude_pro"
-          ? {
-              ...c,
-              state: {
-                kind: "needs_attention" as const,
-                reason: "Session cleanup incomplete — click Disconnect to retry",
-                attention_kind: "disconnect_incomplete" as const,
-              },
-            }
-          : c,
-      ),
-    };
-
-    const activeSnapshot: DashboardSnapshot = {
-      ...bridge.PREVIEW_SNAPSHOT,
-      captured_at_unix_secs: nowSecs,
-      evaluated_at_unix_secs: nowSecs,
-      active_count: 1,
-      degraded_count: 0,
-      bottleneck: null,
-      providers: [
-        {
-          ...baseClaude,
-          source_health: "web_session",
-          last_attempt: {
-            kind: "needs_attention",
-            attempted_at_unix_secs: nowSecs - 120,
-            detail: "Old session expired",
-            retry_after_unix_secs: null,
-          },
-          state: {
-            ...baseClaude.state,
-            windows: [
-              {
-                ...baseClaude.state.windows[0]!,
-                observed_at_unix_secs: nowSecs - 30,
-              },
-            ],
-          },
-        },
-      ],
-    };
-
-    const { unmount } = render(() => (
-      <PopoverView
-        snapshot={activeSnapshot}
-        uiAppearance={makeAppearance()}
-        nowUnix={nowSecs}
-        setupStatus={setupStatus}
-        onConnectWebProvider={vi.fn()}
-        onRefreshWebProvider={vi.fn()}
-        onOpenSettings={onOpenSettings}
-      />
-    ));
-    expect(screen.queryByRole("button", { name: "Reconnect Claude" })).toBeNull();
-    expect(screen.getByText(/Disconnect incomplete/)).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Manage Claude" }));
-    expect(onOpenSettings).toHaveBeenCalledWith("providers");
-    unmount();
-
-    onOpenSettings.mockClear();
-    const fallbackSnapshot: DashboardSnapshot = {
-      ...activeSnapshot,
-      active_count: 0,
-      providers: [
-        {
-          ...baseClaude,
-          source_health: "detected_no_api",
-          state: { status: "unconfigured", hint: "Session expired" },
-          last_attempt: {
-            kind: "needs_attention",
-            attempted_at_unix_secs: nowSecs - 120,
-            detail: "Old session expired",
-            retry_after_unix_secs: null,
-          },
-        },
-      ],
-    };
-
-    render(() => (
-      <PopoverView
-        snapshot={fallbackSnapshot}
-        uiAppearance={makeAppearance()}
-        nowUnix={nowSecs}
-        setupStatus={setupStatus}
-        onConnectWebProvider={vi.fn()}
-        onRefreshWebProvider={vi.fn()}
-        onOpenSettings={onOpenSettings}
-      />
-    ));
-    expect(screen.queryByRole("button", { name: "Reconnect Claude" })).toBeNull();
-    expect(screen.getByText("Session cleanup incomplete — click Disconnect to retry")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Manage Claude" }));
-    expect(onOpenSettings).toHaveBeenCalledWith("providers");
   });
 
   test("popover Today usage strip is opt-in off by default, token-first when enabled, and links to Usage & Spend", async () => {
@@ -4668,19 +3752,12 @@ describe("App progressive disclosure & native settings", () => {
       makeAppearance({ show_popover_spend: true, revision: 1 }),
     );
     vi.spyOn(bridge, "subscribeSnapshotUpdates").mockResolvedValue(() => {});
-    vi.spyOn(bridge, "subscribeUpdateNotice").mockResolvedValue(() => {});
-    vi.spyOn(bridge, "subscribeUpdateInstallState").mockResolvedValue(() => {});
     vi.spyOn(bridge, "subscribeSetupUpdated").mockResolvedValue(() => {});
     vi.spyOn(bridge, "subscribeUiAppearance").mockResolvedValue(() => {});
     vi.spyOn(bridge, "subscribeProbeState").mockResolvedValue(() => {});
     vi.spyOn(bridge, "subscribeFocusWarning").mockResolvedValue(() => {});
     vi.spyOn(bridge, "subscribePopoverAutoHeight").mockResolvedValue(() => {});
     vi.spyOn(bridge, "subscribePopoverManualResize").mockResolvedValue(() => {});
-    vi.spyOn(bridge, "fetchUpdateNotice").mockResolvedValue(null);
-    vi.spyOn(bridge, "fetchUpdateInstallState").mockResolvedValue({
-      installing: false,
-      message: null,
-    });
     vi.spyOn(bridge, "fetchProbeInFlight").mockResolvedValue({ probing: false, seq: 0 });
     vi.spyOn(bridge, "resizePopoverWindow").mockResolvedValue(null);
 
@@ -4778,8 +3855,6 @@ describe("App progressive disclosure & native settings", () => {
     vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(bridge.PREVIEW_SNAPSHOT);
     vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue(bridge.PREVIEW_SETUP_STATUS);
     vi.spyOn(bridge, "subscribeSnapshotUpdates").mockResolvedValue(() => {});
-    vi.spyOn(bridge, "subscribeUpdateNotice").mockResolvedValue(() => {});
-    vi.spyOn(bridge, "subscribeUpdateInstallState").mockResolvedValue(() => {});
     vi.spyOn(bridge, "subscribeSetupUpdated").mockResolvedValue(() => {});
     vi.spyOn(bridge, "subscribeSettingsTab").mockResolvedValue(() => {});
     vi.spyOn(bridge, "subscribeUiAppearance").mockResolvedValue(() => {});
@@ -4787,11 +3862,6 @@ describe("App progressive disclosure & native settings", () => {
     vi.spyOn(bridge, "subscribeFocusWarning").mockResolvedValue(() => {});
     vi.spyOn(bridge, "subscribePopoverAutoHeight").mockResolvedValue(() => {});
     vi.spyOn(bridge, "subscribePopoverManualResize").mockResolvedValue(() => {});
-    vi.spyOn(bridge, "fetchUpdateNotice").mockResolvedValue(null);
-    vi.spyOn(bridge, "fetchUpdateInstallState").mockResolvedValue({
-      installing: false,
-      message: null,
-    });
     vi.spyOn(bridge, "fetchProbeInFlight").mockResolvedValue({ probing: false, seq: 0 });
     vi.spyOn(bridge, "resizePopoverWindow").mockResolvedValue(null);
     vi.spyOn(bridge, "subscribeSpendUpdates").mockRejectedValue(new Error("unavailable"));
@@ -5227,19 +4297,12 @@ describe("App progressive disclosure & native settings", () => {
     vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue(bridge.PREVIEW_SETUP_STATUS);
     vi.spyOn(bridge, "fetchUiAppearance").mockResolvedValue(makeAppearance({ revision: 1 }));
     vi.spyOn(bridge, "subscribeSnapshotUpdates").mockResolvedValue(() => {});
-    vi.spyOn(bridge, "subscribeUpdateNotice").mockResolvedValue(() => {});
-    vi.spyOn(bridge, "subscribeUpdateInstallState").mockResolvedValue(() => {});
     vi.spyOn(bridge, "subscribeSetupUpdated").mockResolvedValue(() => {});
     vi.spyOn(bridge, "subscribeUiAppearance").mockResolvedValue(() => {});
     vi.spyOn(bridge, "subscribeProbeState").mockResolvedValue(() => {});
     vi.spyOn(bridge, "subscribeFocusWarning").mockResolvedValue(() => {});
     vi.spyOn(bridge, "subscribePopoverAutoHeight").mockResolvedValue(() => {});
     vi.spyOn(bridge, "subscribePopoverManualResize").mockResolvedValue(() => {});
-    vi.spyOn(bridge, "fetchUpdateNotice").mockResolvedValue(null);
-    vi.spyOn(bridge, "fetchUpdateInstallState").mockResolvedValue({
-      installing: false,
-      message: null,
-    });
     vi.spyOn(bridge, "fetchProbeInFlight").mockResolvedValue({ probing: false, seq: 0 });
     vi.spyOn(bridge, "resizePopoverWindow").mockResolvedValue(null);
     vi.spyOn(bridge, "subscribeSpendUpdates").mockImplementation(
@@ -5631,17 +4694,10 @@ describe("App progressive disclosure & native settings", () => {
     vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue(bridge.PREVIEW_SETUP_STATUS);
     vi.spyOn(bridge, "fetchUiAppearance").mockResolvedValue(makeAppearance({ revision: 1 }));
     vi.spyOn(bridge, "subscribeSnapshotUpdates").mockResolvedValue(() => {});
-    vi.spyOn(bridge, "subscribeUpdateNotice").mockResolvedValue(() => {});
-    vi.spyOn(bridge, "subscribeUpdateInstallState").mockResolvedValue(() => {});
     vi.spyOn(bridge, "subscribeSetupUpdated").mockResolvedValue(() => {});
     vi.spyOn(bridge, "subscribeSettingsTab").mockResolvedValue(() => {});
     vi.spyOn(bridge, "subscribeUiAppearance").mockResolvedValue(() => {});
     vi.spyOn(bridge, "subscribeProbeState").mockResolvedValue(() => {});
-    vi.spyOn(bridge, "fetchUpdateNotice").mockResolvedValue(null);
-    vi.spyOn(bridge, "fetchUpdateInstallState").mockResolvedValue({
-      installing: false,
-      message: null,
-    });
     vi.spyOn(bridge, "fetchProbeInFlight").mockResolvedValue({ probing: false, seq: 0 });
     vi.spyOn(bridge, "takePendingSettingsTab").mockResolvedValue(null);
     vi.spyOn(bridge, "subscribeSpendUpdates").mockImplementation(async (handler) => {
@@ -5718,17 +4774,10 @@ describe("App progressive disclosure & native settings", () => {
     vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue(bridge.PREVIEW_SETUP_STATUS);
     vi.spyOn(bridge, "fetchUiAppearance").mockResolvedValue(makeAppearance({ revision: 1 }));
     vi.spyOn(bridge, "subscribeSnapshotUpdates").mockResolvedValue(() => {});
-    vi.spyOn(bridge, "subscribeUpdateNotice").mockResolvedValue(() => {});
-    vi.spyOn(bridge, "subscribeUpdateInstallState").mockResolvedValue(() => {});
     vi.spyOn(bridge, "subscribeSetupUpdated").mockResolvedValue(() => {});
     vi.spyOn(bridge, "subscribeSettingsTab").mockResolvedValue(() => {});
     vi.spyOn(bridge, "subscribeUiAppearance").mockResolvedValue(() => {});
     vi.spyOn(bridge, "subscribeProbeState").mockResolvedValue(() => {});
-    vi.spyOn(bridge, "fetchUpdateNotice").mockResolvedValue(null);
-    vi.spyOn(bridge, "fetchUpdateInstallState").mockResolvedValue({
-      installing: false,
-      message: null,
-    });
     vi.spyOn(bridge, "fetchProbeInFlight").mockResolvedValue({ probing: false, seq: 0 });
     vi.spyOn(bridge, "takePendingSettingsTab").mockResolvedValue(null);
     vi.spyOn(bridge, "subscribeSpendUpdates").mockImplementation(async (handler) => {
@@ -5795,17 +4844,10 @@ describe("App progressive disclosure & native settings", () => {
     vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue(bridge.PREVIEW_SETUP_STATUS);
     vi.spyOn(bridge, "fetchUiAppearance").mockResolvedValue(makeAppearance({ revision: 1 }));
     vi.spyOn(bridge, "subscribeSnapshotUpdates").mockResolvedValue(() => {});
-    vi.spyOn(bridge, "subscribeUpdateNotice").mockResolvedValue(() => {});
-    vi.spyOn(bridge, "subscribeUpdateInstallState").mockResolvedValue(() => {});
     vi.spyOn(bridge, "subscribeSetupUpdated").mockResolvedValue(() => {});
     vi.spyOn(bridge, "subscribeSettingsTab").mockResolvedValue(() => {});
     vi.spyOn(bridge, "subscribeUiAppearance").mockResolvedValue(() => {});
     vi.spyOn(bridge, "subscribeProbeState").mockResolvedValue(() => {});
-    vi.spyOn(bridge, "fetchUpdateNotice").mockResolvedValue(null);
-    vi.spyOn(bridge, "fetchUpdateInstallState").mockResolvedValue({
-      installing: false,
-      message: null,
-    });
     vi.spyOn(bridge, "fetchProbeInFlight").mockResolvedValue({ probing: false, seq: 0 });
     vi.spyOn(bridge, "takePendingSettingsTab").mockResolvedValue(null);
     vi.spyOn(bridge, "subscribeSpendUpdates").mockResolvedValue(() => {});
@@ -5917,8 +4959,6 @@ describe("App progressive disclosure & native settings", () => {
 
     vi.spyOn(bridge, "isTauriRuntime").mockReturnValue(true);
     vi.spyOn(bridge, "subscribeSnapshotUpdates").mockResolvedValue(() => {});
-    vi.spyOn(bridge, "subscribeUpdateNotice").mockResolvedValue(() => {});
-    vi.spyOn(bridge, "subscribeUpdateInstallState").mockResolvedValue(() => {});
     vi.spyOn(bridge, "subscribeSetupUpdated").mockResolvedValue(() => {});
     vi.spyOn(bridge, "subscribeUiAppearance").mockResolvedValue(() => {});
     vi.spyOn(bridge, "subscribeProbeState").mockResolvedValue(() => {});
@@ -5927,11 +4967,6 @@ describe("App progressive disclosure & native settings", () => {
     vi.spyOn(bridge, "subscribePopoverManualResize").mockResolvedValue(() => {});
     vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(snap);
     vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue(bridge.PREVIEW_SETUP_STATUS);
-    vi.spyOn(bridge, "fetchUpdateNotice").mockResolvedValue(null);
-    vi.spyOn(bridge, "fetchUpdateInstallState").mockResolvedValue({
-      installing: false,
-      message: null,
-    });
     vi.spyOn(bridge, "fetchProbeInFlight").mockResolvedValue({ probing: false, seq: 0 });
     vi.spyOn(bridge, "resizePopoverWindow").mockResolvedValue(null);
     vi.spyOn(bridge, "fetchUiAppearance").mockResolvedValue(makeAppearance({ revision: 1 }));
@@ -6291,11 +5326,6 @@ describe("App progressive disclosure & native settings", () => {
     let focusCb: ((target: bridge.FocusWarningTarget) => void) | null = null;
     vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(multiSnap);
     vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue(bridge.PREVIEW_SETUP_STATUS);
-    vi.spyOn(bridge, "fetchUpdateNotice").mockResolvedValue(null);
-    vi.spyOn(bridge, "fetchUpdateInstallState").mockResolvedValue({
-      installing: false,
-      message: null,
-    });
     vi.spyOn(bridge, "fetchProbeInFlight").mockResolvedValue({ probing: false, seq: 0 });
     vi.spyOn(bridge, "resizePopoverWindow").mockResolvedValue(null);
     vi.spyOn(bridge, "fetchUiAppearance").mockResolvedValue(makeAppearance({ revision: 1 }));
@@ -6744,23 +5774,7 @@ describe("App progressive disclosure & native settings", () => {
 
     let pushSnapshot: ((next: DashboardSnapshot) => void) | null = null;
     vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(initialSnap);
-    vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue({
-      ...bridge.PREVIEW_SETUP_STATUS,
-      web_connectors: [
-        {
-          provider: "claude_pro",
-          display_name: "Claude Pro",
-          site_label: "claude.ai",
-          syncing: false,
-          state: { kind: "connected", last_sync_unix: now, note: null },
-        },
-      ],
-    });
-    vi.spyOn(bridge, "fetchUpdateNotice").mockResolvedValue(null);
-    vi.spyOn(bridge, "fetchUpdateInstallState").mockResolvedValue({
-      installing: false,
-      message: null,
-    });
+    vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue(bridge.PREVIEW_SETUP_STATUS);
     vi.spyOn(bridge, "fetchProbeInFlight").mockResolvedValue({ probing: false, seq: 0 });
     vi.spyOn(bridge, "resizePopoverWindow").mockResolvedValue(null);
     vi.spyOn(bridge, "fetchUiAppearance").mockResolvedValue(makeAppearance({ revision: 1 }));
@@ -6813,13 +5827,15 @@ describe("App progressive disclosure & native settings", () => {
 
     unmount();
 
-    // Settings -> Providers row button must also keep identity & focus across background refresh.
+    // Settings -> Providers row must also keep DOM identity across background refresh.
     window.history.replaceState({}, "", "/?window=settings&tab=providers");
     pushSnapshot = null;
     render(() => <App />);
-    const syncBtnBefore = await screen.findByRole("button", { name: "Sync Claude Pro" });
-    syncBtnBefore.focus();
-    expect(document.activeElement).toBe(syncBtnBefore);
+    const claudeRowBefore = await waitFor(() => {
+      const row = document.querySelector('[data-settings-provider-row="claude_pro"]');
+      expect(row).not.toBeNull();
+      return row!;
+    });
 
     expect(pushSnapshot).not.toBeNull();
     pushSnapshot!(refreshedSnap);
@@ -6828,9 +5844,8 @@ describe("App progressive disclosure & native settings", () => {
       const grokRow = document.querySelector('[data-settings-provider-row="grok_ultra"]');
       expect(grokRow?.textContent).toContain("Live via local CLI");
     });
-    const syncBtnAfter = screen.getByRole("button", { name: "Sync Claude Pro" });
-    expect(syncBtnAfter).toBe(syncBtnBefore);
-    expect(document.activeElement).toBe(syncBtnBefore);
+    const claudeRowAfter = document.querySelector('[data-settings-provider-row="claude_pro"]');
+    expect(claudeRowAfter).toBe(claudeRowBefore);
 
     // Direct PopoverView check without store reconciliation: freshly cloned ProviderSnapshot
     // objects must still preserve exact account <button>/<input> DOM identity, scrubIndex, and focus.
@@ -6983,127 +5998,6 @@ describe("App progressive disclosure & native settings", () => {
     expect(preview.explain).not.toContain("1 stale");
   });
 
-  test("PopoverView isolates parent web-connector disconnect_incomplete to active account row, not read-only siblings", async () => {
-    const now = 1_765_000_000;
-    const claudePersonal: ProviderSnapshot = {
-      id: "claude_pro",
-      display_name: "Claude Pro",
-      short_code: "Claude",
-      account_label: "Personal",
-      account_active: true,
-      source_health: "web_session",
-      detected_path: null,
-      state: {
-        status: "active",
-        plan_label: "Claude Pro",
-        windows: [
-          {
-            kind: "rolling_5h",
-            pool_label: null,
-            used: 0.3,
-            elapsed: 0.5,
-            window_secs: 18_000,
-            resets_in_secs: 9_000,
-            resets_at_unix_secs: now + 9_000,
-            pace: { kind: "on_pace", headroom: 0.2 },
-            observed_at_unix_secs: now,
-            cost_usd: null,
-            budget_usd: null,
-          },
-        ],
-        sparkline: [10, 30],
-        top_attribution: null,
-      },
-      last_attempt: null,
-      reset_tokens: null,
-    };
-    const claudeWorkReadOnly: ProviderSnapshot = {
-      ...claudePersonal,
-      account_label: "Work",
-      account_active: false,
-      source_health: "snapshot_cache",
-      state: {
-        status: "active",
-        plan_label: "Claude Max",
-        windows: [
-          {
-            kind: "rolling_5h",
-            pool_label: null,
-            used: 0.45,
-            elapsed: 0.5,
-            window_secs: 18_000,
-            resets_in_secs: 9_000,
-            resets_at_unix_secs: now + 9_000,
-            pace: { kind: "on_pace", headroom: 0.05 },
-            observed_at_unix_secs: now,
-            cost_usd: null,
-            budget_usd: null,
-          },
-        ],
-        sparkline: [20, 45],
-        top_attribution: null,
-      },
-    };
-    const snap: DashboardSnapshot = {
-      schema_version: 2,
-      captured_at_unix_secs: now,
-      evaluated_at_unix_secs: null,
-      active_count: 2,
-      degraded_count: 0,
-      total_providers: 2,
-      bottleneck: null,
-      providers: [claudePersonal, claudeWorkReadOnly],
-    };
-
-    vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(snap);
-    vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue({
-      ...bridge.PREVIEW_SETUP_STATUS,
-      web_connectors: [
-        {
-          provider: "claude_pro",
-          display_name: "Claude Pro",
-          site_label: "claude.ai",
-          syncing: false,
-          state: {
-            kind: "needs_attention",
-            attention_kind: "disconnect_incomplete",
-            reason: "Failed to clear browser session cookies",
-          },
-        },
-      ],
-    });
-    vi.spyOn(bridge, "fetchUpdateNotice").mockResolvedValue(null);
-    vi.spyOn(bridge, "fetchUpdateInstallState").mockResolvedValue({
-      installing: false,
-      message: null,
-    });
-    vi.spyOn(bridge, "fetchProbeInFlight").mockResolvedValue({ probing: false, seq: 0 });
-    vi.spyOn(bridge, "resizePopoverWindow").mockResolvedValue(null);
-    vi.spyOn(bridge, "fetchUiAppearance").mockResolvedValue(makeAppearance({ revision: 1 }));
-
-    render(() => <App />);
-
-    await waitFor(() => {
-      const personalSection = document.querySelector(
-        '[data-provider-account-section="claude_pro::Personal"]',
-      );
-      const workSection = document.querySelector(
-        '[data-provider-account-section="claude_pro::Work"]',
-      );
-      expect(personalSection).not.toBeNull();
-      expect(workSection).not.toBeNull();
-      expect(personalSection?.textContent).toContain("Disconnect incomplete");
-      expect(
-        within(personalSection as HTMLElement).getByRole("button", { name: "Manage Claude Pro" }),
-      ).toBeTruthy();
-      expect(workSection?.textContent).not.toContain("Disconnect incomplete");
-      expect(
-        within(workSection as HTMLElement).queryByRole("button", { name: "Manage Claude Pro" }),
-      ).toBeNull();
-      expect(workSection?.textContent).toContain("Stale");
-    });
-  });
-
   test("labels fallback demo trace as sample when connected provider has empty sparkline", async () => {
     window.history.replaceState({}, "", "/?window=settings&tab=appearance");
     const now = Math.floor(Date.now() / 1000);
@@ -7148,11 +6042,6 @@ describe("App progressive disclosure & native settings", () => {
 
     vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(snap);
     vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue(bridge.PREVIEW_SETUP_STATUS);
-    vi.spyOn(bridge, "fetchUpdateNotice").mockResolvedValue(null);
-    vi.spyOn(bridge, "fetchUpdateInstallState").mockResolvedValue({
-      installing: false,
-      message: null,
-    });
     vi.spyOn(bridge, "fetchProbeInFlight").mockResolvedValue({ probing: false, seq: 0 });
     vi.spyOn(bridge, "resizePopoverWindow").mockResolvedValue(null);
     vi.spyOn(bridge, "fetchUiAppearance").mockResolvedValue(makeAppearance({ revision: 1 }));
@@ -7209,11 +6098,6 @@ describe("App progressive disclosure & native settings", () => {
 
     vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(snap);
     vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue(bridge.PREVIEW_SETUP_STATUS);
-    vi.spyOn(bridge, "fetchUpdateNotice").mockResolvedValue(null);
-    vi.spyOn(bridge, "fetchUpdateInstallState").mockResolvedValue({
-      installing: false,
-      message: null,
-    });
     vi.spyOn(bridge, "fetchProbeInFlight").mockResolvedValue({ probing: false, seq: 0 });
     vi.spyOn(bridge, "resizePopoverWindow").mockResolvedValue(null);
     vi.spyOn(bridge, "fetchUiAppearance").mockResolvedValue(makeAppearance({ revision: 1 }));
@@ -7359,11 +6243,6 @@ describe("App progressive disclosure & native settings", () => {
 
     vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(snap);
     vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue(bridge.PREVIEW_SETUP_STATUS);
-    vi.spyOn(bridge, "fetchUpdateNotice").mockResolvedValue(null);
-    vi.spyOn(bridge, "fetchUpdateInstallState").mockResolvedValue({
-      installing: false,
-      message: null,
-    });
     vi.spyOn(bridge, "fetchProbeInFlight").mockResolvedValue({ probing: false, seq: 0 });
     vi.spyOn(bridge, "resizePopoverWindow").mockResolvedValue(null);
     vi.spyOn(bridge, "fetchUiAppearance").mockResolvedValue(makeAppearance({ revision: 1 }));
@@ -7500,11 +6379,6 @@ describe("App progressive disclosure & native settings", () => {
 
     vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(snap);
     vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue(bridge.PREVIEW_SETUP_STATUS);
-    vi.spyOn(bridge, "fetchUpdateNotice").mockResolvedValue(null);
-    vi.spyOn(bridge, "fetchUpdateInstallState").mockResolvedValue({
-      installing: false,
-      message: null,
-    });
     vi.spyOn(bridge, "fetchProbeInFlight").mockResolvedValue({ probing: false, seq: 0 });
     vi.spyOn(bridge, "resizePopoverWindow").mockResolvedValue(null);
     vi.spyOn(bridge, "fetchUiAppearance").mockResolvedValue(makeAppearance({ revision: 1 }));
@@ -7601,11 +6475,6 @@ describe("App progressive disclosure & native settings", () => {
     });
     vi.spyOn(bridge, "fetchDashboardSnapshot").mockResolvedValue(makeWindowSnap(0));
     vi.spyOn(bridge, "fetchSetupStatus").mockResolvedValue(bridge.PREVIEW_SETUP_STATUS);
-    vi.spyOn(bridge, "fetchUpdateNotice").mockResolvedValue(null);
-    vi.spyOn(bridge, "fetchUpdateInstallState").mockResolvedValue({
-      installing: false,
-      message: null,
-    });
     vi.spyOn(bridge, "fetchProbeInFlight").mockResolvedValue({ probing: false, seq: 0 });
     vi.spyOn(bridge, "resizePopoverWindow").mockResolvedValue(null);
     vi.spyOn(bridge, "fetchUiAppearance").mockResolvedValue(makeAppearance({ revision: 1 }));
@@ -8107,7 +6976,7 @@ describe("App progressive disclosure & native settings", () => {
     expect(within(diagnostics).getByText("claude login").tagName).toBe("CODE");
     // `opencode stats` alone never yields limits, so OpenCode must not be promised auto-sync.
     const note = screen.getByText(/sync automatically once/).textContent ?? "";
-    expect(note).toMatch(/OpenCode.*needs web sign-in or an allowance file/);
+    expect(note).toMatch(/OpenCode.*local spend budget.*allowance file/);
     expect(note.split("sync automatically")[0]).not.toContain("OpenCode");
   });
 
@@ -8185,14 +7054,14 @@ describe("App progressive disclosure & native settings", () => {
     expect(claudeRow.querySelector("[data-credit-balance-indicator]")).toBeNull();
   });
 
-  test("settings does not show local budget badge or pace budget set for custom plugins", async () => {
+  test("settings does not show local budget badge or pace budget set for custom providers", async () => {
     const snap = structuredClone(bridge.PREVIEW_SNAPSHOT);
     snap.providers.push({
       id: "custom:my-proxy",
       display_name: "My Proxy",
       short_code: "Proxy",
       source_health: "live_local",
-      detected_path: "/cfg/providers.toml",
+      detected_path: "/cfg/custom-proxy",
       quota_model: "credit_balance",
       state: {
         status: "active",
@@ -8231,7 +7100,7 @@ describe("App progressive disclosure & native settings", () => {
     expect(customRow.querySelector("[data-local-budget-indicator]")).toBeNull();
     expect(within(customRow).getByText("Credit balance")).toBeTruthy();
     expect(within(customRow).queryByText(/pace budget set/)).toBeNull();
-    expect(within(customRow).getByText(/Custom plugin-reported credit balance\./)).toBeTruthy();
+    expect(within(customRow).getByText(/Custom provider credit balance\./)).toBeTruthy();
   });
 
   test("app quit waits for queued menu bar rule edits and still quits on save failure", async () => {
@@ -11523,8 +10392,8 @@ describe("App progressive disclosure & native settings", () => {
     // Fresh local budgets report "Live via local CLI" even on snapshot_cache grace providers,
     // while timeout-carried, aged ambient-cache, and legacy snapshots show "Cached local telemetry".
     for (const [sourceHealth, localLive, aged, expectedLabel] of [
-      ["web_session", true, false, "Live via local CLI"],
-      ["browser_extension", true, false, "Live via local CLI"],
+      ["live_local", true, false, "Live via local CLI"],
+      ["live_api", true, false, "Live via local CLI"],
       ["snapshot_cache", true, false, "Live via local CLI"],
       ["snapshot_cache", false, false, "Cached local telemetry"],
       ["snapshot_cache", undefined, false, "Cached local telemetry"],

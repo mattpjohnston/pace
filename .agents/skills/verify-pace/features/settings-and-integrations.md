@@ -94,4 +94,4 @@ Preconditions:
 
 - `pace hook claude-statusline` stamps `observed_at` with the real wall clock, so `resets_at` in synthetic hook payloads must be in the future relative to `date +%s` (not the fixed `1765000000` fixture timestamp).
 - After `pace setup --claude --chain`, run the chained `hook claude-statusline` step with `--path-mode minimal-sh` so `sh` and `pace` are reachable. The helper rejects that mode for `setup` and every other command.
-- **Not covered locally:** in-app web sign-in windows (`Sign in to Grok` / `Reconnect` / `Disconnect`), native OS `Launch at login` persistence, `Install pace CLI` macOS symlink creation, and `Check Now` live GitHub release checks require native Tauri APIs, live web accounts, or network access and are not covered.
+- **Not covered locally:** native OS `Launch at login` persistence and `Install pace CLI` macOS symlink creation require native Tauri APIs and are not covered.

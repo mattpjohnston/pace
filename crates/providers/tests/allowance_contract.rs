@@ -852,7 +852,7 @@ fn ambient_fastpath_serves_warm_and_stale_cache_with_cooldown_dedup() -> Result<
 #[test]
 fn ambient_fastpath_enforces_24h_boundary_and_web_fingerprint_invalidation()
 -> Result<(), Box<dyn Error>> {
-    let (_tmp, fs, cache_root) = seed_ambient_grok_home()?;
+    let (tmp, fs, cache_root) = seed_ambient_grok_home()?;
     let cmd_zero = CountingGrokRunner {
         used_percent: 99.0,
         resets_at_unix: T0 + 100_000,
@@ -891,34 +891,33 @@ fn ambient_fastpath_enforces_24h_boundary_and_web_fingerprint_invalidation()
     let grok_fresh = find_provider(&past_24h.snapshot.providers, ProviderId::GrokUltra)?;
     assert_eq!(grok_fresh.source_health, SourceHealth::LiveLocal);
 
-    // Invalidating web telemetry fingerprint prevents serving mismatched stale cache.
-    let web_dir = cache_root.join("pace/web-telemetry");
-    std::fs::create_dir_all(&web_dir)?;
-    std::fs::write(
-        web_dir.join("claude-pro.json"),
-        format!(
-            r#"{{"schema_version":1,"provider":"claude_pro","source":"webview","plan_label":"Claude Pro","captured_at_unix_secs":{},"windows":[{{"kind":"rolling_5h","used_ratio":0.62,"resets_at_unix":{}}}]}}"#,
-            t_after_24h + 100,
-            t_after_24h + 12_000
-        ),
-    )?;
-    let cmd_after_web = CountingGrokRunner {
+    // Changing budgets.json invalidates the fingerprint and forces a live ColdMiss.
+    let cfg_root = tmp.path().join(".config");
+    let mut bcfg = pace_core::BudgetConfig::default();
+    bcfg.upsert(pace_core::BudgetRule::new(
+        ProviderId::GrokUltra,
+        None,
+        pace_core::BudgetPeriod::Daily,
+        pace_core::UsdAmount::new(20.0)?,
+    )?)?;
+    pace_providers::budgets::save_budgets_to_dir(&cfg_root, &bcfg)?;
+    let cmd_after_budget = CountingGrokRunner {
         used_percent: 66.0,
         resets_at_unix: t_after_24h + 50_000,
         calls: AtomicUsize::new(0),
     };
-    let after_web = probe_ambient_with(
+    let after_budget = probe_ambient_with(
         &fs,
-        &cmd_after_web,
+        &cmd_after_budget,
         &VirtualClock::new(t_after_24h + 120),
         Some(&cache_root),
         true,
         || true,
     );
-    assert_eq!(after_web.outcome, AmbientCacheOutcome::ColdMiss);
-    assert!(cmd_after_web.calls.load(Ordering::Acquire) > 0);
-    let claude = find_provider(&after_web.snapshot.providers, ProviderId::ClaudePro)?;
-    assert_eq!(claude.source_health, SourceHealth::WebSession);
+    assert_eq!(after_budget.outcome, AmbientCacheOutcome::ColdMiss);
+    assert!(cmd_after_budget.calls.load(Ordering::Acquire) > 0);
+    let grok = find_provider(&after_budget.snapshot.providers, ProviderId::GrokUltra)?;
+    assert_eq!(grok.source_health, SourceHealth::LiveLocal);
     Ok(())
 }
 

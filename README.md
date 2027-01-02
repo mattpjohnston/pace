@@ -51,7 +51,6 @@ cargo install --git https://github.com/mattpjohnston/pace pace-cli --locked
 
 Launch `pace` from your Applications menu or tray. Signed-in local CLIs (Claude Code, Codex, Gemini `agy`, GitHub Copilot via `gh`, OpenCode, and Grok) detect automatically. When no providers return telemetry yet, the popover shows setup actions.
 
-- **Web accounts.** Open an isolated in-app sign-in window that writes only non-secret quota telemetry to `~/.cache/pace/web-telemetry/`. Use **Disconnect** to clear the session.
 - **Install `pace` CLI.** Add a `pace` symlink in `/opt/homebrew/bin`, `/usr/local/bin`, or `~/.local/bin` on macOS `.dmg` installs.
 - **Launch at login.** Toggle startup behavior during onboarding or later in **Settings**.
 
@@ -93,9 +92,9 @@ pace setup --starship   # ~/.config/starship.toml ([custom.pace])
 pace setup --systemd    # ~/.config/systemd/user/pace.service
 ```
 
-Supported `pace status --format <FMT>` outputs are `text`, `waybar`, `tmux`, `starship`, `json`, and `toon`.
+Supported `pace status --format <FMT>` outputs are `text`, `waybar`, `tmux`, `starship`, and `json`.
 
-For local token usage and API-equivalent spend, `pace spend` (and its `pace usage` alias) accepts `--format <text|json|toon>` (with `--json` as shorthand for `--format json`). See [docs/allowance-json-contract.md](docs/allowance-json-contract.md#compact-toon-contract) for both TOON schemas.
+For local token usage and API-equivalent spend, `pace spend` (and its `pace usage` alias) accepts `--format <text|json>` (with `--json` as shorthand for `--format json`).
 
 For scriptable preflight checks, `pace status` also accepts optional `--fail-on <exhausted|hot|degraded|stale>` and `--max-used-pct <1..=100>`, returning exit code `3` when tripped while still printing stdout intact (see [docs/allowance-json-contract.md](docs/allowance-json-contract.md#preflight-exit-codes)).
 
@@ -103,33 +102,16 @@ For scriptable preflight checks, `pace status` also accepts optional `--fail-on 
 
 - **`NO_COLOR=1`** — Follows [no-color.org](https://no-color.org/): any non-empty value disables ANSI colors in `pace tui`, CLI help and errors, verbose/`PACE_LOG` stderr logs, and tmux `#[fg=...]` directives in `pace status --format tmux` while keeping all text and warning markers (`!`, `x`, `~`, `?`). An unset or empty `NO_COLOR=""` preserves color. Because `tmux` evaluates `#(pace status --format tmux)` in the tmux server environment rather than your shell's environment, set `NO_COLOR` on the tmux server (`tmux set-environment -g NO_COLOR 1` or `set-environment -g NO_COLOR 1` in `~/.tmux.conf`) or inline in `status-right` (`#(NO_COLOR=1 pace status --format tmux)`).
 - **`PACE_NO_BACKGROUND_REFRESH=1`** — Disables detached background refreshes (`pace __refresh`) triggered on stale ambient `pace status` cache hits (useful in ephemeral scripts, CI, or restricted shells).
-- **`PACE_LOG`** — Controls stderr diagnostic log filtering (for example `PACE_LOG=info`); `--verbose` enables `info` logs without modifying the environment.
-- **`PACE_NO_UPDATE_CHECK=1`** — Disables cached GitHub Release update checks in `pace doctor`, the tray menu, and **Settings**.
+- **`PACE_LOG`** - Controls stderr diagnostic log filtering (for example `PACE_LOG=info`); `--verbose` enables `info` logs without modifying the environment.
 
 ## Updating
 
-Each install method has one update owner so the CLI and desktop binaries stay aligned.
+Updates are owned by your install method so the CLI and desktop binaries stay aligned:
 
-```sh
-# Check whether a newer GitHub Release exists
-pace update --check
-
-# Update a standalone CLI binary installed with install.sh (verifies SHA-256)
-pace update
-```
-
-When Cargo, Homebrew, `.rpm`, `.deb`, `.dmg`, or Windows installers own `pace`, `pace update` leaves files untouched and prints the matching upgrade command or release link. `pace doctor`, the tray menu, and **Settings** surface update notices on a 24-hour cache. `pace status` skips remote update checks. Set `PACE_NO_UPDATE_CHECK=1` to disable update checks.
-
-On Windows NSIS and Linux AppImage installs, releases signed with a Tauri updater key enable **Install vX.Y.Z & Restart** in the tray menu and **Settings**. The Rust backend verifies `latest.json` signatures before applying the update. Releases built without `PACE_UPDATER_PUBKEY` and `TAURI_SIGNING_PRIVATE_KEY` show neutral update links instead.
-
-To enable signed in-app desktop updates on future GitHub releases, generate a signing key and store it in repository settings.
-
-```sh
-cargo tauri signer generate -w ~/.tauri/pace-updater.key
-# Store ~/.tauri/pace-updater.key as secret TAURI_SIGNING_PRIVATE_KEY
-# (and TAURI_SIGNING_PRIVATE_KEY_PASSWORD if passphrase-protected), and store
-# the printed public key string as variable PACE_UPDATER_PUBKEY.
-```
+- **macOS Homebrew:** `brew upgrade --cask mattpjohnston/tap/pace`
+- **Linux packages:** install the newer `.rpm`, `.deb`, or `.AppImage` from [Releases](https://github.com/mattpjohnston/pace/releases)
+- **Windows:** run the newer `.exe` or `.msi` installer from [Releases](https://github.com/mattpjohnston/pace/releases)
+- **Standalone CLI:** re-run `install.sh` / `install.ps1` or `cargo install --git https://github.com/mattpjohnston/pace pace-cli --locked`
 
 ## Design and progressive disclosure
 
@@ -141,19 +123,19 @@ cargo tauri signer generate -w ~/.tauri/pace-updater.key
 
 `pace` limits credential access and enforces a source-level secret-file ban in `xtask`. It never reads `auth.json`, `.env`, or browser cookie databases, and it never writes tokens to CLI arguments, logs, or persisted caches.
 
-| Provider | Primary source | Reset timing | Local attribution | Web sign-in | Known limits |
-| --- | --- | --- | --- | --- | --- |
-| Claude (`claude-pro`) | Fresh local status-line cache (`~/.cache/pace/claude-statusline.json`) for quota meters, plus read-only OAuth usage query using Claude Code's existing local token via stdin-piped `curl --disable --config -` (every 5 minutes for meters when status-line is stale, or every 15 minutes even when status-line is fresh to check reset tokens) | `5h` and `7d` when returned | `~/.claude/projects` (mtime-filtered, `message.id` deduplicated) | Optional isolated sign-in | OAuth endpoint rate limits apply; non-secret cache is held for 5-15 minutes |
-| Google AI (`google-ultra`) | `agy usage --json`, fallback `~/.gemini/usage_cache.json` or `usage.json` | `5h` and `7d` when returned (`Gemini` and `Claude & GPT` pools; surfaces `banked_resets` when returned) | None in CLI output | Optional isolated sign-in | `Claude & GPT` pools can report `resets_in_secs: null` (`PaceStatus::Unknown`) |
-| ChatGPT (`chatgpt-plus`) | `codex app-server` (`account/rateLimits/read`), fallback `~/.codex/sessions/**/rollout-*.jsonl` | `5h` and `7d` when returned (surfaces `rateLimitResetCredits` when returned) | Rollout model attribution | Optional isolated sign-in | Slow app-server calls fall back to recent rollout logs |
-| OpenCode (`opencode-go`) | `opencode stats --days 7 --json --models --cost` with `~/.cache/opencode/allowance.json` or `usage.json` | Only when supplied by local file or web telemetry | Yes (7-day stats) | Optional isolated sign-in | Upstream CLI quota endpoint tracked in Issue `#2` |
-| Grok (`grok-ultra`) | `grok usage --json`, fallback `usage.json` | Only when returned (surfaces optional reset-token fields when present in local or web responses) | None in CLI output | Optional isolated sign-in | CLI timeouts can delay `--fresh` probes |
-| GitHub Copilot (`github-copilot`) | Read-only `gh api copilot_internal/user`, fallback `usage.json` | Calendar monthly reset when returned (`Premium`, plus `Chat`/`Completions`/`AI Credits` when metered) | `~/.copilot/session-state/*/events.jsonl` and optional `~/.copilot/otel/**/*.jsonl` | CLI `gh auth login` only | Cached non-secret for 5 minutes; never reads `hosts.yml` or token files |
-| Kimi (`kimi`, optional) | Zero-secret local session logs (`~/.kimi/sessions`, `~/.kimi-code/sessions`), fallback `usage.json` or local budget; opt-in Moonshot balance API (`.ai` USD or `.cn` CNY) via `pace auth set kimi` | Local budget window when configured; non-recurring credit balance when API key is stored | `wire.jsonl` (`StatusUpdate` lines only; no prompt text retained) plus bounded `state.json`/`metadata.json` (`work_dir`/`cwd` basename, `model`) | None | Omitted when absent; never reads `config.toml` or auth files |
-| OpenRouter (`openrouter`, optional) | Opt-in read-only HTTPS balance API (`/api/v1/key`, `/api/v1/credits`) via `pace auth set openrouter` (key stored strictly in OS secret store) | Key limit reset cadence when returned; non-recurring balance otherwise | None | None | Omitted when absent; stdin-piped `curl --disable --config -`; non-management `/credits` 403/404 falls back to verified key note |
-| DeepSeek (`deepseek`, optional) | Opt-in read-only HTTPS balance API (`api.deepseek.com/user/balance`) via `pace auth set deepseek` (key stored strictly in OS secret store) | Non-recurring credit balance (`USD` and `CNY` reported independently, never summed) | None | None | Omitted when absent; stdin-piped `curl --disable --config -` |
-| Aider (`aider`, optional) | Zero-secret `~/.aider/analytics.jsonl` (preferred) or `~/.config/aider/analytics.jsonl`, fallback `usage.json` or local budget | Local budget window when configured | `message_send` events (`time`, `main_model`, `prompt_tokens`, `completion_tokens`, optional `cost`) | None | Enable with `--analytics-log ~/.aider/analytics.jsonl`; never reads `.aider.conf.yml` or `.env` |
-| Cursor (`cursor`, optional) | Zero-secret presence (`~/.cursor`, `~/.config/Cursor`, `Library/Application Support/Cursor`) plus optional JSONL export (`~/.cache/pace/cursor-usage.jsonl` preferred or `~/.cursor-usage-tracker/logs/usage-tokens.jsonl`) | Local budget window when configured | Optional JSONL export (`timestamp`, `model`, `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_creation_tokens`, optional `cost_usd`) | None | Intentionally never reads Cursor's credential-bearing local database or `storage.json` |
+| Provider | Primary source | Reset timing | Local attribution | Known limits |
+| --- | --- | --- | --- | --- |
+| Claude (`claude-pro`) | Fresh local status-line cache (`~/.cache/pace/claude-statusline.json`) for quota meters, plus read-only OAuth usage query using Claude Code's existing local token via stdin-piped `curl --disable --config -` (every 5 minutes for meters when status-line is stale, or every 15 minutes even when status-line is fresh to check reset tokens) | `5h` and `7d` when returned | `~/.claude/projects` (mtime-filtered, `message.id` deduplicated) | OAuth endpoint rate limits apply; non-secret cache is held for 5-15 minutes |
+| Google AI (`google-ultra`) | `agy usage --json`, fallback `~/.gemini/usage_cache.json` or `usage.json` | `5h` and `7d` when returned (`Gemini` and `Claude & GPT` pools; surfaces `banked_resets` when returned) | None in CLI output | `Claude & GPT` pools can report `resets_in_secs: null` (`PaceStatus::Unknown`) |
+| ChatGPT (`chatgpt-plus`) | `codex app-server` (`account/rateLimits/read`), fallback `~/.codex/sessions/**/rollout-*.jsonl` | `5h` and `7d` when returned (surfaces `rateLimitResetCredits` when returned) | Rollout model attribution | Slow app-server calls fall back to recent rollout logs |
+| OpenCode (`opencode-go`) | `opencode stats --days 7 --json --models --cost` with `~/.cache/opencode/allowance.json` or `usage.json` | Only when supplied by local file | Yes (7-day stats) | Upstream CLI quota endpoint tracked in Issue `#2` |
+| Grok (`grok-ultra`) | `grok usage --json`, fallback `usage.json` | Only when returned (surfaces optional reset-token fields when present in local responses) | None in CLI output | CLI timeouts can delay `--fresh` probes |
+| GitHub Copilot (`github-copilot`) | Read-only `gh api copilot_internal/user`, fallback `usage.json` | Calendar monthly reset when returned (`Premium`, plus `Chat`/`Completions`/`AI Credits` when metered) | `~/.copilot/session-state/*/events.jsonl` and optional `~/.copilot/otel/**/*.jsonl` | Cached non-secret for 5 minutes; never reads `hosts.yml` or token files |
+| Kimi (`kimi`, optional) | Zero-secret local session logs (`~/.kimi/sessions`, `~/.kimi-code/sessions`), fallback `usage.json` or local budget; opt-in Moonshot balance API (`.ai` USD or `.cn` CNY) via `pace auth set kimi` | Local budget window when configured; non-recurring credit balance when API key is stored | `wire.jsonl` (`StatusUpdate` lines only; no prompt text retained) plus bounded `state.json`/`metadata.json` (`work_dir`/`cwd` basename, `model`) | Omitted when absent; never reads `config.toml` or auth files |
+| OpenRouter (`openrouter`, optional) | Opt-in read-only HTTPS balance API (`/api/v1/key`, `/api/v1/credits`) via `pace auth set openrouter` (key stored strictly in OS secret store) | Key limit reset cadence when returned; non-recurring balance otherwise | None | Omitted when absent; stdin-piped `curl --disable --config -`; non-management `/credits` 403/404 falls back to verified key note |
+| DeepSeek (`deepseek`, optional) | Opt-in read-only HTTPS balance API (`api.deepseek.com/user/balance`) via `pace auth set deepseek` (key stored strictly in OS secret store) | Non-recurring credit balance (`USD` and `CNY` reported independently, never summed) | None | Omitted when absent; stdin-piped `curl --disable --config -` |
+| Aider (`aider`, optional) | Zero-secret `~/.aider/analytics.jsonl` (preferred) or `~/.config/aider/analytics.jsonl`, fallback `usage.json` or local budget | Local budget window when configured | `message_send` events (`time`, `main_model`, `prompt_tokens`, `completion_tokens`, optional `cost`) | Enable with `--analytics-log ~/.aider/analytics.jsonl`; never reads `.aider.conf.yml` or `.env` |
+| Cursor (`cursor`, optional) | Zero-secret presence (`~/.cursor`, `~/.config/Cursor`, `Library/Application Support/Cursor`) plus optional JSONL export (`~/.cache/pace/cursor-usage.jsonl` preferred or `~/.cursor-usage-tracker/logs/usage-tokens.jsonl`) | Local budget window when configured | Optional JSONL export (`timestamp`, `model`, `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_creation_tokens`, optional `cost_usd`) | Intentionally never reads Cursor's credential-bearing local database or `storage.json` |
 
 ## Roadmap
 

@@ -520,7 +520,6 @@ def isolated_env(state: dict[str, Any], path_mode: str = "empty", extra: dict[st
         "XDG_CONFIG_HOME": str(home / ".config"),
         "XDG_DATA_HOME": str(home / ".local/share"),
         "TZ": "UTC",
-        "PACE_NO_UPDATE_CHECK": "1",
         "LC_ALL": "C.UTF-8",
         "LANG": "C.UTF-8",
     }
@@ -1083,7 +1082,7 @@ def append_fixture_args(
 ) -> list[str]:
     subcmd = first_pace_subcommand(pace_args)
     positional = [arg for arg in pace_args if not arg.startswith("-")]
-    omits_now = positional[:2] in (["providers", "list"], ["auth", "list"])
+    omits_now = positional[:2] == ["auth", "list"]
     extra = ["--fixture-dir", fixture_dir]
     if omits_now:
         pass
