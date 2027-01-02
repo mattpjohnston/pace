@@ -12,7 +12,6 @@ import type {
   SetupStatus,
   SourceHealth,
   SpendSnapshot,
-  WebConnectorStatus,
 } from "../generated";
 import type { FocusWarningTarget, PopoverLayout, SettingsTab, UiAppearance } from "../lib/bridge";
 import {
@@ -56,8 +55,6 @@ export interface PopoverViewProps {
   setupMessage?: string | null;
   onToggleLaunchAtLogin?: () => void;
   onInstallCli?: () => void;
-  onConnectWebProvider?: (provider: ProviderId) => void;
-  onRefreshWebProvider?: (provider: ProviderId) => void;
   onExpandedRowKeysChange?: (keys: ReadonlySet<string>) => void;
   onOpenSettings: (tab?: SettingsTab) => void;
 }
@@ -100,10 +97,6 @@ function sourceNoteLabel(health: SourceHealth): string {
       return "Live via local CLI";
     case "live_api":
       return "Live via API";
-    case "browser_extension":
-      return "Synced from browser";
-    case "web_session":
-      return "Synced from web";
     case "snapshot_cache":
       return "Cached local telemetry";
     case "detected_no_api":
@@ -811,8 +804,6 @@ export function PopoverView(props: PopoverViewProps) {
   });
   const effectiveNow = () => props.nowUnix ?? props.snapshot.captured_at_unix_secs;
   const snapshotHealth = createMemo(() => summarizeSnapshotHealth(props.snapshot, effectiveNow()));
-  const connectorForProvider = (id: ProviderId): WebConnectorStatus | undefined =>
-    props.setupStatus?.web_connectors.find((c) => c.provider === id);
 
   // Apply persisted default layout on first populated render and on preference changes.
   createEffect(
@@ -1038,7 +1029,6 @@ export function PopoverView(props: PopoverViewProps) {
   );
 
   const cliLink = () => props.setupStatus?.cli_link;
-  const webConnectors = () => props.setupStatus?.web_connectors ?? [];
 
   const renderAccountSection = (
     getProvider: () => ProviderSnapshot,
@@ -1048,7 +1038,6 @@ export function PopoverView(props: PopoverViewProps) {
     const instanceKey = () => providerInstanceKey(getProvider());
     const rowKey = () => accountRowKey(getProvider());
     const isExpanded = () => expandedIds().has(rowKey());
-    const connector = () => connectorForProvider(getProvider().id);
     const sev = () =>
       providerSeverity(getProvider(), props.snapshot.captured_at_unix_secs, effectiveNow());
     const accountTitle = () => getProvider().account_label ?? "Account";
@@ -1056,58 +1045,6 @@ export function PopoverView(props: PopoverViewProps) {
       inFleetGroup()
         ? `${getProvider().display_name} ${accountTitle()}`
         : getProvider().display_name;
-    const isReadOnlyFleetSibling = () => inFleetGroup() && getProvider().account_active === false;
-    const isDisconnectIncomplete = () => {
-      if (getProvider().last_attempt?.kind === "disconnect_incomplete") {
-        return true;
-      }
-      if (isReadOnlyFleetSibling()) {
-        return false;
-      }
-      const connState = connector()?.state;
-      return (
-        connState?.kind === "needs_attention" &&
-        connState.attention_kind === "disconnect_incomplete"
-      );
-    };
-    const disconnectIncompleteReason = () => {
-      if (isReadOnlyFleetSibling()) {
-        return null;
-      }
-      const connState = connector()?.state;
-      if (
-        connState?.kind === "needs_attention" &&
-        connState.attention_kind === "disconnect_incomplete"
-      ) {
-        return connState.reason;
-      }
-      return null;
-    };
-    const canReconnect = () => {
-      if (isReadOnlyFleetSibling()) return false;
-      if (isDisconnectIncomplete() || !props.onConnectWebProvider) return false;
-      const conn = connector();
-      if (!conn) return false;
-      const p = getProvider();
-      return (
-        p.last_attempt?.kind === "needs_attention" ||
-        (p.state.status === "degraded" && conn.state.kind === "connected")
-      );
-    };
-    const canSyncWeb = () =>
-      !isReadOnlyFleetSibling() &&
-      !isDisconnectIncomplete() &&
-      Boolean(props.onRefreshWebProvider) &&
-      getProvider().source_health === "web_session" &&
-      connector()?.state.kind === "connected";
-    const canSignInWeb = () =>
-      !isReadOnlyFleetSibling() &&
-      !isDisconnectIncomplete() &&
-      Boolean(props.onConnectWebProvider) &&
-      !canReconnect() &&
-      !canSyncWeb() &&
-      getProvider().last_attempt?.kind === "auth_expired" &&
-      connector()?.state.kind === "disconnected";
 
     const renderAccountBadge = () => (
       <Show
@@ -1128,16 +1065,11 @@ export function PopoverView(props: PopoverViewProps) {
 
     const fallbackMessage = () => {
       const p = getProvider();
-      return (
-        (isDisconnectIncomplete()
-          ? (disconnectIncompleteReason() ?? p.last_attempt?.detail ?? null)
-          : null) ??
-        (p.state.status === "degraded"
-          ? p.state.reason
-          : p.state.status === "unconfigured"
-            ? (p.last_attempt?.detail ?? p.state.hint)
-            : "")
-      );
+      return p.state.status === "degraded"
+        ? p.state.reason
+        : p.state.status === "unconfigured"
+          ? (p.last_attempt?.detail ?? p.state.hint)
+          : "";
     };
 
     return (
@@ -1174,40 +1106,12 @@ export function PopoverView(props: PopoverViewProps) {
                 {renderAccountBadge()}
               </span>
               <div class="flex shrink-0 items-center gap-2">
-                <Show when={canReconnect()}>
-                  <button
-                    type="button"
-                    aria-label={`Reconnect ${getProvider().display_name}`}
-                    disabled={props.setupBusy}
-                    onClick={() => props.onConnectWebProvider?.(getProvider().id)}
-                    class="pace-expand-cue shrink-0 cursor-pointer font-medium disabled:cursor-default disabled:opacity-60"
-                    style={{ color: "var(--warn)" }}
-                  >
-                    Reconnect
-                  </button>
-                </Show>
-                <Show when={canSignInWeb()}>
-                  <button
-                    type="button"
-                    aria-label={`Sign in to ${getProvider().display_name}`}
-                    disabled={props.setupBusy}
-                    onClick={() => props.onConnectWebProvider?.(getProvider().id)}
-                    class="pace-expand-cue shrink-0 cursor-pointer font-medium disabled:cursor-default disabled:opacity-60"
-                    style={{ color: "var(--warn)" }}
-                  >
-                    Sign in
-                  </button>
-                </Show>
                 <button
                   type="button"
-                  aria-label={
-                    isDisconnectIncomplete() ? `Manage ${getProvider().display_name}` : undefined
-                  }
                   onClick={() => props.onOpenSettings("providers")}
                   class="pace-expand-cue shrink-0 cursor-pointer"
-                  style={isDisconnectIncomplete() ? { color: "var(--warn)" } : undefined}
                 >
-                  {isDisconnectIncomplete() ? "Manage" : "Fix"}
+                  Fix
                 </button>
               </div>
             </div>
@@ -1493,13 +1397,11 @@ export function PopoverView(props: PopoverViewProps) {
               </Show>
 
               <Show
-                when={
-                  isProviderStaleOrFailing(
-                    getProvider(),
-                    props.snapshot.captured_at_unix_secs,
-                    effectiveNow(),
-                  ) || isDisconnectIncomplete()
-                }
+                when={isProviderStaleOrFailing(
+                  getProvider(),
+                  props.snapshot.captured_at_unix_secs,
+                  effectiveNow(),
+                )}
               >
                 {(() => {
                   const oldest = () =>
@@ -1511,19 +1413,13 @@ export function PopoverView(props: PopoverViewProps) {
                       effectiveNow(),
                     );
                   const reasonShort = () => {
-                    if (isDisconnectIncomplete()) {
-                      return "Disconnect incomplete";
-                    }
                     const att = getProvider().last_attempt;
                     if (att && att.kind !== "ok") {
                       return formatRefreshAttemptShort(att);
                     }
                     return "Stale";
                   };
-                  const fullTooltip = () =>
-                    (isDisconnectIncomplete() ? disconnectIncompleteReason() : null) ??
-                    getProvider().last_attempt?.detail ??
-                    reasonShort();
+                  const fullTooltip = () => getProvider().last_attempt?.detail ?? reasonShort();
                   return (
                     <div
                       data-provider-freshness-warn={
@@ -1535,65 +1431,6 @@ export function PopoverView(props: PopoverViewProps) {
                       <span title={fullTooltip()} class="min-w-0 flex-1 truncate font-medium">
                         ▲ Observed {ageText()} · {reasonShort()}
                       </span>
-                      <Show
-                        when={isDisconnectIncomplete()}
-                        fallback={
-                          <Show
-                            when={canReconnect()}
-                            fallback={
-                              <Show
-                                when={canSyncWeb()}
-                                fallback={
-                                  <Show when={canSignInWeb()}>
-                                    <button
-                                      type="button"
-                                      aria-label={`Sign in to ${getProvider().display_name}`}
-                                      disabled={props.setupBusy}
-                                      onClick={() => props.onConnectWebProvider?.(getProvider().id)}
-                                      class="pace-expand-cue shrink-0 cursor-pointer font-medium disabled:cursor-default disabled:opacity-60"
-                                      style={{ color: "var(--warn)" }}
-                                    >
-                                      Sign in
-                                    </button>
-                                  </Show>
-                                }
-                              >
-                                <button
-                                  type="button"
-                                  aria-label={`Sync ${getProvider().display_name}`}
-                                  disabled={props.setupBusy || connector()?.syncing}
-                                  onClick={() => props.onRefreshWebProvider?.(getProvider().id)}
-                                  class="pace-expand-cue shrink-0 cursor-pointer font-medium disabled:cursor-default disabled:opacity-60"
-                                  style={{ color: "var(--warn)" }}
-                                >
-                                  {connector()?.syncing ? "Syncing…" : "Sync"}
-                                </button>
-                              </Show>
-                            }
-                          >
-                            <button
-                              type="button"
-                              aria-label={`Reconnect ${getProvider().display_name}`}
-                              disabled={props.setupBusy}
-                              onClick={() => props.onConnectWebProvider?.(getProvider().id)}
-                              class="pace-expand-cue shrink-0 cursor-pointer font-medium disabled:cursor-default disabled:opacity-60"
-                              style={{ color: "var(--warn)" }}
-                            >
-                              Reconnect
-                            </button>
-                          </Show>
-                        }
-                      >
-                        <button
-                          type="button"
-                          aria-label={`Manage ${getProvider().display_name}`}
-                          onClick={() => props.onOpenSettings("providers")}
-                          class="pace-expand-cue shrink-0 cursor-pointer font-medium"
-                          style={{ color: "var(--warn)" }}
-                        >
-                          Manage
-                        </button>
-                      </Show>
                     </div>
                   );
                 })()}
@@ -1727,7 +1564,7 @@ export function PopoverView(props: PopoverViewProps) {
                 <p class="mt-0.5">
                   {props.refreshing
                     ? "Live quotas appear automatically as each CLI responds."
-                    : "Sign in to a web account or use a local AI CLI."}
+                    : "Sign in to a local AI CLI or configure a local spend budget."}
                 </p>
               </div>
 
@@ -1767,140 +1604,6 @@ export function PopoverView(props: PopoverViewProps) {
                       >
                         {props.setupBusy ? "Working…" : "Install pace CLI"}
                       </button>
-                    </div>
-                  </Show>
-
-                  <Show when={webConnectors().length > 0}>
-                    <div
-                      class="flex flex-col gap-1.5 rounded-lg border px-2.5 py-2"
-                      style={{
-                        "border-color": "var(--rule)",
-                        "background-color": "var(--surface-subtle)",
-                      }}
-                    >
-                      <div class="flex items-baseline justify-between gap-2">
-                        <p class="font-medium" style={{ color: "var(--ink)" }}>
-                          Web accounts
-                        </p>
-                        <span class="text-[10px]">Isolated sign-in</span>
-                      </div>
-                      <div class="flex flex-col gap-1.5">
-                        <For each={webConnectors()}>
-                          {(connector) => {
-                            const kind = () => connector.state.kind;
-                            const isDisconnectIncomplete = () =>
-                              connector.state.kind === "needs_attention" &&
-                              connector.state.attention_kind === "disconnect_incomplete";
-                            const detail = () => {
-                              if (connector.state.kind === "signing_in") {
-                                return {
-                                  text: `Signing in at ${connector.site_label}…`,
-                                  warn: false,
-                                };
-                              }
-                              if (connector.state.kind === "needs_attention") {
-                                return { text: connector.state.reason, warn: true };
-                              }
-                              if (connector.state.kind === "connected") {
-                                if (connector.syncing) {
-                                  return { text: "Syncing…", warn: false };
-                                }
-                                if (connector.state.note) {
-                                  return { text: connector.state.note, warn: false };
-                                }
-                                return { text: `Connected · ${connector.site_label}`, warn: false };
-                              }
-                              return { text: connector.site_label, warn: false };
-                            };
-                            return (
-                              <div class="flex items-center justify-between gap-2 text-[11px]">
-                                <div class="min-w-0">
-                                  <p class="truncate font-medium" style={{ color: "var(--ink)" }}>
-                                    {connector.display_name}
-                                  </p>
-                                  <p
-                                    title={detail().text}
-                                    class="truncate text-[10px]"
-                                    style={{
-                                      color: detail().warn ? "var(--warn)" : "var(--muted)",
-                                    }}
-                                  >
-                                    {detail().text}
-                                  </p>
-                                </div>
-                                <Show
-                                  when={kind() === "connected"}
-                                  fallback={
-                                    <Show
-                                      when={isDisconnectIncomplete()}
-                                      fallback={
-                                        <button
-                                          type="button"
-                                          aria-label={
-                                            kind() === "signing_in"
-                                              ? `Focus ${connector.display_name} sign-in`
-                                              : kind() === "needs_attention"
-                                                ? `Reconnect ${connector.display_name}`
-                                                : `Sign in to ${connector.display_name}`
-                                          }
-                                          disabled={props.setupBusy || !props.onConnectWebProvider}
-                                          onClick={() =>
-                                            props.onConnectWebProvider?.(connector.provider)
-                                          }
-                                          class="pace-btn min-h-6 shrink-0 cursor-pointer px-2 py-0.5 text-[11px] font-medium disabled:cursor-default disabled:opacity-60"
-                                          style={{
-                                            "border-color":
-                                              kind() === "needs_attention"
-                                                ? "var(--warn)"
-                                                : "var(--rule)",
-                                            color:
-                                              kind() === "needs_attention"
-                                                ? "var(--warn)"
-                                                : "var(--ink)",
-                                          }}
-                                        >
-                                          {kind() === "signing_in"
-                                            ? "Focus"
-                                            : kind() === "needs_attention"
-                                              ? "Reconnect"
-                                              : "Sign in"}
-                                        </button>
-                                      }
-                                    >
-                                      <button
-                                        type="button"
-                                        aria-label={`Manage ${connector.display_name}`}
-                                        onClick={() => props.onOpenSettings("providers")}
-                                        class="pace-btn min-h-6 shrink-0 cursor-pointer px-2 py-0.5 text-[11px] font-medium"
-                                        style={{
-                                          "border-color": "var(--warn)",
-                                          color: "var(--warn)",
-                                        }}
-                                      >
-                                        Manage
-                                      </button>
-                                    </Show>
-                                  }
-                                >
-                                  <button
-                                    type="button"
-                                    aria-label={`Sync ${connector.display_name}`}
-                                    disabled={
-                                      props.setupBusy ||
-                                      connector.syncing ||
-                                      !props.onRefreshWebProvider
-                                    }
-                                    onClick={() => props.onRefreshWebProvider?.(connector.provider)}
-                                    class="pace-btn min-h-6 shrink-0 cursor-pointer px-2 py-0.5 text-[11px] font-medium disabled:cursor-default disabled:opacity-60"
-                                  >
-                                    {connector.syncing ? "Syncing…" : "Sync"}
-                                  </button>
-                                </Show>
-                              </div>
-                            );
-                          }}
-                        </For>
-                      </div>
                     </div>
                   </Show>
 

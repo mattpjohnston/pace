@@ -1086,24 +1086,16 @@ fn push_compact_hud_provider_rows<'a>(
             rows.push(HudRow::Blank);
         }
         ProviderState::Degraded { reason } => {
-            let (right, text) = provider
-                .last_attempt
-                .as_ref()
-                .filter(|a| a.kind == pace_core::RefreshAttemptKind::DisconnectIncomplete)
-                .map_or_else(
-                    || ("degraded".to_owned(), format!("    {reason}")),
-                    |att| {
-                        let detail = att.detail.as_ref().map_or(reason.as_str(), |d| d.as_str());
-                        (att.kind.slug().to_owned(), format!("    {detail}"))
-                    },
-                );
             rows.push(HudRow::Title {
                 left: format!("! {title}"),
-                right,
+                right: "degraded".to_owned(),
                 selected: false,
                 warn: true,
             });
-            rows.push(HudRow::Text { text, warn: true });
+            rows.push(HudRow::Text {
+                text: format!("    {reason}"),
+                warn: true,
+            });
             rows.push(HudRow::Blank);
         }
         ProviderState::Unconfigured { hint } => {
@@ -1389,23 +1381,11 @@ fn push_inspector_fallback_rows<'a>(
     fallback_text: &'a str,
     fallback_warn: bool,
 ) {
-    if let Some(att) = provider
-        .last_attempt
-        .as_ref()
-        .filter(|a| a.kind == pace_core::RefreshAttemptKind::DisconnectIncomplete)
-    {
-        let detail = att.detail.as_ref().map_or(fallback_text, |d| d.as_str());
-        rows.push(HudRow::Text {
-            text: format!("    {} — {detail}", att.kind.slug()),
-            warn: true,
-        });
-    } else {
-        rows.push(HudRow::Text {
-            text: format!("    {fallback_prefix} — {fallback_text}"),
-            warn: fallback_warn,
-        });
-        push_inspector_attempt_row(rows, provider, Some(fallback_text));
-    }
+    rows.push(HudRow::Text {
+        text: format!("    {fallback_prefix} — {fallback_text}"),
+        warn: fallback_warn,
+    });
+    push_inspector_attempt_row(rows, provider, Some(fallback_text));
 }
 
 fn has_usable_allowance_history(history: &[AllowanceHistoryPoint]) -> bool {

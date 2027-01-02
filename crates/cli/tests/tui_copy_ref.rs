@@ -10,7 +10,6 @@ env = dict(
     HOME=home,
     PATH='',
     TERM=term_val,
-    PACE_NO_UPDATE_CHECK='1',
 )
 cmd = [binary, 'tui', '--fixture-dir', fixture_dir, '--now', '1765000000']
 

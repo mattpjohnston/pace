@@ -778,7 +778,7 @@ fn stale_and_needs_attention_render_in_compact_hud_and_inspector()
             short_code: label("Claude"),
             account_label: None,
             account_active: None,
-            source_health: SourceHealth::WebSession,
+            source_health: SourceHealth::LiveLocal,
             detected_path: Some("/h/.claude".to_owned()),
             state: ProviderState::Active {
                 plan_label: label("Claude Pro"),
@@ -921,110 +921,6 @@ fn mixed_auth_expired_and_degraded_header_omits_idle_and_shows_both() -> Result<
     assert!(
         rendered.contains("degraded: Grok · attention: Claude"),
         "{rendered}"
-    );
-    Ok(())
-}
-
-#[test]
-fn degraded_disconnect_incomplete_prioritizes_cleanup_warning_in_compact_hud()
--> Result<(), Box<dyn Error>> {
-    let now = 1_765_003_600;
-    let snap = build_dashboard(
-        now,
-        vec![ProviderSnapshot {
-            id: ProviderId::ClaudePro,
-            display_name: label("Claude Pro"),
-            short_code: label("Claude"),
-            account_label: None,
-            account_active: None,
-            source_health: SourceHealth::WebSession,
-            detected_path: Some("/h/.claude".to_owned()),
-            state: ProviderState::Degraded {
-                reason: label("Web telemetry is stale (>24h) — sign in again"),
-            },
-            last_attempt: Some(pace_core::RefreshAttempt {
-                kind: pace_core::RefreshAttemptKind::DisconnectIncomplete,
-                attempted_at_unix_secs: now - 60,
-                detail: Some(label(
-                    "Session cleanup incomplete — click Disconnect to retry",
-                )),
-                retry_after_unix_secs: None,
-            }),
-            reset_tokens: None,
-            quota_model: None,
-            credit_balances: Vec::new(),
-        }],
-    );
-    let mut hud_state = TuiState::default();
-    let mut hud_term = Terminal::new(TestBackend::new(98, 12))?;
-    hud_term.draw(|frame| render_dashboard_at(frame, &snap, &mut hud_state, now))?;
-    let rendered = buffer_to_string(&hud_term);
-    assert!(rendered.contains("disconnect-incomplete"), "{rendered}");
-    assert!(
-        rendered.contains("Session cleanup incomplete — click Disconnect to retry"),
-        "{rendered}"
-    );
-    assert!(!rendered.contains("sign in again"), "{rendered}");
-
-    let mut insp_state = TuiState::default();
-    insp_state.toggle_mode();
-    let mut insp_term = Terminal::new(TestBackend::new(98, 12))?;
-    insp_term.draw(|frame| render_dashboard_at(frame, &snap, &mut insp_state, now))?;
-    let insp_rendered = buffer_to_string(&insp_term);
-    assert!(
-        insp_rendered.contains("disconnect-incomplete"),
-        "{insp_rendered}"
-    );
-    assert!(
-        insp_rendered.contains("Session cleanup incomplete — click Disconnect to retry"),
-        "{insp_rendered}"
-    );
-    assert!(!insp_rendered.contains("sign in again"), "{insp_rendered}");
-
-    let unconf_snap = build_dashboard(
-        now,
-        vec![ProviderSnapshot {
-            id: ProviderId::ClaudePro,
-            display_name: label("Claude Pro"),
-            short_code: label("Claude"),
-            account_label: None,
-            account_active: None,
-            source_health: SourceHealth::DetectedNoApi,
-            detected_path: Some("/h/.claude".to_owned()),
-            state: ProviderState::Unconfigured {
-                hint: label(
-                    "Claude Code detected (~/.claude); sign in via `claude` CLI or Settings",
-                ),
-            },
-            last_attempt: Some(pace_core::RefreshAttempt {
-                kind: pace_core::RefreshAttemptKind::DisconnectIncomplete,
-                attempted_at_unix_secs: now - 60,
-                detail: Some(label(
-                    "Session cleanup incomplete — click Disconnect to retry",
-                )),
-                retry_after_unix_secs: None,
-            }),
-            reset_tokens: None,
-            quota_model: None,
-            credit_balances: Vec::new(),
-        }],
-    );
-    let mut unconf_state = TuiState::default();
-    unconf_state.toggle_mode();
-    let mut unconf_term = Terminal::new(TestBackend::new(98, 12))?;
-    unconf_term.draw(|frame| render_dashboard_at(frame, &unconf_snap, &mut unconf_state, now))?;
-    let unconf_rendered = buffer_to_string(&unconf_term);
-    assert!(
-        unconf_rendered.contains("disconnect-incomplete"),
-        "{unconf_rendered}"
-    );
-    assert!(
-        unconf_rendered.contains("Session cleanup incomplete — click Disconnect to retry"),
-        "{unconf_rendered}"
-    );
-    assert!(
-        !unconf_rendered.contains("sign in via"),
-        "{unconf_rendered}"
     );
     Ok(())
 }
@@ -2105,7 +2001,7 @@ fn rich_anomaly_snapshot(now: u64) -> pace_core::DashboardSnapshot {
             short_code: label("Codex"),
             account_label: None,
             account_active: None,
-            source_health: SourceHealth::WebSession,
+            source_health: SourceHealth::LiveLocal,
             detected_path: Some("/home/demo/.codex".to_owned()),
             state: ProviderState::Active {
                 plan_label: label("ChatGPT Plus"),

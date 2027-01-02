@@ -26,14 +26,6 @@
       "note": "is_real_dir_path"
     },
     {
-      "hash": "38964db39e9506b90ada696af9d5d9b2ede0468b3757db938cb4d7741740953a",
-      "files": {
-        "crates/cli/src/toon.rs": 1,
-        "crates/cli/tests/toon_output.rs": 1
-      },
-      "note": "is_ascii_numeric_literal"
-    },
-    {
       "hash": "43b84fc371e6dd4cb0387b7f6247e9fb7a777991040231a3fe9cf075822fb85d",
       "files": {
         "crates/cli/src/lib.rs": 1,
@@ -48,14 +40,6 @@
         "crates/providers/src/spend.rs": 1
       },
       "note": "normalize_no_trailing_sep"
-    },
-    {
-      "hash": "486d0658e356ca3c7108fcca22f6783c07a0e11c8a985e2d0dae5f2e52cee351",
-      "files": {
-        "crates/cli/tests/cli_e2e.rs": 1,
-        "crates/cli/tests/toon_output.rs": 1
-      },
-      "note": "full_active_fixture_dir"
     },
     {
       "hash": "f383b9eb8a94542ca58c8a452e316b873fb9f5b61f5140c0affc138a32adced5",

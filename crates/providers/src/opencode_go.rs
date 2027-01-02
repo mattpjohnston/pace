@@ -324,7 +324,7 @@ fn build_unconfigured_opencode(
     if detected_path.is_some() {
         let hint = stats_info.map_or_else(
             || {
-                "OpenCode detected; sign in via Settings → OpenCode web account, or add allowance.json / usage.json"
+                "OpenCode detected; set a local spend budget with `pace budget set` or add allowance.json / usage.json"
                     .to_owned()
             },
             |(attr, sessions)| {
@@ -332,7 +332,7 @@ fn build_unconfigured_opencode(
                     .cache_hit_ratio
                     .map_or_else(String::new, |r| format!(" ({}% cache)", r.percent_rounded()));
                 format!(
-                    "OpenCode stats active ({sessions} sessions/7d, top {}{cache_note}); sign in via Settings → OpenCode web account for live Go limits",
+                    "OpenCode stats active ({sessions} sessions/7d, top {}{cache_note}); set a local spend budget with `pace budget set` or add allowance.json / usage.json",
                     attr.top_model
                 )
             },

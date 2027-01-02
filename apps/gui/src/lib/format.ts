@@ -1147,8 +1147,6 @@ export function formatRefreshAttemptShort(attempt: RefreshAttempt): string {
       return "Refresh failed";
     case "stale":
       return "Stale";
-    case "disconnect_incomplete":
-      return "Disconnect incomplete";
     case "ok":
       return "Updated";
   }

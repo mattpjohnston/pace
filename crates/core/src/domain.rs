@@ -588,8 +588,6 @@ pub struct ProviderCapabilities {
     pub quota_model: QuotaModel,
     /// Whether the provider is always emitted even when unconfigured locally.
     pub always_present: bool,
-    /// Whether Pace supports an isolated desktop web-session connector.
-    pub supports_web_connector: bool,
     /// Whether multiple named accounts can be represented via `usage.json`.
     pub supports_multi_account: bool,
     /// Whether local spend logs can feed a user-configured dollar budget window.
@@ -629,15 +627,6 @@ pub struct CustomProviderId {
 }
 
 impl CustomProviderId {
-    /// Reserved validated identifier (`"custom:plugins"`) for `providers.toml` configuration diagnostics.
-    pub const PLUGINS_CONFIG_ERROR: Self = Self {
-        len: 14,
-        bytes: [
-            b'c', b'u', b's', b't', b'o', b'm', b':', b'p', b'l', b'u', b'g', b'i', b'n', b's', 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        ],
-    };
-
     /// Reserved validated identifier (`"custom:budgets"`) for `budgets.json` configuration diagnostics.
     pub const BUDGETS_CONFIG_ERROR: Self = Self {
         len: 14,
@@ -793,38 +782,27 @@ impl<'de> Deserialize<'de> for ProviderId {
     }
 }
 
-const CAP_SUB_WEB: ProviderCapabilities = ProviderCapabilities {
+const CAP_SUB: ProviderCapabilities = ProviderCapabilities {
     quota_model: QuotaModel::SubscriptionWindow,
     always_present: true,
-    supports_web_connector: true,
-    supports_multi_account: true,
-    supports_local_budget: true,
-};
-const CAP_SUB_NO_WEB: ProviderCapabilities = ProviderCapabilities {
-    quota_model: QuotaModel::SubscriptionWindow,
-    always_present: true,
-    supports_web_connector: false,
     supports_multi_account: true,
     supports_local_budget: true,
 };
 const CAP_OPT_CREDIT: ProviderCapabilities = ProviderCapabilities {
     quota_model: QuotaModel::CreditBalance,
     always_present: false,
-    supports_web_connector: false,
     supports_multi_account: true,
     supports_local_budget: false,
 };
 const CAP_OPT_CREDIT_BUDGET: ProviderCapabilities = ProviderCapabilities {
     quota_model: QuotaModel::CreditBalance,
     always_present: false,
-    supports_web_connector: false,
     supports_multi_account: true,
     supports_local_budget: true,
 };
 const CAP_OPT_LOCAL_SESSION: ProviderCapabilities = ProviderCapabilities {
     quota_model: QuotaModel::LocalSessionOnly,
     always_present: false,
-    supports_web_connector: false,
     supports_multi_account: true,
     supports_local_budget: true,
 };
@@ -882,42 +860,42 @@ impl ProviderId {
                 "Gemini",
                 "google-ultra",
                 &["google", "gemini", "google-ultra"],
-                CAP_SUB_WEB,
+                CAP_SUB,
             ),
             Self::ChatGptPlus => (
                 "ChatGPT",
                 "Codex",
                 "chatgpt-plus",
                 &["chatgpt", "codex", "chatgpt-plus", "chatgpt_plus"],
-                CAP_SUB_WEB,
+                CAP_SUB,
             ),
             Self::ClaudePro => (
                 "Claude",
                 "Claude",
                 "claude-pro",
                 &["claude", "claude-pro"],
-                CAP_SUB_WEB,
+                CAP_SUB,
             ),
             Self::OpenCodeGo => (
                 "OpenCode",
                 "OpenCode",
                 "opencode-go",
                 &["opencode", "opencode-go", "opencode_go"],
-                CAP_SUB_WEB,
+                CAP_SUB,
             ),
             Self::GrokUltra => (
                 "Grok",
                 "Grok",
                 "grok-ultra",
                 &["grok", "grok-ultra"],
-                CAP_SUB_WEB,
+                CAP_SUB,
             ),
             Self::GitHubCopilot => (
                 "GitHub Copilot",
                 "Copilot",
                 "github-copilot",
                 &["copilot", "github-copilot", "github_copilot"],
-                CAP_SUB_NO_WEB,
+                CAP_SUB,
             ),
             Self::OpenRouter => (
                 "OpenRouter",
@@ -1294,10 +1272,6 @@ pub enum SourceHealth {
     LiveLocal,
     /// Fetched directly from an opt-in read-only provider HTTPS balance API.
     LiveApi,
-    /// Captured from `pace`'s isolated in-app `WebView` session telemetry sink.
-    WebSession,
-    /// Captured from the optional companion browser extension telemetry sink.
-    BrowserExtension,
     /// Loaded from pace's non-secret local telemetry snapshot file.
     SnapshotCache,
     /// Local install/config detected, but provider exposes no live quota snapshot yet.
@@ -1315,8 +1289,6 @@ impl SourceHealth {
         match self {
             Self::LiveLocal => "live-local",
             Self::LiveApi => "live-api",
-            Self::WebSession => "web-session",
-            Self::BrowserExtension => "browser-extension",
             Self::SnapshotCache => "snapshot-cache",
             Self::DetectedNoApi => "detected-no-api",
             Self::Missing => "missing",
@@ -1823,7 +1795,7 @@ pub enum RefreshAttemptKind {
     Ok,
     /// Local OAuth token expired or credentials were rejected.
     AuthExpired,
-    /// Web session requires interactive re-authentication or challenge completion.
+    /// Configuration or account state requires user attention.
     NeedsAttention,
     /// OS keychain access was denied or locked.
     KeychainDenied,
@@ -1833,8 +1805,6 @@ pub enum RefreshAttemptKind {
     TransientError,
     /// Observation age or expired reset window leaves telemetry stale.
     Stale,
-    /// Disconnecting a web session failed to finish cleanup and needs retry.
-    DisconnectIncomplete,
 }
 
 impl RefreshAttemptKind {
@@ -1849,7 +1819,6 @@ impl RefreshAttemptKind {
             Self::RateLimited => "rate-limited",
             Self::TransientError => "transient-error",
             Self::Stale => "stale",
-            Self::DisconnectIncomplete => "disconnect-incomplete",
         }
     }
 }

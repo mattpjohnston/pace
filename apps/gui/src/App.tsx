@@ -11,12 +11,10 @@ import {
 import type {
   DashboardSnapshot,
   MenuBarLayoutRule,
-  ProviderId,
   ProviderSnapshot,
   SetupActionResult,
   SetupStatus,
   SpendSnapshot,
-  WebConnectorStatus,
 } from "./generated";
 import {
   type FocusWarningTarget,
@@ -25,27 +23,19 @@ import {
   type SpendWindowDays,
   type UiAppearance,
   type UiPreferencesPatch,
-  type UpdateInstallState,
-  type UpdateNotice,
-  checkForUpdatesNow,
   closeSettingsWindow,
-  connectWebProvider,
   defaultPreviewUiAppearance,
-  disconnectWebProvider,
   fetchDashboardSnapshot,
   fetchProbeInFlight,
   fetchSetupStatus,
   fetchSpendSnapshot,
   fetchUiAppearance,
-  fetchUpdateInstallState,
-  fetchUpdateNotice,
   finishAppQuit,
   hidePopoverWindow,
   installMacosCli,
   isTauriRuntime,
   manualResizePopoverWindow,
   openSettingsWindow,
-  refreshWebProvider,
   resizePopoverWindow,
   sanitizeSettingsTab,
   setLaunchAtLogin,
@@ -61,8 +51,6 @@ import {
   subscribeSnapshotUpdates,
   subscribeSpendUpdates,
   subscribeUiAppearance,
-  subscribeUpdateInstallState,
-  subscribeUpdateNotice,
   takePendingSettingsTab,
   updateUiPreferences,
 } from "./lib/bridge";
@@ -93,38 +81,6 @@ function readInitialWindowRoute(): { isSettingsWindow: boolean; initialTab: Sett
     isSettingsWindow: params.get("window") === "settings",
     initialTab: sanitizeSettingsTab(params.get("tab")),
   };
-}
-
-function webConnectorStateChanged(
-  prev: ReadonlyArray<WebConnectorStatus> | undefined,
-  next: ReadonlyArray<WebConnectorStatus>,
-): boolean {
-  if (!prev) {
-    return false;
-  }
-  if (prev.length !== next.length) {
-    return true;
-  }
-  const prevByProvider = new Map(prev.map((item) => [item.provider, item]));
-  return next.some((item) => {
-    const before = prevByProvider.get(item.provider);
-    if (!before || before.syncing !== item.syncing || before.state.kind !== item.state.kind) {
-      return true;
-    }
-    if (item.state.kind === "connected" && before.state.kind === "connected") {
-      return (
-        before.state.last_sync_unix !== item.state.last_sync_unix ||
-        before.state.note !== item.state.note
-      );
-    }
-    if (item.state.kind === "needs_attention" && before.state.kind === "needs_attention") {
-      return (
-        before.state.reason !== item.state.reason ||
-        before.state.attention_kind !== item.state.attention_kind
-      );
-    }
-    return false;
-  });
 }
 
 type ProviderRow = ProviderSnapshot & { rowKey: string };
@@ -305,13 +261,6 @@ function App() {
     tab: SettingsTab;
     message: string;
   } | null>(null);
-  const [updateNotice, setUpdateNotice] = createSignal<UpdateNotice | null>(null);
-  const [checkingUpdates, setCheckingUpdates] = createSignal(false);
-  const [updateCheckMessage, setUpdateCheckMessage] = createSignal<string | null>(null);
-  const [updateInstallState, setUpdateInstallState] = createSignal<UpdateInstallState>({
-    installing: false,
-    message: null,
-  });
   const [setupStatus, setSetupStatus] = createSignal<SetupStatus | null>(null);
   const [setupBusy, setSetupBusy] = createSignal(false);
   const [setupMessage, setSetupMessage] = createSignal<string | null>(null);
@@ -360,8 +309,6 @@ function App() {
 
   let setupRequestSeq = 0;
   let setupBusyRef = false;
-  let latestSetupStatus: SetupStatus | null = null;
-  let checkingUpdatesRef = false;
   let lastAppliedCapturedAt: number | null = null;
   let pendingSetupRefresh = false;
   let livePushGeneration = 0;
@@ -371,8 +318,6 @@ function App() {
   let spendSubscribed = false;
   let spendSubscribeInFlight = false;
   let retrySpendSubscribe: (() => void) | null = null;
-  let updateNoticePushGen = 0;
-  let updateInstallPushGen = 0;
   let maxAppearanceRevision = -1;
   let shellRef: HTMLDivElement | undefined;
   let resizeRaf: number | undefined;
@@ -762,9 +707,6 @@ function App() {
         void setupMessage();
         void errorMsg();
         void settingsOpenError();
-        void updateNotice();
-        void updateInstallState();
-        void updateCheckMessage();
         void refreshing();
       }
 
@@ -816,14 +758,12 @@ function App() {
     }
     const seq = ++setupRequestSeq;
     try {
-      const prev = latestSetupStatus;
       const next = await fetchSetupStatus();
       if (seq !== setupRequestSeq || setupBusyRef) {
         return;
       }
-      latestSetupStatus = next;
       setSetupStatus(next);
-      if (clearMessage || webConnectorStateChanged(prev?.web_connectors, next.web_connectors)) {
+      if (clearMessage) {
         setSetupMessage(null);
       }
     } catch {
@@ -927,7 +867,6 @@ function App() {
       if (seq !== setupRequestSeq) {
         return;
       }
-      latestSetupStatus = outcome.status;
       setSetupStatus(outcome.status);
       setSetupMessage(outcome.message);
       if (outcome.ok) {
@@ -956,54 +895,8 @@ function App() {
     void runSetupAction(() => setLaunchAtLogin(!current.launch_at_login));
   };
 
-  const handleCheckUpdates = () => {
-    if (checkingUpdatesRef) {
-      return;
-    }
-    checkingUpdatesRef = true;
-    setCheckingUpdates(true);
-    setUpdateCheckMessage(null);
-    void checkForUpdatesNow()
-      .then((msg) => {
-        if (!disposed) {
-          setUpdateCheckMessage(msg);
-          const seenGen = updateNoticePushGen;
-          void fetchUpdateNotice()
-            .then((notice) => {
-              if (!disposed && updateNoticePushGen === seenGen) {
-                setUpdateNotice(notice);
-              }
-            })
-            .catch(() => {});
-        }
-      })
-      .catch((err) => {
-        if (!disposed) {
-          setUpdateCheckMessage(err instanceof Error ? err.message : String(err));
-        }
-      })
-      .finally(() => {
-        checkingUpdatesRef = false;
-        if (!disposed) {
-          setCheckingUpdates(false);
-        }
-      });
-  };
-
   const handleInstallCli = () => {
     void runSetupAction(() => installMacosCli());
-  };
-
-  const handleConnectWebProvider = (provider: ProviderId) => {
-    void runSetupAction(() => connectWebProvider(provider));
-  };
-
-  const handleRefreshWebProvider = (provider: ProviderId) => {
-    void runSetupAction(() => refreshWebProvider(provider));
-  };
-
-  const handleDisconnectWebProvider = (provider: ProviderId) => {
-    void runSetupAction(() => disconnectWebProvider(provider));
   };
 
   const applyAppearance = (next: UiAppearance) => {
@@ -1185,8 +1078,6 @@ function App() {
   onSettled(() => {
     disposed = false;
     maxAppearanceRevision = -1;
-    updateNoticePushGen = 0;
-    updateInstallPushGen = 0;
 
     const darkQuery =
       typeof window.matchMedia === "function"
@@ -1212,8 +1103,6 @@ function App() {
 
     let unlisten: (() => void) | undefined;
     let unlistenSpend: (() => void) | undefined;
-    let unlistenUpdate: (() => void) | undefined;
-    let unlistenInstallState: (() => void) | undefined;
     let unlistenSettingsTab: (() => void) | undefined;
     let unlistenSettingsClose: (() => void) | undefined;
     let unlistenSettingsQuit: (() => void) | undefined;
@@ -1308,66 +1197,6 @@ function App() {
     };
     retrySpendSubscribe = ensureSpendSubscription;
     ensureSpendSubscription();
-
-    void subscribeUpdateNotice((notice) => {
-      if (!disposed) {
-        updateNoticePushGen += 1;
-        setUpdateNotice(notice);
-      }
-    })
-      .then((fn) => {
-        if (disposed) {
-          fn();
-          return;
-        }
-        unlistenUpdate = fn;
-        const seenGen = updateNoticePushGen;
-        return fetchUpdateNotice().then((notice) => {
-          if (!disposed && updateNoticePushGen === seenGen) {
-            setUpdateNotice(notice);
-          }
-        });
-      })
-      .catch(() => {
-        const seenGen = updateNoticePushGen;
-        void fetchUpdateNotice()
-          .then((notice) => {
-            if (!disposed && updateNoticePushGen === seenGen) {
-              setUpdateNotice(notice);
-            }
-          })
-          .catch(() => {});
-      });
-
-    void subscribeUpdateInstallState((state) => {
-      if (!disposed) {
-        updateInstallPushGen += 1;
-        setUpdateInstallState(state);
-      }
-    })
-      .then((fn) => {
-        if (disposed) {
-          fn();
-          return;
-        }
-        unlistenInstallState = fn;
-        const seenGen = updateInstallPushGen;
-        return fetchUpdateInstallState().then((state) => {
-          if (!disposed && updateInstallPushGen === seenGen) {
-            setUpdateInstallState(state);
-          }
-        });
-      })
-      .catch(() => {
-        const seenGen = updateInstallPushGen;
-        void fetchUpdateInstallState()
-          .then((state) => {
-            if (!disposed && updateInstallPushGen === seenGen) {
-              setUpdateInstallState(state);
-            }
-          })
-          .catch(() => {});
-      });
 
     if (isDedicatedSettingsWindow) {
       const seenTabGen = settingsTabGen;
@@ -1665,8 +1494,6 @@ function App() {
       spendSubscribed = false;
       spendSubscribeInFlight = false;
       unlistenSpend?.();
-      unlistenUpdate?.();
-      unlistenInstallState?.();
       unlistenSettingsTab?.();
       unlistenSettingsClose?.();
       unlistenSettingsQuit?.();
@@ -1680,338 +1507,317 @@ function App() {
   });
 
   return (
-    <>
-      <p
-        role="status"
-        aria-live="polite"
-        aria-atomic="true"
-        aria-label="Update check status"
-        class="sr-only"
-      >
-        {updateCheckMessage() ?? ""}
-      </p>
-      <Show
-        when={!showingSettings()}
-        fallback={
-          <Show
-            when={store.snapshot}
-            fallback={
-              <div
-                class="flex h-screen flex-col items-center justify-center gap-3 px-6 text-center text-xs"
-                style={{ color: "var(--muted)", background: "var(--pane)" }}
-              >
-                <Show when={errorMsg()} fallback={<p>Loading settings…</p>}>
-                  {(err) => (
-                    <div role="alert" class="flex flex-col items-center gap-2">
-                      <p style={{ color: "var(--warn)" }}>Refresh error: {err()}</p>
-                      <button
-                        type="button"
-                        onClick={() => void refresh(true, false)}
-                        class="pace-btn cursor-pointer px-3 py-1 text-xs font-medium"
-                      >
-                        Retry
-                      </button>
-                    </div>
-                  )}
-                </Show>
-              </div>
-            }
-          >
-            {(data) => (
-              <SettingsWindow
-                snapshot={data()}
-                spendSnapshot={spendSnapshot()}
-                spendWindowDays={spendWindowDays()}
-                spendRefreshing={spendRefreshing()}
-                spendError={spendError()}
-                onRefreshSpend={() => void refreshSpend(true)}
-                onChangeSpendWindowDays={(days) => void refreshSpend(false, true, days)}
-                activeTab={settingsTab()}
-                externalNavNonce={externalSettingsNavNonce()}
-                onChangeTab={selectSettingsTab}
-                uiAppearance={effectiveUiAppearance()}
-                updateNotice={updateNotice()}
-                updateInstallState={updateInstallState()}
-                checkingUpdates={checkingUpdates()}
-                updateCheckMessage={updateCheckMessage()}
-                onCheckUpdates={handleCheckUpdates}
-                setupStatus={setupStatus()}
-                setupBusy={setupBusy()}
-                setupMessage={setupMessage()}
-                prefErrorMessage={prefErrorMessage()}
-                onDismissPrefError={handleDismissPrefError}
-                onToggleLaunchAtLogin={handleToggleLaunchAtLogin}
-                onInstallCli={handleInstallCli}
-                onConnectWebProvider={handleConnectWebProvider}
-                onRefreshWebProvider={handleRefreshWebProvider}
-                onDisconnectWebProvider={handleDisconnectWebProvider}
-                onUpdatePreferences={handleUpdatePreferences}
-                onEditMenuBarRules={handleEditMenuBarRules}
-                {...(!isDedicatedSettingsWindow
-                  ? { onBack: () => setInlineSettingsOpen(false) }
-                  : {})}
-              />
-            )}
-          </Show>
-        }
-      >
-        <div
-          ref={(el) => {
-            shellRef = el;
-          }}
-          class={`pace-shell mx-auto flex w-full max-w-[376px] flex-col overflow-hidden text-sm ${
-            isTauriRuntime() ? "h-screen min-h-0" : "h-screen max-h-[540px] min-h-[260px]"
-          }`}
-        >
-          <header class="flex shrink-0 items-center justify-between gap-2 px-3.5 pt-2.5 pb-2">
-            <div class="flex min-w-0 items-center gap-2">
-              <span
-                role="img"
-                aria-label={snapshotHealth().label}
-                title={snapshotHealth().label}
-                data-testid="popover-status-dot"
-                data-status={snapshotHealth().kind}
-                class="pace-header-dot"
-                style={{
-                  "background-color": headerDotColor(),
-                }}
-              />
-              <div class="flex min-w-0 items-baseline gap-1.5">
-                <h1 class="shrink-0 text-[13px] font-semibold tracking-tight">pace</h1>
-                <Show when={snapshotHealth().bottleneck}>
-                  {(bottleneck) => (
+    <Show
+      when={!showingSettings()}
+      fallback={
+        <Show
+          when={store.snapshot}
+          fallback={
+            <div
+              class="flex h-screen flex-col items-center justify-center gap-3 px-6 text-center text-xs"
+              style={{ color: "var(--muted)", background: "var(--pane)" }}
+            >
+              <Show when={errorMsg()} fallback={<p>Loading settings…</p>}>
+                {(err) => (
+                  <div role="alert" class="flex flex-col items-center gap-2">
+                    <p style={{ color: "var(--warn)" }}>Refresh error: {err()}</p>
                     <button
                       type="button"
-                      class="pace-header-warning-btn tabular-nums truncate text-[11.5px] font-medium cursor-pointer"
-                      aria-label={`Follow ${bottleneck().provider_short} ${formatWindowLabel(bottleneck().window_kind, bottleneck().pool_label, bottleneck().window_secs)} ${bottleneck().used_percent}%${
-                        effectiveResetsInSecs(
-                          bottleneck().resets_in_secs,
-                          bottleneck().resets_at_unix_secs,
-                          nowUnix(),
-                        ) !== null
-                          ? `, resets ${formatDurationOpt(
-                              effectiveResetsInSecs(
-                                bottleneck().resets_in_secs,
-                                bottleneck().resets_at_unix_secs,
-                                nowUnix(),
-                              ),
-                            )}`
-                          : ""
-                      } ${
-                        bottleneck().pace.kind === "burning_hot" ||
-                        bottleneck().pace.kind === "exhausted"
-                          ? "warning"
-                          : "allowance"
-                      }`}
-                      onClick={() =>
-                        triggerFocusWarning({
-                          provider_id: bottleneck().provider_id,
-                          account_label: bottleneck().account_label ?? null,
-                          window_kind: bottleneck().window_kind,
-                          pool_label: bottleneck().pool_label,
-                          observation_id: bottleneck().observation_id ?? null,
-                          used_percent: bottleneck().used_percent,
-                          used_ppm: bottleneck().used_ppm ?? null,
-                          window_secs: bottleneck().window_secs ?? null,
-                          observed_at_unix_secs: bottleneck().observed_at_unix_secs ?? null,
-                          resets_at_unix_secs: bottleneck().resets_at_unix_secs ?? null,
-                          resets_in_secs: bottleneck().resets_in_secs,
-                          pace_kind: bottleneck().pace.kind,
-                        })
-                      }
-                      style={{
-                        color:
-                          bottleneck().pace.kind === "burning_hot"
-                            ? "var(--warn)"
-                            : bottleneck().pace.kind === "exhausted"
-                              ? "var(--crit)"
-                              : "var(--muted)",
-                      }}
-                    >
-                      <span class="truncate">
-                        <Show when={bottleneck().pace.kind === "burning_hot"}>
-                          <span aria-hidden="true">▲ </span>
-                        </Show>
-                        <Show when={bottleneck().pace.kind === "exhausted"}>
-                          <span aria-hidden="true">× </span>
-                        </Show>
-                        {bottleneck().provider_short} {bottleneck().used_percent}%
-                        {effectiveResetsInSecs(
-                          bottleneck().resets_in_secs,
-                          bottleneck().resets_at_unix_secs,
-                          nowUnix(),
-                        ) !== null
-                          ? ` · ${formatDurationOpt(
-                              effectiveResetsInSecs(
-                                bottleneck().resets_in_secs,
-                                bottleneck().resets_at_unix_secs,
-                                nowUnix(),
-                              ),
-                            )}`
-                          : ""}
-                      </span>
-                    </button>
-                  )}
-                </Show>
-              </div>
-            </div>
-
-            <div class="flex shrink-0 items-center gap-1">
-              <Show when={store.snapshot}>
-                {(snap) => (
-                  <span
-                    class="tabular-nums mr-0.5 text-[10.5px]"
-                    style={{ color: "var(--muted-soft)" }}
-                  >
-                    {formatFreshness(snap().captured_at_unix_secs, nowUnix())}
-                  </span>
-                )}
-              </Show>
-              <button
-                type="button"
-                onClick={() => void refresh(true, false)}
-                aria-label="Refresh quota telemetry"
-                title="Refresh quotas (⌘R)"
-                class="pace-icon-btn cursor-pointer"
-                style={{ color: refreshing() ? "var(--ink)" : "var(--muted)" }}
-              >
-                <RefreshIcon spinning={refreshing()} />
-              </button>
-              <button
-                type="button"
-                onClick={() => handleOpenSettings("appearance")}
-                aria-label="Open Pace Settings"
-                title="Settings (⌘,)"
-                class="pace-icon-btn cursor-pointer"
-              >
-                <GearIcon />
-              </button>
-            </div>
-          </header>
-
-          <main class="flex min-h-0 flex-1 flex-col">
-            <Show when={settingsOpenError()}>
-              {(err) => (
-                <div
-                  role="alert"
-                  class="mx-3 mb-2 flex shrink-0 items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-xs"
-                  style={{
-                    "border-color": "var(--warn)",
-                    color: "var(--warn)",
-                    "background-color": "var(--surface-subtle)",
-                  }}
-                >
-                  <span class="truncate">Settings error: {err().message}</span>
-                  <div class="flex shrink-0 items-center gap-1">
-                    <button
-                      type="button"
-                      onClick={() => handleOpenSettings(err().tab)}
-                      class="min-h-6 shrink-0 cursor-pointer rounded px-1.5 text-[11px] font-medium"
-                      style={{ color: "var(--ink)" }}
+                      onClick={() => void refresh(true, false)}
+                      class="pace-btn cursor-pointer px-3 py-1 text-xs font-medium"
                     >
                       Retry
                     </button>
-                    <button
-                      type="button"
-                      aria-label="Dismiss settings error"
-                      onClick={() => setSettingsOpenError(null)}
-                      class="min-h-6 shrink-0 cursor-pointer rounded px-1 text-[11px]"
-                      style={{ color: "var(--muted)" }}
-                    >
-                      ×
-                    </button>
                   </div>
-                </div>
-              )}
-            </Show>
-
-            <Show when={errorMsg()}>
-              {(err) => (
-                <div
-                  role="alert"
-                  class="mx-3 mb-2 flex shrink-0 items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-xs"
-                  style={{
-                    "border-color": "var(--warn)",
-                    color: "var(--warn)",
-                    "background-color": "var(--surface-subtle)",
-                  }}
-                >
-                  <span class="truncate">Refresh error: {err()}</span>
+                )}
+              </Show>
+            </div>
+          }
+        >
+          {(data) => (
+            <SettingsWindow
+              snapshot={data()}
+              spendSnapshot={spendSnapshot()}
+              spendWindowDays={spendWindowDays()}
+              spendRefreshing={spendRefreshing()}
+              spendError={spendError()}
+              onRefreshSpend={() => void refreshSpend(true)}
+              onChangeSpendWindowDays={(days) => void refreshSpend(false, true, days)}
+              activeTab={settingsTab()}
+              externalNavNonce={externalSettingsNavNonce()}
+              onChangeTab={selectSettingsTab}
+              uiAppearance={effectiveUiAppearance()}
+              setupStatus={setupStatus()}
+              setupBusy={setupBusy()}
+              setupMessage={setupMessage()}
+              prefErrorMessage={prefErrorMessage()}
+              onDismissPrefError={handleDismissPrefError}
+              onToggleLaunchAtLogin={handleToggleLaunchAtLogin}
+              onInstallCli={handleInstallCli}
+              onUpdatePreferences={handleUpdatePreferences}
+              onEditMenuBarRules={handleEditMenuBarRules}
+              {...(!isDedicatedSettingsWindow
+                ? { onBack: () => setInlineSettingsOpen(false) }
+                : {})}
+            />
+          )}
+        </Show>
+      }
+    >
+      <div
+        ref={(el) => {
+          shellRef = el;
+        }}
+        class={`pace-shell mx-auto flex w-full max-w-[376px] flex-col overflow-hidden text-sm ${
+          isTauriRuntime() ? "h-screen min-h-0" : "h-screen max-h-[540px] min-h-[260px]"
+        }`}
+      >
+        <header class="flex shrink-0 items-center justify-between gap-2 px-3.5 pt-2.5 pb-2">
+          <div class="flex min-w-0 items-center gap-2">
+            <span
+              role="img"
+              aria-label={snapshotHealth().label}
+              title={snapshotHealth().label}
+              data-testid="popover-status-dot"
+              data-status={snapshotHealth().kind}
+              class="pace-header-dot"
+              style={{
+                "background-color": headerDotColor(),
+              }}
+            />
+            <div class="flex min-w-0 items-baseline gap-1.5">
+              <h1 class="shrink-0 text-[13px] font-semibold tracking-tight">pace</h1>
+              <Show when={snapshotHealth().bottleneck}>
+                {(bottleneck) => (
                   <button
                     type="button"
-                    onClick={() => void refresh(true, false)}
+                    class="pace-header-warning-btn tabular-nums truncate text-[11.5px] font-medium cursor-pointer"
+                    aria-label={`Follow ${bottleneck().provider_short} ${formatWindowLabel(bottleneck().window_kind, bottleneck().pool_label, bottleneck().window_secs)} ${bottleneck().used_percent}%${
+                      effectiveResetsInSecs(
+                        bottleneck().resets_in_secs,
+                        bottleneck().resets_at_unix_secs,
+                        nowUnix(),
+                      ) !== null
+                        ? `, resets ${formatDurationOpt(
+                            effectiveResetsInSecs(
+                              bottleneck().resets_in_secs,
+                              bottleneck().resets_at_unix_secs,
+                              nowUnix(),
+                            ),
+                          )}`
+                        : ""
+                    } ${
+                      bottleneck().pace.kind === "burning_hot" ||
+                      bottleneck().pace.kind === "exhausted"
+                        ? "warning"
+                        : "allowance"
+                    }`}
+                    onClick={() =>
+                      triggerFocusWarning({
+                        provider_id: bottleneck().provider_id,
+                        account_label: bottleneck().account_label ?? null,
+                        window_kind: bottleneck().window_kind,
+                        pool_label: bottleneck().pool_label,
+                        observation_id: bottleneck().observation_id ?? null,
+                        used_percent: bottleneck().used_percent,
+                        used_ppm: bottleneck().used_ppm ?? null,
+                        window_secs: bottleneck().window_secs ?? null,
+                        observed_at_unix_secs: bottleneck().observed_at_unix_secs ?? null,
+                        resets_at_unix_secs: bottleneck().resets_at_unix_secs ?? null,
+                        resets_in_secs: bottleneck().resets_in_secs,
+                        pace_kind: bottleneck().pace.kind,
+                      })
+                    }
+                    style={{
+                      color:
+                        bottleneck().pace.kind === "burning_hot"
+                          ? "var(--warn)"
+                          : bottleneck().pace.kind === "exhausted"
+                            ? "var(--crit)"
+                            : "var(--muted)",
+                    }}
+                  >
+                    <span class="truncate">
+                      <Show when={bottleneck().pace.kind === "burning_hot"}>
+                        <span aria-hidden="true">▲ </span>
+                      </Show>
+                      <Show when={bottleneck().pace.kind === "exhausted"}>
+                        <span aria-hidden="true">× </span>
+                      </Show>
+                      {bottleneck().provider_short} {bottleneck().used_percent}%
+                      {effectiveResetsInSecs(
+                        bottleneck().resets_in_secs,
+                        bottleneck().resets_at_unix_secs,
+                        nowUnix(),
+                      ) !== null
+                        ? ` · ${formatDurationOpt(
+                            effectiveResetsInSecs(
+                              bottleneck().resets_in_secs,
+                              bottleneck().resets_at_unix_secs,
+                              nowUnix(),
+                            ),
+                          )}`
+                        : ""}
+                    </span>
+                  </button>
+                )}
+              </Show>
+            </div>
+          </div>
+
+          <div class="flex shrink-0 items-center gap-1">
+            <Show when={store.snapshot}>
+              {(snap) => (
+                <span
+                  class="tabular-nums mr-0.5 text-[10.5px]"
+                  style={{ color: "var(--muted-soft)" }}
+                >
+                  {formatFreshness(snap().captured_at_unix_secs, nowUnix())}
+                </span>
+              )}
+            </Show>
+            <button
+              type="button"
+              onClick={() => void refresh(true, false)}
+              aria-label="Refresh quota telemetry"
+              title="Refresh quotas (⌘R)"
+              class="pace-icon-btn cursor-pointer"
+              style={{ color: refreshing() ? "var(--ink)" : "var(--muted)" }}
+            >
+              <RefreshIcon spinning={refreshing()} />
+            </button>
+            <button
+              type="button"
+              onClick={() => handleOpenSettings("appearance")}
+              aria-label="Open Pace Settings"
+              title="Settings (⌘,)"
+              class="pace-icon-btn cursor-pointer"
+            >
+              <GearIcon />
+            </button>
+          </div>
+        </header>
+
+        <main class="flex min-h-0 flex-1 flex-col">
+          <Show when={settingsOpenError()}>
+            {(err) => (
+              <div
+                role="alert"
+                class="mx-3 mb-2 flex shrink-0 items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-xs"
+                style={{
+                  "border-color": "var(--warn)",
+                  color: "var(--warn)",
+                  "background-color": "var(--surface-subtle)",
+                }}
+              >
+                <span class="truncate">Settings error: {err().message}</span>
+                <div class="flex shrink-0 items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => handleOpenSettings(err().tab)}
                     class="min-h-6 shrink-0 cursor-pointer rounded px-1.5 text-[11px] font-medium"
                     style={{ color: "var(--ink)" }}
                   >
                     Retry
                   </button>
+                  <button
+                    type="button"
+                    aria-label="Dismiss settings error"
+                    onClick={() => setSettingsOpenError(null)}
+                    class="min-h-6 shrink-0 cursor-pointer rounded px-1 text-[11px]"
+                    style={{ color: "var(--muted)" }}
+                  >
+                    ×
+                  </button>
                 </div>
-              )}
-            </Show>
-
-            <Show
-              when={store.snapshot}
-              fallback={
-                <Show
-                  when={!errorMsg()}
-                  fallback={
-                    <p class="px-3.5 py-4 text-xs" style={{ color: "var(--muted)" }}>
-                      Unable to load telemetry.
-                    </p>
-                  }
-                >
-                  <p class="px-3.5 py-4 text-xs" style={{ color: "var(--muted)" }}>
-                    Loading telemetry…
-                  </p>
-                </Show>
-              }
-            >
-              {(data) => (
-                <PopoverView
-                  snapshot={data()}
-                  spendSnapshot={spendSnapshot()}
-                  uiAppearance={effectiveUiAppearance()}
-                  refreshing={refreshing()}
-                  nowUnix={nowUnix()}
-                  focusTarget={focusTarget()}
-                  focusNonce={focusNonce()}
-                  setupStatus={setupStatus()}
-                  setupBusy={setupBusy()}
-                  setupMessage={setupMessage()}
-                  onToggleLaunchAtLogin={handleToggleLaunchAtLogin}
-                  onInstallCli={handleInstallCli}
-                  onConnectWebProvider={handleConnectWebProvider}
-                  onRefreshWebProvider={handleRefreshWebProvider}
-                  onExpandedRowKeysChange={(keys) => {
-                    expandedRowKeys = keys;
-                    for (const key of Array.from(drawerOpenedLabel.keys())) {
-                      if (!keys.has(key)) {
-                        drawerOpenedLabel.delete(key);
-                      }
-                    }
-                    for (const key of keys) {
-                      if (!drawerOpenedLabel.has(key) && currentRowLabels.has(key)) {
-                        drawerOpenedLabel.set(key, currentRowLabels.get(key) ?? null);
-                      }
-                    }
-                  }}
-                  onOpenSettings={handleOpenSettings}
-                />
-              )}
-            </Show>
-          </main>
-
-          <Show when={isTauriRuntime()}>
-            <div
-              aria-hidden="true"
-              title="Drag down to expand popover height"
-              class="pace-resize-handle"
-              onPointerDown={beginManualHandleDrag}
-            />
+              </div>
+            )}
           </Show>
-        </div>
-      </Show>
-    </>
+
+          <Show when={errorMsg()}>
+            {(err) => (
+              <div
+                role="alert"
+                class="mx-3 mb-2 flex shrink-0 items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-xs"
+                style={{
+                  "border-color": "var(--warn)",
+                  color: "var(--warn)",
+                  "background-color": "var(--surface-subtle)",
+                }}
+              >
+                <span class="truncate">Refresh error: {err()}</span>
+                <button
+                  type="button"
+                  onClick={() => void refresh(true, false)}
+                  class="min-h-6 shrink-0 cursor-pointer rounded px-1.5 text-[11px] font-medium"
+                  style={{ color: "var(--ink)" }}
+                >
+                  Retry
+                </button>
+              </div>
+            )}
+          </Show>
+
+          <Show
+            when={store.snapshot}
+            fallback={
+              <Show
+                when={!errorMsg()}
+                fallback={
+                  <p class="px-3.5 py-4 text-xs" style={{ color: "var(--muted)" }}>
+                    Unable to load telemetry.
+                  </p>
+                }
+              >
+                <p class="px-3.5 py-4 text-xs" style={{ color: "var(--muted)" }}>
+                  Loading telemetry…
+                </p>
+              </Show>
+            }
+          >
+            {(data) => (
+              <PopoverView
+                snapshot={data()}
+                spendSnapshot={spendSnapshot()}
+                uiAppearance={effectiveUiAppearance()}
+                refreshing={refreshing()}
+                nowUnix={nowUnix()}
+                focusTarget={focusTarget()}
+                focusNonce={focusNonce()}
+                setupStatus={setupStatus()}
+                setupBusy={setupBusy()}
+                setupMessage={setupMessage()}
+                onToggleLaunchAtLogin={handleToggleLaunchAtLogin}
+                onInstallCli={handleInstallCli}
+                onExpandedRowKeysChange={(keys) => {
+                  expandedRowKeys = keys;
+                  for (const key of Array.from(drawerOpenedLabel.keys())) {
+                    if (!keys.has(key)) {
+                      drawerOpenedLabel.delete(key);
+                    }
+                  }
+                  for (const key of keys) {
+                    if (!drawerOpenedLabel.has(key) && currentRowLabels.has(key)) {
+                      drawerOpenedLabel.set(key, currentRowLabels.get(key) ?? null);
+                    }
+                  }
+                }}
+                onOpenSettings={handleOpenSettings}
+              />
+            )}
+          </Show>
+        </main>
+
+        <Show when={isTauriRuntime()}>
+          <div
+            aria-hidden="true"
+            title="Drag down to expand popover height"
+            class="pace-resize-handle"
+            onPointerDown={beginManualHandleDrag}
+          />
+        </Show>
+      </div>
+    </Show>
   );
 }
 

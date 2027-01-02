@@ -1795,7 +1795,7 @@ fn oauth_reason_to_attempt(
         ),
         "unauthorized" => (
             RefreshAttemptKind::AuthExpired,
-            "Claude OAuth credentials rejected — sign in via `claude` or Settings",
+            "Claude OAuth credentials rejected; sign in via `claude` CLI",
         ),
         "keychain_denied" => (
             RefreshAttemptKind::KeychainDenied,
@@ -2693,9 +2693,9 @@ fn unconfigured_claude_snapshot(
             .map_or_else(
                 || {
                     if oauth_res.missing_curl {
-                        "Claude Code detected (~/.claude); install `curl` for OAuth usage, connect statusLine hook, or sign in via Settings"
+                        "Claude Code detected (~/.claude); install `curl` for OAuth usage or run `pace setup --claude` for statusLine hook"
                     } else {
-                        "Claude Code detected (~/.claude); sign in via `claude` CLI or Settings"
+                        "Claude Code detected (~/.claude); sign in via `claude` CLI or run `pace setup --claude`"
                     }
                     .to_owned()
                 },
@@ -2713,7 +2713,7 @@ fn unconfigured_claude_snapshot(
             ProviderId::ClaudePro,
             SourceHealth::Missing,
             None,
-            "Install Claude Code (`claude`) or sign in via Settings",
+            "Install Claude Code (`claude`) or add claude_pro to usage.json",
         )
     }
 }

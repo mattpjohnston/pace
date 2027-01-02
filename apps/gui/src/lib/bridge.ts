@@ -17,9 +17,6 @@ import type {
   SpendSnapshot,
   SpendTotals,
   TokenCounts,
-  UpdateNotice,
-  WebConnectorState,
-  WebConnectorStatus,
 } from "../generated";
 export type {
   DailySpendBucket,
@@ -36,9 +33,6 @@ export type {
   SpendSnapshot,
   SpendTotals,
   TokenCounts,
-  UpdateNotice,
-  WebConnectorState,
-  WebConnectorStatus,
 };
 
 /**
@@ -411,43 +405,6 @@ export const PREVIEW_SETUP_STATUS: SetupStatus = {
   claude_detected: true,
   claude_hook: { kind: "not_configured" },
   cli_link: { kind: "not_applicable" },
-  web_connectors: [
-    {
-      provider: "claude_pro",
-      display_name: "Claude",
-      site_label: "claude.ai",
-      syncing: false,
-      state: { kind: "disconnected" },
-    },
-    {
-      provider: "chat_gpt_plus",
-      display_name: "ChatGPT",
-      site_label: "chatgpt.com",
-      syncing: false,
-      state: { kind: "disconnected" },
-    },
-    {
-      provider: "open_code_go",
-      display_name: "OpenCode",
-      site_label: "opencode.ai",
-      syncing: false,
-      state: { kind: "disconnected" },
-    },
-    {
-      provider: "grok_ultra",
-      display_name: "Grok",
-      site_label: "grok.com",
-      syncing: false,
-      state: { kind: "disconnected" },
-    },
-    {
-      provider: "google_ultra",
-      display_name: "Google AI",
-      site_label: "gemini.google.com",
-      syncing: false,
-      state: { kind: "disconnected" },
-    },
-  ],
 };
 
 const ZERO_TOKENS: TokenCounts = {
@@ -1658,44 +1615,6 @@ export async function fetchSpendSnapshot(
   return buildPreviewSpendSnapshot(windowDays ?? 30);
 }
 
-export interface UpdateInstallState {
-  installing: boolean;
-  message: string | null;
-}
-
-const DEFAULT_UPDATE_INSTALL_STATE: UpdateInstallState = {
-  installing: false,
-  message: null,
-};
-
-export async function fetchUpdateNotice(): Promise<UpdateNotice | null> {
-  if (isTauriRuntime()) {
-    return invoke<UpdateNotice | null>("get_update_notice");
-  }
-  return null;
-}
-
-export async function checkForUpdatesNow(): Promise<string> {
-  if (isTauriRuntime()) {
-    return invoke<string>("check_for_updates_now");
-  }
-  return "Up to date";
-}
-
-export async function fetchUpdateInstallState(): Promise<UpdateInstallState> {
-  if (isTauriRuntime()) {
-    return invoke<UpdateInstallState>("get_update_install_state");
-  }
-  return DEFAULT_UPDATE_INSTALL_STATE;
-}
-
-export async function installInAppUpdate(): Promise<string> {
-  if (isTauriRuntime()) {
-    return invoke<string>("install_in_app_update");
-  }
-  throw new Error("In-app updates require the pace desktop runtime");
-}
-
 export async function fetchSetupStatus(): Promise<SetupStatus> {
   if (isTauriRuntime()) {
     return invoke<SetupStatus>("get_setup_status");
@@ -1715,27 +1634,6 @@ export async function installMacosCli(): Promise<SetupActionResult> {
     return invoke<SetupActionResult>("install_macos_cli");
   }
   throw new Error("CLI installation requires the pace desktop runtime");
-}
-
-export async function connectWebProvider(provider: ProviderId): Promise<SetupActionResult> {
-  if (isTauriRuntime()) {
-    return invoke<SetupActionResult>("connect_web_provider", { provider });
-  }
-  throw new Error("Web account sign-in requires the pace desktop runtime");
-}
-
-export async function refreshWebProvider(provider: ProviderId): Promise<SetupActionResult> {
-  if (isTauriRuntime()) {
-    return invoke<SetupActionResult>("refresh_web_provider", { provider });
-  }
-  throw new Error("Web account sync requires the pace desktop runtime");
-}
-
-export async function disconnectWebProvider(provider: ProviderId): Promise<SetupActionResult> {
-  if (isTauriRuntime()) {
-    return invoke<SetupActionResult>("disconnect_web_provider", { provider });
-  }
-  throw new Error("Web account disconnect requires the pace desktop runtime");
 }
 
 export async function openSettingsWindow(tab?: SettingsTab): Promise<void> {
@@ -1931,28 +1829,6 @@ export async function subscribeSpendUpdates(
   }
   return listen<SpendSnapshot>("pace://spend", (event) => {
     onSpend(event.payload);
-  });
-}
-
-export async function subscribeUpdateNotice(
-  onUpdate: (notice: UpdateNotice | null) => void,
-): Promise<UnlistenFn> {
-  if (!isTauriRuntime()) {
-    return () => {};
-  }
-  return listen<UpdateNotice | null>("pace://update", (event) => {
-    onUpdate(event.payload);
-  });
-}
-
-export async function subscribeUpdateInstallState(
-  onState: (state: UpdateInstallState) => void,
-): Promise<UnlistenFn> {
-  if (!isTauriRuntime()) {
-    return () => {};
-  }
-  return listen<UpdateInstallState>("pace://update-install", (event) => {
-    onState(event.payload);
   });
 }
 

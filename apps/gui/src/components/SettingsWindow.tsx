@@ -12,15 +12,12 @@ import type {
   QuotaWindow,
   SetupStatus,
   SpendSnapshot,
-  UpdateNotice,
-  WebConnectorStatus,
 } from "../generated";
 import {
   type AppIconVariant,
   type ColorScheme,
   defaultMenuBarRules,
   type EffectivePlatformTheme,
-  installInAppUpdate,
   isTauriRuntime,
   MAX_MENU_BAR_RULES,
   type MenuBarDisplay,
@@ -32,7 +29,6 @@ import {
   type UiAppearance,
   type UiPalette,
   type UiPreferencesPatch,
-  type UpdateInstallState,
 } from "../lib/bridge";
 import {
   effectiveResetsInSecs,
@@ -70,11 +66,6 @@ export interface SettingsWindowProps {
   externalNavNonce?: number;
   onChangeTab: (tab: SettingsTab) => void;
   uiAppearance: UiAppearance;
-  updateNotice?: UpdateNotice | null;
-  updateInstallState?: UpdateInstallState;
-  checkingUpdates?: boolean;
-  updateCheckMessage?: string | null;
-  onCheckUpdates?: () => void;
   setupStatus?: SetupStatus | null;
   setupBusy?: boolean;
   setupMessage?: string | null;
@@ -82,9 +73,6 @@ export interface SettingsWindowProps {
   onDismissPrefError?: () => void;
   onToggleLaunchAtLogin?: () => void;
   onInstallCli?: () => void;
-  onConnectWebProvider?: (provider: ProviderId) => void;
-  onRefreshWebProvider?: (provider: ProviderId) => void;
-  onDisconnectWebProvider?: (provider: ProviderId) => void;
   onUpdatePreferences: (patch: UiPreferencesPatch) => Promise<boolean>;
   /** Rule edits are functions of the newest list, so none can overwrite another still saving. */
   onEditMenuBarRules: (
@@ -116,7 +104,7 @@ const NAV_ITEMS: ReadonlyArray<NavItem> = [
     id: "providers",
     label: "Providers",
     keywords:
-      "claude codex chatgpt gemini google grok opencode copilot github sign in connect sync disconnect cli path diagnostics extension compare comparison history overlay",
+      "claude codex chatgpt gemini google grok opencode copilot github cli path diagnostics compare comparison history overlay budget api key",
   },
   {
     id: "spend",
@@ -128,7 +116,7 @@ const NAV_ITEMS: ReadonlyArray<NavItem> = [
     id: "general",
     label: "General",
     keywords:
-      "launch login startup cli updates check version reset notifications notify alerts icon bright twilight mono about expiry tokens banked",
+      "launch login startup cli version reset notifications notify alerts icon bright twilight mono about expiry tokens banked",
   },
 ];
 
@@ -681,8 +669,6 @@ function formatFreshnessTagLabel(tag: string | null, provider?: ProviderSnapshot
       return "session expired";
     case "auth-expired":
       return "auth expired";
-    case "disconnect-incomplete":
-      return "disconnect incomplete";
     case "keychain-denied":
       return "keychain blocked";
     case "rate-limited":
@@ -1000,12 +986,7 @@ export function computeTrayPreview(
         explain = "Pinned provider is not currently connected.";
       }
     } else if (p.state.status === "degraded") {
-      if (p.last_attempt?.kind === "disconnect_incomplete") {
-        const detail = p.last_attempt.detail ? ` (${p.last_attempt.detail})` : "";
-        explain = `Pinned to ${p.display_name}: disconnect incomplete${detail}.`;
-      } else {
-        explain = `Pinned to ${p.display_name}: currently degraded (${p.state.reason}).`;
-      }
+      explain = `Pinned to ${p.display_name}: currently degraded (${p.state.reason}).`;
     } else {
       const pinnedTag = providerFreshnessTag(p, snapshot.captured_at_unix_secs, refNow);
       const pinnedLabel = formatFreshnessTagLabel(pinnedTag, p);
@@ -1087,46 +1068,13 @@ export function computeTrayPreview(
   return { top, bottom, degradedCount, text, explain };
 }
 
-function unifiedProviderSubtitle(
-  provider: ProviderSnapshot,
-  connector: WebConnectorStatus | undefined,
-): { text: string; warn: boolean } {
-  if (connector?.state.kind === "signing_in") {
-    return { text: `Signing in at ${connector.site_label}…`, warn: false };
-  }
-  if (connector?.state.kind === "needs_attention") {
-    return { text: connector.state.reason, warn: true };
-  }
-  if (provider.last_attempt?.kind === "disconnect_incomplete") {
-    return { text: provider.last_attempt.detail ?? "Disconnect incomplete", warn: true };
-  }
+function unifiedProviderSubtitle(provider: ProviderSnapshot): { text: string; warn: boolean } {
   if (provider.state.status === "degraded") {
     return { text: provider.state.reason, warn: true };
-  }
-  if (connector?.state.kind === "connected") {
-    if (connector.syncing) {
-      return { text: "Syncing…", warn: false };
-    }
-    if (connector.state.note) {
-      return { text: `${connector.site_label} · ${connector.state.note}`, warn: false };
-    }
-    if (provider.state.status === "active" && provider.source_health === "live_api") {
-      return { text: "Live via API", warn: false };
-    }
-    if (provider.state.status === "active" && provider.source_health === "live_local") {
-      return { text: "Live via local CLI", warn: false };
-    }
-    return { text: `Synced from ${connector.site_label}`, warn: false };
   }
   if (provider.state.status === "active") {
     if (provider.source_health === "snapshot_cache") {
       return { text: "Cached local telemetry", warn: false };
-    }
-    if (provider.source_health === "web_session") {
-      return { text: "Synced from web session", warn: false };
-    }
-    if (provider.source_health === "browser_extension") {
-      return { text: "Synced from browser", warn: false };
     }
     if (provider.source_health === "live_api") {
       return { text: "Live via API", warn: false };
@@ -1134,7 +1082,7 @@ function unifiedProviderSubtitle(
     return { text: "Live via local CLI", warn: false };
   }
   return {
-    text: connector ? `Not connected · ${connector.site_label}` : "Not connected",
+    text: "Not connected",
     warn: false,
   };
 }
@@ -1255,23 +1203,11 @@ function accountProblem(provider: ProviderSnapshot): string | null {
   if (provider.state.status === "active") {
     return null;
   }
-  if (provider.last_attempt?.kind === "disconnect_incomplete") {
-    return provider.last_attempt.detail ?? "Disconnect incomplete — click Disconnect to retry";
-  }
   return provider.state.status === "degraded" ? provider.state.reason : provider.state.hint;
 }
 
 function pathOrOriginLabel(provider: ProviderSnapshot): string {
-  if (provider.detected_path) {
-    return provider.detected_path;
-  }
-  if (provider.source_health === "browser_extension") {
-    return "browser extension";
-  }
-  if (provider.source_health === "web_session") {
-    return "web session";
-  }
-  return "not detected";
+  return provider.detected_path ?? "not detected";
 }
 
 function formatDemoActivityReadout(samples: readonly number[], index: number | null): string {
@@ -1288,8 +1224,6 @@ export function SettingsWindow(props: SettingsWindowProps) {
   let currentSearchQuery = "";
   const [aboutOpen, setAboutOpen] = createSignal(false);
   const [demoIndex, setDemoIndex] = createSignal<number | null>(null);
-  const [localInstalling, setLocalInstalling] = createSignal(false);
-  const [localStatus, setLocalStatus] = createSignal<string | null>(null);
   let aboutBtnRef: HTMLButtonElement | undefined;
   const compactQuery =
     typeof window !== "undefined" && typeof window.matchMedia === "function"
@@ -1315,7 +1249,6 @@ export function SettingsWindow(props: SettingsWindowProps) {
       compactQuery.removeEventListener?.("change", onCompactChange);
     });
   }
-  let localInstallingRef = false;
   let mainRef: HTMLElement | undefined;
   let tablistRef: HTMLElement | undefined;
   let searchRef: HTMLInputElement | undefined;
@@ -1403,15 +1336,6 @@ export function SettingsWindow(props: SettingsWindowProps) {
   const providerGroupIds = createMemo<ReadonlyArray<ProviderId>>(() =>
     providerGroups().map((g) => g.id),
   );
-
-  const webConnectors = () => props.setupStatus?.web_connectors ?? [];
-  const connectorByProvider = createMemo(() => {
-    const map = new Map<ProviderId, WebConnectorStatus>();
-    for (const item of webConnectors()) {
-      map.set(item.provider, item);
-    }
-    return map;
-  });
 
   const diagnosticAccounts = createMemo(() =>
     providerGroups().flatMap((g) =>
@@ -1606,63 +1530,6 @@ export function SettingsWindow(props: SettingsWindowProps) {
 
   const demoReadout = () =>
     formatDemoActivityReadout(appearancePreviewSource().samples, demoIndex());
-
-  const isInstalling = () => localInstalling() || (props.updateInstallState?.installing ?? false);
-  const installStatusMessage = () => {
-    if (props.updateNotice?.restart_required) {
-      return null;
-    }
-    if (
-      localInstalling() &&
-      !(props.updateInstallState?.installing && props.updateInstallState?.message)
-    ) {
-      return null;
-    }
-    return localStatus() ?? props.updateInstallState?.message ?? null;
-  };
-
-  createEffect(
-    () => props.updateInstallState,
-    (state) => {
-      if (state) {
-        setLocalStatus(null);
-      }
-    },
-  );
-
-  const noticeResetKey = createMemo(() => {
-    const notice = props.updateNotice;
-    return notice
-      ? `${notice.latest_version}|${String(notice.restart_required)}|${String(notice.in_app_update_ready)}`
-      : "";
-  });
-
-  createEffect(
-    () => noticeResetKey(),
-    () => {
-      setLocalStatus(null);
-    },
-  );
-
-  const handleInstallUpdate = async (): Promise<void> => {
-    if (localInstallingRef || (props.updateInstallState?.installing ?? false)) return;
-    localInstallingRef = true;
-    setLocalInstalling(true);
-    setLocalStatus(null);
-    try {
-      const outcome = await installInAppUpdate();
-      const trimmed = outcome.trim();
-      if (trimmed) {
-        setLocalStatus(trimmed);
-      }
-    } catch (error) {
-      const raw = error instanceof Error ? error.message : String(error);
-      setLocalStatus(raw.trim() || "Failed to install update");
-    } finally {
-      localInstallingRef = false;
-      setLocalInstalling(false);
-    }
-  };
 
   const cliLink = () => props.setupStatus?.cli_link;
 
@@ -2553,10 +2420,9 @@ export function SettingsWindow(props: SettingsWindowProps) {
                     <Show when={group()}>
                       {(g) => {
                         const provider = () => g().primary;
-                        const connector = () => connectorByProvider().get(providerId);
                         const subtitle = () => {
                           const p = provider();
-                          const base = unifiedProviderSubtitle(p, connector());
+                          const base = unifiedProviderSubtitle(p);
                           const accounts = g().accounts;
                           if (accounts.length >= 2) {
                             const degradedSiblings = accounts.filter(
@@ -2571,15 +2437,7 @@ export function SettingsWindow(props: SettingsWindowProps) {
                           }
                           return base;
                         };
-                        const connKind = () => connector()?.state.kind ?? "disconnected";
                         const budgetKind = () => providerBudgetKind(providerId, g().accounts);
-                        const isActiveLocalCli = () => {
-                          const p = provider();
-                          return (
-                            p.state.status === "active" &&
-                            (p.source_health === "live_local" || p.source_health === "live_api")
-                          );
-                        };
                         return (
                           <div class="pace-s-row" data-settings-provider-row={providerId}>
                             <div class="flex min-w-0 items-center gap-2.5">
@@ -2664,134 +2522,21 @@ export function SettingsWindow(props: SettingsWindowProps) {
                                     class="pace-s-sub block"
                                     style={{ color: "var(--muted-soft)" }}
                                   >
-                                    <InlineCodeText text="Custom plugin-reported credit balance." />
+                                    <InlineCodeText text="Custom provider credit balance." />
                                   </span>
                                 </Show>
                               </div>
                             </div>
 
                             <div class="flex shrink-0 items-center gap-1.5">
-                              <Show when={connKind() === "signing_in"}>
-                                <button
-                                  type="button"
-                                  aria-label={`Focus ${provider().display_name} sign-in`}
-                                  disabled={props.setupBusy || !props.onConnectWebProvider}
-                                  onClick={() => props.onConnectWebProvider?.(providerId)}
-                                  class="pace-btn min-h-6 cursor-pointer px-2.5 py-0.5 text-[11.5px] font-medium disabled:cursor-default disabled:opacity-60"
-                                >
-                                  Focus
-                                </button>
-                                <button
-                                  type="button"
-                                  aria-label={`Cancel ${provider().display_name} sign-in`}
-                                  disabled={props.setupBusy || !props.onDisconnectWebProvider}
-                                  onClick={() => props.onDisconnectWebProvider?.(providerId)}
-                                  class="pace-btn min-h-6 cursor-pointer px-2.5 py-0.5 text-[11.5px] font-medium disabled:cursor-default disabled:opacity-60"
+                              <Show when={provider().state.status === "active"}>
+                                <span
+                                  class="inline-flex items-center gap-1.5 text-[11.5px] font-medium"
                                   style={{ color: "var(--muted)" }}
                                 >
-                                  Cancel
-                                </button>
-                              </Show>
-
-                              <Show when={connKind() === "needs_attention"}>
-                                {(() => {
-                                  const isDisconnectIncomplete = () => {
-                                    const state = connector()?.state;
-                                    return (
-                                      state?.kind === "needs_attention" &&
-                                      state.attention_kind === "disconnect_incomplete"
-                                    );
-                                  };
-                                  return (
-                                    <>
-                                      <Show when={!isDisconnectIncomplete()}>
-                                        <button
-                                          type="button"
-                                          aria-label={`Reconnect ${provider().display_name}`}
-                                          disabled={props.setupBusy || !props.onConnectWebProvider}
-                                          onClick={() => props.onConnectWebProvider?.(providerId)}
-                                          class="pace-btn min-h-6 cursor-pointer px-2.5 py-0.5 text-[11.5px] font-medium disabled:cursor-default disabled:opacity-60"
-                                          style={{
-                                            "border-color": "var(--warn)",
-                                            color: "var(--warn)",
-                                          }}
-                                        >
-                                          Reconnect
-                                        </button>
-                                      </Show>
-                                      <button
-                                        type="button"
-                                        aria-label={`Disconnect ${provider().display_name}`}
-                                        disabled={props.setupBusy || !props.onDisconnectWebProvider}
-                                        onClick={() => props.onDisconnectWebProvider?.(providerId)}
-                                        class="pace-btn min-h-6 cursor-pointer px-2.5 py-0.5 text-[11.5px] font-medium disabled:cursor-default disabled:opacity-60"
-                                        style={
-                                          isDisconnectIncomplete()
-                                            ? {
-                                                "border-color": "var(--warn)",
-                                                color: "var(--warn)",
-                                              }
-                                            : { color: "var(--muted)" }
-                                        }
-                                      >
-                                        Disconnect
-                                      </button>
-                                    </>
-                                  );
-                                })()}
-                              </Show>
-
-                              <Show when={connKind() === "connected"}>
-                                <button
-                                  type="button"
-                                  aria-label={`Sync ${provider().display_name}`}
-                                  disabled={
-                                    props.setupBusy ||
-                                    Boolean(connector()?.syncing) ||
-                                    !props.onRefreshWebProvider
-                                  }
-                                  onClick={() => props.onRefreshWebProvider?.(providerId)}
-                                  class="pace-btn min-h-6 cursor-pointer px-2.5 py-0.5 text-[11.5px] font-medium disabled:cursor-default disabled:opacity-60"
-                                >
-                                  {connector()?.syncing ? "Syncing…" : "Sync"}
-                                </button>
-                                <button
-                                  type="button"
-                                  aria-label={`Disconnect ${provider().display_name}`}
-                                  disabled={props.setupBusy || !props.onDisconnectWebProvider}
-                                  onClick={() => props.onDisconnectWebProvider?.(providerId)}
-                                  class="pace-btn min-h-6 cursor-pointer px-2.5 py-0.5 text-[11.5px] font-medium disabled:cursor-default disabled:opacity-60"
-                                  style={{ color: "var(--muted)" }}
-                                >
-                                  Disconnect
-                                </button>
-                              </Show>
-
-                              <Show when={connKind() === "disconnected"}>
-                                <Show
-                                  when={!isActiveLocalCli() && Boolean(connector())}
-                                  fallback={
-                                    <Show when={provider().state.status === "active"}>
-                                      <span
-                                        class="inline-flex items-center gap-1.5 text-[11.5px] font-medium"
-                                        style={{ color: "var(--muted)" }}
-                                      >
-                                        <i aria-hidden="true" class="pace-status-dot" />
-                                        Connected
-                                      </span>
-                                    </Show>
-                                  }
-                                >
-                                  <button
-                                    type="button"
-                                    aria-label={`Sign in to ${provider().display_name}`}
-                                    disabled={props.setupBusy || !props.onConnectWebProvider}
-                                    onClick={() => props.onConnectWebProvider?.(providerId)}
-                                    class="pace-btn min-h-6 cursor-pointer px-2.5 py-0.5 text-[11.5px] font-medium disabled:cursor-default disabled:opacity-60"
-                                  >
-                                    Sign in
-                                  </button>
-                                </Show>
+                                  <i aria-hidden="true" class="pace-status-dot" />
+                                  Connected
+                                </span>
                               </Show>
                             </div>
                           </div>
@@ -2806,8 +2551,8 @@ export function SettingsWindow(props: SettingsWindowProps) {
             <p class="pace-s-note">
               Claude Code, Codex, Gemini, GitHub Copilot, and Grok sync automatically once their
               CLIs are signed in (Copilot through GitHub CLI). OpenCode’s CLI reports usage but not
-              limits, so it needs web sign-in or an allowance file. Only connected providers appear
-              in your popover and menu bar selector.
+              limits; set a local spend budget with `pace budget set` or provide an allowance file.
+              Only connected providers appear in your popover and menu bar selector.
             </p>
 
             <AllowanceCompareCard snapshot={props.snapshot} />
@@ -2885,7 +2630,7 @@ export function SettingsWindow(props: SettingsWindowProps) {
           <div id="settings-panel-general" role="tabpanel" aria-labelledby="settings-tab-general">
             <h1 class="mb-3.5 text-[15px] font-semibold tracking-tight">General</h1>
 
-            <div class="pace-s-group-label">Startup &amp; Updates</div>
+            <div class="pace-s-group-label">Startup</div>
             <div class="pace-s-group">
               <Show when={props.setupStatus?.launch_at_login_supported}>
                 <div class="pace-s-row">
@@ -2941,76 +2686,12 @@ export function SettingsWindow(props: SettingsWindowProps) {
                 </div>
               </Show>
 
-              <Show when={props.onCheckUpdates}>
-                <div class="pace-s-row">
-                  <div class="min-w-0">
-                    Updates
-                    <span
-                      class="pace-s-sub break-words [overflow-wrap:anywhere]"
-                      title={
-                        props.updateCheckMessage
-                          ? `Pace ${props.uiAppearance.app_version} · ${props.updateCheckMessage}`
-                          : undefined
-                      }
-                    >
-                      {props.updateCheckMessage
-                        ? `Pace ${props.uiAppearance.app_version} · ${props.updateCheckMessage}`
-                        : `Pace ${props.uiAppearance.app_version}`}
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    disabled={props.checkingUpdates}
-                    onClick={() => props.onCheckUpdates?.()}
-                    class="pace-btn min-h-6 shrink-0 cursor-pointer px-2.5 py-0.5 text-[11.5px] font-medium disabled:cursor-default disabled:opacity-60"
-                  >
-                    {props.checkingUpdates ? "Checking…" : "Check Now"}
-                  </button>
+              <div class="pace-s-row">
+                <div class="min-w-0">
+                  Version
+                  <span class="pace-s-sub">Pace {props.uiAppearance.app_version}</span>
                 </div>
-              </Show>
-
-              <Show when={Boolean(props.updateNotice) || Boolean(installStatusMessage())}>
-                <div class="pace-s-row">
-                  <div class="min-w-0 text-[11.5px] break-words [overflow-wrap:anywhere]">
-                    <Show when={props.updateNotice}>
-                      {(notice) => (
-                        <div>
-                          {notice().restart_required
-                            ? "Updated on disk · Restart pace from tray"
-                            : notice().in_app_update_ready
-                              ? `v${notice().current_version} → v${notice().latest_version} · Signed update ready`
-                              : `v${notice().current_version} → v${notice().latest_version} · ${notice().channel_hint}`}
-                        </div>
-                      )}
-                    </Show>
-                    <Show when={installStatusMessage()}>
-                      {(msg) => (
-                        <span class="pace-s-sub" style={{ color: "var(--muted)" }}>
-                          {msg()}
-                        </span>
-                      )}
-                    </Show>
-                  </div>
-                  <Show
-                    when={
-                      props.updateNotice &&
-                      !props.updateNotice.restart_required &&
-                      props.updateNotice.in_app_update_ready
-                    }
-                  >
-                    <button
-                      type="button"
-                      disabled={isInstalling()}
-                      onClick={() => {
-                        void handleInstallUpdate();
-                      }}
-                      class="pace-btn min-h-6 shrink-0 cursor-pointer px-2.5 py-0.5 text-[11px] font-medium disabled:cursor-default disabled:opacity-60"
-                    >
-                      {isInstalling() ? "Installing…" : "Install & Restart"}
-                    </button>
-                  </Show>
-                </div>
-              </Show>
+              </div>
             </div>
 
             <div class="pace-s-group-label">Notifications</div>

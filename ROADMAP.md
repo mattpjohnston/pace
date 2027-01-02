@@ -30,7 +30,8 @@ This roadmap carries no release dates. Items move forward once their checks pass
 - Closed Tier C follow-ups: mid-sweep config/timeout retention tests, explicit `hint` docs/tests, configured `short_code` in custom reset notifications, and symlink regression assertions (`#95`, closes `#87`).
 - Completed pacing precision and Layer 0 ranking (`#96`, `#97`, closes `#89`): canonical `WindowUrgencyKey` ranking (`0%/0%` rollover, projected-lockout `BurningHot` order, `account_active == Some(false)` exclusion, hard vs `is_local_budget`, fresh vs `SnapshotCache`), unified Rust/TS ranking with a shared parity fixture, fixed early-window warm-up guards (`EarlyBurst`, `50%` override, no sticky reset-notification arming), honest `elapsed == 0` burst rendering, `BulletBar` `≥10×` overrun display, `OnPace` headroom (`on pace (+N%)`), conservative integer-ppm sustainable burn rates (`%/hr` or `%/d`), Z3 QF_NIA Theorems 9-14 (`17/17 unsat`), and expanded fleet simulation coverage.
 - Hardened signal accuracy and local log deduplication (`#99`, Issue `#90`): Unix `(dev, ino)` hardlink deduplication with persisted ledger `file_id` across warm-cache unlink/prepend transitions, cross-root Kimi and pre-truncation Copilot OTel dedup, consistent `ts_inferred` propagation and explicit-over-inferred timestamp precedence across all 5 core scanners, Codex `parent_thread_id` / subagent prefix absorption, OpenCode mixed-provider `pricing_note` qualification, bounded `claude-statusline.json` reads with legacy `rex-quota/` fallback, `<synthetic>` attribution filtering, `cred_fingerprint` scoping for statusline-to-OAuth enrichment, Antigravity epoch-0 reset and unknown group-label guards, and optional Cursor export ID deduplication.
-- Completed CLI-first agent ergonomics, handoff parity, and wake resilience (`#101`, `#102`, `#103`, `#104`, `#105`, `#106`, `#107`, closes `#91`): opt-in `--fail-on` and `--max-used-pct` preflight exit code `3` on `pace status`, decision-field parity in `pace status --format toon` plus compact `pace spend --format toon`, TUI Inspector OSC 52 `Copy ref` (`y`, `obs-<hex>`) handoff parity, prefix-safe `pace setup --systemd` launcher resolution and `ExecStart` quoting, deduplicated 48h banked-reset expiry alerts, and quiet post-wake offline retries (`2s`/`4s`/`8s`/`16s`/`32s`) in `pace-desktop` preserving retained active snapshots until a local network route returns or retries exhaust.
+- Completed CLI-first agent ergonomics, handoff parity, and wake resilience (`#101`, `#102`, `#103`, `#104`, `#105`, `#106`, `#107`, closes `#91`): opt-in `--fail-on` and `--max-used-pct` preflight exit code `3` on `pace status`, TUI Inspector OSC 52 `Copy ref` (`y`, `obs-<hex>`) handoff parity, prefix-safe `pace setup --systemd` launcher resolution and `ExecStart` quoting, deduplicated 48h banked-reset expiry alerts, and quiet post-wake offline retries (`2s`/`4s`/`8s`/`16s`/`32s`) in `pace-desktop` preserving retained active snapshots until a local network route returns or retries exhaust.
+- Retired fragile in-app web-login scraping, `--format toon`, Tier C `providers.toml` command plugins, and the bespoke in-app self-updater so Pace stays focused on local CLI/statusline/spend/Tier B probes and package-manager updates.
 
 ## Shipped in v1.6.0
 
@@ -51,8 +52,8 @@ This roadmap carries no release dates. Items move forward once their checks pass
 ### Multi-client quota visibility, probe resilience, and cross-family coverage (Issue `#111`)
 
 - Harden `grok usage --json` timeout streaks (`crates/providers/src/grok_ultra.rs`) and concurrent OpenCode SQLite lock contention (`crates/providers/src/opencode_go.rs`, `spend.rs`) so periodic quota sweeps preserve stale snapshots cleanly and never stall active workers.
-- Evaluate Amp allowance/credit visibility under `docs/PRODUCT.md` and `AGENTS.md` credential boundaries (Tier A/B/C feasibility without plaintext keys or cookie scraping).
-- Evaluate surfacing a pure read-only cross-family review-deadlock / available-family-count signal in `pace status --format json|toon` so operators and orchestrators know when only one model family remains available (observation only; no auto-routing).
+- Evaluate Amp allowance/credit visibility under `docs/PRODUCT.md` and `AGENTS.md` credential boundaries (Tier A/B feasibility without plaintext keys or cookie scraping).
+- Evaluate surfacing a pure read-only cross-family review-deadlock / available-family-count signal in `pace status --format json` so operators and orchestrators know when only one model family remains available (observation only; no auto-routing).
 
 ### Daily-driver ergonomics and agent output (Issue `#26`)
 
@@ -74,13 +75,7 @@ This roadmap carries no release dates. Items move forward once their checks pass
 
 - Record optional `used_ppm: Option<u32>` on `AllowanceHistoryPoint` and compute Z3-verified (Theorem 13) Layer 2 recent burn slopes guarded by `min_dt`, `min_du`, and strict gap/reset breaks. Evaluate attaching `7d` history alongside the shortest window.
 
-### Companion MV3 browser extension (Issue `#7`)
-
-- Gate `apps/extension` on three verified contract prerequisites before starting implementation: account-scoped `web-telemetry` v2, explicit source precedence with partial-window downgrade guards, and `|ext|` allowance-history cleanup plus Native Messaging manifest revocation.
-- Prove one browser and one provider pair first (Chrome/Chromium + Claude or ChatGPT) with minimal single-origin `host_permissions` and Firefox `data_collection_permissions` before generalizing.
-- Keep isolated WebView sign-in expansion frozen while CLI and account-scoped observation contracts stabilize.
-
 ### Optional cross-machine continuity and declarative balance specs (Issue `#93`)
 
 - Consider optional single-writer peer receipt files (`<host_id>.status.json`, `<host_id>.spend.ndjson`) only after event identity and cross-client deduplication rules are proven. Never sum overlapping reports as separate spend, tolerate sync conflict copies safely, and show stale age and actual gaps when a peer is offline without requiring a mandatory daemon, hosted service, or account.
-- Evaluate declarative HTTPS GET JSON-pointer balance specs reusing the `pace-api-key` OS secret store and stdin-piped `curl --disable -K -` (zero plaintext keys in config files), optional Windows WSL non-secret telemetry discovery after `#67`, and optional stdio MCP only if real client demand warrants it beyond `--format toon` and `--fail-on` exit `3`.
+- Evaluate declarative HTTPS GET JSON-pointer balance specs reusing the `pace-api-key` OS secret store and stdin-piped `curl --disable -K -` (zero plaintext keys in config files), optional Windows WSL non-secret telemetry discovery after `#67`, and optional stdio MCP only if real client demand warrants it beyond `--format json` and `--fail-on` exit `3`.

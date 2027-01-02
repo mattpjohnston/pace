@@ -559,6 +559,45 @@ fn build_cached_window(
     ))
 }
 
+const MAX_PLAN_LABEL_CHARS: usize = 64;
+
+/// Sanitizes untrusted telemetry text by replacing control characters, collapsing whitespace,
+/// and bounding the result to `max_chars` Unicode scalar values.
+#[must_use]
+pub(crate) fn sanitize_telemetry_text(raw: &str, max_chars: usize) -> Option<String> {
+    if max_chars == 0 {
+        return None;
+    }
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let bounded: String = collapsed.chars().take(max_chars).collect();
+    let trimmed = bounded.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+/// Sanitizes an account scope label without silently truncating oversized identifiers,
+/// treating labels exceeding `MAX_PLAN_LABEL_CHARS` as unverified (`None`).
+#[must_use]
+pub(crate) fn sanitize_account_label(raw: &str) -> Option<NonEmptyLabel> {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() || collapsed.chars().count() > MAX_PLAN_LABEL_CHARS {
+        None
+    } else {
+        NonEmptyLabel::new(collapsed).ok()
+    }
+}
+
 fn normalize_cached_reset_tokens(
     raw: Option<&CachedResetTokens>,
     now: u64,
@@ -579,12 +618,12 @@ fn normalize_cached_reset_tokens(
     let scope_label = rt
         .scope_label
         .as_deref()
-        .and_then(|s| crate::web_telemetry::sanitize_telemetry_text(s, MAX_RESET_SCOPE_LABEL_CHARS))
+        .and_then(|s| sanitize_telemetry_text(s, MAX_RESET_SCOPE_LABEL_CHARS))
         .and_then(|s| NonEmptyLabel::new(s).ok());
     let redeem_hint = rt
         .redeem_hint
         .as_deref()
-        .and_then(|s| crate::web_telemetry::sanitize_telemetry_text(s, MAX_RESET_REDEEM_HINT_CHARS))
+        .and_then(|s| sanitize_telemetry_text(s, MAX_RESET_REDEEM_HINT_CHARS))
         .and_then(|s| NonEmptyLabel::new(s).ok());
     let summary = ResetTokensSummary {
         available_count: rt.available_count,
@@ -704,7 +743,7 @@ pub fn snapshot_from_cache(
     let account_label = entry
         .account_label
         .as_deref()
-        .and_then(crate::web_telemetry::sanitize_account_label);
+        .and_then(sanitize_account_label);
 
     // Derive attribution strictly from the cache entry so unverified local session data never leaks in.
     let top_attribution = entry.top_attribution.as_ref().and_then(|attr| {
@@ -757,7 +796,7 @@ pub fn snapshot_from_cached_account(
     detected_path: Option<String>,
     now_secs: u64,
 ) -> Option<ProviderSnapshot> {
-    let account_label = crate::web_telemetry::sanitize_account_label(&account.account_label)?;
+    let account_label = sanitize_account_label(&account.account_label)?;
     let make_account_degraded = |reason: &str| {
         let mut snap = make_degraded(id, detected_path.clone(), reason);
         snap.account_label = Some(account_label.clone());
@@ -1479,9 +1518,10 @@ fn format_claude_clears_scope(active: &[ActiveGrant<'_>]) -> Option<NonEmptyLabe
     active
         .iter()
         .find_map(|g| {
-            g.raw.label.as_deref().and_then(|s| {
-                crate::web_telemetry::sanitize_telemetry_text(s, MAX_RESET_SCOPE_LABEL_CHARS)
-            })
+            g.raw
+                .label
+                .as_deref()
+                .and_then(|s| sanitize_telemetry_text(s, MAX_RESET_SCOPE_LABEL_CHARS))
         })
         .and_then(|s| NonEmptyLabel::new(s).ok())
 }
@@ -1631,12 +1671,9 @@ pub(crate) fn parse_codex_reset_credits(
             let scope = live_rows
                 .iter()
                 .find_map(|(row, _)| {
-                    row.title.as_deref().and_then(|s| {
-                        crate::web_telemetry::sanitize_telemetry_text(
-                            s,
-                            MAX_RESET_SCOPE_LABEL_CHARS,
-                        )
-                    })
+                    row.title
+                        .as_deref()
+                        .and_then(|s| sanitize_telemetry_text(s, MAX_RESET_SCOPE_LABEL_CHARS))
                 })
                 .and_then(|s| NonEmptyLabel::new(s).ok())
                 .or_else(|| {
@@ -1724,7 +1761,7 @@ fn json_first_label(
 ) -> Option<NonEmptyLabel> {
     keys.iter()
         .find_map(|k| obj.get(*k).and_then(serde_json::Value::as_str))
-        .and_then(|s| crate::web_telemetry::sanitize_telemetry_text(s, MAX_RESET_SCOPE_LABEL_CHARS))
+        .and_then(|s| sanitize_telemetry_text(s, MAX_RESET_SCOPE_LABEL_CHARS))
         .and_then(|s| NonEmptyLabel::new(s).ok())
 }
 

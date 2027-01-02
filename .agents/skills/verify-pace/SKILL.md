@@ -12,10 +12,10 @@ Read [`features/README.md`](./features/README.md) first, then follow the matchin
 ## Surfaces and isolation
 
 - **Primary surfaces:**
-  - **CLI (`target/debug/pace`):** Layer 0 status formats (`text`, `json`, `toon`, `waybar`, `tmux`, `starship`), `doctor`, `inspect`, `spend`/`usage`, `setup`, `hook claude-statusline`, and `sim`.
+  - **CLI (`target/debug/pace`):** Layer 0 status formats (`text`, `json`, `waybar`, `tmux`, `starship`), `doctor`, `inspect`, `spend`/`usage`, `setup`, `hook claude-statusline`, and `sim`.
   - **Interactive TUI (`pace tui`):** Layer 1 Compact HUD and Layer 2 Inspector and Spend screens driven in an isolated PTY.
   - **Desktop frontend GUI (`apps/gui`):** Layer 1 `376px` popover sheet with filter rail and inline trace scrubber, plus Layer 2 Settings window (`/?window=settings&tab=<tab>`) served by Vite on a per-run ephemeral `127.0.0.1` port and driven with Playwright headless Chromium.
-- **Isolation:** Each run gets its own `--run-dir` containing a disposable copy of `crates/providers/tests/fixtures/<fixture>`, an empty isolated `HOME` (`XDG_CACHE_HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`), `PATH=""`, `TZ=UTC`, `PACE_NO_UPDATE_CHECK=1`, and a free localhost port for Vite. Concurrent runs do not share ports, caches, or state.
+- **Isolation:** Each run gets its own `--run-dir` containing a disposable copy of `crates/providers/tests/fixtures/<fixture>`, an empty isolated `HOME` (`XDG_CACHE_HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`), `PATH=""`, `TZ=UTC`, and a free localhost port for Vite. Concurrent runs do not share ports, caches, or state.
 - **Exception for full Playwright spec suite:** `pnpm --dir apps/gui e2e` (`apps/gui/playwright.config.ts`) binds `127.0.0.1:1420`. `verify-pace suite --target gui-e2e` refuses to run if port `1420` is already occupied and sets `PACE_E2E_PREVIEW=1` so Playwright rebuilds `dist/` and never silently reuses a server from another checkout. Do not run two `gui-e2e` suites concurrently.
 - **Shared-host build discipline:** On shared or memory-constrained hosts, run heavy Cargo/pnpm builds through `bg-compute`, one at a time. The helper wraps `--build` and `suite` invocations with `bg-compute` automatically when `bg-compute` is on `PATH`.
 
@@ -175,5 +175,4 @@ Run `.agents/skills/verify-pace/scripts/verify-pace --help` or `<subcommand> --h
 The following capabilities require real credentials, external provider endpoints, or a native OS desktop session and are explicitly out of scope for local synthetic verification (also noted per feature in `features/*.md`):
 
 - Live provider CLI/API probes (`agy usage --json`, `codex app-server`, `gh api copilot_internal/user`, `opencode stats`, `grok usage --json`, and Claude OAuth `GET https://api.anthropic.com/api/oauth/usage` with `~/.claude/.credentials.json` or macOS Keychain).
-- Isolated in-app WebView sign-in against live portals (`claude.ai`, `chatgpt.com`, `gemini.google.com`, `opencode.ai`, `grok.com`).
-- Native `pace-desktop` OS tray icon rendering, OS vibrancy/blur, login-item registration, and signed Tauri/GitHub Release updates (`pace update`).
+- Native `pace-desktop` OS tray icon rendering, OS vibrancy/blur, and login-item registration.

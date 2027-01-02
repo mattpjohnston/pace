@@ -508,7 +508,6 @@ fn backdate_cached_snapshot(
         cached_file["claude_auth"]["kind"].as_str(),
         Some("non_oauth")
     );
-    assert!(cached_file["web_state_fingerprint"].is_string());
 
     let orig_captured = cached_file["captured_at_unix_secs"]
         .as_u64()
@@ -1121,19 +1120,19 @@ fn cli_ambient_stale_cache_deduplicates_detached_background_refresh() -> Result<
 
 #[cfg(unix)]
 #[test]
-fn cli_ambient_stale_cache_does_not_serve_invalidated_web_fingerprint() -> Result<(), Box<dyn Error>>
-{
+fn cli_ambient_stale_cache_does_not_serve_invalidated_statusline_fingerprint()
+-> Result<(), Box<dyn Error>> {
     let tmp = TempDir::new()?;
     let home = tmp.path();
     let cache_dir = home.join(".cache");
-    let web_dir = cache_dir.join("pace/web-telemetry");
+    let pace_cache = cache_dir.join("pace");
     fs::create_dir_all(home.join(".claude"))?;
-    fs::create_dir_all(&web_dir)?;
+    fs::create_dir_all(&pace_cache)?;
 
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     let bin = env!("CARGO_BIN_EXE_pace");
 
-    // Seed initial snapshot with no web telemetry.
+    // Seed initial snapshot with no statusline reading.
     let seed = Command::new(bin)
         .args(["status", "--format", "json", "--fresh"])
         .env("HOME", home)
@@ -1145,19 +1144,19 @@ fn cli_ambient_stale_cache_does_not_serve_invalidated_web_fingerprint() -> Resul
         .output()?;
     assert!(seed.status.success());
 
-    // Backdate snapshot to 120s (stale range) and mutate web-telemetry to invalidate fingerprint.
-    let snapshot_path = cache_dir.join("pace/last-snapshot.json");
+    // Backdate snapshot to 120s (stale range) and write claude-statusline.json to invalidate fingerprint.
+    let snapshot_path = pace_cache.join("last-snapshot.json");
     let _ = backdate_all_providers_in_snapshot(&snapshot_path, 120)?;
     fs::write(
-        web_dir.join("claude-pro.json"),
+        pace_cache.join("claude-statusline.json"),
         format!(
-            r#"{{"schema_version":1,"provider":"claude_pro","source":"webview","plan_label":"Claude Pro","captured_at_unix_secs":{},"windows":[{{"kind":"rolling_5h","used_ratio":0.52,"resets_at_unix":{}}}]}}"#,
+            r#"{{"observed_at":{},"rate_limits":{{"five_hour":{{"used_percentage":52.0,"resets_at":{}}}}}}}"#,
             now,
             now + 10_000
         ),
     )?;
 
-    // Ambient read must NOT serve mismatched stale cache; it must probe live and reflect web_session.
+    // Ambient read must NOT serve mismatched stale cache; it must probe live and reflect live_local.
     let after = Command::new(bin)
         .args(["status", "--format", "json"])
         .env("HOME", home)
@@ -1170,7 +1169,7 @@ fn cli_ambient_stale_cache_does_not_serve_invalidated_web_fingerprint() -> Resul
     assert!(after.status.success());
     let after_json: Value = serde_json::from_slice(&after.stdout)?;
     let claude = provider_json(&after_json, "claude_pro")?;
-    assert_eq!(claude["source_health"].as_str(), Some("web_session"));
+    assert_eq!(claude["source_health"].as_str(), Some("live_local"));
     assert!(claude.get("last_attempt").is_none());
     let used = claude["state"]["windows"][0]["used"]
         .as_f64()
