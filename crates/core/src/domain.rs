@@ -638,6 +638,15 @@ impl CustomProviderId {
         ],
     };
 
+    /// Reserved validated identifier (`"custom:budgets"`) for `budgets.json` configuration diagnostics.
+    pub const BUDGETS_CONFIG_ERROR: Self = Self {
+        len: 14,
+        bytes: [
+            b'c', b'u', b's', b't', b'o', b'm', b':', b'b', b'u', b'd', b'g', b'e', b't', b's', 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ],
+    };
+
     /// Validates a custom provider slug (`[a-z0-9][a-z0-9_-]{1,31}`) and stores `"custom:<slug>"`.
     ///
     /// # Errors

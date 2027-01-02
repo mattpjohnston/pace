@@ -920,7 +920,13 @@ fn probe_all_with_registry_detailed(
             )
         }
         crate::budgets::BudgetsLoad::Corrupt(ref err) => {
-            tracing::warn!(reason = %err, "ignoring corrupt budgets.json");
+            tracing::warn!(reason = %err, "surfacing corrupt budgets.json diagnostic");
+            let cfg_path = crate::budgets::budgets_config_path_for_fs(fs);
+            normalized.push(crate::budgets::make_budgets_config_error_snapshot(
+                cfg_path.as_deref(),
+                err,
+                dashboard_now,
+            ));
             crate::budgets::AttachedBudgetsMap::new()
         }
         crate::budgets::BudgetsLoad::Missing => crate::budgets::AttachedBudgetsMap::new(),
@@ -2611,6 +2617,9 @@ fn strip_single_local_budget_provider(
     mut p: ProviderSnapshot,
     attached_budgets: &crate::budgets::AttachedBudgetsMap,
 ) -> Option<ProviderSnapshot> {
+    if p.id == ProviderId::Custom(pace_core::CustomProviderId::BUDGETS_CONFIG_ERROR) {
+        return None;
+    }
     let clear_withheld = |att: Option<pace_core::RefreshAttempt>| {
         att.filter(|a| {
             a.detail
@@ -4048,7 +4057,7 @@ mod tests {
                 account_label: None,
                 account_active: None,
                 source_health: SourceHealth::DetectedNoApi,
-                detected_path: Some("/Users/matt/.grok".to_owned()),
+                detected_path: Some("/Users/user/.grok".to_owned()),
                 state: ProviderState::Degraded {
                     reason: label("command `grok` timed out after 15000ms"),
                 },
@@ -4087,7 +4096,7 @@ mod tests {
                 account_label: None,
                 account_active: None,
                 source_health: SourceHealth::LiveLocal,
-                detected_path: Some("/Users/matt/.grok".to_owned()),
+                detected_path: Some("/Users/user/.grok".to_owned()),
                 state: ProviderState::Active {
                     plan_label: label("Grok Ultra"),
                     windows: vec![win],
@@ -4311,7 +4320,7 @@ mod tests {
                     ProviderId::ChatGptPlus,
                     "ChatGPT Plus",
                     "Codex",
-                    "/Users/matt/.codex",
+                    "/Users/user/.codex",
                     "ChatGPT Plus",
                     vec![short_5h, live_7d],
                     30,
@@ -4320,7 +4329,7 @@ mod tests {
                     ProviderId::GrokUltra,
                     "Grok Ultra",
                     "Grok",
-                    "/Users/matt/.grok",
+                    "/Users/user/.grok",
                     "Grok Ultra",
                     vec![solo_5h],
                     80,
@@ -4386,7 +4395,7 @@ mod tests {
                 account_label: None,
                 account_active: None,
                 source_health: SourceHealth::LiveLocal,
-                detected_path: Some("/Users/matt/.grok".to_owned()),
+                detected_path: Some("/Users/user/.grok".to_owned()),
                 state: ProviderState::Active {
                     plan_label: label("Grok Ultra"),
                     windows: vec![solo_5h],
@@ -4441,7 +4450,7 @@ mod tests {
                 account_label: None,
                 account_active: None,
                 source_health: SourceHealth::LiveLocal,
-                detected_path: Some("/Users/matt/.grok".to_owned()),
+                detected_path: Some("/Users/user/.grok".to_owned()),
                 state: ProviderState::Active {
                     plan_label: label("Grok Ultra"),
                     windows: vec![short_5h, live_7d],
@@ -13538,6 +13547,32 @@ mod tests {
         std::fs::write(&snap_a, "not-json")?;
         let _ = super::probe_ambient_with(&fs, &cmd, &clock, Some(&dir_b), false, || false);
         assert_eq!(std::fs::read_to_string(&snap_a)?, "not-json");
+        Ok(())
+    }
+
+    #[test]
+    fn corrupt_budgets_json_surfaces_degraded_custom_budgets_entry()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_765_000_000_u64;
+        let tmp = tempfile::TempDir::new()?;
+        let cfg_dir = tmp.path().join(".config/pace");
+        std::fs::create_dir_all(&cfg_dir)?;
+        std::fs::write(cfg_dir.join("budgets.json"), "{not valid json")?;
+        let fs =
+            crate::fs_adapter::RealFileSystem::with_home(tmp.path().to_string_lossy().into_owned());
+        let snap = super::probe_all(
+            &fs,
+            &super::NullCommandRunner,
+            &pace_core::VirtualClock::new(now),
+        );
+        assert!(snap.degraded_count >= 1);
+        let entry = snap
+            .providers
+            .iter()
+            .find(|p| p.id == ProviderId::Custom(pace_core::CustomProviderId::BUDGETS_CONFIG_ERROR))
+            .ok_or("missing custom:budgets degraded entry")?;
+        assert_eq!(entry.source_health, SourceHealth::ParseError);
+        assert!(matches!(entry.state, ProviderState::Degraded { .. }));
         Ok(())
     }
 }

@@ -62,6 +62,7 @@ pub const MAX_PLUGIN_HINT_CHARS: usize = 240;
 pub const MAX_PLUGIN_DEGRADED_HINT_CHARS: usize = 160;
 
 const CONFIG_ERROR_SLUG: &str = "plugins";
+const RESERVED_DIAGNOSTIC_SLUGS: &[&str] = &[CONFIG_ERROR_SLUG, "budgets"];
 const CONFIG_ERROR_DISPLAY_NAME: &str = "Custom plugins";
 const CONFIG_ERROR_SHORT_CODE: &str = "Plugins";
 
@@ -525,9 +526,10 @@ fn validate_providers_config(
     for entry in raw.providers {
         let custom_id = CustomProviderId::new(&entry.id)
             .map_err(|_| format!("{PROVIDERS_CONFIG_FILE_NAME} contains an invalid plugin id"))?;
-        if custom_id.slug() == CONFIG_ERROR_SLUG {
+        if RESERVED_DIAGNOSTIC_SLUGS.contains(&custom_id.slug()) {
             return Err(format!(
-                "custom provider id `{CONFIG_ERROR_SLUG}` is reserved for configuration diagnostics"
+                "custom provider id `{}` is reserved for configuration diagnostics",
+                custom_id.slug()
             ));
         }
         if !seen_ids.insert(custom_id) {

@@ -1,7 +1,9 @@
 use clap::ValueEnum;
 use pace_core::{
-    DashboardSnapshot, PaceStatus, ProviderState, QuotaWindow, summarize_snapshot_freshness,
+    CustomProviderId, DashboardSnapshot, PaceStatus, ProviderId, ProviderState, QuotaWindow,
+    summarize_snapshot_freshness,
 };
+use pace_providers::is_unmatched_budget_account_message;
 
 /// Process exit code returned by `pace status` when an opt-in preflight gate trips.
 pub const PREFLIGHT_TRIPPED_EXIT_CODE: u8 = 3;
@@ -71,6 +73,26 @@ fn eligible_active_windows(snapshot: &DashboardSnapshot) -> Vec<&QuotaWindow> {
         })
         .flatten()
         .collect()
+}
+
+fn has_budget_guard_failure(snapshot: &DashboardSnapshot) -> bool {
+    snapshot.providers.iter().any(|p| {
+        if p.id == ProviderId::Custom(CustomProviderId::BUDGETS_CONFIG_ERROR)
+            && matches!(p.state, ProviderState::Degraded { .. })
+        {
+            return true;
+        }
+        if let ProviderState::Degraded { reason } = &p.state
+            && is_unmatched_budget_account_message(reason.as_str())
+        {
+            return true;
+        }
+        p.last_attempt.as_ref().is_some_and(|att| {
+            att.detail
+                .as_ref()
+                .is_some_and(|d| is_unmatched_budget_account_message(d.as_str()))
+        })
+    })
 }
 
 /// Evaluates opt-in preflight gates against `snapshot` in deterministic severity order.
@@ -159,6 +181,10 @@ pub fn evaluate_status_preflight(
                 threshold,
             });
         }
+    }
+
+    if has_budget_guard_failure(snapshot) {
+        return Some(PreflightTripReason::Degraded);
     }
 
     None
@@ -724,6 +750,64 @@ mod tests {
                     vec![FailOnCondition::Stale, FailOnCondition::Degraded],
                     Some(10),
                 ),
+            ),
+            Some(PreflightTripReason::Degraded)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn corrupt_and_unmatched_budgets_fail_closed_for_exhausted_preflight()
+    -> Result<(), Box<dyn Error>> {
+        let corrupt_budgets = ProviderSnapshot {
+            id: ProviderId::Custom(pace_core::CustomProviderId::BUDGETS_CONFIG_ERROR),
+            display_name: NonEmptyLabel::new("Local budgets")?,
+            short_code: NonEmptyLabel::new("Budgets")?,
+            account_label: None,
+            account_active: None,
+            source_health: SourceHealth::ParseError,
+            detected_path: None,
+            state: ProviderState::Degraded {
+                reason: NonEmptyLabel::new("Local budgets.json error: syntax error")?,
+            },
+            last_attempt: None,
+            reset_tokens: None,
+            quota_model: None,
+            credit_balances: Vec::new(),
+        };
+        let corrupt_snap = build_dashboard(NOW, vec![corrupt_budgets]);
+        assert_eq!(
+            evaluate_status_preflight(&corrupt_snap, &StatusPreflightPolicy::default()),
+            None
+        );
+        assert_eq!(
+            evaluate_status_preflight(
+                &corrupt_snap,
+                &policy(vec![FailOnCondition::Exhausted], None)
+            ),
+            Some(PreflightTripReason::Degraded)
+        );
+
+        let unmatched_active = active_provider(
+            ProviderId::ClaudePro,
+            SourceHealth::LiveLocal,
+            vec![win_5h(0.20, Some(0.50), Some(NOW))?],
+            None,
+            None,
+            Some(RefreshAttempt {
+                kind: RefreshAttemptKind::NeedsAttention,
+                attempted_at_unix_secs: NOW,
+                detail: Some(NonEmptyLabel::new(
+                    "Local budget rule for account 'Wrok' matched no detected account",
+                )?),
+                retry_after_unix_secs: None,
+            }),
+        )?;
+        let unmatched_snap = build_dashboard(NOW, vec![unmatched_active]);
+        assert_eq!(
+            evaluate_status_preflight(
+                &unmatched_snap,
+                &policy(vec![FailOnCondition::Exhausted], None),
             ),
             Some(PreflightTripReason::Degraded)
         );

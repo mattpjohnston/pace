@@ -30,7 +30,7 @@ Fields marked "omitted when absent" use `#[serde(default, skip_serializing_if = 
 | `evaluated_at_unix_secs` | integer (`u64`) | omitted when absent | UNIX timestamp in seconds when cached window countdowns and pace verdicts were evaluated. Defaults to `captured_at_unix_secs` when omitted. |
 | `active_count` | integer (`u8`) | required | Count of provider account entries in `providers[]` whose `state.status` is `"active"`. |
 | `degraded_count` | integer (`u8`) | required | Count of provider account entries in `providers[]` whose `state.status` is `"degraded"`. |
-| `total_providers` | integer (`u8`) | required | Total provider account entries in `providers[]`. Equals `6` for single-account setups with no optional providers detected or configured, and exceeds `6` when optional built-in providers, enabled Tier C custom plugins, `custom:plugins` config diagnostics, or read-only sibling accounts are present. |
+| `total_providers` | integer (`u8`) | required | Total provider account entries in `providers[]`. Equals `6` for single-account setups with no optional providers detected or configured, and exceeds `6` when optional built-in providers, enabled Tier C custom plugins, `custom:plugins`/`custom:budgets` config diagnostics, or read-only sibling accounts are present. |
 | `bottleneck` | `BottleneckSummary` or `null` | nullable | Single highest-pressure eligible active percentage quota window across `providers[]`, or `null` when no eligible active quota window exists (including balance-only accounts or when every non-`account_active: false` provider entry is degraded/unconfigured). Inactive read-only siblings (`account_active: false`) are excluded whenever any provider entry has `account_active` unset or `true`. Eligible windows are ranked lexicographically by `WindowUrgencyKey`: severity tier (`exhausted` > `burning_hot` > active `on_pace`/`early_burst` > active `unknown` > idle `0%`), hard provider limits over `is_local_budget` caps, fresh over `snapshot_cache` or aged (`>= 600s`) observations, then primary metric (longest remaining lockout for `exhausted` with unreset `balance` at `0`, longest projected lockout `resets - eta` then smaller ETA for timed `burning_hot` with unprojected `elapsed == 0` bursts at `0`, highest `used_ppm` then smallest headroom for active `on_pace`/`early_burst`, highest `used_ppm` for active `unknown`). |
 | `providers` | array of `ProviderSnapshot` | required | Ordered provider account entries in canonical provider order. Within a multi-account provider, entries are keyed uniquely by `(id, account_label)`. |
 
@@ -62,7 +62,7 @@ Each element of `providers` describes one provider account entry, keyed uniquely
 
 | Field | Type | Presence | Description |
 | --- | --- | --- | --- |
-| `id` | `ProviderId` string | required | Built-in or custom provider identifier (`custom:<slug>` for custom plugins, including `custom:plugins` when `providers.toml` fails validation). |
+| `id` | `ProviderId` string | required | Built-in or custom provider identifier (`custom:<slug>` for custom plugins, including `custom:plugins` when `providers.toml` fails validation and `custom:budgets` when `budgets.json` fails validation). |
 | `display_name` | string | required | Human-readable provider name (configured `display_name` for enabled custom plugins, or `<slug>` fallback). |
 | `short_code` | string | required | Compact name used in status bars (for example `"Claude"`, `"Gemini"`, `"Codex"`, `"OpenCode"`, `"Grok"`, `"Copilot"`, `"OpenRouter"`, `"Kimi"`, `"DeepSeek"`, `"Cursor"`, `"Aider"`, or configured custom `short_code` / `<slug>`). |
 | `account_label` | string | omitted when absent | Non-secret account or workspace scope label when known. |
@@ -374,6 +374,7 @@ Condition semantics (combined with OR logic and evaluated in deterministic sever
 - `degraded`: trips if any provider has `state.status == "degraded"` (`degraded_count > 0`).
 - `stale`: trips if any non-degraded provider is flagged by `summarize_snapshot_freshness` (active Caller State 2 readings with `source_health == "snapshot_cache"`, aged `>= 600` seconds, or a failing `last_attempt`, as well as `unconfigured` providers with a failing `last_attempt`).
 - `--max-used-pct <N>`: trips if any eligible active quota window has rounded `percent_rounded() >= N` (`99.6%` rounds to `99` and only `100%` reaches `100`, matching displayed readings).
+- Damaged `budgets.json` (`custom:budgets` degraded) or unmatched account-scoped budget rules fail closed with exit code `3` whenever any preflight gate (`--fail-on` or `--max-used-pct`) is enabled.
 
 For multi-account providers, pace and `--max-used-pct` checks skip read-only sibling accounts (`account_active == false`) whenever an active or single-account entry exists, matching bottleneck selection. If `providers` is empty, those checks fall back to `bottleneck`.
 

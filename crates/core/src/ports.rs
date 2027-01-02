@@ -61,7 +61,7 @@ pub trait Clock: Send + Sync {
 
 /// Pure filesystem boundary isolating `pace-core` and provider parsers from OS IO.
 pub trait FileSystem: Send + Sync {
-    /// Returns the user's home directory path (e.g. `/home/matt`) without reading secrets.
+    /// Returns the user's home directory path (e.g. `/home/user`) without reading secrets.
     fn home_dir(&self) -> Option<&str>;
     /// Returns the resolved XDG/platform cache root (e.g. `~/.cache` or `$XDG_CACHE_HOME`).
     fn cache_dir(&self) -> Option<String>;
@@ -85,6 +85,23 @@ pub trait FileSystem: Send + Sync {
     /// Returns [`FsError`] if directory metadata cannot be inspected due to permission or IO errors.
     fn check_real_dir(&self, path: &str) -> Result<bool, FsError> {
         Ok(self.is_real_dir(path))
+    }
+    /// Resolves `path` to an existing directory path, following symlinks on the directory path
+    /// itself while returning `Err` for dangling or unreadable symlink targets.
+    ///
+    /// Returns `Ok(None)` when `path` does not exist or is a non-directory regular file,
+    /// `Ok(Some(resolved))` when `path` resolves to an existing directory, and `Err(FsError)`
+    /// when `path` is a dangling/non-directory symlink or cannot be inspected due to I/O errors.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FsError`] if directory resolution fails due to broken symlinks or I/O errors.
+    fn resolve_dir(&self, path: &str) -> Result<Option<String>, FsError> {
+        if self.check_real_dir(path)? {
+            Ok(Some(path.to_owned()))
+        } else {
+            Ok(None)
+        }
     }
     /// Returns file modification time in whole UNIX seconds.
     ///

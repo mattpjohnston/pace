@@ -21,10 +21,12 @@ use std::fs;
 use std::path::Path;
 
 const MAX_RECENT_CLAUDE_FILES: usize = 12;
+const MAX_CLAUDE_SUBAGENT_DEPTH: usize = 6;
 const CLAUDE_SCAN_BYTES: usize = 4 * 1024 * 1024;
 const CLAUDE_KEPT_BYTES: usize = 512 * 1024;
 const STATUSLINE_STALE_SECS: u64 = 86_400;
 const STATUSLINE_LIVE_PREFER_SECS: u64 = 300;
+const STATUSLINE_RESET_JITTER_SECS: u64 = 60;
 
 const CLAUDE_OAUTH_USAGE_URL: &str =
     "https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1";
@@ -68,29 +70,31 @@ struct ParsedLineSample {
     model: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct ClaudeStatuslineCache {
     #[serde(default)]
     observed_at: u64,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     cred_fingerprint: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     rate_limits: Option<ClaudeStatuslineLimits>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct ClaudeStatuslineLimits {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     five_hour: Option<ClaudeWindowMetric>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     seven_day: Option<ClaudeWindowMetric>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 struct ClaudeWindowMetric {
     used_percentage: f64,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     resets_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    observed_at: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -115,13 +119,29 @@ struct ClaudeMessage {
 
 #[derive(Debug, Deserialize)]
 struct ClaudeTokenUsage {
-    #[serde(default, rename = "input_tokens")]
+    #[serde(
+        default,
+        rename = "input_tokens",
+        deserialize_with = "crate::spend::deserialize_null_default_u64"
+    )]
     input: u64,
-    #[serde(default, rename = "output_tokens")]
+    #[serde(
+        default,
+        rename = "output_tokens",
+        deserialize_with = "crate::spend::deserialize_null_default_u64"
+    )]
     output: u64,
-    #[serde(default, rename = "cache_read_input_tokens")]
+    #[serde(
+        default,
+        rename = "cache_read_input_tokens",
+        deserialize_with = "crate::spend::deserialize_null_default_u64"
+    )]
     cache_read_input: u64,
-    #[serde(default, rename = "cache_creation_input_tokens")]
+    #[serde(
+        default,
+        rename = "cache_creation_input_tokens",
+        deserialize_with = "crate::spend::deserialize_null_default_u64"
+    )]
     cache_creation_input: u64,
 }
 
@@ -145,6 +165,33 @@ struct ParsedClaudeAttribution {
     cache_read_total: u64,
     buckets_5h: [u64; 10],
     samples_count: usize,
+}
+
+fn collect_recent_subagent_jsonl(
+    fs: &dyn FileSystem,
+    dir: &str,
+    cutoff: u64,
+    depth: usize,
+    found: &mut Vec<(u64, String)>,
+) {
+    let Ok(entries) = fs.list_dir(dir) else {
+        return;
+    };
+    for name in entries {
+        let child = join_path(dir, &[&name]);
+        let is_jsonl = Path::new(&name)
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("jsonl"));
+        if is_jsonl {
+            if let Ok(mtime) = fs.mtime_unix_secs(&child)
+                && mtime >= cutoff
+            {
+                found.push((mtime, child));
+            }
+        } else if depth < MAX_CLAUDE_SUBAGENT_DEPTH && fs.is_dir(&child) {
+            collect_recent_subagent_jsonl(fs, &child, cutoff, depth + 1, found);
+        }
+    }
 }
 
 fn collect_recent_claude_jsonl(
@@ -177,21 +224,7 @@ fn collect_recent_claude_jsonl(
                 }
             } else if fs.is_dir(&entry_path) {
                 let subagents_dir = join_path(&entry_path, &["subagents"]);
-                if let Ok(sub_files) = fs.list_dir(&subagents_dir) {
-                    for sub in sub_files {
-                        let sub_is_jsonl = Path::new(&sub)
-                            .extension()
-                            .is_some_and(|e| e.eq_ignore_ascii_case("jsonl"));
-                        if sub_is_jsonl {
-                            let sub_path = join_path(&subagents_dir, &[&sub]);
-                            if let Ok(mtime) = fs.mtime_unix_secs(&sub_path)
-                                && mtime >= cutoff
-                            {
-                                found.push((mtime, sub_path));
-                            }
-                        }
-                    }
-                }
+                collect_recent_subagent_jsonl(fs, &subagents_dir, cutoff, 0, &mut found);
             }
         }
     }
@@ -455,6 +488,288 @@ fn statusline_window(
     )
 }
 
+fn parse_statusline_window_value(val: &serde_json::Value) -> Option<ClaudeWindowMetric> {
+    let obj = val.as_object()?;
+    let used_percentage = obj
+        .get("used_percentage")
+        .and_then(serde_json::Value::as_f64)
+        .filter(|v| v.is_finite() && *v >= 0.0)?;
+    let resets_at = obj.get("resets_at").and_then(|v| {
+        v.as_u64()
+            .or_else(|| v.as_str().and_then(parse_rfc3339_unix))
+    });
+    let observed_at = obj
+        .get("observed_at")
+        .and_then(serde_json::Value::as_u64)
+        .filter(|&ts| ts > 0);
+    Some(ClaudeWindowMetric {
+        used_percentage,
+        resets_at,
+        observed_at,
+    })
+}
+
+fn parse_statusline_limits_value(val: &serde_json::Value) -> Option<ClaudeStatuslineLimits> {
+    let obj = val.as_object()?;
+    Some(ClaudeStatuslineLimits {
+        five_hour: obj.get("five_hour").and_then(parse_statusline_window_value),
+        seven_day: obj.get("seven_day").and_then(parse_statusline_window_value),
+    })
+}
+
+fn parse_statusline_cache_str(raw: &str) -> Result<ClaudeStatuslineCache, String> {
+    let val: serde_json::Value = serde_json::from_str(raw)
+        .map_err(|err| format!("Invalid claude-statusline.json: {err}"))?;
+    let obj = val
+        .as_object()
+        .ok_or_else(|| "Invalid claude-statusline.json: expected JSON object".to_owned())?;
+    let observed_at = match obj.get("observed_at") {
+        None | Some(serde_json::Value::Null) => 0,
+        Some(v) => v.as_u64().ok_or_else(|| {
+            "Invalid claude-statusline.json: `observed_at` must be an unsigned integer".to_owned()
+        })?,
+    };
+    let cred_fingerprint = obj
+        .get("cred_fingerprint")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    let rate_limits = obj
+        .get("rate_limits")
+        .and_then(parse_statusline_limits_value);
+    Ok(ClaudeStatuslineCache {
+        observed_at,
+        cred_fingerprint,
+        rate_limits,
+    })
+}
+
+fn statusline_pct_ppm(pct: f64) -> u32 {
+    Ratio::clamped(pct / 100.0).unwrap_or(Ratio::ZERO).to_ppm()
+}
+
+fn merge_same_cycle_metric(
+    ex: ClaudeWindowMetric,
+    ex_obs: u64,
+    inc: ClaudeWindowMetric,
+    now_secs: u64,
+) -> (Option<ClaudeWindowMetric>, bool) {
+    let ex_ppm = statusline_pct_ppm(ex.used_percentage);
+    let inc_ppm = statusline_pct_ppm(inc.used_percentage);
+    if inc_ppm > ex_ppm {
+        return (
+            Some(ClaudeWindowMetric {
+                observed_at: Some(now_secs),
+                ..inc
+            }),
+            true,
+        );
+    }
+    if inc_ppm < ex_ppm {
+        return (
+            Some(ClaudeWindowMetric {
+                observed_at: Some(ex_obs),
+                ..ex
+            }),
+            false,
+        );
+    }
+    let merged_reset = match (ex.resets_at, inc.resets_at) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    let merged_obs = now_secs.max(ex_obs);
+    let changed = merged_obs != ex_obs || merged_reset != ex.resets_at;
+    (
+        Some(ClaudeWindowMetric {
+            used_percentage: ex.used_percentage.max(inc.used_percentage),
+            resets_at: merged_reset,
+            observed_at: Some(merged_obs),
+        }),
+        changed,
+    )
+}
+
+const fn with_obs(metric: ClaudeWindowMetric, obs: u64) -> ClaudeWindowMetric {
+    ClaudeWindowMetric {
+        observed_at: Some(obs),
+        ..metric
+    }
+}
+
+fn merge_live_statusline_pair(
+    ex: ClaudeWindowMetric,
+    ex_obs: u64,
+    inc: ClaudeWindowMetric,
+    duration_secs: u64,
+    now_secs: u64,
+) -> (Option<ClaudeWindowMetric>, bool) {
+    match (ex.resets_at, inc.resets_at) {
+        (Some(old_r), Some(new_r)) => {
+            if new_r > old_r.saturating_add(STATUSLINE_RESET_JITTER_SECS) {
+                (Some(with_obs(inc, now_secs)), true)
+            } else if old_r > new_r.saturating_add(STATUSLINE_RESET_JITTER_SECS) {
+                (Some(with_obs(ex, ex_obs)), false)
+            } else {
+                merge_same_cycle_metric(ex, ex_obs, inc, now_secs)
+            }
+        }
+        (Some(old_r), None) if old_r <= now_secs => (Some(with_obs(inc, now_secs)), true),
+        (Some(old_r), None) => {
+            let carried = ClaudeWindowMetric {
+                resets_at: Some(old_r),
+                ..inc
+            };
+            merge_same_cycle_metric(ex, ex_obs, carried, now_secs)
+        }
+        (None, Some(new_r)) => {
+            if new_r > now_secs && ex_obs < new_r.saturating_sub(duration_secs) {
+                (Some(with_obs(inc, now_secs)), true)
+            } else if statusline_pct_ppm(inc.used_percentage)
+                >= statusline_pct_ppm(ex.used_percentage)
+            {
+                merge_same_cycle_metric(ex, ex_obs, inc, now_secs)
+            } else if new_r > now_secs {
+                let adopted = ClaudeWindowMetric {
+                    resets_at: Some(new_r),
+                    ..with_obs(ex, ex_obs)
+                };
+                (Some(adopted), true)
+            } else {
+                (Some(with_obs(ex, ex_obs)), false)
+            }
+        }
+        (None, None) if now_secs.saturating_sub(ex_obs) >= duration_secs => {
+            (Some(with_obs(inc, now_secs)), true)
+        }
+        (None, None) => merge_same_cycle_metric(ex, ex_obs, inc, now_secs),
+    }
+}
+
+fn merge_statusline_window(
+    existing: Option<&ClaudeWindowMetric>,
+    existing_fallback_obs: u64,
+    incoming: Option<&ClaudeWindowMetric>,
+    duration_secs: u64,
+    now_secs: u64,
+) -> (Option<ClaudeWindowMetric>, bool) {
+    let live_ex = existing.and_then(|ex| {
+        let obs = ex.observed_at.unwrap_or(existing_fallback_obs);
+        let fresh = obs > 0
+            && obs <= now_secs.saturating_add(300)
+            && now_secs.saturating_sub(obs) <= STATUSLINE_STALE_SECS
+            && statusline_window_survives(ex, obs, now_secs);
+        fresh.then_some((*ex, obs))
+    });
+    match (live_ex, incoming.copied()) {
+        (None, None) => (None, false),
+        (Some((ex, ex_obs)), None) => (Some(with_obs(ex, ex_obs)), false),
+        (None, Some(inc)) => (Some(with_obs(inc, now_secs)), true),
+        (Some((ex, ex_obs)), Some(inc)) => {
+            merge_live_statusline_pair(ex, ex_obs, inc, duration_secs, now_secs)
+        }
+    }
+}
+
+fn read_existing_statusline_cache_for_merge(target: &Path) -> Option<ClaudeStatuslineCache> {
+    use std::io::Read as _;
+    let file = crate::fs_adapter::open_regular_file_nofollow(target).ok()?;
+    let limit =
+        u64::try_from(MAX_STATUSLINE_CACHE_FILE_BYTES.saturating_add(1)).unwrap_or(u64::MAX);
+    let mut bytes = Vec::new();
+    file.take(limit).read_to_end(&mut bytes).ok()?;
+    if bytes.len() > MAX_STATUSLINE_CACHE_FILE_BYTES {
+        return None;
+    }
+    let raw = std::str::from_utf8(&bytes).ok()?;
+    parse_statusline_cache_str(raw).ok()
+}
+
+/// Merges valid Claude Code `statusLine` rate limits monotonically into `<out_dir>/claude-statusline.json`.
+///
+/// Invalidates `last-snapshot.json` only when cached limits actually advance. Returns `Ok(true)`
+/// if the cache file was updated, or `Ok(false)` when the payload contained no valid limits or
+/// only older/lower idle readings for the current window.
+///
+/// # Errors
+///
+/// Returns an error if `stdin_buf` is not valid JSON or if cache persistence fails.
+pub fn cache_claude_statusline_rate_limits_in_dir(
+    stdin_buf: &str,
+    out_dir: &Path,
+    cred_fingerprint: Option<String>,
+    now_secs: u64,
+) -> Result<bool, String> {
+    use std::io::Write as _;
+
+    let payload: serde_json::Value = serde_json::from_str(stdin_buf)
+        .map_err(|err| format!("invalid statusLine JSON on stdin: {err}"))?;
+    let Some(incoming) = payload
+        .get("rate_limits")
+        .and_then(parse_statusline_limits_value)
+    else {
+        return Ok(false);
+    };
+    if incoming.five_hour.is_none() && incoming.seven_day.is_none() {
+        return Ok(false);
+    }
+
+    fs::create_dir_all(out_dir).map_err(|err| err.to_string())?;
+    let lock_path = out_dir.join("claude-statusline.lock");
+    let lock_file = crate::fs_adapter::open_lock_file_nofollow(&lock_path)
+        .map_err(|err| format!("failed to open claude-statusline.lock: {err}"))?;
+    lock_file
+        .lock()
+        .map_err(|err| format!("failed to lock claude-statusline.lock: {err}"))?;
+
+    let target = out_dir.join("claude-statusline.json");
+    let existing = read_existing_statusline_cache_for_merge(&target)
+        .filter(|ex| !statusline_mismatches_fingerprint(ex, cred_fingerprint.as_deref()));
+    let ex_obs = existing.as_ref().map_or(0, |ex| ex.observed_at);
+    let ex_limits = existing.as_ref().and_then(|ex| ex.rate_limits.as_ref());
+
+    let (five_hour, five_hour_updated) = merge_statusline_window(
+        ex_limits.and_then(|l| l.five_hour.as_ref()),
+        ex_obs,
+        incoming.five_hour.as_ref(),
+        WindowDuration::ROLLING_5H.as_secs(),
+        now_secs,
+    );
+    let (seven_day, seven_day_updated) = merge_statusline_window(
+        ex_limits.and_then(|l| l.seven_day.as_ref()),
+        ex_obs,
+        incoming.seven_day.as_ref(),
+        WindowDuration::WEEKLY_7D.as_secs(),
+        now_secs,
+    );
+    let existing_fp = existing.as_ref().and_then(|ex| ex.cred_fingerprint.clone());
+    let fp_added = existing_fp.is_none() && cred_fingerprint.is_some();
+    if existing.is_some() && !five_hour_updated && !seven_day_updated && !fp_added {
+        return Ok(false);
+    }
+
+    let merged_obs = [five_hour, seven_day]
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m.observed_at)
+        .max()
+        .unwrap_or(now_secs);
+    let wrapper = ClaudeStatuslineCache {
+        observed_at: merged_obs,
+        cred_fingerprint: cred_fingerprint.or(existing_fp),
+        rate_limits: Some(ClaudeStatuslineLimits {
+            five_hour,
+            seven_day,
+        }),
+    };
+    let encoded = serde_json::to_string(&wrapper).map_err(|err| err.to_string())?;
+    let mut tmp = tempfile::NamedTempFile::new_in(out_dir).map_err(|err| err.to_string())?;
+    tmp.write_all(encoded.as_bytes())
+        .map_err(|err| err.to_string())?;
+    tmp.persist(&target).map_err(|err| err.error.to_string())?;
+    let _ = fs::remove_file(out_dir.join("last-snapshot.json"));
+    Ok(true)
+}
+
 fn load_statusline_cache(
     fs: &dyn FileSystem,
     home: &str,
@@ -497,13 +812,10 @@ fn load_statusline_cache(
                     );
                     continue;
                 };
-                let parsed: ClaudeStatuslineCache = match serde_json::from_str(raw) {
+                let parsed = match parse_statusline_cache_str(raw) {
                     Ok(p) => p,
                     Err(err) => {
-                        record_err(
-                            saw_valid_file,
-                            format!("Invalid claude-statusline.json: {err}"),
-                        );
+                        record_err(saw_valid_file, err);
                         continue;
                     }
                 };
@@ -1270,7 +1582,7 @@ fn build_statusline_snapshot(
             w5,
             WindowKind::Rolling5h,
             WindowDuration::ROLLING_5H,
-            sl.observed_at,
+            w5.observed_at.unwrap_or(sl.observed_at),
             now_secs,
         ) {
             Some(win) => windows.push(win),
@@ -1282,7 +1594,7 @@ fn build_statusline_snapshot(
             w7,
             WindowKind::Weekly7d,
             WindowDuration::WEEKLY_7D,
-            sl.observed_at,
+            w7.observed_at.unwrap_or(sl.observed_at),
             now_secs,
         ) {
             Some(win) => windows.push(win),
@@ -1821,23 +2133,22 @@ fn statusline_window_survives(m: &ClaudeWindowMetric, observed_at: u64, now_secs
 fn statusline_all_limits_live(sl: &ClaudeStatuslineCache, now_secs: u64) -> bool {
     sl.rate_limits.as_ref().is_some_and(|l| {
         (l.five_hour.is_some() || l.seven_day.is_some())
-            && l.five_hour
-                .as_ref()
-                .is_none_or(|m| statusline_window_survives(m, sl.observed_at, now_secs))
-            && l.seven_day
-                .as_ref()
-                .is_none_or(|m| statusline_window_survives(m, sl.observed_at, now_secs))
+            && l.five_hour.as_ref().is_none_or(|m| {
+                statusline_window_survives(m, m.observed_at.unwrap_or(sl.observed_at), now_secs)
+            })
+            && l.seven_day.as_ref().is_none_or(|m| {
+                statusline_window_survives(m, m.observed_at.unwrap_or(sl.observed_at), now_secs)
+            })
     })
 }
 
 fn statusline_has_any_live_limit(sl: &ClaudeStatuslineCache, now_secs: u64) -> bool {
     sl.rate_limits.as_ref().is_some_and(|l| {
-        l.five_hour
-            .as_ref()
-            .is_some_and(|m| statusline_window_survives(m, sl.observed_at, now_secs))
-            || l.seven_day
-                .as_ref()
-                .is_some_and(|m| statusline_window_survives(m, sl.observed_at, now_secs))
+        l.five_hour.as_ref().is_some_and(|m| {
+            statusline_window_survives(m, m.observed_at.unwrap_or(sl.observed_at), now_secs)
+        }) || l.seven_day.as_ref().is_some_and(|m| {
+            statusline_window_survives(m, m.observed_at.unwrap_or(sl.observed_at), now_secs)
+        })
     })
 }
 
@@ -2233,7 +2544,7 @@ mod tests {
     use std::sync::Mutex;
     use tempfile::TempDir;
 
-    const SAMPLE_KEYCHAIN_META: &str = r#"keychain: "/Users/matt/Library/Keychains/login.keychain-db"
+    const SAMPLE_KEYCHAIN_META: &str = r#"keychain: "/Users/user/Library/Keychains/login.keychain-db"
 attributes:
     "mdat"<timedate>=0x32303236313231383136303034305A00  "20261218160040Z\000"
     "svce"<blob>="Claude Code-credentials"
@@ -4352,6 +4663,136 @@ attributes:
         };
         assert_eq!(plan_label.as_str(), expected_plan);
         assert_eq!(windows[0].used.percent_rounded(), expected_pct);
+        Ok(())
+    }
+
+    #[test]
+    fn statusline_hook_enforces_monotonicity_tolerates_bad_fields_and_preserves_limits()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::{cache_claude_statusline_rate_limits_in_dir, load_statusline_cache};
+
+        let tmp = TempDir::new()?;
+        let pace_dir = tmp.path().join(".cache/pace");
+        let fs_handle = RealFileSystem::with_home(tmp.path().to_string_lossy().into_owned());
+        let t0 = 1_797_700_000_u64;
+        let short_reset = t0 + 10_000;
+        let weekly_reset = t0 + 400_000;
+
+        // 1. Busy session writes 80% (5h) and 40% (7d).
+        let busy = format!(
+            r#"{{"rate_limits":{{"five_hour":{{"used_percentage":80.0,"resets_at":{short_reset}}},"seven_day":{{"used_percentage":40.0,"resets_at":{weekly_reset}}}}}}}"#
+        );
+        assert!(cache_claude_statusline_rate_limits_in_dir(
+            &busy, &pace_dir, None, t0
+        )?);
+
+        // 2. Idle session redraws with lower 20% for same 5h reset (#114): must NOT downgrade or bump timestamp.
+        let idle = format!(
+            r#"{{"rate_limits":{{"five_hour":{{"used_percentage":20.0,"resets_at":{short_reset}}},"seven_day":{{"used_percentage":15.0,"resets_at":{weekly_reset}}}}}}}"#
+        );
+        assert!(!cache_claude_statusline_rate_limits_in_dir(
+            &idle,
+            &pace_dir,
+            None,
+            t0 + 60
+        )?);
+        let after_idle = load_statusline_cache(&fs_handle, &tmp.path().to_string_lossy(), t0 + 60)?
+            .ok_or("expected cached limits after idle")?;
+        assert_eq!(after_idle.observed_at, t0);
+        let l1 = after_idle.rate_limits.as_ref().ok_or("missing limits")?;
+        assert_eq!(
+            l1.five_hour
+                .map(|w| super::statusline_pct_ppm(w.used_percentage)),
+            Some(800_000)
+        );
+        assert_eq!(
+            l1.seven_day
+                .map(|w| super::statusline_pct_ppm(w.used_percentage)),
+            Some(400_000)
+        );
+
+        // 3. Empty `rate_limits: {}` must NOT wipe captured limits (#122).
+        assert!(!cache_claude_statusline_rate_limits_in_dir(
+            r#"{"rate_limits":{}}"#,
+            &pace_dir,
+            None,
+            t0 + 120
+        )?);
+
+        // 4. Null percentage in one window + ISO string resets_at in the sibling (#119) preserves both!
+        let mixed = r#"{"rate_limits":{"five_hour":{"used_percentage":null,"resets_at":"bad"},"seven_day":{"used_percentage":55.0,"resets_at":"2026-12-26T00:00:00Z","extra":true},"future_field":[1,2]}}"#;
+        assert!(cache_claude_statusline_rate_limits_in_dir(
+            mixed,
+            &pace_dir,
+            None,
+            t0 + 180
+        )?);
+        let after_mixed =
+            load_statusline_cache(&fs_handle, &tmp.path().to_string_lossy(), t0 + 180)?
+                .ok_or("expected cached limits after mixed payload")?;
+        let l2 = after_mixed.rate_limits.as_ref().ok_or("missing limits")?;
+        assert_eq!(
+            l2.five_hour
+                .map(|w| super::statusline_pct_ppm(w.used_percentage)),
+            Some(800_000)
+        );
+        assert_eq!(l2.five_hour.and_then(|w| w.observed_at), Some(t0));
+        assert_eq!(
+            l2.seven_day
+                .map(|w| super::statusline_pct_ppm(w.used_percentage)),
+            Some(550_000)
+        );
+        assert!(l2.seven_day.and_then(|w| w.resets_at).is_some());
+        assert_eq!(l2.seven_day.and_then(|w| w.observed_at), Some(t0 + 180));
+
+        // 5. Newer reset cycle legitimately accepts a lower percentage (e.g., 5% after rollover).
+        let next_cycle = format!(
+            r#"{{"rate_limits":{{"five_hour":{{"used_percentage":5.0,"resets_at":{}}}}}}}"#,
+            short_reset + 18_000
+        );
+        assert!(cache_claude_statusline_rate_limits_in_dir(
+            &next_cycle,
+            &pace_dir,
+            None,
+            t0 + 200
+        )?);
+        let after_rollover =
+            load_statusline_cache(&fs_handle, &tmp.path().to_string_lossy(), t0 + 200)?
+                .ok_or("expected cached limits after rollover")?;
+        let l3 = after_rollover
+            .rate_limits
+            .as_ref()
+            .ok_or("missing limits")?;
+        assert_eq!(
+            l3.five_hour
+                .map(|w| super::statusline_pct_ppm(w.used_percentage)),
+            Some(50_000)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn statusline_reader_tolerates_null_window_and_iso_resets_at_on_disk()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::load_statusline_cache;
+        let tmp = TempDir::new()?;
+        let pace_dir = tmp.path().join(".cache/pace");
+        fs::create_dir_all(&pace_dir)?;
+        let now = 1_797_700_000_u64;
+        fs::write(
+            pace_dir.join("claude-statusline.json"),
+            format!(
+                r#"{{"observed_at":{now},"rate_limits":{{"five_hour":{{"used_percentage":null,"resets_at":"not-a-ts"}},"seven_day":{{"used_percentage":62.0,"resets_at":"2026-12-25T12:00:00Z","unexpected":1}}}}}}"#
+            ),
+        )?;
+        let fs_handle = RealFileSystem::with_home(tmp.path().to_string_lossy().into_owned());
+        let loaded = load_statusline_cache(&fs_handle, &tmp.path().to_string_lossy(), now)?
+            .ok_or("expected lenient parse")?;
+        let limits = loaded.rate_limits.ok_or("missing limits")?;
+        assert!(limits.five_hour.is_none());
+        let w7 = limits.seven_day.ok_or("missing seven_day")?;
+        assert_eq!(super::statusline_pct_ppm(w7.used_percentage), 620_000);
+        assert!(w7.resets_at.is_some());
         Ok(())
     }
 }

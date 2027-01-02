@@ -308,6 +308,13 @@ pub(crate) fn is_read_failure(err: &FsError) -> bool {
     }
 }
 
+pub(crate) fn deserialize_null_default_u64<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<u64>::deserialize(deserializer)?.unwrap_or(0))
+}
+
 pub(crate) fn is_real_dir_checked(fs: &dyn FileSystem, path: &str, partial: &mut bool) -> bool {
     match fs.check_real_dir(path) {
         Ok(is_dir) => is_dir,
@@ -1122,26 +1129,36 @@ fn backfill_file_rollup(
     }
 }
 
-fn infer_file_scope_under_home(home: &str, path: &str) -> Option<LedgerFileScope> {
-    let mappings = [
-        (vec![".codex"], LedgerFileScope::Codex),
-        (vec![".gemini"], LedgerFileScope::Antigravity),
-        (vec![".grok"], LedgerFileScope::Grok),
+fn infer_file_scope_under_home(
+    fs: &dyn FileSystem,
+    home: &str,
+    path: &str,
+) -> Option<LedgerFileScope> {
+    let mappings: &[(&[&str], LedgerFileScope)] = &[
+        (&[".codex"], LedgerFileScope::Codex),
+        (&[".gemini"], LedgerFileScope::Antigravity),
+        (&[".grok"], LedgerFileScope::Grok),
         (
-            vec![".copilot", "session-state"],
+            &[".copilot", "session-state"],
             LedgerFileScope::CopilotSession,
         ),
-        (vec![".copilot", "otel"], LedgerFileScope::CopilotOtel),
-        (vec![".kimi"], LedgerFileScope::Kimi),
-        (vec![".kimi-code"], LedgerFileScope::Kimi),
-        (vec![".aider"], LedgerFileScope::Aider),
-        (vec![".config", "aider"], LedgerFileScope::Aider),
-        (vec![".cache", "pace"], LedgerFileScope::Cursor),
-        (vec![".cursor-usage-tracker"], LedgerFileScope::Cursor),
+        (&[".copilot", "otel"], LedgerFileScope::CopilotOtel),
+        (&[".kimi"], LedgerFileScope::Kimi),
+        (&[".kimi-code"], LedgerFileScope::Kimi),
+        (&[".aider"], LedgerFileScope::Aider),
+        (&[".config", "aider"], LedgerFileScope::Aider),
+        (&[".cache", "pace"], LedgerFileScope::Cursor),
+        (&[".cursor-usage-tracker"], LedgerFileScope::Cursor),
     ];
-    for (segs, scope) in mappings {
-        let root = join_path(home, &segs);
+    for &(segs, scope) in mappings {
+        let root = join_path(home, segs);
         if path_under_dir(path, &root) {
+            return Some(scope);
+        }
+        if !path_under_dir(path, home)
+            && let Some(resolved) = resolve_provider_dir_under(fs, home, segs, &mut false)
+            && path_under_dir(path, &resolved)
+        {
             return Some(scope);
         }
     }
@@ -1418,23 +1435,25 @@ struct ClaudeMessage {
 
 #[derive(Debug, Default, Deserialize)]
 struct ClaudeCacheCreation {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default_u64")]
     ephemeral_1h_input_tokens: u64,
 }
 
 #[derive(Debug, Deserialize)]
 struct ClaudeUsage {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default_u64")]
     input_tokens: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default_u64")]
     output_tokens: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default_u64")]
     cache_read_input_tokens: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default_u64")]
     cache_creation_input_tokens: u64,
     #[serde(default)]
     cache_creation: Option<ClaudeCacheCreation>,
 }
+
+const MAX_CLAUDE_SUBAGENT_DEPTH: usize = 6;
 
 pub(crate) fn resolve_real_dir_under(
     fs: &dyn FileSystem,
@@ -1452,13 +1471,64 @@ pub(crate) fn resolve_real_dir_under(
     Some(cur)
 }
 
+pub(crate) fn resolve_provider_dir_under(
+    fs: &dyn FileSystem,
+    home: &str,
+    segments: &[&str],
+    partial: &mut bool,
+) -> Option<String> {
+    let mut cur = home.to_owned();
+    for seg in segments {
+        cur = join_path(&cur, &[seg]);
+        match fs.resolve_dir(&cur) {
+            Ok(Some(resolved)) => cur = resolved,
+            Ok(None) => return None,
+            Err(err) => {
+                if is_read_failure(&err) {
+                    *partial = true;
+                }
+                return None;
+            }
+        }
+    }
+    Some(cur)
+}
+
+fn collect_claude_subagent_files(
+    fs: &dyn FileSystem,
+    dir: &str,
+    cutoff_secs: u64,
+    depth: usize,
+    found: &mut Vec<CandidateFile>,
+    partial: &mut bool,
+) {
+    let entries = match fs.list_dir(dir) {
+        Ok(e) => e,
+        Err(err) => {
+            if is_read_failure(&err) {
+                *partial = true;
+            }
+            return;
+        }
+    };
+    for name in entries {
+        let child = join_path(dir, &[&name]);
+        if is_jsonl_name(&name) {
+            push_candidate_if_recent(fs, child, None, cutoff_secs, found, partial);
+        } else if depth < MAX_CLAUDE_SUBAGENT_DEPTH && is_real_dir_checked(fs, &child, partial) {
+            collect_claude_subagent_files(fs, &child, cutoff_secs, depth + 1, found, partial);
+        }
+    }
+}
+
 fn collect_claude_files(
     fs: &dyn FileSystem,
     home: &str,
     cutoff_secs: u64,
     partial: &mut bool,
 ) -> Vec<CandidateFile> {
-    let Some(projects_dir) = resolve_real_dir_under(fs, home, &[".claude", "projects"], partial)
+    let Some(projects_dir) =
+        resolve_provider_dir_under(fs, home, &[".claude", "projects"], partial)
     else {
         return Vec::new();
     };
@@ -1493,28 +1563,14 @@ fn collect_claude_files(
             } else if is_real_dir_checked(fs, &child, partial) {
                 let sub_dir = join_path(&child, &["subagents"]);
                 if is_real_dir_checked(fs, &sub_dir, partial) {
-                    match fs.list_dir(&sub_dir) {
-                        Ok(subs) => {
-                            for sub in subs {
-                                if is_jsonl_name(&sub) {
-                                    let sub_path = join_path(&sub_dir, &[&sub]);
-                                    push_candidate_if_recent(
-                                        fs,
-                                        sub_path,
-                                        None,
-                                        cutoff_secs,
-                                        &mut found,
-                                        partial,
-                                    );
-                                }
-                            }
-                        }
-                        Err(err) => {
-                            if is_read_failure(&err) {
-                                *partial = true;
-                            }
-                        }
-                    }
+                    collect_claude_subagent_files(
+                        fs,
+                        &sub_dir,
+                        cutoff_secs,
+                        0,
+                        &mut found,
+                        partial,
+                    );
                 }
             }
         }
@@ -1757,8 +1813,13 @@ fn scan_claude_files(
     // Retain previously harvested Claude sessions pruned from disk, re-projecting timestamps
     // into the current timezone so timezone changes never erase or misattribute pruned history.
     let claude_root = join_path(home, &[".claude", "projects"]);
+    let resolved_root = resolve_provider_dir_under(fs, home, &[".claude", "projects"], &mut false);
     for (path, cached) in &cache.claude_files {
-        if seen.is_live_claude_alias(path, cached) || !path_under_dir(path, &claude_root) {
+        let under_root = path_under_dir(path, &claude_root)
+            || resolved_root
+                .as_deref()
+                .is_some_and(|r| path_under_dir(path, r));
+        if seen.is_live_claude_alias(path, cached) || !under_root {
             continue;
         }
         let mtime_secs = u64::try_from(cached.mtime_nanos / 1_000_000_000).unwrap_or(0);
@@ -1847,15 +1908,35 @@ struct CodexTokenInfo {
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 struct CodexUsageBlock {
-    #[serde(default, rename = "input_tokens")]
+    #[serde(
+        default,
+        rename = "input_tokens",
+        deserialize_with = "deserialize_null_default_u64"
+    )]
     input: u64,
-    #[serde(default, rename = "cached_input_tokens")]
+    #[serde(
+        default,
+        rename = "cached_input_tokens",
+        deserialize_with = "deserialize_null_default_u64"
+    )]
     cached_input: u64,
-    #[serde(default, rename = "cache_write_input_tokens")]
+    #[serde(
+        default,
+        rename = "cache_write_input_tokens",
+        deserialize_with = "deserialize_null_default_u64"
+    )]
     cache_write_input: u64,
-    #[serde(default, rename = "output_tokens")]
+    #[serde(
+        default,
+        rename = "output_tokens",
+        deserialize_with = "deserialize_null_default_u64"
+    )]
     output: u64,
-    #[serde(default, rename = "reasoning_output_tokens")]
+    #[serde(
+        default,
+        rename = "reasoning_output_tokens",
+        deserialize_with = "deserialize_null_default_u64"
+    )]
     reasoning_output: u64,
 }
 
@@ -2002,11 +2083,11 @@ fn collect_codex_files(
     partial: &mut bool,
 ) -> Vec<CandidateFile> {
     let mut found = Vec::new();
-    if let Some(sessions) = resolve_real_dir_under(fs, home, &[".codex", "sessions"], partial) {
+    if let Some(sessions) = resolve_provider_dir_under(fs, home, &[".codex", "sessions"], partial) {
         collect_codex_tree(fs, &sessions, cutoff_secs, &mut found, partial);
     }
     if let Some(archived) =
-        resolve_real_dir_under(fs, home, &[".codex", "archived_sessions"], partial)
+        resolve_provider_dir_under(fs, home, &[".codex", "archived_sessions"], partial)
     {
         collect_codex_tree(fs, &archived, cutoff_secs, &mut found, partial);
     }
@@ -3030,11 +3111,11 @@ struct AntigravityLine {
     created_at: Option<String>,
     #[serde(default)]
     model: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default_u64")]
     input_tokens: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default_u64")]
     cache_read_tokens: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default_u64")]
     output_tokens: u64,
 }
 
@@ -3045,7 +3126,7 @@ fn collect_antigravity_files(
     partial: &mut bool,
 ) -> Vec<CandidateFile> {
     let Some(brain_dir) =
-        resolve_real_dir_under(fs, home, &[".gemini", "antigravity-cli", "brain"], partial)
+        resolve_provider_dir_under(fs, home, &[".gemini", "antigravity-cli", "brain"], partial)
     else {
         return Vec::new();
     };
@@ -3210,17 +3291,41 @@ struct GrokUsageBody {
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 struct GrokModelUsage {
-    #[serde(default, rename = "inputTokens")]
+    #[serde(
+        default,
+        rename = "inputTokens",
+        deserialize_with = "deserialize_null_default_u64"
+    )]
     input_tokens: u64,
-    #[serde(default, rename = "outputTokens")]
+    #[serde(
+        default,
+        rename = "outputTokens",
+        deserialize_with = "deserialize_null_default_u64"
+    )]
     output_tokens: u64,
-    #[serde(default, rename = "cachedReadTokens")]
+    #[serde(
+        default,
+        rename = "cachedReadTokens",
+        deserialize_with = "deserialize_null_default_u64"
+    )]
     cached_read_tokens: u64,
-    #[serde(default, rename = "cacheCreationTokens")]
+    #[serde(
+        default,
+        rename = "cacheCreationTokens",
+        deserialize_with = "deserialize_null_default_u64"
+    )]
     cache_creation_tokens: u64,
-    #[serde(default, rename = "reasoningTokens")]
+    #[serde(
+        default,
+        rename = "reasoningTokens",
+        deserialize_with = "deserialize_null_default_u64"
+    )]
     reasoning_tokens: u64,
-    #[serde(default, rename = "costUsdTicks")]
+    #[serde(
+        default,
+        rename = "costUsdTicks",
+        deserialize_with = "deserialize_null_default_u64"
+    )]
     cost_usd_ticks: u64,
 }
 
@@ -3281,7 +3386,7 @@ fn collect_grok_files(
     cutoff_secs: u64,
     partial: &mut bool,
 ) -> Vec<CandidateFile> {
-    let Some(sessions_dir) = resolve_real_dir_under(fs, home, &[".grok", "sessions"], partial)
+    let Some(sessions_dir) = resolve_provider_dir_under(fs, home, &[".grok", "sessions"], partial)
     else {
         return Vec::new();
     };
@@ -4764,25 +4869,42 @@ fn parse_grok_file(
 
 #[derive(Debug, Default, Clone, Copy, Deserialize)]
 struct CopilotUsageTokens {
-    #[serde(default, alias = "inputTokens", alias = "input_tokens")]
+    #[serde(
+        default,
+        alias = "inputTokens",
+        alias = "input_tokens",
+        deserialize_with = "deserialize_null_default_u64"
+    )]
     input: u64,
-    #[serde(default, alias = "outputTokens", alias = "output_tokens")]
+    #[serde(
+        default,
+        alias = "outputTokens",
+        alias = "output_tokens",
+        deserialize_with = "deserialize_null_default_u64"
+    )]
     output: u64,
     #[serde(
         default,
         alias = "cacheReadTokens",
         alias = "cache_read_tokens",
-        alias = "cachedInputTokens"
+        alias = "cachedInputTokens",
+        deserialize_with = "deserialize_null_default_u64"
     )]
     cache_read: u64,
     #[serde(
         default,
         alias = "cacheWriteTokens",
         alias = "cache_write_tokens",
-        alias = "cacheCreationTokens"
+        alias = "cacheCreationTokens",
+        deserialize_with = "deserialize_null_default_u64"
     )]
     cache_write: u64,
-    #[serde(default, alias = "reasoningTokens", alias = "reasoning_tokens")]
+    #[serde(
+        default,
+        alias = "reasoningTokens",
+        alias = "reasoning_tokens",
+        deserialize_with = "deserialize_null_default_u64"
+    )]
     reasoning: u64,
 }
 
@@ -5011,7 +5133,8 @@ fn collect_copilot_session_files(
     cutoff_secs: u64,
     partial: &mut bool,
 ) -> Vec<CandidateFile> {
-    let Some(state_dir) = resolve_real_dir_under(fs, home, &[".copilot", "session-state"], partial)
+    let Some(state_dir) =
+        resolve_provider_dir_under(fs, home, &[".copilot", "session-state"], partial)
     else {
         return Vec::new();
     };
@@ -5086,7 +5209,8 @@ fn collect_copilot_otel_files(
     cutoff_secs: u64,
     partial: &mut bool,
 ) -> Vec<CandidateFile> {
-    let Some(otel_dir) = resolve_real_dir_under(fs, home, &[".copilot", "otel"], partial) else {
+    let Some(otel_dir) = resolve_provider_dir_under(fs, home, &[".copilot", "otel"], partial)
+    else {
         return Vec::new();
     };
     let mut found = Vec::new();
@@ -8318,6 +8442,32 @@ pub fn probe_spend(
     probe_spend_inner(fs, cmd, clock, &dates, window_days, cache_root, force, true).snapshot
 }
 
+fn collect_owned_spend_roots(fs: &dyn FileSystem, home: &str) -> Vec<String> {
+    let mut roots = vec![home.to_owned()];
+    for segs in [
+        &[".claude", "projects"][..],
+        &[".codex", "sessions"][..],
+        &[".codex", "archived_sessions"][..],
+        &[".gemini", "antigravity-cli", "brain"][..],
+        &[".grok", "sessions"][..],
+        &[".copilot", "session-state"][..],
+        &[".copilot", "otel"][..],
+        &[".kimi", "sessions"][..],
+        &[".kimi-code", "sessions"][..],
+        &[".aider"][..],
+        &[".config", "aider"][..],
+        &[".cache", "pace"][..],
+        &[".cursor-usage-tracker"][..],
+    ] {
+        if let Some(resolved) = resolve_provider_dir_under(fs, home, segs, &mut false)
+            && !roots.iter().any(|r| path_under_dir(&resolved, r))
+        {
+            roots.push(resolved);
+        }
+    }
+    roots
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "records home-scoped invalidations without dropping concurrent sibling scan records"
@@ -8334,8 +8484,10 @@ fn collect_invalidated_ledger_keys(
     let Some(home) = fs.home_dir() else {
         return;
     };
+    let owned_roots = collect_owned_spend_roots(fs, home);
+    let under_owned = |key: &str| owned_roots.iter().any(|root| path_under_dir(key, root));
     let should_evict = |seen_paths: &HashSet<String>, key: &str, mtime_nanos: u128| {
-        if seen_paths.contains(key) || !path_under_dir(key, home) {
+        if seen_paths.contains(key) || !under_owned(key) {
             return false;
         }
         let mtime_secs = u64::try_from(mtime_nanos / 1_000_000_000).unwrap_or(0);
@@ -8350,7 +8502,7 @@ fn collect_invalidated_ledger_keys(
     };
     for (k, v) in &cache.claude_files {
         let aliased_by_live = !seen.claude.contains(k)
-            && path_under_dir(k, home)
+            && under_owned(k)
             && seen.matches_live_alias(
                 LedgerFileScope::Claude,
                 v.file_id,
@@ -8381,7 +8533,7 @@ fn collect_invalidated_ledger_keys(
     }
     for (k, v) in &cache.files {
         let aliased_by_live = !seen.files.contains(k)
-            && infer_file_scope_under_home(home, k).is_some_and(|scope| {
+            && infer_file_scope_under_home(fs, home, k).is_some_and(|scope| {
                 seen.matches_live_alias(
                     scope,
                     v.file_id,
@@ -8400,7 +8552,7 @@ fn collect_invalidated_ledger_keys(
         }
     }
     for k in cache.codex_sids.keys() {
-        if !seen.codex_sids.contains(k) && path_under_dir(k, home) && is_missing_on_disk(fs, k) {
+        if !seen.codex_sids.contains(k) && under_owned(k) && is_missing_on_disk(fs, k) {
             updates.codex_sids_remove.insert(k.clone());
         }
     }
@@ -9144,16 +9296,16 @@ mod tests {
         fs::write(
             claude_dir.join("sess.jsonl"),
             concat!(
-                r#"{"timestamp":"2026-12-20T10:00:00Z","cwd":"/home/matt/repos/pace","message":{"id":"msg_1","model":"claude-sonnet-4-6","usage":{"input_tokens":1000,"output_tokens":50,"cache_read_input_tokens":10000,"cache_creation_input_tokens":500,"cache_creation":{"ephemeral_1h_input_tokens":500}}}}"#,
+                r#"{"timestamp":"2026-12-20T10:00:00Z","cwd":"/home/user/repos/pace","message":{"id":"msg_1","model":"claude-sonnet-4-6","usage":{"input_tokens":1000,"output_tokens":50,"cache_read_input_tokens":10000,"cache_creation_input_tokens":500,"cache_creation":{"ephemeral_1h_input_tokens":500}}}}"#,
                 "\n",
-                r#"{"timestamp":"2026-12-20T10:00:02Z","cwd":"/home/matt/repos/pace","message":{"id":"msg_1","model":"claude-sonnet-4-6","usage":{"input_tokens":1000,"output_tokens":200,"cache_read_input_tokens":10000,"cache_creation_input_tokens":500,"cache_creation":{"ephemeral_1h_input_tokens":500}}}}"#,
+                r#"{"timestamp":"2026-12-20T10:00:02Z","cwd":"/home/user/repos/pace","message":{"id":"msg_1","model":"claude-sonnet-4-6","usage":{"input_tokens":1000,"output_tokens":200,"cache_read_input_tokens":10000,"cache_creation_input_tokens":500,"cache_creation":{"ephemeral_1h_input_tokens":500}}}}"#,
                 "\n"
             ),
         )?;
         // Duplicate of msg_1 in a subagent file — cross-file dedupe must count it once!
         fs::write(
             sub_dir.join("agent-1.jsonl"),
-            r#"{"timestamp":"2026-12-20T10:00:02Z","cwd":"/home/matt/repos/pace","message":{"id":"msg_1","model":"claude-sonnet-4-6","usage":{"input_tokens":1000,"output_tokens":200,"cache_read_input_tokens":10000,"cache_creation_input_tokens":500,"cache_creation":{"ephemeral_1h_input_tokens":500}}}}"#,
+            r#"{"timestamp":"2026-12-20T10:00:02Z","cwd":"/home/user/repos/pace","message":{"id":"msg_1","model":"claude-sonnet-4-6","usage":{"input_tokens":1000,"output_tokens":200,"cache_read_input_tokens":10000,"cache_creation_input_tokens":500,"cache_creation":{"ephemeral_1h_input_tokens":500}}}}"#,
         )?;
 
         // 2. Codex rollout JSONL (including regression `20000 -> 0 -> 30000` + forked rollout + archived rollout)
@@ -9162,7 +9314,7 @@ mod tests {
         fs::write(
             codex_dir.join("rollout-2026-12-20T09-00-00.jsonl"),
             concat!(
-                r#"{"type":"session_meta","timestamp":"2026-12-20T09:00:00Z","payload":{"cwd":"/home/matt/repos/pace","model":"gpt-5.3-codex"}}"#,
+                r#"{"type":"session_meta","timestamp":"2026-12-20T09:00:00Z","payload":{"cwd":"/home/user/repos/pace","model":"gpt-5.3-codex"}}"#,
                 "\n",
                 r#"{"type":"event_msg","timestamp":"2026-12-20T09:01:00Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":20000,"cached_input_tokens":15000,"cache_write_input_tokens":0,"output_tokens":1000,"reasoning_output_tokens":400}}}}"#,
                 "\n",
@@ -9177,7 +9329,7 @@ mod tests {
         fs::write(
             codex_dir.join("rollout-2026-12-20T10-00-00.jsonl"),
             concat!(
-                r#"{"type":"session_meta","timestamp":"2026-12-20T10:00:00Z","payload":{"cwd":"/home/matt/repos/pace","model":"gpt-5.3-codex","forked_from_id":"parent-1","timestamp":"2026-12-20T10:00:00Z"}}"#,
+                r#"{"type":"session_meta","timestamp":"2026-12-20T10:00:00Z","payload":{"cwd":"/home/user/repos/pace","model":"gpt-5.3-codex","forked_from_id":"parent-1","timestamp":"2026-12-20T10:00:00Z"}}"#,
                 "\n",
                 r#"{"type":"event_msg","timestamp":"2026-12-20T09:02:00Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":30000,"cached_input_tokens":22000,"cache_write_input_tokens":0,"output_tokens":1500,"reasoning_output_tokens":600}}}}"#,
                 "\n",
@@ -9204,7 +9356,7 @@ mod tests {
         fs::create_dir_all(&grok_dir)?;
         fs::write(
             grok_dir.join("summary.json"),
-            r#"{"info":{"cwd":"/home/matt/repos/baro"}}"#,
+            r#"{"info":{"cwd":"/home/user/repos/baro"}}"#,
         )?;
         fs::write(
             grok_dir.join("updates.jsonl"),
@@ -9539,7 +9691,7 @@ mod tests {
         fs::write(
             codex_dir.join("rollout-2026-12-20T10-00-00.jsonl"),
             concat!(
-                r#"{"type":"session_meta","timestamp":"2026-12-20T10:00:00.010Z","payload":{"cwd":"/home/matt/repos/pace","model":"gpt-5.4","forked_from_id":"parent-frac","timestamp":"2026-12-20T10:00:00.010Z"}}"#,
+                r#"{"type":"session_meta","timestamp":"2026-12-20T10:00:00.010Z","payload":{"cwd":"/home/user/repos/pace","model":"gpt-5.4","forked_from_id":"parent-frac","timestamp":"2026-12-20T10:00:00.010Z"}}"#,
                 "\n",
                 r#"{"type":"event_msg","timestamp":"2026-12-20T10:00:00.005Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":10000,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":0,"reasoning_output_tokens":0}}}}"#,
                 "\n",
@@ -9555,9 +9707,9 @@ mod tests {
         fs::write(
             claude_dir.join("sess.jsonl"),
             concat!(
-                r#"{"timestamp":"2026-12-20T10:00:01Z","cwd":"/home/matt/repos/pace","message":{"id":"msg_1h","model":"claude-sonnet-4-6","usage":{"input_tokens":0,"output_tokens":10,"cache_read_input_tokens":0,"cache_creation_input_tokens":1000000}}}"#,
+                r#"{"timestamp":"2026-12-20T10:00:01Z","cwd":"/home/user/repos/pace","message":{"id":"msg_1h","model":"claude-sonnet-4-6","usage":{"input_tokens":0,"output_tokens":10,"cache_read_input_tokens":0,"cache_creation_input_tokens":1000000}}}"#,
                 "\n",
-                r#"{"timestamp":"2026-12-20T10:00:00Z","cwd":"/home/matt/repos/pace","message":{"id":"msg_1h","model":"claude-sonnet-4-6","usage":{"input_tokens":0,"output_tokens":2,"cache_read_input_tokens":0,"cache_creation_input_tokens":1000000,"cache_creation":{"ephemeral_1h_input_tokens":1000000}}}}"#,
+                r#"{"timestamp":"2026-12-20T10:00:00Z","cwd":"/home/user/repos/pace","message":{"id":"msg_1h","model":"claude-sonnet-4-6","usage":{"input_tokens":0,"output_tokens":2,"cache_read_input_tokens":0,"cache_creation_input_tokens":1000000,"cache_creation":{"ephemeral_1h_input_tokens":1000000}}}}"#,
                 "\n"
             ),
         )?;
@@ -9714,9 +9866,9 @@ mod tests {
         let clock = VirtualClock::new(now);
 
         let lines = [
-            r#"{"timestamp":"2026-12-20T10:00:00Z","cwd":"/home/matt/repos/pace","message":{"id":"msg_3","model":"claude-sonnet-4-6","usage":{"input_tokens":0,"output_tokens":1,"cache_read_input_tokens":0,"cache_creation_input_tokens":1000000,"cache_creation":{"ephemeral_1h_input_tokens":1000000}}}}"#,
-            r#"{"timestamp":"2026-12-20T10:00:01Z","cwd":"/home/matt/repos/pace","message":{"id":"msg_3","model":"claude-sonnet-4-6","usage":{"input_tokens":0,"output_tokens":2,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}"#,
-            r#"{"timestamp":"2026-12-20T10:00:02Z","cwd":"/home/matt/repos/pace","message":{"id":"msg_3","model":"claude-sonnet-4-6","usage":{"input_tokens":0,"output_tokens":3,"cache_read_input_tokens":0,"cache_creation_input_tokens":1000000}}}"#,
+            r#"{"timestamp":"2026-12-20T10:00:00Z","cwd":"/home/user/repos/pace","message":{"id":"msg_3","model":"claude-sonnet-4-6","usage":{"input_tokens":0,"output_tokens":1,"cache_read_input_tokens":0,"cache_creation_input_tokens":1000000,"cache_creation":{"ephemeral_1h_input_tokens":1000000}}}}"#,
+            r#"{"timestamp":"2026-12-20T10:00:01Z","cwd":"/home/user/repos/pace","message":{"id":"msg_3","model":"claude-sonnet-4-6","usage":{"input_tokens":0,"output_tokens":2,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}"#,
+            r#"{"timestamp":"2026-12-20T10:00:02Z","cwd":"/home/user/repos/pace","message":{"id":"msg_3","model":"claude-sonnet-4-6","usage":{"input_tokens":0,"output_tokens":3,"cache_read_input_tokens":0,"cache_creation_input_tokens":1000000}}}"#,
         ];
         for perm in [[0, 1, 2], [1, 0, 2], [2, 1, 0], [0, 2, 1]] {
             let tmp = TempDir::new()?;
@@ -9918,11 +10070,11 @@ mod tests {
         fs::write(
             c4.join("sess.jsonl"),
             concat!(
-                r#"{"timestamp":"2026-12-20T10:00:00Z","cwd":"/home/matt/repos/pace","message":{"id":"msg_cw0","model":"claude-sonnet-4-6","usage":{"input_tokens":0,"output_tokens":1,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"cache_creation":{"ephemeral_1h_input_tokens":1000000}}}}"#,
+                r#"{"timestamp":"2026-12-20T10:00:00Z","cwd":"/home/user/repos/pace","message":{"id":"msg_cw0","model":"claude-sonnet-4-6","usage":{"input_tokens":0,"output_tokens":1,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"cache_creation":{"ephemeral_1h_input_tokens":1000000}}}}"#,
                 "\n",
-                r#"{"timestamp":"2026-12-20T10:00:01Z","cwd":"/home/matt/repos/pace","message":{"id":"msg_cw0","model":"claude-sonnet-4-6","usage":{"input_tokens":0,"output_tokens":2,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}"#,
+                r#"{"timestamp":"2026-12-20T10:00:01Z","cwd":"/home/user/repos/pace","message":{"id":"msg_cw0","model":"claude-sonnet-4-6","usage":{"input_tokens":0,"output_tokens":2,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}"#,
                 "\n",
-                r#"{"timestamp":"2026-12-20T10:00:02Z","cwd":"/home/matt/repos/pace","message":{"id":"msg_cw0","model":"claude-sonnet-4-6","usage":{"input_tokens":0,"output_tokens":3,"cache_read_input_tokens":0,"cache_creation_input_tokens":1000000}}}"#,
+                r#"{"timestamp":"2026-12-20T10:00:02Z","cwd":"/home/user/repos/pace","message":{"id":"msg_cw0","model":"claude-sonnet-4-6","usage":{"input_tokens":0,"output_tokens":3,"cache_read_input_tokens":0,"cache_creation_input_tokens":1000000}}}"#,
                 "\n"
             ),
         )?;
@@ -10141,9 +10293,9 @@ mod tests {
         fs::write(
             c1.join("sess.jsonl"),
             concat!(
-                r#"{"timestamp":"2026-12-20T10:00:00Z","cwd":"/home/matt/repos/pace","message":{"id":"msg_meta","model":"claude-sonnet-4-6","usage":{"input_tokens":0,"output_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"cache_creation":{"ephemeral_1h_input_tokens":1000000}}}}"#,
+                r#"{"timestamp":"2026-12-20T10:00:00Z","cwd":"/home/user/repos/pace","message":{"id":"msg_meta","model":"claude-sonnet-4-6","usage":{"input_tokens":0,"output_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"cache_creation":{"ephemeral_1h_input_tokens":1000000}}}}"#,
                 "\n",
-                r#"{"timestamp":"2026-12-20T10:00:01Z","cwd":"/home/matt/repos/pace","message":{"id":"msg_meta","model":"claude-sonnet-4-6","usage":{"input_tokens":0,"output_tokens":3,"cache_read_input_tokens":0,"cache_creation_input_tokens":1000000}}}"#,
+                r#"{"timestamp":"2026-12-20T10:00:01Z","cwd":"/home/user/repos/pace","message":{"id":"msg_meta","model":"claude-sonnet-4-6","usage":{"input_tokens":0,"output_tokens":3,"cache_read_input_tokens":0,"cache_creation_input_tokens":1000000}}}"#,
                 "\n"
             ),
         )?;
@@ -10295,11 +10447,11 @@ mod tests {
         fs::write(
             c1.join("sess.jsonl"),
             concat!(
-                r#"{"timestamp":"2026-12-20T10:00:00Z","cwd":"/home/matt/repos/pace","message":{"id":"msg_nomodel","usage":{"input_tokens":0,"output_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"cache_creation":{"ephemeral_1h_input_tokens":1000000}}}}"#,
+                r#"{"timestamp":"2026-12-20T10:00:00Z","cwd":"/home/user/repos/pace","message":{"id":"msg_nomodel","usage":{"input_tokens":0,"output_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"cache_creation":{"ephemeral_1h_input_tokens":1000000}}}}"#,
                 "\n",
-                r#"{"timestamp":"2026-12-20T10:00:01Z","cwd":"/home/matt/repos/pace","message":{"id":"msg_nomodel","model":"claude-sonnet-4-6","usage":{"input_tokens":0,"output_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":1000000}}}"#,
+                r#"{"timestamp":"2026-12-20T10:00:01Z","cwd":"/home/user/repos/pace","message":{"id":"msg_nomodel","model":"claude-sonnet-4-6","usage":{"input_tokens":0,"output_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":1000000}}}"#,
                 "\n",
-                r#"{"timestamp":"2026-12-20T10:00:02Z","cwd":"/home/matt/repos/pace","message":{"id":"msg_orphan","usage":{"input_tokens":0,"output_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"cache_creation":{"ephemeral_1h_input_tokens":500000}}}}"#,
+                r#"{"timestamp":"2026-12-20T10:00:02Z","cwd":"/home/user/repos/pace","message":{"id":"msg_orphan","usage":{"input_tokens":0,"output_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"cache_creation":{"ephemeral_1h_input_tokens":500000}}}}"#,
                 "\n"
             ),
         )?;
@@ -10729,7 +10881,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn spend_ignores_symlinked_provider_roots_beneath_home()
+    fn spend_follows_symlinked_provider_roots_and_marks_broken_symlinks_partial()
     -> Result<(), Box<dyn std::error::Error>> {
         use std::os::unix::fs::symlink;
         let now = 1_797_768_000_u64;
@@ -10759,8 +10911,63 @@ mod tests {
             None,
             true,
         );
-        assert_eq!(snap.by_provider.len(), 0);
-        assert_eq!(snap.period.total_tokens, 0);
+        assert_eq!(snap.by_provider.len(), 2);
+        assert_eq!(snap.period.total_tokens, 2_100);
+        assert!(!snap.has_partial_coverage);
+
+        // Broken symlinked `~/.claude` must mark Claude partial rather than silently returning 0.
+        let broken_home = TempDir::new()?;
+        symlink(
+            broken_home.path().join("missing-target"),
+            broken_home.path().join(".claude"),
+        )?;
+        let broken_snap = probe_spend(
+            &RealFileSystem::with_home(broken_home.path().to_string_lossy().into_owned()),
+            &NullCommandRunner,
+            &clock,
+            0,
+            7,
+            None,
+            true,
+        );
+        assert!(broken_snap.has_partial_coverage);
+        assert!(
+            broken_snap
+                .partial_providers
+                .contains(&ProviderId::ClaudePro)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn claude_workflow_subagents_and_null_token_counters_are_counted()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_797_768_000_u64;
+        let clock = VirtualClock::new(now);
+        let home = TempDir::new()?;
+        let wf_dir = home
+            .path()
+            .join(".claude/projects/-src-pace/sess-1/subagents/workflows/wf-42");
+        fs::create_dir_all(&wf_dir)?;
+        fs::write(
+            home.path().join(".claude/projects/-src-pace/sess-1.jsonl"),
+            r#"{"timestamp":"2026-12-20T10:00:00Z","cwd":"/src/pace","message":{"id":"m-root","model":"claude-sonnet-4-6","usage":{"input_tokens":5000,"output_tokens":0,"cache_read_input_tokens":null,"cache_creation_input_tokens":null,"cache_creation":{"ephemeral_1h_input_tokens":null}}}}"#,
+        )?;
+        fs::write(
+            wf_dir.join("agent-sub.jsonl"),
+            r#"{"timestamp":"2026-12-20T10:05:00Z","cwd":"/src/pace","message":{"id":"m-sub","model":"claude-sonnet-4-6","usage":{"input_tokens":1000000,"output_tokens":2000000,"cache_read_input_tokens":null,"cache_creation_input_tokens":0}}}"#,
+        )?;
+        let snap = probe_spend(
+            &RealFileSystem::with_home(home.path().to_string_lossy().into_owned()),
+            &NullCommandRunner,
+            &clock,
+            0,
+            7,
+            None,
+            true,
+        );
+        assert_eq!(snap.period.total_tokens, 3_005_000);
+        assert!(!snap.has_partial_coverage);
         Ok(())
     }
 

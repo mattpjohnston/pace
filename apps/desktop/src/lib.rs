@@ -6096,7 +6096,7 @@ mod tests {
             account_label: None,
             account_active: None,
             source_health: SourceHealth::LiveLocal,
-            detected_path: Some("/Users/matt/.codex".to_owned()),
+            detected_path: Some("/Users/user/.codex".to_owned()),
             state: ProviderState::Active {
                 plan_label: NonEmptyLabel::new("CLI").unwrap_or_else(|_| unreachable!()),
                 windows: vec![win],

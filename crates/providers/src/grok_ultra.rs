@@ -256,7 +256,7 @@ mod tests {
     fn parses_real_camel_case_grok_usage_payload() -> Result<(), String> {
         let raw = r#"{"status":"ok","plan":"Ultra","period":"weekly","usedPercent":26.96272226735265,"resetsAt":"2026-12-20T03:03:56Z","payAsYouGo":{"mode":"limited","usedCents":0,"limitCents":2000},"partialFailure":null}"#;
         let now = 1_797_298_537;
-        let snap = parse_grok_usage(raw, Some("/Users/matt/.grok".to_owned()), now)?;
+        let snap = parse_grok_usage(raw, Some("/Users/user/.grok".to_owned()), now)?;
         match snap.state {
             ProviderState::Active {
                 plan_label,

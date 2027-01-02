@@ -9,7 +9,7 @@ use crate::cache::{CacheLoad, detect_first_home_entry, join_path, probe_local_on
 use crate::spend::{
     CachedSpendEvent, CandidateFile, DateMapper, ParsedCachedFile, is_read_failure,
     is_real_dir_checked, parse_json_timestamp_unix, path_basename,
-    push_candidate_with_aux_fingerprint, replay_extra_events, resolve_real_dir_under,
+    push_candidate_with_aux_fingerprint, replay_extra_events, resolve_provider_dir_under,
 };
 use pace_core::{
     Clock, CommandRunner, FileSystem, FsError, ProviderId, ProviderSnapshot, TokenCounts,
@@ -37,13 +37,25 @@ struct KimiSessionMeta {
 
 #[derive(Debug, Default, Deserialize)]
 struct KimiTokenUsage {
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::spend::deserialize_null_default_u64"
+    )]
     input_other: u64,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::spend::deserialize_null_default_u64"
+    )]
     output: u64,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::spend::deserialize_null_default_u64"
+    )]
     input_cache_read: u64,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::spend::deserialize_null_default_u64"
+    )]
     input_cache_creation: u64,
 }
 
@@ -247,7 +259,8 @@ fn collect_kimi_root_files(
     cutoff_secs: u64,
     partial: &mut bool,
 ) -> Vec<CandidateFile> {
-    let Some(sessions_dir) = resolve_real_dir_under(fs, home, &[root_name, "sessions"], partial)
+    let Some(sessions_dir) =
+        resolve_provider_dir_under(fs, home, &[root_name, "sessions"], partial)
     else {
         return Vec::new();
     };
