@@ -933,7 +933,7 @@ mod tests {
         used_pct: f64,
     ) -> StubFs {
         let rollout = format!(
-            "{{\"type\":\"session_meta\",\"payload\":{{\"cwd\":\"/home/matt/repos/pace\",\"model\":\"gpt-6.2-sol\"}}}}\n\
+            "{{\"type\":\"session_meta\",\"payload\":{{\"cwd\":\"/home/user/repos/pace\",\"model\":\"gpt-6.2-sol\"}}}}\n\
              {{\"type\":\"event_msg\",\"timestamp\":\"2026-12-15T20:00:00Z\",\"payload\":{{\"type\":\"token_count\",\"rate_limits\":{{\"primary\":{{\"used_percent\":{used_pct},\"window_minutes\":300,\"resets_at\":{primary_resets_at}}},\"secondary\":{{\"used_percent\":10.0,\"window_minutes\":10080,\"resets_at\":{secondary_resets_at}}}}}}}}}\n"
         );
         let mut dirs = BTreeMap::new();

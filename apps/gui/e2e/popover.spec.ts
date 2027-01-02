@@ -271,7 +271,7 @@ test("long plan labels and unbreakable degraded reasons stay within 376px", asyn
             display_name: "Claude Pro",
             short_code: "Claude",
             source_health: "live_local",
-            detected_path: "/Users/matt/.claude",
+            detected_path: "/Users/user/.claude",
             state: {
               status: "active",
               plan_label: planLabel,
@@ -539,7 +539,7 @@ test("shrunken loading popover grows back, expands on manual drag past 540px, an
           display_name: "Claude Pro",
           short_code: "Claude",
           source_health: "live_local",
-          detected_path: "/Users/matt/.claude",
+          detected_path: "/Users/user/.claude",
           state: {
             status: "active",
             plan_label: "Claude Pro",
@@ -570,7 +570,7 @@ test("shrunken loading popover grows back, expands on manual drag past 540px, an
           display_name: "Google Ultra",
           short_code: "Gemini",
           source_health: "live_local",
-          detected_path: "/Users/matt/.gemini",
+          detected_path: "/Users/user/.gemini",
           state: {
             status: "active",
             plan_label: "Google AI Ultra",
@@ -597,7 +597,7 @@ test("shrunken loading popover grows back, expands on manual drag past 540px, an
           display_name: "ChatGPT Plus",
           short_code: "Codex",
           source_health: "live_local",
-          detected_path: "/Users/matt/.codex",
+          detected_path: "/Users/user/.codex",
           state: {
             status: "active",
             plan_label: "ChatGPT Plus",
@@ -624,7 +624,7 @@ test("shrunken loading popover grows back, expands on manual drag past 540px, an
           display_name: "Grok Ultra",
           short_code: "Grok",
           source_health: "parse_error",
-          detected_path: "/Users/matt/.grok",
+          detected_path: "/Users/user/.grok",
           state: { status: "degraded", reason: "Run `grok login`" },
         },
       ],
@@ -756,7 +756,7 @@ test("delayed native resize (>10 frames after resolve) preserves auto-sizing unt
           display_name: "Claude Pro",
           short_code: "Claude",
           source_health: "live_local",
-          detected_path: "/Users/matt/.claude",
+          detected_path: "/Users/user/.claude",
           state: {
             status: "active",
             plan_label: "Claude Pro",
@@ -1828,7 +1828,7 @@ test.describe("header warning handoff and Paper Mono column alignment", () => {
                   short_code: "Claude",
                   account_label: "Work",
                   source_health: "live_local",
-                  detected_path: "/Users/matt/.claude",
+                  detected_path: "/Users/user/.claude",
                   state: {
                     status: "active",
                     plan_label: "Claude Pro",
@@ -1856,7 +1856,7 @@ test.describe("header warning handoff and Paper Mono column alignment", () => {
                   short_code: "Gemini",
                   account_label: "Personal",
                   source_health: "live_local",
-                  detected_path: "/Users/matt/.gemini",
+                  detected_path: "/Users/user/.gemini",
                   state: {
                     status: "active",
                     plan_label: "Google AI Ultra",
@@ -2098,7 +2098,7 @@ test("64-character account and 32-character pool truncate without hiding observa
             short_code: "Gemini",
             account_label: accountLabel,
             source_health: "snapshot_cache",
-            detected_path: "/Users/matt/.gemini",
+            detected_path: "/Users/user/.gemini",
             state: {
               status: "active",
               plan_label: "Google AI Ultra",
@@ -2385,7 +2385,7 @@ test("popover displays active reset tokens without horizontal overflow at 376px"
             short_code: "Claude",
             account_label: "Work",
             source_health: "live_local",
-            detected_path: "/Users/matt/.claude",
+            detected_path: "/Users/user/.claude",
             reset_tokens: {
               available_count: 1,
               usable_now: true,

@@ -62,6 +62,7 @@ pub const MAX_PLUGIN_HINT_CHARS: usize = 240;
 pub const MAX_PLUGIN_DEGRADED_HINT_CHARS: usize = 160;
 
 const CONFIG_ERROR_SLUG: &str = "plugins";
+const RESERVED_DIAGNOSTIC_SLUGS: &[&str] = &[CONFIG_ERROR_SLUG, "budgets"];
 const CONFIG_ERROR_DISPLAY_NAME: &str = "Custom plugins";
 const CONFIG_ERROR_SHORT_CODE: &str = "Plugins";
 
@@ -525,9 +526,10 @@ fn validate_providers_config(
     for entry in raw.providers {
         let custom_id = CustomProviderId::new(&entry.id)
             .map_err(|_| format!("{PROVIDERS_CONFIG_FILE_NAME} contains an invalid plugin id"))?;
-        if custom_id.slug() == CONFIG_ERROR_SLUG {
+        if RESERVED_DIAGNOSTIC_SLUGS.contains(&custom_id.slug()) {
             return Err(format!(
-                "custom provider id `{CONFIG_ERROR_SLUG}` is reserved for configuration diagnostics"
+                "custom provider id `{}` is reserved for configuration diagnostics",
+                custom_id.slug()
             ));
         }
         if !seen_ids.insert(custom_id) {
@@ -630,9 +632,13 @@ pub fn parse_providers_config_str(
     validate_providers_config(parsed, config_path)
 }
 
+const PLUGINS_FP_VERSION_PREFIX: &str = "v2:";
+const PLUGINS_FP_DOMAIN_TAG: &[u8] = b"plugins-fp-v2\0";
+
 fn digest_to_hex(hasher: Sha256) -> String {
     let digest = hasher.finalize();
-    let mut hex = String::with_capacity(64);
+    let mut hex = String::with_capacity(PLUGINS_FP_VERSION_PREFIX.len() + 64);
+    hex.push_str(PLUGINS_FP_VERSION_PREFIX);
     for byte in digest {
         let _ = write!(hex, "{byte:02x}");
     }
@@ -641,6 +647,7 @@ fn digest_to_hex(hasher: Sha256) -> String {
 
 fn hash_bytes_with_modes(dir_mode: u32, file_mode: u32, bytes: &[u8], truncated: bool) -> String {
     let mut hasher = Sha256::new();
+    hasher.update(PLUGINS_FP_DOMAIN_TAG);
     hasher.update(dir_mode.to_be_bytes());
     hasher.update(file_mode.to_be_bytes());
     hasher.update(if truncated {
@@ -655,6 +662,7 @@ fn hash_bytes_with_modes(dir_mode: u32, file_mode: u32, bytes: &[u8], truncated:
 
 fn tag_fingerprint(tag: &[u8]) -> String {
     let mut hasher = Sha256::new();
+    hasher.update(PLUGINS_FP_DOMAIN_TAG);
     hasher.update(tag);
     digest_to_hex(hasher)
 }

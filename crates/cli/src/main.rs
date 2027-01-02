@@ -23,8 +23,9 @@ use pace_core::{
     extract_observed_warning, run_simulation,
 };
 use pace_providers::budgets::{
-    BUDGETS_FILE_NAME, BudgetsLoad, ensure_real_subdirs, load_budgets_from_dir, parse_budget_spec,
-    save_budgets_to_dir, verify_real_subdirs_existing, with_budgets_lock,
+    BUDGETS_FILE_NAME, BudgetsLoad, detect_known_accounts_for_provider, ensure_real_subdirs,
+    load_budgets_from_dir, parse_budget_spec, save_budgets_to_dir, verify_real_subdirs_existing,
+    with_budgets_lock,
 };
 use pace_providers::custom_plugins::{
     CUSTOM_PROVIDER_SCHEMA_VERSION, CustomProvidersListReport, PluginsConfigLoad,
@@ -54,7 +55,6 @@ use std::process::Child;
 use std::process::{Command as ProcessCommand, ExitCode, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
-use tempfile::NamedTempFile;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
@@ -377,43 +377,54 @@ const CHAIN_TIMEOUT_MS: u64 = 5_000;
 const CHAIN_PIPE_CHUNK_BYTES: usize = 8 * 1024;
 const CHAIN_CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
 
-fn cache_claude_statusline_rate_limits(stdin_buf: &str) -> Result<(), String> {
-    let payload: serde_json::Value = serde_json::from_str(stdin_buf)
-        .map_err(|err| format!("invalid statusLine JSON on stdin: {err}"))?;
-    let Some(rate_limits) = payload.get("rate_limits").filter(|v| v.is_object()) else {
-        return Ok(());
-    };
+fn write_stdout_line(text: &str) -> std::io::Result<()> {
+    let mut out = std::io::stdout().lock();
+    match writeln!(out, "{text}").and_then(|()| out.flush()) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        Err(err) => Err(err),
+    }
+}
 
+fn write_stderr_line(text: &str) {
+    let mut err = std::io::stderr().lock();
+    let _ = writeln!(err, "{text}");
+}
+
+fn print_stdout_or_fail(context: &str, text: &str) -> ExitCode {
+    match write_stdout_line(text) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            write_stderr_line(&format!("{context}: {err}"));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn cache_claude_statusline_rate_limits(stdin_buf: &str) -> Result<(), String> {
     let fs_handle = RealFileSystem::from_env();
     let cache_root = fs_handle
         .cache_dir()
         .ok_or_else(|| "unable to resolve cache directory".to_owned())?;
     let out_dir = PathBuf::from(cache_root).join("pace");
-    fs::create_dir_all(&out_dir).map_err(|err| err.to_string())?;
 
     let cred_fingerprint = pace_providers::claude_pro::current_oauth_fingerprint(
         &fs_handle,
         &RealCommandRunner,
         cfg!(target_os = "macos"),
     );
-    let mut wrapper = serde_json::json!({
-        "observed_at": SystemClock.now_unix_secs(),
-        "rate_limits": rate_limits,
-    });
-    if let (Some(obj), Some(fp)) = (wrapper.as_object_mut(), cred_fingerprint) {
-        obj.insert("cred_fingerprint".to_owned(), serde_json::Value::String(fp));
+    let updated = pace_providers::claude_pro::cache_claude_statusline_rate_limits_in_dir(
+        stdin_buf,
+        &out_dir,
+        cred_fingerprint.as_deref(),
+        SystemClock.now_unix_secs(),
+    )?;
+    if updated {
+        tracing::info!(
+            target = %out_dir.join("claude-statusline.json").display(),
+            "wrote claude-statusline rate_limits cache"
+        );
     }
-    let encoded = serde_json::to_string(&wrapper).map_err(|err| err.to_string())?;
-    let target = out_dir.join("claude-statusline.json");
-    let mut tmp = NamedTempFile::new_in(&out_dir).map_err(|err| err.to_string())?;
-    tmp.write_all(encoded.as_bytes())
-        .map_err(|err| err.to_string())?;
-    tmp.persist(&target).map_err(|err| err.error.to_string())?;
-    // Intentionally invalidate `last-snapshot.json` whenever Claude Code pushes fresh `rate_limits`:
-    // ambient cache validation checks OAuth and web telemetry fingerprints, not `claude-statusline.json`,
-    // so leaving the cached snapshot behind would let warm/stale ambient reads serve pre-hook quota values.
-    let _ = fs::remove_file(out_dir.join("last-snapshot.json"));
-    tracing::info!(target = %target.display(), "wrote claude-statusline rate_limits cache");
     Ok(())
 }
 
@@ -981,8 +992,11 @@ fn forward_chained_statusline_command(
     }
     if !run.stdout.is_empty() {
         let mut out = std::io::stdout().lock();
-        out.write_all(&run.stdout).map_err(|err| err.to_string())?;
-        out.flush().map_err(|err| err.to_string())?;
+        if let Err(err) = out.write_all(&run.stdout).and_then(|()| out.flush())
+            && err.kind() != std::io::ErrorKind::BrokenPipe
+        {
+            return Err(err.to_string());
+        }
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -1096,10 +1110,11 @@ fn configure_claude_statusline(mode: ClaudeHookInstallMode) -> Result<(), String
         .ok_or_else(|| "unable to resolve home directory".to_owned())?;
     match configure_claude_statusline_with_mode(Path::new(home), CLAUDE_STATUSLINE_COMMAND, mode)? {
         ClaudeHookInstallResult::AlreadyConfigured { path } => {
-            println!(
+            write_stdout_line(&format!(
                 "Claude Code statusLine hook already configured in {}",
                 path.display()
-            );
+            ))
+            .map_err(|err| err.to_string())?;
             Ok(())
         }
         ClaudeHookInstallResult::Conflict {
@@ -1115,16 +1130,24 @@ fn configure_claude_statusline(mode: ClaudeHookInstallMode) -> Result<(), String
             } else {
                 "Configured"
             };
-            println!("{verb} Claude Code statusLine hook in {}", path.display());
+            write_stdout_line(&format!(
+                "{verb} Claude Code statusLine hook in {}",
+                path.display()
+            ))
+            .map_err(|err| err.to_string())?;
             Ok(())
         }
     }
 }
 
-fn print_setup_overview() {
+fn print_setup_overview() -> ExitCode {
     let snapshot = probe_local_system_fresh();
-    println!("{}", render_doctor(&snapshot));
-    println!(
+    if let Err(err) = write_stdout_line(&render_doctor(&snapshot)) {
+        write_stderr_line(&format!("pace setup error: {err}"));
+        return ExitCode::FAILURE;
+    }
+    print_stdout_or_fail(
+        "pace setup error",
         "\nNext steps:\n  \
          pace setup --claude     Wire Claude Code's statusLine hook (~/.claude/settings.json)\n  \
          pace setup --waybar     Print Waybar custom module snippet\n  \
@@ -1132,8 +1155,8 @@ fn print_setup_overview() {
          pace setup --starship   Print Starship custom prompt snippet\n  \
          pace setup --systemd    Print systemd user unit for the tray app\n  \
          pace tui                Open the interactive terminal dashboard\n  \
-         pace gui                Launch the desktop tray app"
-    );
+         pace gui                Launch the desktop tray app",
+    )
 }
 
 fn run_status_command(
@@ -1154,14 +1177,17 @@ fn run_status_command(
     );
     match render_status_with_color(&snapshot, format, color_mode) {
         Ok(out) => {
-            println!("{out}");
+            if let Err(err) = write_stdout_line(&out) {
+                write_stderr_line(&format!("pace status error: {err}"));
+                return ExitCode::FAILURE;
+            }
             evaluate_status_preflight(&snapshot, preflight).map_or(ExitCode::SUCCESS, |reason| {
                 tracing::info!(?reason, "pace status preflight condition tripped");
                 ExitCode::from(PREFLIGHT_TRIPPED_EXIT_CODE)
             })
         }
         Err(err) => {
-            eprintln!("pace status error: {err}");
+            write_stderr_line(&format!("pace status error: {err}"));
             ExitCode::FAILURE
         }
     }
@@ -1178,12 +1204,9 @@ fn run_spend_command(
     tracing::info!(days, ?format, ?by, fresh, "running pace spend");
     let snapshot = load_spend_snapshot(fixture_dir, now, days, fresh);
     match render_spend(&snapshot, by, format) {
-        Ok(out) => {
-            println!("{out}");
-            ExitCode::SUCCESS
-        }
+        Ok(out) => print_stdout_or_fail("pace spend error", &out),
         Err(err) => {
-            eprintln!("pace spend error: {err}");
+            write_stderr_line(&format!("pace spend error: {err}"));
             ExitCode::FAILURE
         }
     }
@@ -1196,8 +1219,9 @@ fn run_sim_command(seed: u64, ticks: u64, step_secs: u64) -> ExitCode {
         step_secs,
     };
     match run_simulation(cfg) {
-        Ok(report) => {
-            println!(
+        Ok(report) => print_stdout_or_fail(
+            "pace sim error",
+            &format!(
                 "sim ok: seed={} ticks={} resets={} burning_hot={} exhausted={} active={}/{}",
                 report.seed,
                 report.ticks,
@@ -1206,11 +1230,10 @@ fn run_sim_command(seed: u64, ticks: u64, step_secs: u64) -> ExitCode {
                 report.exhausted_events,
                 report.final_snapshot.active_count,
                 report.final_snapshot.total_providers
-            );
-            ExitCode::SUCCESS
-        }
+            ),
+        ),
         Err(err) => {
-            eprintln!("{err}");
+            write_stderr_line(&err.to_string());
             ExitCode::FAILURE
         }
     }
@@ -1231,7 +1254,9 @@ fn run_inspect_command(
             },
         );
         let Some(obs) = found else {
-            eprintln!("pace inspect: observation `{id}` not found in local retained observations");
+            write_stderr_line(&format!(
+                "pace inspect: observation `{id}` not found in local retained observations"
+            ));
             return ExitCode::FAILURE;
         };
         obs
@@ -1244,12 +1269,12 @@ fn run_inspect_command(
             }
         }
         let Some(obs) = extract_observed_warning(&snapshot) else {
-            if json {
-                println!("null");
+            let empty = if json {
+                "null"
             } else {
-                println!("No active warning observation available.");
-            }
-            return ExitCode::SUCCESS;
+                "No active warning observation available."
+            };
+            return print_stdout_or_fail("pace inspect error", empty);
         };
         obs
     };
@@ -1261,12 +1286,9 @@ fn run_inspect_command(
         SystemClock.now_unix_secs()
     };
     match render_inspect(&warning, ref_now, json) {
-        Ok(out) => {
-            println!("{out}");
-            ExitCode::SUCCESS
-        }
+        Ok(out) => print_stdout_or_fail("pace inspect error", &out),
         Err(err) => {
-            eprintln!("pace inspect error: {err}");
+            write_stderr_line(&format!("pace inspect error: {err}"));
             ExitCode::FAILURE
         }
     }
@@ -1276,23 +1298,28 @@ fn run_doctor_command(json: bool, fixture_dir: Option<&str>, now: u64) -> ExitCo
     tracing::info!("running pace doctor");
     let snapshot = load_snapshot(fixture_dir, now, true);
     if json {
-        match serde_json::to_string_pretty(&snapshot) {
-            Ok(out) => println!("{out}"),
+        return match serde_json::to_string_pretty(&snapshot) {
+            Ok(out) => print_stdout_or_fail("pace doctor error", &out),
             Err(err) => {
-                eprintln!("pace doctor error: {err}");
-                return ExitCode::FAILURE;
+                write_stderr_line(&format!("pace doctor error: {err}"));
+                ExitCode::FAILURE
             }
-        }
-        return ExitCode::SUCCESS;
+        };
     }
-    println!("{}", render_doctor(&snapshot));
+    if let Err(err) = write_stdout_line(&render_doctor(&snapshot)) {
+        write_stderr_line(&format!("pace doctor error: {err}"));
+        return ExitCode::FAILURE;
+    }
     if fixture_dir.is_none()
         && let Some(notice) =
             check_latest_release_cached(env!("CARGO_PKG_VERSION"), UPDATE_CHECK_TTL_SECS, 3)
     {
-        println!(
-            "\nUpdate available: v{} -> v{} ({})",
-            notice.current_version, notice.latest_version, notice.channel_hint
+        return print_stdout_or_fail(
+            "pace doctor error",
+            &format!(
+                "\nUpdate available: v{} -> v{} ({})",
+                notice.current_version, notice.latest_version, notice.channel_hint
+            ),
         );
     }
     ExitCode::SUCCESS
@@ -1412,6 +1439,27 @@ fn load_editable_budgets_in_dir(pace_dir: &Path) -> Result<BudgetConfig, String>
     }
 }
 
+fn warn_if_budget_account_unmatched(
+    provider_id: ProviderId,
+    account_label: &NonEmptyLabel,
+    known: &[String],
+) {
+    if known.iter().any(|k| k == account_label.as_str()) {
+        return;
+    }
+    let slug = provider_id.cli_slug();
+    if known.is_empty() {
+        write_stderr_line(&format!(
+            "pace budget warning: no labeled `{slug}` account is currently detected matching `{account_label}`; omit `--account` to apply to all `{slug}` accounts"
+        ));
+    } else {
+        write_stderr_line(&format!(
+            "pace budget warning: no detected `{slug}` account matches `{account_label}` (detected: {}); rule saved but will not apply until a matching account is detected",
+            known.join(", ")
+        ));
+    }
+}
+
 fn run_budget_set_command(
     provider_raw: &str,
     spec_raw: &str,
@@ -1421,39 +1469,46 @@ fn run_budget_set_command(
     let provider_id = match parse_budget_provider(provider_raw) {
         Ok(id) => id,
         Err(err) => {
-            eprintln!("pace budget: {err}");
+            write_stderr_line(&format!("pace budget: {err}"));
             return ExitCode::from(2);
         }
     };
     if !provider_id.capabilities().supports_local_budget {
-        eprintln!(
+        write_stderr_line(&format!(
             "pace budget: local budgets are not yet supported for `{}` (supported: {})",
             provider_id.cli_slug(),
             supported_budget_provider_slugs_help()
-        );
+        ));
         return ExitCode::from(2);
     }
     let (limit_usd, period) = match parse_budget_spec(spec_raw) {
         Ok(parsed) => parsed,
         Err(err) => {
-            eprintln!("pace budget: {err}");
+            write_stderr_line(&format!("pace budget: {err}"));
             return ExitCode::from(2);
         }
     };
     let account_label = match parse_budget_account(account_raw) {
         Ok(label) => label,
         Err(err) => {
-            eprintln!("pace budget: {err}");
+            write_stderr_line(&format!("pace budget: {err}"));
             return ExitCode::from(2);
         }
     };
     let rule = match BudgetRule::new(provider_id, account_label, period, limit_usd) {
         Ok(rule) => rule,
         Err(err) => {
-            eprintln!("pace budget: {err}");
+            write_stderr_line(&format!("pace budget: {err}"));
             return ExitCode::from(2);
         }
     };
+
+    // Collect known labels before invalidating `last-snapshot.json` so cached accounts inform warnings.
+    let known_accounts = rule.account_label.as_ref().map(|_| {
+        let fs_handle =
+            fixture_dir.map_or_else(RealFileSystem::from_env, RealFileSystem::with_home);
+        detect_known_accounts_for_provider(&fs_handle, rule.provider_id)
+    });
 
     let result = (|| -> Result<PathBuf, String> {
         let (config_target, cache_target) = resolve_budget_targets(fixture_dir)?;
@@ -1473,18 +1528,25 @@ fn run_budget_set_command(
     })();
     match result {
         Ok(path) => {
+            if let (Some(acct), Some(known)) =
+                (rule.account_label.as_ref(), known_accounts.as_deref())
+            {
+                warn_if_budget_account_unmatched(rule.provider_id, acct, known);
+            }
             let scope = budget_scope_display(rule.account_label.as_ref());
-            println!(
-                "Set {} ({scope}) {} budget to {} in {}",
-                rule.provider_id.cli_slug(),
-                rule.period.slug(),
-                pace_tui::format::format_usd_budget_limit(rule.limit_usd),
-                path.display()
-            );
-            ExitCode::SUCCESS
+            print_stdout_or_fail(
+                "pace budget error",
+                &format!(
+                    "Set {} ({scope}) {} budget to {} in {}",
+                    rule.provider_id.cli_slug(),
+                    rule.period.slug(),
+                    pace_tui::format::format_usd_budget_limit(rule.limit_usd),
+                    path.display()
+                ),
+            )
         }
         Err(err) => {
-            eprintln!("pace budget error: {err}");
+            write_stderr_line(&format!("pace budget error: {err}"));
             ExitCode::FAILURE
         }
     }
@@ -1505,12 +1567,9 @@ fn run_budget_list_command(json: bool, fixture_dir: Option<&str>) -> ExitCode {
         render_budget_list(&config, json).map_err(|err| err.to_string())
     })();
     match result {
-        Ok(out) => {
-            println!("{out}");
-            ExitCode::SUCCESS
-        }
+        Ok(out) => print_stdout_or_fail("pace budget error", &out),
         Err(err) => {
-            eprintln!("pace budget error: {err}");
+            write_stderr_line(&format!("pace budget error: {err}"));
             ExitCode::FAILURE
         }
     }
@@ -1525,7 +1584,7 @@ fn run_budget_unset_command(
     let provider_id = match parse_budget_provider(provider_raw) {
         Ok(id) => id,
         Err(err) => {
-            eprintln!("pace budget: {err}");
+            write_stderr_line(&format!("pace budget: {err}"));
             return ExitCode::from(2);
         }
     };
@@ -1534,9 +1593,9 @@ fn run_budget_unset_command(
             if let Some(period) = BudgetPeriod::parse_str(raw) {
                 Some(period)
             } else {
-                eprintln!(
+                write_stderr_line(&format!(
                     "pace budget: invalid budget period `{raw}` (expected day|daily|d or month|monthly|mo|m)"
-                );
+                ));
                 return ExitCode::from(2);
             }
         }
@@ -1545,7 +1604,7 @@ fn run_budget_unset_command(
     let account_label = match parse_budget_account(account_raw) {
         Ok(label) => label,
         Err(err) => {
-            eprintln!("pace budget: {err}");
+            write_stderr_line(&format!("pace budget: {err}"));
             return ExitCode::from(2);
         }
     };
@@ -1578,23 +1637,25 @@ fn run_budget_unset_command(
         })
     })();
     match result {
-        Ok(0) => {
-            println!(
+        Ok(0) => print_stdout_or_fail(
+            "pace budget error",
+            &format!(
                 "No matching budget rule found for {} ({scope}).",
                 provider_id.cli_slug()
-            );
-            ExitCode::SUCCESS
-        }
+            ),
+        ),
         Ok(removed) => {
             let noun = if removed == 1 { "rule" } else { "rules" };
-            println!(
-                "Removed {removed} budget {noun} for {} ({scope}).",
-                provider_id.cli_slug()
-            );
-            ExitCode::SUCCESS
+            print_stdout_or_fail(
+                "pace budget error",
+                &format!(
+                    "Removed {removed} budget {noun} for {} ({scope}).",
+                    provider_id.cli_slug()
+                ),
+            )
         }
         Err(err) => {
-            eprintln!("pace budget error: {err}");
+            write_stderr_line(&format!("pace budget error: {err}"));
             ExitCode::FAILURE
         }
     }
@@ -1620,17 +1681,14 @@ fn run_providers_list_command(json: bool, fixture_dir: Option<&str>) -> ExitCode
         }
         PluginsConfigLoad::Loaded(cfg) => build_list_report(&cfg),
         PluginsConfigLoad::Error { reason, .. } => {
-            eprintln!("pace providers error: {reason}");
+            write_stderr_line(&format!("pace providers error: {reason}"));
             return ExitCode::FAILURE;
         }
     };
     match render_providers_list(&report, json) {
-        Ok(out) => {
-            println!("{out}");
-            ExitCode::SUCCESS
-        }
+        Ok(out) => print_stdout_or_fail("pace providers error", &out),
         Err(err) => {
-            eprintln!("pace providers error: {err}");
+            write_stderr_line(&format!("pace providers error: {err}"));
             ExitCode::FAILURE
         }
     }
@@ -1645,18 +1703,18 @@ fn run_providers_test_command(
     let custom_id = match parse_custom_provider_arg(id_raw) {
         Ok(id) => id,
         Err(err) => {
-            eprintln!("pace providers: {err}");
+            write_stderr_line(&format!("pace providers: {err}"));
             return ExitCode::from(2);
         }
     };
     let fs_handle = fixture_dir.map_or_else(RealFileSystem::from_env, RealFileSystem::with_home);
     let cfg = match load_providers_config(&fs_handle) {
         PluginsConfigLoad::Missing => {
-            eprintln!("pace providers error: providers.toml not found");
+            write_stderr_line("pace providers error: providers.toml not found");
             return ExitCode::FAILURE;
         }
         PluginsConfigLoad::Error { reason, .. } => {
-            eprintln!("pace providers error: {reason}");
+            write_stderr_line(&format!("pace providers error: {reason}"));
             return ExitCode::FAILURE;
         }
         PluginsConfigLoad::Loaded(cfg) => cfg,
@@ -1668,17 +1726,17 @@ fn run_providers_test_command(
         } else {
             format!("configured: {}", configured.join(", "))
         };
-        eprintln!(
+        write_stderr_line(&format!(
             "pace providers: `{}` not found in providers.toml ({hint})",
             custom_id.wire_id()
-        );
+        ));
         return ExitCode::FAILURE;
     };
     if !entry.enabled {
-        eprintln!(
+        write_stderr_line(&format!(
             "note: `{}` is disabled (enabled = false) in providers.toml",
             entry.custom_id.wire_id()
-        );
+        ));
     }
     let scoped_runner = fixture_dir.map(|dir| ScopedCommandRunner::for_fixture(Path::new(dir)));
     let runner: &dyn pace_core::CommandRunner = match scoped_runner.as_ref() {
@@ -1696,19 +1754,18 @@ fn run_providers_test_command(
         Ok(out) => {
             if is_degraded {
                 if json {
-                    println!("{out}");
+                    let _ = write_stdout_line(&out);
                 }
                 if let ProviderState::Degraded { reason } = &snapshot.state {
-                    eprintln!("pace providers error: {reason}");
+                    write_stderr_line(&format!("pace providers error: {reason}"));
                 }
                 ExitCode::FAILURE
             } else {
-                println!("{out}");
-                ExitCode::SUCCESS
+                print_stdout_or_fail("pace providers error", &out)
             }
         }
         Err(err) => {
-            eprintln!("pace providers error: {err}");
+            write_stderr_line(&format!("pace providers error: {err}"));
             ExitCode::FAILURE
         }
     }
@@ -1735,27 +1792,27 @@ fn run_auth_set_command(
     fixture_dir: Option<&str>,
 ) -> ExitCode {
     if fixture_dir.is_some() {
-        eprintln!("pace auth: --fixture-dir cannot modify the host OS secret store");
+        write_stderr_line("pace auth: --fixture-dir cannot modify the host OS secret store");
         return ExitCode::from(2);
     }
     let provider_id = match parse_auth_provider(provider) {
         Ok(id) => id,
         Err(err) => {
-            eprintln!("pace auth: {err}");
+            write_stderr_line(&format!("pace auth: {err}"));
             return ExitCode::from(2);
         }
     };
     let account_label = match parse_auth_account(account) {
         Ok(a) => a,
         Err(err) => {
-            eprintln!("pace auth: {err}");
+            write_stderr_line(&format!("pace auth: {err}"));
             return ExitCode::from(2);
         }
     };
     let parsed_region = match parse_auth_region(provider_id, region) {
         Ok(r) => r,
         Err(err) => {
-            eprintln!("pace auth: {err}");
+            write_stderr_line(&format!("pace auth: {err}"));
             return ExitCode::from(2);
         }
     };
@@ -1763,7 +1820,7 @@ fn run_auth_set_command(
         Ok(s) => s,
         Err(SecretInputError::Cancelled) => return ExitCode::from(130),
         Err(SecretInputError::Failed(err)) => {
-            eprintln!("pace auth: {err}");
+            write_stderr_line(&format!("pace auth: {err}"));
             return ExitCode::from(2);
         }
     };
@@ -1787,16 +1844,16 @@ fn run_auth_set_command(
         )
     })();
     match result {
-        Ok(path) => {
-            println!(
+        Ok(path) => print_stdout_or_fail(
+            "pace auth error",
+            &format!(
                 "Stored {} ({account_label}) API key in OS secret store; updated {}",
                 provider_id.cli_slug(),
                 path.display()
-            );
-            ExitCode::SUCCESS
-        }
+            ),
+        ),
         Err(err) => {
-            eprintln!("pace auth error: {err}");
+            write_stderr_line(&format!("pace auth error: {err}"));
             ExitCode::FAILURE
         }
     }
@@ -1817,12 +1874,9 @@ fn run_auth_list_command(json: bool, fixture_dir: Option<&str>) -> ExitCode {
         render_auth_list(&index, json).map_err(|err| err.to_string())
     })();
     match result {
-        Ok(out) => {
-            println!("{out}");
-            ExitCode::SUCCESS
-        }
+        Ok(out) => print_stdout_or_fail("pace auth error", &out),
         Err(err) => {
-            eprintln!("pace auth error: {err}");
+            write_stderr_line(&format!("pace auth error: {err}"));
             ExitCode::FAILURE
         }
     }
@@ -1830,20 +1884,20 @@ fn run_auth_list_command(json: bool, fixture_dir: Option<&str>) -> ExitCode {
 
 fn run_auth_delete_command(provider: &str, account: &str, fixture_dir: Option<&str>) -> ExitCode {
     if fixture_dir.is_some() {
-        eprintln!("pace auth: --fixture-dir cannot modify the host OS secret store");
+        write_stderr_line("pace auth: --fixture-dir cannot modify the host OS secret store");
         return ExitCode::from(2);
     }
     let provider_id = match parse_auth_provider(provider) {
         Ok(id) => id,
         Err(err) => {
-            eprintln!("pace auth: {err}");
+            write_stderr_line(&format!("pace auth: {err}"));
             return ExitCode::from(2);
         }
     };
     let account_label = match parse_auth_account(account) {
         Ok(a) => a,
         Err(err) => {
-            eprintln!("pace auth: {err}");
+            write_stderr_line(&format!("pace auth: {err}"));
             return ExitCode::from(2);
         }
     };
@@ -1863,22 +1917,22 @@ fn run_auth_delete_command(provider: &str, account: &str, fixture_dir: Option<&s
         )
     })();
     match result {
-        Ok((false, false)) => {
-            println!(
+        Ok((false, false)) => print_stdout_or_fail(
+            "pace auth error",
+            &format!(
                 "No API key slot found for {} ({account_label}).",
                 provider_id.cli_slug()
-            );
-            ExitCode::SUCCESS
-        }
-        Ok(_) => {
-            println!(
+            ),
+        ),
+        Ok(_) => print_stdout_or_fail(
+            "pace auth error",
+            &format!(
                 "Deleted {} ({account_label}) API key and cleared local balance cache.",
                 provider_id.cli_slug()
-            );
-            ExitCode::SUCCESS
-        }
+            ),
+        ),
         Err(err) => {
-            eprintln!("pace auth error: {err}");
+            write_stderr_line(&format!("pace auth error: {err}"));
             ExitCode::FAILURE
         }
     }
@@ -1946,30 +2000,23 @@ fn run_setup_command(
     snippets: &[SetupSnippetKind],
 ) -> ExitCode {
     if !claude && snippets.is_empty() {
-        print_setup_overview();
-        return ExitCode::SUCCESS;
+        return print_setup_overview();
     }
     if claude && let Err(err) = configure_claude_statusline(mode) {
-        eprintln!("pace setup error: {err}");
+        write_stderr_line(&format!("pace setup error: {err}"));
         return ExitCode::FAILURE;
     }
     for kind in snippets {
-        match kind {
-            SetupSnippetKind::Waybar => {
-                println!(
-                    "# Waybar (~/.config/waybar/config.jsonc)\n{}",
-                    waybar_snippet()
-                );
-            }
-            SetupSnippetKind::Tmux => {
-                println!("# tmux (~/.tmux.conf)\n{}", tmux_snippet());
-            }
-            SetupSnippetKind::Starship => {
-                println!(
-                    "# Starship (~/.config/starship.toml)\n{}",
-                    starship_snippet()
-                );
-            }
+        let text = match kind {
+            SetupSnippetKind::Waybar => format!(
+                "# Waybar (~/.config/waybar/config.jsonc)\n{}",
+                waybar_snippet()
+            ),
+            SetupSnippetKind::Tmux => format!("# tmux (~/.tmux.conf)\n{}", tmux_snippet()),
+            SetupSnippetKind::Starship => format!(
+                "# Starship (~/.config/starship.toml)\n{}",
+                starship_snippet()
+            ),
             SetupSnippetKind::Systemd => {
                 let env_override = std::env::var("PACE_DESKTOP_BIN").ok();
                 let appimage_env = std::env::var("APPIMAGE").ok();
@@ -1986,8 +2033,12 @@ fn run_setup_command(
                     path_var.as_deref(),
                 );
                 let unit = systemd_service_unit(&resolved.to_string_lossy());
-                println!("# systemd user unit (~/.config/systemd/user/pace.service)\n{unit}");
+                format!("# systemd user unit (~/.config/systemd/user/pace.service)\n{unit}")
             }
+        };
+        if let Err(err) = write_stdout_line(&text) {
+            write_stderr_line(&format!("pace setup error: {err}"));
+            return ExitCode::FAILURE;
         }
     }
     ExitCode::SUCCESS
@@ -2398,12 +2449,9 @@ const fn resolve_spend_format(format: SpendOutputFormat, json: bool) -> SpendOut
 
 fn run_update_command(check: bool, version: Option<&str>) -> ExitCode {
     match run_update(check, version) {
-        Ok(msg) => {
-            println!("{msg}");
-            ExitCode::SUCCESS
-        }
+        Ok(msg) => print_stdout_or_fail("pace update error", &msg),
         Err(err) => {
-            eprintln!("pace update error: {err}");
+            write_stderr_line(&format!("pace update error: {err}"));
             ExitCode::FAILURE
         }
     }
@@ -2469,7 +2517,7 @@ fn dispatch_command(cmd: Command, color_mode: ColorMode) -> ExitCode {
         } => match run_claude_statusline_hook(chain.as_deref(), chain_hex.as_deref()) {
             Ok(code) => code,
             Err(err) => {
-                eprintln!("pace hook error: {err}");
+                write_stderr_line(&format!("pace hook error: {err}"));
                 ExitCode::FAILURE
             }
         },
@@ -2479,7 +2527,7 @@ fn dispatch_command(cmd: Command, color_mode: ColorMode) -> ExitCode {
         Command::Gui => match run_gui() {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
-                eprintln!("pace gui error: {err}");
+                write_stderr_line(&format!("pace gui error: {err}"));
                 ExitCode::FAILURE
             }
         },

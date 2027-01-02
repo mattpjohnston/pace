@@ -28,7 +28,8 @@ pub mod web_telemetry;
 
 pub use budgets::{
     BUDGETS_FILE_NAME, BudgetsLoad, MAX_BUDGETS_FILE_BYTES, attach_local_budgets, budgets_path,
-    budgets_state_fingerprint, load_budgets, parse_budget_spec, save_budgets_to_dir,
+    budgets_state_fingerprint, detect_known_accounts_for_provider, load_budgets,
+    load_budgets_with_fingerprint, parse_budget_spec, save_budgets_to_dir,
 };
 pub use custom_plugins::{
     CUSTOM_PROVIDER_CONTRACT, CUSTOM_PROVIDER_SCHEMA_VERSION, CustomPluginEntry,

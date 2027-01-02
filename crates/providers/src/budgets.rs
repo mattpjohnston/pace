@@ -1,9 +1,9 @@
-use crate::cache::{join_path, static_label};
+use crate::cache::{join_path, make_degraded, sanitize_cli_diagnostic, static_label};
 use pace_core::{
-    BUDGET_CONFIG_SCHEMA_VERSION, BudgetConfig, BudgetPeriod, Clock, CommandRunner, FileSystem,
-    FsError, MAX_BUDGET_RULES, NonEmptyLabel, ProviderId, ProviderSnapshot, ProviderState,
-    QuotaModel, QuotaWindow, RefreshAttempt, RefreshAttemptKind, SourceHealth, UsdAmount,
-    WindowKind, make_budget_quota_window,
+    BUDGET_CONFIG_SCHEMA_VERSION, BudgetConfig, BudgetPeriod, Clock, CommandRunner,
+    CustomProviderId, FileSystem, FsError, MAX_BUDGET_RULES, NonEmptyLabel, ProviderId,
+    ProviderSnapshot, ProviderState, QuotaModel, QuotaWindow, RefreshAttempt, RefreshAttemptKind,
+    SourceHealth, UsdAmount, WindowKind, make_budget_quota_window,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
@@ -296,22 +296,105 @@ pub(crate) fn load_json_config_with_dir<T: serde::de::DeserializeOwned>(
     Ok(None)
 }
 
-pub(crate) fn load_json_config<T: serde::de::DeserializeOwned>(
+const BUDGETS_FP_VERSION_PREFIX: &str = "v2:";
+const BUDGETS_FP_DOMAIN_TAG: &[u8] = b"budgets-fp-v2\0";
+
+fn read_budgets_raw_and_fingerprint(
     fs: &dyn FileSystem,
-    file_name: &str,
-    max_bytes: usize,
-) -> Result<Option<T>, String> {
-    load_json_config_with_dir(fs, file_name, max_bytes).map(|opt| opt.map(|(_, val)| val))
+) -> (Option<Result<Vec<u8>, String>>, Option<String>) {
+    use sha2::{Digest as _, Sha256};
+    use std::fmt::Write as _;
+
+    let specs = config_dir_specs(fs);
+    let mut found_any = false;
+    let mut first_result: Option<Result<Vec<u8>, String>> = None;
+    let mut hasher = Sha256::new();
+    hasher.update(BUDGETS_FP_DOMAIN_TAG);
+    for (base, subdirs) in specs {
+        let dir = match crate::cache::check_real_parent_dir(fs, &base, &subdirs) {
+            Ok(Some(dir)) => dir,
+            Ok(None) => {
+                hasher.update(b"missing");
+                continue;
+            }
+            Err(err) => {
+                found_any = true;
+                hasher.update(b"err");
+                if first_result.is_none() {
+                    first_result = Some(Err(err.to_string()));
+                }
+                continue;
+            }
+        };
+        let path = join_path(&dir, &[BUDGETS_FILE_NAME]);
+        match fs.read_regular_bytes_bounded(&path, MAX_BUDGETS_FILE_BYTES) {
+            Ok((bytes, truncated)) => {
+                found_any = true;
+                hasher.update(if truncated {
+                    b"trunc:".as_slice()
+                } else {
+                    b"ok:".as_slice()
+                });
+                hasher.update(bytes.len().to_be_bytes());
+                hasher.update(&bytes);
+                if first_result.is_none() {
+                    first_result = Some(if truncated {
+                        Err(format!(
+                            "{BUDGETS_FILE_NAME} exceeds {MAX_BUDGETS_FILE_BYTES} byte limit"
+                        ))
+                    } else {
+                        Ok(bytes)
+                    });
+                }
+            }
+            Err(FsError::NotFound(_)) => {
+                hasher.update(b"missing");
+            }
+            Err(err) => {
+                found_any = true;
+                hasher.update(b"err");
+                if first_result.is_none() {
+                    first_result = Some(Err(err.to_string()));
+                }
+            }
+        }
+        hasher.update(b";");
+    }
+    if !found_any {
+        return (None, None);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(BUDGETS_FP_VERSION_PREFIX.len() + 64);
+    hex.push_str(BUDGETS_FP_VERSION_PREFIX);
+    for byte in digest {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    (first_result, Some(hex))
+}
+
+/// Loads zero-secret local spend budget rules and computes the matching versioned state
+/// fingerprint from the same single bounded regular-file read.
+#[must_use]
+pub fn load_budgets_with_fingerprint(fs: &dyn FileSystem) -> (BudgetsLoad, Option<String>) {
+    let (raw_opt, fp) = read_budgets_raw_and_fingerprint(fs);
+    let load = match raw_opt {
+        None => BudgetsLoad::Missing,
+        Some(Err(err)) => BudgetsLoad::Corrupt(err),
+        Some(Ok(bytes)) => std::str::from_utf8(&bytes).map_or_else(
+            |_| BudgetsLoad::Corrupt(format!("{BUDGETS_FILE_NAME} is not valid UTF-8")),
+            |raw| match serde_json::from_str::<BudgetConfig>(raw) {
+                Ok(cfg) => BudgetsLoad::Loaded(cfg),
+                Err(err) => BudgetsLoad::Corrupt(format!("invalid {BUDGETS_FILE_NAME}: {err}")),
+            },
+        ),
+    };
+    (load, fp)
 }
 
 /// Loads zero-secret local spend budget rules using bounded regular-file reads (no symlinks).
 #[must_use]
 pub fn load_budgets(fs: &dyn FileSystem) -> BudgetsLoad {
-    match load_json_config::<BudgetConfig>(fs, BUDGETS_FILE_NAME, MAX_BUDGETS_FILE_BYTES) {
-        Ok(None) => BudgetsLoad::Missing,
-        Ok(Some(cfg)) => BudgetsLoad::Loaded(cfg),
-        Err(err) => BudgetsLoad::Corrupt(err),
-    }
+    load_budgets_with_fingerprint(fs).0
 }
 
 pub(crate) fn config_state_fingerprint(
@@ -371,11 +454,11 @@ pub(crate) fn config_state_fingerprint(
     Some(hex)
 }
 
-/// Computes a SHA-256 fingerprint of `budgets.json` candidates, returning `None` when absent
-/// so warm caches created without `budgets.json` remain valid.
+/// Computes a versioned SHA-256 fingerprint of `budgets.json` candidates, returning `None` when
+/// absent so warm caches created without `budgets.json` remain valid.
 #[must_use]
 pub fn budgets_state_fingerprint(fs: &dyn FileSystem) -> Option<String> {
-    config_state_fingerprint(fs, BUDGETS_FILE_NAME, MAX_BUDGETS_FILE_BYTES)
+    read_budgets_raw_and_fingerprint(fs).1
 }
 
 pub(crate) fn save_json_to_dir_atomic<T: serde::Serialize>(
@@ -538,6 +621,7 @@ struct SpendTotalsByProvider {
     partial_providers: BTreeSet<ProviderId>,
     undated_providers: BTreeSet<ProviderId>,
     collected_providers: BTreeSet<ProviderId>,
+    retained_only_providers: BTreeSet<ProviderId>,
     anchor_now: u64,
     anchor_tz_offset: i32,
 }
@@ -556,6 +640,7 @@ fn summarize_spend_for_budgets(
         partial_providers: spend.partial_providers.iter().copied().collect(),
         undated_providers: BTreeSet::new(),
         collected_providers: BTreeSet::new(),
+        retained_only_providers: BTreeSet::new(),
         anchor_now: spend.captured_at_unix_secs,
         anchor_tz_offset,
     };
@@ -623,6 +708,10 @@ const WITHHELD_UNAVAILABLE: u8 = 1 << 0;
 const WITHHELD_PARTIAL: u8 = 1 << 1;
 const WITHHELD_UNDATED: u8 = 1 << 2;
 const WITHHELD_UNPRICED: u8 = 1 << 3;
+const WITHHELD_PARTIAL_EXCEEDED: u8 = 1 << 4;
+const WITHHELD_UNPRICED_EXCEEDED: u8 = 1 << 5;
+const WITHHELD_RETAINED_ONLY: u8 = 1 << 6;
+const WITHHELD_RETAINED_ONLY_EXCEEDED: u8 = 1 << 7;
 
 const WITHHELD_MSG_UNAVAILABLE: &str = "Local spend data unavailable; local budget withheld";
 const WITHHELD_MSG_UNDATED: &str = "Local spend contains undated records; local budget withheld";
@@ -631,6 +720,14 @@ const WITHHELD_MSG_PARTIAL_AND_UNPRICED: &str =
 const WITHHELD_MSG_PARTIAL: &str = "Local spend scan is incomplete; local budget withheld";
 const WITHHELD_MSG_UNPRICED: &str =
     "Local spend includes unpriced model usage; local budget withheld";
+const WITHHELD_MSG_PARTIAL_EXCEEDED: &str =
+    "Local spend scan is incomplete; scanned spend already exceeds local budget";
+const WITHHELD_MSG_UNPRICED_EXCEEDED: &str =
+    "Local spend includes unpriced model usage; priced spend already exceeds local budget";
+const WITHHELD_MSG_RETAINED_ONLY: &str =
+    "Only retained local spend history is available; local budget withheld";
+const WITHHELD_MSG_RETAINED_ONLY_EXCEEDED: &str =
+    "Only retained local spend history is available; retained spend already exceeds local budget";
 
 const fn withheld_reason(flags: u8) -> &'static str {
     if flags & WITHHELD_UNAVAILABLE != 0 {
@@ -639,6 +736,9 @@ const fn withheld_reason(flags: u8) -> &'static str {
     if flags & WITHHELD_UNDATED != 0 {
         return WITHHELD_MSG_UNDATED;
     }
+    if flags & WITHHELD_RETAINED_ONLY != 0 {
+        return WITHHELD_MSG_RETAINED_ONLY;
+    }
     match (
         flags & WITHHELD_PARTIAL != 0,
         flags & WITHHELD_UNPRICED != 0,
@@ -646,7 +746,17 @@ const fn withheld_reason(flags: u8) -> &'static str {
         (true, true) => WITHHELD_MSG_PARTIAL_AND_UNPRICED,
         (true, false) => WITHHELD_MSG_PARTIAL,
         (false, true) => WITHHELD_MSG_UNPRICED,
-        (false, false) => "",
+        (false, false) => {
+            if flags & WITHHELD_PARTIAL_EXCEEDED != 0 {
+                WITHHELD_MSG_PARTIAL_EXCEEDED
+            } else if flags & WITHHELD_RETAINED_ONLY_EXCEEDED != 0 {
+                WITHHELD_MSG_RETAINED_ONLY_EXCEEDED
+            } else if flags & WITHHELD_UNPRICED_EXCEEDED != 0 {
+                WITHHELD_MSG_UNPRICED_EXCEEDED
+            } else {
+                ""
+            }
+        }
     }
 }
 
@@ -658,7 +768,139 @@ pub(crate) fn is_local_budget_withheld_message(msg: &str) -> bool {
             | WITHHELD_MSG_PARTIAL_AND_UNPRICED
             | WITHHELD_MSG_PARTIAL
             | WITHHELD_MSG_UNPRICED
+            | WITHHELD_MSG_PARTIAL_EXCEEDED
+            | WITHHELD_MSG_UNPRICED_EXCEEDED
+            | WITHHELD_MSG_RETAINED_ONLY
+            | WITHHELD_MSG_RETAINED_ONLY_EXCEEDED
     )
+}
+
+/// Returns the expected `<config_dir>/pace/budgets.json` path for diagnostics.
+pub(crate) fn budgets_config_path_for_fs(fs: &dyn FileSystem) -> Option<PathBuf> {
+    config_dir_specs(fs).into_iter().next().map(|(base, segs)| {
+        let mut path = PathBuf::from(base);
+        for seg in segs {
+            path.push(seg);
+        }
+        path.push(BUDGETS_FILE_NAME);
+        path
+    })
+}
+
+fn make_budgets_diagnostic_snapshot(
+    config_path: Option<&Path>,
+    detail: &str,
+    now_secs: u64,
+) -> ProviderSnapshot {
+    let detected = config_path.map(|p| p.to_string_lossy().into_owned());
+    let mut snap = make_degraded(
+        ProviderId::Custom(CustomProviderId::BUDGETS_CONFIG_ERROR),
+        detected,
+        detail,
+    );
+    snap.display_name = static_label("Local budgets");
+    snap.short_code = static_label("Budgets");
+    snap.last_attempt = Some(RefreshAttempt {
+        kind: RefreshAttemptKind::NeedsAttention,
+        attempted_at_unix_secs: now_secs,
+        detail: NonEmptyLabel::new(detail).ok(),
+        retry_after_unix_secs: None,
+    });
+    snap
+}
+
+/// Builds a sanitized `Degraded` snapshot carrying a `budgets.json` configuration error.
+#[must_use]
+pub(crate) fn make_budgets_config_error_snapshot(
+    config_path: Option<&Path>,
+    reason: &str,
+    now_secs: u64,
+) -> ProviderSnapshot {
+    let detail = format!(
+        "Local budgets.json error: {}",
+        sanitize_cli_diagnostic(reason)
+    );
+    make_budgets_diagnostic_snapshot(config_path, &detail, now_secs)
+}
+
+/// Collects currently detected account labels for `provider_id` from local non-secret state
+/// (`last-snapshot.json`, `usage.json`, `web-telemetry`, and `auth-index.json`) without spawning
+/// external subprocesses.
+#[must_use]
+pub fn detect_known_accounts_for_provider(
+    fs: &dyn FileSystem,
+    provider_id: ProviderId,
+) -> Vec<String> {
+    let mut labels = BTreeSet::new();
+    if let Some(cache_root) = fs.cache_dir()
+        && let Ok(Some(pace_dir)) = crate::cache::check_real_parent_dir(fs, &cache_root, &["pace"])
+    {
+        let snap_path = join_path(&pace_dir, &["last-snapshot.json"]);
+        if let Ok((bytes, false)) =
+            fs.read_regular_bytes_bounded(&snap_path, crate::registry::MAX_SNAPSHOT_FILE_BYTES)
+            && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes)
+            && let Some(providers) = val
+                .get("providers")
+                .or_else(|| val.get("snapshot").and_then(|s| s.get("providers")))
+                .and_then(serde_json::Value::as_array)
+        {
+            for p in providers {
+                let matches_id = p
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|id| id == provider_id.wire_id());
+                if matches_id
+                    && let Some(acct) = p
+                        .get("account_label")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                {
+                    labels.insert(acct.to_owned());
+                }
+            }
+        }
+    }
+    if let crate::cache::CacheLoad::Loaded(cache) = crate::cache::load_usage_cache(fs) {
+        for (raw_key, entry) in cache.providers {
+            if ProviderId::from_cli_slug_or_alias(&raw_key) == Some(provider_id) {
+                if let Some(acct) = entry
+                    .account_label
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    labels.insert(acct.to_owned());
+                }
+                for acct in entry.accounts {
+                    let trimmed = acct.account_label.trim();
+                    if !trimmed.is_empty() {
+                        labels.insert(trimmed.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    if let crate::web_telemetry::WebTelemetryLoad::Loaded(web) =
+        crate::web_telemetry::load_web_telemetry(fs, provider_id)
+        && let Some(acct) = web
+            .account_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        labels.insert(acct.to_owned());
+    }
+    if let crate::secret_store::AuthIndexLoad::Loaded(idx) =
+        crate::secret_store::load_auth_index(fs)
+    {
+        for entry in idx.entries {
+            if entry.provider_id == provider_id && !entry.account_label.trim().is_empty() {
+                labels.insert(entry.account_label);
+            }
+        }
+    }
+    labels.into_iter().collect()
 }
 
 fn build_budget_windows(
@@ -667,17 +909,32 @@ fn build_budget_windows(
     totals: &SpendTotalsByProvider,
 ) -> (Vec<(QuotaWindow, bool)>, &'static str) {
     let has_collector = totals.collected_providers.contains(&provider_id);
+    let is_retained_only = totals.retained_only_providers.contains(&provider_id);
     let is_partial = totals.partial_providers.contains(&provider_id);
     let is_undated = totals.undated_providers.contains(&provider_id);
     let mut flags = 0_u8;
     let mut new_windows: Vec<(QuotaWindow, bool)> = Vec::with_capacity(applicable.len());
 
     for rule in applicable {
+        let spent_micro = match rule.period {
+            BudgetPeriod::Daily => totals.daily_micro.get(&provider_id).copied().unwrap_or(0),
+            BudgetPeriod::Monthly => totals.monthly_micro.get(&provider_id).copied().unwrap_or(0),
+        };
+        let spent_usd = microusd_to_usd_amount(spent_micro);
+        let already_exceeded = spent_usd.to_tenth_cents() >= rule.limit_usd.to_tenth_cents();
         if is_partial {
-            flags |= WITHHELD_PARTIAL;
-            continue;
-        }
-        if !has_collector {
+            if !already_exceeded {
+                flags |= WITHHELD_PARTIAL;
+                continue;
+            }
+            flags |= WITHHELD_PARTIAL_EXCEEDED;
+        } else if is_retained_only {
+            if !already_exceeded {
+                flags |= WITHHELD_RETAINED_ONLY;
+                continue;
+            }
+            flags |= WITHHELD_RETAINED_ONLY_EXCEEDED;
+        } else if !has_collector {
             flags |= WITHHELD_UNAVAILABLE;
             continue;
         }
@@ -690,15 +947,14 @@ fn build_budget_windows(
             BudgetPeriod::Monthly => totals.monthly_unpriced.contains(&provider_id),
         };
         if is_unpriced {
-            flags |= WITHHELD_UNPRICED;
-            continue;
+            if !already_exceeded {
+                flags |= WITHHELD_UNPRICED;
+                continue;
+            }
+            flags |= WITHHELD_UNPRICED_EXCEEDED;
         }
-        let spent_micro = match rule.period {
-            BudgetPeriod::Daily => totals.daily_micro.get(&provider_id).copied().unwrap_or(0),
-            BudgetPeriod::Monthly => totals.monthly_micro.get(&provider_id).copied().unwrap_or(0),
-        };
         if let Ok(win) = make_budget_quota_window(
-            microusd_to_usd_amount(spent_micro),
+            spent_usd,
             rule.limit_usd,
             rule.period,
             None,
@@ -817,6 +1073,71 @@ fn apply_budget_to_provider(
         .then_some(rec)
 }
 
+/// Builds an independent `custom:budgets` `Degraded` diagnostic when any account-scoped budget
+/// rule matches no detected provider entry.
+#[must_use]
+pub(crate) fn build_unmatched_account_budgets_snapshot(
+    fs: &dyn FileSystem,
+    budgets: &BudgetConfig,
+    providers: &[ProviderSnapshot],
+    now_secs: u64,
+) -> Option<ProviderSnapshot> {
+    let mut unmatched_by_provider: BTreeMap<ProviderId, BTreeSet<String>> = BTreeMap::new();
+    for rule in &budgets.rules {
+        if !rule.provider_id.capabilities().supports_local_budget {
+            continue;
+        }
+        let Some(ref label) = rule.account_label else {
+            continue;
+        };
+        let matched = providers.iter().any(|p| {
+            p.id == rule.provider_id
+                && p.account_label.as_ref().map(NonEmptyLabel::as_str) == Some(label.as_str())
+        });
+        if !matched {
+            unmatched_by_provider
+                .entry(rule.provider_id)
+                .or_default()
+                .insert(label.as_str().to_owned());
+        }
+    }
+    if unmatched_by_provider.is_empty() {
+        return None;
+    }
+    let parts: Vec<String> = unmatched_by_provider
+        .into_iter()
+        .map(|(provider_id, labels)| {
+            let formatted: Vec<String> = labels
+                .into_iter()
+                .map(|l| format!("'{}'", sanitize_cli_diagnostic(&l)))
+                .collect();
+            format!("{} ({})", provider_id.cli_slug(), formatted.join(", "))
+        })
+        .collect();
+    let detail = format!(
+        "Local budget account rule matched no detected account: {}",
+        parts.join("; ")
+    );
+    let config_path = budgets_config_path_for_fs(fs);
+    Some(make_budgets_diagnostic_snapshot(
+        config_path.as_deref(),
+        &detail,
+        now_secs,
+    ))
+}
+
+fn push_unmatched_account_budget_diagnostic(
+    fs: &dyn FileSystem,
+    budgets: &BudgetConfig,
+    providers: &mut Vec<ProviderSnapshot>,
+    now_secs: u64,
+) {
+    if let Some(diag) = build_unmatched_account_budgets_snapshot(fs, budgets, providers, now_secs) {
+        providers.retain(|p| p.id != ProviderId::Custom(CustomProviderId::BUDGETS_CONFIG_ERROR));
+        providers.push(diag);
+    }
+}
+
 /// Attaches configured local spend budget windows using DST-accurate timezone attribution.
 pub(crate) fn attach_local_budgets_with_tz(
     fs: &dyn FileSystem,
@@ -825,7 +1146,7 @@ pub(crate) fn attach_local_budgets_with_tz(
     tz: &crate::spend::SpendTimeZone,
     persist_cache_root: Option<&Path>,
     budgets: &BudgetConfig,
-    providers: &mut [ProviderSnapshot],
+    providers: &mut Vec<ProviderSnapshot>,
 ) -> AttachedBudgetsMap {
     let mut attached = AttachedBudgetsMap::new();
     if budgets.rules.is_empty() {
@@ -833,11 +1154,15 @@ pub(crate) fn attach_local_budgets_with_tz(
     }
     let targets = select_budget_targets(budgets, providers);
     if targets.is_empty() {
+        push_unmatched_account_budget_diagnostic(fs, budgets, providers, clock.now_unix_secs());
         return attached;
     }
     let probe = crate::spend::probe_spend_for_budgets(fs, cmd, clock, tz, 31, persist_cache_root);
     let mut totals = summarize_spend_for_budgets(&probe.snapshot, probe.anchor_tz_offset);
     totals.collected_providers.extend(probe.collected_providers);
+    totals
+        .retained_only_providers
+        .extend(probe.retained_only_providers);
     totals.undated_providers.extend(probe.undated_providers);
     if fs.home_dir().is_some() {
         for id in [
@@ -863,6 +1188,7 @@ pub(crate) fn attach_local_budgets_with_tz(
             attached.insert((id, acct_key), rec);
         }
     }
+    push_unmatched_account_budget_diagnostic(fs, budgets, providers, totals.anchor_now);
     attached
 }
 
@@ -878,7 +1204,7 @@ pub fn attach_local_budgets(
     tz_offset_secs: i32,
     persist_cache_root: Option<&Path>,
     budgets: &BudgetConfig,
-    providers: &mut [ProviderSnapshot],
+    providers: &mut Vec<ProviderSnapshot>,
 ) {
     let _ = attach_local_budgets_with_tz(
         fs,
@@ -1872,6 +2198,390 @@ mod tests {
             xdg_config: None,
         };
         assert_eq!(load_budgets(&no_config_dir_fs), BudgetsLoad::Loaded(cfg));
+        Ok(())
+    }
+
+    #[test]
+    fn exceeded_budget_still_trips_with_unpriced_model_and_bedrock_ids_are_priced()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let home = tmp.path().to_string_lossy().into_owned();
+        let proj = tmp.path().join(".claude/projects/demo");
+        std::fs::create_dir_all(&proj)?;
+        // 1M input on Bedrock us.anthropic.claude-sonnet-4-5 ($3) + 1 unpriced custom model.
+        std::fs::write(
+            proj.join("sess.jsonl"),
+            concat!(
+                r#"{"type":"assistant","timestamp":"2025-05-15T11:00:00Z","message":{"id":"m1","model":"us.anthropic.claude-sonnet-4-5-20250929-v1:0","usage":{"input_tokens":1000000,"output_tokens":0}}}"#,
+                "\n",
+                r#"{"type":"assistant","timestamp":"2025-05-15T11:05:00Z","message":{"id":"m2","model":"custom-unpriced-sidecar","usage":{"input_tokens":500,"output_tokens":100}}}"#,
+                "\n"
+            ),
+        )?;
+        let fs = RealFileSystem::with_home(&home);
+        let clock = VirtualClock::new(1_747_310_400);
+        let mut cfg = BudgetConfig::default();
+        cfg.upsert(BudgetRule::new(
+            ProviderId::ClaudePro,
+            None,
+            BudgetPeriod::Daily,
+            UsdAmount::new(1.0)?,
+        )?)?;
+        let mut providers = vec![make_unconfigured(
+            ProviderId::ClaudePro,
+            SourceHealth::Missing,
+            None,
+            "not set up",
+        )];
+        attach_local_budgets(
+            &fs,
+            &NullCommandRunner,
+            &clock,
+            0,
+            None,
+            &cfg,
+            &mut providers,
+        );
+        let ProviderState::Active { windows, .. } = &providers[0].state else {
+            return Err("expected exceeded budget window despite unpriced sibling model".into());
+        };
+        assert_eq!(windows.len(), 1);
+        assert!(matches!(windows[0].pace, pace_core::PaceStatus::Exhausted));
+        assert_eq!(windows[0].cost_usd, Some(UsdAmount::new(3.0)?));
+        assert!(providers[0].last_attempt.is_some());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_claude_dir_enforces_exceeded_budget_and_broken_symlink_withholds()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::symlink;
+        let clock = VirtualClock::new(1_747_310_400);
+        let mut cfg = BudgetConfig::default();
+        cfg.upsert(BudgetRule::new(
+            ProviderId::ClaudePro,
+            None,
+            BudgetPeriod::Daily,
+            UsdAmount::new(1.0)?,
+        )?)?;
+
+        let ext = TempDir::new()?;
+        let ext_proj = ext.path().join("claude/projects/demo");
+        std::fs::create_dir_all(&ext_proj)?;
+        std::fs::write(
+            ext_proj.join("sess.jsonl"),
+            r#"{"type":"assistant","timestamp":"2025-05-15T11:00:00Z","message":{"id":"m1","model":"claude-sonnet-4-6","usage":{"input_tokens":5000000,"output_tokens":0}}}"#,
+        )?;
+        let home = TempDir::new()?;
+        symlink(ext.path().join("claude"), home.path().join(".claude"))?;
+        let fs = RealFileSystem::with_home(home.path().to_string_lossy().into_owned());
+        let mut providers = vec![make_unconfigured(
+            ProviderId::ClaudePro,
+            SourceHealth::DetectedNoApi,
+            None,
+            "detected",
+        )];
+        attach_local_budgets(
+            &fs,
+            &NullCommandRunner,
+            &clock,
+            0,
+            None,
+            &cfg,
+            &mut providers,
+        );
+        let ProviderState::Active { windows, .. } = &providers[0].state else {
+            return Err("expected exceeded budget from symlinked ~/.claude".into());
+        };
+        assert!(matches!(windows[0].pace, pace_core::PaceStatus::Exhausted));
+        assert_eq!(windows[0].cost_usd, Some(UsdAmount::new(15.0)?));
+
+        // Broken symlink must degrade/withhold instead of fabricating 0%.
+        let broken_home = TempDir::new()?;
+        symlink(
+            broken_home.path().join("does-not-exist"),
+            broken_home.path().join(".claude"),
+        )?;
+        let broken_fs =
+            RealFileSystem::with_home(broken_home.path().to_string_lossy().into_owned());
+        let mut broken_providers = vec![make_unconfigured(
+            ProviderId::ClaudePro,
+            SourceHealth::Missing,
+            None,
+            "missing",
+        )];
+        attach_local_budgets(
+            &broken_fs,
+            &NullCommandRunner,
+            &clock,
+            0,
+            None,
+            &cfg,
+            &mut broken_providers,
+        );
+        assert!(matches!(
+            broken_providers[0].state,
+            ProviderState::Degraded { .. }
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn unmatched_account_budget_emits_independent_diagnostic_preserving_provider_errors()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use pace_core::{CustomProviderId, RefreshAttempt, RefreshAttemptKind};
+        let clock = VirtualClock::new(1_747_310_400);
+        let mut cfg = BudgetConfig::default();
+        cfg.upsert(BudgetRule::new(
+            ProviderId::ClaudePro,
+            Some(NonEmptyLabel::new("Wrok")?),
+            BudgetPeriod::Daily,
+            UsdAmount::new(1.0)?,
+        )?)?;
+        let sub_win = make_quota_window(
+            WindowKind::Rolling5h,
+            None,
+            Ratio::new(0.2)?,
+            Some(Ratio::new(0.5)?),
+            WindowDuration::ROLLING_5H,
+            Some(1_747_310_400),
+            None,
+            None,
+        );
+        let auth_fail = RefreshAttempt {
+            kind: RefreshAttemptKind::AuthExpired,
+            attempted_at_unix_secs: 1_747_310_300,
+            detail: Some(static_label("OAuth token expired")),
+            retry_after_unix_secs: None,
+        };
+        let mut active_with_auth_err = vec![ProviderSnapshot {
+            id: ProviderId::ClaudePro,
+            display_name: static_label("Claude"),
+            short_code: static_label("Claude"),
+            account_label: None,
+            account_active: None,
+            source_health: SourceHealth::SnapshotCache,
+            detected_path: None,
+            state: ProviderState::Active {
+                plan_label: static_label("Claude"),
+                windows: vec![sub_win],
+                sparkline: Vec::new(),
+                allowance_history: Vec::new(),
+                top_attribution: None,
+            },
+            last_attempt: Some(auth_fail.clone()),
+            reset_tokens: None,
+            quota_model: None,
+            credit_balances: Vec::new(),
+        }];
+        attach_local_budgets(
+            &NoHomeFs,
+            &NullCommandRunner,
+            &clock,
+            0,
+            None,
+            &cfg,
+            &mut active_with_auth_err,
+        );
+        assert_eq!(active_with_auth_err[0].last_attempt, Some(auth_fail));
+        let diag = active_with_auth_err
+            .iter()
+            .find(|p| p.id == ProviderId::Custom(CustomProviderId::BUDGETS_CONFIG_ERROR))
+            .ok_or("expected independent custom:budgets diagnostic alongside auth error")?;
+        assert!(matches!(
+            &diag.state,
+            ProviderState::Degraded { reason } if reason.as_str().contains("Wrok")
+        ));
+
+        let mut degraded = vec![make_degraded(
+            ProviderId::ClaudePro,
+            None,
+            "Invalid claude cache",
+        )];
+        attach_local_budgets(
+            &NoHomeFs,
+            &NullCommandRunner,
+            &clock,
+            0,
+            None,
+            &cfg,
+            &mut degraded,
+        );
+        assert!(matches!(
+            &degraded[0].state,
+            ProviderState::Degraded { reason } if reason.as_str() == "Invalid claude cache"
+        ));
+        assert!(degraded.iter().any(|p| {
+            p.id == ProviderId::Custom(CustomProviderId::BUDGETS_CONFIG_ERROR)
+                && matches!(
+                    &p.state,
+                    ProviderState::Degraded { reason } if reason.as_str().contains("Wrok")
+                )
+        }));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detect_known_accounts_rejects_symlinked_cache_parent()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::symlink;
+
+        let ext = TempDir::new()?;
+        let ext_pace = ext.path().join("pace");
+        let ext_tel = ext_pace.join("web-telemetry");
+        std::fs::create_dir_all(&ext_tel)?;
+        std::fs::write(
+            ext_pace.join("last-snapshot.json"),
+            r#"{"snapshot":{"providers":[{"id":"claude_pro","account_label":"Work"}]}}"#,
+        )?;
+        let ext_claude_tel = ext_tel.join("claude-pro.json");
+        std::fs::write(
+            &ext_claude_tel,
+            r#"{"schema_version":1,"provider":"claude_pro","source":"webview","plan_label":"Claude Web","account_label":"ExternalWeb","captured_at_unix_secs":1765000000,"windows":[{"kind":"rolling_5h","used_ratio":0.1,"elapsed_ratio":0.5,"window_secs":18000}]}"#,
+        )?;
+
+        // 1. Symlinked `.cache` ancestor blocks both snapshot and web-telemetry discovery.
+        let home1 = TempDir::new()?;
+        symlink(ext.path(), home1.path().join(".cache"))?;
+        let fs1 = RealFileSystem::with_home(home1.path().to_string_lossy().into_owned());
+        assert_eq!(
+            super::detect_known_accounts_for_provider(&fs1, ProviderId::ClaudePro),
+            Vec::<String>::new()
+        );
+
+        // 2. Symlinked `web-telemetry` dir blocks web account discovery.
+        let home2 = TempDir::new()?;
+        let pace2 = home2.path().join(".cache/pace");
+        std::fs::create_dir_all(&pace2)?;
+        symlink(&ext_tel, pace2.join("web-telemetry"))?;
+        let fs2 = RealFileSystem::with_home(home2.path().to_string_lossy().into_owned());
+        assert_eq!(
+            super::detect_known_accounts_for_provider(&fs2, ProviderId::ClaudePro),
+            Vec::<String>::new()
+        );
+
+        // 3. Symlinked leaf `claude-pro.json` blocks web account discovery.
+        let home3 = TempDir::new()?;
+        let tel3 = home3.path().join(".cache/pace/web-telemetry");
+        std::fs::create_dir_all(&tel3)?;
+        symlink(&ext_claude_tel, tel3.join("claude-pro.json"))?;
+        let fs3 = RealFileSystem::with_home(home3.path().to_string_lossy().into_owned());
+        assert_eq!(
+            super::detect_known_accounts_for_provider(&fs3, ProviderId::ClaudePro),
+            Vec::<String>::new()
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pruned_last_kimi_log_still_enforces_exceeded_budget_and_withholds_unexceeded()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::symlink;
+
+        let now = 1_747_310_400_u64;
+        let clock = VirtualClock::new(now);
+        let ext = TempDir::new()?;
+        let ext_kimi = ext.path().join("kimi/sessions/proj/s1");
+        std::fs::create_dir_all(&ext_kimi)?;
+        let wire = ext_kimi.join("wire.jsonl");
+        std::fs::write(
+            &wire,
+            format!(
+                r#"{{"timestamp":{},"type":"StatusUpdate","message_id":"k1","model":"kimi-k2","token_usage":{{"input_other":2000000,"output":1000000,"input_cache_read":0,"input_cache_creation":0}}}}"#,
+                now - 60
+            ),
+        )?;
+        let home = TempDir::new()?;
+        let cache_dir = home.path().join(".cache");
+        symlink(ext.path().join("kimi"), home.path().join(".kimi"))?;
+        let fs = RealFileSystem::with_home(home.path().to_string_lossy().into_owned());
+
+        let mut low_cap = BudgetConfig::default();
+        low_cap.upsert(BudgetRule::new(
+            ProviderId::Kimi,
+            None,
+            BudgetPeriod::Daily,
+            UsdAmount::new(1.0)?,
+        )?)?;
+        let mut live_provs = vec![make_unconfigured(
+            ProviderId::Kimi,
+            SourceHealth::DetectedNoApi,
+            None,
+            "kimi",
+        )];
+        attach_local_budgets(
+            &fs,
+            &NullCommandRunner,
+            &clock,
+            0,
+            Some(&cache_dir),
+            &low_cap,
+            &mut live_provs,
+        );
+        assert!(matches!(
+            &live_provs[0].state,
+            ProviderState::Active { windows, .. }
+                if windows.len() == 1 && matches!(windows[0].pace, pace_core::PaceStatus::Exhausted)
+        ));
+
+        // Prune the last wire.jsonl: exceeded budget must remain enforced with coverage warning.
+        std::fs::remove_file(&wire)?;
+        let mut pruned_exceeded = vec![make_unconfigured(
+            ProviderId::Kimi,
+            SourceHealth::DetectedNoApi,
+            None,
+            "kimi",
+        )];
+        attach_local_budgets(
+            &fs,
+            &NullCommandRunner,
+            &clock,
+            0,
+            Some(&cache_dir),
+            &low_cap,
+            &mut pruned_exceeded,
+        );
+        let ProviderState::Active { windows, .. } = &pruned_exceeded[0].state else {
+            return Err("expected exceeded Kimi budget to remain enforced after pruning".into());
+        };
+        assert_eq!(windows.len(), 1);
+        assert!(matches!(windows[0].pace, pace_core::PaceStatus::Exhausted));
+        assert!(pruned_exceeded[0].last_attempt.as_ref().is_some_and(|a| {
+            a.detail
+                .as_ref()
+                .is_some_and(|d| d.as_str().contains("retained"))
+        }));
+
+        // Higher cap than retained spend must be withheld honestly (not fabricated OnPace).
+        let mut high_cap = BudgetConfig::default();
+        high_cap.upsert(BudgetRule::new(
+            ProviderId::Kimi,
+            None,
+            BudgetPeriod::Daily,
+            UsdAmount::new(100.0)?,
+        )?)?;
+        let mut pruned_under = vec![make_unconfigured(
+            ProviderId::Kimi,
+            SourceHealth::DetectedNoApi,
+            None,
+            "kimi",
+        )];
+        attach_local_budgets(
+            &fs,
+            &NullCommandRunner,
+            &clock,
+            0,
+            Some(&cache_dir),
+            &high_cap,
+            &mut pruned_under,
+        );
+        assert!(matches!(
+            &pruned_under[0].state,
+            ProviderState::Degraded { reason } if reason.as_str().contains("retained")
+        ));
         Ok(())
     }
 }

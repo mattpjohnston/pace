@@ -21,7 +21,6 @@ pub const MAX_OPENCODE_MICROUSD: u64 = 9_000_000_000_000_000;
 const MAX_OPENCODE_PICO: u128 = (MAX_OPENCODE_MICROUSD as u128) * 1_000_000;
 const SECS_PER_DAY: i64 = 86_400;
 const MICROUSD_PER_USD: f64 = 1_000_000.0;
-const MAX_BREAKDOWN_ROWS: usize = 12;
 
 /// Non-negative sparse exact decimal measured in microdollars (`10^-6 USD`).
 ///
@@ -616,6 +615,44 @@ fn pico_to_microusd(pico: u128) -> u64 {
     u64::try_from(pico.saturating_add(500_000) / 1_000_000).unwrap_or(u64::MAX)
 }
 
+fn strip_bedrock_vendor_prefix(s: &str) -> &str {
+    const VENDORS: &[&str] = &["anthropic.", "deepseek.", "openai.", "google.", "moonshot."];
+    const BEDROCK_GEO_PREFIXES: &[&str] = &[
+        "us", "eu", "ap", "apac", "global", "us-gov", "jp", "au", "ca", "sa", "me", "af",
+    ];
+    for vendor in VENDORS {
+        if let Some(rest) = s.strip_prefix(vendor) {
+            return rest;
+        }
+    }
+    if let Some((geo, after_geo)) = s.split_once('.')
+        && BEDROCK_GEO_PREFIXES.contains(&geo)
+    {
+        for vendor in VENDORS {
+            if let Some(rest) = after_geo.strip_prefix(vendor) {
+                return rest;
+            }
+        }
+    }
+    s
+}
+
+fn is_vertex_date_tag(tag: &str) -> bool {
+    if tag.len() != 8 || !tag.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let Some(year) = tag.get(..4).and_then(|s| s.parse::<u32>().ok()) else {
+        return false;
+    };
+    if !(2020..=2099).contains(&year) {
+        return false;
+    }
+    let (Some(m), Some(d)) = (tag.get(4..6), tag.get(6..8)) else {
+        return false;
+    };
+    ymd_to_days_since_epoch(&format!("{year:04}-{m}-{d}")).is_some()
+}
+
 fn normalize_model_key(raw: &str) -> String {
     let trimmed = raw.trim().to_ascii_lowercase();
     let without_vendor = trimmed
@@ -624,16 +661,18 @@ fn normalize_model_key(raw: &str) -> String {
     let without_models = without_vendor
         .strip_prefix("models/")
         .unwrap_or(without_vendor);
-    let without_anthropic = without_models
-        .strip_prefix("anthropic.")
-        .unwrap_or(without_models);
+    let without_bedrock = strip_bedrock_vendor_prefix(without_models);
     // Strip only numeric Bedrock-style version suffixes (e.g. `:0`, `:1`), never custom tags
     // such as `gpt-5:local-gguf`.
-    let without_version = match without_anthropic.rsplit_once(':') {
+    let without_version = match without_bedrock.rsplit_once(':') {
         Some((base, tag)) if !tag.is_empty() && tag.bytes().all(|b| b.is_ascii_digit()) => base,
-        _ => without_anthropic,
+        _ => without_bedrock,
     };
-    without_version.replace('_', "-")
+    let normalized_at = match without_version.rsplit_once('@') {
+        Some((base, date)) if is_vertex_date_tag(date) => format!("{base}-{date}"),
+        _ => without_version.to_owned(),
+    };
+    normalized_at.replace('_', "-")
 }
 
 /// Sentinel project label for telemetry sources without local workspace metadata.
@@ -1660,7 +1699,6 @@ fn finalize_models(models_map: BTreeMap<(ProviderId, String), ModelAcc>) -> Vec<
         })
         .collect();
     rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-    rows.truncate(MAX_BREAKDOWN_ROWS);
     rows.into_iter().map(|(_, _, row)| row).collect()
 }
 
@@ -1679,7 +1717,6 @@ fn finalize_projects(projects_map: BTreeMap<String, ProjectAcc>) -> Vec<ProjectS
         })
         .collect();
     rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-    rows.truncate(MAX_BREAKDOWN_ROWS);
     rows.into_iter().map(|(_, _, row)| row).collect()
 }
 
@@ -2257,6 +2294,102 @@ mod tests {
                 .pricing_note
                 .contains("OpenCode totals cover all configured OpenCode providers")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn bedrock_region_prefixed_claude_models_are_priced_and_custom_tags_stay_unpriced()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let cases: &[(&str, u64, u64, u64)] = &[
+            (
+                "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+                3_000_000,
+                15_000_000,
+                300_000,
+            ),
+            (
+                "eu.anthropic.claude-opus-4-6-v1",
+                5_000_000,
+                25_000_000,
+                500_000,
+            ),
+            (
+                "ap.anthropic.claude-haiku-4-5-20251001-v1:0",
+                1_000_000,
+                5_000_000,
+                100_000,
+            ),
+            (
+                "apac.anthropic.claude-sonnet-4-20250514-v1:0",
+                3_000_000,
+                15_000_000,
+                300_000,
+            ),
+            (
+                "global.anthropic.claude-opus-4-5-20251101-v1:0",
+                5_000_000,
+                25_000_000,
+                500_000,
+            ),
+            (
+                "us-gov.anthropic.claude-3-7-sonnet-20250219-v1:0",
+                3_000_000,
+                15_000_000,
+                300_000,
+            ),
+            (
+                "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+                3_000_000,
+                15_000_000,
+                300_000,
+            ),
+            ("claude-sonnet-4-5@20250929", 3_000_000, 15_000_000, 300_000),
+        ];
+        assert_pricing_cases(cases)?;
+        assert!(lookup_model_pricing("claude-sonnet-4-5@20240229").is_some());
+        assert!(lookup_model_pricing("us.anthropic.claude-sonnet-4-local-gguf").is_none());
+        assert!(lookup_model_pricing("us.anthropic.claude-sonnet-4-5@custom").is_none());
+        assert!(lookup_model_pricing("local.anthropic.claude-sonnet-4-5").is_none());
+        assert!(lookup_model_pricing("staging.anthropic.claude-opus-4-6").is_none());
+        assert!(lookup_model_pricing("claude-sonnet-4-5@1").is_none());
+        assert!(lookup_model_pricing("claude-sonnet-4-5@20259999").is_none());
+        assert!(lookup_model_pricing("claude-sonnet-4-5@20250231").is_none());
+        assert!(lookup_model_pricing("claude-sonnet-4-5@20260229").is_none());
+        assert!(lookup_model_pricing("claude-sonnet-4-5@20250431").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn spend_breakdowns_preserve_all_rows_past_twelve_and_conserve_totals()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_797_770_000;
+        let mut entries = Vec::new();
+        for idx in 1..=16_u64 {
+            entries.push(SpendRollupEntry {
+                date: "2026-12-20".to_owned(),
+                provider: ProviderId::ClaudePro,
+                model: NonEmptyLabel::new(format!("custom-model-{idx:02}"))?,
+                project: NonEmptyLabel::new(format!("proj-{idx:02}"))?,
+                tokens: TokenCounts {
+                    input: idx * 1_000,
+                    output: 500,
+                    cache_read: 0,
+                    cache_write: 0,
+                    reasoning: 0,
+                },
+                cache_write_1h_tokens: 0,
+                reported_cost_microusd: None,
+                reported_cost_exact: None,
+                estimated_date: false,
+            });
+        }
+        let snap = build_spend_snapshot(now, 0, 30, &entries);
+        assert_eq!(snap.by_model.len(), 16);
+        assert_eq!(snap.by_project.len(), 16);
+        let model_sum: u64 = snap.by_model.iter().map(|m| m.total_tokens).sum();
+        let proj_sum: u64 = snap.by_project.iter().map(|p| p.total_tokens).sum();
+        assert_eq!(model_sum, snap.period.total_tokens);
+        assert_eq!(proj_sum, snap.period.total_tokens);
         Ok(())
     }
 }

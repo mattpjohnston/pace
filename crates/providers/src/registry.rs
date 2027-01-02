@@ -29,7 +29,7 @@ pub const BACKGROUND_REFRESH_COOLDOWN_SECS: u64 = 30;
 pub const BACKGROUND_REFRESH_DISABLE_ENV: &str = "PACE_NO_BACKGROUND_REFRESH";
 /// Grace window in seconds for retaining recent active telemetry across transient CLI timeouts.
 pub const RECENT_LIVE_GRACE_SECS: u64 = 600;
-const MAX_SNAPSHOT_FILE_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_SNAPSHOT_FILE_BYTES: usize = 2 * 1024 * 1024;
 const AMBIENT_REFRESH_LOCK_FILE: &str = "ambient-refresh.lock";
 const MAX_REFRESH_LOCK_BYTES: usize = 128;
 const BACKGROUND_REFRESH_LOCK_WAIT_MS: u64 = 250;
@@ -87,6 +87,8 @@ struct CachedSnapshotFile {
     snapshot: DashboardSnapshot,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     claude_auth: Option<claude_pro::ClaudeSnapshotAuth>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    claude_statusline_fingerprint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     web_state_fingerprint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -147,6 +149,10 @@ pub struct ProviderProbeOutcome {
     pub extra_snapshots: Vec<ProviderSnapshot>,
     /// Optional Claude OAuth auth metadata for snapshot cache validation.
     pub(crate) claude_auth: Option<claude_pro::ClaudeSnapshotAuth>,
+    /// Observed Claude statusline content fingerprint from the same read as the probe.
+    pub(crate) claude_statusline_fp: Option<String>,
+    /// Whether the primary snapshot originated from `claude-statusline.json`.
+    pub(crate) claude_statusline_source: claude_pro::ClaudeStatuslineSource,
     /// Typed timeout override (`Some(true)` only on execution timeout; `None` keeps built-in heuristic).
     pub(crate) execution_timed_out: Option<bool>,
     /// Exact Tier B slot `(region, revision)` pairs probed during this adapter call.
@@ -161,6 +167,8 @@ impl ProviderProbeOutcome {
             snapshot,
             extra_snapshots: Vec::new(),
             claude_auth: None,
+            claude_statusline_fp: None,
+            claude_statusline_source: claude_pro::ClaudeStatuslineSource::None,
             execution_timed_out: None,
             tier_b_slots: Vec::new(),
         }
@@ -252,7 +260,7 @@ impl ProviderAdapter for ClaudeAdapter {
         detect_home_subdir(fs, &[".claude"])
     }
     fn probe(&self, ctx: &ProviderProbeContext<'_>) -> ProviderProbeOutcome {
-        let (snapshot, auth) = claude_pro::probe_with_auth_and_options(
+        let out = claude_pro::probe_with_auth_statusline_and_options(
             ctx.fs,
             ctx.cmd,
             ctx.clock,
@@ -261,9 +269,11 @@ impl ProviderAdapter for ClaudeAdapter {
             ctx.allow_macos_keychain,
         );
         ProviderProbeOutcome {
-            snapshot,
+            snapshot: out.snapshot,
             extra_snapshots: Vec::new(),
-            claude_auth: Some(auth),
+            claude_auth: Some(out.auth),
+            claude_statusline_fp: out.statusline_fp,
+            claude_statusline_source: out.statusline_source,
             execution_timed_out: None,
             tier_b_slots: Vec::new(),
         }
@@ -750,9 +760,17 @@ fn load_auth_index_or_empty(fs: &dyn FileSystem) -> crate::secret_store::AuthInd
 type TierBSlotMap = std::collections::BTreeMap<(ProviderId, String), TierBProbedSlot>;
 type PreWebLocalAttempts = std::collections::BTreeMap<ProviderId, pace_core::RefreshAttempt>;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ClaudeStatuslineOwner {
+    instance_key: String,
+    is_active_reading: bool,
+}
+
 struct ProbeSweepResult {
     snapshot: DashboardSnapshot,
     claude_auth: claude_pro::ClaudeSnapshotAuth,
+    claude_statusline_fp: Option<String>,
+    claude_statusline_owner: Option<ClaudeStatuslineOwner>,
     tier_b_slots: TierBSlotMap,
     attached_budgets: crate::budgets::AttachedBudgetsMap,
     pre_web_local_attempts: PreWebLocalAttempts,
@@ -762,17 +780,86 @@ struct ProbeSweepResult {
 struct ParallelProbeOutput {
     snapshots: Vec<(ProviderSnapshot, Vec<ProviderSnapshot>, u64)>,
     claude_auth: claude_pro::ClaudeSnapshotAuth,
+    claude_statusline_fp: Option<String>,
+    claude_statusline_owner: Option<ClaudeStatuslineOwner>,
     tier_b_slots: TierBSlotMap,
     pre_web_local_attempts: PreWebLocalAttempts,
     timeout_overrides: std::collections::BTreeMap<String, bool>,
+}
+
+fn resolve_claude_statusline_owner(
+    is_web_merged: bool,
+    source: claude_pro::ClaudeStatuslineSource,
+    merged: &ProviderSnapshot,
+) -> Option<ClaudeStatuslineOwner> {
+    if is_web_merged {
+        return None;
+    }
+    match source {
+        claude_pro::ClaudeStatuslineSource::Reading => Some(ClaudeStatuslineOwner {
+            instance_key: merged.instance_key(),
+            is_active_reading: true,
+        }),
+        claude_pro::ClaudeStatuslineSource::Error => Some(ClaudeStatuslineOwner {
+            instance_key: merged.instance_key(),
+            is_active_reading: false,
+        }),
+        claude_pro::ClaudeStatuslineSource::None => None,
+    }
+}
+
+struct SingleAdapterProbe {
+    snap: ProviderSnapshot,
+    extras: Vec<ProviderSnapshot>,
+    ts: u64,
+    auth: Option<claude_pro::ClaudeSnapshotAuth>,
+    claude_statusline_fp: Option<String>,
+    claude_statusline_owner: Option<ClaudeStatuslineOwner>,
+    tier_b_slots: Vec<TierBProbedSlot>,
+    pre_web_attempt: Option<pace_core::RefreshAttempt>,
+    execution_timed_out: Option<bool>,
+}
+
+fn probe_single_adapter(
+    adapter: &dyn ProviderAdapter,
+    ctx_ref: &ProviderProbeContext<'_>,
+) -> SingleAdapterProbe {
+    let outcome = adapter.probe(ctx_ref);
+    let raw_local_attempt = outcome.snapshot.last_attempt.clone();
+    let merged =
+        crate::web_telemetry::merge_with_web_telemetry(ctx_ref.fs, ctx_ref.clock, outcome.snapshot);
+    let is_web_merged = matches!(
+        merged.source_health,
+        SourceHealth::WebSession | SourceHealth::BrowserExtension
+    );
+    let pre_web_attempt = is_web_merged.then_some(raw_local_attempt).flatten();
+    let auth = outcome.claude_auth.map(|a| {
+        if is_web_merged {
+            claude_pro::ClaudeSnapshotAuth::NonOauth
+        } else {
+            a
+        }
+    });
+    let claude_statusline_owner =
+        resolve_claude_statusline_owner(is_web_merged, outcome.claude_statusline_source, &merged);
+    SingleAdapterProbe {
+        snap: merged,
+        extras: outcome.extra_snapshots,
+        ts: ctx_ref.clock.now_unix_secs(),
+        auth,
+        claude_statusline_fp: outcome.claude_statusline_fp,
+        claude_statusline_owner,
+        tier_b_slots: outcome.tier_b_slots,
+        pre_web_attempt,
+        execution_timed_out: outcome.execution_timed_out,
+    }
 }
 
 fn run_adapters_parallel(
     registry: &ProviderRegistry,
     ctx_ref: &ProviderProbeContext<'_>,
 ) -> ParallelProbeOutput {
-    let fs = ctx_ref.fs;
-    let clock = ctx_ref.clock;
+    let (fs, clock) = (ctx_ref.fs, ctx_ref.clock);
     thread::scope(|s| {
         let handles: Vec<_> = registry
             .adapters()
@@ -782,68 +869,58 @@ fn run_adapters_parallel(
                 let adapter_ref = adapter.as_ref();
                 (
                     id,
-                    s.spawn(move || {
-                        let outcome = adapter_ref.probe(ctx_ref);
-                        let raw_local_attempt = outcome.snapshot.last_attempt.clone();
-                        let merged = crate::web_telemetry::merge_with_web_telemetry(
-                            fs,
-                            clock,
-                            outcome.snapshot,
-                        );
-                        let is_web_merged = matches!(
-                            merged.source_health,
-                            SourceHealth::WebSession | SourceHealth::BrowserExtension
-                        );
-                        let pre_web_attempt = is_web_merged.then_some(raw_local_attempt).flatten();
-                        let auth = outcome.claude_auth.map(|a| {
-                            if is_web_merged {
-                                claude_pro::ClaudeSnapshotAuth::NonOauth
-                            } else {
-                                a
-                            }
-                        });
-                        (
-                            merged,
-                            outcome.extra_snapshots,
-                            clock.now_unix_secs(),
-                            auth,
-                            outcome.tier_b_slots,
-                            pre_web_attempt,
-                            outcome.execution_timed_out,
-                        )
-                    }),
+                    s.spawn(move || probe_single_adapter(adapter_ref, ctx_ref)),
                 )
             })
             .collect();
 
         let mut results = Vec::with_capacity(handles.len());
         let mut claude_auth = claude_pro::ClaudeSnapshotAuth::NonOauth;
+        let mut claude_statusline_fp = None;
+        let mut claude_statusline_owner = None;
         let mut tier_b_slots = TierBSlotMap::new();
         let mut pre_web_local_attempts = PreWebLocalAttempts::new();
         let mut timeout_overrides = std::collections::BTreeMap::new();
         for (id, handle) in handles {
-            let (snap, extras, ts, auth, probed_slots, pre_web_attempt, timed_out_opt) =
-                handle.join().unwrap_or_else(|_| {
-                    let (s, e, t, a) = panicked_provider_result(fs, clock, id);
-                    (s, e, t, a, Vec::new(), None, Some(false))
-                });
-            if let Some(flag) = timed_out_opt {
-                timeout_overrides.insert(snap.instance_key(), flag);
+            let item = handle.join().unwrap_or_else(|_| {
+                let (snap, extras, ts, auth) = panicked_provider_result(fs, clock, id);
+                SingleAdapterProbe {
+                    snap,
+                    extras,
+                    ts,
+                    auth,
+                    claude_statusline_fp: None,
+                    claude_statusline_owner: None,
+                    tier_b_slots: Vec::new(),
+                    pre_web_attempt: None,
+                    execution_timed_out: Some(false),
+                }
+            });
+            if let Some(flag) = item.execution_timed_out {
+                timeout_overrides.insert(item.snap.instance_key(), flag);
             }
-            if let Some(a) = auth {
+            if let Some(a) = item.auth {
                 claude_auth = a;
             }
-            if let Some(att) = pre_web_attempt {
+            if let Some(fp) = item.claude_statusline_fp {
+                claude_statusline_fp = Some(fp);
+            }
+            if let Some(owner) = item.claude_statusline_owner {
+                claude_statusline_owner = Some(owner);
+            }
+            if let Some(att) = item.pre_web_attempt {
                 pre_web_local_attempts.insert(id, att);
             }
-            for slot in probed_slots {
+            for slot in item.tier_b_slots {
                 tier_b_slots.insert((slot.provider, slot.account_label.clone()), slot);
             }
-            results.push((snap, extras, ts));
+            results.push((item.snap, item.extras, item.ts));
         }
         ParallelProbeOutput {
             snapshots: results,
             claude_auth,
+            claude_statusline_fp,
+            claude_statusline_owner,
             tier_b_slots,
             pre_web_local_attempts,
             timeout_overrides,
@@ -857,6 +934,7 @@ fn probe_all_with_registry_detailed(
     cmd: &dyn CommandRunner,
     clock: &dyn Clock,
     opts: &ProbeSweepOpts<'_>,
+    preloaded_budgets: Option<&crate::budgets::BudgetsLoad>,
 ) -> ProbeSweepResult {
     let cache = load_usage_cache(fs);
     let auth_index = load_auth_index_or_empty(fs);
@@ -874,6 +952,8 @@ fn probe_all_with_registry_detailed(
     let ParallelProbeOutput {
         snapshots,
         mut claude_auth,
+        claude_statusline_fp,
+        claude_statusline_owner,
         tier_b_slots,
         pre_web_local_attempts,
         timeout_overrides,
@@ -906,8 +986,14 @@ fn probe_all_with_registry_detailed(
     normalized.extend(opts.extra_snapshots.iter().cloned());
     let configured_set = configured_accounts_from_slots(&tier_b_slots);
     normalize_account_active_with_configured(&mut normalized, &configured_set);
-    let attached_budgets = match crate::budgets::load_budgets(fs) {
-        crate::budgets::BudgetsLoad::Loaded(ref cfg) => {
+    let loaded_owned = preloaded_budgets
+        .is_none()
+        .then(|| crate::budgets::load_budgets(fs));
+    let budgets_ref = preloaded_budgets
+        .or(loaded_owned.as_ref())
+        .unwrap_or(&crate::budgets::BudgetsLoad::Missing);
+    let attached_budgets = match budgets_ref {
+        crate::budgets::BudgetsLoad::Loaded(cfg) => {
             let anchor_clock = VirtualClock::new(dashboard_now);
             crate::budgets::attach_local_budgets_with_tz(
                 fs,
@@ -919,8 +1005,14 @@ fn probe_all_with_registry_detailed(
                 &mut normalized,
             )
         }
-        crate::budgets::BudgetsLoad::Corrupt(ref err) => {
-            tracing::warn!(reason = %err, "ignoring corrupt budgets.json");
+        crate::budgets::BudgetsLoad::Corrupt(err) => {
+            tracing::warn!(reason = %err, "surfacing corrupt budgets.json diagnostic");
+            let cfg_path = crate::budgets::budgets_config_path_for_fs(fs);
+            normalized.push(crate::budgets::make_budgets_config_error_snapshot(
+                cfg_path.as_deref(),
+                err,
+                dashboard_now,
+            ));
             crate::budgets::AttachedBudgetsMap::new()
         }
         crate::budgets::BudgetsLoad::Missing => crate::budgets::AttachedBudgetsMap::new(),
@@ -938,6 +1030,8 @@ fn probe_all_with_registry_detailed(
     ProbeSweepResult {
         snapshot: build_dashboard(dashboard_now, normalized),
         claude_auth,
+        claude_statusline_fp,
+        claude_statusline_owner,
         tier_b_slots,
         attached_budgets,
         pre_web_local_attempts,
@@ -953,16 +1047,17 @@ fn probe_all_with_registry(
     clock: &dyn Clock,
     opts: &ProbeSweepOpts<'_>,
 ) -> (DashboardSnapshot, claude_pro::ClaudeSnapshotAuth) {
-    let res = probe_all_with_registry_detailed(registry, fs, cmd, clock, opts);
+    let res = probe_all_with_registry_detailed(registry, fs, cmd, clock, opts, None);
     (res.snapshot, res.claude_auth)
 }
 
-fn probe_all_internal_detailed_with_plugins(
+fn probe_all_internal_detailed_with_configs(
     fs: &dyn FileSystem,
     cmd: &dyn CommandRunner,
     clock: &dyn Clock,
     opts: &ProbeSweepOpts<'_>,
     plugins_load: crate::custom_plugins::PluginsConfigLoad,
+    budgets_load: &crate::budgets::BudgetsLoad,
 ) -> ProbeSweepResult {
     let mut registry = ProviderRegistry::default_builtin();
     let mut extra_snapshots = opts.extra_snapshots.to_vec();
@@ -995,7 +1090,7 @@ fn probe_all_internal_detailed_with_plugins(
         secret_store: opts.secret_store,
         extra_snapshots: &extra_snapshots,
     };
-    probe_all_with_registry_detailed(&registry, fs, cmd, clock, &sweep_opts)
+    probe_all_with_registry_detailed(&registry, fs, cmd, clock, &sweep_opts, Some(budgets_load))
 }
 
 fn probe_all_internal_detailed(
@@ -1005,7 +1100,8 @@ fn probe_all_internal_detailed(
     opts: &ProbeSweepOpts<'_>,
 ) -> ProbeSweepResult {
     let (plugins_load, _) = crate::custom_plugins::load_providers_config_with_fingerprint(fs);
-    probe_all_internal_detailed_with_plugins(fs, cmd, clock, opts, plugins_load)
+    let (budgets_load, _) = crate::budgets::load_budgets_with_fingerprint(fs);
+    probe_all_internal_detailed_with_configs(fs, cmd, clock, opts, plugins_load, &budgets_load)
 }
 
 fn probe_all_internal(
@@ -1063,7 +1159,7 @@ pub fn probe_local_system() -> DashboardSnapshot {
     let pre_web_by_provider = crate::web_telemetry::web_telemetry_provider_fingerprints(&fs);
     let pre_web_fp = crate::web_telemetry::aggregate_web_state_fingerprint(&pre_web_by_provider);
     let pre_auth_index_fp = crate::secret_store::auth_index_state_fingerprint(&fs);
-    let pre_budgets_fp = crate::budgets::budgets_state_fingerprint(&fs);
+    let (budgets_load, pre_budgets_fp) = crate::budgets::load_budgets_with_fingerprint(&fs);
     let (plugins_load, pre_plugins_fp) =
         crate::custom_plugins::load_providers_config_with_fingerprint(&fs);
     let tz = crate::spend::SpendTimeZone::SystemLocal;
@@ -1075,12 +1171,20 @@ pub fn probe_local_system() -> DashboardSnapshot {
         secret_store: &secret_store,
         extra_snapshots: &[],
     };
-    let sweep = probe_all_internal_detailed_with_plugins(&fs, &cmd, &clock, &opts, plugins_load);
+    let sweep = probe_all_internal_detailed_with_configs(
+        &fs,
+        &cmd,
+        &clock,
+        &opts,
+        plugins_load,
+        &budgets_load,
+    );
     let post_web_by_provider = crate::web_telemetry::web_telemetry_provider_fingerprints(&fs);
     let post_web_fp = crate::web_telemetry::aggregate_web_state_fingerprint(&post_web_by_provider);
     let post_auth_index_fp = crate::secret_store::auth_index_state_fingerprint(&fs);
     let post_budgets_fp = crate::budgets::budgets_state_fingerprint(&fs);
     let post_plugins_fp = crate::custom_plugins::providers_config_state_fingerprint(&fs);
+    let post_claude_sl_fp = crate::claude_pro::statusline_state_fingerprint(&fs);
     let (mut snapshot, unauth_conflict) = reconcile_pre_lock_sweep(
         &fs,
         &clock,
@@ -1102,6 +1206,9 @@ pub fn probe_local_system() -> DashboardSnapshot {
             post_budgets: &post_budgets_fp,
             pre_plugins: &pre_plugins_fp,
             post_plugins: &post_plugins_fp,
+            observed_claude_sl: &sweep.claude_statusline_fp,
+            post_claude_sl: &post_claude_sl_fp,
+            claude_statusline_owner: sweep.claude_statusline_owner.as_ref(),
             attached_budgets: &sweep.attached_budgets,
             pre_web_local_attempts: &sweep.pre_web_local_attempts,
         };
@@ -1124,6 +1231,16 @@ pub fn probe_local_system() -> DashboardSnapshot {
             &fps,
             &outcome,
         );
+    } else if post_claude_sl_fp != sweep.claude_statusline_fp
+        && let Some(owner) = sweep.claude_statusline_owner.as_ref()
+    {
+        snapshot = strip_superseded_claude_statusline(
+            snapshot,
+            &owner.instance_key,
+            &sweep.tier_b_slots,
+            &sweep.attached_budgets,
+        );
+        snapshot = reconcile_budgets_diagnostics(&fs, &clock, snapshot);
     }
     snapshot
 }
@@ -1131,17 +1248,18 @@ pub fn probe_local_system() -> DashboardSnapshot {
 struct LoadedCachedSnapshot {
     snapshot: DashboardSnapshot,
     claude_auth: claude_pro::ClaudeSnapshotAuth,
+    claude_statusline_fingerprint: Option<String>,
     budgets_fingerprint: Option<String>,
     plugins_fingerprint: Option<String>,
 }
 
-fn load_cached_snapshot_with_plugins_fp(
+fn load_cached_snapshot_with_fps(
     fs: &dyn FileSystem,
     cmd: &dyn CommandRunner,
     clock: &dyn Clock,
     max_age_secs: u64,
     allow_macos_keychain: bool,
-    precomputed_plugins_fp: Option<&Option<String>>,
+    precomputed_fps: Option<(&Option<String>, &Option<String>)>,
 ) -> Option<LoadedCachedSnapshot> {
     let now = clock.now_unix_secs();
     let cache_dir = fs.cache_dir()?;
@@ -1158,22 +1276,29 @@ fn load_cached_snapshot_with_plugins_fp(
         if cached.web_state_fingerprint.as_deref() != Some(current_web_fp.as_str()) {
             return None;
         }
-        let current_budgets_fp = crate::budgets::budgets_state_fingerprint(fs);
-        if cached.budgets_fingerprint != current_budgets_fp {
+        let budgets_match = precomputed_fps.map_or_else(
+            || cached.budgets_fingerprint == crate::budgets::budgets_state_fingerprint(fs),
+            |(_, bud_fp)| cached.budgets_fingerprint == *bud_fp,
+        );
+        if !budgets_match {
             return None;
         }
-        let fp_matches = precomputed_plugins_fp.map_or_else(
+        let plugins_match = precomputed_fps.map_or_else(
             || {
                 cached.plugins_fingerprint
                     == crate::custom_plugins::providers_config_state_fingerprint(fs)
             },
-            |fp| cached.plugins_fingerprint == *fp,
+            |(plug_fp, _)| cached.plugins_fingerprint == *plug_fp,
         );
-        if !fp_matches {
+        if !plugins_match {
             return None;
         }
         let current_auth_index_fp = crate::secret_store::auth_index_state_fingerprint(fs);
         if cached.auth_index_fingerprint != current_auth_index_fp {
+            return None;
+        }
+        let current_claude_sl_fp = crate::claude_pro::statusline_state_fingerprint(fs);
+        if cached.claude_statusline_fingerprint != current_claude_sl_fp {
             return None;
         }
         if crate::tier_b_balance::has_slot_epoch_mismatch_for_snapshot(fs, &cached.tier_b_slot_gens)
@@ -1210,6 +1335,7 @@ fn load_cached_snapshot_with_plugins_fp(
         return Some(LoadedCachedSnapshot {
             snapshot: cached.snapshot,
             claude_auth: auth,
+            claude_statusline_fingerprint: cached.claude_statusline_fingerprint,
             budgets_fingerprint: cached.budgets_fingerprint,
             plugins_fingerprint: cached.plugins_fingerprint,
         });
@@ -1225,7 +1351,7 @@ fn load_cached_snapshot_at(
     max_age_secs: u64,
     allow_macos_keychain: bool,
 ) -> Option<LoadedCachedSnapshot> {
-    load_cached_snapshot_with_plugins_fp(fs, cmd, clock, max_age_secs, allow_macos_keychain, None)
+    load_cached_snapshot_with_fps(fs, cmd, clock, max_age_secs, allow_macos_keychain, None)
 }
 
 /// Loads the persisted snapshot from `~/.cache/pace/last-snapshot.json` when younger than `max_age_secs`.
@@ -1239,12 +1365,13 @@ pub fn load_cached_snapshot(max_age_secs: u64) -> Option<DashboardSnapshot> {
     let configured = configured_accounts_from_index(&fs);
     let snap = load_cached_snapshot_at(&fs, &cmd, &clock, max_age_secs, cfg!(target_os = "macos"))
         .map(|loaded| {
-            advance_cached_snapshot_with_history(
+            let advanced = advance_cached_snapshot_with_history(
                 loaded.snapshot,
                 now,
                 cache_root.as_deref(),
                 &configured,
-            )
+            );
+            reconcile_budgets_diagnostics(&fs, &clock, advanced)
         })?;
     if let Some(ref cache) = cache_root {
         record_observation_in_cache(cache, &snap);
@@ -2451,10 +2578,11 @@ struct SnapshotCacheMeta {
     tier_b_slot_gens: Vec<crate::tier_b_balance::CachedTierBSlotGen>,
 }
 
-fn persist_cached_snapshot_file(
+fn write_cached_snapshot_file(
     cache_path: &str,
     snapshot: &DashboardSnapshot,
     meta: SnapshotCacheMeta,
+    claude_statusline_fingerprint: Option<String>,
 ) {
     let target = Path::new(cache_path);
     if let Ok(m) = std::fs::symlink_metadata(target)
@@ -2477,6 +2605,7 @@ fn persist_cached_snapshot_file(
     let envelope = CachedSnapshotFile {
         snapshot: snapshot.clone(),
         claude_auth: Some(meta.claude_auth),
+        claude_statusline_fingerprint,
         web_state_fingerprint: Some(meta.web_state_fingerprint),
         budgets_fingerprint: meta.budgets_fingerprint,
         plugins_fingerprint: meta.plugins_fingerprint,
@@ -2500,6 +2629,15 @@ fn persist_cached_snapshot_file(
             let _ = tmp.persist(target);
         }
     }
+}
+
+#[cfg(test)]
+fn persist_cached_snapshot_file(
+    cache_path: &str,
+    snapshot: &DashboardSnapshot,
+    meta: SnapshotCacheMeta,
+) {
+    write_cached_snapshot_file(cache_path, snapshot, meta, None);
 }
 
 #[derive(Clone)]
@@ -2555,7 +2693,8 @@ fn prune_changed_tier_b_slots(
                     p.id,
                     p.detected_path,
                     "API key slot changed during refresh; retry",
-                );
+                )
+                .with_account_active(p.account_active);
                 deg.account_label = Some(acct);
                 deg.quota_model = p.quota_model;
                 return Some(deg);
@@ -2581,15 +2720,16 @@ fn restore_provider_after_local_budget_strip(
         } else {
             SourceHealth::Missing
         };
-        return Some(
-            make_unconfigured(
-                p.id,
-                health,
-                p.detected_path,
-                "Local budget configuration changed; refreshing",
-            )
-            .with_last_attempt(kept_attempt),
-        );
+        let mut unconf = make_unconfigured(
+            p.id,
+            health,
+            p.detected_path,
+            "Local budget configuration changed; refreshing",
+        )
+        .with_account_active(p.account_active)
+        .with_last_attempt(kept_attempt);
+        unconf.account_label = p.account_label;
+        return Some(unconf);
     }
     if p.detected_path.is_some() {
         let mut unconf = make_unconfigured(
@@ -2598,9 +2738,11 @@ fn restore_provider_after_local_budget_strip(
             p.detected_path,
             "Local budget configuration changed; refreshing",
         )
+        .with_account_active(p.account_active)
         .with_last_attempt(kept_attempt);
         unconf.display_name = p.display_name;
         unconf.short_code = p.short_code;
+        unconf.account_label = p.account_label;
         unconf.quota_model = Some(pace_core::QuotaModel::LocalSessionOnly);
         return Some(unconf);
     }
@@ -2611,6 +2753,9 @@ fn strip_single_local_budget_provider(
     mut p: ProviderSnapshot,
     attached_budgets: &crate::budgets::AttachedBudgetsMap,
 ) -> Option<ProviderSnapshot> {
+    if p.id == ProviderId::Custom(pace_core::CustomProviderId::BUDGETS_CONFIG_ERROR) {
+        return None;
+    }
     let clear_withheld = |att: Option<pace_core::RefreshAttempt>| {
         att.filter(|a| {
             a.detail
@@ -2805,7 +2950,9 @@ fn make_degraded_tier_b_slot(
     attempt: pace_core::RefreshAttempt,
     reason: &str,
 ) -> ProviderSnapshot {
-    let mut deg = make_degraded(p.id, p.detected_path, reason).with_last_attempt(Some(attempt));
+    let mut deg = make_degraded(p.id, p.detected_path, reason)
+        .with_account_active(p.account_active)
+        .with_last_attempt(Some(attempt));
     deg.account_label = Some(acct);
     deg.quota_model = p.quota_model;
     deg
@@ -2952,6 +3099,9 @@ struct SweepFingerprints<'a> {
     post_budgets: &'a Option<String>,
     pre_plugins: &'a Option<String>,
     post_plugins: &'a Option<String>,
+    observed_claude_sl: &'a Option<String>,
+    post_claude_sl: &'a Option<String>,
+    claude_statusline_owner: Option<&'a ClaudeStatuslineOwner>,
     attached_budgets: &'a crate::budgets::AttachedBudgetsMap,
     pre_web_local_attempts: &'a PreWebLocalAttempts,
 }
@@ -3022,12 +3172,82 @@ fn should_record_reconciled_observation(
     if !outcome.recheck.plugins_ok() && matches!(p.id, ProviderId::Custom(_)) {
         return false;
     }
+    if outcome
+        .recheck
+        .claude_statusline_changed_owner()
+        .is_some_and(|owner| p.instance_key() == owner)
+    {
+        let is_web = matches!(
+            b.source_health.unwrap_or(p.source_health),
+            SourceHealth::WebSession | SourceHealth::BrowserExtension
+        );
+        let only_local_budgets = matches!(
+            &p.state,
+            ProviderState::Active { windows, .. }
+                if !windows.is_empty() && windows.iter().all(|w| w.is_local_budget)
+        );
+        if !is_web && !only_local_budgets {
+            return false;
+        }
+    }
     let eff_source = b.source_health.unwrap_or(p.source_health);
     outcome.recheck.web_ok_for(p.id)
         || !matches!(
             eff_source,
             SourceHealth::WebSession | SourceHealth::BrowserExtension
         )
+}
+
+fn reconcile_budgets_diagnostics_with_load(
+    fs: &dyn FileSystem,
+    budgets_load: &crate::budgets::BudgetsLoad,
+    now_secs: u64,
+    snapshot: DashboardSnapshot,
+) -> DashboardSnapshot {
+    let diag = match budgets_load {
+        crate::budgets::BudgetsLoad::Corrupt(err) => {
+            let cfg_path = crate::budgets::budgets_config_path_for_fs(fs);
+            Some(crate::budgets::make_budgets_config_error_snapshot(
+                cfg_path.as_deref(),
+                err,
+                now_secs,
+            ))
+        }
+        crate::budgets::BudgetsLoad::Loaded(cfg) => {
+            crate::budgets::build_unmatched_account_budgets_snapshot(
+                fs,
+                cfg,
+                &snapshot.providers,
+                now_secs,
+            )
+        }
+        crate::budgets::BudgetsLoad::Missing => None,
+    };
+    let had_existing = snapshot
+        .providers
+        .iter()
+        .any(|p| p.id == ProviderId::Custom(pace_core::CustomProviderId::BUDGETS_CONFIG_ERROR));
+    if diag.is_none() && !had_existing {
+        return snapshot;
+    }
+    let orig_captured = snapshot.captured_at_unix_secs;
+    let orig_eval = snapshot.evaluated_at_unix_secs;
+    let mut providers = snapshot.providers;
+    providers
+        .retain(|p| p.id != ProviderId::Custom(pace_core::CustomProviderId::BUDGETS_CONFIG_ERROR));
+    if let Some(d) = diag {
+        providers.push(d);
+    }
+    pace_core::build_dashboard_evaluated_at(orig_captured, orig_eval, providers)
+}
+
+fn reconcile_budgets_diagnostics(
+    fs: &dyn FileSystem,
+    clock: &dyn Clock,
+    snapshot: DashboardSnapshot,
+) -> DashboardSnapshot {
+    let budgets_load = crate::budgets::load_budgets(fs);
+    reconcile_budgets_diagnostics_with_load(fs, &budgets_load, clock.now_unix_secs(), snapshot)
 }
 
 fn reconcile_pre_lock_sweep(
@@ -3047,11 +3267,15 @@ fn reconcile_pre_lock_sweep(
     if budgets_changed {
         snapshot = strip_superseded_local_budgets(snapshot, tier_b_slots, attached_budgets);
     }
-    if tier_b_slots.is_empty() {
+    let (mut snapshot, unauth_conflict) = if tier_b_slots.is_empty() {
         (snapshot, false)
     } else {
         apply_active_unauth_conflicts(fs, snapshot, tier_b_slots, clock.now_unix_secs(), false)
+    };
+    if auth_changed || epoch_changed || budgets_changed || unauth_conflict {
+        snapshot = reconcile_budgets_diagnostics(fs, clock, snapshot);
     }
+    (snapshot, unauth_conflict)
 }
 
 fn strip_superseded_web_providers(
@@ -3145,6 +3369,138 @@ fn strip_superseded_web_providers(
     pace_core::build_dashboard_evaluated_at(orig_captured, orig_eval, providers)
 }
 
+fn strip_single_claude_statusline_provider(
+    mut p: ProviderSnapshot,
+    owner_instance_key: &str,
+    attached_budgets: &crate::budgets::AttachedBudgetsMap,
+) -> ProviderSnapshot {
+    if p.instance_key() != owner_instance_key
+        || matches!(
+            p.source_health,
+            SourceHealth::WebSession | SourceHealth::BrowserExtension
+        )
+    {
+        return p;
+    }
+    let acct_key = p.account_label.as_ref().map(|l| l.as_str().to_owned());
+    let rec = attached_budgets.get(&(p.id, acct_key));
+    let fallback_health = if p.detected_path.is_some() {
+        SourceHealth::DetectedNoApi
+    } else {
+        SourceHealth::Missing
+    };
+    let make_unconf =
+        |label: Option<pace_core::NonEmptyLabel>, active: Option<bool>, path: Option<String>| {
+            let mut out = make_unconfigured(
+                p.id,
+                fallback_health,
+                path,
+                "Claude statusline changed; refreshing",
+            )
+            .with_account_active(active);
+            out.account_label = label;
+            out
+        };
+    match &mut p.state {
+        ProviderState::Unconfigured { .. } => p,
+        ProviderState::Degraded { reason } => {
+            let is_budget_degraded = rec.is_some_and(|r| {
+                r.promoted_or_degraded_from_unconfigured
+                    || (r.attached_withheld
+                        && crate::budgets::is_local_budget_withheld_message(reason.as_str()))
+            });
+            if is_budget_degraded {
+                p
+            } else {
+                make_unconf(p.account_label, p.account_active, p.detected_path)
+            }
+        }
+        ProviderState::Active {
+            plan_label,
+            windows,
+            sparkline,
+            allowance_history,
+            top_attribution,
+        } => {
+            let before = windows.len();
+            windows.retain(|w| w.is_local_budget);
+            if windows.len() == before {
+                return p;
+            }
+            let kept_budget_attempt = p.last_attempt.take().filter(|a| {
+                a.detail
+                    .as_ref()
+                    .is_some_and(|d| crate::budgets::is_local_budget_withheld_message(d.as_str()))
+            });
+            if !windows.is_empty() {
+                p.source_health = SourceHealth::LiveLocal;
+                p.quota_model = Some(pace_core::QuotaModel::CreditBalance);
+                p.reset_tokens = None;
+                p.last_attempt = kept_budget_attempt;
+                *plan_label = crate::cache::static_label("Local budget");
+                sparkline.clear();
+                allowance_history.clear();
+                *top_attribution = None;
+                return p;
+            }
+            if let Some(att) = kept_budget_attempt
+                && let Some(detail) = att.detail.as_ref()
+            {
+                let mut deg = make_degraded(p.id, p.detected_path, detail.as_str())
+                    .with_account_active(p.account_active)
+                    .with_last_attempt(Some(att));
+                deg.account_label = p.account_label;
+                return deg;
+            }
+            make_unconf(p.account_label, p.account_active, p.detected_path)
+        }
+    }
+}
+
+fn strip_superseded_claude_statusline(
+    snapshot: DashboardSnapshot,
+    owner_instance_key: &str,
+    probed_slots: &TierBSlotMap,
+    attached_budgets: &crate::budgets::AttachedBudgetsMap,
+) -> DashboardSnapshot {
+    let orig_captured = snapshot.captured_at_unix_secs;
+    let orig_eval = snapshot.evaluated_at_unix_secs;
+    let mut providers: Vec<ProviderSnapshot> = snapshot
+        .providers
+        .into_iter()
+        .map(|p| strip_single_claude_statusline_provider(p, owner_instance_key, attached_budgets))
+        .collect();
+    retain_visible_providers(&mut providers);
+    normalize_account_active_with_configured(
+        &mut providers,
+        &configured_accounts_from_slots(probed_slots),
+    );
+    pace_core::build_dashboard_evaluated_at(orig_captured, orig_eval, providers)
+}
+
+fn classify_claude_statusline_recheck(
+    ok: bool,
+    observed_present: bool,
+    owner: Option<&ClaudeStatuslineOwner>,
+) -> crate::history::ClaudeStatuslineRecheckState {
+    if !ok {
+        crate::history::ClaudeStatuslineRecheckState::Changed {
+            owner_instance_key: owner.map(|o| o.instance_key.clone()),
+        }
+    } else if observed_present
+        && let Some(o) = owner
+        && o.is_active_reading
+    {
+        crate::history::ClaudeStatuslineRecheckState::ValidatedReading {
+            instance_key: o.instance_key.clone(),
+        }
+    } else {
+        crate::history::ClaudeStatuslineRecheckState::Ok {
+            owner_instance_key: owner.map(|o| o.instance_key.clone()),
+        }
+    }
+}
+
 fn reconcile_post_lock_outcome(
     fs: &dyn FileSystem,
     clock: &dyn Clock,
@@ -3154,6 +3510,8 @@ fn reconcile_post_lock_outcome(
     fps: &SweepFingerprints<'_>,
     outcome: &LockedRecheckOutcome,
 ) -> DashboardSnapshot {
+    let claude_stripped =
+        !outcome.recheck.claude_statusline_ok() && fps.claude_statusline_owner.is_some();
     if !outcome.recheck.web_ok {
         snapshot = strip_superseded_web_providers(
             snapshot,
@@ -3162,18 +3520,28 @@ fn reconcile_post_lock_outcome(
             &outcome.recheck,
             fps.pre_web_local_attempts,
         );
-        if let Some(root) = cache_root {
-            crate::history::attach_allowance_history(root, &mut snapshot);
-        }
+    }
+    if let Some(owner) = fps
+        .claude_statusline_owner
+        .filter(|_| !outcome.recheck.claude_statusline_ok())
+    {
+        snapshot = strip_superseded_claude_statusline(
+            snapshot,
+            &owner.instance_key,
+            tier_b_slots,
+            fps.attached_budgets,
+        );
     }
     if outcome.auth_changed {
         snapshot = prune_changed_tier_b_slots(fs, snapshot, tier_b_slots);
     }
     if outcome.budgets_changed {
         snapshot = strip_superseded_local_budgets(snapshot, tier_b_slots, fps.attached_budgets);
-        if let Some(root) = cache_root {
-            crate::history::attach_allowance_history(root, &mut snapshot);
-        }
+    }
+    if let Some(root) = cache_root
+        && (!outcome.recheck.web_ok || claude_stripped || outcome.budgets_changed)
+    {
+        crate::history::attach_allowance_history(root, &mut snapshot);
     }
     if outcome.unauth_conflict || !outcome.recheck.auth_ok() {
         let (reconciled2, _) =
@@ -3184,6 +3552,15 @@ fn reconcile_post_lock_outcome(
                 degrade_unverified_tier_b_slots(snapshot, tier_b_slots, clock.now_unix_secs());
         }
     }
+    if !outcome.recheck.web_ok
+        || claude_stripped
+        || outcome.auth_changed
+        || outcome.budgets_changed
+        || outcome.unauth_conflict
+        || !outcome.recheck.auth_ok()
+    {
+        snapshot = reconcile_budgets_diagnostics(fs, clock, snapshot);
+    }
     snapshot
 }
 
@@ -3192,6 +3569,7 @@ struct LockedDiskState {
     budgets_fp: Option<String>,
     plugins_fp: Option<String>,
     auth_fp: Option<String>,
+    claude_statusline_fp: Option<String>,
     now_secs: u64,
     lock_failed: bool,
 }
@@ -3246,6 +3624,18 @@ fn any_inactive_tier_b_superseded(
     })
 }
 
+fn fallback_locked_disk_state(fps: &SweepFingerprints<'_>, now_secs: u64) -> LockedDiskState {
+    LockedDiskState {
+        web_fp: fps.post_web.to_owned(),
+        budgets_fp: fps.post_budgets.clone(),
+        plugins_fp: fps.post_plugins.clone(),
+        auth_fp: fps.post_auth.clone(),
+        claude_statusline_fp: fps.post_claude_sl.clone(),
+        now_secs,
+        lock_failed: true,
+    }
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "2026-12-29: lock-ordered history recheck and atomic snapshot commit"
@@ -3285,30 +3675,29 @@ where
             if !superseded_tier_b {
                 superseded_tier_b = any_inactive_tier_b_superseded(fs, &inactive_probed, now_secs);
             }
-            let cur_auth = crate::secret_store::auth_index_state_fingerprint(fs);
-            let cur_budgets = crate::budgets::budgets_state_fingerprint(fs);
-            let cur_plugins = crate::custom_plugins::providers_config_state_fingerprint(fs);
-            let cur_web_by_provider = crate::web_telemetry::web_telemetry_provider_fingerprints(fs);
-            let cur_web_fp =
-                crate::web_telemetry::aggregate_web_state_fingerprint(&cur_web_by_provider);
+            let cur = sample_post_sweep_fingerprints(fs);
             let unchanged_web = unchanged_web_provider_set(
                 fps.pre_web_by_provider,
                 fps.post_web_by_provider,
-                Some(&cur_web_by_provider),
+                Some(&cur.web_by_provider),
             );
             let epoch_changed =
                 !tier_b_slots.is_empty() && tier_b_slots_have_epoch_change(fs, tier_b_slots);
             auth_changed =
-                fps.post_auth != fps.pre_auth || &cur_auth != fps.pre_auth || epoch_changed;
+                fps.post_auth != fps.pre_auth || &cur.auth_fp != fps.pre_auth || epoch_changed;
             budgets_changed =
-                fps.post_budgets != fps.pre_budgets || &cur_budgets != fps.pre_budgets;
+                fps.post_budgets != fps.pre_budgets || &cur.budgets_fp != fps.pre_budgets;
             let plugins_changed =
-                fps.post_plugins != fps.pre_plugins || &cur_plugins != fps.pre_plugins;
+                fps.post_plugins != fps.pre_plugins || &cur.plugins_fp != fps.pre_plugins;
+            let claude_statusline_ok = fps.post_claude_sl == fps.observed_claude_sl
+                && &cur.claude_sl_fp == fps.observed_claude_sl;
+            let web_ok = fps.post_web == fps.pre_web && cur.web_fp.as_str() == fps.pre_web;
             *locked_disk.borrow_mut() = Some(LockedDiskState {
-                web_fp: cur_web_fp.clone(),
-                budgets_fp: cur_budgets,
-                plugins_fp: cur_plugins,
-                auth_fp: cur_auth,
+                web_fp: cur.web_fp,
+                budgets_fp: cur.budgets_fp,
+                plugins_fp: cur.plugins_fp,
+                auth_fp: cur.auth_fp,
+                claude_statusline_fp: cur.claude_sl_fp,
                 now_secs,
                 lock_failed: false,
             });
@@ -3320,7 +3709,6 @@ where
             } else {
                 crate::history::AuthRecheckState::Ok
             };
-            let web_ok = fps.post_web == fps.pre_web && cur_web_fp == fps.pre_web;
             let account_scoped_budget_windows = if web_ok {
                 std::collections::BTreeSet::new()
             } else {
@@ -3337,6 +3725,11 @@ where
                 } else {
                     crate::history::PluginsRecheckState::Ok
                 },
+                claude_statusline_state: classify_claude_statusline_recheck(
+                    claude_statusline_ok,
+                    fps.observed_claude_sl.is_some(),
+                    fps.claude_statusline_owner,
+                ),
                 lock_failed: false,
             }
         },
@@ -3344,14 +3737,7 @@ where
             let mut disk = locked_disk
                 .borrow_mut()
                 .take()
-                .unwrap_or_else(|| LockedDiskState {
-                    web_fp: fps.post_web.to_owned(),
-                    budgets_fp: fps.post_budgets.clone(),
-                    plugins_fp: fps.post_plugins.clone(),
-                    auth_fp: fps.post_auth.clone(),
-                    now_secs: clock.now_unix_secs(),
-                    lock_failed: true,
-                });
+                .unwrap_or_else(|| fallback_locked_disk_state(fps, clock.now_unix_secs()));
             disk.lock_failed = disk.lock_failed || recheck.lock_failed;
             commit_fn(snap_ref, recheck, &disk);
         },
@@ -3390,6 +3776,7 @@ fn existing_snapshot_is_currently_valid(
         && existing.budgets_fingerprint == disk.budgets_fp
         && existing.plugins_fingerprint == disk.plugins_fp
         && existing.auth_index_fingerprint == disk.auth_fp
+        && existing.claude_statusline_fingerprint == disk.claude_statusline_fp
         && !crate::tier_b_balance::has_slot_epoch_mismatch_for_snapshot(
             fs,
             &existing.tier_b_slot_gens,
@@ -3434,7 +3821,7 @@ fn commit_snapshot_cache_decision(
         {
             return;
         }
-        persist_cached_snapshot_file(
+        write_cached_snapshot_file(
             path,
             snapshot,
             SnapshotCacheMeta {
@@ -3445,6 +3832,7 @@ fn commit_snapshot_cache_decision(
                 auth_index_fingerprint: fps.pre_auth.clone(),
                 tier_b_slot_gens: collect_cached_tier_b_slot_gens(snapshot, tier_b_slots),
             },
+            fps.observed_claude_sl.clone(),
         );
     } else if !existing_valid
         && Path::new(path).parent().is_some_and(|p| {
@@ -3511,6 +3899,11 @@ fn commit_and_outcome_without_cache_root(
         } else {
             crate::history::PluginsRecheckState::Ok
         },
+        claude_statusline_state: classify_claude_statusline_recheck(
+            fps.post_claude_sl == fps.observed_claude_sl,
+            fps.observed_claude_sl.is_some(),
+            fps.claude_statusline_owner,
+        ),
         lock_failed: false,
     };
     LockedRecheckOutcome {
@@ -3521,20 +3914,71 @@ fn commit_and_outcome_without_cache_root(
     }
 }
 
-fn probe_live_and_persist_with_plugins(
+struct PreloadedSweepConfigs {
+    plugins: (crate::custom_plugins::PluginsConfigLoad, Option<String>),
+    budgets: (crate::budgets::BudgetsLoad, Option<String>),
+}
+
+struct PostSweepFingerprints {
+    web_by_provider: std::collections::BTreeMap<ProviderId, String>,
+    web_fp: String,
+    budgets_fp: Option<String>,
+    auth_fp: Option<String>,
+    plugins_fp: Option<String>,
+    claude_sl_fp: Option<String>,
+}
+
+fn sample_post_sweep_fingerprints(fs: &dyn FileSystem) -> PostSweepFingerprints {
+    let web_by_provider = crate::web_telemetry::web_telemetry_provider_fingerprints(fs);
+    let web_fp = crate::web_telemetry::aggregate_web_state_fingerprint(&web_by_provider);
+    PostSweepFingerprints {
+        web_by_provider,
+        web_fp,
+        budgets_fp: crate::budgets::budgets_state_fingerprint(fs),
+        auth_fp: crate::secret_store::auth_index_state_fingerprint(fs),
+        plugins_fp: crate::custom_plugins::providers_config_state_fingerprint(fs),
+        claude_sl_fp: crate::claude_pro::statusline_state_fingerprint(fs),
+    }
+}
+
+fn resolve_observed_claude_statusline(
+    claude_restored: bool,
+    previous: Option<&LoadedCachedSnapshot>,
+    preserved: &DashboardSnapshot,
+    sweep_fp: Option<String>,
+    sweep_owner: Option<ClaudeStatuslineOwner>,
+) -> (Option<String>, Option<ClaudeStatuslineOwner>) {
+    if !claude_restored {
+        return (sweep_fp, sweep_owner);
+    }
+    let prev_fp = previous.and_then(|p| p.claude_statusline_fingerprint.clone());
+    let owner = prev_fp.as_ref().and_then(|_| {
+        preserved
+            .providers
+            .iter()
+            .find(|p| p.id == ProviderId::ClaudePro && p.account_label.is_none())
+            .map(|p| ClaudeStatuslineOwner {
+                instance_key: p.instance_key(),
+                is_active_reading: false,
+            })
+    });
+    (prev_fp, owner)
+}
+
+fn probe_live_and_persist_with_configs(
     fs: &dyn FileSystem,
     cmd: &dyn CommandRunner,
     clock: &dyn Clock,
     cache_path: Option<&str>,
     previous: Option<&LoadedCachedSnapshot>,
-    plugins_state: (crate::custom_plugins::PluginsConfigLoad, Option<String>),
+    configs: PreloadedSweepConfigs,
     opts: &LiveProbeOpts<'_>,
 ) -> DashboardSnapshot {
     let pre_web_by_provider = crate::web_telemetry::web_telemetry_provider_fingerprints(fs);
     let pre_web_fp = crate::web_telemetry::aggregate_web_state_fingerprint(&pre_web_by_provider);
-    let pre_budgets_fp = crate::budgets::budgets_state_fingerprint(fs);
     let pre_auth_index_fp = crate::secret_store::auth_index_state_fingerprint(fs);
-    let (plugins_load, pre_plugins_fp) = plugins_state;
+    let (plugins_load, pre_plugins_fp) = configs.plugins;
+    let (budgets_load, pre_budgets_fp) = configs.budgets;
     let sweep_opts = ProbeSweepOpts {
         persist_cache_root: opts.persist_cache_root,
         allow_macos_keychain: opts.allow_macos_keychain,
@@ -3543,30 +3987,36 @@ fn probe_live_and_persist_with_plugins(
         secret_store: opts.secret_store,
         extra_snapshots: &[],
     };
-    let sweep = probe_all_internal_detailed_with_plugins(fs, cmd, clock, &sweep_opts, plugins_load);
-    let fresh_claude_auth = sweep.claude_auth;
-    let snapshot_now = sweep.snapshot.captured_at_unix_secs;
-    let post_web_by_provider = crate::web_telemetry::web_telemetry_provider_fingerprints(fs);
-    let post_web_fp = crate::web_telemetry::aggregate_web_state_fingerprint(&post_web_by_provider);
-    let post_budgets_fp = crate::budgets::budgets_state_fingerprint(fs);
-    let post_auth_index_fp = crate::secret_store::auth_index_state_fingerprint(fs);
-    let post_plugins_fp = crate::custom_plugins::providers_config_state_fingerprint(fs);
+    let sweep = probe_all_internal_detailed_with_configs(
+        fs,
+        cmd,
+        clock,
+        &sweep_opts,
+        plugins_load,
+        &budgets_load,
+    );
+    let (fresh_claude_auth, snapshot_now) =
+        (sweep.claude_auth, sweep.snapshot.captured_at_unix_secs);
+    let post = sample_post_sweep_fingerprints(fs);
     // Only retain prior snapshots across timeouts when they belong to the same plugins config.
-    let prior_matches_plugins = previous.is_some_and(|p| p.plugins_fingerprint == pre_plugins_fp);
-    let prev_auth = previous
-        .filter(|_| prior_matches_plugins)
-        .map(|p| &p.claude_auth);
+    let prev_matching = previous.filter(|p| p.plugins_fingerprint == pre_plugins_fp);
+    let prev_auth = prev_matching.map(|p| &p.claude_auth);
     let strip_prev_local_budgets =
         previous.is_some_and(|p| p.budgets_fingerprint != pre_budgets_fp);
     let (preserved, claude_restored) = preserve_recent_live_on_timeout_inner(
-        previous
-            .filter(|_| prior_matches_plugins)
-            .map(|p| &p.snapshot),
+        prev_matching.map(|p| &p.snapshot),
         sweep.snapshot,
         snapshot_now,
         RECENT_LIVE_GRACE_SECS,
         strip_prev_local_budgets,
         Some(&sweep.timeout_overrides),
+    );
+    let (observed_claude_sl_fp, claude_statusline_owner) = resolve_observed_claude_statusline(
+        claude_restored,
+        previous,
+        &preserved,
+        sweep.claude_statusline_fp,
+        sweep.claude_statusline_owner,
     );
     let (mut snapshot, unauth_conflict) = reconcile_pre_lock_sweep(
         fs,
@@ -3574,20 +4024,23 @@ fn probe_live_and_persist_with_plugins(
         preserved,
         &sweep.tier_b_slots,
         &sweep.attached_budgets,
-        post_auth_index_fp != pre_auth_index_fp,
-        post_budgets_fp != pre_budgets_fp,
+        post.auth_fp != pre_auth_index_fp,
+        post.budgets_fp != pre_budgets_fp,
     );
     let fps = SweepFingerprints {
         pre_web: &pre_web_fp,
-        post_web: &post_web_fp,
+        post_web: &post.web_fp,
         pre_web_by_provider: &pre_web_by_provider,
-        post_web_by_provider: &post_web_by_provider,
+        post_web_by_provider: &post.web_by_provider,
         pre_auth: &pre_auth_index_fp,
-        post_auth: &post_auth_index_fp,
+        post_auth: &post.auth_fp,
         pre_budgets: &pre_budgets_fp,
-        post_budgets: &post_budgets_fp,
+        post_budgets: &post.budgets_fp,
         pre_plugins: &pre_plugins_fp,
-        post_plugins: &post_plugins_fp,
+        post_plugins: &post.plugins_fp,
+        observed_claude_sl: &observed_claude_sl_fp,
+        post_claude_sl: &post.claude_sl_fp,
+        claude_statusline_owner: claude_statusline_owner.as_ref(),
         attached_budgets: &sweep.attached_budgets,
         pre_web_local_attempts: &sweep.pre_web_local_attempts,
     };
@@ -3619,6 +4072,31 @@ fn probe_live_and_persist_with_plugins(
         record_observation_in_cache(root, &snapshot);
     }
     snapshot
+}
+
+#[cfg(test)]
+fn probe_live_and_persist_with_plugins(
+    fs: &dyn FileSystem,
+    cmd: &dyn CommandRunner,
+    clock: &dyn Clock,
+    cache_path: Option<&str>,
+    previous: Option<&LoadedCachedSnapshot>,
+    plugins_state: (crate::custom_plugins::PluginsConfigLoad, Option<String>),
+    opts: &LiveProbeOpts<'_>,
+) -> DashboardSnapshot {
+    let budgets_state = crate::budgets::load_budgets_with_fingerprint(fs);
+    probe_live_and_persist_with_configs(
+        fs,
+        cmd,
+        clock,
+        cache_path,
+        previous,
+        PreloadedSweepConfigs {
+            plugins: plugins_state,
+            budgets: budgets_state,
+        },
+        opts,
+    )
 }
 
 #[cfg(test)]
@@ -3666,8 +4144,11 @@ fn commit_live_probe_outcome(
         fps,
         unauth_conflict,
         |snap_ref, recheck, disk| {
-            let ok =
-                recheck.web_ok && recheck.auth_ok() && recheck.budgets_ok && recheck.plugins_ok();
+            let ok = recheck.web_ok
+                && recheck.auth_ok()
+                && recheck.budgets_ok
+                && recheck.plugins_ok()
+                && recheck.claude_statusline_ok();
             let auth = resolve_persisted_claude_auth(
                 snap_ref,
                 claude_restored,
@@ -3709,13 +4190,14 @@ fn probe_system_cached_with(
         .persist_cache_root
         .map(|root| root.join("pace").join("last-snapshot.json"));
     let plugins_state = crate::custom_plugins::load_providers_config_with_fingerprint(fs);
-    let previous = load_cached_snapshot_with_plugins_fp(
+    let budgets_state = crate::budgets::load_budgets_with_fingerprint(fs);
+    let previous = load_cached_snapshot_with_fps(
         fs,
         cmd,
         clock,
         RECENT_LIVE_GRACE_SECS,
         opts.allow_macos_keychain,
-        Some(&plugins_state.1),
+        Some((&plugins_state.1, &budgets_state.1)),
     );
 
     if !opts.force_live
@@ -3734,6 +4216,7 @@ fn probe_system_cached_with(
             opts.persist_cache_root,
             &configured,
         );
+        let advanced = reconcile_budgets_diagnostics_with_load(fs, &budgets_state.0, now, advanced);
         if let Some(root) = opts.persist_cache_root {
             record_observation_in_cache(root, &advanced);
         }
@@ -3745,13 +4228,16 @@ fn probe_system_cached_with(
         force_live = opts.force_live,
         "probing live local providers"
     );
-    probe_live_and_persist_with_plugins(
+    probe_live_and_persist_with_configs(
         fs,
         cmd,
         clock,
         persist_snap_path.as_deref().and_then(Path::to_str),
         previous.as_ref(),
-        plugins_state,
+        PreloadedSweepConfigs {
+            plugins: plugins_state,
+            budgets: budgets_state,
+        },
         &LiveProbeOpts {
             persist_cache_root: opts.persist_cache_root,
             allow_macos_keychain: opts.allow_macos_keychain,
@@ -3790,13 +4276,14 @@ where
         .persist_cache_root
         .map(|root| root.join("pace").join("last-snapshot.json"));
     let plugins_state = crate::custom_plugins::load_providers_config_with_fingerprint(fs);
-    let cached = load_cached_snapshot_with_plugins_fp(
+    let budgets_state = crate::budgets::load_budgets_with_fingerprint(fs);
+    let cached = load_cached_snapshot_with_fps(
         fs,
         cmd,
         clock,
         opts.stale_max_age_secs,
         opts.allow_macos_keychain,
-        Some(&plugins_state.1),
+        Some((&plugins_state.1, &budgets_state.1)),
     );
     if let Some(loaded) = cached {
         let snap = loaded.snapshot;
@@ -3810,6 +4297,8 @@ where
                 opts.persist_cache_root,
                 &configured,
             );
+            let advanced =
+                reconcile_budgets_diagnostics_with_load(fs, &budgets_state.0, now, advanced);
             if let Some(root) = opts.persist_cache_root {
                 record_observation_in_cache(root, &advanced);
             }
@@ -3826,6 +4315,7 @@ where
         );
         let advanced =
             advance_cached_snapshot_with_history(snap, now, opts.persist_cache_root, &configured);
+        let advanced = reconcile_budgets_diagnostics_with_load(fs, &budgets_state.0, now, advanced);
         if let Some(root) = opts.persist_cache_root {
             record_observation_in_cache(root, &advanced);
         }
@@ -3849,13 +4339,16 @@ where
     {
         crate::watchdog::maybe_sweep_once_for_cache_root(root);
     }
-    let snapshot = probe_live_and_persist_with_plugins(
+    let snapshot = probe_live_and_persist_with_configs(
         fs,
         cmd,
         clock,
         persist_snap_path.as_deref().and_then(Path::to_str),
         None,
-        plugins_state,
+        PreloadedSweepConfigs {
+            plugins: plugins_state,
+            budgets: budgets_state,
+        },
         &LiveProbeOpts {
             persist_cache_root: opts.persist_cache_root,
             allow_macos_keychain: opts.allow_macos_keychain,
@@ -4048,7 +4541,7 @@ mod tests {
                 account_label: None,
                 account_active: None,
                 source_health: SourceHealth::DetectedNoApi,
-                detected_path: Some("/Users/matt/.grok".to_owned()),
+                detected_path: Some("/Users/user/.grok".to_owned()),
                 state: ProviderState::Degraded {
                     reason: label("command `grok` timed out after 15000ms"),
                 },
@@ -4087,7 +4580,7 @@ mod tests {
                 account_label: None,
                 account_active: None,
                 source_health: SourceHealth::LiveLocal,
-                detected_path: Some("/Users/matt/.grok".to_owned()),
+                detected_path: Some("/Users/user/.grok".to_owned()),
                 state: ProviderState::Active {
                     plan_label: label("Grok Ultra"),
                     windows: vec![win],
@@ -4311,7 +4804,7 @@ mod tests {
                     ProviderId::ChatGptPlus,
                     "ChatGPT Plus",
                     "Codex",
-                    "/Users/matt/.codex",
+                    "/Users/user/.codex",
                     "ChatGPT Plus",
                     vec![short_5h, live_7d],
                     30,
@@ -4320,7 +4813,7 @@ mod tests {
                     ProviderId::GrokUltra,
                     "Grok Ultra",
                     "Grok",
-                    "/Users/matt/.grok",
+                    "/Users/user/.grok",
                     "Grok Ultra",
                     vec![solo_5h],
                     80,
@@ -4386,7 +4879,7 @@ mod tests {
                 account_label: None,
                 account_active: None,
                 source_health: SourceHealth::LiveLocal,
-                detected_path: Some("/Users/matt/.grok".to_owned()),
+                detected_path: Some("/Users/user/.grok".to_owned()),
                 state: ProviderState::Active {
                     plan_label: label("Grok Ultra"),
                     windows: vec![solo_5h],
@@ -4441,7 +4934,7 @@ mod tests {
                 account_label: None,
                 account_active: None,
                 source_health: SourceHealth::LiveLocal,
-                detected_path: Some("/Users/matt/.grok".to_owned()),
+                detected_path: Some("/Users/user/.grok".to_owned()),
                 state: ProviderState::Active {
                     plan_label: label("Grok Ultra"),
                     windows: vec![short_5h, live_7d],
@@ -6868,6 +7361,7 @@ mod tests {
         let prev = Some(super::LoadedCachedSnapshot {
             snapshot: build_dashboard(may14_end - 60, vec![prev_grok]),
             claude_auth: crate::claude_pro::ClaudeSnapshotAuth::NonOauth,
+            claude_statusline_fingerprint: None,
             budgets_fingerprint: crate::budgets::budgets_state_fingerprint(&fs),
             plugins_fingerprint: None,
         });
@@ -7534,6 +8028,7 @@ mod tests {
         let prev = super::LoadedCachedSnapshot {
             snapshot: prior_snap,
             claude_auth: crate::claude_pro::ClaudeSnapshotAuth::NonOauth,
+            claude_statusline_fingerprint: None,
             budgets_fingerprint: None,
             plugins_fingerprint: Some("stale-plugins-fingerprint".to_owned()),
         };
@@ -7630,6 +8125,7 @@ mod tests {
         let prev = super::LoadedCachedSnapshot {
             snapshot: make_active_custom_plugin_dashboard(now, &cfg_path)?,
             claude_auth: crate::claude_pro::ClaudeSnapshotAuth::NonOauth,
+            claude_statusline_fingerprint: None,
             budgets_fingerprint: None,
             plugins_fingerprint: plugins_state.1.clone(),
         };
@@ -8283,6 +8779,7 @@ mod tests {
             Some(&super::LoadedCachedSnapshot {
                 snapshot: s1,
                 claude_auth: crate::claude_pro::ClaudeSnapshotAuth::NonOauth,
+                claude_statusline_fingerprint: None,
                 budgets_fingerprint: crate::budgets::budgets_state_fingerprint(&fs),
                 plugins_fingerprint: None,
             }),
@@ -8573,6 +9070,9 @@ mod tests {
             auth_state,
             budgets_ok: true,
             plugins_state: crate::history::PluginsRecheckState::Ok,
+            claude_statusline_state: crate::history::ClaudeStatuslineRecheckState::Ok {
+                owner_instance_key: None,
+            },
             lock_failed: false,
         };
         let ok_false = crate::history::record_and_attach_allowance_history_if_state_unchanged(
@@ -8674,6 +9174,9 @@ mod tests {
                 auth_state: crate::history::AuthRecheckState::Ok,
                 budgets_ok: false,
                 plugins_state: crate::history::PluginsRecheckState::Ok,
+                claude_statusline_state: crate::history::ClaudeStatuslineRecheckState::Ok {
+                    owner_instance_key: None,
+                },
                 lock_failed: false,
             },
         );
@@ -10509,6 +11012,7 @@ mod tests {
         let prev = super::LoadedCachedSnapshot {
             snapshot: build_dashboard(now - 60, vec![prev_live]),
             claude_auth: crate::claude_pro::ClaudeSnapshotAuth::NonOauth,
+            claude_statusline_fingerprint: None,
             budgets_fingerprint: crate::budgets::budgets_state_fingerprint(
                 &crate::fs_adapter::RealFileSystem::with_home(&home),
             ),
@@ -11995,14 +12499,13 @@ mod tests {
     fn superseded_web_drops_account_scoped_budget_and_preserves_local_auth_failure()
     -> Result<(), Box<dyn std::error::Error>> {
         use pace_core::{BudgetConfig, BudgetPeriod, BudgetRule, UsdAmount};
-        let now = 1_765_000_000_u64;
-        // 1. Account-scoped budget on superseded web provider is dropped and never recorded anonymously.
-        let tmp = tempfile::TempDir::new()?;
+        let (tmp, now) = (tempfile::TempDir::new()?, 1_765_000_000_u64);
         let home = tmp.path().to_string_lossy().into_owned();
-        let cfg = tmp.path().join(".config");
-        let cache = tmp.path().join(".cache");
-        let tel = cache.join("pace/web-telemetry");
-        let proj = tmp.path().join(".claude/projects/p");
+        let (cfg, cache) = (tmp.path().join(".config"), tmp.path().join(".cache"));
+        let (tel, proj) = (
+            cache.join("pace/web-telemetry"),
+            tmp.path().join(".claude/projects/p"),
+        );
         std::fs::create_dir_all(&tel)?;
         std::fs::create_dir_all(&proj)?;
         std::fs::write(
@@ -12042,13 +12545,14 @@ mod tests {
                 secret_store: &crate::secret_store::NullSecretStore,
             },
         );
-        let cp = snap
-            .providers
-            .iter()
-            .find(|p| p.id == ProviderId::ClaudePro)
-            .ok_or("missing claude")?;
-        assert!(matches!(cp.state, ProviderState::Unconfigured { .. }));
+        assert!(snap.providers.iter().any(|p| {
+            p.id == ProviderId::ClaudePro && matches!(p.state, ProviderState::Unconfigured { .. })
+        }));
         assert!(!cache.join("pace/allowance-history.json").exists());
+        assert!(snap.providers.iter().any(|p| {
+            p.id == ProviderId::Custom(pace_core::CustomProviderId::BUDGETS_CONFIG_ERROR)
+                && matches!(&p.state, ProviderState::Degraded { reason } if reason.as_str().contains("web-acct"))
+        }));
 
         // 2. Local AuthExpired diagnostic survives web sanitization on an unscoped budget provider.
         let mut web_p = test_support_make_web_claude_with_budget(now)?;
@@ -12064,6 +12568,9 @@ mod tests {
             auth_state: crate::history::AuthRecheckState::Ok,
             budgets_ok: true,
             plugins_state: crate::history::PluginsRecheckState::Ok,
+            claude_statusline_state: crate::history::ClaudeStatuslineRecheckState::Ok {
+                owner_instance_key: None,
+            },
             lock_failed: false,
         };
         let sanitized = super::strip_superseded_web_providers(
@@ -12311,6 +12818,9 @@ mod tests {
             auth_state: crate::history::AuthRecheckState::Ok,
             budgets_ok: true,
             plugins_state: crate::history::PluginsRecheckState::Ok,
+            claude_statusline_state: crate::history::ClaudeStatuslineRecheckState::Ok {
+                owner_instance_key: None,
+            },
             lock_failed: false,
         };
         let sanitized = super::strip_superseded_web_providers(
@@ -12669,6 +13179,9 @@ mod tests {
             auth_state: crate::history::AuthRecheckState::Ok,
             budgets_ok: true,
             plugins_state: crate::history::PluginsRecheckState::Ok,
+            claude_statusline_state: crate::history::ClaudeStatuslineRecheckState::Ok {
+                owner_instance_key: None,
+            },
             lock_failed: false,
         };
         let sanitized = super::strip_superseded_web_providers(
@@ -12714,6 +13227,9 @@ mod tests {
             auth_state: crate::history::AuthRecheckState::Ok,
             budgets_ok: true,
             plugins_state: crate::history::PluginsRecheckState::Ok,
+            claude_statusline_state: crate::history::ClaudeStatuslineRecheckState::Ok {
+                owner_instance_key: None,
+            },
             lock_failed: false,
         };
         let cases = [
@@ -13052,6 +13568,9 @@ mod tests {
             auth_state: crate::history::AuthRecheckState::Ok,
             budgets_ok: false,
             plugins_state: crate::history::PluginsRecheckState::Ok,
+            claude_statusline_state: crate::history::ClaudeStatuslineRecheckState::Ok {
+                owner_instance_key: None,
+            },
             lock_failed: false,
         };
         let after_web = super::strip_superseded_web_providers(
@@ -13310,6 +13829,9 @@ mod tests {
             post_budgets: &bud_fp,
             pre_plugins: &None,
             post_plugins: &None,
+            observed_claude_sl: &None,
+            post_claude_sl: &None,
+            claude_statusline_owner: None,
             attached_budgets: &empty_budgets,
             pre_web_local_attempts: &empty_pre,
         };
@@ -13422,6 +13944,9 @@ mod tests {
             auth_state: crate::history::AuthRecheckState::Ok,
             budgets_ok: true,
             plugins_state: crate::history::PluginsRecheckState::Ok,
+            claude_statusline_state: crate::history::ClaudeStatuslineRecheckState::Ok {
+                owner_instance_key: None,
+            },
             lock_failed: false,
         };
         let sanitized = super::strip_superseded_web_providers(
@@ -13538,6 +14063,1044 @@ mod tests {
         std::fs::write(&snap_a, "not-json")?;
         let _ = super::probe_ambient_with(&fs, &cmd, &clock, Some(&dir_b), false, || false);
         assert_eq!(std::fs::read_to_string(&snap_a)?, "not-json");
+        Ok(())
+    }
+
+    #[test]
+    fn corrupt_budgets_json_surfaces_degraded_custom_budgets_entry()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_765_000_000_u64;
+        let tmp = tempfile::TempDir::new()?;
+        let cfg_dir = tmp.path().join(".config/pace");
+        std::fs::create_dir_all(&cfg_dir)?;
+        std::fs::write(cfg_dir.join("budgets.json"), "{not valid json")?;
+        let fs =
+            crate::fs_adapter::RealFileSystem::with_home(tmp.path().to_string_lossy().into_owned());
+        let snap = super::probe_all(
+            &fs,
+            &super::NullCommandRunner,
+            &pace_core::VirtualClock::new(now),
+        );
+        assert!(snap.degraded_count >= 1);
+        let entry = snap
+            .providers
+            .iter()
+            .find(|p| p.id == ProviderId::Custom(pace_core::CustomProviderId::BUDGETS_CONFIG_ERROR))
+            .ok_or("missing custom:budgets degraded entry")?;
+        assert_eq!(entry.source_health, SourceHealth::ParseError);
+        assert!(matches!(entry.state, ProviderState::Degraded { .. }));
+        Ok(())
+    }
+
+    #[test]
+    fn mid_sweep_corrupt_budgets_json_retains_custom_budgets_degraded_diagnostic()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use pace_core::{BudgetConfig, BudgetPeriod, BudgetRule, UsdAmount};
+        let now = 1_765_000_000_u64;
+        let tmp = tempfile::TempDir::new()?;
+        let home = tmp.path().to_string_lossy().into_owned();
+        let cfg_root = tmp.path().join(".config");
+        let cache_root = tmp.path().join(".cache");
+        let mut idx = crate::secret_store::AuthIndex::default();
+        idx.upsert(crate::secret_store::AuthIndexEntry {
+            provider_id: ProviderId::Kimi,
+            account_label: "default".to_owned(),
+            region: Some(crate::secret_store::ApiRegion::Global),
+            key_scope: Some(crate::secret_store::AuthKeyScope::Region),
+            updated_at_unix_secs: now,
+            revision: 0,
+        })?;
+        crate::secret_store::save_auth_index_to_dir(&cfg_root, &idx)?;
+        let mut bcfg = BudgetConfig::default();
+        bcfg.upsert(BudgetRule::new(
+            ProviderId::Kimi,
+            None,
+            BudgetPeriod::Monthly,
+            UsdAmount::new(10.0)?,
+        )?)?;
+        crate::budgets::save_budgets_to_dir(&cfg_root, &bcfg)?;
+        let fs = crate::fs_adapter::RealFileSystem::with_home(&home);
+        let store = crate::tier_b_balance::test_support::MockSecretStore::new();
+        store.insert(ProviderId::Kimi, "default:global", "fake-corrupt-mid");
+        let budgets_file = cfg_root.join("pace/budgets.json");
+
+        // 1. Corruption during probe (between initial fingerprint and probe_all):
+        let bf1 = budgets_file.clone();
+        let cmd = MidSweepMutator {
+            action: std::sync::Mutex::new(Some(Box::new(move || {
+                let _ = std::fs::write(&bf1, "{corrupt-mid-probe");
+            }))),
+            status: 200,
+            body: r#"{"code":0,"status":true,"data":{"available_balance":14.2}}"#,
+        };
+        let snap1 = super::probe_live_and_persist(
+            &fs,
+            &cmd,
+            &pace_core::VirtualClock::new(now),
+            None,
+            None,
+            &super::LiveProbeOpts {
+                persist_cache_root: Some(&cache_root),
+                allow_macos_keychain: false,
+                force_live: true,
+                budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
+                secret_store: &store,
+            },
+        );
+        assert!(snap1.providers.iter().any(|p| {
+            p.id == ProviderId::Custom(pace_core::CustomProviderId::BUDGETS_CONFIG_ERROR)
+                && matches!(p.state, ProviderState::Degraded { .. })
+        }));
+
+        // 2. Restore valid budgets, then corrupt AFTER probe right before locked commit:
+        crate::budgets::save_budgets_to_dir(&cfg_root, &bcfg)?;
+        let bf2 = budgets_file;
+        crate::history::set_under_history_lock_hook_for_test(move || {
+            let _ = std::fs::write(&bf2, "{corrupt-under-lock");
+        });
+        let snap2 = super::probe_live_and_persist(
+            &fs,
+            &crate::tier_b_balance::test_support::StubCurlRunner::new(),
+            &pace_core::VirtualClock::new(now + 10),
+            None,
+            None,
+            &super::LiveProbeOpts {
+                persist_cache_root: Some(&cache_root),
+                allow_macos_keychain: false,
+                force_live: true,
+                budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
+                secret_store: &crate::secret_store::NullSecretStore,
+            },
+        );
+        assert!(snap2.providers.iter().any(|p| {
+            p.id == ProviderId::Custom(pace_core::CustomProviderId::BUDGETS_CONFIG_ERROR)
+                && matches!(p.state, ProviderState::Degraded { .. })
+        }));
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_unversioned_budget_fingerprint_invalidates_cached_snapshot()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_765_000_000_u64;
+        let tmp = tempfile::TempDir::new()?;
+        let home = tmp.path().to_string_lossy().into_owned();
+        let cfg_dir = tmp.path().join(".config/pace");
+        let cache_dir = tmp.path().join(".cache");
+        let pace_cache = cache_dir.join("pace");
+        std::fs::create_dir_all(&cfg_dir)?;
+        std::fs::create_dir_all(&pace_cache)?;
+        std::fs::write(cfg_dir.join("budgets.json"), "{corrupt-legacy-budget")?;
+        let fs = crate::fs_adapter::RealFileSystem::with_home(&home);
+        // Simulate an origin/main cache written with the legacy unversioned fingerprint and
+        // without the new `custom:budgets` degraded entry.
+        let legacy_fp = crate::budgets::config_state_fingerprint(
+            &fs,
+            crate::budgets::BUDGETS_FILE_NAME,
+            crate::budgets::MAX_BUDGETS_FILE_BYTES,
+        );
+        assert_ne!(legacy_fp, crate::budgets::budgets_state_fingerprint(&fs));
+        let legacy_snap = build_dashboard(now, Vec::new());
+        let snap_path = pace_cache.join("last-snapshot.json");
+        super::write_cached_snapshot_file(
+            &snap_path.to_string_lossy(),
+            &legacy_snap,
+            super::SnapshotCacheMeta {
+                claude_auth: crate::claude_pro::ClaudeSnapshotAuth::NonOauth,
+                web_state_fingerprint: crate::web_telemetry::web_telemetry_state_fingerprint(&fs),
+                budgets_fingerprint: legacy_fp,
+                plugins_fingerprint: crate::custom_plugins::providers_config_state_fingerprint(&fs),
+                auth_index_fingerprint: crate::secret_store::auth_index_state_fingerprint(&fs),
+                tier_b_slot_gens: Vec::new(),
+            },
+            None,
+        );
+        assert!(
+            super::load_cached_snapshot_at(
+                &fs,
+                &super::NullCommandRunner,
+                &pace_core::VirtualClock::new(now + 5),
+                300,
+                false,
+            )
+            .is_none(),
+            "legacy pre-upgrade budget cache must not bypass custom:budgets guard"
+        );
+        let ambient = super::probe_ambient_with(
+            &fs,
+            &super::NullCommandRunner,
+            &pace_core::VirtualClock::new(now + 5),
+            Some(&cache_dir),
+            false,
+            || false,
+        );
+        assert_eq!(ambient.outcome, super::AmbientCacheOutcome::ColdMiss);
+        assert!(ambient.snapshot.providers.iter().any(|p| {
+            p.id == ProviderId::Custom(pace_core::CustomProviderId::BUDGETS_CONFIG_ERROR)
+                && matches!(p.state, ProviderState::Degraded { .. })
+        }));
+        Ok(())
+    }
+
+    struct AbaBudgetsFs {
+        inner: crate::fs_adapter::RealFileSystem,
+        reads: std::sync::atomic::AtomicUsize,
+    }
+
+    impl pace_core::FileSystem for AbaBudgetsFs {
+        fn home_dir(&self) -> Option<&str> {
+            self.inner.home_dir()
+        }
+        fn config_dir(&self) -> Option<String> {
+            self.inner.config_dir()
+        }
+        fn cache_dir(&self) -> Option<String> {
+            self.inner.cache_dir()
+        }
+        fn data_dir(&self) -> Option<String> {
+            self.inner.data_dir()
+        }
+        fn is_dir(&self, path: &str) -> bool {
+            self.inner.is_dir(path)
+        }
+        fn is_real_dir(&self, path: &str) -> bool {
+            self.inner.is_real_dir(path)
+        }
+        fn check_real_dir(&self, path: &str) -> Result<bool, pace_core::FsError> {
+            self.inner.check_real_dir(path)
+        }
+        fn mtime_unix_secs(&self, path: &str) -> Result<u64, pace_core::FsError> {
+            self.inner.mtime_unix_secs(path)
+        }
+        fn read_to_string(&self, path: &str) -> Result<String, pace_core::FsError> {
+            self.inner.read_to_string(path)
+        }
+        fn read_head(&self, path: &str, max_bytes: usize) -> Result<String, pace_core::FsError> {
+            self.inner.read_head(path, max_bytes)
+        }
+        fn read_bytes_bounded(
+            &self,
+            path: &str,
+            max_bytes: usize,
+        ) -> Result<(Vec<u8>, bool), pace_core::FsError> {
+            self.inner.read_bytes_bounded(path, max_bytes)
+        }
+        fn read_regular_bytes_bounded(
+            &self,
+            path: &str,
+            max_bytes: usize,
+        ) -> Result<(Vec<u8>, bool), pace_core::FsError> {
+            if path.ends_with("budgets.json") {
+                let n = self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                // Read 0 (pre-sweep) = A (corrupt); Read 1 (any duplicate probe read) = B (valid);
+                // Read 2+ (post/lock) = A (corrupt again).
+                if n == 1 {
+                    return Ok((b"{\"schema_version\":1,\"rules\":[]}".to_vec(), false));
+                }
+                return Ok((b"{corrupt-a".to_vec(), false));
+            }
+            self.inner.read_regular_bytes_bounded(path, max_bytes)
+        }
+        fn read_tail(&self, path: &str, max_bytes: usize) -> Result<String, pace_core::FsError> {
+            self.inner.read_tail(path, max_bytes)
+        }
+        fn read_tail_filtered(
+            &self,
+            path: &str,
+            max_scan_bytes: usize,
+            needle: &str,
+            max_out_bytes: usize,
+        ) -> Result<Vec<String>, pace_core::FsError> {
+            self.inner
+                .read_tail_filtered(path, max_scan_bytes, needle, max_out_bytes)
+        }
+        fn list_dir(&self, dir_path: &str) -> Result<Vec<String>, pace_core::FsError> {
+            self.inner.list_dir(dir_path)
+        }
+    }
+
+    #[test]
+    fn mid_sweep_a_b_a_budget_swap_never_bypasses_corrupt_diagnostic()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_765_000_000_u64;
+        let tmp = tempfile::TempDir::new()?;
+        let cfg_dir = tmp.path().join(".config/pace");
+        let cache_dir = tmp.path().join(".cache");
+        std::fs::create_dir_all(&cfg_dir)?;
+        std::fs::write(cfg_dir.join("budgets.json"), "{corrupt-a")?;
+        let fs = AbaBudgetsFs {
+            inner: crate::fs_adapter::RealFileSystem::with_home(
+                tmp.path().to_string_lossy().into_owned(),
+            ),
+            reads: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let snap_path = cache_dir.join("pace/last-snapshot.json");
+        let snap = super::probe_live_and_persist(
+            &fs,
+            &super::NullCommandRunner,
+            &pace_core::VirtualClock::new(now),
+            Some(&snap_path.to_string_lossy()),
+            None,
+            &super::LiveProbeOpts {
+                persist_cache_root: Some(&cache_dir),
+                allow_macos_keychain: false,
+                force_live: true,
+                budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
+                secret_store: &crate::secret_store::NullSecretStore,
+            },
+        );
+        assert!(snap.providers.iter().any(|p| {
+            p.id == ProviderId::Custom(pace_core::CustomProviderId::BUDGETS_CONFIG_ERROR)
+                && matches!(p.state, ProviderState::Degraded { .. })
+        }));
+        Ok(())
+    }
+
+    fn test_claude_statusline_payload(used_pct: f64, reset: u64) -> String {
+        format!(
+            r#"{{"rate_limits":{{"five_hour":{{"used_percentage":{used_pct:.1},"resets_at":{reset}}}}}}}"#
+        )
+    }
+
+    fn assert_active_claude_pct_and_hist(
+        snap: &pace_core::DashboardSnapshot,
+        expected_pct: u8,
+        expected_ts: u64,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let claude = snap
+            .providers
+            .iter()
+            .find(|p| p.id == ProviderId::ClaudePro)
+            .ok_or("missing claude")?;
+        let ProviderState::Active {
+            windows,
+            allowance_history,
+            ..
+        } = &claude.state
+        else {
+            return Err("expected Active Claude snapshot".into());
+        };
+        assert_eq!(windows[0].used.percent_rounded(), expected_pct);
+        assert_eq!(allowance_history.len(), 1);
+        assert_eq!(allowance_history[0].observed_at_unix_secs, expected_ts);
+        assert_eq!(allowance_history[0].used_percent, expected_pct);
+        Ok(())
+    }
+
+    fn probe_test_live_at(
+        fs: &crate::fs_adapter::RealFileSystem,
+        cache_dir: &std::path::Path,
+        snap_path: Option<&str>,
+        now: u64,
+    ) -> pace_core::DashboardSnapshot {
+        super::probe_live_and_persist(
+            fs,
+            &super::NullCommandRunner,
+            &pace_core::VirtualClock::new(now),
+            snap_path,
+            None,
+            &super::LiveProbeOpts {
+                persist_cache_root: Some(cache_dir),
+                allow_macos_keychain: false,
+                force_live: true,
+                budget_tz: crate::spend::SpendTimeZone::FixedOffset(0),
+                secret_store: &crate::secret_store::NullSecretStore,
+            },
+        )
+    }
+
+    #[test]
+    fn overlapping_sweep_never_republishes_superseded_same_second_claude_statusline()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (now, tmp) = (1_765_000_000_u64, tempfile::TempDir::new()?);
+        let reset = now + 10_000;
+        let home = tmp.path().to_string_lossy().into_owned();
+        let (cache_dir, pace_dir) = (tmp.path().join(".cache"), tmp.path().join(".cache/pace"));
+        std::fs::create_dir_all(tmp.path().join(".claude"))?;
+        assert!(
+            crate::claude_pro::cache_claude_statusline_rate_limits_in_dir(
+                &test_claude_statusline_payload(60.0, reset),
+                &pace_dir,
+                None,
+                now,
+            )?
+        );
+
+        let (hook_dir, payload_80) = (
+            pace_dir.clone(),
+            test_claude_statusline_payload(80.0, reset),
+        );
+        crate::history::set_under_history_lock_hook_for_test(move || {
+            let _ = crate::claude_pro::cache_claude_statusline_rate_limits_in_dir(
+                &payload_80,
+                &hook_dir,
+                None,
+                now,
+            );
+        });
+        let fs = crate::fs_adapter::RealFileSystem::with_home(&home);
+        let snap_path = pace_dir.join("last-snapshot.json");
+        let snap_s = snap_path.to_string_lossy().into_owned();
+        let overlapped = probe_test_live_at(&fs, &cache_dir, Some(&snap_s), now);
+        assert!(!snap_path.exists() && overlapped.bottleneck.is_none());
+        let claude_overlapped: Vec<_> = overlapped
+            .providers
+            .iter()
+            .filter(|p| p.id == ProviderId::ClaudePro)
+            .cloned()
+            .collect();
+        assert!(matches!(
+            claude_overlapped.first().map(|p| &p.state),
+            Some(ProviderState::Unconfigured { .. })
+        ));
+        // Simulate desktop finish_tray_probe and pinned-warning persistence on the returned snapshot.
+        super::record_observation_in_cache(&cache_dir, &overlapped);
+        assert!(
+            pace_core::select_bottleneck_evaluated_at(
+                overlapped.captured_at_unix_secs,
+                pace_core::snapshot_ref_now(&overlapped),
+                &claude_overlapped,
+            )
+            .is_none()
+        );
+        assert!(
+            super::read_observations_file_nofollow(&pace_dir.join("observations.json"))
+                .unwrap_or_default()
+                .iter()
+                .all(|w| !(w.provider_id == ProviderId::ClaudePro
+                    && w.window.used.percent_rounded() == 60))
+        );
+        // Verify rejected 60% was NOT persisted into allowance-history.json before follow-up sweep.
+        if let Ok(raw_hist) = std::fs::read_to_string(pace_dir.join("allowance-history.json")) {
+            let hist: serde_json::Value = serde_json::from_str(&raw_hist)?;
+            assert!(
+                hist["entries"][r#"claude-pro|local|rolling_5h|18000|["",""]"#].is_null(),
+                "{raw_hist}"
+            );
+        }
+
+        let fresh = probe_test_live_at(&fs, &cache_dir, Some(&snap_s), now);
+        assert!(snap_path.exists());
+        assert_active_claude_pct_and_hist(&fresh, 80, now)?;
+        let retained = super::read_observations_file_nofollow(&pace_dir.join("observations.json"))
+            .ok_or("expected typed observations.json")?;
+        assert!(retained.iter().any(|w| {
+            w.provider_id == ProviderId::ClaudePro && w.window.used.percent_rounded() == 80
+        }));
+        assert!(retained.iter().all(|w| {
+            !(w.provider_id == ProviderId::ClaudePro && w.window.used.percent_rounded() == 60)
+        }));
+        std::fs::write(
+            pace_dir.join("claude-statusline.json"),
+            format!(
+                r#"{{"observed_at":{now},"rate_limits":{{"five_hour":{{"used_percentage":90.0,"resets_at":{reset},"observed_at":{now}}}}}}}"#
+            ),
+        )?;
+        assert!(
+            super::load_cached_snapshot_at(
+                &fs,
+                &super::NullCommandRunner,
+                &pace_core::VirtualClock::new(now),
+                300,
+                false,
+            )
+            .is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn superseded_claude_statusline_preserves_local_budget_and_blocks_pinned_warning()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use pace_core::{BudgetConfig, BudgetPeriod, BudgetRule, UsdAmount};
+        let (now, tmp) = (1_765_000_000_u64, tempfile::TempDir::new()?);
+        let reset = now + 10_000;
+        let home = tmp.path().to_string_lossy().into_owned();
+        let (cfg_dir, cache_dir) = (tmp.path().join(".config"), tmp.path().join(".cache"));
+        let pace_dir = cache_dir.join("pace");
+        let proj = tmp.path().join(".claude/projects/demo");
+        std::fs::create_dir_all(&proj)?;
+        std::fs::write(
+            proj.join("s.jsonl"),
+            r#"{"type":"assistant","timestamp":"2025-12-06T09:00:00Z","message":{"id":"m1","model":"claude-sonnet-4-20250514","usage":{"input_tokens":1000000,"output_tokens":500000}}}"#,
+        )?;
+        let mut bcfg = BudgetConfig::default();
+        bcfg.upsert(BudgetRule::new(
+            ProviderId::ClaudePro,
+            None,
+            BudgetPeriod::Daily,
+            UsdAmount::new(100.0)?,
+        )?)?;
+        crate::budgets::save_budgets_to_dir(&cfg_dir, &bcfg)?;
+        assert!(
+            crate::claude_pro::cache_claude_statusline_rate_limits_in_dir(
+                &test_claude_statusline_payload(60.0, reset),
+                &pace_dir,
+                None,
+                now,
+            )?
+        );
+        let (hook_dir, payload_80) = (
+            pace_dir.clone(),
+            test_claude_statusline_payload(80.0, reset),
+        );
+        crate::history::set_under_history_lock_hook_for_test(move || {
+            let _ = crate::claude_pro::cache_claude_statusline_rate_limits_in_dir(
+                &payload_80,
+                &hook_dir,
+                None,
+                now,
+            );
+        });
+        let fs = crate::fs_adapter::RealFileSystem::with_home(&home);
+        let overlapped = probe_test_live_at(&fs, &cache_dir, None, now);
+        let claude = overlapped
+            .providers
+            .iter()
+            .find(|p| p.id == ProviderId::ClaudePro)
+            .ok_or("missing claude")?;
+        let ProviderState::Active { windows, .. } = &claude.state else {
+            return Err("expected independent local budget window preserved".into());
+        };
+        assert_eq!(windows.len(), 1);
+        assert!(windows[0].is_local_budget && windows[0].kind == WindowKind::DailyApi);
+
+        super::record_observation_in_cache(&cache_dir, &overlapped);
+        if let Some(b) = pace_core::select_bottleneck_evaluated_at(
+            overlapped.captured_at_unix_secs,
+            pace_core::snapshot_ref_now(&overlapped),
+            std::slice::from_ref(claude),
+        ) && let Some(w) = pace_core::extract_observed_warning_for_bottleneck(&overlapped, &b)
+        {
+            super::record_warning_in_cache(&cache_dir, w);
+        }
+        let retained = super::read_observations_file_nofollow(&pace_dir.join("observations.json"))
+            .unwrap_or_default();
+        assert!(retained.iter().all(|w| {
+            !(w.provider_id == ProviderId::ClaudePro
+                && (w.window.kind == WindowKind::Rolling5h
+                    || w.window.used.percent_rounded() == 60))
+        }));
+        Ok(())
+    }
+
+    #[test]
+    fn hook_racing_after_statusline_recheck_is_serialized_by_lock()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        };
+        let (now, tmp) = (1_765_000_000_u64, tempfile::TempDir::new()?);
+        let reset = now + 10_000;
+        let home = tmp.path().to_string_lossy().into_owned();
+        let (cache_dir, pace_dir) = (tmp.path().join(".cache"), tmp.path().join(".cache/pace"));
+        std::fs::create_dir_all(tmp.path().join(".claude"))?;
+        assert!(
+            crate::claude_pro::cache_claude_statusline_rate_limits_in_dir(
+                &test_claude_statusline_payload(20.0, reset),
+                &pace_dir,
+                None,
+                now,
+            )?
+        );
+        std::fs::write(
+            pace_dir.join("allowance-history.json"),
+            format!(
+                r#"{{"schema_version":1,"entries":{{"chatgpt-plus|local|rolling_5h|18000|[\"\",\"\"]":{{"points":[{{"observed_at_unix_secs":{now},"used_percent":15,"window_kind":"rolling_5h"}}],"last_resets_at_unix_secs":{reset}}}}}}}"#
+            ),
+        )?;
+
+        let hook_handle: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> =
+            Arc::new(Mutex::new(None));
+        let (hook_done, lock_contended) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let (hook_slot, done_h, contended_h, hook_dir) = (
+            Arc::clone(&hook_handle),
+            Arc::clone(&hook_done),
+            Arc::clone(&lock_contended),
+            pace_dir.clone(),
+        );
+        let payload_80 = test_claude_statusline_payload(80.0, reset);
+        crate::history::set_before_commit_under_statusline_lock_hook_for_test(move || {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let done_t = Arc::clone(&done_h);
+            let handle = std::thread::spawn(move || {
+                let lp = hook_dir.join("claude-statusline.lock");
+                let blocked = crate::fs_adapter::open_lock_file_nofollow(&lp)
+                    .is_ok_and(|f| matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+                let _ = tx.send(blocked);
+                let _ = crate::claude_pro::cache_claude_statusline_rate_limits_in_dir(
+                    &payload_80,
+                    &hook_dir,
+                    None,
+                    now,
+                );
+                done_t.store(true, Ordering::SeqCst);
+            });
+            contended_h.store(rx.recv().unwrap_or(false), Ordering::SeqCst);
+            assert!(!done_h.load(Ordering::SeqCst));
+            if let Ok(mut guard) = hook_slot.lock() {
+                *guard = Some(handle);
+            }
+        });
+        let fs = crate::fs_adapter::RealFileSystem::with_home(&home);
+        let snap_path = pace_dir.join("last-snapshot.json");
+        let snap_s = snap_path.to_string_lossy().into_owned();
+        let _ = probe_test_live_at(&fs, &cache_dir, Some(&snap_s), now);
+        if let Ok(mut guard) = hook_handle.lock()
+            && let Some(handle) = guard.take()
+        {
+            handle.join().map_err(|_| "hook thread panicked")?;
+        }
+        assert!(lock_contended.load(Ordering::SeqCst) && hook_done.load(Ordering::SeqCst));
+        assert!(!snap_path.exists());
+
+        // Subsequent sweep at the SAME second `now` upgrades history tail 20% -> 80% in place.
+        let fresh = probe_test_live_at(&fs, &cache_dir, Some(&snap_s), now);
+        assert!(snap_path.exists());
+        assert_active_claude_pct_and_hist(&fresh, 80, now)?;
+        let hist: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(
+            pace_dir.join("allowance-history.json"),
+        )?)?;
+        assert_eq!(
+            hist["entries"][r#"chatgpt-plus|local|rolling_5h|18000|["",""]"#]["points"][0]["used_percent"],
+            15
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn superseded_claude_statusline_preserves_independent_named_usage_json_sibling()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (now, tmp) = (1_765_000_000_u64, tempfile::TempDir::new()?);
+        let reset = now + 10_000;
+        let home = tmp.path().to_string_lossy().into_owned();
+        let (cache_dir, pace_dir) = (tmp.path().join(".cache"), tmp.path().join(".cache/pace"));
+        std::fs::create_dir_all(tmp.path().join(".claude"))?;
+        assert!(
+            crate::claude_pro::cache_claude_statusline_rate_limits_in_dir(
+                &test_claude_statusline_payload(60.0, reset),
+                &pace_dir,
+                None,
+                now,
+            )?
+        );
+        std::fs::write(
+            pace_dir.join("usage.json"),
+            format!(
+                r#"{{"providers":{{"claude-pro":{{"plan_label":"Claude Pro","observed_at_unix":{now},"accounts":[{{"account_label":"Work","plan_label":"Claude Max","active":true,"observed_at_unix":{now},"windows":[{{"kind":"rolling_5h","used_ratio":0.85,"resets_at_unix":{reset}}}]}}]}}}}}}"#
+            ),
+        )?;
+        let (hook_dir, payload_80) = (pace_dir, test_claude_statusline_payload(80.0, reset));
+        crate::history::set_under_history_lock_hook_for_test(move || {
+            let _ = crate::claude_pro::cache_claude_statusline_rate_limits_in_dir(
+                &payload_80,
+                &hook_dir,
+                None,
+                now,
+            );
+        });
+        let fs = crate::fs_adapter::RealFileSystem::with_home(&home);
+        let overlapped = probe_test_live_at(&fs, &cache_dir, None, now);
+        let claudes: Vec<_> = overlapped
+            .providers
+            .iter()
+            .filter(|p| p.id == ProviderId::ClaudePro)
+            .collect();
+        let unique_labels: std::collections::BTreeSet<_> = claudes
+            .iter()
+            .map(|p| {
+                p.account_label
+                    .as_ref()
+                    .map(pace_core::NonEmptyLabel::as_str)
+            })
+            .collect();
+        assert_eq!(unique_labels.len(), claudes.len());
+        let primary = claudes
+            .iter()
+            .find(|p| p.account_label.is_none())
+            .ok_or("missing primary anonymous claude")?;
+        assert!(matches!(primary.state, ProviderState::Unconfigured { .. }));
+        assert_eq!(primary.account_active, Some(true));
+        let work = claudes
+            .iter()
+            .find(|p| {
+                p.account_label
+                    .as_ref()
+                    .map(pace_core::NonEmptyLabel::as_str)
+                    == Some("Work")
+            })
+            .ok_or("missing independent Work sibling")?;
+        assert_eq!(work.account_active, Some(false));
+        let ProviderState::Active { windows, .. } = &work.state else {
+            return Err("expected Work sibling to remain Active".into());
+        };
+        assert_eq!(windows[0].used.percent_rounded(), 85);
+        assert!(
+            overlapped.bottleneck.is_none(),
+            "inactive read-only Work sibling must not become bottleneck"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn superseded_claude_statusline_and_budgets_together_preserve_primary_active_over_sibling()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use pace_core::{BudgetConfig, BudgetPeriod, BudgetRule, UsdAmount};
+        let (now, tmp) = (1_765_000_000_u64, tempfile::TempDir::new()?);
+        let reset = now + 10_000;
+        let home = tmp.path().to_string_lossy().into_owned();
+        let (cfg_dir, cache_dir) = (tmp.path().join(".config"), tmp.path().join(".cache"));
+        let pace_dir = cache_dir.join("pace");
+        let proj = tmp.path().join(".claude/projects/demo");
+        std::fs::create_dir_all(&proj)?;
+        std::fs::write(
+            proj.join("s.jsonl"),
+            r#"{"type":"assistant","timestamp":"2025-12-06T09:00:00Z","message":{"id":"m1","model":"claude-sonnet-4-20250514","usage":{"input_tokens":1000000,"output_tokens":500000}}}"#,
+        )?;
+        let mut bcfg = BudgetConfig::default();
+        bcfg.upsert(BudgetRule::new(
+            ProviderId::ClaudePro,
+            None,
+            BudgetPeriod::Daily,
+            UsdAmount::new(100.0)?,
+        )?)?;
+        crate::budgets::save_budgets_to_dir(&cfg_dir, &bcfg)?;
+        assert!(
+            crate::claude_pro::cache_claude_statusline_rate_limits_in_dir(
+                &test_claude_statusline_payload(60.0, reset),
+                &pace_dir,
+                None,
+                now,
+            )?
+        );
+        std::fs::write(
+            pace_dir.join("usage.json"),
+            format!(
+                r#"{{"providers":{{"claude-pro":{{"plan_label":"Claude Pro","observed_at_unix":{now},"accounts":[{{"account_label":"Work","plan_label":"Claude Max","active":true,"observed_at_unix":{now},"windows":[{{"kind":"rolling_5h","used_ratio":0.85,"resets_at_unix":{reset}}}]}}]}}}}}}"#
+            ),
+        )?;
+        let (hook_dir, hook_cfg, payload_80) = (
+            pace_dir,
+            cfg_dir,
+            test_claude_statusline_payload(80.0, reset),
+        );
+        crate::history::set_under_history_lock_hook_for_test(move || {
+            let _ = crate::claude_pro::cache_claude_statusline_rate_limits_in_dir(
+                &payload_80,
+                &hook_dir,
+                None,
+                now,
+            );
+            let mut next_cfg = BudgetConfig::default();
+            if let Ok(limit) = UsdAmount::new(200.0)
+                && let Ok(rule) =
+                    BudgetRule::new(ProviderId::ClaudePro, None, BudgetPeriod::Daily, limit)
+                && next_cfg.upsert(rule).is_ok()
+            {
+                let _ = crate::budgets::save_budgets_to_dir(&hook_cfg, &next_cfg);
+            }
+        });
+        let fs = crate::fs_adapter::RealFileSystem::with_home(&home);
+        let overlapped = probe_test_live_at(&fs, &cache_dir, None, now);
+        let claudes: Vec<_> = overlapped
+            .providers
+            .iter()
+            .filter(|p| p.id == ProviderId::ClaudePro)
+            .collect();
+        let primary = claudes
+            .iter()
+            .find(|p| p.account_label.is_none())
+            .ok_or("missing primary anonymous claude")?;
+        assert!(matches!(primary.state, ProviderState::Unconfigured { .. }));
+        assert_eq!(primary.account_active, Some(true));
+        let work = claudes
+            .iter()
+            .find(|p| {
+                p.account_label
+                    .as_ref()
+                    .map(pace_core::NonEmptyLabel::as_str)
+                    == Some("Work")
+            })
+            .ok_or("missing independent Work sibling")?;
+        assert_eq!(work.account_active, Some(false));
+        assert!(matches!(work.state, ProviderState::Active { .. }));
+        assert!(overlapped.bottleneck.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn same_second_history_upgrade_never_applies_to_named_sibling_or_expired_statusline()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (now, tmp) = (1_765_000_000_u64, tempfile::TempDir::new()?);
+        let reset = now + 10_000;
+        let home = tmp.path().to_string_lossy().into_owned();
+        let (cache_dir, pace_dir) = (tmp.path().join(".cache"), tmp.path().join(".cache/pace"));
+        std::fs::create_dir_all(tmp.path().join(".claude"))?;
+        assert!(
+            crate::claude_pro::cache_claude_statusline_rate_limits_in_dir(
+                &test_claude_statusline_payload(20.0, reset),
+                &pace_dir,
+                None,
+                now,
+            )?
+        );
+        std::fs::write(
+            pace_dir.join("usage.json"),
+            format!(
+                r#"{{"providers":{{"claude-pro":{{"plan_label":"Claude Pro","observed_at_unix":{now},"accounts":[{{"account_label":"Work","plan_label":"Claude Max","active":true,"observed_at_unix":{now},"windows":[{{"kind":"rolling_5h","used_ratio":0.85,"resets_at_unix":{reset}}}]}}]}}}}}}"#
+            ),
+        )?;
+        let primary_key = r#"claude-pro|local|rolling_5h|18000|["",""]"#;
+        let work_key = r#"claude-pro|local|rolling_5h|18000|["Work",""]"#;
+        std::fs::write(
+            pace_dir.join("allowance-history.json"),
+            format!(
+                r#"{{"schema_version":1,"entries":{{"{primary_esc}":{{"points":[{{"observed_at_unix_secs":{now},"used_percent":10,"window_kind":"rolling_5h"}}],"last_resets_at_unix_secs":{reset}}},"{work_esc}":{{"points":[{{"observed_at_unix_secs":{now},"used_percent":50,"window_kind":"rolling_5h"}}],"last_resets_at_unix_secs":{reset}}}}}}}"#,
+                primary_esc = primary_key.replace('"', r#"\""#),
+                work_esc = work_key.replace('"', r#"\""#),
+            ),
+        )?;
+        let fs = crate::fs_adapter::RealFileSystem::with_home(&home);
+        let _ = probe_test_live_at(&fs, &cache_dir, None, now);
+        let hist: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(
+            pace_dir.join("allowance-history.json"),
+        )?)?;
+        assert_eq!(
+            hist["entries"][primary_key]["points"][0]["used_percent"],
+            20
+        );
+        assert_eq!(hist["entries"][work_key]["points"][0]["used_percent"], 50);
+
+        // Expired statusline produces a stable fingerprint while usage.json fallback wins:
+        // same-second upgrade MUST NOT trigger for the fallback reading.
+        let expired_ts = now - 8 * 86_400;
+        std::fs::write(
+            pace_dir.join("claude-statusline.json"),
+            format!(
+                r#"{{"observed_at":{expired_ts},"rate_limits":{{"five_hour":{{"used_percentage":10.0,"resets_at":{expired_ts}}}}}}}"#
+            ),
+        )?;
+        std::fs::write(
+            pace_dir.join("usage.json"),
+            format!(
+                r#"{{"providers":{{"claude-pro":{{"plan_label":"Claude Pro","observed_at_unix":{now},"windows":[{{"kind":"rolling_5h","used_ratio":0.85,"resets_at_unix":{reset}}}]}}}}}}"#
+            ),
+        )?;
+        let _ = probe_test_live_at(&fs, &cache_dir, None, now);
+        let hist_after: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(
+            pace_dir.join("allowance-history.json"),
+        )?)?;
+        assert_eq!(
+            hist_after["entries"][primary_key]["points"][0]["used_percent"],
+            20
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cached_warm_and_stale_hits_surface_custom_budgets_after_labelled_optional_expiry()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use pace_core::{BudgetConfig, BudgetPeriod, BudgetRule, UsdAmount};
+        let now = 1_765_000_000_u64;
+        let tmp = tempfile::TempDir::new()?;
+        let home = tmp.path().to_string_lossy().into_owned();
+        let cfg_root = tmp.path().join(".config");
+        let cache_root = tmp.path().join(".cache");
+        let pace_cache = cache_root.join("pace");
+        std::fs::create_dir_all(&pace_cache)?;
+        let mut bcfg = BudgetConfig::default();
+        bcfg.upsert(BudgetRule::new(
+            ProviderId::Kimi,
+            Some(NonEmptyLabel::new("work")?),
+            BudgetPeriod::Daily,
+            UsdAmount::new(10.0)?,
+        )?)?;
+        crate::budgets::save_budgets_to_dir(&cfg_root, &bcfg)?;
+
+        let kimi = ProviderSnapshot {
+            id: ProviderId::Kimi,
+            display_name: NonEmptyLabel::new("Kimi")?,
+            short_code: NonEmptyLabel::new("Kimi")?,
+            account_label: Some(NonEmptyLabel::new("work")?),
+            account_active: None,
+            source_health: SourceHealth::LiveLocal,
+            detected_path: None,
+            state: ProviderState::Active {
+                plan_label: NonEmptyLabel::new("Kimi")?,
+                windows: vec![
+                    make_quota_window(
+                        WindowKind::Rolling5h,
+                        None,
+                        Ratio::new(0.25)?,
+                        Some(Ratio::new(0.5)?),
+                        WindowDuration::ROLLING_5H,
+                        Some(now),
+                        None,
+                        None,
+                    )
+                    .with_resets_at(Some(now + 10)),
+                ],
+                sparkline: Vec::new(),
+                allowance_history: Vec::new(),
+                top_attribution: None,
+            },
+            last_attempt: None,
+            reset_tokens: None,
+            quota_model: None,
+            credit_balances: Vec::new(),
+        };
+        let fs = crate::fs_adapter::RealFileSystem::with_home(&home);
+        let snap_path = pace_cache.join("last-snapshot.json");
+        super::write_cached_snapshot_file(
+            &snap_path.to_string_lossy(),
+            &build_dashboard(now, vec![kimi]),
+            super::SnapshotCacheMeta {
+                claude_auth: crate::claude_pro::ClaudeSnapshotAuth::NonOauth,
+                web_state_fingerprint: crate::web_telemetry::web_telemetry_state_fingerprint(&fs),
+                budgets_fingerprint: crate::budgets::budgets_state_fingerprint(&fs),
+                plugins_fingerprint: crate::custom_plugins::providers_config_state_fingerprint(&fs),
+                auth_index_fingerprint: crate::secret_store::auth_index_state_fingerprint(&fs),
+                tier_b_slot_gens: Vec::new(),
+            },
+            None,
+        );
+
+        // Warm cache hit (now + 15 <= 30s) and stale cache hit (now + 45 > 30s) both drop the
+        // expired optional Kimi account and must reconcile `custom:budgets` degraded diagnostic.
+        for (eval_ts, expected_outcome) in [
+            (now + 15, super::AmbientCacheOutcome::WarmHit),
+            (now + 45, super::AmbientCacheOutcome::StaleHit),
+        ] {
+            let res = super::probe_ambient_with(
+                &fs,
+                &super::NullCommandRunner,
+                &pace_core::VirtualClock::new(eval_ts),
+                Some(&cache_root),
+                false,
+                || false,
+            );
+            assert_eq!(res.outcome, expected_outcome);
+            assert!(
+                !res.snapshot
+                    .providers
+                    .iter()
+                    .any(|p| p.id == ProviderId::Kimi),
+                "expired optional Kimi should be omitted on {expected_outcome:?}"
+            );
+            let diag = res
+                .snapshot
+                .providers
+                .iter()
+                .find(|p| {
+                    p.id == ProviderId::Custom(pace_core::CustomProviderId::BUDGETS_CONFIG_ERROR)
+                })
+                .ok_or("expected custom:budgets degraded diagnostic after cached expiry")?;
+            assert!(matches!(
+                &diag.state,
+                ProviderState::Degraded { reason } if reason.as_str().contains("work")
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_unversioned_plugins_fingerprint_invalidates_legacy_budgets_plugin_cache()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use sha2::{Digest as _, Sha256};
+        use std::fmt::Write as _;
+
+        let now = 1_765_000_000_u64;
+        let tmp = tempfile::TempDir::new()?;
+        let home = tmp.path().to_string_lossy().into_owned();
+        let cfg_pace = tmp.path().join(".config/pace");
+        let cache_root = tmp.path().join(".cache");
+        let pace_cache = cache_root.join("pace");
+        std::fs::create_dir_all(&cfg_pace)?;
+        std::fs::create_dir_all(&pace_cache)?;
+        let toml_path = cfg_pace.join("providers.toml");
+        let raw_toml = b"schema_version = 1\n\n[[providers]]\nid = \"budgets\"\ndisplay_name = \"Legacy Budgets Plugin\"\ncommand = [\"/bin/echo\", \"{}\"]\n";
+        std::fs::write(&toml_path, raw_toml)?;
+        #[cfg(unix)]
+        let (dir_mode, file_mode) = {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&cfg_pace, std::fs::Permissions::from_mode(0o700))?;
+            std::fs::set_permissions(&toml_path, std::fs::Permissions::from_mode(0o600))?;
+            (0o700_u32, 0o600_u32)
+        };
+        #[cfg(not(unix))]
+        let (dir_mode, file_mode) = (0_u32, 0_u32);
+
+        // Build legacy pre-upgrade unversioned plugins_fingerprint with NO budgets.json present.
+        let mut hasher = Sha256::new();
+        hasher.update(dir_mode.to_be_bytes());
+        hasher.update(file_mode.to_be_bytes());
+        hasher.update(b"ok:");
+        hasher.update(raw_toml.len().to_be_bytes());
+        hasher.update(raw_toml);
+        let mut legacy_plugins_fp = String::with_capacity(64);
+        for b in hasher.finalize() {
+            let _ = write!(legacy_plugins_fp, "{b:02x}");
+        }
+
+        let fs = crate::fs_adapter::RealFileSystem::with_home(&home);
+        assert_eq!(crate::budgets::budgets_state_fingerprint(&fs), None);
+        assert_ne!(
+            Some(legacy_plugins_fp.as_str()),
+            crate::custom_plugins::providers_config_state_fingerprint(&fs).as_deref()
+        );
+        let legacy_plugin = super::make_degraded(
+            ProviderId::Custom(pace_core::CustomProviderId::BUDGETS_CONFIG_ERROR),
+            None,
+            "Legacy custom plugin failed",
+        );
+        let snap_path = pace_cache.join("last-snapshot.json");
+        super::write_cached_snapshot_file(
+            &snap_path.to_string_lossy(),
+            &build_dashboard(now, vec![legacy_plugin]),
+            super::SnapshotCacheMeta {
+                claude_auth: crate::claude_pro::ClaudeSnapshotAuth::NonOauth,
+                web_state_fingerprint: crate::web_telemetry::web_telemetry_state_fingerprint(&fs),
+                budgets_fingerprint: None,
+                plugins_fingerprint: Some(legacy_plugins_fp),
+                auth_index_fingerprint: None,
+                tier_b_slot_gens: Vec::new(),
+            },
+            None,
+        );
+        assert!(
+            super::load_cached_snapshot_at(
+                &fs,
+                &super::NullCommandRunner,
+                &pace_core::VirtualClock::new(now + 5),
+                300,
+                false,
+            )
+            .is_none(),
+            "legacy pre-upgrade plugins cache must be invalidated when budgets slug became reserved"
+        );
+        let res = super::probe_ambient_with(
+            &fs,
+            &super::NullCommandRunner,
+            &pace_core::VirtualClock::new(now + 5),
+            Some(&cache_root),
+            false,
+            || false,
+        );
+        assert_eq!(res.outcome, super::AmbientCacheOutcome::ColdMiss);
+        assert!(res.snapshot.providers.iter().any(|p| {
+            p.id == ProviderId::Custom(pace_core::CustomProviderId::PLUGINS_CONFIG_ERROR)
+                && matches!(p.state, ProviderState::Degraded { .. })
+        }));
+        assert!(
+            !res.snapshot.providers.iter().any(|p| {
+                p.id == ProviderId::Custom(pace_core::CustomProviderId::BUDGETS_CONFIG_ERROR)
+            }),
+            "rejected legacy budgets plugin must surface as custom:plugins, not custom:budgets"
+        );
         Ok(())
     }
 }

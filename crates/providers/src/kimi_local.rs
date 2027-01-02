@@ -8,8 +8,8 @@
 use crate::cache::{CacheLoad, detect_first_home_entry, join_path, probe_local_only_with_cache};
 use crate::spend::{
     CachedSpendEvent, CandidateFile, DateMapper, ParsedCachedFile, is_read_failure,
-    is_real_dir_checked, parse_json_timestamp_unix, path_basename,
-    push_candidate_with_aux_fingerprint, replay_extra_events, resolve_real_dir_under,
+    is_real_dir_checked, parse_json_timestamp_unix, path_basename, provider_retention_roots,
+    push_candidate_with_aux_fingerprint, replay_extra_events, resolve_provider_dir_under,
 };
 use pace_core::{
     Clock, CommandRunner, FileSystem, FsError, ProviderId, ProviderSnapshot, TokenCounts,
@@ -37,13 +37,25 @@ struct KimiSessionMeta {
 
 #[derive(Debug, Default, Deserialize)]
 struct KimiTokenUsage {
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::spend::deserialize_null_default_u64"
+    )]
     input_other: u64,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::spend::deserialize_null_default_u64"
+    )]
     output: u64,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::spend::deserialize_null_default_u64"
+    )]
     input_cache_read: u64,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::spend::deserialize_null_default_u64"
+    )]
     input_cache_creation: u64,
 }
 
@@ -247,7 +259,8 @@ fn collect_kimi_root_files(
     cutoff_secs: u64,
     partial: &mut bool,
 ) -> Vec<CandidateFile> {
-    let Some(sessions_dir) = resolve_real_dir_under(fs, home, &[root_name, "sessions"], partial)
+    let Some(sessions_dir) =
+        resolve_provider_dir_under(fs, home, &[root_name, "sessions"], partial)
     else {
         return Vec::new();
     };
@@ -314,13 +327,13 @@ pub(crate) fn collect_kimi_roots(
     home: &str,
     cutoff_secs: u64,
     partial: &mut bool,
-) -> Vec<(String, Vec<CandidateFile>)> {
+) -> Vec<(Vec<String>, Vec<CandidateFile>)> {
     KIMI_ROOT_NAMES
         .iter()
         .map(|root| {
-            let root_path = join_path(home, &[root]);
+            let roots = provider_retention_roots(fs, home, &[&[root], &[root, "sessions"]]);
             let files = collect_kimi_root_files(fs, home, root, cutoff_secs, partial);
-            (root_path, files)
+            (roots, files)
         })
         .collect()
 }

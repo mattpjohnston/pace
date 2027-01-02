@@ -1066,7 +1066,7 @@ fn cli_spend_renders_text_groupings_and_json_deterministically() -> Result<(), B
     std::fs::write(
         claude_dir.join("session.jsonl"),
         concat!(
-            r#"{"timestamp":"2025-12-06T12:00:00Z","cwd":"/home/matt/repos/pace","message":{"id":"msg_1","model":"claude-sonnet-4-6","usage":{"input_tokens":500000,"output_tokens":100000,"cache_read_input_tokens":2000000,"cache_creation_input_tokens":0}}}"#,
+            r#"{"timestamp":"2025-12-06T12:00:00Z","cwd":"/home/user/repos/pace","message":{"id":"msg_1","model":"claude-sonnet-4-6","usage":{"input_tokens":500000,"output_tokens":100000,"cache_read_input_tokens":2000000,"cache_creation_input_tokens":0}}}"#,
             "\n"
         ),
     )?;
@@ -1075,7 +1075,7 @@ fn cli_spend_renders_text_groupings_and_json_deterministically() -> Result<(), B
     std::fs::create_dir_all(&grok_dir)?;
     std::fs::write(
         grok_dir.join("summary.json"),
-        r#"{"info":{"cwd":"/home/matt/repos/baro"}}"#,
+        r#"{"info":{"cwd":"/home/user/repos/baro"}}"#,
     )?;
     std::fs::write(
         grok_dir.join("updates.jsonl"),
@@ -1259,7 +1259,7 @@ fn cli_spend_escapes_control_chars_in_text_only() -> Result<(), Box<dyn Error>> 
     std::fs::write(
         yday_claude.join("s.jsonl"),
         concat!(
-            r#"{"timestamp":"2025-12-05T12:00:00Z","cwd":"/home/matt/repos/pace","message":{"id":"msg_y","model":"claude-sonnet-4-6","usage":{"input_tokens":1000000,"output_tokens":0,"cache_read_input_tokens":1600000,"cache_creation_input_tokens":0}}}"#,
+            r#"{"timestamp":"2025-12-05T12:00:00Z","cwd":"/home/user/repos/pace","message":{"id":"msg_y","model":"claude-sonnet-4-6","usage":{"input_tokens":1000000,"output_tokens":0,"cache_read_input_tokens":1600000,"cache_creation_input_tokens":0}}}"#,
             "\n"
         ),
     )?;
@@ -1527,7 +1527,7 @@ fn cli_usage_alias_matches_spend_and_renders_token_split_and_active_rate()
     std::fs::write(
         claude_dir.join("session.jsonl"),
         concat!(
-            r#"{"timestamp":"2025-12-06T12:58:00Z","cwd":"/home/matt/repos/pace","message":{"id":"msg_recent","model":"claude-sonnet-4-6","usage":{"input_tokens":500000,"output_tokens":100000,"cache_read_input_tokens":2000000,"cache_creation_input_tokens":400000}}}"#,
+            r#"{"timestamp":"2025-12-06T12:58:00Z","cwd":"/home/user/repos/pace","message":{"id":"msg_recent","model":"claude-sonnet-4-6","usage":{"input_tokens":500000,"output_tokens":100000,"cache_read_input_tokens":2000000,"cache_creation_input_tokens":400000}}}"#,
             "\n"
         ),
     )?;
@@ -1536,7 +1536,7 @@ fn cli_usage_alias_matches_spend_and_renders_token_split_and_active_rate()
     std::fs::write(
         codex_dir.join("rollout-recent.jsonl"),
         concat!(
-            r#"{"type":"session_meta","timestamp":"2025-12-06T12:57:00Z","payload":{"id":"codex-cli-1","cwd":"/home/matt/repos/pace"}}"#,
+            r#"{"type":"session_meta","timestamp":"2025-12-06T12:57:00Z","payload":{"id":"codex-cli-1","cwd":"/home/user/repos/pace"}}"#,
             "\n",
             r#"{"type":"turn_context","timestamp":"2025-12-06T12:57:05Z","payload":{"model":"gpt-5.4"}}"#,
             "\n",
@@ -3040,5 +3040,339 @@ fn cli_status_preflight_rejects_invalid_flags_with_exit_2() -> Result<(), Box<dy
             String::from_utf8_lossy(&out.stdout)
         );
     }
+    Ok(())
+}
+
+fn send_claude_hook_payload(
+    home: &std::path::Path,
+    cache: &std::path::Path,
+    payload: &str,
+) -> Result<std::process::Output, Box<dyn Error>> {
+    use std::io::Write as _;
+    use std::process::Stdio;
+    let bin = env!("CARGO_BIN_EXE_pace");
+    let mut child = Command::new(bin)
+        .args(["hook", "claude-statusline"])
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("XDG_CACHE_HOME", cache)
+        .env("PATH", "")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(payload.as_bytes())?;
+    }
+    Ok(child.wait_with_output()?)
+}
+
+#[test]
+fn cli_hook_statusline_monotonic_lenient_and_preserves_limits() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::TempDir::new()?;
+    let cache = tmp.path().join(".cache");
+    std::fs::create_dir_all(tmp.path().join(".claude"))?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs();
+    let short_reset = now + 10_000;
+    let weekly_reset = now + 400_000;
+
+    let busy = format!(
+        r#"{{"rate_limits":{{"five_hour":{{"used_percentage":80.0,"resets_at":{short_reset}}},"seven_day":{{"used_percentage":40.0,"resets_at":{weekly_reset}}}}}}}"#
+    );
+    assert!(
+        send_claude_hook_payload(tmp.path(), &cache, &busy)?
+            .status
+            .success()
+    );
+
+    // #114: idle session lower reading for same window must not overwrite 80%.
+    let idle = format!(
+        r#"{{"rate_limits":{{"five_hour":{{"used_percentage":20.0,"resets_at":{short_reset}}}}}}}"#
+    );
+    assert!(
+        send_claude_hook_payload(tmp.path(), &cache, &idle)?
+            .status
+            .success()
+    );
+
+    // #122: empty rate_limits object must not wipe existing limits.
+    assert!(
+        send_claude_hook_payload(tmp.path(), &cache, r#"{"rate_limits":{}}"#)?
+            .status
+            .success()
+    );
+
+    // #119: null percentage in one window and extra fields must not break the Claude reading.
+    let bad_field =
+        r#"{"rate_limits":{"five_hour":{"used_percentage":null,"resets_at":"bad"},"extra":123}}"#;
+    assert!(
+        send_claude_hook_payload(tmp.path(), &cache, bad_field)?
+            .status
+            .success()
+    );
+
+    let out = Command::new(env!("CARGO_BIN_EXE_pace"))
+        .args([
+            "status",
+            "--format",
+            "json",
+            "--fresh",
+            "--max-used-pct",
+            "75",
+        ])
+        .env("HOME", tmp.path())
+        .env("USERPROFILE", tmp.path())
+        .env("XDG_CACHE_HOME", &cache)
+        .env("XDG_CONFIG_HOME", tmp.path().join(".config"))
+        .env("XDG_DATA_HOME", tmp.path().join(".local/share"))
+        .env("PATH", "")
+        .output()?;
+    assert_eq!(out.status.code(), Some(3));
+    let snap: pace_core::DashboardSnapshot = serde_json::from_slice(&out.stdout)?;
+    let claude = snap
+        .providers
+        .iter()
+        .find(|p| p.id == pace_core::ProviderId::ClaudePro)
+        .ok_or("missing claude")?;
+    let pace_core::ProviderState::Active { windows, .. } = &claude.state else {
+        return Err("expected active Claude after idle/empty/malformed hooks".into());
+    };
+    assert_eq!(windows[0].used.percent_rounded(), 80);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_broken_pipe_exits_cleanly_without_panic() -> Result<(), Box<dyn Error>> {
+    use std::process::Stdio;
+    let empty = named_fixture_dir("empty_home");
+    for args in [
+        vec![
+            "doctor",
+            "--json",
+            "--fixture-dir",
+            &empty,
+            "--now",
+            "1765000000",
+        ],
+        vec![
+            "status",
+            "--format",
+            "json",
+            "--fixture-dir",
+            &empty,
+            "--now",
+            "1765000000",
+        ],
+    ] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_pace"))
+            .args(&args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        // Close read end of stdout before pace finishes writing to trigger EPIPE.
+        drop(child.stdout.take());
+        let out = child.wait_with_output()?;
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "expected clean exit 0 on broken pipe for {args:?}, stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !String::from_utf8_lossy(&out.stderr).contains("panicked"),
+            "unexpected panic on stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn cli_spend_subagents_null_tokens_bedrock_and_full_breakdowns() -> Result<(), Box<dyn Error>> {
+    let tmp = tempfile::TempDir::new()?;
+    let proj_root = tmp.path().join(".claude/projects");
+    for idx in 1..=14_u32 {
+        let pdir = proj_root.join(format!("-src-proj{idx:02}"));
+        std::fs::create_dir_all(&pdir)?;
+        std::fs::write(
+            pdir.join("sess.jsonl"),
+            format!(
+                r#"{{"timestamp":"2025-12-06T12:00:00Z","cwd":"/src/proj{idx:02}","message":{{"id":"m-{idx}","model":"us.anthropic.claude-sonnet-4-5-20250929-v1:0","usage":{{"input_tokens":10000,"output_tokens":0,"cache_read_input_tokens":null}}}}}}"#
+            ),
+        )?;
+    }
+    let wf_dir = proj_root.join("-src-proj01/sess/subagents/workflows/wf-1");
+    std::fs::create_dir_all(&wf_dir)?;
+    std::fs::write(
+        wf_dir.join("agent-1.jsonl"),
+        r#"{"timestamp":"2025-12-06T12:05:00Z","cwd":"/src/proj01","message":{"id":"m-wf","model":"us.anthropic.claude-sonnet-4-5-20250929-v1:0","usage":{"input_tokens":1000000,"output_tokens":0,"cache_read_input_tokens":null}}}"#,
+    )?;
+    let fx = tmp.path().to_string_lossy().into_owned();
+    let raw = run_pace(&[
+        "spend",
+        "--days",
+        "7",
+        "--json",
+        "--fixture-dir",
+        &fx,
+        "--now",
+        "1765022400",
+    ])?;
+    let snap: pace_core::SpendSnapshot = serde_json::from_str(&raw)?;
+    assert_eq!(snap.by_project.len(), 14);
+    assert_eq!(snap.period.total_tokens, 1_140_000);
+    assert!(!snap.has_unpriced_models);
+    assert!(snap.period.cost_usd > 3.0);
+    let proj_tok: u64 = snap.by_project.iter().map(|p| p.total_tokens).sum();
+    assert_eq!(proj_tok, snap.period.total_tokens);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_symlinked_claude_and_corrupt_or_unmatched_budgets_fail_closed() -> Result<(), Box<dyn Error>>
+{
+    use std::os::unix::fs::symlink;
+    let fake_home = tempfile::TempDir::new()?;
+
+    // #117: symlinked ~/.claude with exceeded budget trips `--fail-on exhausted` (exit 3).
+    let ext = tempfile::TempDir::new()?;
+    let ext_proj = ext.path().join("claude/projects/demo");
+    std::fs::create_dir_all(&ext_proj)?;
+    std::fs::write(
+        ext_proj.join("s.jsonl"),
+        r#"{"timestamp":"2025-12-06T11:00:00Z","message":{"id":"m1","model":"claude-sonnet-4-6","usage":{"input_tokens":5000000,"output_tokens":0}}}"#,
+    )?;
+    let fx1 = tempfile::TempDir::new()?;
+    symlink(ext.path().join("claude"), fx1.path().join(".claude"))?;
+    let fx1_str = fx1.path().to_string_lossy().into_owned();
+    assert!(
+        run_budget_isolated(
+            fake_home.path(),
+            &[
+                "budget",
+                "set",
+                "claude",
+                "1/day",
+                "--fixture-dir",
+                &fx1_str
+            ],
+        )?
+        .status
+        .success()
+    );
+    let sym_status = run_budget_isolated(
+        fake_home.path(),
+        &[
+            "status",
+            "--fail-on",
+            "exhausted",
+            "--fixture-dir",
+            &fx1_str,
+            "--now",
+            "1765022400",
+        ],
+    )?;
+    assert_eq!(sym_status.status.code(), Some(3));
+
+    // #118: damaged budgets.json surfaces degraded error in doctor and trips `--fail-on exhausted`.
+    std::fs::write(fx1.path().join(".config/pace/budgets.json"), "{broken json")?;
+    let corrupt_status = run_budget_isolated(
+        fake_home.path(),
+        &[
+            "status",
+            "--fail-on",
+            "exhausted",
+            "--fixture-dir",
+            &fx1_str,
+            "--now",
+            "1765022400",
+        ],
+    )?;
+    assert_eq!(corrupt_status.status.code(), Some(3));
+    let corrupt_doc = run_budget_isolated(
+        fake_home.path(),
+        &["doctor", "--fixture-dir", &fx1_str, "--now", "1765022400"],
+    )?;
+    assert!(String::from_utf8(corrupt_doc.stdout)?.contains("budgets.json"));
+
+    // #124: unmatched --account warns on `budget set`, surfaces in `doctor`, and fails closed.
+    let fx2 = tempfile::TempDir::new()?;
+    let fx2_str = fx2.path().to_string_lossy().into_owned();
+    let set_unmatched = run_budget_isolated(
+        fake_home.path(),
+        &[
+            "budget",
+            "set",
+            "claude",
+            "1/day",
+            "--account",
+            "Wrok",
+            "--fixture-dir",
+            &fx2_str,
+        ],
+    )?;
+    assert!(set_unmatched.status.success());
+    assert!(String::from_utf8_lossy(&set_unmatched.stderr).contains("Wrok"));
+    let doc_unmatched = run_budget_isolated(
+        fake_home.path(),
+        &["doctor", "--fixture-dir", &fx2_str, "--now", "1765022400"],
+    )?;
+    assert!(String::from_utf8(doc_unmatched.stdout)?.contains("Wrok"));
+    let status_unmatched = run_budget_isolated(
+        fake_home.path(),
+        &[
+            "status",
+            "--fail-on",
+            "exhausted",
+            "--fixture-dir",
+            &fx2_str,
+            "--now",
+            "1765022400",
+        ],
+    )?;
+    assert_eq!(status_unmatched.status.code(), Some(3));
+    Ok(())
+}
+
+#[test]
+fn cli_budget_set_reads_cached_snapshot_accounts_before_invalidating() -> Result<(), Box<dyn Error>>
+{
+    let fake_home = tempfile::TempDir::new()?;
+    let fx = tempfile::TempDir::new()?;
+    let cache_pace = fx.path().join(".cache/pace");
+    std::fs::create_dir_all(&cache_pace)?;
+    let snap_path = cache_pace.join("last-snapshot.json");
+    std::fs::write(
+        &snap_path,
+        r#"{"snapshot":{"providers":[{"id":"claude_pro","account_label":"Work"}]}}"#,
+    )?;
+    let fx_str = fx.path().to_string_lossy().into_owned();
+    let set_matched = run_budget_isolated(
+        fake_home.path(),
+        &[
+            "budget",
+            "set",
+            "claude",
+            "1/day",
+            "--account",
+            "Work",
+            "--fixture-dir",
+            &fx_str,
+        ],
+    )?;
+    assert!(set_matched.status.success());
+    let stderr = String::from_utf8_lossy(&set_matched.stderr);
+    assert!(
+        !stderr.contains("pace budget warning"),
+        "expected no spurious warning when Work was in last-snapshot.json, got: {stderr}"
+    );
+    assert!(
+        !snap_path.exists(),
+        "budget set must still invalidate last-snapshot.json"
+    );
     Ok(())
 }

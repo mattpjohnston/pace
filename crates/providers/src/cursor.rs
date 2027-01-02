@@ -39,13 +39,25 @@ struct CursorExportLine {
     timestamp: Option<serde_json::Value>,
     #[serde(default)]
     model: Option<String>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::spend::deserialize_null_default_u64"
+    )]
     input_tokens: u64,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::spend::deserialize_null_default_u64"
+    )]
     output_tokens: u64,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::spend::deserialize_null_default_u64"
+    )]
     cache_read_tokens: u64,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::spend::deserialize_null_default_u64"
+    )]
     cache_creation_tokens: u64,
     #[serde(default)]
     cost_usd: Option<Box<RawValue>>,

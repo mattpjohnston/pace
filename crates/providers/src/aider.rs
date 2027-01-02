@@ -32,9 +32,15 @@ struct AiderLine {
 struct AiderProperties {
     #[serde(default)]
     main_model: Option<String>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::spend::deserialize_null_default_u64"
+    )]
     prompt_tokens: u64,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::spend::deserialize_null_default_u64"
+    )]
     completion_tokens: u64,
     #[serde(default)]
     cost: Option<Box<RawValue>>,

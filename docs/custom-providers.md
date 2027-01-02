@@ -34,7 +34,7 @@ Field reference:
 | Field | Type | Required | Rules |
 | --- | --- | --- | --- |
 | `schema_version` | integer | yes | Must be `1`. |
-| `providers[].id` | string | yes | Validated slug matching ASCII `[a-z0-9][a-z0-9_-]{1,31}`. Mapped to `custom:<slug>`. Must be unique across all entries (enabled and disabled). Do not include the `custom:` prefix in `providers.toml`. The slug `plugins` is reserved for `custom:plugins` configuration diagnostics and rejected even when `enabled = false`. |
+| `providers[].id` | string | yes | Validated slug matching ASCII `[a-z0-9][a-z0-9_-]{1,31}`. Mapped to `custom:<slug>`. Must be unique across all entries (enabled and disabled). Do not include the `custom:` prefix in `providers.toml`. The slugs `plugins` and `budgets` are reserved for `custom:plugins` and `custom:budgets` configuration diagnostics and rejected even when `enabled = false`. |
 | `providers[].display_name` | string | yes | Non-empty display name (`<= 64` chars, ANSI/control chars stripped). |
 | `providers[].short_code` | string | no | Compact Layer 0 statusbar label (`<= 64` chars). Defaults to `id`. |
 | `providers[].enabled` | boolean | no | Explicit opt-in flag. Defaults to `false`. Disabled entries are listed by `pace providers list` and never run during sweeps. |

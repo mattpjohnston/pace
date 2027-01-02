@@ -19,8 +19,9 @@ use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 
-const LEDGER_CACHE_VERSION: u32 = 25;
+const LEDGER_CACHE_VERSION: u32 = 26;
 const LEDGER_CACHE_MIGRATABLE_VERSION: u32 = 21;
+const CURRENT_PARSER_REV: u32 = 1;
 const LEDGER_CACHE_FILE: &str = "token-ledger-v2.json";
 const LEDGER_LOCK_FILE: &str = "token-ledger.lock";
 const MAX_LEDGER_CACHE_BYTES: u64 = 64 * 1024 * 1024;
@@ -176,6 +177,8 @@ struct CachedClaudeFile {
     head_hash: Option<String>,
     #[serde(default)]
     zone_key: String,
+    #[serde(default)]
+    parser_rev: u32,
     messages: Vec<ClaudeMessageRollup>,
 }
 
@@ -257,6 +260,8 @@ struct CachedFileRollup {
     #[serde(default)]
     zone_key: String,
     #[serde(default)]
+    parser_rev: u32,
+    #[serde(default)]
     session_id: Option<String>,
     #[serde(default)]
     has_session_meta: bool,
@@ -306,6 +311,13 @@ pub(crate) fn is_read_failure(err: &FsError) -> bool {
         FsError::NotFound(_) => false,
         FsError::ReadFailed { reason, .. } => reason != "not a regular file",
     }
+}
+
+pub(crate) fn deserialize_null_default_u64<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<u64>::deserialize(deserializer)?.unwrap_or(0))
 }
 
 pub(crate) fn is_real_dir_checked(fs: &dyn FileSystem, path: &str, partial: &mut bool) -> bool {
@@ -419,11 +431,12 @@ fn load_ledger_cache(cache_root: Option<&Path>, zone_key: &str) -> TokenLedgerCa
         Ok(mut parsed)
             if matches!(
                 parsed.version,
-                LEDGER_CACHE_MIGRATABLE_VERSION..=22 | LEDGER_CACHE_VERSION
+                LEDGER_CACHE_MIGRATABLE_VERSION..=22 | 25 | LEDGER_CACHE_VERSION
             ) =>
         {
-            // Migrate v21/v22 ledgers cleanly, while forcing v23 ledgers written before
-            // `ts_inferred` and the Cursor cache-only prefilter to rebuild from disk.
+            // Migrate v21/v22/v25 ledgers cleanly (preserving pruned history while letting
+            // `parser_rev` re-parse live files after parser fixes), while forcing v23/v24 ledgers
+            // written before `ts_inferred` and the Cursor cache-only prefilter to rebuild from disk.
             parsed.version = LEDGER_CACHE_VERSION;
             // Backfill per-entry zone_key from legacy ledger-level zone_key so timezone changes
             // invalidate live files while preserving pruned history across time zones.
@@ -1122,26 +1135,39 @@ fn backfill_file_rollup(
     }
 }
 
-fn infer_file_scope_under_home(home: &str, path: &str) -> Option<LedgerFileScope> {
-    let mappings = [
-        (vec![".codex"], LedgerFileScope::Codex),
-        (vec![".gemini"], LedgerFileScope::Antigravity),
-        (vec![".grok"], LedgerFileScope::Grok),
+fn infer_file_scope_under_home(
+    fs: &dyn FileSystem,
+    home: &str,
+    path: &str,
+) -> Option<LedgerFileScope> {
+    let mappings: &[(&[&str], LedgerFileScope)] = &[
+        (&[".codex"], LedgerFileScope::Codex),
+        (&[".codex", "sessions"], LedgerFileScope::Codex),
+        (&[".codex", "archived_sessions"], LedgerFileScope::Codex),
+        (&[".gemini"], LedgerFileScope::Antigravity),
         (
-            vec![".copilot", "session-state"],
+            &[".gemini", "antigravity-cli", "brain"],
+            LedgerFileScope::Antigravity,
+        ),
+        (&[".grok"], LedgerFileScope::Grok),
+        (&[".grok", "sessions"], LedgerFileScope::Grok),
+        (
+            &[".copilot", "session-state"],
             LedgerFileScope::CopilotSession,
         ),
-        (vec![".copilot", "otel"], LedgerFileScope::CopilotOtel),
-        (vec![".kimi"], LedgerFileScope::Kimi),
-        (vec![".kimi-code"], LedgerFileScope::Kimi),
-        (vec![".aider"], LedgerFileScope::Aider),
-        (vec![".config", "aider"], LedgerFileScope::Aider),
-        (vec![".cache", "pace"], LedgerFileScope::Cursor),
-        (vec![".cursor-usage-tracker"], LedgerFileScope::Cursor),
+        (&[".copilot", "otel"], LedgerFileScope::CopilotOtel),
+        (&[".kimi"], LedgerFileScope::Kimi),
+        (&[".kimi", "sessions"], LedgerFileScope::Kimi),
+        (&[".kimi-code"], LedgerFileScope::Kimi),
+        (&[".kimi-code", "sessions"], LedgerFileScope::Kimi),
+        (&[".aider"], LedgerFileScope::Aider),
+        (&[".config", "aider"], LedgerFileScope::Aider),
+        (&[".cache", "pace"], LedgerFileScope::Cursor),
+        (&[".cursor-usage-tracker"], LedgerFileScope::Cursor),
     ];
-    for (segs, scope) in mappings {
-        let root = join_path(home, &segs);
-        if path_under_dir(path, &root) {
+    for &(segs, scope) in mappings {
+        let roots = provider_retention_roots(fs, home, &[segs]);
+        if path_under_any_root(path, &roots) {
             return Some(scope);
         }
     }
@@ -1244,6 +1270,92 @@ fn backfill_claude_file(
     }
 }
 
+const fn scope_expected_provider(scope: LedgerFileScope) -> ProviderId {
+    match scope {
+        LedgerFileScope::Antigravity => ProviderId::GoogleUltra,
+        LedgerFileScope::Grok => ProviderId::GrokUltra,
+        LedgerFileScope::Codex => ProviderId::ChatGptPlus,
+        LedgerFileScope::CopilotSession | LedgerFileScope::CopilotOtel => ProviderId::GitHubCopilot,
+        LedgerFileScope::Kimi => ProviderId::Kimi,
+        LedgerFileScope::Aider => ProviderId::Aider,
+        LedgerFileScope::Cursor => ProviderId::Cursor,
+        LedgerFileScope::Claude => ProviderId::ClaudePro,
+    }
+}
+
+fn cached_rollup_owned_by_scope(scope: LedgerFileScope, cached: &CachedFileRollup) -> bool {
+    let expected = scope_expected_provider(scope);
+    match scope {
+        LedgerFileScope::Antigravity => {
+            !cached.agy_events.is_empty()
+                || (cached.grok_events.is_empty()
+                    && cached.copilot_events.is_empty()
+                    && cached.extra_events.is_empty()
+                    && cached.codex_items.is_empty()
+                    && cached.entries.iter().any(|e| e.provider == expected))
+        }
+        LedgerFileScope::Grok => {
+            !cached.grok_events.is_empty()
+                || (cached.agy_events.is_empty()
+                    && cached.copilot_events.is_empty()
+                    && cached.extra_events.is_empty()
+                    && cached.codex_items.is_empty()
+                    && cached.entries.iter().any(|e| e.provider == expected))
+        }
+        LedgerFileScope::Codex => {
+            cached.agy_events.is_empty()
+                && cached.grok_events.is_empty()
+                && cached.copilot_events.is_empty()
+                && cached.extra_events.is_empty()
+                && (!cached.codex_items.is_empty()
+                    || cached.session_id.is_some()
+                    || cached.has_session_meta
+                    || cached.entries.iter().all(|e| e.provider == expected))
+        }
+        _ => true,
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "pruned rollup replay filters by scope, root, retention cutoff, and timezone"
+)]
+fn replay_pruned_cached_files(
+    fs: &dyn FileSystem,
+    scope: LedgerFileScope,
+    pruned_roots: &[String],
+    zone_key: &str,
+    now_secs: u64,
+    max_retention_cutoff: u64,
+    dates: &DateMapper,
+    cache: &TokenLedgerCacheFile,
+    seen: &SeenLedgerKeys,
+    recent_tokens: &mut u64,
+    all: &mut Vec<SpendRollupEntry>,
+) {
+    let expected = scope_expected_provider(scope);
+    for (path, cached) in &cache.files {
+        if seen.is_live_file_alias(scope, path, cached)
+            || !path_under_any_root(path, pruned_roots)
+            || !cached_rollup_owned_by_scope(scope, cached)
+        {
+            continue;
+        }
+        let mtime_secs = u64::try_from(cached.mtime_nanos / 1_000_000_000).unwrap_or(0);
+        if mtime_secs < max_retention_cutoff || !is_missing_on_disk(fs, path) {
+            continue;
+        }
+        *recent_tokens =
+            recent_tokens.saturating_add(recent_tokens_from_cached_file(cached, now_secs));
+        let replayed = if cached.zone_key == zone_key {
+            cached.entries.clone()
+        } else {
+            replay_cached_rollup_for_zone(dates, cached)
+        };
+        all.extend(replayed.into_iter().filter(|e| e.provider == expected));
+    }
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "incremental file scanner includes zone, timezone reprojection, and coverage tracking"
@@ -1251,7 +1363,7 @@ fn backfill_claude_file(
 fn scan_cached_files<F>(
     fs: &dyn FileSystem,
     scope: LedgerFileScope,
-    pruned_root: &str,
+    pruned_roots: &[String],
     zone_key: &str,
     now_secs: u64,
     max_retention_cutoff: u64,
@@ -1273,6 +1385,7 @@ where
         seen.files.insert(file.path.clone());
         if !force
             && let Some(cached) = cache.files.get(&file.path)
+            && cached.parser_rev == CURRENT_PARSER_REV
             && cached.zone_key == zone_key
             && cached.mtime_nanos == file.mtime_nanos
             && cached.file_size_bytes == file.file_size_bytes
@@ -1329,6 +1442,7 @@ where
                     aux_mtime_nanos: file.aux_mtime_nanos,
                     aux_size_bytes: file.aux_size_bytes,
                     zone_key: zone_key.to_owned(),
+                    parser_rev: CURRENT_PARSER_REV,
                     session_id: None,
                     has_session_meta: false,
                     fork_cutoff_nanos: None,
@@ -1348,22 +1462,19 @@ where
     }
     // Preserve cached history for upstream session logs pruned from disk within retention,
     // re-projecting stored timestamped events when the active timezone changes.
-    for (path, cached) in &cache.files {
-        if seen.is_live_file_alias(scope, path, cached) || !path_under_dir(path, pruned_root) {
-            continue;
-        }
-        let mtime_secs = u64::try_from(cached.mtime_nanos / 1_000_000_000).unwrap_or(0);
-        if mtime_secs < max_retention_cutoff || !is_missing_on_disk(fs, path) {
-            continue;
-        }
-        *recent_tokens =
-            recent_tokens.saturating_add(recent_tokens_from_cached_file(cached, now_secs));
-        if cached.zone_key == zone_key {
-            all.extend(cached.entries.iter().cloned());
-        } else {
-            all.extend(replay_cached_rollup_for_zone(dates, cached));
-        }
-    }
+    replay_pruned_cached_files(
+        fs,
+        scope,
+        pruned_roots,
+        zone_key,
+        now_secs,
+        max_retention_cutoff,
+        dates,
+        cache,
+        seen,
+        recent_tokens,
+        &mut all,
+    );
     all
 }
 
@@ -1418,23 +1529,25 @@ struct ClaudeMessage {
 
 #[derive(Debug, Default, Deserialize)]
 struct ClaudeCacheCreation {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default_u64")]
     ephemeral_1h_input_tokens: u64,
 }
 
 #[derive(Debug, Deserialize)]
 struct ClaudeUsage {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default_u64")]
     input_tokens: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default_u64")]
     output_tokens: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default_u64")]
     cache_read_input_tokens: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default_u64")]
     cache_creation_input_tokens: u64,
     #[serde(default)]
     cache_creation: Option<ClaudeCacheCreation>,
 }
+
+const MAX_CLAUDE_SUBAGENT_DEPTH: usize = 6;
 
 pub(crate) fn resolve_real_dir_under(
     fs: &dyn FileSystem,
@@ -1452,13 +1565,98 @@ pub(crate) fn resolve_real_dir_under(
     Some(cur)
 }
 
+pub(crate) fn resolve_provider_dir_under(
+    fs: &dyn FileSystem,
+    home: &str,
+    segments: &[&str],
+    partial: &mut bool,
+) -> Option<String> {
+    let mut cur = home.to_owned();
+    for seg in segments {
+        cur = join_path(&cur, &[seg]);
+        match fs.resolve_dir(&cur) {
+            Ok(Some(resolved)) => cur = resolved,
+            Ok(None) => return None,
+            Err(err) => {
+                if is_read_failure(&err) {
+                    *partial = true;
+                }
+                return None;
+            }
+        }
+    }
+    Some(cur)
+}
+
+pub(crate) fn provider_retention_roots(
+    fs: &dyn FileSystem,
+    home: &str,
+    segs_list: &[&[&str]],
+) -> Vec<String> {
+    let mut roots = Vec::new();
+    let mut push_unique = |candidate: String| {
+        if !roots.contains(&candidate) {
+            roots.push(candidate);
+        }
+    };
+    for &segs in segs_list {
+        push_unique(join_path(home, segs));
+        if let Some(resolved) = resolve_provider_dir_under(fs, home, segs, &mut false) {
+            push_unique(resolved);
+        }
+        if segs.len() > 1
+            && let Some(resolved_parent) =
+                resolve_provider_dir_under(fs, home, &segs[..1], &mut false)
+        {
+            push_unique(join_path(&resolved_parent, &segs[1..]));
+        }
+    }
+    roots
+}
+
+pub(crate) fn path_under_any_root(path: &str, roots: &[String]) -> bool {
+    roots.iter().any(|root| path_under_dir(path, root))
+}
+
+fn collect_claude_subagent_files(
+    fs: &dyn FileSystem,
+    dir: &str,
+    cutoff_secs: u64,
+    depth: usize,
+    found: &mut Vec<CandidateFile>,
+    partial: &mut bool,
+) {
+    let entries = match fs.list_dir(dir) {
+        Ok(e) => e,
+        Err(err) => {
+            if is_read_failure(&err) {
+                *partial = true;
+            }
+            return;
+        }
+    };
+    for name in entries {
+        let child = join_path(dir, &[&name]);
+        if is_jsonl_name(&name) {
+            push_candidate_if_recent(fs, child, None, cutoff_secs, found, partial);
+        } else if is_real_dir_checked(fs, &child, partial) {
+            if depth < MAX_CLAUDE_SUBAGENT_DEPTH {
+                collect_claude_subagent_files(fs, &child, cutoff_secs, depth + 1, found, partial);
+            } else {
+                *partial = true;
+            }
+        }
+    }
+}
+
 fn collect_claude_files(
     fs: &dyn FileSystem,
     home: &str,
     cutoff_secs: u64,
     partial: &mut bool,
 ) -> Vec<CandidateFile> {
-    let Some(projects_dir) = resolve_real_dir_under(fs, home, &[".claude", "projects"], partial)
+    let Some(projects_dir) =
+        resolve_provider_dir_under(fs, home, &[".claude", "projects"], partial)
     else {
         return Vec::new();
     };
@@ -1493,28 +1691,14 @@ fn collect_claude_files(
             } else if is_real_dir_checked(fs, &child, partial) {
                 let sub_dir = join_path(&child, &["subagents"]);
                 if is_real_dir_checked(fs, &sub_dir, partial) {
-                    match fs.list_dir(&sub_dir) {
-                        Ok(subs) => {
-                            for sub in subs {
-                                if is_jsonl_name(&sub) {
-                                    let sub_path = join_path(&sub_dir, &[&sub]);
-                                    push_candidate_if_recent(
-                                        fs,
-                                        sub_path,
-                                        None,
-                                        cutoff_secs,
-                                        &mut found,
-                                        partial,
-                                    );
-                                }
-                            }
-                        }
-                        Err(err) => {
-                            if is_read_failure(&err) {
-                                *partial = true;
-                            }
-                        }
-                    }
+                    collect_claude_subagent_files(
+                        fs,
+                        &sub_dir,
+                        cutoff_secs,
+                        0,
+                        &mut found,
+                        partial,
+                    );
                 }
             }
         }
@@ -1709,6 +1893,7 @@ fn scan_claude_files(
         seen.claude.insert(file.path.clone());
         let messages = if !force
             && let Some(cached) = cache.claude_files.get(&file.path)
+            && cached.parser_rev == CURRENT_PARSER_REV
             && cached.zone_key == zone_key
             && cached.mtime_nanos == file.mtime_nanos
             && cached.file_size_bytes == file.file_size_bytes
@@ -1739,6 +1924,7 @@ fn scan_claude_files(
                     file_id: file.file_id,
                     head_hash,
                     zone_key: zone_key.to_owned(),
+                    parser_rev: CURRENT_PARSER_REV,
                     messages: parsed.clone(),
                 },
             );
@@ -1756,9 +1942,9 @@ fn scan_claude_files(
 
     // Retain previously harvested Claude sessions pruned from disk, re-projecting timestamps
     // into the current timezone so timezone changes never erase or misattribute pruned history.
-    let claude_root = join_path(home, &[".claude", "projects"]);
+    let claude_roots = provider_retention_roots(fs, home, &[&[".claude", "projects"]]);
     for (path, cached) in &cache.claude_files {
-        if seen.is_live_claude_alias(path, cached) || !path_under_dir(path, &claude_root) {
+        if seen.is_live_claude_alias(path, cached) || !path_under_any_root(path, &claude_roots) {
             continue;
         }
         let mtime_secs = u64::try_from(cached.mtime_nanos / 1_000_000_000).unwrap_or(0);
@@ -1847,15 +2033,35 @@ struct CodexTokenInfo {
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 struct CodexUsageBlock {
-    #[serde(default, rename = "input_tokens")]
+    #[serde(
+        default,
+        rename = "input_tokens",
+        deserialize_with = "deserialize_null_default_u64"
+    )]
     input: u64,
-    #[serde(default, rename = "cached_input_tokens")]
+    #[serde(
+        default,
+        rename = "cached_input_tokens",
+        deserialize_with = "deserialize_null_default_u64"
+    )]
     cached_input: u64,
-    #[serde(default, rename = "cache_write_input_tokens")]
+    #[serde(
+        default,
+        rename = "cache_write_input_tokens",
+        deserialize_with = "deserialize_null_default_u64"
+    )]
     cache_write_input: u64,
-    #[serde(default, rename = "output_tokens")]
+    #[serde(
+        default,
+        rename = "output_tokens",
+        deserialize_with = "deserialize_null_default_u64"
+    )]
     output: u64,
-    #[serde(default, rename = "reasoning_output_tokens")]
+    #[serde(
+        default,
+        rename = "reasoning_output_tokens",
+        deserialize_with = "deserialize_null_default_u64"
+    )]
     reasoning_output: u64,
 }
 
@@ -2002,11 +2208,11 @@ fn collect_codex_files(
     partial: &mut bool,
 ) -> Vec<CandidateFile> {
     let mut found = Vec::new();
-    if let Some(sessions) = resolve_real_dir_under(fs, home, &[".codex", "sessions"], partial) {
+    if let Some(sessions) = resolve_provider_dir_under(fs, home, &[".codex", "sessions"], partial) {
         collect_codex_tree(fs, &sessions, cutoff_secs, &mut found, partial);
     }
     if let Some(archived) =
-        resolve_real_dir_under(fs, home, &[".codex", "archived_sessions"], partial)
+        resolve_provider_dir_under(fs, home, &[".codex", "archived_sessions"], partial)
     {
         collect_codex_tree(fs, &archived, cutoff_secs, &mut found, partial);
     }
@@ -2570,6 +2776,7 @@ fn load_codex_candidate(
     seen.files.insert(file.path.clone());
     let (session_id, has_session_meta, fork_cutoff_nanos, codex_items, entries) = if !force
         && let Some(cached) = cache.files.get(&file.path)
+        && cached.parser_rev == CURRENT_PARSER_REV
         && cached.zone_key == zone_key
         && cached.mtime_nanos == file.mtime_nanos
         && cached.file_size_bytes == file.file_size_bytes
@@ -2608,6 +2815,7 @@ fn load_codex_candidate(
                 aux_mtime_nanos: 0,
                 aux_size_bytes: 0,
                 zone_key: zone_key.to_owned(),
+                parser_rev: CURRENT_PARSER_REV,
                 session_id: parsed.session_id.clone(),
                 has_session_meta: parsed.has_session_meta,
                 fork_cutoff_nanos: parsed.fork_cutoff_nanos,
@@ -2789,7 +2997,7 @@ fn expand_older_codex_siblings(
 )]
 fn rehydrate_pruned_codex_files(
     fs: &dyn FileSystem,
-    codex_root: &str,
+    codex_roots: &[String],
     zone_key: &str,
     cache: &TokenLedgerCacheFile,
     seen: &SeenLedgerKeys,
@@ -2807,7 +3015,8 @@ fn rehydrate_pruned_codex_files(
                 cached.file_size_bytes,
             )
             || rehydrated.contains(path)
-            || !path_under_dir(path, codex_root)
+            || !path_under_any_root(path, codex_roots)
+            || !cached_rollup_owned_by_scope(LedgerFileScope::Codex, cached)
             || !predicate(path, cached)
             || !is_missing_on_disk(fs, path)
         {
@@ -2827,6 +3036,18 @@ fn rehydrate_pruned_codex_files(
             entries: cached.entries.clone(),
         });
     }
+}
+
+fn codex_retention_roots(fs: &dyn FileSystem, home: &str) -> Vec<String> {
+    provider_retention_roots(
+        fs,
+        home,
+        &[
+            &[".codex"],
+            &[".codex", "sessions"],
+            &[".codex", "archived_sessions"],
+        ],
+    )
 }
 
 #[allow(
@@ -2863,11 +3084,11 @@ fn scan_codex_files(
 
     // Rehydrate within-retention pruned Codex files BEFORE expanding older live siblings so a
     // surviving older baseline on disk is still paired when a newer continuation is pruned first.
-    let codex_root = join_path(home, &[".codex"]);
+    let codex_roots = codex_retention_roots(fs, home);
     let mut rehydrated = HashSet::new();
     rehydrate_pruned_codex_files(
         fs,
-        &codex_root,
+        &codex_roots,
         zone_key,
         cache,
         seen,
@@ -2903,7 +3124,7 @@ fn scan_codex_files(
         scanned.iter().filter_map(|i| i.basename.clone()).collect();
     rehydrate_pruned_codex_files(
         fs,
-        &codex_root,
+        &codex_roots,
         zone_key,
         cache,
         seen,
@@ -3030,11 +3251,11 @@ struct AntigravityLine {
     created_at: Option<String>,
     #[serde(default)]
     model: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default_u64")]
     input_tokens: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default_u64")]
     cache_read_tokens: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default_u64")]
     output_tokens: u64,
 }
 
@@ -3045,7 +3266,7 @@ fn collect_antigravity_files(
     partial: &mut bool,
 ) -> Vec<CandidateFile> {
     let Some(brain_dir) =
-        resolve_real_dir_under(fs, home, &[".gemini", "antigravity-cli", "brain"], partial)
+        resolve_provider_dir_under(fs, home, &[".gemini", "antigravity-cli", "brain"], partial)
     else {
         return Vec::new();
     };
@@ -3210,17 +3431,41 @@ struct GrokUsageBody {
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 struct GrokModelUsage {
-    #[serde(default, rename = "inputTokens")]
+    #[serde(
+        default,
+        rename = "inputTokens",
+        deserialize_with = "deserialize_null_default_u64"
+    )]
     input_tokens: u64,
-    #[serde(default, rename = "outputTokens")]
+    #[serde(
+        default,
+        rename = "outputTokens",
+        deserialize_with = "deserialize_null_default_u64"
+    )]
     output_tokens: u64,
-    #[serde(default, rename = "cachedReadTokens")]
+    #[serde(
+        default,
+        rename = "cachedReadTokens",
+        deserialize_with = "deserialize_null_default_u64"
+    )]
     cached_read_tokens: u64,
-    #[serde(default, rename = "cacheCreationTokens")]
+    #[serde(
+        default,
+        rename = "cacheCreationTokens",
+        deserialize_with = "deserialize_null_default_u64"
+    )]
     cache_creation_tokens: u64,
-    #[serde(default, rename = "reasoningTokens")]
+    #[serde(
+        default,
+        rename = "reasoningTokens",
+        deserialize_with = "deserialize_null_default_u64"
+    )]
     reasoning_tokens: u64,
-    #[serde(default, rename = "costUsdTicks")]
+    #[serde(
+        default,
+        rename = "costUsdTicks",
+        deserialize_with = "deserialize_null_default_u64"
+    )]
     cost_usd_ticks: u64,
 }
 
@@ -3281,7 +3526,7 @@ fn collect_grok_files(
     cutoff_secs: u64,
     partial: &mut bool,
 ) -> Vec<CandidateFile> {
-    let Some(sessions_dir) = resolve_real_dir_under(fs, home, &[".grok", "sessions"], partial)
+    let Some(sessions_dir) = resolve_provider_dir_under(fs, home, &[".grok", "sessions"], partial)
     else {
         return Vec::new();
     };
@@ -4764,25 +5009,42 @@ fn parse_grok_file(
 
 #[derive(Debug, Default, Clone, Copy, Deserialize)]
 struct CopilotUsageTokens {
-    #[serde(default, alias = "inputTokens", alias = "input_tokens")]
+    #[serde(
+        default,
+        alias = "inputTokens",
+        alias = "input_tokens",
+        deserialize_with = "deserialize_null_default_u64"
+    )]
     input: u64,
-    #[serde(default, alias = "outputTokens", alias = "output_tokens")]
+    #[serde(
+        default,
+        alias = "outputTokens",
+        alias = "output_tokens",
+        deserialize_with = "deserialize_null_default_u64"
+    )]
     output: u64,
     #[serde(
         default,
         alias = "cacheReadTokens",
         alias = "cache_read_tokens",
-        alias = "cachedInputTokens"
+        alias = "cachedInputTokens",
+        deserialize_with = "deserialize_null_default_u64"
     )]
     cache_read: u64,
     #[serde(
         default,
         alias = "cacheWriteTokens",
         alias = "cache_write_tokens",
-        alias = "cacheCreationTokens"
+        alias = "cacheCreationTokens",
+        deserialize_with = "deserialize_null_default_u64"
     )]
     cache_write: u64,
-    #[serde(default, alias = "reasoningTokens", alias = "reasoning_tokens")]
+    #[serde(
+        default,
+        alias = "reasoningTokens",
+        alias = "reasoning_tokens",
+        deserialize_with = "deserialize_null_default_u64"
+    )]
     reasoning: u64,
 }
 
@@ -5011,7 +5273,8 @@ fn collect_copilot_session_files(
     cutoff_secs: u64,
     partial: &mut bool,
 ) -> Vec<CandidateFile> {
-    let Some(state_dir) = resolve_real_dir_under(fs, home, &[".copilot", "session-state"], partial)
+    let Some(state_dir) =
+        resolve_provider_dir_under(fs, home, &[".copilot", "session-state"], partial)
     else {
         return Vec::new();
     };
@@ -5086,7 +5349,8 @@ fn collect_copilot_otel_files(
     cutoff_secs: u64,
     partial: &mut bool,
 ) -> Vec<CandidateFile> {
-    let Some(otel_dir) = resolve_real_dir_under(fs, home, &[".copilot", "otel"], partial) else {
+    let Some(otel_dir) = resolve_provider_dir_under(fs, home, &[".copilot", "otel"], partial)
+    else {
         return Vec::new();
     };
     let mut found = Vec::new();
@@ -5825,6 +6089,7 @@ fn make_copilot_cached_rollup(
         aux_mtime_nanos: file.aux_mtime_nanos,
         aux_size_bytes: file.aux_size_bytes,
         zone_key: zone_key.to_owned(),
+        parser_rev: CURRENT_PARSER_REV,
         session_id: None,
         has_session_meta: false,
         fork_cutoff_nanos: None,
@@ -5984,13 +6249,14 @@ fn scan_copilot_session_state(
 ) -> (Vec<SpendRollupEntry>, CopilotSessionCoverage) {
     let mut bag = RollupBag::default();
     let mut coverage = CopilotSessionCoverage::default();
-    let sess_root = join_path(ctx.home, &[".copilot", "session-state"]);
+    let sess_roots = provider_retention_roots(ctx.fs, ctx.home, &[&[".copilot", "session-state"]]);
     let sess_files = collect_copilot_session_files(ctx.fs, ctx.home, ctx.cutoff_secs, partial);
 
     for file in sess_files {
         seen.files.insert(file.path.clone());
         if !ctx.force
             && let Some(cached) = ctx.cache.files.get(&file.path)
+            && cached.parser_rev == CURRENT_PARSER_REV
             && cached.zone_key == ctx.zone_key
             && cached.mtime_nanos == file.mtime_nanos
             && cached.file_size_bytes == file.file_size_bytes
@@ -6051,7 +6317,7 @@ fn scan_copilot_session_state(
     }
     for (path, cached) in &ctx.cache.files {
         if seen.is_live_file_alias(LedgerFileScope::CopilotSession, path, cached)
-            || !path_under_dir(path, &sess_root)
+            || !path_under_any_root(path, &sess_roots)
         {
             continue;
         }
@@ -6242,7 +6508,7 @@ fn collect_deduped_copilot_otel_events(
     seen: &mut SeenLedgerKeys,
     partial: &mut bool,
 ) -> Vec<CachedCopilotEvent> {
-    let otel_root = join_path(ctx.home, &[".copilot", "otel"]);
+    let otel_roots = provider_retention_roots(ctx.fs, ctx.home, &[&[".copilot", "otel"]]);
     let otel_files = collect_copilot_otel_files(ctx.fs, ctx.home, ctx.cutoff_secs, partial);
     let mut keyed: BTreeMap<String, CachedCopilotEvent> = BTreeMap::new();
     let mut anon: Vec<CachedCopilotEvent> = Vec::new();
@@ -6251,6 +6517,7 @@ fn collect_deduped_copilot_otel_events(
         seen.files.insert(file.path.clone());
         if !ctx.force
             && let Some(cached) = ctx.cache.files.get(&file.path)
+            && cached.parser_rev == CURRENT_PARSER_REV
             && cached.zone_key == ctx.zone_key
             && cached.mtime_nanos == file.mtime_nanos
             && cached.file_size_bytes == file.file_size_bytes
@@ -6294,7 +6561,7 @@ fn collect_deduped_copilot_otel_events(
                 cached.mtime_nanos,
                 cached.file_size_bytes,
             )
-            || !path_under_dir(path, &otel_root)
+            || !path_under_any_root(path, &otel_roots)
         {
             continue;
         }
@@ -8276,6 +8543,7 @@ pub(crate) struct BudgetSpendProbe {
     pub(crate) snapshot: SpendSnapshot,
     pub(crate) anchor_tz_offset: i32,
     pub(crate) collected_providers: BTreeSet<ProviderId>,
+    pub(crate) retained_only_providers: BTreeSet<ProviderId>,
     pub(crate) undated_providers: BTreeSet<ProviderId>,
 }
 
@@ -8318,6 +8586,40 @@ pub fn probe_spend(
     probe_spend_inner(fs, cmd, clock, &dates, window_days, cache_root, force, true).snapshot
 }
 
+fn collect_owned_spend_roots(fs: &dyn FileSystem, home: &str) -> Vec<String> {
+    let mut roots = vec![home.to_owned()];
+    for resolved in provider_retention_roots(
+        fs,
+        home,
+        &[
+            &[".claude"],
+            &[".claude", "projects"],
+            &[".codex"],
+            &[".codex", "sessions"],
+            &[".codex", "archived_sessions"],
+            &[".gemini"],
+            &[".gemini", "antigravity-cli", "brain"],
+            &[".grok"],
+            &[".grok", "sessions"],
+            &[".copilot", "session-state"],
+            &[".copilot", "otel"],
+            &[".kimi"],
+            &[".kimi", "sessions"],
+            &[".kimi-code"],
+            &[".kimi-code", "sessions"],
+            &[".aider"],
+            &[".config", "aider"],
+            &[".cache", "pace"],
+            &[".cursor-usage-tracker"],
+        ],
+    ) {
+        if !roots.iter().any(|r| path_under_dir(&resolved, r)) {
+            roots.push(resolved);
+        }
+    }
+    roots
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "records home-scoped invalidations without dropping concurrent sibling scan records"
@@ -8334,8 +8636,10 @@ fn collect_invalidated_ledger_keys(
     let Some(home) = fs.home_dir() else {
         return;
     };
+    let owned_roots = collect_owned_spend_roots(fs, home);
+    let under_owned = |key: &str| owned_roots.iter().any(|root| path_under_dir(key, root));
     let should_evict = |seen_paths: &HashSet<String>, key: &str, mtime_nanos: u128| {
-        if seen_paths.contains(key) || !path_under_dir(key, home) {
+        if seen_paths.contains(key) || !under_owned(key) {
             return false;
         }
         let mtime_secs = u64::try_from(mtime_nanos / 1_000_000_000).unwrap_or(0);
@@ -8350,7 +8654,7 @@ fn collect_invalidated_ledger_keys(
     };
     for (k, v) in &cache.claude_files {
         let aliased_by_live = !seen.claude.contains(k)
-            && path_under_dir(k, home)
+            && under_owned(k)
             && seen.matches_live_alias(
                 LedgerFileScope::Claude,
                 v.file_id,
@@ -8381,7 +8685,7 @@ fn collect_invalidated_ledger_keys(
     }
     for (k, v) in &cache.files {
         let aliased_by_live = !seen.files.contains(k)
-            && infer_file_scope_under_home(home, k).is_some_and(|scope| {
+            && infer_file_scope_under_home(fs, home, k).is_some_and(|scope| {
                 seen.matches_live_alias(
                     scope,
                     v.file_id,
@@ -8400,7 +8704,7 @@ fn collect_invalidated_ledger_keys(
         }
     }
     for k in cache.codex_sids.keys() {
-        if !seen.codex_sids.contains(k) && path_under_dir(k, home) && is_missing_on_disk(fs, k) {
+        if !seen.codex_sids.contains(k) && under_owned(k) && is_missing_on_disk(fs, k) {
             updates.codex_sids_remove.insert(k.clone());
         }
     }
@@ -8416,11 +8720,15 @@ fn scan_agy_and_grok(
     let mut entries = Vec::new();
     let mut agy_partial = false;
     let agy_files = collect_antigravity_files(ctx.fs, ctx.home, ctx.cutoff_secs, &mut agy_partial);
-    let agy_root = join_path(ctx.home, &[".gemini"]);
+    let agy_roots = provider_retention_roots(
+        ctx.fs,
+        ctx.home,
+        &[&[".gemini"], &[".gemini", "antigravity-cli", "brain"]],
+    );
     entries.extend(scan_cached_files(
         ctx.fs,
         LedgerFileScope::Antigravity,
-        &agy_root,
+        &agy_roots,
         ctx.zone_key,
         ctx.now_secs,
         ctx.max_retention_cutoff,
@@ -8440,11 +8748,12 @@ fn scan_agy_and_grok(
 
     let mut grok_partial = false;
     let grok_files = collect_grok_files(ctx.fs, ctx.home, ctx.cutoff_secs, &mut grok_partial);
-    let grok_root = join_path(ctx.home, &[".grok"]);
+    let grok_roots =
+        provider_retention_roots(ctx.fs, ctx.home, &[&[".grok"], &[".grok", "sessions"]]);
     entries.extend(scan_cached_files(
         ctx.fs,
         LedgerFileScope::Grok,
-        &grok_root,
+        &grok_roots,
         ctx.zone_key,
         ctx.now_secs,
         ctx.max_retention_cutoff,
@@ -8464,6 +8773,14 @@ fn scan_agy_and_grok(
     entries
 }
 
+#[derive(Default)]
+struct SpendCoverageSets {
+    partial: BTreeSet<ProviderId>,
+    collected: BTreeSet<ProviderId>,
+    retained_only: BTreeSet<ProviderId>,
+    undated: BTreeSet<ProviderId>,
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "file-log scan helper aggregates the local file-based providers"
@@ -8480,9 +8797,7 @@ fn scan_home_spend_logs(
     updates: &mut LedgerUpdates,
     seen: &mut SeenLedgerKeys,
     force: bool,
-    partial_providers: &mut BTreeSet<ProviderId>,
-    collected_tier_a: &mut BTreeSet<ProviderId>,
-    undated_tier_a: &mut BTreeSet<ProviderId>,
+    coverage: &mut SpendCoverageSets,
     recent_tokens: &mut u64,
 ) -> Vec<SpendRollupEntry> {
     let mut entries = Vec::new();
@@ -8504,7 +8819,7 @@ fn scan_home_spend_logs(
         recent_tokens,
     ));
     if claude_partial {
-        partial_providers.insert(ProviderId::ClaudePro);
+        coverage.partial.insert(ProviderId::ClaudePro);
     }
 
     let mut codex_partial = false;
@@ -8526,7 +8841,7 @@ fn scan_home_spend_logs(
         recent_tokens,
     ));
     if codex_partial {
-        partial_providers.insert(ProviderId::ChatGptPlus);
+        coverage.partial.insert(ProviderId::ChatGptPlus);
     }
 
     let ctx = CopilotScanCtx {
@@ -8544,7 +8859,7 @@ fn scan_home_spend_logs(
         &ctx,
         updates,
         seen,
-        partial_providers,
+        &mut coverage.partial,
         recent_tokens,
     ));
 
@@ -8557,23 +8872,21 @@ fn scan_home_spend_logs(
         recent_tokens,
     ));
     if copilot_partial {
-        partial_providers.insert(ProviderId::GitHubCopilot);
+        coverage.partial.insert(ProviderId::GitHubCopilot);
     }
 
     entries.extend(scan_tier_a_spend_logs(
         &ctx,
         updates,
         seen,
-        partial_providers,
-        collected_tier_a,
-        undated_tier_a,
+        coverage,
         recent_tokens,
     ));
     // Core scanners emit `estimated_date` strictly on mtime fallback; OpenCode step-weighted
     // splits run later inside `finalize_spend_coverage` so this never flags OpenCode.
     for entry in &entries {
         if entry.estimated_date {
-            undated_tier_a.insert(entry.provider);
+            coverage.undated.insert(entry.provider);
         }
     }
     entries
@@ -8593,6 +8906,7 @@ fn load_or_parse_extra_events(
     seen.files.insert(file.path.clone());
     if !ctx.force
         && let Some(cached) = ctx.cache.files.get(&file.path)
+        && cached.parser_rev == CURRENT_PARSER_REV
         && cached.zone_key == ctx.zone_key
         && cached.mtime_nanos == file.mtime_nanos
         && cached.file_size_bytes == file.file_size_bytes
@@ -8636,6 +8950,7 @@ fn load_or_parse_extra_events(
                 aux_mtime_nanos: file.aux_mtime_nanos,
                 aux_size_bytes: file.aux_size_bytes,
                 zone_key: ctx.zone_key.to_owned(),
+                parser_rev: CURRENT_PARSER_REV,
                 session_id: None,
                 has_session_meta: false,
                 fork_cutoff_nanos: None,
@@ -8661,10 +8976,25 @@ struct PrunedTierA {
     fallback_entries: Vec<SpendRollupEntry>,
 }
 
+enum PrunedPathFilter<'a> {
+    UnderRoots(&'a [String]),
+    ExactFile(&'a str),
+}
+
+impl PrunedPathFilter<'_> {
+    fn matches(&self, path: &str) -> bool {
+        match self {
+            Self::UnderRoots(roots) => path_under_any_root(path, roots),
+            Self::ExactFile(exact) => path == *exact,
+        }
+    }
+}
+
 fn collect_pruned_extra_events(
     ctx: &CopilotScanCtx<'_>,
     scope: LedgerFileScope,
-    pruned_root: &str,
+    expected_provider: ProviderId,
+    filter: &PrunedPathFilter<'_>,
     seen: &SeenLedgerKeys,
 ) -> PrunedTierA {
     let mut out = PrunedTierA::default();
@@ -8677,7 +9007,7 @@ fn collect_pruned_extra_events(
                 cached.mtime_nanos,
                 cached.file_size_bytes,
             )
-            || !path_under_dir(path, pruned_root)
+            || !filter.matches(path)
         {
             continue;
         }
@@ -8686,9 +9016,21 @@ fn collect_pruned_extra_events(
             continue;
         }
         if cached.extra_events.is_empty() {
-            out.fallback_entries.extend(cached.entries.iter().cloned());
+            out.fallback_entries.extend(
+                cached
+                    .entries
+                    .iter()
+                    .filter(|e| e.provider == expected_provider)
+                    .cloned(),
+            );
         } else {
-            out.events.extend(cached.extra_events.iter().cloned());
+            out.events.extend(
+                cached
+                    .extra_events
+                    .iter()
+                    .filter(|ev| ev.provider == expected_provider)
+                    .cloned(),
+            );
         }
     }
     out
@@ -8698,9 +9040,7 @@ fn scan_kimi_spend_logs(
     ctx: &CopilotScanCtx<'_>,
     updates: &mut LedgerUpdates,
     seen: &mut SeenLedgerKeys,
-    partial_providers: &mut BTreeSet<ProviderId>,
-    collected_tier_a: &mut BTreeSet<ProviderId>,
-    undated_tier_a: &mut BTreeSet<ProviderId>,
+    coverage: &mut SpendCoverageSets,
     recent_tokens: &mut u64,
 ) -> Vec<SpendRollupEntry> {
     let mut prov_partial = false;
@@ -8709,8 +9049,9 @@ fn scan_kimi_spend_logs(
     let mut found_any = false;
     let mut all_events = Vec::new();
     let mut fallback_entries = Vec::new();
-    let (pruned_roots, root_files): (Vec<String>, Vec<Vec<CandidateFile>>) =
+    let (pruned_root_groups, root_files): (Vec<Vec<String>>, Vec<Vec<CandidateFile>>) =
         roots.into_iter().unzip();
+    let pruned_roots: Vec<String> = pruned_root_groups.into_iter().flatten().collect();
     let files = dedup_hardlinked_candidates(root_files.into_iter().flatten().collect());
     if !files.is_empty() {
         found_any = true;
@@ -8726,21 +9067,28 @@ fn scan_kimi_spend_logs(
             crate::kimi_local::parse_kimi_file,
         ));
     }
-    for pruned_root in &pruned_roots {
-        let pruned = collect_pruned_extra_events(ctx, LedgerFileScope::Kimi, pruned_root, seen);
-        all_events.extend(pruned.events);
-        fallback_entries.extend(pruned.fallback_entries);
-    }
+    let pruned = collect_pruned_extra_events(
+        ctx,
+        LedgerFileScope::Kimi,
+        ProviderId::Kimi,
+        &PrunedPathFilter::UnderRoots(&pruned_roots),
+        seen,
+    );
+    let has_retained = !pruned.events.is_empty() || !pruned.fallback_entries.is_empty();
+    all_events.extend(pruned.events);
+    fallback_entries.extend(pruned.fallback_entries);
     let reconciled = crate::kimi_local::reconcile_kimi_events(all_events);
     if reconciled.iter().any(|ev| ev.ts_inferred) {
-        undated_tier_a.insert(ProviderId::Kimi);
+        coverage.undated.insert(ProviderId::Kimi);
     }
     *recent_tokens =
         recent_tokens.saturating_add(recent_tokens_from_extra_events(&reconciled, ctx.now_secs));
     if prov_partial {
-        partial_providers.insert(ProviderId::Kimi);
+        coverage.partial.insert(ProviderId::Kimi);
     } else if found_any {
-        collected_tier_a.insert(ProviderId::Kimi);
+        coverage.collected.insert(ProviderId::Kimi);
+    } else if has_retained {
+        coverage.retained_only.insert(ProviderId::Kimi);
     }
     let mut out = replay_extra_events(ctx.dates, &reconciled);
     out.extend(fallback_entries);
@@ -8758,25 +9106,20 @@ fn scan_canonical_tier_a_provider(
     ctx: &CopilotScanCtx<'_>,
     updates: &mut LedgerUpdates,
     seen: &mut SeenLedgerKeys,
-    partial_providers: &mut BTreeSet<ProviderId>,
-    collected_tier_a: &mut BTreeSet<ProviderId>,
-    undated_tier_a: &mut BTreeSet<ProviderId>,
+    coverage: &mut SpendCoverageSets,
     recent_tokens: &mut u64,
 ) -> Vec<SpendRollupEntry> {
     let mut prov_partial = false;
     let mut winning_events: Option<Vec<CachedSpendEvent>> = None;
     let mut winning_fallback: Vec<SpendRollupEntry> = Vec::new();
     let mut found_live = false;
-    let mut pruned_roots = Vec::with_capacity(specs.len());
+    let mut exact_paths = Vec::with_capacity(specs.len());
 
     // Pass 1: prefer a live file in canonical order, isolating discovery errors per root so
     // an inaccessible secondary directory never marks a healthy live primary as partial.
     for &(segs, filename) in specs {
-        let Some(root_seg) = segs.first() else {
-            continue;
-        };
-        let root_path = join_path(ctx.home, &[root_seg]);
-        pruned_roots.push(root_path);
+        let spec_dir = join_path(ctx.home, segs);
+        exact_paths.push(join_path(&spec_dir, &[filename]));
         let mut root_partial = false;
         let mut files = Vec::new();
         if let Some(dir) = resolve_real_dir_under(ctx.fs, ctx.home, segs, &mut root_partial) {
@@ -8814,11 +9157,19 @@ fn scan_canonical_tier_a_provider(
     }
 
     // Pass 2: fall back to retained cache only when no live file was found or errored.
+    let mut has_retained = false;
     if winning_events.is_none() && !prov_partial {
         let scope = LedgerFileScope::for_tier_a(id).unwrap_or(LedgerFileScope::Cursor);
-        for pruned_root in &pruned_roots {
-            let pruned = collect_pruned_extra_events(ctx, scope, pruned_root, seen);
+        for exact_path in &exact_paths {
+            let pruned = collect_pruned_extra_events(
+                ctx,
+                scope,
+                id,
+                &PrunedPathFilter::ExactFile(exact_path),
+                seen,
+            );
             if !pruned.events.is_empty() || !pruned.fallback_entries.is_empty() {
+                has_retained = true;
                 winning_events = Some(pruned.events);
                 winning_fallback = pruned.fallback_entries;
                 break;
@@ -8828,14 +9179,16 @@ fn scan_canonical_tier_a_provider(
 
     let events = winning_events.unwrap_or_default();
     if events.iter().any(|ev| ev.ts_inferred) {
-        undated_tier_a.insert(id);
+        coverage.undated.insert(id);
     }
     *recent_tokens =
         recent_tokens.saturating_add(recent_tokens_from_extra_events(&events, ctx.now_secs));
     if prov_partial {
-        partial_providers.insert(id);
+        coverage.partial.insert(id);
     } else if found_live {
-        collected_tier_a.insert(id);
+        coverage.collected.insert(id);
+    } else if has_retained {
+        coverage.retained_only.insert(id);
     }
     let mut out = replay_extra_events(ctx.dates, &events);
     out.extend(winning_fallback);
@@ -8846,20 +9199,10 @@ fn scan_tier_a_spend_logs(
     ctx: &CopilotScanCtx<'_>,
     updates: &mut LedgerUpdates,
     seen: &mut SeenLedgerKeys,
-    partial_providers: &mut BTreeSet<ProviderId>,
-    collected_tier_a: &mut BTreeSet<ProviderId>,
-    undated_tier_a: &mut BTreeSet<ProviderId>,
+    coverage: &mut SpendCoverageSets,
     recent_tokens: &mut u64,
 ) -> Vec<SpendRollupEntry> {
-    let mut entries = scan_kimi_spend_logs(
-        ctx,
-        updates,
-        seen,
-        partial_providers,
-        collected_tier_a,
-        undated_tier_a,
-        recent_tokens,
-    );
+    let mut entries = scan_kimi_spend_logs(ctx, updates, seen, coverage, recent_tokens);
     entries.extend(scan_canonical_tier_a_provider(
         ProviderId::Aider,
         &crate::aider::AIDER_FILE_SPECS,
@@ -8867,9 +9210,7 @@ fn scan_tier_a_spend_logs(
         ctx,
         updates,
         seen,
-        partial_providers,
-        collected_tier_a,
-        undated_tier_a,
+        coverage,
         recent_tokens,
     ));
     entries.extend(scan_canonical_tier_a_provider(
@@ -8879,9 +9220,7 @@ fn scan_tier_a_spend_logs(
         ctx,
         updates,
         seen,
-        partial_providers,
-        collected_tier_a,
-        undated_tier_a,
+        coverage,
         recent_tokens,
     ));
     entries
@@ -8928,9 +9267,7 @@ fn probe_spend_inner(
         ..LedgerUpdates::default()
     };
     let mut seen = SeenLedgerKeys::default();
-    let mut partial_providers: BTreeSet<ProviderId> = BTreeSet::new();
-    let mut collected_providers: BTreeSet<ProviderId> = BTreeSet::new();
-    let mut undated_providers: BTreeSet<ProviderId> = BTreeSet::new();
+    let mut coverage = SpendCoverageSets::default();
     let mut recent_tokens = 0_u64;
     let mut entries = fs.home_dir().map_or_else(Vec::new, |home| {
         scan_home_spend_logs(
@@ -8945,12 +9282,11 @@ fn probe_spend_inner(
             &mut updates,
             &mut seen,
             force,
-            &mut partial_providers,
-            &mut collected_providers,
-            &mut undated_providers,
+            &mut coverage,
             &mut recent_tokens,
         )
     });
+    let retained_only_providers = coverage.retained_only;
 
     let (partial_providers, collected_providers, undated_providers) = finalize_spend_coverage(
         fs,
@@ -8963,9 +9299,9 @@ fn probe_spend_inner(
         now_secs,
         force,
         &mut entries,
-        partial_providers,
-        collected_providers,
-        undated_providers,
+        coverage.partial,
+        coverage.collected,
+        coverage.undated,
     );
     collect_invalidated_ledger_keys(
         fs,
@@ -8997,6 +9333,7 @@ fn probe_spend_inner(
         snapshot,
         anchor_tz_offset: today_tz_offset,
         collected_providers,
+        retained_only_providers,
         undated_providers,
     }
 }
@@ -9144,16 +9481,16 @@ mod tests {
         fs::write(
             claude_dir.join("sess.jsonl"),
             concat!(
-                r#"{"timestamp":"2026-12-20T10:00:00Z","cwd":"/home/matt/repos/pace","message":{"id":"msg_1","model":"claude-sonnet-4-6","usage":{"input_tokens":1000,"output_tokens":50,"cache_read_input_tokens":10000,"cache_creation_input_tokens":500,"cache_creation":{"ephemeral_1h_input_tokens":500}}}}"#,
+                r#"{"timestamp":"2026-12-20T10:00:00Z","cwd":"/home/user/repos/pace","message":{"id":"msg_1","model":"claude-sonnet-4-6","usage":{"input_tokens":1000,"output_tokens":50,"cache_read_input_tokens":10000,"cache_creation_input_tokens":500,"cache_creation":{"ephemeral_1h_input_tokens":500}}}}"#,
                 "\n",
-                r#"{"timestamp":"2026-12-20T10:00:02Z","cwd":"/home/matt/repos/pace","message":{"id":"msg_1","model":"claude-sonnet-4-6","usage":{"input_tokens":1000,"output_tokens":200,"cache_read_input_tokens":10000,"cache_creation_input_tokens":500,"cache_creation":{"ephemeral_1h_input_tokens":500}}}}"#,
+                r#"{"timestamp":"2026-12-20T10:00:02Z","cwd":"/home/user/repos/pace","message":{"id":"msg_1","model":"claude-sonnet-4-6","usage":{"input_tokens":1000,"output_tokens":200,"cache_read_input_tokens":10000,"cache_creation_input_tokens":500,"cache_creation":{"ephemeral_1h_input_tokens":500}}}}"#,
                 "\n"
             ),
         )?;
         // Duplicate of msg_1 in a subagent file — cross-file dedupe must count it once!
         fs::write(
             sub_dir.join("agent-1.jsonl"),
-            r#"{"timestamp":"2026-12-20T10:00:02Z","cwd":"/home/matt/repos/pace","message":{"id":"msg_1","model":"claude-sonnet-4-6","usage":{"input_tokens":1000,"output_tokens":200,"cache_read_input_tokens":10000,"cache_creation_input_tokens":500,"cache_creation":{"ephemeral_1h_input_tokens":500}}}}"#,
+            r#"{"timestamp":"2026-12-20T10:00:02Z","cwd":"/home/user/repos/pace","message":{"id":"msg_1","model":"claude-sonnet-4-6","usage":{"input_tokens":1000,"output_tokens":200,"cache_read_input_tokens":10000,"cache_creation_input_tokens":500,"cache_creation":{"ephemeral_1h_input_tokens":500}}}}"#,
         )?;
 
         // 2. Codex rollout JSONL (including regression `20000 -> 0 -> 30000` + forked rollout + archived rollout)
@@ -9162,7 +9499,7 @@ mod tests {
         fs::write(
             codex_dir.join("rollout-2026-12-20T09-00-00.jsonl"),
             concat!(
-                r#"{"type":"session_meta","timestamp":"2026-12-20T09:00:00Z","payload":{"cwd":"/home/matt/repos/pace","model":"gpt-5.3-codex"}}"#,
+                r#"{"type":"session_meta","timestamp":"2026-12-20T09:00:00Z","payload":{"cwd":"/home/user/repos/pace","model":"gpt-5.3-codex"}}"#,
                 "\n",
                 r#"{"type":"event_msg","timestamp":"2026-12-20T09:01:00Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":20000,"cached_input_tokens":15000,"cache_write_input_tokens":0,"output_tokens":1000,"reasoning_output_tokens":400}}}}"#,
                 "\n",
@@ -9177,7 +9514,7 @@ mod tests {
         fs::write(
             codex_dir.join("rollout-2026-12-20T10-00-00.jsonl"),
             concat!(
-                r#"{"type":"session_meta","timestamp":"2026-12-20T10:00:00Z","payload":{"cwd":"/home/matt/repos/pace","model":"gpt-5.3-codex","forked_from_id":"parent-1","timestamp":"2026-12-20T10:00:00Z"}}"#,
+                r#"{"type":"session_meta","timestamp":"2026-12-20T10:00:00Z","payload":{"cwd":"/home/user/repos/pace","model":"gpt-5.3-codex","forked_from_id":"parent-1","timestamp":"2026-12-20T10:00:00Z"}}"#,
                 "\n",
                 r#"{"type":"event_msg","timestamp":"2026-12-20T09:02:00Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":30000,"cached_input_tokens":22000,"cache_write_input_tokens":0,"output_tokens":1500,"reasoning_output_tokens":600}}}}"#,
                 "\n",
@@ -9204,7 +9541,7 @@ mod tests {
         fs::create_dir_all(&grok_dir)?;
         fs::write(
             grok_dir.join("summary.json"),
-            r#"{"info":{"cwd":"/home/matt/repos/baro"}}"#,
+            r#"{"info":{"cwd":"/home/user/repos/baro"}}"#,
         )?;
         fs::write(
             grok_dir.join("updates.jsonl"),
@@ -9539,7 +9876,7 @@ mod tests {
         fs::write(
             codex_dir.join("rollout-2026-12-20T10-00-00.jsonl"),
             concat!(
-                r#"{"type":"session_meta","timestamp":"2026-12-20T10:00:00.010Z","payload":{"cwd":"/home/matt/repos/pace","model":"gpt-5.4","forked_from_id":"parent-frac","timestamp":"2026-12-20T10:00:00.010Z"}}"#,
+                r#"{"type":"session_meta","timestamp":"2026-12-20T10:00:00.010Z","payload":{"cwd":"/home/user/repos/pace","model":"gpt-5.4","forked_from_id":"parent-frac","timestamp":"2026-12-20T10:00:00.010Z"}}"#,
                 "\n",
                 r#"{"type":"event_msg","timestamp":"2026-12-20T10:00:00.005Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":10000,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":0,"reasoning_output_tokens":0}}}}"#,
                 "\n",
@@ -9555,9 +9892,9 @@ mod tests {
         fs::write(
             claude_dir.join("sess.jsonl"),
             concat!(
-                r#"{"timestamp":"2026-12-20T10:00:01Z","cwd":"/home/matt/repos/pace","message":{"id":"msg_1h","model":"claude-sonnet-4-6","usage":{"input_tokens":0,"output_tokens":10,"cache_read_input_tokens":0,"cache_creation_input_tokens":1000000}}}"#,
+                r#"{"timestamp":"2026-12-20T10:00:01Z","cwd":"/home/user/repos/pace","message":{"id":"msg_1h","model":"claude-sonnet-4-6","usage":{"input_tokens":0,"output_tokens":10,"cache_read_input_tokens":0,"cache_creation_input_tokens":1000000}}}"#,
                 "\n",
-                r#"{"timestamp":"2026-12-20T10:00:00Z","cwd":"/home/matt/repos/pace","message":{"id":"msg_1h","model":"claude-sonnet-4-6","usage":{"input_tokens":0,"output_tokens":2,"cache_read_input_tokens":0,"cache_creation_input_tokens":1000000,"cache_creation":{"ephemeral_1h_input_tokens":1000000}}}}"#,
+                r#"{"timestamp":"2026-12-20T10:00:00Z","cwd":"/home/user/repos/pace","message":{"id":"msg_1h","model":"claude-sonnet-4-6","usage":{"input_tokens":0,"output_tokens":2,"cache_read_input_tokens":0,"cache_creation_input_tokens":1000000,"cache_creation":{"ephemeral_1h_input_tokens":1000000}}}}"#,
                 "\n"
             ),
         )?;
@@ -9714,9 +10051,9 @@ mod tests {
         let clock = VirtualClock::new(now);
 
         let lines = [
-            r#"{"timestamp":"2026-12-20T10:00:00Z","cwd":"/home/matt/repos/pace","message":{"id":"msg_3","model":"claude-sonnet-4-6","usage":{"input_tokens":0,"output_tokens":1,"cache_read_input_tokens":0,"cache_creation_input_tokens":1000000,"cache_creation":{"ephemeral_1h_input_tokens":1000000}}}}"#,
-            r#"{"timestamp":"2026-12-20T10:00:01Z","cwd":"/home/matt/repos/pace","message":{"id":"msg_3","model":"claude-sonnet-4-6","usage":{"input_tokens":0,"output_tokens":2,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}"#,
-            r#"{"timestamp":"2026-12-20T10:00:02Z","cwd":"/home/matt/repos/pace","message":{"id":"msg_3","model":"claude-sonnet-4-6","usage":{"input_tokens":0,"output_tokens":3,"cache_read_input_tokens":0,"cache_creation_input_tokens":1000000}}}"#,
+            r#"{"timestamp":"2026-12-20T10:00:00Z","cwd":"/home/user/repos/pace","message":{"id":"msg_3","model":"claude-sonnet-4-6","usage":{"input_tokens":0,"output_tokens":1,"cache_read_input_tokens":0,"cache_creation_input_tokens":1000000,"cache_creation":{"ephemeral_1h_input_tokens":1000000}}}}"#,
+            r#"{"timestamp":"2026-12-20T10:00:01Z","cwd":"/home/user/repos/pace","message":{"id":"msg_3","model":"claude-sonnet-4-6","usage":{"input_tokens":0,"output_tokens":2,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}"#,
+            r#"{"timestamp":"2026-12-20T10:00:02Z","cwd":"/home/user/repos/pace","message":{"id":"msg_3","model":"claude-sonnet-4-6","usage":{"input_tokens":0,"output_tokens":3,"cache_read_input_tokens":0,"cache_creation_input_tokens":1000000}}}"#,
         ];
         for perm in [[0, 1, 2], [1, 0, 2], [2, 1, 0], [0, 2, 1]] {
             let tmp = TempDir::new()?;
@@ -9918,11 +10255,11 @@ mod tests {
         fs::write(
             c4.join("sess.jsonl"),
             concat!(
-                r#"{"timestamp":"2026-12-20T10:00:00Z","cwd":"/home/matt/repos/pace","message":{"id":"msg_cw0","model":"claude-sonnet-4-6","usage":{"input_tokens":0,"output_tokens":1,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"cache_creation":{"ephemeral_1h_input_tokens":1000000}}}}"#,
+                r#"{"timestamp":"2026-12-20T10:00:00Z","cwd":"/home/user/repos/pace","message":{"id":"msg_cw0","model":"claude-sonnet-4-6","usage":{"input_tokens":0,"output_tokens":1,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"cache_creation":{"ephemeral_1h_input_tokens":1000000}}}}"#,
                 "\n",
-                r#"{"timestamp":"2026-12-20T10:00:01Z","cwd":"/home/matt/repos/pace","message":{"id":"msg_cw0","model":"claude-sonnet-4-6","usage":{"input_tokens":0,"output_tokens":2,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}"#,
+                r#"{"timestamp":"2026-12-20T10:00:01Z","cwd":"/home/user/repos/pace","message":{"id":"msg_cw0","model":"claude-sonnet-4-6","usage":{"input_tokens":0,"output_tokens":2,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}"#,
                 "\n",
-                r#"{"timestamp":"2026-12-20T10:00:02Z","cwd":"/home/matt/repos/pace","message":{"id":"msg_cw0","model":"claude-sonnet-4-6","usage":{"input_tokens":0,"output_tokens":3,"cache_read_input_tokens":0,"cache_creation_input_tokens":1000000}}}"#,
+                r#"{"timestamp":"2026-12-20T10:00:02Z","cwd":"/home/user/repos/pace","message":{"id":"msg_cw0","model":"claude-sonnet-4-6","usage":{"input_tokens":0,"output_tokens":3,"cache_read_input_tokens":0,"cache_creation_input_tokens":1000000}}}"#,
                 "\n"
             ),
         )?;
@@ -10141,9 +10478,9 @@ mod tests {
         fs::write(
             c1.join("sess.jsonl"),
             concat!(
-                r#"{"timestamp":"2026-12-20T10:00:00Z","cwd":"/home/matt/repos/pace","message":{"id":"msg_meta","model":"claude-sonnet-4-6","usage":{"input_tokens":0,"output_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"cache_creation":{"ephemeral_1h_input_tokens":1000000}}}}"#,
+                r#"{"timestamp":"2026-12-20T10:00:00Z","cwd":"/home/user/repos/pace","message":{"id":"msg_meta","model":"claude-sonnet-4-6","usage":{"input_tokens":0,"output_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"cache_creation":{"ephemeral_1h_input_tokens":1000000}}}}"#,
                 "\n",
-                r#"{"timestamp":"2026-12-20T10:00:01Z","cwd":"/home/matt/repos/pace","message":{"id":"msg_meta","model":"claude-sonnet-4-6","usage":{"input_tokens":0,"output_tokens":3,"cache_read_input_tokens":0,"cache_creation_input_tokens":1000000}}}"#,
+                r#"{"timestamp":"2026-12-20T10:00:01Z","cwd":"/home/user/repos/pace","message":{"id":"msg_meta","model":"claude-sonnet-4-6","usage":{"input_tokens":0,"output_tokens":3,"cache_read_input_tokens":0,"cache_creation_input_tokens":1000000}}}"#,
                 "\n"
             ),
         )?;
@@ -10295,11 +10632,11 @@ mod tests {
         fs::write(
             c1.join("sess.jsonl"),
             concat!(
-                r#"{"timestamp":"2026-12-20T10:00:00Z","cwd":"/home/matt/repos/pace","message":{"id":"msg_nomodel","usage":{"input_tokens":0,"output_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"cache_creation":{"ephemeral_1h_input_tokens":1000000}}}}"#,
+                r#"{"timestamp":"2026-12-20T10:00:00Z","cwd":"/home/user/repos/pace","message":{"id":"msg_nomodel","usage":{"input_tokens":0,"output_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"cache_creation":{"ephemeral_1h_input_tokens":1000000}}}}"#,
                 "\n",
-                r#"{"timestamp":"2026-12-20T10:00:01Z","cwd":"/home/matt/repos/pace","message":{"id":"msg_nomodel","model":"claude-sonnet-4-6","usage":{"input_tokens":0,"output_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":1000000}}}"#,
+                r#"{"timestamp":"2026-12-20T10:00:01Z","cwd":"/home/user/repos/pace","message":{"id":"msg_nomodel","model":"claude-sonnet-4-6","usage":{"input_tokens":0,"output_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":1000000}}}"#,
                 "\n",
-                r#"{"timestamp":"2026-12-20T10:00:02Z","cwd":"/home/matt/repos/pace","message":{"id":"msg_orphan","usage":{"input_tokens":0,"output_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"cache_creation":{"ephemeral_1h_input_tokens":500000}}}}"#,
+                r#"{"timestamp":"2026-12-20T10:00:02Z","cwd":"/home/user/repos/pace","message":{"id":"msg_orphan","usage":{"input_tokens":0,"output_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"cache_creation":{"ephemeral_1h_input_tokens":500000}}}}"#,
                 "\n"
             ),
         )?;
@@ -10729,7 +11066,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn spend_ignores_symlinked_provider_roots_beneath_home()
+    fn spend_follows_symlinked_provider_roots_and_marks_broken_symlinks_partial()
     -> Result<(), Box<dyn std::error::Error>> {
         use std::os::unix::fs::symlink;
         let now = 1_797_768_000_u64;
@@ -10759,8 +11096,63 @@ mod tests {
             None,
             true,
         );
-        assert_eq!(snap.by_provider.len(), 0);
-        assert_eq!(snap.period.total_tokens, 0);
+        assert_eq!(snap.by_provider.len(), 2);
+        assert_eq!(snap.period.total_tokens, 2_100);
+        assert!(!snap.has_partial_coverage);
+
+        // Broken symlinked `~/.claude` must mark Claude partial rather than silently returning 0.
+        let broken_home = TempDir::new()?;
+        symlink(
+            broken_home.path().join("missing-target"),
+            broken_home.path().join(".claude"),
+        )?;
+        let broken_snap = probe_spend(
+            &RealFileSystem::with_home(broken_home.path().to_string_lossy().into_owned()),
+            &NullCommandRunner,
+            &clock,
+            0,
+            7,
+            None,
+            true,
+        );
+        assert!(broken_snap.has_partial_coverage);
+        assert!(
+            broken_snap
+                .partial_providers
+                .contains(&ProviderId::ClaudePro)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn claude_workflow_subagents_and_null_token_counters_are_counted()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_797_768_000_u64;
+        let clock = VirtualClock::new(now);
+        let home = TempDir::new()?;
+        let wf_dir = home
+            .path()
+            .join(".claude/projects/-src-pace/sess-1/subagents/workflows/wf-42");
+        fs::create_dir_all(&wf_dir)?;
+        fs::write(
+            home.path().join(".claude/projects/-src-pace/sess-1.jsonl"),
+            r#"{"timestamp":"2026-12-20T10:00:00Z","cwd":"/src/pace","message":{"id":"m-root","model":"claude-sonnet-4-6","usage":{"input_tokens":5000,"output_tokens":0,"cache_read_input_tokens":null,"cache_creation_input_tokens":null,"cache_creation":{"ephemeral_1h_input_tokens":null}}}}"#,
+        )?;
+        fs::write(
+            wf_dir.join("agent-sub.jsonl"),
+            r#"{"timestamp":"2026-12-20T10:05:00Z","cwd":"/src/pace","message":{"id":"m-sub","model":"claude-sonnet-4-6","usage":{"input_tokens":1000000,"output_tokens":2000000,"cache_read_input_tokens":null,"cache_creation_input_tokens":0}}}"#,
+        )?;
+        let snap = probe_spend(
+            &RealFileSystem::with_home(home.path().to_string_lossy().into_owned()),
+            &NullCommandRunner,
+            &clock,
+            0,
+            7,
+            None,
+            true,
+        );
+        assert_eq!(snap.period.total_tokens, 3_005_000);
+        assert!(!snap.has_partial_coverage);
         Ok(())
     }
 
@@ -12159,6 +12551,7 @@ mod tests {
                     aux_mtime_nanos: 0,
                     aux_size_bytes: 0,
                     zone_key: "UTC".to_owned(),
+                    parser_rev: super::CURRENT_PARSER_REV,
                     session_id: None,
                     has_session_meta: false,
                     fork_cutoff_nanos: None,
@@ -18877,6 +19270,227 @@ mod tests {
             assert_eq!(prov_tok(&probe, ProviderId::ClaudePro), 120);
             assert_eq!(prov_tok(&probe, ProviderId::ChatGptPlus), 300);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn v25_ledger_migration_reparses_live_null_counter_files_while_preserving_pruned()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = 1_797_760_860_u64;
+        let tmp = TempDir::new()?;
+        let home = tmp.path();
+        let cache = home.join(".cache");
+        let proj = home.join(".claude/projects/demo");
+        fs::create_dir_all(&proj)?;
+        let live_path = proj.join("live-null.jsonl");
+        let pruned_path = proj.join("pruned.jsonl");
+        fs::write(
+            &live_path,
+            r#"{"timestamp":"2026-12-20T09:00:00Z","message":{"id":"m-live","model":"claude-sonnet-4-6","usage":{"input_tokens":1000,"output_tokens":500,"cache_read_input_tokens":null}}}"#,
+        )?;
+        fs::write(
+            &pruned_path,
+            r#"{"timestamp":"2026-12-20T09:05:00Z","message":{"id":"m-pruned","model":"claude-sonnet-4-6","usage":{"input_tokens":200,"output_tokens":100}}}"#,
+        )?;
+        let fs_handle = RealFileSystem::with_home(home.to_string_lossy().into_owned());
+        let clock = VirtualClock::new(now);
+        let initial = probe_spend(
+            &fs_handle,
+            &NullCommandRunner,
+            &clock,
+            0,
+            7,
+            Some(&cache),
+            false,
+        );
+        assert_eq!(initial.today.total_tokens, 1_800);
+
+        // Simulate a v25 ledger written before the null-counter fix (live file undercounted,
+        // pruned file already deleted from disk, no `parser_rev` field).
+        let ledger_path = cache.join("pace").join(super::LEDGER_CACHE_FILE);
+        let mut ledger_val: serde_json::Value = serde_json::from_slice(&fs::read(&ledger_path)?)?;
+        let obj = ledger_val.as_object_mut().ok_or("ledger obj")?;
+        obj.insert("version".to_owned(), serde_json::Value::from(25));
+        let claude_map = obj
+            .get_mut("claude_files")
+            .and_then(serde_json::Value::as_object_mut)
+            .ok_or("claude_files map")?;
+        for (k, entry) in claude_map {
+            let entry_obj = entry.as_object_mut().ok_or("entry obj")?;
+            entry_obj.remove("parser_rev");
+            if k.ends_with("live-null.jsonl") {
+                entry_obj.insert("messages".to_owned(), serde_json::json!([]));
+            }
+        }
+        fs::remove_file(&pruned_path)?;
+        fs::write(&ledger_path, serde_json::to_vec(&ledger_val)?)?;
+
+        let upgraded = probe_spend(
+            &fs_handle,
+            &NullCommandRunner,
+            &clock,
+            0,
+            7,
+            Some(&cache),
+            false,
+        );
+        assert_eq!(upgraded.today.total_tokens, 1_800);
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&ledger_path)?)?;
+        assert_eq!(
+            saved.get("version").and_then(serde_json::Value::as_u64),
+            Some(u64::from(super::LEDGER_CACHE_VERSION))
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_codex_and_kimi_retain_spend_after_log_pruning()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::symlink;
+
+        let now = 1_797_760_860_u64;
+        let home = TempDir::new()?;
+        let ext = TempDir::new()?;
+        let cache = home.path().join(".cache");
+        let ext_codex = ext.path().join("codex/sessions/2026/12/20");
+        let ext_kimi = ext.path().join("kimi/sessions/proj/s1");
+        fs::create_dir_all(&ext_codex)?;
+        fs::create_dir_all(&ext_kimi)?;
+        let codex_file = ext_codex.join("rollout-sym.jsonl");
+        let kimi_file = ext_kimi.join("wire.jsonl");
+        fs::write(
+            &codex_file,
+            r#"{"type":"event_msg","timestamp":"2026-12-20T09:00:00Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":300,"output_tokens":100}}}}"#,
+        )?;
+        fs::write(
+            &kimi_file,
+            format!(
+                r#"{{"timestamp":{},"type":"StatusUpdate","message_id":"k1","model":"kimi-k2","token_usage":{{"input_other":400,"output":200,"input_cache_read":0,"input_cache_creation":0}}}}"#,
+                now - 60
+            ),
+        )?;
+        symlink(ext.path().join("codex"), home.path().join(".codex"))?;
+        symlink(ext.path().join("kimi"), home.path().join(".kimi"))?;
+
+        let fs_handle = RealFileSystem::with_home(home.path().to_string_lossy().into_owned());
+        let clock = VirtualClock::new(now);
+        let live = probe_spend(
+            &fs_handle,
+            &NullCommandRunner,
+            &clock,
+            0,
+            7,
+            Some(&cache),
+            false,
+        );
+        assert_eq!(live.today.total_tokens, 1_000);
+
+        fs::remove_file(&codex_file)?;
+        fs::remove_file(&kimi_file)?;
+        let retained = probe_spend(
+            &fs_handle,
+            &NullCommandRunner,
+            &clock,
+            0,
+            7,
+            Some(&cache),
+            false,
+        );
+        assert_eq!(retained.today.total_tokens, 1_000);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_codex_inside_cache_dir_never_double_counts_after_pruning()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::symlink;
+
+        let now = 1_797_760_860_u64;
+        let home = TempDir::new()?;
+        let cache = home.path().join(".cache");
+        let codex_target = cache.join("codex/sessions/2026/12/20");
+        fs::create_dir_all(&codex_target)?;
+        let codex_file = codex_target.join("rollout-in-cache.jsonl");
+        fs::write(
+            &codex_file,
+            concat!(
+                r#"{"type":"turn_context","timestamp":"2026-12-20T08:59:59Z","payload":{"model":"gpt-5"}}"#,
+                "\n",
+                r#"{"type":"event_msg","timestamp":"2026-12-20T09:00:00Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100000,"output_tokens":20000}}}}"#,
+            ),
+        )?;
+        symlink(cache.join("codex"), home.path().join(".codex"))?;
+
+        let fs_handle = RealFileSystem::with_home(home.path().to_string_lossy().into_owned());
+        let clock = VirtualClock::new(now);
+        let live = probe_spend(
+            &fs_handle,
+            &NullCommandRunner,
+            &clock,
+            0,
+            7,
+            Some(&cache),
+            false,
+        );
+        assert_eq!(live.today.total_tokens, 120_000);
+        assert!(
+            live.today.cost_usd > 0.0,
+            "expected positive priced Codex cost"
+        );
+        assert_eq!(live.by_provider.len(), 1);
+        assert_eq!(live.by_provider[0].provider_id, ProviderId::ChatGptPlus);
+
+        fs::remove_file(&codex_file)?;
+        let pruned = probe_spend(
+            &fs_handle,
+            &NullCommandRunner,
+            &clock,
+            0,
+            7,
+            Some(&cache),
+            false,
+        );
+        assert_eq!(pruned.today.total_tokens, 120_000);
+        assert!(pruned.today.cost_usd > 0.0);
+        assert!((pruned.today.cost_usd - live.today.cost_usd).abs() < 1e-9);
+        assert_eq!(pruned.by_provider.len(), 1);
+        assert_eq!(pruned.by_provider[0].provider_id, ProviderId::ChatGptPlus);
+        Ok(())
+    }
+
+    #[test]
+    fn claude_subagent_depth_limit_marks_coverage_partial() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let now = 1_797_760_860_u64;
+        let tmp = TempDir::new()?;
+        let mut deep = tmp.path().join(".claude/projects/demo/sess/subagents");
+        for i in 0..=super::MAX_CLAUDE_SUBAGENT_DEPTH {
+            deep = deep.join(format!("d{i}"));
+        }
+        fs::create_dir_all(&deep)?;
+        fs::write(
+            deep.join("deep.jsonl"),
+            r#"{"timestamp":"2026-12-20T09:00:00Z","message":{"id":"m-deep","model":"claude-sonnet-4-6","usage":{"input_tokens":500,"output_tokens":100}}}"#,
+        )?;
+        let fs_handle = RealFileSystem::with_home(tmp.path().to_string_lossy().into_owned());
+        let clock = VirtualClock::new(now);
+        let probe = super::probe_spend_for_budgets(
+            &fs_handle,
+            &NullCommandRunner,
+            &clock,
+            &super::SpendTimeZone::FixedOffset(0),
+            7,
+            None,
+        );
+        assert!(probe.snapshot.has_partial_coverage);
+        assert!(
+            probe
+                .snapshot
+                .partial_providers
+                .contains(&ProviderId::ClaudePro)
+        );
         Ok(())
     }
 }

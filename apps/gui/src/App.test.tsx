@@ -852,7 +852,7 @@ describe("App progressive disclosure & native settings", () => {
           ? {
               ...p,
               source_health: "snapshot_cache" as const,
-              detected_path: "/Users/matt/.config/pace/usage.json",
+              detected_path: "/Users/user/.config/pace/usage.json",
               state: {
                 ...p.state,
                 sparkline: [0, 0, 0],

@@ -539,6 +539,33 @@ impl FileSystem for RealFileSystem {
         check_real_dir_no_symlink_ancestors(Path::new(path)).map_err(|err| map_io_err(path, &err))
     }
 
+    fn resolve_dir(&self, path: &str) -> Result<Option<String>, FsError> {
+        let target = Path::new(path);
+        if check_real_dir_no_symlink_ancestors(target).map_err(|err| map_io_err(path, &err))? {
+            return Ok(Some(path.to_owned()));
+        }
+        match fs::symlink_metadata(target) {
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(map_io_err(path, &err)),
+            Ok(meta) if !meta.file_type().is_dir() && !meta.file_type().is_symlink() => {
+                return Ok(None);
+            }
+            Ok(_) => {}
+        }
+        let canon = fs::canonicalize(target).map_err(|err| FsError::ReadFailed {
+            path: path.to_owned(),
+            reason: err.kind().to_string(),
+        })?;
+        let meta = fs::metadata(&canon).map_err(|err| map_io_err(path, &err))?;
+        if !meta.is_dir() {
+            return Err(FsError::ReadFailed {
+                path: path.to_owned(),
+                reason: "not a directory".to_owned(),
+            });
+        }
+        Ok(Some(canon.to_string_lossy().into_owned()))
+    }
+
     fn mtime_unix_secs(&self, path: &str) -> Result<u64, FsError> {
         let meta = fs::metadata(path).map_err(|err| map_io_err(path, &err))?;
         let modified = meta.modified().map_err(|err| map_io_err(path, &err))?;
@@ -631,7 +658,8 @@ impl FileSystem for RealFileSystem {
         needle: &str,
         max_out_bytes: usize,
     ) -> Result<Vec<String>, FsError> {
-        let mut file = File::open(path).map_err(|err| map_io_err(path, &err))?;
+        let mut file =
+            open_regular_file_nofollow(Path::new(path)).map_err(|err| map_io_err(path, &err))?;
         let total_len = file.metadata().map_err(|err| map_io_err(path, &err))?.len();
         let scan_u64 = u64::try_from(max_scan_bytes).unwrap_or(u64::MAX);
         let start = total_len.saturating_sub(scan_u64);

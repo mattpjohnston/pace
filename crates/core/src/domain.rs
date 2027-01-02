@@ -638,6 +638,15 @@ impl CustomProviderId {
         ],
     };
 
+    /// Reserved validated identifier (`"custom:budgets"`) for `budgets.json` configuration diagnostics.
+    pub const BUDGETS_CONFIG_ERROR: Self = Self {
+        len: 14,
+        bytes: [
+            b'c', b'u', b's', b't', b'o', b'm', b':', b'b', b'u', b'd', b'g', b'e', b't', b's', 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ],
+    };
+
     /// Validates a custom provider slug (`[a-z0-9][a-z0-9_-]{1,31}`) and stores `"custom:<slug>"`.
     ///
     /// # Errors
@@ -1562,6 +1571,63 @@ impl AllowanceHistoryRing {
         reset_time_passed || reset_time_advanced || sharp_usage_drop
     }
 
+    fn try_upgrade_same_second_tail(
+        &mut self,
+        prev: AllowanceHistoryPoint,
+        obs: AllowanceObservation,
+    ) -> bool {
+        let same_window_kind = match (prev.window_kind, obs.window_kind) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        };
+        let same_pool = match (self.last_pool_label.as_deref(), obs.pool_label.as_deref()) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        };
+        let same_cycle = match (self.last_resets_at_unix_secs, obs.resets_at_unix_secs) {
+            (Some(prev_reset), Some(new_reset)) => {
+                new_reset.abs_diff(prev_reset) <= ALLOWANCE_HISTORY_RESET_JITTER_SECS
+            }
+            _ => true,
+        };
+        if !same_window_kind || !same_pool || !same_cycle || obs.used_percent <= prev.used_percent {
+            return false;
+        }
+        if let Some(last) = self.points.last_mut() {
+            last.used_percent = obs.used_percent;
+            if last.window_kind.is_none() {
+                last.window_kind = obs.window_kind;
+            }
+        }
+        if (self.last_resets_at_unix_secs.is_none() || prev.used_percent == 0)
+            && let Some(new_reset) = obs.resets_at_unix_secs
+        {
+            self.last_resets_at_unix_secs = Some(new_reset);
+        }
+        if obs.pool_label.is_some() {
+            self.last_pool_label = obs.pool_label;
+        }
+        true
+    }
+
+    fn record_at_inner(
+        &mut self,
+        obs: AllowanceObservation,
+        now_unix_secs: u64,
+        allow_same_second_upgrade: bool,
+    ) -> Result<bool, DomainError> {
+        if obs.used_percent > 100 {
+            return Err(DomainError::InvalidPercent(obs.used_percent));
+        }
+        let pruned = self.prune_future_beyond(now_unix_secs);
+        let max_allowed = now_unix_secs.saturating_add(ALLOWANCE_HISTORY_FUTURE_SKEW_SECS);
+        if obs.observed_at_unix_secs > max_allowed {
+            return Ok(pruned);
+        }
+        let recorded = self.record_inner(obs, allow_same_second_upgrade)?;
+        Ok(pruned || recorded)
+    }
+
     /// Records `obs` relative to `now_unix_secs` while protecting against forward clock skew.
     ///
     /// - Rejects observations strictly beyond `now_unix_secs + ALLOWANCE_HISTORY_FUTURE_SKEW_SECS`
@@ -1577,16 +1643,22 @@ impl AllowanceHistoryRing {
         obs: AllowanceObservation,
         now_unix_secs: u64,
     ) -> Result<bool, DomainError> {
-        if obs.used_percent > 100 {
-            return Err(DomainError::InvalidPercent(obs.used_percent));
-        }
-        let pruned = self.prune_future_beyond(now_unix_secs);
-        let max_allowed = now_unix_secs.saturating_add(ALLOWANCE_HISTORY_FUTURE_SKEW_SECS);
-        if obs.observed_at_unix_secs > max_allowed {
-            return Ok(pruned);
-        }
-        let recorded = self.record(obs)?;
-        Ok(pruned || recorded)
+        self.record_at_inner(obs, now_unix_secs, false)
+    }
+
+    /// Records `obs` relative to `now_unix_secs` like [`Self::record_at`], additionally permitting
+    /// a validated same-second monotonic upgrade (`obs.used_percent > last.used_percent`) within
+    /// the matching reset cycle to replace the tail point in place without duplicating timestamps.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError::InvalidPercent`] when `obs.used_percent > 100`.
+    pub fn record_at_allowing_same_second_upgrade(
+        &mut self,
+        obs: AllowanceObservation,
+        now_unix_secs: u64,
+    ) -> Result<bool, DomainError> {
+        self.record_at_inner(obs, now_unix_secs, true)
     }
 
     /// Records a new allowance observation while enforcing bounds, strict timestamp monotonicity,
@@ -1599,6 +1671,14 @@ impl AllowanceHistoryRing {
     ///
     /// Returns [`DomainError::InvalidPercent`] when `obs.used_percent > 100`.
     pub fn record(&mut self, obs: AllowanceObservation) -> Result<bool, DomainError> {
+        self.record_inner(obs, false)
+    }
+
+    fn record_inner(
+        &mut self,
+        obs: AllowanceObservation,
+        allow_same_second_upgrade: bool,
+    ) -> Result<bool, DomainError> {
         if obs.used_percent > 100 {
             return Err(DomainError::InvalidPercent(obs.used_percent));
         }
@@ -1616,8 +1696,11 @@ impl AllowanceHistoryRing {
             return Ok(true);
         };
 
-        if obs.observed_at_unix_secs <= prev.observed_at_unix_secs {
+        if obs.observed_at_unix_secs < prev.observed_at_unix_secs {
             return Ok(false);
+        }
+        if obs.observed_at_unix_secs == prev.observed_at_unix_secs {
+            return Ok(allow_same_second_upgrade && self.try_upgrade_same_second_tail(prev, obs));
         }
 
         let delta_secs = obs.observed_at_unix_secs - prev.observed_at_unix_secs;
